@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod predicate;
 mod reduce;
 pub use reduce::evaluate_projected;
 

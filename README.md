@@ -21,6 +21,10 @@ sum_x (product of factors containing x) can replace those factors with a single 
 
 The initial kernel uses sparse factor tables, checked natural-number multiplicities and Boolean existence semantics. The last join in an elimination bucket can directly aggregate its projection, avoiding a separate full join result. It does not construct pinned-colouring gadgets. Sparse factors use exact u64 domain identifiers; domain restrictions must be represented explicitly when needed. Automatic boundary projection and shared-variable elimination are exposed by `evaluate_projected`; unary buckets are contracted without intermediate pairwise join tables. It is not yet a SQL engine.
 
+## Exact predicate reuse
+
+The independent `predicate` module evaluates nullable integer comparisons and IS NULL on immutable owned blocks. It retains true and false bitmaps (unknown implicit), derives AND/OR/NOT wordwise, and bounds resident atomic-cache entries and bitmap payload. Cache identity is local to the immutable block; MVCC and full SQL typing are not implemented. See [the development concept](docs/CONCEPT.md#second-implementation-exact-predicate-reuse-with-three-valued-logic).
+
 ## Scope and compatibility
 
 Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.

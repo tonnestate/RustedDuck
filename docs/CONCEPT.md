@@ -49,3 +49,27 @@ The first core operates on finite sparse factors, Boolean or checked u128 weight
 The heuristic is deliberately small; it is not a guarantee of optimal contraction cost. Sparse maps, join intermediates and allocations are not yet globally memory bounded. Native storage, SQL parsing, protocol, MVCC, JIT and result caching are not implemented by this change.
 
 No copied pgRust source, new dependencies, CI, cloud jobs or benchmark runs.
+
+## Second implementation: exact predicate reuse with three-valued logic
+
+The condition cache in pgRust motivates reuse on immutable data. PNP-001 T38 motivates preserving the full set of observations needed by subsequent operations rather than keeping only a final acceptance bit. RustedDuck independently implements a concrete representation for SQL's three truth values.
+
+For a fixed row universe let T(P) and F(P) be the disjoint sets where predicate P is true or false. Unknown is the complement of their union. The exact identities under SQL three-valued logic are:
+
+    T(P AND Q) = T(P) intersect T(Q)
+    F(P AND Q) = F(P) union F(Q)
+    T(P OR Q)  = T(P) union T(Q)
+    F(P OR Q)  = F(P) intersect F(Q)
+    T(NOT P)   = F(P)
+    F(NOT P)   = T(P)
+
+These follow directly from the truth tables and preserve NULL semantics. In particular NOT cannot be implemented as complementing only the TRUE mask. On W = ceil(n/64) words, each binary composition performs 2W bitwise operations plus allocation and traversal; only atomic misses scan input values. This is a known logical representation, not a claim of novel mathematics.
+
+Implemented in src/predicate.rs:
+- Immutable owned block of nullable signed 64-bit columns; all columns share one row universe.
+- Exact structural keys for integer comparisons and IS NULL, no fingerprint-only equality.
+- Two disjoint bitmaps, unknown implicit, padding zero; WHERE selection and three counts.
+- AND, OR and NOT compose the already computed masks without rereading column values on cache hits.
+- FIFO admission/eviction limited by both resident entry count and bitmap payload bytes. Zero entry limit disables caching. Stats report atomic hits, misses and resident payload.
+
+The owner of the cache also owns the immutable input. No caller can inject a mask or transfer entries between blocks; a changed input/visibility must create a new block. This is a snapshot-local primitive, not MVCC or a global snapshot identity system. External handles, map overhead, input data and composite allocations are not included in the bitmap budget. The expression tree evaluator is recursive; production depth limits and typed SQL admission remain outstanding. Only total integer comparisons, IS NULL and logical combinations are admitted. Volatile expressions, SQL errors, coercions, collations, other types and persistent data are not implemented. No copied upstream code, new dependencies, CI or cloud jobs.

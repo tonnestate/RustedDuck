@@ -1,0 +1,236 @@
+//! Exact predicate reuse for immutable, snapshot-local integer columns.
+//! Only deterministic, total integer comparisons and SQL Boolean operations
+//! are admitted here. No SQL parser or transaction manager is implied.
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Truth { True, False, Unknown }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Atom {
+    Compare { column: usize, op: Compare, value: Option<i64> },
+    IsNull { column: usize },
+}
+
+impl Atom {
+    fn column(self) -> usize {
+        match self {
+            Self::Compare { column, .. } | Self::IsNull { column } => column,
+        }
+    }
+
+    fn evaluate(self, cell: Option<i64>) -> Truth {
+        match self {
+            Self::IsNull { .. } => if cell.is_none() { Truth::True } else { Truth::False },
+            Self::Compare { op, value, .. } => {
+                let (Some(a), Some(b)) = (cell, value) else { return Truth::Unknown; };
+                let result = match op {
+                    Compare::Eq => a == b,
+                    Compare::Ne => a != b,
+                    Compare::Lt => a < b,
+                    Compare::Le => a <= b,
+                    Compare::Gt => a > b,
+                    Compare::Ge => a >= b,
+                };
+                if result { Truth::True } else { Truth::False }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Predicate {
+    Atom(Atom),
+    And(Box<Predicate>, Box<Predicate>),
+    Or(Box<Predicate>, Box<Predicate>),
+    Not(Box<Predicate>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredicateError {
+    ColumnLength,
+    MissingColumn(usize),
+}
+
+/// Two disjoint bitmaps: true and false. Unknown is implicit in neither.
+/// Padding bits beyond row_count are always zero. Construction is private:
+/// masks may only be combined by their originating immutable block.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TruthMask {
+    row_count: usize,
+    yes: Box<[u64]>,
+    no: Box<[u64]>,
+}
+
+impl TruthMask {
+    fn scan(atom: Atom, cells: &[Option<i64>]) -> Self {
+        let n = cells.len();
+        let words = n / 64 + (n % 64 != 0) as usize;
+        let mut yes = vec![0u64; words].into_boxed_slice();
+        let mut no = vec![0u64; words].into_boxed_slice();
+        for (i, &cell) in cells.iter().enumerate() {
+            let bit = 1u64 << (i % 64);
+            match atom.evaluate(cell) {
+                Truth::True => yes[i / 64] |= bit,
+                Truth::False => no[i / 64] |= bit,
+                Truth::Unknown => {}
+            }
+        }
+        Self { row_count: n, yes, no }
+    }
+
+    fn combine(&self, rhs: &Self, conjunction: bool) -> Self {
+        debug_assert_eq!(self.row_count, rhs.row_count);
+        let yes = self.yes.iter().zip(rhs.yes.iter())
+            .map(|(&a, &b)| if conjunction { a & b } else { a | b })
+            .collect::<Vec<_>>().into_boxed_slice();
+        let no = self.no.iter().zip(rhs.no.iter())
+            .map(|(&a, &b)| if conjunction { a | b } else { a & b })
+            .collect::<Vec<_>>().into_boxed_slice();
+        Self { row_count: self.row_count, yes, no }
+    }
+
+    fn negate(&self) -> Self {
+        Self { row_count: self.row_count, yes: self.no.clone(), no: self.yes.clone() }
+    }
+
+    fn bitmap_bytes(&self) -> usize {
+        self.yes.len().saturating_mul(2 * std::mem::size_of::<u64>())
+    }
+
+    pub fn row_count(&self) -> usize { self.row_count }
+
+    /// The selection mask for SQL WHERE: only TRUE survives.
+    pub fn true_words(&self) -> &[u64] { &self.yes }
+
+    pub fn false_words(&self) -> &[u64] { &self.no }
+
+    pub fn true_count(&self) -> usize {
+        self.yes.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn false_count(&self) -> usize {
+        self.no.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn unknown_count(&self) -> usize {
+        self.row_count - self.true_count() - self.false_count()
+    }
+
+    pub fn at(&self, row: usize) -> Option<Truth> {
+        if row >= self.row_count { return None; }
+        let bit = 1u64 << (row % 64);
+        Some(if self.yes[row / 64] & bit != 0 { Truth::True }
+            else if self.no[row / 64] & bit != 0 { Truth::False }
+            else { Truth::Unknown })
+    }
+}
+
+/// Limits on resident atomic cache entries and their bitmap payload.
+/// Not an allocator/RSS bound: input data, map metadata, temporary results,
+/// and Arc handles retained by callers are outside this accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheLimit {
+    pub entries: usize,
+    pub bitmap_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+    pub bitmap_bytes: usize,
+}
+
+/// Owns the exact immutable input row universe. The cache cannot be moved
+/// to another block or populated by a caller. Build a new block when the
+/// input rows or their snapshot visibility change.
+/// No MVCC or cross-snapshot reuse is implemented.
+pub struct PredicateBlock {
+    row_count: usize,
+    columns: Vec<Vec<Option<i64>>>,
+    limit: CacheLimit,
+    cache: BTreeMap<Atom, Arc<TruthMask>>,
+    fifo: VecDeque<Atom>,
+    stats: CacheStats,
+}
+
+impl PredicateBlock {
+    pub fn new(
+        row_count: usize,
+        columns: Vec<Vec<Option<i64>>>,
+        limit: CacheLimit,
+    ) -> Result<Self, PredicateError> {
+        if columns.iter().any(|column| column.len() != row_count) {
+            return Err(PredicateError::ColumnLength);
+        }
+        Ok(Self {
+            row_count, columns, limit,
+            cache: BTreeMap::new(), fifo: VecDeque::new(),
+            stats: CacheStats::default(),
+        })
+    }
+
+    pub fn row_count(&self) -> usize { self.row_count }
+
+    pub fn cache_stats(&self) -> CacheStats { self.stats }
+
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.fifo.clear();
+        self.stats.entries = 0;
+        self.stats.bitmap_bytes = 0;
+    }
+
+    fn atom(&mut self, atom: Atom) -> Result<Arc<TruthMask>, PredicateError> {
+        if let Some(result) = self.cache.get(&atom) {
+            self.stats.hits = self.stats.hits.saturating_add(1);
+            return Ok(Arc::clone(result));
+        }
+        let cells = self.columns.get(atom.column())
+            .ok_or(PredicateError::MissingColumn(atom.column()))?;
+        self.stats.misses = self.stats.misses.saturating_add(1);
+        let result = Arc::new(TruthMask::scan(atom, cells));
+        let bytes = result.bitmap_bytes();
+        if self.limit.entries == 0 || bytes > self.limit.bitmap_bytes {
+            return Ok(result);
+        }
+        while self.cache.len() >= self.limit.entries
+            || self.stats.bitmap_bytes > self.limit.bitmap_bytes - bytes
+        {
+            // fifo and map are updated together, once per insertion/removal.
+            let key = self.fifo.pop_front().expect("nonempty cache");
+            let old = self.cache.remove(&key).expect("resident entry");
+            self.stats.bitmap_bytes -= old.bitmap_bytes();
+        }
+        self.cache.insert(atom, Arc::clone(&result));
+        self.fifo.push_back(atom);
+        self.stats.bitmap_bytes += bytes;
+        self.stats.entries = self.cache.len();
+        Ok(result)
+    }
+
+    /// Evaluate a predicate tree from exact atomic masks. Cached atoms avoid
+    /// reading their columns again. Composite masks are derived wordwise,
+    /// not cached. This is safe only for the admitted total operations;
+    /// arbitrary SQL expressions must not be lowered here without checks.
+    pub fn evaluate(&mut self, predicate: &Predicate) -> Result<Arc<TruthMask>, PredicateError> {
+        match predicate {
+            Predicate::Atom(atom) => self.atom(*atom),
+            Predicate::And(a, b) | Predicate::Or(a, b) => {
+                let left = self.evaluate(a)?;
+                let right = self.evaluate(b)?;
+                Ok(Arc::new(left.combine(&right, matches!(predicate, Predicate::And(..)))))
+            }
+            Predicate::Not(inner) => {
+                let value = self.evaluate(inner)?;
+                Ok(Arc::new(value.negate()))
+            }
+        }
+    }
+}
