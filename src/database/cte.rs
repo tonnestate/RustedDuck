@@ -5,13 +5,16 @@ use super::{cache_limit,error,insert_input_from_value,Database,DatabaseError,Ent
     LogicalType,ResultSet,Statement};
 use crate::sql::{self,Cte,Item,Select};
 use crate::wide;
-use std::collections::{BTreeSet,HashSet,HashMap};
+use std::collections::{BTreeMap,BTreeSet,HashSet,HashMap};
+use crate::predicate::PredicateBlock;
+use crate::query::{BLOCK_ROWS,QueryError};
 use super::Value;
 use crate::sql::SetKind;
 
 const MAX_CTE_CELLS:usize=8_388_608;
 const MAX_ROUNDS:usize=1024;
 const MAX_RECURSIVE_CANDIDATE_CELLS:usize=8_388_608;
+const MAX_RECURRING_RECODE_CELLS:usize=64*1024*1024;
 fn references(s:&Select,name:&str)->usize{
     s.relations.iter().filter(|r|r.table==name).count()+s.set_ops.iter().map(|(_,rhs)|references(rhs,name)).sum::<usize>()
 }
@@ -26,6 +29,8 @@ impl Keyed{
 }
 struct RecursionState{
     rows:Vec<Row>,
+    // Stable slots whose final logical payload changed in this epoch.
+    dirty:Vec<usize>,
     seen:HashSet<Row>,
     keyed:Option<Keyed>,
     all:bool,
@@ -35,13 +40,14 @@ struct RecursionState{
 }
 impl RecursionState{
     fn new(key:Option<Vec<usize>>,all:bool,max_rows:usize,width:usize)->Self{
-        Self{rows:Vec::new(),seen:HashSet::new(),keyed:key.map(|columns|Keyed{columns,index:HashMap::new()}),
+        Self{rows:Vec::new(),dirty:Vec::new(),seen:HashSet::new(),keyed:key.map(|columns|Keyed{columns,index:HashMap::new()}),
             all,max_rows:max_rows.min(MAX_CTE_CELLS/width.max(1)),width,work:0}
     }
     fn admit(&mut self,rows:Vec<Row>,types:&[LogicalType])->Result<Vec<Row>,DatabaseError>{
         self.work=self.work.checked_add(rows.len().checked_mul(self.width).ok_or_else(||error("recursive work overflow"))?)
             .ok_or_else(||error("recursive work overflow"))?;
         if self.work>MAX_RECURSIVE_CANDIDATE_CELLS{return Err(error("recursive candidate cell limit"));}
+        self.dirty.clear();
         let mut delta=Vec::new();
         if let Some(keyed)=&mut self.keyed{
             // Finalize each key's last payload for this epoch before
@@ -61,11 +67,13 @@ impl RecursionState{
                     if self.rows[slot]!=row{
                         if !self.all{delta.push(row.clone());}
                         self.rows[slot]=row;
+                        self.dirty.push(slot);
                     }
                 }else{
                     if self.rows.len()>=self.max_rows{return Err(error("recursive CTE result limit"));}
                     keyed.index.insert(key,self.rows.len());
                     if !self.all{delta.push(row.clone());}
+                    self.dirty.push(self.rows.len());
                     self.rows.push(row);
                 }
             }
@@ -74,11 +82,71 @@ impl RecursionState{
                 let row=super::set_ops::normalize_row(row,types)?;
                 if !self.all&&!self.seen.insert(row.clone()){continue;}
                 if self.rows.len()>=self.max_rows{return Err(error("recursive CTE result limit"));}
+                self.dirty.push(self.rows.len());
                 self.rows.push(row.clone());delta.push(row);
             }
         }
         Ok(delta)
     }
+}
+
+// Apply only the final dirty slots to a private, memory-only relation.
+// Full blocks have stable coordinates; new slots extend the last
+// block or start the next. No SQL scan or key lookup is needed here.
+// Dictionary codes are append-only for the lifetime of the relation.
+fn sync_recurring(entry:&mut Entry,state:&RecursionState,work:&mut usize)->Result<(),DatabaseError>{
+    if entry.table.disk_count()!=0||entry.rows>state.rows.len()||entry.table.column_count()!=state.width{
+        return Err(error("invalid recurring block layout"));
+    }
+    let width=state.width;
+    let mut patches=BTreeMap::<usize,BTreeMap<usize,Vec<Option<i64>>>>::new();
+    for &slot in &state.dirty{
+        let row=state.rows.get(slot).ok_or_else(||error("invalid recurring slot"))?;
+        if row.len()!=entry.types.len(){return Err(error("recurring row width mismatch"));}
+        let mut physical=Vec::with_capacity(width);
+        for (&ty,value) in entry.types.iter().zip(row){
+            let sql::InsertCell::Value(input)=insert_input_from_value(value.clone())?else{
+                return Err(error("invalid recurring cell"));
+            };
+            physical.extend(entry.dictionary.encode(ty,input).map_err(DatabaseError::Sql)?);
+        }
+        if physical.len()!=width{return Err(error("recurring physical width mismatch"));}
+        patches.entry(slot/BLOCK_ROWS).or_default().insert(slot%BLOCK_ROWS,physical);
+    }
+    for (id,patch) in patches{
+        let start=id.checked_mul(BLOCK_ROWS).ok_or(QueryError::Overflow)?;
+        let n=state.rows.len().saturating_sub(start).min(BLOCK_ROWS);
+        let old=entry.table.blocks.get(id);
+        let old_n=old.map_or(0,|b|b.row_count());
+        if n==0||old_n>n||id>entry.table.blocks.len()||
+            patch.keys().any(|&i|i>=n)||(old_n..n).any(|i|!patch.contains_key(&i)){
+            return Err(error("invalid recurring slot patch"));
+        }
+        let mut columns=Vec::with_capacity(width);
+        let mut changed=n!=old_n;
+        for lane in 0..width{
+            let previous=old.and_then(|b|b.column(lane));
+            if let Some(c)=previous{
+                if n==old_n&&patch.iter().all(|(&i,v)|c.get(i)==v[lane]){
+                    columns.push(c.clone());continue;
+                }
+            }
+            changed=true;
+            *work=work.checked_add(n).ok_or(QueryError::Overflow)?;
+            if *work>MAX_RECURRING_RECODE_CELLS{return Err(error("recurring column recode cell limit"));}
+            let values=(0..n).map(|i|{
+                if let Some(v)=patch.get(&i){v[lane]}
+                else{previous.expect("existing recurring column").get(i)}
+            }).collect();
+            columns.push(crate::representation::choose(values));
+        }
+        if !changed{continue;}
+        let block=PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?;
+        if id==entry.table.blocks.len(){entry.table.blocks.push(block);}
+        else{entry.table.blocks[id]=block;}
+    }
+    entry.rows=state.rows.len();
+    Ok(())
 }
 
 fn identity(s:&Select)->bool{
@@ -219,16 +287,22 @@ impl Database{
         let mut delta=state.admit(rows,&types)?;
         let backup=self.catalog.remove(&name);
         let recurring_backup=self.catalog.remove(&recurring);
+        let mut recode_work=0;
         let result=(||{
             for round in 0..=MAX_ROUNDS{
                 let empty=delta.is_empty();
                 let frontier=self.build_cte(names.clone(),types.clone(),std::mem::take(&mut delta))?;
                 self.catalog.insert(name.clone(),frontier);
-                // Only materialize the accumulated view if the term
-                // actually reads it. Both inputs use the same epoch.
+                // Allocate the recurring relation once. Each next
+                // epoch patches only the slots admitted after the
+                // preceding SELECT; the SELECT sees a complete snapshot.
                 if use_recurring!=0{
-                    let snapshot=self.build_cte(names.clone(),types.clone(),state.rows.clone())?;
-                    self.catalog.insert(recurring.clone(),snapshot);
+                    if round==0{
+                        let snapshot=self.build_cte(names.clone(),types.clone(),Vec::new())?;
+                        self.catalog.insert(recurring.clone(),snapshot);
+                    }
+                    let snapshot=self.catalog.get_mut(&recurring).ok_or_else(||error("missing recurring state"))?;
+                    sync_recurring(snapshot,&state,&mut recode_work)?;
                 }
                 if round==0{
                     let recursive_types=self.ctas_types(&term)?;
@@ -242,7 +316,13 @@ impl Database{
                 delta=state.admit(rows,&types)?;
             }
             charge(cells,state.rows.len().max(1),width)?;
-            self.build_cte(names,types.clone(),state.rows)
+            if use_recurring!=0{
+                // The last synchronized recurring entry already holds
+                // the final state; transfer it without another recode.
+                self.catalog.remove(&recurring).ok_or_else(||error("missing final recurring state"))
+            }else{
+                self.build_cte(names,types.clone(),state.rows)
+            }
         })();
         self.catalog.remove(&name);self.catalog.remove(&recurring);
         if let Some(old)=backup{self.catalog.insert(name,old);}
@@ -263,6 +343,68 @@ mod keyed_state_tests{
         assert!(s.admit(vec![row(1,4),row(1,3)],&types).unwrap().is_empty());
         assert_eq!(s.admit(vec![row(1,2),row(2,7)],&types).unwrap(),vec![row(1,2),row(2,7)]);
         assert_eq!(s.rows,vec![row(1,2),row(2,7)]);
+    }
+    #[test]
+    fn recurring_patches_preserve_slots_and_only_recode_changed_lanes(){
+        let db=Database::default();
+        let types=vec![LogicalType::BigInt;2];
+        let mut s=RecursionState::new(Some(vec![0]),false,10_000,2);
+        let mut e=db.build_cte(vec!["k".into(),"v".into()],types.clone(),Vec::new()).unwrap();
+        let mut work=0;
+        s.admit((0..BLOCK_ROWS+1).map(|i|row(i as i128,7)).collect(),&types).unwrap();
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        assert_eq!(e.table.block_count(),2);
+        let before=work;
+        s.admit(vec![row(0,9),row(BLOCK_ROWS as i128,7)],&types).unwrap();
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        assert_eq!(work-before,BLOCK_ROWS);
+        assert_eq!(e.table.blocks[0].column(0).unwrap().get(0),Some(0));
+        assert_eq!(e.table.blocks[0].column(1).unwrap().get(0),Some(9));
+        assert_eq!(e.table.blocks[1].column(1).unwrap().get(0),Some(7));
+        let before=work;
+        s.admit(vec![row((BLOCK_ROWS+1) as i128,8)],&types).unwrap();
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        assert_eq!(work-before,4);
+        assert_eq!(e.table.blocks[1].row_count(),2);
+        assert_eq!(e.table.blocks[1].column(1).unwrap().get(1),Some(8));
+        let before=work;
+        assert!(s.admit(vec![row(0,10),row(0,9)],&types).unwrap().is_empty());
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        assert_eq!(work,before);
+        assert_eq!(e.rows,BLOCK_ROWS+2);
+    }
+    #[test]
+    fn recurring_all_updates_last_payload_but_preserves_frontier_multiplicity(){
+        let db=Database::default();
+        let types=vec![LogicalType::BigInt;2];
+        let mut s=RecursionState::new(Some(vec![0]),true,100,2);
+        let mut e=db.build_cte(vec!["k".into(),"v".into()],types.clone(),Vec::new()).unwrap();
+        let mut work=0;
+        assert_eq!(s.admit(vec![row(1,2),row(1,3)],&types).unwrap().len(),2);
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        assert_eq!(e.rows,1);
+        assert_eq!(e.table.blocks[0].column(1).unwrap().get(0),Some(3));
+        let before=work;
+        assert_eq!(s.admit(vec![row(1,4),row(1,3)],&types).unwrap().len(),2);
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        assert_eq!(work,before);
+    }
+    #[test]
+    fn recurring_append_only_text_and_wide_coordinates(){
+        let db=Database::default();
+        let types=vec![LogicalType::Varchar,LogicalType::UHugeInt];
+        let mut s=RecursionState::new(None,true,100,3);
+        let mut e=db.build_cte(vec!["s".into(),"v".into()],types.clone(),Vec::new()).unwrap();
+        let mut work=0;
+        let a=vec![Value::Text("z".into()),Value::Unsigned(u128::MAX)];
+        let b=vec![Value::Text("a".into()),Value::Unsigned(0)];
+        s.admit(vec![a.clone()],&types).unwrap();sync_recurring(&mut e,&s,&mut work).unwrap();
+        s.admit(vec![b.clone(),vec![Value::Null,Value::Null]],&types).unwrap();
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        let block=&e.table.blocks[0];
+        let read=|i|vec![super::super::wide_select::read_value_at(block,types[0],&e.dictionary,0,i),
+            super::super::wide_select::read_value_at(block,types[1],&e.dictionary,1,i)];
+        assert_eq!(read(0),a);assert_eq!(read(1),b);assert_eq!(read(2),vec![Value::Null,Value::Null]);
     }
     #[test]
     fn keyed_union_all_forwards_every_candidate_even_unchanged(){
