@@ -226,7 +226,43 @@ fn correct_unsigned_sums(values:&mut [AggregateValue],pairs:&[(usize,usize)])
     Ok(())
 }
 struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize,dictionary:Dictionary,
-    defaults:Vec<Option<i64>>}
+    defaults:Vec<Option<i64>>,not_null:Vec<bool>}
+// Exact validity certificate: a missing mask denotes all valid;
+// otherwise inspect only its words, not the encoded value payload.
+fn all_valid(c:&Column)->bool{
+    let Some(words)=c.validity_words()else{return true;};
+    let n=c.len();let full=n/64;let tail=n%64;
+    words.len()==full+usize::from(tail!=0)&&words[..full].iter().all(|&w|w==u64::MAX)
+        &&(tail==0||words[full]&((1u64<<tail)-1)==(1u64<<tail)-1)
+}
+fn required_lanes(types:&[LogicalType],not_null:&[bool])->Vec<usize>{
+    let mut lanes=Vec::new();let mut start=0;
+    for (&ty,&required) in types.iter().zip(not_null){
+        let width=if ty.is_wide(){2}else{1};
+        if required{lanes.extend(start..start+width);}
+        start+=width;
+    }
+    lanes
+}
+fn validate_not_null_table(table:&Table,types:&[LogicalType],flags:&[bool],
+    use_summary:bool)->Result<(),DatabaseError>
+{
+    if flags.len()!=types.len(){return Err(error("invalid NOT NULL schema"));}
+    let lanes=required_lanes(types,flags);
+    if lanes.is_empty(){return Ok(());}
+    for id in 0..table.block_count(){
+        if use_summary{
+            if let Some(summary)=table.disk_blocks().and_then(|d|d.summary(id)){
+                if lanes.iter().all(|&c|summary.get(c).is_some_and(|s|!s.has_null)){continue;}
+            }
+        }
+        let block=table.block_at(id)?;
+        if lanes.iter().any(|&i|!block.column(i).is_some_and(all_valid)){
+            return Err(error("NOT NULL constraint violation"));
+        }
+    }
+    Ok(())
+}
 fn bind_insert_targets(entry:&Entry,columns:Option<&[String]>)->Result<Vec<usize>,DatabaseError>{
     let Some(columns)=columns else{return Ok((0..entry.names.len()).collect());};
     let mut seen=BTreeSet::new();
@@ -265,7 +301,7 @@ impl Database{
         for (name,entry) in &self.catalog {
             backup.insert(name.clone(),Entry{
                 names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,dictionary:entry.dictionary.clone(),
-                defaults:entry.defaults.clone(),
+                defaults:entry.defaults.clone(),not_null:entry.not_null.clone(),
                 table:entry.table.query_view(cache_limit())?,
             });
         }
@@ -376,7 +412,7 @@ impl Database{
         if rows.len()>self.limits.max_table_rows{return Err(error("table row limit"));}
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
-        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None)).collect()),
+        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None,false)).collect()),
             Statement::Insert(name,None,rows)))
     }
     // Stage both schema and native compressed blocks in a private
@@ -493,6 +529,7 @@ impl Database{
         if table.logical_rows()!=entry.rows{return Err(error("ALTER TYPE row count mismatch"));}
         // Old disk directories carry the former type tags. Do not retain
         // their page references even when every retained codec is equal.
+        validate_not_null_table(&table,&types,&entry.not_null,false)?;
         entry.table=table;entry.types=types;entry.dictionary=dictionary;entry.defaults=defaults;
         Ok(ResultSet::Affected(0))
     }
@@ -515,6 +552,7 @@ impl Database{
         };
         let entry=self.catalog.get_mut(name).ok_or_else(||error("unknown table"))?;
         let mut dictionary=entry.dictionary.clone();
+        let mut not_null=entry.not_null.clone();
         let (names,types,drop_lanes,add_defaults)=match action{
             AlterAction::RenameColumn(from,to)=>{
                 let column=entry.names.iter().position(|c|c==&from)
@@ -522,6 +560,15 @@ impl Database{
                 if entry.names.contains(&to){return Err(error("duplicate column"));}
                 // Metadata only: keep disk pages and native column data.
                 entry.names[column]=to;
+                return Ok(ResultSet::Affected(0));
+            }
+            AlterAction::SetNotNull(column,required)=>{
+                let index=entry.names.iter().position(|c|c==&column).ok_or_else(||error("unknown column"))?;
+                if required&&!entry.not_null[index]{
+                    let mut check=vec![false;entry.types.len()];check[index]=true;
+                    validate_not_null_table(&entry.table,&entry.types,&check,true)?;
+                }
+                entry.not_null[index]=required;
                 return Ok(ResultSet::Affected(0));
             }
             AlterAction::SetDefault(column,value)=>{
@@ -535,7 +582,7 @@ impl Database{
             AlterAction::Add(column,ty,value)=>{
                 if entry.names.contains(&column){return Err(error("duplicate column"));}
                 let mut names=entry.names.clone();let mut types=entry.types.clone();
-                names.push(column);types.push(ty);
+                names.push(column);types.push(ty);not_null.push(false);
                 if wide::width(&types)>256{return Err(error("physical schema width limit"));}
                 let default=dictionary.encode(ty,value).map_err(DatabaseError::Sql)?;
                 (names,types,None,default)
@@ -547,7 +594,7 @@ impl Database{
                 let start=wide::start(&entry.types,index);
                 let lanes=if entry.types[index].is_wide(){2}else{1};
                 let mut names=entry.names.clone();let mut types=entry.types.clone();
-                names.remove(index);types.remove(index);
+                names.remove(index);types.remove(index);not_null.remove(index);
                 (names,types,Some(start..start+lanes),Vec::new())
             }
             AlterAction::Type(column,target)=>return Self::alter_column_type(entry,&column,target),
@@ -581,7 +628,7 @@ impl Database{
         if let Some(range)=drop_lanes{defaults.drain(range);}
         defaults.extend(add_defaults);
         if !types.contains(&LogicalType::Varchar){dictionary=Dictionary::default();}
-        entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;
+        entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;entry.not_null=not_null;
         Ok(ResultSet::Affected(0))
     }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
@@ -593,18 +640,18 @@ impl Database{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{
                     return Err(error("catalog or schema limit"));}
-                if columns.iter().map(|(n,_,_)|n).collect::<BTreeSet<_>>().len()!=columns.len(){
+                if columns.iter().map(|(n,_,_,_)|n).collect::<BTreeSet<_>>().len()!=columns.len(){
                     return Err(error("duplicate column"));}
-                let mut names=Vec::new();let mut types=Vec::new();let mut defaults=Vec::new();
+                let mut names=Vec::new();let mut types=Vec::new();let mut defaults=Vec::new();let mut not_null=Vec::new();
                 let mut dictionary=Dictionary::default();
-                for (column,ty,value) in columns{
+                for (column,ty,value,required) in columns{
                     defaults.extend(dictionary.encode(ty,value).map_err(DatabaseError::Sql)?);
-                    names.push(column);types.push(ty);
+                    names.push(column);types.push(ty);not_null.push(required);
                 }
                 let width=wide::width(&types);
                 if width>256{return Err(error("physical schema width limit"));}
                 let table=Table::new(width,Vec::new())?;
-                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary,defaults});
+                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary,defaults,not_null});
                 Ok(ResultSet::Affected(0))
             }
             Statement::Alter(name,action)=>self.alter_table(&name,action),
@@ -629,6 +676,7 @@ impl Database{
                 let targets=bind_insert_targets(entry,columns.as_deref())?;
                 if rows.iter().any(|r|r.len()!=targets.len()){return Err(error("INSERT column count mismatch"));}
                 if rows.is_empty(){return Ok(ResultSet::Affected(0));}
+                let required=required_lanes(&entry.types,&entry.not_null);
                 let target_lanes:Vec<_>=targets.iter().map(|&c|(wide::start(&entry.types,c),entry.types[c])).collect();
                 // Convert the full input before any catalog mutation.
                 // Seed the row with already checked native defaults.
@@ -643,6 +691,7 @@ impl Database{
                             lanes[start..start+encoded.len()].copy_from_slice(&encoded);
                         }
                     }
+                    if required.iter().any(|&i|lanes[i].is_none()){return Err(error("NOT NULL constraint violation"));}
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
                 // Stage complete native blocks before changing the catalog.
