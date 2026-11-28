@@ -1006,3 +1006,36 @@ impl Database{
         finish_rows(rows,headings,&keys,s.offset,s.limit,self.limits.max_result_rows).map(|r|typed_result(r,&output_types))
     }
 }
+
+
+#[cfg(test)]
+mod check_certificate_tests{
+    use super::*;
+    #[test]
+    fn affine_correlated_summary_certifies_entire_check_block(){
+        let names=vec!["x".to_owned(),"y".to_owned()];
+        let types=vec![LogicalType::BigInt;2];
+        let sources=vec!["x < 8 OR y >= 8".to_owned()];
+        let plans=compile_checks(&sources,&names,&types,&Dictionary::default(),None).unwrap();
+        let col=Column::affine(0,1,16).unwrap();
+        let mut block=PredicateBlock::from_columns(16,vec![col.clone(),col],cache_limit()).unwrap();
+        let summary:Vec<_>=(0..2).map(|i|
+            crate::predicate::ColumnSummary::from_column(block.column(i).unwrap())).collect();
+        assert!(!plans[0].may_match(&summary,16,&mut Vec::new()));
+        validate_check_block(&plans,&mut block).unwrap();
+    }
+    #[test]
+    fn inconclusive_summary_uses_exact_masks_and_dependency_selection(){
+        let names=vec!["x".to_owned(),"y".to_owned(),"z".to_owned()];
+        let types=vec![LogicalType::BigInt;3];
+        let sources=vec!["x < 8 OR y >= 8".to_owned()];
+        let changed=BTreeSet::from(["z".to_owned()]);
+        assert!(compile_checks(&sources,&names,&types,&Dictionary::default(),Some(&changed)).unwrap().is_empty());
+        let plans=compile_checks(&sources,&names,&types,&Dictionary::default(),None).unwrap();
+        let mut block=PredicateBlock::from_columns(3,vec![
+            Column::from_nullable(vec![Some(0),Some(9),None]),
+            Column::from_nullable(vec![Some(0),Some(0),None]),
+            Column::constant(None,3)],cache_limit()).unwrap();
+        assert!(validate_check_block(&plans,&mut block).is_err());
+    }
+}
