@@ -7,12 +7,12 @@ use crate::predicate::PredicateBlock;
 use crate::query::QueryError;
 use crate::sql::{Item,Name,Scalar};
 
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq)]
 enum Expr{
     Column(usize),Literal(Value),Cast(Box<Bound>,bool),
     Binary(Arithmetic,Box<Bound>,Box<Bound>),
 }
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq)]
 pub(super) struct Bound{pub ty:LogicalType,expr:Expr}
 
 fn decimal_type(w:u8,s:u8)->Result<DecimalType,DatabaseError>{
