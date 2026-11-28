@@ -325,6 +325,131 @@ pub(super) fn compile(e:&Scalar,types:&[Vec<LogicalType>],
     }).collect();
     Ok((programs,terms))
 }
+
+// Multiway structural separation reuses the same interned local DAG,
+// checked evaluator and observation program as the two-input compiler.
+// A separated term has one local root per input and a scalar coefficient.
+type MultiRoots=BTreeMap<Vec<usize>,i128>;
+struct MultiDag{
+    dag:Dag,
+    axes:usize,
+    memo:BTreeMap<usize,MultiRoots>,
+    work:usize,
+}
+impl MultiDag{
+    fn put(out:&mut MultiRoots,key:Vec<usize>,c:i128)->Result<(),QueryError>{
+        let c=out.get(&key).copied().unwrap_or(0).checked_add(c)
+            .ok_or(QueryError::UncertifiedExpression)?;
+        if c==0{out.remove(&key);}else{out.insert(key,c);}
+        if out.len()>MAX_TEMP_TERMS{return Err(QueryError::InputFactorLimit);}
+        Ok(())
+    }
+
+    // Merge terms that agree on every axis except one. The exceptional
+    // local coordinate becomes a balanced weighted observation DAG.
+    // In particular a product of independent local sums never expands.
+    fn regroup_axis(dag:&mut Dag,terms:&MultiRoots,axis:usize,one:usize)
+        ->Result<MultiRoots,QueryError>
+    {
+        let mut groups=BTreeMap::<Vec<usize>,Vec<(usize,i128)>>::new();
+        for (roots,&c) in terms{
+            let mut key=roots.clone();key[axis]=one;
+            groups.entry(key).or_default().push((roots[axis],c));
+        }
+        if groups.len()>=terms.len(){return Ok(terms.clone());}
+        let mut out=MultiRoots::new();
+        for (mut key,group) in groups{
+            if group.len()==1{
+                let (root,c)=group[0];key[axis]=root;Self::put(&mut out,key,c)?;
+            }else{
+                let roots:Vec<_>=group.iter().map(|p|p.0).collect();
+                key[axis]=dag.weighted_root(&roots,group.iter().map(|p|p.1))?;
+                Self::put(&mut out,key,1)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn separate(&mut self,id:usize,one:usize)->Result<MultiRoots,QueryError>{
+        if let Some(terms)=self.memo.get(&id){return Ok(terms.clone());}
+        let mask=self.dag.masks[id];
+        let mut out=MultiRoots::new();
+        if mask.count_ones()<=1{
+            // Preserve a whole local subtree, irrespective of formal
+            // degree. Constants are assigned to the first coordinate.
+            if !matches!(self.dag.nodes[id],Node::Literal(0)){
+                let mut roots=vec![one;self.axes];
+                let axis=if mask==0{0}else{mask.trailing_zeros() as usize};
+                roots[axis]=id;out.insert(roots,1);
+            }
+        }else{
+            let Node::Binary(op,a,b)=self.dag.nodes[id]else{return Err(QueryError::InvalidBindings);};
+            let left=self.separate(a,one)?;let right=self.separate(b,one)?;
+            match op{
+                Arithmetic::Add|Arithmetic::Subtract=>{
+                    out=left;
+                    for (roots,c) in right{
+                        let c=if op==Arithmetic::Subtract{c.checked_neg()
+                            .ok_or(QueryError::UncertifiedExpression)?}else{c};
+                        Self::put(&mut out,roots,c)?;
+                    }
+                }
+                Arithmetic::Multiply=>{
+                    let same=a==b;
+                    let count=if same{left.len().checked_mul(left.len()+1).map(|n|n/2)}
+                        else{left.len().checked_mul(right.len())}.ok_or(QueryError::InputFactorLimit)?;
+                    self.work=self.work.checked_add(count).ok_or(QueryError::InputFactorLimit)?;
+                    if self.work>MAX_PAIR_WORK{return Err(QueryError::InputFactorLimit);}
+                    for (i,(x,c)) in left.iter().enumerate(){
+                        for (j,(y,d)) in right.iter().enumerate(){
+                            if same&&j<i{continue;}
+                            let roots=x.iter().zip(y).map(|(&x,&y)|self.dag.multiply_local(x,y,one))
+                                .collect::<Result<Vec<_>,_>>()?;
+                            let c=c.checked_mul(*d).and_then(|v|
+                                if same&&i!=j{v.checked_mul(2)}else{Some(v)})
+                                .ok_or(QueryError::UncertifiedExpression)?;
+                            Self::put(&mut out,roots,c)?;
+                        }
+                    }
+                }
+            }
+        }
+        // A bounded pass over axes. A failed speculative regrouping
+        // does not consume any node capacity of the retained DAG.
+        for axis in 0..self.axes{
+            if out.len()<2{break;}
+            let mut trial=self.dag.clone();
+            if let Ok(reduced)=Self::regroup_axis(&mut trial,&out,axis,one){
+                if reduced.len()<out.len(){self.dag=trial;out=reduced;}
+            }
+        }
+        if out.len()>MAX_TERMS{return Err(QueryError::InputFactorLimit);}
+        self.memo.insert(id,out.clone());Ok(out)
+    }
+}
+
+/// Compile an exact multi-axis sum of products of local DAG observations.
+/// No polynomial expansion is required for a successfully separated plan.
+pub(super) fn compile_multi(e:&Scalar,types:&[Vec<LogicalType>],
+    bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
+    ->Result<(Vec<Program>,Vec<(i128,Vec<usize>)>),DatabaseError>
+{
+    if !(3..=8).contains(&types.len()){return Err(QueryError::InvalidBindings.into());}
+    let mut compiler=MultiDag{dag:Dag::default(),axes:types.len(),memo:BTreeMap::new(),work:0};
+    let root=compiler.dag.bind(e,types,bind)?;
+    let one=compiler.dag.node(Node::Literal(1))?;
+    let terms=compiler.separate(root,one)?;
+    // Backward observation selection: only roots used by the final
+    // separated interface, and their reachable local nodes, are kept.
+    let roots:Vec<Vec<usize>>=(0..types.len()).map(|s|
+        terms.keys().map(|p|p[s]).collect::<BTreeSet<_>>().into_iter().collect()).collect();
+    let programs=roots.iter().enumerate().map(|(s,r)|compiler.dag.program(s,r))
+        .collect::<Result<Vec<_>,_>>()?;
+    let terms=terms.into_iter().map(|(p,c)|(c,p.iter().enumerate().map(|(s,id)|
+        roots[s].binary_search(id).expect("bound multiway root")).collect())).collect();
+    Ok((programs,terms))
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
