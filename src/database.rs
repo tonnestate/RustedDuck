@@ -13,6 +13,7 @@ pub(crate) mod storage;
 mod journal;
 mod mutation;
 mod foreign;
+mod conflict;
 mod scalar;
 mod wide_select;
 mod relational;
@@ -564,11 +565,12 @@ impl Database{
     // Materialize the source against the current statement snapshot
     // before acquiring a mutable destination. The same lowered VALUES
     // mutation is used for in-memory execution and durable replay.
-    fn prepare_insert_select(&mut self,name:String,columns:Option<Vec<String>>,by_name:bool,source:Select)
+    fn prepare_insert_select(&mut self,name:String,columns:Option<Vec<String>>,by_name:bool,source:Select,conflict:sql::ConflictAction)
         ->Result<Statement,DatabaseError>
     {
         let entry=self.catalog.get(&name).ok_or_else(||error("unknown table"))?;
         if !by_name{bind_insert_targets(entry,columns.as_deref())?;}
+        conflict::targets(entry,&conflict)?;
         let ResultSet::Rows{columns:headings,rows}=self.select(source)?else{
             return Err(error("INSERT SELECT requires rows"));
         };
@@ -579,10 +581,10 @@ impl Database{
             return Err(error("INSERT SELECT column count mismatch"));
         }
         let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
-        if count>self.limits.max_table_rows{return Err(error("table row limit"));}
+        if !conflict.ignores()&&count>self.limits.max_table_rows{return Err(error("table row limit"));}
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
-        Ok(Statement::Insert(name,columns,rows))
+        Ok(Statement::Insert(name,columns,rows,conflict))
     }
     // Derive types from bound source columns/expressions, not sampled
     // values. Empty and all-NULL sources retain their logical domains.
@@ -655,7 +657,7 @@ impl Database{
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
         Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None,false)).collect(),Vec::new(),Vec::new(),Vec::new()),
-            Statement::Insert(name,None,rows)))
+            Statement::Insert(name,None,rows,sql::ConflictAction::Error)))
     }
     // Stage both schema and native compressed blocks in a private
     // catalog. Publish only after all conversions and blocks succeed.
@@ -957,14 +959,17 @@ impl Database{
                 let (create,insert)=self.prepare_ctas(name,source)?;
                 self.install_ctas(create,insert)
             }
-            Statement::InsertSelect(name,columns,by_name,source)=>{
-                let stmt=self.prepare_insert_select(name,columns,by_name,source)?;
+            Statement::InsertSelect(name,columns,by_name,source,conflict)=>{
+                let stmt=self.prepare_insert_select(name,columns,by_name,source,conflict)?;
                 self.execute_statement(stmt)
             }
-            Statement::Insert(name,columns,rows)=>{
+            Statement::Insert(name,columns,rows,conflict)=>{
                 let entry=self.catalog.get_mut(&name).ok_or_else(||error("unknown table"))?;
+                let arbiters=conflict::targets(entry,&conflict)?;
                 let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
-                if count>self.limits.max_table_rows{return Err(error("table row limit"));}
+                if (!conflict.ignores()&&count>self.limits.max_table_rows)||rows.len()>self.limits.max_table_rows{
+                    return Err(error("table row limit"));
+                }
                 // Bind target names once per statement in the supplied
                 // order, independently of physical storage coordinates.
                 let targets=bind_insert_targets(entry,columns.as_deref())?;
@@ -977,7 +982,7 @@ impl Database{
                 // Explicit NULL overrides a non-NULL default; DEFAULT
                 // leaves the seeded physical coordinates intact.
                 let mut dictionary=entry.dictionary.clone();
-                let rows=rows.into_iter().map(|row|{
+                let mut rows=rows.into_iter().map(|row|{
                     let mut lanes=entry.defaults.clone();
                     for (cell,&(start,t)) in row.into_iter().zip(&target_lanes){
                         if let sql::InsertCell::Value(v)=cell{
@@ -990,6 +995,21 @@ impl Database{
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
                 // Bind text predicates after staging dictionary additions.
                 let checks=compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;
+                // CHECK and NOT NULL are not conflict arbiters. Validate
+                // CHECK before suppressing duplicate candidates, so
+                // IGNORE cannot become a generic constraint-error catch.
+                if !arbiters.is_empty()&&!checks.is_empty(){
+                    for chunk in rows.chunks(BLOCK_ROWS){
+                        let mut block=conflict::block(chunk,entry.table.column_count())?;
+                        validate_check_block(&checks,&mut block)?;
+                    }
+                }
+                if !arbiters.is_empty(){
+                    rows=conflict::retain_new(entry,&arbiters,rows)?;
+                }
+                let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
+                if count>self.limits.max_table_rows{return Err(error("table row limit"));}
+                if rows.is_empty(){return Ok(ResultSet::Affected(0));}
                 // Stage complete native blocks before changing the catalog.
                 let mut blocks=Vec::new();
                 for chunk in rows.chunks(BLOCK_ROWS){
@@ -999,7 +1019,7 @@ impl Database{
                     }).collect();
                     let mut block=PredicateBlock::from_columns(chunk.len(),columns,cache_limit())
                         .map_err(QueryError::from)?;
-                    validate_check_block(&checks,&mut block)?;
+                    if arbiters.is_empty(){validate_check_block(&checks,&mut block)?;}
                     blocks.push(block);
                 }
                 if !entry.keys.is_empty(){
