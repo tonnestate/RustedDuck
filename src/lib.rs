@@ -1,0 +1,191 @@
+//! Exact sparse factor execution. No SQL compatibility is claimed yet.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Var = u32;
+pub type Key = u64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    InvalidScope,
+    InvalidRow,
+    MissingVariable(Var),
+    Overflow,
+}
+
+/// Implementations must satisfy the commutative semiring laws on exact values.
+/// Checked operations may reject results outside their representation.
+pub trait Semiring: Clone + Eq {
+    fn zero() -> Self;
+    fn one() -> Self;
+    fn add(&self, rhs: &Self) -> Result<Self, Error>;
+    fn mul(&self, rhs: &Self) -> Result<Self, Error>;
+}
+
+impl Semiring for u128 {
+    fn zero() -> Self { 0 }
+    fn one() -> Self { 1 }
+    fn add(&self, rhs: &Self) -> Result<Self, Error> {
+        self.checked_add(*rhs).ok_or(Error::Overflow)
+    }
+    fn mul(&self, rhs: &Self) -> Result<Self, Error> {
+        self.checked_mul(*rhs).ok_or(Error::Overflow)
+    }
+}
+
+impl Semiring for bool {
+    fn zero() -> Self { false }
+    fn one() -> Self { true }
+    fn add(&self, rhs: &Self) -> Result<Self, Error> { Ok(*self || *rhs) }
+    fn mul(&self, rhs: &Self) -> Result<Self, Error> { Ok(*self && *rhs) }
+}
+
+/// A missing row denotes zero. Scope must be strictly increasing.
+/// Equal keys are combined using semiring addition (bag multiplicity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Factor<S> {
+    scope: Vec<Var>,
+    rows: BTreeMap<Vec<Key>, S>,
+}
+
+impl<S: Semiring> Factor<S> {
+    pub fn new(
+        scope: Vec<Var>,
+        rows: impl IntoIterator<Item = (Vec<Key>, S)>,
+    ) -> Result<Self, Error> {
+        if scope.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(Error::InvalidScope);
+        }
+        let mut f = Self { scope, rows: BTreeMap::new() };
+        for (key, weight) in rows {
+            if key.len() != f.scope.len() { return Err(Error::InvalidRow); }
+            f.accumulate(key, weight)?;
+        }
+        Ok(f)
+    }
+
+    pub fn scalar(weight: S) -> Self {
+        let mut rows = BTreeMap::new();
+        if weight != S::zero() { rows.insert(Vec::new(), weight); }
+        Self { scope: Vec::new(), rows }
+    }
+
+    pub fn scope(&self) -> &[Var] { &self.scope }
+    pub fn rows(&self) -> &BTreeMap<Vec<Key>, S> { &self.rows }
+
+    fn accumulate(&mut self, key: Vec<Key>, weight: S) -> Result<(), Error> {
+        if weight == S::zero() { return Ok(()); }
+        let next = match self.rows.get(&key) {
+            Some(old) => old.add(&weight)?,
+            None => weight,
+        };
+        if next == S::zero() { self.rows.remove(&key); }
+        else { self.rows.insert(key, next); }
+        Ok(())
+    }
+
+    /// Sum over one variable without enumerating absent (zero) rows.
+    pub fn sum_out(&self, var: Var) -> Result<Self, Error> {
+        let pos = self.scope.binary_search(&var)
+            .map_err(|_| Error::MissingVariable(var))?;
+        let mut scope = self.scope.clone();
+        scope.remove(pos);
+        let mut out = Self { scope, rows: BTreeMap::new() };
+        for (key, value) in &self.rows {
+            let mut projected = key.clone();
+            projected.remove(pos);
+            out.accumulate(projected, value.clone())?;
+        }
+        Ok(out)
+    }
+
+    pub fn join(&self, rhs: &Self) -> Result<Self, Error> {
+        self.contract(rhs, None)
+    }
+
+    /// Exact natural join, optionally fusing summation over a variable.
+    /// The projected join is never materialized in full.
+    pub fn join_sum_out(&self, rhs: &Self, var: Var) -> Result<Self, Error> {
+        self.contract(rhs, Some(var))
+    }
+
+    fn contract(&self, rhs: &Self, eliminate: Option<Var>) -> Result<Self, Error> {
+        let (left, right) = if self.rows.len() < rhs.rows.len() {
+            (rhs, self)
+        } else { (self, rhs) };
+        let shared: Vec<(usize, usize)> = left.scope.iter().enumerate()
+            .filter_map(|(i, v)| right.scope.binary_search(v).ok().map(|j| (i, j)))
+            .collect();
+        let mut scope: Vec<Var> = left.scope.iter().chain(&right.scope)
+            .copied().collect::<BTreeSet<_>>().into_iter().collect();
+        if let Some(v) = eliminate {
+            let pos = scope.binary_search(&v).map_err(|_| Error::MissingVariable(v))?;
+            scope.remove(pos);
+        }
+        let projection: Vec<(bool, usize)> = scope.iter().map(|v| {
+            match left.scope.binary_search(v) {
+                Ok(i) => (true, i),
+                Err(_) => (false, right.scope.binary_search(v).expect("union scope")),
+            }
+        }).collect();
+
+        // Index only the smaller factor on its shared coordinates.
+        let mut index: BTreeMap<Vec<Key>, Vec<(&Vec<Key>, &S)>> = BTreeMap::new();
+        for (key, weight) in &right.rows {
+            let shared_key = shared.iter().map(|&(_, j)| key[j]).collect();
+            index.entry(shared_key).or_default().push((key, weight));
+        }
+        let mut out = Self { scope, rows: BTreeMap::new() };
+        for (lk, lw) in &left.rows {
+            let shared_key: Vec<Key> = shared.iter().map(|&(i, _)| lk[i]).collect();
+            if let Some(matches) = index.get(&shared_key) {
+                for &(rk, rw) in matches {
+                    let weight = lw.mul(rw)?;
+                    let key = projection.iter().map(|&(l, i)| {
+                        if l { lk[i] } else { rk[i] }
+                    }).collect();
+                    out.accumulate(key, weight)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Eliminate one variable from its entire bucket by distributivity.
+/// Factor scopes outside the bucket are untouched. For the last pair,
+/// fuse join with projection to avoid the full intermediate join.
+pub fn eliminate<S: Semiring>(
+    factors: &mut Vec<Factor<S>>, var: Var,
+) -> Result<(), Error> {
+    // Construct before mutating; arithmetic failure leaves input intact.
+    let mut bucket: Vec<&Factor<S>> = factors.iter()
+        .filter(|f| f.scope.binary_search(&var).is_ok()).collect();
+    if bucket.is_empty() { return Err(Error::MissingVariable(var)); }
+    bucket.sort_by_key(|f| f.rows.len());
+    let result = if bucket.len() == 1 {
+        bucket[0].sum_out(var)?
+    } else {
+        let mut acc = (*bucket[0]).clone();
+        for f in &bucket[1..bucket.len()-1] { acc = acc.join(*f)?; }
+        acc.join_sum_out(bucket[bucket.len()-1], var)?
+    };
+    factors.retain(|f| f.scope.binary_search(&var).is_err());
+    factors.push(result);
+    Ok(())
+}
+
+/// Contract the finite factor expression, keeping the requested free variables.
+/// Variables outside the factor scopes must be supplied as explicit domain factors.
+/// Order is chosen by the caller; any remaining scopes are joined exactly.
+pub fn evaluate<S: Semiring>(
+    mut factors: Vec<Factor<S>>, order: &[Var],
+) -> Result<Factor<S>, Error> {
+    for &v in order { eliminate(&mut factors, v)?; }
+    factors.sort_by_key(|f| f.rows.len());
+    let mut it = factors.into_iter();
+    let mut result = it.next().unwrap_or_else(|| Factor::scalar(S::one()));
+    for f in it { result = result.join(&f)?; }
+    Ok(result)
+}
