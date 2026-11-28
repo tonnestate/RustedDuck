@@ -6,7 +6,7 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
+enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
@@ -36,7 +36,7 @@ impl Scalar {
     }
 }
 #[derive(Clone)]
-pub(crate) enum Input{Number(Integer),Text(String)}
+pub(crate) enum Input{Number(Integer),Text(String),Real(String)}
 pub(crate) enum InsertCell{Default,Value(Option<Input>)}
 #[derive(Clone)]
 pub(crate) struct RegexSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub full:bool}
@@ -70,7 +70,7 @@ pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSp
 pub(crate) enum Agg {Count,Sum,Min,Max}
 #[derive(Clone)]
 pub(crate) enum Condition {
-    Compare(Name,Compare,Option<Integer>), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
+    Compare(Name,Compare,Option<Integer>), RealCompare(Name,Compare,String), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 #[derive(Clone)]
@@ -140,7 +140,19 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
             }
             b'0'..=b'9'=>{
                 while i<b.len() && b[i].is_ascii_digit(){i+=1;}
-                Token::Int(sql[start..i].parse().map_err(|_|"integer literal out of range")?)
+                let mut real=false;
+                if b.get(i)==Some(&b'.'){
+                    real=true;i+=1;
+                    while i<b.len()&&b[i].is_ascii_digit(){i+=1;}
+                }
+                if matches!(b.get(i),Some(b'e'|b'E')){
+                    real=true;i+=1;
+                    if matches!(b.get(i),Some(b'+'|b'-')){i+=1;}
+                    let exp=i;while i<b.len()&&b[i].is_ascii_digit(){i+=1;}
+                    if exp==i{return Err("invalid real exponent".into());}
+                }
+                if real{Token::Real(sql[start..i].to_owned())}
+                else{Token::Int(sql[start..i].parse().map_err(|_|"integer literal out of range")?)}
             }
             b'\''=>{
                 let mut value=Vec::new();
@@ -153,6 +165,15 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
                     }else{value.push(c);}
                 }
                 Token::Text(String::from_utf8(value).map_err(|_|"invalid UTF-8 literal")?)
+            }
+            b'.' if b.get(i).is_some_and(|v|v.is_ascii_digit())=>{
+                while i<b.len()&&b[i].is_ascii_digit(){i+=1;}
+                if matches!(b.get(i),Some(b'e'|b'E')){
+                    i+=1;if matches!(b.get(i),Some(b'+'|b'-')){i+=1;}
+                    let exp=i;while i<b.len()&&b[i].is_ascii_digit(){i+=1;}
+                    if exp==i{return Err("invalid real exponent".into());}
+                }
+                Token::Real(sql[start..i].to_owned())
             }
             b'+'=>Token::Plus,b'-'=>Token::Minus,
             b'('=>Token::L,b')'=>Token::R,b','=>Token::Comma,b'.'=>Token::Dot,
@@ -177,7 +198,7 @@ pub(crate) const MAX_CHECK_BYTES:usize=4096;
 fn render_tokens(tokens:&[Token])->String{
     tokens.iter().map(|t|match t{
         Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
-        Token::Int(n)=>n.to_string(),
+        Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
         Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::L=>"(".into(),Token::R=>")".into(),
         Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
@@ -193,7 +214,7 @@ pub(crate) fn parse_check(source:&str)->Result<Condition,String>{
 }
 pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<String>)->Result<(),String>{
     let n=match c{
-        Condition::Compare(n,..)|Condition::TextCompare(n,..)|Condition::IsNull(n)|Condition::Truth(n)=>n,
+        Condition::Compare(n,..)|Condition::RealCompare(n,..)|Condition::TextCompare(n,..)|Condition::IsNull(n)|Condition::Truth(n)=>n,
         Condition::Regex(s)=>&s.column,Condition::Pattern(s)=>&s.column,
         Condition::And(a,b)|Condition::Or(a,b)=>{
             check_columns(a,out)?;return check_columns(b,out);
@@ -241,7 +262,16 @@ impl Parser {
             _=>Err("expected integer or NULL".into()),
         }
     }
+    fn real_literal(&mut self)->Option<String>{
+        let saved=self.at;let negative=self.take(Token::Minus);
+        if !negative{self.take(Token::Plus);}
+        if let Some(Token::Real(n))=self.peek(){
+            let n=if negative{format!("-{n}")}else{n.clone()};
+            self.at+=1;Some(n)
+        }else{self.at=saved;None}
+    }
     fn input(&mut self)->Result<Option<Input>,String>{
+        if let Some(n)=self.real_literal(){return Ok(Some(Input::Real(n)));}
         if matches!(self.peek(),Some(Token::Text(_))){
             let Some(Token::Text(s))=self.next()else{unreachable!()};
             return Ok(Some(Input::Text(s)));
@@ -389,6 +419,7 @@ impl Parser {
     }
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
+        if name=="double"{self.eat("precision");}
         LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))
     }
     fn scalar_node(&mut self)->Result<(),String>{
@@ -568,6 +599,7 @@ impl Parser {
         if matches!(self.peek(),Some(Token::Text(_))){
             return Ok(Condition::TextCompare(n,op,self.text_literal()?));
         }
+        if let Some(v)=self.real_literal(){return Ok(Condition::RealCompare(n,op,v));}
         Ok(Condition::Compare(n,op,self.literal()?))
     }
     // A balanced OR tree avoids linear recursion depth for long tuples.
@@ -1981,5 +2013,54 @@ mod recursive_accumulator_tests{
             let q=format!("WITH RECURSIVE q USING KEY({spec}) AS (SELECT * FROM seed UNION ALL SELECT * FROM q) SELECT * FROM q");
             assert!(db.execute(&q).is_err());
         }
+    }
+}
+
+
+#[cfg(test)]
+mod floating_sql_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn float_and_double_literals_order_and_null(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (f REAL,d DOUBLE PRECISION)").unwrap();
+        db.execute("INSERT INTO t VALUES (16777217,1.25),(1.5,-2e0),(-0.0,'-inf'),(0.0,'NaN'),(NULL,NULL)").unwrap();
+        assert_eq!(db.column_types("t"),Some([LogicalType::Float,LogicalType::Double].as_slice()));
+        assert_eq!(rows(db.execute("SELECT f FROM t WHERE d BETWEEN -2.0 AND 1.25 ORDER BY f").unwrap()),
+            vec![vec![Value::float(1.5)],vec![Value::float(16777216.0)]]);
+        assert_eq!(rows(db.execute("SELECT d FROM t ORDER BY d").unwrap()),vec![
+            vec![Value::float(f64::NEG_INFINITY)],vec![Value::float(-2.0)],vec![Value::float(1.25)],vec![Value::float(f64::NAN)],vec![Value::Null]]);
+        assert_eq!(rows(db.execute("SELECT DISTINCT f FROM t WHERE f=0 ORDER BY f").unwrap()),vec![vec![Value::float(0.0)]]);
+        assert_eq!(rows(db.execute("SELECT COUNT(d),MIN(d),MAX(d) FROM t").unwrap()),
+            vec![vec![Value::Count(4),Value::float(f64::NEG_INFINITY),Value::float(f64::NAN)]]);
+    }
+    #[test]
+    fn float_dml_defaults_and_checks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, f FLOAT DEFAULT .5 CHECK(f>=-1.0))").unwrap();
+        assert_eq!(rows(db.execute("INSERT INTO t(id) VALUES(1) RETURNING f").unwrap()),vec![vec![Value::float(0.5)]]);
+        assert!(db.execute("UPDATE t SET f=-2.5 WHERE id=1").is_err());
+        assert_eq!(rows(db.execute("UPDATE t SET f=2.5e-1 WHERE id=1 RETURNING f").unwrap()),vec![vec![Value::float(0.25)]]);
+        assert_eq!(rows(db.execute("DELETE FROM t WHERE f=0.25 RETURNING f").unwrap()),vec![vec![Value::float(0.25)]]);
+    }
+    #[test]
+    fn floating_sum_ctas_and_union_widening(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (f FLOAT)").unwrap();
+        db.execute("CREATE TABLE b (f DOUBLE)").unwrap();
+        db.execute("INSERT INTO a VALUES (0.25),(1.5),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (0.25)").unwrap();
+        db.execute("CREATE TABLE c AS SELECT f FROM a UNION SELECT f FROM b").unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::Double].as_slice()));
+        db.execute("CREATE TABLE s AS SELECT SUM(f) AS v FROM c").unwrap();
+        assert_eq!(db.column_types("s"),Some([LogicalType::Double].as_slice()));
+        assert_eq!(rows(db.execute("SELECT v FROM s").unwrap()),vec![vec![Value::float(1.75)]]);
+        assert!(db.execute("SELECT f+1 FROM a").is_err());
+        assert!(db.execute("SELECT CAST(f AS BIGINT) FROM a").is_err());
+        assert!(db.execute("SELECT COUNT(DISTINCT f) FROM a").is_err());
+        assert!(db.execute("SELECT a.f FROM a JOIN b ON a.f=b.f").is_err());
     }
 }
