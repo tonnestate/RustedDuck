@@ -35,6 +35,7 @@ impl Scalar {
     }
 }
 pub(crate) enum Input{Number(Integer),Text(String)}
+pub(crate) enum InsertCell{Default,Value(Option<Input>)}
 pub(crate) struct RegexSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub full:bool}
 #[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub(crate) enum TextOp{Extract(usize),ExtractAll(usize),Replace(Option<String>),Split}
@@ -79,11 +80,11 @@ pub(crate) struct Select {
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 pub(crate) enum AlterAction{
-    Add(String,LogicalType),Drop(String),RenameColumn(String,String),RenameTable(String),
-    Type(String,LogicalType),
+    Add(String,LogicalType,Option<Input>),Drop(String),RenameColumn(String,String),RenameTable(String),
+    Type(String,LogicalType),SetDefault(String,Option<Input>),
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType)>),Insert(String,Option<Vec<String>>,Vec<Vec<Option<Input>>>),
+    Create(String,Vec<(String,LogicalType,Option<Input>)>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
     InsertSelect(String,Option<Vec<String>>,bool,Select),CreateAs(String,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),Alter(String,AlterAction),
@@ -176,12 +177,10 @@ impl Parser {
         }
         Ok(self.literal()?.map(Input::Number))
     }
-    // All currently admitted CREATE TABLE columns are nullable and
-    // have no declared default. DEFAULT therefore denotes SQL NULL.
-    // Keep this separate from input(): UPDATE default expressions are
-    // not admitted by this parser change.
-    fn insert_input(&mut self)->Result<Option<Input>,String>{
-        if self.eat("default"){Ok(None)}else{self.input()}
+    // DEFAULT is not NULL: the target binder resolves the current
+    // column default only after the explicit target order is known.
+    fn insert_input(&mut self)->Result<InsertCell,String>{
+        if self.eat("default"){Ok(InsertCell::Default)}else{self.input().map(InsertCell::Value)}
     }
     fn text_literal(&mut self)->Result<String,String>{
         match self.next(){Some(Token::Text(s))=>Ok(s),_=>Err("expected string literal".into())}
@@ -560,7 +559,8 @@ impl Parser {
             let mut columns=Vec::new();
             loop{
                 let column=self.ident()?;let ty=self.logical_type()?;
-                columns.push((column,ty));
+                let default=if self.eat("default"){self.input()?}else{None};
+                columns.push((column,ty,default));
                 if !self.take(Token::Comma){break;}
             }self.expect(Token::R)?;Ok(Statement::Create(name,columns))
         }else if self.eat("insert"){
@@ -587,6 +587,11 @@ impl Parser {
                 return Ok(Statement::InsertSelect(name,columns,by_name,source));
             }
             if wrapped||by_name{return Err("expected SELECT for query INSERT".into());}
+            if self.eat("default"){
+                if columns.is_some(){return Err("DEFAULT VALUES requires no target list".into());}
+                self.word("values")?;
+                return Ok(Statement::Insert(name,Some(Vec::new()),vec![Vec::new()]));
+            }
             self.word("values")?;
             let mut rows=Vec::new();
             loop{
@@ -613,16 +618,18 @@ impl Parser {
             self.word("table")?;let table=self.ident()?;
             let action=if self.eat("add"){
                 self.eat("column");let name=self.ident()?;let ty=self.logical_type()?;
-                // Only the existing implicit NULL default is supported.
-                // Do not accept a non-NULL default without maintaining
-                // it for all subsequent INSERT statements.
-                if self.eat("default"){self.word("null")?;}
-                AlterAction::Add(name,ty)
+                let default=if self.eat("default"){self.input()?}else{None};
+                AlterAction::Add(name,ty,default)
             }else if self.eat("alter"){
                 self.eat("column");let name=self.ident()?;
-                if self.eat("set"){self.eat("data");}
-                self.word("type")?;
-                AlterAction::Type(name,self.logical_type()?)
+                if self.eat("drop"){
+                    self.word("default")?;AlterAction::SetDefault(name,None)
+                }else if self.eat("set"){
+                    if self.eat("default"){AlterAction::SetDefault(name,self.input()?)}
+                    else{self.eat("data");self.word("type")?;AlterAction::Type(name,self.logical_type()?)}
+                }else{
+                    self.word("type")?;AlterAction::Type(name,self.logical_type()?)
+                }
             }else if self.eat("drop"){
                 self.eat("column");AlterAction::Drop(self.ident()?)
             }else if self.eat("rename"){
@@ -830,7 +837,7 @@ mod alter_table_tests{
         db.execute("CREATE TABLE t (x BIGINT)").unwrap();
         db.execute("INSERT INTO t VALUES (7)").unwrap();
         for q in ["ALTER TABLE t DROP COLUMN x","ALTER TABLE t DROP COLUMN missing",
-            "ALTER TABLE t ADD x BIGINT","ALTER TABLE t ADD y BIGINT DEFAULT 5",
+            "ALTER TABLE t ADD x BIGINT","ALTER TABLE t ADD y TINYINT DEFAULT 500",
             "ALTER TABLE t RENAME COLUMN missing TO y","ALTER TABLE t ALTER x TYPE VARCHAR USING x"]{
             assert!(db.execute(q).is_err(),"{q}");
         }
@@ -882,5 +889,50 @@ mod alter_type_tests{
         db.execute("ALTER TABLE t ALTER x TYPE BOOLEAN").unwrap();
         db.execute("ROLLBACK").unwrap();
         assert_eq!(db.column_types("t"),Some([LogicalType::SmallInt,LogicalType::Varchar].as_slice()));
+    }
+}
+
+
+#[cfg(test)]
+mod column_default_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn omitted_default_and_explicit_null_are_distinct(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT DEFAULT 7, name VARCHAR DEFAULT 'O''Brien', wide UHUGEINT DEFAULT 340282366920938463463374607431768211455)").unwrap();
+        db.execute("INSERT INTO t (id,name) VALUES (1,NULL),(2,DEFAULT)").unwrap();
+        db.execute("INSERT INTO t DEFAULT VALUES").unwrap();
+        db.execute("ALTER TABLE t ALTER COLUMN name SET DEFAULT 'new'").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (3)").unwrap();
+        db.execute("ALTER TABLE t ALTER name DROP DEFAULT").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (4)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name,wide FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        let u=Value::Unsigned(u128::MAX);
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Null,u.clone()],
+            vec![Value::Integer(2),Value::Text("O'Brien".into()),u.clone()],
+            vec![Value::Integer(3),Value::Text("new".into()),u.clone()],
+            vec![Value::Integer(4),Value::Null,u.clone()],
+            vec![Value::Integer(7),Value::Text("O'Brien".into()),u]]);
+    }
+    #[test]
+    fn add_default_type_change_query_insert_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(2)").unwrap();
+        db.execute("ALTER TABLE t ADD x TINYINT DEFAULT 6").unwrap();
+        db.execute("ALTER TABLE t ALTER x TYPE VARCHAR").unwrap();
+        db.execute("INSERT INTO t BY NAME SELECT id FROM t WHERE id=1").unwrap();
+        db.execute("CREATE TABLE c AS SELECT * FROM t LIMIT 0").unwrap();
+        db.execute("INSERT INTO c (id) VALUES (5)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Text("6".into())];3]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM c").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Null]]);
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t ALTER x SET DEFAULT 'changed'").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (9)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t WHERE id=9").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Text("6".into())]]);
     }
 }
