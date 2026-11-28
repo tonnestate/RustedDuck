@@ -8,7 +8,7 @@ use crate::query::{Aggregate,QueryError};
 use crate::sql::{Agg,Item,Name,Scalar,Select};
 use std::collections::BTreeMap;
 
-fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
+pub(super) fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
     ->Result<(Expression,LogicalType),DatabaseError>
 {
     Ok(match e{
