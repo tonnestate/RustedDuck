@@ -79,7 +79,8 @@ pub(crate) struct Select {
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType)>),Insert(String,Option<Vec<String>>,Vec<Vec<Option<Input>>>),Drop(String),Select(Select),
+    Create(String,Vec<(String,LogicalType)>),Insert(String,Option<Vec<String>>,Vec<Vec<Option<Input>>>),
+    InsertSelect(String,Option<Vec<String>>,bool,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),
     Begin,Commit,Rollback,
@@ -553,8 +554,13 @@ impl Parser {
             }self.expect(Token::R)?;Ok(Statement::Create(name,columns))
         }else if self.eat("insert"){
             self.word("into")?;let name=self.ident()?;
-            if self.eat("by"){self.word("position")?;}
-            let columns=if self.take(Token::L){
+            let by_name=if self.eat("by"){
+                if self.eat("name"){true}else{self.word("position")?;false}
+            }else{false};
+            // Parenthesized SELECT is not an explicit target list.
+            let query_paren=self.peek()==Some(&Token::L)&&matches!(
+                self.tokens.get(self.at+1),Some(Token::Word(w)) if w=="select");
+            let columns=if !query_paren&&self.take(Token::L){
                 let mut columns=vec![self.ident()?];
                 while self.take(Token::Comma){
                     if columns.len()>=256{return Err("INSERT target column limit".into());}
@@ -562,6 +568,14 @@ impl Parser {
                 }
                 self.expect(Token::R)?;Some(columns)
             }else{None};
+            if by_name&&columns.is_some(){return Err("BY NAME cannot use an explicit target list".into());}
+            let wrapped=self.take(Token::L);
+            if self.eat("select"){
+                let source=self.select()?;
+                if wrapped{self.expect(Token::R)?;}
+                return Ok(Statement::InsertSelect(name,columns,by_name,source));
+            }
+            if wrapped||by_name{return Err("expected SELECT for query INSERT".into());}
             self.word("values")?;
             let mut rows=Vec::new();
             loop{
@@ -677,5 +691,39 @@ mod insert_target_tests{
         ]{assert!(db.execute(q).is_err(),"{q}");}
         let ResultSet::Rows{rows,..}=db.execute("SELECT id,name FROM t").unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("old".into())]]);
+    }
+}
+
+
+#[cfg(test)]
+mod insert_select_tests{
+    use crate::database::{Database,Limits,ResultSet,Value};
+    #[test]
+    fn insert_select_by_position_by_name_and_self_import(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE source (id BIGINT, name VARCHAR)").unwrap();
+        db.execute("CREATE TABLE target (id BIGINT, name VARCHAR, active BOOLEAN)").unwrap();
+        db.execute("INSERT INTO source VALUES (1,'O''Brien'),(2,NULL),(3,'third')").unwrap();
+        assert!(matches!(db.execute("INSERT INTO target (name,id) SELECT name,id FROM source WHERE id<=2").unwrap(),ResultSet::Affected(2)));
+        db.execute("INSERT INTO target BY NAME (SELECT id,name FROM source WHERE id=3)").unwrap();
+        assert!(matches!(db.execute("INSERT INTO target (id,name) SELECT id,name FROM target WHERE id=1").unwrap(),ResultSet::Affected(1)));
+        assert!(matches!(db.execute("INSERT INTO target BY NAME SELECT id FROM source WHERE id=99").unwrap(),ResultSet::Affected(0)));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name,active FROM target ORDER BY id").unwrap()else{panic!("expected rows")};
+        let first=vec![Value::Integer(1),Value::Text("O'Brien".into()),Value::Null];
+        assert_eq!(rows,vec![first.clone(),first,vec![Value::Integer(2),Value::Null,Value::Null],vec![Value::Integer(3),Value::Text("third".into()),Value::Null]]);
+    }
+    #[test]
+    fn insert_select_types_and_atomic_errors(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE s (id BIGINT, wide UHUGEINT)").unwrap();
+        db.execute("CREATE TABLE t (id TINYINT, wide UHUGEINT)").unwrap();
+        db.execute("INSERT INTO s VALUES (1,340282366920938463463374607431768211455),(128,NULL)").unwrap();
+        for q in ["INSERT INTO t SELECT id,wide FROM s","INSERT INTO t BY NAME SELECT id AS missing FROM s WHERE id=99",
+            "INSERT INTO t BY NAME SELECT id,id FROM s","INSERT INTO t SELECT id FROM s WHERE id=99"]{
+            assert!(db.execute(q).is_err(),"{q}");
+        }
+        db.execute("INSERT INTO t BY NAME SELECT wide,id FROM s WHERE id=1").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,wide FROM t").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Unsigned(u128::MAX)]]);
     }
 }
