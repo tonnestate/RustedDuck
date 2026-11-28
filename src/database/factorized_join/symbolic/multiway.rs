@@ -483,19 +483,30 @@ fn graph_contract<S:GraphWeight>(inputs:&[GraphInput<'_>],limit:usize,work:&mut 
     // reduced rank coordinate and then ordinary feedback conditioning
     // before applying the conservative Cartesian fallback cap.
     if let Some(v)=crate::forest::count_generic(&factors)?{return Ok(v);}
-    if let Some(v)=crate::separator::count_ranked(&factors,work,S::to_integer,S::from_integer)?{
-        return Ok(v);
-    }
-    match crate::separator::count_weighted(&factors,None,work){
+    let bound=factors.iter().try_fold(1usize,|n,f|n.checked_mul(f.rows().len()));
+    let scope=factors.iter().map(|f|f.scope().len()).sum::<usize>();
+    let fallback=bound.filter(|&n|n<=limit).and_then(|n|n.checked_mul(scope.saturating_add(1)));
+    // Reserve the already-admissible ordinary contraction's work before
+    // trying an optional rewrite. Count failed discovery as real work.
+    // If the original cap disallows execution, the full remaining
+    // allowance can instead be used to find a certified separator.
+    let mut optional=match fallback{
+        Some(cost) if cost<=*work=>work.saturating_sub(cost).min(cost),
+        _=>*work,
+    };
+    let before=optional;
+    let ranked=crate::separator::count_ranked(&factors,&mut optional,S::to_integer,S::from_integer);
+    let result=match ranked{
+        Ok(None)=>crate::separator::count_weighted(&factors,None,&mut optional),
+        other=>other,
+    };
+    *work-=before-optional;
+    match result{
         Ok(Some(v))=>return Ok(v),
         Ok(None)|Err(crate::Error::Overflow)=>{},
         Err(e)=>return Err(e.into()),
     }
-    let bound=factors.iter().try_fold(1usize,|n,f|n.checked_mul(f.rows().len()))
-        .ok_or(QueryError::InputFactorLimit)?;
-    if bound>limit{return Err(QueryError::InputFactorLimit);}
-    let scope=factors.iter().map(|f|f.scope().len()).sum::<usize>();
-    graph_charge(work,bound.saturating_mul(scope.saturating_add(1)))?;
+    graph_charge(work,fallback.ok_or(QueryError::InputFactorLimit)?)?;
     let result=crate::evaluate_projected(factors,&[])?;
     Ok(result.rows().values().next().cloned().unwrap_or_else(S::zero))
 }
@@ -881,6 +892,22 @@ mod tests{
         // 64 profiles per input, Cartesian profile bound 64^3, actual
         // cycle support 8^3, all three local matrices have rank one.
         assert_eq!(rows,vec![vec![Value::Integer(4096),Value::Count(512),Value::Count(512)]]);
+    }
+    #[test]
+    fn cyclic_full_rank_observations_use_ordinary_separator(){
+        let mut limits=Limits::default();limits.max_factor_rows=192;
+        let mut db=Database::new(limits);
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t} (k BIGINT,j BIGINT,x BIGINT)")).unwrap();
+            let rows=(0..8).flat_map(|k|(0..8).map(move|j|
+                format!("({k},{j},{})",if k==j{2}else{1})))
+                .collect::<Vec<_>>().join(",");
+            db.execute(&format!("INSERT INTO {t} VALUES {rows}")).unwrap();
+        }
+        let q="SELECT SUM(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.j=b.k JOIN c ON b.j=c.k AND c.j=a.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        // trace((I+J)^3) = 9^3+7, all signed matrices have full rank.
+        assert_eq!(rows,vec![vec![Value::Integer(736),Value::Count(512)]]);
     }
     #[test]
     fn graph_class_enforces_multiple_local_coordinates(){
