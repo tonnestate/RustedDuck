@@ -226,7 +226,7 @@ fn correct_unsigned_sums(values:&mut [AggregateValue],pairs:&[(usize,usize)])
     Ok(())
 }
 struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize,dictionary:Dictionary,
-    defaults:Vec<Option<i64>>,not_null:Vec<bool>}
+    defaults:Vec<Option<i64>>,not_null:Vec<bool>,checks:Vec<String>}
 // Exact validity certificate: a missing mask denotes all valid;
 // otherwise inspect only its words, not the encoded value payload.
 fn all_valid(c:&Column)->bool{
@@ -260,6 +260,57 @@ fn validate_not_null_table(table:&Table,types:&[LogicalType],flags:&[bool],
         if lanes.iter().any(|&i|!block.column(i).is_some_and(all_valid)){
             return Err(error("NOT NULL constraint violation"));
         }
+    }
+    Ok(())
+}
+// CHECK forbids FALSE, not UNKNOWN. Reuse the same three-valued
+// predicate DAG as WHERE, compiled with a negated root.
+fn compile_checks(sources:&[String],names:&[String],types:&[LogicalType],dictionary:&Dictionary,
+    changed:Option<&BTreeSet<String>>)->Result<Vec<crate::predicate::FilterProgram>,DatabaseError>
+{
+    let mut programs=Vec::new();
+    if sources.len()>sql::MAX_CHECKS{return Err(error("CHECK count limit"));}
+    for source in sources{
+        let condition=sql::parse_check(source).map_err(DatabaseError::Sql)?;
+        let mut deps=BTreeSet::new();
+        sql::check_columns(&condition,&mut deps).map_err(DatabaseError::Sql)?;
+        if changed.is_some_and(|c|c.is_disjoint(&deps)){continue;}
+        let predicate=mutation::predicate(&condition,"",names,types,dictionary)?;
+        programs.push(crate::predicate::FilterProgram::compile(wide::width(types),
+            &Predicate::Not(Box::new(predicate))).map_err(QueryError::from)?);
+    }
+    Ok(programs)
+}
+fn check_references(sources:&[String],name:&str)->Result<bool,DatabaseError>{
+    for source in sources{
+        let c=sql::parse_check(source).map_err(DatabaseError::Sql)?;
+        let mut deps=BTreeSet::new();sql::check_columns(&c,&mut deps).map_err(DatabaseError::Sql)?;
+        if deps.contains(name){return Ok(true);}
+    }
+    Ok(false)
+}
+// True means every row has been certified. Summaries are an
+// overapproximation: only a negative may_match is a proof.
+fn validate_check_block(programs:&[crate::predicate::FilterProgram],block:&mut PredicateBlock)
+    ->Result<(),DatabaseError>
+{
+    if programs.is_empty(){return Ok(());}
+    let summary:Vec<_>=(0..block.column_count()).map(|i|
+        crate::predicate::ColumnSummary::from_column(block.column(i).expect("bound column"))).collect();
+    let mut scratch=Vec::new();
+    for program in programs{
+        if !program.may_match(&summary,block.row_count(),&mut scratch){continue;}
+        if program.evaluate(block).map_err(QueryError::from)?.true_count()!=0{
+            return Err(error("CHECK constraint violation"));
+        }
+    }
+    Ok(())
+}
+fn validate_check_table(table:&Table,programs:&[crate::predicate::FilterProgram])->Result<(),DatabaseError>{
+    if programs.is_empty(){return Ok(());}
+    for id in 0..table.block_count(){
+        let mut block=table.block_at(id)?;
+        validate_check_block(programs,&mut block)?;
     }
     Ok(())
 }
@@ -301,7 +352,7 @@ impl Database{
         for (name,entry) in &self.catalog {
             backup.insert(name.clone(),Entry{
                 names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,dictionary:entry.dictionary.clone(),
-                defaults:entry.defaults.clone(),not_null:entry.not_null.clone(),
+                defaults:entry.defaults.clone(),not_null:entry.not_null.clone(),checks:entry.checks.clone(),
                 table:entry.table.query_view(cache_limit())?,
             });
         }
@@ -412,13 +463,13 @@ impl Database{
         if rows.len()>self.limits.max_table_rows{return Err(error("table row limit"));}
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
-        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None,false)).collect()),
+        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None,false)).collect(),Vec::new()),
             Statement::Insert(name,None,rows)))
     }
     // Stage both schema and native compressed blocks in a private
     // catalog. Publish only after all conversions and blocks succeed.
     fn install_ctas(&mut self,create:Statement,insert:Statement)->Result<ResultSet,DatabaseError>{
-        let Statement::Create(name,_) =&create else{return Err(error("invalid CTAS schema"));};
+        let Statement::Create(name,_,_) =&create else{return Err(error("invalid CTAS schema"));};
         let name=name.clone();
         if self.catalog.contains_key(&name)||self.catalog.len()>=self.limits.max_tables{
             return Err(error("CTAS destination unavailable"));
@@ -438,6 +489,7 @@ impl Database{
         let index=entry.names.iter().position(|c|c==name).ok_or_else(||error("unknown column"))?;
         let source=entry.types[index];
         if source==target{return Ok(ResultSet::Affected(0));}
+        if check_references(&entry.checks,name)?{return Err(error("ALTER TYPE of CHECK-dependent column not supported"));}
         if source==LogicalType::Varchar{return Err(error("ALTER TYPE from VARCHAR requires text cast support"));}
         let start=wide::start(&entry.types,index);
         let old_width=if source.is_wide(){2}else{1};
@@ -558,6 +610,7 @@ impl Database{
                 let column=entry.names.iter().position(|c|c==&from)
                     .ok_or_else(||error("unknown column"))?;
                 if entry.names.contains(&to){return Err(error("duplicate column"));}
+                if check_references(&entry.checks,&from)?{return Err(error("rename of CHECK-dependent column not supported"));}
                 // Metadata only: keep disk pages and native column data.
                 entry.names[column]=to;
                 return Ok(ResultSet::Affected(0));
@@ -591,6 +644,7 @@ impl Database{
                 let index=entry.names.iter().position(|c|c==&column)
                     .ok_or_else(||error("unknown column"))?;
                 if entry.names.len()==1{return Err(error("cannot drop last column"));}
+                if check_references(&entry.checks,&column)?{return Err(error("drop of CHECK-dependent column not supported"));}
                 let start=wide::start(&entry.types,index);
                 let lanes=if entry.types[index].is_wide(){2}else{1};
                 let mut names=entry.names.clone();let mut types=entry.types.clone();
@@ -636,7 +690,7 @@ impl Database{
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
             Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
             Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
-            Statement::Create(name,columns)=>{
+            Statement::Create(name,columns,checks)=>{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{
                     return Err(error("catalog or schema limit"));}
@@ -651,7 +705,8 @@ impl Database{
                 let width=wide::width(&types);
                 if width>256{return Err(error("physical schema width limit"));}
                 let table=Table::new(width,Vec::new())?;
-                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary,defaults,not_null});
+                compile_checks(&checks,&names,&types,&dictionary,None)?;
+                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary,defaults,not_null,checks});
                 Ok(ResultSet::Affected(0))
             }
             Statement::Alter(name,action)=>self.alter_table(&name,action),
@@ -694,6 +749,8 @@ impl Database{
                     if required.iter().any(|&i|lanes[i].is_none()){return Err(error("NOT NULL constraint violation"));}
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
+                // Bind text predicates after staging dictionary additions.
+                let checks=compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;
                 // Stage complete native blocks before changing the catalog.
                 let mut blocks=Vec::new();
                 for chunk in rows.chunks(BLOCK_ROWS){
@@ -701,8 +758,10 @@ impl Database{
                         let values:Vec<Option<i64>>=chunk.iter().map(|r|r[i]).collect();
                         crate::representation::choose(values)
                     }).collect();
-                    blocks.push(PredicateBlock::from_columns(chunk.len(),columns,cache_limit())
-                        .map_err(QueryError::from)?);
+                    let mut block=PredicateBlock::from_columns(chunk.len(),columns,cache_limit())
+                        .map_err(QueryError::from)?;
+                    validate_check_block(&checks,&mut block)?;
+                    blocks.push(block);
                 }
                 entry.table.blocks.extend(blocks);entry.rows=count;entry.dictionary=dictionary;
                 Ok(ResultSet::Affected(rows.len()))
