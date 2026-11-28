@@ -279,6 +279,8 @@ pub(super) fn aggregate_type(a:crate::sql::Agg,t:LogicalType)->Result<LogicalTyp
     use crate::sql::Agg;
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
+        Agg::Avg if super::mean::Mean::supports(t)=>LogicalType::Double,
+        Agg::Avg=>return Err(error("unsupported AVG domain")),
         Agg::Sum if t.is_float()=>LogicalType::Double,
         Agg::Sum if t.is_decimal()=>{
             let LogicalType::Decimal(d)=t else{unreachable!()};
