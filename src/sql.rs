@@ -34,6 +34,7 @@ impl Scalar {
         }
     }
 }
+#[derive(Clone)]
 pub(crate) enum Input{Number(Integer),Text(String)}
 pub(crate) enum InsertCell{Default,Value(Option<Input>)}
 pub(crate) struct RegexSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub full:bool}
@@ -1323,6 +1324,14 @@ mod native_upsert_tests{
         assert!(db.execute("INSERT INTO t VALUES (1,'changed',0),(4,'new',0) ON CONFLICT DO UPDATE SET n=-1").is_err());
         let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM t").unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Count(3)]]);
+    }
+    #[test]
+    fn empty_query_still_binds_upsert_assignments(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, s VARCHAR)").unwrap();
+        assert!(db.execute("INSERT INTO t SELECT * FROM t ON CONFLICT DO UPDATE SET absent=1").is_err());
+        assert!(db.execute("INSERT INTO t SELECT * FROM t ON CONFLICT DO UPDATE SET s=EXCLUDED.id").is_err());
+        assert!(matches!(db.execute("INSERT INTO t SELECT * FROM t ON CONFLICT DO UPDATE SET s=EXCLUDED.s").unwrap(),ResultSet::Affected(0)));
     }
     #[test]
     fn upsert_foreign_and_nonarbiter_collisions_are_atomic(){
