@@ -1221,6 +1221,48 @@ mod tests {
         }}
     }
     #[test]
+    fn factorized_cross_arithmetic_preserves_nulls_signs_and_scalar_overflow(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,g BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,7,-2),(1,7,3),(1,7,NULL),(2,8,10),(NULL,9,99)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,-4),(1,5),(1,NULL),(3,7),(NULL,9)").unwrap();
+        let i=Value::Integer;let c=Value::Count;let n=Value::Null;
+        for (sql,expected) in [
+            ("SELECT COUNT(*),COUNT(a.x*b.y),SUM(a.x*b.y),MIN(a.x*b.y),MAX(a.x*b.y),SUM(a.x+b.y),SUM(b.y-a.x),MIN(b.y-a.x),MAX(b.y-a.x),SUM(a.x) FROM a JOIN b ON a.k=b.k",
+                vec![vec![c(9),c(4),i(1),i(-12),i(15),i(4),i(0),i(-7),i(7),i(3)]]),
+            ("SELECT a.g,COUNT(a.x*b.y),SUM(a.x*b.y) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.g ORDER BY a.g",
+                vec![vec![i(7),c(4),i(1)],vec![i(8),c(0),n.clone()],vec![i(9),c(0),n.clone()]]),
+            ("SELECT COUNT(a.x*b.y),SUM(a.x*b.y),MIN(a.x*b.y) FROM a FULL JOIN b ON a.k=b.k WHERE b.y IS NULL",
+                vec![vec![c(0),n.clone(),n.clone()]]),
+            ("SELECT SUM(a.x*b.y) FROM a JOIN b ON a.k=b.k WHERE a.x=999",
+                vec![vec![n.clone()]]),
+        ]{match db.execute(sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),_=>panic!("expected rows"),
+        }}
+        db.execute("CREATE TABLE p (k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE q (k BIGINT,y BIGINT)").unwrap();
+        let values=(0..100).map(|_|"(1,2)").collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO p VALUES {values}")).unwrap();
+        db.execute(&format!("INSERT INTO q VALUES {values}")).unwrap();
+        match db.execute("SELECT COUNT(p.x*q.y),SUM(p.x*q.y) FROM p JOIN q ON p.k=q.k").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![c(10000),i(40000)]]),_=>panic!("expected rows"),
+        }
+        db.execute("INSERT INTO p VALUES (2,9223372036854775807)").unwrap();
+        db.execute("INSERT INTO q VALUES (2,2),(2,-2)").unwrap();
+        // The overflowing pairwise products cancel algebraically, but
+        // SQL scalar arithmetic must still reject them.
+        assert!(db.execute("SELECT SUM(p.x*q.y) FROM p JOIN q ON p.k=q.k").is_err());
+        assert!(db.execute("SELECT COUNT(p.x*q.y) FROM p JOIN q ON p.k=q.k").is_err());
+        assert!(db.execute("SELECT SUM(p.x+q.y) FROM p JOIN q ON p.k=q.k").is_err());
+        db.execute("CREATE TABLE small_a (k BIGINT,x TINYINT)").unwrap();
+        db.execute("CREATE TABLE small_b (k BIGINT,y TINYINT)").unwrap();
+        db.execute("INSERT INTO small_a VALUES (1,100)").unwrap();
+        db.execute("INSERT INTO small_b VALUES (1,2)").unwrap();
+        assert!(db.execute("SELECT SUM(small_a.x*small_b.y) FROM small_a JOIN small_b ON small_a.k=small_b.k").is_err());
+        assert!(db.execute("SELECT SUM(a.x*a.x) FROM a JOIN b ON a.k=b.k").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

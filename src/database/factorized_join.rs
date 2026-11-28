@@ -4,14 +4,15 @@
 use super::*;
 use crate::optimizer::KeyRecodes;
 use crate::predicate::{FilterProgram,Truth};
-use crate::sql::JoinType;
+use crate::sql::{JoinType,Scalar};
+use crate::expression::Arithmetic;
 use crate::query::{PreparedAggregate,Selection};
 use std::sync::Arc;
 
 type JoinKey=Option<Vec<i64>>; // None: SQL equality cannot match.
 type GroupKey=Vec<Option<i64>>;
 #[derive(Clone,Copy)]
-struct LocalOp{output:usize,kind:Agg,column:usize}
+struct LocalOp{output:Option<usize>,kind:Agg,column:usize}
 #[derive(Clone,Copy)]
 enum Output{Group(usize),Agg(usize)}
 struct Profile{n:u128,groups:Vec<Value>,stats:Vec<Value>}
@@ -238,6 +239,94 @@ fn null_pass(width:usize,p:Option<&Predicate>)->Result<bool,QueryError>{
     let mut block=PredicateBlock::from_columns(1,(0..width).map(|_|Column::constant(None,1)).collect(),cache_limit())?;
     Ok(plan.evaluate(&mut block)?.at(0)==Some(Truth::True))
 }
+// Hidden sufficient statistics share the ordinary compressed profile
+// collector. Reuse an existing statistic when the column and kind agree.
+#[derive(Clone,Copy)]
+struct Operand{side:usize,count:usize,min:usize,max:usize,sum:Option<usize>}
+fn statistic(ops:&mut Vec<LocalOp>,kind:Agg,column:usize)->usize{
+    if let Some(i)=ops.iter().position(|o|o.kind==kind&&o.column==column){return i;}
+    let i=ops.len();ops.push(LocalOp{output:None,kind,column});i
+}
+impl Operand{
+    fn bind(c:ColumnRef,ops:&mut [Vec<LocalOp>;2],sum:bool)->Self{
+        let o=&mut ops[c.relation];
+        Self{side:c.relation,count:statistic(o,Agg::Count,c.column),
+            min:statistic(o,Agg::Min,c.column),max:statistic(o,Agg::Max,c.column),
+            sum:sum.then(||statistic(o,Agg::Sum,c.column))}
+    }
+    fn count(self,p:&Profile)->Result<u128,QueryError>{
+        match p.stats[self.count]{Value::Count(n)=>Ok(n),_=>Err(QueryError::InvalidBindings)}
+    }
+    fn integer(self,p:&Profile,index:usize)->Result<i128,QueryError>{
+        match p.stats[index]{Value::Integer(v)=>Ok(v),_=>Err(QueryError::InvalidBindings)}
+    }
+}
+struct CrossOp{output:usize,kind:Agg,arithmetic:Arithmetic,target:LogicalType,lhs:Operand,rhs:Operand}
+fn arithmetic(op:Arithmetic,a:i128,b:i128)->Result<i128,QueryError>{
+    match op{Arithmetic::Add=>a.checked_add(b),Arithmetic::Subtract=>a.checked_sub(b),
+        Arithmetic::Multiply=>a.checked_mul(b)}.ok_or(QueryError::Overflow)
+}
+impl CrossOp{
+    fn bind(output:usize,kind:Agg,e:&Scalar,types:&[Vec<LogicalType>],
+        bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,ops:&mut [Vec<LocalOp>;2])
+        ->Result<Self,DatabaseError>
+    {
+        let Scalar::Binary(arithmetic,a,b)=e else{return Err(error("factorized expression requires binary arithmetic"));};
+        let (Scalar::Column(a),Scalar::Column(b))=(a.as_ref(),b.as_ref()) else{
+            return Err(error("factorized expression requires two named columns"));
+        };
+        let a=bind(a)?;let b=bind(b)?;
+        if a.relation==b.relation{return Err(error("factorized expression requires columns from opposite join inputs"));}
+        let ta=types[a.relation][a.column];let tb=types[b.relation][b.column];
+        // First exact subset: signed integral operands and their existing
+        // scalar common type. No implicit mixed-domain or wide coercion.
+        if !ta.signed()||!tb.signed(){return Err(error("factorized expression currently requires signed integer columns"));}
+        let target=ta.common(tb).ok_or_else(||error("unsupported factorized arithmetic types"))?;
+        let lhs=Operand::bind(a,ops,kind==Agg::Sum);
+        let rhs=Operand::bind(b,ops,kind==Agg::Sum);
+        Ok(Self{output,kind,arithmetic:*arithmetic,target,lhs,rhs})
+    }
+    fn merge(&self,dst:&mut Value,sides:[Option<&Profile>;2])->Result<(),QueryError>{
+        // All supported arithmetic is strict in both operands. Absent
+        // outer side and all-NULL local measures yield no valid pairs.
+        let (Some(a),Some(b))=(sides[self.lhs.side],sides[self.rhs.side])else{return Ok(());};
+        let na=self.lhs.count(a)?;let nb=self.rhs.count(b)?;
+        if na==0||nb==0{return Ok(());}
+        let amin=self.lhs.integer(a,self.lhs.min)?;
+        let amax=self.lhs.integer(a,self.lhs.max)?;
+        let bmin=self.rhs.integer(b,self.rhs.min)?;
+        let bmax=self.rhs.integer(b,self.rhs.max)?;
+        // Every corner is an actual pair because profiles form a full
+        // Cartesian product. For +,-,* these corners attain the extrema.
+        // Validate the scalar result type BEFORE cancellation or SUM.
+        let mut lo=i128::MAX;let mut hi=i128::MIN;
+        for x in [amin,amax]{for y in [bmin,bmax]{
+            let z=arithmetic(self.arithmetic,x,y)?;lo=lo.min(z);hi=hi.max(z);
+        }}
+        let (min,max)=self.target.logical_bounds().ok_or(QueryError::InvalidBindings)?;
+        if lo<min||hi>max{return Err(QueryError::Overflow);}
+        match self.kind{
+            Agg::Count=>add_count(dst,product(na,nb)?),
+            Agg::Min=>weighted(dst,Agg::Min,&Value::Integer(lo),1),
+            Agg::Max=>weighted(dst,Agg::Max,&Value::Integer(hi),1),
+            Agg::Sum=>{
+                let sa=self.lhs.integer(a,self.lhs.sum.ok_or(QueryError::InvalidBindings)?)?;
+                let sb=self.rhs.integer(b,self.rhs.sum.ok_or(QueryError::InvalidBindings)?)?;
+                let total=if self.arithmetic==Arithmetic::Multiply{
+                    arithmetic(Arithmetic::Multiply,sa,sb)?
+                }else{
+                    let na=i128::try_from(na).map_err(|_|QueryError::Overflow)?;
+                    let nb=i128::try_from(nb).map_err(|_|QueryError::Overflow)?;
+                    let a=arithmetic(Arithmetic::Multiply,sa,nb)?;
+                    let b=arithmetic(Arithmetic::Multiply,sb,na)?;
+                    arithmetic(self.arithmetic,a,b)?
+                };
+                weighted(dst,Agg::Sum,&Value::Integer(total),1)
+            }
+        }
+    }
+}
+
 struct ResultGroup{keys:Vec<Value>,stats:Vec<Value>}
 struct Contraction<'a>{
     groups:[&'a [usize];2],
@@ -245,6 +334,7 @@ struct Contraction<'a>{
     ops:[&'a [LocalOp];2],
     kinds:&'a [Agg],
     count_star:&'a [usize],
+    cross:&'a [CrossOp],
     result:BTreeMap<GroupKey,ResultGroup>,
     max_groups:usize,
     remaining:usize,
@@ -278,9 +368,12 @@ impl Contraction<'_>{
         for side in 0..2{
             if let Some((_,p))=sides[side]{
                 for (op,v) in self.ops[side].iter().zip(&p.stats){
-                    weighted(&mut dst.stats[op.output],op.kind,v,n[1-side])?;
+                    if let Some(i)=op.output{weighted(&mut dst.stats[i],op.kind,v,n[1-side])?;}
                 }
             }
+        }
+        for op in self.cross{
+            op.merge(&mut dst.stats[op.output],sides.map(|s|s.map(|(_,p)|p)))?;
         }
         Ok(())
     }
@@ -311,7 +404,7 @@ impl Database{
                 .ok_or_else(||error("column must appear in GROUP BY"))
         };
         let mut ops=[Vec::new(),Vec::new()];let mut kinds=Vec::new();
-        let mut count_star=Vec::new();let mut output=Vec::new();let mut headings=Vec::new();
+        let mut count_star=Vec::new();let mut cross=Vec::new();let mut output=Vec::new();let mut headings=Vec::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
             match item{
                 Item::Column(n)=>{
@@ -329,11 +422,19 @@ impl Database{
                         if *a==Agg::Sum&&(ty.is_wide()||ty==LogicalType::Varchar){
                             return Err(error("factorized SUM requires a supported non-wide numeric or BOOLEAN column"));
                         }
-                        ops[c.relation].push(LocalOp{output:index,kind:*a,column:c.column});
+                        ops[c.relation].push(LocalOp{output:Some(index),kind:*a,column:c.column});
                     }else if *a==Agg::Count{count_star.push(index);}
                     else{return Err(error("missing aggregate column"));}
                 }
-                _=>return Err(error("factorized joins support named grouping columns and COUNT/SUM/MIN/MAX of named columns")),
+                Item::AggregateExpression(a,e)=>{
+                    if kind.existence(){return Err(error("cross-input expressions are not exposed by SEMI/ANTI JOIN"));}
+                    let index=kinds.len();
+                    cross.push(CrossOp::bind(index,*a,e,domains,bind,&mut ops)?);
+                    kinds.push(*a);output.push(Output::Agg(index));
+                    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    headings.push(alias.clone().unwrap_or_else(||format!("{name}({})",e.label())));
+                }
+                _=>return Err(error("factorized joins require named grouping columns and supported aggregate arguments")),
             }
         }
         let order=bind_order(&s.order,&headings,|n|{
@@ -352,7 +453,7 @@ impl Database{
         let b=collect(&mut right,&domains[1],&dictionaries[1],filters[1].as_ref(),&keys[1],&groups[1],&ops[1],preserve_left,limit)?;
         let group_lanes=[0,1].map(|i|groups[i].iter().map(|&c|if domains[i][c].is_wide(){2}else{1}).sum());
         let mut contraction=Contraction{groups:[&groups[0],&groups[1]],group_lanes,ops:[&ops[0],&ops[1]],
-            kinds:&kinds,count_star:&count_star,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
+            kinds:&kinds,count_star:&count_star,cross:&cross,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
         if groups.iter().all(Vec::is_empty){
             if self.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
             contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect()});
