@@ -2269,3 +2269,48 @@ mod average_sql_tests{
         assert_eq!(rows(db.execute("SELECT * FROM result ORDER BY k").unwrap()),vec![vec![Value::Integer(1),Value::float(3.6)],vec![Value::Integer(2),Value::Null]]);
     }
 }
+
+
+#[cfg(test)]
+mod factorized_mean_tests{
+    use crate::database::{Database,Limits,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows}
+    #[test]
+    fn join_mean_respects_unequal_multiplicities_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (k BIGINT,v DECIMAL(18,2))").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,v DOUBLE)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1.00),(1,3.00),(2,10.00),(3,NULL),(4,20.00)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2.0),(2,4.0),(2,6.0),(2,NULL),(3,8.0),(5,9.0)").unwrap();
+        assert_eq!(rows(db.execute("SELECT AVG(a.v),AVG(b.v),COUNT(*) FROM a JOIN b ON a.k=b.k").unwrap()),
+            vec![vec![Value::float(6.8),Value::float(4.4),Value::Count(6)]]);
+        assert_eq!(rows(db.execute("SELECT a.k,AVG(a.v),AVG(b.v),COUNT(*) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k ORDER BY a.k").unwrap()),
+            vec![vec![Value::Integer(1),Value::float(2.0),Value::float(2.0),Value::Count(2)],
+            vec![Value::Integer(2),Value::float(10.0),Value::float(5.0),Value::Count(3)],
+            vec![Value::Integer(3),Value::Null,Value::float(8.0),Value::Count(1)],
+            vec![Value::Integer(4),Value::float(20.0),Value::Null,Value::Count(1)]]);
+        db.execute("CREATE TABLE c AS SELECT AVG(a.v) AS v FROM a JOIN b ON a.k=b.k").unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::Double].as_slice()));
+    }
+    #[test]
+    fn wide_decimal_keys_require_both_coordinates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (k DECIMAL(38,2),v BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k DECIMAL(38,2),v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (184467440737095516.16,2),(184467440737095516.17,10),(NULL,99)").unwrap();
+        db.execute("INSERT INTO b VALUES (184467440737095516.16,3),(184467440737095516.16,4),(NULL,99)").unwrap();
+        assert_eq!(rows(db.execute("SELECT AVG(a.v),COUNT(*) FROM a JOIN b ON a.k=b.k").unwrap()),vec![vec![Value::float(2.0),Value::Count(2)]]);
+        db.execute("CREATE TABLE c (k DECIMAL(38,3))").unwrap();
+        assert!(db.execute("SELECT AVG(a.v) FROM a JOIN c ON a.k=c.k").is_err());
+    }
+    #[test]
+    fn factorized_mean_above_output_row_cap(){
+        let mut limits=Limits::default();limits.max_result_rows=1;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a (k BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2),(1,4)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(1),(1)").unwrap();
+        assert_eq!(rows(db.execute("SELECT AVG(a.v),COUNT(*) FROM a JOIN b ON a.k=b.k").unwrap()),vec![vec![Value::float(3.0),Value::Count(6)]]);
+    }
+}
