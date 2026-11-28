@@ -75,7 +75,12 @@ impl JoinType{
     pub(crate) fn outer(self)->bool{matches!(self,Self::Left|Self::Right|Self::Full)}
     pub(crate) fn existence(self)->bool{matches!(self,Self::Semi|Self::Anti)}
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum SetKind{Union,Intersect,Except}
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct SetOp{pub kind:SetKind,pub all:bool}
 pub(crate) struct Select {
+    pub set_ops:Vec<(SetOp,Select)>,
     // None = ALL, empty = DISTINCT, nonempty = DISTINCT ON columns.
     pub distinct:Option<Vec<Name>>,
     pub distinct_args:Vec<bool>,
@@ -569,7 +574,35 @@ impl Parser {
         self.take(Token::Plus);
         match self.next(){Some(Token::Int(n))=>usize::try_from(n).map_err(|_|"expected nonnegative integer".into()),_=>Err("expected nonnegative integer".into())}
     }
+    // INTERSECT binds more tightly than UNION and EXCEPT. Each
+    // level is left associative; a single final tail applies to the
+    // whole compound, not the last operand.
     fn select(&mut self)->Result<Select,String>{
+        let mut budget=32;
+        let mut select=self.set_term(&mut budget)?;
+        loop{
+            let kind=if self.eat("union"){SetKind::Union}
+                else if self.eat("except"){SetKind::Except}else{break;};
+            budget=budget.checked_sub(1).ok_or("set operation limit")?;
+            let all=self.eat("all");if !all{self.eat("distinct");}
+            self.word("select")?;
+            select.set_ops.push((SetOp{kind,all},self.set_term(&mut budget)?));
+        }
+        let (order,limit,offset)=self.select_tail()?;
+        select.order=order;select.limit=limit;select.offset=offset;
+        Ok(select)
+    }
+    fn set_term(&mut self,budget:&mut usize)->Result<Select,String>{
+        let mut select=self.select_core()?;
+        while self.eat("intersect"){
+            *budget=budget.checked_sub(1).ok_or("set operation limit")?;
+            let all=self.eat("all");if !all{self.eat("distinct");}
+            self.word("select")?;
+            select.set_ops.push((SetOp{kind:SetKind::Intersect,all},self.select_core()?));
+        }
+        Ok(select)
+    }
+    fn select_core(&mut self)->Result<Select,String>{
         let distinct=if self.eat("distinct"){
             let mut columns=Vec::new();
             if self.eat("on"){
@@ -633,6 +666,10 @@ impl Parser {
         let mut groups=Vec::new();
         if self.eat("group"){self.word("by")?;groups.push(self.name()?);
             while self.take(Token::Comma){groups.push(self.name()?);}}
+        Ok(Select{set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,aliases,
+            order:Vec::new(),limit:None,offset:0})
+    }
+    fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{
         let mut order=Vec::new();
         if self.eat("order"){
             self.word("by")?;
@@ -665,7 +702,7 @@ impl Parser {
                 if !self.eat("rows"){self.eat("row");}
             }else{break;}
         }
-        Ok(Select{distinct,distinct_args,items,relations,equalities,joins,filter,groups,aliases,order,limit,offset})
+        Ok((order,limit,offset))
     }
     fn statement(&mut self)->Result<Statement,String>{
         if self.eat("begin"){
@@ -1537,5 +1574,64 @@ mod distinct_aggregate_tests{
         db.execute("CREATE TABLE d AS SELECT COUNT(DISTINCT u) AS n,SUM(DISTINCT x) AS s FROM t").unwrap();
         assert_eq!(rows(db.execute("SELECT n,s FROM d").unwrap()),vec![vec![Value::Integer(2),Value::Integer(36893488147419103233)]]);
         assert!(db.execute("SELECT COUNT(DISTINCT *) FROM t").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod set_operation_tests{
+    use crate::database::{Database,Limits,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    fn values(xs:&[Option<i128>])->Vec<Vec<Value>>{
+        xs.iter().map(|v|vec![v.map_or(Value::Null,Value::Integer)]).collect()
+    }
+    #[test]
+    fn all_six_set_operations_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(NULL),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(3),(3),(NULL)").unwrap();
+        for (op,want) in [
+            ("UNION",vec![Some(1),Some(2),Some(3),None]),
+            ("UNION ALL",vec![Some(1),Some(1),Some(1),Some(2),Some(3),Some(3),None,None,None]),
+            ("INTERSECT",vec![Some(1),None]),("INTERSECT ALL",vec![Some(1),None]),
+            ("EXCEPT",vec![Some(2)]),("EXCEPT ALL",vec![Some(1),Some(2),None])]{
+            let q=format!("SELECT x FROM a {op} SELECT y FROM b ORDER BY x");
+            assert_eq!(rows(db.execute(&q).unwrap()),values(&want),"{q}");
+        }
+        assert_eq!(rows(db.execute("SELECT x FROM a UNION SELECT y FROM b ORDER BY 1 DESC NULLS FIRST LIMIT 2 OFFSET 1").unwrap()),values(&[Some(3),Some(2)]));
+    }
+    #[test]
+    fn set_precedence_and_lossless_types_even_when_empty(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (x TINYINT)").unwrap();
+        db.execute("CREATE TABLE b (x UTINYINT)").unwrap();
+        db.execute("CREATE TABLE c (x SMALLINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (-1),(1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(255)").unwrap();
+        db.execute("INSERT INTO c VALUES (2)").unwrap();
+        assert_eq!(rows(db.execute("SELECT x FROM a UNION SELECT x FROM b INTERSECT SELECT x FROM c ORDER BY x").unwrap()),values(&[Some(-1),Some(1),Some(2)]));
+        db.execute("CREATE TABLE d AS SELECT x FROM a WHERE x=99 UNION ALL SELECT x FROM b WHERE x=99").unwrap();
+        assert_eq!(db.column_types("d"),Some([LogicalType::SmallInt].as_slice()));
+        assert!(db.execute("SELECT x FROM a UNION SELECT x,x FROM b").is_err());
+    }
+    #[test]
+    fn logical_text_equality_and_compressed_bag_result_limit(){
+        let mut limits=Limits::default();limits.max_result_rows=2;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a (x VARCHAR)").unwrap();
+        db.execute("CREATE TABLE b (x VARCHAR)").unwrap();
+        db.execute("INSERT INTO a VALUES ('z'),('z'),('z'),('z'),('z')").unwrap();
+        db.execute("INSERT INTO b VALUES ('a'),('z'),('z'),('z')").unwrap();
+        assert_eq!(rows(db.execute("SELECT x FROM a EXCEPT ALL SELECT x FROM b ORDER BY x").unwrap()),
+            vec![vec![Value::Text("z".into())];2]);
+        assert_eq!(rows(db.execute("SELECT x FROM a UNION SELECT x FROM b ORDER BY x").unwrap()),
+            vec![vec![Value::Text("a".into())],vec![Value::Text("z".into())]]);
+        assert!(db.execute("SELECT x FROM a UNION ALL SELECT x FROM b").is_err());
+        assert_eq!(rows(db.execute("SELECT x FROM a UNION ALL SELECT x FROM b LIMIT 2 OFFSET 4").unwrap()),
+            vec![vec![Value::Text("z".into())],vec![Value::Text("a".into())]]);
     }
 }
