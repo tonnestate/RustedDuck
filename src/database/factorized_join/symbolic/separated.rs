@@ -548,10 +548,17 @@ pub(super) fn compile_multi_with_elimination(e:&Scalar,types:&[Vec<LogicalType>]
     let mut compiler=MultiDag{dag:Dag::default(),axes:types.len(),memo:BTreeMap::new(),work:0};
     let root=compiler.dag.bind(e,types,bind)?;
     let one=compiler.dag.node(Node::Literal(1))?;
+    // Reserve sixteen of the shared attempts for the final output
+    // interface even when intermediate nodes exhaust their allowance.
+    const FINAL_ATTEMPTS:usize=16;
     let mut reduction=if eliminate{
-        InterfaceReduction{remaining:MAX_INTERFACE_ATTEMPTS,applied:false}
+        InterfaceReduction{remaining:MAX_INTERFACE_ATTEMPTS-FINAL_ATTEMPTS,applied:false}
     }else{InterfaceReduction::disabled()};
-    let terms=compiler.separate_with_reduction(root,one,&mut reduction)?;
+    let mut terms=compiler.separate_with_reduction(root,one,&mut reduction)?;
+    if eliminate{
+        reduction.remaining+=FINAL_ATTEMPTS;
+        MultiDag::close_interfaces(&mut compiler.dag,&mut terms,types.len(),one,&mut reduction);
+    }
     let eliminated=reduction.applied;
     // Backward observation selection: only roots used by the final
     // separated interface, and their reachable local nodes, are kept.
