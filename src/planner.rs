@@ -294,6 +294,30 @@ pub(super) fn next_variable<S: Semiring>(factors: &[Factor<S>], retained: &[Var]
             work=work.saturating_add(f.rows.len());
         }
     }
+    // Compare every candidate under one shared analysis allowance.
+    // Never mix exact semantic scores with unanalysed proxy scores.
+    // On exhaustion retain the previous histogram/Cartesian planner.
+    if candidates.len()>=2 && work<=crate::semantic::MAX_ANALYSIS_WORK {
+        let mut remaining=crate::semantic::MAX_ANALYSIS_WORK;
+        let mut best=None;
+        let mut complete=true;
+        for (&v,c) in &candidates {
+            let bucket=c.positions.iter().map(|&(i,_)|&factors[i]).collect();
+            let Some(cost)=crate::semantic::profile(bucket,v,&mut remaining) else {
+                complete=false;
+                break;
+            };
+            // Zero is a certified empty bucket. Otherwise account for
+            // arithmetic work and intermediate information separately.
+            let score=(cost.compatible!=0,cost.work.saturating_add(cost.peak_cells),
+                cost.peak_cells,cost.states,c.boundary.len(),v);
+            if best.as_ref().map_or(true,|old|score<*old) {best=Some(score);}
+            if cost.compatible==0 {return Some(v);}
+        }
+        if complete {
+            if let Some(score)=best {return Some(score.5);}
+        }
+    }
     if candidates.len()<2 || work>MAX_HISTOGRAM_CELLS {
         return candidates.iter().min_by_key(|(v,c)|(c.cartesian,c.boundary.len(),**v)).map(|(&v,_)|v);
     }

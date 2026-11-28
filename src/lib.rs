@@ -17,6 +17,7 @@ mod separator;
 mod transform;
 mod prism;
 mod affine;
+mod semantic;
 mod reduce;
 mod quotient;
 mod substitution;

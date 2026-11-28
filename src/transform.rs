@@ -64,7 +64,7 @@ enum Local {
     Project {index:usize,keep:Vec<Var>,work:usize},
     Contract {var:Var,work:usize},
 }
-fn choose_local(factors:&[Factor<u128>],remaining:usize)->Option<Local> {
+fn choose_local(factors:&[Factor<u128>],remaining:&mut usize)->Option<Local> {
     let mut occurrences=BTreeMap::<Var,Vec<usize>>::new();
     let mut incidences=0usize;
     for (i,f) in factors.iter().enumerate() {
@@ -80,7 +80,7 @@ fn choose_local(factors:&[Factor<u128>],remaining:usize)->Option<Local> {
         let keep:Vec<Var>=f.scope().iter().copied().filter(|v|occurrences[v].len()>1).collect();
         if keep.len()==f.scope().len() {continue;}
         let work=f.rows().len().saturating_mul(f.scope().len().max(1));
-        if work<=remaining {
+        if work<=*remaining {
             offer((work,0,f.scope()[0],i),Local::Project{index:i,keep,work});
         }
     }
@@ -89,15 +89,32 @@ fn choose_local(factors:&[Factor<u128>],remaining:usize)->Option<Local> {
         let a=&factors[incident[0]];
         let b=&factors[incident[1]];
         let pairs=a.rows().len().saturating_mul(b.rows().len());
-        if pairs>MAX_LOCAL_PAIR_ROWS {continue;}
         let width=a.scope().len().saturating_add(b.scope().len()).max(1);
-        let work=pairs.saturating_add(a.rows().len()).saturating_add(b.rows().len())
+        let baseline=pairs.saturating_add(a.rows().len()).saturating_add(b.rows().len())
             .saturating_mul(width);
-        if work<=remaining {
+        let mut work=baseline;
+        let mut compatible=pairs;
+        // Only analyse pairs whose Cartesian bound prevents admission.
+        // Exact full common-key histograms can certify a small join even
+        // when the formal Cartesian product is large.
+        if (pairs>MAX_LOCAL_PAIR_ROWS || baseline>*remaining) && *remaining>0 {
+            let mut allowance=(*remaining).min(crate::semantic::MAX_ANALYSIS_WORK/4);
+            let before=allowance;
+            let cost=crate::semantic::profile(vec![a,b],var,&mut allowance);
+            *remaining-=before-allowance;
+            if let Some(cost)=cost {
+                compatible=usize::try_from(cost.compatible).unwrap_or(usize::MAX);
+                // Keep the original conservative per-pair work proxy,
+                // using exact compatible pairs instead of Cartesian pairs.
+                work=compatible.saturating_add(a.rows().len()).saturating_add(b.rows().len())
+                    .saturating_mul(width);
+            }
+        }
+        if compatible<=MAX_LOCAL_PAIR_ROWS && work<=*remaining {
             offer((work,1,var,incident[0]),Local::Contract{var,work});
         }
     }
-    best.map(|(_,plan)|plan)
+    best.and_then(|((work,_,_,_),plan)|(work<=*remaining).then_some(plan))
 }
 
 /// One shared budget per logical COUNT execution. A successful local
@@ -154,7 +171,7 @@ pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
                 }
             }
             if budget.rewrites>0 {
-                if let Some(step)=choose_local(&local,budget.work) {
+                if let Some(step)=choose_local(&local,&mut budget.work) {
                     let work=match step {
                         Local::Project{index,keep,work}=>{
                             local[index]=local[index].project(&keep)?;
