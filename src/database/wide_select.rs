@@ -24,10 +24,11 @@ pub(super) fn read_value_at(block:&PredicateBlock,t:LogicalType,dictionary:&Dict
         Some(wide::Integer::Unsigned(v))=>Value::Unsigned(v),
     }
 }
-enum Projection{Column(usize),Regex(usize,Option<std::sync::Arc<[i64]>>),Transform(usize,std::sync::Arc<[Value]>),Pattern(usize,Option<std::sync::Arc<[i64]>>,bool)}
+enum Projection{Column(usize),Expression(super::numeric_expr::Bound),Regex(usize,Option<std::sync::Arc<[i64]>>),Transform(usize,std::sync::Arc<[Value]>),Pattern(usize,Option<std::sync::Arc<[i64]>>,bool)}
 impl Projection{
-    fn read(&self,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Value{
-        match self{
+    fn read(&self,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Result<Value,QueryError>{
+        Ok(match self{
+            Self::Expression(e)=>return e.eval(block,types,dictionary,row),
             Self::Column(c)=>read_value(block,types,dictionary,*c,row),
             Self::Regex(c,Some(ids))=>block.column(wide::start(types,*c)).and_then(|c|c.get(row))
                 .map_or(Value::Null,|id|Value::Boolean(ids.binary_search(&id).is_ok())),
@@ -37,16 +38,15 @@ impl Projection{
             Self::Pattern(_,None,_)=>Value::Null,
             Self::Transform(c,values)=>block.column(wide::start(types,*c)).and_then(|c|c.get(row))
                 .map_or(Value::Null,|id|values[id as usize].clone()),
-        }
+        })
     }
 }
 #[derive(Clone,Copy)]
 enum Output{Key(usize),Agg(usize)}
 #[derive(Clone,Copy)]
-struct Operation{kind:Agg,column:Option<usize>}
+struct Operation{kind:Agg,column:Option<usize>,expression:Option<usize>}
 fn initial(op:Operation)->Value{if op.kind==Agg::Count{Value::Count(0)}else{Value::Null}}
-fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Result<(),QueryError>{
-    let value=op.column.map_or(Value::Integer(1),|c|read_value(block,types,dictionary,c,row));
+fn accumulate(dst:&mut Value,op:Operation,value:Value)->Result<(),QueryError>{
     if value==Value::Null{return Ok(());}
     if op.kind==Agg::Count{
         let Value::Count(n)=dst else{return Err(QueryError::InvalidBindings);};
@@ -81,6 +81,7 @@ impl Database{
         let aggregated=!group.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)));
         let mut headings=Vec::new();let mut projection=Vec::new();
         let mut operations=Vec::new();let mut output=Vec::new();
+        let mut expressions=Vec::new();
         let mut transform_budget=crate::text::TransformBudget::new();
         let mut transforms=BTreeMap::<(Option<String>,String,crate::sql::TextOp),std::sync::Arc<[Value]>>::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
@@ -130,9 +131,23 @@ impl Database{
                     if *a==Agg::Sum && c.is_some_and(|c|matches!(types[c],LogicalType::UHugeInt|LogicalType::Varchar)){return Err(error("SUM not supported for this type"));}
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
-                    output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c});
+                    output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c,expression:None});
                 }
-                _=>return Err(error("scalar expressions on wide schemas not yet supported")),
+                Item::Expression(e)=>{
+                    if aggregated{return Err(error("computed GROUP BY projection not yet supported"));}
+                    let bound=super::numeric_expr::bind(e,types,bind)?;
+                    headings.push(alias.clone().unwrap_or_else(||e.label()));
+                    projection.push(Projection::Expression(bound));
+                }
+                Item::AggregateExpression(a,e)=>{
+                    let bound=super::numeric_expr::bind(e,types,bind)?;
+                    super::numeric_expr::aggregate_type(*a,bound.ty)?;
+                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",e.label())));
+                    output.push(Output::Agg(operations.len()));
+                    operations.push(Operation{kind:*a,column:None,expression:Some(expressions.len())});
+                    expressions.push(bound);
+                }
             }
         }
         let order=bind_order(&s.order,&headings,|n|{
@@ -151,7 +166,7 @@ impl Database{
         // coordinate. COUNT and exact SUM/MIN/MAX can use the existing
         // mask/affine/constant aggregate kernels without decoding rows.
         // Never send floating order keys or wide half-coordinates to SUM.
-        let decimal_native=aggregated&&group.is_empty()
+        let decimal_native=aggregated&&group.is_empty()&&expressions.is_empty()
             &&operations.iter().any(|o|o.column.is_some_and(|c|types[c].is_decimal()))
             &&operations.iter().all(|o|o.kind==Agg::Count||o.column.is_some_and(|c|types[c].is_decimal()&&!types[c].is_wide()));
         if decimal_native{
@@ -203,7 +218,11 @@ impl Database{
                         groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(initial).collect()));
                     }
                     let (_,state)=groups.get_mut(&key).expect("group");
-                    for (dst,op) in state.iter_mut().zip(operations.iter().copied()){accumulate(dst,op,block,types,&dictionary,row)?;}
+                    for (dst,op) in state.iter_mut().zip(operations.iter().copied()){
+                        let value=if let Some(e)=op.expression{expressions[e].eval(block,types,&dictionary,row)?}
+                            else{op.column.map_or(Value::Integer(1),|c|read_value(block,types,&dictionary,c,row))};
+                        accumulate(dst,op,value)?;
+                    }
                 }
                 Ok(())
             })?;
@@ -217,7 +236,7 @@ impl Database{
                     if skip>0{skip-=1;continue;}
                     if rows.len()>=cap{break;}
                     if rows.len()>=max{return Err(QueryError::JoinOutputLimit);}
-                    rows.push(projection.iter().map(|v|v.read(block,types,&dictionary,row)).collect());
+                    rows.push(projection.iter().map(|v|v.read(block,types,&dictionary,row)).collect::<Result<Vec<_>,_>>()?);
                 }
                 Ok(())
             })?;
@@ -226,7 +245,7 @@ impl Database{
             let bound=self.limits.max_table_rows;
             table.visit_indexed(program.as_ref(),|_,block,selection|{
                 if selection.selected_count()>bound.saturating_sub(rows.len()){return Err(QueryError::JoinOutputLimit);}
-                for row in selection.rows(){rows.push(projection.iter().map(|v|v.read(block,types,&dictionary,row)).collect());}
+                for row in selection.rows(){rows.push(projection.iter().map(|v|v.read(block,types,&dictionary,row)).collect::<Result<Vec<_>,_>>()?);}
                 Ok(())
             })?;
         }
