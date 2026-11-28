@@ -1275,6 +1275,38 @@ mod tests {
         assert!(db.execute("SELECT COUNT((p.x*q.y)-(p.x*q.y)) FROM p JOIN q ON p.k=q.k").is_err());
     }
     #[test]
+    fn separated_join_dag_keeps_local_polynomials_and_high_degree_products(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(1,2,1),(1,1,NULL),(2,1,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1,0),(1,1,1),(1,1,NULL)").unwrap();
+        // Two local degree-8 expressions, combined degree 16.
+        let a="((a.x+a.z)*(a.x+a.z))";
+        let a=format!("({a}*{a})");let a=format!("({a}*{a})");
+        let b="((b.y+b.w)*(b.y+b.w))";
+        let b=format!("({b}*{b})");let b=format!("({b}*{b})");
+        let sql=format!("SELECT SUM({a}*{b}),COUNT({a}*{b}) FROM a JOIN b ON a.k=b.k");
+        match db.execute(&sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(6817*257),Value::Count(4)]]),
+            _=>panic!("expected rows"),
+        }
+        // A shared opposite factor permits a local, nonexpanded sum.
+        match db.execute("SELECT SUM(a.x*b.y+a.z*b.y) FROM a JOIN b ON a.k=b.k").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(15)]]),
+            _=>panic!("expected rows"),
+        }
+        // A mixed product of sums uses the existing polynomial fallback.
+        match db.execute("SELECT SUM((a.x+b.y)*(a.z+b.w)) FROM a JOIN b ON a.k=b.k").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(15)]]),
+            _=>panic!("expected rows"),
+        }
+        // Shared factors cannot erase an original overflowing child.
+        db.execute("INSERT INTO a VALUES (3,9223372036854775807,0)").unwrap();
+        db.execute("INSERT INTO b VALUES (3,2,0)").unwrap();
+        assert!(db.execute("SELECT SUM(a.x*b.y-a.x*b.y) FROM a JOIN b ON a.k=b.k").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

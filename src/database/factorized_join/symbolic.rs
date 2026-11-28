@@ -2,6 +2,8 @@
 //! Preserve the original scalar tree and its validity requirements
 //! independently of cancellation in the normalized polynomial.
 use super::*;
+mod separated;
+use separated::Program;
 
 const MAX_TERMS:usize=128;
 const MAX_DEGREE:usize=8;
@@ -11,18 +13,25 @@ type Monomial=Vec<usize>;
 type Terms=BTreeMap<[Monomial;2],i128>;
 
 #[derive(Clone,PartialEq,Eq)]
-pub(super) struct MomentSpec{lanes:Vec<usize>,monomials:Vec<Monomial>}
+pub(super) struct MomentSpec{lanes:Vec<usize>,monomials:Vec<Monomial>,program:Option<Program>}
 pub(super) struct MomentState{n:u128,sums:Vec<Option<i128>>}
 impl MomentSpec{
     pub(super) fn initial(&self)->MomentState{
-        MomentState{n:0,sums:vec![Some(0);self.monomials.len()]}
+        MomentState{n:0,sums:vec![Some(0);self.slots()-1]}
     }
-    fn slots(&self)->usize{self.monomials.len()+1}
-    pub(super) fn add(&self,state:&mut MomentState,block:&PredicateBlock,row:usize,n:u128)->Result<(),QueryError>{
+    fn slots(&self)->usize{self.program.as_ref().map_or(self.monomials.len(),Program::len)+1}
+    pub(super) fn add(&self,state:&mut MomentState,block:&PredicateBlock,row:usize,n:u128,scratch:&mut Vec<Option<i128>>)->Result<(),QueryError>{
         if self.lanes.iter().any(|&c|block.column(c).expect("bound moment lane").get(row).is_none()){
             return Ok(());
         }
         state.n=checked_add(state.n,n)?;
+        if let Some(program)=&self.program{
+            program.evaluate(block,row,scratch);
+            for (v,sum) in program.values(scratch).zip(&mut state.sums){
+                *sum=(*sum).and_then(|old|old.checked_add(v?.checked_mul(i128::try_from(n).ok()?)?));
+            }
+            return Ok(());
+        }
         for (m,sum) in self.monomials.iter().zip(&mut state.sums){
             *sum=(*sum).and_then(|old|{
                 let v=m.iter().try_fold(1i128,|v,&c|
@@ -41,12 +50,12 @@ pub(super) fn validate_slots(specs:&[MomentSpec],profiles:usize)->Result<(),Quer
     Ok(())
 }
 pub(super) fn add_selection(specs:&[MomentSpec],states:&mut [MomentState],block:&PredicateBlock,
-    selection:Selection<'_>)->Result<(),QueryError>
+    selection:Selection<'_>,scratch:&mut Vec<Option<i128>>)->Result<(),QueryError>
 {
     for (spec,state) in specs.iter().zip(states){
         let once=uniform(block,&spec.lanes);
         for row in selection.rows(){
-            spec.add(state,block,row,if once{selection.selected_count() as u128}else{1})?;
+            spec.add(state,block,row,if once{selection.selected_count() as u128}else{1},scratch)?;
             if once{break;}
         }
     }
@@ -167,22 +176,41 @@ impl SymbolicOp{
             return Err(error("nested symbolic join expressions support SUM and COUNT; extrema require a separate exact optimizer"));
         }
         let mut lanes=[BTreeSet::new(),BTreeSet::new()];
-        let bound=bind_tree(e,types,bind,ops,&mut lanes,kind==Agg::Sum)?;
+        // Bind original typed semantics before attempting a representation.
+        let bound=bind_tree(e,types,bind,ops,&mut lanes,false)?;
         if lanes.iter().any(BTreeSet::is_empty){
             return Err(error("symbolic join expression must reference both inputs"));
         }
         let mut slots=[0;2];
-        for s in 0..2{
-            let monomials=bound.terms.keys().map(|m|m[s].clone()).collect::<BTreeSet<_>>().into_iter().collect();
-            let spec=MomentSpec{lanes:lanes[s].iter().copied().collect(),monomials};
+        // Try structural separation first. Failed representation discovery
+        // does not mutate any profile specs. The prior bounded polynomial
+        // path remains available for expressions not structurally separated.
+        let separated=if kind==Agg::Sum{separated::compile(e,types,bind).ok()}else{None};
+        let (local_specs,terms)=if let Some((programs,terms))=separated{
+            let [a,b]=programs;
+            let [l,r]=lanes.clone().map(|s|s.into_iter().collect());
+            ([MomentSpec{lanes:l,monomials:Vec::new(),program:Some(a)},
+              MomentSpec{lanes:r,monomials:Vec::new(),program:Some(b)}],terms)
+        }else{
+            let terms=if kind==Agg::Sum{
+                bind_tree(e,types,bind,ops,&mut lanes,true)?.terms
+            }else{Terms::new()};
+            let local_specs=[0,1].map(|s|MomentSpec{
+                lanes:lanes[s].iter().copied().collect(),
+                monomials:terms.keys().map(|m|m[s].clone()).collect::<BTreeSet<_>>().into_iter().collect(),
+                program:None,
+            });
+            let terms=terms.into_iter().map(|(m,coefficient)|Term{
+                coefficient,indices:[0,1].map(|s|local_specs[s].monomials.binary_search(&m[s]).expect("bound monomial"))
+            }).collect();
+            (local_specs,terms)
+        };
+        for (s,spec) in local_specs.into_iter().enumerate(){
             slots[s]=if let Some(i)=specs[s].iter().position(|v|v==&spec){i}else{
                 let i=specs[s].len();specs[s].push(spec);i
             };
             validate_slots(&specs[s],1)?;
         }
-        let terms=bound.terms.into_iter().map(|(m,coefficient)|Term{
-            coefficient,indices:[0,1].map(|s|specs[s][slots[s]].monomials.binary_search(&m[s]).expect("bound monomial"))
-        }).collect();
         Ok(Self{output,kind,guard:bound.guard,slots,terms})
     }
     pub(super) fn merge(&self,dst:&mut Value,sides:[Option<&Profile>;2])->Result<(),QueryError>{

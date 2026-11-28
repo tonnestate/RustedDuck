@@ -205,6 +205,7 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
     lanes.extend(keys.iter().map(|(c,_)|*c));lanes.sort_unstable();lanes.dedup();
     let stats=BlockStats::compile(types,ops)?;
     let mut profiles=Profiles::new();let mut size=0usize;
+    let mut moment_scratch=Vec::new();
     table.visit_indexed(program.as_ref(),|_,block,selection|{
         let once=uniform(block,&lanes);let mut rows=selection.rows();
         while let Some(row)=rows.next(){
@@ -222,7 +223,7 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
             let state=bucket.get_mut(&g).expect("profile");
             if once{
                 stats.accumulate(state,block,selection,types,dict)?;
-                symbolic::add_selection(moments,&mut state.moments,block,selection)?;
+                symbolic::add_selection(moments,&mut state.moments,block,selection,&mut moment_scratch)?;
                 break;
             }
             // Distinct grouping keys within the block still take the
@@ -231,7 +232,7 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
             for (&op,dst) in ops.iter().zip(&mut state.stats){
                 add_local(dst,op,read(block,types,dict,op.column,row),1)?;
             }
-            for (spec,m) in moments.iter().zip(&mut state.moments){spec.add(m,block,row,1)?;}
+            for (spec,m) in moments.iter().zip(&mut state.moments){spec.add(m,block,row,1,&mut moment_scratch)?;}
         }
         Ok(())
     })?;
