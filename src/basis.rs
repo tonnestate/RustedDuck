@@ -10,7 +10,7 @@ const MAX_RANK: usize = 8;
 const MAX_WORK: u128 = 2_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rational {
+pub(crate) struct Rational {
     n: i128,
     d: i128,
 }
@@ -25,9 +25,10 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
 }
 
 impl Rational {
-    const ONE: Self = Self { n: 1, d: 1 };
+    pub(crate) const ONE: Self = Self { n: 1, d: 1 };
+    pub(crate) const ZERO: Self = Self { n: 0, d: 1 };
 
-    fn new(mut n: i128, mut d: i128) -> Option<Self> {
+    pub(crate) fn new(mut n: i128, mut d: i128) -> Option<Self> {
         if d == 0 { return None; }
         if n == 0 { return Some(Self { n: 0, d: 1 }); }
         if d < 0 {
@@ -42,13 +43,13 @@ impl Rational {
         Self::new(i128::try_from(n).ok()?, 1)
     }
 
-    fn is_zero(self) -> bool { self.n == 0 }
+    pub(crate) fn is_zero(self) -> bool { self.n == 0 }
 
-    fn neg(self) -> Option<Self> {
+    pub(crate) fn neg(self) -> Option<Self> {
         Self::new(self.n.checked_neg()?, self.d)
     }
 
-    fn add(self, rhs: Self) -> Option<Self> {
+    pub(crate) fn add(self, rhs: Self) -> Option<Self> {
         let g = gcd(self.d, rhs.d);
         let a = rhs.d / g;
         let b = self.d / g;
@@ -56,7 +57,7 @@ impl Rational {
         Self::new(n, self.d.checked_mul(a)?)
     }
 
-    fn mul(self, rhs: Self) -> Option<Self> {
+    pub(crate) fn mul(self, rhs: Self) -> Option<Self> {
         if self.is_zero() || rhs.is_zero() { return Self::new(0, 1); }
         let g = gcd(self.n.checked_abs()?, rhs.d);
         let h = gcd(rhs.n.checked_abs()?, self.d);
@@ -66,7 +67,7 @@ impl Rational {
         )
     }
 
-    fn div(self, rhs: Self) -> Option<Self> {
+    pub(crate) fn div(self, rhs: Self) -> Option<Self> {
         self.mul(Self::new(rhs.d, rhs.n)?)
     }
 

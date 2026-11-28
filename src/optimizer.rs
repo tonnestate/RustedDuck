@@ -210,6 +210,13 @@ impl PreparedCountPlan {
         // Initial logical components remain in EXPLAIN. The execution
         // engine recomputes them on actual factor scopes after rewrites.
         let local:Vec<Factor<u128>>=factors.into_iter().map(|f|f.expect("collected input")).collect();
+        // All keys here still encode signed i64 values. The affine
+        // solver must run before normalization produces opaque codes.
+        let local=match crate::affine::reduce_i64(&local) {
+            Some(crate::affine::Reduction::Empty)=>return Ok(0),
+            Some(crate::affine::Reduction::Factors(next))=>next,
+            None=>local,
+        };
         Ok(crate::transform::count(local)?)
     }
 }

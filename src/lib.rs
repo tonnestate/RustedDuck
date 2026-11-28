@@ -16,6 +16,7 @@ mod normalize;
 mod separator;
 mod transform;
 mod prism;
+mod affine;
 mod reduce;
 mod quotient;
 mod substitution;
