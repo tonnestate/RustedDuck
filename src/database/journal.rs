@@ -671,6 +671,35 @@ mod tests {
         }
     }
     #[test]
+    fn duckdb_order_limit_and_alias_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,30),(NULL,10),(2,20),(3,20),(NULL,40)").unwrap();
+        let cases=[
+            ("SELECT x FROM t ORDER BY x DESC NULLS FIRST, y ASC LIMIT 3 OFFSET 1",
+                vec![vec![Value::Null],vec![Value::Integer(3)],vec![Value::Integer(2)]]),
+            ("SELECT x AS k FROM t ORDER BY k LIMIT 2 OFFSET 1",
+                vec![vec![Value::Integer(2)],vec![Value::Integer(3)]]),
+            ("SELECT y FROM t ORDER BY x DESC NULLS LAST LIMIT 3",
+                vec![vec![Value::Integer(20)],vec![Value::Integer(20)],vec![Value::Integer(30)]]),
+            ("SELECT y, COUNT(*) AS n FROM t GROUP BY y ORDER BY n DESC, 1 LIMIT 1",
+                vec![vec![Value::Integer(20),Value::Count(2)]]),
+            ("SELECT y FROM t LIMIT 0",vec![]),
+            ("SELECT y FROM t ORDER BY 1 OFFSET 4",vec![vec![Value::Integer(40)]]),
+            ("SELECT x,y FROM t ORDER BY ALL NULLS LAST LIMIT 1",
+                vec![vec![Value::Integer(1),Value::Integer(30)]]),
+        ];
+        for (sql,expected) in cases{
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),
+                _=>panic!("expected rows"),
+            }
+        }
+        assert!(db.execute("SELECT x FROM t ORDER BY 2").is_err());
+        assert!(db.execute("SELECT x FROM t LIMIT -1").is_err());
+        assert!(db.execute("SELECT x FROM t ORDER BY unknown").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

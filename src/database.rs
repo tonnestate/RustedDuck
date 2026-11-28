@@ -3,7 +3,8 @@
 use crate::optimizer::{ColumnRef,PreparedCountPlan,RelationSpec};
 use crate::predicate::{Atom,CacheLimit,Column,Predicate,PredicateBlock};
 use crate::query::{Aggregate,AggregateValue,QueryError,Table,BLOCK_ROWS};
-use crate::sql::{self,Agg,Condition,Item,Name,Select,Statement};
+use crate::sql::{self,Agg,Condition,Item,Name,Order,OrderKey,Select,Statement};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap,BTreeSet};
 
 pub(crate) mod storage;
@@ -38,6 +39,78 @@ impl Default for Limits{
     fn default()->Self{Self{max_result_rows:100_000,max_groups:100_000,
         max_factor_rows:1_000_000,max_table_rows:1_000_000,max_tables:256}}
 }
+// Result modifiers operate on logical values, not the physical codec.
+// Direction affects only non-NULL ordering; NULL placement is independent.
+fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
+    match (a,b){
+        (Value::Null,Value::Null)=>Ordering::Equal,
+        (Value::Null,_)=>if nulls_first{Ordering::Less}else{Ordering::Greater},
+        (_,Value::Null)=>if nulls_first{Ordering::Greater}else{Ordering::Less},
+        _=>{
+            let cmp=match (a,b){
+                (Value::Integer(a),Value::Integer(b))=>a.cmp(b),
+                (Value::Count(a),Value::Count(b))=>a.cmp(b),
+                (Value::Integer(a),Value::Count(b))=>if *a<0{Ordering::Less}else{(*a as u128).cmp(b)},
+                (Value::Count(a),Value::Integer(b))=>if *b<0{Ordering::Greater}else{a.cmp(&(*b as u128))},
+                _=>unreachable!("non-null values"),
+            };
+            if descending{cmp.reverse()}else{cmp}
+        }
+    }
+}
+type SortKey=(usize,bool,bool);
+
+fn bind_order(order:&[Order],headings:&[String],
+    mut source:impl FnMut(&Name)->Result<usize,DatabaseError>)
+    ->Result<Vec<SortKey>,DatabaseError>
+{
+    let mut keys=Vec::new();
+    for o in order{
+        let slot=match &o.key{
+            OrderKey::All=>{
+                keys.extend((0..headings.len()).map(|i|(i,o.descending,o.nulls_first)));
+                continue;
+            }
+            OrderKey::Position(i)=>{
+                if *i>=headings.len(){return Err(error("ORDER BY position out of range"));}
+                *i
+            }
+            OrderKey::Column(n)=>{
+                // An unqualified output alias takes precedence over an
+                // input name. Qualified references bind only to inputs.
+                let mut found=headings.iter().enumerate().filter(|(_,h)|
+                    n.qualifier.is_none() && *h==&n.column).map(|(i,_)|i);
+                if let Some(i)=found.next(){
+                    if found.next().is_some(){return Err(error("ambiguous ORDER BY output name"));}
+                    i
+                }else{source(n)?}
+            }
+        };
+        keys.push((slot,o.descending,o.nulls_first));
+    }
+    Ok(keys)
+}
+
+fn finish_rows(mut rows:Vec<Vec<Value>>,headings:Vec<String>,keys:&[SortKey],
+    offset:usize,limit:Option<usize>,max:usize)->Result<ResultSet,DatabaseError>
+{
+    if !keys.is_empty(){
+        rows.sort_unstable_by(|a,b|{
+            for &(i,desc,nulls_first) in keys{
+                let cmp=compare_values(&a[i],&b[i],desc,nulls_first);
+                if cmp!=Ordering::Equal{return cmp;}
+            }
+            Ordering::Equal
+        });
+    }
+    let count=rows.len().saturating_sub(offset).min(limit.unwrap_or(usize::MAX));
+    if count>max{return Err(QueryError::JoinOutputLimit.into());}
+    let rows=rows.into_iter().skip(offset).take(count).map(|mut row|{
+        row.truncate(headings.len());row
+    }).collect();
+    Ok(ResultSet::Rows{columns:headings,rows})
+}
+
 struct Entry{names:Vec<String>,table:Table,rows:usize}
 pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits,transaction:Option<BTreeMap<String,Entry>>}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
@@ -175,22 +248,24 @@ impl Database{
                 tables.push(source.query_view(cache_limit())?);
             }
             let mut refs:Vec<_>=tables.iter_mut().collect();
+            let headings=vec![s.aliases[0].clone().unwrap_or_else(||"count(*)".into())];
+            let keys=bind_order(&s.order,&headings,|_|Err(error("ORDER BY must reference the aggregate output")))?;
             let count=plan.execute(&mut refs)?;
-            return Ok(ResultSet::Rows{columns:vec!["count(*)".into()],rows:vec![vec![Value::Count(count)]]});
+            return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let group:Vec<usize>=s.groups.iter().map(|n|bind(n).map(|c|c.column)).collect::<Result<_,_>>()?;
         let aggregate=s.items.iter().any(|i|matches!(i,Item::Aggregate(..))) || !group.is_empty();
         let mut headings=Vec::new();let mut projection=Vec::new();
         let mut operations=Vec::new();let mut output=Vec::new();
         // output: (is grouping key, slot) for aggregate queries.
-        for item in &s.items{
+        for (item,alias) in s.items.iter().zip(&s.aliases){
             match item{
                 Item::Star=>{
                     if aggregate{return Err(error("star in aggregate projection"));}
                     projection.extend(0..schemas[0].len());headings.extend(schemas[0].iter().cloned());
                 }
                 Item::Column(n)=>{
-                    let c=bind(n)?.column;headings.push(n.column.clone());
+                    let c=bind(n)?.column;headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
                     if aggregate{
                         let slot=group.iter().position(|&x|x==c).ok_or_else(||error("column must appear in GROUP BY"))?;
                         output.push((true,slot));
@@ -204,30 +279,63 @@ impl Database{
                         (Agg::Max,Some(c))=>Aggregate::Max(c),_=>return Err(error("missing aggregate column")),
                     };
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
-                    headings.push(format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str())));
+                    headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
                     output.push((false,operations.len()));operations.push(op);
                 }
             }
         }
+        // Hidden sort columns are included in the internal projection
+        // or grouped output, then removed from the final result.
+        let keys=bind_order(&s.order,&headings,|n|{
+            let c=bind(n)?.column;
+            if aggregate{
+                let slot=group.iter().position(|&x|x==c)
+                    .ok_or_else(||error("ORDER BY column must appear in GROUP BY"))?;
+                if let Some(i)=output.iter().position(|&(key,index)|key&&index==slot){return Ok(i);}
+                let i=output.len();output.push((true,slot));Ok(i)
+            }else{
+                if let Some(i)=projection.iter().position(|&x|x==c){return Ok(i);}
+                let i=projection.len();projection.push(c);Ok(i)
+            }
+        })?;
         let table=&mut self.catalog.get_mut(&s.relations[0].table).expect("bound table").table;
         let mut rows=Vec::new();
         if aggregate{
-            for g in table.group_by(filters[0].as_ref(),&group,&operations,
-                self.limits.max_groups.min(self.limits.max_result_rows))?{
+            for g in table.group_by(filters[0].as_ref(),&group,&operations,self.limits.max_groups)?{
                 rows.push(output.iter().map(|&(key,i)|if key{Value::from(g.keys[i])}
                     else{Value::from(g.values[i])}).collect());
             }
-        }else{
-            let limit=self.limits.max_result_rows;
+        }else if keys.is_empty(){
+            // Unordered LIMIT/OFFSET need not buffer skipped or excess
+            // rows. Still validate the scan and retain the output limit.
+            let mut skip=s.offset;
+            let cap=s.limit.unwrap_or(usize::MAX);
+            let max=self.limits.max_result_rows;
             table.scan(filters[0].as_ref(),&projection,|batch|{
-                if batch.selection().selected_count()>limit.saturating_sub(rows.len()){
-                    return Err(QueryError::JoinOutputLimit);}
+                for r in batch.selection().rows(){
+                    if skip>0{skip-=1;continue;}
+                    if rows.len()>=cap{break;}
+                    if rows.len()>=max{return Err(QueryError::JoinOutputLimit);}
+                    rows.push((0..batch.column_count()).map(|i|
+                        Value::from(batch.column(i).expect("bound column").get(r))).collect());
+                }
+                Ok(())
+            })?;
+            return Ok(ResultSet::Rows{columns:headings,rows});
+        }else{
+            // Correct first implementation: bounded in-memory sort of
+            // matching rows, including hidden keys. No top-k/spill yet.
+            let bound=self.limits.max_table_rows;
+            table.scan(filters[0].as_ref(),&projection,|batch|{
+                if batch.selection().selected_count()>bound.saturating_sub(rows.len()){
+                    return Err(QueryError::JoinOutputLimit);
+                }
                 for r in batch.selection().rows(){
                     rows.push((0..batch.column_count()).map(|i|
                         Value::from(batch.column(i).expect("bound column").get(r))).collect());
                 }Ok(())
             })?;
         }
-        Ok(ResultSet::Rows{columns:headings,rows})
+        finish_rows(rows,headings,&keys,s.offset,s.limit,self.limits.max_result_rows)
     }
 }

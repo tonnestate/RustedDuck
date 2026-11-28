@@ -14,9 +14,12 @@ pub(crate) enum Condition {
     Compare(Name,Compare,Option<i64>), IsNull(Name),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
+pub(crate) enum OrderKey {Position(usize),Column(Name),All}
+pub(crate) struct Order {pub key:OrderKey,pub descending:bool,pub nulls_first:bool}
 pub(crate) struct Select {
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
+    pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 pub(crate) enum Statement {
     Create(String,Vec<String>),Insert(String,Vec<Vec<Option<i64>>>),Drop(String),Select(Select),
@@ -123,8 +126,20 @@ impl Parser {
         while self.eat("or"){self.node()?;c=Condition::Or(Box::new(c),Box::new(self.conjunction(depth)?));}
         Ok(c)
     }
+    fn nonnegative(&mut self)->Result<usize,String>{
+        match self.next(){Some(Token::Int(n))=>usize::try_from(n).map_err(|_|"expected nonnegative integer".into()),_=>Err("expected nonnegative integer".into())}
+    }
     fn select(&mut self)->Result<Select,String>{
-        let mut items=vec![self.item()?];while self.take(Token::Comma){items.push(self.item()?);}
+        let mut items=Vec::new();let mut aliases=Vec::new();
+        loop{
+            let item=self.item()?;
+            let alias=if self.eat("as"){
+                if matches!(&item,Item::Star){return Err("cannot alias star".into());}
+                Some(self.ident()?)
+            }else{None};
+            items.push(item);aliases.push(alias);
+            if !self.take(Token::Comma){break;}
+        }
         self.word("from")?;
         let mut relations=vec![self.relation()?];let mut equalities=Vec::new();
         loop{
@@ -149,7 +164,39 @@ impl Parser {
         let mut groups=Vec::new();
         if self.eat("group"){self.word("by")?;groups.push(self.name()?);
             while self.take(Token::Comma){groups.push(self.name()?);}}
-        Ok(Select{items,relations,equalities,filter,groups})
+        let mut order=Vec::new();
+        if self.eat("order"){
+            self.word("by")?;
+            loop{
+                let key=if self.eat("all"){OrderKey::All}
+                else if matches!(self.peek(),Some(Token::Int(_))){
+                    let pos=self.nonnegative()?;
+                    if pos==0{return Err("ORDER BY position starts at 1".into());}
+                    OrderKey::Position(pos-1)
+                }else{OrderKey::Column(self.name()?)};
+                let descending=self.eat("desc");
+                if !descending{self.eat("asc");}
+                let nulls_first=if self.eat("nulls"){
+                    if self.eat("first"){true}else{self.word("last")?;false}
+                }else{false};
+                order.push(Order{key,descending,nulls_first});
+                if !self.take(Token::Comma){break;}
+            }
+            if order.len()>1 && order.iter().any(|o|matches!(&o.key,OrderKey::All)){
+                return Err("ORDER BY ALL must be used alone".into());
+            }
+        }
+        let mut limit=None;let mut offset=0;let mut seen_limit=false;let mut seen_offset=false;
+        loop{
+            if !seen_limit && self.eat("limit"){
+                seen_limit=true;
+                if !self.eat("all"){limit=Some(self.nonnegative()?);}
+            }else if !seen_offset && self.eat("offset"){
+                seen_offset=true;offset=self.nonnegative()?;
+                if !self.eat("rows"){self.eat("row");}
+            }else{break;}
+        }
+        Ok(Select{items,relations,equalities,filter,groups,aliases,order,limit,offset})
     }
     fn statement(&mut self)->Result<Statement,String>{
         if self.eat("begin"){
