@@ -1,0 +1,138 @@
+//! Exact mergeable numeric AVG state. Integer and fixed-point sums
+//! need at most 192 magnitude bits for u64 non-null observations.
+use super::{LogicalType,Value};
+use crate::query::QueryError;
+
+#[derive(Clone,Copy,Default,PartialEq,Eq,PartialOrd,Ord)]
+struct Magnitude{hi:u128,lo:u128}
+impl Magnitude{
+    fn from(n:u128)->Self{Self{hi:0,lo:n}}
+    fn add(self,rhs:Self)->Result<Self,QueryError>{
+        let (lo,carry)=self.lo.overflowing_add(rhs.lo);
+        let hi=self.hi.checked_add(rhs.hi).and_then(|n|n.checked_add(carry as u128)).ok_or(QueryError::Overflow)?;
+        Ok(Self{hi,lo})
+    }
+    fn sub(self,rhs:Self)->Self{
+        debug_assert!(self>=rhs);
+        let (lo,borrow)=self.lo.overflowing_sub(rhs.lo);
+        Self{hi:self.hi-rhs.hi-borrow as u128,lo}
+    }
+    fn twice(self)->Result<Self,QueryError>{self.add(self)}
+    fn times_ten(self)->Result<Self,QueryError>{
+        let two=self.twice()?;let eight=two.twice()?.twice()?;eight.add(two)
+    }
+    fn zero(self)->bool{self.hi==0&&self.lo==0}
+}
+#[derive(Clone,Copy,Default)]
+struct ExactSum{negative:bool,magnitude:Magnitude}
+impl ExactSum{
+    fn add(&mut self,negative:bool,n:Magnitude)->Result<(),QueryError>{
+        if self.negative==negative{self.magnitude=self.magnitude.add(n)?;}
+        else if self.magnitude>=n{self.magnitude=self.magnitude.sub(n);}
+        else{self.magnitude=n.sub(self.magnitude);self.negative=negative;}
+        if self.magnitude.zero(){self.negative=false;}
+        Ok(())
+    }
+    // Normalize the rational to [1,2), then extract precisely 53
+    // significant bits and one exact remainder for nearest-even rounding.
+    fn finish(self,count:u64,scale:u8)->Result<f64,QueryError>{
+        if self.magnitude.zero(){return Ok(0.0);}
+        let mut a=self.magnitude;let mut b=Magnitude::from(count.into());
+        for _ in 0..scale{b=b.times_ten()?;}
+        let mut exponent=0i32;
+        if a>=b{
+            loop{let twice=b.twice()?;if twice>a{break;}b=twice;exponent+=1;}
+        }else{
+            while a<b{a=a.twice()?;exponent-=1;}
+        }
+        let mut rem=a.sub(b);let mut significand=1u64;
+        for _ in 0..52{
+            rem=rem.twice()?;significand<<=1;
+            if rem>=b{rem=rem.sub(b);significand|=1;}
+        }
+        let half=b.sub(rem);
+        if rem>half||(rem==half&&significand&1!=0){significand+=1;}
+        if significand==1u64<<53{significand>>=1;exponent+=1;}
+        let sign=if self.negative{1u64<<63}else{0};
+        Ok(f64::from_bits(sign|(((exponent+1023) as u64)<<52)|(significand&0x000f_ffff_ffff_ffff)))
+    }
+}
+#[derive(Clone,Copy)]
+pub(super) enum Mean{
+    Exact{sum:ExactSum,count:u64,scale:u8},
+    Floating{sum:f64,count:u64},
+}
+impl Mean{
+    pub(super) fn supports(t:LogicalType)->bool{
+        t.is_float()||t.is_decimal()||t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)
+    }
+    pub(super) fn new(t:LogicalType)->Result<Self,QueryError>{
+        if !Self::supports(t){return Err(QueryError::InvalidBindings);}
+        Ok(if t.is_float(){Self::Floating{sum:0.0,count:0}}else{
+            let scale=if let LogicalType::Decimal(d)=t{d.scale()}else{0};
+            Self::Exact{sum:ExactSum::default(),count:0,scale}
+        })
+    }
+    pub(super) fn add(&mut self,v:&Value)->Result<(),QueryError>{
+        if *v==Value::Null{return Ok(());}
+        match self{
+            Self::Floating{sum,count}=>{
+                let v=v.as_float().ok_or(QueryError::InvalidBindings)?;
+                *count=count.checked_add(1).ok_or(QueryError::Overflow)?;*sum+=v;
+            }
+            Self::Exact{sum,count,scale}=>{
+                let (negative,magnitude)=match v{
+                    Value::Integer(n) if *scale==0=>(*n<0,n.unsigned_abs()),
+                    Value::Unsigned(n)|Value::Count(n) if *scale==0=>(false,*n),
+                    Value::Decimal(d) if d.ty().scale()==*scale=>(d.coefficient()<0,d.coefficient().unsigned_abs()),
+                    _=>return Err(QueryError::InvalidBindings),
+                };
+                *count=count.checked_add(1).ok_or(QueryError::Overflow)?;
+                sum.add(negative,Magnitude::from(magnitude))?;
+            }
+        }
+        Ok(())
+    }
+    // Consume a native compressed signed coefficient sum and count.
+    pub(super) fn add_summary(&mut self,n:Option<i128>,count:u128)->Result<(),QueryError>{
+        let Self::Exact{sum,count:total,..}=self else{return Err(QueryError::InvalidBindings);};
+        if count==0{return if n.is_none(){Ok(())}else{Err(QueryError::InvalidBindings)};}
+        let n=n.ok_or(QueryError::InvalidBindings)?;
+        *total=total.checked_add(u64::try_from(count).map_err(|_|QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
+        sum.add(n<0,Magnitude::from(n.unsigned_abs()))
+    }
+    pub(super) fn finish(self)->Result<Value,QueryError>{
+        match self{
+            Self::Exact{sum,count,scale}=>if count==0{Ok(Value::Null)}else{Ok(Value::float(sum.finish(count,scale)?))},
+            Self::Floating{sum,count}=>if count==0{Ok(Value::Null)}else{Ok(Value::float(sum/(count as f64)))},
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn exact_mean_exceeds_i128_sum_without_overflow(){
+        let mut m=Mean::new(LogicalType::HugeInt).unwrap();
+        for _ in 0..100{m.add(&Value::Integer(i128::MAX)).unwrap();}
+        assert_eq!(m.finish().unwrap(),Value::float(i128::MAX as f64));
+        for _ in 0..100{m.add(&Value::Integer(i128::MIN)).unwrap();}
+        assert_eq!(m.finish().unwrap(),Value::float(-0.5));
+        let mut m=Mean::new(LogicalType::UHugeInt).unwrap();
+        m.add(&Value::Unsigned(u128::MAX)).unwrap();m.add(&Value::Unsigned(u128::MAX)).unwrap();
+        assert_eq!(m.finish().unwrap(),Value::float(u128::MAX as f64));
+    }
+    #[test]
+    fn scaled_exact_mean_and_ties(){
+        let ty=crate::numeric::DecimalType::new(38,38).unwrap();
+        let mut m=Mean::new(LogicalType::Decimal(ty)).unwrap();
+        m.add_summary(Some(1),3).unwrap();
+        assert_eq!(m.finish().unwrap(),Value::float(3.333333333333333e-39));
+        let mut m=Mean::new(LogicalType::BigInt).unwrap();
+        m.add_summary(Some((1i128<<53)+1),1).unwrap();
+        assert_eq!(m.finish().unwrap(),Value::float((1u64<<53) as f64));
+        let mut m=Mean::new(LogicalType::BigInt).unwrap();
+        m.add(&Value::Null).unwrap();assert_eq!(m.finish().unwrap(),Value::Null);
+    }
+}
