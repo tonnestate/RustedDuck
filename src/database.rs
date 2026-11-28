@@ -225,7 +225,8 @@ fn correct_unsigned_sums(values:&mut [AggregateValue],pairs:&[(usize,usize)])
     }
     Ok(())
 }
-struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize,dictionary:Dictionary}
+struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize,dictionary:Dictionary,
+    defaults:Vec<Option<i64>>}
 fn bind_insert_targets(entry:&Entry,columns:Option<&[String]>)->Result<Vec<usize>,DatabaseError>{
     let Some(columns)=columns else{return Ok((0..entry.names.len()).collect());};
     let mut seen=BTreeSet::new();
@@ -236,17 +237,17 @@ fn bind_insert_targets(entry:&Entry,columns:Option<&[String]>)->Result<Vec<usize
         Ok(column)
     }).collect()
 }
-fn insert_input_from_value(value:Value)->Result<Option<sql::Input>,DatabaseError>{
+fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
     use sql::Input;
     use wide::Integer;
-    Ok(match value{
+    Ok(sql::InsertCell::Value(match value{
         Value::Null=>None,
         Value::Integer(n)=>Some(Input::Number(Integer::Signed(n))),
         Value::Count(n)|Value::Unsigned(n)=>Some(Input::Number(Integer::Unsigned(n))),
         Value::Boolean(v)=>Some(Input::Number(Integer::Signed(i128::from(u8::from(v))))),
         Value::Text(s)=>Some(Input::Text(s.to_string())),
         Value::TextList(_)=>return Err(error("INSERT SELECT list values are not supported")),
-    })
+    }))
 }
 pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits,transaction:Option<BTreeMap<String,Entry>>}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
@@ -264,6 +265,7 @@ impl Database{
         for (name,entry) in &self.catalog {
             backup.insert(name.clone(),Entry{
                 names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,dictionary:entry.dictionary.clone(),
+                defaults:entry.defaults.clone(),
                 table:entry.table.query_view(cache_limit())?,
             });
         }
@@ -374,7 +376,7 @@ impl Database{
         if rows.len()>self.limits.max_table_rows{return Err(error("table row limit"));}
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
-        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).collect()),
+        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None)).collect()),
             Statement::Insert(name,None,rows)))
     }
     // Stage both schema and native compressed blocks in a private
@@ -411,6 +413,24 @@ impl Database{
             return Err(error("ALTER TABLE rewrite cell limit"));
         }
         let mut dictionary=entry.dictionary.clone();
+        // Recode a declared constant default by the same logical
+        // domain rules as existing rows before touching the catalog.
+        let old_default=&entry.defaults[start..start+old_width];
+        let value=if let Some(h)=old_default[0]{
+            let value=if source.is_wide(){
+                wide::combine(source,h,old_default[1].ok_or(QueryError::InvalidBindings)?)
+                    .ok_or(QueryError::InvalidBindings)?
+            }else{wide::Integer::Signed(source.decode(h))};
+            if target==LogicalType::Varchar{
+                let text=if source==LogicalType::Boolean{
+                    if h==0{"false".to_owned()}else{"true".to_owned()}
+                }else{value.to_string()};
+                Some(sql::Input::Text(text))
+            }else{Some(sql::Input::Number(value))}
+        }else{None};
+        let replacement=dictionary.encode(target,value).map_err(DatabaseError::Sql)?;
+        let mut defaults=entry.defaults.clone();
+        defaults.splice(start..start+old_width,replacement);
         let mut blocks=Vec::with_capacity(entry.table.block_count());
         for i in 0..entry.table.block_count(){
             let block=entry.table.block_at(i)?;
@@ -473,7 +493,7 @@ impl Database{
         if table.logical_rows()!=entry.rows{return Err(error("ALTER TYPE row count mismatch"));}
         // Old disk directories carry the former type tags. Do not retain
         // their page references even when every retained codec is equal.
-        entry.table=table;entry.types=types;entry.dictionary=dictionary;
+        entry.table=table;entry.types=types;entry.dictionary=dictionary;entry.defaults=defaults;
         Ok(ResultSet::Affected(0))
     }
 
@@ -494,7 +514,8 @@ impl Database{
             other=>other,
         };
         let entry=self.catalog.get_mut(name).ok_or_else(||error("unknown table"))?;
-        let (names,types,drop_lanes,add_lanes)=match action{
+        let mut dictionary=entry.dictionary.clone();
+        let (names,types,drop_lanes,add_defaults)=match action{
             AlterAction::RenameColumn(from,to)=>{
                 let column=entry.names.iter().position(|c|c==&from)
                     .ok_or_else(||error("unknown column"))?;
@@ -503,12 +524,21 @@ impl Database{
                 entry.names[column]=to;
                 return Ok(ResultSet::Affected(0));
             }
-            AlterAction::Add(column,ty)=>{
+            AlterAction::SetDefault(column,value)=>{
+                let index=entry.names.iter().position(|c|c==&column).ok_or_else(||error("unknown column"))?;
+                let start=wide::start(&entry.types,index);
+                let lanes=dictionary.encode(entry.types[index],value).map_err(DatabaseError::Sql)?;
+                entry.defaults[start..start+lanes.len()].copy_from_slice(&lanes);
+                entry.dictionary=dictionary;
+                return Ok(ResultSet::Affected(0));
+            }
+            AlterAction::Add(column,ty,value)=>{
                 if entry.names.contains(&column){return Err(error("duplicate column"));}
                 let mut names=entry.names.clone();let mut types=entry.types.clone();
                 names.push(column);types.push(ty);
                 if wide::width(&types)>256{return Err(error("physical schema width limit"));}
-                (names,types,None,if ty.is_wide(){2}else{1})
+                let default=dictionary.encode(ty,value).map_err(DatabaseError::Sql)?;
+                (names,types,None,default)
             }
             AlterAction::Drop(column)=>{
                 let index=entry.names.iter().position(|c|c==&column)
@@ -518,7 +548,7 @@ impl Database{
                 let lanes=if entry.types[index].is_wide(){2}else{1};
                 let mut names=entry.names.clone();let mut types=entry.types.clone();
                 names.remove(index);types.remove(index);
-                (names,types,Some(start..start+lanes),0)
+                (names,types,Some(start..start+lanes),Vec::new())
             }
             AlterAction::Type(column,target)=>return Self::alter_column_type(entry,&column,target),
             AlterAction::RenameTable(_)=>unreachable!("handled table rename"),
@@ -540,15 +570,18 @@ impl Database{
                 if drop_lanes.as_ref().is_some_and(|r|r.contains(&j)){continue;}
                 columns.push(block.column(j).expect("bound column").clone());
             }
-            for _ in 0..add_lanes{columns.push(Column::constant(None,n));}
+            for &value in &add_defaults{columns.push(Column::constant(value,n));}
             blocks.push(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?);
         }
         let table=Table::new(width,blocks)?;
         if table.logical_rows()!=entry.rows{return Err(error("ALTER TABLE row count mismatch"));}
         // No surviving text column can reference the old dictionary
         // once the final VARCHAR has been dropped.
-        if !types.contains(&LogicalType::Varchar){entry.dictionary=Dictionary::default();}
-        entry.names=names;entry.types=types;entry.table=table;
+        let mut defaults=entry.defaults.clone();
+        if let Some(range)=drop_lanes{defaults.drain(range);}
+        defaults.extend(add_defaults);
+        if !types.contains(&LogicalType::Varchar){dictionary=Dictionary::default();}
+        entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;
         Ok(ResultSet::Affected(0))
     }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
@@ -560,13 +593,18 @@ impl Database{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{
                     return Err(error("catalog or schema limit"));}
-                if columns.iter().map(|(n,_)|n).collect::<BTreeSet<_>>().len()!=columns.len(){
+                if columns.iter().map(|(n,_,_)|n).collect::<BTreeSet<_>>().len()!=columns.len(){
                     return Err(error("duplicate column"));}
-                let (names,types):(Vec<_>,Vec<_>)=columns.into_iter().unzip();
+                let mut names=Vec::new();let mut types=Vec::new();let mut defaults=Vec::new();
+                let mut dictionary=Dictionary::default();
+                for (column,ty,value) in columns{
+                    defaults.extend(dictionary.encode(ty,value).map_err(DatabaseError::Sql)?);
+                    names.push(column);types.push(ty);
+                }
                 let width=wide::width(&types);
                 if width>256{return Err(error("physical schema width limit"));}
                 let table=Table::new(width,Vec::new())?;
-                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary:Dictionary::default()});
+                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary,defaults});
                 Ok(ResultSet::Affected(0))
             }
             Statement::Alter(name,action)=>self.alter_table(&name,action),
@@ -593,14 +631,17 @@ impl Database{
                 if rows.is_empty(){return Ok(ResultSet::Affected(0));}
                 let target_lanes:Vec<_>=targets.iter().map(|&c|(wide::start(&entry.types,c),entry.types[c])).collect();
                 // Convert the full input before any catalog mutation.
-                // Omitted nullable columns begin with all physical NULL
-                // lanes, including both coordinates of 128-bit types.
+                // Seed the row with already checked native defaults.
+                // Explicit NULL overrides a non-NULL default; DEFAULT
+                // leaves the seeded physical coordinates intact.
                 let mut dictionary=entry.dictionary.clone();
                 let rows=rows.into_iter().map(|row|{
-                    let mut lanes=vec![None;entry.table.column_count()];
-                    for (v,&(start,t)) in row.into_iter().zip(&target_lanes){
-                        let encoded=dictionary.encode(t,v).map_err(DatabaseError::Sql)?;
-                        lanes[start..start+encoded.len()].copy_from_slice(&encoded);
+                    let mut lanes=entry.defaults.clone();
+                    for (cell,&(start,t)) in row.into_iter().zip(&target_lanes){
+                        if let sql::InsertCell::Value(v)=cell{
+                            let encoded=dictionary.encode(t,v).map_err(DatabaseError::Sql)?;
+                            lanes[start..start+encoded.len()].copy_from_slice(&encoded);
+                        }
                     }
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
