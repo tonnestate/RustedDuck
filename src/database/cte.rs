@@ -434,6 +434,16 @@ mod keyed_state_tests{
     use super::*;
     fn row(k:i128,v:i128)->Row{vec![Value::Integer(k),Value::Integer(v)]}
     #[test]
+    fn hidden_average_state_survives_unchanged_visible_epoch(){
+        let types=[LogicalType::BigInt,LogicalType::BigInt];
+        let mut s=RecursionState::new(Some(vec![0]),false,10,2);
+        s.keyed.as_mut().unwrap().payload=vec![(1,Agg::Avg)];
+        assert_eq!(s.admit(vec![row(1,1)],&types).unwrap(),vec![vec![Value::Integer(1),Value::float(1.0)]]);
+        assert!(s.admit(vec![row(1,1)],&types).unwrap().is_empty());
+        assert!(s.dirty.is_empty());
+        assert_eq!(s.admit(vec![row(1,3)],&types).unwrap(),vec![vec![Value::Integer(1),Value::float(5.0/3.0)]]);
+    }
+    #[test]
     fn sum_count_use_prior_accumulators_not_previous_candidate(){
         let types=[LogicalType::BigInt,LogicalType::BigInt,LogicalType::Varchar];
         let r=|n,t|vec![Value::Integer(1),n,t];
