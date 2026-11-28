@@ -90,6 +90,7 @@ pub(super) fn common_schema(left:&[LogicalType],right:&[LogicalType])->Result<Ve
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
     if a==b{return Some(a);}
+    if a.is_float()||b.is_float(){return (a.is_float()&&b.is_float()).then_some(Double);}
     if matches!(a,Varchar|Boolean)||matches!(b,Varchar|Boolean){return None;}
     if a==UHugeInt||b==UHugeInt{
         let other=if a==UHugeInt{b}else{a};
@@ -108,6 +109,7 @@ fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
 fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
     if value==Value::Null{return Ok(value);}
     match ty{
+        LogicalType::Float|LogicalType::Double=>value.as_float().map(|v|Value::float(if ty==LogicalType::Float{f64::from(v as f32)}else{v})).ok_or(QueryError::InvalidBindings),
         LogicalType::Varchar=>if matches!(&value,Value::Text(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Boolean=>if matches!(&value,Value::Boolean(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UHugeInt=>{
