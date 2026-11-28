@@ -23,23 +23,7 @@ impl Atom {
         }
     }
 
-    fn evaluate(self, cell: Option<i64>) -> Truth {
-        match self {
-            Self::IsNull { .. } => if cell.is_none() { Truth::True } else { Truth::False },
-            Self::Compare { op, value, .. } => {
-                let (Some(a), Some(b)) = (cell, value) else { return Truth::Unknown; };
-                let result = match op {
-                    Compare::Eq => a == b,
-                    Compare::Ne => a != b,
-                    Compare::Lt => a < b,
-                    Compare::Le => a <= b,
-                    Compare::Gt => a > b,
-                    Compare::Ge => a >= b,
-                };
-                if result { Truth::True } else { Truth::False }
-            }
-        }
-    }
+
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,16 +105,39 @@ impl TruthMask {
             }
             return Self { row_count: n, yes, no };
         }
-        for i in 0..n {
-            let cell = cells.get(i);
-            let bit = 1u64 << (i % 64);
-            match atom.evaluate(cell) {
-                Truth::True => yes[i / 64] |= bit,
-                Truth::False => no[i / 64] |= bit,
-                Truth::Unknown => {}
-            }
+        // The remaining case is a nonuniform integer comparison.
+        // Select the native monomorphized kernel once, outside the value loop.
+        let Atom::Compare { op, value: Some(value), .. } = atom else {
+            unreachable!("uniform predicates handled above");
+        };
+        match op {
+            Compare::Eq => Self::compare_values(cells, value, &mut yes, &mut no, |a, b| a == b),
+            Compare::Ne => Self::compare_values(cells, value, &mut yes, &mut no, |a, b| a != b),
+            Compare::Lt => Self::compare_values(cells, value, &mut yes, &mut no, |a, b| a < b),
+            Compare::Le => Self::compare_values(cells, value, &mut yes, &mut no, |a, b| a <= b),
+            Compare::Gt => Self::compare_values(cells, value, &mut yes, &mut no, |a, b| a > b),
+            Compare::Ge => Self::compare_values(cells, value, &mut yes, &mut no, |a, b| a >= b),
         }
         Self { row_count: n, yes, no }
+    }
+
+    // Each closure type is specialized by the Rust compiler. A dense
+    // comparison is evaluated independently of NULL validity, then masked.
+    // Unknown = neither TRUE nor FALSE. Tail padding never becomes live.
+    fn compare_values<F: Fn(i64, i64) -> bool>(
+        cells: &Column, value: i64, yes: &mut [u64], no: &mut [u64], compare: F,
+    ) {
+        for (i, chunk) in cells.values().chunks(64).enumerate() {
+            let mut bits = 0u64;
+            for (j, &v) in chunk.iter().enumerate() {
+                bits |= u64::from(compare(v, value)) << j;
+            }
+            let live = if chunk.len() == 64 { u64::MAX }
+                else { (1u64 << chunk.len()) - 1 };
+            let valid = cells.validity_words().map_or(live, |words| words[i]);
+            yes[i] = bits & valid;
+            no[i] = !bits & valid;
+        }
     }
 
     fn combine(&self, rhs: &Self, conjunction: bool) -> Self {

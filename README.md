@@ -57,6 +57,10 @@ The existing mathematical core now uses native hash lookup for ordinary contract
 
 `FilterProgram` lowers exact three-valued predicates to a shared-expression instruction DAG and evaluates it wordwise with reusable registers. `PreparedScan` and `PreparedAggregate` bind once and execute repeatedly; repeated aggregate operations share state and preserve the original output order. Existing join-count input scans use the same filter IR. This is the first executable pipeline IR, not a native JIT. See [the design](docs/CONCEPT.md#eleventh-implementation-bound-pipeline-ir-and-exact-shared-expression-execution).
 
+## Native specialized execution
+
+Integer comparisons select a monomorphized kernel outside the row loop and apply exact validity masks by word. Prepared aggregates share one value traversal per column through const-generic fold kernels; full-block extrema and constant-column count identities bypass value scans when exact. Cranelift is the preferred future JIT candidate, not yet integrated. See [the research and implementation decision](docs/CONCEPT.md#twelfth-implementation-native-specialized-kernels-before-jit).
+
 ## Scope and compatibility
 
 Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.

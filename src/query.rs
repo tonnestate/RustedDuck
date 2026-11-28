@@ -136,52 +136,17 @@ impl Table {
         &mut self, plan: &PreparedAggregate,
     ) -> Result<Vec<AggregateValue>, QueryError> {
         if plan.width != self.width { return Err(QueryError::SchemaWidth); }
-        let aggregates = &plan.operations;
-        let mut out: Vec<AggregateValue> = aggregates.iter().map(|agg| match agg {
+        let mut out: Vec<AggregateValue> = plan.operations.iter().map(|agg| match agg {
             Aggregate::CountRows | Aggregate::Count(_) => AggregateValue::Count(0),
             Aggregate::Sum(_) | Aggregate::Min(_) | Aggregate::Max(_) => AggregateValue::Integer(None),
         }).collect();
         self.visit_program(plan.filter.as_ref(), |block, selection| {
-            for (agg, state) in aggregates.iter().zip(out.iter_mut()) {
-                match (agg, state) {
-                    (Aggregate::CountRows, AggregateValue::Count(n)) => {
-                        *n = n.checked_add(selection.selected_count() as u128)
-                            .ok_or(QueryError::Overflow)?;
-                    }
-                    (Aggregate::Count(col), AggregateValue::Count(n)) => {
-                        let column = block.column(*col).expect("validated column");
-                        let added = selection.valid_count(column);
-                        *n = n.checked_add(added as u128).ok_or(QueryError::Overflow)?;
-                    }
-                    (Aggregate::Sum(col), AggregateValue::Integer(value)) => {
-                        let column = block.column(*col).expect("validated column");
-                        for row in selection.rows() {
-                            if let Some(v) = column.get(row) {
-                                *value = Some(value.unwrap_or(0).checked_add(v as i128)
-                                    .ok_or(QueryError::Overflow)?);
-                            }
-                        }
-                    }
-                    (Aggregate::Min(col), AggregateValue::Integer(value)) => {
-                        let column = block.column(*col).expect("validated column");
-                        for row in selection.rows() {
-                            if let Some(v) = column.get(row) {
-                                let v = v as i128;
-                                *value = Some(value.map_or(v, |old| old.min(v)));
-                            }
-                        }
-                    }
-                    (Aggregate::Max(col), AggregateValue::Integer(value)) => {
-                        let column = block.column(*col).expect("validated column");
-                        for row in selection.rows() {
-                            if let Some(v) = column.get(row) {
-                                let v = v as i128;
-                                *value = Some(value.map_or(v, |old| old.max(v)));
-                            }
-                        }
-                    }
-                    _ => unreachable!("aggregate state matches operation"),
-                }
+            if let Some(slot) = plan.count_rows {
+                add_count(&mut out[slot], selection.selected_count())?;
+            }
+            for group in &plan.groups {
+                let column = block.column(group.column).expect("bound column");
+                group.execute(column, selection, &mut out)?;
             }
             Ok(())
         })?;
@@ -217,6 +182,8 @@ pub struct PreparedAggregate {
     filter: Option<FilterProgram>,
     operations: Vec<Aggregate>,
     output: Vec<usize>,
+    count_rows: Option<usize>,
+    groups: Vec<ColumnGroup>,
 }
 impl PreparedAggregate {
     pub fn compile(width: usize, predicate: Option<&Predicate>, aggregates: &[Aggregate])
@@ -237,10 +204,157 @@ impl PreparedAggregate {
             });
             output.push(index);
         }
-        Ok(Self { width, filter, operations, output })
+        let mut count_rows = None;
+        let mut groups = BTreeMap::<usize, ColumnGroup>::new();
+        for (slot, &op) in operations.iter().enumerate() {
+            match op {
+                Aggregate::CountRows => count_rows = Some(slot),
+                Aggregate::Count(col) => groups.entry(col).or_insert_with(|| ColumnGroup::new(col)).count = Some(slot),
+                Aggregate::Sum(col) => groups.entry(col).or_insert_with(|| ColumnGroup::new(col)).sum = Some(slot),
+                Aggregate::Min(col) => groups.entry(col).or_insert_with(|| ColumnGroup::new(col)).min = Some(slot),
+                Aggregate::Max(col) => groups.entry(col).or_insert_with(|| ColumnGroup::new(col)).max = Some(slot),
+            }
+        }
+        Ok(Self { width, filter, operations, output, count_rows, groups: groups.into_values().collect() })
     }
 
     pub fn operation_count(&self) -> usize { self.operations.len() }
+}
+
+// The plan combines all aggregates on the same column into one kernel.
+// Three compile-time flags select one of seven value-fold specializations.
+// COUNT uses independent bitmap popcount and requires no value loads.
+const F_SUM: u8 = 1;
+const F_MIN: u8 = 2;
+const F_MAX: u8 = 4;
+
+struct ColumnGroup {
+    column: usize,
+    count: Option<usize>,
+    sum: Option<usize>,
+    min: Option<usize>,
+    max: Option<usize>,
+}
+
+fn add_count(state: &mut AggregateValue, count: usize) -> Result<(), QueryError> {
+    let AggregateValue::Count(n) = state else { unreachable!("bound count slot") };
+    *n = n.checked_add(count as u128).ok_or(QueryError::Overflow)?;
+    Ok(())
+}
+
+fn integer(state: AggregateValue) -> Option<i128> {
+    match state {
+        AggregateValue::Integer(value) => value,
+        _ => unreachable!("bound integer slot"),
+    }
+}
+
+struct FoldState {
+    sum: Option<i128>,
+    min: Option<i128>,
+    max: Option<i128>,
+}
+
+impl FoldState {
+    #[inline]
+    fn push<const FLAGS: u8>(&mut self, value: i64) -> Result<(), QueryError> {
+        let v = value as i128;
+        if FLAGS & F_SUM != 0 {
+            self.sum = Some(self.sum.unwrap_or(0).checked_add(v).ok_or(QueryError::Overflow)?);
+        }
+        if FLAGS & F_MIN != 0 { self.min = Some(self.min.map_or(v, |old| old.min(v))); }
+        if FLAGS & F_MAX != 0 { self.max = Some(self.max.map_or(v, |old| old.max(v))); }
+        Ok(())
+    }
+}
+
+fn fold_values<const FLAGS: u8>(
+    column: &Column, selection: Selection<'_>, state: &mut FoldState,
+) -> Result<(), QueryError> {
+    // All-valid, all-selected columns use a tight contiguous slice loop.
+    if selection.words.is_none() && column.validity_words().is_none() {
+        for &v in column.values() { state.push::<FLAGS>(v)?; }
+    } else {
+        for row in selection.rows() {
+            if let Some(v) = column.get(row) { state.push::<FLAGS>(v)?; }
+        }
+    }
+    Ok(())
+}
+
+impl ColumnGroup {
+    fn new(column: usize) -> Self {
+        Self { column, count: None, sum: None, min: None, max: None }
+    }
+
+    fn execute(
+        &self, column: &Column, selection: Selection<'_>, out: &mut [AggregateValue],
+    ) -> Result<(), QueryError> {
+        let count = if self.count.is_some() {
+            let count = selection.valid_count(column);
+            if let Some(slot) = self.count { add_count(&mut out[slot], count)?; }
+            Some(count)
+        } else { None };
+
+        let mut flags = (self.sum.is_some() as u8) * F_SUM
+            | (self.min.is_some() as u8) * F_MIN
+            | (self.max.is_some() as u8) * F_MAX;
+        if flags == 0 { return Ok(()); }
+
+        let Some((lo, hi)) = column.range() else { return Ok(()); };
+        let mut state = FoldState {
+            sum: self.sum.and_then(|i| integer(out[i])),
+            min: self.min.and_then(|i| integer(out[i])),
+            max: self.max.and_then(|i| integer(out[i])),
+        };
+
+        // Exact algebraic shortcut: all selected non-NULL values equal v.
+        // SUM = v * count, MIN = MAX = v if and only if count is nonzero.
+        // Repeated same-sign checked additions overflow iff their final sum
+        // does; the block has at most BLOCK_ROWS i64 values, so v*count fits i128.
+        if lo == hi {
+            let n = count.unwrap_or_else(|| selection.valid_count(column));
+            if n == 0 { return Ok(()); }
+            let v = lo as i128;
+            if flags & F_SUM != 0 {
+                let delta = v.checked_mul(n as i128).ok_or(QueryError::Overflow)?;
+                state.sum = Some(state.sum.unwrap_or(0).checked_add(delta).ok_or(QueryError::Overflow)?);
+            }
+            if flags & F_MIN != 0 { state.min = Some(state.min.map_or(v, |old| old.min(v))); }
+            if flags & F_MAX != 0 { state.max = Some(state.max.map_or(v, |old| old.max(v))); }
+            flags = 0;
+        } else if selection.words.is_none() {
+            // With all rows selected, the immutable exact extrema already
+            // are the block MIN/MAX, irrespective of NULL positions.
+            if flags & F_MIN != 0 {
+                let v = lo as i128;
+                state.min = Some(state.min.map_or(v, |old| old.min(v)));
+            }
+            if flags & F_MAX != 0 {
+                let v = hi as i128;
+                state.max = Some(state.max.map_or(v, |old| old.max(v)));
+            }
+            flags &= !(F_MIN | F_MAX);
+        }
+
+        // Dispatch only once per column/block, not once per input row.
+        // Keep checked SUM in input order for nonconstant blocks.
+        match flags {
+            0 => {},
+            1 => fold_values::<1>(column, selection, &mut state)?,
+            2 => fold_values::<2>(column, selection, &mut state)?,
+            3 => fold_values::<3>(column, selection, &mut state)?,
+            4 => fold_values::<4>(column, selection, &mut state)?,
+            5 => fold_values::<5>(column, selection, &mut state)?,
+            6 => fold_values::<6>(column, selection, &mut state)?,
+            7 => fold_values::<7>(column, selection, &mut state)?,
+            _ => unreachable!("bound fold flags"),
+        }
+        if let Some(i) = self.sum { out[i] = AggregateValue::Integer(state.sum); }
+        if let Some(i) = self.min { out[i] = AggregateValue::Integer(state.min); }
+        if let Some(i) = self.max { out[i] = AggregateValue::Integer(state.max); }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
