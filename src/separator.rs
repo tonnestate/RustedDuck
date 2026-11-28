@@ -2,7 +2,7 @@
 //! Select by actual common support and bounded repeated work, certify
 //! the residual graph is acyclic, then evaluate disjoint conditioned
 //! branches using borrowed factors and sparse forest messages.
-use crate::{forest,Error,Factor,Key,Var};
+use crate::{forest,memo::Memo,Error,Factor,Key,Var};
 use std::collections::{BTreeMap,BTreeSet};
 
 const MAX_INCIDENCES:usize=8192;
@@ -41,7 +41,7 @@ struct Candidate {
 /// None means no admitted separator. No approximate count is returned.
 /// The graph certificate is independent of data values; support and
 /// execution scores are used only for choosing an admitted plan.
-pub(crate) fn count(factors:&[Factor<u128>])->Result<Option<u128>,Error> {
+pub(crate) fn count(factors:&[Factor<u128>],memo:&mut Memo)->Result<Option<u128>,Error> {
     if factors.iter().any(|f|f.rows().is_empty()) {return Ok(Some(0));}
     let mut incidences=0usize;
     let mut cells=0usize;
@@ -141,7 +141,19 @@ pub(crate) fn count(factors:&[Factor<u128>])->Result<Option<u128>,Error> {
                 None=>f,
             });
         }
-        let Some(value)=forest::count_refs(&refs)? else {return Ok(None);};
+        // Conditioning may produce the same residual weighted graph
+        // for distinct separator keys. Compute it once, but add its
+        // contribution once per disjoint original branch.
+        let signature=memo.signature(&refs);
+        let hit=signature.as_deref().and_then(|key|memo.lookup(key));
+        let value=match hit {
+            Some(value)=>value,
+            None=>{
+                let Some(value)=forest::count_refs(&refs)? else {return Ok(None);};
+                memo.remember(signature,value);
+                value
+            }
+        };
         total=total.checked_add(value).ok_or(Error::Overflow)?;
     }
     Ok(Some(total))

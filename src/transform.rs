@@ -1,7 +1,7 @@
 //! Composable exact scalar graph transformations. Every successful
 //! transformation becomes the new representation; never enumerate
 //! multiple complete plans. The general factor planner is the fallback.
-use crate::{evaluate_projected,forest,normalize,prism,separator,Error,Factor,Var};
+use crate::{evaluate_projected,forest,memo::Memo,normalize,prism,separator,Error,Factor,Var};
 use std::collections::BTreeMap;
 
 // Shared across all structural components in this execution.
@@ -123,9 +123,12 @@ fn choose_local(factors:&[Factor<u128>],remaining:&mut usize)->Option<Local> {
 /// Structural decomposition never materializes a cross product.
 pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
     let mut budget=Budget::new();
+    let mut memo=Memo::new();
     let mut pending=vec![factors];
     let mut counts=Vec::<u128>::new();
     while let Some(mut local)=pending.pop() {
+        let mut signature=None;
+        let mut attempted=false;
         loop {
             if local.iter().any(|f|f.rows().is_empty()) {return Ok(0);}
             let groups=components(&local);
@@ -136,8 +139,25 @@ pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
                 }
                 break;
             }
+            // Try a component signature at most once, before rewriting.
+            // If it later splits, discard this parent signature; children
+            // use their own keys. Avoid overhead on an isolated component
+            // with no prior memo entries and no pending siblings.
+            if !attempted {
+                attempted=true;
+                if !pending.is_empty() || !memo.is_empty() {
+                    let refs:Vec<_>=local.iter().collect();
+                    signature=memo.signature(&refs);
+                    if let Some(value)=signature.as_deref().and_then(|key|memo.lookup(key)) {
+                        if value==0 {return Ok(0);}
+                        counts.push(value);
+                        break;
+                    }
+                }
+            }
             if let Some(value)=forest::count(&local)? {
                 if value==0 {return Ok(0);}
+                memo.remember(signature.take(),value);
                 counts.push(value);
                 break;
             }
@@ -164,8 +184,9 @@ pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
             }
             if budget.separator_attempts>0 {
                 budget.separator_attempts-=1;
-                if let Some(value)=separator::count(&local)? {
+                if let Some(value)=separator::count(&local,&mut memo)? {
                     if value==0 {return Ok(0);}
+                    memo.remember(signature.take(),value);
                     counts.push(value);
                     break;
                 }
@@ -194,6 +215,7 @@ pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
             // the transformed factors, not the original representation.
             let value=evaluate_projected(local,&[])?.rows().values().next().copied().unwrap_or(0);
             if value==0 {return Ok(0);}
+            memo.remember(signature.take(),value);
             counts.push(value);
             break;
         }
