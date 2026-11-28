@@ -1,13 +1,14 @@
 //! Composable exact scalar graph transformations. Every successful
 //! transformation becomes the new representation; never enumerate
 //! multiple complete plans. The general factor planner is the fallback.
-use crate::{evaluate_projected,forest,normalize,separator,Error,Factor,Var};
+use crate::{evaluate_projected,forest,normalize,prism,separator,Error,Factor,Var};
 use std::collections::BTreeMap;
 
 // Shared across all structural components in this execution.
 // These are work/round guards, not byte budgets or calibrated costs.
 const MAX_REWRITES:usize=8;
 const MAX_NORMALIZATIONS:usize=2;
+const MAX_PRISM_ATTEMPTS:usize=3;
 const MAX_SEPARATOR_ATTEMPTS:usize=3;
 const MAX_LOCAL_PAIR_ROWS:usize=16_384;
 const MAX_LOCAL_WORK:usize=131_072;
@@ -16,11 +17,12 @@ const MAX_LOCAL_INCIDENCES:usize=8192;
 struct Budget {
     rewrites:usize,
     normalizations:usize,
+    prism_attempts:usize,
     separator_attempts:usize,
     work:usize,
 }
 impl Budget {
-    fn new()->Self {Self{rewrites:MAX_REWRITES,normalizations:MAX_NORMALIZATIONS,
+    fn new()->Self {Self{rewrites:MAX_REWRITES,normalizations:MAX_NORMALIZATIONS,prism_attempts:MAX_PRISM_ATTEMPTS,
         separator_attempts:MAX_SEPARATOR_ATTEMPTS,work:MAX_LOCAL_WORK}}
 }
 
@@ -99,8 +101,8 @@ fn choose_local(factors:&[Factor<u128>],remaining:usize)->Option<Local> {
 }
 
 /// One shared budget per logical COUNT execution. A successful local
-/// rewrite decreases the number of distinct variables (private projection,
-/// pair contraction, or normalization), so there is no rewrite cycle.
+/// rewrite decreases the number of distinct variables (functional block
+/// substitution, private projection, pair contraction, or normalization), so there is no rewrite cycle.
 /// Structural decomposition never materializes a cross product.
 pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
     let mut budget=Budget::new();
@@ -121,6 +123,16 @@ pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
                 if value==0 {return Ok(0);}
                 counts.push(value);
                 break;
+            }
+
+            // Prefer a certified functional coordinate reduction before
+            // compound coding can conceal the original selector structure.
+            if budget.prism_attempts>0 && budget.rewrites>0 && budget.work>0 {
+                budget.prism_attempts-=1;
+                if prism::rewrite(&mut local,&mut budget.work) {
+                    budget.rewrites-=1;
+                    continue;
+                }
             }
 
             // Preserve a smaller normalized representation even if it is

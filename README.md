@@ -177,7 +177,7 @@ The repository contains an initial implementation, not just a proposal.
 | Hardware specialization | Monomorphized Rust kernels, const-generic aggregation, optional runtime AVX2 and little-endian AArch64 NEON comparison paths |
 | Grouped aggregation | Exact nullable composite keys, compressed dictionary and uniform-key paths, bounded direct addressing, adaptive selection-based or rowwise aggregation |
 | Physical joins | Bound inner, left, semi and anti equijoins; dense/hash build index, compressed probe reuse, bounded projected output and count-only contraction |
-| Logical count optimizer | Bound inner-equality graphs, transitive key classes, conjunctive filter propagation, exact range contradiction checks, automatic acyclic incidence-graph counting, composable compound-state normalization, bounded separator conditioning, local contraction, dynamic component splitting and support-aware elimination |
+| Logical count optimizer | Bound inner-equality graphs, transitive key classes, conjunctive filter propagation, exact range contradiction checks, automatic acyclic incidence-graph counting, certified prism-inspired functional block substitution, composable compound-state normalization, bounded separator conditioning, local contraction, dynamic component splitting and support-aware elimination |
 | Relational bridge | Restricted exact inner-equijoin bag counts and grouped counts via the factor planner |
 
 These features are implemented at source level, but compilation and independent correctness validation remain outstanding. There are no measured RustedDuck performance results yet. The initial core is intentionally dependency-free. The optional explicit SIMD module is the only current local unsafe-code exception; it remains disabled by default.
@@ -189,6 +189,7 @@ These features are implemented at source level, but compilation and independent 
 | [src/lib.rs](src/lib.rs) | Exact semiring and factor execution |
 | [src/reduce.rs](src/reduce.rs) | Boundary reduction and support propagation |
 | [src/substitution.rs](src/substitution.rs) | Functional and bijective substitutions |
+| [src/prism.rs](src/prism.rs) | Certified multi-coordinate functional block reduction |
 | [src/quotient.rs](src/quotient.rs) | Semantic equivalence and proportional profile contraction |
 | [src/basis.rs](src/basis.rs) | Bounded exact rational basis reduction |
 | [src/planner.rs](src/planner.rs) | Adaptive mathematical strategy selection |

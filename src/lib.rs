@@ -15,6 +15,7 @@ mod forest;
 mod normalize;
 mod separator;
 mod transform;
+mod prism;
 mod reduce;
 mod quotient;
 mod substitution;
