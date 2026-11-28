@@ -2075,3 +2075,73 @@ mod floating_sql_tests{
         assert!(db.execute("SELECT a.f FROM a JOIN b ON a.f=b.f").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod decimal_sql_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    use crate::numeric::{Decimal,DecimalType};
+    fn ty(w:u8,s:u8)->LogicalType{LogicalType::Decimal(DecimalType::new(w,s).unwrap())}
+    fn d(w:u8,s:u8,v:&str)->Value{Value::Decimal(Decimal::parse_exact(DecimalType::new(w,s).unwrap(),v).unwrap())}
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn decimal_catalog_dml_rounding_and_predicates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, a DECIMAL(12,2) DEFAULT 1.235 CHECK(a>=-100), b NUMERIC(38,6))").unwrap();
+        assert_eq!(db.column_types("t"),Some([LogicalType::BigInt,ty(12,2),ty(38,6)].as_slice()));
+        let r=db.execute("INSERT INTO t(id,b) VALUES (1,99999999999999999999999999999999.999999) RETURNING a,b").unwrap();
+        assert_eq!(rows(r),vec![vec![d(12,2,"1.24"),d(38,6,"99999999999999999999999999999999.999999")]]);
+        db.execute("INSERT INTO t VALUES (2,-1.235,-18446744073709.551616),(3,NULL,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT a FROM t WHERE b<0 ORDER BY a").unwrap()),vec![vec![d(12,2,"-1.24")]]);
+        assert_eq!(rows(db.execute("SELECT a FROM t WHERE a BETWEEN -2 AND 2.00 ORDER BY a").unwrap()),vec![vec![d(12,2,"-1.24")],vec![d(12,2,"1.24")]]);
+        assert!(db.execute("UPDATE t SET a=-101.00 WHERE id=1").is_err());
+        assert!(db.execute("SELECT a FROM t WHERE a=0.001").is_err());
+        assert_eq!(rows(db.execute("UPDATE t SET a=.5 WHERE id=1 RETURNING a").unwrap()),vec![vec![d(12,2,"0.50")]]);
+        assert_eq!(rows(db.execute("DELETE FROM t WHERE a=0.5 RETURNING a").unwrap()),vec![vec![d(12,2,"0.50")]]);
+    }
+    #[test]
+    fn decimal_sum_and_grouping_keep_declared_scale(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (a DECIMAL(18,2))").unwrap();
+        db.execute("INSERT INTO t VALUES (0.10),(0.20),(0.20),(NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT SUM(a),MIN(a),MAX(a),COUNT(a) FROM t").unwrap()),
+            vec![vec![d(38,2,"0.50"),d(18,2,"0.10"),d(18,2,"0.20"),Value::Count(3)]]);
+        assert_eq!(rows(db.execute("SELECT a,COUNT(*) FROM t GROUP BY a ORDER BY a").unwrap()),
+            vec![vec![d(18,2,"0.10"),Value::Count(1)],vec![d(18,2,"0.20"),Value::Count(2)],vec![Value::Null,Value::Count(1)]]);
+        assert_eq!(rows(db.execute("SELECT SUM(a) FROM t WHERE a IS NULL").unwrap()),vec![vec![Value::Null]]);
+        db.execute("CREATE TABLE s AS SELECT SUM(a) AS total FROM t").unwrap();
+        assert_eq!(db.column_types("s"),Some([ty(38,2)].as_slice()));
+        assert_eq!(rows(db.execute("SELECT total FROM s").unwrap()),vec![vec![d(38,2,"0.50")]]);
+    }
+    #[test]
+    fn decimal_union_rescales_exactly_before_equality(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (v DECIMAL(10,2))").unwrap();
+        db.execute("CREATE TABLE b (v DECIMAL(12,4))").unwrap();
+        db.execute("INSERT INTO a VALUES (1.20),(-3.45),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1.2000),(1.2345),(NULL)").unwrap();
+        db.execute("CREATE TABLE c AS SELECT v FROM a UNION SELECT v FROM b").unwrap();
+        assert_eq!(db.column_types("c"),Some([ty(12,4)].as_slice()));
+        assert_eq!(rows(db.execute("SELECT v FROM c ORDER BY v").unwrap()),vec![
+            vec![d(12,4,"-3.4500")],vec![d(12,4,"1.2000")],vec![d(12,4,"1.2345")],vec![Value::Null]]);
+    }
+    #[test]
+    fn decimal_bounds_and_unsupported_paths_fail_closed(){
+        let mut db=Database::default();
+        for spec in ["DECIMAL(0,0)","DECIMAL(39,0)","DECIMAL(4,5)"]{
+            assert!(db.execute(&format!("CREATE TABLE bad(v {spec})")).is_err());
+        }
+        db.execute("CREATE TABLE t (v DECIMAL(4,2))").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (99.995)").is_err());
+        db.execute("CREATE TABLE w (v DECIMAL(38,0))").unwrap();
+        db.execute("INSERT INTO w VALUES (99999999999999999999999999999999999999),(1)").unwrap();
+        assert!(db.execute("SELECT SUM(v) FROM w").is_err());
+        assert!(db.execute("SELECT v+1 FROM t").is_err());
+        assert!(db.execute("SELECT CAST(v AS BIGINT) FROM t").is_err());
+        assert!(db.execute("SELECT COUNT(DISTINCT v) FROM t").is_err());
+        assert!(db.execute("SELECT a.v FROM t AS a JOIN t AS b ON a.v=b.v").is_err());
+        assert!(db.execute("ALTER TABLE t ALTER COLUMN v TYPE BIGINT").is_err());
+    }
+}
