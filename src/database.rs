@@ -596,6 +596,15 @@ impl Database{
     // Derive types from bound source columns/expressions, not sampled
     // values. Empty and all-NULL sources retain their logical domains.
     fn ctas_types(&self,s:&Select)->Result<Vec<LogicalType>,DatabaseError>{
+        if set_ops::has_named(s){return self.named_set_types(s);}
+        let mut types=self.ctas_core_types(s)?;
+        for (_,rhs) in &s.set_ops{
+            types=set_ops::common_schema(&types,&self.ctas_types(rhs)?)?;
+        }
+        if wide::width(&types)>256{return Err(error("CTAS physical schema width limit"));}
+        Ok(types)
+    }
+    fn ctas_core_types(&self,s:&Select)->Result<Vec<LogicalType>,DatabaseError>{
         let mut entries=Vec::new();let mut aliases=BTreeSet::new();
         for r in &s.relations{
             if !aliases.insert(&r.alias){return Err(error("duplicate relation alias"));}
@@ -637,9 +646,6 @@ impl Database{
                 _=>return Err(error("CTAS source output type is not supported")),
             };
             types.push(t);
-        }
-        for (_,rhs) in &s.set_ops{
-            types=set_ops::common_schema(&types,&self.ctas_types(rhs)?)?;
         }
         if types.is_empty()||wide::width(&types)>256{return Err(error("CTAS physical schema width limit"));}
         Ok(types)
