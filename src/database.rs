@@ -306,14 +306,6 @@ fn validate_check_block(programs:&[crate::predicate::FilterProgram],block:&mut P
     }
     Ok(())
 }
-fn validate_check_table(table:&Table,programs:&[crate::predicate::FilterProgram])->Result<(),DatabaseError>{
-    if programs.is_empty(){return Ok(());}
-    for id in 0..table.block_count(){
-        let mut block=table.block_at(id)?;
-        validate_check_block(programs,&mut block)?;
-    }
-    Ok(())
-}
 fn bind_insert_targets(entry:&Entry,columns:Option<&[String]>)->Result<Vec<usize>,DatabaseError>{
     let Some(columns)=columns else{return Ok((0..entry.names.len()).collect());};
     let mut seen=BTreeSet::new();
