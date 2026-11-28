@@ -197,7 +197,7 @@ impl Database{
                         return Err(error("SUM not supported for this type"));
                     }
                     let is_distinct=s.distinct_args[i];
-                    let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({}{})",
                         if is_distinct{"DISTINCT "}else{""},n.as_ref().map_or("*",|n|n.column.as_str()))));
                     if is_distinct&&matches!(kind,Agg::Count|Agg::Sum){
