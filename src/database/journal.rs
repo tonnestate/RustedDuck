@@ -532,6 +532,33 @@ mod tests {
         assert!(db.execute("SELECT COUNT(*) FROM t").is_ok());
     }
     #[test]
+    fn persistent_index_prunes_disjoint_affine_and_null_predicates() {
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        let values=(0..32).map(|i|format!("({})",2*i)).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let table=&db.db.catalog["t"].table;
+        let s=table.disk_blocks().unwrap().summary(0).unwrap();
+        assert_eq!(s[0].stride,Some(2));
+        for sql in ["SELECT COUNT(*) FROM t WHERE x = 5",
+            "SELECT COUNT(*) FROM t WHERE NOT (x >= 0)",
+            "SELECT COUNT(*) FROM t WHERE x = NULL OR x IS NULL"] {
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(0)]]),
+                _=>panic!("expected rows"),
+            }
+        }
+        assert!(matches!(db.execute("DELETE FROM t WHERE x = 5").unwrap(),ResultSet::Affected(0)));
+        assert_eq!(db.db.catalog["t"].table.disk_count(),1);
+        assert!(matches!(db.execute("UPDATE t SET x = 9 WHERE x = 4").unwrap(),ResultSet::Affected(1)));
+        assert_eq!(count(&mut db),32);
+        db.checkpoint().unwrap();db.compact().unwrap();
+        assert_eq!(count(&mut db),32);
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

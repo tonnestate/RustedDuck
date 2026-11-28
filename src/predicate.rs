@@ -772,6 +772,58 @@ enum Instruction {
     Not(usize),
 }
 
+/// Exact block statistics. The affine stride is present only for a
+/// certified all-valid arithmetic sequence, and is always nonzero.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct ColumnSummary {
+    pub range:Option<(i64,i64)>,
+    pub has_null:bool,
+    pub stride:Option<u64>,
+}
+impl ColumnSummary {
+    pub(crate) fn from_column(c:&Column)->Self {
+        Self{range:c.range(),has_null:c.validity_words().is_some(),
+            stride:c.affine_parameters().map(|(_,step)|step.unsigned_abs()).filter(|&s|s!=0)}
+    }
+    fn possibilities(self,atom:Atom)->u8 {
+        const T:u8=1;const F:u8=2;const U:u8=4;
+        if matches!(atom,Atom::IsNull{..}){
+            return (if self.has_null{T}else{0}) | (if self.range.is_some(){F}else{0});
+        }
+        let Atom::Compare{op,value:Some(v),..}=atom else{return U;};
+        let unknown=if self.has_null{U}else{0};
+        let Some((lo,hi))=self.range else{return U;};
+        let member=v>=lo && v<=hi && self.stride.map_or(true,|s|
+            (v as i128-lo as i128).rem_euclid(s as i128)==0);
+        let (yes,no)=match op {
+            Compare::Eq=>(member,lo!=hi||lo!=v),
+            Compare::Ne=>(lo!=hi||lo!=v,member),
+            Compare::Lt=>(lo<v,hi>=v),
+            Compare::Le=>(lo<=v,hi>v),
+            Compare::Gt=>(hi>v,lo<=v),
+            Compare::Ge=>(hi>=v,lo<v),
+        };
+        unknown | if yes{T}else{0} | if no{F}else{0}
+    }
+}
+/// Lift strong Kleene AND/OR to sets of possible row truth values.
+/// Ignoring correlations can add possibilities, never remove them.
+fn possible_binary(a:u8,b:u8,and:bool)->u8 {
+    let mut out=0;
+    for x in [1u8,2,4] {
+        if a&x==0{continue;}
+        for y in [1u8,2,4] {
+            if b&y==0{continue;}
+            out|=if and {
+                if x==2||y==2{2}else if x==1&&y==1{1}else{4}
+            }else{
+                if x==1||y==1{1}else if x==2&&y==2{2}else{4}
+            };
+        }
+    }
+    out
+}
+
 pub struct FilterProgram {
     width: usize,
     instructions: Vec<Instruction>,
@@ -877,6 +929,25 @@ impl FilterProgram {
             });
         }
         Ok(Self { width, instructions:compact, root:map[root] })
+    }
+
+    /// A false result certifies that no row can satisfy WHERE.
+    /// Missing metadata and unknown correlations remain conservative.
+    pub(crate) fn may_match(&self,columns:&[ColumnSummary],scratch:&mut Vec<u8>)->bool {
+        if columns.len()!=self.width{return true;}
+        scratch.clear();
+        for &inst in &self.instructions {
+            let value=match inst {
+                Instruction::Atom(atom)=>columns[atom.column()].possibilities(atom),
+                Instruction::And(a,b)=>possible_binary(scratch[a],scratch[b],true),
+                Instruction::Or(a,b)=>possible_binary(scratch[a],scratch[b],false),
+                Instruction::Not(a)=>{
+                    let x=scratch[a];((x&1)<<1)|((x&2)>>1)|(x&4)
+                }
+            };
+            scratch.push(value);
+        }
+        scratch[self.root]&1!=0
     }
 
     pub fn instruction_count(&self) -> usize { self.instructions.len() }

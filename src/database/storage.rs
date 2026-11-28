@@ -2,7 +2,7 @@
 //! Snapshot payloads are independent of journal records. V2 stores a
 //! database identity and the last incorporated journal sequence.
 use super::{cache_limit,Database,DatabaseError,Entry,Limits};
-use crate::predicate::{Column,PredicateBlock};
+use crate::predicate::{Column,ColumnSummary,PredicateBlock};
 use crate::query::{QueryError,Table,BLOCK_ROWS};
 use std::collections::{BTreeMap,BTreeSet};
 use std::fs::{self,File,OpenOptions};
@@ -15,6 +15,7 @@ const MAGIC:&[u8;8]=b"RDUCK001";
 const JOURNALED_MAGIC:&[u8;8]=b"RDUCK002";
 const PAGED_MAGIC:&[u8;8]=b"RDUCK003";
 const GENERATION_MAGIC:&[u8;8]=b"RDUCK004";
+const INDEXED_MAGIC:&[u8;8]=b"RDUCK005";
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -195,8 +196,17 @@ fn charge_cells(remaining:&mut usize,rows:usize,width:usize)->io::Result<()>{
     *remaining=remaining.checked_sub(n).ok_or_else(||invalid("snapshot logical cell limit"))?;
     Ok(())
 }
-#[derive(Clone,Copy)]
-struct Page {offset:u64,length:u64,hash_before:u64,hash_after:u64,rows:usize}
+#[derive(Clone)]
+struct Page {offset:u64,length:u64,hash_before:u64,hash_after:u64,rows:usize,
+    summary:Option<Arc<[ColumnSummary]>>,
+}
+// Avoid per-column metadata amplification for very small row groups.
+fn summarize(block:&PredicateBlock)->Option<Arc<[ColumnSummary]>> {
+    if block.row_count()<16{return None;}
+    Some((0..block.column_count()).map(|i|
+        ColumnSummary::from_column(block.column(i).expect("bound column")))
+        .collect::<Vec<_>>().into())
+}
 struct Directory {
     file:Arc<Mutex<File>>,pages:Vec<Page>,ranges:Vec<Option<(i64,i64)>>,rows:usize,
     store:Option<([u8;16],u8)>,
@@ -217,11 +227,14 @@ impl DiskBlocks {
         }
         let mut pages=Vec::with_capacity(ids.len());let mut rows=0usize;
         for &id in ids {
-            let page=*self.0.pages.get(id).ok_or(QueryError::InvalidBindings)?;
+            let page=self.0.pages.get(id).ok_or(QueryError::InvalidBindings)?.clone();
             rows=rows.checked_add(page.rows).ok_or(QueryError::Overflow)?;
             pages.push(page);
         }
         Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store})))
+    }
+    pub(crate) fn summary(&self,id:usize)->Option<&[ColumnSummary]> {
+        self.0.pages.get(id)?.summary.as_deref()
     }
     pub(crate) fn rows(&self)->usize {self.0.rows}
     pub(crate) fn range(&self,col:usize)->Option<(i64,i64)> {
@@ -241,6 +254,11 @@ impl DiskBlocks {
         for _ in &self.0.ranges{columns.push(read_column(&mut d,n)?);}
         if d.remaining!=0 || d.hash!=page.hash_after {
             return Err(invalid("snapshot page checksum mismatch").into());
+        }
+        if let Some(summary)=&page.summary{
+            if columns.iter().map(ColumnSummary::from_column).ne(summary.iter().copied()){
+                return Err(invalid("page index metadata mismatch").into());
+            }
         }
         Ok(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?)
     }
@@ -316,7 +334,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
                     *range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
                 }
             }
-            pages.push(Page{offset,length:before-d.remaining,hash_before,hash_after:d.hash,rows:n});
+            pages.push(Page{offset,length:before-d.remaining,hash_before,hash_after:d.hash,rows:n,summary:None});
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
@@ -357,7 +375,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }

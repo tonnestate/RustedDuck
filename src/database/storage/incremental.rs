@@ -43,13 +43,13 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC{
+    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC{
         return Err(invalid("not a page manifest").into());
     }
     let mut id=[0;16];d.get(&mut id)?;
     let meta=SnapshotMeta{id,sequence:d.u64()?};
     let committed=d.u64()?;
-    let slot=if &magic==GENERATION_MAGIC {d.u8()?}else{0};
+    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC {d.u8()?}else{0};
     if slot>1{return Err(invalid("invalid page store slot").into());}
     let mut store=File::open(page_path(path,slot))?;
     let length=validate_store(&mut store,id)?;
@@ -98,7 +98,8 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
                 return Err(invalid("invalid page extent").into());
             }
             observed+=n;extents.push((offset,end));
-            pages.push(Page{offset,length,hash_before:OFFSET,hash_after,rows:n});
+            let summary=if &magic==INDEXED_MAGIC{read_summary(&mut d,width,n)?}else{None};
+            pages.push(Page{offset,length,hash_before:OFFSET,hash_after,rows:n,summary});
         }
         if observed!=rows{return Err(invalid("manifest row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
@@ -112,6 +113,51 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
         return Err(invalid("overlapping live page extents").into());
     }
     Ok((Database{catalog,limits,transaction:None},meta,committed,slot))
+}
+
+fn read_summary<R:Read>(d:&mut Decoder<R>,width:usize,rows:usize)
+    ->io::Result<Option<Arc<[ColumnSummary]>>>
+{
+    match d.u8()? {
+        0=>Ok(None),
+        1 if rows>=16=>{
+            let mut out=Vec::with_capacity(width);
+            for _ in 0..width {
+                let tag=d.u8()?;
+                let summary=match tag {
+                    0=>ColumnSummary{range:None,has_null:true,stride:None},
+                    1..=3=>{
+                        let lo=d.i64()?;let hi=d.i64()?;
+                        if lo>hi{return Err(invalid("invalid page index interval"));}
+                        let stride=if tag==3{
+                            let s=d.u64()?;
+                            if s==0 || lo as i128+(s as i128)*(rows as i128-1)!=hi as i128 {
+                                return Err(invalid("invalid affine page index"));
+                            }
+                            Some(s)
+                        }else{None};
+                        ColumnSummary{range:Some((lo,hi)),has_null:tag==2,stride}
+                    }
+                    _=>return Err(invalid("invalid page index tag")),
+                };
+                out.push(summary);
+            }
+            Ok(Some(out.into()))
+        }
+        _=>Err(invalid("invalid page summary flag")),
+    }
+}
+fn write_summary<W:Write>(e:&mut Encoder<W>,summary:Option<&[ColumnSummary]>)->io::Result<()>{
+    let Some(summary)=summary else{return e.u8(0);};
+    e.u8(1)?;
+    for s in summary {
+        if let Some((lo,hi))=s.range{
+            e.u8(if s.stride.is_some(){3}else if s.has_null{2}else{1})?;
+            e.i64(lo)?;e.i64(hi)?;
+            if let Some(stride)=s.stride{e.u64(stride)?;}
+        }else{e.u8(0)?;}
+    }
+    Ok(())
 }
 
 fn append_page(file:&mut impl Write,end:&mut u64,block:&PredicateBlock,width:usize)
@@ -134,7 +180,7 @@ fn append_page(file:&mut impl Write,end:&mut u64,block:&PredicateBlock,width:usi
     let next=end.checked_add(length).ok_or_else(||invalid("page extent overflow"))?;
     if next>MAX_STORE{return Err(invalid("page store full; compaction required").into());}
     file.write_all(&bytes)?;
-    let page=Page{offset:*end,length,hash_before:OFFSET,hash_after:digest,rows:n};
+    let page=Page{offset:*end,length,hash_before:OFFSET,hash_after:digest,rows:n,summary:summarize(block)};
     *end=next;Ok(page)
 }
 
@@ -154,7 +200,7 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     // Resolve any previously visible but uncertain manifest rename
     // before modifying a file which an older manifest could reference.
     sync_parent(path)?;
-    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC {
+    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
@@ -190,11 +236,11 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
         let mut pages=Vec::new();
         if let Some(base)=entry.table.disk_blocks() {
             if base.0.store==Some((meta.id,slot)) {
-                for &page in &base.0.pages {
+                for page in &base.0.pages {
                     if page.hash_before!=OFFSET || page.offset<HEADER ||
                         page.offset.checked_add(page.length).map_or(true,|n|n>committed)
                     {return Err(invalid("stale page reference").into());}
-                    pages.push(page);
+                    pages.push(page.clone());
                 }
             }
         }
@@ -219,7 +265,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
 {
     atomic_write(path,|file|{
         let mut e=Encoder::new(BufWriter::new(file));
-        e.put(GENERATION_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
+        e.put(INDEXED_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
         e.count(tables.len())?;
         for t in tables {
             e.name(t.name)?;e.count(t.entry.names.len())?;
@@ -233,6 +279,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
             e.count(t.pages.len())?;
             for page in &t.pages {
                 e.u64(page.offset)?;e.u64(page.length)?;e.u64(page.hash_after)?;e.count(page.rows)?;
+                write_summary(&mut e,page.summary.as_deref())?;
             }
         }
         e.finish()?;Ok(())
@@ -277,7 +324,7 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut current=File::open(path)?;
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
-    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC {
+    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("compaction identity or sequence mismatch").into());
@@ -305,10 +352,16 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
             let mut pages=Vec::new();
             if let Some(source)=entry.table.disk_blocks(){
                 if active.is_some_and(|slot|source.0.store==Some((meta.id,slot))) {
-                    for &page in &source.0.pages {
+                    for (i,page) in source.0.pages.iter().enumerate() {
                         if page.offset<HEADER ||
                             page.offset.checked_add(page.length).map_or(true,|n|n>committed)
                         {return Err(invalid("stale compaction source").into());}
+                        let mut page=page.clone();
+                        // Upgrade legacy metadata only during explicit
+                        // compaction, not every ordinary checkpoint.
+                        if page.summary.is_none() && page.rows>=16{
+                            page.summary=summarize(&source.read(i)?);
+                        }
                         pages.push(copy_page(source,page,&mut dest,&mut end)?);
                     }
                 }

@@ -72,7 +72,20 @@ impl Database {
         let mut resident=Vec::new();
         let mut affected=0usize;
         let mut changed=false;
+        let mut scratch=Vec::new();
         for id in 0..entry.table.block_count() {
+            if let (Some(p),Some(summary))=(program.as_ref(),
+                entry.table.disk_blocks().and_then(|b|b.summary(id))){
+                if !p.may_match(summary,&mut scratch){
+                    kept.push(id);
+                    for (dst,s) in ranges.iter_mut().zip(summary){
+                        if let Some((lo,hi))=s.range{
+                            *dst=Some(dst.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
+                        }
+                    }
+                    continue;
+                }
+            }
             // Do not mutate source blocks or caches during staging.
             let mut block=clone_block(&entry.table.block_at(id)?)?;
             let n=block.row_count();

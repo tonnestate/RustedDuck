@@ -163,7 +163,11 @@ impl Table {
         }
         let disk_count=self.disk_count();
         if let Some(disk)=&self.disk {
+            let mut scratch=Vec::new();
             for id in 0..disk_count {
+                if let (Some(p),Some(summary))=(program,disk.summary(id)){
+                    if !p.may_match(summary,&mut scratch){continue;}
+                }
                 let mut block=disk.load(id)?;
                 visit_one(id,&mut block,program,&mut sink)?;
             }
