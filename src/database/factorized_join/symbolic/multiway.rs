@@ -451,11 +451,25 @@ impl Semiring for SignedWeight{
         self.0.checked_mul(rhs.0).map(Self).ok_or(crate::Error::Overflow)
     }
 }
+// The natural validity channel must not admit negative coordinates.
+// The signed SUM channel permits them, but neither conversion rounds.
+trait GraphWeight:Semiring{
+    fn to_integer(&self)->Option<i128>;
+    fn from_integer(value:i128)->Option<Self>;
+}
+impl GraphWeight for u128{
+    fn to_integer(&self)->Option<i128>{i128::try_from(*self).ok()}
+    fn from_integer(value:i128)->Option<Self>{u128::try_from(value).ok()}
+}
+impl GraphWeight for SignedWeight{
+    fn to_integer(&self)->Option<i128>{Some(self.0)}
+    fn from_integer(value:i128)->Option<Self>{Some(Self(value))}
+}
 const MAX_GRAPH_WORK:usize=8_388_608;
 fn graph_charge(work:&mut usize,cost:usize)->Result<(),QueryError>{
     *work=work.checked_sub(cost).ok_or(QueryError::InputFactorLimit)?;Ok(())
 }
-fn graph_contract<S:Semiring>(inputs:&[GraphInput<'_>],limit:usize,work:&mut usize,
+fn graph_contract<S:GraphWeight>(inputs:&[GraphInput<'_>],limit:usize,work:&mut usize,
     mut weight:impl FnMut(usize,&Profile)->Result<S,QueryError>)->Result<S,QueryError>
 {
     let mut factors=Vec::with_capacity(inputs.len());
@@ -465,10 +479,18 @@ fn graph_contract<S:Semiring>(inputs:&[GraphInput<'_>],limit:usize,work:&mut usi
             .collect::<Result<Vec<_>,QueryError>>()?;
         factors.push(Factor::new(input.scope.clone(),rows)?);
     }
-    // Linear sparse messages for certified acyclic incidence graphs,
-    // including signed observations. Cycles use the existing general
-    // factor planner only within a conservative Cartesian support cap.
+    // Keep the acyclic fast path. For a cyclic graph, try a certified
+    // reduced rank coordinate and then ordinary feedback conditioning
+    // before applying the conservative Cartesian fallback cap.
     if let Some(v)=crate::forest::count_generic(&factors)?{return Ok(v);}
+    if let Some(v)=crate::separator::count_ranked(&factors,work,S::to_integer,S::from_integer)?{
+        return Ok(v);
+    }
+    match crate::separator::count_weighted(&factors,None,work){
+        Ok(Some(v))=>return Ok(v),
+        Ok(None)|Err(crate::Error::Overflow)=>{},
+        Err(e)=>return Err(e.into()),
+    }
     let bound=factors.iter().try_fold(1usize,|n,f|n.checked_mul(f.rows().len()))
         .ok_or(QueryError::InputFactorLimit)?;
     if bound>limit{return Err(QueryError::InputFactorLimit);}
@@ -843,6 +865,22 @@ mod tests{
         let q="SELECT SUM(a.x*b.x*c.x), COUNT(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.k=b.k AND a.k=b.j JOIN c ON b.j=c.j";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Integer(200),Value::Count(3),Value::Count(3)]]);
+    }
+    #[test]
+    fn cyclic_sql_graph_contracts_above_cartesian_support_cap(){
+        let mut limits=Limits::default();limits.max_factor_rows=192;
+        let mut db=Database::new(limits);
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t} (k BIGINT,j BIGINT,x BIGINT)")).unwrap();
+            let rows=(0..8).flat_map(|k|(0..8).map(move|j|format!("({k},{j},2)")))
+                .collect::<Vec<_>>().join(",");
+            db.execute(&format!("INSERT INTO {t} VALUES {rows}")).unwrap();
+        }
+        let q="SELECT SUM(a.x*b.x*c.x), COUNT(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.j=b.k JOIN c ON b.j=c.k AND c.j=a.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        // 64 profiles per input, Cartesian profile bound 64^3, actual
+        // cycle support 8^3, all three local matrices have rank one.
+        assert_eq!(rows,vec![vec![Value::Integer(4096),Value::Count(512),Value::Count(512)]]);
     }
     #[test]
     fn graph_class_enforces_multiple_local_coordinates(){
