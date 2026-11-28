@@ -613,6 +613,39 @@ mod tests{
     }
 
     #[test]
+    fn intermediate_reduction_precedes_parent_mixed_square(){
+        let mut dag=Dag::default();
+        let one=dag.node(Node::Literal(1)).unwrap();
+        let zero=dag.node(Node::Literal(0)).unwrap();
+        let x=dag.node(Node::Column(0,0)).unwrap();
+        let w=dag.node(Node::Column(0,1)).unwrap();
+        let plus=dag.node(Node::Binary(Arithmetic::Add,x,w)).unwrap();
+        let minus=dag.node(Node::Binary(Arithmetic::Subtract,x,w)).unwrap();
+        let y=dag.node(Node::Column(1,0)).unwrap();
+        let same=dag.node(Node::Binary(Arithmetic::Add,y,zero)).unwrap();
+        let a=dag.node(Node::Binary(Arithmetic::Multiply,plus,y)).unwrap();
+        let b=dag.node(Node::Binary(Arithmetic::Multiply,minus,same)).unwrap();
+        let sum=dag.node(Node::Binary(Arithmetic::Add,a,b)).unwrap();
+        let square=dag.node(Node::Binary(Arithmetic::Multiply,sum,sum)).unwrap();
+        let mut baseline=MultiDag{dag:dag.clone(),axes:3,memo:BTreeMap::new(),work:0};
+        baseline.separate(square,one).unwrap();
+        let mut optimized=MultiDag{dag,axes:3,memo:BTreeMap::new(),work:0};
+        let mut reduction=InterfaceReduction{remaining:64,applied:false};
+        let terms=optimized.separate_with_reduction(square,one,&mut reduction).unwrap();
+        assert!(reduction.applied);
+        assert_eq!(optimized.memo[&sum].len(),1);
+        assert_eq!(terms.len(),1);
+        assert_eq!(baseline.work,5);
+        assert_eq!(optimized.work,3);
+        for x in -2i128..=2{for w in -2i128..=2{for y in -2i128..=2{
+            let input=[x,w];let other=[y,0];
+            let actual:i128=terms.iter().map(|(p,&c)|p.iter().fold(c,|v,&id|
+                v*evaluate(&optimized.dag,id,&input,&other))).sum();
+            assert_eq!(actual,evaluate(&optimized.dag,square,&input,&other));
+        }}}
+    }
+
+    #[test]
     fn interface_attempt_budget_is_shared_and_exhaustible(){
         let mut dag=Dag::default();
         let one=dag.node(Node::Literal(1)).unwrap();
