@@ -313,7 +313,20 @@ impl DiskBlocks {
 }
 fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<LogicalType>>{
     if !typed{return Ok(vec![LogicalType::BigInt;width]);}
-    (0..width).map(|_|LogicalType::from_tag(d.u8()?).ok_or_else(||invalid("invalid logical type tag"))).collect()
+    (0..width).map(|_|{
+        let tag=d.u8()?;
+        if tag==14{
+            let width=d.u8()?;let scale=d.u8()?;
+            return crate::numeric::DecimalType::new(width,scale).map(LogicalType::Decimal)
+                .map_err(|_|invalid("invalid DECIMAL type parameters"));
+        }
+        LogicalType::from_tag(tag).ok_or_else(||invalid("invalid logical type tag"))
+    }).collect()
+}
+fn write_type<W:Write>(e:&mut Encoder<W>,ty:LogicalType)->io::Result<()>{
+    e.u8(ty.tag())?;
+    if let LogicalType::Decimal(d)=ty{e.u8(d.width())?;e.u8(d.scale())?;}
+    Ok(())
 }
 fn write_dictionary<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
     if entry.types.contains(&LogicalType::Varchar){
@@ -352,6 +365,11 @@ fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Opti
     for t in types{
         if t.is_wide(){
             if defaults[start].is_some()!=defaults[start+1].is_some(){return Err(invalid("wide default NULL mismatch"));}
+            if let LogicalType::Decimal(d)=*t{
+                if defaults[start].is_some_and(|h|crate::numeric::decode_decimal(d,h,defaults[start+1]).is_none()){
+                    return Err(invalid("DECIMAL default outside precision"));
+                }
+            }
             start+=2;
         }else{start+=1;}
     }
@@ -468,7 +486,7 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
         charge_cells(&mut remaining,entry.rows,entry.table.column_count())?;
         e.name(name)?;e.count(entry.names.len())?;
         for c in &entry.names{e.name(c)?;}
-        if typed{for t in &entry.types{e.u8(*t as u8)?;}}
+        if typed{for &t in &entry.types{write_type(&mut e,t)?;}}
         write_dictionary(&mut e,entry)?;
         if defaults{write_defaults(&mut e,entry)?;}
         if constraints{write_not_null(&mut e,entry)?;}
