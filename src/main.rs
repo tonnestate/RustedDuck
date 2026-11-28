@@ -1,5 +1,5 @@
 //! Minimal line-oriented SQL shell; one complete statement per line.
-use rustedduck::database::{Database,DatabaseError,Limits,ResultSet,Value};
+use rustedduck::database::{Database,DurableDatabase,Limits,ResultSet,Value};
 use std::path::PathBuf;
 use std::io::{self,BufRead,Write};
 
@@ -7,14 +7,12 @@ fn main()->io::Result<()>{
     let mut args=std::env::args_os().skip(1);
     let path=args.next().map(PathBuf::from);
     if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck [database-file]"));}
-    let mut db=match &path{
-        Some(p)=>match Database::open(p,Limits::default()){
-            Ok(db)=>db,
-            Err(DatabaseError::Io(e)) if e.kind()==io::ErrorKind::NotFound=>Database::default(),
-            Err(e)=>return Err(io::Error::other(format!("{e:?}"))),
-        },
-        None=>Database::default(),
+    let mut durable=match &path{
+        Some(p)=>Some(DurableDatabase::open(p,Limits::default())
+            .map_err(|e|io::Error::other(format!("{e:?}")))?),
+        None=>None,
     };
+    let mut db=Database::default();
     let mut dirty=false;
     let stdin=io::stdin();let mut stdout=io::stdout().lock();
     for line in stdin.lock().lines(){
@@ -22,8 +20,8 @@ fn main()->io::Result<()>{
         if text.is_empty(){continue;}
         if text==".quit"||text==".exit"{break;}
         if text==".checkpoint"{
-            match &path{
-                Some(p)=>match db.checkpoint(p){
+            match durable.as_mut(){
+                Some(db)=>match db.checkpoint(){
                     Ok(())=>{dirty=false;writeln!(stdout,"OK checkpoint")?;}
                     Err(e)=>writeln!(stdout,"ERROR {e:?}")?,
                 },
@@ -31,7 +29,10 @@ fn main()->io::Result<()>{
             }
             stdout.flush()?;continue;
         }
-        match db.execute(text){
+        let result=match durable.as_mut(){
+            Some(db)=>db.execute(text),None=>db.execute(text),
+        };
+        match result{
             Ok(ResultSet::Affected(n))=>{dirty=true;writeln!(stdout,"OK {n}")?;}
             Ok(ResultSet::Rows{columns,rows})=>{
                 writeln!(stdout,"{}",columns.join("\t"))?;
@@ -47,7 +48,7 @@ fn main()->io::Result<()>{
         stdout.flush()?;
     }
     if dirty{
-        if let Some(p)=&path{db.checkpoint(p).map_err(|e|io::Error::other(format!("checkpoint failed: {e:?}")))?;}
+        if let Some(db)=durable.as_mut(){db.checkpoint().map_err(|e|io::Error::other(format!("checkpoint failed: {e:?}")))?;}
     }
     Ok(())
 }

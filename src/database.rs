@@ -7,6 +7,8 @@ use crate::sql::{self,Agg,Condition,Item,Name,Select,Statement};
 use std::collections::{BTreeMap,BTreeSet};
 
 mod storage;
+mod journal;
+pub use journal::DurableDatabase;
 
 #[derive(Debug)]
 pub enum DatabaseError {Sql(String),Query(QueryError),Io(std::io::Error)}
@@ -42,7 +44,10 @@ impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
 impl Database{
     pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),limits}}
     pub fn execute(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
-        match sql::parse(statement).map_err(DatabaseError::Sql)? {
+        self.execute_statement(sql::parse(statement).map_err(DatabaseError::Sql)?)
+    }
+    fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
+        match statement {
             Statement::Create(name,columns)=>{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{

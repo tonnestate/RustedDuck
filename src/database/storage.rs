@@ -1,5 +1,6 @@
 //! Versioned native columnar snapshots for the embedded SQL catalog.
-//! No WAL, multiwriter coordination, or DuckDB file-format compatibility.
+//! Snapshot payloads are independent of journal records. V2 stores a
+//! database identity and the last incorporated journal sequence.
 use super::{cache_limit,Database,DatabaseError,Entry,Limits};
 use crate::predicate::{Column,PredicateBlock};
 use crate::query::{QueryError,Table,BLOCK_ROWS};
@@ -10,15 +11,18 @@ use std::path::{Path,PathBuf};
 use std::sync::atomic::{AtomicU64,Ordering};
 
 const MAGIC:&[u8;8]=b"RDUCK001";
+const JOURNALED_MAGIC:&[u8;8]=b"RDUCK002";
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct SnapshotMeta {pub id:[u8;16],pub sequence:u64}
 const MAX_BYTES:u64=256*1024*1024;
 const MAX_CELLS:usize=16*1024*1024;
 const MAX_NAME:usize=1_048_576;
-const OFFSET:u64=0xcbf29ce484222325;
+pub(super) const OFFSET:u64=0xcbf29ce484222325;
 const PRIME:u64=0x100000001b3;
 static TEMP_ID:AtomicU64=AtomicU64::new(0);
 
-fn invalid(message:&str)->io::Error {io::Error::new(io::ErrorKind::InvalidData,message)}
-fn hash(mut h:u64,bytes:&[u8])->u64 {
+pub(super) fn invalid(message:&str)->io::Error {io::Error::new(io::ErrorKind::InvalidData,message)}
+pub(super) fn hash(mut h:u64,bytes:&[u8])->u64 {
     for &b in bytes {h=(h^u64::from(b)).wrapping_mul(PRIME);}
     h
 }
@@ -186,8 +190,12 @@ fn charge_cells(remaining:&mut usize,rows:usize,width:usize)->io::Result<()>{
     *remaining=remaining.checked_sub(n).ok_or_else(||invalid("snapshot logical cell limit"))?;
     Ok(())
 }
-fn encode<W:Write>(db:&Database,output:W)->io::Result<()>{
-    let mut e=Encoder::new(output);e.put(MAGIC)?;e.count(db.catalog.len())?;
+fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->io::Result<()>{
+    let mut e=Encoder::new(output);
+    if let Some(meta)=meta {
+        e.put(JOURNALED_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;
+    }else{e.put(MAGIC)?;}
+    e.count(db.catalog.len())?;
     let mut remaining=MAX_CELLS;
     for (name,entry) in &db.catalog{
         charge_cells(&mut remaining,entry.rows,entry.names.len())?;
@@ -208,10 +216,14 @@ fn encode<W:Write>(db:&Database,output:W)->io::Result<()>{
     }
     e.finish()
 }
-fn decode<R:Read>(reader:R,size:u64,limits:Limits)->Result<Database,DatabaseError>{
+fn decode<R:Read>(reader:R,size:u64,limits:Limits)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    if &magic!=MAGIC{return Err(invalid("unsupported snapshot format or version").into());}
+    let meta=if &magic==MAGIC{None}
+    else if &magic==JOURNALED_MAGIC{
+        let mut id=[0;16];d.get(&mut id)?;
+        Some(SnapshotMeta{id,sequence:d.u64()?})
+    }else{return Err(invalid("unsupported snapshot format or version").into());};
     let tables=d.count(limits.max_tables)?;
     let mut catalog=BTreeMap::new();let mut remaining=MAX_CELLS;
     for _ in 0..tables{
@@ -245,7 +257,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits)->Result<Database,DatabaseErro
         catalog.insert(name,Entry{names,table,rows});
     }
     d.finish()?;
-    Ok(Database{catalog,limits})
+    Ok((Database{catalog,limits},meta))
 }
 
 struct Temporary{path:PathBuf,armed:bool}
@@ -257,17 +269,36 @@ impl Database{
     /// Load a complete committed snapshot. On malformed data return an
     /// error; no partially loaded database becomes visible.
     pub fn open(path:impl AsRef<Path>,limits:Limits)->Result<Self,DatabaseError>{
-        let file=File::open(path)?;
-        let metadata=file.metadata()?;
-        if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
-        decode(BufReader::new(file),metadata.len(),limits)
+        Ok(read_snapshot(path.as_ref(),limits)?.0)
     }
 
     /// Explicit checkpoint. Write a new sibling file, flush and sync
     /// it before replacing the target. On Unix also sync the directory.
     /// Caller must ensure exclusive ownership of the database path.
     pub fn checkpoint(&self,path:impl AsRef<Path>)->Result<(),DatabaseError>{
-        let path=path.as_ref();
+        write_snapshot(self,path.as_ref(),None)
+    }
+}
+
+pub(super) fn read_snapshot(path:&Path,limits:Limits)
+    ->Result<(Database,Option<SnapshotMeta>),DatabaseError>
+{
+    let file=File::open(path)?;
+    let metadata=file.metadata()?;
+    if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
+    decode(BufReader::new(file),metadata.len(),limits)
+}
+pub(super) fn write_snapshot(db:&Database,path:&Path,meta:Option<SnapshotMeta>)
+    ->Result<(),DatabaseError>
+{
+    atomic_write(path,|file|{encode(db,BufWriter::new(file),meta)?;Ok(())})
+}
+
+/// Publish a synced sibling file, then sync the containing directory.
+/// A returned error after rename does not imply publication failed.
+pub(super) fn atomic_write(path:&Path,write:impl FnOnce(&File)->Result<(),DatabaseError>)
+    ->Result<(),DatabaseError>
+{
         let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
         let name=path.file_name().ok_or_else(||invalid("invalid snapshot path"))?;
         let mut opened=None;
@@ -284,7 +315,7 @@ impl Database{
         }
         let (temp,file)=opened.ok_or_else(||invalid("could not reserve checkpoint file"))?;
         let mut guard=Temporary{path:temp,armed:true};
-        encode(self,BufWriter::new(&file))?;
+        write(&file)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&guard.path,path)?;
@@ -295,4 +326,3 @@ impl Database{
         File::open(parent)?.sync_all()?;
         Ok(())
     }
-}

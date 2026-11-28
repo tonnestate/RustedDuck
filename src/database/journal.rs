@@ -1,0 +1,272 @@
+//! Single-owner durable SQL database on Unix.
+//! Snapshot + append-only statement journal. The journal is written
+//! before acknowledging a mutation and before any data checkpoint.
+//! The private in-memory catalog is inaccessible after a log I/O error.
+use super::{Database,DatabaseError,Limits,ResultSet};
+use super::storage::{self,SnapshotMeta,OFFSET,hash,invalid};
+use crate::sql::{self,Statement};
+use std::fs::{File,OpenOptions};
+use std::io::{self,Read,Write,Seek,SeekFrom};
+use std::path::{Path,PathBuf};
+
+const MAGIC:&[u8;8]=b"RDWAL001";
+const HEADER:u64=40;
+const FRAME_HEADER:u64=16;
+const FRAME_OVERHEAD:u64=24;
+const MAX_RECORD:usize=1_048_576;
+const MAX_JOURNAL:u64=256*1024*1024;
+
+fn journal_path(path:&Path)->PathBuf {
+    let mut name=path.as_os_str().to_os_string();name.push(".wal");PathBuf::from(name)
+}
+fn mutation(s:&Statement)->bool {
+    matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..))
+}
+fn u64_at(bytes:&[u8])->u64 {
+    u64::from_le_bytes(bytes.try_into().expect("fixed u64 field"))
+}
+fn u32_at(bytes:&[u8])->u32 {
+    u32::from_le_bytes(bytes.try_into().expect("fixed u32 field"))
+}
+fn checksum(header:&[u8],payload:&[u8])->u64 {hash(hash(OFFSET,header),payload)}
+fn header(meta:SnapshotMeta)->[u8;40] {
+    let mut h=[0;40];h[..8].copy_from_slice(MAGIC);
+    h[8..24].copy_from_slice(&meta.id);
+    h[24..32].copy_from_slice(&meta.sequence.to_le_bytes());
+    let digest=hash(OFFSET,&h[..32]);
+    h[32..].copy_from_slice(&digest.to_le_bytes());h
+}
+fn publish_journal(path:&Path,meta:SnapshotMeta)->Result<(),DatabaseError> {
+    storage::atomic_write(path,|mut f|{f.write_all(&header(meta))?;Ok(())})
+}
+fn open_log(path:&Path)->io::Result<File> {
+    let f=OpenOptions::new().read(true).write(true).open(path)?;
+    if !f.metadata()?.is_file(){return Err(invalid("journal must be a regular file"));}
+    Ok(f)
+}
+fn new_identity()->io::Result<[u8;16]> {
+    let mut id=[0;16];File::open("/dev/urandom")?.read_exact(&mut id)?;Ok(id)
+}
+
+/// Validate the complete published header and all complete frames.
+/// An incomplete final frame is an interrupted append; truncate only
+/// after all prior records have been validated/replayed successfully.
+/// A complete invalid frame, identity mismatch or sequence gap is fatal.
+fn recover(db:&mut Database,file:&mut File,meta:SnapshotMeta)->Result<(u64,u64),DatabaseError> {
+    let size=file.metadata()?.len();
+    if size<HEADER || size>MAX_JOURNAL{return Err(invalid("journal size").into());}
+    let mut h=[0;40];file.read_exact(&mut h)?;
+    if &h[..8]!=MAGIC || h[8..24]!=meta.id[..] ||
+        u64_at(&h[32..])!=hash(OFFSET,&h[..32])
+    {return Err(invalid("journal header or database identity mismatch").into());}
+    let mut last=u64_at(&h[24..32]);
+    if last>meta.sequence{return Err(invalid("journal starts after snapshot").into());}
+    let mut offset=HEADER;
+    while offset<size {
+        let remaining=size-offset;
+        if remaining<FRAME_HEADER {break;}
+        let mut h=[0;16];file.read_exact(&mut h)?;
+        let length=u32_at(&h[..4]);
+        if u32_at(&h[4..8])!=!length || length==0 || length as usize>MAX_RECORD {
+            return Err(invalid("invalid journal frame header").into());
+        }
+        let sequence=u64_at(&h[8..16]);
+        if last.checked_add(1)!=Some(sequence) {
+            return Err(invalid("journal sequence gap").into());
+        }
+        let frame=FRAME_OVERHEAD+u64::from(length);
+        if frame>remaining {break;}
+        let mut bytes=vec![0;length as usize];
+        file.read_exact(&mut bytes)?;
+        let mut digest=[0;8];file.read_exact(&mut digest)?;
+        if u64::from_le_bytes(digest)!=checksum(&h,&bytes) {
+            return Err(invalid("journal checksum mismatch").into());
+        }
+        if sequence>meta.sequence {
+            let text=std::str::from_utf8(&bytes).map_err(|_|invalid("journal statement UTF-8"))?;
+            let stmt=sql::parse(text).map_err(|_|invalid("journal statement cannot be parsed"))?;
+            if !mutation(&stmt){return Err(invalid("non-mutation journal record").into());}
+            db.execute_statement(stmt)?;
+        }
+        last=sequence;offset+=frame;
+    }
+    if last<meta.sequence {
+        return Err(invalid("journal ends before snapshot sequence").into());
+    }
+    if offset<size {
+        file.set_len(offset)?;
+        file.sync_all()?;
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    Ok((last,offset))
+}
+
+/// The caller must ensure exclusive ownership of both path and path.wal
+/// for the full lifetime, including recovery and checkpoint. No locking
+/// or concurrent sessions are promised by this API.
+pub struct DurableDatabase {
+    db:Database,
+    path:PathBuf,
+    log:File,
+    meta:SnapshotMeta,
+    bytes:u64,
+    poisoned:bool,
+}
+impl DurableDatabase {
+    /// Open/recover a native snapshot, or create a new empty database.
+    /// Legacy standalone V1 snapshots are upgraded atomically first.
+    /// Unix directory fsync is required for the durability protocol.
+    pub fn open(path:impl AsRef<Path>,limits:Limits)->Result<Self,DatabaseError> {
+        if !cfg!(unix){return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "durable journal currently requires Unix").into());}
+        let path=path.as_ref().to_path_buf();
+        let wal=journal_path(&path);
+        let wal_exists=wal.try_exists()?;
+        let (mut db,meta)=match storage::read_snapshot(&path,limits) {
+            Ok((db,Some(meta)))=>(db,meta),
+            Ok((db,None))=>{
+                if wal_exists{return Err(invalid("journal next to legacy snapshot").into());}
+                let meta=SnapshotMeta{id:new_identity()?,sequence:0};
+                storage::write_snapshot(&db,&path,Some(meta))?;
+                (db,meta)
+            }
+            Err(DatabaseError::Io(e)) if e.kind()==io::ErrorKind::NotFound && !wal_exists=>{
+                let db=Database::new(limits);
+                let meta=SnapshotMeta{id:new_identity()?,sequence:0};
+                storage::write_snapshot(&db,&path,Some(meta))?;
+                (db,meta)
+            }
+            Err(e)=>return Err(e),
+        };
+        // At creation or after an explicit checkpoint the snapshot can
+        // be newer than the log header. A missing WAL is accepted only
+        // as a new sequence-zero database: never silently lose history
+        // from an already journaled nonzero checkpoint.
+        if !wal_exists {
+            if meta.sequence!=0{return Err(invalid("missing journal for existing database").into());}
+            publish_journal(&wal,meta)?;
+        }
+        let mut log=open_log(&wal)?;
+        let (sequence,bytes)=recover(&mut db,&mut log,meta)?;
+        Ok(Self{db,path,log,meta:SnapshotMeta{sequence,..meta},bytes,poisoned:false})
+    }
+
+    fn healthy(&self)->Result<(),DatabaseError> {
+        if self.poisoned {
+            Err(io::Error::other("journal state uncertain; close and reopen database").into())
+        }else{Ok(())}
+    }
+
+    /// Autocommit for the supported SQL mutations. Parse and validate
+    /// before logging; execute against private memory, then append+sync
+    /// before exposing success or allowing another operation.
+    /// If append/sync fails, the result is uncertain; reopen to recover.
+    pub fn execute(&mut self,sql_text:&str)->Result<ResultSet,DatabaseError> {
+        self.healthy()?;
+        let stmt=sql::parse(sql_text).map_err(DatabaseError::Sql)?;
+        if !mutation(&stmt){return self.db.execute_statement(stmt);}
+        let payload=sql_text.as_bytes();
+        if payload.is_empty() || payload.len()>MAX_RECORD {
+            return Err(invalid("journal record limit").into());
+        }
+        let sequence=self.meta.sequence.checked_add(1).ok_or_else(||invalid("journal sequence overflow"))?;
+        let next=self.bytes.checked_add(FRAME_OVERHEAD+payload.len() as u64)
+            .ok_or_else(||invalid("journal size overflow"))?;
+        if next>MAX_JOURNAL{return Err(io::Error::other("journal full; checkpoint required").into());}
+        let result=self.db.execute_statement(stmt)?;
+        let len=payload.len() as u32;
+        let mut h=[0;16];h[..4].copy_from_slice(&len.to_le_bytes());
+        h[4..8].copy_from_slice(&(!len).to_le_bytes());
+        h[8..].copy_from_slice(&sequence.to_le_bytes());
+        let digest=checksum(&h,payload);
+        let written=(||->io::Result<()>{
+            self.log.write_all(&h)?;
+            self.log.write_all(payload)?;
+            self.log.write_all(&digest.to_le_bytes())?;
+            self.log.sync_all()
+        })();
+        if let Err(e)=written {
+            self.poisoned=true;
+            return Err(io::Error::new(e.kind(),format!("journal commit uncertain: {e}; reopen required")).into());
+        }
+        self.meta.sequence=sequence;self.bytes=next;
+        Ok(result)
+    }
+
+    /// First durably publish the snapshot watermark, then atomically
+    /// replace the log with a new header starting at that watermark.
+    /// A crash between publications leaves the old log safe to replay:
+    /// recovery validates it but skips incorporated sequence numbers.
+    pub fn checkpoint(&mut self)->Result<(),DatabaseError> {
+        self.healthy()?;
+        storage::write_snapshot(&self.db,&self.path,Some(self.meta))?;
+        let wal=journal_path(&self.path);
+        let rotated=(||->Result<File,DatabaseError>{
+            publish_journal(&wal,self.meta)?;
+            let mut f=open_log(&wal)?;
+            f.seek(SeekFrom::Start(HEADER))?;
+            Ok(f)
+        })();
+        match rotated {
+            Ok(f)=>{self.log=f;self.bytes=HEADER;Ok(())}
+            Err(e)=>{self.poisoned=true;Err(e)}
+        }
+    }
+}
+
+#[cfg(all(test,unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use super::super::Value;
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new()->Self {
+            let id=new_identity().unwrap().iter().map(|x|format!("{x:02x}")).collect::<Vec<_>>().join("");
+            let dir=std::env::temp_dir().join(format!("rustedduck-journal-{id}"));
+            fs::create_dir(&dir).unwrap();Self(dir)
+        }
+        fn path(&self)->PathBuf {self.0.join("db")}
+    }
+    impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    fn count(db:&mut DurableDatabase)->u128 {
+        match db.execute("SELECT COUNT(*) FROM t").unwrap(){
+            ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
+            _=>panic!("count result"),
+        }
+    }
+    #[test]
+    fn replay_and_checkpoint_watermark() {
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(NULL),(3)").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),3);
+        let old=fs::read(&wal).unwrap();
+        db.checkpoint().unwrap();drop(db);
+        assert_eq!(fs::metadata(&wal).unwrap().len(),HEADER);
+        // Model interruption after snapshot publication but before WAL rotation.
+        fs::write(&wal,old).unwrap();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),3);
+        db.execute("INSERT INTO t VALUES (4)").unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn incomplete_tail_and_failed_statement() {
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        let before=fs::metadata(&wal).unwrap().len();
+        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
+        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
+        drop(db);
+        OpenOptions::new().append(true).open(&wal).unwrap().write_all(&[1,2,3]).unwrap();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),0);
+        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
+    }
+}
