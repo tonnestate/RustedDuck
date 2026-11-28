@@ -395,6 +395,9 @@ impl Database{
         filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
         ->Result<ResultSet,DatabaseError>
     {
+        if domains.len()>2{
+            return symbolic::multiway::select(self,s,domains,dictionaries,bind,filters,equalities,recodes);
+        }
         if domains.len()!=2{return Err(error("factorized aggregate joins currently require two inputs"));}
         let kind=s.joins[0];
         let mut keys:[Vec<(usize,Option<Arc<[i64]>>) >;2]=[Vec::new(),Vec::new()];
