@@ -5,7 +5,7 @@ use super::{cache_limit,error,insert_input_from_value,Database,DatabaseError,Ent
     LogicalType,ResultSet,Statement};
 use crate::sql::{self,Cte,Item,Select};
 use crate::wide;
-use std::collections::{BTreeSet,HashSet};
+use std::collections::{BTreeSet,HashSet,HashMap};
 use super::Value;
 use crate::sql::SetKind;
 
@@ -14,6 +14,71 @@ const MAX_ROUNDS:usize=1024;
 const MAX_RECURSIVE_CANDIDATE_CELLS:usize=8_388_608;
 fn references(s:&Select,name:&str)->usize{
     s.relations.iter().filter(|r|r.table==name).count()+s.set_ops.iter().map(|(_,rhs)|references(rhs,name)).sum::<usize>()
+}
+
+type Row=Vec<Value>;
+struct Keyed{
+    columns:Vec<usize>,
+    index:HashMap<Row,usize>,
+}
+impl Keyed{
+    fn key(&self,row:&Row)->Row{self.columns.iter().map(|&i|row[i].clone()).collect()}
+}
+struct RecursionState{
+    rows:Vec<Row>,
+    seen:HashSet<Row>,
+    keyed:Option<Keyed>,
+    all:bool,
+    max_rows:usize,
+    width:usize,
+    work:usize,
+}
+impl RecursionState{
+    fn new(key:Option<Vec<usize>>,all:bool,max_rows:usize,width:usize)->Self{
+        Self{rows:Vec::new(),seen:HashSet::new(),keyed:key.map(|columns|Keyed{columns,index:HashMap::new()}),
+            all,max_rows:max_rows.min(MAX_CTE_CELLS/width.max(1)),width,work:0}
+    }
+    fn admit(&mut self,rows:Vec<Row>,types:&[LogicalType])->Result<Vec<Row>,DatabaseError>{
+        self.work=self.work.checked_add(rows.len().checked_mul(self.width).ok_or_else(||error("recursive work overflow"))?)
+            .ok_or_else(||error("recursive work overflow"))?;
+        if self.work>MAX_RECURSIVE_CANDIDATE_CELLS{return Err(error("recursive candidate cell limit"));}
+        let mut delta=Vec::new();
+        if let Some(keyed)=&mut self.keyed{
+            // Finalize each key's last payload for this epoch before
+            // comparing with its old state. A transient update followed
+            // by restoration is NOT a changed key under UNION.
+            let mut slots=HashMap::<Row,usize>::new();
+            let mut final_rows=Vec::<(Row,Row)>::new();
+            for row in rows{
+                let row=super::set_ops::normalize_row(row,types)?;
+                if self.all{delta.push(row.clone());}
+                let key=keyed.key(&row);
+                if let Some(&slot)=slots.get(&key){final_rows[slot].1=row;}
+                else{slots.insert(key.clone(),final_rows.len());final_rows.push((key,row));}
+            }
+            for (key,row) in final_rows{
+                if let Some(&slot)=keyed.index.get(&key){
+                    if self.rows[slot]!=row{
+                        if !self.all{delta.push(row.clone());}
+                        self.rows[slot]=row;
+                    }
+                }else{
+                    if self.rows.len()>=self.max_rows{return Err(error("recursive CTE result limit"));}
+                    keyed.index.insert(key,self.rows.len());
+                    if !self.all{delta.push(row.clone());}
+                    self.rows.push(row);
+                }
+            }
+        }else{
+            for row in rows{
+                let row=super::set_ops::normalize_row(row,types)?;
+                if !self.all&&!self.seen.insert(row.clone()){continue;}
+                if self.rows.len()>=self.max_rows{return Err(error("recursive CTE result limit"));}
+                self.rows.push(row.clone());delta.push(row);
+            }
+        }
+        Ok(delta)
+    }
 }
 
 fn identity(s:&Select)->bool{
@@ -81,8 +146,8 @@ impl Database{
         result
     }
     fn cte_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
-        if cte.recursive&&references(&cte.source,&cte.name)!=0{return self.recursive_entry(cte,cells);}
-        let Cte{name:_,columns,source,recursive:_}=cte;
+        if cte.recursive&&(cte.key.is_some()||references(&cte.source,&cte.name)!=0||references(&cte.source,&format!("recurring.{}",cte.name))!=0){return self.recursive_entry(cte,cells);}
+        let Cte{name:_,columns,source,recursive:_,key:_}=cte;
         if identity(&source){
             let table=&source.relations[0].table;
             let old=self.catalog.get(table).ok_or_else(||error(format!("unknown table {table}")))?;
@@ -121,53 +186,50 @@ impl Database{
     }
 
     // The anchor fixes the logical domains. The recursive relation is
-    // the current frontier only, not the accumulated result.
+    // the current frontier only; recurring.<name> is the accumulated
+    // snapshot at the start of the round, never a partial update.
     fn recursive_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
-        let Cte{name,columns,mut source,..}=cte;
+        let Cte{name,columns,mut source,key,..}=cte;
+        let recurring=format!("recurring.{name}");
         if source.set_ops.len()!=1||!source.order.is_empty()||source.limit.is_some()||source.offset!=0{
             return Err(error("recursive CTE requires anchor UNION [ALL] recursive term"));
         }
         let (op,term)=source.set_ops.pop().expect("checked recursive shape");
+        let use_recurring=references(&term,&recurring);
         if op.kind!=SetKind::Union||op.by_name||references(&source,&name)!=0||
-            references(&term,&name)!=1||!term.set_ops.is_empty()||!term.ctes.is_empty(){
-            return Err(error("recursive CTE requires one self reference in the recursive SELECT"));
+            references(&source,&recurring)!=0||references(&term,&name)!=1||use_recurring>1||
+            !term.set_ops.is_empty()||!term.ctes.is_empty(){
+            return Err(error("recursive CTE requires one frontier reference and at most one recurring reference"));
         }
         let (types,result)=self.select_typed(source)?;
         let ResultSet::Rows{columns:headings,rows}=result else{return Err(error("recursive anchor requires rows"));};
         let names=names(headings,columns)?;
         if names.len()!=types.len(){return Err(error("recursive anchor width mismatch"));}
-        let width=wide::width(&types);
-        let mut work=0;
-        let mut all=Vec::<Vec<Value>>::new();
-        let mut seen=HashSet::<Vec<Value>>::new();
-        let mut delta=Vec::new();
-        let max_rows=self.limits.max_table_rows;
-        let mut append=|rows:Vec<Vec<Value>>,all:&mut Vec<Vec<Value>>,delta:&mut Vec<Vec<Value>>,work:&mut usize|
-            ->Result<(),DatabaseError>{
-            *work=work.checked_add(rows.len().checked_mul(width).ok_or_else(||error("recursive work overflow"))?)
-                .ok_or_else(||error("recursive work overflow"))?;
-            if *work>MAX_RECURSIVE_CANDIDATE_CELLS{return Err(error("recursive candidate cell limit"));}
-            for row in rows{
-                let row=super::set_ops::normalize_row(row,&types)?;
-                if !op.all&&!seen.insert(row.clone()){continue;}
-                if all.len()>=max_rows||all.len()>=MAX_CTE_CELLS/width.max(1){
-                    return Err(error("recursive CTE result limit"));
-                }
-                all.push(row.clone());delta.push(row);
+        let key=key.map(|keys|{
+            let mut indices=Vec::new();
+            for k in keys{
+                let i=names.iter().position(|n|n==&k).ok_or_else(||error("unknown recursive key column"))?;
+                if indices.contains(&i){return Err(error("duplicate recursive key column"));}
+                indices.push(i);
             }
-            Ok(())
-        };
-        // Do not capture the database in the closure while using
-        // mutable SELECT execution below.
-        append(rows,&mut all,&mut delta,&mut work)?;
-        let mut backup=self.catalog.remove(&name);
+            Ok::<_,DatabaseError>(indices)
+        }).transpose()?;
+        let width=wide::width(&types);
+        let mut state=RecursionState::new(key,op.all,self.limits.max_table_rows,width);
+        let mut delta=state.admit(rows,&types)?;
+        let backup=self.catalog.remove(&name);
+        let recurring_backup=self.catalog.remove(&recurring);
         let result=(||{
             for round in 0..=MAX_ROUNDS{
-                // Install an empty typed frontier too: this binds the
-                // recursive term even when the anchor returns no rows.
                 let empty=delta.is_empty();
                 let frontier=self.build_cte(names.clone(),types.clone(),std::mem::take(&mut delta))?;
                 self.catalog.insert(name.clone(),frontier);
+                // Only materialize the accumulated view if the term
+                // actually reads it. Both inputs use the same epoch.
+                if use_recurring!=0{
+                    let snapshot=self.build_cte(names.clone(),types.clone(),state.rows.clone())?;
+                    self.catalog.insert(recurring.clone(),snapshot);
+                }
                 if round==0{
                     let recursive_types=self.ctas_types(&term)?;
                     if super::set_ops::common_schema(&types,&recursive_types)?!=types{
@@ -177,13 +239,38 @@ impl Database{
                 if empty{break;}
                 if round==MAX_ROUNDS{return Err(error("recursive CTE iteration limit"));}
                 let ResultSet::Rows{rows,..}=self.select(term.clone())?else{return Err(error("recursive term requires rows"));};
-                append(rows,&mut all,&mut delta,&mut work)?;
+                delta=state.admit(rows,&types)?;
             }
-            charge(cells,all.len().max(1),width)?;
-            self.build_cte(names,types.clone(),all)
+            charge(cells,state.rows.len().max(1),width)?;
+            self.build_cte(names,types.clone(),state.rows)
         })();
-        self.catalog.remove(&name);
-        if let Some(old)=backup.take(){self.catalog.insert(name,old);}
+        self.catalog.remove(&name);self.catalog.remove(&recurring);
+        if let Some(old)=backup{self.catalog.insert(name,old);}
+        if let Some(old)=recurring_backup{self.catalog.insert(recurring,old);}
         result
+    }
+}
+
+#[cfg(test)]
+mod keyed_state_tests{
+    use super::*;
+    fn row(k:i128,v:i128)->Row{vec![Value::Integer(k),Value::Integer(v)]}
+    #[test]
+    fn keyed_union_compares_final_epoch_not_transient_payload(){
+        let types=[LogicalType::BigInt;2];
+        let mut s=RecursionState::new(Some(vec![0]),false,10,2);
+        assert_eq!(s.admit(vec![row(1,2),row(1,3)],&types).unwrap(),vec![row(1,3)]);
+        assert!(s.admit(vec![row(1,4),row(1,3)],&types).unwrap().is_empty());
+        assert_eq!(s.admit(vec![row(1,2),row(2,7)],&types).unwrap(),vec![row(1,2),row(2,7)]);
+        assert_eq!(s.rows,vec![row(1,2),row(2,7)]);
+    }
+    #[test]
+    fn keyed_union_all_forwards_every_candidate_even_unchanged(){
+        let types=[LogicalType::BigInt;2];
+        let mut s=RecursionState::new(Some(vec![0]),true,10,2);
+        let candidates=vec![row(1,2),row(1,3),row(1,3)];
+        assert_eq!(s.admit(candidates.clone(),&types).unwrap(),candidates);
+        assert_eq!(s.rows,vec![row(1,3)]);
+        assert_eq!(s.admit(vec![row(1,3)],&types).unwrap(),vec![row(1,3)]);
     }
 }
