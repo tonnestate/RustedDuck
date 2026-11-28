@@ -15,6 +15,7 @@ pub mod database;
 mod sql;
 mod forest;
 mod join_tree;
+mod bounded_width;
 mod normalize;
 mod separator;
 mod transform;

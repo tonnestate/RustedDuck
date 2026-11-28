@@ -1,7 +1,7 @@
 //! Composable exact scalar graph transformations. Every successful
 //! transformation becomes the new representation; never enumerate
 //! multiple complete plans. The general factor planner is the fallback.
-use crate::{composition,evaluate_projected,forest,join_tree,memo::Memo,normalize,prism,separator,Error,Factor,Var};
+use crate::{bounded_width,composition,evaluate_projected,forest,join_tree,memo::Memo,normalize,prism,separator,Error,Factor,Var};
 use std::collections::BTreeMap;
 
 // Shared across all structural components in this execution.
@@ -21,10 +21,11 @@ struct Budget {
     separator_attempts:usize,
     work:usize,
     join_tree_work:usize,
+    width_work:usize,
 }
 impl Budget {
     fn new()->Self {Self{rewrites:MAX_REWRITES,normalizations:MAX_NORMALIZATIONS,prism_attempts:MAX_PRISM_ATTEMPTS,
-        separator_attempts:MAX_SEPARATOR_ATTEMPTS,work:MAX_LOCAL_WORK,join_tree_work:join_tree::STRUCTURAL_WORK}}
+        separator_attempts:MAX_SEPARATOR_ATTEMPTS,work:MAX_LOCAL_WORK,join_tree_work:join_tree::STRUCTURAL_WORK,width_work:bounded_width::WORK}}
 }
 
 /// Components of the current incidence graph, not the original query.
@@ -212,6 +213,15 @@ pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
                     counts.push(value);
                     break;
                 }
+            }
+            // A small live elimination bag can be evaluated directly
+            // even in a cyclic graph. Retain any admitted prefix and
+            // reclassify; do not require a complete low-width order.
+            if budget.rewrites>0 && budget.width_work>0 &&
+                bounded_width::rewrite(&mut local,&mut budget.width_work)?
+            {
+                budget.rewrites-=1;
+                continue;
             }
             if budget.rewrites>0 {
                 if let Some(step)=choose_local(&local,&mut budget.work) {
