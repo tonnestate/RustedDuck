@@ -1157,6 +1157,49 @@ mod tests {
         }
     }
     #[test]
+    fn factorized_aggregate_joins_do_not_expand_duplicate_pairs(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits{max_factor_rows:16,..Limits::default()}).unwrap();
+        db.execute("CREATE TABLE a (k VARCHAR,g BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k VARCHAR,h BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('red',1,10),('red',1,NULL),('red',2,20),('only-a',3,5),(NULL,4,7)").unwrap();
+        db.execute("INSERT INTO b VALUES ('only-b',9,100),('red',8,2),('red',8,3),('red',9,NULL),(NULL,7,9)").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits{max_factor_rows:16,..Limits::default()}).unwrap();
+        let i=Value::Integer;let c=Value::Count;let n=Value::Null;
+        for (sql,expected) in [
+            ("SELECT COUNT(*),COUNT(a.x),SUM(a.x),SUM(b.y),MIN(a.x),MAX(b.y) FROM a JOIN b ON a.k=b.k",
+                vec![vec![c(9),c(6),i(90),i(15),i(10),i(3)]]),
+            ("SELECT a.g,b.h,COUNT(*),SUM(a.x),SUM(b.y) FROM a JOIN b ON a.k=b.k GROUP BY a.g,b.h ORDER BY a.g,b.h",
+                vec![vec![i(1),i(8),c(4),i(20),i(10)],vec![i(1),i(9),c(2),i(10),n.clone()],
+                     vec![i(2),i(8),c(2),i(40),i(5)],vec![i(2),i(9),c(1),i(20),n.clone()]]),
+            ("SELECT COUNT(*),COUNT(b.y),SUM(a.x),SUM(b.y) FROM a FULL JOIN b ON a.k=b.k",
+                vec![vec![c(13),c(8),i(102),i(124)]]),
+            ("SELECT COUNT(*),SUM(a.x) FROM a LEFT JOIN b ON a.k=b.k WHERE b.y IS NULL",
+                vec![vec![c(5),i(42)]]),
+            ("SELECT COUNT(*),SUM(a.x) FROM a LEFT JOIN b ON a.k=b.k WHERE b.y=100",
+                vec![vec![c(0),n.clone()]]),
+            ("SELECT COUNT(*),SUM(b.y) FROM a RIGHT JOIN b ON a.k=b.k WHERE a.x IS NULL",
+                vec![vec![c(5),i(114)]]),
+            ("SELECT COUNT(*),SUM(a.x) FROM a SEMI JOIN b ON a.k=b.k",vec![vec![c(3),i(30)]]),
+            ("SELECT COUNT(*),SUM(a.x) FROM a ANTI JOIN b ON a.k=b.k",vec![vec![c(2),i(12)]]),
+            ("SELECT a.g,COUNT(*) FROM a JOIN b ON a.k=b.k WHERE b.y=100 GROUP BY a.g",vec![]),
+        ]{match db.execute(sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),_=>panic!("expected rows"),
+        }}
+        // 10,000 logical pairs exceed the factor budget of 16. The
+        // observed state space is one profile on each input.
+        db.execute("CREATE TABLE x (k BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE y (k BIGINT,v BIGINT)").unwrap();
+        let values=(0..100).map(|_|"(1,2)").collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO x VALUES {values}")).unwrap();
+        db.execute(&format!("INSERT INTO y VALUES {values}")).unwrap();
+        match db.execute("SELECT COUNT(*),SUM(x.v),SUM(y.v) FROM x JOIN y ON x.k=y.k").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![c(10000),i(20000),i(20000)]]),
+            _=>panic!("expected rows"),
+        }
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

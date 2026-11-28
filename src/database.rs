@@ -15,6 +15,7 @@ mod mutation;
 mod scalar;
 mod wide_select;
 mod relational;
+mod factorized_join;
 use crate::wide;
 use crate::text::Dictionary;
 pub use journal::DurableDatabase;
@@ -426,6 +427,10 @@ impl Database{
                     };
                     recodes.insert(c,map);
                 }
+            }
+            let aggregate=!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)));
+            if aggregate && (!count_only || (kind.outer()&&filters.iter().any(Option::is_some))){
+                return self.select_factorized_join(&s,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
             }
             if !count_only||kind!=sql::JoinType::Inner{
                 return self.select_join_rows(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);

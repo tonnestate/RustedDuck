@@ -1,0 +1,311 @@
+//! Factorized aggregate contraction for two-input pure equality joins.
+//! A profile is a join key, local group coordinates, multiplicity and
+//! sufficient aggregate statistics. No joined row pairs are generated.
+use super::*;
+use crate::optimizer::KeyRecodes;
+use crate::predicate::{FilterProgram,Truth};
+use crate::sql::JoinType;
+use std::sync::Arc;
+
+type JoinKey=Option<Vec<i64>>; // None: SQL equality cannot match.
+type GroupKey=Vec<Option<i64>>;
+#[derive(Clone,Copy)]
+struct LocalOp{output:usize,kind:Agg,column:usize}
+#[derive(Clone,Copy)]
+enum Output{Group(usize),Agg(usize)}
+struct Profile{n:u128,groups:Vec<Value>,stats:Vec<Value>}
+type Bucket=BTreeMap<GroupKey,Profile>;
+type Profiles=BTreeMap<JoinKey,Bucket>;
+struct Side{
+    profiles:Profiles,
+    // Only needed if outer preservation depends on an input whose
+    // WHERE filter removes rows. This is the UNFILTERED key support.
+    original:Option<BTreeSet<Vec<i64>>>,
+}
+impl Side{
+    fn contains(&self,k:&JoinKey)->bool{
+        let Some(k)=k else{return false;};
+        match &self.original{
+            Some(s)=>s.contains(k),
+            None=>self.profiles.contains_key(&Some(k.clone())),
+        }
+    }
+}
+fn checked_add(a:u128,b:u128)->Result<u128,QueryError>{a.checked_add(b).ok_or(QueryError::Overflow)}
+fn product(a:u128,b:u128)->Result<u128,QueryError>{a.checked_mul(b).ok_or(QueryError::Overflow)}
+fn initial(kind:Agg)->Value{if kind==Agg::Count{Value::Count(0)}else{Value::Null}}
+fn add_count(dst:&mut Value,n:u128)->Result<(),QueryError>{
+    let Value::Count(old)=dst else{return Err(QueryError::InvalidBindings);};
+    *old=checked_add(*old,n)?;Ok(())
+}
+fn weighted(dst:&mut Value,kind:Agg,v:&Value,n:u128)->Result<(),QueryError>{
+    if n==0||*v==Value::Null{return Ok(());}
+    match kind{
+        Agg::Count=>{
+            let Value::Count(c)=v else{return Err(QueryError::InvalidBindings);};
+            add_count(dst,product(*c,n)?)
+        }
+        Agg::Sum=>{
+            let Value::Integer(v)=v else{return Err(QueryError::InvalidBindings);};
+            let n=i128::try_from(n).map_err(|_|QueryError::Overflow)?;
+            let delta=v.checked_mul(n).ok_or(QueryError::Overflow)?;
+            let prev=match dst{Value::Null=>0,Value::Integer(v)=>*v,_=>return Err(QueryError::InvalidBindings)};
+            *dst=Value::Integer(prev.checked_add(delta).ok_or(QueryError::Overflow)?);Ok(())
+        }
+        Agg::Min|Agg::Max=>{
+            if *dst==Value::Null||compare_values(v,dst,kind==Agg::Max,false)==Ordering::Less{*dst=v.clone();}
+            Ok(())
+        }
+    }
+}
+fn add_local(dst:&mut Value,op:LocalOp,value:Value,n:u128)->Result<(),QueryError>{
+    if value==Value::Null{return Ok(());}
+    match op.kind{
+        Agg::Count=>add_count(dst,n),
+        Agg::Sum=>{
+            let v=match value{Value::Integer(v)=>v,Value::Boolean(v)=>i128::from(u8::from(v)),
+                _=>return Err(QueryError::InvalidBindings)};
+            weighted(dst,Agg::Sum,&Value::Integer(v),n)
+        }
+        _=>weighted(dst,op.kind,&value,n),
+    }
+}
+fn key(block:&PredicateBlock,row:usize,keys:&[(usize,Option<Arc<[i64]>>)])
+    ->Result<JoinKey,QueryError>
+{
+    let mut out=Vec::with_capacity(keys.len());
+    for (c,map) in keys{
+        let Some(v)=block.column(*c).expect("bound join lane").get(row)else{return Ok(None);};
+        let v=if let Some(map)=map{
+            usize::try_from(v).ok().and_then(|i|map.get(i)).copied().ok_or(QueryError::InvalidBindings)?
+        }else{v};
+        out.push(v);
+    }
+    Ok(Some(out))
+}
+fn uniform(block:&PredicateBlock,lanes:&[usize])->bool{
+    lanes.iter().all(|&c|{
+        let c=block.column(c).expect("bound observed lane");
+        match c.range(){None=>true,Some((a,b))=>a==b&&c.validity_words().is_none()}
+    })
+}
+fn read(block:&PredicateBlock,types:&[LogicalType],dict:&Dictionary,c:usize,row:usize)->Value{
+    super::wide_select::read_value_at(block,types[c],dict,wide::start(types,c),row)
+}
+fn observed_lanes(types:&[LogicalType],columns:impl Iterator<Item=usize>)->Vec<usize>{
+    let mut lanes=Vec::new();
+    for c in columns{
+        let start=wide::start(types,c);lanes.push(start);
+        if types[c].is_wide(){lanes.push(start+1);}
+    }
+    lanes.sort_unstable();lanes.dedup();lanes
+}
+fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<&Predicate>,
+    keys:&[(usize,Option<Arc<[i64]>>)],groups:&[usize],ops:&[LocalOp],preserve_support:bool,
+    limit:usize)->Result<Side,QueryError>
+{
+    let program=filter.map(|p|FilterProgram::compile(table.column_count(),p)).transpose()?;
+    let mut original=None;
+    if preserve_support&&filter.is_some(){
+        let mut support=BTreeSet::new();
+        let lanes:Vec<_>=keys.iter().map(|(c,_)|*c).collect();
+        table.visit_indexed(None,|_,block,selection|{
+            let mut rows=selection.rows();
+            let once=uniform(block,&lanes);
+            while let Some(row)=rows.next(){
+                if let Some(k)=key(block,row,keys)?{
+                    if !support.contains(&k)&&support.len()>=limit{return Err(QueryError::InputFactorLimit);}
+                    support.insert(k);
+                }
+                if once{break;}
+            }
+            Ok(())
+        })?;
+        original=Some(support);
+    }
+    let group_lanes:Vec<_>=groups.iter().flat_map(|&c|{
+        let start=wide::start(types,c);
+        [Some(start),types[c].is_wide().then_some(start+1)].into_iter().flatten()
+    }).collect();
+    let mut lanes=observed_lanes(types,groups.iter().copied().chain(ops.iter().map(|op|op.column)));
+    lanes.extend(keys.iter().map(|(c,_)|*c));lanes.sort_unstable();lanes.dedup();
+    let mut profiles=Profiles::new();let mut size=0usize;
+    table.visit_indexed(program.as_ref(),|_,block,selection|{
+        let once=uniform(block,&lanes);let mut rows=selection.rows();
+        while let Some(row)=rows.next(){
+            let n=if once{selection.selected_count() as u128}else{1};
+            let k=key(block,row,keys)?;
+            let g:GroupKey=group_lanes.iter().map(|&c|block.column(c).expect("bound group").get(row)).collect();
+            let bucket=profiles.entry(k).or_default();
+            if !bucket.contains_key(&g){
+                if size>=limit{return Err(QueryError::InputFactorLimit);}
+                size+=1;
+                bucket.insert(g.clone(),Profile{n:0,groups:groups.iter().map(|&c|read(block,types,dict,c,row)).collect(),
+                    stats:ops.iter().map(|op|initial(op.kind)).collect()});
+            }
+            let state=bucket.get_mut(&g).expect("profile");
+            state.n=checked_add(state.n,n)?;
+            for (&op,dst) in ops.iter().zip(&mut state.stats){
+                add_local(dst,op,read(block,types,dict,op.column,row),n)?;
+            }
+            if once{break;}
+        }
+        Ok(())
+    })?;
+    Ok(Side{profiles,original})
+}
+// A local WHERE predicate is evaluated on the absent side of an outer
+// row as an all-NULL tuple. Only TRUE passes; UNKNOWN does not.
+fn null_pass(width:usize,p:Option<&Predicate>)->Result<bool,QueryError>{
+    let Some(p)=p else{return Ok(true);};
+    let plan=FilterProgram::compile(width,p)?;
+    let mut block=PredicateBlock::from_columns(1,(0..width).map(|_|Column::constant(None,1)).collect(),cache_limit())?;
+    Ok(plan.evaluate(&mut block)?.at(0)==Some(Truth::True))
+}
+struct ResultGroup{keys:Vec<Value>,stats:Vec<Value>}
+struct Contraction<'a>{
+    groups:[&'a [usize];2],
+    group_lanes:[usize;2],
+    ops:[&'a [LocalOp];2],
+    kinds:&'a [Agg],
+    count_star:&'a [usize],
+    result:BTreeMap<GroupKey,ResultGroup>,
+    max_groups:usize,
+    remaining:usize,
+}
+impl Contraction<'_>{
+    fn emit(&mut self,left:Option<(&GroupKey,&Profile)>,right:Option<(&GroupKey,&Profile)>)
+        ->Result<(),QueryError>
+    {
+        self.remaining=self.remaining.checked_sub(1).ok_or(QueryError::InputFactorLimit)?;
+        let sides=[left,right];
+        let mut key=Vec::with_capacity(self.group_lanes.iter().sum());
+        for (i,p) in sides.iter().enumerate(){
+            if let Some((g,_))=p{key.extend_from_slice(g);}
+            else{key.extend(std::iter::repeat(None).take(self.group_lanes[i]));}
+        }
+        if !self.result.contains_key(&key){
+            if self.result.len()>=self.max_groups{return Err(QueryError::GroupLimit);}
+            let mut keys=Vec::new();
+            for (i,p) in sides.iter().enumerate(){
+                if let Some((_,p))=p{keys.extend(p.groups.iter().cloned());}
+                else{keys.extend(std::iter::repeat(Value::Null).take(self.groups[i].len()));}
+            }
+            self.result.insert(key.clone(),ResultGroup{keys,stats:self.kinds.iter().copied().map(initial).collect()});
+        }
+        let dst=self.result.get_mut(&key).expect("group");
+        // Missing side represents one NULL-extended tuple, not zero
+        // rows. Its COUNT(column) stays 0; other aggregates stay NULL.
+        let n=[left.map_or(1,|(_,p)|p.n),right.map_or(1,|(_,p)|p.n)];
+        let total=product(n[0],n[1])?;
+        for &i in self.count_star{add_count(&mut dst.stats[i],total)?;}
+        for side in 0..2{
+            if let Some((_,p))=sides[side]{
+                for (op,v) in self.ops[side].iter().zip(&p.stats){
+                    weighted(&mut dst.stats[op.output],op.kind,v,n[1-side])?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl Database{
+    pub(super) fn select_factorized_join(&self,s:&Select,domains:&[Vec<LogicalType>],
+        dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
+        filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
+        ->Result<ResultSet,DatabaseError>
+    {
+        if domains.len()!=2{return Err(error("factorized aggregate joins currently require two inputs"));}
+        let kind=s.joins[0];
+        let mut keys:[Vec<(usize,Option<Arc<[i64]>>) >;2]=[Vec::new(),Vec::new()];
+        for &(a,b) in equalities{
+            let (a,b)=if a.relation==0&&b.relation==1{(a,b)}else if a.relation==1&&b.relation==0{(b,a)}
+                else{return Err(error("aggregate JOIN ON requires equality between the inputs"));};
+            keys[0].push((a.column,recodes.get(&a).cloned()));keys[1].push((b.column,recodes.get(&b).cloned()));
+        }
+        if keys[0].is_empty(){return Err(error("missing join key"));}
+        let mut groups=[Vec::new(),Vec::new()];
+        for name in &s.groups{
+            let c=bind(name)?;
+            if !groups[c.relation].contains(&c.column){groups[c.relation].push(c.column);}
+        }
+        let group_pos=|c:ColumnRef|->Result<usize,DatabaseError>{
+            groups[c.relation].iter().position(|&i|i==c.column)
+                .map(|i|i+if c.relation==1{groups[0].len()}else{0})
+                .ok_or_else(||error("column must appear in GROUP BY"))
+        };
+        let mut ops=[Vec::new(),Vec::new()];let mut kinds=Vec::new();
+        let mut count_star=Vec::new();let mut output=Vec::new();let mut headings=Vec::new();
+        for (item,alias) in s.items.iter().zip(&s.aliases){
+            match item{
+                Item::Column(n)=>{
+                    output.push(Output::Group(group_pos(bind(n)?)?));
+                    headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
+                }
+                Item::Aggregate(a,n)=>{
+                    let index=kinds.len();kinds.push(*a);output.push(Output::Agg(index));
+                    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    headings.push(alias.clone().unwrap_or_else(||format!("{name}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
+                    if let Some(n)=n{
+                        let c=bind(n)?;let ty=domains[c.relation][c.column];
+                        // Do not reorder 128-bit sums that could overflow
+                        // intermediate i128 states even when the final sum fits.
+                        if *a==Agg::Sum&&(ty.is_wide()||ty==LogicalType::Varchar){
+                            return Err(error("factorized SUM requires a supported non-wide numeric or BOOLEAN column"));
+                        }
+                        ops[c.relation].push(LocalOp{output:index,kind:*a,column:c.column});
+                    }else if *a==Agg::Count{count_star.push(index);}
+                    else{return Err(error("missing aggregate column"));}
+                }
+                _=>return Err(error("factorized joins support named grouping columns and COUNT/SUM/MIN/MAX of named columns")),
+            }
+        }
+        let order=bind_order(&s.order,&headings,|n|{
+            let g=group_pos(bind(n)?)?;
+            if let Some(i)=output.iter().position(|x|matches!(x,Output::Group(i) if *i==g)){return Ok(i);}
+            let i=output.len();output.push(Output::Group(g));Ok(i)
+        })?;
+        let limit=self.limits.max_factor_rows;
+        let preserve_left=matches!(kind,JoinType::Left|JoinType::Full);
+        let preserve_right=matches!(kind,JoinType::Right|JoinType::Full);
+        let pass_left=if preserve_right{null_pass(wide::width(&domains[0]),filters[0].as_ref())?}else{false};
+        let pass_right=if preserve_left{null_pass(wide::width(&domains[1]),filters[1].as_ref())?}else{false};
+        let mut left=self.catalog[&s.relations[0].table].table.query_view(cache_limit())?;
+        let mut right=self.catalog[&s.relations[1].table].table.query_view(cache_limit())?;
+        let a=collect(&mut left,&domains[0],&dictionaries[0],filters[0].as_ref(),&keys[0],&groups[0],&ops[0],preserve_right,limit)?;
+        let b=collect(&mut right,&domains[1],&dictionaries[1],filters[1].as_ref(),&keys[1],&groups[1],&ops[1],preserve_left,limit)?;
+        let group_lanes=[0,1].map(|i|groups[i].iter().map(|&c|if domains[i][c].is_wide(){2}else{1}).sum());
+        let mut contraction=Contraction{groups:[&groups[0],&groups[1]],group_lanes,ops:[&ops[0],&ops[1]],
+            kinds:&kinds,count_star:&count_star,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
+        if groups.iter().all(Vec::is_empty){
+            if self.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
+            contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect()});
+        }
+        for (k,ga) in &a.profiles{
+            let matched=b.contains(k);
+            if kind.existence(){
+                if matched==(kind==JoinType::Semi){
+                    for l in ga{contraction.emit(Some(l),None)?;}
+                }
+                continue;
+            }
+            if k.is_some(){
+                if let Some(gb)=b.profiles.get(k){
+                    for l in ga{for r in gb{contraction.emit(Some(l),Some(r))?;}}
+                }
+            }
+            if preserve_left&&pass_right&&!matched{
+                for l in ga{contraction.emit(Some(l),None)?;}
+            }
+        }
+        if preserve_right&&pass_left{
+            for (k,gb) in &b.profiles{
+                if !a.contains(k){for r in gb{contraction.emit(None,Some(r))?;}}
+            }
+        }
+        let rows=contraction.result.into_values().map(|g|output.iter().map(|o|match o{
+            Output::Group(i)=>g.keys[*i].clone(),Output::Agg(i)=>g.stats[*i].clone(),
+        }).collect()).collect();
+        finish_rows(rows,headings,&order,s.offset,s.limit,self.limits.max_result_rows)
+    }
+}
