@@ -23,6 +23,14 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        if let LogicalType::Decimal(ty)=t{
+            let text=match v{
+                None=>None,
+                Some(crate::sql::Input::Number(n))=>Some(n.to_string()),
+                Some(crate::sql::Input::Real(s)|crate::sql::Input::Text(s))=>Some(s),
+            };
+            return crate::numeric::decimal_encode(ty,text.as_deref());
+        }
         if t.is_float(){
             let text=match v{
                 None=>return Ok(vec![None]),
