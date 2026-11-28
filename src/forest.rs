@@ -8,6 +8,13 @@ type Message=HashMap<Key,u128>;
 /// None means the incidence graph is cyclic; the ordinary planner must
 /// handle it. A leaf variable sends an implicit multiplicative identity.
 pub(crate) fn count(factors:&[Factor<u128>])->Result<Option<u128>,Error> {
+    let refs:Vec<&Factor<u128>>=factors.iter().collect();
+    count_refs(&refs)
+}
+
+/// Borrow unchanged factors across conditioned branches without copying
+/// their row maps. Each invocation owns only its traversal and messages.
+pub(crate) fn count_refs(factors:&[&Factor<u128>])->Result<Option<u128>,Error> {
     if factors.iter().any(|f|f.rows().is_empty()) {return Ok(Some(0));}
     let n=factors.len();
     let mut ids=BTreeMap::<Var,usize>::new();

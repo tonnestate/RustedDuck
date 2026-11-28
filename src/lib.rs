@@ -13,6 +13,7 @@ pub mod join;
 pub mod optimizer;
 mod forest;
 mod normalize;
+mod separator;
 mod reduce;
 mod quotient;
 mod substitution;

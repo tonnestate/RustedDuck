@@ -215,9 +215,12 @@ impl PreparedCountPlan {
                 Some(count)=>count,
                 None=>match crate::normalize::count(&local)? {
                     Some(count)=>count,
-                    None=>{
-                        let result=evaluate_projected(local,&[])?;
-                        result.rows().values().next().copied().unwrap_or(0)
+                    None=>match crate::separator::count(&local)? {
+                        Some(count)=>count,
+                        None=>{
+                            let result=evaluate_projected(local,&[])?;
+                            result.rows().values().next().copied().unwrap_or(0)
+                        }
                     }
                 }
             };
