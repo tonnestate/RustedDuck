@@ -167,7 +167,10 @@ impl BlockStats{
                             v=v.checked_add(crate::types::UNSIGNED_BIAS).ok_or(QueryError::Overflow)?;
                         }
                         if op.ty==LogicalType::Boolean&&matches!(op.kind,Agg::Min|Agg::Max){Value::Boolean(v!=0)}
-                        else{Value::Integer(v)}
+                        else if let LogicalType::Decimal(d)=op.ty{
+                            if !matches!(op.kind,Agg::Min|Agg::Max){return Err(QueryError::InvalidBindings);}
+                            Value::Decimal(crate::numeric::Decimal::from_scaled(d,v).map_err(|_|QueryError::Overflow)?)
+                        }else{Value::Integer(v)}
                     }
                 };
                 weighted(&mut state.stats[op.slot],op.kind,&value,1)?;
@@ -358,6 +361,62 @@ impl CrossOp{
     }
 }
 
+// A strict binary expression on opposite join inputs. The valid pairs
+// are the Cartesian product of the two non-NULL local supports.
+struct CrossMean{output:usize,op:Arithmetic,target:LogicalType,lhs:Operand,rhs:Operand,lmean:usize,rmean:usize}
+pub(super) fn cross_mean_type(e:&Scalar,ty:&impl Fn(&Name)->Result<LogicalType,DatabaseError>)->Result<LogicalType,DatabaseError>{
+    let Scalar::Binary(op,a,b)=e else{return Err(error("cross AVG requires binary arithmetic"));};
+    let (Scalar::Column(a),Scalar::Column(b))=(a.as_ref(),b.as_ref())else{return Err(error("cross AVG requires two named columns"));};
+    let (a,b)=(ty(a)?,ty(b)?);
+    if a.signed()&&b.signed(){return a.common(b).ok_or_else(||error("unsupported integer common type"));}
+    if let (LogicalType::Decimal(a),LogicalType::Decimal(b))=(a,b){
+        if a.physical_lanes()!=1||b.physical_lanes()!=1{return Err(error("cross AVG currently requires narrow DECIMAL inputs"));}
+        let (w,s)=match op{
+            Arithmetic::Add|Arithmetic::Subtract=>{let s=a.scale().max(b.scale());((a.width()-a.scale()).max(b.width()-b.scale())+s+1,s)},
+            Arithmetic::Multiply=>(a.width()+b.width(),a.scale()+b.scale()),
+        };
+        return crate::numeric::DecimalType::new(w,s).map(LogicalType::Decimal).map_err(|_|error("cross AVG decimal precision exceeds 38"));
+    }
+    Err(error("cross AVG supports two signed integer or two narrow DECIMAL operands"))
+}
+impl CrossMean{
+    fn bind(output:usize,e:&Scalar,types:&[Vec<LogicalType>],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
+        ops:&mut [Vec<LocalOp>;2])->Result<Self,DatabaseError>{
+        let target=cross_mean_type(e,&|n|{let c=bind(n)?;Ok(types[c.relation][c.column])})?;
+        let Scalar::Binary(op,a,b)=e else{unreachable!()};
+        let (Scalar::Column(a),Scalar::Column(b))=(a.as_ref(),b.as_ref())else{unreachable!()};
+        let (a,b)=(bind(a)?,bind(b)?);
+        if a.relation==b.relation{return Err(error("cross AVG requires opposite inputs"));}
+        let lhs=Operand::bind(a,ops,false);let rhs=Operand::bind(b,ops,false);
+        let lmean=statistic(&mut ops[a.relation],Agg::Avg,a.column);
+        let rmean=statistic(&mut ops[b.relation],Agg::Avg,b.column);
+        Ok(Self{output,op:*op,target,lhs,rhs,lmean,rmean})
+    }
+    fn merge(&self,dst:&mut Mean,sides:[Option<&Profile>;2])->Result<(),QueryError>{
+        let (Some(a),Some(b))=(sides[self.lhs.side],sides[self.rhs.side])else{return Ok(());};
+        if self.lhs.count(a)?==0||self.rhs.count(b)?==0{return Ok(());}
+        // Exact corner certification: overflow in any actual pair must
+        // not be hidden by cancellation in the aggregate contraction.
+        for x in [&a.stats[self.lhs.min],&a.stats[self.lhs.max]]{
+            for y in [&b.stats[self.rhs.min],&b.stats[self.rhs.max]]{
+                match (self.target,x,y){
+                    (LogicalType::Decimal(d),Value::Decimal(x),Value::Decimal(y))=>{
+                        x.arithmetic(*y,self.op,d).map_err(|_|QueryError::Overflow)?;
+                    }
+                    (t,Value::Integer(x),Value::Integer(y))=>{
+                        let v=arithmetic(self.op,*x,*y)?;
+                        let (lo,hi)=t.logical_bounds().ok_or(QueryError::InvalidBindings)?;
+                        if v<lo||v>hi{return Err(QueryError::Overflow);}
+                    }
+                    _=>return Err(QueryError::InvalidBindings),
+                }
+            }
+        }
+        let x=a.means.get(self.lmean).and_then(|v|*v).ok_or(QueryError::InvalidBindings)?;
+        let y=b.means.get(self.rmean).and_then(|v|*v).ok_or(QueryError::InvalidBindings)?;
+        dst.merge_cross(x,y,self.op)
+    }
+}
 struct ResultGroup{keys:Vec<Value>,stats:Vec<Value>,means:Vec<Option<Mean>>}
 struct Contraction<'a>{
     groups:[&'a [usize];2],
@@ -367,6 +426,7 @@ struct Contraction<'a>{
     mean_types:&'a [Option<LogicalType>],
     count_star:&'a [usize],
     cross:&'a [CrossOp],
+    cross_means:&'a [CrossMean],
     symbolic:&'a [SymbolicOp],
     result:BTreeMap<GroupKey,ResultGroup>,
     max_groups:usize,
@@ -410,6 +470,9 @@ impl Contraction<'_>{
                 }
             }
         }
+        for op in self.cross_means{
+            op.merge(dst.means[op.output].as_mut().ok_or(QueryError::InvalidBindings)?,sides.map(|s|s.map(|(_,p)|p)))?;
+        }
         for op in self.cross{
             op.merge(&mut dst.stats[op.output],sides.map(|s|s.map(|(_,p)|p)))?;
         }
@@ -448,7 +511,7 @@ impl Database{
                 .ok_or_else(||error("column must appear in GROUP BY"))
         };
         let mut ops=[Vec::new(),Vec::new()];let mut kinds=Vec::new();let mut mean_types=Vec::new();
-        let mut count_star=Vec::new();let mut cross=Vec::new();
+        let mut count_star=Vec::new();let mut cross=Vec::new();let mut cross_means=Vec::new();
         let mut symbolic=Vec::new();let mut moments=[Vec::new(),Vec::new()];let mut output=Vec::new();let mut headings=Vec::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
             match item{
@@ -479,15 +542,20 @@ impl Database{
                     else{return Err(error("missing aggregate column"));}
                 }
                 Item::AggregateExpression(a,e)=>{
-                    if *a==Agg::Avg{return Err(error("factorized AVG joins not yet supported"));}
                     if kind.existence(){return Err(error("cross-input expressions are not exposed by SEMI/ANTI JOIN"));}
                     let index=kinds.len();
-                    if matches!(e,Scalar::Binary(_,x,y) if matches!(x.as_ref(),Scalar::Column(_))&&matches!(y.as_ref(),Scalar::Column(_))){
+                    let mean_type=if *a==Agg::Avg{
+                        let op=CrossMean::bind(index,e,domains,bind,&mut ops)?;
+                        let target=op.target;cross_means.push(op);Some(target)
+                    }else{None};
+                    if *a==Agg::Avg{
+                        // Already bound above; no legacy symbolic reduction.
+                    }else if matches!(e,Scalar::Binary(_,x,y) if matches!(x.as_ref(),Scalar::Column(_))&&matches!(y.as_ref(),Scalar::Column(_))){
                         cross.push(CrossOp::bind(index,*a,e,domains,bind,&mut ops)?);
                     }else{
                         symbolic.push(SymbolicOp::bind(index,*a,e,domains,bind,&mut ops,&mut moments)?);
                     }
-                    kinds.push(*a);mean_types.push(None);output.push(Output::Agg(index));
+                    kinds.push(*a);mean_types.push(mean_type);output.push(Output::Agg(index));
                     let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{name}({})",e.label())));
                 }
@@ -510,7 +578,7 @@ impl Database{
         let b=collect(&mut right,&domains[1],&dictionaries[1],filters[1].as_ref(),&keys[1],&groups[1],&ops[1],&moments[1],preserve_left,limit)?;
         let group_lanes=[0,1].map(|i|groups[i].iter().map(|&c|if domains[i][c].is_wide(){2}else{1}).sum());
         let mut contraction=Contraction{groups:[&groups[0],&groups[1]],group_lanes,ops:[&ops[0],&ops[1]],
-            kinds:&kinds,mean_types:&mean_types,count_star:&count_star,cross:&cross,symbolic:&symbolic,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
+            kinds:&kinds,mean_types:&mean_types,count_star:&count_star,cross:&cross,cross_means:&cross_means,symbolic:&symbolic,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
         if groups.iter().all(Vec::is_empty){
             if self.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
             contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect(),means:if mean_types.iter().any(Option::is_some){mean_types.iter().map(|t|t.map(Mean::new).transpose()).collect::<Result<Vec<_>,_>>()?}else{Vec::new()}});
