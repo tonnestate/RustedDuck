@@ -17,7 +17,7 @@ pub enum Atom {
 }
 
 impl Atom {
-    fn column(self) -> usize {
+    pub(crate) fn column(self) -> usize {
         match self {
             Self::Compare { column, .. } | Self::IsNull { column } => column,
         }
@@ -67,12 +67,13 @@ pub struct TruthMask {
 }
 
 impl TruthMask {
-    fn scan(atom: Atom, cells: &[Option<i64>]) -> Self {
+    fn scan(atom: Atom, cells: &Column) -> Self {
         let n = cells.len();
         let words = n / 64 + (n % 64 != 0) as usize;
         let mut yes = vec![0u64; words].into_boxed_slice();
         let mut no = vec![0u64; words].into_boxed_slice();
-        for (i, &cell) in cells.iter().enumerate() {
+        for i in 0..n {
+            let cell = cells.get(i);
             let bit = 1u64 << (i % 64);
             match atom.evaluate(cell) {
                 Truth::True => yes[i / 64] |= bit,
@@ -147,13 +148,57 @@ pub struct CacheStats {
     pub bitmap_bytes: usize,
 }
 
+/// Immutable native integer vector. NULL validity is independent of the
+/// contiguous value array. All-valid vectors need no validity allocation.
+pub struct Column {
+    values: Box<[i64]>,
+    validity: Option<Box<[u64]>>,
+}
+
+impl Column {
+    pub fn from_values(values: Vec<i64>) -> Self {
+        Self { values: values.into_boxed_slice(), validity: None }
+    }
+
+    pub fn from_nullable(cells: Vec<Option<i64>>) -> Self {
+        let n = cells.len();
+        let mut values = Vec::with_capacity(n);
+        let mut valid = vec![0u64; n / 64 + (n % 64 != 0) as usize];
+        let mut has_null = false;
+        for (i, cell) in cells.into_iter().enumerate() {
+            match cell {
+                Some(v) => { values.push(v); valid[i / 64] |= 1u64 << (i % 64); }
+                None => { values.push(0); has_null = true; }
+            }
+        }
+        Self {
+            values: values.into_boxed_slice(),
+            validity: if has_null { Some(valid.into_boxed_slice()) } else { None },
+        }
+    }
+
+    pub fn len(&self) -> usize { self.values.len() }
+    pub fn is_empty(&self) -> bool { self.values.is_empty() }
+    pub fn values(&self) -> &[i64] { &self.values }
+    /// None means every position is valid; otherwise bit 1 means non-NULL.
+    pub fn validity_words(&self) -> Option<&[u64]> { self.validity.as_deref() }
+
+    pub fn get(&self, row: usize) -> Option<i64> {
+        let value = *self.values.get(row)?;
+        if let Some(valid) = &self.validity {
+            if valid[row / 64] & (1u64 << (row % 64)) == 0 { return None; }
+        }
+        Some(value)
+    }
+}
+
 /// Owns the exact immutable input row universe. The cache cannot be moved
 /// to another block or populated by a caller. Build a new block when the
 /// input rows or their snapshot visibility change.
 /// No MVCC or cross-snapshot reuse is implemented.
 pub struct PredicateBlock {
     row_count: usize,
-    columns: Vec<Vec<Option<i64>>>,
+    columns: Vec<Column>,
     limit: CacheLimit,
     cache: BTreeMap<Atom, Arc<TruthMask>>,
     fifo: VecDeque<Atom>,
@@ -165,6 +210,12 @@ impl PredicateBlock {
         row_count: usize,
         columns: Vec<Vec<Option<i64>>>,
         limit: CacheLimit,
+    ) -> Result<Self, PredicateError> {
+        Self::from_columns(row_count, columns.into_iter().map(Column::from_nullable).collect(), limit)
+    }
+
+    pub fn from_columns(
+        row_count: usize, columns: Vec<Column>, limit: CacheLimit,
     ) -> Result<Self, PredicateError> {
         if columns.iter().any(|column| column.len() != row_count) {
             return Err(PredicateError::ColumnLength);
@@ -178,6 +229,8 @@ impl PredicateBlock {
 
     pub fn row_count(&self) -> usize { self.row_count }
 
+    pub fn column_count(&self) -> usize { self.columns.len() }
+    pub fn column(&self, index: usize) -> Option<&Column> { self.columns.get(index) }
     pub fn cache_stats(&self) -> CacheStats { self.stats }
 
     pub fn clear_cache(&mut self) {

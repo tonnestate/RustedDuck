@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod predicate;
+pub mod query;
 mod reduce;
 mod quotient;
 mod substitution;

@@ -45,6 +45,10 @@ The elimination engine can recognize a partial functional selector from exact no
 
 The independent `predicate` module evaluates nullable integer comparisons and IS NULL on immutable owned blocks. It retains true and false bitmaps (unknown implicit), derives AND/OR/NOT wordwise, and bounds resident atomic-cache entries and bitmap payload. Cache identity is local to the immutable block; MVCC and full SQL typing are not implemented. See [the development concept](docs/CONCEPT.md#second-implementation-exact-predicate-reuse-with-three-valued-logic).
 
+## Native block query execution
+
+The `query` module provides immutable nullable i64 blocks, borrowed push scans, exact filter selections, direct integer COUNT/SUM/MIN/MAX, and a restricted inner-equijoin count bridge to the adaptive factor planner. Simple operations bypass the mathematical factor engine. The bridge preserves multiplicity, drops shared NULL join keys and rejects unsupported private retained NULL keys. This is a physical execution API, not a SQL parser or persistent database. See [the execution design](docs/CONCEPT.md#ninth-implementation-native-column-blocks-and-fused-query-execution).
+
 ## Scope and compatibility
 
 Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.
