@@ -82,12 +82,14 @@ pub(crate) struct Select {
 pub(crate) const MAX_KEYS:usize=32;
 pub(crate) const MAX_KEY_COLUMNS:usize=16;
 pub(crate) struct KeySpec{pub columns:Vec<String>,pub primary:bool}
+#[derive(Clone,Debug)]
+pub(crate) struct ForeignSpec{pub columns:Vec<String>,pub parent:String,pub referenced:Vec<String>}
 pub(crate) enum AlterAction{
     Add(String,LogicalType,Option<Input>),Drop(String),RenameColumn(String,String),RenameTable(String),
     Type(String,LogicalType),SetDefault(String,Option<Input>),SetNotNull(String,bool),AddKey(KeySpec),
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
+    Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
     InsertSelect(String,Option<Vec<String>>,bool,Select),CreateAs(String,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),Alter(String,AlterAction),
@@ -216,6 +218,13 @@ impl Parser {
     }
     // DEFAULT is not NULL: the target binder resolves the current
     // column default only after the explicit target order is known.
+    fn foreign_reference(&mut self,columns:Vec<String>)->Result<ForeignSpec,String>{
+        let parent=self.ident()?;
+        // Explicit parent columns are required in this admitted subset.
+        let referenced=self.key_columns(false)?.columns;
+        if columns.len()!=referenced.len(){return Err("foreign key width mismatch".into());}
+        Ok(ForeignSpec{columns,parent,referenced})
+    }
     fn key_kind(&mut self)->Result<Option<bool>,String>{
         if self.eat("primary"){self.word("key")?;Ok(Some(true))}
         else if self.eat("unique"){Ok(Some(false))}
@@ -619,8 +628,17 @@ impl Parser {
                 return Ok(Statement::CreateAs(name,source));
             }
             self.expect(Token::L)?;
-            let mut columns=Vec::new();let mut checks=Vec::new();let mut keys=Vec::new();
+            let mut columns=Vec::new();let mut checks=Vec::new();let mut keys=Vec::new();let mut foreign=Vec::new();
             loop{
+                if self.eat("foreign"){
+                    if foreign.len()>=MAX_KEYS{return Err("foreign key count limit".into());}
+                    self.word("key")?;
+                    let columns=self.key_columns(false)?.columns;
+                    self.word("references")?;
+                    foreign.push(self.foreign_reference(columns)?);
+                    if !self.take(Token::Comma){break;}
+                    continue;
+                }
                 if self.eat("check"){
                     self.check_expression(&mut checks)?;
                     if !self.take(Token::Comma){break;}
@@ -639,6 +657,9 @@ impl Parser {
                     if self.eat("default"){
                         if seen_default{return Err("duplicate DEFAULT".into());}
                         seen_default=true;default=self.input()?;
+                    }else if self.eat("references"){
+                        if foreign.len()>=MAX_KEYS{return Err("foreign key count limit".into());}
+                        foreign.push(self.foreign_reference(vec![column.clone()])?);
                     }else if self.eat("check"){
                         self.check_expression(&mut checks)?;
                     }else if let Some(primary)=self.key_kind()?{
@@ -656,7 +677,7 @@ impl Parser {
                 if !self.take(Token::Comma){break;}
             }self.expect(Token::R)?;
             if columns.is_empty(){return Err("empty schema".into());}
-            Ok(Statement::Create(name,columns,checks,keys))
+            Ok(Statement::Create(name,columns,checks,keys,foreign))
         }else if self.eat("insert"){
             self.word("into")?;let name=self.ident()?;
             let by_name=if self.eat("by"){
@@ -1163,5 +1184,49 @@ mod key_tests{
         db.execute("INSERT INTO t VALUES (2,1)").unwrap();
         db.execute("CREATE TABLE c AS SELECT * FROM t LIMIT 0").unwrap();
         db.execute("INSERT INTO c DEFAULT VALUES").unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod foreign_key_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn foreign_keys_composite_text_nulls_and_statement_atomicity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE p (id BIGINT, code VARCHAR, PRIMARY KEY(id,code))").unwrap();
+        db.execute("CREATE TABLE c (id BIGINT, code VARCHAR, FOREIGN KEY(id,code) REFERENCES p(id,code))").unwrap();
+        db.execute("INSERT INTO p VALUES (1,'a'),(2,'b')").unwrap();
+        db.execute("INSERT INTO c VALUES (2,'b'),(1,'a'),(NULL,'missing')").unwrap();
+        assert!(db.execute("INSERT INTO c VALUES (2,'b'),(1,'b')").is_err());
+        assert!(db.execute("UPDATE c SET code='a' WHERE id=2").is_err());
+        assert!(db.execute("DELETE FROM p WHERE id=1").is_err());
+        assert!(db.execute("UPDATE p SET id=3 WHERE id=2").is_err());
+        assert!(db.execute("DROP TABLE p").is_err());
+        db.execute("DELETE FROM c WHERE id=1").unwrap();
+        db.execute("DELETE FROM p WHERE id=1").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM c").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Count(2)]]);
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO p VALUES (3,'c')").unwrap();
+        db.execute("INSERT INTO c VALUES (3,'c')").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert!(db.execute("INSERT INTO c VALUES (3,'c')").is_err());
+    }
+    #[test]
+    fn foreign_schema_checks_and_unique_target(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE p (x HUGEINT UNIQUE, payload BIGINT)").unwrap();
+        assert!(db.execute("CREATE TABLE bad (x BIGINT REFERENCES p(x))").is_err());
+        assert!(db.execute("CREATE TABLE bad (x BIGINT REFERENCES p(payload))").is_err());
+        db.execute("CREATE TABLE c (x HUGEINT REFERENCES p(x))").unwrap();
+        db.execute("INSERT INTO p VALUES (170141183460469231731687303715884105727,1)").unwrap();
+        db.execute("INSERT INTO c VALUES (170141183460469231731687303715884105727),(NULL)").unwrap();
+        db.execute("UPDATE p SET payload=2").unwrap();
+        assert!(db.execute("ALTER TABLE p DROP x").is_err());
+        assert!(db.execute("ALTER TABLE c RENAME x TO y").is_err());
+        db.execute("CREATE TABLE clone AS SELECT * FROM c LIMIT 0").unwrap();
+        db.execute("INSERT INTO clone VALUES (0)").unwrap();
+        db.execute("DROP TABLE c").unwrap();db.execute("DROP TABLE p").unwrap();
     }
 }
