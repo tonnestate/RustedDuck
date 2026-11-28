@@ -344,7 +344,8 @@ fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<D
 fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Option<i64>])->io::Result<()>{
     let lanes=crate::wide::lane_types(types);
     if lanes.len()!=defaults.len()||lanes.iter().zip(defaults).any(|(&t,&v)|
-        !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.len())){
+        !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.len())||
+        (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))){
         return Err(invalid("default outside logical domain"));
     }
     let mut start=0;
@@ -554,7 +555,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
                 }
                 columns.push(c);
             }
-            if !crate::wide::validate_pairs(&types,&columns){return Err(invalid("wide NULL mask mismatch").into());}
+            if !crate::wide::validate_pairs(&types,&columns){return Err(invalid("invalid wide NULL mask or floating coordinate").into());}
             if required.iter().any(|&i|!super::all_valid(&columns[i])){return Err(invalid("snapshot NOT NULL violation").into());}
             if !programs.is_empty(){
                 let mut block=PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?;
