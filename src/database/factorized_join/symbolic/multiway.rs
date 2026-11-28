@@ -497,7 +497,16 @@ fn graph_contract<S:GraphWeight>(inputs:&[GraphInput<'_>],limit:usize,work:&mut 
     let before=optional;
     let ranked=crate::separator::count_ranked(&factors,&mut optional,S::to_integer,S::from_integer);
     let result=match ranked{
-        Ok(None)=>crate::separator::count_weighted(&factors,None,&mut optional),
+        Ok(None)|Err(crate::Error::Overflow)=>crate::separator::count_weighted(&factors,None,&mut optional),
+        other=>other,
+    };
+    let result=match result{
+        Ok(None)|Err(crate::Error::Overflow)=>crate::separator::count_network(
+            &factors,&mut optional,S::to_integer,S::from_integer),
+        other=>other,
+    };
+    let result=match result{
+        Ok(None)|Err(crate::Error::Overflow)=>crate::separator::count_multi(&factors,&mut optional),
         other=>other,
     };
     *work-=before-optional;
@@ -909,6 +918,26 @@ mod tests{
         // trace((I+J)^3) = 9^3+7, all signed matrices have full rank.
         assert_eq!(rows,vec![vec![Value::Integer(736),Value::Count(512)]]);
     }
+    #[test]
+    fn multi_separator_sql_graph_above_cartesian_cap(){
+        let mut limits=Limits::default();limits.max_factor_rows=32;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a (k BIGINT,j BIGINT,l BIGINT,m BIGINT,x BIGINT)").unwrap();
+        let mut rows=Vec::new();
+        for k in 0..2{for j in 0..2{for l in 0..2{for m in 0..2{
+            rows.push(format!("({k},{j},{l},{m},2)"));
+        }}}}
+        db.execute(&format!("INSERT INTO a VALUES {}",rows.join(","))).unwrap();
+        for t in ["b","c","d","e"]{
+            db.execute(&format!("CREATE TABLE {t} (k BIGINT,j BIGINT,x BIGINT)")).unwrap();
+            db.execute(&format!("INSERT INTO {t} VALUES (0,0,2),(0,1,2),(1,0,2),(1,1,2)")).unwrap();
+        }
+        let join="FROM a JOIN b ON a.k=b.k JOIN c ON a.j=c.k AND b.j=c.j JOIN d ON a.l=d.k JOIN e ON a.m=e.k AND d.j=e.j";
+        let q=format!("SELECT SUM(a.x*b.x*c.x*d.x*e.x), COUNT(a.x*b.x*c.x*d.x*e.x), COUNT(*) {join}");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(2048),Value::Count(64),Value::Count(64)]]);
+    }
+
     #[test]
     fn graph_class_enforces_multiple_local_coordinates(){
         let a=ColumnRef{relation:0,column:0};
