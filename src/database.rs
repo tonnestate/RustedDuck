@@ -20,6 +20,7 @@ mod distinct_aggregate;
 mod set_ops;
 mod cte;
 mod scalar;
+mod numeric_expr;
 mod wide_select;
 mod relational;
 mod factorized_join;
@@ -658,10 +659,19 @@ impl Database{
                     let LogicalType::Decimal(t)=ty(n)? else{unreachable!()};
                     LogicalType::Decimal(crate::numeric::DecimalType::new(38,t.scale()).expect("valid scale"))
                 },
-                Item::Aggregate(Agg::Sum,_)|Item::AggregateExpression(Agg::Sum,_)=>LogicalType::HugeInt,
+                Item::Aggregate(Agg::Sum,_)=>LogicalType::HugeInt,
+                Item::AggregateExpression(a,e) if entries.len()==1=>{
+                    let domains=&entries[0].types;
+                    if domains.iter().any(|t|t.is_float()||t.is_decimal())||numeric_expr::requires(e){
+                        numeric_expr::aggregate_type(*a,numeric_expr::bind(e,domains,&bind)?.ty)?
+                    }else if *a==Agg::Sum{LogicalType::HugeInt}else{scalar::bind_scalar(e,domains,&bind)?.1}
+                },
                 Item::Aggregate(_,Some(n))=>ty(n)?,
-                Item::Expression(e)|Item::AggregateExpression(_,e) if entries.len()==1=>
-                    scalar::bind_scalar(e,&entries[0].types,&bind)?.1,
+                Item::Expression(e) if entries.len()==1=>{
+                    let domains=&entries[0].types;
+                    if domains.iter().any(|t|t.is_float()||t.is_decimal())||numeric_expr::requires(e){numeric_expr::bind(e,domains,&bind)?.ty}
+                    else{scalar::bind_scalar(e,domains,&bind)?.1}
+                },
                 _=>return Err(error("CTAS source output type is not supported")),
             };
             types.push(t);
@@ -1265,7 +1275,7 @@ impl Database{
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let types=self.catalog[&s.relations[0].table].types.clone();
-        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
+        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||*t==LogicalType::Varchar)||numeric_expr::items_require(&s.items)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
