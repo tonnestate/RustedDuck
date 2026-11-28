@@ -417,18 +417,25 @@ fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys
             }
         }
         let mut best=None;
-        for mut intervals in partitions{
+        for (axis,mut intervals) in axes.into_iter().zip(partitions){
             intervals.sort_unstable();
             let (cost,groups)=key_groups(&intervals);
-            if best.as_ref().map_or(true,|(old,_,_)|cost<*old){
-                best=Some((cost,intervals,groups));
+            if best.as_ref().map_or(true,|(old,_,_,_)|cost<*old){
+                best=Some((cost,axis,intervals,groups));
             }
             if cost==0{break;}
         }
-        let Some((_,intervals,groups))=best else{continue;};
+        let Some((_,axis,intervals,groups))=best else{continue;};
+        let position=lanes.iter().position(|&i|i==axis).expect("bound partition axis");
         for range in groups{
+            let group=&intervals[range];
+            // Old-old uniqueness is invariant under unchanged blocks.
+            // Retain only new/changed tuples, checking internal
+            // duplicates first. Full admission marks every block dirty.
             let mut seen=BTreeSet::<Vec<i64>>::new();
-            for &(_,_,id,_,_,_) in &intervals[range]{
+            let mut lo=i64::MAX;let mut hi=i64::MIN;
+            for &(_,_,id,changed,_,_) in group{
+                if !changed{continue;}
                 let block=key_block(table,append,id)?;
                 let columns=lanes.iter().map(|&i|block.column(i).expect("bound key lane")).collect::<Vec<_>>();
                 for row in 0..block.row_count(){
@@ -437,7 +444,60 @@ fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys
                     if seen.len()>=MAX_EXACT_KEYS||(seen.len()+1).saturating_mul(lanes.len())>MAX_EXACT_CELLS{
                         return Err(error("exact key verification limit"));
                     }
+                    lo=lo.min(tuple[position]);hi=hi.max(tuple[position]);
                     seen.insert(tuple);
+                }
+            }
+            if seen.is_empty(){continue;}
+            let mut tuple=Vec::with_capacity(lanes.len());
+            for &(a,b,id,changed,_,rows) in group{
+                if changed||b<lo||a>hi{continue;}
+                // On an admitted one-lane affine disk synopsis, range
+                // and congruence describe the exact key set, without
+                // reading the old page. Budget at most one probe per
+                // old row; otherwise use the ordinary scan.
+                if lanes.len()==1&&seen.len()<=rows{
+                    if let Some(summary)=table.disk_blocks().and_then(|d|d.summary(id)){
+                        let syn=summary[axis];
+                        if let Some(step)=syn.stride.filter(|&s|s!=0&&!syn.has_null){
+                            if seen.iter().any(|k|k[0]>=a&&k[0]<=b&&
+                                (k[0] as i128-a as i128).rem_euclid(step as i128)==0){
+                                return Err(error("UNIQUE or PRIMARY KEY constraint violation"));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let block=key_block(table,append,id)?;
+                let columns=lanes.iter().map(|&i|block.column(i).expect("bound key lane")).collect::<Vec<_>>();
+                // Invert the chosen affine coordinate and confirm
+                // the complete tuple at its only possible row.
+                let col=columns[position];
+                if seen.len()<=block.row_count()&&col.validity_words().is_none(){
+                    if let Some((base,step))=col.affine_parameters().filter(|&(_,s)|s!=0){
+                        for key in &seen{
+                            let delta=key[position] as i128-base as i128;
+                            let step=step as i128;
+                            if delta%step!=0{continue;}
+                            let Ok(row)=usize::try_from(delta/step)else{continue;};
+                            if row<block.row_count()&&columns.iter().zip(key).all(|(c,&v)|c.get(row)==Some(v)){
+                                return Err(error("UNIQUE or PRIMARY KEY constraint violation"));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                for row in 0..block.row_count(){
+                    let Some(value)=col.get(row)else{continue;};
+                    if value<lo||value>hi{continue;}
+                    tuple.clear();
+                    for c in &columns{
+                        let Some(value)=c.get(row)else{break;};
+                        tuple.push(value);
+                    }
+                    if tuple.len()==lanes.len()&&seen.contains(tuple.as_slice()){
+                        return Err(error("UNIQUE or PRIMARY KEY constraint violation"));
+                    }
                 }
             }
         }
@@ -1221,6 +1281,20 @@ mod algebraic_key_tests{
         let types=[LogicalType::BigInt;2];let dirty=BTreeSet::from([1usize]);
         validate_keys(&table,&[block(16)],&types,&keys,Some(&dirty)).unwrap();
         assert!(validate_keys(&table,&[block(8)],&types,&keys,Some(&dirty)).is_err());
+    }
+    #[test]
+    fn affine_inverse_probe_handles_descending_and_composite_keys(){
+        let old=PredicateBlock::from_columns(16,vec![
+            Column::affine(30,-2,16).unwrap(),Column::constant(Some(7),16)],cache_limit()).unwrap();
+        let table=Table::new(2,vec![old]).unwrap();
+        let types=[LogicalType::BigInt;2];
+        let keys=[KeyConstraint{columns:vec![0,1],primary:false}];
+        let dirty=BTreeSet::from([1usize]);
+        let block=|a,b|PredicateBlock::from_columns(1,vec![
+            Column::constant(Some(a),1),Column::constant(Some(b),1)],cache_limit()).unwrap();
+        validate_keys(&table,&[block(15,7)],&types,&keys,Some(&dirty)).unwrap();
+        validate_keys(&table,&[block(16,8)],&types,&keys,Some(&dirty)).unwrap();
+        assert!(validate_keys(&table,&[block(16,7)],&types,&keys,Some(&dirty)).is_err());
     }
     #[test]
     fn affine_and_quadratic_key_certificates_and_overlaps(){
