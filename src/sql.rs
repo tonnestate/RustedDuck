@@ -624,8 +624,8 @@ impl Parser {
                     let n=self.ident()?;
                     if self.take(Token::L){
                         let kind=match n.as_str(){
-                            "min"=>Agg::Min,"max"=>Agg::Max,
-                            _=>return Err("recursive payload aggregate currently supports MIN and MAX".into()),
+                            "min"=>Agg::Min,"max"=>Agg::Max,"sum"=>Agg::Sum,"count"=>Agg::Count,
+                            _=>return Err("recursive payload aggregate currently supports MIN, MAX, SUM and COUNT".into()),
                         };
                         if payload.len()>=256{return Err("recursive payload width limit".into());}
                         let column=self.ident()?;self.expect(Token::R)?;
@@ -1937,10 +1937,49 @@ mod recursive_payload_tests{
     fn recursive_payload_binding_rejects_ambiguous_specifications(){
         let mut db=Database::default();
         db.execute("CREATE TABLE seed (k BIGINT,v BIGINT)").unwrap();
-        for spec in ["k,min(k)","k,min(v),max(v)","k,max(absent)","k,sum(v)","min(v)"]{
+        for spec in ["k,min(k)","k,min(v),max(v)","k,max(absent)","k,avg(v)","min(v)"]{
             let q=format!("WITH RECURSIVE q USING KEY({spec}) AS (SELECT * FROM seed UNION SELECT * FROM q) SELECT * FROM q");
             assert!(db.execute(&q).is_err(),"{q}");
             assert!(db.column_types("q").is_none());
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_accumulator_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn recursive_sum_count_have_widened_result_and_raw_input_frontier(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,n BIGINT,v BIGINT,c BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1,3,3,1),(1,2,2,NULL),(2,0,NULL,NULL)").unwrap();
+        let q="CREATE TABLE result AS WITH RECURSIVE q USING KEY(k,SUM(v),COUNT(c)) AS (SELECT * FROM seed UNION ALL SELECT k,n-1 AS n,v-1 AS v,c FROM q WHERE n>1) SELECT * FROM q";
+        db.execute(q).unwrap();
+        assert_eq!(db.column_types("result"),Some([LogicalType::BigInt,LogicalType::BigInt,LogicalType::HugeInt,LogicalType::BigInt].as_slice()));
+        let r=rows(db.execute("SELECT k,v,c FROM result ORDER BY k").unwrap());
+        assert_eq!(r,vec![vec![Value::Integer(1),Value::Integer(9),Value::Integer(3)],
+            vec![Value::Integer(2),Value::Null,Value::Integer(0)]]);
+    }
+    #[test]
+    fn recursive_union_observes_finalized_count_and_restores_scope(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,c BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1,1)").unwrap();
+        let q="WITH RECURSIVE q USING KEY(k,COUNT(c)) AS (SELECT * FROM seed UNION SELECT k,c FROM q WHERE c<3) SELECT * FROM q";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![vec![Value::Integer(1),Value::Integer(3)]]);
+        assert!(db.column_types("q").is_none());
+    }
+    #[test]
+    fn recursive_sum_rejects_unsupported_domain_and_average(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,s VARCHAR)").unwrap();
+        for spec in ["k,sum(s)","k,avg(s)"]{
+            let q=format!("WITH RECURSIVE q USING KEY({spec}) AS (SELECT * FROM seed UNION ALL SELECT * FROM q) SELECT * FROM q");
+            assert!(db.execute(&q).is_err());
         }
     }
 }
