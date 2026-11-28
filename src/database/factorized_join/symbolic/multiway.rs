@@ -138,7 +138,8 @@ impl MultiOp{
     {
         if !matches!(kind,Agg::Sum|Agg::Count){return Err(error("multiway algebraic joins support SUM and COUNT"));}
         let mut lanes=vec![BTreeSet::new();types.len()];
-        let bound=bind_multi(e,types,bind,ops,&mut lanes,kind==Agg::Sum,&mut 0usize)?;
+        let mut work=0usize;
+        let bound=bind_multi(e,types,bind,ops,&mut lanes,kind==Agg::Sum,&mut work)?;
         let local:Vec<MomentSpec>=(0..types.len()).map(|s|MomentSpec{
             lanes:lanes[s].iter().copied().collect(),
             monomials:bound.terms.keys().map(|m|m[s].clone()).collect::<BTreeSet<_>>().into_iter().collect(),
@@ -304,6 +305,22 @@ mod tests{
         let q="SELECT SUM(a.x-a.x), COUNT(a.x-a.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k WHERE b.k=99";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Null,Value::Count(0)]]);
+    }
+    #[test]
+    fn large_logical_join_under_three_profile_budget(){
+        let mut limits=Limits::default();limits.max_factor_rows=3;
+        let mut db=Database::new(limits);
+        for table in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {table} (k BIGINT,x BIGINT,y BIGINT)")).unwrap();
+            let rows=(0..20).map(|_|"(1,2,3)").collect::<Vec<_>>().join(",");
+            db.execute(&format!("INSERT INTO {table} VALUES {rows}")).unwrap();
+        }
+        let q="SELECT SUM((a.x+a.y)*(b.x+b.y)*(c.x+c.y)), COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1_000_000),Value::Count(8_000)]]);
+        let q="SELECT SUM(a.x-a.x), COUNT(a.x-a.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(0),Value::Count(8_000)]]);
     }
     #[test]
     fn rejects_nonshared_join_coordinates(){
