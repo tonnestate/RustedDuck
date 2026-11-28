@@ -126,7 +126,10 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
     Ok(out.0)
 }
 fn mutation(s:&Statement)->bool {
-    matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..))
+    match s{
+        Statement::Returning(inner,_)=>mutation(inner),
+        _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
+    }
 }
 fn u64_at(bytes:&[u8])->u64 {
     u64::from_le_bytes(bytes.try_into().expect("fixed u64 field"))
@@ -160,7 +163,8 @@ fn decode_mutation(bytes:&[u8])->Result<Statement,DatabaseError>{
     let text=std::str::from_utf8(bytes).map_err(|_|invalid("journal statement UTF-8"))?;
     let stmt=sql::parse(text).map_err(|_|invalid("journal statement cannot be parsed"))?;
     if !mutation(&stmt){return Err(invalid("non-mutation journal record").into());}
-    Ok(stmt)
+    // Projection and its client result budget are not durable state.
+    Ok(match stmt{Statement::Returning(inner,_)=>*inner,stmt=>stmt})
 }
 fn replay(db:&mut Database,bytes:&[u8])->Result<(),DatabaseError>{
     if let Some(mut rest)=bytes.strip_prefix(BATCH_MAGIC){
@@ -309,6 +313,10 @@ impl DurableDatabase {
             Statement::CreateAs(name,source)=>return self.execute_ctas(name,source),
             other=>other,
         };
+        let (stmt,returning)=match stmt{
+            Statement::Returning(inner,items)=>(*inner,Some(items)),
+            stmt=>(stmt,None),
+        };
         // Persist the selected values, not the query: recovery never
         // re-runs a SELECT with potentially different row ordering.
         let materialized;
@@ -316,7 +324,9 @@ impl DurableDatabase {
             Statement::InsertSelect(name,columns,by_name,source,conflict)=>{
                 let lowered=self.db.prepare_insert_select(name,columns,by_name,source,conflict)?;
                 if matches!(&lowered,Statement::Insert(_,_,rows,_) if rows.is_empty()){
-                    return Ok(ResultSet::Affected(0));
+                    // Bind RETURNING even on an empty source; nothing
+                    // needs to be journaled or serialized as VALUES.
+                    return self.db.execute_with_returning(lowered,returning);
                 }
                 materialized=materialized_insert(&lowered)?;
                 // Check token/statement limits before mutation. Replay
@@ -325,6 +335,10 @@ impl DurableDatabase {
                 (stmt,materialized.as_str())
             }
             stmt=>(stmt,sql_text),
+        };
+        let stmt=match returning{
+            Some(items)=>Statement::Returning(Box::new(stmt),items),
+            None=>stmt,
         };
         match stmt {
             Statement::Begin=>{
@@ -510,6 +524,30 @@ mod tests {
         assert!(db.execute("INSERT INTO t VALUES (4,'z')").is_err());
         assert!(db.execute("INSERT INTO t VALUES (5,'y')").is_err());
         assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn returning_replay_ignores_client_result_budget(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY,s VARCHAR)").unwrap();
+        db.execute("CREATE TABLE source (id BIGINT,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO source VALUES (1,'a'),(2,'b')").unwrap();
+        db.checkpoint().unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("INSERT INTO t SELECT * FROM source ORDER BY id RETURNING id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
+        db.execute("UPDATE t SET s='changed' RETURNING id").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("DELETE FROM t RETURNING *").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut limits=Limits::default();limits.max_result_rows=1;
+        let mut db=DurableDatabase::open(&path,limits).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM t WHERE s='changed'").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Count(2)]]);
+        let ResultSet::Rows{rows,..}=db.execute("INSERT INTO t SELECT * FROM source WHERE id=9 RETURNING id").unwrap()else{panic!("expected rows")};
+        assert!(rows.is_empty());
+        assert!(db.execute("DELETE FROM t RETURNING id").is_err());
+        assert_eq!(count(&mut db),2);
     }
     #[test]
     fn upsert_select_replays_against_persistent_blocks(){
