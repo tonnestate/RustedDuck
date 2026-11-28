@@ -206,6 +206,23 @@ struct Directory {
 pub(crate) struct DiskBlocks(Arc<Directory>);
 impl DiskBlocks {
     pub(crate) fn len(&self)->usize {self.0.pages.len()}
+    /// Keep a certified subset of existing physical page references.
+    /// The caller accumulates ranges from the retained decoded blocks
+    /// while evaluating the mutation, before publishing any changes.
+    pub(crate) fn subset(&self,ids:&[usize],ranges:Vec<Option<(i64,i64)>>)
+        ->Result<Self,QueryError>
+    {
+        if ranges.len()!=self.0.ranges.len() || ids.windows(2).any(|p|p[0]>=p[1]) {
+            return Err(QueryError::InvalidBindings);
+        }
+        let mut pages=Vec::with_capacity(ids.len());let mut rows=0usize;
+        for &id in ids {
+            let page=*self.0.pages.get(id).ok_or(QueryError::InvalidBindings)?;
+            rows=rows.checked_add(page.rows).ok_or(QueryError::Overflow)?;
+            pages.push(page);
+        }
+        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store})))
+    }
     pub(crate) fn rows(&self)->usize {self.0.rows}
     pub(crate) fn range(&self,col:usize)->Option<(i64,i64)> {
         self.0.ranges.get(col).copied().flatten()

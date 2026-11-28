@@ -20,6 +20,8 @@ pub(crate) struct Select {
 }
 pub(crate) enum Statement {
     Create(String,Vec<String>),Insert(String,Vec<Vec<Option<i64>>>),Drop(String),Select(Select),
+    Update(String,Vec<(String,Option<i64>)>,Option<Condition>),
+    Delete(String,Option<Condition>),
 }
 fn lex(sql:&str)->Result<Vec<Token>,String> {
     if sql.len()>1_048_576 {return Err("statement too large".into());}
@@ -167,6 +169,20 @@ impl Parser {
                 self.expect(Token::R)?;rows.push(row);
                 if !self.take(Token::Comma){break;}
             }Ok(Statement::Insert(name,rows))
+        }else if self.eat("update"){
+            let name=self.ident()?;self.word("set")?;
+            let mut assignments=Vec::new();
+            loop {
+                let col=self.ident()?;self.expect(Token::Op(Compare::Eq))?;
+                assignments.push((col,self.literal()?));
+                if !self.take(Token::Comma){break;}
+            }
+            let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
+            Ok(Statement::Update(name,assignments,filter))
+        }else if self.eat("delete"){
+            self.word("from")?;let name=self.ident()?;
+            let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
+            Ok(Statement::Delete(name,filter))
         }else if self.eat("drop"){
             self.word("table")?;Ok(Statement::Drop(self.ident()?))
         }else if self.eat("select"){Ok(Statement::Select(self.select()?))}

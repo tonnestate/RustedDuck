@@ -20,7 +20,7 @@ fn journal_path(path:&Path)->PathBuf {
     let mut name=path.as_os_str().to_os_string();name.push(".wal");PathBuf::from(name)
 }
 fn mutation(s:&Statement)->bool {
-    matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..))
+    matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..))
 }
 fn u64_at(bytes:&[u8])->u64 {
     u64::from_le_bytes(bytes.try_into().expect("fixed u64 field"))
@@ -373,6 +373,36 @@ mod tests {
         drop(db);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn masked_mutations_replay_and_reuse_untouched_pages() {
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT, y BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,10),(NULL,20),(3,30)").unwrap();
+        db.execute("INSERT INTO t VALUES (9,90)").unwrap();
+        db.checkpoint().unwrap();
+        assert!(matches!(db.execute("UPDATE t SET y = 7 WHERE x < 3").unwrap(),ResultSet::Affected(1)));
+        assert!(matches!(db.execute("DELETE FROM t WHERE x > 2 AND x < 8").unwrap(),ResultSet::Affected(1)));
+        assert!(matches!(db.execute("UPDATE t SET y = 90 WHERE x = 9").unwrap(),ResultSet::Affected(1)));
+        assert_eq!(db.db.catalog["t"].table.disk_count(),1);
+        assert!(db.execute("UPDATE t SET y = 1, y = 2").is_err());
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),3);
+        match db.execute("SELECT SUM(y) FROM t").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(117)]]),
+            _=>panic!("expected rows"),
+        }
+        match db.execute("SELECT COUNT(*) FROM t WHERE x IS NULL").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(1)]]),
+            _=>panic!("expected rows"),
+        }
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),3);
+        assert!(matches!(db.execute("DELETE FROM t").unwrap(),ResultSet::Affected(3)));
+        assert_eq!(count(&mut db),0);
     }
     #[test]
     fn incomplete_tail_and_failed_statement() {

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap,BTreeSet};
 
 pub(crate) mod storage;
 mod journal;
+mod mutation;
 pub use journal::DurableDatabase;
 
 #[derive(Debug)]
@@ -92,6 +93,8 @@ impl Database{
                 entry.table.blocks.extend(blocks);entry.rows=count;
                 Ok(ResultSet::Affected(rows.len()))
             }
+            Statement::Update(name,assignments,filter)=>self.mutate(&name,Some(assignments),filter.as_ref()),
+            Statement::Delete(name,filter)=>self.mutate(&name,None,filter.as_ref()),
             Statement::Select(s)=>self.select(s),
         }
     }
