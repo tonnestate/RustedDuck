@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicU64,Ordering};
 const MAGIC:&[u8;8]=b"RDUCK001";
 const JOURNALED_MAGIC:&[u8;8]=b"RDUCK002";
 const PAGED_MAGIC:&[u8;8]=b"RDUCK003";
+const GENERATION_MAGIC:&[u8;8]=b"RDUCK004";
 mod incremental;
-pub(super) use incremental::checkpoint as incremental_checkpoint;
+pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct SnapshotMeta {pub id:[u8;16],pub sequence:u64}
 const MAX_BYTES:u64=256*1024*1024;
@@ -198,7 +199,7 @@ fn charge_cells(remaining:&mut usize,rows:usize,width:usize)->io::Result<()>{
 struct Page {offset:u64,length:u64,hash_before:u64,hash_after:u64,rows:usize}
 struct Directory {
     file:Arc<Mutex<File>>,pages:Vec<Page>,ranges:Vec<Option<(i64,i64)>>,rows:usize,
-    store:Option<[u8;16]>,
+    store:Option<([u8;16],u8)>,
 }
 /// Share a validated directory and pin the immutable snapshot inode.
 #[derive(Clone)]
@@ -338,8 +339,8 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC {
-        let (db,meta,_)=incremental::read(path,file,limits)?;
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC {
+        let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }
     let reader=BufReader::new(file.try_clone()?);

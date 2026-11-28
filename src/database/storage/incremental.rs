@@ -7,8 +7,14 @@ const STORE_MAGIC:&[u8;8]=b"RDPAGE01";
 const HEADER:u64=32;
 const MAX_STORE:u64=256*1024*1024;
 
-pub(super) fn page_path(path:&Path)->PathBuf {
-    let mut name=path.as_os_str().to_os_string();name.push(".pages");PathBuf::from(name)
+fn page_path(path:&Path,slot:u8)->PathBuf {
+    let mut name=path.as_os_str().to_os_string();
+    name.push(if slot==0 {".pages"}else{".pages.alt"});
+    PathBuf::from(name)
+}
+fn sync_parent(path:&Path)->io::Result<()> {
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    File::open(parent)?.sync_all()
 }
 fn store_header(id:[u8;16])->[u8;32] {
     let mut h=[0;32];h[..8].copy_from_slice(STORE_MAGIC);
@@ -32,16 +38,20 @@ fn validate_store(file:&mut File,id:[u8;16])->io::Result<u64>{
 /// during open. Exclusive ownership and immutable committed bytes
 /// remain requirements.
 pub(super) fn read(path:&Path,file:File,limits:Limits)
-    ->Result<(Database,SnapshotMeta,u64),DatabaseError>
+    ->Result<(Database,SnapshotMeta,u64,u8),DatabaseError>
 {
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    if &magic!=PAGED_MAGIC{return Err(invalid("not a page manifest").into());}
+    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC{
+        return Err(invalid("not a page manifest").into());
+    }
     let mut id=[0;16];d.get(&mut id)?;
     let meta=SnapshotMeta{id,sequence:d.u64()?};
     let committed=d.u64()?;
-    let mut store=File::open(page_path(path))?;
+    let slot=if &magic==GENERATION_MAGIC {d.u8()?}else{0};
+    if slot>1{return Err(invalid("invalid page store slot").into());}
+    let mut store=File::open(page_path(path,slot))?;
     let length=validate_store(&mut store,id)?;
     if committed<HEADER || committed>length {
         return Err(invalid("page store shorter than committed extent").into());
@@ -92,7 +102,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
         }
         if observed!=rows{return Err(invalid("manifest row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:store.clone(),pages,ranges,rows,store:Some(id),
+            file:store.clone(),pages,ranges,rows,store:Some((id,slot)),
         })));
         catalog.insert(name,Entry{names,table,rows});
     }
@@ -101,10 +111,10 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     if extents.windows(2).any(|p|p[0].1>p[1].0) {
         return Err(invalid("overlapping live page extents").into());
     }
-    Ok((Database{catalog,limits},meta,committed))
+    Ok((Database{catalog,limits},meta,committed,slot))
 }
 
-fn append_page(file:&mut File,end:&mut u64,block:&PredicateBlock,width:usize)
+fn append_page(file:&mut impl Write,end:&mut u64,block:&PredicateBlock,width:usize)
     ->Result<Page,DatabaseError>
 {
     let n=block.row_count();
@@ -141,14 +151,17 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut current=File::open(path)?;
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
-    let pages_path=page_path(path);
-    let committed=if &magic==PAGED_MAGIC {
-        let (_,previous,end)=read(path,current,db.limits)?;
+    // Resolve any previously visible but uncertain manifest rename
+    // before modifying a file which an older manifest could reference.
+    sync_parent(path)?;
+    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC {
+        let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
         }
-        end
+        (end,slot)
     }else if &magic==JOURNALED_MAGIC {
+        let pages_path=page_path(path,0);
         // No V2 manifest references the page store. A matching existing
         // file may be an abandoned first migration; a foreign one is
         // never overwritten.
@@ -158,8 +171,9 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
         } else {
             atomic_write(&pages_path,|mut f|{f.write_all(&store_header(meta.id))?;Ok(())})?;
         }
-        HEADER
+        (HEADER,0)
     }else{return Err(invalid("unsupported durable checkpoint base").into());};
+    let pages_path=page_path(path,slot);
     let mut store=OpenOptions::new().read(true).write(true).open(&pages_path)?;
     let length=validate_store(&mut store,meta.id)?;
     if length<committed{return Err(invalid("truncated committed page store").into());}
@@ -175,7 +189,7 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
         charge_cells(&mut remaining,entry.rows,width)?;
         let mut pages=Vec::new();
         if let Some(base)=entry.table.disk_blocks() {
-            if base.0.store==Some(meta.id) {
+            if base.0.store==Some((meta.id,slot)) {
                 for &page in &base.0.pages {
                     if page.hash_before!=OFFSET || page.offset<HEADER ||
                         page.offset.checked_add(page.length).map_or(true,|n|n>committed)
@@ -197,11 +211,17 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     }
     // Data first, metadata second, WAL rotation last (by caller).
     store.sync_all()?;
+    publish_manifest(path,meta,end,slot,&tables)
+}
+
+fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableMeta<'_>])
+    ->Result<(),DatabaseError>
+{
     atomic_write(path,|file|{
         let mut e=Encoder::new(BufWriter::new(file));
-        e.put(PAGED_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;
+        e.put(GENERATION_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
         e.count(tables.len())?;
-        for t in &tables {
+        for t in tables {
             e.name(t.name)?;e.count(t.entry.names.len())?;
             for c in &t.entry.names{e.name(c)?;}
             e.count(t.entry.rows)?;
@@ -217,4 +237,101 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
         }
         e.finish()?;Ok(())
     })
+}
+
+/// Copy a live independently checksummed compressed payload without
+/// re-encoding. An invalid source aborts publication of the new store.
+fn copy_page(source:&DiskBlocks,page:Page,dest:&mut impl Write,end:&mut u64)
+    ->Result<Page,DatabaseError>
+{
+    let next=end.checked_add(page.length).ok_or_else(||invalid("page extent overflow"))?;
+    if next>MAX_STORE || page.hash_before!=OFFSET {
+        return Err(invalid("invalid compacted page extent").into());
+    }
+    let mut file=source.0.file.lock().map_err(|_|invalid("snapshot file lock poisoned"))?;
+    file.seek(SeekFrom::Start(page.offset))?;
+    let mut remaining=page.length;
+    let mut buffer=[0u8;32*1024];
+    let mut digest=OFFSET;
+    while remaining!=0 {
+        let n=remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..n])?;
+        digest=hash(digest,&buffer[..n]);
+        dest.write_all(&buffer[..n])?;
+        remaining-=n as u64;
+    }
+    if digest!=page.hash_after{return Err(invalid("compaction source page checksum mismatch").into());}
+    let result=Page{offset:*end,..page};
+    *end=next;Ok(result)
+}
+
+/// Compact live pages plus resident delta into the inactive store.
+/// Publish that store, then the new manifest, then remove the old
+/// store. Caller rotates the WAL only after the new catalog reopens.
+/// A crash can leave an inactive store, but it never becomes a source
+/// of rows unless selected by a checksummed manifest.
+pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
+    ->Result<(),DatabaseError>
+{
+    sync_parent(path)?;
+    let mut current=File::open(path)?;
+    let mut magic=[0;8];current.read_exact(&mut magic)?;
+    current.seek(SeekFrom::Start(0))?;
+    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC {
+        let (_,previous,end,slot)=read(path,current,db.limits)?;
+        if previous.id!=meta.id || previous.sequence>meta.sequence {
+            return Err(invalid("compaction identity or sequence mismatch").into());
+        }
+        (Some(slot),end)
+    }else if &magic==JOURNALED_MAGIC{
+        (None,HEADER)
+    }else{return Err(invalid("unsupported durable compaction base").into());};
+    let target=active.map_or(0,|slot|1-slot);
+    let target_path=page_path(path,target);
+    // Do not overwrite an unrelated file. A matching inactive store
+    // may remain after an interrupted earlier compaction.
+    if target_path.try_exists()? {
+        validate_store(&mut File::open(&target_path)?,meta.id)?;
+    }
+    let mut tables=Vec::with_capacity(db.catalog.len());
+    let mut end=HEADER;
+    let mut remaining=MAX_CELLS;
+    atomic_write(&target_path,|file|{
+        let mut dest=BufWriter::new(file);
+        dest.write_all(&store_header(meta.id))?;
+        for (name,entry) in &db.catalog {
+            let width=entry.names.len();
+            charge_cells(&mut remaining,entry.rows,width)?;
+            let mut pages=Vec::new();
+            if let Some(source)=entry.table.disk_blocks(){
+                if active.is_some_and(|slot|source.0.store==Some((meta.id,slot))) {
+                    for &page in &source.0.pages {
+                        if page.offset<HEADER ||
+                            page.offset.checked_add(page.length).map_or(true,|n|n>committed)
+                        {return Err(invalid("stale compaction source").into());}
+                        pages.push(copy_page(source,page,&mut dest,&mut end)?);
+                    }
+                }
+            }
+            for i in pages.len()..entry.table.block_count() {
+                let block=entry.table.block_at(i)?;
+                pages.push(append_page(&mut dest,&mut end,&block,width)?);
+            }
+            let observed=pages.iter().try_fold(0usize,|n,p|n.checked_add(p.rows))
+                .ok_or_else(||invalid("row count overflow"))?;
+            if observed!=entry.rows{return Err(invalid("compaction row count mismatch").into());}
+            tables.push(TableMeta{name,entry,pages});
+        }
+        dest.flush()?;Ok(())
+    })?;
+    publish_manifest(path,meta,end,target,&tables)?;
+    // The new manifest and target have both been synced. The old file
+    // can now be unlinked; old pinned handles remain valid on Unix
+    // until the caller drops the previous in-memory catalog.
+    if let Some(slot)=active {
+        let old=page_path(path,slot);
+        fs::remove_file(old)?;
+        sync_parent(path)?;
+    }
+    Ok(())
 }

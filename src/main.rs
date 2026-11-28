@@ -19,10 +19,10 @@ fn main()->io::Result<()>{
         let line=line?;let text=line.trim();
         if text.is_empty(){continue;}
         if text==".quit"||text==".exit"{break;}
-        if text==".checkpoint"{
+        if text==".checkpoint"||text==".compact"{
             match durable.as_mut(){
-                Some(db)=>match db.checkpoint(){
-                    Ok(())=>{dirty=false;writeln!(stdout,"OK checkpoint")?;}
+                Some(db)=>match if text==".compact"{db.compact()}else{db.checkpoint()}{
+                    Ok(())=>{dirty=false;writeln!(stdout,"OK {}",&text[1..])?;}
                     Err(e)=>writeln!(stdout,"ERROR {e:?}")?,
                 },
                 None=>writeln!(stdout,"ERROR no database file configured")?,

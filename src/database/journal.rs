@@ -134,7 +134,9 @@ impl DurableDatabase {
                 // A missing companion page store is not a missing database.
                 // Never overwrite an existing manifest or orphan page data.
                 let mut pages=path.as_os_str().to_os_string();pages.push(".pages");
-                if path.try_exists()? || PathBuf::from(pages).try_exists()? {
+                let mut alternate=path.as_os_str().to_os_string();alternate.push(".pages.alt");
+                if path.try_exists()? || PathBuf::from(pages).try_exists()? ||
+                    PathBuf::from(alternate).try_exists()? {
                     return Err(e.into());
                 }
                 let db=Database::new(limits);
@@ -204,9 +206,23 @@ impl DurableDatabase {
     /// A crash between publications leaves the old log safe to replay:
     /// recovery validates it but skips incorporated sequence numbers.
     pub fn checkpoint(&mut self)->Result<(),DatabaseError> {
+        self.publish(false)
+    }
+
+    /// Reclaim unreferenced committed pages and checkpoint all pending
+    /// mutations. Requires temporary space for the new live page store.
+    pub fn compact(&mut self)->Result<(),DatabaseError> {
+        self.publish(true)
+    }
+
+    fn publish(&mut self,compact:bool)->Result<(),DatabaseError> {
         self.healthy()?;
         let result=(||->Result<(Database,File),DatabaseError>{
-            storage::incremental_checkpoint(&self.db,&self.path,self.meta)?;
+            if compact {
+                storage::compact_pages(&self.db,&self.path,self.meta)?;
+            }else{
+                storage::incremental_checkpoint(&self.db,&self.path,self.meta)?;
+            }
             let (paged,meta)=storage::read_snapshot(&self.path,self.db.limits)?;
             if meta!=Some(self.meta){return Err(invalid("checkpoint identity changed").into());}
             let wal=journal_path(&self.path);
@@ -321,6 +337,42 @@ mod tests {
         fs::remove_file(journal_path(&path)).unwrap();
         assert!(DurableDatabase::open(&path,Limits::default()).is_err());
         assert_eq!(fs::read(&path).unwrap(),before);
+    }
+    #[test]
+    fn compaction_reclaims_dropped_pages_and_preserves_wal_recovery() {
+        let temp=Temp::new();let path=temp.path();
+        let mut pages=path.as_os_str().to_os_string();pages.push(".pages");
+        let pages=PathBuf::from(pages);
+        let mut alt=path.as_os_str().to_os_string();alt.push(".pages.alt");
+        let alt=PathBuf::from(alt);
+        let wal=journal_path(&path);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(NULL),(3)").unwrap();
+        db.execute("CREATE TABLE obsolete (x BIGINT)").unwrap();
+        db.execute("INSERT INTO obsolete VALUES (9),(10),(11)").unwrap();
+        db.checkpoint().unwrap();
+        let before=fs::metadata(&pages).unwrap().len();
+        db.execute("DROP TABLE obsolete").unwrap();
+        let old_log=fs::read(&wal).unwrap();
+        db.compact().unwrap();
+        assert!(!pages.exists());
+        assert!(fs::metadata(&alt).unwrap().len()<before);
+        assert_eq!(count(&mut db),3);
+        drop(db);
+        // Model interruption between manifest publication and rotation.
+        fs::write(&wal,old_log).unwrap();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),3);
+        assert!(db.execute("SELECT COUNT(*) FROM obsolete").is_err());
+        db.execute("INSERT INTO t VALUES (4)").unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(count(&mut db),4);
+        db.compact().unwrap();
+        assert!(pages.exists() && !alt.exists());
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),4);
     }
     #[test]
     fn incomplete_tail_and_failed_statement() {
