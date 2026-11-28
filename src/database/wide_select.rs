@@ -1,5 +1,6 @@
 //! Wide typed output and aggregation over the existing Table visitor.
 use super::*;
+use super::mean::Mean;
 use crate::predicate::FilterProgram;
 use crate::query::{PreparedAggregate,Selection,aggregate_computed_block};
 
@@ -52,8 +53,18 @@ impl Projection{
 #[derive(Clone,Copy)]
 enum Output{Key(usize),Agg(usize)}
 #[derive(Clone,Copy)]
-struct Operation{kind:Agg,column:Option<usize>,expression:Option<usize>}
-fn initial(op:Operation)->Value{if op.kind==Agg::Count{Value::Count(0)}else{Value::Null}}
+struct Operation{kind:Agg,column:Option<usize>,expression:Option<usize>,ty:Option<LogicalType>}
+enum State{Value(Value),Mean(Mean)}
+impl State{
+    fn new(op:Operation)->Self{
+        if op.kind==Agg::Avg{Self::Mean(Mean::new(op.ty.expect("bound AVG type")).expect("admitted AVG"))}
+        else{Self::Value(if op.kind==Agg::Count{Value::Count(0)}else{Value::Null})}
+    }
+    fn finish(self)->Result<Value,QueryError>{match self{Self::Value(v)=>Ok(v),Self::Mean(m)=>m.finish()}}
+    fn add(&mut self,op:Operation,v:Value)->Result<(),QueryError>{
+        match self{Self::Value(dst)=>accumulate(dst,op,v),Self::Mean(m)=>m.add(&v)}
+    }
+}
 fn accumulate(dst:&mut Value,op:Operation,value:Value)->Result<(),QueryError>{
     if value==Value::Null{return Ok(());}
     if op.kind==Agg::Count{
@@ -90,7 +101,7 @@ impl ComputedAggregate{
     fn bind(operations:&[Operation],expressions:&[super::numeric_expr::Bound],types:&[LogicalType])
         ->Result<Option<Self>,QueryError>
     {
-        if expressions.is_empty(){return Ok(None);}
+        if expressions.is_empty()&&!operations.iter().any(|o|o.kind==Agg::Avg){return Ok(None);}
         let mut sources=Vec::new();let mut slots=BTreeMap::new();
         let mut native=Vec::new();let mut result_types=Vec::new();
         for op in operations{
@@ -100,7 +111,11 @@ impl ComputedAggregate{
                 native.push(Aggregate::CountRows);result_types.push(None);continue;
             };
             let ty=if computed{expressions[index].ty}else{types[index]};
-            let result=if op.kind==Agg::Count{None}else{
+            let result=if op.kind==Agg::Count{None}else if op.kind==Agg::Avg{
+                // Native summaries only for unbiased signed coordinates.
+                if !(ty.is_decimal()&&!ty.is_wide()||(ty.signed()||ty.unsigned())&&ty!=LogicalType::UBigInt){return Ok(None);}
+                None
+            }else{
                 let LogicalType::Decimal(d)=ty else{return Ok(None);};
                 if d.physical_lanes()!=1{return Ok(None);}
                 Some(if op.kind==Agg::Sum{crate::numeric::DecimalType::new(38,d.scale()).expect("valid scale")}else{d})
@@ -110,15 +125,16 @@ impl ComputedAggregate{
             });
             native.push(match op.kind{
                 Agg::Count=>Aggregate::Count(slot),Agg::Sum=>Aggregate::Sum(slot),
-                Agg::Min=>Aggregate::Min(slot),Agg::Max=>Aggregate::Max(slot),
+                Agg::Min=>Aggregate::Min(slot),Agg::Max=>Aggregate::Max(slot),Agg::Avg=>Aggregate::Sum(slot),
             });
+            if op.kind==Agg::Avg{native.push(Aggregate::Count(slot));}
             result_types.push(result);
         }
         let plan=PreparedAggregate::compile(sources.len(),None,&native)?;
         Ok(Some(Self{plan,sources,result_types}))
     }
     fn consume(&self,block:&PredicateBlock,selection:Selection<'_>,prepared:&[Option<Column>],
-        types:&[LogicalType],operations:&[Operation],states:&mut [Value])->Result<bool,QueryError>
+        types:&[LogicalType],operations:&[Operation],states:&mut [State])->Result<bool,QueryError>
     {
         let mut columns=Vec::with_capacity(self.sources.len());
         for &(computed,index) in &self.sources{
@@ -132,13 +148,20 @@ impl ComputedAggregate{
         let bound=(selection.selected_count() as i128)*(10i128.pow(18)-1);
         for (op,state) in operations.iter().zip(states.iter()){
             if op.kind==Agg::Sum{
-                let prior=match state{Value::Null=>0,Value::Decimal(d)=>d.coefficient(),_=>return Ok(false)};
+                let prior=match state{State::Value(Value::Null)=>0,State::Value(Value::Decimal(d))=>d.coefficient(),_=>return Ok(false)};
                 if prior.unsigned_abs()>((limit-bound) as u128){return Ok(false);}
             }
         }
         let computed=PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?;
-        let summaries=aggregate_computed_block(&computed,selection,&self.plan)?;
-        for (((op,state),summary),ty) in operations.iter().zip(states.iter_mut()).zip(summaries).zip(&self.result_types){
+        let mut summaries=aggregate_computed_block(&computed,selection,&self.plan)?.into_iter();
+        for ((op,state),ty) in operations.iter().zip(states.iter_mut()).zip(&self.result_types){
+            let summary=summaries.next().ok_or(QueryError::InvalidBindings)?;
+            if op.kind==Agg::Avg{
+                let (State::Mean(m),AggregateValue::Integer(n),Some(AggregateValue::Count(count)))=(state,summary,summaries.next())
+                    else{return Err(QueryError::InvalidBindings);};
+                m.add_summary(n,count)?;continue;
+            }
+            let State::Value(state)=state else{return Err(QueryError::InvalidBindings);};
             match summary{
                 AggregateValue::Count(n)=>{
                     let Value::Count(total)=state else{return Err(QueryError::InvalidBindings);};
@@ -213,9 +236,11 @@ impl Database{
                     let c=n.as_ref().map(|n|bind(n).map(|r|r.column)).transpose()?;
                     if c.is_none()&&*a!=Agg::Count{return Err(error("missing aggregate column"));}
                     if *a==Agg::Sum && c.is_some_and(|c|matches!(types[c],LogicalType::UHugeInt|LogicalType::Varchar)){return Err(error("SUM not supported for this type"));}
-                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
-                    output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c,expression:None});
+                    let ty=c.map(|i|types[i]);
+                    if *a==Agg::Avg{super::numeric_expr::aggregate_type(*a,ty.ok_or_else(||error("AVG requires an argument"))?)?;}
+                    output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c,expression:None,ty});
                 }
                 Item::Expression(e)=>{
                     if aggregated{return Err(error("computed GROUP BY projection not yet supported"));}
@@ -226,14 +251,15 @@ impl Database{
                 Item::AggregateExpression(a,e)=>{
                     let bound=super::numeric_expr::bind(e,types,bind)?;
                     super::numeric_expr::aggregate_type(*a,bound.ty)?;
-                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",e.label())));
                     output.push(Output::Agg(operations.len()));
                     // Repeated SUM/COUNT/MIN/MAX arguments share one
                     // bound expression and one evaluation per row.
+                    let ty=bound.ty;
                     let slot=if let Some(i)=expressions.iter().position(|v|v==&bound){i}
                         else{let i=expressions.len();expressions.push(bound);i};
-                    operations.push(Operation{kind:*a,column:None,expression:Some(slot)});
+                    operations.push(Operation{kind:*a,column:None,expression:Some(slot),ty:Some(ty)});
                 }
             }
         }
@@ -253,7 +279,7 @@ impl Database{
         // coordinate. COUNT and exact SUM/MIN/MAX can use the existing
         // mask/affine/constant aggregate kernels without decoding rows.
         // Never send floating order keys or wide half-coordinates to SUM.
-        let decimal_native=aggregated&&group.is_empty()&&expressions.is_empty()
+        let decimal_native=aggregated&&group.is_empty()&&expressions.is_empty()&&!operations.iter().any(|o|o.kind==Agg::Avg)
             &&operations.iter().any(|o|o.column.is_some_and(|c|types[c].is_decimal()))
             &&operations.iter().all(|o|o.kind==Agg::Count||o.column.is_some_and(|c|types[c].is_decimal()&&!types[c].is_wide()));
         if decimal_native{
@@ -291,11 +317,11 @@ impl Database{
             for &c in &group{
                 let start=wide::start(types,c);lanes.push(start);if types[c].is_wide(){lanes.push(start+1);}
             }
-            let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<Value>)>::new();
+            let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<State>)>::new();
             let cap=self.limits.max_groups;
             if group.is_empty(){
                 if cap==0{return Err(QueryError::GroupLimit.into());}
-                groups.insert(Vec::new(),(Vec::new(),operations.iter().copied().map(initial).collect()));
+                groups.insert(Vec::new(),(Vec::new(),operations.iter().copied().map(State::new).collect()));
             }
             let mut observed=Vec::with_capacity(expressions.len());
             let computed_plan=ComputedAggregate::bind(&operations,&expressions,types)?;
@@ -316,7 +342,7 @@ impl Database{
                         if !groups.contains_key(&key){
                             if groups.len()>=cap{return Err(QueryError::GroupLimit);}
                             let row=selection.rows().next().expect("nonempty selection");
-                            groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(initial).collect()));
+                            groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(State::new).collect()));
                         }
                         let (_,state)=groups.get_mut(&key).expect("group");
                         if plan.consume(block,selection,&prepared,types,&operations,state)?{return Ok(());}
@@ -326,7 +352,7 @@ impl Database{
                     let key=lanes.iter().map(|&c|block.column(c).expect("bound lane").get(row)).collect::<Vec<_>>();
                     if !groups.contains_key(&key){
                         if groups.len()>=cap{return Err(QueryError::GroupLimit);}
-                        groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(initial).collect()));
+                        groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(State::new).collect()));
                     }
                     let (_,state)=groups.get_mut(&key).expect("group");
                     observed.clear();
@@ -334,12 +360,13 @@ impl Database{
                     for (dst,op) in state.iter_mut().zip(operations.iter().copied()){
                         let value=if let Some(e)=op.expression{observed[e].clone()}
                             else{op.column.map_or(Value::Integer(1),|c|read_value(block,types,&dictionary,c,row))};
-                        accumulate(dst,op,value)?;
+                        dst.add(op,value)?;
                     }
                 }
                 Ok(())
             })?;
             for (_, (keys,values)) in groups{
+                let values=values.into_iter().map(State::finish).collect::<Result<Vec<_>,_>>()?;
                 rows.push(output.iter().map(|o|match o{Output::Key(i)=>keys[*i].clone(),Output::Agg(i)=>values[*i].clone()}).collect());
             }
         }else if order.is_empty(){
