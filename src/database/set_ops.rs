@@ -126,7 +126,7 @@ fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         }
     }
 }
-fn normalize_row(row:Row,types:&[LogicalType])->Result<Row,QueryError>{
+pub(super) fn normalize_row(row:Row,types:&[LogicalType])->Result<Row,QueryError>{
     if row.len()!=types.len(){return Err(QueryError::InvalidBindings);}
     row.into_iter().zip(types).map(|(v,&t)|normalize(v,t)).collect()
 }
