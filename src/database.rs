@@ -18,6 +18,7 @@ mod returning;
 mod distinct;
 mod distinct_aggregate;
 mod set_ops;
+mod cte;
 mod scalar;
 mod wide_select;
 mod relational;
@@ -653,8 +654,8 @@ impl Database{
     fn prepare_ctas(&mut self,name:String,source:Select)->Result<(Statement,Statement),DatabaseError>{
         if self.catalog.contains_key(&name){return Err(error("table already exists"));}
         if self.catalog.len()>=self.limits.max_tables{return Err(error("catalog limit"));}
-        let types=self.ctas_types(&source)?;
-        let ResultSet::Rows{columns,rows}=self.select(source)?else{return Err(error("CTAS requires rows"));};
+        let (types,result)=self.select_typed(source)?;
+        let ResultSet::Rows{columns,rows}=result else{return Err(error("CTAS requires rows"));};
         if columns.len()!=types.len()||rows.iter().any(|r|r.len()!=types.len()){
             return Err(error("CTAS source schema mismatch"));
         }
@@ -1069,6 +1070,7 @@ impl Database{
         }
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
         let distinct=s.distinct.take();
         // Non-column projections and joins retain the existing binder
