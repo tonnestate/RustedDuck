@@ -79,7 +79,9 @@ impl JoinType{
 pub(crate) enum SetKind{Union,Intersect,Except}
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct SetOp{pub kind:SetKind,pub all:bool,pub by_name:bool}
+pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select}
 pub(crate) struct Select {
+    pub ctes:Vec<Cte>,
     pub set_ops:Vec<(SetOp,Select)>,
     // None = ALL, empty = DISTINCT, nonempty = DISTINCT ON columns.
     pub distinct:Option<Vec<Name>>,
@@ -577,6 +579,40 @@ impl Parser {
     // INTERSECT binds more tightly than UNION and EXCEPT. Each
     // level is left associative; a single final tail applies to the
     // whole compound, not the last operand.
+    // WITH is a query-local prefix, not a catalog mutation. This
+    // initial grammar deliberately excludes recursive/nested WITH.
+    fn query(&mut self)->Result<Select,String>{
+        if self.eat("with"){self.with_select()}
+        else{self.word("select")?;self.select()}
+    }
+    fn with_select(&mut self)->Result<Select,String>{
+        if self.eat("recursive"){return Err("recursive CTE not yet supported".into());}
+        let mut ctes=Vec::new();
+        let mut names=std::collections::BTreeSet::new();
+        loop{
+            if ctes.len()>=32{return Err("CTE count limit".into());}
+            let name=self.ident()?;
+            if !names.insert(name.clone()){return Err("duplicate CTE name".into());}
+            let columns=if self.take(Token::L){
+                let mut columns=vec![self.ident()?];
+                while self.take(Token::Comma){
+                    if columns.len()>=256{return Err("CTE column limit".into());}
+                    columns.push(self.ident()?);
+                }
+                self.expect(Token::R)?;Some(columns)
+            }else{None};
+            self.word("as")?;
+            self.eat("materialized");
+            self.expect(Token::L)?;
+            self.word("select")?;
+            let source=self.select()?;
+            self.expect(Token::R)?;
+            ctes.push(Cte{name,columns,source});
+            if !self.take(Token::Comma){break;}
+        }
+        self.word("select")?;
+        let mut query=self.select()?;query.ctes=ctes;Ok(query)
+    }
     fn select(&mut self)->Result<Select,String>{
         let mut budget=32;
         let mut select=self.set_term(&mut budget)?;
@@ -667,7 +703,7 @@ impl Parser {
         let mut groups=Vec::new();
         if self.eat("group"){self.word("by")?;groups.push(self.name()?);
             while self.take(Token::Comma){groups.push(self.name()?);}}
-        Ok(Select{set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,aliases,
+        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{
@@ -718,8 +754,8 @@ impl Parser {
         }else if self.eat("create"){
             self.word("table")?;let name=self.ident()?;
             if self.eat("as"){
-                let wrapped=self.take(Token::L);self.word("select")?;
-                let source=self.select()?;
+                let wrapped=self.take(Token::L);
+                let source=self.query()?;
                 if wrapped{self.expect(Token::R)?;}
                 return Ok(Statement::CreateAs(name,source));
             }
@@ -785,7 +821,7 @@ impl Parser {
             }else{false};
             // Parenthesized SELECT is not an explicit target list.
             let query_paren=self.peek()==Some(&Token::L)&&matches!(
-                self.tokens.get(self.at+1),Some(Token::Word(w)) if w=="select");
+                self.tokens.get(self.at+1),Some(Token::Word(w)) if w=="select"||w=="with");
             let columns=if !query_paren&&self.take(Token::L){
                 let mut columns=vec![self.ident()?];
                 while self.take(Token::Comma){
@@ -796,8 +832,8 @@ impl Parser {
             }else{None};
             if by_name&&columns.is_some(){return Err("BY NAME cannot use an explicit target list".into());}
             let wrapped=self.take(Token::L);
-            if self.eat("select"){
-                let source=self.select()?;
+            if matches!(self.peek(),Some(Token::Word(w)) if w=="select"||w=="with"){
+                let source=self.query()?;
                 if wrapped{self.expect(Token::R)?;}
                 let conflict=self.conflict_action(prefix)?;
                 return Ok(Statement::InsertSelect(name,columns,by_name,source,conflict));
@@ -866,6 +902,7 @@ impl Parser {
         }else if self.eat("drop"){
             self.word("table")?;Ok(Statement::Drop(self.ident()?))
         }else if self.eat("select"){Ok(Statement::Select(self.select()?))}
+        else if self.eat("with"){Ok(Statement::Select(self.with_select()?))}
         else{Err("unsupported SQL statement".into())}
     }
 }
@@ -1688,5 +1725,52 @@ mod union_by_name_tests{
             vec![vec![Value::Integer(1),Value::Null],vec![Value::Null,Value::Integer(2)]]);
         assert_eq!(rows(db.execute("SELECT x AS y FROM a UNION BY NAME SELECT y FROM b EXCEPT SELECT y FROM b ORDER BY y").unwrap()).1,
             vec![vec![Value::Integer(1)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod cte_tests{
+    use crate::database::{Database,Limits,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn cte_scope_chain_aliases_and_shadow_restore(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT,n BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,5),(2,9),(3,12)").unwrap();
+        db.execute("CREATE TABLE q (id BIGINT)").unwrap();
+        db.execute("INSERT INTO q VALUES (99)").unwrap();
+        assert_eq!(rows(db.execute("WITH q AS (SELECT id,n FROM t WHERE n>=9), r(k,v) AS MATERIALIZED (SELECT * FROM q) SELECT k,v FROM r ORDER BY k").unwrap()),
+            vec![vec![Value::Integer(2),Value::Integer(9)],vec![Value::Integer(3),Value::Integer(12)]]);
+        assert_eq!(rows(db.execute("SELECT id FROM q").unwrap()),vec![vec![Value::Integer(99)]]);
+        assert!(db.column_types("r").is_none());
+        assert!(db.execute("WITH q AS (SELECT * FROM t), r AS (SELECT absent FROM q) SELECT * FROM r").is_err());
+        assert_eq!(rows(db.execute("SELECT id FROM q").unwrap()),vec![vec![Value::Integer(99)]]);
+    }
+    #[test]
+    fn cte_identity_view_reuses_rows_above_output_cap(){
+        let mut limits=Limits::default();limits.max_result_rows=2;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE t (id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(2),(3),(4)").unwrap();
+        assert_eq!(rows(db.execute("WITH q AS (SELECT * FROM t) SELECT COUNT(*) FROM q").unwrap()),vec![vec![Value::Count(4)]]);
+        assert_eq!(rows(db.execute("WITH q AS (SELECT * FROM t) SELECT id FROM q WHERE id=2 UNION ALL SELECT id FROM q WHERE id=3 ORDER BY id").unwrap()),vec![vec![Value::Integer(2)],vec![Value::Integer(3)]]);
+        assert!(db.execute("WITH q AS (SELECT * FROM t) SELECT * FROM q").is_err());
+        assert!(db.column_types("q").is_none());
+    }
+    #[test]
+    fn cte_ctas_and_insert_keep_empty_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x UHUGEINT,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (340282366920938463463374607431768211455,'a')").unwrap();
+        db.execute("CREATE TABLE d AS WITH q AS (SELECT * FROM t WHERE s='absent') SELECT * FROM q").unwrap();
+        assert_eq!(db.column_types("d"),Some([LogicalType::UHugeInt,LogicalType::Varchar].as_slice()));
+        db.execute("INSERT INTO d WITH q AS (SELECT * FROM t) SELECT * FROM q").unwrap();
+        assert_eq!(rows(db.execute("SELECT * FROM d").unwrap()),vec![vec![Value::Unsigned(u128::MAX),Value::Text("a".into())]]);
+        assert!(db.column_types("q").is_none());
+        assert!(db.execute("WITH q(k) AS (SELECT * FROM t) SELECT * FROM q").is_err());
+        assert!(db.execute("WITH q AS (SELECT * FROM t), q AS (SELECT * FROM t) SELECT * FROM q").is_err());
     }
 }
