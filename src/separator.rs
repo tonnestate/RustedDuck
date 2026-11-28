@@ -194,26 +194,36 @@ fn rank_split<S:Semiring>(factor:&Factor<S>,latent:Var,work:&mut usize,
     to_integer:impl Fn(&S)->Option<i128>,from_integer:impl Fn(i128)->Option<S>)
     ->Option<(Factor<S>,Factor<S>,usize)>
 {
-    if factor.scope().len()!=2||factor.rows().len()<8||
+    if factor.scope().len()!=2{return None;}
+    rank_split_cut(factor,1,latent,work,to_integer,from_integer)
+}
+
+// Unfold a bounded higher-order factor across a partition of its
+// actual observed boundary tuples. Absent entries are exact zeros.
+// No individual coordinate is identified with a latent rank label.
+fn rank_split_cut<S:Semiring>(factor:&Factor<S>,cut:usize,latent:Var,work:&mut usize,
+    to_integer:impl Fn(&S)->Option<i128>,from_integer:impl Fn(i128)->Option<S>)
+    ->Option<(Factor<S>,Factor<S>,usize)>
+{
+    let width=factor.scope().len();
+    if !(2..=4).contains(&width)||cut==0||cut>=width||
+        latent<=*factor.scope().last()?||factor.rows().len()<8||
         factor.rows().len()>crate::tensor::MAX_DIM*crate::tensor::MAX_DIM{return None;}
-    if !charge(work,factor.rows().len().saturating_mul(4)){return None;}
-    let left:Vec<_>=factor.rows().keys().map(|k|k[0]).collect::<BTreeSet<_>>()
-        .into_iter().collect();
-    let right:Vec<_>=factor.rows().keys().map(|k|k[1]).collect::<BTreeSet<_>>()
-        .into_iter().collect();
+    if !charge(work,factor.rows().len().saturating_mul(width.saturating_add(2))){return None;}
+    let left:Vec<Vec<Key>>=factor.rows().keys().map(|k|k[..cut].to_vec())
+        .collect::<BTreeSet<_>>().into_iter().collect();
+    let right:Vec<Vec<Key>>=factor.rows().keys().map(|k|k[cut..].to_vec())
+        .collect::<BTreeSet<_>>().into_iter().collect();
     if left.len()>crate::tensor::MAX_DIM||right.len()>crate::tensor::MAX_DIM||
         left.len().min(right.len())<2{return None;}
     let cells=left.len().checked_mul(right.len())?;
     if !charge(work,cells){return None;}
     let mut m=vec![vec![0i128;right.len()];left.len()];
     for (key,value) in factor.rows(){
-        let i=left.binary_search(&key[0]).ok()?;
-        let j=right.binary_search(&key[1]).ok()?;
+        let i=left.binary_search_by(|v|v.as_slice().cmp(&key[..cut])).ok()?;
+        let j=right.binary_search_by(|v|v.as_slice().cmp(&key[cut..])).ok()?;
         m[i][j]=to_integer(value)?;
     }
-    // Reserve the maximum checked rank-kernel work before speculation.
-    // On success refund the unused portion of this logical work proxy;
-    // a rejected/overflowed elimination keeps the reservation charged.
     if *work<RANK_TRIAL_RESERVE{return None;}
     *work-=RANK_TRIAL_RESERVE;
     let (u,v,estimate)=crate::tensor::factor_costed(&m)?;
@@ -221,21 +231,24 @@ fn rank_split<S:Semiring>(factor:&Factor<S>,latent:Var,work:&mut usize,
     let rank=v.len();
     if rank==0||rank>=left.len().min(right.len()){return None;}
     let mut a=Vec::new();let mut b=Vec::new();
-    for (i,&key) in left.iter().enumerate(){
+    for (i,key) in left.iter().enumerate(){
         for (h,&value) in u[i].iter().enumerate(){
-            if value!=0{a.push((vec![key,h as Key],from_integer(value)?));}
+            if value!=0{let mut k=key.clone();k.push(h as Key);a.push((k,from_integer(value)?));}
         }
     }
     for (h,row) in v.iter().enumerate(){
         for (j,&value) in row.iter().enumerate(){
-            if value!=0{b.push((vec![right[j],h as Key],from_integer(value)?));}
+            if value!=0{let mut k=right[j].clone();k.push(h as Key);b.push((k,from_integer(value)?));}
         }
     }
-    // The rank interface must reduce actual stored nonzero coordinates,
-    // not just the size of an imaginary dense representation.
-    if a.len().checked_add(b.len())?>=factor.rows().len(){return None;}
-    let x=factor.scope()[0];let y=factor.scope()[1];
-    Some((Factor::new(vec![x,latent],a).ok()?,Factor::new(vec![y,latent],b).ok()?,rank))
+    // Count key coordinates as well as weights. Strictly shrink the
+    // stored interface, even when a wider tensor cut is selected.
+    let old=factor.rows().len().checked_mul(width+1)?;
+    let new=a.len().checked_mul(cut+2)?.checked_add(b.len().checked_mul(width-cut+2)?)?;
+    if a.len().checked_add(b.len())?>=factor.rows().len()||new>=old{return None;}
+    let mut x=factor.scope()[..cut].to_vec();x.push(latent);
+    let mut y=factor.scope()[cut..].to_vec();y.push(latent);
+    Some((Factor::new(x,a).ok()?,Factor::new(y,b).ok()?,rank))
 }
 
 /// Bounded optional rank-coordinate separator. No new SQL key values
