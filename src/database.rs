@@ -12,6 +12,7 @@ use std::cell::RefCell;
 pub(crate) mod storage;
 mod journal;
 mod mutation;
+mod foreign;
 mod scalar;
 mod wide_select;
 mod relational;
@@ -226,7 +227,7 @@ fn correct_unsigned_sums(values:&mut [AggregateValue],pairs:&[(usize,usize)])
     Ok(())
 }
 struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize,dictionary:Dictionary,
-    defaults:Vec<Option<i64>>,not_null:Vec<bool>,checks:Vec<String>,keys:Vec<KeyConstraint>}
+    defaults:Vec<Option<i64>>,not_null:Vec<bool>,checks:Vec<String>,keys:Vec<KeyConstraint>,foreign:Vec<sql::ForeignSpec>}
 // Exact validity certificate: a missing mask denotes all valid;
 // otherwise inspect only its words, not the encoded value payload.
 fn all_valid(c:&Column)->bool{
@@ -542,7 +543,7 @@ impl Database{
         for (name,entry) in &self.catalog {
             backup.insert(name.clone(),Entry{
                 names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,dictionary:entry.dictionary.clone(),
-                defaults:entry.defaults.clone(),not_null:entry.not_null.clone(),checks:entry.checks.clone(),keys:entry.keys.clone(),
+                defaults:entry.defaults.clone(),not_null:entry.not_null.clone(),checks:entry.checks.clone(),keys:entry.keys.clone(),foreign:entry.foreign.clone(),
                 table:entry.table.query_view(cache_limit())?,
             });
         }
@@ -653,13 +654,13 @@ impl Database{
         if rows.len()>self.limits.max_table_rows{return Err(error("table row limit"));}
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
-        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None,false)).collect(),Vec::new(),Vec::new()),
+        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None,false)).collect(),Vec::new(),Vec::new(),Vec::new()),
             Statement::Insert(name,None,rows)))
     }
     // Stage both schema and native compressed blocks in a private
     // catalog. Publish only after all conversions and blocks succeed.
     fn install_ctas(&mut self,create:Statement,insert:Statement)->Result<ResultSet,DatabaseError>{
-        let Statement::Create(name,_,_,_) =&create else{return Err(error("invalid CTAS schema"));};
+        let Statement::Create(name,_,_,_,_) =&create else{return Err(error("invalid CTAS schema"));};
         let name=name.clone();
         if self.catalog.contains_key(&name)||self.catalog.len()>=self.limits.max_tables{
             return Err(error("CTAS destination unavailable"));
@@ -894,11 +895,36 @@ impl Database{
         Ok(ResultSet::Affected(0))
     }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
+        // Only FK-sensitive mutations need a statement-local savepoint.
+        // Clone metadata and shared immutable codecs, not row payloads.
+        // WAL admission/replay uses this very same entry point.
+        let impact=foreign::impact(&self.catalog,&statement)?;
+        if let Some((name,append_only,outgoing,incoming))=impact{
+            let entry=self.catalog.get(&name).ok_or_else(||error("unknown table"))?;
+            let old_blocks=entry.table.block_count();
+            let backup=Entry{
+                names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,
+                dictionary:entry.dictionary.clone(),defaults:entry.defaults.clone(),
+                not_null:entry.not_null.clone(),checks:entry.checks.clone(),keys:entry.keys.clone(),
+                foreign:entry.foreign.clone(),table:entry.table.query_view(cache_limit())?,
+            };
+            let result=self.execute_statement_inner(statement).and_then(|result|{
+                if matches!(&result,ResultSet::Affected(0)){return Ok(result);}
+                foreign::validate_impact(&self.catalog,&name,
+                    if append_only{old_blocks}else{0},&outgoing,&incoming)?;
+                Ok(result)
+            });
+            if result.is_err(){self.catalog.insert(name,backup);}
+            return result;
+        }
+        self.execute_statement_inner(statement)
+    }
+    fn execute_statement_inner(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
         match statement {
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
             Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
             Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
-            Statement::Create(name,columns,checks,specs)=>{
+            Statement::Create(name,columns,checks,specs,foreign)=>{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{
                     return Err(error("catalog or schema limit"));}
@@ -917,7 +943,9 @@ impl Database{
                 let keys=specs.into_iter().map(|s|bind_key(s,&names)).collect::<Result<Vec<_>,_>>()?;
                 for key in &keys{if key.primary{for &i in &key.columns{not_null[i]=true;}}}
                 validate_key_schema(&keys,types.len(),&not_null)?;
-                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary,defaults,not_null,checks,keys});
+                let entry=Entry{names,types,table,rows:0,dictionary,defaults,not_null,checks,keys,foreign};
+                foreign::validate_schema(&name,&entry,&self.catalog)?;
+                self.catalog.insert(name,entry);
                 Ok(ResultSet::Affected(0))
             }
             Statement::Alter(name,action)=>self.alter_table(&name,action),
