@@ -996,36 +996,8 @@ mod tests {
             ("SELECT COUNT(*) FROM t WHERE s LIKE '%b%'",3),
             ("SELECT COUNT(*) FROM t WHERE s LIKE 'a_c'",6),
             ("SELECT COUNT(*) FROM t WHERE s ILIKE 'abc'",3),
-            ("SELECT COUNT(*) FROM t WHERE s LIKE 'a$%c' ESCAPE ' {
-        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
-        let before=fs::metadata(&wal).unwrap().len();
-        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-        drop(db);
-        OpenOptions::new().append(true).open(&wal).unwrap().write_all(&[1,2,3]).unwrap();
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        assert_eq!(count(&mut db),0);
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-    }
-}
-",1),
-            ("SELECT COUNT(*) FROM t WHERE s LIKE 'a$_c' ESCAPE ' {
-        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
-        let before=fs::metadata(&wal).unwrap().len();
-        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-        drop(db);
-        OpenOptions::new().append(true).open(&wal).unwrap().write_all(&[1,2,3]).unwrap();
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        assert_eq!(count(&mut db),0);
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-    }
-}
-",1),
+            ("SELECT COUNT(*) FROM t WHERE s LIKE 'a$%c' ESCAPE '$'",1),
+            ("SELECT COUNT(*) FROM t WHERE s LIKE 'a$_c' ESCAPE '$'",1),
             ("SELECT COUNT(*) FROM t WHERE s NOT LIKE 'a%'",3),
             ("SELECT COUNT(*) FROM t WHERE s LIKE '%'",9),
             ("SELECT COUNT(*) FROM t WHERE s LIKE ''",1),
@@ -1045,51 +1017,9 @@ mod tests {
             ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Null;3]]),
             _=>panic!("expected rows"),
         }
-        assert!(db.execute("SELECT COUNT(*) FROM t WHERE s LIKE 'a {
-        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
-        let before=fs::metadata(&wal).unwrap().len();
-        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-        drop(db);
-        OpenOptions::new().append(true).open(&wal).unwrap().write_all(&[1,2,3]).unwrap();
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        assert_eq!(count(&mut db),0);
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-    }
-}
- ESCAPE ' {
-        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
-        let before=fs::metadata(&wal).unwrap().len();
-        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-        drop(db);
-        OpenOptions::new().append(true).open(&wal).unwrap().write_all(&[1,2,3]).unwrap();
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        assert_eq!(count(&mut db),0);
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-    }
-}
-").is_err());
+        assert!(db.execute("SELECT COUNT(*) FROM t WHERE s LIKE 'a$' ESCAPE '$'").is_err());
         assert!(db.execute("SELECT COUNT(*) FROM t WHERE s LIKE 'a%' ESCAPE 'xx'").is_err());
-        db.execute("UPDATE t SET s = 'changed' WHERE s LIKE 'a$%c' ESCAPE ' {
-        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
-        let before=fs::metadata(&wal).unwrap().len();
-        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-        drop(db);
-        OpenOptions::new().append(true).open(&wal).unwrap().write_all(&[1,2,3]).unwrap();
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        assert_eq!(count(&mut db),0);
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-    }
-}
-").unwrap();
+        db.execute("UPDATE t SET s = 'changed' WHERE s LIKE 'a$%c' ESCAPE '$'").unwrap();
         db.execute("DELETE FROM t WHERE s SIMILAR TO 'z+'").unwrap();
         db.compact().unwrap();drop(db);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
