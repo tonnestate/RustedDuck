@@ -42,6 +42,7 @@ pub enum PredicateError {
     InvalidDictionaryCode,
     InvalidRowIndex,
     SequenceOverflow,
+    ArithmeticOverflow,
 }
 
 /// Two disjoint bitmaps: true and false. Unknown is implicit in neither.
@@ -256,6 +257,7 @@ pub struct CacheStats {
 
 /// Immutable native integer vector. NULL validity is independent of the
 /// contiguous value array. All-valid vectors need no validity allocation.
+#[derive(Clone)]
 pub struct Column {
     storage: ColumnStorage,
     len: usize,
@@ -263,6 +265,7 @@ pub struct Column {
     range: Option<(i64, i64)>,
 }
 
+#[derive(Clone)]
 enum ColumnStorage {
     Flat { values: Arc<[i64]>, offset: usize },
     Constant(i64),
@@ -426,6 +429,103 @@ impl Column {
             if valid[row / 64] & (1u64 << (row % 64)) == 0 { return None; }
         }
         Some(self.raw_value(row))
+    }
+
+    /// Evaluate a strict, checked integer operator over equal-length vectors.
+    /// Unreferenced dictionary entries and NULL payloads are never evaluated.
+    pub fn arithmetic(&self, rhs: &Self, op: crate::expression::Arithmetic) -> Result<Self, PredicateError> {
+        use crate::expression::Arithmetic;
+        if self.len != rhs.len { return Err(PredicateError::ColumnLength); }
+        if self.len == 0 || self.range.is_none() || rhs.range.is_none() {
+            return Ok(Self::constant(None, self.len));
+        }
+        // Only all-valid constant vectors are scalar operands. Nullable
+        // constants must retain the intersection of input validity masks.
+        let scalar = |c: &Self| match (&c.storage, &c.validity) {
+            (ColumnStorage::Constant(v), None) => Some(*v),
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (scalar(self), scalar(rhs)) {
+            return Ok(Self::constant(Some(op.apply(a,b)?), self.len));
+        }
+        let linear = |c: &Self| c.affine_parameters().or_else(|| scalar(c).map(|v| (v,0)));
+        if let (Some((a,b)), Some((c,d))) = (linear(self), linear(rhs)) {
+            let slope = match op {
+                Arithmetic::Add => (b as i128).checked_add(d as i128),
+                Arithmetic::Subtract => (b as i128).checked_sub(d as i128),
+                Arithmetic::Multiply if b == 0 => (a as i128).checked_mul(d as i128),
+                Arithmetic::Multiply if d == 0 => (b as i128).checked_mul(c as i128),
+                _ => None,
+            };
+            if let Some(slope) = slope.and_then(|v| i64::try_from(v).ok()) {
+                // Both inputs are all-valid; the first result is observable.
+                let first = op.apply(a,c)?;
+                if let Ok(result) = Self::affine(first, slope, self.len) {
+                    return Ok(result);
+                }
+            }
+        }
+        if let Some(value) = scalar(rhs) {
+            if let Some(result) = self.map_dictionary_scalar(value, op, false)? { return Ok(result); }
+        }
+        if let Some(value) = scalar(self) {
+            if let Some(result) = rhs.map_dictionary_scalar(value, op, true)? { return Ok(result); }
+        }
+        // Dispatch outside the fallback loop, as in typed binary executors.
+        match op {
+            Arithmetic::Add => self.zip_checked(rhs, i64::checked_add),
+            Arithmetic::Subtract => self.zip_checked(rhs, i64::checked_sub),
+            Arithmetic::Multiply => self.zip_checked(rhs, i64::checked_mul),
+        }
+    }
+
+    fn zip_checked<F: Fn(i64,i64)->Option<i64>>(&self, rhs: &Self, f: F) -> Result<Self, PredicateError> {
+        if self.validity.is_none() && rhs.validity.is_none() {
+            if let (Some(a),Some(b)) = (self.flat_values(),rhs.flat_values()) {
+                let values = a.iter().zip(b).map(|(&x,&y)| f(x,y).ok_or(PredicateError::ArithmeticOverflow))
+                    .collect::<Result<Vec<_>,_>>()?;
+                return Ok(Self::from_values(values));
+            }
+        }
+        let mut out = Vec::with_capacity(self.len);
+        for i in 0..self.len {
+            out.push(match (self.get(i),rhs.get(i)) {
+                (Some(a),Some(b)) => Some(f(a,b).ok_or(PredicateError::ArithmeticOverflow)?),
+                _ => None,
+            });
+        }
+        Ok(Self::from_nullable(out))
+    }
+
+    fn map_dictionary_scalar(&self, value: i64, op: crate::expression::Arithmetic, scalar_left: bool)
+        -> Result<Option<Self>, PredicateError>
+    {
+        let ColumnStorage::Dictionary { values, codes } = &self.storage else { return Ok(None); };
+        if values.len() >= self.len { return Ok(None); }
+        let mut mapped = vec![None; values.len()];
+        let mut range = None;
+        for (i,&code) in codes.iter().enumerate() {
+            if self.validity.as_ref().is_some_and(|v| v[i/64] & (1u64 << (i%64)) == 0) { continue; }
+            let slot = usize::from(code);
+            let result = match mapped[slot] {
+                Some(v) => v,
+                None => {
+                    let v = if scalar_left { op.apply(value,values[slot])? } else { op.apply(values[slot],value)? };
+                    mapped[slot] = Some(v);
+                    v
+                }
+            };
+            range = extend_range(range,result);
+        }
+        let storage = match range {
+            None => ColumnStorage::Constant(0),
+            Some((lo,hi)) if lo == hi => ColumnStorage::Constant(lo),
+            _ => ColumnStorage::Dictionary {
+                values: Arc::from(mapped.into_iter().map(|v| v.unwrap_or(0)).collect::<Vec<_>>()),
+                codes: codes.clone(),
+            }
+        };
+        Ok(Some(Self { storage, len:self.len, validity:self.validity.clone(), range }))
     }
 
     /// Gather logical rows, preserving order, repetitions, and NULLs.

@@ -134,6 +134,25 @@ impl Table {
         Self::new(plan.projection.len(), blocks)
     }
 
+    /// Evaluate bound, strict integer expressions on the WHERE-selected
+    /// row universe. Only referenced columns are sliced; compressed results
+    /// pass to subsequent scans and aggregates without mandatory expansion.
+    pub fn evaluate_expressions(
+        &mut self, predicate: Option<&Predicate>, program: &crate::expression::ExpressionProgram,
+        limit: CacheLimit,
+    ) -> Result<Self, QueryError> {
+        if program.schema_width() != self.width { return Err(QueryError::SchemaWidth); }
+        let filter=predicate.map(|p|FilterProgram::compile(self.width,p)).transpose()?;
+        let mut blocks=Vec::new();
+        self.visit_program(filter.as_ref(), |block,selection| {
+            let rows=selection.words.map(|_|selection.rows().collect::<Vec<_>>());
+            let columns=program.execute(block,rows.as_deref())?;
+            blocks.push(PredicateBlock::from_columns(selection.selected_count(),columns,limit)?);
+            Ok(())
+        })?;
+        Self::new(program.output_count(),blocks)
+    }
+
     /// Fused scan/filter/aggregate. Each aggregation has a typed block loop;
     /// no factor conversion, result rows, or per-row operator dispatch.
     pub fn aggregate(
