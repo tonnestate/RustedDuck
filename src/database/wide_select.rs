@@ -1,6 +1,7 @@
 //! Wide typed output and aggregation over the existing Table visitor.
 use super::*;
 use crate::predicate::FilterProgram;
+use crate::query::{PreparedAggregate,Selection,aggregate_computed_block};
 
 fn read_value(block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,c:usize,row:usize)->Value{
     read_value_at(block,types[c],dictionary,wide::start(types,c),row)
@@ -26,6 +27,13 @@ pub(super) fn read_value_at(block:&PredicateBlock,t:LogicalType,dictionary:&Dict
 }
 enum Projection{Column(usize),Expression(super::numeric_expr::Bound),Regex(usize,Option<std::sync::Arc<[i64]>>),Transform(usize,std::sync::Arc<[Value]>),Pattern(usize,Option<std::sync::Arc<[i64]>>,bool)}
 impl Projection{
+    fn compressed(&self,block:&PredicateBlock,types:&[LogicalType])->Option<Column>{
+        match self{Self::Expression(e)=>e.compressed(block,types),_=>None}
+    }
+    fn read_prepared(&self,prepared:Option<&Column>,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Result<Value,QueryError>{
+        if let (Self::Expression(e),Some(c))=(self,prepared){return e.read_compressed(c,row);}
+        self.read(block,types,dictionary,row)
+    }
     fn read(&self,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Result<Value,QueryError>{
         Ok(match self{
             Self::Expression(e)=>return e.eval(block,types,dictionary,row),
@@ -70,6 +78,82 @@ fn accumulate(dst:&mut Value,op:Operation,value:Value)->Result<(),QueryError>{
     }
     if *dst==Value::Null || compare_values(&value,dst,op.kind==Agg::Max,false)==Ordering::Less{*dst=value;}
     Ok(())
+}
+// Bind the original-coordinate aggregate plan once per query. All
+// operations sharing a computed argument also share one native lane.
+struct ComputedAggregate{
+    plan:PreparedAggregate,
+    sources:Vec<(bool,usize)>, // (computed expression, source index)
+    result_types:Vec<Option<crate::numeric::DecimalType>>,
+}
+impl ComputedAggregate{
+    fn bind(operations:&[Operation],expressions:&[super::numeric_expr::Bound],types:&[LogicalType])
+        ->Result<Option<Self>,QueryError>
+    {
+        if expressions.is_empty(){return Ok(None);}
+        let mut sources=Vec::new();let mut slots=BTreeMap::new();
+        let mut native=Vec::new();let mut result_types=Vec::new();
+        for op in operations{
+            let source=op.expression.map(|i|(true,i)).or_else(||op.column.map(|i|(false,i)));
+            let Some((computed,index))=source else{
+                if op.kind!=Agg::Count{return Ok(None);}
+                native.push(Aggregate::CountRows);result_types.push(None);continue;
+            };
+            let ty=if computed{expressions[index].ty}else{types[index]};
+            let result=if op.kind==Agg::Count{None}else{
+                let LogicalType::Decimal(d)=ty else{return Ok(None);};
+                if d.physical_lanes()!=1{return Ok(None);}
+                Some(if op.kind==Agg::Sum{crate::numeric::DecimalType::new(38,d.scale()).expect("valid scale")}else{d})
+            };
+            let slot=*slots.entry((computed,index)).or_insert_with(||{
+                let i=sources.len();sources.push((computed,index));i
+            });
+            native.push(match op.kind{
+                Agg::Count=>Aggregate::Count(slot),Agg::Sum=>Aggregate::Sum(slot),
+                Agg::Min=>Aggregate::Min(slot),Agg::Max=>Aggregate::Max(slot),
+            });
+            result_types.push(result);
+        }
+        let plan=PreparedAggregate::compile(sources.len(),None,&native)?;
+        Ok(Some(Self{plan,sources,result_types}))
+    }
+    fn consume(&self,block:&PredicateBlock,selection:Selection<'_>,prepared:&[Option<Column>],
+        types:&[LogicalType],operations:&[Operation],states:&mut [Value])->Result<bool,QueryError>
+    {
+        let mut columns=Vec::with_capacity(self.sources.len());
+        for &(computed,index) in &self.sources{
+            let c=if computed{prepared[index].as_ref()}else{block.column(wide::start(types,index))};
+            let Some(c)=c else{return Ok(false);};columns.push(c.clone());
+        }
+        // Every possible narrow-decimal prefix in this block must fit
+        // DECIMAL(38,scale), not merely its final sum after cancellation.
+        // This preserves the checked row-fold error semantics.
+        let limit=10i128.pow(38)-1;
+        let bound=(selection.selected_count() as i128)*(10i128.pow(18)-1);
+        for (op,state) in operations.iter().zip(states.iter()){
+            if op.kind==Agg::Sum{
+                let prior=match state{Value::Null=>0,Value::Decimal(d)=>d.coefficient(),_=>return Ok(false)};
+                if prior.unsigned_abs()>((limit-bound) as u128){return Ok(false);}
+            }
+        }
+        let computed=PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?;
+        let summaries=aggregate_computed_block(&computed,selection,&self.plan)?;
+        for (((op,state),summary),ty) in operations.iter().zip(states.iter_mut()).zip(summaries).zip(&self.result_types){
+            match summary{
+                AggregateValue::Count(n)=>{
+                    let Value::Count(total)=state else{return Err(QueryError::InvalidBindings);};
+                    *total=total.checked_add(n).ok_or(QueryError::Overflow)?;
+                }
+                AggregateValue::Integer(None)=>{},
+                AggregateValue::Integer(Some(n))=>{
+                    let ty=ty.ok_or(QueryError::InvalidBindings)?;
+                    let value=Value::Decimal(crate::numeric::Decimal::from_scaled(ty,n).map_err(|_|QueryError::Overflow)?);
+                    accumulate(state,*op,value)?;
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 impl Database{
     pub(super) fn select_wide(&mut self,s:&Select,schema:&[String],types:&[LogicalType],
@@ -214,7 +298,30 @@ impl Database{
                 groups.insert(Vec::new(),(Vec::new(),operations.iter().copied().map(initial).collect()));
             }
             let mut observed=Vec::with_capacity(expressions.len());
+            let computed_plan=ComputedAggregate::bind(&operations,&expressions,types)?;
             table.visit_indexed(program.as_ref(),|_,block,selection|{
+                let prepared=expressions.iter().map(|e|e.compressed(block,types)).collect::<Vec<_>>();
+                // A certified single grouping tuple is also reducible in
+                // one observation. Mixed NULL/non-NULL keys are not uniform.
+                if let Some(plan)=&computed_plan{
+                    let uniform=lanes.iter().map(|&i|{
+                        let c=block.column(i).expect("bound lane");
+                        match c.range(){
+                            None=>Some(None),
+                            Some((a,b)) if a==b&&c.validity_words().is_none()=>Some(Some(a)),
+                            _=>None,
+                        }
+                    }).collect::<Option<Vec<_>>>();
+                    if let Some(key)=uniform{
+                        if !groups.contains_key(&key){
+                            if groups.len()>=cap{return Err(QueryError::GroupLimit);}
+                            let row=selection.rows().next().expect("nonempty selection");
+                            groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(initial).collect()));
+                        }
+                        let (_,state)=groups.get_mut(&key).expect("group");
+                        if plan.consume(block,selection,&prepared,types,&operations,state)?{return Ok(());}
+                    }
+                }
                 for row in selection.rows(){
                     let key=lanes.iter().map(|&c|block.column(c).expect("bound lane").get(row)).collect::<Vec<_>>();
                     if !groups.contains_key(&key){
@@ -223,7 +330,7 @@ impl Database{
                     }
                     let (_,state)=groups.get_mut(&key).expect("group");
                     observed.clear();
-                    for e in &expressions{observed.push(e.eval(block,types,&dictionary,row)?);}
+                    for (e,c) in expressions.iter().zip(&prepared){observed.push(if let Some(c)=c{e.read_compressed(c,row)?}else{e.eval(block,types,&dictionary,row)?});}
                     for (dst,op) in state.iter_mut().zip(operations.iter().copied()){
                         let value=if let Some(e)=op.expression{observed[e].clone()}
                             else{op.column.map_or(Value::Integer(1),|c|read_value(block,types,&dictionary,c,row))};
@@ -238,11 +345,13 @@ impl Database{
         }else if order.is_empty(){
             let mut skip=s.offset;let cap=s.limit.unwrap_or(usize::MAX);let max=self.limits.max_result_rows;
             table.visit_indexed(program.as_ref(),|_,block,selection|{
+                if rows.len()>=cap{return Ok(());}
+                let prepared=projection.iter().map(|p|p.compressed(block,types)).collect::<Vec<_>>();
                 for row in selection.rows(){
                     if skip>0{skip-=1;continue;}
                     if rows.len()>=cap{break;}
                     if rows.len()>=max{return Err(QueryError::JoinOutputLimit);}
-                    rows.push(projection.iter().map(|v|v.read(block,types,&dictionary,row)).collect::<Result<Vec<_>,_>>()?);
+                    rows.push(projection.iter().zip(&prepared).map(|(v,c)|v.read_prepared(c.as_ref(),block,types,&dictionary,row)).collect::<Result<Vec<_>,_>>()?);
                 }
                 Ok(())
             })?;
@@ -251,7 +360,8 @@ impl Database{
             let bound=self.limits.max_table_rows;
             table.visit_indexed(program.as_ref(),|_,block,selection|{
                 if selection.selected_count()>bound.saturating_sub(rows.len()){return Err(QueryError::JoinOutputLimit);}
-                for row in selection.rows(){rows.push(projection.iter().map(|v|v.read(block,types,&dictionary,row)).collect::<Result<Vec<_>,_>>()?);}
+                let prepared=projection.iter().map(|p|p.compressed(block,types)).collect::<Vec<_>>();
+                for row in selection.rows(){rows.push(projection.iter().zip(&prepared).map(|(v,c)|v.read_prepared(c.as_ref(),block,types,&dictionary,row)).collect::<Result<Vec<_>,_>>()?);}
                 Ok(())
             })?;
         }
