@@ -120,7 +120,9 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
             // CTAS deliberately copies only names and types.
             if default.is_some()||*required{return Err(std::fmt::Error);}
             if i!=0{out.write_char(',')?;}
-            write!(&mut out,"{name} {ty:?}")?;
+            if let super::LogicalType::Decimal(d)=ty{
+                write!(&mut out,"{name} DECIMAL({},{})",d.width(),d.scale())?;
+            }else{write!(&mut out,"{name} {ty:?}")?;}
         }
         out.write_char(')')
     })();
@@ -547,6 +549,30 @@ mod tests {
             vec![Value::Integer(2),Value::Text("b".into())]]);
         assert!(db.execute("SELECT * FROM q").is_err());
         db.checkpoint().unwrap();db.compact().unwrap();
+    }
+    #[test]
+    fn decimal_catalog_parameters_and_materialized_replay(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE src (k BIGINT, a DECIMAL(12,2), b DECIMAL(38,6) DEFAULT 1.125000)").unwrap();
+        db.execute("INSERT INTO src(k,a) VALUES (1,12.345),(2,-9.995)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE dest AS SELECT * FROM src").unwrap();
+        db.execute("INSERT INTO dest SELECT * FROM src WHERE k=1").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        use crate::numeric::{Decimal,DecimalType};
+        let narrow=DecimalType::new(12,2).unwrap();
+        let wide=DecimalType::new(38,6).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a,b FROM dest ORDER BY k").unwrap()else{panic!("expected rows")};
+        let row=|a:&str|vec![Value::Decimal(Decimal::parse_exact(narrow,a).unwrap()),
+            Value::Decimal(Decimal::parse_exact(wide,"1.125000").unwrap())];
+        assert_eq!(rows,vec![row("12.35"),row("12.35"),row("-10.00")]);
+        db.checkpoint().unwrap();db.compact().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a,b FROM dest ORDER BY k").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![row("12.35"),row("12.35"),row("-10.00")]);
     }
     #[test]
     fn floating_catalog_values_and_materialized_wal_roundtrip(){
