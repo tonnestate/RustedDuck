@@ -392,6 +392,79 @@ impl Database{
         self.catalog.insert(name,entry);
         Ok(result)
     }
+    // Width-changing schema edits stage complete block wrappers and
+    // retain immutable compressed column buffers wherever possible.
+    // Old on-disk pages have the old schema width, so they cannot be
+    // referenced directly by the new catalog manifest.
+    fn alter_table(&mut self,name:&str,action:sql::AlterAction)->Result<ResultSet,DatabaseError>{
+        use sql::AlterAction;
+        let action=match action{
+            AlterAction::RenameTable(to)=>{
+                if !self.catalog.contains_key(name){return Err(error("unknown table"));}
+                if self.catalog.contains_key(&to){return Err(error("table already exists"));}
+                let entry=self.catalog.remove(name).expect("validated table");
+                self.catalog.insert(to,entry);
+                return Ok(ResultSet::Affected(0));
+            }
+            other=>other,
+        };
+        let entry=self.catalog.get_mut(name).ok_or_else(||error("unknown table"))?;
+        let (names,types,drop_lanes,add_lanes)=match action{
+            AlterAction::RenameColumn(from,to)=>{
+                let column=entry.names.iter().position(|c|c==&from)
+                    .ok_or_else(||error("unknown column"))?;
+                if entry.names.contains(&to){return Err(error("duplicate column"));}
+                // Metadata only: keep disk pages and native column data.
+                entry.names[column]=to;
+                return Ok(ResultSet::Affected(0));
+            }
+            AlterAction::Add(column,ty)=>{
+                if entry.names.contains(&column){return Err(error("duplicate column"));}
+                let mut names=entry.names.clone();let mut types=entry.types.clone();
+                names.push(column);types.push(ty);
+                if wide::width(&types)>256{return Err(error("physical schema width limit"));}
+                (names,types,None,if ty.is_wide(){2}else{1})
+            }
+            AlterAction::Drop(column)=>{
+                let index=entry.names.iter().position(|c|c==&column)
+                    .ok_or_else(||error("unknown column"))?;
+                if entry.names.len()==1{return Err(error("cannot drop last column"));}
+                let start=wide::start(&entry.types,index);
+                let lanes=if entry.types[index].is_wide(){2}else{1};
+                let mut names=entry.names.clone();let mut types=entry.types.clone();
+                names.remove(index);types.remove(index);
+                (names,types,Some(start..start+lanes),0)
+            }
+            AlterAction::RenameTable(_)=>unreachable!("handled table rename"),
+        };
+        let width=wide::width(&types);
+        // Bound the resident rewrite by the existing snapshot cell
+        // scale. This is a conservative logical admission limit, not
+        // a byte-accurate global memory budget.
+        const MAX_ALTER_CELLS:usize=16*1024*1024;
+        if entry.rows.checked_mul(width).map_or(true,|n|n>MAX_ALTER_CELLS){
+            return Err(error("ALTER TABLE rewrite cell limit"));
+        }
+        let mut blocks=Vec::with_capacity(entry.table.block_count());
+        for i in 0..entry.table.block_count(){
+            let block=entry.table.block_at(i)?;
+            let n=block.row_count();
+            let mut columns=Vec::with_capacity(width);
+            for j in 0..block.column_count(){
+                if drop_lanes.as_ref().is_some_and(|r|r.contains(&j)){continue;}
+                columns.push(block.column(j).expect("bound column").clone());
+            }
+            for _ in 0..add_lanes{columns.push(Column::constant(None,n));}
+            blocks.push(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let table=Table::new(width,blocks)?;
+        if table.logical_rows()!=entry.rows{return Err(error("ALTER TABLE row count mismatch"));}
+        // No surviving text column can reference the old dictionary
+        // once the final VARCHAR has been dropped.
+        if !types.contains(&LogicalType::Varchar){entry.dictionary=Dictionary::default();}
+        entry.names=names;entry.types=types;entry.table=table;
+        Ok(ResultSet::Affected(0))
+    }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
         match statement {
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
@@ -410,6 +483,7 @@ impl Database{
                 self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary:Dictionary::default()});
                 Ok(ResultSet::Affected(0))
             }
+            Statement::Alter(name,action)=>self.alter_table(&name,action),
             Statement::Drop(name)=>{
                 self.catalog.remove(&name).ok_or_else(||error("unknown table"))?;
                 Ok(ResultSet::Affected(0))
