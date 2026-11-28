@@ -1,7 +1,7 @@
 //! Composable exact scalar graph transformations. Every successful
 //! transformation becomes the new representation; never enumerate
 //! multiple complete plans. The general factor planner is the fallback.
-use crate::{evaluate_projected,forest,memo::Memo,normalize,prism,separator,Error,Factor,Var};
+use crate::{composition,evaluate_projected,forest,memo::Memo,normalize,prism,separator,Error,Factor,Var};
 use std::collections::BTreeMap;
 
 // Shared across all structural components in this execution.
@@ -154,6 +154,15 @@ pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
                         break;
                     }
                 }
+            }
+            // A repeated transition chain would otherwise be consumed
+            // by the forest path one edge at a time. Try the bounded
+            // composition certificate first; rejection is non-mutating.
+            if let Some(value)=composition::try_count(&local) {
+                if value==0 {return Ok(0);}
+                memo.remember(signature.take(),value);
+                counts.push(value);
+                break;
             }
             if let Some(value)=forest::count(&local)? {
                 if value==0 {return Ok(0);}

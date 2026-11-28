@@ -19,6 +19,7 @@ mod prism;
 mod affine;
 mod semantic;
 mod memo;
+pub mod composition;
 mod reduce;
 mod quotient;
 mod substitution;
