@@ -133,7 +133,7 @@ pub(super) fn retain_new(entry:&Entry,arbiters:&[Vec<usize>],rows:Vec<Row>)->Res
 
 enum Source{Excluded(usize),Constant(Vec<Option<i64>>)}
 struct Assignment{start:usize,width:usize,source:Source}
-fn bind_assignments(entry:&Entry,dictionary:&mut Dictionary,action:ConflictAction)
+fn bind_assignments(entry:&Entry,dictionary:&mut Dictionary,action:&ConflictAction)
     ->Result<Vec<Assignment>,DatabaseError>
 {
     let mut plan=Vec::new();
@@ -163,12 +163,17 @@ fn bind_assignments(entry:&Entry,dictionary:&mut Dictionary,action:ConflictActio
                 Source::Excluded(crate::wide::start(&entry.types,from))
             }
             UpsertValue::Default=>Source::Constant(entry.defaults[start..start+width].to_vec()),
-            UpsertValue::Literal(value)=>Source::Constant(dictionary.encode(ty,value).map_err(DatabaseError::Sql)?),
+            UpsertValue::Literal(value)=>Source::Constant(dictionary.encode(ty,value.clone()).map_err(DatabaseError::Sql)?),
         };
         plan.push(Assignment{start,width,source});
     }
     if plan.is_empty(){return Err(error("empty UPSERT assignment"));}
     Ok(plan)
+}
+// SELECT with an empty result still binds every assignment. Durable
+// execution can then elide the empty materialized statement safely.
+pub(super) fn validate_assignments(entry:&Entry,action:&ConflictAction)->Result<(),DatabaseError>{
+    bind_assignments(entry,&mut entry.dictionary.clone(),action).map(|_|())
 }
 fn extend_ranges(ranges:&mut [Option<(i64,i64)>],block:&PredicateBlock){
     for (i,r) in ranges.iter_mut().enumerate(){
@@ -196,7 +201,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
     if rows.len().checked_mul(width).map_or(true,|n|n>MAX_CELLS){
         return Err(error("UPSERT candidate cell limit"));
     }
-    let plan=bind_assignments(entry,&mut dictionary,action)?;
+    let plan=bind_assignments(entry,&mut dictionary,&action)?;
     if rows.is_empty(){return Ok(ResultSet::Affected(0));}
     let mut work=MAX_WORK;
     charge(&mut work,rows.len().saturating_mul(lanes.len()))?;
@@ -209,7 +214,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
         if let Some(key)=tuple(&row,lanes){
             if !used.insert(key.clone()){continue;}
             if let Some(location)=hits.get(&key){
-                let (block_id,row_id)=location.ok_or_else(||error("missing UPSERT row location"))?;
+                let (block_id,row_id)=(*location).ok_or_else(||error("missing UPSERT row location"))?;
                 patches.entry(block_id).or_default().insert(row_id,row);
                 continue;
             }
@@ -249,7 +254,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
                     Source::Constant(values)=>values[j],
                 };
                 if patch.iter().all(|(&i,row)|columns[c].get(i)==value(row)){continue;}
-                let values=(0..old.row_count()).map(|i|patch.get(&i).map_or_else(||columns[c].get(i),value)).collect();
+                let values=(0..old.row_count()).map(|i|patch.get(&i).map_or_else(||columns[c].get(i),|row|value(row))).collect();
                 columns[c]=crate::representation::choose(values);
             }
         }
