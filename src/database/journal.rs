@@ -75,9 +75,9 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
         write!(&mut out,"CREATE TABLE {name} (")?;
-        for (i,(name,ty,default)) in columns.iter().enumerate(){
+        for (i,(name,ty,default,required)) in columns.iter().enumerate(){
             // CTAS deliberately copies only names and types.
-            if default.is_some(){return Err(std::fmt::Error);}
+            if default.is_some()||*required{return Err(std::fmt::Error);}
             if i!=0{out.write_char(',')?;}
             write!(&mut out,"{name} {ty:?}")?;
         }
@@ -454,6 +454,31 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+    #[test]
+    fn not_null_survives_replay_checkpoint_and_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT, y HUGEINT DEFAULT 9)").unwrap();
+        db.execute("INSERT INTO t (x) VALUES (1),(2)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("ALTER TABLE t ALTER x SET NOT NULL").unwrap();
+        db.execute("ALTER TABLE t ALTER y SET NOT NULL").unwrap();
+        assert!(db.execute("UPDATE t SET y=NULL").is_err());
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t (x) VALUES (NULL)").is_err());
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (3,NULL)").is_err());
+        db.execute("INSERT INTO t (x) VALUES (3)").unwrap();
+        assert_eq!(count(&mut db),3);
+        db.execute("ALTER TABLE t ALTER x DROP NOT NULL").unwrap();
+        db.execute("ALTER TABLE t ALTER y DROP NOT NULL").unwrap();
+        db.execute("INSERT INTO t VALUES (NULL,NULL)").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),4);
     }
     #[test]
     fn column_defaults_survive_wal_checkpoint_compaction_and_reopen(){
