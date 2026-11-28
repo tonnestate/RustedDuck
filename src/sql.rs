@@ -2195,3 +2195,37 @@ mod numeric_expression_tests{
         assert!(db.execute("SELECT CAST(id AS DECIMAL(38,0))*CAST(id AS DECIMAL(2,0)) FROM t").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod compressed_numeric_sql_tests{
+    use crate::database::{Database,ResultSet,Value};
+    use crate::numeric::{Decimal,DecimalType};
+    fn d(w:u8,s:u8,n:i128)->Value{Value::Decimal(Decimal::from_scaled(DecimalType::new(w,s).unwrap(),n).unwrap())}
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows}
+    #[test]
+    fn masked_polynomial_aggregates_and_uniform_group(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (i BIGINT,g BIGINT,x DECIMAL(6,2),y DECIMAL(6,2))").unwrap();
+        let data=(0..100).map(|i|{
+            let x=i+1;let y=2*i+3;
+            format!("({i},7,{}.{:02},{}.{:02})",x/100,x%100,y/100,y%100)
+        }).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO t VALUES {data}")).unwrap();
+        assert_eq!(rows(db.execute("SELECT COUNT(x*y),SUM(x*y),MIN(x*y),MAX(x*y) FROM t WHERE i BETWEEN 10 AND 19").unwrap()),
+            vec![vec![Value::Count(10),d(38,4,5125),d(12,4,253),d(12,4,820)]]);
+        assert_eq!(rows(db.execute("SELECT g,SUM(x*y),COUNT(*) FROM t WHERE i BETWEEN 10 AND 19 GROUP BY g").unwrap()),
+            vec![vec![Value::Integer(7),d(38,4,5125),Value::Count(10)]]);
+        assert_eq!(rows(db.execute("SELECT x*y FROM t ORDER BY i LIMIT 2 OFFSET 10").unwrap()),
+            vec![vec![d(12,4,253)],vec![d(12,4,300)]]);
+    }
+    #[test]
+    fn speculative_block_failure_does_not_evaluate_filtered_rows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (i BIGINT,x DECIMAL(3,0))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,99),(2,100),(3,101)").unwrap();
+        assert_eq!(rows(db.execute("SELECT SUM(CAST(x AS DECIMAL(2,0))) FROM t WHERE i=1").unwrap()),vec![vec![d(38,0,99)]]);
+        assert!(db.execute("SELECT SUM(CAST(x AS DECIMAL(2,0))) FROM t").is_err());
+        assert_eq!(rows(db.execute("SELECT COUNT(TRY_CAST(x AS DECIMAL(2,0))) FROM t").unwrap()),vec![vec![Value::Count(1)]]);
+    }
+}
