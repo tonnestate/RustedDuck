@@ -21,6 +21,10 @@ sum_x (product of factors containing x) can replace those factors with a single 
 
 The initial kernel uses sparse factor tables, checked natural-number multiplicities and Boolean existence semantics. The last join in an elimination bucket can directly aggregate its projection, avoiding a separate full join result. It does not construct pinned-colouring gadgets. Sparse factors use exact u64 domain identifiers; domain restrictions must be represented explicitly when needed. Automatic boundary projection and shared-variable elimination are exposed by `evaluate_projected`; unary buckets are contracted without intermediate pairwise join tables. It is not yet a SQL engine.
 
+## Semantic quotient elimination
+
+The factor kernel now optionally groups eliminated join keys with exactly identical weighted boundary profiles, preaggregates the opposite boundary per class, and contracts representatives. The adaptive route uses exact equality after hashing and falls back when its work guard rejects the quotient. It currently handles binary contractions with one shared eliminated variable and disjoint remaining scopes. See [the mathematical derivation](docs/CONCEPT.md#third-implementation-exact-semantic-quotient-contraction).
+
 ## Exact predicate reuse
 
 The independent `predicate` module evaluates nullable integer comparisons and IS NULL on immutable owned blocks. It retains true and false bitmaps (unknown implicit), derives AND/OR/NOT wordwise, and bounds resident atomic-cache entries and bitmap payload. Cache identity is local to the immutable block; MVCC and full SQL typing are not implemented. See [the development concept](docs/CONCEPT.md#second-implementation-exact-predicate-reuse-with-three-valued-logic).

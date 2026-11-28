@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod predicate;
 mod reduce;
+mod quotient;
 pub use reduce::evaluate_projected;
 
 pub type Var = u32;
@@ -25,9 +26,15 @@ pub trait Semiring: Clone + Eq {
     fn one() -> Self;
     fn add(&self, rhs: &Self) -> Result<Self, Error>;
     fn mul(&self, rhs: &Self) -> Result<Self, Error>;
+
+    /// Optional fingerprint contribution for quotient admission. Equal
+    /// weights should return equal keys. Collisions are checked by Eq;
+    /// the default supports custom semirings without changing their API.
+    fn quotient_weight_key(&self) -> Option<u128> { None }
 }
 
 impl Semiring for u128 {
+    fn quotient_weight_key(&self) -> Option<u128> { Some(*self) }
     fn zero() -> Self { 0 }
     fn one() -> Self { 1 }
     fn add(&self, rhs: &Self) -> Result<Self, Error> {
@@ -39,6 +46,7 @@ impl Semiring for u128 {
 }
 
 impl Semiring for bool {
+    fn quotient_weight_key(&self) -> Option<u128> { Some(*self as u128) }
     fn zero() -> Self { false }
     fn one() -> Self { true }
     fn add(&self, rhs: &Self) -> Result<Self, Error> { Ok(*self || *rhs) }
@@ -115,7 +123,15 @@ impl<S: Semiring> Factor<S> {
         match (self.scope.binary_search(&var).is_ok(), rhs.scope.binary_search(&var).is_ok()) {
             (true, false) => self.sum_out(var)?.join(rhs),
             (false, true) => self.join(&rhs.sum_out(var)?),
-            (true, true) => self.contract(rhs, Some(var)),
+            (true, true) => {
+                // Optional optimization. Reordering checked arithmetic may
+                // fail in a different intermediate, so retry the original
+                // contraction if quotient construction or evaluation fails.
+                match quotient::try_contract(self, rhs, var) {
+                    Ok(Some(result)) => Ok(result),
+                    Ok(None) | Err(_) => self.contract(rhs, Some(var)),
+                }
+            },
             (false, false) => Err(Error::MissingVariable(var)),
         }
     }

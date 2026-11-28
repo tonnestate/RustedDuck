@@ -73,3 +73,25 @@ Implemented in src/predicate.rs:
 - FIFO admission/eviction limited by both resident entry count and bitmap payload bytes. Zero entry limit disables caching. Stats report atomic hits, misses and resident payload.
 
 The owner of the cache also owns the immutable input. No caller can inject a mask or transfer entries between blocks; a changed input/visibility must create a new block. This is a snapshot-local primitive, not MVCC or a global snapshot identity system. External handles, map overhead, input data and composite allocations are not included in the bitmap budget. The expression tree evaluator is recursive; production depth limits and typed SQL admission remain outstanding. Only total integer comparisons, IS NULL and logical combinations are admitted. Volatile expressions, SQL errors, coercions, collations, other types and persistent data are not implemented. No copied upstream code, new dependencies, CI or cloud jobs.
+
+## Third implementation: exact semantic quotient contraction
+
+Research transfer: PNP-001 T38 (exact observable abstraction), 17924 (semantic block normalization), 17584 (finite semiring representation) and 18353 (distinguish equality classes from basis reduction). See the [fixed research snapshot](https://github.com/tonnestate/FruitStack-Eval/tree/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export). The identity below is independently justified by distributivity, not by an unproved complexity claim.
+
+Let A(x,k) and B(k,y) be sparse factors in a commutative semiring, with disjoint remaining scopes x and y, and k the sole shared variable to eliminate. Missing rows are zero. On the common key support define k ~ j iff A(x,k) = A(x,j) for every x, including weights, not just support. Then
+
+    sum_k A(x,k) B(k,y)
+      = sum_C A(x,k_C) (sum_{k in C} B(k,y)).
+
+Proof: partition the finite sum by equality classes C, replace A by its constant profile within each class, and distribute multiplication over the sum. Keys absent on either side contribute zero. This preserves bag multiplicities and Boolean existence in exact arithmetic.
+
+Implementation in src/quotient.rs:
+- The smaller factor supplies profiles, ordered lexicographically by projected coordinates (removing a fixed coordinate preserves row order within one key).
+- Hashes are only candidate filters; full coordinates and weights are compared with Eq before merging. A bounded collision chain triggers fallback rather than unsafe equality or excessive comparison work.
+- Only matched keys enter classes. The opposite factor is preaggregated per class; the class representative is contracted against its aggregate exactly once.
+- Automatic admission in Factor::join_sum_out, also reached from the existing elimination engine. The initial optimization is limited to a binary contraction whose only shared variable is eliminated; other joins retain their existing path.
+- Small inputs, insufficient estimated savings, no repeated profiles, excessive hash collisions, or an arithmetic error in the optional route fall back to ordinary contraction. The integer threshold is an initial heuristic, not benchmark-calibrated. Profile discovery scans and allocates indexes and may cost more than it saves; no claim of universal speedup.
+
+For the existing direct path, the number of matching pair products is P = sum_k |A_k| |B_k|. For the quotient path it is Q = sum_C |A_{k_C}| |sum_{k in C} B_k| (support sizes after aggregation). For nonnegative multiplicities Q <= P; with repeated opposite-side boundary keys Q can be substantially smaller. Example: 1,000 matched keys, 10 distinct left profiles, 100 rows per left and right profile, and identical right support within each class: P=10,000,000 and Q=100,000. Input scans, exact grouping, opposite aggregation and final output accumulation are additional work. These are operation counts, not measured latency.
+
+No quotienting of observable join keys, no SQL NULL/collation or floating-point rewrite, no cross-snapshot assumptions, and no global memory cap. Checked intermediate arithmetic can differ by plan; arithmetic failure of the optional route retries the original path. SQL-visible error preservation still requires typed admission. Linear basis reduction, functional substitution beyond private projection, and more general multiway quotients remain separate work. No copied upstream source or external dependency.
