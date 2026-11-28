@@ -22,6 +22,9 @@ const RESIDUAL_MAGIC:&[u8;8]=b"RDUCK008";
 const TYPED_MAGIC:&[u8;8]=b"RDUCK009";
 const TYPED_SNAPSHOT:&[u8;8]=b"RDUCK010";
 const TYPED_JOURNALED:&[u8;8]=b"RDUCK011";
+const DEFAULT_MANIFEST:&[u8;8]=b"RDUCK012";
+const DEFAULT_SNAPSHOT:&[u8;8]=b"RDUCK013";
+const DEFAULT_JOURNALED:&[u8;8]=b"RDUCK014";
 mod residual;
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
@@ -324,12 +327,50 @@ fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<D
     }
     Ok(dictionary)
 }
+// Defaults are native physical coordinates with the same dictionary
+// and logical type certificate as data pages. No page codec changes.
+fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Option<i64>])->io::Result<()>{
+    let lanes=crate::wide::lane_types(types);
+    if lanes.len()!=defaults.len()||lanes.iter().zip(defaults).any(|(&t,&v)|
+        !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.len())){
+        return Err(invalid("default outside logical domain"));
+    }
+    let mut start=0;
+    for t in types{
+        if t.is_wide(){
+            if defaults[start].is_some()!=defaults[start+1].is_some(){return Err(invalid("wide default NULL mismatch"));}
+            start+=2;
+        }else{start+=1;}
+    }
+    Ok(())
+}
+fn write_defaults<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
+    validate_defaults(&entry.types,&entry.dictionary,&entry.defaults)?;
+    for v in &entry.defaults{
+        if let Some(v)=v{e.u8(1)?;e.i64(*v)?;}else{e.u8(0)?;}
+    }
+    Ok(())
+}
+fn read_defaults<R:Read>(d:&mut Decoder<R>,types:&[LogicalType],dictionary:&Dictionary,enabled:bool)
+    ->io::Result<Vec<Option<i64>>>
+{
+    let width=crate::wide::width(types);
+    if width>256{return Err(invalid("default schema width limit"));}
+    if !enabled{return Ok(vec![None;width]);}
+    let mut defaults=Vec::with_capacity(width);
+    for _ in 0..width{
+        defaults.push(match d.u8()?{0=>None,1=>Some(d.i64()?),_=>return Err(invalid("invalid default tag"))});
+    }
+    validate_defaults(types,dictionary,&defaults)?;
+    Ok(defaults)
+}
 fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),DatabaseError>{
     let mut e=Encoder::new(output);
-    let typed=db.catalog.values().any(|e|e.types.iter().any(|t|*t!=LogicalType::BigInt));
+    let defaults=db.catalog.values().any(|e|e.defaults.iter().any(Option::is_some));
+    let typed=defaults||db.catalog.values().any(|e|e.types.iter().any(|t|*t!=LogicalType::BigInt));
     if let Some(meta)=meta {
-        e.put(if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
-    }else{e.put(if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
+        e.put(if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
+    }else{e.put(if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
     e.count(db.catalog.len())?;
     let mut remaining=MAX_CELLS;
     for (name,entry) in &db.catalog{
@@ -338,6 +379,7 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
         for c in &entry.names{e.name(c)?;}
         if typed{for t in &entry.types{e.u8(*t as u8)?;}}
         write_dictionary(&mut e,entry)?;
+        if defaults{write_defaults(&mut e,entry)?;}
         e.count(entry.rows)?;e.count(entry.table.block_count())?;
         let mut observed=0usize;
         for id in 0..entry.table.block_count(){
@@ -358,9 +400,10 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    let typed=&magic==TYPED_SNAPSHOT || &magic==TYPED_JOURNALED;
-    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT{None}
-    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED{
+    let has_defaults=&magic==DEFAULT_SNAPSHOT||&magic==DEFAULT_JOURNALED;
+    let typed=has_defaults||&magic==TYPED_SNAPSHOT || &magic==TYPED_JOURNALED;
+    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT||&magic==DEFAULT_SNAPSHOT{None}
+    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED||&magic==DEFAULT_JOURNALED{
         let mut id=[0;16];d.get(&mut id)?;
         Some(SnapshotMeta{id,sequence:d.u64()?})
     }else{return Err(invalid("unsupported snapshot format or version").into());};
@@ -380,6 +423,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         }
         let types=read_types(&mut d,width,typed)?;
         let dictionary=read_dictionary(&mut d,&types)?;
+        let defaults=read_defaults(&mut d,&types,&dictionary,has_defaults)?;
         let lane_types=crate::wide::lane_types(&types);let width=lane_types.len();
         if width>256{return Err(invalid("physical schema width limit").into());}
         let rows=d.count(limits.max_table_rows)?;
@@ -413,7 +457,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
             file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),text_count:dictionary.len(),
         })));
-        catalog.insert(name,Entry{names,types,table,rows,dictionary});
+        catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults});
     }
     d.finish()?;
     Ok((Database{catalog,limits,transaction:None},meta))
@@ -448,7 +492,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }
