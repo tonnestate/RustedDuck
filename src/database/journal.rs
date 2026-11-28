@@ -71,8 +71,8 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
 }
 fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
     use std::fmt::Write;
-    let Statement::Create(name,columns,checks,keys)=stmt else{return Err(error("expected materialized CREATE"));};
-    if !checks.is_empty()||!keys.is_empty(){return Err(error("CTAS must not copy constraints"));}
+    let Statement::Create(name,columns,checks,keys,foreign)=stmt else{return Err(error("expected materialized CREATE"));};
+    if !checks.is_empty()||!keys.is_empty()||!foreign.is_empty(){return Err(error("CTAS must not copy constraints"));}
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
         write!(&mut out,"CREATE TABLE {name} (")?;
@@ -472,6 +472,24 @@ mod tests {
         assert!(db.execute("INSERT INTO t VALUES (4,'z')").is_err());
         assert!(db.execute("INSERT INTO t VALUES (5,'y')").is_err());
         assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn foreign_keys_survive_replay_checkpoint_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE p (id BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE t (id BIGINT REFERENCES p(id))").unwrap();
+        db.execute("INSERT INTO p VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(NULL)").unwrap();
+        assert!(db.execute("DELETE FROM p WHERE id=1").is_err());
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (3)").is_err());
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("UPDATE p SET id=3 WHERE id=1").is_err());
+        db.execute("INSERT INTO t VALUES (2)").unwrap();
+        assert_eq!(count(&mut db),3);
     }
     #[test]
     fn check_constraints_survive_wal_checkpoint_compaction(){
