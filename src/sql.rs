@@ -1457,6 +1457,20 @@ mod native_distinct_tests{
         assert_eq!(rows(db.execute("SELECT DISTINCT ON(g) g,x FROM t ORDER BY x DESC LIMIT 1 OFFSET 1").unwrap()),vec![vec![Value::Integer(2),Value::Integer(7)]]);
     }
     #[test]
+    fn constant_group_affine_endpoint_respects_filter(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (g BIGINT,x BIGINT,id BIGINT)").unwrap();
+        for g in [1,2]{
+            let values=(0..64).map(|i|format!("({g},{},{i})",100-2*i))
+                .collect::<Vec<_>>().join(",");
+            db.execute(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        }
+        let result=rows(db.execute("SELECT DISTINCT ON(g) g,id FROM t WHERE id BETWEEN 10 AND 50 ORDER BY x ASC,g").unwrap());
+        assert_eq!(result,vec![vec![Value::Integer(1),Value::Integer(50)],vec![Value::Integer(2),Value::Integer(50)]]);
+        let result=rows(db.execute("SELECT DISTINCT ON(g) g,id FROM t WHERE id BETWEEN 10 AND 50 ORDER BY x DESC,g").unwrap());
+        assert_eq!(result,vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(10)]]);
+    }
+    #[test]
     fn unique_key_identity_and_nonunique_nullable_key(){
         let mut limits=Limits::default();limits.max_result_rows=1;
         let mut db=Database::new(limits);
