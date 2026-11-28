@@ -61,6 +61,10 @@ The existing mathematical core now uses native hash lookup for ordinary contract
 
 Integer comparisons select a monomorphized kernel outside the row loop and apply exact validity masks by word. Prepared aggregates share one value traversal per column through const-generic fold kernels; full-block extrema and constant-column count identities bypass value scans when exact. Cranelift is the preferred future JIT candidate, not yet integrated. See [the research and implementation decision](docs/CONCEPT.md#twelfth-implementation-native-specialized-kernels-before-jit).
 
+## Hardware-adaptive comparisons
+
+The optional `explicit-simd` feature adds runtime-dispatched AVX2 and little-endian AArch64 NEON signed i64 comparison kernels, preserving exact validity masks and falling back to portable execution. DuckDB-style compiler vectorization remains the default. The feature is not yet build- or benchmark-validated; unsafe code is confined to the optional SIMD module.
+
 ## Scope and compatibility
 
 Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.

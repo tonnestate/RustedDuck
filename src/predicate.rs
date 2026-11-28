@@ -110,6 +110,20 @@ impl TruthMask {
         let Atom::Compare { op, value: Some(value), .. } = atom else {
             unreachable!("uniform predicates handled above");
         };
+        #[cfg(feature = "explicit-simd")]
+        if crate::simd::compare(cells.values(), value, op, &mut yes) {
+            // Reuse the raw comparison bitmap in place. Validity is the
+            // sole authority for UNKNOWN; do not expose NULL placeholders.
+            for i in 0..words {
+                let live = if i + 1 == words && n % 64 != 0 {
+                    (1u64 << (n % 64)) - 1
+                } else { u64::MAX };
+                let valid = cells.validity_words().map_or(live, |v| v[i]);
+                no[i] = !yes[i] & valid;
+                yes[i] &= valid;
+            }
+            return Self { row_count: n, yes, no };
+        }
         match op {
             Compare::Eq => Self::compare_values(cells, value, &mut yes, &mut no, |a, b| a == b),
             Compare::Ne => Self::compare_values(cells, value, &mut yes, &mut no, |a, b| a != b),

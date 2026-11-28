@@ -6,3 +6,7 @@ description = "Exact sparse algebraic execution kernel for RustedDuck"
 
 [lib]
 path = "src/lib.rs"
+
+[features]
+default = []
+explicit-simd = []

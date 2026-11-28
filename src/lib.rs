@@ -1,9 +1,12 @@
 //! Exact sparse factor execution. No SQL compatibility is claimed yet.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub mod predicate;
+#[cfg(feature = "explicit-simd")]
+mod simd;
 pub mod query;
 mod reduce;
 mod quotient;
