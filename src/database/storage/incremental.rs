@@ -111,7 +111,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     if extents.windows(2).any(|p|p[0].1>p[1].0) {
         return Err(invalid("overlapping live page extents").into());
     }
-    Ok((Database{catalog,limits},meta,committed,slot))
+    Ok((Database{catalog,limits,transaction:None},meta,committed,slot))
 }
 
 fn append_page(file:&mut impl Write,end:&mut u64,block:&PredicateBlock,width:usize)

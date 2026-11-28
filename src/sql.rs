@@ -22,6 +22,7 @@ pub(crate) enum Statement {
     Create(String,Vec<String>),Insert(String,Vec<Vec<Option<i64>>>),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<i64>)>,Option<Condition>),
     Delete(String,Option<Condition>),
+    Begin,Commit,Rollback,
 }
 fn lex(sql:&str)->Result<Vec<Token>,String> {
     if sql.len()>1_048_576 {return Err("statement too large".into());}
@@ -151,7 +152,16 @@ impl Parser {
         Ok(Select{items,relations,equalities,filter,groups})
     }
     fn statement(&mut self)->Result<Statement,String>{
-        if self.eat("create"){
+        if self.eat("begin"){
+            if !self.eat("transaction"){self.eat("work");}
+            Ok(Statement::Begin)
+        }else if self.eat("start"){
+            self.word("transaction")?;Ok(Statement::Begin)
+        }else if self.eat("commit"){
+            self.eat("work");Ok(Statement::Commit)
+        }else if self.eat("rollback"){
+            self.eat("work");Ok(Statement::Rollback)
+        }else if self.eat("create"){
             self.word("table")?;let name=self.ident()?;self.expect(Token::L)?;
             let mut columns=Vec::new();
             loop{

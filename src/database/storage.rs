@@ -325,7 +325,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         catalog.insert(name,Entry{names,table,rows});
     }
     d.finish()?;
-    Ok((Database{catalog,limits},meta))
+    Ok((Database{catalog,limits,transaction:None},meta))
 }
 
 struct Temporary{path:PathBuf,armed:bool}
@@ -344,6 +344,7 @@ impl Database{
     /// it before replacing the target. On Unix also sync the directory.
     /// Caller must ensure exclusive ownership of the database path.
     pub fn checkpoint(&self,path:impl AsRef<Path>)->Result<(),DatabaseError>{
+        if self.in_transaction(){return Err(super::error("checkpoint during active transaction"));}
         write_snapshot(self,path.as_ref(),None)
     }
 }

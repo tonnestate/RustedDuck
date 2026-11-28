@@ -2,7 +2,7 @@
 //! Snapshot + append-only statement journal. The journal is written
 //! before acknowledging a mutation and before any data checkpoint.
 //! The private in-memory catalog is inaccessible after a log I/O error.
-use super::{Database,DatabaseError,Limits,ResultSet};
+use super::{error,Database,DatabaseError,Limits,ResultSet};
 use super::storage::{self,SnapshotMeta,OFFSET,hash,invalid};
 use crate::sql::{self,Statement};
 use std::fs::{File,OpenOptions};
@@ -14,6 +14,8 @@ const HEADER:u64=40;
 const FRAME_HEADER:u64=16;
 const FRAME_OVERHEAD:u64=24;
 const MAX_RECORD:usize=1_048_576;
+// NUL cannot begin any valid legacy SQL journal record.
+const BATCH_MAGIC:&[u8;7]=b"\0RDTX01";
 const MAX_JOURNAL:u64=256*1024*1024;
 
 fn journal_path(path:&Path)->PathBuf {
@@ -46,6 +48,33 @@ fn open_log(path:&Path)->io::Result<File> {
 }
 fn new_identity()->io::Result<[u8;16]> {
     let mut id=[0;16];File::open("/dev/urandom")?.read_exact(&mut id)?;Ok(id)
+}
+
+/// Decode a single legacy SQL mutation or a complete transaction frame.
+/// All member statements are parsed before any member is replayed.
+fn decode_mutation(bytes:&[u8])->Result<Statement,DatabaseError>{
+    let text=std::str::from_utf8(bytes).map_err(|_|invalid("journal statement UTF-8"))?;
+    let stmt=sql::parse(text).map_err(|_|invalid("journal statement cannot be parsed"))?;
+    if !mutation(&stmt){return Err(invalid("non-mutation journal record").into());}
+    Ok(stmt)
+}
+fn replay(db:&mut Database,bytes:&[u8])->Result<(),DatabaseError>{
+    if let Some(mut rest)=bytes.strip_prefix(BATCH_MAGIC){
+        let mut statements=Vec::new();
+        while !rest.is_empty(){
+            if rest.len()<4{return Err(invalid("truncated transaction member length").into());}
+            let n=u32_at(&rest[..4]) as usize;
+            rest=&rest[4..];
+            if n==0 || n>rest.len(){return Err(invalid("invalid transaction member length").into());}
+            statements.push(decode_mutation(&rest[..n])?);
+            rest=&rest[n..];
+        }
+        if statements.is_empty(){return Err(invalid("empty transaction frame").into());}
+        // Recovery is private until the entire log has validated. If
+        // a member fails, open fails and the partial catalog is dropped.
+        for stmt in statements{db.execute_statement(stmt)?;}
+    }else{db.execute_statement(decode_mutation(bytes)?)?;}
+    Ok(())
 }
 
 /// Validate the complete published header and all complete frames.
@@ -83,10 +112,7 @@ fn recover(db:&mut Database,file:&mut File,meta:SnapshotMeta)->Result<(u64,u64),
             return Err(invalid("journal checksum mismatch").into());
         }
         if sequence>meta.sequence {
-            let text=std::str::from_utf8(&bytes).map_err(|_|invalid("journal statement UTF-8"))?;
-            let stmt=sql::parse(text).map_err(|_|invalid("journal statement cannot be parsed"))?;
-            if !mutation(&stmt){return Err(invalid("non-mutation journal record").into());}
-            db.execute_statement(stmt)?;
+            replay(db,&bytes)?;
         }
         last=sequence;offset+=frame;
     }
@@ -111,6 +137,7 @@ pub struct DurableDatabase {
     meta:SnapshotMeta,
     bytes:u64,
     poisoned:bool,
+    pending:Option<Vec<u8>>,
 }
 impl DurableDatabase {
     /// Open/recover a native snapshot, or create a new empty database.
@@ -156,7 +183,7 @@ impl DurableDatabase {
         }
         let mut log=open_log(&wal)?;
         let (sequence,bytes)=recover(&mut db,&mut log,meta)?;
-        Ok(Self{db,path,log,meta:SnapshotMeta{sequence,..meta},bytes,poisoned:false})
+        Ok(Self{db,path,log,meta:SnapshotMeta{sequence,..meta},bytes,poisoned:false,pending:None})
     }
 
     fn healthy(&self)->Result<(),DatabaseError> {
@@ -165,23 +192,69 @@ impl DurableDatabase {
         }else{Ok(())}
     }
 
-    /// Autocommit for the supported SQL mutations. Parse and validate
-    /// before logging; execute against private memory, then append+sync
-    /// before exposing success or allowing another operation.
-    /// If append/sync fails, the result is uncertain; reopen to recover.
+    pub fn in_transaction(&self)->bool{self.pending.is_some()}
+
+    /// Explicit transactions use a single framed commit record. Failed
+    /// statements do not enter the batch; successful preceding members
+    /// remain pending until COMMIT or ROLLBACK.
     pub fn execute(&mut self,sql_text:&str)->Result<ResultSet,DatabaseError> {
         self.healthy()?;
         let stmt=sql::parse(sql_text).map_err(DatabaseError::Sql)?;
-        if !mutation(&stmt){return self.db.execute_statement(stmt);}
-        let payload=sql_text.as_bytes();
-        if payload.is_empty() || payload.len()>MAX_RECORD {
-            return Err(invalid("journal record limit").into());
+        match stmt {
+            Statement::Begin=>{
+                self.db.begin()?;
+                self.pending=Some(BATCH_MAGIC.to_vec());
+                return Ok(ResultSet::Affected(0));
+            }
+            Statement::Rollback=>{
+                self.db.rollback()?;
+                self.pending=None;
+                return Ok(ResultSet::Affected(0));
+            }
+            Statement::Commit=>{
+                let len=self.pending.as_ref().ok_or_else(||error("no active transaction"))?.len();
+                if len>BATCH_MAGIC.len(){
+                    // Admission failure leaves the transaction intact.
+                    self.admit(len)?;
+                    let payload=self.pending.take().expect("active transaction");
+                    self.append(&payload)?;
+                }else{self.pending=None;}
+                self.db.commit()?;
+                return Ok(ResultSet::Affected(0));
+            }
+            stmt=>{
+                if !mutation(&stmt){return self.db.execute_statement(stmt);}
+                let payload=sql_text.as_bytes();
+                if let Some(batch)=&self.pending{
+                    let len=batch.len().checked_add(4).and_then(|n|n.checked_add(payload.len()))
+                        .ok_or_else(||invalid("transaction frame overflow"))?;
+                    // Reserve the entire potential commit before any
+                    // mutation, including remaining on-disk WAL space.
+                    self.admit(len)?;
+                    let result=self.db.execute_statement(stmt)?;
+                    let batch=self.pending.as_mut().expect("active transaction");
+                    batch.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                    batch.extend_from_slice(payload);
+                    return Ok(result);
+                }
+                self.admit(payload.len())?;
+                let result=self.db.execute_statement(stmt)?;
+                self.append(payload)?;
+                Ok(result)
+            }
         }
+    }
+
+    fn admit(&self,len:usize)->Result<(u64,u64),DatabaseError>{
+        if len==0 || len>MAX_RECORD{return Err(invalid("journal record or transaction byte limit").into());}
         let sequence=self.meta.sequence.checked_add(1).ok_or_else(||invalid("journal sequence overflow"))?;
-        let next=self.bytes.checked_add(FRAME_OVERHEAD+payload.len() as u64)
+        let next=self.bytes.checked_add(FRAME_OVERHEAD+len as u64)
             .ok_or_else(||invalid("journal size overflow"))?;
-        if next>MAX_JOURNAL{return Err(io::Error::other("journal full; checkpoint required").into());}
-        let result=self.db.execute_statement(stmt)?;
+        if next>MAX_JOURNAL{return Err(io::Error::other("journal full; rollback active transaction and checkpoint").into());}
+        Ok((sequence,next))
+    }
+    fn append(&mut self,payload:&[u8])->Result<(),DatabaseError>{
+        let (sequence,next)=self.admit(payload.len())?;
         let len=payload.len() as u32;
         let mut h=[0;16];h[..4].copy_from_slice(&len.to_le_bytes());
         h[4..8].copy_from_slice(&(!len).to_le_bytes());
@@ -198,7 +271,7 @@ impl DurableDatabase {
             return Err(io::Error::new(e.kind(),format!("journal commit uncertain: {e}; reopen required")).into());
         }
         self.meta.sequence=sequence;self.bytes=next;
-        Ok(result)
+        Ok(())
     }
 
     /// First durably publish the snapshot watermark, then atomically
@@ -217,6 +290,7 @@ impl DurableDatabase {
 
     fn publish(&mut self,compact:bool)->Result<(),DatabaseError> {
         self.healthy()?;
+        if self.in_transaction(){return Err(error("checkpoint or compaction during active transaction"));}
         let result=(||->Result<(Database,File),DatabaseError>{
             if compact {
                 storage::compact_pages(&self.db,&self.path,self.meta)?;
@@ -403,6 +477,59 @@ mod tests {
         assert_eq!(count(&mut db),3);
         assert!(matches!(db.execute("DELETE FROM t").unwrap(),ResultSet::Affected(3)));
         assert_eq!(count(&mut db),0);
+    }
+    #[test]
+    fn transactions_are_atomic_and_recoverable() {
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(NULL)").unwrap();
+        db.checkpoint().unwrap();
+        let initial=fs::metadata(&wal).unwrap().len();
+        db.execute("BEGIN TRANSACTION").unwrap();
+        db.execute("DELETE FROM t WHERE x IS NULL").unwrap();
+        db.execute("INSERT INTO t VALUES (2),(3)").unwrap();
+        assert_eq!(count(&mut db),3);
+        assert!(db.checkpoint().is_err() && db.compact().is_err());
+        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
+        assert_eq!(fs::metadata(&wal).unwrap().len(),initial);
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(count(&mut db),2);
+        db.execute("BEGIN").unwrap();
+        db.execute("UPDATE t SET x = 4 WHERE x = 1").unwrap();
+        db.execute("INSERT INTO t VALUES (5)").unwrap();
+        db.execute("COMMIT").unwrap();
+        let committed=fs::read(&wal).unwrap();
+        assert_eq!(db.meta.sequence,3); // two autocommits, one batch
+        db.execute("BEGIN").unwrap();
+        db.execute("DROP TABLE t").unwrap();
+        drop(db); // no COMMIT: discard staged DDL
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),3);
+        match db.execute("SELECT SUM(x) FROM t").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(9)]]),
+            _=>panic!("expected rows"),
+        }
+        drop(db);
+        // Interrupt the complete batch before its final checksum byte.
+        fs::write(&wal,&committed[..committed.len()-1]).unwrap();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        assert_eq!(fs::metadata(&wal).unwrap().len(),initial);
+    }
+    #[test]
+    fn memory_transaction_rolls_back_catalog() {
+        let mut db=Database::default();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (9)").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert!(db.execute("SELECT COUNT(*) FROM t").is_err());
+        db.execute("START TRANSACTION").unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("COMMIT").unwrap();
+        assert!(!db.in_transaction());
+        assert!(db.execute("SELECT COUNT(*) FROM t").is_ok());
     }
     #[test]
     fn incomplete_tail_and_failed_statement() {

@@ -39,16 +39,43 @@ impl Default for Limits{
         max_factor_rows:1_000_000,max_table_rows:1_000_000,max_tables:256}}
 }
 struct Entry{names:Vec<String>,table:Table,rows:usize}
-pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits}
+pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits,transaction:Option<BTreeMap<String,Entry>>}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
 impl Database{
-    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),limits}}
+    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),limits,transaction:None}}
+    pub fn in_transaction(&self)->bool{self.transaction.is_some()}
+
+    // A snapshot of catalog metadata, disk directories and shared
+    // immutable column buffers. Predicate caches are not copied.
+    fn begin(&mut self)->Result<(),DatabaseError>{
+        if self.in_transaction(){return Err(error("transaction already active"));}
+        let mut backup=BTreeMap::new();
+        for (name,entry) in &self.catalog {
+            backup.insert(name.clone(),Entry{
+                names:entry.names.clone(),rows:entry.rows,
+                table:entry.table.query_view(cache_limit())?,
+            });
+        }
+        self.transaction=Some(backup);
+        Ok(())
+    }
+    fn commit(&mut self)->Result<(),DatabaseError>{
+        self.transaction.take().ok_or_else(||error("no active transaction"))?;
+        Ok(())
+    }
+    fn rollback(&mut self)->Result<(),DatabaseError>{
+        self.catalog=self.transaction.take().ok_or_else(||error("no active transaction"))?;
+        Ok(())
+    }
     pub fn execute(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
         self.execute_statement(sql::parse(statement).map_err(DatabaseError::Sql)?)
     }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
         match statement {
+            Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
+            Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
+            Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
             Statement::Create(name,columns)=>{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{

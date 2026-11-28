@@ -48,7 +48,12 @@ fn main()->io::Result<()>{
         stdout.flush()?;
     }
     if dirty{
-        if let Some(db)=durable.as_mut(){db.checkpoint().map_err(|e|io::Error::other(format!("checkpoint failed: {e:?}")))?;}
+        if let Some(db)=durable.as_mut(){
+            if db.in_transaction(){
+                db.execute("ROLLBACK").map_err(|e|io::Error::other(format!("rollback failed: {e:?}")))?;
+            }
+            db.checkpoint().map_err(|e|io::Error::other(format!("checkpoint failed: {e:?}")))?;
+        }
     }
     Ok(())
 }
