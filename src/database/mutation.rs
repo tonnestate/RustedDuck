@@ -18,7 +18,10 @@ fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
 }
 pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType],dictionary:&Dictionary)->Result<Predicate,DatabaseError>{
     Ok(match c {
+        Condition::RealCompare(n,op,value)=>{let col=bind(n,table,columns)?;
+            crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql)?},
         Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
+            if types[col].is_float(){return crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql);}
             if types[col]!=super::LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
             dictionary.compare(wide::start(types,col),*op,value)},
         Condition::Pattern(spec)=>{let col=bind(&spec.column,table,columns)?;
