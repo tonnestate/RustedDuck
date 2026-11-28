@@ -700,6 +700,36 @@ mod tests {
         assert!(db.execute("SELECT x FROM t ORDER BY unknown").is_err());
     }
     #[test]
+    fn bounded_top_k_uses_persisted_synopses(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT,y BIGINT)").unwrap();
+        for start in [0i64,1000,2000]{
+            let values=(0..32).map(|i|format!("({},{})",start+i,31-i))
+                .collect::<Vec<_>>().join(",");
+            db.execute(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        }
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        for (sql,expected) in [
+            ("SELECT x FROM t ORDER BY x LIMIT 3 OFFSET 2",vec![2,3,4]),
+            ("SELECT x FROM t ORDER BY x DESC LIMIT 3",vec![2031,2030,2029]),
+            ("SELECT x FROM t WHERE y > 25 ORDER BY x LIMIT 3",vec![0,1,2]),
+            ("SELECT x FROM t ORDER BY y,x LIMIT 3",vec![31,1031,2031]),
+        ]{
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,expected.into_iter()
+                    .map(|x|vec![Value::Integer(x)]).collect::<Vec<_>>(),"{sql}"),
+                _=>panic!("expected rows"),
+            }
+        }
+        // Verify the exclusion certificate directly. The second page
+        // cannot beat a current ascending threshold of 4.
+        let disk=db.db.catalog["t"].table.disk_blocks().unwrap();
+        assert!(!super::super::page_can_improve(disk.summary(1).unwrap(),&[0],&[(0,false,false)],&[Value::Integer(4)]));
+        assert!(super::super::page_can_improve(disk.summary(0).unwrap(),&[0],&[(0,false,false)],&[Value::Integer(4)]));
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

@@ -134,8 +134,19 @@ impl Table {
         self.visit_indexed(program, |_,block,selection| sink(block,selection))
     }
 
-    pub(crate) fn visit_indexed<F>(&mut self, program: Option<&FilterProgram>, mut sink:F) -> Result<(),QueryError>
+    pub(crate) fn visit_indexed<F>(&mut self, program: Option<&FilterProgram>, sink:F) -> Result<(),QueryError>
     where F: for<'a> FnMut(usize,&'a PredicateBlock,Selection<'a>) -> Result<(),QueryError> {
+        self.visit_indexed_pruned(program, |_|true, sink)
+    }
+
+    /// An additional conservative metadata-only admission predicate.
+    /// Returning false must certify that the page cannot improve the
+    /// caller's result. Pages without summaries always take the scan path.
+    pub(crate) fn visit_indexed_pruned<F,G>(&mut self,program:Option<&FilterProgram>,
+        mut admit:G,mut sink:F)->Result<(),QueryError>
+    where F:for<'a> FnMut(usize,&'a PredicateBlock,Selection<'a>)->Result<(),QueryError>,
+          G:FnMut(&[crate::predicate::ColumnSummary])->bool
+    {
         if program.is_some_and(|p| p.schema_width() != self.width) {
             return Err(QueryError::SchemaWidth);
         }
@@ -165,8 +176,11 @@ impl Table {
         if let Some(disk)=&self.disk {
             let mut scratch=Vec::new();
             for id in 0..disk_count {
-                if let (Some(p),Some(summary))=(program,disk.summary(id)){
-                    if !p.may_match(summary,disk.page_rows(id).unwrap_or(0),&mut scratch){continue;}
+                if let Some(summary)=disk.summary(id){
+                    if !admit(summary){continue;}
+                    if let Some(p)=program{
+                        if !p.may_match(summary,disk.page_rows(id).unwrap_or(0),&mut scratch){continue;}
+                    }
                 }
                 let mut block=disk.load(id)?;
                 visit_one(id,&mut block,program,&mut sink)?;

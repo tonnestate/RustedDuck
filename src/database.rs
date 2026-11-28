@@ -5,7 +5,8 @@ use crate::predicate::{Atom,CacheLimit,Column,Predicate,PredicateBlock};
 use crate::query::{Aggregate,AggregateValue,QueryError,Table,BLOCK_ROWS};
 use crate::sql::{self,Agg,Condition,Item,Name,Order,OrderKey,Select,Statement};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap,BTreeSet};
+use std::collections::{BTreeMap,BTreeSet,BinaryHeap};
+use std::cell::RefCell;
 
 pub(crate) mod storage;
 mod journal;
@@ -60,6 +61,76 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
 }
 type SortKey=(usize,bool,bool);
 
+fn compare_rows(a:&[Value],b:&[Value],keys:&[SortKey])->Ordering{
+    for &(i,desc,nulls_first) in keys{
+        let cmp=compare_values(&a[i],&b[i],desc,nulls_first);
+        if cmp!=Ordering::Equal{return cmp;}
+    }
+    Ordering::Equal
+}
+
+struct RankedRow<'a>{values:Vec<Value>,keys:&'a [SortKey]}
+impl PartialEq for RankedRow<'_>{
+    fn eq(&self,rhs:&Self)->bool{self.cmp(rhs)==Ordering::Equal}
+}
+impl Eq for RankedRow<'_>{}
+impl PartialOrd for RankedRow<'_>{
+    fn partial_cmp(&self,rhs:&Self)->Option<Ordering>{Some(self.cmp(rhs))}
+}
+impl Ord for RankedRow<'_>{
+    fn cmp(&self,rhs:&Self)->Ordering{compare_rows(&self.values,&rhs.values,self.keys)}
+}
+
+// An optimistic bound on a page's first sort key, even if its best
+// value is not selected by WHERE. Strictly worse pages cannot enter
+// the current top K; equality needs the remaining sort keys.
+fn page_can_improve(summary:&[crate::predicate::ColumnSummary],projection:&[usize],
+    keys:&[SortKey],worst:&[Value])->bool
+{
+    let (slot,desc,nulls_first)=keys[0];
+    let Some(s)=summary.get(projection[slot]) else{return true;};
+    let best=if nulls_first && s.has_null{Value::Null}
+        else if let Some((lo,hi))=s.range{Value::Integer(if desc{hi}else{lo} as i128)}
+        else{Value::Null};
+    compare_values(&best,&worst[slot],desc,nulls_first)!=Ordering::Greater
+}
+
+fn top_k(table:&mut Table,predicate:Option<&Predicate>,projection:&[usize],
+    keys:&[SortKey],k:usize)->Result<Vec<Vec<Value>>,QueryError>
+{
+    debug_assert!(k>0 && !keys.is_empty());
+    let filter=predicate.map(|p|crate::predicate::FilterProgram::compile(table.column_count(),p)).transpose()?;
+    // The metadata callback and the row callback run sequentially;
+    // RefCell shares the query-local threshold without copying the heap.
+    let heap=RefCell::new(BinaryHeap::<RankedRow<'_>>::new());
+    table.visit_indexed_pruned(filter.as_ref(),|summary|{
+        let heap=heap.borrow();
+        heap.len()<k || page_can_improve(summary,projection,keys,&heap.peek().expect("full heap").values)
+    },|_,block,selection|{
+        let mut heap=heap.borrow_mut();
+        for r in selection.rows(){
+            // Reject noncompetitive rows on their sort coordinates
+            // before materializing any remaining projection columns.
+            if let Some(worst)=heap.peek().filter(|_|heap.len()==k){
+                let mut cmp=Ordering::Equal;
+                for &(slot,desc,nulls_first) in keys{
+                    let value=Value::from(block.column(projection[slot]).expect("bound column").get(r));
+                    cmp=compare_values(&value,&worst.values[slot],desc,nulls_first);
+                    if cmp!=Ordering::Equal{break;}
+                }
+                if cmp!=Ordering::Less{continue;}
+            }
+            let values=projection.iter().map(|&i|
+                Value::from(block.column(i).expect("bound column").get(r))).collect();
+            let candidate=RankedRow{values,keys};
+            if heap.len()==k{heap.pop();}
+            heap.push(candidate);
+        }
+        Ok(())
+    })?;
+    Ok(heap.into_inner().into_vec().into_iter().map(|r|r.values).collect())
+}
+
 fn bind_order(order:&[Order],headings:&[String],
     mut source:impl FnMut(&Name)->Result<usize,DatabaseError>)
     ->Result<Vec<SortKey>,DatabaseError>
@@ -95,13 +166,7 @@ fn finish_rows(mut rows:Vec<Vec<Value>>,headings:Vec<String>,keys:&[SortKey],
     offset:usize,limit:Option<usize>,max:usize)->Result<ResultSet,DatabaseError>
 {
     if !keys.is_empty(){
-        rows.sort_unstable_by(|a,b|{
-            for &(i,desc,nulls_first) in keys{
-                let cmp=compare_values(&a[i],&b[i],desc,nulls_first);
-                if cmp!=Ordering::Equal{return cmp;}
-            }
-            Ordering::Equal
-        });
+        rows.sort_unstable_by(|a,b|compare_rows(a,b,keys));
     }
     let count=rows.len().saturating_sub(offset).min(limit.unwrap_or(usize::MAX));
     if count>max{return Err(QueryError::JoinOutputLimit.into());}
@@ -322,9 +387,14 @@ impl Database{
                 Ok(())
             })?;
             return Ok(ResultSet::Rows{columns:headings,rows});
+        }else if s.limit==Some(0){
+            return Ok(ResultSet::Rows{columns:headings,rows});
+        }else if let Some(k)=s.limit.and_then(|n|n.checked_add(s.offset))
+            .filter(|&k|k>0 && k<table.logical_rows() && k<=self.limits.max_table_rows)
+        {
+            rows=top_k(table,filters[0].as_ref(),&projection,&keys,k)?;
         }else{
-            // Correct first implementation: bounded in-memory sort of
-            // matching rows, including hidden keys. No top-k/spill yet.
+            // Full ordered results retain the bounded in-memory sort.
             let bound=self.limits.max_table_rows;
             table.scan(filters[0].as_ref(),&projection,|batch|{
                 if batch.selection().selected_count()>bound.saturating_sub(rows.len()){
