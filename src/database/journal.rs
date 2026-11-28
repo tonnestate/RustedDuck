@@ -526,6 +526,27 @@ mod tests {
         assert_eq!(count(&mut db),4);
     }
     #[test]
+    fn cte_sources_lower_to_durable_values_without_leaking_relations(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE source (id BIGINT, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO source VALUES (1,'a'),(2,'b')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE t AS WITH q AS (SELECT * FROM source WHERE id=1) SELECT * FROM q").unwrap();
+        db.execute("INSERT INTO t WITH q AS (SELECT * FROM source WHERE id=2) SELECT * FROM q").unwrap();
+        assert!(db.execute("SELECT * FROM q").is_err());
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t WITH q AS (SELECT * FROM source) SELECT * FROM q").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,s FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("a".into())],
+            vec![Value::Integer(2),Value::Text("b".into())]]);
+        assert!(db.execute("SELECT * FROM q").is_err());
+        db.checkpoint().unwrap();db.compact().unwrap();
+    }
+    #[test]
     fn returning_replay_ignores_client_result_budget(){
         let temp=Temp::new();let path=temp.path();
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
