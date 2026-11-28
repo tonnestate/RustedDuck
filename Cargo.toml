@@ -1,0 +1,8 @@
+[package]
+name = "rustedduck"
+version = "0.1.0"
+edition = "2021"
+description = "Exact sparse algebraic execution kernel for RustedDuck"
+
+[lib]
+path = "src/lib.rs"
