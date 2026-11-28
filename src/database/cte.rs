@@ -9,6 +9,7 @@ use std::collections::{BTreeMap,BTreeSet,HashSet,HashMap};
 use crate::predicate::PredicateBlock;
 use crate::query::{BLOCK_ROWS,QueryError};
 use super::Value;
+use super::mean::Mean;
 use crate::sql::{Agg,SetKind};
 use std::cmp::Ordering;
 
@@ -27,6 +28,9 @@ struct Keyed{
     // Each admitted aggregate's finalized value is also a sufficient
     // accumulator. SUM and COUNT have separate result domains.
     payload:Vec<(usize,Agg)>,
+    // Hidden sufficient statistics survive epochs even if the visible AVG
+    // is unchanged after binary64 rounding. Allocated only for AVG keys.
+    means:HashMap<Row,Vec<Mean>>,
 }
 // Prior is a finalized accumulator, never an input candidate.
 // In particular COUNT must not count its own previous count as a row.
@@ -35,6 +39,7 @@ fn merge_payload(prior:Option<&Row>,mut candidate:Row,aggregates:&[(usize,Agg)])
         let old=prior.map(|p|&p[i]).unwrap_or(&Value::Null);
         let new=&candidate[i];
         let value=match kind{
+            Agg::Avg=>continue, // finalized from hidden state, not prior AVG
             Agg::Min|Agg::Max=>{
                 if *old!=Value::Null&&(*new==Value::Null||
                     super::compare_values(old,new,kind==Agg::Max,false)==Ordering::Less){
@@ -79,7 +84,7 @@ struct RecursionState{
 }
 impl RecursionState{
     fn new(key:Option<Vec<usize>>,all:bool,max_rows:usize,width:usize)->Self{
-        Self{rows:Vec::new(),dirty:Vec::new(),seen:HashSet::new(),keyed:key.map(|columns|Keyed{columns,index:HashMap::new(),payload:Vec::new()}),
+        Self{rows:Vec::new(),dirty:Vec::new(),seen:HashSet::new(),keyed:key.map(|columns|Keyed{columns,index:HashMap::new(),payload:Vec::new(),means:HashMap::new()}),
             all,max_rows:max_rows.min(MAX_CTE_CELLS/width.max(1)),width,work:0}
     }
     fn admit(&mut self,rows:Vec<Row>,types:&[LogicalType])->Result<Vec<Row>,DatabaseError>{
@@ -94,10 +99,20 @@ impl RecursionState{
             // by restoration is NOT a changed key under UNION.
             let mut slots=HashMap::<Row,usize>::new();
             let mut final_rows=Vec::<(Row,Row)>::new();
+            let averages=keyed.payload.iter().filter_map(|&(i,a)|(a==Agg::Avg).then_some(i)).collect::<Vec<_>>();
             for row in rows{
                 let row=super::set_ops::normalize_row(row,types)?;
                 if self.all{delta.push(row.clone());}
                 let key=keyed.key(&row);
+                if !averages.is_empty(){
+                    if !keyed.means.contains_key(&key){
+                        if keyed.means.len()>=self.max_rows{return Err(error("recursive AVG state limit"));}
+                        let means=averages.iter().map(|&i|Mean::new(types[i])).collect::<Result<Vec<_>,_>>()?;
+                        keyed.means.insert(key.clone(),means);
+                    }
+                    let means=keyed.means.get_mut(&key).expect("bound AVG state");
+                    for (&i,m) in averages.iter().zip(means){m.add(&row[i])?;}
+                }
                 if let Some(&slot)=slots.get(&key){
                     let merged=merge_payload(Some(&final_rows[slot].1),row,&keyed.payload)?;
                     final_rows[slot].1=merged;
@@ -109,7 +124,10 @@ impl RecursionState{
                     slots.insert(key.clone(),final_rows.len());final_rows.push((key,row));
                 }
             }
-            for (key,row) in final_rows{
+            for (key,mut row) in final_rows{
+                if let Some(means)=keyed.means.get(&key){
+                    for (&i,m) in averages.iter().zip(means){row[i]=m.finish()?;}
+                }
                 if let Some(&slot)=keyed.index.get(&key){
                     if self.rows[slot]!=row{
                         if !self.all{delta.push(row.clone());}
@@ -343,6 +361,7 @@ impl Database{
             }
             result_types[i]=match kind{
                 Agg::Count=>LogicalType::BigInt,
+                Agg::Avg=>super::numeric_expr::aggregate_type(Agg::Avg,types[i])?,
                 Agg::Sum=>{
                     if types[i].is_float()||types[i].is_decimal()||matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt){
                         return Err(error("recursive SUM requires a supported signed/unsigned <=64-bit integer, HUGEINT or BOOLEAN"));
@@ -357,6 +376,11 @@ impl Database{
         if width>256{return Err(error("recursive aggregate result width limit"));}
         let frontier_types=if op.all{&types}else{&result_types};
         let mut state=RecursionState::new(key,op.all,self.limits.max_table_rows,width);
+        let average_count=aggregates.iter().filter(|(_,a)|*a==Agg::Avg).count();
+        // Conservatively charge hidden accumulator words and duplicate
+        // key coordinates against the existing logical-state cell cap.
+        let hidden=if average_count==0{0}else{average_count*10+width};
+        state.max_rows=state.max_rows.min(MAX_CTE_CELLS/(width+hidden).max(1));
         if let Some(keyed)=state.keyed.as_mut(){keyed.payload=aggregates;}
         let mut delta=state.admit(rows,&types)?;
         let backup=self.catalog.remove(&name);
