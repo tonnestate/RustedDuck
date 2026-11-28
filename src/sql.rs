@@ -80,6 +80,7 @@ pub(crate) struct Select {
 }
 pub(crate) enum AlterAction{
     Add(String,LogicalType),Drop(String),RenameColumn(String,String),RenameTable(String),
+    Type(String,LogicalType),
 }
 pub(crate) enum Statement {
     Create(String,Vec<(String,LogicalType)>),Insert(String,Option<Vec<String>>,Vec<Vec<Option<Input>>>),
@@ -617,6 +618,11 @@ impl Parser {
                 // it for all subsequent INSERT statements.
                 if self.eat("default"){self.word("null")?;}
                 AlterAction::Add(name,ty)
+            }else if self.eat("alter"){
+                self.eat("column");let name=self.ident()?;
+                if self.eat("set"){self.eat("data");}
+                self.word("type")?;
+                AlterAction::Type(name,self.logical_type()?)
             }else if self.eat("drop"){
                 self.eat("column");AlterAction::Drop(self.ident()?)
             }else if self.eat("rename"){
@@ -836,5 +842,45 @@ mod alter_table_tests{
         assert_eq!(db.column_types("t"),Some([LogicalType::BigInt].as_slice()));
         let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Integer(7)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod alter_type_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    #[test]
+    fn exact_alter_type_preserves_wide_unsigned_and_null_values(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT,x UBIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,0),(2,18446744073709551615)").unwrap();
+        db.execute("INSERT INTO t VALUES (3,NULL)").unwrap();
+        db.execute("ALTER TABLE t ALTER COLUMN x SET DATA TYPE UHUGEINT").unwrap();
+        assert_eq!(db.column_types("t"),Some([LogicalType::BigInt,LogicalType::UHugeInt].as_slice()));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Unsigned(0)],vec![Value::Unsigned(u64::MAX as u128)],vec![Value::Null]]);
+        db.execute("ALTER TABLE t ALTER x SET TYPE HUGEINT").unwrap();
+        db.execute("ALTER TABLE t ALTER x TYPE VARCHAR").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Text("0".into())],vec![Value::Text("18446744073709551615".into())],vec![Value::Null]]);
+    }
+
+    #[test]
+    fn exact_alter_type_rejects_late_overflow_without_publishing(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x BIGINT, flag BOOLEAN)").unwrap();
+        db.execute("INSERT INTO t VALUES (127,TRUE),(NULL,NULL)").unwrap();
+        db.execute("INSERT INTO t VALUES (128,FALSE)").unwrap();
+        assert!(db.execute("ALTER TABLE t ALTER COLUMN x TYPE TINYINT").is_err());
+        assert_eq!(db.column_types("t"),Some([LogicalType::BigInt,LogicalType::Boolean].as_slice()));
+        db.execute("ALTER TABLE t ALTER x TYPE SMALLINT").unwrap();
+        db.execute("ALTER TABLE t ALTER flag TYPE VARCHAR").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x,flag FROM t ORDER BY x").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(127),Value::Text("true".into())],
+            vec![Value::Integer(128),Value::Text("false".into())],vec![Value::Null,Value::Null]]);
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t ALTER x TYPE BOOLEAN").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(db.column_types("t"),Some([LogicalType::SmallInt,LogicalType::Varchar].as_slice()));
     }
 }
