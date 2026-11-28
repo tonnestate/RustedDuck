@@ -344,7 +344,7 @@ impl Database{
             result_types[i]=match kind{
                 Agg::Count=>LogicalType::BigInt,
                 Agg::Sum=>{
-                    if matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt){
+                    if types[i].is_float()||matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt){
                         return Err(error("recursive SUM requires a supported signed/unsigned <=64-bit integer, HUGEINT or BOOLEAN"));
                     }
                     LogicalType::HugeInt
