@@ -361,14 +361,20 @@ fn multi_cut<S:Semiring>(factors:&[Factor<S>],required:&[Var],work:&mut usize)
     for selected in combinations.into_iter().take(MAX_MULTI_TRIALS){
         let branches=selected.iter().fold(1usize,|n,v|n.saturating_mul(domains[v].len()));
         if branches>MAX_MULTI_BRANCHES{continue;}
-        if !charge(work,edges.len().saturating_add(factors.len()).saturating_add(ids.len())){break;}
+        let certificate_cost=edges.len().saturating_add(factors.len()).saturating_add(ids.len());
+        let support_cost=cells.saturating_add(branches.saturating_mul(incidences.saturating_add(factors.len())));
+        // Keep enough allowance to execute the best already-certified
+        // candidate. A later unsuccessful probe cannot spend it.
+        let reserved=best.as_ref().map_or(0,|p|p.work);
+        if certificate_cost.saturating_add(support_cost)>work.saturating_sub(reserved){continue;}
+        if !charge(work,certificate_cost){break;}
         let mut uf=UnionFind::new(factors.len()+ids.len());
         if !edges.iter().filter(|(_,_,v)|!selected.contains(v)).all(|&(i,j,_)|uf.connect(i,j)){continue;}
         // Bound worst-case branch scans before performing support
         // discovery. This is a conservative structural work proxy.
         let execution=cells.saturating_add(incidences).saturating_add(factors.len())
             .saturating_mul(branches);
-        if execution>MAX_EXECUTION_CELLS||execution>*work{continue;}
+        if execution>MAX_EXECUTION_CELLS||execution>work.saturating_sub(support_cost){continue;}
         if !charge(work,cells){break;}
         let projections:Vec<_>=factors.iter().map(|f|{
             let positions:Vec<_>=selected.iter().enumerate().filter_map(|(j,v)|
