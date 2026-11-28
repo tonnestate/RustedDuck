@@ -529,6 +529,28 @@ mod tests {
         assert_eq!(count(&mut db),4);
     }
     #[test]
+    fn decimal_types_and_coefficients_survive_ctas_wal_and_checkpoint(){
+        use crate::numeric::{Decimal,DecimalType};
+        use crate::types::LogicalType;
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT, a DECIMAL(18,2), b DECIMAL(38,4))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1.25,123456789012345678901234567890.1234)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE c AS SELECT a,b FROM t").unwrap();
+        db.execute("UPDATE c SET a=-2.50").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let a=DecimalType::new(18,2).unwrap();let b=DecimalType::new(38,4).unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::Decimal(a),LogicalType::Decimal(b)].as_slice()));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a,b FROM c").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Decimal(Decimal::from_scaled(a,-250).unwrap()),Value::Decimal(Decimal::from_scaled(b,1234567890123456789012345678901234).unwrap())]]);
+        db.checkpoint().unwrap();db.compact().unwrap();
+        drop(db);
+        let db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::Decimal(a),LogicalType::Decimal(b)].as_slice()));
+    }
+    #[test]
     fn cte_sources_lower_to_durable_values_without_leaking_relations(){
         let temp=Temp::new();let path=temp.path();
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
