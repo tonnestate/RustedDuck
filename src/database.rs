@@ -100,19 +100,7 @@ impl Database{
                 for chunk in rows.chunks(BLOCK_ROWS){
                     let columns=(0..entry.names.len()).map(|i|{
                         let values:Vec<Option<i64>>=chunk.iter().map(|r|r[i]).collect();
-                        if values.len()>1 {
-                            if let (Some(a),Some(b))=(values[0],values[1]){
-                                if let Some(step)=b.checked_sub(a){
-                                    if values.iter().enumerate().all(|(j,&v)|{
-                                        let expected=(a as i128)+(step as i128)*(j as i128);
-                                        i64::try_from(expected).ok().is_some_and(|x|v==Some(x))
-                                    }){
-                                        if let Ok(column)=Column::affine(a,step,values.len()){return column;}
-                                    }
-                                }
-                            }
-                        }
-                        Column::from_nullable(values)
+                        crate::representation::choose(values)
                     }).collect();
                     blocks.push(PredicateBlock::from_columns(chunk.len(),columns,cache_limit())
                         .map_err(QueryError::from)?);

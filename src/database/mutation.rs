@@ -33,19 +33,6 @@ fn clone_block(b:&PredicateBlock)->Result<PredicateBlock,QueryError>{
 fn selected(mask:Option<&TruthMask>,i:usize)->bool{
     mask.map_or(true,|m|m.true_words()[i/64]&(1u64<<(i%64))!=0)
 }
-fn compressed(values:Vec<Option<i64>>)->Column{
-    if values.len()>1 {
-        if let (Some(a),Some(b))=(values[0],values[1]){
-            if let Some(step)=b.checked_sub(a){
-                if values.iter().enumerate().all(|(i,&v)|
-                    i64::try_from(a as i128+(step as i128)*(i as i128)).ok()==v && v.is_some()){
-                    if let Ok(c)=Column::affine(a,step,values.len()){return c;}
-                }
-            }
-        }
-    }
-    Column::from_nullable(values)
-}
 
 impl Database {
     pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<i64>)>>,
@@ -126,7 +113,7 @@ impl Database {
                     let column=match updates.get(&i){
                         None=>source.clone(),
                         Some(&value) if hits==n=>Column::constant(value,n),
-                        Some(&value)=>compressed((0..n).map(|r|
+                        Some(&value)=>crate::representation::choose((0..n).map(|r|
                             if selected(mask.as_deref(),r){value}else{source.get(r)}).collect()),
                     };
                     columns.push(column);

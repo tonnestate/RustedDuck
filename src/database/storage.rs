@@ -17,6 +17,7 @@ const PAGED_MAGIC:&[u8;8]=b"RDUCK003";
 const GENERATION_MAGIC:&[u8;8]=b"RDUCK004";
 const INDEXED_MAGIC:&[u8;8]=b"RDUCK005";
 const CORRELATED_MAGIC:&[u8;8]=b"RDUCK006";
+const ADAPTIVE_MAGIC:&[u8;8]=b"RDUCK007";
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -119,11 +120,16 @@ fn read_valid<R:Read>(d:&mut Decoder<R>,n:usize)->io::Result<Option<Vec<u64>>>{
 
 /// Each block is independently encoded: null, constant, affine,
 /// compact dictionary, or raw signed i64. NULL payloads are normalized.
-fn write_column<W:Write>(e:&mut Encoder<W>,c:&Column)->io::Result<()>{
+fn write_column<W:Write>(e:&mut Encoder<W>,c:&Column,quadratic:bool)->io::Result<()>{
     let Some((lo,hi))=c.range() else{return e.u8(0);};
     if lo==hi{e.u8(1)?;e.i64(lo)?;return write_valid(e,c);}
     if let Some((base,step))=c.affine_parameters(){
         e.u8(2)?;e.i64(base)?;return e.i64(step);
+    }
+    if quadratic{
+        if let Some((a,b,d))=c.quadratic_parameters(){
+            e.u8(5)?;e.i64(a)?;e.i64(b)?;return e.i64(d);
+        }
     }
     if let Some((dict,codes))=c.dictionary_parts(){
         // A selected vector can reference a large parent dictionary.
@@ -188,6 +194,10 @@ fn read_column<R:Read>(d:&mut Decoder<R>,n:usize)->Result<Column,DatabaseError>{
                 for i in 0..n{let v=d.i64()?;values.push(valid(mask.as_deref(),i).then_some(v));}
                 Column::from_nullable(values)
             }
+        }
+        5=>{
+            let a=d.i64()?;let b=d.i64()?;let c=d.i64()?;
+            Column::quadratic(a,b,c,n).map_err(QueryError::from)?
         }
         _=>return Err(invalid("unknown column encoding").into()),
     })
@@ -287,7 +297,7 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
             }
             observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
             e.count(n)?;
-            for i in 0..block.column_count(){write_column(&mut e,block.column(i).expect("bound column"))?;}
+            for i in 0..block.column_count(){write_column(&mut e,block.column(i).expect("bound column"),false)?;}
         }
         if observed!=entry.rows{return Err(invalid("catalog row count mismatch").into());}
     }
@@ -378,7 +388,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }

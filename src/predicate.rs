@@ -270,11 +270,12 @@ enum ColumnStorage {
     Flat { values: Arc<[i64]>, offset: usize },
     Constant(i64),
     Affine { base: i64, step: i64 },
+    Quadratic { base:i64, first:i64, second:i64 },
     Dictionary { values: Arc<[i64]>, codes: Box<[u16]> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Encoding { Flat, Constant, Affine, Dictionary }
+pub enum Encoding { Flat, Constant, Affine, Quadratic, Dictionary }
 
 fn extend_range(range: Option<(i64, i64)>, value: i64) -> Option<(i64, i64)> {
     Some(match range {
@@ -355,6 +356,32 @@ impl Column {
         })
     }
 
+    /// Newton finite differences, certified over a bounded native block.
+    /// Monotone first differences imply extrema at endpoints or turning point.
+    pub fn quadratic(base:i64,first:i64,second:i64,len:usize)->Result<Self,PredicateError>{
+        if len>crate::query::BLOCK_ROWS{return Err(PredicateError::ColumnLength);}
+        if len<=2 || second==0{return Self::affine(base,first,len);}
+        let value=|i:usize|{
+            let i=i as i128;
+            base as i128+first as i128*i+second as i128*i*(i-1)/2
+        };
+        let mut low=value(0).min(value(len-1));
+        let mut high=value(0).max(value(len-1));
+        let (mut l,mut r)=(0,len-1);
+        while l<r {
+            let m=l+(r-l)/2;
+            let delta=first as i128+second as i128*m as i128;
+            let crossed=if second>0{delta>=0}else{delta<=0};
+            if crossed{r=m;}else{l=m+1;}
+        }
+        let turning=value(l);
+        low=low.min(turning);high=high.max(turning);
+        let lo=i64::try_from(low).map_err(|_|PredicateError::SequenceOverflow)?;
+        let hi=i64::try_from(high).map_err(|_|PredicateError::SequenceOverflow)?;
+        Ok(Self{storage:ColumnStorage::Quadratic{base,first,second},len,
+            validity:None,range:Some((lo,hi))})
+    }
+
     /// Adopt caller-provided u16 codes. NULL positions have no semantic code.
     /// No implicit dictionary discovery or performance-optimality claim.
     pub fn dictionary(values: Vec<i64>, codes: Vec<Option<u16>>) -> Result<Self, PredicateError> {
@@ -387,6 +414,7 @@ impl Column {
             ColumnStorage::Flat { .. } => Encoding::Flat,
             ColumnStorage::Constant(_) => Encoding::Constant,
             ColumnStorage::Affine { .. } => Encoding::Affine,
+            ColumnStorage::Quadratic { .. } => Encoding::Quadratic,
             ColumnStorage::Dictionary { .. } => Encoding::Dictionary,
         }
     }
@@ -406,6 +434,13 @@ impl Column {
             _ => None,
         }
     }
+    pub fn quadratic_parameters(&self)->Option<(i64,i64,i64)>{
+        match &self.storage{
+            ColumnStorage::Quadratic{base,first,second}=>Some((*base,*first,*second)),
+            _=>None,
+        }
+    }
+
     /// Borrow validated dictionary storage for encoding-aware operators.
     /// A code at a NULL position is not semantically valid.
     pub(crate) fn dictionary_parts(&self) -> Option<(&[i64], &[u16])> {
@@ -428,6 +463,10 @@ impl Column {
             ColumnStorage::Affine { base, step } => {
                 // Constructor proves endpoint and intermediate bounds.
                 (*base as i128 + *step as i128 * row as i128) as i64
+            }
+            ColumnStorage::Quadratic{base,first,second}=>{
+                let i=row as i128;
+                (*base as i128+*first as i128*i+*second as i128*i*(i-1)/2) as i64
             }
             ColumnStorage::Dictionary { values, codes } => values[usize::from(codes[row])],
         }
@@ -471,6 +510,19 @@ impl Column {
                 let first = op.apply(a,c)?;
                 if let Ok(result) = Self::affine(first, slope, self.len) {
                     return Ok(result);
+                }
+            }
+        }
+        // Product of affine sequences in Newton coordinates.
+        if op==Arithmetic::Multiply {
+            if let (Some((a,b)),Some((c,d)))=(self.affine_parameters(),rhs.affine_parameters()){
+                let first=(a as i128*d as i128).checked_add(b as i128*c as i128)
+                    .and_then(|v|v.checked_add(b as i128*d as i128))
+                    .and_then(|v|i64::try_from(v).ok());
+                let second=(b as i128*d as i128).checked_mul(2)
+                    .and_then(|v|i64::try_from(v).ok());
+                if let (Some(first),Some(second),Some(base))=(first,second,a.checked_mul(c)){
+                    if let Ok(result)=Self::quadratic(base,first,second,self.len){return Ok(result);}
                 }
             }
         }
@@ -600,7 +652,7 @@ impl Column {
                     values: Arc::clone(values),
                     codes: rows.iter().map(|&row| codes[row]).collect::<Vec<_>>().into_boxed_slice(),
                 },
-                ColumnStorage::Affine { .. } => ColumnStorage::Flat {
+                ColumnStorage::Affine { .. } | ColumnStorage::Quadratic { .. } => ColumnStorage::Flat {
                     values: Arc::from(rows.iter().map(|&row| self.raw_value(row)).collect::<Vec<_>>()),
                     offset: 0,
                 },
@@ -617,6 +669,13 @@ impl Column {
         if start == end { return Ok(Self::constant(None, 0)); }
         if let Some((_, step)) = self.affine_parameters() {
             return Self::affine(self.raw_value(start), step, end - start);
+        }
+        if let Some((_,first,second))=self.quadratic_parameters(){
+            if let Ok(delta)=i64::try_from(first as i128+second as i128*start as i128){
+                if let Ok(result)=Self::quadratic(self.raw_value(start),delta,second,end-start){
+                    return Ok(result);
+                }
+            }
         }
         if let ColumnStorage::Constant(value) = &self.storage {
             if self.validity.is_none() { return Ok(Self::constant(Some(*value), end - start)); }

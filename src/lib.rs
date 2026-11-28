@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub mod predicate;
+mod representation;
 pub mod expression;
 #[cfg(feature = "explicit-simd")]
 mod simd;

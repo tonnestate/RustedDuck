@@ -657,6 +657,21 @@ impl ColumnGroup {
             flags &= !(F_MIN | F_MAX);
         }
 
+        // Full quadratic blocks: sum C(i,2) = C(n,3).
+        // Preserve checked-fold semantics using the absolute-bound guard.
+        if flags==F_SUM && selection.words.is_none(){
+            if let Some((a,b,d))=column.quadratic_parameters(){
+                let n=column.len() as i128;
+                let prior=state.sum.unwrap_or(0);
+                let bound=(lo as i128).abs().max((hi as i128).abs())*n;
+                if prior.checked_add(bound).is_some() && prior.checked_sub(bound).is_some(){
+                    let delta=a as i128*n+b as i128*n*(n-1)/2+d as i128*n*(n-1)*(n-2)/6;
+                    state.sum=Some(prior.checked_add(delta).ok_or(QueryError::Overflow)?);
+                    flags=0;
+                }
+            }
+        }
+
         // Affine vectors need only the count and first index moment of
         // the selection. Reuse these statistics across all affine columns
         // in this block. Guard intermediate checked-sum semantics: if the
