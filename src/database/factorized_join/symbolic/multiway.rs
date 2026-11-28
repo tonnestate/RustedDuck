@@ -815,6 +815,36 @@ mod tests{
         assert_eq!(rows,vec![vec![Value::Integer(0),Value::Count(2)]]);
     }
     #[test]
+    fn graph_forest_contracts_beyond_cartesian_profile_budget(){
+        let mut limits=Limits::default();limits.max_factor_rows=41;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,j BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE c (j BIGINT,x BIGINT)").unwrap();
+        let a=(0..20).map(|k|format!("({k},2)")).collect::<Vec<_>>().join(",");
+        let b=(0..20).map(|k|format!("({k},1,3)")).collect::<Vec<_>>().join(",");
+        let c=vec!["(1,4)";20].join(",");
+        db.execute(&format!("INSERT INTO a VALUES {a}")).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES {b}")).unwrap();
+        db.execute(&format!("INSERT INTO c VALUES {c}")).unwrap();
+        let q="SELECT SUM(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(9600),Value::Count(400)]]);
+    }
+    #[test]
+    fn graph_text_keys_and_local_equality_use_canonical_coordinates(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE a (k VARCHAR,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k VARCHAR,j VARCHAR,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE c (j VARCHAR,x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('red',2),('blue',5),('red',3)").unwrap();
+        db.execute("INSERT INTO b VALUES ('blue','blue',4),('red','blue',100),('red','red',6),('red',NULL,99)").unwrap();
+        db.execute("INSERT INTO c VALUES ('blue',7),('red',2)").unwrap();
+        let q="SELECT SUM(a.x*b.x*c.x), COUNT(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.k=b.k AND a.k=b.j JOIN c ON b.j=c.j";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(200),Value::Count(3),Value::Count(3)]]);
+    }
+    #[test]
     fn graph_class_enforces_multiple_local_coordinates(){
         let a=ColumnRef{relation:0,column:0};
         let b=ColumnRef{relation:1,column:0};
