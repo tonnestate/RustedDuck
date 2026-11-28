@@ -16,6 +16,7 @@ mod foreign;
 mod conflict;
 mod returning;
 mod distinct;
+mod distinct_aggregate;
 mod scalar;
 mod wide_select;
 mod relational;
@@ -1144,6 +1145,10 @@ impl Database{
         }
         if let Some(on)=distinct.as_ref(){
             return self.select_distinct(&s,on,&schemas[0],&domains[0],&bind,filters[0].as_ref());
+        }
+        if s.distinct_args.iter().any(|&v|v){
+            if s.relations.len()!=1{return Err(error("DISTINCT aggregate joins not yet supported"));}
+            return self.select_distinct_aggregates(&s,&domains[0],&bind,filters[0].as_ref());
         }
         if s.relations.len()>1{
             let count_only=s.groups.is_empty() && s.items.len()==1 &&
