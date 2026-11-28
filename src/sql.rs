@@ -78,11 +78,14 @@ pub(crate) struct Select {
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
+pub(crate) enum AlterAction{
+    Add(String,LogicalType),Drop(String),RenameColumn(String,String),RenameTable(String),
+}
 pub(crate) enum Statement {
     Create(String,Vec<(String,LogicalType)>),Insert(String,Option<Vec<String>>,Vec<Vec<Option<Input>>>),
     InsertSelect(String,Option<Vec<String>>,bool,Select),CreateAs(String,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
-    Delete(String,Option<Condition>),
+    Delete(String,Option<Condition>),Alter(String,AlterAction),
     Begin,Commit,Rollback,
 }
 fn lex(sql:&str)->Result<Vec<Token>,String> {
@@ -605,6 +608,25 @@ impl Parser {
             self.word("from")?;let name=self.ident()?;
             let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
             Ok(Statement::Delete(name,filter))
+        }else if self.eat("alter"){
+            self.word("table")?;let table=self.ident()?;
+            let action=if self.eat("add"){
+                self.eat("column");let name=self.ident()?;let ty=self.logical_type()?;
+                // Only the existing implicit NULL default is supported.
+                // Do not accept a non-NULL default without maintaining
+                // it for all subsequent INSERT statements.
+                if self.eat("default"){self.word("null")?;}
+                AlterAction::Add(name,ty)
+            }else if self.eat("drop"){
+                self.eat("column");AlterAction::Drop(self.ident()?)
+            }else if self.eat("rename"){
+                if self.eat("to"){AlterAction::RenameTable(self.ident()?)}
+                else{
+                    self.eat("column");let from=self.ident()?;
+                    self.word("to")?;AlterAction::RenameColumn(from,self.ident()?)
+                }
+            }else{return Err("unsupported ALTER TABLE action".into());};
+            Ok(Statement::Alter(table,action))
         }else if self.eat("drop"){
             self.word("table")?;Ok(Statement::Drop(self.ident()?))
         }else if self.eat("select"){Ok(Statement::Select(self.select()?))}
@@ -768,5 +790,51 @@ mod ctas_tests{
             assert!(db.execute(q).is_err(),"{q}");assert!(db.column_types("bad").is_none());
         }
         assert!(db.execute("CREATE TABLE totals AS SELECT x FROM s").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod alter_table_tests{
+    use crate::database::{Database,Limits,LogicalType,ResultSet,Value};
+    #[test]
+    fn alter_native_schema_preserves_values_and_nulls(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE t (id BIGINT, name VARCHAR, wide UHUGEINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'one',340282366920938463463374607431768211455),(2,NULL,NULL)").unwrap();
+        db.execute("ALTER TABLE t ADD COLUMN extra HUGEINT DEFAULT NULL").unwrap();
+        db.execute("ALTER TABLE t ADD flag BOOLEAN").unwrap();
+        db.execute("ALTER TABLE t DROP COLUMN wide").unwrap();
+        db.execute("ALTER TABLE t RENAME COLUMN name TO label").unwrap();
+        db.execute("ALTER TABLE t RENAME TO new_t").unwrap();
+        assert!(db.column_types("t").is_none());
+        assert_eq!(db.column_types("new_t"),Some([LogicalType::BigInt,LogicalType::Varchar,LogicalType::HugeInt,LogicalType::Boolean].as_slice()));
+        db.execute("INSERT INTO new_t (id,extra,flag) VALUES (3,170141183460469231731687303715884105727,TRUE)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,label,extra,flag FROM new_t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![
+            vec![Value::Integer(1),Value::Text("one".into()),Value::Null,Value::Null],
+            vec![Value::Integer(2),Value::Null,Value::Null,Value::Null],
+            vec![Value::Integer(3),Value::Null,Value::Integer(i128::MAX),Value::Boolean(true)],
+        ]);
+    }
+
+    #[test]
+    fn invalid_alter_and_rollback_preserve_schema(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        for q in ["ALTER TABLE t DROP COLUMN x","ALTER TABLE t DROP COLUMN missing",
+            "ALTER TABLE t ADD x BIGINT","ALTER TABLE t ADD y BIGINT DEFAULT 5",
+            "ALTER TABLE t RENAME COLUMN missing TO y","ALTER TABLE t ALTER x TYPE VARCHAR"]{
+            assert!(db.execute(q).is_err(),"{q}");
+        }
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t ADD y VARCHAR").unwrap();
+        db.execute("ALTER TABLE t RENAME TO other").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert!(db.column_types("other").is_none());
+        assert_eq!(db.column_types("t"),Some([LogicalType::BigInt].as_slice()));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7)]]);
     }
 }
