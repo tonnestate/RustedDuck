@@ -392,6 +392,91 @@ impl Database{
         self.catalog.insert(name,entry);
         Ok(result)
     }
+    // A type change is a checked transport of logical values, not a
+    // reinterpretation of storage tags. Reuse the existing narrow cast
+    // kernel (range certificate / offset view), and decode wide pairs
+    // jointly whenever the physical coordinate system changes.
+    fn alter_column_type(entry:&mut Entry,name:&str,target:LogicalType)->Result<ResultSet,DatabaseError>{
+        let index=entry.names.iter().position(|c|c==name).ok_or_else(||error("unknown column"))?;
+        let source=entry.types[index];
+        if source==target{return Ok(ResultSet::Affected(0));}
+        if source==LogicalType::Varchar{return Err(error("ALTER TYPE from VARCHAR requires text cast support"));}
+        let start=wide::start(&entry.types,index);
+        let old_width=if source.is_wide(){2}else{1};
+        let new_width=if target.is_wide(){2}else{1};
+        let mut types=entry.types.clone();types[index]=target;
+        let width=wide::width(&types);
+        if width>256{return Err(error("physical schema width limit"));}
+        if entry.rows.checked_mul(width).map_or(true,|n|n>16*1024*1024){
+            return Err(error("ALTER TABLE rewrite cell limit"));
+        }
+        let mut dictionary=entry.dictionary.clone();
+        let mut blocks=Vec::with_capacity(entry.table.block_count());
+        for i in 0..entry.table.block_count(){
+            let block=entry.table.block_at(i)?;
+            let n=block.row_count();
+            let high=block.column(start).ok_or(QueryError::InvalidBindings)?;
+            let low=if source.is_wide(){Some(block.column(start+1).ok_or(QueryError::InvalidBindings)?)}else{None};
+            let converted=if high.range().is_none(){
+                (0..new_width).map(|_|Column::constant(None,n)).collect::<Vec<_>>()
+            }else if !source.is_wide()&&!target.is_wide()&&target!=LogicalType::Varchar{
+                vec![target.cast_from(high,source,false).map_err(QueryError::from)?]
+            }else if source==LogicalType::UBigInt&&target.is_wide()&&high.validity_words().is_none(){
+                // In the non-null u64 domain the low lane is ALREADY
+                // the biased wide low coordinate. Only the high lane
+                // is new; preserve the immutable original codec.
+                let upper=if target==LogicalType::HugeInt{0}else{i64::MIN};
+                vec![Column::constant(Some(upper),n),high.clone()]
+            }else{
+                let mut lanes:Vec<Vec<Option<i64>>>=(0..new_width).map(|_|Vec::with_capacity(n)).collect();
+                // For VARCHAR output, equal source physical tuples have
+                // identical exact renderings. Compute once per distinct
+                // tuple in this bounded block, keeping NULL independent.
+                let mut text_ids=BTreeMap::<(i64,Option<i64>),i64>::new();
+                for row in 0..n{
+                    let Some(h)=high.get(row)else{
+                        for lane in &mut lanes{lane.push(None);}
+                        continue;
+                    };
+                    let l=low.map(|c|c.get(row).ok_or(QueryError::InvalidBindings)).transpose()?;
+                    let value=if let Some(l)=l{
+                        wide::combine(source,h,l).ok_or(QueryError::InvalidBindings)?
+                    }else{wide::Integer::Signed(source.decode(h))};
+                    if target==LogicalType::Varchar{
+                        let key=(h,l);
+                        let id=if let Some(id)=text_ids.get(&key){*id}else{
+                            let text=if source==LogicalType::Boolean{
+                                if h==0{"false".to_owned()}else{"true".to_owned()}
+                            }else{value.to_string()};
+                            let id=dictionary.intern(&text).map_err(DatabaseError::Sql)?;
+                            text_ids.insert(key,id);id
+                        };
+                        lanes[0].push(Some(id));
+                    }else{
+                        let encoded=wide::encode_value(target,Some(value))
+                            .ok_or(QueryError::Overflow)?;
+                        for (lane,v) in lanes.iter_mut().zip(encoded){lane.push(v);}
+                    }
+                }
+                lanes.into_iter().map(crate::representation::choose).collect()
+            };
+            let mut columns=Vec::with_capacity(width);
+            for j in 0..start{columns.push(block.column(j).expect("bound column").clone());}
+            columns.extend(converted);
+            for j in start+old_width..block.column_count(){
+                columns.push(block.column(j).expect("bound column").clone());
+            }
+            if !wide::validate_pairs(&types,&columns){return Err(QueryError::InvalidBindings.into());}
+            blocks.push(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let table=Table::new(width,blocks)?;
+        if table.logical_rows()!=entry.rows{return Err(error("ALTER TYPE row count mismatch"));}
+        // Old disk directories carry the former type tags. Do not retain
+        // their page references even when every retained codec is equal.
+        entry.table=table;entry.types=types;entry.dictionary=dictionary;
+        Ok(ResultSet::Affected(0))
+    }
+
     // Width-changing schema edits stage complete block wrappers and
     // retain immutable compressed column buffers wherever possible.
     // Old on-disk pages have the old schema width, so they cannot be
@@ -435,6 +520,7 @@ impl Database{
                 names.remove(index);types.remove(index);
                 (names,types,Some(start..start+lanes),0)
             }
+            AlterAction::Type(column,target)=>return Self::alter_column_type(entry,&column,target),
             AlterAction::RenameTable(_)=>unreachable!("handled table rename"),
         };
         let width=wide::width(&types);
