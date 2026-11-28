@@ -1,76 +1,210 @@
 # RustedDuck
 
-A ground-up database in Rust, targeting both DuckDB and MariaDB compatibility at their public interfaces. One native execution and storage architecture serves both embedded analytical workloads and client/server transactional workloads. Internal execution is not required to reproduce either database's architecture. Performance and resource efficiency are objectives, not measured claims.
+**Don't reinvent the database. Reinvent the work it has to do.**
 
-See [the development concept](docs/CONCEPT.md) and [the compatibility contract](docs/COMPATIBILITY.md).
+A research-driven database engine in Rust, combining the best of open-source database engineering with exact mathematical reduction from our P vs NP research programme, PNP-001.
 
-## Mathematical foundation
+**DuckDB is our reference, not our ceiling.**
 
-PNP-001 source: [research export](https://github.com/tonnestate/FruitStack-Eval/tree/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export).
+[Architecture](docs/CONCEPT.md) · [Compatibility contract](docs/COMPATIBILITY.md) · [Engineering review](docs/EXECUTION_REVIEW.md) · [PNP-001 research](https://github.com/tonnestate/FruitStack-Eval/tree/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export)
 
-- [17584 — universal semiring representation](https://github.com/tonnestate/FruitStack-Eval/blob/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export/proofs/proofbook/seq-17584-c7e046579afcd374.md): finite-domain weighted factor sums can be represented by a universal pinned-colouring polynomial. The record is CLAIMED; novelty is not established.
-- [17585 — nonlinear overlap embedding](https://github.com/tonnestate/FruitStack-Eval/blob/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export/proofs/proofbook/seq-17585-3eb6c8310994bead.md): a structural constraint on a specified solution-kernel representation, not a general execution lower bound.
-- [17879 — algebraic transfer](https://github.com/tonnestate/FruitStack-Eval/blob/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export/proofs/proofbook/seq-17879-25e7d18f638c527c.md): projections of universal polynomials; the external complexity inputs and their consequences are not assumed by this implementation.
-- [T38 — exact observable abstraction](https://github.com/tonnestate/FruitStack-Eval/blob/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export/proofs/documents/theory/T38-observable-spaces-exact-abstraction-2026-11-17.md): exact merging requires preservation of future observations; constructing a quotient has a cost.
+> **Development status:** experimental execution kernel, pre-alpha. The current implementation has not yet been build-validated or benchmarked. SQL compatibility, persistence, transactions and native JIT are development targets, not available product features.
 
-## First execution primitive
+## The opportunity
 
-Represent finite sparse factors over a commutative semiring. Compute a sum of products by eliminating variables using distributivity:
+Database engines have spent decades learning how to perform enormous amounts of work efficiently. The open-source ecosystem makes much of that engineering knowledge accessible: columnar execution, vectorized processing, compression, native compilation, join optimization, memory management and concurrency.
 
-sum_x (product of factors containing x) can replace those factors with a single factor on their remaining variables. Factors not containing x are unchanged. Shared variables are matched by exact keys, and equal projected rows are added. This elementary identity is independently justified by distributivity and does not depend on the claimed universality or any open complexity result.
+At the same time, our PNP-001 programme investigates the mathematical structure of computation itself: universal representations, graph invariants, algebraic elimination, exact compression, composition and the relationship between structural complexity and information.
 
-The initial kernel uses sparse factor tables, checked natural-number multiplicities and Boolean existence semantics. The last join in an elimination bucket can directly aggregate its projection, avoiding a separate full join result. It does not construct pinned-colouring gadgets. Sparse factors use exact u64 domain identifiers; domain restrictions must be represented explicitly when needed. Automatic boundary projection and shared-variable elimination are exposed by `evaluate_projected`; unary buckets are contracted without intermediate pairwise join tables. It is not yet a SQL engine.
+RustedDuck brings these two worlds together.
 
-## Adaptive mathematical execution planner
+Instead of starting another database from an empty design document, we start from established database engineering and ask a harder question:
 
-The planner chooses private projection, unary contraction, one functional selector, or ordinary bucket contraction using structural information. For eligible binary contractions, it shares key-slice indexes, computes matched pair counts, samples exact/primitive profiles and optionally probes a small modular rank. At most one expensive reduction is attempted per binary contraction; every rewrite is checked by its exact kernel and can fall back to direct execution. Policy limits are not benchmark-calibrated. See [the planner design](docs/CONCEPT.md#eighth-implementation-one-adaptive-mathematical-execution-planner).
+**Can we compute the same exact result while doing fundamentally less work?**
 
-## Semantic quotient elimination
+Not by approximating answers. Not by assuming P ≠ NP. Not by replacing practical algorithms with exponentially larger mathematical encodings. By recognizing structure, removing redundant computations and choosing a representation that is appropriate for the actual query.
 
-The factor kernel now optionally groups eliminated join keys with exactly identical weighted boundary profiles, preaggregates the opposite boundary per class, and contracts representatives. The adaptive route uses exact equality after hashing and falls back when its work guard rejects the quotient. It currently handles binary contractions with one shared eliminated variable and disjoint remaining scopes. See [the mathematical derivation](docs/CONCEPT.md#third-implementation-exact-semantic-quotient-contraction).
+The ambition is a single native Rust engine targeting both DuckDB's analytical interfaces and MariaDB's transactional interfaces, with an independent mathematical execution architecture underneath.
 
-## Exact primitive-ray reduction
+## Three engineering foundations. One research engine.
 
-Natural-number weighted profiles are normalized by their greatest common divisor in the adaptive quotient path, so proportional profiles can share one primitive vector. Their individual integer scales are transferred to the opposite factor. Exact equality remains mandatory; other semirings retain equality-only grouping unless explicitly opting into the exact natural-number interface. This is a restricted exact factorization, not full linear rank reduction. See [the derivation](docs/CONCEPT.md#fifth-implementation-exact-primitive-ray-basis-reduction).
+| Foundation | What RustedDuck takes from it |
+| --- | --- |
+| [DuckDB](https://github.com/duckdb/duckdb) | The analytical database reference: columnar storage, vectorized push execution, adaptive factorization, query optimization, compact physical representations and interoperability. MIT-licensed source is a potential component donor. |
+| [pgRust / Gravity](https://github.com/malisper/pgrust) | A modern rethinking of PostgreSQL: Rust-oriented engineering, native pipeline compilation, late materialization, scheduling and unified resource management. Architectural reference, not an embedded PostgreSQL engine. |
+| [Vortex](https://github.com/vortex-data/vortex) | Encoding-aware execution: calculate on dictionary values and compressed representations, preserve encodings, expand only when necessary. Apache-2.0 component candidate; architectural principles already integrated. |
+| [PNP-001 / FruitStack](https://github.com/tonnestate/FruitStack-Eval) | Exact algebraic reduction, universal representations, semantic equivalence, structural reasoning, observable spaces and a research graph that connects results across theoretical computer science. |
 
-## Bounded exact linear basis reduction
+We also draw on HyPer, Umbra, FastLanes, Cranelift and relevant peer-reviewed research. No existing engine defines the upper limit of what we can build.
 
-When the adaptive planner selects linear reduction, the natural-number contraction can try a sparse rational echelon basis. It reduces general linearly dependent profiles and accumulates the opposite factor during basis construction, returning only exact nonnegative integral results. Rank, input and coordinate-work limits and checked arithmetic trigger fallback. See [the T1 transfer and limitations](docs/CONCEPT.md#sixth-implementation-bounded-exact-sparse-linear-basis-reduction).
+## The mathematical motor
 
-## Functional selector substitution
+Conventional execution optimizes the operations in a query plan. RustedDuck additionally asks whether the plan's operations need to exist at all.
 
-The elimination engine can recognize a partial functional selector from exact nonzero support and remove its determined variable from the entire bucket without multiplying its factors. Selector weights are preserved once; missing or incompatible values are discarded. The original selector path requires the determinant in every other factor. For multiway buckets, verified partial bijections additionally allow inverse-coordinate replacement when some dependent factors lack the determinant; this is the useful relational specialization of the research's affine substitution, without constructing SAT encodings. See [the derivation](docs/CONCEPT.md#fourth-implementation-functional-selector-substitution).
+For finite weighted factors, an appropriate join-aggregation can be expressed as a sum of products:
 
-## Exact predicate reuse
+$$
+Q(x)=\sum_y \prod_j f_j(x,y).
+$$
 
-The independent `predicate` module evaluates nullable integer comparisons and IS NULL on immutable owned blocks. It retains true and false bitmaps (unknown implicit), derives AND/OR/NOT wordwise, and bounds resident atomic-cache entries and bitmap payload. Cache identity is local to the immutable block; MVCC and full SQL typing are not implemented. See [the development concept](docs/CONCEPT.md#second-implementation-exact-predicate-reuse-with-three-valued-logic).
+Distributivity lets us eliminate private variables before a join. Exact functional dependencies let us substitute coordinates rather than enumerate them. Identical weighted profiles can share a representative; proportional profiles can transfer their scale; genuine linear dependencies can sometimes reduce the number of contractions further.
 
-## Native block query execution
+For example, if join keys fall into classes with exactly identical left-hand weighted profiles, the contraction
 
-The `query` module provides immutable nullable i64 blocks, borrowed push scans, exact filter selections, direct integer COUNT/SUM/MIN/MAX, and a restricted inner-equijoin count bridge to the adaptive factor planner. Simple operations bypass the mathematical factor engine. The bridge preserves multiplicity, drops shared NULL join keys and rejects unsupported private retained NULL keys. This is a physical execution API, not a SQL parser or persistent database. See [the execution design](docs/CONCEPT.md#ninth-implementation-native-column-blocks-and-fused-query-execution).
+$$
+\sum_k A(x,k)B(k,y)
+$$
 
-## Retrospective physical execution improvements
+can be rewritten as
 
-The existing mathematical core now uses native hash lookup for ordinary contraction, bounded exact shared-support pruning, immutable column extrema for uniform three-valued predicates, and run collapse before join-factor insertion. See [the DuckDB / pgRust / PNP-001 comparison](docs/EXECUTION_REVIEW.md). These are independent implementations, not copied upstream code.
+$$
+\sum_C A(x,k_C)\left(\sum_{k\in C}B(k,y)\right).
+$$
 
-## Bound execution pipelines
+The result is unchanged. The number of expensive pairwise operations can be smaller. Building and validating the classes also costs work, so the execution planner admits this route only when its structural and cost checks justify it.
 
-`FilterProgram` lowers exact three-valued predicates to a shared-expression instruction DAG and evaluates it wordwise with reusable registers. `PreparedScan` and `PreparedAggregate` bind once and execute repeatedly; repeated aggregate operations share state and preserve the original output order. Existing join-count input scans use the same filter IR. This is the first executable pipeline IR, not a native JIT. See [the design](docs/CONCEPT.md#eleventh-implementation-bound-pipeline-ir-and-exact-shared-expression-execution).
+### The same idea applies to physical data
 
-## Native specialized execution
+A vector does not always need to be an array of individual numbers. An exact affine column can be represented by its base, step and length:
 
-Integer comparisons select a monomorphized kernel outside the row loop and apply exact validity masks by word. Prepared aggregates share one value traversal per column through const-generic fold kernels; full-block extrema and constant-column count identities bypass value scans when exact. Cranelift is the preferred future JIT candidate, not yet integrated. See [the research and implementation decision](docs/CONCEPT.md#twelfth-implementation-native-specialized-kernels-before-jit).
+$$
+v_i=a+bi.
+$$
 
-## Hardware-adaptive comparisons
+For a selection of rows $S$, its sum is
 
-The optional `explicit-simd` feature adds runtime-dispatched AVX2 and little-endian AArch64 NEON signed i64 comparison kernels, preserving exact validity masks and falling back to portable execution. DuckDB-style compiler vectorization remains the default. The feature is not yet build- or benchmark-validated; unsafe code is confined to the optional SIMD module.
+$$
+\sum_{i\in S}v_i=a|S|+b\sum_{i\in S}i.
+$$
 
-## Compressed physical vectors
+Compute the selection moments once; reuse them across eligible columns. On an all-valid affine vector of 2,048 signed 64-bit values, the raw value payload is 16,384 bytes. The base, step and length need only 24 bytes if each occupies eight bytes. That is a theoretical representation comparison, not a measured memory or performance result; real object and selection metadata also count.
 
-The native column core now supports flat, constant, checked affine and validated u16 dictionary storage. Vortex's encoding-specific comparison concepts are used as architectural donor; RustedDuck adds exact shared selection moments for affine aggregates. Flat access is optional and expansion is explicit via materialize(). No external dependency or Vortex file-format compatibility. See [the design and donor provenance](docs/CONCEPT.md#fourteenth-implementation-compressed-vector-execution-with-vortex-as-architectural-donor).
+This is already reflected in the current kernel: exact constant and affine representations, dictionary-domain comparisons, wordwise selection moments, shared aggregation and explicit materialization boundaries.
 
-## Scope and compatibility
+**The fastest operation is the one we can prove we do not need to perform.**
 
-Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.
+## Architecture
 
-Rust first, no external dependencies for the initial core, no CI or cloud resources. No benchmark or test runs are part of this initial change.
+```mermaid
+flowchart TD
+    D["DuckDB interfaces (target)"] --> S["Dialect-aware semantic IR (target)"]
+    M["MariaDB interfaces (target)"] --> S
+    S --> R["Exact mathematical transformations"]
+    R --> P["Adaptive physical planner"]
+    P --> V["Encoding-aware vector execution"]
+    P --> F["Algebraic factor execution"]
+    V --> N["Specialized native Rust kernels"]
+    F --> N
+    N --> J["Optional native JIT (target)"]
+    N --> T["Shared storage and transaction core (target)"]
+    J --> T
+    K["PNP-001 research and scientific literature"] -.-> R
+    K -.-> P
+    K -.-> V
+```
+
+The diagram is the target architecture, not a claim that every layer exists today. The current core exposes a physical Rust API and exact sparse factor operations.
+
+The governing rule is to minimize **total** execution cost:
+
+$$
+T=T_{\mathrm{planning}}+T_{\mathrm{representation}}+
+T_{\mathrm{reduction}}+T_{\mathrm{compilation}}+
+T_{\mathrm{execution}}+T_{\mathrm{materialization}}.
+$$
+
+A mathematically smaller representation is not automatically cheaper. A faster kernel is not automatically a faster query. Every transformation must respect observable semantics, and its own construction cost must be accounted for.
+
+Simple queries should run directly on efficient native blocks. More complex queries should use the mathematical motor only where it can improve the computation. Where a reduction is not admissible or its cost is excessive, conventional execution remains available.
+
+## Research first. Engineering second.
+
+For each major component:
+
+1. Examine the best available implementations, including their source code and architectural limitations.
+2. Study primary research rather than rely on benchmark headlines.
+3. Search the existing PNP-001 research corpus before commissioning additional work.
+4. Identify exact mathematical improvements and establish their assumptions.
+5. Reuse compatible, useful components where appropriate; independently implement where a smaller or better-fitting solution is justified.
+6. Validate correctness and total workload cost before claiming superiority.
+7. Return genuinely useful new identities, algorithms, counterexamples and limitations to the research programme with provenance and verification status.
+
+The objective is not an endless research project. It is an executable database engine whose architecture benefits from research, and a research programme that benefits from real implementation constraints.
+
+### Selected research transfers
+
+| Research | Relevance to RustedDuck |
+| --- | --- |
+| [Universal semiring representation, PB 17584](https://github.com/tonnestate/FruitStack-Eval/blob/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export/proofs/proofbook/seq-17584-c7e046579afcd374.md) | A common mathematical language for finite weighted computations. The record is claimed; the practical factor kernel uses independently justified distributivity, not graph-gadget expansion. |
+| [Structural overlap invariant, PB 17585](https://github.com/tonnestate/FruitStack-Eval/blob/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export/proofs/proofbook/seq-17585-3eb6c8310994bead.md) | Understand representation structure and dependencies without confusing representation width with runtime lower bounds. |
+| [Affine substitution, PB 17919](https://github.com/tonnestate/FruitStack-Eval/blob/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export/proofs/proofbook/seq-17919-88d7b1b9cc3a7eeb.md) | Exact substitution of determined coordinates. |
+| [Semantic block normalization, PB 17924](https://github.com/tonnestate/FruitStack-Eval/blob/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export/proofs/proofbook/seq-17924-dc77ccdc81ec5fd1.md) | Distinguish representational expansion from local information; use only the established scope of the invariant. |
+| [T1 refinement, PB 18353](https://github.com/tonnestate/FruitStack-Eval/blob/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export/proofs/proofbook/seq-18353-2b62fbed6e24823d.md) | Exact linear basis reduction goes beyond duplicate grouping; construction cost matters. |
+| [T38 — observable spaces](https://github.com/tonnestate/FruitStack-Eval/blob/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export/proofs/documents/theory/T38-observable-spaces-exact-abstraction-2026-11-17.md) | Preserve necessary observations and eliminate irrelevant state, while accounting for the cost of constructing the abstraction. |
+| [T66 — composition algebras](https://github.com/tonnestate/FruitStack-Eval/blob/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export/proofs/documents/theory/T66-compression-by-composition-algebras-2026-11-28.md) | Investigate compositional representations and exact low-dimensional recurrences; no universal speedup is assumed. |
+
+These records have different verification statuses. RustedDuck does not present them as a proof of P ≠ NP or assume unresolved complexity-theoretic claims. Exact execution identities must stand on their own. A mathematical transfer may be useful even when its original research problem remains open.
+
+## What exists today
+
+The repository contains an initial implementation, not just a proposal.
+
+| Component | Current source-level implementation |
+| --- | --- |
+| Sparse semiring kernel | Exact weighted factors, checked natural-number multiplicities, Boolean existence, projection and contraction |
+| Algebraic reduction | Private-variable elimination, unary contraction, functional substitution and partial bijective coordinate rekeying |
+| Adaptive factor planner | Shared indexes, cost guards, semantic quotient, primitive-ray normalization, bounded rational basis reduction, conventional fallback |
+| Physical contraction | Hash-indexed ordinary joins, bounded exact shared-support pruning, run collapse |
+| Native vectors | Flat, constant, checked all-valid affine and validated u16 dictionary encodings |
+| Filter execution | Exact three-valued predicates, immutable-block cache, zone metadata, shared-expression DAG and wordwise evaluation |
+| Query execution | Borrowed block push scans, prepared scan/aggregate plans, checked integer COUNT/SUM/MIN/MAX |
+| Compressed computation | Dictionary comparisons, affine filter boundaries, shared selection moments and affine aggregates |
+| Hardware specialization | Monomorphized Rust kernels, const-generic aggregation, optional runtime AVX2 and little-endian AArch64 NEON comparison paths |
+| Relational bridge | Restricted exact inner-equijoin bag counts and grouped counts via the factor planner |
+
+These features are implemented at source level, but compilation and independent correctness validation remain outstanding. There are no measured RustedDuck performance results yet. The initial core is intentionally dependency-free. The optional explicit SIMD module is the only current local unsafe-code exception; it remains disabled by default.
+
+### Where to look
+
+| File | Purpose |
+| --- | --- |
+| [src/lib.rs](src/lib.rs) | Exact semiring and factor execution |
+| [src/reduce.rs](src/reduce.rs) | Boundary reduction and support propagation |
+| [src/substitution.rs](src/substitution.rs) | Functional and bijective substitutions |
+| [src/quotient.rs](src/quotient.rs) | Semantic equivalence and proportional profile contraction |
+| [src/basis.rs](src/basis.rs) | Bounded exact rational basis reduction |
+| [src/planner.rs](src/planner.rs) | Adaptive mathematical strategy selection |
+| [src/predicate.rs](src/predicate.rs) | Encoded physical columns and filter programs |
+| [src/query.rs](src/query.rs) | Native execution and shared selection moments |
+| [src/simd.rs](src/simd.rs) | Optional hardware-specific comparison kernels |
+
+See [CONCEPT.md](docs/CONCEPT.md) for the detailed implementation history, derivations, admission rules, donor references and limitations.
+
+## What we intend to build
+
+- **Adaptive algebraic vectors:** representation-preserving computation, dictionary, bit-packed, periodic and polynomial encodings where justified; hardware-aware batch sizing and explicit cost-based materialization.
+- **A native query compiler:** typed semantic and physical IR, precompiled specialized kernels, adaptive native compilation and parallel execution. Cranelift is a candidate, not an integrated dependency.
+- **A unified storage engine:** compact columnar storage for analytics, efficient transactional access, bounded memory, spill, indexing, recovery and concurrency.
+- **DuckDB compatibility:** embedded API, CLI, SQL semantics, language bindings and analytical file interoperability.
+- **MariaDB compatibility:** client/server protocol, SQL dialect, sessions, prepared statements, transactions and existing client ecosystems.
+
+Compatibility is a semantic contract, not an obligation to reproduce either engine's internals. SQL dialect behavior, file formats, extension ABIs and transaction guarantees are distinct obligations. See the [compatibility contract](docs/COMPATIBILITY.md).
+
+## Donor policy and licensing
+
+Open source is an engineering advantage. We intend to reuse what is already excellent instead of rebuilding it for its own sake.
+
+- DuckDB's [MIT license](https://github.com/duckdb/duckdb/blob/main/LICENSE) permits reuse under its stated notice requirements.
+- Vortex is an architectural donor today and a candidate for Apache-2.0 component reuse. The inspected implementations are pinned in the concept documentation.
+- pgRust is an architectural reference. Its AGPL-3.0-covered code is not copied into RustedDuck. Separately licensed components require individual review.
+- Code reuse requires file-level provenance, applicable license notices, dependency review and compatibility with the project's eventual license. Reimplementing public mathematical identities and architectural concepts is distinct from copying source code.
+
+The RustedDuck project license has not yet been selected. This README does not grant a license to its own code or imply any endorsement by the referenced projects. No DuckDB or Vortex runtime is currently embedded, and no upstream source has been imported in the existing kernel.
+
+## The standard we set for ourselves
+
+Correctness before performance claims. Exactness before reduction. Total cost before microbenchmarks. Research before implementation. Useful reuse before reinvention.
+
+Our ambition is to combine the strongest ideas from modern database systems with the mathematical knowledge accumulated across theoretical computer science — and to make that knowledge useful in a real engine.
+
+**Build on the best. Question its limits. Compute less.**
