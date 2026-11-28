@@ -27,7 +27,7 @@ pub fn double_key(v:f64)->i64{
     let bits=if v==0.0{0}else if v.is_nan(){0x7ff8_0000_0000_0000}else{v.to_bits()};
     (if bits>>63!=0{bits^0x7fff_ffff_ffff_ffff}else{bits}) as i64
 }
-fn double_from_key(key:i64)->f64{
+pub(crate) fn double_from_key(key:i64)->f64{
     let bits=key as u64;
     f64::from_bits(if key<0{bits^0x7fff_ffff_ffff_ffff}else{bits})
 }
@@ -35,10 +35,43 @@ pub fn float_key(v:f32)->i64{
     let bits=if v==0.0{0}else if v.is_nan(){0x7fc0_0000}else{v.to_bits()};
     (if bits>>31!=0{bits^0x7fff_ffff}else{bits}) as i32 as i64
 }
-fn float_from_key(key:i64)->f32{
+pub(crate) fn float_from_key(key:i64)->f32{
     let key=key as i32;
     let bits=key as u32;
     f32::from_bits(if key<0{bits^0x7fff_ffff}else{bits})
+}
+
+// Parse in target precision, avoiding binary64-to-binary32 double rounding.
+pub(crate) fn literal_key(ty:LogicalType,text:&str)->Result<i64,String>{
+    let s=text.trim();
+    let special=match s.to_ascii_lowercase().as_str(){
+        "nan"|"+nan"|"-nan"=>Some(f64::NAN),
+        "inf"|"+inf"|"infinity"|"+infinity"=>Some(f64::INFINITY),
+        "-inf"|"-infinity"=>Some(f64::NEG_INFINITY),_=>None,
+    };
+    match ty{
+        LogicalType::Float=>match special{
+            Some(v)=>Ok(float_key(v as f32)),
+            None=>s.parse::<f32>().map(float_key).map_err(|_|"invalid FLOAT literal".into()),
+        },
+        LogicalType::Double=>match special{
+            Some(v)=>Ok(double_key(v)),
+            None=>s.parse::<f64>().map(double_key).map_err(|_|"invalid DOUBLE literal".into()),
+        },
+        _=>Err("floating literal requires FLOAT or DOUBLE".into()),
+    }
+}
+pub(crate) fn logical_key(ty:LogicalType,physical:i64)->i64{
+    if ty==LogicalType::Float{double_key(f64::from(float_from_key(physical)))}else{physical}
+}
+pub(crate) fn canonical_key(ty:LogicalType,key:i64)->bool{
+    match ty{
+        LogicalType::Float=>i32::try_from(key).is_ok()&&float_key(float_from_key(key))==key,
+        LogicalType::Double=>double_key(double_from_key(key))==key,_=>true,
+    }
+}
+pub(crate) fn predicate(ty:LogicalType,column:usize,op:Compare,text:&str)->Result<Predicate,String>{
+    Ok(Predicate::Atom(Atom::Compare{column,op,value:Some(literal_key(ty,text)?)}))
 }
 
 #[derive(Clone)]
