@@ -419,6 +419,17 @@ impl Parser {
     }
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
+        if name=="decimal"||name=="numeric"{
+            let t=if self.take(Token::L){
+                let w=self.nonnegative()?;
+                let s=if self.take(Token::Comma){self.nonnegative()?}else{0};
+                self.expect(Token::R)?;
+                let w=u8::try_from(w).map_err(|_|"DECIMAL precision out of range")?;
+                let s=u8::try_from(s).map_err(|_|"DECIMAL scale out of range")?;
+                crate::numeric::DecimalType::new(w,s).map_err(|_|"invalid DECIMAL precision or scale")?
+            }else{crate::numeric::DecimalType::default()};
+            return Ok(LogicalType::Decimal(t));
+        }
         if name=="double"{self.eat("precision");}
         LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))
     }
