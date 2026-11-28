@@ -581,7 +581,7 @@ impl Database{
             return Err(error("INSERT SELECT column count mismatch"));
         }
         let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
-        if !conflict.ignores()&&count>self.limits.max_table_rows{return Err(error("table row limit"));}
+        if !conflict.handles_conflict()&&count>self.limits.max_table_rows{return Err(error("table row limit"));}
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
         Ok(Statement::Insert(name,columns,rows,conflict))
@@ -967,14 +967,14 @@ impl Database{
                 let entry=self.catalog.get_mut(&name).ok_or_else(||error("unknown table"))?;
                 let arbiters=conflict::targets(entry,&conflict)?;
                 let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
-                if (!conflict.ignores()&&count>self.limits.max_table_rows)||rows.len()>self.limits.max_table_rows{
+                if (!conflict.handles_conflict()&&count>self.limits.max_table_rows)||rows.len()>self.limits.max_table_rows{
                     return Err(error("table row limit"));
                 }
                 // Bind target names once per statement in the supplied
                 // order, independently of physical storage coordinates.
                 let targets=bind_insert_targets(entry,columns.as_deref())?;
                 if rows.iter().any(|r|r.len()!=targets.len()){return Err(error("INSERT column count mismatch"));}
-                if rows.is_empty(){return Ok(ResultSet::Affected(0));}
+                if rows.is_empty()&&!conflict.updates(){return Ok(ResultSet::Affected(0));}
                 let required=required_lanes(&entry.types,&entry.not_null);
                 let target_lanes:Vec<_>=targets.iter().map(|&c|(wide::start(&entry.types,c),entry.types[c])).collect();
                 // Convert the full input before any catalog mutation.
@@ -990,9 +990,14 @@ impl Database{
                             lanes[start..start+encoded.len()].copy_from_slice(&encoded);
                         }
                     }
-                    if required.iter().any(|&i|lanes[i].is_none()){return Err(error("NOT NULL constraint violation"));}
+                    if !conflict.updates()&&required.iter().any(|&i|lanes[i].is_none()){
+                        return Err(error("NOT NULL constraint violation"));
+                    }
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
+                if conflict.updates(){
+                    return conflict::upsert(entry,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows);
+                }
                 // Bind text predicates after staging dictionary additions.
                 let checks=compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;
                 // CHECK and NOT NULL are not conflict arbiters. Validate
