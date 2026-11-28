@@ -45,6 +45,7 @@ fn add_count(dst:&mut Value,n:u128)->Result<(),QueryError>{
 fn weighted(dst:&mut Value,kind:Agg,v:&Value,n:u128)->Result<(),QueryError>{
     if n==0||*v==Value::Null{return Ok(());}
     match kind{
+        Agg::Avg=>Err(QueryError::InvalidBindings), // AVG joins not admitted
         Agg::Count=>{
             let Value::Count(c)=v else{return Err(QueryError::InvalidBindings);};
             add_count(dst,product(*c,n)?)
@@ -313,6 +314,7 @@ impl CrossOp{
         let (min,max)=self.target.logical_bounds().ok_or(QueryError::InvalidBindings)?;
         if lo<min||hi>max{return Err(QueryError::Overflow);}
         match self.kind{
+            Agg::Avg=>Err(QueryError::InvalidBindings),
             Agg::Count=>add_count(dst,product(na,nb)?),
             Agg::Min=>weighted(dst,Agg::Min,&Value::Integer(lo),1),
             Agg::Max=>weighted(dst,Agg::Max,&Value::Integer(hi),1),
@@ -427,8 +429,9 @@ impl Database{
                     headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
                 }
                 Item::Aggregate(a,n)=>{
+                    if *a==Agg::Avg{return Err(error("factorized AVG joins not yet supported"));}
                     let index=kinds.len();kinds.push(*a);output.push(Output::Agg(index));
-                    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{name}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
                     if let Some(n)=n{
                         let c=bind(n)?;let ty=domains[c.relation][c.column];
@@ -442,6 +445,7 @@ impl Database{
                     else{return Err(error("missing aggregate column"));}
                 }
                 Item::AggregateExpression(a,e)=>{
+                    if *a==Agg::Avg{return Err(error("factorized AVG joins not yet supported"));}
                     if kind.existence(){return Err(error("cross-input expressions are not exposed by SEMI/ANTI JOIN"));}
                     let index=kinds.len();
                     if matches!(e,Scalar::Binary(_,x,y) if matches!(x.as_ref(),Scalar::Column(_))&&matches!(y.as_ref(),Scalar::Column(_))){
@@ -450,7 +454,7 @@ impl Database{
                         symbolic.push(SymbolicOp::bind(index,*a,e,domains,bind,&mut ops,&mut moments)?);
                     }
                     kinds.push(*a);output.push(Output::Agg(index));
-                    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{name}({})",e.label())));
                 }
                 _=>return Err(error("factorized joins require named grouping columns and supported aggregate arguments")),
