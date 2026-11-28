@@ -406,6 +406,15 @@ impl Column {
             _ => None,
         }
     }
+    /// Borrow validated dictionary storage for encoding-aware operators.
+    /// A code at a NULL position is not semantically valid.
+    pub(crate) fn dictionary_parts(&self) -> Option<(&[i64], &[u16])> {
+        match &self.storage {
+            ColumnStorage::Dictionary { values, codes } => Some((values.as_ref(), codes.as_ref())),
+            _ => None,
+        }
+    }
+
     /// Explicit materialization boundary for callers needing logical values.
     pub fn materialize(&self) -> Vec<Option<i64>> {
         (0..self.len).map(|row| self.get(row)).collect()

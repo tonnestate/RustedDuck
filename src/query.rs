@@ -4,7 +4,7 @@
 //! lower only observable/linked coordinates into the existing factor engine.
 use crate::predicate::{CacheLimit, Column, FilterProgram, Predicate, PredicateBlock, PredicateError, TruthMask};
 use crate::{evaluate_projected, Error, Factor, Key, Var};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub const BLOCK_ROWS: usize = 2048;
@@ -18,6 +18,7 @@ pub enum QueryError {
     InvalidBindings,
     MissingVariable(Var),
     NullableRetainedKey(Var),
+    GroupLimit,
     Overflow,
     Predicate(PredicateError),
     Factor(Error),
@@ -153,6 +154,31 @@ impl Table {
         Self::new(program.output_count(),blocks)
     }
 
+    /// Exact grouped aggregation over nullable integer keys. The caller
+    /// provides an explicit cardinality budget, not an allocator/RSS bound.
+    pub fn group_by(
+        &mut self, predicate: Option<&Predicate>, keys: &[usize],
+        aggregates: &[Aggregate], max_groups: usize,
+    ) -> Result<Vec<GroupRow>, QueryError> {
+        let plan=PreparedGroupBy::compile(self.width,predicate,keys,aggregates,max_groups)?;
+        self.group_by_prepared(&plan)
+    }
+
+    pub fn group_by_prepared(&mut self, plan:&PreparedGroupBy) -> Result<Vec<GroupRow>,QueryError> {
+        if plan.aggregate.width!=self.width { return Err(QueryError::SchemaWidth); }
+        // No grouping coordinates denotes the global aggregate, including
+        // its single empty-input result.
+        if plan.keys.is_empty() {
+            if plan.max_groups==0 { return Err(QueryError::GroupLimit); }
+            return Ok(vec![GroupRow { keys:Vec::new(), values:self.aggregate_prepared(&plan.aggregate)? }]);
+        }
+        let mut table=GroupTable::new(plan.max_groups);
+        self.visit_program(plan.aggregate.filter.as_ref(), |block,selection| {
+            table.consume(block,selection,plan)
+        })?;
+        Ok(table.finish(&plan.aggregate))
+    }
+
     /// Fused scan/filter/aggregate. Each aggregation has a typed block loop;
     /// no factor conversion, result rows, or per-row operator dispatch.
     pub fn aggregate(
@@ -166,20 +192,9 @@ impl Table {
         &mut self, plan: &PreparedAggregate,
     ) -> Result<Vec<AggregateValue>, QueryError> {
         if plan.width != self.width { return Err(QueryError::SchemaWidth); }
-        let mut out: Vec<AggregateValue> = plan.operations.iter().map(|agg| match agg {
-            Aggregate::CountRows | Aggregate::Count(_) => AggregateValue::Count(0),
-            Aggregate::Sum(_) | Aggregate::Min(_) | Aggregate::Max(_) => AggregateValue::Integer(None),
-        }).collect();
-        self.visit_program(plan.filter.as_ref(), |block, selection| {
-            if let Some(slot) = plan.count_rows {
-                add_count(&mut out[slot], selection.selected_count())?;
-            }
-            let mut moments = None;
-            for group in &plan.groups {
-                let column = block.column(group.column).expect("bound column");
-                group.execute(column, selection, &mut moments, &mut out)?;
-            }
-            Ok(())
+        let mut out=empty_aggregate_states(plan);
+        self.visit_program(plan.filter.as_ref(), |block,selection| {
+            aggregate_selection(block,selection,plan,&mut out)
         })?;
         // Restore the caller's requested order and multiplicity. Identical
         // aggregate operations are evaluated only once.
@@ -250,6 +265,202 @@ impl PreparedAggregate {
     }
 
     pub fn operation_count(&self) -> usize { self.operations.len() }
+}
+
+/// Bound GROUP BY with reusable aggregate and filter bindings.
+/// Key order and repeated output operations are retained.
+pub struct PreparedGroupBy {
+    keys: Vec<usize>,
+    aggregate: PreparedAggregate,
+    max_groups: usize,
+}
+impl PreparedGroupBy {
+    pub fn compile(width:usize,predicate:Option<&Predicate>,keys:&[usize],
+        aggregates:&[Aggregate],max_groups:usize) -> Result<Self,QueryError>
+    {
+        for &key in keys {
+            if key>=width { return Err(QueryError::MissingColumn(key)); }
+        }
+        Ok(Self { keys:keys.to_vec(), aggregate:PreparedAggregate::compile(width,predicate,aggregates)?, max_groups })
+    }
+}
+
+/// A group key uses Option directly, so NULL is one distinct group value
+/// and never collides with any i64. Output order is unspecified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRow {
+    pub keys: Vec<Option<i64>>,
+    pub values: Vec<AggregateValue>,
+}
+
+fn empty_aggregate_states(plan:&PreparedAggregate)->Vec<AggregateValue> {
+    plan.operations.iter().map(|op|match op {
+        Aggregate::CountRows | Aggregate::Count(_) => AggregateValue::Count(0),
+        _ => AggregateValue::Integer(None),
+    }).collect()
+}
+
+struct GroupTable {
+    index: HashMap<Vec<Option<i64>>,usize>,
+    states: Vec<Vec<AggregateValue>>,
+    limit:usize,
+}
+
+impl GroupTable {
+    fn new(limit:usize)->Self {
+        Self {index:HashMap::new(),states:Vec::new(),limit}
+    }
+
+    fn resolve(&mut self,key:&[Option<i64>],plan:&PreparedAggregate)->Result<usize,QueryError> {
+        if let Some(&id)=self.index.get(key) { return Ok(id); }
+        if self.states.len()>=self.limit { return Err(QueryError::GroupLimit); }
+        let id=self.states.len();
+        self.index.insert(key.to_vec(),id);
+        self.states.push(empty_aggregate_states(plan));
+        Ok(id)
+    }
+
+    fn consume(&mut self,block:&PredicateBlock,selection:Selection<'_>,plan:&PreparedGroupBy)
+        ->Result<(),QueryError>
+    {
+        let columns:Vec<&Column>=plan.keys.iter().map(|&i|block.column(i).expect("bound grouping key")).collect();
+        let aggregate=&plan.aggregate;
+        // A whole block with one provable grouping tuple needs one global
+        // lookup and no rowwise key evaluation. All-NULL columns are safe;
+        // mixed-validity constants are not uniform keys.
+        let uniform:Option<Vec<Option<i64>>>=columns.iter().map(|c|match c.range() {
+            None=>Some(None),
+            Some((lo,hi)) if lo==hi && c.validity_words().is_none()=>Some(Some(lo)),
+            _=>None,
+        }).collect();
+        if let Some(key)=uniform {
+            let id=self.resolve(&key,aggregate)?;
+            return aggregate_selection(block,selection,aggregate,&mut self.states[id]);
+        }
+
+        let n=selection.selected_count();
+        let mut assignments=Vec::<(usize,usize)>::with_capacity(n);
+        if columns.len()==1 {
+            let c=columns[0];
+            // Dictionary codes are only block-local. Resolve each observed
+            // code once to its actual global group key, including a separate
+            // NULL group. Never resolve unreferenced dictionary slots.
+            if let Some((dict,codes))=c.dictionary_parts().filter(|(d,_)|d.len()<=n) {
+                let mut ids=vec![None;dict.len()];
+                let mut null=None;
+                for row in selection.rows() {
+                    let id=if c.validity_words().is_some_and(|v|v[row/64]&(1u64<<(row%64))==0) {
+                        match null {Some(id)=>id,None=>{let id=self.resolve(&[None],aggregate)?;null=Some(id);id}}
+                    } else {
+                        let code=usize::from(codes[row]);
+                        match ids[code] {
+                            Some(id)=>id,
+                            None=>{let id=self.resolve(&[Some(dict[code])],aggregate)?;ids[code]=Some(id);id}
+                        }
+                    };
+                    assignments.push((row,id));
+                }
+            } else if let Some((lo,hi))=c.range().filter(|(lo,hi)| {
+                let span=*hi as i128-*lo as i128+1;
+                span<=4096 && span<=2*n as i128
+            }) {
+                // Bounded collision-free local direct addressing. The
+                // exact signed range is known; use i128 before converting.
+                let mut ids=vec![None;(hi as i128-lo as i128+1) as usize];
+                let mut null=None;
+                for row in selection.rows() {
+                    let value=c.get(row);
+                    let slot=match value {
+                        Some(v)=>&mut ids[(v as i128-lo as i128) as usize],
+                        None=>&mut null,
+                    };
+                    let id=match *slot {
+                        Some(id)=>id,
+                        None=>{let id=self.resolve(&[value],aggregate)?;*slot=Some(id);id}
+                    };
+                    assignments.push((row,id));
+                }
+            } else {
+                for row in selection.rows() {
+                    assignments.push((row,self.resolve(&[c.get(row)],aggregate)?));
+                }
+            }
+        } else {
+            // Composite tuple: reuse probe storage and allocate only for a
+            // new global key. Hash collisions still require exact equality.
+            let mut probe=Vec::with_capacity(columns.len());
+            for row in selection.rows() {
+                probe.clear();
+                probe.extend(columns.iter().map(|c|c.get(row)));
+                assignments.push((row,self.resolve(&probe,aggregate)?));
+            }
+        }
+
+        // For a small number of observed groups, form their exact disjoint
+        // selections. This reuses the established compressed aggregate
+        // kernels, including affine moments and constant multiplication.
+        // Cap the group-mask work; high-cardinality batches update states
+        // in row order without one mask per group.
+        const MAX_MASK_GROUPS:usize=16;
+        let mut local=HashMap::<usize,usize>::new();
+        for &(_,id) in &assignments {
+            let next=local.len();
+            local.entry(id).or_insert(next);
+            if local.len()>MAX_MASK_GROUPS { break; }
+        }
+        if local.len()<=MAX_MASK_GROUPS {
+            let words=block.row_count()/64+usize::from(block.row_count()%64!=0);
+            let mut masks=vec![vec![0u64;words];local.len()];
+            for &(row,id) in &assignments {
+                masks[local[&id]][row/64]|=1u64<<(row%64);
+            }
+            for (id,slot) in local {
+                let group_selection=Selection {count:block.row_count(),words:Some(&masks[slot])};
+                aggregate_selection(block,group_selection,aggregate,&mut self.states[id])?;
+            }
+        } else {
+            let payload:Vec<(&ColumnGroup,&Column)>=aggregate.groups.iter().map(|g|
+                (g,block.column(g.column).expect("bound aggregate column"))).collect();
+            for (row,id) in assignments {
+                let out=&mut self.states[id];
+                if let Some(slot)=aggregate.count_rows {add_count(&mut out[slot],1)?;}
+                for &(group,col) in &payload {
+                    if let Some(v)=col.get(row) {
+                        if let Some(slot)=group.count {add_count(&mut out[slot],1)?;}
+                        if let Some(slot)=group.sum {
+                            let old=integer(out[slot]).unwrap_or(0);
+                            out[slot]=AggregateValue::Integer(Some(old.checked_add(v as i128).ok_or(QueryError::Overflow)?));
+                        }
+                        if let Some(slot)=group.min {
+                            out[slot]=AggregateValue::Integer(Some(integer(out[slot]).map_or(v as i128,|old|old.min(v as i128))));
+                        }
+                        if let Some(slot)=group.max {
+                            out[slot]=AggregateValue::Integer(Some(integer(out[slot]).map_or(v as i128,|old|old.max(v as i128))));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self,plan:&PreparedAggregate)->Vec<GroupRow> {
+        let Self {index,states,..}=self;
+        index.into_iter().map(|(keys,id)|GroupRow {
+            keys,values:plan.output.iter().map(|&i|states[id][i]).collect()
+        }).collect()
+    }
+}
+
+fn aggregate_selection(block:&PredicateBlock,selection:Selection<'_>,plan:&PreparedAggregate,
+    out:&mut [AggregateValue])->Result<(),QueryError>
+{
+    if let Some(slot)=plan.count_rows {add_count(&mut out[slot],selection.selected_count())?;}
+    let mut moments=None;
+    for group in &plan.groups {
+        group.execute(block.column(group.column).expect("bound aggregate column"),selection,&mut moments,out)?;
+    }
+    Ok(())
 }
 
 // The plan combines all aggregates on the same column into one kernel.
