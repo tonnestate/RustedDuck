@@ -24,7 +24,7 @@ impl Magnitude{
     fn zero(self)->bool{self.hi==0&&self.lo==0}
 }
 #[derive(Clone,Copy,Default)]
-struct ExactSum{negative:bool,magnitude:Magnitude}
+pub(super) struct ExactSum{negative:bool,magnitude:Magnitude}
 impl ExactSum{
     fn add(&mut self,negative:bool,n:Magnitude)->Result<(),QueryError>{
         if self.negative==negative{self.magnitude=self.magnitude.add(n)?;}
