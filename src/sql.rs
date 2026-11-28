@@ -84,7 +84,7 @@ pub(crate) enum AlterAction{
     Type(String,LogicalType),SetDefault(String,Option<Input>),SetNotNull(String,bool),
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType,Option<Input>,bool)>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
+    Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
     InsertSelect(String,Option<Vec<String>>,bool,Select),CreateAs(String,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),Alter(String,AlterAction),
@@ -131,6 +131,40 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
         };out.push(t);
         if out.len()>200_000{return Err("too many SQL tokens".into());}
     }Ok(out)
+}
+pub(crate) const MAX_CHECKS:usize=32;
+pub(crate) const MAX_CHECK_BYTES:usize=4096;
+
+// Persist only canonical admitted tokens, never a statement fragment
+// that could escape the expression grammar during recovery.
+fn render_tokens(tokens:&[Token])->String{
+    tokens.iter().map(|t|match t{
+        Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
+        Token::Int(n)=>n.to_string(),
+        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::L=>"(".into(),Token::R=>")".into(),
+        Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),
+        Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
+            Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
+    }).collect::<Vec<_>>().join(" ")
+}
+pub(crate) fn parse_check(source:&str)->Result<Condition,String>{
+    if source.len()>MAX_CHECK_BYTES{return Err("CHECK expression length limit".into());}
+    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0};
+    let c=p.disjunction(0)?;
+    if p.peek().is_some(){return Err("unexpected CHECK expression token".into());}
+    Ok(c)
+}
+pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<String>)->Result<(),String>{
+    let n=match c{
+        Condition::Compare(n,..)|Condition::TextCompare(n,..)|Condition::IsNull(n)|Condition::Truth(n)=>n,
+        Condition::Regex(s)=>&s.column,Condition::Pattern(s)=>&s.column,
+        Condition::And(a,b)|Condition::Or(a,b)=>{
+            check_columns(a,out)?;return check_columns(b,out);
+        }
+        Condition::Not(a)=>return check_columns(a,out),
+    };
+    if n.qualifier.is_some(){return Err("qualified CHECK column not supported".into());}
+    out.insert(n.column.clone());Ok(())
 }
 struct Parser {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize}
 impl Parser {
@@ -179,6 +213,18 @@ impl Parser {
     }
     // DEFAULT is not NULL: the target binder resolves the current
     // column default only after the explicit target order is known.
+    fn check_expression(&mut self,checks:&mut Vec<String>)->Result<(),String>{
+        if checks.len()>=MAX_CHECKS{return Err("CHECK count limit".into());}
+        self.expect(Token::L)?;
+        let start=self.at;
+        let c=self.disjunction(0)?;
+        let end=self.at;
+        self.expect(Token::R)?;
+        check_columns(&c,&mut std::collections::BTreeSet::new())?;
+        let source=render_tokens(&self.tokens[start..end]);
+        if source.len()>MAX_CHECK_BYTES{return Err("CHECK expression length limit".into());}
+        checks.push(source);Ok(())
+    }
     fn insert_input(&mut self)->Result<InsertCell,String>{
         if self.eat("default"){Ok(InsertCell::Default)}else{self.input().map(InsertCell::Value)}
     }
@@ -556,8 +602,13 @@ impl Parser {
                 return Ok(Statement::CreateAs(name,source));
             }
             self.expect(Token::L)?;
-            let mut columns=Vec::new();
+            let mut columns=Vec::new();let mut checks=Vec::new();
             loop{
+                if self.eat("check"){
+                    self.check_expression(&mut checks)?;
+                    if !self.take(Token::Comma){break;}
+                    continue;
+                }
                 let column=self.ident()?;let ty=self.logical_type()?;
                 let mut default=None;let mut seen_default=false;
                 let mut not_null=false;let mut seen_nullability=false;
@@ -565,6 +616,8 @@ impl Parser {
                     if self.eat("default"){
                         if seen_default{return Err("duplicate DEFAULT".into());}
                         seen_default=true;default=self.input()?;
+                    }else if self.eat("check"){
+                        self.check_expression(&mut checks)?;
                     }else if self.eat("not"){
                         if seen_nullability{return Err("duplicate nullability".into());}
                         self.word("null")?;seen_nullability=true;not_null=true;
@@ -575,7 +628,9 @@ impl Parser {
                 }
                 columns.push((column,ty,default,not_null));
                 if !self.take(Token::Comma){break;}
-            }self.expect(Token::R)?;Ok(Statement::Create(name,columns))
+            }self.expect(Token::R)?;
+            if columns.is_empty(){return Err("empty schema".into());}
+            Ok(Statement::Create(name,columns,checks))
         }else if self.eat("insert"){
             self.word("into")?;let name=self.ident()?;
             let by_name=if self.eat("by"){
@@ -995,5 +1050,47 @@ mod not_null_tests{
         db.execute("INSERT INTO c DEFAULT VALUES").unwrap();
         db.execute("ALTER TABLE t ALTER x DROP DEFAULT").unwrap();
         assert!(db.execute("INSERT INTO t DEFAULT VALUES").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod certified_check_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn checks_reject_false_accept_unknown_and_stage_atomically(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, x INTEGER CHECK (x >= 0), y INTEGER, CHECK (x <= 100 OR y = 1))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,0,0),(2,NULL,0),(3,150,1)").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (4,1,0),(5,-1,1)").is_err());
+        assert!(db.execute("UPDATE t SET y=0 WHERE id=3").is_err());
+        assert!(db.execute("UPDATE t SET x=-1 WHERE id=1").is_err());
+        db.execute("UPDATE t SET id=9 WHERE id=1").unwrap();
+        db.execute("DELETE FROM t WHERE id=2").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,x,y FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(150),Value::Integer(1)],
+            vec![Value::Integer(9),Value::Integer(0),Value::Integer(0)]]);
+        assert!(db.execute("ALTER TABLE t DROP x").is_err());
+        db.execute("ALTER TABLE t ADD note VARCHAR").unwrap();
+        db.execute("ALTER TABLE t RENAME id TO key").unwrap();
+        db.execute("ALTER TABLE t RENAME TO new_t").unwrap();
+        assert!(db.execute("INSERT INTO new_t (key,x) VALUES (10,-2)").is_err());
+        db.execute("CREATE TABLE c AS SELECT * FROM new_t LIMIT 0").unwrap();
+        db.execute("INSERT INTO c (key,x) VALUES (11,-2)").unwrap();
+    }
+    #[test]
+    fn text_checks_rebind_staged_dictionary_and_survive_rollback(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, name VARCHAR CHECK (name <> 'bad'))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'good'),(2,NULL)").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (3,'new'),(4,'bad')").is_err());
+        assert!(db.execute("UPDATE t SET name='bad' WHERE id=1").is_err());
+        db.execute("BEGIN").unwrap();
+        db.execute("UPDATE t SET name='fine' WHERE id=1").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT name FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Text("good".into())],vec![Value::Null]]);
+        assert!(db.execute("CREATE TABLE bad (x BIGINT CHECK (missing > 0))").is_err());
+        assert!(db.column_types("bad").is_none());
     }
 }
