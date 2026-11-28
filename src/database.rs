@@ -580,6 +580,9 @@ impl Database{
         if headings.len()!=targets.len()||rows.iter().any(|r|r.len()!=targets.len()){
             return Err(error("INSERT SELECT column count mismatch"));
         }
+        if rows.is_empty()&&conflict.updates(){
+            conflict::validate_assignments(entry,&conflict)?;
+        }
         let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
         if !conflict.handles_conflict()&&count>self.limits.max_table_rows{return Err(error("table row limit"));}
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
