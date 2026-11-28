@@ -88,6 +88,9 @@ pub(crate) fn validate_pairs(types:&[LogicalType],columns:&[Column])->bool{
     for &t in types{
         if t.is_wide(){
             if columns[c].validity_words()!=columns[c+1].validity_words(){return false;}
+            if let LogicalType::Decimal(d)=t{
+                if (0..columns[c].len()).any(|i|columns[c].get(i).is_some_and(|h|crate::numeric::decode_decimal(d,h,columns[c+1].get(i)).is_none())){return false;}
+            }
             c+=2;
         }else{
             if t.is_float()&&(0..columns[c].len()).any(|i|columns[c].get(i).is_some_and(|v|!crate::numeric::canonical_key(t,v))){return false;}
@@ -97,6 +100,7 @@ pub(crate) fn validate_pairs(types:&[LogicalType],columns:&[Column])->bool{
     true
 }
 pub(crate) fn encode_value(t:LogicalType,v:Option<Integer>)->Option<Vec<Option<i64>>>{
+    if t.is_decimal(){return None;}
     if t.is_float(){return match v{None=>Some(vec![None]),Some(v)=>crate::numeric::literal_key(t,&v.to_string()).ok().map(|n|vec![Some(n)])};}
     if t.is_wide(){
         return match v{None=>Some(vec![None,None]),Some(v)=>split(t,v).map(|(h,l)|vec![Some(h),Some(l)])};
@@ -118,6 +122,11 @@ fn outside(c:usize,op:Compare,below:bool)->Predicate{
 pub(crate) fn comparison(types:&[LogicalType],column:usize,op:Compare,v:Option<Integer>)->Predicate{
     let ty=types[column];let c=start(types,column);
     let Some(v)=v else{return atom(c,op,None);};
+    // Only NULL and zero truth tests may reach this decimal path;
+    // ordinary decimal comparisons bind exact scaled literals separately.
+    if let LogicalType::Decimal(d)=ty{
+        return crate::numeric::predicate(ty,c,op,&v.to_string()).expect("bound decimal truth test");
+    }
     if ty.is_float(){return atom(c,op,Some(crate::numeric::literal_key(ty,&v.to_string()).expect("integer to float")));}
     if !ty.is_wide(){return match v.as_i128(){Some(v)=>Predicate::Atom(ty.comparison(c,op,Some(v))),None=>outside(c,op,false)};}
     let Some((h,l))=split(ty,v)else{return outside(c,op,matches!(v,Integer::Signed(n) if n<0));};
@@ -132,7 +141,7 @@ pub(crate) fn comparison(types:&[LogicalType],column:usize,op:Compare,v:Option<I
 pub(crate) fn is_null(types:&[LogicalType],column:usize)->Predicate{Predicate::Atom(Atom::IsNull{column:start(types,column)})}
 pub(crate) fn value(block:&PredicateBlock,types:&[LogicalType],column:usize,row:usize)->Option<Integer>{
     let c=start(types,column);let t=types[column];let h=block.column(c)?.get(row)?;
-    if t.is_float(){return None;}
+    if t.is_float()||t.is_decimal(){return None;}
     if t.is_wide(){combine(t,h,block.column(c+1)?.get(row)?)}else{Some(Integer::Signed(t.decode(h)))}
 }
 #[cfg(test)]
