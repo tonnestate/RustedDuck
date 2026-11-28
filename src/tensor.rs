@@ -1,0 +1,274 @@
+//! Exact bounded integer matrix factorization by unimodular row operations.
+//! No division of SQL values and no floating point. Failed arithmetic,
+//! work limits or reconstruction leave the original plan untouched.
+pub(crate) const MAX_DIM:usize=32;
+const MAX_WORK:usize=131_072;
+type Matrix=Vec<Vec<i128>>;
+
+pub(crate) fn factor(matrix:&[Vec<i128>])->Option<(Matrix,Matrix)>{
+    let m=matrix.len();let n=matrix.first()?.len();
+    if m==0||n==0||m>MAX_DIM||n>MAX_DIM||matrix.iter().any(|r|r.len()!=n){return None;}
+    let mut v=matrix.to_vec();
+    let mut u=vec![vec![0i128;m];m];
+    for i in 0..m{u[i][i]=1;}
+    // Invariant: matrix = u*v. Elementary integer row operations on v
+    // are compensated by inverse column operations on u.
+    let mut rank=0usize;let mut work=0usize;
+    for col in 0..n{
+        if rank==m{break;}
+        let Some(p)=(rank..m).find(|&i|v[i][col]!=0)else{continue;};
+        v.swap(rank,p);for row in &mut u{row.swap(rank,p);}
+        for i in rank+1..m{
+            while v[i][col]!=0{
+                work=work.checked_add(m+n)?;
+                if work>MAX_WORK{return None;}
+                let q=v[i][col].checked_div(v[rank][col])?;
+                for k in 0..n{
+                    let delta=q.checked_mul(v[rank][k])?;
+                    v[i][k]=v[i][k].checked_sub(delta)?;
+                }
+                for row in &mut u{
+                    let delta=q.checked_mul(row[i])?;
+                    row[rank]=row[rank].checked_add(delta)?;
+                }
+                // Euclidean remainder decreases in magnitude.
+                if v[i][col]!=0{
+                    v.swap(rank,i);for row in &mut u{row.swap(rank,i);}
+                }
+            }
+        }
+        rank+=1;
+    }
+    if v[rank..].iter().any(|r|r.iter().any(|&x|x!=0)){return None;}
+    v.truncate(rank);for row in &mut u{row.truncate(rank);}
+    // Independent checked reconstruction certificate, entry by entry.
+    for i in 0..m{for j in 0..n{
+        let mut sum=0i128;
+        for k in 0..rank{sum=sum.checked_add(u[i][k].checked_mul(v[k][j])?)?;}
+        if sum!=matrix[i][j]{return None;}
+    }}
+    Some((u,v))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn exact_rank_without_rational_coefficients(){
+        for (m,r) in [
+            (vec![vec![2,4],vec![3,6]],1),
+            (vec![vec![2,1,3],vec![1,2,3],vec![3,3,6]],2),
+            (vec![vec![0,-2],vec![0,3]],1),
+            (vec![vec![0,0],vec![0,0]],0),
+            (vec![vec![0,1],vec![1,0]],2),
+            (vec![vec![1,-2,3,4]],1),
+        ]{
+            let (u,v)=factor(&m).unwrap();assert_eq!(v.len(),r);
+            for i in 0..m.len(){for j in 0..m[0].len(){
+                assert_eq!((0..r).map(|k|u[i][k]*v[k][j]).sum::<i128>(),m[i][j]);
+            }}
+        }
+        assert!(factor(&[vec![-1],vec![i128::MIN]]).is_none());
+        assert!(factor(&[vec![1;MAX_DIM+1]]).is_none());
+    }
+    #[test]
+    fn generated_low_rank_matrices_reconstruct(){
+        let mut seed=31u64;
+        let mut value=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);((seed>>32)%11) as i128-5};
+        for r in 1..=4{
+            for _ in 0..40{
+                let a:Matrix=(0..6).map(|_|(0..r).map(|_|value()).collect()).collect();
+                let b:Matrix=(0..r).map(|_|(0..5).map(|_|value()).collect()).collect();
+                let m:Matrix=(0..6).map(|i|(0..5).map(|j|(0..r).map(|k|a[i][k]*b[k][j]).sum()).collect()).collect();
+                let (u,v)=factor(&m).unwrap();
+                assert!(v.len()<=r);
+                for i in 0..6{for j in 0..5{
+                    assert_eq!((0..v.len()).map(|k|u[i][k]*v[k][j]).sum::<i128>(),m[i][j]);
+                }}
+            }
+        }
+    }
+}
+
+
+/// Bounded, exact integer tensor train for dense coefficient tensors.
+/// Axes are independent local observation coordinates, not SQL rows.
+/// The caller remains responsible for SQL validity, types and error guards.
+/// This kernel never approximates coefficients and never divides observations.
+const MAX_AXES:usize=8;
+const MAX_CELLS:usize=32_768;
+const MAX_CERT_WORK:usize=2_000_000;
+
+#[derive(Clone,Debug)]
+struct Core{
+    left:usize,
+    axis:usize,
+    right:usize,
+    // Row-major [left bond, observation index, right bond].
+    values:Vec<i128>,
+}
+impl Core{
+    fn at(&self,l:usize,i:usize,r:usize)->i128{
+        self.values[(l*self.axis+i)*self.right+r]
+    }
+}
+
+#[derive(Clone,Debug)]
+pub struct TensorTrain{
+    shape:Vec<usize>,
+    cores:Vec<Core>,
+}
+
+impl TensorTrain{
+    /// Build a certified train only when it stores fewer coefficient cells
+    /// than the dense tensor. None means retain the original representation.
+    /// Input order is row-major, with the last axis varying fastest.
+    pub fn try_compress(shape:&[usize],coefficients:&[i128])->Option<Self>{
+        if !(2..=MAX_AXES).contains(&shape.len())||
+            shape.iter().any(|&d|d==0||d>MAX_DIM){return None;}
+        let total=shape.iter().try_fold(1usize,|n,&d|n.checked_mul(d))?;
+        if total>MAX_CELLS||coefficients.len()!=total{return None;}
+
+        // A zero tensor has an exact rank-one zero representation. Avoid
+        // asking the next unfolding to handle a zero-sized bond.
+        if coefficients.iter().all(|&x|x==0){
+            let cores=shape.iter().enumerate().map(|(i,&axis)|Core{
+                left:1,axis,right:1,values:vec![if i==0{0}else{1};axis],
+            }).collect();
+            let candidate=Self{shape:shape.to_vec(),cores};
+            return if candidate.coefficient_count()<total{Some(candidate)}else{None};
+        }
+
+        let mut residual=coefficients.to_vec();
+        let mut left=1usize;
+        let mut suffix=total;
+        let mut cores=Vec::with_capacity(shape.len());
+        for &axis in &shape[..shape.len()-1]{
+            suffix/=axis;
+            let rows=left.checked_mul(axis)?;
+            if rows>MAX_DIM||suffix>MAX_DIM||
+                residual.len()!=rows.checked_mul(suffix)?{return None;}
+            let matrix:Matrix=residual.chunks_exact(suffix).map(|row|row.to_vec()).collect();
+            let (u,v)=factor(&matrix)?;
+            let right=v.len();
+            if right==0{return None;}
+            cores.push(Core{left,axis,right,values:u.into_iter().flatten().collect()});
+            residual=v.into_iter().flatten().collect();
+            left=right;
+        }
+        let axis=*shape.last()?;
+        if residual.len()!=left.checked_mul(axis)?{return None;}
+        cores.push(Core{left,axis,right:1,values:residual});
+        let candidate=Self{shape:shape.to_vec(),cores};
+        if candidate.coefficient_count()>=total{return None;}
+        // Bound and independently certify the entire reconstructed tensor.
+        // Each entry contracts only its selected slice of every core.
+        let per_entry=candidate.cores.iter().try_fold(0usize,|n,c|
+            n.checked_add(c.left.checked_mul(c.right)?))?;
+        if total.checked_mul(per_entry)?>MAX_CERT_WORK{return None;}
+        let mut index=vec![0usize;shape.len()];
+        for (flat,&expected) in coefficients.iter().enumerate(){
+            let mut k=flat;
+            for a in (0..shape.len()).rev(){index[a]=k%shape[a];k/=shape[a];}
+            if candidate.entry(&index)?!=expected{return None;}
+        }
+        Some(candidate)
+    }
+
+    pub fn shape(&self)->&[usize]{&self.shape}
+    /// Includes the leading and trailing unit bonds.
+    pub fn ranks(&self)->Vec<usize>{
+        std::iter::once(1).chain(self.cores.iter().map(|c|c.right)).collect()
+    }
+    pub fn coefficient_count(&self)->usize{
+        self.cores.iter().map(|c|c.values.len()).sum()
+    }
+
+    /// Reconstruct one tensor coefficient with checked integer arithmetic.
+    pub fn entry(&self,index:&[usize])->Option<i128>{
+        if index.len()!=self.shape.len()||
+            index.iter().zip(&self.shape).any(|(&i,&d)|i>=d){return None;}
+        let mut state=[0i128;MAX_DIM];state[0]=1;
+        for (core,&i) in self.cores.iter().zip(index){
+            let mut next=[0i128;MAX_DIM];
+            for l in 0..core.left{for r in 0..core.right{
+                next[r]=next[r].checked_add(state[l].checked_mul(core.at(l,i,r))?)?;
+            }}
+            state=next;
+        }
+        Some(state[0])
+    }
+
+    /// Contract the train against one vector of local sufficient statistics
+    /// per axis. This computes sum C[i,j,...]*a[i]*b[j]*... without
+    /// reconstructing the dense tensor or enumerating joined row tuples.
+    /// Overflow returns None; callers must retain an exact fallback.
+    pub fn contract(&self,observations:&[&[i128]])->Option<i128>{
+        if observations.len()!=self.shape.len()||
+            observations.iter().zip(&self.shape).any(|(v,&d)|v.len()!=d){return None;}
+        let mut state=[0i128;MAX_DIM];state[0]=1;
+        for (core,obs) in self.cores.iter().zip(observations){
+            let mut next=[0i128;MAX_DIM];
+            for l in 0..core.left{for r in 0..core.right{
+                let mut local=0i128;
+                for (i,&v) in obs.iter().enumerate(){
+                    local=local.checked_add(core.at(l,i,r).checked_mul(v)?)?;
+                }
+                next[r]=next[r].checked_add(state[l].checked_mul(local)?)?;
+            }}
+            state=next;
+        }
+        Some(state[0])
+    }
+}
+
+#[cfg(test)]
+mod tensor_tests{
+    use super::*;
+    #[test]
+    fn exact_three_axis_rank_two(){
+        let a=[1i128,2,3,4];let b=[2i128,-1,0,3];let c=[1i128,0,2,1];
+        let x=[0i128,1,1,2];let y=[1i128,2,-1,0];let z=[2i128,1,0,3];
+        let mut dense=Vec::new();
+        for i in 0..4{for j in 0..4{for k in 0..4{
+            dense.push(a[i]*b[j]*c[k]+x[i]*y[j]*z[k]);
+        }}}
+        let train=TensorTrain::try_compress(&[4,4,4],&dense).unwrap();
+        assert_eq!(train.ranks(),vec![1,2,2,1]);
+        assert_eq!(train.coefficient_count(),32);
+        let p=[2i128,0,-1,3];let q=[1i128,2,0,-1];let r=[0i128,1,3,2];
+        let mut expected=0i128;
+        for i in 0..4{for j in 0..4{for k in 0..4{
+            let value=dense[(i*4+j)*4+k];
+            assert_eq!(train.entry(&[i,j,k]),Some(value));
+            expected+=value*p[i]*q[j]*r[k];
+        }}}
+        assert_eq!(train.contract(&[&p,&q,&r]),Some(expected));
+        assert_eq!(train.entry(&[4,0,0]),None);
+        assert_eq!(train.contract(&[&p,&q]),None);
+    }
+    #[test]
+    fn rank_one_four_axes_and_zero(){
+        let dense:Vec<i128>=(0..16).map(|n|
+            (1+(n&1) as i128)*(2-((n>>1)&1) as i128)*
+            (3+((n>>2)&1) as i128)*(1-2*((n>>3)&1) as i128)).collect();
+        let train=TensorTrain::try_compress(&[2,2,2,2],&dense).unwrap();
+        assert_eq!(train.ranks(),vec![1,1,1,1,1]);
+        assert_eq!(train.coefficient_count(),8);
+        let p=[1i128,1];
+        assert_eq!(train.contract(&[&p,&p,&p,&p]),Some(dense.iter().sum()));
+        let zero=TensorTrain::try_compress(&[3,3,3],&[0;27]).unwrap();
+        assert_eq!(zero.entry(&[2,2,2]),Some(0));
+        assert_eq!(zero.contract(&[&[1,2,3],&[4,5,6],&[7,8,9]]),Some(0));
+    }
+    #[test]
+    fn decline_invalid_nonprofitable_or_unrepresentable(){
+        assert!(TensorTrain::try_compress(&[2,2],&[1,0,0,1]).is_none());
+        assert!(TensorTrain::try_compress(&[2,2,2],&[1;7]).is_none());
+        assert!(TensorTrain::try_compress(&[0,2],&[]).is_none());
+        assert!(TensorTrain::try_compress(&[2,8,8],&[1;128]).is_none());
+        let t=TensorTrain::try_compress(&[3,3,3],&[1;27]).unwrap();
+        let big=[i128::MAX;3];
+        assert_eq!(t.contract(&[&big,&[1;3],&[1;3]]),None);
+    }
+}
