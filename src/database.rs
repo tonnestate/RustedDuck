@@ -14,6 +14,7 @@ mod journal;
 mod mutation;
 mod foreign;
 mod conflict;
+mod returning;
 mod scalar;
 mod wide_select;
 mod relational;
@@ -900,6 +901,12 @@ impl Database{
         Ok(ResultSet::Affected(0))
     }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
+        match statement{
+            Statement::Returning(stmt,items)=>self.execute_with_returning(*stmt,Some(items)),
+            stmt=>self.execute_with_returning(stmt,None),
+        }
+    }
+    fn execute_with_returning(&mut self,statement:Statement,returning:Option<Vec<sql::ReturnItem>>)->Result<ResultSet,DatabaseError>{
         // Only FK-sensitive mutations need a statement-local savepoint.
         // Clone metadata and shared immutable codecs, not row payloads.
         // WAL admission/replay uses this very same entry point.
@@ -913,8 +920,8 @@ impl Database{
                 not_null:entry.not_null.clone(),checks:entry.checks.clone(),keys:entry.keys.clone(),
                 foreign:entry.foreign.clone(),table:entry.table.query_view(cache_limit())?,
             };
-            let result=self.execute_statement_inner(statement).and_then(|result|{
-                if matches!(&result,ResultSet::Affected(0)){return Ok(result);}
+            let result=self.execute_statement_inner(statement,returning).and_then(|result|{
+                if matches!(&result,ResultSet::Affected(0))||matches!(&result,ResultSet::Rows{rows,..} if rows.is_empty()){return Ok(result);}
                 foreign::validate_impact(&self.catalog,&name,
                     if append_only{old_blocks}else{0},&outgoing,&incoming)?;
                 Ok(result)
@@ -922,10 +929,11 @@ impl Database{
             if result.is_err(){self.catalog.insert(name,backup);}
             return result;
         }
-        self.execute_statement_inner(statement)
+        self.execute_statement_inner(statement,returning)
     }
-    fn execute_statement_inner(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
+    fn execute_statement_inner(&mut self,statement:Statement,returning:Option<Vec<sql::ReturnItem>>)->Result<ResultSet,DatabaseError>{
         match statement {
+            Statement::Returning(..)=>Err(error("nested RETURNING")),
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
             Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
             Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
@@ -964,10 +972,11 @@ impl Database{
             }
             Statement::InsertSelect(name,columns,by_name,source,conflict)=>{
                 let stmt=self.prepare_insert_select(name,columns,by_name,source,conflict)?;
-                self.execute_statement(stmt)
+                self.execute_with_returning(stmt,returning)
             }
             Statement::Insert(name,columns,rows,conflict)=>{
                 let entry=self.catalog.get_mut(&name).ok_or_else(||error("unknown table"))?;
+                let mut output=returning::Output::bind(entry,&name,returning,self.limits.max_result_rows)?;
                 let arbiters=conflict::targets(entry,&conflict)?;
                 let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
                 if (!conflict.handles_conflict()&&count>self.limits.max_table_rows)||rows.len()>self.limits.max_table_rows{
@@ -977,7 +986,7 @@ impl Database{
                 // order, independently of physical storage coordinates.
                 let targets=bind_insert_targets(entry,columns.as_deref())?;
                 if rows.iter().any(|r|r.len()!=targets.len()){return Err(error("INSERT column count mismatch"));}
-                if rows.is_empty()&&!conflict.updates(){return Ok(ResultSet::Affected(0));}
+                if rows.is_empty()&&!conflict.updates(){return Ok(output.finish(0));}
                 let required=required_lanes(&entry.types,&entry.not_null);
                 let target_lanes:Vec<_>=targets.iter().map(|&c|(wide::start(&entry.types,c),entry.types[c])).collect();
                 // Convert the full input before any catalog mutation.
@@ -999,7 +1008,7 @@ impl Database{
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
                 if conflict.updates(){
-                    return conflict::upsert(entry,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows);
+                    return conflict::upsert(entry,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows,output);
                 }
                 // Bind text predicates after staging dictionary additions.
                 let checks=compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;
@@ -1017,7 +1026,11 @@ impl Database{
                 }
                 let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
                 if count>self.limits.max_table_rows{return Err(error("table row limit"));}
-                if rows.is_empty(){return Ok(ResultSet::Affected(0));}
+                if rows.is_empty(){return Ok(output.finish(0));}
+                if output.active(){
+                    output.reserve_rows(rows.len())?;
+                    for row in &rows{output.push(&dictionary,|i|row[i])?;}
+                }
                 // Stage complete native blocks before changing the catalog.
                 let mut blocks=Vec::new();
                 for chunk in rows.chunks(BLOCK_ROWS){
@@ -1036,10 +1049,10 @@ impl Database{
                     validate_keys(&entry.table,&blocks,&entry.types,&entry.keys,Some(&dirty))?;
                 }
                 entry.table.blocks.extend(blocks);entry.rows=count;entry.dictionary=dictionary;
-                Ok(ResultSet::Affected(rows.len()))
+                Ok(output.finish(rows.len()))
             }
-            Statement::Update(name,assignments,filter)=>self.mutate(&name,Some(assignments),filter.as_ref()),
-            Statement::Delete(name,filter)=>self.mutate(&name,None,filter.as_ref()),
+            Statement::Update(name,assignments,filter)=>self.mutate(&name,Some(assignments),filter.as_ref(),returning),
+            Statement::Delete(name,filter)=>self.mutate(&name,None,filter.as_ref(),returning),
             Statement::Select(s)=>self.select(s),
         }
     }
