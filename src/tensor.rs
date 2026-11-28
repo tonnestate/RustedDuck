@@ -6,6 +6,13 @@ const MAX_WORK:usize=131_072;
 type Matrix=Vec<Vec<i128>>;
 
 pub(crate) fn factor(matrix:&[Vec<i128>])->Option<(Matrix,Matrix)>{
+    factor_costed(matrix).map(|(u,v,_)|(u,v))
+}
+
+// Return a structural arithmetic-work estimate for adaptive callers.
+// Count elimination updates, pivot scans, reconstruction and matrix
+// traversal. This is not a wall-clock cost or a bit-complexity bound.
+pub(crate) fn factor_costed(matrix:&[Vec<i128>])->Option<(Matrix,Matrix,usize)>{
     let m=matrix.len();let n=matrix.first()?.len();
     if m==0||n==0||m>MAX_DIM||n>MAX_DIM||matrix.iter().any(|r|r.len()!=n){return None;}
     let mut v=matrix.to_vec();
@@ -47,7 +54,9 @@ pub(crate) fn factor(matrix:&[Vec<i128>])->Option<(Matrix,Matrix)>{
         for k in 0..rank{sum=sum.checked_add(u[i][k].checked_mul(v[k][j])?)?;}
         if sum!=matrix[i][j]{return None;}
     }}
-    Some((u,v))
+    let estimate=work.checked_add(m.checked_mul(n)?.checked_mul(rank+2)?)?
+        .checked_add(m.checked_mul(m)?)?;
+    Some((u,v,estimate))
 }
 
 #[cfg(test)]
