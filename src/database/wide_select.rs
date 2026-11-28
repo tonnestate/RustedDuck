@@ -12,6 +12,10 @@ pub(super) fn read_value_at(block:&PredicateBlock,t:LogicalType,dictionary:&Dict
     if t==LogicalType::Varchar{return Value::Text(dictionary.get(h).expect("validated dictionary ID").clone());}
     if t==LogicalType::Boolean{return Value::Boolean(h!=0);}
     if t.is_float(){return Value::Float(crate::numeric::logical_key(t,h));}
+    if let LogicalType::Decimal(ty)=t{
+        let low=if t.is_wide(){block.column(lane+1).and_then(|c|c.get(row))}else{None};
+        return Value::Decimal(crate::numeric::decimal_read(ty,h,low).expect("validated decimal coefficient"));
+    }
     let value=if t.is_wide(){
         block.column(lane+1).and_then(|c|c.get(row)).and_then(|l|wide::combine(t,h,l))
     }else{Some(wide::Integer::Signed(t.decode(h)))};
@@ -49,6 +53,13 @@ fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalT
         *n=n.checked_add(1).ok_or(QueryError::Overflow)?;return Ok(());
     }
     if op.kind==Agg::Sum{
+        if let Value::Decimal(d)=&value{
+            let ty=crate::numeric::DecimalType::new(38,d.ty().scale()).expect("valid scale");
+            let prior=match dst{Value::Null=>0,Value::Decimal(v)=>v.coefficient(),_=>return Err(QueryError::InvalidBindings)};
+            let sum=prior.checked_add(d.coefficient()).ok_or(QueryError::Overflow)?;
+            *dst=Value::Decimal(crate::numeric::Decimal::from_scaled(ty,sum).map_err(|_|QueryError::Overflow)?);
+            return Ok(());
+        }
         if let Some(v)=value.as_float(){
             let prior=if *dst==Value::Null{0.0}else{dst.as_float().ok_or(QueryError::InvalidBindings)?};
             *dst=Value::float(prior+v);return Ok(());
