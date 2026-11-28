@@ -2,6 +2,7 @@
 //! A profile is a join key, local group coordinates, multiplicity and
 //! sufficient aggregate statistics. No joined row pairs are generated.
 use super::*;
+use super::mean::Mean;
 use crate::optimizer::KeyRecodes;
 use crate::predicate::{FilterProgram,Truth};
 use crate::sql::{JoinType,Scalar};
@@ -17,7 +18,7 @@ type GroupKey=Vec<Option<i64>>;
 struct LocalOp{output:Option<usize>,kind:Agg,column:usize}
 #[derive(Clone,Copy)]
 enum Output{Group(usize),Agg(usize)}
-struct Profile{n:u128,groups:Vec<Value>,stats:Vec<Value>,moments:Vec<MomentState>}
+struct Profile{n:u128,groups:Vec<Value>,stats:Vec<Value>,moments:Vec<MomentState>,means:Vec<Option<Mean>>}
 type Bucket=BTreeMap<GroupKey,Profile>;
 type Profiles=BTreeMap<JoinKey,Bucket>;
 struct Side{
@@ -118,13 +119,14 @@ impl BlockStats{
             let ty=types[op.column];let c=wide::start(types,op.column);
             let aggregate=match op.kind{
                 Agg::Count=>Aggregate::Count(c),
+                Agg::Avg if !ty.is_wide()&&!ty.is_float()=>Aggregate::Sum(c),
                 Agg::Sum if !ty.is_wide()&&ty!=LogicalType::Varchar=>Aggregate::Sum(c),
                 Agg::Min if !ty.is_wide()&&ty!=LogicalType::Varchar=>Aggregate::Min(c),
                 Agg::Max if !ty.is_wide()&&ty!=LogicalType::Varchar=>Aggregate::Max(c),
                 _=>{slow.push((slot,op));continue;}
             };
             let index=native.len();native.push(aggregate);
-            let count=if op.kind==Agg::Sum&&ty==LogicalType::UBigInt{
+            let count=if op.kind==Agg::Avg||(op.kind==Agg::Sum&&ty==LogicalType::UBigInt){
                 let count=native.len();native.push(Aggregate::Count(c));Some(count)
             }else{None};
             fast.push(BlockOp{slot,kind:op.kind,ty,index,count});
@@ -140,6 +142,18 @@ impl BlockStats{
         if !self.fast.is_empty(){
             let values=self.plan.selected_block(block,selection)?;
             for op in &self.fast{
+                if op.kind==Agg::Avg{
+                    let AggregateValue::Integer(mut sum)=values[op.index]else{return Err(QueryError::InvalidBindings);};
+                    let AggregateValue::Count(n)=values[op.count.expect("AVG count")]else{return Err(QueryError::InvalidBindings);};
+                    if op.ty==LogicalType::UBigInt{
+                        if let Some(v)=sum{
+                            let bias=i128::try_from(n).ok().and_then(|n|n.checked_mul(crate::types::UNSIGNED_BIAS)).ok_or(QueryError::Overflow)?;
+                            sum=Some(v.checked_add(bias).ok_or(QueryError::Overflow)?);
+                        }
+                    }
+                    state.means[op.slot].as_mut().ok_or(QueryError::InvalidBindings)?.add_summary(sum,n)?;
+                    continue;
+                }
                 let value=match values[op.index]{
                     AggregateValue::Count(n)=>Value::Count(n),
                     AggregateValue::Integer(None)=>Value::Null,
@@ -165,7 +179,10 @@ impl BlockStats{
             let once=uniform(block,&self.slow_lanes);
             for row in selection.rows(){
                 for &(slot,op) in &self.slow{
-                    add_local(&mut state.stats[slot],op,read(block,types,dict,op.column,row),if once{n}else{1})?;
+                    let v=read(block,types,dict,op.column,row);
+                    let weight=if once{n}else{1};
+                    if let Some(m)=state.means.get_mut(slot).and_then(Option::as_mut){m.add_weighted(&v,weight)?;}
+                    else{add_local(&mut state.stats[slot],op,v,weight)?;}
                 }
                 if once{break;}
             }
@@ -219,7 +236,10 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
                 symbolic::validate_slots(moments,size)?;
                 bucket.insert(g.clone(),Profile{n:0,groups:groups.iter().map(|&c|read(block,types,dict,c,row)).collect(),
                     stats:ops.iter().map(|op|initial(op.kind)).collect(),
-                    moments:moments.iter().map(MomentSpec::initial).collect()});
+                    moments:moments.iter().map(MomentSpec::initial).collect(),
+                    means:if ops.iter().any(|op|op.kind==Agg::Avg){
+                        ops.iter().map(|op|if op.kind==Agg::Avg{Mean::new(types[op.column]).map(Some)}else{Ok(None)}).collect::<Result<Vec<_>,_>>()?
+                    }else{Vec::new()}});
             }
             let state=bucket.get_mut(&g).expect("profile");
             if once{
@@ -230,8 +250,10 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
             // Distinct grouping keys within the block still take the
             // exact per-row profile path.
             state.n=checked_add(state.n,1)?;
-            for (&op,dst) in ops.iter().zip(&mut state.stats){
-                add_local(dst,op,read(block,types,dict,op.column,row),1)?;
+            for (slot,(&op,dst)) in ops.iter().zip(&mut state.stats).enumerate(){
+                let v=read(block,types,dict,op.column,row);
+                if let Some(m)=state.means.get_mut(slot).and_then(Option::as_mut){m.add(&v)?;}
+                else{add_local(dst,op,v,1)?;}
             }
             for (spec,m) in moments.iter().zip(&mut state.moments){spec.add(m,block,row,1,&mut moment_scratch)?;}
         }
@@ -336,12 +358,13 @@ impl CrossOp{
     }
 }
 
-struct ResultGroup{keys:Vec<Value>,stats:Vec<Value>}
+struct ResultGroup{keys:Vec<Value>,stats:Vec<Value>,means:Vec<Option<Mean>>}
 struct Contraction<'a>{
     groups:[&'a [usize];2],
     group_lanes:[usize;2],
     ops:[&'a [LocalOp];2],
     kinds:&'a [Agg],
+    mean_types:&'a [Option<LogicalType>],
     count_star:&'a [usize],
     cross:&'a [CrossOp],
     symbolic:&'a [SymbolicOp],
@@ -367,7 +390,7 @@ impl Contraction<'_>{
                 if let Some((_,p))=p{keys.extend(p.groups.iter().cloned());}
                 else{keys.extend(std::iter::repeat(Value::Null).take(self.groups[i].len()));}
             }
-            self.result.insert(key.clone(),ResultGroup{keys,stats:self.kinds.iter().copied().map(initial).collect()});
+            self.result.insert(key.clone(),ResultGroup{keys,stats:self.kinds.iter().copied().map(initial).collect(),means:self.mean_types.iter().map(|t|t.map(Mean::new).transpose()).collect::<Result<Vec<_>,_>>()?});
         }
         let dst=self.result.get_mut(&key).expect("group");
         // Missing side represents one NULL-extended tuple, not zero
@@ -377,8 +400,13 @@ impl Contraction<'_>{
         for &i in self.count_star{add_count(&mut dst.stats[i],total)?;}
         for side in 0..2{
             if let Some((_,p))=sides[side]{
-                for (op,v) in self.ops[side].iter().zip(&p.stats){
-                    if let Some(i)=op.output{weighted(&mut dst.stats[i],op.kind,v,n[1-side])?;}
+                for (slot,(op,v)) in self.ops[side].iter().zip(&p.stats).enumerate(){
+                    if let Some(i)=op.output{
+                        if op.kind==Agg::Avg{
+                            let m=p.means.get(slot).and_then(|m|*m).ok_or(QueryError::InvalidBindings)?;
+                            dst.means[i].as_mut().ok_or(QueryError::InvalidBindings)?.merge_weighted(m,n[1-side])?;
+                        }else{weighted(&mut dst.stats[i],op.kind,v,n[1-side])?;}
+                    }
                 }
             }
         }
@@ -419,7 +447,7 @@ impl Database{
                 .map(|i|i+if c.relation==1{groups[0].len()}else{0})
                 .ok_or_else(||error("column must appear in GROUP BY"))
         };
-        let mut ops=[Vec::new(),Vec::new()];let mut kinds=Vec::new();
+        let mut ops=[Vec::new(),Vec::new()];let mut kinds=Vec::new();let mut mean_types=Vec::new();
         let mut count_star=Vec::new();let mut cross=Vec::new();
         let mut symbolic=Vec::new();let mut moments=[Vec::new(),Vec::new()];let mut output=Vec::new();let mut headings=Vec::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
@@ -429,7 +457,13 @@ impl Database{
                     headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
                 }
                 Item::Aggregate(a,n)=>{
-                    if *a==Agg::Avg{return Err(error("factorized AVG joins not yet supported"));}
+                    let mean_type=if *a==Agg::Avg{
+                        let c=bind(n.as_ref().ok_or_else(||error("AVG requires column"))?)?;
+                        let ty=domains[c.relation][c.column];
+                        if !Mean::supports(ty){return Err(error("unsupported AVG domain"));}
+                        Some(ty)
+                    }else{None};
+                    mean_types.push(mean_type);
                     let index=kinds.len();kinds.push(*a);output.push(Output::Agg(index));
                     let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{name}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
@@ -453,7 +487,7 @@ impl Database{
                     }else{
                         symbolic.push(SymbolicOp::bind(index,*a,e,domains,bind,&mut ops,&mut moments)?);
                     }
-                    kinds.push(*a);output.push(Output::Agg(index));
+                    kinds.push(*a);mean_types.push(None);output.push(Output::Agg(index));
                     let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{name}({})",e.label())));
                 }
@@ -476,10 +510,10 @@ impl Database{
         let b=collect(&mut right,&domains[1],&dictionaries[1],filters[1].as_ref(),&keys[1],&groups[1],&ops[1],&moments[1],preserve_left,limit)?;
         let group_lanes=[0,1].map(|i|groups[i].iter().map(|&c|if domains[i][c].is_wide(){2}else{1}).sum());
         let mut contraction=Contraction{groups:[&groups[0],&groups[1]],group_lanes,ops:[&ops[0],&ops[1]],
-            kinds:&kinds,count_star:&count_star,cross:&cross,symbolic:&symbolic,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
+            kinds:&kinds,mean_types:&mean_types,count_star:&count_star,cross:&cross,symbolic:&symbolic,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
         if groups.iter().all(Vec::is_empty){
             if self.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
-            contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect()});
+            contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect(),means:mean_types.iter().map(|t|t.map(Mean::new).transpose()).collect::<Result<Vec<_>,_>>()?});
         }
         for (k,ga) in &a.profiles{
             let matched=b.contains(k);
@@ -503,9 +537,12 @@ impl Database{
                 if !a.contains(k){for r in gb{contraction.emit(None,Some(r))?;}}
             }
         }
-        let rows=contraction.result.into_values().map(|g|output.iter().map(|o|match o{
-            Output::Group(i)=>g.keys[*i].clone(),Output::Agg(i)=>g.stats[*i].clone(),
-        }).collect()).collect();
+        let rows=contraction.result.into_values().map(|mut g|{
+            for (v,m) in g.stats.iter_mut().zip(g.means){if let Some(m)=m{*v=m.finish()?;}}
+            Ok(output.iter().map(|o|match o{
+                Output::Group(i)=>g.keys[*i].clone(),Output::Agg(i)=>g.stats[*i].clone(),
+            }).collect())
+        }).collect::<Result<Vec<_>,QueryError>>()?;
         finish_rows(rows,headings,&order,s.offset,s.limit,self.limits.max_result_rows)
     }
 }
