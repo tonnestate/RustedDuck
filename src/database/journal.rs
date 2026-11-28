@@ -938,6 +938,50 @@ mod tests {
         }
     }
     #[test]
+    fn regex_transforms_follow_dictionary_ids_and_capture_syntax(){
+        use std::sync::Arc;
+        fn text(s:&str)->Value{Value::Text(Arc::from(s))}
+        fn list(values:&[Option<&str>])->Value{
+            Value::TextList(values.iter().map(|s|s.map(Arc::from)).collect::<Vec<Option<Arc<str>>>>().into())
+        }
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (i BIGINT,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'abc-123-456'),(2,'abc-123-456'),(3,'none'),(4,NULL)").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        for (sql,expected) in [
+            (r"SELECT regexp_extract(s,'([a-z]+)-([0-9]+)',2) FROM t ORDER BY i",
+                vec![text("123"),text("123"),text(""),Value::Null]),
+            (r"SELECT regexp_replace(s,'([0-9]+)','[\1]') FROM t ORDER BY i",
+                vec![text("abc-[123]-456"),text("abc-[123]-456"),text("none"),Value::Null]),
+            (r"SELECT regexp_replace(s,'[0-9]+','$x','g') FROM t ORDER BY i",
+                vec![text("abc-$x-$x"),text("abc-$x-$x"),text("none"),Value::Null]),
+            (r"SELECT regexp_extract_all(s,'([0-9]+)',1) FROM t ORDER BY i",
+                vec![list(&[Some("123"),Some("456")]),list(&[Some("123"),Some("456")]),list(&[]),Value::Null]),
+            (r"SELECT regexp_split_to_array(s,'-') FROM t ORDER BY i",
+                vec![list(&[Some("abc"),Some("123"),Some("456")]),list(&[Some("abc"),Some("123"),Some("456")]),list(&[Some("none")]),Value::Null]),
+            (r"SELECT regexp_replace(s,'-',NULL) FROM t ORDER BY i",
+                vec![Value::Null;4]),
+        ]{
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,expected.into_iter().map(|v|vec![v]).collect::<Vec<_>>(),"{sql}"),
+                _=>panic!("expected rows"),
+            }
+        }
+        assert!(db.execute(r"SELECT regexp_replace(s,'x','\9') FROM t").is_err());
+        assert!(db.execute("SELECT regexp_split_to_array(s,'') FROM t").is_err());
+        assert!(db.execute("SELECT regexp_extract(s,'(','i') FROM t").is_err());
+        // Identical transforms share the same per-ID result allocation.
+        match db.execute("SELECT regexp_extract(s,'[a-z]+'),regexp_extract(s,'[a-z]+') FROM t LIMIT 2").unwrap(){
+            ResultSet::Rows{rows,..}=>{
+                let (Value::Text(a),Value::Text(b),Value::Text(c))=(&rows[0][0],&rows[0][1],&rows[1][0])else{panic!("expected text");};
+                assert!(Arc::ptr_eq(a,b)&&Arc::ptr_eq(a,c));
+            }
+            _=>panic!("expected rows"),
+        }
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

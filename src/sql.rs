@@ -36,7 +36,16 @@ impl Scalar {
 }
 pub(crate) enum Input{Number(Integer),Text(String)}
 pub(crate) struct RegexSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub full:bool}
-pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec), Aggregate(Agg,Option<Name>),
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) enum TextOp{Extract(usize),ExtractAll(usize),Replace(Option<String>),Split}
+pub(crate) struct TextSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub op:TextOp}
+impl TextSpec{
+    pub(crate) fn label(&self)->&'static str{match &self.op{
+        TextOp::Extract(_)=>"regexp_extract",TextOp::ExtractAll(_)=>"regexp_extract_all",
+        TextOp::Replace(_)=>"regexp_replace",TextOp::Split=>"regexp_split_to_array",
+    }}
+}
+pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSpec), Aggregate(Agg,Option<Name>),
     Expression(Scalar),AggregateExpression(Agg,Scalar) }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max}
@@ -155,6 +164,41 @@ impl Parser {
         let options=if self.take(Token::Comma){self.text_literal()?}else{String::new()};
         self.expect(Token::R)?;Ok(Some(RegexSpec{column,pattern,options,full}))
     }
+    fn text_transform(&mut self)->Result<Option<TextSpec>,String>{
+        let kind=if self.eat("regexp_extract"){0}
+            else if self.eat("regexp_extract_all"){1}
+            else if self.eat("regexp_replace"){2}
+            else if self.eat("regexp_split_to_array")||self.eat("string_split_regex"){3}
+            else{return Ok(None);};
+        self.expect(Token::L)?;let column=self.name()?;self.expect(Token::Comma)?;
+        let pattern=if self.eat("null"){None}else{Some(self.text_literal()?)};
+        let mut options=String::new();
+        let op=match kind{
+            0|1=>{
+                let mut group=0;
+                if self.take(Token::Comma){
+                    if matches!(self.peek(),Some(Token::Text(_))){options=self.text_literal()?;}
+                    else{
+                        group=self.nonnegative()?;
+                        if group>9{return Err("capture group must be 0 through 9".into());}
+                        if self.take(Token::Comma){options=self.text_literal()?;}
+                    }
+                }
+                if kind==0{TextOp::Extract(group)}else{TextOp::ExtractAll(group)}
+            }
+            2=>{
+                self.expect(Token::Comma)?;
+                let replacement=if self.eat("null"){None}else{Some(self.text_literal()?)};
+                if self.take(Token::Comma){options=self.text_literal()?;}
+                TextOp::Replace(replacement)
+            }
+            _=>{
+                if self.take(Token::Comma){options=self.text_literal()?;}
+                TextOp::Split
+            }
+        };
+        self.expect(Token::R)?;Ok(Some(TextSpec{column,pattern,options,op}))
+    }
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
         LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))
@@ -245,6 +289,7 @@ impl Parser {
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
         if let Some(spec)=self.regex_function()?{return Ok(Item::Regex(spec));}
+        if let Some(spec)=self.text_transform()?{return Ok(Item::TextTransform(spec));}
         if matches!(self.peek(),Some(Token::Word(w)) if w!="cast" && w!="try_cast" && w!="not") &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;

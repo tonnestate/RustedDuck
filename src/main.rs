@@ -39,6 +39,7 @@ fn main()->io::Result<()>{
                 for row in rows{
                     let cells:Vec<String>=row.into_iter().map(|v|match v{
                         Value::Null=>"NULL".into(),Value::Integer(n)=>n.to_string(),Value::Count(n)|Value::Unsigned(n)=>n.to_string(),Value::Boolean(b)=>b.to_string(),Value::Text(s)=>s.to_string(),
+                        Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|format!("{:?}",s))).collect::<Vec<_>>().join(", ")),
                     }).collect();
                     writeln!(stdout,"{}",cells.join("\t"))?;
                 }

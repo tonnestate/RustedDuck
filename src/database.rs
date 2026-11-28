@@ -24,7 +24,7 @@ impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Text(std::sync::Arc<str>)}
+pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
 impl From<Option<i64>> for Value{
     fn from(v:Option<i64>)->Self{v.map_or(Self::Null,|x|Self::Integer(x as i128))}
 }
@@ -58,6 +58,17 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
                 (Value::Count(a)|Value::Unsigned(a),Value::Count(b)|Value::Unsigned(b))=>a.cmp(b),
                 (Value::Boolean(a),Value::Boolean(b))=>a.cmp(b),
                 (Value::Text(a),Value::Text(b))=>a.cmp(b),
+                (Value::TextList(a),Value::TextList(b))=>{
+                    let mut cmp=Ordering::Equal;
+                    for (a,b) in a.iter().zip(b.iter()){
+                        cmp=match(a,b){
+                            (None,None)=>Ordering::Equal,(None,Some(_))=>Ordering::Greater,
+                            (Some(_),None)=>Ordering::Less,(Some(a),Some(b))=>a.cmp(b),
+                        };
+                        if cmp!=Ordering::Equal{break;}
+                    }
+                    if cmp==Ordering::Equal{a.len().cmp(&b.len())}else{cmp}
+                },
                 (Value::Integer(a),Value::Count(b)|Value::Unsigned(b))=>if *a<0{Ordering::Less}else{(*a as u128).cmp(b)},
                 (Value::Count(a)|Value::Unsigned(a),Value::Integer(b))=>if *b<0{Ordering::Greater}else{a.cmp(&(*b as u128))},
                 _=>unreachable!("non-null values"),
@@ -399,7 +410,7 @@ impl Database{
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let types=self.catalog[&s.relations[0].table].types.clone();
-        if types.iter().any(|t|t.is_wide()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_))){
+        if types.iter().any(|t|t.is_wide()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
@@ -425,7 +436,7 @@ impl Database{
                         output.push((true,slot));
                     }else{projection.push(c);}
                 }
-                Item::Regex(_)|Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
+                Item::Regex(_)|Item::TextTransform(_)|Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|c|c.column)).transpose()?;
                     output_types.push(if matches!(a,Agg::Min|Agg::Max){c.map_or(LogicalType::BigInt,|c|types[c])}else{LogicalType::BigInt});

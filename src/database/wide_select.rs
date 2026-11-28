@@ -14,7 +14,7 @@ fn read_value(block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,
         Some(wide::Integer::Unsigned(v))=>Value::Unsigned(v),
     }
 }
-enum Projection{Column(usize),Regex(usize,Option<std::sync::Arc<[i64]>>)}
+enum Projection{Column(usize),Regex(usize,Option<std::sync::Arc<[i64]>>),Transform(usize,std::sync::Arc<[Value]>)}
 impl Projection{
     fn read(&self,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Value{
         match self{
@@ -22,6 +22,8 @@ impl Projection{
             Self::Regex(c,Some(ids))=>block.column(wide::start(types,*c)).and_then(|c|c.get(row))
                 .map_or(Value::Null,|id|Value::Boolean(ids.binary_search(&id).is_ok())),
             Self::Regex(_,None)=>Value::Null,
+            Self::Transform(c,values)=>block.column(wide::start(types,*c)).and_then(|c|c.get(row))
+                .map_or(Value::Null,|id|values[id as usize].clone()),
         }
     }
 }
@@ -55,6 +57,8 @@ impl Database{
         let aggregated=!group.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)));
         let mut headings=Vec::new();let mut projection=Vec::new();
         let mut operations=Vec::new();let mut output=Vec::new();
+        let mut transform_budget=crate::text::TransformBudget::new();
+        let mut transforms=BTreeMap::<(Option<String>,String,crate::sql::TextOp),std::sync::Arc<[Value]>>::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
             match item{
                 Item::Star=>{
@@ -75,6 +79,18 @@ impl Database{
                     let ids=dictionary.regex_ids(spec).map_err(DatabaseError::Sql)?;
                     projection.push(Projection::Regex(c,ids));
                     headings.push(alias.clone().unwrap_or_else(||if spec.full{"regexp_full_match".into()}else{"regexp_matches".into()}));
+                }
+                Item::TextTransform(spec)=>{
+                    if aggregated{return Err(error("regex transform aggregate projection not yet supported"));}
+                    let c=bind(&spec.column)?.column;
+                    if types[c]!=LogicalType::Varchar{return Err(error("regex requires VARCHAR"));}
+                    let key=(spec.pattern.clone(),spec.options.clone(),spec.op.clone());
+                    let values=if let Some(values)=transforms.get(&key){values.clone()}else{
+                        let values=dictionary.transform(spec,&mut transform_budget).map_err(DatabaseError::Sql)?;
+                        transforms.insert(key,values.clone());values
+                    };
+                    projection.push(Projection::Transform(c,values));
+                    headings.push(alias.clone().unwrap_or_else(||spec.label().into()));
                 }
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|r|r.column)).transpose()?;
