@@ -1072,6 +1072,47 @@ mod tests {
         }
     }
     #[test]
+    fn projected_join_uses_native_payloads_and_cross_dictionary_keys(){
+        use std::sync::Arc;
+        fn text(s:&str)->Value{Value::Text(Arc::from(s))}
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE a (k VARCHAR,n BIGINT,v HUGEINT)").unwrap();
+        db.execute("CREATE TABLE b (k VARCHAR,n BIGINT,b BOOLEAN)").unwrap();
+        db.execute("INSERT INTO a VALUES ('red',1,170141183460469231731687303715884105727),('blue',2,-1),('red',1,NULL),(NULL,1,7)").unwrap();
+        db.execute("INSERT INTO b VALUES ('blue',2,FALSE),('red',1,TRUE),('red',1,NULL),('red',2,TRUE),(NULL,1,TRUE)").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let cases=[
+            ("SELECT a.k AS name,b.b,a.v FROM a JOIN b ON a.k=b.k AND a.n=b.n WHERE a.k LIKE 'r%' ORDER BY a.v DESC,b.b DESC",
+                vec![vec![text("red"),Value::Boolean(true),Value::Integer(i128::MAX)],vec![text("red"),Value::Null,Value::Integer(i128::MAX)],
+                     vec![text("red"),Value::Boolean(true),Value::Null],vec![text("red"),Value::Null,Value::Null]]),
+            ("SELECT b.k,a.v FROM a JOIN b ON b.k=a.k AND b.n=a.n ORDER BY a.n DESC LIMIT 1",
+                vec![vec![text("blue"),Value::Integer(-1)]]),
+            ("SELECT a.k,b.k FROM a JOIN b ON a.k=b.k WHERE b.n=2 ORDER BY a.k LIMIT 1",
+                vec![vec![text("blue"),text("blue")]]),
+            ("SELECT a.n,a.n AS again FROM a JOIN b ON a.k=b.k ORDER BY a.n LIMIT 1",
+                vec![vec![Value::Integer(1),Value::Integer(1)]]),
+        ];
+        for (sql,expected) in cases{
+            match db.execute(sql).unwrap(){ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),_=>panic!("expected rows")}
+        }
+        match db.execute("SELECT * FROM a JOIN b ON a.k=b.k AND a.n=b.n LIMIT 1 OFFSET 1").unwrap(){
+            ResultSet::Rows{columns,rows}=>{
+                assert_eq!(columns,vec!["k","n","v","k","n","b"]);assert_eq!(rows.len(),1);
+                assert_eq!(rows[0].len(),6);
+            }
+            _=>panic!("expected rows"),
+        }
+        match db.execute("SELECT a.k FROM a JOIN b ON a.k=b.k LIMIT 0").unwrap(){
+            ResultSet::Rows{rows,..}=>assert!(rows.is_empty()),_=>panic!("expected rows"),
+        }
+        match db.execute("SELECT COUNT(*) FROM a JOIN b ON a.k=b.k AND a.n=b.n").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(5)]]),_=>panic!("expected rows"),
+        }
+        assert!(db.execute("SELECT a.k FROM a JOIN b ON a.k=b.k AND a.n=a.n").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

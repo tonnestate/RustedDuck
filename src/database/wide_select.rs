@@ -3,14 +3,19 @@ use super::*;
 use crate::predicate::FilterProgram;
 
 fn read_value(block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,c:usize,row:usize)->Value{
-    if types[c]==LogicalType::Varchar{
-        return block.column(wide::start(types,c)).and_then(|c|c.get(row))
-            .map_or(Value::Null,|id|Value::Text(dictionary.get(id).expect("validated dictionary ID").clone()));
-    }
-    match wide::value(block,types,c,row){
-        None=>Value::Null,
-        Some(wide::Integer::Signed(v)) if types[c]==LogicalType::Boolean=>Value::Boolean(v!=0),
-        Some(wide::Integer::Signed(v))=>Value::Integer(v),
+    read_value_at(block,types[c],dictionary,wide::start(types,c),row)
+}
+// Decode a logical field from an arbitrary projected native lane offset.
+// Used by both the typed scan and the physical relational join.
+pub(super) fn read_value_at(block:&PredicateBlock,t:LogicalType,dictionary:&Dictionary,lane:usize,row:usize)->Value{
+    let Some(h)=block.column(lane).and_then(|c|c.get(row))else{return Value::Null;};
+    if t==LogicalType::Varchar{return Value::Text(dictionary.get(h).expect("validated dictionary ID").clone());}
+    if t==LogicalType::Boolean{return Value::Boolean(h!=0);}
+    let value=if t.is_wide(){
+        block.column(lane+1).and_then(|c|c.get(row)).and_then(|l|wide::combine(t,h,l))
+    }else{Some(wide::Integer::Signed(t.decode(h)))};
+    match value{
+        None=>Value::Null,Some(wide::Integer::Signed(v))=>Value::Integer(v),
         Some(wide::Integer::Unsigned(v))=>Value::Unsigned(v),
     }
 }

@@ -4,6 +4,7 @@
 use crate::predicate::{CacheLimit, Column, FilterProgram, Predicate, PredicateBlock};
 use crate::query::{QueryError, Table, BLOCK_ROWS};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind { Inner, Left, Semi, Anti }
@@ -22,6 +23,8 @@ pub struct PreparedJoin {
     right_width: usize,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
+    left_maps:Vec<Option<Arc<[i64]>>>,
+    right_maps:Vec<Option<Arc<[i64]>>>,
     left_projection: Vec<usize>,
     right_projection: Vec<usize>,
     left_filter: Option<FilterProgram>,
@@ -54,11 +57,24 @@ impl PreparedJoin {
             kind,left_width,right_width,
             left_keys:keys.iter().map(|p|p.0).collect(),
             right_keys:keys.iter().map(|p|p.1).collect(),
+            left_maps:vec![None;keys.len()],right_maps:vec![None;keys.len()],
             left_projection:left_projection.to_vec(),right_projection:right_projection.to_vec(),
             left_filter:left_filter.map(|p|FilterProgram::compile(left_width,p)).transpose()?,
             right_filter:right_filter.map(|p|FilterProgram::compile(right_width,p)).transpose()?,
             limits,
         })
+    }
+
+    // The SQL binder certifies that these maps identify equal logical
+    // values. Payloads and local filters keep their original coordinates.
+    pub(crate) fn with_recodes(mut self,left:Vec<Option<Arc<[i64]>>>,right:Vec<Option<Arc<[i64]>>>)
+        ->Result<Self,QueryError>
+    {
+        if left.len()!=self.left_keys.len()||right.len()!=self.right_keys.len()||
+            left.iter().zip(&right).any(|(a,b)|a.is_some()!=b.is_some()){
+            return Err(QueryError::InvalidBindings);
+        }
+        self.left_maps=left;self.right_maps=right;Ok(self)
     }
 
     pub fn output_width(&self)->usize {self.left_projection.len()+self.right_projection.len()}
@@ -75,15 +91,27 @@ impl PreparedJoin {
     pub fn execute<F>(&self,left:&mut Table,right:&mut Table,cache:CacheLimit,mut sink:F)
         ->Result<(),QueryError>
     where F:FnMut(PredicateBlock)->Result<(),QueryError> {
+        self.execute_prefix(left,right,cache,None,&mut sink)
+    }
+
+    /// The prefix bound is a requested unordered result prefix, not
+    /// a silent relaxation of the hard output limit. Once it is filled
+    /// no more pairs or payloads are generated.
+    pub(crate) fn execute_prefix<F>(&self,left:&mut Table,right:&mut Table,cache:CacheLimit,
+        prefix:Option<u128>,mut sink:F)->Result<(),QueryError>
+    where F:FnMut(PredicateBlock)->Result<(),QueryError>{
         self.validate(left,right)?;
+        if prefix==Some(0){return Ok(());}
         let index=self.build(right,false)?;
         let mut total=0u128;
         left.visit_indexed(self.left_filter.as_ref(),|_,block,selection| {
+            if prefix.is_some_and(|p|total>=p){return Ok(());}
             let keys:Vec<&Column>=self.left_keys.iter().map(|&i|block.column(i).expect("bound key")).collect();
-            let mut probe=Probe::new(&keys,&index);
+            let mut probe=Probe::new(&keys,&index,&self.left_maps)?;
             let mut batch=Output::new();
-            for row in selection.rows() {
-                let found=probe.lookup(row);
+            'rows: for row in selection.rows() {
+                if prefix.is_some_and(|p|total>=p){break;}
+                let found=probe.lookup(row)?;
                 match self.kind {
                     JoinKind::Inner|JoinKind::Left => {
                         if let Some(matches)=found {
@@ -92,6 +120,7 @@ impl PreparedJoin {
                                 if batch.left.len()==BLOCK_ROWS {
                                     batch.flush(block,right,self,cache,&mut sink)?;
                                 }
+                                if prefix.is_some_and(|p|total>=p){break 'rows;}
                             }
                         } else if self.kind==JoinKind::Left {
                             batch.push(row,None,&mut total,self.limits.max_output_rows)?;
@@ -116,7 +145,7 @@ impl PreparedJoin {
         let mut total=0u128;
         left.visit_indexed(self.left_filter.as_ref(),|_,block,selection| {
             let keys:Vec<&Column>=self.left_keys.iter().map(|&i|block.column(i).expect("bound key")).collect();
-            let mut probe=Probe::new(&keys,&index);
+            let mut probe=Probe::new(&keys,&index,&self.left_maps)?;
             // A uniform tuple (including provably all-NULL keys) needs
             // only one probe and one multiplication for the entire block.
             if let Some(found)=probe.uniform {
@@ -129,7 +158,7 @@ impl PreparedJoin {
             // Dictionary resolution is reused by Probe across the block.
             let mut weights=HashMap::<u128,u128>::new();
             for row in selection.rows() {
-                let weight=self.weight(probe.lookup(row));
+                let weight=self.weight(probe.lookup(row)?);
                 if weight!=0 {*weights.entry(weight).or_default()+=1;}
             }
             for (weight,n) in weights {
@@ -150,7 +179,7 @@ impl PreparedJoin {
     }
 
     fn build(&self,right:&mut Table,count_only:bool)->Result<Index,QueryError> {
-        let mut index=Index::new(right,&self.right_keys);
+        let mut index=Index::new(right,&self.right_keys,self.right_maps.iter().any(Option::is_some));
         let mut n=0usize;
         let store_rows=!count_only && matches!(self.kind,JoinKind::Inner|JoinKind::Left);
         right.visit_indexed(self.right_filter.as_ref(),|block_id,block,selection| {
@@ -158,7 +187,7 @@ impl PreparedJoin {
             let mut key=Vec::with_capacity(keys.len());
             // Constant key count/existence build: no row references needed.
             if !store_rows {
-                if let Some(uniform)=uniform_key(&keys) {
+                if let Some(uniform)=uniform_key(&keys,&self.right_maps)? {
                     if let Some(k)=uniform {
                         let amount=selection.selected_count();
                         n=n.checked_add(amount).ok_or(QueryError::Overflow)?;
@@ -170,7 +199,7 @@ impl PreparedJoin {
                 }
             }
             for row in selection.rows() {
-                if !read_key(&keys,row,&mut key) {continue;}
+                if !read_key(&keys,&self.right_maps,row,&mut key)? {continue;}
                 n=n.checked_add(1).ok_or(QueryError::Overflow)?;
                 if n>self.limits.max_build_rows {return Err(QueryError::JoinBuildLimit);}
                 let e=index.entry(&key);
@@ -202,10 +231,11 @@ enum Index {
 }
 
 impl Index {
-    fn new(right:&Table,keys:&[usize])->Self {
+    fn new(right:&Table,keys:&[usize],recoded:bool)->Self {
         if keys.len()!=1 {return Self::Composite(HashMap::new());}
         // Exact conservative bounds from all blocks, even when filtered.
         // A sparse or very wide domain uses the normal hash index.
+        if recoded{return Self::Single(HashMap::new());}
         let bounds=right.column_range(keys[0]);
         let rows=right.logical_rows();
         if let Some((lo,hi))=bounds {
@@ -240,51 +270,61 @@ impl Index {
     }
 }
 
-fn read_key(columns:&[&Column],row:usize,out:&mut Vec<i64>)->bool {
-    out.clear();
-    for c in columns {
-        match c.get(row) {Some(v)=>out.push(v),None=>return false}
+fn mapped(v:i64,map:&Option<Arc<[i64]>>)->Result<i64,QueryError>{
+    match map{
+        None=>Ok(v),
+        Some(m)=>usize::try_from(v).ok().and_then(|i|m.get(i)).copied().ok_or(QueryError::InvalidBindings),
     }
-    true
+}
+fn read_key(columns:&[&Column],maps:&[Option<Arc<[i64]>>],row:usize,out:&mut Vec<i64>)->Result<bool,QueryError>{
+    out.clear();
+    for (c,m) in columns.iter().zip(maps){
+        match c.get(row){Some(v)=>out.push(mapped(v,m)?),None=>return Ok(false)}
+    }
+    Ok(true)
+}
+/// Some(None) means at least one key column is all NULL.
+fn uniform_key(columns:&[&Column],maps:&[Option<Arc<[i64]>>])->Result<Option<Option<Vec<i64>>>,QueryError>{
+    if columns.iter().any(|c|c.range().is_none()){return Ok(Some(None));}
+    let mut tuple=Vec::with_capacity(columns.len());
+    for (c,m) in columns.iter().zip(maps){
+        match c.range(){
+            Some((lo,hi)) if lo==hi && c.validity_words().is_none()=>tuple.push(mapped(lo,m)?),
+            _=>return Ok(None),
+        }
+    }
+    Ok(Some(Some(tuple)))
 }
 
-/// Some(None) means at least one key column is all NULL. Otherwise
-/// Some(Some(key)) requires every key column to be all-valid constant.
-fn uniform_key(columns:&[&Column])->Option<Option<Vec<i64>>> {
-    if columns.iter().any(|c|c.range().is_none()) {return Some(None);}
-    let tuple:Option<Vec<i64>>=columns.iter().map(|c|match c.range() {
-        Some((lo,hi)) if lo==hi && c.validity_words().is_none()=>Some(lo),
-        _=>None,
-    }).collect();
-    tuple.map(Some)
-}
-
-struct Probe<'a> {
+struct Probe<'a>{
     columns:&'a [&'a Column],
+    maps:&'a [Option<Arc<[i64]>>],
     index:&'a Index,
     uniform:Option<Option<&'a Entry>>,
     dictionary:Option<(&'a [i64],&'a [u16],Vec<Option<Option<&'a Entry>>>)>,
     key:Vec<i64>,
 }
-impl<'a> Probe<'a> {
-    fn new(columns:&'a [&'a Column],index:&'a Index)->Self {
-        let uniform=uniform_key(columns).map(|k|k.and_then(|k|index.lookup(&k)));
-        let dictionary=if uniform.is_none() && columns.len()==1 {
+impl<'a> Probe<'a>{
+    fn new(columns:&'a [&'a Column],index:&'a Index,maps:&'a [Option<Arc<[i64]>>])->Result<Self,QueryError>{
+        let uniform=uniform_key(columns,maps)?.map(|k|k.and_then(|k|index.lookup(&k)));
+        let dictionary=if uniform.is_none() && columns.len()==1{
             columns[0].dictionary_parts().filter(|(d,_)|d.len()<=columns[0].len())
                 .map(|(d,c)|(d,c,vec![None;d.len()]))
-        } else {None};
-        Self {columns,index,uniform,dictionary,key:Vec::with_capacity(columns.len())}
+        }else{None};
+        Ok(Self{columns,maps,index,uniform,dictionary,key:Vec::with_capacity(columns.len())})
     }
-    fn lookup(&mut self,row:usize)->Option<&'a Entry> {
-        if let Some(found)=self.uniform {return found;}
-        if let Some((dict,codes,cache))=&mut self.dictionary {
-            if self.columns[0].validity_words().is_some_and(|v|v[row/64]&(1u64<<(row%64))==0) {return None;}
+    fn lookup(&mut self,row:usize)->Result<Option<&'a Entry>,QueryError>{
+        if let Some(found)=self.uniform{return Ok(found);}
+        if let Some((dict,codes,cache))=&mut self.dictionary{
+            if self.columns[0].validity_words().is_some_and(|v|v[row/64]&(1u64<<(row%64))==0){return Ok(None);}
             let code=usize::from(codes[row]);
-            let index=self.index;
-            return *cache[code].get_or_insert_with(||index.lookup(&[dict[code]]));
+            if let Some(found)=cache[code]{return Ok(found);}
+            let key=mapped(dict[code],&self.maps[0])?;
+            let found=self.index.lookup(&[key]);cache[code]=Some(found);
+            return Ok(found);
         }
-        if !read_key(self.columns,row,&mut self.key) {return None;}
-        self.index.lookup(&self.key)
+        if !read_key(self.columns,self.maps,row,&mut self.key)?{return Ok(None);}
+        Ok(self.index.lookup(&self.key))
     }
 }
 

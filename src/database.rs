@@ -14,6 +14,7 @@ mod journal;
 mod mutation;
 mod scalar;
 mod wide_select;
+mod relational;
 use crate::wide;
 use crate::text::Dictionary;
 pub use journal::DurableDatabase;
@@ -371,9 +372,8 @@ impl Database{
             });
         }
         if s.relations.len()>1{
-            if !s.groups.is_empty() || s.items.len()!=1 ||
-                !matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None))){
-                return Err(error("multi-table SELECT currently supports COUNT(*) only"));}
+            let count_only=s.groups.is_empty() && s.items.len()==1 &&
+                matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)));
             let equalities=s.equalities.iter().map(|(a,b)|Ok((bind(a)?,bind(b)?)))
                 .collect::<Result<Vec<_>,DatabaseError>>()?;
             let mut physical_equalities=Vec::new();
@@ -414,6 +414,9 @@ impl Database{
                     };
                     recodes.insert(c,map);
                 }
+            }
+            if !count_only{
+                return self.select_join_rows(&s,&schemas,&domains,&dictionaries,&bind,&filters,&physical_equalities,&recodes);
             }
             let plan=PreparedCountPlan::compile_recoded(&specs,&physical_equalities,self.limits.max_factor_rows,&recodes)?;
             // Each logical relation occurrence owns its own block wrappers
