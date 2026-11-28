@@ -53,6 +53,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
                     sql::InsertCell::Default=>out.write_str("DEFAULT")?,
                     sql::InsertCell::Value(None)=>out.write_str("NULL")?,
                     sql::InsertCell::Value(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
+                    sql::InsertCell::Value(Some(sql::Input::Real(n)))=>write!(&mut out,"{n}")?,
                     sql::InsertCell::Value(Some(sql::Input::Text(s)))=>{
                         out.write_char('\'')?;
                         for part in s.split_inclusive('\''){
@@ -88,6 +89,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
                             sql::UpsertValue::Default=>out.write_str("DEFAULT")?,
                             sql::UpsertValue::Literal(None)=>out.write_str("NULL")?,
                             sql::UpsertValue::Literal(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
+                            sql::UpsertValue::Literal(Some(sql::Input::Real(n)))=>write!(&mut out,"{n}")?,
                             sql::UpsertValue::Literal(Some(sql::Input::Text(s)))=>{
                                 out.write_char('\'')?;
                                 for part in s.split_inclusive('\''){
@@ -544,6 +546,23 @@ mod tests {
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("a".into())],
             vec![Value::Integer(2),Value::Text("b".into())]]);
         assert!(db.execute("SELECT * FROM q").is_err());
+        db.checkpoint().unwrap();db.compact().unwrap();
+    }
+    #[test]
+    fn floating_catalog_values_and_materialized_wal_roundtrip(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE src (f FLOAT,d DOUBLE)").unwrap();
+        db.execute("INSERT INTO src VALUES (0.1,1e-300),(1.5,'NaN'),(NULL,'-inf')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE t AS SELECT * FROM src").unwrap();
+        db.execute("INSERT INTO t SELECT * FROM src WHERE f=1.5").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT f,d FROM t ORDER BY d").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Null,Value::float(f64::NEG_INFINITY)],
+            vec![Value::float(f64::from(0.1f32)),Value::float(1e-300)],
+            vec![Value::float(1.5),Value::float(f64::NAN)],vec![Value::float(1.5),Value::float(f64::NAN)]]);
         db.checkpoint().unwrap();db.compact().unwrap();
     }
     #[test]
