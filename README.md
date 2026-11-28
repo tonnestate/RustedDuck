@@ -2,6 +2,8 @@
 
 A ground-up database in Rust, targeting both DuckDB and MariaDB compatibility at their public interfaces. One native execution and storage architecture serves both embedded analytical workloads and client/server transactional workloads. Internal execution is not required to reproduce either database's architecture. Performance and resource efficiency are objectives, not measured claims.
 
+See [the development concept](docs/CONCEPT.md) and [the compatibility contract](docs/COMPATIBILITY.md).
+
 ## Mathematical foundation
 
 PNP-001 source: [research export](https://github.com/tonnestate/FruitStack-Eval/tree/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export).
@@ -17,7 +19,7 @@ Represent finite sparse factors over a commutative semiring. Compute a sum of pr
 
 sum_x (product of factors containing x) can replace those factors with a single factor on their remaining variables. Factors not containing x are unchanged. Shared variables are matched by exact keys, and equal projected rows are added. This elementary identity is independently justified by distributivity and does not depend on the claimed universality or any open complexity result.
 
-The initial kernel uses sparse factor tables, checked natural-number multiplicities and Boolean existence semantics. The last join in an elimination bucket can directly aggregate its projection, avoiding a separate full join result. It does not construct pinned-colouring gadgets. Sparse factors use exact u64 domain identifiers; domain restrictions must be represented explicitly when needed. It is not yet a SQL engine.
+The initial kernel uses sparse factor tables, checked natural-number multiplicities and Boolean existence semantics. The last join in an elimination bucket can directly aggregate its projection, avoiding a separate full join result. It does not construct pinned-colouring gadgets. Sparse factors use exact u64 domain identifiers; domain restrictions must be represented explicitly when needed. Automatic boundary projection and shared-variable elimination are exposed by `evaluate_projected`; unary buckets are contracted without intermediate pairwise join tables. It is not yet a SQL engine.
 
 ## Scope and compatibility
 

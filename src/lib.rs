@@ -3,6 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod reduce;
+pub use reduce::evaluate_projected;
+
 pub type Var = u32;
 pub type Key = u64;
 
@@ -107,7 +110,13 @@ impl<S: Semiring> Factor<S> {
     /// Exact natural join, optionally fusing summation over a variable.
     /// The projected join is never materialized in full.
     pub fn join_sum_out(&self, rhs: &Self, var: Var) -> Result<Self, Error> {
-        self.contract(rhs, Some(var))
+        // Distributivity: eliminate a private variable before joining.
+        match (self.scope.binary_search(&var).is_ok(), rhs.scope.binary_search(&var).is_ok()) {
+            (true, false) => self.sum_out(var)?.join(rhs),
+            (false, true) => self.join(&rhs.sum_out(var)?),
+            (true, true) => self.contract(rhs, Some(var)),
+            (false, false) => Err(Error::MissingVariable(var)),
+        }
     }
 
     fn contract(&self, rhs: &Self, eliminate: Option<Var>) -> Result<Self, Error> {
@@ -166,6 +175,8 @@ pub fn eliminate<S: Semiring>(
     bucket.sort_by_key(|f| f.rows.len());
     let result = if bucket.len() == 1 {
         bucket[0].sum_out(var)?
+    } else if bucket.iter().all(|f| f.scope.len() == 1) {
+        reduce::unary_bucket(&bucket)?
     } else {
         let mut acc = (*bucket[0]).clone();
         for f in &bucket[1..bucket.len()-1] { acc = acc.join(*f)?; }
