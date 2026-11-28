@@ -241,8 +241,13 @@ impl MultiOp{
         // or any scalar overflow guard.
         let bound=bind_multi(e,types,bind,ops,&mut lanes,false,&mut work)?;
         let structural=if kind==Agg::Sum{
-            if eliminate{separated::compile_multi_with_elimination(e,types,bind,true).ok()}
-            else{separated::compile_multi(e,types,bind).ok().map(|(p,t)|(p,t,false))}
+            let optimized=if eliminate{
+                separated::compile_multi_with_elimination(e,types,bind,true).ok()
+            }else{None};
+            // Recursive discovery may spend DAG capacity on intermediate
+            // interfaces. A failed trial must not skip the previously
+            // supported structural plan and jump straight to polynomials.
+            optimized.or_else(||separated::compile_multi(e,types,bind).ok().map(|(p,t)|(p,t,false)))
         }else{None};
         let (local,terms)=if let Some((programs,terms,reduced))=structural{
             *applied|=reduced;
@@ -599,6 +604,21 @@ mod tests{
         let q=format!("SELECT SUM({e}), COUNT({e}) {join} WHERE a.k=2");
         let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Null,Value::Count(0)]]);
+    }
+    #[test]
+    fn recursive_interfaces_preserve_local_products_and_nulls(){
+        let mut db=Database::new(Limits::default());
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t} (k BIGINT,x BIGINT,y BIGINT)")).unwrap();
+        }
+        db.execute("INSERT INTO a VALUES (1,2,1),(1,3,2),(1,4,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1,7),(1,2,8)").unwrap();
+        db.execute("INSERT INTO c VALUES (1,2,0),(1,3,0)").unwrap();
+        let e="((a.x+a.y)*b.x+(a.x-a.y)*(b.x+0))*c.x";
+        let q=format!("SELECT SUM(({e})*({e})), COUNT({e}), COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
+        // (2*a.x*b.x*c.x)^2 on the original joint validity mask.
+        assert_eq!(rows,vec![vec![Value::Integer(3380),Value::Count(8),Value::Count(12)]]);
     }
     #[test]
     fn rejects_nonshared_join_coordinates(){
