@@ -144,9 +144,10 @@ impl Table {
             if let Some(slot) = plan.count_rows {
                 add_count(&mut out[slot], selection.selected_count())?;
             }
+            let mut moments = None;
             for group in &plan.groups {
                 let column = block.column(group.column).expect("bound column");
-                group.execute(column, selection, &mut out)?;
+                group.execute(column, selection, &mut moments, &mut out)?;
             }
             Ok(())
         })?;
@@ -273,11 +274,13 @@ fn fold_values<const FLAGS: u8>(
 ) -> Result<(), QueryError> {
     // All-valid, all-selected columns use a tight contiguous slice loop.
     if selection.words.is_none() && column.validity_words().is_none() {
-        for &v in column.values() { state.push::<FLAGS>(v)?; }
-    } else {
-        for row in selection.rows() {
-            if let Some(v) = column.get(row) { state.push::<FLAGS>(v)?; }
+        if let Some(values) = column.flat_values() {
+            for &v in values { state.push::<FLAGS>(v)?; }
+            return Ok(());
         }
+    }
+    for row in selection.rows() {
+        if let Some(v) = column.get(row) { state.push::<FLAGS>(v)?; }
     }
     Ok(())
 }
@@ -288,7 +291,7 @@ impl ColumnGroup {
     }
 
     fn execute(
-        &self, column: &Column, selection: Selection<'_>, out: &mut [AggregateValue],
+        &self, column: &Column, selection: Selection<'_>, moments: &mut Option<SelectionMoments>, out: &mut [AggregateValue],
     ) -> Result<(), QueryError> {
         let count = if self.count.is_some() {
             let count = selection.valid_count(column);
@@ -337,6 +340,40 @@ impl ColumnGroup {
             flags &= !(F_MIN | F_MAX);
         }
 
+        // Affine vectors need only the count and first index moment of
+        // the selection. Reuse these statistics across all affine columns
+        // in this block. Guard intermediate checked-sum semantics: if the
+        // absolute bound does not fit around the incoming sum, use the
+        // original ordered fold instead.
+        if flags != 0 {
+            if let Some((base, step)) = column.affine_parameters() {
+                let m = *moments.get_or_insert_with(|| selection.moments());
+                let prior = state.sum.unwrap_or(0);
+                let bound = (lo as i128).abs().max((hi as i128).abs()) * m.count as i128;
+                let safe_sum = flags & F_SUM == 0 ||
+                    (prior.checked_add(bound).is_some() && prior.checked_sub(bound).is_some());
+                if m.count > 0 && safe_sum {
+                    if flags & F_SUM != 0 {
+                        let delta = base as i128 * m.count as i128 + step as i128 * m.index_sum;
+                        state.sum = Some(prior.checked_add(delta).ok_or(QueryError::Overflow)?);
+                    }
+                    if flags & (F_MIN | F_MAX) != 0 {
+                        let a = column.get(m.first).expect("valid affine index") as i128;
+                        let b = column.get(m.last).expect("valid affine index") as i128;
+                        if flags & F_MIN != 0 {
+                            let v = a.min(b);
+                            state.min = Some(state.min.map_or(v, |old| old.min(v)));
+                        }
+                        if flags & F_MAX != 0 {
+                            let v = a.max(b);
+                            state.max = Some(state.max.map_or(v, |old| old.max(v)));
+                        }
+                    }
+                    flags = 0;
+                }
+            }
+        }
+
         // Dispatch only once per column/block, not once per input row.
         // Keep checked SUM in input order for nonconstant blocks.
         match flags {
@@ -355,6 +392,14 @@ impl ColumnGroup {
         if let Some(i) = self.max { out[i] = AggregateValue::Integer(state.max); }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+struct SelectionMoments {
+    count: usize,
+    index_sum: i128,
+    first: usize,
+    last: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -379,6 +424,40 @@ impl<'a> Selection<'a> {
                 a.iter().zip(b).map(|(&x, &y)| (x & y).count_ones() as usize).sum(),
         }
     }
+    /// Exact first moment of selected indices, independent of all column
+    /// data. For each mask word, binary position weights are counted by
+    /// six popcounts. Full blocks need only the arithmetic-series formula.
+    /// Table construction bounds the row count by BLOCK_ROWS.
+    fn moments(self) -> SelectionMoments {
+        if self.words.is_none() {
+            let n = self.count as i128;
+            return SelectionMoments {
+                count: self.count,
+                index_sum: n * (n - 1) / 2,
+                first: 0,
+                last: self.count.saturating_sub(1),
+            };
+        }
+        const POS: [u64; 6] = [
+            0xaaaa_aaaa_aaaa_aaaa, 0xcccc_cccc_cccc_cccc,
+            0xf0f0_f0f0_f0f0_f0f0, 0xff00_ff00_ff00_ff00,
+            0xffff_0000_ffff_0000, 0xffff_ffff_0000_0000,
+        ];
+        let mut m = SelectionMoments { count: 0, index_sum: 0, first: 0, last: 0 };
+        for (i, &bits) in self.words.expect("masked selection").iter().enumerate() {
+            if bits == 0 { continue; }
+            let n = bits.count_ones() as usize;
+            if m.count == 0 { m.first = i * 64 + bits.trailing_zeros() as usize; }
+            m.last = i * 64 + 63 - bits.leading_zeros() as usize;
+            m.count += n;
+            m.index_sum += (i * 64 * n) as i128;
+            for (k, mask) in POS.iter().enumerate() {
+                m.index_sum += ((bits & *mask).count_ones() as i128) << k;
+            }
+        }
+        m
+    }
+
     pub fn rows(self) -> SelectedRows<'a> {
         SelectedRows { selection: self, next: 0, word: 0, pending: 0 }
     }

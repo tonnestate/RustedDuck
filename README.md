@@ -65,6 +65,10 @@ Integer comparisons select a monomorphized kernel outside the row loop and apply
 
 The optional `explicit-simd` feature adds runtime-dispatched AVX2 and little-endian AArch64 NEON signed i64 comparison kernels, preserving exact validity masks and falling back to portable execution. DuckDB-style compiler vectorization remains the default. The feature is not yet build- or benchmark-validated; unsafe code is confined to the optional SIMD module.
 
+## Compressed physical vectors
+
+The native column core now supports flat, constant, checked affine and validated u16 dictionary storage. Vortex's encoding-specific comparison concepts are used as architectural donor; RustedDuck adds exact shared selection moments for affine aggregates. Flat access is optional and expansion is explicit via materialize(). No external dependency or Vortex file-format compatibility. See [the design and donor provenance](docs/CONCEPT.md#fourteenth-implementation-compressed-vector-execution-with-vortex-as-architectural-donor).
+
 ## Scope and compatibility
 
 Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.

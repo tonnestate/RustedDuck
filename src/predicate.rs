@@ -39,6 +39,8 @@ pub enum PredicateError {
     ColumnLength,
     MissingColumn(usize),
     SchemaWidth,
+    InvalidDictionaryCode,
+    SequenceOverflow,
 }
 
 /// Two disjoint bitmaps: true and false. Unknown is implicit in neither.
@@ -110,8 +112,13 @@ impl TruthMask {
         let Atom::Compare { op, value: Some(value), .. } = atom else {
             unreachable!("uniform predicates handled above");
         };
+        // Affine comparisons produce an interval or its complement from
+        // monotonic boundaries; no logical value array is needed.
+        if cells.affine_mask(op, value, &mut yes, &mut no) {
+            return Self { row_count: n, yes, no };
+        }
         #[cfg(feature = "explicit-simd")]
-        if crate::simd::compare(cells.values(), value, op, &mut yes) {
+        if cells.flat_values().is_some_and(|values| crate::simd::compare(values, value, op, &mut yes)) {
             // Reuse the raw comparison bitmap in place. Validity is the
             // sole authority for UNKNOWN; do not expose NULL placeholders.
             for i in 0..words {
@@ -141,15 +148,43 @@ impl TruthMask {
     fn compare_values<F: Fn(i64, i64) -> bool>(
         cells: &Column, value: i64, yes: &mut [u64], no: &mut [u64], compare: F,
     ) {
-        for (i, chunk) in cells.values().chunks(64).enumerate() {
-            let mut bits = 0u64;
-            for (j, &v) in chunk.iter().enumerate() {
-                bits |= u64::from(compare(v, value)) << j;
+        // Vortex-style encoding-specific evaluation: a scalar predicate
+        // on a dictionary is evaluated over its values, then gathered
+        // through codes. Skip the temporary lookup when it is not smaller.
+        let lookup = match &cells.storage {
+            ColumnStorage::Dictionary { values, .. } if values.len() < cells.len() =>
+                Some(values.iter().map(|&v| compare(v, value)).collect::<Vec<bool>>()),
+            _ => None,
+        };
+        if let Some(flat) = cells.flat_values() {
+            for (i, chunk) in flat.chunks(64).enumerate() {
+                let mut bits = 0u64;
+                for (j, &v) in chunk.iter().enumerate() {
+                    bits |= u64::from(compare(v, value)) << j;
+                }
+                let valid = cells.validity_words().map_or(low_bits(chunk.len()), |words| words[i]);
+                yes[i] = bits & valid;
+                no[i] = !bits & valid;
             }
-            let live = if chunk.len() == 64 { u64::MAX }
-                else { (1u64 << chunk.len()) - 1 };
-            let valid = cells.validity_words().map_or(live, |words| words[i]);
-            yes[i] = bits & valid;
+            return;
+        }
+        for i in 0..yes.len() {
+            let base = i * 64;
+            let n = (cells.len() - base).min(64);
+            let valid = cells.validity_words().map_or(low_bits(n), |words| words[i]);
+            let mut rows = valid;
+            let mut bits = 0u64;
+            while rows != 0 {
+                let j = rows.trailing_zeros() as usize;
+                rows &= rows - 1;
+                let truth = match (&lookup, &cells.storage) {
+                    (Some(table), ColumnStorage::Dictionary { codes, .. }) =>
+                        table[usize::from(codes[base + j])],
+                    _ => compare(cells.raw_value(base + j), value),
+                };
+                bits |= u64::from(truth) << j;
+            }
+            yes[i] = bits;
             no[i] = !bits & valid;
         }
     }
@@ -221,10 +256,21 @@ pub struct CacheStats {
 /// Immutable native integer vector. NULL validity is independent of the
 /// contiguous value array. All-valid vectors need no validity allocation.
 pub struct Column {
-    values: Box<[i64]>,
+    storage: ColumnStorage,
+    len: usize,
     validity: Option<Box<[u64]>>,
     range: Option<(i64, i64)>,
 }
+
+enum ColumnStorage {
+    Flat(Box<[i64]>),
+    Constant(i64),
+    Affine { base: i64, step: i64 },
+    Dictionary { values: Box<[i64]>, codes: Box<[u16]> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding { Flat, Constant, Affine, Dictionary }
 
 fn extend_range(range: Option<(i64, i64)>, value: i64) -> Option<(i64, i64)> {
     Some(match range {
@@ -233,16 +279,33 @@ fn extend_range(range: Option<(i64, i64)>, value: i64) -> Option<(i64, i64)> {
     })
 }
 
+fn word_count(n: usize) -> usize { n / 64 + usize::from(n % 64 != 0) }
+
+fn low_bits(n: usize) -> u64 {
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+fn interval_word(start: usize, end: usize, word_base: usize) -> u64 {
+    let a = start.saturating_sub(word_base).min(64);
+    let b = end.saturating_sub(word_base).min(64);
+    low_bits(b) & !low_bits(a)
+}
+
 impl Column {
     pub fn from_values(values: Vec<i64>) -> Self {
+        let len = values.len();
         let range = values.iter().copied().fold(None, extend_range);
-        Self { values: values.into_boxed_slice(), validity: None, range }
+        let storage = match range {
+            Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
+            _ => ColumnStorage::Flat(values.into_boxed_slice()),
+        };
+        Self { storage, len, validity: None, range }
     }
 
     pub fn from_nullable(cells: Vec<Option<i64>>) -> Self {
-        let n = cells.len();
-        let mut values = Vec::with_capacity(n);
-        let mut valid = vec![0u64; n / 64 + (n % 64 != 0) as usize];
+        let len = cells.len();
+        let mut values = Vec::with_capacity(len);
+        let mut valid = vec![0u64; word_count(len)];
         let mut has_null = false;
         let mut range = None;
         for (i, cell) in cells.into_iter().enumerate() {
@@ -251,27 +314,153 @@ impl Column {
                 None => { values.push(0); has_null = true; }
             }
         }
+        let storage = match range {
+            None => ColumnStorage::Constant(0),
+            Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
+            _ => ColumnStorage::Flat(values.into_boxed_slice()),
+        };
+        Self { storage, len, validity: if has_null { Some(valid.into_boxed_slice()) } else { None }, range }
+    }
+
+    /// Construct a constant vector without allocating its logical values.
+    pub fn constant(value: Option<i64>, len: usize) -> Self {
         Self {
-            values: values.into_boxed_slice(),
-            validity: if has_null { Some(valid.into_boxed_slice()) } else { None },
-            range,
+            storage: ColumnStorage::Constant(value.unwrap_or(0)),
+            len,
+            validity: if value.is_none() && len != 0 {
+                Some(vec![0u64; word_count(len)].into_boxed_slice())
+            } else { None },
+            range: if len == 0 { None } else { value.map(|v| (v, v)) },
         }
     }
 
-    /// Exact non-NULL extrema, derived when the immutable vector is built.
+    /// All-valid, exact signed sequence. Endpoint admission proves every
+    /// intermediate value fits i64 by monotonicity. No sequence expansion.
+    pub fn affine(base: i64, step: i64, len: usize) -> Result<Self, PredicateError> {
+        if len <= 1 || step == 0 { return Ok(Self::constant(Some(base), len)); }
+        let i = i128::try_from(len - 1).map_err(|_| PredicateError::SequenceOverflow)?;
+        let last = (step as i128).checked_mul(i)
+            .and_then(|d| (base as i128).checked_add(d))
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or(PredicateError::SequenceOverflow)?;
+        Ok(Self {
+            storage: ColumnStorage::Affine { base, step },
+            len,
+            validity: None,
+            range: Some((base.min(last), base.max(last))),
+        })
+    }
+
+    /// Adopt caller-provided u16 codes. NULL positions have no semantic code.
+    /// No implicit dictionary discovery or performance-optimality claim.
+    pub fn dictionary(values: Vec<i64>, codes: Vec<Option<u16>>) -> Result<Self, PredicateError> {
+        let len = codes.len();
+        let mut packed = Vec::with_capacity(len);
+        let mut valid = vec![0u64; word_count(len)];
+        let mut has_null = false;
+        let mut range = None;
+        for (i, code) in codes.into_iter().enumerate() {
+            match code {
+                Some(code) => {
+                    let v = *values.get(usize::from(code)).ok_or(PredicateError::InvalidDictionaryCode)?;
+                    range = extend_range(range, v);
+                    packed.push(code);
+                    valid[i / 64] |= 1u64 << (i % 64);
+                }
+                None => { packed.push(0); has_null = true; }
+            }
+        }
+        let storage = match range {
+            None => ColumnStorage::Constant(0),
+            Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
+            _ => ColumnStorage::Dictionary { values: values.into_boxed_slice(), codes: packed.into_boxed_slice() },
+        };
+        Ok(Self { storage, len, validity: if has_null { Some(valid.into_boxed_slice()) } else { None }, range })
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        match &self.storage {
+            ColumnStorage::Flat(_) => Encoding::Flat,
+            ColumnStorage::Constant(_) => Encoding::Constant,
+            ColumnStorage::Affine { .. } => Encoding::Affine,
+            ColumnStorage::Dictionary { .. } => Encoding::Dictionary,
+        }
+    }
     pub fn range(&self) -> Option<(i64, i64)> { self.range }
-    pub fn len(&self) -> usize { self.values.len() }
-    pub fn is_empty(&self) -> bool { self.values.is_empty() }
-    pub fn values(&self) -> &[i64] { &self.values }
-    /// None means every position is valid; otherwise bit 1 means non-NULL.
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    /// Borrow flat storage only. Compressed vectors are never expanded here.
+    pub fn flat_values(&self) -> Option<&[i64]> {
+        match &self.storage { ColumnStorage::Flat(v) => Some(v), _ => None }
+    }
+    pub fn affine_parameters(&self) -> Option<(i64, i64)> {
+        match &self.storage {
+            ColumnStorage::Affine { base, step } => Some((*base, *step)),
+            _ => None,
+        }
+    }
+    /// Explicit materialization boundary for callers needing logical values.
+    pub fn materialize(&self) -> Vec<Option<i64>> {
+        (0..self.len).map(|row| self.get(row)).collect()
+    }
     pub fn validity_words(&self) -> Option<&[u64]> { self.validity.as_deref() }
 
+    fn raw_value(&self, row: usize) -> i64 {
+        match &self.storage {
+            ColumnStorage::Flat(values) => values[row],
+            ColumnStorage::Constant(value) => *value,
+            ColumnStorage::Affine { base, step } => {
+                // Constructor proves endpoint and intermediate bounds.
+                (*base as i128 + *step as i128 * row as i128) as i64
+            }
+            ColumnStorage::Dictionary { values, codes } => values[usize::from(codes[row])],
+        }
+    }
     pub fn get(&self, row: usize) -> Option<i64> {
-        let value = *self.values.get(row)?;
+        if row >= self.len { return None; }
         if let Some(valid) = &self.validity {
             if valid[row / 64] & (1u64 << (row % 64)) == 0 { return None; }
         }
-        Some(value)
+        Some(self.raw_value(row))
+    }
+
+    /// Find a boundary in the increasing logical order without decoding.
+    /// Descending sequences use reversed indices. Only admitted affine
+    /// vectors call this helper; equality has at most one matching row.
+    fn affine_boundary(&self, value: i64, upper: bool, descending: bool) -> usize {
+        let (mut lo, mut hi) = (0, self.len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let row = if descending { self.len - 1 - mid } else { mid };
+            let v = self.raw_value(row);
+            if v < value || (upper && v == value) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        lo
+    }
+
+    fn affine_mask(&self, op: Compare, rhs: i64, yes: &mut [u64], no: &mut [u64]) -> bool {
+        let Some((_, step)) = self.affine_parameters() else { return false; };
+        let descending = step < 0;
+        let l = self.affine_boundary(rhs, false, descending);
+        let h = self.affine_boundary(rhs, true, descending);
+        let (mut start, mut end, invert) = match op {
+            Compare::Eq => (l, h, false),
+            Compare::Ne => (l, h, true),
+            Compare::Lt => (0, l, false),
+            Compare::Le => (0, h, false),
+            Compare::Gt => (h, self.len, false),
+            Compare::Ge => (l, self.len, false),
+        };
+        if descending { (start, end) = (self.len - end, self.len - start); }
+        for i in 0..yes.len() {
+            let base = i * 64;
+            let live = low_bits(self.len - base);
+            let bits = interval_word(start, end, base);
+            yes[i] = if invert { !bits & live } else { bits & live };
+            no[i] = !yes[i] & live;
+        }
+        true
     }
 }
 
