@@ -2314,3 +2314,34 @@ mod factorized_mean_tests{
         assert_eq!(rows(db.execute("SELECT AVG(a.v),COUNT(*) FROM a JOIN b ON a.k=b.k").unwrap()),vec![vec![Value::float(3.0),Value::Count(6)]]);
     }
 }
+
+
+#[cfg(test)]
+mod cross_mean_sql_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows}
+    #[test]
+    fn decimal_cross_average_aligns_scales_and_preserves_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (k BIGINT,v DECIMAL(8,2))").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,v DECIMAL(7,1))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1.25),(1,2.75),(1,NULL),(2,9.00)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2.0),(1,3.0),(1,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT a.k,AVG(a.v*b.v),AVG(a.v+b.v),AVG(a.v-b.v),COUNT(*) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k ORDER BY a.k").unwrap()),
+            vec![vec![Value::Integer(1),Value::float(5.0),Value::float(4.5),Value::float(-0.5),Value::Count(9)],
+                vec![Value::Integer(2),Value::Null,Value::Null,Value::Null,Value::Count(1)]]);
+        db.execute("CREATE TABLE c AS SELECT AVG(a.v*b.v) AS v FROM a JOIN b ON a.k=b.k").unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::Double].as_slice()));
+    }
+    #[test]
+    fn integer_cross_mean_rejects_pair_overflow_before_cancellation(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (k BIGINT,v TINYINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,v TINYINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,127),(1,-127),(2,3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2),(2,4)").unwrap();
+        assert!(db.execute("SELECT AVG(a.v*b.v) FROM a JOIN b ON a.k=b.k").is_err());
+        assert_eq!(rows(db.execute("SELECT AVG(a.v*b.v) FROM a JOIN b ON a.k=b.k WHERE a.k=2").unwrap()),vec![vec![Value::float(12.0)]]);
+        assert!(db.execute("SELECT AVG(a.v*a.v) FROM a JOIN b ON a.k=b.k").is_err());
+    }
+}
