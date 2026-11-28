@@ -9,6 +9,7 @@ use crate::wide::Integer;
 enum Token { Word(String), Text(String), Int(u128), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
+#[derive(Clone)]
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
@@ -37,9 +38,11 @@ impl Scalar {
 #[derive(Clone)]
 pub(crate) enum Input{Number(Integer),Text(String)}
 pub(crate) enum InsertCell{Default,Value(Option<Input>)}
+#[derive(Clone)]
 pub(crate) struct RegexSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub full:bool}
 #[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub(crate) enum TextOp{Extract(usize),ExtractAll(usize),Replace(Option<String>),Split}
+#[derive(Clone)]
 pub(crate) struct TextSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub op:TextOp}
 impl TextSpec{
     pub(crate) fn label(&self)->&'static str{match &self.op{
@@ -49,6 +52,7 @@ impl TextSpec{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum PatternKind{Like,ILike,Similar,Prefix,Suffix,Contains}
+#[derive(Clone)]
 pub(crate) struct PatternSpec{
     pub column:Name,pub kind:PatternKind,pub pattern:Option<String>,
     pub escape:Option<char>,pub negated:bool,
@@ -59,15 +63,19 @@ impl PatternSpec{
         PatternKind::Prefix=>"starts_with",PatternKind::Suffix=>"ends_with",PatternKind::Contains=>"contains",
     }}
 }
+#[derive(Clone)]
 pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSpec),Pattern(PatternSpec), Aggregate(Agg,Option<Name>),
     Expression(Scalar),AggregateExpression(Agg,Scalar) }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max}
+#[derive(Clone)]
 pub(crate) enum Condition {
     Compare(Name,Compare,Option<Integer>), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
+#[derive(Clone)]
 pub(crate) enum OrderKey {Position(usize),Column(Name),All}
+#[derive(Clone)]
 pub(crate) struct Order {pub key:OrderKey,pub descending:bool,pub nulls_first:bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum JoinType{Inner,Left,Right,Full,Semi,Anti}
@@ -79,7 +87,9 @@ impl JoinType{
 pub(crate) enum SetKind{Union,Intersect,Except}
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct SetOp{pub kind:SetKind,pub all:bool,pub by_name:bool}
-pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select}
+#[derive(Clone)]
+pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select,pub recursive:bool}
+#[derive(Clone)]
 pub(crate) struct Select {
     pub ctes:Vec<Cte>,
     pub set_ops:Vec<(SetOp,Select)>,
@@ -579,14 +589,13 @@ impl Parser {
     // INTERSECT binds more tightly than UNION and EXCEPT. Each
     // level is left associative; a single final tail applies to the
     // whole compound, not the last operand.
-    // WITH is a query-local prefix, not a catalog mutation. This
-    // initial grammar deliberately excludes recursive/nested WITH.
+    // WITH is a query-local prefix, not a catalog mutation. Nested WITH remains outside this grammar.
     fn query(&mut self)->Result<Select,String>{
         if self.eat("with"){self.with_select()}
         else{self.word("select")?;self.select()}
     }
     fn with_select(&mut self)->Result<Select,String>{
-        if self.eat("recursive"){return Err("recursive CTE not yet supported".into());}
+        let recursive=self.eat("recursive");
         let mut ctes=Vec::new();
         let mut names=std::collections::BTreeSet::new();
         loop{
@@ -607,7 +616,7 @@ impl Parser {
             self.word("select")?;
             let source=self.select()?;
             self.expect(Token::R)?;
-            ctes.push(Cte{name,columns,source});
+            ctes.push(Cte{name,columns,source,recursive});
             if !self.take(Token::Comma){break;}
         }
         self.word("select")?;
@@ -1772,5 +1781,55 @@ mod cte_tests{
         assert!(db.column_types("q").is_none());
         assert!(db.execute("WITH q(k) AS (SELECT * FROM t) SELECT * FROM q").is_err());
         assert!(db.execute("WITH q AS (SELECT * FROM t), q AS (SELECT * FROM t) SELECT * FROM q").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_cte_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn delta_recursion_closes_cyclic_graph(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (id BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1),(1)").unwrap();
+        db.execute("CREATE TABLE edge (src BIGINT,dst BIGINT)").unwrap();
+        db.execute("INSERT INTO edge VALUES (1,2),(1,3),(2,3),(3,1),(3,4),(4,4)").unwrap();
+        let result=db.execute("WITH RECURSIVE reach(id) AS (SELECT id FROM seed UNION SELECT e.dst FROM reach AS r JOIN edge AS e ON r.id=e.src) SELECT id FROM reach ORDER BY id").unwrap();
+        assert_eq!(rows(result),(1..=4).map(|i|vec![Value::Integer(i)]).collect::<Vec<_>>());
+        assert!(db.column_types("reach").is_none());
+    }
+    #[test]
+    fn union_all_retains_multiplicity_and_scalar_rounds(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (n BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1),(1)").unwrap();
+        let result=db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION ALL SELECT n+1 AS n FROM q WHERE n<4) SELECT n,COUNT(*) FROM q GROUP BY n ORDER BY n").unwrap();
+        assert_eq!(rows(result),(1..=4).map(|i|vec![Value::Integer(i),Value::Count(2)]).collect::<Vec<_>>());
+    }
+    #[test]
+    fn recursion_limit_and_shadow_restore(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE q (n BIGINT)").unwrap();
+        db.execute("INSERT INTO q VALUES (99)").unwrap();
+        db.execute("CREATE TABLE seed (n BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        assert!(db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION ALL SELECT n FROM q) SELECT n FROM q").is_err());
+        assert_eq!(rows(db.execute("SELECT n FROM q").unwrap()),vec![vec![Value::Integer(99)]]);
+        assert!(db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION SELECT a.n FROM q AS a JOIN q AS b ON a.n=b.n) SELECT n FROM q").is_err());
+        assert_eq!(rows(db.execute("SELECT n FROM q").unwrap()),vec![vec![Value::Integer(99)]]);
+    }
+    #[test]
+    fn empty_anchor_and_ctas_recursive_scope(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (n BIGINT)").unwrap();
+        db.execute("CREATE TABLE result AS WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION SELECT n+1 AS n FROM q WHERE n<4) SELECT n FROM q").unwrap();
+        assert!(rows(db.execute("SELECT n FROM result").unwrap()).is_empty());
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        db.execute("INSERT INTO result WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION SELECT n+1 AS n FROM q WHERE n<4) SELECT n FROM q").unwrap();
+        assert_eq!(rows(db.execute("SELECT n FROM result ORDER BY n").unwrap()),(1..=4).map(|i|vec![Value::Integer(i)]).collect::<Vec<_>>());
     }
 }
