@@ -1,0 +1,26 @@
+# RustedDuck
+
+A ground-up analytical database in Rust, targeting DuckDB compatibility at its public interfaces. Internal execution is not required to reproduce DuckDB's architecture. Performance and resource efficiency are objectives, not measured claims.
+
+## Mathematical foundation
+
+PNP-001 source: [research export](https://github.com/tonnestate/FruitStack-Eval/tree/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export).
+
+- [17584 — universal semiring representation](https://github.com/tonnestate/FruitStack-Eval/blob/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export/proofs/proofbook/seq-17584-c7e046579afcd374.md): finite-domain weighted factor sums can be represented by a universal pinned-colouring polynomial. The record is CLAIMED; novelty is not established.
+- [17585 — nonlinear overlap embedding](https://github.com/tonnestate/FruitStack-Eval/blob/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export/proofs/proofbook/seq-17585-3eb6c8310994bead.md): a structural constraint on a specified solution-kernel representation, not a general execution lower bound.
+- [17879 — algebraic transfer](https://github.com/tonnestate/FruitStack-Eval/blob/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export/proofs/proofbook/seq-17879-25e7d18f638c527c.md): projections of universal polynomials; the external complexity inputs and their consequences are not assumed by this implementation.
+- [T38 — exact observable abstraction](https://github.com/tonnestate/FruitStack-Eval/blob/cc/pnp001-research-graph-export-20261127/results/PNP-001-research-graph-export/proofs/documents/theory/T38-observable-spaces-exact-abstraction-2026-11-17.md): exact merging requires preservation of future observations; constructing a quotient has a cost.
+
+## First execution primitive
+
+Represent finite sparse factors over a commutative semiring. Compute a sum of products by eliminating variables using distributivity:
+
+sum_x (product of factors containing x) can replace those factors with a single factor on their remaining variables. Factors not containing x are unchanged. Shared variables are matched by exact keys, and equal projected rows are added. This elementary identity is independently justified by distributivity and does not depend on the claimed universality or any open complexity result.
+
+The initial kernel uses sparse factor tables, checked natural-number multiplicities and Boolean existence semantics. The last join in an elimination bucket can directly aggregate its projection, avoiding a separate full join result. It does not construct pinned-colouring gadgets. Sparse factors use exact u64 domain identifiers; domain restrictions must be represented explicitly when needed. It is not yet a SQL engine.
+
+## Scope and compatibility
+
+Target: DuckDB SQL semantics, public APIs and data interoperability, with file format compatibility a distinct future obligation. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.
+
+Rust first, no external dependencies for the initial core, no CI or cloud resources. No benchmark or test runs are part of this initial change.
