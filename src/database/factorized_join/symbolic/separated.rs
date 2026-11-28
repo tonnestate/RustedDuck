@@ -370,6 +370,64 @@ impl MultiDag{
         Ok(out)
     }
 
+    // Construct the exact local interface from the downstream contexts.
+    // For context q, its required function is sum_j M[q,j] * f_j.
+    // Factor M=UV and observe only sum_j V[k,j] * f_j. Nonlinear local
+    // subgraphs remain opaque, so no high-degree expansion is required.
+    fn eliminate_axis(dag:&mut Dag,terms:&MultiRoots,axis:usize,one:usize)
+        ->Option<MultiRoots>
+    {
+        let old_roots:Vec<_>=terms.keys().map(|p|p[axis]).collect::<BTreeSet<_>>()
+            .into_iter().collect();
+        if old_roots.len()<2||old_roots.len()>rank::MAX_DIM{return None;}
+        let old_nodes=dag.program(axis,&old_roots).ok()?.nodes.len();
+        let mut memo=BTreeMap::new();let mut basis=BTreeSet::new();
+        let mut forms=BTreeMap::new();
+        for &root in &old_roots{
+            let form=dag.linear_form(root,one,&mut memo)?;
+            basis.extend(form.keys().copied());
+            if basis.len()>rank::MAX_DIM{return None;}
+            forms.insert(root,form);
+        }
+        let basis:Vec<_>=basis.into_iter().collect();
+        if basis.is_empty(){return Some(MultiRoots::new());}
+        let mut contexts=BTreeMap::<Vec<usize>,Vec<i128>>::new();
+        let mut work=0usize;
+        for (roots,&c) in terms{
+            let mut context=roots.clone();context[axis]=one;
+            let row=contexts.entry(context).or_insert_with(||vec![0;basis.len()]);
+            let form=forms.get(&roots[axis])?;
+            work=work.checked_add(form.len())?;
+            if work>MAX_MATRIX_PRODUCTS{return None;}
+            for (root,&v) in form{
+                let j=basis.binary_search(root).ok()?;
+                row[j]=row[j].checked_add(c.checked_mul(v)?)?;
+            }
+            if contexts.len()>rank::MAX_DIM{return None;}
+        }
+        let (keys,matrix):(Vec<_>,Vec<_>)=contexts.into_iter().unzip();
+        let (u,v)=rank::factor(&matrix)?;
+        let reduced_rank=v.len();
+        if reduced_rank>=old_roots.len(){return None;}
+        let mut roots=Vec::with_capacity(reduced_rank);
+        for row in &v{roots.push(dag.weighted_root(&basis,row.iter().copied()).ok()?);}
+        let mut out=MultiRoots::new();
+        for (context,row) in keys.into_iter().zip(u){
+            for (k,c) in row.into_iter().enumerate(){
+                if c==0{continue;}
+                let mut key=context.clone();key[axis]=roots[k];
+                Self::put(&mut out,key,c).ok()?;
+            }
+        }
+        // Reject a reduction that grows the actual executable local DAG
+        // or the global sparse contraction. Count only live roots/nodes.
+        let new_roots:Vec<_>=out.keys().map(|p|p[axis]).collect::<BTreeSet<_>>()
+            .into_iter().collect();
+        let new_nodes=dag.program(axis,&new_roots).ok()?.nodes.len();
+        if new_roots.len()>=old_roots.len()||new_nodes>old_nodes||out.len()>terms.len(){return None;}
+        Some(out)
+    }
+
     fn separate(&mut self,id:usize,one:usize)->Result<MultiRoots,QueryError>{
         if let Some(terms)=self.memo.get(&id){return Ok(terms.clone());}
         let mask=self.dag.masks[id];
@@ -434,11 +492,29 @@ pub(super) fn compile_multi(e:&Scalar,types:&[Vec<LogicalType>],
     bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
     ->Result<(Vec<Program>,Vec<(i128,Vec<usize>)>),DatabaseError>
 {
+    compile_multi_with_elimination(e,types,bind,false).map(|(p,t,_)|(p,t))
+}
+
+pub(super) fn compile_multi_with_elimination(e:&Scalar,types:&[Vec<LogicalType>],
+    bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,eliminate:bool)
+    ->Result<(Vec<Program>,Vec<(i128,Vec<usize>)>,bool),DatabaseError>
+{
     if !(3..=8).contains(&types.len()){return Err(QueryError::InvalidBindings.into());}
     let mut compiler=MultiDag{dag:Dag::default(),axes:types.len(),memo:BTreeMap::new(),work:0};
     let root=compiler.dag.bind(e,types,bind)?;
     let one=compiler.dag.node(Node::Literal(1))?;
-    let terms=compiler.separate(root,one)?;
+    let mut terms=compiler.separate(root,one)?;
+    let mut eliminated=false;
+    if eliminate{
+        // Transactional bounded passes: rejected candidates do not
+        // consume the live DAG's node budget.
+        for axis in 0..types.len(){
+            let mut trial=compiler.dag.clone();
+            if let Some(reduced)=MultiDag::eliminate_axis(&mut trial,&terms,axis,one){
+                compiler.dag=trial;terms=reduced;eliminated=true;
+            }
+        }
+    }
     // Backward observation selection: only roots used by the final
     // separated interface, and their reachable local nodes, are kept.
     let roots:Vec<Vec<usize>>=(0..types.len()).map(|s|
@@ -447,7 +523,7 @@ pub(super) fn compile_multi(e:&Scalar,types:&[Vec<LogicalType>],
         .collect::<Result<Vec<_>,_>>()?;
     let terms=terms.into_iter().map(|(p,c)|(c,p.iter().enumerate().map(|(s,id)|
         roots[s].binary_search(id).expect("bound multiway root")).collect())).collect();
-    Ok((programs,terms))
+    Ok((programs,terms,eliminated))
 }
 
 #[cfg(test)]
@@ -461,6 +537,40 @@ mod tests{
             Node::Binary(op,a,b)=>arithmetic(op,evaluate(dag,a,x,y),evaluate(dag,b,x,y)).unwrap(),
             _=>panic!("invalid column"),
         }
+    }
+    #[test]
+    fn eliminate_observations_before_local_program_construction(){
+        let mut dag=Dag::default();
+        let one=dag.node(Node::Literal(1)).unwrap();
+        let x=dag.node(Node::Column(0,0)).unwrap();
+        let two=dag.node(Node::Literal(2)).unwrap();
+        let three=dag.node(Node::Literal(3)).unwrap();
+        let a=dag.node(Node::Binary(Arithmetic::Multiply,x,two)).unwrap();
+        let b=dag.node(Node::Binary(Arithmetic::Multiply,x,three)).unwrap();
+        let y=dag.node(Node::Column(1,0)).unwrap();
+        let z=dag.node(Node::Column(2,0)).unwrap();
+        let terms=MultiRoots::from([(vec![a,y,one],1),(vec![b,one,z],1)]);
+        let old=dag.program(0,&[a,b]).unwrap();
+        let reduced=MultiDag::eliminate_axis(&mut dag,&terms,0,one).unwrap();
+        assert_eq!(reduced,MultiRoots::from([(vec![x,y,one],2),(vec![x,one,z],3)]));
+        let new=dag.program(0,&[x]).unwrap();
+        assert_eq!((old.len(),new.len()),(2,1));
+        assert_eq!((old.nodes.len(),new.nodes.len()),(5,1));
+    }
+    #[test]
+    fn eliminate_zero_interface_keeps_no_value_roots(){
+        let mut dag=Dag::default();
+        let one=dag.node(Node::Literal(1)).unwrap();
+        let x=dag.node(Node::Column(0,0)).unwrap();
+        let y=dag.node(Node::Column(1,0)).unwrap();
+        let zero=dag.node(Node::Binary(Arithmetic::Subtract,x,x)).unwrap();
+        let two=dag.node(Node::Literal(2)).unwrap();
+        let zero2=dag.node(Node::Binary(Arithmetic::Multiply,zero,two)).unwrap();
+        let terms=MultiRoots::from([(vec![zero,y,one],1),(vec![zero2,one,y],1)]);
+        // Use valid local coordinates for every axis.
+        let z=dag.node(Node::Column(2,0)).unwrap();
+        let mut terms=terms;terms.remove(&vec![zero2,one,y]);terms.insert(vec![zero2,one,z],1);
+        assert!(MultiDag::eliminate_axis(&mut dag,&terms,0,one).unwrap().is_empty());
     }
     #[test]
     fn multiway_repeated_squaring_preserves_local_dag(){
