@@ -33,7 +33,7 @@ impl std::fmt::Write for JournalSql{
 }
 fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
     use std::fmt::Write;
-    let Statement::Insert(name,columns,rows)=stmt else{return Err(error("expected materialized INSERT"));};
+    let Statement::Insert(name,columns,rows,conflict)=stmt else{return Err(error("expected materialized INSERT"));};
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
         write!(&mut out,"INSERT INTO {name}")?;
@@ -63,6 +63,15 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
                 }
             }
             out.write_char(')')?;
+        }
+        if let sql::ConflictAction::Ignore(target)=conflict{
+            out.write_str(" ON CONFLICT")?;
+            if let Some(columns)=target{
+                out.write_char('(')?;
+                for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
+                out.write_char(')')?;
+            }
+            out.write_str(" DO NOTHING")?;
         }
         Ok(())
     })();
@@ -275,9 +284,9 @@ impl DurableDatabase {
         // re-runs a SELECT with potentially different row ordering.
         let materialized;
         let (stmt,sql_text)=match stmt{
-            Statement::InsertSelect(name,columns,by_name,source)=>{
-                let lowered=self.db.prepare_insert_select(name,columns,by_name,source)?;
-                if matches!(&lowered,Statement::Insert(_,_,rows) if rows.is_empty()){
+            Statement::InsertSelect(name,columns,by_name,source,conflict)=>{
+                let lowered=self.db.prepare_insert_select(name,columns,by_name,source,conflict)?;
+                if matches!(&lowered,Statement::Insert(_,_,rows,_) if rows.is_empty()){
                     return Ok(ResultSet::Affected(0));
                 }
                 materialized=materialized_insert(&lowered)?;
@@ -338,7 +347,7 @@ impl DurableDatabase {
         let schema=materialized_create(&create)?;
         sql::parse(&schema).map_err(DatabaseError::Sql)?;
         let mut records=vec![schema];
-        if matches!(&insert,Statement::Insert(_,_,rows) if !rows.is_empty()){
+        if matches!(&insert,Statement::Insert(_,_,rows,_) if !rows.is_empty()){
             let data=materialized_insert(&insert)?;
             sql::parse(&data).map_err(DatabaseError::Sql)?;
             records.push(data);
@@ -472,6 +481,24 @@ mod tests {
         assert!(db.execute("INSERT INTO t VALUES (4,'z')").is_err());
         assert!(db.execute("INSERT INTO t VALUES (5,'y')").is_err());
         assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn conflict_ignore_materialized_select_replays_and_rolls_back(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,7)").unwrap();
+        db.execute("CREATE TABLE s AS SELECT * FROM t").unwrap();
+        db.execute("INSERT INTO s VALUES (2,8)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("INSERT INTO t SELECT * FROM s ORDER BY id ON CONFLICT DO NOTHING").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT OR IGNORE INTO t VALUES (1,9),(3,9)").unwrap();
+        db.execute("ROLLBACK").unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,n FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(2),Value::Integer(8)]]);
     }
     #[test]
     fn foreign_keys_survive_replay_checkpoint_compaction(){
