@@ -53,9 +53,10 @@ fn selected(mask:Option<&TruthMask>,i:usize)->bool{
 
 impl Database {
     pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<Input>)>>,
-        condition:Option<&Condition>)->Result<ResultSet,DatabaseError>
+        condition:Option<&Condition>,returning:Option<Vec<crate::sql::ReturnItem>>)->Result<ResultSet,DatabaseError>
     {
         let entry=self.catalog.get_mut(table).ok_or_else(||error("unknown table"))?;
+        let mut output=super::returning::Output::bind(entry,table,returning,self.limits.max_result_rows)?;
         let width=entry.table.column_count();
         let mut dictionary=entry.dictionary.clone();
         let mut updates=BTreeMap::<usize,Option<i64>>::new();
@@ -109,6 +110,17 @@ impl Database {
             let hits=mask.as_ref().map_or(n,|m|m.true_count());
             if hits!=0&&violates_not_null{return Err(error("NOT NULL constraint violation"));}
             affected=affected.checked_add(hits).ok_or(QueryError::Overflow)?;
+            // The mask is already available. Return old deleted fields
+            // or final updated fields, including matched no-op updates.
+            if output.active()&&hits!=0{
+                output.reserve_rows(hits)?;
+                for row in 0..n{
+                    if selected(mask.as_deref(),row){
+                        output.push(&dictionary,|i|updates.get(&i).copied()
+                            .unwrap_or_else(||block.column(i).expect("bound column").get(row)))?;
+                    }
+                }
+            }
             // SQL counts matched rows, but identical literal assignments
             // do not require a replacement page.
             let alters=hits!=0 && (deleting || updates.iter().any(|(&c,&value)|{
@@ -175,6 +187,6 @@ impl Database {
             }
             entry.table=next;entry.rows=rows;entry.dictionary=dictionary;
         }
-        Ok(ResultSet::Affected(affected))
+        Ok(output.finish(affected))
     }
 }
