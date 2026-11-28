@@ -629,6 +629,48 @@ mod tests {
         }
     }
     #[test]
+    fn offset_residual_executes_without_target_vector(){
+        use crate::predicate::Encoding;
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT,y BIGINT)").unwrap();
+        let values=(0i64..64).map(|i|{
+            if i%7==0{"(NULL,NULL)".to_owned()}else{
+                let x=i*i*i;format!("({x},{})",x+19)
+            }
+        }).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        {
+            let block=db.db.catalog["t"].table.block_at(0).unwrap();
+            let x=block.column(0).unwrap();let y=block.column(1).unwrap();
+            assert_eq!(y.encoding(),Encoding::Offset);
+            assert!(y.flat_values().is_none());
+            assert_eq!(y.offset_root().unwrap().1,19);
+            assert_eq!(x.validity_words(),y.validity_words());
+            assert_eq!(x.validity_words().unwrap().as_ptr(),y.validity_words().unwrap().as_ptr());
+        }
+        let expected=(0i64..64).filter(|i|i%7!=0 && i*i*i+19>1000)
+            .map(|i|(i*i*i+19) as i128).sum::<i128>();
+        match db.execute("SELECT SUM(y) FROM t WHERE y > 1000").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(expected)]]),
+            _=>panic!("expected rows"),
+        }
+        let n=(0..64).filter(|i|i%7==0).count() as u128;
+        match db.execute("SELECT COUNT(*) FROM t WHERE y IS NULL").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(n)]]),
+            _=>panic!("expected rows"),
+        }
+        db.execute("UPDATE t SET x = 777 WHERE x = 8").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        match db.execute("SELECT SUM(y) FROM t WHERE y > 1000").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(expected)]]),
+            _=>panic!("expected rows"),
+        }
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

@@ -657,6 +657,48 @@ impl ColumnGroup {
             flags &= !(F_MIN | F_MAX);
         }
 
+        // Transport aggregates through the certified offset. Sum the
+        // selected base values once, then add delta * valid count.
+        // The guard preserves the original checked ordered SUM semantics;
+        // if it cannot prove safety, retain the ordinary row fold.
+        if flags!=0 {
+            if let Some((base,delta))=column.offset_root(){
+                let n=count.unwrap_or_else(||selection.valid_count(column));
+                if n>0 {
+                    let prior=state.sum.unwrap_or(0);
+                    let bound=(lo as i128).abs().max((hi as i128).abs())*n as i128;
+                    if flags & F_SUM==0 ||
+                        (prior.checked_add(bound).is_some() && prior.checked_sub(bound).is_some())
+                    {
+                        let mut local=FoldState{sum:None,min:None,max:None};
+                        match flags{
+                            1=>fold_values::<1>(base,selection,&mut local)?,
+                            2=>fold_values::<2>(base,selection,&mut local)?,
+                            3=>fold_values::<3>(base,selection,&mut local)?,
+                            4=>fold_values::<4>(base,selection,&mut local)?,
+                            5=>fold_values::<5>(base,selection,&mut local)?,
+                            6=>fold_values::<6>(base,selection,&mut local)?,
+                            7=>fold_values::<7>(base,selection,&mut local)?,
+                            _=>unreachable!("bound fold flags"),
+                        }
+                        if flags & F_SUM!=0{
+                            let sum=local.sum.expect("selected valid base")+delta*n as i128;
+                            state.sum=Some(prior.checked_add(sum).ok_or(QueryError::Overflow)?);
+                        }
+                        if flags & F_MIN!=0{
+                            let v=local.min.expect("selected valid base")+delta;
+                            state.min=Some(state.min.map_or(v,|old|old.min(v)));
+                        }
+                        if flags & F_MAX!=0{
+                            let v=local.max.expect("selected valid base")+delta;
+                            state.max=Some(state.max.map_or(v,|old|old.max(v)));
+                        }
+                        flags=0;
+                    }
+                }
+            }
+        }
+
         // Full quadratic blocks: sum C(i,2) = C(n,3).
         // Preserve checked-fold semantics using the absolute-bound guard.
         if flags==F_SUM && selection.words.is_none(){

@@ -152,6 +152,11 @@ pub(super) fn read<R:Read>(d:&mut Decoder<R>,n:usize,tag:u8,
     if previous.len()!=depths.len() || previous.iter().any(|c|c.len()!=n){
         return Err(invalid("invalid residual row universe").into());
     }
+    // Offsets do not need a reconstruction pass: the source's exact
+    // extrema and identical NULL mask are a sufficient certificate.
+    if let Relation::Offset(a,delta)=relation{
+        return Ok((Column::offset_view(&previous[a],delta).map_err(QueryError::from)?,depth));
+    }
     let columns:Vec<_>=previous.iter().collect();
     let mut values=Vec::with_capacity(n);
     for row in 0..n{

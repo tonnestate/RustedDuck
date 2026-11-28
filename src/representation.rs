@@ -67,7 +67,7 @@ pub(crate) fn choose(cells:Vec<Option<i64>>)->Column {
 pub(crate) fn prepare(column:&Column)->Column{
     match column.encoding(){
         Encoding::Constant|Encoding::Affine|Encoding::Quadratic=>column.clone(),
-        Encoding::Flat|Encoding::Dictionary=>choose(column.materialize()),
+        Encoding::Flat|Encoding::Dictionary|Encoding::Offset=>choose(column.materialize()),
     }
 }
 

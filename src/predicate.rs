@@ -114,6 +114,14 @@ impl TruthMask {
         let Atom::Compare { op, value: Some(value), .. } = atom else {
             unreachable!("uniform predicates handled above");
         };
+        // Transport the predicate to the common base coordinate.
+        // A threshold outside i64 was already resolved by the exact
+        // target range above; otherwise retain the base's own kernel.
+        if let Some((source,delta))=cells.offset_root(){
+            if let Some(rhs)=(value as i128).checked_sub(delta).and_then(|v|i64::try_from(v).ok()){
+                return Self::scan(Atom::Compare{column:atom.column(),op,value:Some(rhs)},source);
+            }
+        }
         // Affine comparisons produce an interval or its complement from
         // monotonic boundaries; no logical value array is needed.
         if cells.affine_mask(op, value, &mut yes, &mut no) {
@@ -261,7 +269,7 @@ pub struct CacheStats {
 pub struct Column {
     storage: ColumnStorage,
     len: usize,
-    validity: Option<Box<[u64]>>,
+    validity: Option<Arc<[u64]>>,
     range: Option<(i64, i64)>,
 }
 
@@ -271,11 +279,12 @@ enum ColumnStorage {
     Constant(i64),
     Affine { base: i64, step: i64 },
     Quadratic { base:i64, first:i64, second:i64 },
-    Dictionary { values: Arc<[i64]>, codes: Box<[u16]> },
+    Dictionary { values: Arc<[i64]>, codes: Arc<[u16]> },
+    Offset { source:Arc<Column>, delta:i64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Encoding { Flat, Constant, Affine, Quadratic, Dictionary }
+pub enum Encoding { Flat, Constant, Affine, Quadratic, Dictionary, Offset }
 
 fn extend_range(range: Option<(i64, i64)>, value: i64) -> Option<(i64, i64)> {
     Some(match range {
@@ -324,7 +333,7 @@ impl Column {
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
             _ => ColumnStorage::Flat { values: Arc::from(values), offset: 0 },
         };
-        Self { storage, len, validity: if has_null { Some(valid.into_boxed_slice()) } else { None }, range }
+        Self { storage, len, validity: if has_null { Some(Arc::from(valid)) } else { None }, range }
     }
 
     /// Construct a constant vector without allocating its logical values.
@@ -333,7 +342,7 @@ impl Column {
             storage: ColumnStorage::Constant(value.unwrap_or(0)),
             len,
             validity: if value.is_none() && len != 0 {
-                Some(vec![0u64; word_count(len)].into_boxed_slice())
+                Some(Arc::from(vec![0u64; word_count(len)]))
             } else { None },
             range: if len == 0 { None } else { value.map(|v| (v, v)) },
         }
@@ -404,9 +413,39 @@ impl Column {
         let storage = match range {
             None => ColumnStorage::Constant(0),
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
-            _ => ColumnStorage::Dictionary { values: Arc::from(values), codes: packed.into_boxed_slice() },
+            _ => ColumnStorage::Dictionary { values: Arc::from(values), codes: Arc::from(packed) },
         };
-        Ok(Self { storage, len, validity: if has_null { Some(valid.into_boxed_slice()) } else { None }, range })
+        Ok(Self { storage, len, validity: if has_null { Some(Arc::from(valid)) } else { None }, range })
+    }
+
+    /// Strict offset over an immutable logical column. Exact extrema
+    /// certify every non-NULL addition, without scanning or allocating
+    /// the target values. Validity and source buffers are shared.
+    pub(crate) fn offset_view(source:&Self,delta:i64)->Result<Self,PredicateError>{
+        let range=match source.range{
+            None=>None,
+            Some((lo,hi))=>Some((
+                lo.checked_add(delta).ok_or(PredicateError::ArithmeticOverflow)?,
+                hi.checked_add(delta).ok_or(PredicateError::ArithmeticOverflow)?)),
+        };
+        // Do not infer a different physical affine encoding here:
+        // the residual descriptor was admitted for a flat/dictionary
+        // target, and its persisted synopsis does not assert a stride.
+        Ok(Self{storage:ColumnStorage::Offset{source:Arc::new(source.clone()),delta},
+            len:source.len,validity:source.validity.clone(),range})
+    }
+
+    /// Compose offsets in a wider integer coordinate. The private
+    /// constructor is only used for bounded acyclic disk descriptors.
+    pub(crate) fn offset_root(&self)->Option<(&Self,i128)>{
+        let ColumnStorage::Offset{..}=&self.storage else{return None;};
+        let mut current=self;
+        let mut total=0i128;
+        while let ColumnStorage::Offset{source,delta}=&current.storage{
+            total=total.checked_add(*delta as i128)?;
+            current=source.as_ref();
+        }
+        Some((current,total))
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -416,6 +455,7 @@ impl Column {
             ColumnStorage::Affine { .. } => Encoding::Affine,
             ColumnStorage::Quadratic { .. } => Encoding::Quadratic,
             ColumnStorage::Dictionary { .. } => Encoding::Dictionary,
+            ColumnStorage::Offset { .. } => Encoding::Offset,
         }
     }
     pub fn range(&self) -> Option<(i64, i64)> { self.range }
@@ -469,6 +509,8 @@ impl Column {
                 (*base as i128+*first as i128*i+*second as i128*i*(i-1)/2) as i64
             }
             ColumnStorage::Dictionary { values, codes } => values[usize::from(codes[row])],
+            ColumnStorage::Offset{source,delta}=>source.get(row).map_or(0,|v|
+                v.checked_add(*delta).expect("certified offset")),
         }
     }
     pub fn get(&self, row: usize) -> Option<i64> {
@@ -625,7 +667,7 @@ impl Column {
                 range = extend_range(range, v);
             } else { has_null = true; }
         }
-        let validity = if has_null { Some(valid.into_boxed_slice()) } else { None };
+        let validity = if has_null { Some(Arc::from(valid)) } else { None };
         let storage = match range {
             None => ColumnStorage::Constant(0),
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
@@ -637,7 +679,7 @@ impl Column {
                     } else if rows.iter().all(|&row| u16::try_from(*offset + row).is_ok()) {
                         ColumnStorage::Dictionary {
                             values: Arc::clone(values),
-                            codes: rows.iter().map(|&row| (*offset + row) as u16).collect::<Vec<_>>().into_boxed_slice(),
+                            codes: Arc::from(rows.iter().map(|&row| (*offset + row) as u16).collect::<Vec<_>>()),
                         }
                     } else {
                         // This dictionary layout has u16 codes. An index
@@ -650,7 +692,11 @@ impl Column {
                 }
                 ColumnStorage::Dictionary { values, codes } => ColumnStorage::Dictionary {
                     values: Arc::clone(values),
-                    codes: rows.iter().map(|&row| codes[row]).collect::<Vec<_>>().into_boxed_slice(),
+                    codes: Arc::from(rows.iter().map(|&row| codes[row]).collect::<Vec<_>>()),
+                },
+                ColumnStorage::Offset{..} => ColumnStorage::Flat {
+                    values:Arc::from(rows.iter().map(|&row| self.get(row).unwrap_or(0)).collect::<Vec<_>>()),
+                    offset:0,
                 },
                 ColumnStorage::Affine { .. } | ColumnStorage::Quadratic { .. } => ColumnStorage::Flat {
                     values: Arc::from(rows.iter().map(|&row| self.raw_value(row)).collect::<Vec<_>>()),
