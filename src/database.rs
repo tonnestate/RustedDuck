@@ -226,7 +226,7 @@ fn correct_unsigned_sums(values:&mut [AggregateValue],pairs:&[(usize,usize)])
     Ok(())
 }
 struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize,dictionary:Dictionary,
-    defaults:Vec<Option<i64>>,not_null:Vec<bool>,checks:Vec<String>}
+    defaults:Vec<Option<i64>>,not_null:Vec<bool>,checks:Vec<String>,keys:Vec<KeyConstraint>}
 // Exact validity certificate: a missing mask denotes all valid;
 // otherwise inspect only its words, not the encoded value payload.
 fn all_valid(c:&Column)->bool{
@@ -306,6 +306,113 @@ fn validate_check_block(programs:&[crate::predicate::FilterProgram],block:&mut P
     }
     Ok(())
 }
+#[derive(Clone,Debug)]
+struct KeyConstraint{columns:Vec<usize>,primary:bool}
+fn bind_key(spec:sql::KeySpec,names:&[String])->Result<KeyConstraint,DatabaseError>{
+    let columns=spec.columns.iter().map(|name|names.iter().position(|n|n==name)
+        .ok_or_else(||error(format!("unknown key column {name}")))).collect::<Result<Vec<_>,_>>()?;
+    Ok(KeyConstraint{columns,primary:spec.primary})
+}
+fn validate_key_schema(keys:&[KeyConstraint],width:usize,flags:&[bool])->Result<(),DatabaseError>{
+    if keys.len()>sql::MAX_KEYS||flags.len()!=width{return Err(error("key schema limit"));}
+    let mut primary=false;let mut seen=BTreeSet::new();
+    for key in keys{
+        if key.columns.is_empty()||key.columns.len()>sql::MAX_KEY_COLUMNS||
+            key.columns.iter().any(|&i|i>=width){return Err(error("invalid key columns"));}
+        let mut sorted=key.columns.clone();sorted.sort_unstable();sorted.dedup();
+        if sorted.len()!=key.columns.len(){return Err(error("duplicate key column"));}
+        if !seen.insert(sorted){return Err(error("duplicate key constraint"));}
+        if key.primary{
+            if primary||key.columns.iter().any(|&i|!flags[i]){return Err(error("invalid PRIMARY KEY schema"));}
+            primary=true;
+        }
+    }
+    Ok(())
+}
+fn key_lanes(types:&[LogicalType],key:&KeyConstraint)->Vec<usize>{
+    let mut out=Vec::new();
+    for &i in &key.columns{
+        let start=wide::start(types,i);
+        out.extend(start..start+if types[i].is_wide(){2}else{1});
+    }
+    out
+}
+// A certificate of strict monotonicity on ANY physical key lane
+// implies injectivity of the whole tuple, even if other lanes vary.
+fn block_key_injective(block:&PredicateBlock,lanes:&[usize])->bool{
+    block.row_count()<=1||lanes.iter().any(|&i|{
+        let c=block.column(i).expect("bound key lane");
+        c.validity_words().is_none()&&(
+            c.affine_parameters().is_some_and(|(_,s)|s!=0)||
+            c.quadratic_parameters().is_some_and(|(_,first,second)|{
+                let end=first as i128+(block.row_count().saturating_sub(2) as i128)*second as i128;
+                (first>0&&end>0)||(first<0&&end<0)
+            }))
+    })
+}
+fn key_block<'a>(table:&'a Table,append:&'a [PredicateBlock],id:usize)
+    ->Result<crate::query::BlockRef<'a>,DatabaseError>
+{
+    if id<table.block_count(){Ok(table.block_at(id)?)}
+    else{Ok(crate::query::BlockRef::Borrowed(append.get(id-table.block_count())
+        .ok_or(QueryError::InvalidBindings)?))}
+}
+// Immutable admitted blocks need no intra-block recheck. Partition by
+// overlapping first-lane ranges (connected interval components). No
+// equal tuple can cross components. Materialize keys only in ambiguous
+// components containing changed blocks. NULL tuples do not participate.
+fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys:&[KeyConstraint],
+    dirty:Option<&BTreeSet<usize>>)->Result<(),DatabaseError>
+{
+    const MAX_EXACT_KEYS:usize=1_048_576;
+    const MAX_EXACT_CELLS:usize=8_388_608;
+    let count=table.block_count().checked_add(append.len()).ok_or(QueryError::Overflow)?;
+    for key in keys{
+        let lanes=key_lanes(types,key);
+        let mut intervals=Vec::<(i64,i64,usize,bool,bool)>::new();
+        for id in 0..count{
+            let changed=dirty.map_or(true,|d|d.contains(&id));
+            // An admitted disk synopsis suffices for unchanged ranges.
+            // New/recovery blocks are always inspected directly.
+            if !changed{
+                if let Some(summary)=table.disk_blocks().and_then(|d|d.summary(id)){
+                    if lanes.iter().any(|&i|summary[i].range.is_none()){continue;}
+                    if let Some((lo,hi))=summary[lanes[0]].range{
+                        intervals.push((lo,hi,id,false,true));continue;
+                    }
+                }
+            }
+            let block=key_block(table,append,id)?;
+            if lanes.iter().any(|&i|block.column(i).expect("bound key lane").range().is_none()){continue;}
+            let (lo,hi)=block.column(lanes[0]).expect("bound key lane").range().expect("nonempty range");
+            intervals.push((lo,hi,id,changed,!changed||block_key_injective(&block,&lanes)));
+        }
+        intervals.sort_unstable();
+        let mut start=0;
+        while start<intervals.len(){
+            let mut end=start+1;let mut high=intervals[start].1;
+            while end<intervals.len()&&intervals[end].0<=high{
+                high=high.max(intervals[end].1);end+=1;
+            }
+            let group=&intervals[start..end];start=end;
+            if !group.iter().any(|p|p.3)||(group.len()==1&&group[0].4){continue;}
+            let mut seen=BTreeSet::<Vec<i64>>::new();
+            for &(_,_,id,_,_) in group{
+                let block=key_block(table,append,id)?;
+                let columns=lanes.iter().map(|&i|block.column(i).expect("bound key lane")).collect::<Vec<_>>();
+                for row in 0..block.row_count(){
+                    let Some(tuple)=columns.iter().map(|c|c.get(row)).collect::<Option<Vec<_>>>()else{continue;};
+                    if seen.contains(&tuple){return Err(error("UNIQUE or PRIMARY KEY constraint violation"));}
+                    if seen.len()>=MAX_EXACT_KEYS||(seen.len()+1).saturating_mul(lanes.len())>MAX_EXACT_CELLS{
+                        return Err(error("exact key verification limit"));
+                    }
+                    seen.insert(tuple);
+                }
+            }
+        }
+    }
+    Ok(())
+}
 fn bind_insert_targets(entry:&Entry,columns:Option<&[String]>)->Result<Vec<usize>,DatabaseError>{
     let Some(columns)=columns else{return Ok((0..entry.names.len()).collect());};
     let mut seen=BTreeSet::new();
@@ -344,7 +451,7 @@ impl Database{
         for (name,entry) in &self.catalog {
             backup.insert(name.clone(),Entry{
                 names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,dictionary:entry.dictionary.clone(),
-                defaults:entry.defaults.clone(),not_null:entry.not_null.clone(),checks:entry.checks.clone(),
+                defaults:entry.defaults.clone(),not_null:entry.not_null.clone(),checks:entry.checks.clone(),keys:entry.keys.clone(),
                 table:entry.table.query_view(cache_limit())?,
             });
         }
@@ -455,13 +562,13 @@ impl Database{
         if rows.len()>self.limits.max_table_rows{return Err(error("table row limit"));}
         let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
-        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None,false)).collect(),Vec::new()),
+        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).map(|(n,t)|(n,t,None,false)).collect(),Vec::new(),Vec::new()),
             Statement::Insert(name,None,rows)))
     }
     // Stage both schema and native compressed blocks in a private
     // catalog. Publish only after all conversions and blocks succeed.
     fn install_ctas(&mut self,create:Statement,insert:Statement)->Result<ResultSet,DatabaseError>{
-        let Statement::Create(name,_,_) =&create else{return Err(error("invalid CTAS schema"));};
+        let Statement::Create(name,_,_,_) =&create else{return Err(error("invalid CTAS schema"));};
         let name=name.clone();
         if self.catalog.contains_key(&name)||self.catalog.len()>=self.limits.max_tables{
             return Err(error("CTAS destination unavailable"));
@@ -481,6 +588,7 @@ impl Database{
         let index=entry.names.iter().position(|c|c==name).ok_or_else(||error("unknown column"))?;
         let source=entry.types[index];
         if source==target{return Ok(ResultSet::Affected(0));}
+        if entry.keys.iter().any(|k|k.columns.contains(&index)){return Err(error("ALTER TYPE of key column not supported"));}
         if check_references(&entry.checks,name)?{return Err(error("ALTER TYPE of CHECK-dependent column not supported"));}
         if source==LogicalType::Varchar{return Err(error("ALTER TYPE from VARCHAR requires text cast support"));}
         let start=wide::start(&entry.types,index);
@@ -596,7 +704,7 @@ impl Database{
         };
         let entry=self.catalog.get_mut(name).ok_or_else(||error("unknown table"))?;
         let mut dictionary=entry.dictionary.clone();
-        let mut not_null=entry.not_null.clone();
+        let mut not_null=entry.not_null.clone();let mut keys=entry.keys.clone();
         let (names,types,drop_lanes,add_defaults)=match action{
             AlterAction::RenameColumn(from,to)=>{
                 let column=entry.names.iter().position(|c|c==&from)
@@ -607,8 +715,23 @@ impl Database{
                 entry.names[column]=to;
                 return Ok(ResultSet::Affected(0));
             }
+            AlterAction::AddKey(spec)=>{
+                let key=bind_key(spec,&entry.names)?;
+                if key.primary{for &i in &key.columns{not_null[i]=true;}}
+                keys.push(key);
+                validate_key_schema(&keys,entry.types.len(),&not_null)?;
+                if keys.last().expect("new key").primary{
+                    validate_not_null_table(&entry.table,&entry.types,&not_null,true)?;
+                }
+                validate_keys(&entry.table,&[],&entry.types,&keys[keys.len()-1..],None)?;
+                entry.keys=keys;entry.not_null=not_null;
+                return Ok(ResultSet::Affected(0));
+            }
             AlterAction::SetNotNull(column,required)=>{
                 let index=entry.names.iter().position(|c|c==&column).ok_or_else(||error("unknown column"))?;
+                if !required&&entry.keys.iter().any(|k|k.primary&&k.columns.contains(&index)){
+                    return Err(error("cannot drop PRIMARY KEY nullability"));
+                }
                 if required&&!entry.not_null[index]{
                     let mut check=vec![false;entry.types.len()];check[index]=true;
                     validate_not_null_table(&entry.table,&entry.types,&check,true)?;
@@ -636,6 +759,8 @@ impl Database{
                 let index=entry.names.iter().position(|c|c==&column)
                     .ok_or_else(||error("unknown column"))?;
                 if entry.names.len()==1{return Err(error("cannot drop last column"));}
+                if keys.iter().any(|k|k.columns.contains(&index)){return Err(error("cannot drop key column"));}
+                for key in &mut keys{for i in &mut key.columns{if *i>index{*i-=1;}}}
                 if check_references(&entry.checks,&column)?{return Err(error("drop of CHECK-dependent column not supported"));}
                 let start=wide::start(&entry.types,index);
                 let lanes=if entry.types[index].is_wide(){2}else{1};
@@ -674,7 +799,7 @@ impl Database{
         if let Some(range)=drop_lanes{defaults.drain(range);}
         defaults.extend(add_defaults);
         if !types.contains(&LogicalType::Varchar){dictionary=Dictionary::default();}
-        entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;entry.not_null=not_null;
+        entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;entry.not_null=not_null;entry.keys=keys;
         Ok(ResultSet::Affected(0))
     }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
@@ -682,7 +807,7 @@ impl Database{
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
             Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
             Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
-            Statement::Create(name,columns,checks)=>{
+            Statement::Create(name,columns,checks,specs)=>{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{
                     return Err(error("catalog or schema limit"));}
@@ -698,7 +823,10 @@ impl Database{
                 if width>256{return Err(error("physical schema width limit"));}
                 let table=Table::new(width,Vec::new())?;
                 compile_checks(&checks,&names,&types,&dictionary,None)?;
-                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary,defaults,not_null,checks});
+                let keys=specs.into_iter().map(|s|bind_key(s,&names)).collect::<Result<Vec<_>,_>>()?;
+                for key in &keys{if key.primary{for &i in &key.columns{not_null[i]=true;}}}
+                validate_key_schema(&keys,types.len(),&not_null)?;
+                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary,defaults,not_null,checks,keys});
                 Ok(ResultSet::Affected(0))
             }
             Statement::Alter(name,action)=>self.alter_table(&name,action),
@@ -754,6 +882,11 @@ impl Database{
                         .map_err(QueryError::from)?;
                     validate_check_block(&checks,&mut block)?;
                     blocks.push(block);
+                }
+                if !entry.keys.is_empty(){
+                    let start=entry.table.block_count();
+                    let dirty=(start..start+blocks.len()).collect::<BTreeSet<_>>();
+                    validate_keys(&entry.table,&blocks,&entry.types,&entry.keys,Some(&dirty))?;
                 }
                 entry.table.blocks.extend(blocks);entry.rows=count;entry.dictionary=dictionary;
                 Ok(ResultSet::Affected(rows.len()))
@@ -1037,5 +1170,27 @@ mod check_certificate_tests{
             Column::from_nullable(vec![Some(0),Some(0),None]),
             Column::constant(None,3)],cache_limit()).unwrap();
         assert!(validate_check_block(&plans,&mut block).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod algebraic_key_tests{
+    use super::*;
+    #[test]
+    fn affine_and_quadratic_key_certificates_and_overlaps(){
+        let affine=Column::affine(0,1,16).unwrap();
+        let quad=Column::quadratic(16,1,2,16).unwrap();
+        let block=|c|PredicateBlock::from_columns(16,vec![c],cache_limit()).unwrap();
+        let first=block(affine);
+        let second=block(quad);
+        assert!(block_key_injective(&first,&[0]));
+        assert!(block_key_injective(&second,&[0]));
+        let table=Table::new(1,vec![first,second]).unwrap();
+        let keys=vec![KeyConstraint{columns:vec![0],primary:true}];
+        validate_keys(&table,&[],&[LogicalType::BigInt],&keys,None).unwrap();
+        let duplicate=block(Column::affine(8,1,16).unwrap());
+        assert!(validate_keys(&table,&[duplicate],&[LogicalType::BigInt],&keys,
+            Some(&BTreeSet::from([2usize]))).is_err());
     }
 }
