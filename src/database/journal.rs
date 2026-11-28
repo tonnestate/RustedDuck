@@ -453,6 +453,26 @@ mod tests {
         }
     }
     #[test]
+    fn alter_type_replays_checked_coordinate_transport(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x UBIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (18446744073709551615),(NULL)").unwrap();
+        db.checkpoint().unwrap();
+        assert!(db.execute("ALTER TABLE t ALTER x TYPE BIGINT").is_err());
+        db.execute("ALTER TABLE t ALTER x TYPE UHUGEINT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t ALTER x TYPE VARCHAR").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("t"),Some([super::super::LogicalType::UHugeInt].as_slice()));
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t ORDER BY x").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Unsigned(u64::MAX as u128)],vec![Value::Null]]);
+    }
+    #[test]
     fn alter_table_replays_disk_schema_and_preserves_rename_pages(){
         let temp=Temp::new();let path=temp.path();
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
