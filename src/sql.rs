@@ -81,10 +81,10 @@ pub(crate) struct Select {
 }
 pub(crate) enum AlterAction{
     Add(String,LogicalType,Option<Input>),Drop(String),RenameColumn(String,String),RenameTable(String),
-    Type(String,LogicalType),SetDefault(String,Option<Input>),
+    Type(String,LogicalType),SetDefault(String,Option<Input>),SetNotNull(String,bool),
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType,Option<Input>)>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
+    Create(String,Vec<(String,LogicalType,Option<Input>,bool)>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
     InsertSelect(String,Option<Vec<String>>,bool,Select),CreateAs(String,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),Alter(String,AlterAction),
@@ -559,8 +559,21 @@ impl Parser {
             let mut columns=Vec::new();
             loop{
                 let column=self.ident()?;let ty=self.logical_type()?;
-                let default=if self.eat("default"){self.input()?}else{None};
-                columns.push((column,ty,default));
+                let mut default=None;let mut seen_default=false;
+                let mut not_null=false;let mut seen_nullability=false;
+                loop{
+                    if self.eat("default"){
+                        if seen_default{return Err("duplicate DEFAULT".into());}
+                        seen_default=true;default=self.input()?;
+                    }else if self.eat("not"){
+                        if seen_nullability{return Err("duplicate nullability".into());}
+                        self.word("null")?;seen_nullability=true;not_null=true;
+                    }else if self.eat("null"){
+                        if seen_nullability{return Err("duplicate nullability".into());}
+                        seen_nullability=true;
+                    }else{break;}
+                }
+                columns.push((column,ty,default,not_null));
                 if !self.take(Token::Comma){break;}
             }self.expect(Token::R)?;Ok(Statement::Create(name,columns))
         }else if self.eat("insert"){
@@ -623,9 +636,11 @@ impl Parser {
             }else if self.eat("alter"){
                 self.eat("column");let name=self.ident()?;
                 if self.eat("drop"){
-                    self.word("default")?;AlterAction::SetDefault(name,None)
+                    if self.eat("not"){self.word("null")?;AlterAction::SetNotNull(name,false)}
+                    else{self.word("default")?;AlterAction::SetDefault(name,None)}
                 }else if self.eat("set"){
                     if self.eat("default"){AlterAction::SetDefault(name,self.input()?)}
+                    else if self.eat("not"){self.word("null")?;AlterAction::SetNotNull(name,true)}
                     else{self.eat("data");self.word("type")?;AlterAction::Type(name,self.logical_type()?)}
                 }else{
                     self.word("type")?;AlterAction::Type(name,self.logical_type()?)
@@ -934,5 +949,51 @@ mod column_default_tests{
         db.execute("INSERT INTO t (id) VALUES (9)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t WHERE id=9").unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Text("6".into())]]);
+    }
+}
+
+
+#[cfg(test)]
+mod not_null_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn not_null_enforces_insert_update_and_explicit_null(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT NOT NULL, x UHUGEINT DEFAULT 7 NOT NULL, name VARCHAR)").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (1),(2)").unwrap();
+        for q in ["INSERT INTO t (id) VALUES (3),(NULL)",
+            "INSERT INTO t (id,x) VALUES (3,NULL)",
+            "INSERT INTO t DEFAULT VALUES",
+            "UPDATE t SET x=NULL WHERE id=2",
+            "INSERT INTO t (id,x) SELECT id,NULL FROM t"]{
+            assert!(db.execute(q).is_err(),"{q}");
+        }
+        assert!(matches!(db.execute("UPDATE t SET x=NULL WHERE id=99").unwrap(),ResultSet::Affected(0)));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,x FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Unsigned(7)],vec![Value::Integer(2),Value::Unsigned(7)]]);
+        db.execute("ALTER TABLE t ALTER x DROP NOT NULL").unwrap();
+        db.execute("UPDATE t SET x=NULL WHERE id=2").unwrap();
+        assert!(db.execute("ALTER TABLE t ALTER x SET NOT NULL").is_err());
+        db.execute("DELETE FROM t WHERE id=2").unwrap();
+        db.execute("ALTER TABLE t ALTER x SET NOT NULL").unwrap();
+        db.execute("ALTER TABLE t ALTER x TYPE HUGEINT").unwrap();
+        assert!(db.execute("INSERT INTO t (id,x) VALUES (3,NULL)").is_err());
+    }
+    #[test]
+    fn not_null_survives_schema_edits_and_rollback_but_not_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (a BIGINT, b BIGINT NOT NULL)").unwrap();
+        db.execute("INSERT INTO t VALUES (NULL,7)").unwrap();
+        db.execute("ALTER TABLE t DROP a").unwrap();
+        db.execute("ALTER TABLE t RENAME b TO x").unwrap();
+        db.execute("ALTER TABLE t ADD y BIGINT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t ALTER x DROP NOT NULL").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert!(db.execute("INSERT INTO t (y) VALUES (1)").is_err());
+        db.execute("CREATE TABLE c AS SELECT * FROM t LIMIT 0").unwrap();
+        db.execute("INSERT INTO c DEFAULT VALUES").unwrap();
+        db.execute("ALTER TABLE t ALTER x DROP DEFAULT").unwrap();
+        assert!(db.execute("INSERT INTO t DEFAULT VALUES").is_err());
     }
 }
