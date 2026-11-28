@@ -120,7 +120,8 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
             // CTAS deliberately copies only names and types.
             if default.is_some()||*required{return Err(std::fmt::Error);}
             if i!=0{out.write_char(',')?;}
-            write!(&mut out,"{name} {ty:?}")?;
+            if let super::LogicalType::Decimal(t)=ty{write!(&mut out,"{name} DECIMAL({},{})",t.width(),t.scale())?;}
+            else{write!(&mut out,"{name} {ty:?}")?;}
         }
         out.write_char(')')
     })();
