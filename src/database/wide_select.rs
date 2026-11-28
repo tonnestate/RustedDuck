@@ -11,6 +11,7 @@ pub(super) fn read_value_at(block:&PredicateBlock,t:LogicalType,dictionary:&Dict
     let Some(h)=block.column(lane).and_then(|c|c.get(row))else{return Value::Null;};
     if t==LogicalType::Varchar{return Value::Text(dictionary.get(h).expect("validated dictionary ID").clone());}
     if t==LogicalType::Boolean{return Value::Boolean(h!=0);}
+    if t.is_float(){return Value::Float(crate::numeric::logical_key(t,h));}
     let value=if t.is_wide(){
         block.column(lane+1).and_then(|c|c.get(row)).and_then(|l|wide::combine(t,h,l))
     }else{Some(wide::Integer::Signed(t.decode(h)))};
@@ -48,6 +49,10 @@ fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalT
         *n=n.checked_add(1).ok_or(QueryError::Overflow)?;return Ok(());
     }
     if op.kind==Agg::Sum{
+        if let Some(v)=value.as_float(){
+            let prior=if *dst==Value::Null{0.0}else{dst.as_float().ok_or(QueryError::InvalidBindings)?};
+            *dst=Value::float(prior+v);return Ok(());
+        }
         let v=match value{Value::Integer(v)=>v,Value::Boolean(v)=>if v{1}else{0},_=>return Err(QueryError::InvalidBindings)};
         let prior=match dst{Value::Null=>0,Value::Integer(v)=>*v,_=>return Err(QueryError::InvalidBindings)};
         *dst=Value::Integer(prior.checked_add(v).ok_or(QueryError::Overflow)?);return Ok(());
