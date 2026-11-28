@@ -24,7 +24,7 @@ pub(crate) fn count_generic<S:Semiring>(factors:&[Factor<S>])->Result<Option<S>,
     let refs:Vec<_>=factors.iter().collect();
     count_generic_refs(&refs)
 }
-fn count_generic_refs<S:Semiring>(factors:&[&Factor<S>])->Result<Option<S>,Error>{
+pub(crate) fn count_generic_refs<S:Semiring>(factors:&[&Factor<S>])->Result<Option<S>,Error>{
     if factors.iter().any(|f|f.rows().is_empty()) {return Ok(Some(S::zero()));}
     let n=factors.len();
     let mut ids=BTreeMap::<Var,usize>::new();
