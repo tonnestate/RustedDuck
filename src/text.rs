@@ -47,6 +47,33 @@ impl Dictionary{
         }).collect::<Vec<_>>();
         Predicate::Membership{column,values:ids.into()}
     }
+    /// Evaluate only distinct dictionary entries. For exact and prefix
+    /// plans, the ordered dictionary itself is the access path.
+    pub(crate) fn pattern_ids(&self,spec:&crate::sql::PatternSpec)->Result<Option<Arc<[i64]>>,String>{
+        let Some(pattern)=&spec.pattern else{return Ok(None);};
+        let plan=PatternPlan::compile(spec.kind,pattern,spec.escape)?;
+        let mut ids=match plan{
+            PatternPlan::Equal(s)=>self.0.ids.get(s.as_str()).copied().into_iter().collect::<Vec<_>>(),
+            PatternPlan::Prefix(s)=>{
+                self.0.ids.range(Arc::<str>::from(s.as_str())..)
+                    .take_while(|(value,_)|value.starts_with(s.as_str()))
+                    .map(|(_,id)|*id).collect()
+            }
+            PatternPlan::Any=>(0..self.len()).map(|i|i as i64).collect(),
+            other=>self.0.values.iter().enumerate().filter_map(|(i,s)|
+                other.matches(s).then_some(i as i64)).collect(),
+        };
+        // Membership and block synopsis kernels require sorted unique IDs.
+        ids.sort_unstable();
+        Ok(Some(ids.into()))
+    }
+    pub(crate) fn pattern_predicate(&self,column:usize,spec:&crate::sql::PatternSpec)->Result<Predicate,String>{
+        let predicate=match self.pattern_ids(spec)?{
+            Some(values)=>Predicate::Membership{column,values},
+            None=>Predicate::Atom(Atom::Compare{column,op:Compare::Eq,value:None}),
+        };
+        Ok(if spec.negated{Predicate::Not(Box::new(predicate))}else{predicate})
+    }
     pub(crate) fn regex_ids(&self,spec:&crate::sql::RegexSpec)->Result<Option<Arc<[i64]>>,String>{
         let Some(pattern)=&spec.pattern else{return Ok(None);};
         let (re,_)=compile_regex(pattern,&spec.options,spec.full,false)?;
@@ -61,6 +88,82 @@ impl Dictionary{
         })
     }
 }
+// LIKE tokens operate on Unicode scalar values. Escaped wildcard
+// characters are ordinary literals, never interpolated regex syntax.
+#[derive(Debug,PartialEq,Eq)]
+enum LikeToken{Literal(String),Many,One}
+fn like_tokens(pattern:&str,escape:Option<char>)->Result<Vec<LikeToken>,String>{
+    let mut tokens=Vec::new();let mut literal=String::new();
+    let mut chars=pattern.chars();
+    while let Some(c)=chars.next(){
+        if Some(c)==escape{
+            let next=chars.next().ok_or("trailing LIKE escape")?;
+            literal.push(next);continue;
+        }
+        if c=='%' || c=='_'{
+            if !literal.is_empty(){tokens.push(LikeToken::Literal(std::mem::take(&mut literal)));}
+            if c=='%'{
+                if !matches!(tokens.last(),Some(LikeToken::Many)){tokens.push(LikeToken::Many);}
+            }else{tokens.push(LikeToken::One);}
+        }else{literal.push(c);}
+    }
+    if !literal.is_empty(){tokens.push(LikeToken::Literal(literal));}
+    Ok(tokens)
+}
+enum PatternPlan{Equal(String),Prefix(String),Suffix(String),Contains(String),Any,Regex(regex::Regex)}
+impl PatternPlan{
+    fn compile(kind:crate::sql::PatternKind,pattern:&str,escape:Option<char>)->Result<Self,String>{
+        use crate::sql::PatternKind::*;
+        if pattern.len()>4096{return Err("pattern size limit".into());}
+        match kind{
+            Prefix=>return Ok(Self::Prefix(pattern.into())),
+            Suffix=>return Ok(Self::Suffix(pattern.into())),
+            Contains=>return Ok(Self::Contains(pattern.into())),
+            Similar=>return compile_regex(pattern,"",true,false).map(|(r,_)|Self::Regex(r)),
+            Like|ILike=>{}
+        }
+        let tokens=like_tokens(pattern,escape)?;
+        use LikeToken::*;
+        // Only case-sensitive literal patterns use the ordered dictionary.
+        // ILIKE uses the regex engine's Unicode simple case folding,
+        // not an assumed locale-specific lowercase transformation.
+        if kind==Like{
+            match tokens.as_slice(){
+                []=>return Ok(Self::Equal(String::new())),
+                [Literal(s)]=>return Ok(Self::Equal(s.clone())),
+                [Many]=>return Ok(Self::Any),
+                [Literal(s),Many]=>return Ok(Self::Prefix(s.clone())),
+                [Many,Literal(s)]=>return Ok(Self::Suffix(s.clone())),
+                [Many,Literal(s),Many]=>return Ok(Self::Contains(s.clone())),
+                _=>{}
+            }
+        }
+        let mut regex=String::from(r"\A(?:");
+        for token in tokens{
+            match token{
+                Literal(s)=>regex.push_str(&regex::escape(&s)),
+                Many=>regex.push_str(".*"),
+                One=>regex.push('.'),
+            }
+        }
+        regex.push_str(r")\z");
+        // LIKE wildcards include newline; anchors are absolute.
+        // The input limit is applied before escaping literal syntax.
+        let compiled=regex::RegexBuilder::new(&regex).case_insensitive(kind==ILike)
+            .dot_matches_new_line(true).size_limit(1024*1024)
+            .dfa_size_limit(1024*1024).nest_limit(64).build()
+            .map_err(|e|format!("invalid LIKE pattern: {e}"))?;
+        Ok(Self::Regex(compiled))
+    }
+    fn matches(&self,value:&str)->bool{
+        match self{
+            Self::Equal(s)=>value==s.as_str(),Self::Prefix(s)=>value.starts_with(s.as_str()),
+            Self::Suffix(s)=>value.ends_with(s.as_str()),Self::Contains(s)=>value.contains(s.as_str()),
+            Self::Any=>true,Self::Regex(re)=>re.is_match(value),
+        }
+    }
+}
+
 // All regex operations share the same bounded compiler.
 fn compile_regex(pattern:&str,options:&str,full:bool,replace:bool)->Result<(regex::Regex,bool),String>{
     if pattern.len()>4096{return Err("regex pattern limit".into());}

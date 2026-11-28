@@ -107,7 +107,7 @@ impl Database{
         let mut output=Vec::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
             match item{
-                Item::Regex(_)|Item::TextTransform(_)=>return Err(error("regex requires text projection path")),
+                Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_)=>return Err(error("regex requires text projection path")),
                 Item::Star=>{
                     if aggregated{return Err(error("star in aggregate projection"));}
                     for (c,n) in schema.iter().enumerate(){

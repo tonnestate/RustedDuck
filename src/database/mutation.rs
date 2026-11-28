@@ -21,6 +21,9 @@ fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalTyp
         Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
             if types[col]!=super::LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
             dictionary.compare(wide::start(types,col),*op,value)},
+        Condition::Pattern(spec)=>{let col=bind(&spec.column,table,columns)?;
+            if types[col]!=super::LogicalType::Varchar{return Err(error("pattern requires VARCHAR"));}
+            dictionary.pattern_predicate(wide::start(types,col),spec).map_err(DatabaseError::Sql)?},
         Condition::Regex(spec)=>{let col=bind(&spec.column,table,columns)?;
             if types[col]!=super::LogicalType::Varchar{return Err(error("regex requires VARCHAR"));}
             dictionary.regex_predicate(wide::start(types,col),spec).map_err(DatabaseError::Sql)?},

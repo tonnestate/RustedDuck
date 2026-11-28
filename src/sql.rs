@@ -45,12 +45,24 @@ impl TextSpec{
         TextOp::Replace(_)=>"regexp_replace",TextOp::Split=>"regexp_split_to_array",
     }}
 }
-pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSpec), Aggregate(Agg,Option<Name>),
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum PatternKind{Like,ILike,Similar,Prefix,Suffix,Contains}
+pub(crate) struct PatternSpec{
+    pub column:Name,pub kind:PatternKind,pub pattern:Option<String>,
+    pub escape:Option<char>,pub negated:bool,
+}
+impl PatternSpec{
+    pub(crate) fn label(&self)->&'static str{match self.kind{
+        PatternKind::Like=>"like",PatternKind::ILike=>"ilike",PatternKind::Similar=>"similar to",
+        PatternKind::Prefix=>"starts_with",PatternKind::Suffix=>"ends_with",PatternKind::Contains=>"contains",
+    }}
+}
+pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSpec),Pattern(PatternSpec), Aggregate(Agg,Option<Name>),
     Expression(Scalar),AggregateExpression(Agg,Scalar) }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max}
 pub(crate) enum Condition {
-    Compare(Name,Compare,Option<Integer>), TextCompare(Name,Compare,String), Regex(RegexSpec), IsNull(Name), Truth(Name),
+    Compare(Name,Compare,Option<Integer>), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 pub(crate) enum OrderKey {Position(usize),Column(Name),All}
@@ -163,6 +175,40 @@ impl Parser {
         let pattern=if self.eat("null"){None}else{Some(self.text_literal()?)};
         let options=if self.take(Token::Comma){self.text_literal()?}else{String::new()};
         self.expect(Token::R)?;Ok(Some(RegexSpec{column,pattern,options,full}))
+    }
+    fn nullable_text(&mut self)->Result<Option<String>,String>{
+        if self.eat("null"){Ok(None)}else{self.text_literal().map(Some)}
+    }
+    fn pattern_function(&mut self)->Result<Option<PatternSpec>,String>{
+        if self.tokens.get(self.at+1)!=Some(&Token::L){return Ok(None);}
+        let kind=if self.eat("starts_with"){PatternKind::Prefix}
+            else if self.eat("ends_with"){PatternKind::Suffix}
+            else if self.eat("contains"){PatternKind::Contains}
+            else{return Ok(None);};
+        self.expect(Token::L)?;let column=self.name()?;self.expect(Token::Comma)?;
+        let pattern=self.nullable_text()?;self.expect(Token::R)?;
+        Ok(Some(PatternSpec{column,kind,pattern,escape:None,negated:false}))
+    }
+    // Consume a postfix operator only when it is a supported pattern
+    // operator. Restore the cursor otherwise.
+    fn pattern_after(&mut self,column:Name)->Result<Option<PatternSpec>,String>{
+        let saved=self.at;let negated=self.eat("not");
+        let kind=if self.eat("like"){PatternKind::Like}
+            else if self.eat("ilike"){PatternKind::ILike}
+            else if self.eat("similar"){self.word("to")?;PatternKind::Similar}
+            else{self.at=saved;return Ok(None);};
+        let mut pattern=self.nullable_text()?;let mut escape=None;
+        if self.eat("escape"){
+            if kind==PatternKind::Similar{return Err("SIMILAR TO ESCAPE not supported".into());}
+            match self.nullable_text()?{
+                None=>pattern=None,
+                Some(s)=>{
+                    let mut chars=s.chars();escape=chars.next();
+                    if chars.next().is_some(){return Err("ESCAPE must be empty or one character".into());}
+                }
+            }
+        }
+        Ok(Some(PatternSpec{column,kind,pattern,escape,negated}))
     }
     fn text_transform(&mut self)->Result<Option<TextSpec>,String>{
         let kind=if self.eat("regexp_extract"){0}
@@ -290,6 +336,16 @@ impl Parser {
         if self.take(Token::Star){return Ok(Item::Star);}
         if let Some(spec)=self.regex_function()?{return Ok(Item::Regex(spec));}
         if let Some(spec)=self.text_transform()?{return Ok(Item::TextTransform(spec));}
+        if let Some(spec)=self.pattern_function()?{return Ok(Item::Pattern(spec));}
+        // Simple named-column pattern projections use the same binder
+        // as WHERE. Leave every other scalar expression untouched.
+        let saved=self.at;
+        if matches!(self.peek(),Some(Token::Word(_))){
+            if let Ok(name)=self.name(){
+                if let Some(spec)=self.pattern_after(name)?{return Ok(Item::Pattern(spec));}
+            }
+        }
+        self.at=saved;
         if matches!(self.peek(),Some(Token::Word(w)) if w!="cast" && w!="try_cast" && w!="not") &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
@@ -320,7 +376,9 @@ impl Parser {
         if self.eat("not"){return Ok(Condition::Not(Box::new(self.atom(depth+1)?)));}
         if self.take(Token::L){let c=self.disjunction(depth+1)?;self.expect(Token::R)?;return Ok(c);}
         if let Some(spec)=self.regex_function()?{return Ok(Condition::Regex(spec));}
+        if let Some(spec)=self.pattern_function()?{return Ok(Condition::Pattern(spec));}
         let n=self.name()?;
+        if let Some(spec)=self.pattern_after(n.clone())?{return Ok(Condition::Pattern(spec));}
         if self.eat("is"){
             let not=self.eat("not");self.word("null")?;
             let c=Condition::IsNull(n);

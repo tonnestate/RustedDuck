@@ -337,6 +337,9 @@ impl Database{
                 Condition::TextCompare(n,op,value)=>{let r=bind(n)?;
                     if domains[r.relation][r.column]!=LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
                     (r.relation,dictionaries[r.relation].compare(wide::start(&domains[r.relation],r.column),*op,value))}
+                Condition::Pattern(spec)=>{let r=bind(&spec.column)?;
+                    if domains[r.relation][r.column]!=LogicalType::Varchar{return Err(error("pattern requires VARCHAR"));}
+                    (r.relation,dictionaries[r.relation].pattern_predicate(wide::start(&domains[r.relation],r.column),spec).map_err(DatabaseError::Sql)?)}
                 Condition::Regex(spec)=>{let r=bind(&spec.column)?;
                     if domains[r.relation][r.column]!=LogicalType::Varchar{return Err(error("regex requires VARCHAR"));}
                     (r.relation,dictionaries[r.relation].regex_predicate(wide::start(&domains[r.relation],r.column),spec).map_err(DatabaseError::Sql)?)}
@@ -410,7 +413,7 @@ impl Database{
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let types=self.catalog[&s.relations[0].table].types.clone();
-        if types.iter().any(|t|t.is_wide()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_))){
+        if types.iter().any(|t|t.is_wide()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
@@ -436,7 +439,7 @@ impl Database{
                         output.push((true,slot));
                     }else{projection.push(c);}
                 }
-                Item::Regex(_)|Item::TextTransform(_)|Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
+                Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_)|Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|c|c.column)).transpose()?;
                     output_types.push(if matches!(a,Agg::Min|Agg::Max){c.map_or(LogicalType::BigInt,|c|types[c])}else{LogicalType::BigInt});
