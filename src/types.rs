@@ -7,7 +7,7 @@ pub(crate) const UNSIGNED_BIAS:i128=1i128<<63;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 #[repr(u8)]
 pub enum LogicalType{BigInt=0,TinyInt=1,SmallInt=2,Integer=3,
-    UTinyInt=4,USmallInt=5,UInteger=6,Boolean=7,UBigInt=8}
+    UTinyInt=4,USmallInt=5,UInteger=6,Boolean=7,UBigInt=8,HugeInt=9,UHugeInt=10}
 impl LogicalType{
     pub(crate) fn parse(s:&str)->Option<Self>{
         Some(match s{
@@ -18,31 +18,36 @@ impl LogicalType{
             "utinyint"|"u8"=>Self::UTinyInt,"usmallint"|"u16"=>Self::USmallInt,
             "uinteger"|"u32"|"uint32"=>Self::UInteger,
             "ubigint"|"uint64"|"u64"=>Self::UBigInt,
+            "hugeint"|"int128"=>Self::HugeInt,"uhugeint"|"uint128"=>Self::UHugeInt,
             "boolean"|"bool"|"logical"=>Self::Boolean,_=>return None,
         })
     }
     pub(crate) fn from_tag(tag:u8)->Option<Self>{Some(match tag{
         0=>Self::BigInt,1=>Self::TinyInt,2=>Self::SmallInt,3=>Self::Integer,
-        4=>Self::UTinyInt,5=>Self::USmallInt,6=>Self::UInteger,7=>Self::Boolean,8=>Self::UBigInt,
+        4=>Self::UTinyInt,5=>Self::USmallInt,6=>Self::UInteger,7=>Self::Boolean,8=>Self::UBigInt,9=>Self::HugeInt,10=>Self::UHugeInt,
         _=>return None,
     })}
     /// Bounds of the physical signed coordinate, not the logical SQL domain.
     pub(crate) fn bounds(self)->(i64,i64){match self{
-        Self::BigInt|Self::UBigInt=>(i64::MIN,i64::MAX),Self::TinyInt=>(-128,127),
+        Self::BigInt|Self::UBigInt|Self::HugeInt|Self::UHugeInt=>(i64::MIN,i64::MAX),Self::TinyInt=>(-128,127),
         Self::SmallInt=>(-32768,32767),Self::Integer=>(i32::MIN as i64,i32::MAX as i64),
         Self::UTinyInt=>(0,255),Self::USmallInt=>(0,65535),
         Self::UInteger=>(0,u32::MAX as i64),Self::Boolean=>(0,1),
     }}
-    pub fn logical_bounds(self)->(i128,i128){
-        if self==Self::UBigInt{return (0,u64::MAX as i128);}
-        let (lo,hi)=self.bounds();(lo as i128,hi as i128)
+    pub fn is_wide(self)->bool{matches!(self,Self::HugeInt|Self::UHugeInt)}
+    pub fn logical_bounds(self)->Option<(i128,i128)>{
+        match self {
+            Self::UHugeInt=>None,
+            Self::HugeInt=>Some((i128::MIN,i128::MAX)),
+            Self::UBigInt=>Some((0,u64::MAX as i128)),
+            _=>{let (lo,hi)=self.bounds();Some((lo as i128,hi as i128))}
+        }
     }
     pub(crate) fn decode(self,v:i64)->i128{
         if self==Self::UBigInt{v as i128+UNSIGNED_BIAS}else{v as i128}
     }
     pub(crate) fn accepts_literal(self,v:Option<i128>)->bool{
-        let (lo,hi)=self.logical_bounds();
-        v.map_or(true,|v|lo<=v && v<=hi)
+        v.map_or(true,|v|self.logical_bounds().map_or(v>=0,|(lo,hi)|lo<=v && v<=hi))
     }
     pub(crate) fn accepts(self,range:Option<(i64,i64)>)->bool{
         let (lo,hi)=self.bounds();
@@ -50,6 +55,7 @@ impl LogicalType{
     }
     // Outer None denotes a failed conversion; inner None denotes NULL.
     pub(crate) fn convert(self,v:Option<i128>)->Option<Option<i64>>{
+        if self.is_wide(){return None;}
         let Some(v)=v else{return Some(None);};
         if self==Self::Boolean{return Some(Some(if v==0{0}else{1}));}
         if !self.accepts_literal(Some(v)){return None;}
@@ -62,7 +68,7 @@ impl LogicalType{
     /// not two-valued constants: NULL remains UNKNOWN.
     pub(crate) fn comparison(self,column:usize,op:Compare,value:Option<i128>)->Atom{
         let Some(v)=value else{return Atom::Compare{column,op,value:None};};
-        let (lo,hi)=if self==Self::UBigInt{self.logical_bounds()}
+        let (lo,hi)=if self==Self::UBigInt{self.logical_bounds().expect("u64 domain")}
             else{(i64::MIN as i128,i64::MAX as i128)};
         if v<lo || v>hi{
             let below=v<lo;
@@ -76,6 +82,7 @@ impl LogicalType{
         Atom::Compare{column,op,value:Some(if self==Self::UBigInt{(v-UNSIGNED_BIAS) as i64}else{v as i64})}
     }
     pub(crate) fn cast(self,c:&Column,try_cast:bool)->Result<Column,PredicateError>{
+        if self.is_wide(){return Err(PredicateError::SchemaWidth);}
         if self==Self::UBigInt{return self.cast_from(c,Self::BigInt,try_cast);}
         // Certified range proves that all values already fit. Retain
         // the original immutable mathematical representation.
@@ -85,6 +92,7 @@ impl LogicalType{
         Ok(crate::representation::choose(values))
     }
     pub(crate) fn cast_from(self,c:&Column,source:Self,try_cast:bool)->Result<Column,PredicateError>{
+        if self.is_wide()||source.is_wide(){return Err(PredicateError::SchemaWidth);}
         if self==source{return Ok(c.clone());}
         if source!=Self::UBigInt && self!=Self::UBigInt{return self.cast(c,try_cast);}
         if let Some((lo,hi))=c.range(){
@@ -125,10 +133,10 @@ impl LogicalType{
     pub(crate) fn signed(self)->bool{matches!(self,Self::TinyInt|Self::SmallInt|Self::Integer|Self::BigInt)}
     pub(crate) fn unsigned(self)->bool{matches!(self,Self::UTinyInt|Self::USmallInt|Self::UInteger|Self::UBigInt)}
     pub(crate) fn common(self,other:Self)->Option<Self>{
-        if self==Self::Boolean || other==Self::Boolean{return None;}
+        if self.is_wide()||other.is_wide()||self==Self::Boolean || other==Self::Boolean{return None;}
         if self==other{return Some(self);}
         if (self.signed()&&other.signed())||(self.unsigned()&&other.unsigned()){
-            let (a,b)=self.logical_bounds();let(c,d)=other.logical_bounds();
+            let (a,b)=self.logical_bounds()?;let(c,d)=other.logical_bounds()?;
             return Some(if a<=c&&b>=d{self}else{other});
         }
         // Mixed signed/unsigned overload resolution is not yet admitted.

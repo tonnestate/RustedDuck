@@ -3,15 +3,16 @@
 use crate::predicate::Compare;
 use crate::expression::Arithmetic;
 use crate::types::LogicalType;
+use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Int(i128), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
+enum Token { Word(String), Int(u128), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),WideLiteral(i128),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
+    Column(Name),Literal(Option<i64>),WideLiteral(Integer),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
     Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
@@ -38,7 +39,7 @@ pub(crate) enum Item { Star, Column(Name), Aggregate(Agg,Option<Name>),
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max}
 pub(crate) enum Condition {
-    Compare(Name,Compare,Option<i128>), IsNull(Name), Truth(Name),
+    Compare(Name,Compare,Option<Integer>), IsNull(Name), Truth(Name),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 pub(crate) enum OrderKey {Position(usize),Column(Name),All}
@@ -49,8 +50,8 @@ pub(crate) struct Select {
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType)>),Insert(String,Vec<Vec<Option<i128>>>),Drop(String),Select(Select),
-    Update(String,Vec<(String,Option<i128>)>,Option<Condition>),
+    Create(String,Vec<(String,LogicalType)>),Insert(String,Vec<Vec<Option<Integer>>>),Drop(String),Select(Select),
+    Update(String,Vec<(String,Option<Integer>)>,Option<Condition>),
     Delete(String,Option<Condition>),
     Begin,Commit,Rollback,
 }
@@ -106,14 +107,19 @@ impl Parser {
         if self.take(Token::Dot){Ok(Name{qualifier:Some(first),column:self.ident()?})}
         else{Ok(Name{qualifier:None,column:first})}
     }
-    fn literal(&mut self)->Result<Option<i128>,String>{
+    fn literal(&mut self)->Result<Option<Integer>,String>{
         if self.eat("null"){return Ok(None);}
-        if self.eat("true"){return Ok(Some(1));}
-        if self.eat("false"){return Ok(Some(0));}
+        if self.eat("true"){return Ok(Some(Integer::Signed(1)));}
+        if self.eat("false"){return Ok(Some(Integer::Signed(0)));}
         let negative=self.take(Token::Minus);
         if !negative{self.take(Token::Plus);}
         match self.next(){
-            Some(Token::Int(n))=>Ok(Some(if negative{-n}else{n})),
+            Some(Token::Int(n))=>{
+                if negative{
+                    if n>(1u128<<127){return Err("negative integer literal out of range".into());}
+                    Ok(Some(Integer::Signed(if n==(1u128<<127){i128::MIN}else{-(n as i128)})))
+                }else{Ok(Some(Integer::Unsigned(n)))}
+            }
             _=>Err("expected integer or NULL".into()),
         }
     }
@@ -139,7 +145,8 @@ impl Parser {
         {
             let v=self.literal()?;
             return Ok(match v{
-                Some(v)=>match i64::try_from(v){Ok(v)=>Scalar::Literal(Some(v)),Err(_)=>Scalar::WideLiteral(v)},
+                Some(v)=>match v.as_i128().and_then(|n|i64::try_from(n).ok()){
+                    Some(v)=>Scalar::Literal(Some(v)),None=>Scalar::WideLiteral(v)},
                 None=>Scalar::Literal(None),
             });
         }

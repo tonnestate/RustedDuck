@@ -13,6 +13,8 @@ pub(crate) mod storage;
 mod journal;
 mod mutation;
 mod scalar;
+mod wide_select;
+use crate::wide;
 pub use journal::DurableDatabase;
 
 #[derive(Debug)]
@@ -21,7 +23,7 @@ impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool)}
+pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128)}
 impl From<Option<i64>> for Value{
     fn from(v:Option<i64>)->Self{v.map_or(Self::Null,|x|Self::Integer(x as i128))}
 }
@@ -52,9 +54,10 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
         _=>{
             let cmp=match (a,b){
                 (Value::Integer(a),Value::Integer(b))=>a.cmp(b),
-                (Value::Count(a),Value::Count(b))=>a.cmp(b),
-                (Value::Integer(a),Value::Count(b))=>if *a<0{Ordering::Less}else{(*a as u128).cmp(b)},
-                (Value::Count(a),Value::Integer(b))=>if *b<0{Ordering::Greater}else{a.cmp(&(*b as u128))},
+                (Value::Count(a)|Value::Unsigned(a),Value::Count(b)|Value::Unsigned(b))=>a.cmp(b),
+                (Value::Boolean(a),Value::Boolean(b))=>a.cmp(b),
+                (Value::Integer(a),Value::Count(b)|Value::Unsigned(b))=>if *a<0{Ordering::Less}else{(*a as u128).cmp(b)},
+                (Value::Count(a)|Value::Unsigned(a),Value::Integer(b))=>if *b<0{Ordering::Greater}else{a.cmp(&(*b as u128))},
                 _=>unreachable!("non-null values"),
             };
             if descending{cmp.reverse()}else{cmp}
@@ -252,8 +255,10 @@ impl Database{
                     return Err(error("catalog or schema limit"));}
                 if columns.iter().map(|(n,_)|n).collect::<BTreeSet<_>>().len()!=columns.len(){
                     return Err(error("duplicate column"));}
-                let table=Table::new(columns.len(),Vec::new())?;
-                let (names,types)=columns.into_iter().unzip();
+                let (names,types):(Vec<_>,Vec<_>)=columns.into_iter().unzip();
+                let width=wide::width(&types);
+                if width>256{return Err(error("physical schema width limit"));}
+                let table=Table::new(width,Vec::new())?;
                 self.catalog.insert(name,Entry{names,types,table,rows:0});
                 Ok(ResultSet::Affected(0))
             }
@@ -268,14 +273,16 @@ impl Database{
                 if rows.iter().any(|r|r.len()!=entry.names.len()){return Err(error("INSERT column count mismatch"));}
                 // Convert the full input before any catalog mutation.
                 let rows=rows.into_iter().map(|row|{
-                    row.into_iter().zip(&entry.types).map(|(v,t)|
-                        t.convert(v).ok_or_else(||error(format!("value out of range for {t:?}"))))
-                        .collect::<Result<Vec<_>,DatabaseError>>()
+                    let mut lanes=Vec::with_capacity(entry.table.column_count());
+                    for (v,&t) in row.into_iter().zip(&entry.types){
+                        lanes.extend(wide::encode_value(t,v).ok_or_else(||error(format!("value out of range for {t:?}")))?);
+                    }
+                    Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
                 // Stage complete native blocks before changing the catalog.
                 let mut blocks=Vec::new();
                 for chunk in rows.chunks(BLOCK_ROWS){
-                    let columns=(0..entry.names.len()).map(|i|{
+                    let columns=(0..entry.table.column_count()).map(|i|{
                         let values:Vec<Option<i64>>=chunk.iter().map(|r|r[i]).collect();
                         crate::representation::choose(values)
                     }).collect();
@@ -313,11 +320,11 @@ impl Database{
             ->Result<(usize,Predicate),DatabaseError>{
             Ok(match c{
                 Condition::Compare(n,op,value)=>{let r=bind(n)?;
-                    (r.relation,Predicate::Atom(domains[r.relation][r.column].comparison(r.column,*op,*value)))}
+                    (r.relation,wide::comparison(&domains[r.relation],r.column,*op,*value))}
                 Condition::Truth(n)=>{let r=bind(n)?;
-                    (r.relation,Predicate::Atom(domains[r.relation][r.column].comparison(r.column,crate::predicate::Compare::Ne,Some(0))))}
+                    (r.relation,wide::comparison(&domains[r.relation],r.column,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0))))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
-                    (r.relation,Predicate::Atom(Atom::IsNull{column:r.column}))}
+                    (r.relation,wide::is_null(&domains[r.relation],r.column))}
                 Condition::Not(a)=>{let(i,p)=local(a,bind,domains)?;(i,Predicate::Not(Box::new(p)))}
                 Condition::And(a,b)|Condition::Or(a,b)=>{
                     let(i,p)=local(a,bind,domains)?;let(j,q)=local(b,bind,domains)?;
@@ -343,14 +350,24 @@ impl Database{
                 return Err(error("multi-table SELECT currently supports COUNT(*) only"));}
             let equalities=s.equalities.iter().map(|(a,b)|Ok((bind(a)?,bind(b)?)))
                 .collect::<Result<Vec<_>,DatabaseError>>()?;
-            for &(a,b) in &equalities{
-                if (domains[a.relation][a.column]==LogicalType::UBigInt)!=(domains[b.relation][b.column]==LogicalType::UBigInt){
+            let mut physical_equalities=Vec::new();
+            for (a,b) in equalities{
+                let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
+                if ta.is_wide()||tb.is_wide(){
+                    if ta!=tb{return Err(error("mixed wide join keys require a common logical type"));}
+                }else if (ta==LogicalType::UBigInt)!=(tb==LogicalType::UBigInt){
                     return Err(error("mixed UBIGINT join keys require explicit common representation"));
                 }
+                let ca=wide::start(&domains[a.relation],a.column);
+                let cb=wide::start(&domains[b.relation],b.column);
+                physical_equalities.push((ColumnRef{relation:a.relation,column:ca},ColumnRef{relation:b.relation,column:cb}));
+                if ta.is_wide(){
+                    physical_equalities.push((ColumnRef{relation:a.relation,column:ca+1},ColumnRef{relation:b.relation,column:cb+1}));
+                }
             }
-            let specs:Vec<_>=schemas.iter().zip(&filters).map(|(cols,p)|
-                RelationSpec{width:cols.len(),predicate:p.as_ref()}).collect();
-            let plan=PreparedCountPlan::compile(&specs,&equalities,self.limits.max_factor_rows)?;
+            let specs:Vec<_>=domains.iter().zip(&filters).map(|(types,p)|
+                RelationSpec{width:wide::width(types),predicate:p.as_ref()}).collect();
+            let plan=PreparedCountPlan::compile(&specs,&physical_equalities,self.limits.max_factor_rows)?;
             // Each logical relation occurrence owns its own block wrappers
             // and predicate caches; immutable column buffers can be shared.
             // This also permits self joins without aliasing mutable tables.
@@ -366,6 +383,9 @@ impl Database{
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let types=self.catalog[&s.relations[0].table].types.clone();
+        if types.iter().any(|t|t.is_wide()){
+            return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
+        }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
             return self.select_scalar(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }

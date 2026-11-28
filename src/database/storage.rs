@@ -283,7 +283,8 @@ impl DiskBlocks {
         if d.remaining!=0 || d.hash!=page.hash_after {
             return Err(invalid("snapshot page checksum mismatch").into());
         }
-        if columns.iter().zip(self.0.types.iter()).any(|(c,t)|!t.accepts(c.range())){
+        let lane_types=crate::wide::lane_types(&self.0.types);
+        if !crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!t.accepts(c.range())){
             return Err(invalid("page value outside logical type").into());
         }
         if let Some(summary)=&page.summary{
@@ -308,7 +309,7 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
     e.count(db.catalog.len())?;
     let mut remaining=MAX_CELLS;
     for (name,entry) in &db.catalog{
-        charge_cells(&mut remaining,entry.rows,entry.names.len())?;
+        charge_cells(&mut remaining,entry.rows,entry.table.column_count())?;
         e.name(name)?;e.count(entry.names.len())?;
         for c in &entry.names{e.name(c)?;}
         if typed{for t in &entry.types{e.u8(*t as u8)?;}}
@@ -317,7 +318,7 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
         for id in 0..entry.table.block_count(){
             let block=entry.table.block_at(id)?;
             let n=block.row_count();
-            if n==0||n>BLOCK_ROWS||block.column_count()!=entry.names.len(){
+            if n==0||n>BLOCK_ROWS||block.column_count()!=entry.table.column_count(){
                 return Err(invalid("invalid block shape").into());
             }
             observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
@@ -353,6 +354,8 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             names.push(c);
         }
         let types=read_types(&mut d,width,typed)?;
+        let lane_types=crate::wide::lane_types(&types);let width=lane_types.len();
+        if width>256{return Err(invalid("physical schema width limit").into());}
         let rows=d.count(limits.max_table_rows)?;
         charge_cells(&mut remaining,rows,width)?;
         let blocks=d.count(rows)?;
@@ -367,14 +370,17 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             let n=d.count(BLOCK_ROWS.min(rows-observed))?;
             if n==0{return Err(invalid("empty block").into());}
             observed+=n;
-            // Decode and validate one column at a time, then discard it.
-            for (range,t) in ranges.iter_mut().zip(&types){
+            // Validate paired NULL masks as well as native lane domains.
+            let mut columns=Vec::with_capacity(width);
+            for (range,t) in ranges.iter_mut().zip(&lane_types){
                 let c=read_column(&mut d,n)?;
                 if !t.accepts(c.range()){return Err(invalid("snapshot value outside logical type").into());}
                 if let Some((lo,hi))=c.range(){
                     *range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
                 }
+                columns.push(c);
             }
+            if !crate::wide::validate_pairs(&types,&columns){return Err(invalid("wide NULL mask mismatch").into());}
             pages.push(Page{offset,length:before-d.remaining,hash_before,hash_after:d.hash,rows:n,summary:None});
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}

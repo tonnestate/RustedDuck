@@ -74,10 +74,12 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
             names.push(c);
         }
         let types=read_types(&mut d,width,&magic==TYPED_MAGIC)?;
+        let lane_types=crate::wide::lane_types(&types);let width=lane_types.len();
+        if width>256{return Err(invalid("physical schema width limit").into());}
         let rows=d.count(limits.max_table_rows)?;
         charge_cells(&mut remaining,rows,width)?;
         let mut ranges=Vec::with_capacity(width);
-        for t in &types {
+        for t in &lane_types {
             let r=match d.u8()? {
                 0=>None,
                 1=>{
@@ -244,7 +246,7 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut tables=Vec::with_capacity(db.catalog.len());
     let mut remaining=MAX_CELLS;
     for (name,entry) in &db.catalog {
-        let width=entry.names.len();
+        let width=entry.table.column_count();
         charge_cells(&mut remaining,entry.rows,width)?;
         let mut pages=Vec::new();
         if let Some(base)=entry.table.disk_blocks() {
@@ -285,7 +287,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
             for c in &t.entry.names{e.name(c)?;}
             for ty in &t.entry.types{e.u8(*ty as u8)?;}
             e.count(t.entry.rows)?;
-            for i in 0..t.entry.names.len() {
+            for i in 0..t.entry.table.column_count() {
                 if let Some((lo,hi))=t.entry.table.column_range(i){
                     e.u8(1)?;e.i64(lo)?;e.i64(hi)?;
                 }else{e.u8(0)?;}
@@ -361,7 +363,7 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
         let mut dest=BufWriter::new(file);
         dest.write_all(&store_header(meta.id))?;
         for (name,entry) in &db.catalog {
-            let width=entry.names.len();
+            let width=entry.table.column_count();
             charge_cells(&mut remaining,entry.rows,width)?;
             let mut pages=Vec::new();
             if let Some(source)=entry.table.disk_blocks(){

@@ -5,6 +5,7 @@ use super::{cache_limit,error,Database,DatabaseError,ResultSet};
 use crate::predicate::{Atom,Column,FilterProgram,Predicate,PredicateBlock,TruthMask};
 use crate::query::{QueryError,Table};
 use crate::sql::{Condition,Name};
+use crate::wide;
 use std::collections::BTreeMap;
 
 fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
@@ -18,11 +19,11 @@ fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalTyp
     Ok(match c {
         Condition::Compare(n,op,value)=>{
             let col=bind(n,table,columns)?;
-            Predicate::Atom(types[col].comparison(col,*op,*value))
+            wide::comparison(types,col,*op,*value)
         },
         Condition::Truth(n)=>{let col=bind(n,table,columns)?;
-            Predicate::Atom(types[col].comparison(col,crate::predicate::Compare::Ne,Some(0)))},
-        Condition::IsNull(n)=>Predicate::Atom(Atom::IsNull{column:bind(n,table,columns)?}),
+            wide::comparison(types,col,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0)))},
+        Condition::IsNull(n)=>wide::is_null(types,bind(n,table,columns)?),
         Condition::Not(a)=>Predicate::Not(Box::new(predicate(a,table,columns,types)?)),
         Condition::And(a,b)=>Predicate::And(Box::new(predicate(a,table,columns,types)?),
             Box::new(predicate(b,table,columns,types)?)),
@@ -39,19 +40,22 @@ fn selected(mask:Option<&TruthMask>,i:usize)->bool{
 }
 
 impl Database {
-    pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<i128>)>>,
+    pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<wide::Integer>)>>,
         condition:Option<&Condition>)->Result<ResultSet,DatabaseError>
     {
         let entry=self.catalog.get_mut(table).ok_or_else(||error("unknown table"))?;
-        let width=entry.names.len();
+        let width=entry.table.column_count();
         let mut updates=BTreeMap::<usize,Option<i64>>::new();
         let deleting=assignments.is_none();
         if let Some(assignments)=assignments {
             for (name,value) in assignments {
                 let col=entry.names.iter().position(|c|c==&name)
                     .ok_or_else(||error(format!("unknown column {name}")))?;
-                let value=entry.types[col].convert(value).ok_or_else(||error(format!("value out of range for {:?}",entry.types[col])))?;
-                if updates.insert(col,value).is_some(){return Err(error("duplicate UPDATE column"));}
+                let values=wide::encode_value(entry.types[col],value).ok_or_else(||error(format!("value out of range for {:?}",entry.types[col])))?;
+                let start=wide::start(&entry.types,col);
+                for (i,value) in values.into_iter().enumerate(){
+                    if updates.insert(start+i,value).is_some(){return Err(error("duplicate UPDATE column"));}
+                }
             }
             if updates.is_empty(){return Err(error("empty UPDATE"));}
         }

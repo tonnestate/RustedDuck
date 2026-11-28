@@ -38,7 +38,7 @@ fn main()->io::Result<()>{
                 writeln!(stdout,"{}",columns.join("\t"))?;
                 for row in rows{
                     let cells:Vec<String>=row.into_iter().map(|v|match v{
-                        Value::Null=>"NULL".into(),Value::Integer(n)=>n.to_string(),Value::Count(n)=>n.to_string(),Value::Boolean(b)=>b.to_string(),
+                        Value::Null=>"NULL".into(),Value::Integer(n)=>n.to_string(),Value::Count(n)|Value::Unsigned(n)=>n.to_string(),Value::Boolean(b)=>b.to_string(),
                     }).collect();
                     writeln!(stdout,"{}",cells.join("\t"))?;
                 }

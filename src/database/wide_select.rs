@@ -1,0 +1,128 @@
+//! Wide typed output and aggregation over the existing Table visitor.
+use super::*;
+use crate::predicate::FilterProgram;
+
+fn read_value(block:&PredicateBlock,types:&[LogicalType],c:usize,row:usize)->Value{
+    match wide::value(block,types,c,row){
+        None=>Value::Null,
+        Some(wide::Integer::Signed(v)) if types[c]==LogicalType::Boolean=>Value::Boolean(v!=0),
+        Some(wide::Integer::Signed(v))=>Value::Integer(v),
+        Some(wide::Integer::Unsigned(v))=>Value::Unsigned(v),
+    }
+}
+#[derive(Clone,Copy)]
+enum Output{Key(usize),Agg(usize)}
+#[derive(Clone,Copy)]
+struct Operation{kind:Agg,column:Option<usize>}
+fn initial(op:Operation)->Value{if op.kind==Agg::Count{Value::Count(0)}else{Value::Null}}
+fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalType],row:usize)->Result<(),QueryError>{
+    let value=op.column.map_or(Value::Integer(1),|c|read_value(block,types,c,row));
+    if value==Value::Null{return Ok(());}
+    if op.kind==Agg::Count{
+        let Value::Count(n)=dst else{return Err(QueryError::InvalidBindings);};
+        *n=n.checked_add(1).ok_or(QueryError::Overflow)?;return Ok(());
+    }
+    if op.kind==Agg::Sum{
+        let v=match value{Value::Integer(v)=>v,Value::Boolean(v)=>if v{1}else{0},_=>return Err(QueryError::InvalidBindings)};
+        let prior=match dst{Value::Null=>0,Value::Integer(v)=>*v,_=>return Err(QueryError::InvalidBindings)};
+        *dst=Value::Integer(prior.checked_add(v).ok_or(QueryError::Overflow)?);return Ok(());
+    }
+    if *dst==Value::Null || compare_values(&value,dst,op.kind==Agg::Max,false)==Ordering::Less{*dst=value;}
+    Ok(())
+}
+impl Database{
+    pub(super) fn select_wide(&mut self,s:&Select,schema:&[String],types:&[LogicalType],
+        bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,filter:Option<&Predicate>)
+        ->Result<ResultSet,DatabaseError>
+    {
+        let group:Vec<usize>=s.groups.iter().map(|n|bind(n).map(|c|c.column)).collect::<Result<_,_>>()?;
+        let aggregated=!group.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)));
+        let mut headings=Vec::new();let mut projection=Vec::new();
+        let mut operations=Vec::new();let mut output=Vec::new();
+        for (item,alias) in s.items.iter().zip(&s.aliases){
+            match item{
+                Item::Star=>{
+                    if aggregated{return Err(error("star in aggregate projection"));}
+                    headings.extend(schema.iter().cloned());projection.extend(0..schema.len());
+                }
+                Item::Column(n)=>{
+                    let c=bind(n)?.column;headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
+                    if aggregated{
+                        let key=group.iter().position(|&i|i==c).ok_or_else(||error("column must appear in GROUP BY"))?;
+                        output.push(Output::Key(key));
+                    }else{projection.push(c);}
+                }
+                Item::Aggregate(a,n)=>{
+                    let c=n.as_ref().map(|n|bind(n).map(|r|r.column)).transpose()?;
+                    if c.is_none()&&*a!=Agg::Count{return Err(error("missing aggregate column"));}
+                    if *a==Agg::Sum && c.is_some_and(|c|types[c]==LogicalType::UHugeInt){return Err(error("UHUGEINT SUM not yet supported"));}
+                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
+                    output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c});
+                }
+                _=>return Err(error("scalar expressions on wide schemas not yet supported")),
+            }
+        }
+        let order=bind_order(&s.order,&headings,|n|{
+            let c=bind(n)?.column;
+            if aggregated{
+                let key=group.iter().position(|&i|i==c).ok_or_else(||error("ORDER BY column must appear in GROUP BY"))?;
+                if let Some(i)=output.iter().position(|v|matches!(v,Output::Key(k) if *k==key)){return Ok(i);}
+                let i=output.len();output.push(Output::Key(key));Ok(i)
+            }else{
+                if let Some(i)=projection.iter().position(|&v|v==c){return Ok(i);}
+                let i=projection.len();projection.push(c);Ok(i)
+            }
+        })?;
+        let table=&mut self.catalog.get_mut(&s.relations[0].table).expect("bound table").table;
+        let program=filter.map(|p|FilterProgram::compile(table.column_count(),p)).transpose().map_err(QueryError::from)?;
+        let mut rows=Vec::new();
+        if aggregated{
+            let mut lanes=Vec::new();
+            for &c in &group{
+                let start=wide::start(types,c);lanes.push(start);if types[c].is_wide(){lanes.push(start+1);}
+            }
+            let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<Value>)>::new();
+            let cap=self.limits.max_groups;
+            if group.is_empty(){
+                if cap==0{return Err(QueryError::GroupLimit.into());}
+                groups.insert(Vec::new(),(Vec::new(),operations.iter().copied().map(initial).collect()));
+            }
+            table.visit_indexed(program.as_ref(),|_,block,selection|{
+                for row in selection.rows(){
+                    let key=lanes.iter().map(|&c|block.column(c).expect("bound lane").get(row)).collect::<Vec<_>>();
+                    if !groups.contains_key(&key){
+                        if groups.len()>=cap{return Err(QueryError::GroupLimit);}
+                        groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,c,row)).collect(),operations.iter().copied().map(initial).collect()));
+                    }
+                    let (_,state)=groups.get_mut(&key).expect("group");
+                    for (dst,op) in state.iter_mut().zip(operations.iter().copied()){accumulate(dst,op,block,types,row)?;}
+                }
+                Ok(())
+            })?;
+            for (_, (keys,values)) in groups{
+                rows.push(output.iter().map(|o|match o{Output::Key(i)=>keys[*i].clone(),Output::Agg(i)=>values[*i].clone()}).collect());
+            }
+        }else if order.is_empty(){
+            let mut skip=s.offset;let cap=s.limit.unwrap_or(usize::MAX);let max=self.limits.max_result_rows;
+            table.visit_indexed(program.as_ref(),|_,block,selection|{
+                for row in selection.rows(){
+                    if skip>0{skip-=1;continue;}
+                    if rows.len()>=cap{break;}
+                    if rows.len()>=max{return Err(QueryError::JoinOutputLimit);}
+                    rows.push(projection.iter().map(|&c|read_value(block,types,c,row)).collect());
+                }
+                Ok(())
+            })?;
+            return Ok(ResultSet::Rows{columns:headings,rows});
+        }else{
+            let bound=self.limits.max_table_rows;
+            table.visit_indexed(program.as_ref(),|_,block,selection|{
+                if selection.selected_count()>bound.saturating_sub(rows.len()){return Err(QueryError::JoinOutputLimit);}
+                for row in selection.rows(){rows.push(projection.iter().map(|&c|read_value(block,types,c,row)).collect());}
+                Ok(())
+            })?;
+        }
+        finish_rows(rows,headings,&order,s.offset,s.limit,self.limits.max_result_rows)
+    }
+}

@@ -856,6 +856,35 @@ mod tests {
         assert!(db.execute("SELECT COUNT(*) FROM t JOIN s ON t.x=s.x").is_err());
     }
     #[test]
+    fn native_wide_domains_persist_and_compare_both_coordinates(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (i BIGINT,x HUGEINT,y UHUGEINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,-170141183460469231731687303715884105728,0),(2,-1,18446744073709551615),(3,0,18446744073709551616),(4,170141183460469231731687303715884105727,340282366920938463463374607431768211455),(5,NULL,NULL)").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (6,170141183460469231731687303715884105728,0)").is_err());
+        assert!(db.execute("UPDATE t SET y = -1").is_err());
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("t"),Some(&[super::super::LogicalType::BigInt,super::super::LogicalType::HugeInt,super::super::LogicalType::UHugeInt][..]));
+        for (sql,expected) in [
+            ("SELECT x,y FROM t ORDER BY y DESC LIMIT 1",vec![vec![Value::Integer(i128::MAX),Value::Unsigned(u128::MAX)]]),
+            ("SELECT i FROM t WHERE y > 18446744073709551615 ORDER BY i",vec![vec![Value::Integer(3)],vec![Value::Integer(4)]]),
+            ("SELECT COUNT(*),COUNT(y),MIN(x),MAX(y) FROM t",vec![vec![Value::Count(5),Value::Count(4),Value::Integer(i128::MIN),Value::Unsigned(u128::MAX)]]),
+            ("SELECT COUNT(*) FROM t AS a JOIN t AS b ON a.y=b.y",vec![vec![Value::Count(4)]]),
+            ("SELECT COUNT(*) FROM t WHERE NOT (y < 0)",vec![vec![Value::Count(4)]]),
+            ("SELECT y,COUNT(*) FROM t GROUP BY y ORDER BY y DESC LIMIT 1",vec![vec![Value::Unsigned(u128::MAX),Value::Count(1)]]),
+        ]{match db.execute(sql).unwrap(){ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),_=>panic!("expected rows")}}
+        db.execute("BEGIN").unwrap();
+        db.execute("UPDATE t SET y = 340282366920938463463374607431768211454 WHERE x = -1").unwrap();
+        db.execute("DELETE FROM t WHERE x IS NULL").unwrap();
+        db.execute("COMMIT").unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),4);
+        db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        match db.execute("SELECT y FROM t WHERE x = -1").unwrap(){ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Unsigned(u128::MAX-1)]]),_=>panic!("expected rows")}
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
