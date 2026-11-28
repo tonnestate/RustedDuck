@@ -590,6 +590,19 @@ impl GroupTable {
     }
 }
 
+// The supplied selection refers to the same row coordinates as the
+// computed block. No second filtering or selected-row materialization.
+pub(crate) fn aggregate_computed_block(block:&PredicateBlock,selection:Selection<'_>,plan:&PreparedAggregate)
+    ->Result<Vec<AggregateValue>,QueryError>
+{
+    if block.column_count()!=plan.width||block.row_count()!=selection.count||plan.filter.is_some(){
+        return Err(QueryError::InvalidBindings);
+    }
+    let mut states=empty_aggregate_states(plan);
+    aggregate_selection(block,selection,plan,&mut states)?;
+    Ok(plan.output.iter().map(|&i|states[i]).collect())
+}
+
 fn aggregate_selection(block:&PredicateBlock,selection:Selection<'_>,plan:&PreparedAggregate,
     out:&mut [AggregateValue])->Result<(),QueryError>
 {
