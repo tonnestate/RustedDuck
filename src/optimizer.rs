@@ -179,12 +179,7 @@ impl PreparedCountPlan {
         for class in &self.classes {
             let (mut lower,mut upper)=(i64::MIN,i64::MAX);
             for &c in class {
-                let mut range:Option<(i64,i64)>=None;
-                for block in &tables[c.relation].blocks {
-                    if let Some((lo,hi))=block.column(c.column).expect("bound column").range() {
-                        range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
-                    }
-                }
+                let range=tables[c.relation].column_range(c.column);
                 let Some((lo,hi))=range else {return true;};
                 lower=lower.max(lo);upper=upper.min(hi);
                 if lower>upper {return true;}

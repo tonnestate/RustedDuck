@@ -200,6 +200,10 @@ impl DurableDatabase {
     pub fn checkpoint(&mut self)->Result<(),DatabaseError> {
         self.healthy()?;
         storage::write_snapshot(&self.db,&self.path,Some(self.meta))?;
+        // Reopen the new base before rotating the journal; keep the old
+        // descriptor and delta until the entire checkpoint succeeds.
+        let (paged,meta)=storage::read_snapshot(&self.path,self.db.limits)?;
+        if meta!=Some(self.meta){return Err(invalid("checkpoint identity changed").into());}
         let wal=journal_path(&self.path);
         let rotated=(||->Result<File,DatabaseError>{
             publish_journal(&wal,self.meta)?;
@@ -208,7 +212,7 @@ impl DurableDatabase {
             Ok(f)
         })();
         match rotated {
-            Ok(f)=>{self.log=f;self.bytes=HEADER;Ok(())}
+            Ok(f)=>{self.log=f;self.bytes=HEADER;self.db=paged;Ok(())}
             Err(e)=>{self.poisoned=true;Err(e)}
         }
     }
@@ -254,6 +258,26 @@ mod tests {
         db.execute("INSERT INTO t VALUES (4)").unwrap();drop(db);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn disk_base_and_resident_delta_share_query_path() {
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(2),(NULL)").unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(db.db.catalog["t"].table.blocks.len(),0);
+        assert_eq!(db.db.catalog["t"].table.block_count(),1);
+        db.execute("INSERT INTO t VALUES (4),(5)").unwrap();
+        assert_eq!(count(&mut db),5);
+        match db.execute("SELECT SUM(x) FROM t WHERE x > 1").unwrap() {
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(11)]]),
+            _=>panic!("expected rows"),
+        }
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),5);
+        assert_eq!(db.db.catalog["t"].table.blocks.len(),0);
     }
     #[test]
     fn incomplete_tail_and_failed_statement() {

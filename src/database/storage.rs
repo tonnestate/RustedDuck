@@ -6,7 +6,8 @@ use crate::predicate::{Column,PredicateBlock};
 use crate::query::{QueryError,Table,BLOCK_ROWS};
 use std::collections::{BTreeMap,BTreeSet};
 use std::fs::{self,File,OpenOptions};
-use std::io::{self,BufReader,BufWriter,Read,Write};
+use std::io::{self,BufReader,BufWriter,Read,Write,Seek,SeekFrom};
+use std::sync::{Arc,Mutex};
 use std::path::{Path,PathBuf};
 use std::sync::atomic::{AtomicU64,Ordering};
 
@@ -190,7 +191,39 @@ fn charge_cells(remaining:&mut usize,rows:usize,width:usize)->io::Result<()>{
     *remaining=remaining.checked_sub(n).ok_or_else(||invalid("snapshot logical cell limit"))?;
     Ok(())
 }
-fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->io::Result<()>{
+#[derive(Clone,Copy)]
+struct Page {offset:u64,length:u64,hash_before:u64,hash_after:u64,rows:usize}
+struct Directory {
+    file:Arc<Mutex<File>>,pages:Vec<Page>,ranges:Vec<Option<(i64,i64)>>,rows:usize,
+}
+/// Share a validated directory and pin the immutable snapshot inode.
+#[derive(Clone)]
+pub(crate) struct DiskBlocks(Arc<Directory>);
+impl DiskBlocks {
+    pub(crate) fn len(&self)->usize {self.0.pages.len()}
+    pub(crate) fn rows(&self)->usize {self.0.rows}
+    pub(crate) fn range(&self,col:usize)->Option<(i64,i64)> {
+        self.0.ranges.get(col).copied().flatten()
+    }
+    pub(crate) fn load(&self,id:usize)->Result<PredicateBlock,QueryError> {
+        self.read(id).map_err(|e|QueryError::Storage(format!("{e:?}")))
+    }
+    fn read(&self,id:usize)->Result<PredicateBlock,DatabaseError> {
+        let page=self.0.pages.get(id).ok_or_else(||invalid("invalid page index"))?;
+        let mut file=self.0.file.lock().map_err(|_|invalid("snapshot file lock poisoned"))?;
+        file.seek(SeekFrom::Start(page.offset))?;
+        let mut d=Decoder{inner:BufReader::new(&mut *file),hash:page.hash_before,remaining:page.length};
+        let n=d.count(BLOCK_ROWS)?;
+        if n!=page.rows{return Err(invalid("page row count changed").into());}
+        let mut columns=Vec::with_capacity(self.0.ranges.len());
+        for _ in &self.0.ranges{columns.push(read_column(&mut d,n)?);}
+        if d.remaining!=0 || d.hash!=page.hash_after {
+            return Err(invalid("snapshot page checksum mismatch").into());
+        }
+        Ok(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?)
+    }
+}
+fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),DatabaseError>{
     let mut e=Encoder::new(output);
     if let Some(meta)=meta {
         e.put(JOURNALED_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;
@@ -201,22 +234,24 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->io::Result<
         charge_cells(&mut remaining,entry.rows,entry.names.len())?;
         e.name(name)?;e.count(entry.names.len())?;
         for c in &entry.names{e.name(c)?;}
-        e.count(entry.rows)?;e.count(entry.table.blocks.len())?;
+        e.count(entry.rows)?;e.count(entry.table.block_count())?;
         let mut observed=0usize;
-        for block in &entry.table.blocks{
+        for id in 0..entry.table.block_count(){
+            let block=entry.table.block_at(id)?;
             let n=block.row_count();
             if n==0||n>BLOCK_ROWS||block.column_count()!=entry.names.len(){
-                return Err(invalid("invalid block shape"));
+                return Err(invalid("invalid block shape").into());
             }
             observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
             e.count(n)?;
             for i in 0..block.column_count(){write_column(&mut e,block.column(i).expect("bound column"))?;}
         }
-        if observed!=entry.rows{return Err(invalid("catalog row count mismatch"));}
+        if observed!=entry.rows{return Err(invalid("catalog row count mismatch").into());}
     }
-    e.finish()
+    e.finish()?;
+    Ok(())
 }
-fn decode<R:Read>(reader:R,size:u64,limits:Limits)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
+fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
     let meta=if &magic==MAGIC{None}
@@ -242,18 +277,29 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits)->Result<(Database,Option<Snap
         charge_cells(&mut remaining,rows,width)?;
         let blocks=d.count(rows)?;
         // Do not reserve a claimed block count before validating records.
-        let mut loaded=Vec::new();
+        let mut pages=Vec::new();
+        let mut ranges=vec![None::<(i64,i64)>;width];
         let mut observed=0usize;
         for _ in 0..blocks{
+            let before=d.remaining;
+            let offset=size-8-before;
+            let hash_before=d.hash;
             let n=d.count(BLOCK_ROWS.min(rows-observed))?;
             if n==0{return Err(invalid("empty block").into());}
             observed+=n;
-            let mut columns=Vec::with_capacity(width);
-            for _ in 0..width{columns.push(read_column(&mut d,n)?);}
-            loaded.push(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?);
+            // Decode and validate one column at a time, then discard it.
+            for range in &mut ranges{
+                let c=read_column(&mut d,n)?;
+                if let Some((lo,hi))=c.range(){
+                    *range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
+                }
+            }
+            pages.push(Page{offset,length:before-d.remaining,hash_before,hash_after:d.hash,rows:n});
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
-        let table=Table::new(width,loaded)?;
+        let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
+            file:file.clone(),pages,ranges,rows,
+        })));
         catalog.insert(name,Entry{names,table,rows});
     }
     d.finish()?;
@@ -286,7 +332,8 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     let file=File::open(path)?;
     let metadata=file.metadata()?;
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
-    decode(BufReader::new(file),metadata.len(),limits)
+    let reader=BufReader::new(file.try_clone()?);
+    decode(reader,metadata.len(),limits,Arc::new(Mutex::new(file)))
 }
 pub(super) fn write_snapshot(db:&Database,path:&Path,meta:Option<SnapshotMeta>)
     ->Result<(),DatabaseError>

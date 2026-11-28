@@ -6,7 +6,7 @@ use crate::query::{Aggregate,AggregateValue,QueryError,Table,BLOCK_ROWS};
 use crate::sql::{self,Agg,Condition,Item,Name,Select,Statement};
 use std::collections::{BTreeMap,BTreeSet};
 
-mod storage;
+pub(crate) mod storage;
 mod journal;
 pub use journal::DurableDatabase;
 
@@ -154,12 +154,7 @@ impl Database{
             let mut tables=Vec::new();
             for r in &s.relations{
                 let source=&self.catalog[&r.table].table;
-                let mut blocks=Vec::new();
-                for b in &source.blocks{
-                    let columns=(0..b.column_count()).map(|i|b.column(i).expect("bound column").clone()).collect();
-                    blocks.push(PredicateBlock::from_columns(b.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
-                }
-                tables.push(Table::new(source.column_count(),blocks)?);
+                tables.push(source.query_view(cache_limit())?);
             }
             let mut refs:Vec<_>=tables.iter_mut().collect();
             let count=plan.execute(&mut refs)?;

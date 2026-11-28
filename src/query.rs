@@ -23,6 +23,7 @@ pub enum QueryError {
     InputFactorLimit,
     JoinOutputLimit,
     Overflow,
+    Storage(String),
     Predicate(PredicateError),
     Factor(Error),
 }
@@ -39,18 +40,60 @@ impl From<Error> for QueryError {
 pub struct Table {
     width: usize,
     pub(crate) blocks: Vec<PredicateBlock>,
+    disk: Option<crate::database::storage::DiskBlocks>,
 }
 
+pub(crate) enum BlockRef<'a> {
+    Borrowed(&'a PredicateBlock),Owned(PredicateBlock),
+}
+impl std::ops::Deref for BlockRef<'_> {
+    type Target=PredicateBlock;
+    fn deref(&self)->&PredicateBlock {
+        match self {Self::Borrowed(b)=>b,Self::Owned(b)=>b}
+    }
+}
 impl Table {
     pub fn new(width: usize, blocks: Vec<PredicateBlock>) -> Result<Self, QueryError> {
         for block in &blocks {
             if block.row_count() > BLOCK_ROWS { return Err(QueryError::BlockTooLarge); }
             if block.column_count() != width { return Err(QueryError::ColumnCount); }
         }
-        Ok(Self { width, blocks })
+        Ok(Self { width, blocks, disk:None })
     }
     pub fn column_count(&self) -> usize { self.width }
-    pub fn block_count(&self) -> usize { self.blocks.len() }
+    pub fn block_count(&self) -> usize {self.disk_count()+self.blocks.len()}
+    fn disk_count(&self)->usize {self.disk.as_ref().map_or(0,|d|d.len())}
+    pub(crate) fn from_disk(width:usize,disk:crate::database::storage::DiskBlocks)->Self {
+        Self{width,blocks:Vec::new(),disk:Some(disk)}
+    }
+    pub(crate) fn column_range(&self,col:usize)->Option<(i64,i64)> {
+        let mut range=self.disk.as_ref().and_then(|d|d.range(col));
+        for block in &self.blocks {
+            if let Some((lo,hi))=block.column(col).and_then(|c|c.range()){
+                range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
+            }
+        }
+        range
+    }
+    pub(crate) fn logical_rows(&self)->usize {
+        self.blocks.iter().fold(self.disk.as_ref().map_or(0,|d|d.rows()),
+            |n,b|n.saturating_add(b.row_count()))
+    }
+    pub(crate) fn query_view(&self,cache:CacheLimit)->Result<Self,QueryError> {
+        let mut blocks=Vec::with_capacity(self.blocks.len());
+        for b in &self.blocks {
+            let columns=(0..b.column_count()).map(|i|b.column(i).expect("bound column").clone()).collect();
+            blocks.push(PredicateBlock::from_columns(b.row_count(),columns,cache)?);
+        }
+        Ok(Self{width:self.width,blocks,disk:self.disk.clone()})
+    }
+    pub(crate) fn block_at(&self,index:usize)->Result<BlockRef<'_>,QueryError> {
+        let n=self.disk_count();
+        if index<n {
+            return Ok(BlockRef::Owned(self.disk.as_ref().expect("disk page").load(index)?));
+        }
+        self.blocks.get(index-n).map(BlockRef::Borrowed).ok_or(QueryError::InvalidBindings)
+    }
 
     fn validate_column(&self, col: usize) -> Result<(), QueryError> {
         if col < self.width { Ok(()) } else { Err(QueryError::MissingColumn(col)) }
@@ -88,7 +131,9 @@ impl Table {
         if program.is_some_and(|p| p.schema_width() != self.width) {
             return Err(QueryError::SchemaWidth);
         }
-        for (block_id,block) in self.blocks.iter_mut().enumerate() {
+        fn visit_one<F>(block_id:usize,block:&mut PredicateBlock,program:Option<&FilterProgram>,
+            sink:&mut F)->Result<(),QueryError>
+        where F:for<'a> FnMut(usize,&'a PredicateBlock,Selection<'a>)->Result<(),QueryError> {
             let mask: Option<Arc<TruthMask>> = match program {
                 Some(p) => Some(p.evaluate(block)?),
                 None => None,
@@ -106,6 +151,17 @@ impl Table {
                 } else { selection };
                 sink(block_id, block, selection)?;
             }
+            Ok(())
+        }
+        let disk_count=self.disk_count();
+        if let Some(disk)=&self.disk {
+            for id in 0..disk_count {
+                let mut block=disk.load(id)?;
+                visit_one(id,&mut block,program,&mut sink)?;
+            }
+        }
+        for (i,block) in self.blocks.iter_mut().enumerate() {
+            visit_one(disk_count+i,block,program,&mut sink)?;
         }
         Ok(())
     }

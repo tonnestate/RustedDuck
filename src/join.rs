@@ -206,14 +206,8 @@ impl Index {
         if keys.len()!=1 {return Self::Composite(HashMap::new());}
         // Exact conservative bounds from all blocks, even when filtered.
         // A sparse or very wide domain uses the normal hash index.
-        let mut bounds:Option<(i64,i64)>=None;
-        let mut rows=0usize;
-        for block in &right.blocks {
-            rows=rows.saturating_add(block.row_count());
-            if let Some((lo,hi))=block.column(keys[0]).expect("bound key").range() {
-                bounds=Some(bounds.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
-            }
-        }
+        let bounds=right.column_range(keys[0]);
+        let rows=right.logical_rows();
         if let Some((lo,hi))=bounds {
             let span=hi as i128-lo as i128+1;
             if span<=4096 && span<=2*(rows as i128) {
@@ -313,12 +307,28 @@ impl Output {
         // projected values into the bounded output, not entire payloads.
         let common=self.right[0].filter(|r|self.right.iter().all(|v|v.is_some_and(|v|v.block==r.block)));
         let rows=common.map(|_|self.right.iter().map(|v|v.expect("matched reference").row).collect::<Vec<_>>());
-        for &c in &plan.right_projection {
-            let col=match (common,&rows) {
-                (Some(r),Some(rows))=>right.blocks[r.block].column(c).expect("bound projection").take(rows)?,
-                _=>Column::from_nullable(self.right.iter().map(|r|r.and_then(|r|right.blocks[r.block].column(c).expect("bound projection").get(r.row))).collect()),
-            };
-            columns.push(col);
+        if !plan.right_projection.is_empty() {
+            if let (Some(r),Some(rows))=(common,&rows) {
+                let source=right.block_at(r.block)?;
+                for &c in &plan.right_projection {
+                    columns.push(source.column(c).expect("bound projection").take(rows)?);
+                }
+            } else {
+                // Group references per source page; load one at a time.
+                let mut groups=std::collections::BTreeMap::<usize,Vec<(usize,usize)>>::new();
+                for (i,r) in self.right.iter().enumerate() {
+                    if let Some(r)=r {groups.entry(r.block).or_default().push((i,r.row));}
+                }
+                let mut gathered=vec![vec![None;self.right.len()];plan.right_projection.len()];
+                for (id,refs) in groups {
+                    let source=right.block_at(id)?;
+                    for (dst,&c) in gathered.iter_mut().zip(&plan.right_projection) {
+                        let col=source.column(c).expect("bound projection");
+                        for &(out,row) in &refs {dst[out]=col.get(row);}
+                    }
+                }
+                columns.extend(gathered.into_iter().map(Column::from_nullable));
+            }
         }
         let block=PredicateBlock::from_columns(self.left.len(),columns,cache)?;
         self.left.clear();self.right.clear();
