@@ -88,7 +88,7 @@ pub(crate) enum SetKind{Union,Intersect,Except}
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct SetOp{pub kind:SetKind,pub all:bool,pub by_name:bool}
 #[derive(Clone)]
-pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select,pub recursive:bool,pub key:Option<Vec<String>>}
+pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select,pub recursive:bool,pub key:Option<Vec<String>>,pub payload:Vec<(String,Agg)>}
 #[derive(Clone)]
 pub(crate) struct Select {
     pub ctes:Vec<Cte>,
@@ -615,15 +615,30 @@ impl Parser {
                 }
                 self.expect(Token::R)?;Some(columns)
             }else{None};
+            let mut payload=Vec::new();
             let key=if self.eat("using"){
                 if !recursive{return Err("USING KEY requires WITH RECURSIVE".into());}
                 self.word("key")?;self.expect(Token::L)?;
-                let mut key=vec![self.ident()?];
-                while self.take(Token::Comma){
-                    if key.len()>=MAX_KEY_COLUMNS{return Err("recursive key width limit".into());}
-                    key.push(self.ident()?);
+                let mut key=Vec::new();
+                loop{
+                    let n=self.ident()?;
+                    if self.take(Token::L){
+                        let kind=match n.as_str(){
+                            "min"=>Agg::Min,"max"=>Agg::Max,
+                            _=>return Err("recursive payload aggregate currently supports MIN and MAX".into()),
+                        };
+                        if payload.len()>=256{return Err("recursive payload width limit".into());}
+                        let column=self.ident()?;self.expect(Token::R)?;
+                        payload.push((column,kind));
+                    }else{
+                        if key.len()>=MAX_KEY_COLUMNS{return Err("recursive key width limit".into());}
+                        key.push(n);
+                    }
+                    if !self.take(Token::Comma){break;}
                 }
-                self.expect(Token::R)?;Some(key)
+                self.expect(Token::R)?;
+                if key.is_empty(){return Err("USING KEY requires a key column".into());}
+                Some(key)
             }else{None};
             self.word("as")?;
             self.eat("materialized");
@@ -631,7 +646,7 @@ impl Parser {
             self.word("select")?;
             let source=self.select()?;
             self.expect(Token::R)?;
-            ctes.push(Cte{name,columns,source,recursive,key});
+            ctes.push(Cte{name,columns,source,recursive,key,payload});
             if !self.take(Token::Comma){break;}
         }
         self.word("select")?;
@@ -1890,5 +1905,42 @@ mod keyed_cte_tests{
         assert!(db.execute("WITH RECURSIVE q USING KEY(missing) AS (SELECT * FROM seed UNION SELECT * FROM q) SELECT * FROM q").is_err());
         assert!(db.execute("WITH RECURSIVE q USING KEY(a,a) AS (SELECT * FROM seed UNION SELECT * FROM q) SELECT * FROM q").is_err());
         assert!(db.column_types("q").is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_payload_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn recursive_min_and_max_with_distinct_frontier(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,lo BIGINT,hi BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1,5,1),(1,8,2),(2,NULL,NULL)").unwrap();
+        let q="WITH RECURSIVE q(k,lo,hi) USING KEY(k,MIN(lo),MAX(hi)) AS (SELECT * FROM seed UNION SELECT k,lo-1 AS lo,hi+1 AS hi FROM q WHERE lo>1) SELECT * FROM q ORDER BY k";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![
+            vec![Value::Integer(1),Value::Integer(1),Value::Integer(6)],
+            vec![Value::Integer(2),Value::Null,Value::Null]]);
+    }
+    #[test]
+    fn aggregate_union_all_preserves_raw_frontier_and_minimum_state(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1,4),(1,2)").unwrap();
+        let q="WITH RECURSIVE q(k,v) USING KEY(k,MAX(v)) AS (SELECT * FROM seed UNION ALL SELECT k,v-1 AS v FROM q WHERE v>0) SELECT * FROM q";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![vec![Value::Integer(1),Value::Integer(4)]]);
+    }
+    #[test]
+    fn recursive_payload_binding_rejects_ambiguous_specifications(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,v BIGINT)").unwrap();
+        for spec in ["k,min(k)","k,min(v),max(v)","k,max(absent)","k,sum(v)","min(v)"]{
+            let q=format!("WITH RECURSIVE q USING KEY({spec}) AS (SELECT * FROM seed UNION SELECT * FROM q) SELECT * FROM q");
+            assert!(db.execute(&q).is_err(),"{q}");
+            assert!(db.column_types("q").is_none());
+        }
     }
 }
