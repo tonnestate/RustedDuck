@@ -78,6 +78,7 @@ impl JoinType{
 pub(crate) struct Select {
     // None = ALL, empty = DISTINCT, nonempty = DISTINCT ON columns.
     pub distinct:Option<Vec<Name>>,
+    pub distinct_args:Vec<bool>,
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub joins:Vec<JoinType>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
@@ -475,6 +476,10 @@ impl Parser {
             let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
                 "min"=>Agg::Min,"max"=>Agg::Max,_=>return Err("unsupported aggregate or function".into())};
+            if self.eat("distinct"){
+                let name=self.name()?;self.expect(Token::R)?;
+                return Ok(Item::Aggregate(agg,Some(name)));
+            }
             if self.take(Token::Star){
                 if agg!=Agg::Count{return Err("only COUNT accepts *".into());}
                 self.expect(Token::R)?;return Ok(Item::Aggregate(agg,None));
@@ -578,14 +583,19 @@ impl Parser {
             }
             Some(columns)
         }else{self.eat("all");None};
-        let mut items=Vec::new();let mut aliases=Vec::new();
+        let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct_args=Vec::new();
         loop{
+            // The aggregate grammar admits DISTINCT only directly
+            // after a recognized aggregate's opening parenthesis.
+            let distinct_arg=matches!(self.peek(),Some(Token::Word(w)) if matches!(w.as_str(),"count"|"sum"|"min"|"max"))
+                &&self.tokens.get(self.at+1)==Some(&Token::L)
+                &&matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="distinct");
             let item=self.item()?;
             let alias=if self.eat("as"){
                 if matches!(&item,Item::Star){return Err("cannot alias star".into());}
                 Some(self.ident()?)
             }else{None};
-            items.push(item);aliases.push(alias);
+            items.push(item);aliases.push(alias);distinct_args.push(distinct_arg);
             if !self.take(Token::Comma){break;}
         }
         self.word("from")?;
@@ -655,7 +665,7 @@ impl Parser {
                 if !self.eat("rows"){self.eat("row");}
             }else{break;}
         }
-        Ok(Select{distinct,items,relations,equalities,joins,filter,groups,aliases,order,limit,offset})
+        Ok(Select{distinct,distinct_args,items,relations,equalities,joins,filter,groups,aliases,order,limit,offset})
     }
     fn statement(&mut self)->Result<Statement,String>{
         if self.eat("begin"){
@@ -1488,5 +1498,44 @@ mod native_distinct_tests{
         assert_eq!(rows(db.execute("SELECT DISTINCT x+y AS total FROM t ORDER BY total").unwrap()),vec![vec![Value::Integer(3)],vec![Value::Integer(4)]]);
         db.execute("CREATE TABLE d AS SELECT DISTINCT y FROM t").unwrap();
         assert_eq!(rows(db.execute("SELECT y FROM d ORDER BY y").unwrap()),vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod distinct_aggregate_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn grouped_distinct_and_ordinary_aggregates_share_null_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (g BIGINT,x BIGINT,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1,'a'),(1,1,'b'),(1,2,'a'),(1,NULL,NULL),(2,NULL,NULL)").unwrap();
+        let out=rows(db.execute("SELECT g,COUNT(DISTINCT x),SUM(DISTINCT x),COUNT(DISTINCT s),COUNT(*),SUM(x),MIN(DISTINCT x) FROM t GROUP BY g ORDER BY g").unwrap());
+        assert_eq!(out,vec![vec![Value::Integer(1),Value::Count(2),Value::Integer(3),Value::Count(2),Value::Count(4),Value::Integer(4),Value::Integer(1)],
+            vec![Value::Integer(2),Value::Count(0),Value::Null,Value::Count(0),Value::Count(1),Value::Null,Value::Null]]);
+        assert_eq!(rows(db.execute("SELECT COUNT(DISTINCT x),SUM(DISTINCT x) FROM t WHERE g=99").unwrap()),vec![vec![Value::Count(0),Value::Null]]);
+    }
+    #[test]
+    fn overlapping_affine_blocks_and_filtered_intervals(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        for (a,b) in [(0,63),(32,95)]{
+            let v=(a..=b).rev().map(|n|format!("({n})")).collect::<Vec<_>>().join(",");
+            db.execute(&format!("INSERT INTO t VALUES {v}")).unwrap();
+        }
+        assert_eq!(rows(db.execute("SELECT COUNT(DISTINCT x),SUM(DISTINCT x) FROM t WHERE x BETWEEN 20 AND 80").unwrap()),vec![vec![Value::Count(61),Value::Integer(3050)]]);
+        assert_eq!(rows(db.execute("SELECT COUNT(DISTINCT x),SUM(DISTINCT x) FROM t WHERE x IN (0,32,95)").unwrap()),vec![vec![Value::Count(3),Value::Integer(127)]]);
+    }
+    #[test]
+    fn wide_pairs_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x HUGEINT,u UHUGEINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (18446744073709551616,0),(18446744073709551617,340282366920938463463374607431768211455),(18446744073709551616,0),(NULL,NULL)").unwrap();
+        db.execute("CREATE TABLE d AS SELECT COUNT(DISTINCT u) AS n,SUM(DISTINCT x) AS s FROM t").unwrap();
+        assert_eq!(rows(db.execute("SELECT n,s FROM d").unwrap()),vec![vec![Value::Integer(2),Value::Integer(36893488147419103233)]]);
+        assert!(db.execute("SELECT COUNT(DISTINCT *) FROM t").is_err());
     }
 }
