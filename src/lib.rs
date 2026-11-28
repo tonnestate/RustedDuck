@@ -14,6 +14,7 @@ pub mod optimizer;
 pub mod database;
 mod sql;
 mod forest;
+mod join_tree;
 mod normalize;
 mod separator;
 mod transform;

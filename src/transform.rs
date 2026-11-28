@@ -1,7 +1,7 @@
 //! Composable exact scalar graph transformations. Every successful
 //! transformation becomes the new representation; never enumerate
 //! multiple complete plans. The general factor planner is the fallback.
-use crate::{composition,evaluate_projected,forest,memo::Memo,normalize,prism,separator,Error,Factor,Var};
+use crate::{composition,evaluate_projected,forest,join_tree,memo::Memo,normalize,prism,separator,Error,Factor,Var};
 use std::collections::BTreeMap;
 
 // Shared across all structural components in this execution.
@@ -20,10 +20,11 @@ struct Budget {
     prism_attempts:usize,
     separator_attempts:usize,
     work:usize,
+    join_tree_work:usize,
 }
 impl Budget {
     fn new()->Self {Self{rewrites:MAX_REWRITES,normalizations:MAX_NORMALIZATIONS,prism_attempts:MAX_PRISM_ATTEMPTS,
-        separator_attempts:MAX_SEPARATOR_ATTEMPTS,work:MAX_LOCAL_WORK}}
+        separator_attempts:MAX_SEPARATOR_ATTEMPTS,work:MAX_LOCAL_WORK,join_tree_work:join_tree::STRUCTURAL_WORK}}
 }
 
 /// Components of the current incidence graph, not the original query.
@@ -118,8 +119,9 @@ fn choose_local(factors:&[Factor<u128>],remaining:&mut usize)->Option<Local> {
 }
 
 /// One shared budget per logical COUNT execution. A successful local
-/// rewrite decreases the number of distinct variables (functional block
-/// substitution, private projection, pair contraction, or normalization), so there is no rewrite cycle.
+/// rewrite decreases the number of distinct variables or factors (GYO
+/// ears, functional block substitution, projection, contraction, normalization).
+/// Thus there is no rewrite cycle.
 /// Structural decomposition never materializes a cross product.
 pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
     let mut budget=Budget::new();
@@ -169,6 +171,17 @@ pub(crate) fn count(factors:Vec<Factor<u128>>)->Result<u128,Error> {
                 memo.remember(signature.take(),value);
                 counts.push(value);
                 break;
+            }
+
+            // The incidence forest test is stricter than hypergraph
+            // alpha-acyclicity. Try weighted multi-key GYO ears, also
+            // on a cyclic graph with acyclic appendages. A successful
+            // batch strictly decreases the number of factors.
+            if budget.rewrites>0 && budget.join_tree_work>0 &&
+                join_tree::rewrite(&mut local,&mut budget.join_tree_work,&mut budget.work)?
+            {
+                budget.rewrites-=1;
+                continue;
             }
 
             // Prefer a certified functional coordinate reduction before
