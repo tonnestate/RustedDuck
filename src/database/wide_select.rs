@@ -147,6 +147,41 @@ impl Database{
             }
         })?;
         let table=&mut self.catalog.get_mut(&s.relations[0].table).expect("bound table").table;
+        // A narrow DECIMAL coefficient is already the native signed
+        // coordinate. COUNT and exact SUM/MIN/MAX can use the existing
+        // mask/affine/constant aggregate kernels without decoding rows.
+        // Never send floating order keys or wide half-coordinates to SUM.
+        let decimal_native=aggregated&&group.is_empty()
+            &&operations.iter().any(|o|o.column.is_some_and(|c|types[c].is_decimal()))
+            &&operations.iter().all(|o|o.kind==Agg::Count||o.column.is_some_and(|c|types[c].is_decimal()&&!types[c].is_wide()));
+        if decimal_native{
+            if self.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
+            let native=operations.iter().map(|o|{
+                let lane=o.column.map(|c|wide::start(types,c));
+                match (o.kind,lane){
+                    (Agg::Count,None)=>Aggregate::CountRows,
+                    (Agg::Count,Some(c))=>Aggregate::Count(c),
+                    (Agg::Sum,Some(c))=>Aggregate::Sum(c),
+                    (Agg::Min,Some(c))=>Aggregate::Min(c),
+                    (Agg::Max,Some(c))=>Aggregate::Max(c),
+                    _=>unreachable!("bound decimal aggregate"),
+                }
+            }).collect::<Vec<_>>();
+            let values=table.aggregate(filter,&native)?;
+            let values=operations.iter().zip(values).map(|(op,value)|->Result<Value,QueryError>{
+                match value{
+                    AggregateValue::Count(n)=>Ok(Value::Count(n)),
+                    AggregateValue::Integer(None)=>Ok(Value::Null),
+                    AggregateValue::Integer(Some(n))=>{
+                        let LogicalType::Decimal(mut ty)=types[op.column.ok_or(QueryError::InvalidBindings)?]else{return Err(QueryError::InvalidBindings);};
+                        if op.kind==Agg::Sum{ty=crate::numeric::DecimalType::new(38,ty.scale()).expect("valid scale");}
+                        crate::numeric::Decimal::from_scaled(ty,n).map(Value::Decimal).map_err(|_|QueryError::Overflow)
+                    }
+                }
+            }).collect::<Result<Vec<_>,_>>()?;
+            let row=output.iter().map(|o|match o{Output::Agg(i)=>values[*i].clone(),Output::Key(_)=>unreachable!("ungrouped")}).collect();
+            return finish_rows(vec![row],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
+        }
         let program=filter.map(|p|FilterProgram::compile(table.column_count(),p)).transpose().map_err(QueryError::from)?;
         let mut rows=Vec::new();
         if aggregated{
