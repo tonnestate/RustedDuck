@@ -390,10 +390,47 @@ impl Parser {
             let c=Condition::IsNull(n);
             return Ok(if not{Condition::Not(Box::new(c))}else{c});
         }
+        // Lower literal range and tuple membership to the existing exact
+        // three-valued comparison DAG, before binding physical coordinates.
+        // NOT must wrap the entire predicate; NULL is never a match.
+        let saved=self.at;let negated=self.eat("not");
+        let range=if self.eat("between"){
+            let lower=self.comparison_literal(n.clone(),Compare::Ge)?;
+            self.word("and")?;
+            let upper=self.comparison_literal(n.clone(),Compare::Le)?;
+            self.node()?;self.node()?;
+            Some(Condition::And(Box::new(lower),Box::new(upper)))
+        }else if self.eat("in"){
+            self.expect(Token::L)?;
+            let mut terms=vec![self.comparison_literal(n.clone(),Compare::Eq)?];
+            while self.take(Token::Comma){
+                // Charge both the additional leaf and its OR node.
+                self.node()?;self.node()?;
+                terms.push(self.comparison_literal(n.clone(),Compare::Eq)?);
+            }
+            self.expect(Token::R)?;
+            Some(Self::membership_tree(terms))
+        }else{None};
+        if let Some(c)=range{
+            return if negated{self.node()?;Ok(Condition::Not(Box::new(c)))}else{Ok(c)};
+        }
+        self.at=saved;
         if !matches!(self.peek(),Some(Token::Op(_))){return Ok(Condition::Truth(n));}
         let Some(Token::Op(op))=self.next()else{unreachable!()};
-        if matches!(self.peek(),Some(Token::Text(_))){return Ok(Condition::TextCompare(n,op,self.text_literal()?));}
+        self.comparison_literal(n,op)
+    }
+    fn comparison_literal(&mut self,n:Name,op:Compare)->Result<Condition,String>{
+        if matches!(self.peek(),Some(Token::Text(_))){
+            return Ok(Condition::TextCompare(n,op,self.text_literal()?));
+        }
         Ok(Condition::Compare(n,op,self.literal()?))
+    }
+    // A balanced OR tree avoids linear recursion depth for long tuples.
+    // The parser charges all leaves/internal nodes before constructing it.
+    fn membership_tree(mut terms:Vec<Condition>)->Condition{
+        if terms.len()==1{return terms.pop().expect("nonempty IN tuple");}
+        let right=terms.split_off(terms.len()/2);
+        Condition::Or(Box::new(Self::membership_tree(terms)),Box::new(Self::membership_tree(right)))
     }
     fn conjunction(&mut self,depth:usize)->Result<Condition,String>{
         let mut c=self.atom(depth)?;
@@ -541,4 +578,49 @@ pub(crate) fn parse(sql:&str)->Result<Statement,String>{
     let s=p.statement()?;p.take(Token::Semi);
     if p.peek().is_some(){return Err(format!("unsupported trailing syntax at token {}",p.at));}
     Ok(s)
+}
+
+
+#[cfg(test)]
+mod literal_predicate_tests{
+    use crate::database::{Database,Limits,ResultSet,Value};
+    fn count(db:&mut Database,sql:&str,expected:u128){
+        match db.execute(sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(expected)]],"{sql}"),
+            _=>panic!("expected rows: {sql}"),
+        }
+    }
+    #[test]
+    fn inclusive_ranges_and_tuple_membership(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(2),(3),(4),(NULL),(2)").unwrap();
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x BETWEEN 2 AND 3",3);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x NOT BETWEEN 2 AND 3",2);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x BETWEEN 3 AND 2",0);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x NOT BETWEEN 3 AND 2",5);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x BETWEEN 2 AND 3 AND x <> 2",1);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x BETWEEN NULL AND 2",0);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x NOT BETWEEN NULL AND 2",2);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x IN (2,2,4,NULL)",3);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x NOT IN (2,NULL)",0);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x NOT IN (2,4)",2);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE NOT (x IN (1,3))",3);
+        assert!(db.execute("SELECT COUNT(*) FROM t WHERE x IN ()").is_err());
+        assert!(db.execute("SELECT COUNT(*) FROM t WHERE x BETWEEN 1 OR 3").is_err());
+        let long=(0..200).map(|i|i.to_string()).collect::<Vec<_>>().join(",");
+        assert!(db.execute(&format!("SELECT COUNT(*) FROM t WHERE x IN ({long})")).is_err());
+    }
+    #[test]
+    fn text_ranges_and_mutation_share_predicate_binding(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE t (x VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES ('a'),('b'),('c'),('d'),(NULL),('b')").unwrap();
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x BETWEEN 'b' AND 'c'",3);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x NOT IN ('a',NULL)",0);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x IN ('b','d','b')",3);
+        db.execute("DELETE FROM t WHERE x NOT BETWEEN 'b' AND 'c'").unwrap();
+        count(&mut db,"SELECT COUNT(*) FROM t",4);
+        count(&mut db,"SELECT COUNT(*) FROM t WHERE x IS NULL",1);
+    }
 }
