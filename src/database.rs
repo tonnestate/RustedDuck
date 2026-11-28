@@ -304,6 +304,94 @@ impl Database{
             .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
         Ok(Statement::Insert(name,columns,rows))
     }
+    // Derive types from bound source columns/expressions, not sampled
+    // values. Empty and all-NULL sources retain their logical domains.
+    fn ctas_types(&self,s:&Select)->Result<Vec<LogicalType>,DatabaseError>{
+        let mut entries=Vec::new();let mut aliases=BTreeSet::new();
+        for r in &s.relations{
+            if !aliases.insert(&r.alias){return Err(error("duplicate relation alias"));}
+            entries.push(self.catalog.get(&r.table).ok_or_else(||error(format!("unknown table {}",r.table)))?);
+        }
+        let visible=if s.joins.first().is_some_and(|j|j.existence()){1}else{entries.len()};
+        let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
+            let mut found=None;
+            for (i,e) in entries.iter().take(visible).enumerate(){
+                if n.qualifier.as_ref().is_some_and(|q|q!=&s.relations[i].alias){continue;}
+                if let Some(column)=e.names.iter().position(|c|c==&n.column){
+                    if found.is_some(){return Err(error("ambiguous CTAS source column"));}
+                    found=Some(ColumnRef{relation:i,column});
+                }
+            }
+            found.ok_or_else(||error(format!("unknown column {}",n.column)))
+        };
+        let ty=|n:&Name|->Result<LogicalType,DatabaseError>{
+            let c=bind(n)?;Ok(entries[c.relation].types[c.column])
+        };
+        let mut types=Vec::new();
+        for item in &s.items{
+            let t=match item{
+                Item::Star=>{
+                    for e in entries.iter().take(visible){types.extend(e.types.iter().copied());}
+                    continue;
+                }
+                Item::Column(n)=>ty(n)?,
+                Item::Regex(_)|Item::Pattern(_)=>LogicalType::Boolean,
+                Item::TextTransform(spec)=>match &spec.op{
+                    sql::TextOp::Extract(_)|sql::TextOp::Replace(_)=>LogicalType::Varchar,
+                    _=>return Err(error("CTAS LIST columns are not supported")),
+                },
+                Item::Aggregate(Agg::Count,_)|Item::AggregateExpression(Agg::Count,_)=>LogicalType::BigInt,
+                Item::Aggregate(Agg::Sum,_)|Item::AggregateExpression(Agg::Sum,_)=>LogicalType::HugeInt,
+                Item::Aggregate(_,Some(n))=>ty(n)?,
+                Item::Expression(e)|Item::AggregateExpression(_,e) if entries.len()==1=>
+                    scalar::bind_scalar(e,&entries[0].types,&bind)?.1,
+                _=>return Err(error("CTAS source output type is not supported")),
+            };
+            types.push(t);
+        }
+        if types.is_empty()||wide::width(&types)>256{return Err(error("CTAS physical schema width limit"));}
+        Ok(types)
+    }
+    fn prepare_ctas(&mut self,name:String,source:Select)->Result<(Statement,Statement),DatabaseError>{
+        if self.catalog.contains_key(&name){return Err(error("table already exists"));}
+        if self.catalog.len()>=self.limits.max_tables{return Err(error("catalog limit"));}
+        let types=self.ctas_types(&source)?;
+        let ResultSet::Rows{columns,rows}=self.select(source)?else{return Err(error("CTAS requires rows"));};
+        if columns.len()!=types.len()||rows.iter().any(|r|r.len()!=types.len()){
+            return Err(error("CTAS source schema mismatch"));
+        }
+        // The current grammar and snapshot support unquoted ASCII
+        // identifiers. Require aliases for expression-generated names.
+        let mut seen=BTreeSet::new();
+        for c in &columns{
+            let mut b=c.bytes();
+            if !b.next().is_some_and(|v|v.is_ascii_lowercase()||v==b'_')||
+                !b.all(|v|v.is_ascii_lowercase()||v.is_ascii_digit()||v==b'_'){
+                return Err(error("CTAS output requires a supported identifier; use AS alias"));
+            }
+            if !seen.insert(c){return Err(error("duplicate CTAS output column; use AS alias"));}
+        }
+        if rows.len()>self.limits.max_table_rows{return Err(error("table row limit"));}
+        let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
+            .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
+        Ok((Statement::Create(name.clone(),columns.into_iter().zip(types).collect()),
+            Statement::Insert(name,None,rows)))
+    }
+    // Stage both schema and native compressed blocks in a private
+    // catalog. Publish only after all conversions and blocks succeed.
+    fn install_ctas(&mut self,create:Statement,insert:Statement)->Result<ResultSet,DatabaseError>{
+        let Statement::Create(name,_) =&create else{return Err(error("invalid CTAS schema"));};
+        let name=name.clone();
+        if self.catalog.contains_key(&name)||self.catalog.len()>=self.limits.max_tables{
+            return Err(error("CTAS destination unavailable"));
+        }
+        let mut staged=Database::new(self.limits);
+        staged.execute_statement(create)?;
+        let result=staged.execute_statement(insert)?;
+        let entry=staged.catalog.remove(&name).ok_or_else(||error("invalid CTAS staging"))?;
+        self.catalog.insert(name,entry);
+        Ok(result)
+    }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
         match statement {
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
@@ -325,6 +413,10 @@ impl Database{
             Statement::Drop(name)=>{
                 self.catalog.remove(&name).ok_or_else(||error("unknown table"))?;
                 Ok(ResultSet::Affected(0))
+            }
+            Statement::CreateAs(name,source)=>{
+                let (create,insert)=self.prepare_ctas(name,source)?;
+                self.install_ctas(create,insert)
             }
             Statement::InsertSelect(name,columns,by_name,source)=>{
                 let stmt=self.prepare_insert_select(name,columns,by_name,source)?;
