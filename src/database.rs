@@ -396,8 +396,13 @@ fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys
             }
             let group=&intervals[start..end];start=end;
             if !group.iter().any(|p|p.3)||(group.len()==1&&group[0].4){continue;}
+            // The old-old relation is already certified. Materialize
+            // only dirty tuples; then probe them with the relevant old
+            // blocks. On admission/reopen all blocks are dirty, so the
+            // same algorithm also performs full validation.
             let mut seen=BTreeSet::<Vec<i64>>::new();
-            for &(_,_,id,_,_) in group{
+            for &(_,_,id,changed,_) in group{
+                if !changed{continue;}
                 let block=key_block(table,append,id)?;
                 let columns=lanes.iter().map(|&i|block.column(i).expect("bound key lane")).collect::<Vec<_>>();
                 for row in 0..block.row_count(){
@@ -407,6 +412,30 @@ fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys
                         return Err(error("exact key verification limit"));
                     }
                     seen.insert(tuple);
+                }
+            }
+            if seen.is_empty(){continue;}
+            // The first tuple lane is the same coordinate used for
+            // interval partitioning. Narrow the probes to the actual
+            // dirty key extent, even within a transitive component.
+            let lo=seen.first().expect("nonempty keys")[0];
+            let hi=seen.last().expect("nonempty keys")[0];
+            let mut tuple=Vec::with_capacity(lanes.len());
+            for &(a,b,id,changed,_) in group{
+                if changed||b<lo||a>hi{continue;}
+                let block=key_block(table,append,id)?;
+                let columns=lanes.iter().map(|&i|block.column(i).expect("bound key lane")).collect::<Vec<_>>();
+                for row in 0..block.row_count(){
+                    let Some(first)=columns[0].get(row)else{continue;};
+                    if first<lo||first>hi{continue;}
+                    tuple.clear();tuple.push(first);
+                    for c in &columns[1..]{
+                        let Some(value)=c.get(row)else{break;};
+                        tuple.push(value);
+                    }
+                    if tuple.len()==lanes.len()&&seen.contains(tuple.as_slice()){
+                        return Err(error("UNIQUE or PRIMARY KEY constraint violation"));
+                    }
                 }
             }
         }
