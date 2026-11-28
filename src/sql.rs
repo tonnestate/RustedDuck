@@ -98,7 +98,9 @@ impl ConflictAction{
     pub(crate) fn handles_conflict(&self)->bool{!matches!(self,Self::Error)}
     pub(crate) fn updates(&self)->bool{matches!(self,Self::Update(..)|Self::Replace)}
 }
+pub(crate) enum ReturnItem{Star,Column(Name,Option<String>)}
 pub(crate) enum Statement {
+    Returning(Box<Statement>,Vec<ReturnItem>),
     Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>,ConflictAction),
     InsertSelect(String,Option<Vec<String>>,bool,Select,ConflictAction),CreateAs(String,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
@@ -806,7 +808,25 @@ impl Parser {
 }
 pub(crate) fn parse(sql:&str)->Result<Statement,String>{
     let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0};
-    let s=p.statement()?;p.take(Token::Semi);
+    let mut s=p.statement()?;
+    if p.eat("returning"){
+        if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){
+            return Err("RETURNING requires INSERT, UPDATE or DELETE".into());
+        }
+        let mut items=Vec::new();
+        loop{
+            if items.len()>=256{return Err("RETURNING projection limit".into());}
+            let item=if p.take(Token::Star){ReturnItem::Star}else{
+                let name=p.name()?;
+                let alias=if p.eat("as"){Some(p.ident()?)}else{None};
+                ReturnItem::Column(name,alias)
+            };
+            items.push(item);
+            if !p.take(Token::Comma){break;}
+        }
+        s=Statement::Returning(Box::new(s),items);
+    }
+    p.take(Token::Semi);
     if p.peek().is_some(){return Err(format!("unsupported trailing syntax at token {}",p.at));}
     Ok(s)
 }
@@ -1346,5 +1366,49 @@ mod native_upsert_tests{
         assert!(db.execute("INSERT INTO p VALUES (1,'z') ON CONFLICT DO UPDATE SET code='x'").is_err());
         let ResultSet::Rows{rows,..}=db.execute("SELECT id,code FROM p ORDER BY id").unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("z".into())],vec![Value::Integer(2),Value::Text("b".into())]]);
+    }
+}
+
+
+#[cfg(test)]
+mod mutation_returning_tests{
+    use crate::database::{Database,Limits,ResultSet,Value};
+    fn rows(r:ResultSet)->(Vec<String>,Vec<Vec<Value>>){
+        match r{ResultSet::Rows{columns,rows}=>(columns,rows),_=>panic!("expected RETURNING rows")}
+    }
+    #[test]
+    fn returning_typed_values_and_aliases(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY,s VARCHAR DEFAULT 'base',b BOOLEAN,w UHUGEINT)").unwrap();
+        let (names,out)=rows(db.execute("INSERT INTO t (id,b,w) VALUES (1,TRUE,340282366920938463463374607431768211455) RETURNING t.id AS key,s,b,w").unwrap());
+        assert_eq!(names,vec!["key","s","b","w"]);
+        assert_eq!(out,vec![vec![Value::Integer(1),Value::Text("base".into()),Value::Boolean(true),Value::Unsigned(u128::MAX)]]);
+        assert_eq!(rows(db.execute("UPDATE t SET s='new' WHERE id=1 RETURNING s").unwrap()).1,vec![vec![Value::Text("new".into())]]);
+        assert_eq!(rows(db.execute("UPDATE t SET s='new' WHERE id=1 RETURNING s").unwrap()).1,vec![vec![Value::Text("new".into())]]);
+        assert_eq!(rows(db.execute("DELETE FROM t WHERE id=1 RETURNING id,s").unwrap()).1,vec![vec![Value::Integer(1),Value::Text("new".into())]]);
+        assert!(rows(db.execute("DELETE FROM t RETURNING *").unwrap()).1.is_empty());
+    }
+    #[test]
+    fn returning_ignores_conflicts_and_projects_final_upsert_rows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY,s VARCHAR,n BIGINT DEFAULT 7)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'old',2)").unwrap();
+        assert_eq!(rows(db.execute("INSERT OR IGNORE INTO t (id,s) VALUES (1,'ignored'),(2,'new') RETURNING id,n").unwrap()).1,vec![vec![Value::Integer(2),Value::Integer(7)]]);
+        assert_eq!(rows(db.execute("INSERT INTO t VALUES (1,'unused',9) ON CONFLICT(id) DO UPDATE SET n=EXCLUDED.n RETURNING *").unwrap()).1,vec![vec![Value::Integer(1),Value::Text("old".into()),Value::Integer(9)]]);
+        assert_eq!(rows(db.execute("INSERT OR REPLACE INTO t VALUES (1,'replaced',4) RETURNING s,n").unwrap()).1,vec![vec![Value::Text("replaced".into()),Value::Integer(4)]]);
+    }
+    #[test]
+    fn returning_limit_and_failed_constraints_are_atomic(){
+        let mut limits=Limits::default();limits.max_result_rows=1;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY,n BIGINT CHECK(n>=0))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1),(2,2)").unwrap();
+        for q in ["INSERT INTO t VALUES (3,3),(4,4) RETURNING id",
+            "UPDATE t SET n=7 RETURNING *","DELETE FROM t RETURNING id",
+            "UPDATE t SET n=-1 WHERE id=1 RETURNING id","DELETE FROM t WHERE id=9 RETURNING absent"]{
+            assert!(db.execute(q).is_err(),"{q}");
+        }
+        assert_eq!(rows(db.execute("SELECT COUNT(*) FROM t").unwrap()).1,vec![vec![Value::Count(2)]]);
+        assert_eq!(rows(db.execute("SELECT n FROM t WHERE id=1").unwrap()).1,vec![vec![Value::Integer(1)]]);
     }
 }
