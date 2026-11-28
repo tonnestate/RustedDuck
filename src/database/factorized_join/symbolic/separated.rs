@@ -3,6 +3,9 @@
 use super::*;
 
 const MAX_NODES:usize=1024;
+// Bound mixed expansion independently of the final observation count.
+const MAX_PAIR_WORK:usize=4096;
+const MAX_TEMP_TERMS:usize=1024;
 type PairTerms=BTreeMap<[usize;2],i128>;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -30,10 +33,11 @@ impl Program{
         self.roots.iter().map(|&r|scratch[r])
     }
 }
-#[derive(Default)]
+#[derive(Clone,Default)]
 struct Dag{
     nodes:Vec<Node>,masks:Vec<u8>,intern:BTreeMap<Node,usize>,
     separated:BTreeMap<usize,PairTerms>,
+    pair_work:usize,
 }
 impl Dag{
     fn node(&mut self,mut node:Node)->Result<usize,QueryError>{
@@ -70,13 +74,50 @@ impl Dag{
     fn put(out:&mut PairTerms,key:[usize;2],v:i128)->Result<(),QueryError>{
         let v=out.get(&key).copied().unwrap_or(0).checked_add(v).ok_or(QueryError::UncertifiedExpression)?;
         if v==0{out.remove(&key);}else{out.insert(key,v);}
-        if out.len()>MAX_TERMS{return Err(QueryError::InputFactorLimit);}
+        if out.len()>MAX_TEMP_TERMS{return Err(QueryError::InputFactorLimit);}
         Ok(())
     }
     fn multiply_local(&mut self,a:usize,b:usize,one:usize)->Result<usize,QueryError>{
         if a==one{return Ok(b);}
         if b==one{return Ok(a);}
         self.node(Node::Binary(Arithmetic::Multiply,a,b))
+    }
+    // Factor a sparse coefficient matrix along the cheaper axis.
+    // For a fixed local root, sum all opposite roots with their exact
+    // coefficients as one local DAG. No division or numerical rank test.
+    fn regroup(&mut self,terms:&PairTerms)->Result<PairTerms,QueryError>{
+        let distinct=[0,1].map(|s|terms.keys().map(|p|p[s]).collect::<BTreeSet<_>>().len());
+        let side=if distinct[0]<=distinct[1]{0}else{1};
+        if distinct[side]>=terms.len(){return Ok(terms.clone());}
+        let mut groups=BTreeMap::<usize,Vec<(usize,i128)>>::new();
+        for (p,&c) in terms{groups.entry(p[side]).or_default().push((p[1-side],c));}
+        let mut out=PairTerms::new();
+        for (root,group) in groups{
+            // Preserve singleton coefficients outside the local program.
+            if group.len()==1{
+                let (other,c)=group[0];let mut pair=[root;2];pair[1-side]=other;
+                Self::put(&mut out,pair,c)?;continue;
+            }
+            let mut work=Vec::with_capacity(group.len());
+            for (other,c) in group{
+                let node=if c==1{other}else{
+                    let scalar=self.node(Node::Literal(c))?;
+                    self.node(Node::Binary(Arithmetic::Multiply,scalar,other))?
+                };
+                work.push(node);
+            }
+            // Balanced reductions avoid manufacturing a long serial chain.
+            while work.len()>1{
+                let mut next=Vec::with_capacity((work.len()+1)/2);
+                for chunk in work.chunks(2){
+                    next.push(if chunk.len()==2{self.node(Node::Binary(Arithmetic::Add,chunk[0],chunk[1]))?}else{chunk[0]});
+                }
+                work=next;
+            }
+            let mut pair=[root;2];pair[1-side]=work[0];
+            Self::put(&mut out,pair,1)?;
+        }
+        Ok(out)
     }
     fn separate(&mut self,id:usize,one:usize)->Result<PairTerms,QueryError>{
         if let Some(terms)=self.separated.get(&id){return Ok(terms.clone());}
@@ -114,17 +155,38 @@ impl Dag{
                     }
                 }
                 Arithmetic::Multiply=>{
-                    // Keep products of rank-one factors intact. General
-                    // products of sums stay with the old polynomial path.
-                    if left.len()>1&&right.len()>1{return Err(QueryError::InputFactorLimit);}
-                    for (a,ca) in &left{for (b,cb) in &right{
-                        let pair=[self.multiply_local(a[0],b[0],one)?,self.multiply_local(a[1],b[1],one)?];
-                        let c=ca.checked_mul(*cb).ok_or(QueryError::UncertifiedExpression)?;
-                        Self::put(&mut out,pair,c)?;
-                    }}
+                    // Compose separated factors directly, without
+                    // expanding their local arithmetic subgraphs.
+                    let same=a==b;
+                    let count=if same{
+                        left.len().checked_mul(left.len()+1).map(|n|n/2)
+                    }else{left.len().checked_mul(right.len())}.ok_or(QueryError::InputFactorLimit)?;
+                    self.pair_work=self.pair_work.checked_add(count).ok_or(QueryError::InputFactorLimit)?;
+                    if self.pair_work>MAX_PAIR_WORK{return Err(QueryError::InputFactorLimit);}
+                    for (i,(a,ca)) in left.iter().enumerate(){
+                        for (j,(b,cb)) in right.iter().enumerate(){
+                            if same&&j<i{continue;}
+                            let pair=[self.multiply_local(a[0],b[0],one)?,self.multiply_local(a[1],b[1],one)?];
+                            let c=ca.checked_mul(*cb).and_then(|v|if same&&i!=j{v.checked_mul(2)}else{Some(v)})
+                                .ok_or(QueryError::UncertifiedExpression)?;
+                            Self::put(&mut out,pair,c)?;
+                        }
+                    }
                 }
             }
         }
+        // Try exact factor regrouping transactionally: a failed attempt
+        // must not consume the DAG budget of the existing representation.
+        if out.len()>1{
+            let distinct=[0,1].map(|s|out.keys().map(|p|p[s]).collect::<BTreeSet<_>>().len());
+            if distinct[0].min(distinct[1])<out.len(){
+                let mut trial=self.clone();
+                if let Ok(reduced)=trial.regroup(&out){
+                    if reduced.len()<out.len(){*self=trial;out=reduced;}
+                }
+            }
+        }
+        if out.len()>MAX_TERMS{return Err(QueryError::InputFactorLimit);}
         self.separated.insert(id,out.clone());Ok(out)
     }
     fn program(&self,side:usize,roots:&[usize])->Result<Program,QueryError>{
@@ -164,6 +226,55 @@ pub(super) fn compile(e:&Scalar,types:&[Vec<LogicalType>],
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn evaluate(dag:&Dag,id:usize,x:&[i128;2],y:&[i128;2])->i128{
+        match dag.nodes[id]{
+            Node::Literal(v)=>v,
+            Node::Column(0,c)=>x[c],
+            Node::Column(1,c)=>y[c],
+            Node::Binary(op,a,b)=>arithmetic(op,evaluate(dag,a,x,y),evaluate(dag,b,x,y)).unwrap(),
+            _=>panic!("invalid column"),
+        }
+    }
+    #[test]
+    fn mixed_squares_share_pairs_and_keep_local_subgraphs(){
+        let mut dag=Dag::default();
+        let x=dag.node(Node::Column(0,0)).unwrap();
+        let z=dag.node(Node::Column(0,1)).unwrap();
+        let y=dag.node(Node::Column(1,0)).unwrap();
+        let w=dag.node(Node::Column(1,1)).unwrap();
+        let one=dag.node(Node::Literal(1)).unwrap();
+        let mut high=x;
+        for _ in 0..4{high=dag.node(Node::Binary(Arithmetic::Multiply,high,high)).unwrap();}
+        let a=dag.node(Node::Binary(Arithmetic::Multiply,high,y)).unwrap();
+        let b=dag.node(Node::Binary(Arithmetic::Multiply,z,w)).unwrap();
+        let sum=dag.node(Node::Binary(Arithmetic::Subtract,a,b)).unwrap();
+        let root=dag.node(Node::Binary(Arithmetic::Multiply,sum,sum)).unwrap();
+        let terms=dag.separate(root,one).unwrap();
+        assert_eq!(terms.len(),3);
+        assert!(dag.pair_work<=5);
+        for x in [-2,0,2]{for z in [-3,1]{for y in [-2,1]{for w in [-1,3]{
+            let (left,right)=([x,z],[y,w]);
+            let expected=evaluate(&dag,root,&left,&right);
+            let actual:i128=terms.iter().map(|(p,c)|*c*evaluate(&dag,p[0],&left,&right)*evaluate(&dag,p[1],&left,&right)).sum();
+            assert_eq!(actual,expected);
+        }}}}
+    }
+    #[test]
+    fn coefficient_rows_regroup_exactly(){
+        let mut dag=Dag::default();
+        let x=dag.node(Node::Column(0,0)).unwrap();
+        let z=dag.node(Node::Column(0,1)).unwrap();
+        let y=dag.node(Node::Column(1,0)).unwrap();
+        let w=dag.node(Node::Column(1,1)).unwrap();
+        let terms=PairTerms::from([([x,y],2),([x,w],-3),([z,y],1),([z,w],4)]);
+        let reduced=dag.regroup(&terms).unwrap();
+        assert_eq!(reduced.len(),2);
+        for a in [-3,0,2]{for b in [-2,1,3]{
+            let (left,right)=([a,b],[b,a]);
+            let eval=|t:&PairTerms|t.iter().map(|(p,c)|*c*evaluate(&dag,p[0],&left,&right)*evaluate(&dag,p[1],&left,&right)).sum::<i128>();
+            assert_eq!(eval(&terms),eval(&reduced));
+        }}
+    }
     #[test]
     fn recursive_rank_one_structure_does_not_expand_degree(){
         let mut dag=Dag::default();

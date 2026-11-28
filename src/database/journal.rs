@@ -1296,7 +1296,7 @@ mod tests {
             ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(15)]]),
             _=>panic!("expected rows"),
         }
-        // A mixed product of sums uses the existing polynomial fallback.
+        // A mixed product of sums can use structural contraction.
         match db.execute("SELECT SUM((a.x+b.y)*(a.z+b.w)) FROM a JOIN b ON a.k=b.k").unwrap(){
             ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(15)]]),
             _=>panic!("expected rows"),
@@ -1305,6 +1305,26 @@ mod tests {
         db.execute("INSERT INTO a VALUES (3,9223372036854775807,0)").unwrap();
         db.execute("INSERT INTO b VALUES (3,2,0)").unwrap();
         assert!(db.execute("SELECT SUM(a.x*b.y-a.x*b.y) FROM a JOIN b ON a.k=b.k").is_err());
+    }
+    #[test]
+    fn recursive_mixed_join_products_exceed_polynomial_degree_cap(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2,3),(1,-1,4),(1,9,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1,2),(1,2,-1),(1,NULL,3)").unwrap();
+        let mut x="a.x".to_owned();
+        for _ in 0..4{x=format!("({x}*{x})");}
+        let term=format!("({x}*b.y-a.z*b.w)");
+        let sql=format!("SELECT SUM({term}*{term}),COUNT({term}*{term}) FROM a JOIN b ON a.k=b.k");
+        let expected:i128=[(2i128,3i128),(-1,4)].iter().flat_map(|&(x,z)|
+            [(1i128,2i128),(2,-1)].into_iter().map(move |(y,w)|{
+                let v=x.pow(16)*y-z*w;v*v
+            })).sum();
+        match db.execute(&sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(expected),Value::Count(4)]]),
+            _=>panic!("expected rows"),
+        }
     }
     #[test]
     fn incomplete_tail_and_failed_statement() {
