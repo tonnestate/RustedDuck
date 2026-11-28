@@ -21,6 +21,15 @@ impl Magnitude{
     fn times_ten(self)->Result<Self,QueryError>{
         let two=self.twice()?;let eight=two.twice()?.twice()?;eight.add(two)
     }
+    // Double-and-add; no expansion of a weighted observation.
+    fn times(self,mut n:u64)->Result<Self,QueryError>{
+        let mut a=self;let mut result=Self::default();
+        while n!=0{
+            if n&1!=0{result=result.add(a)?;}
+            n>>=1;if n!=0{a=a.twice()?;}
+        }
+        Ok(result)
+    }
     fn zero(self)->bool{self.hi==0&&self.lo==0}
 }
 #[derive(Clone,Copy,Default)]
@@ -100,6 +109,35 @@ impl Mean{
         let n=n.ok_or(QueryError::InvalidBindings)?;
         *total=total.checked_add(u64::try_from(count).map_err(|_|QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
         sum.add(n<0,Magnitude::from(n.unsigned_abs()))
+    }
+    // Contract an entire local profile against the multiplicity of
+    // its join partner. Check cardinality before multiplying the sum.
+    pub(super) fn merge_weighted(&mut self,rhs:Self,weight:u128)->Result<(),QueryError>{
+        if weight==0{return Ok(());}
+        match (self,rhs){
+            (Self::Exact{sum,count,scale},Self::Exact{sum:other,count:n,scale:s}) if *scale==s=>{
+                if n==0{return Ok(());}
+                let w=u64::try_from(weight).map_err(|_|QueryError::Overflow)?;
+                let total=count.checked_add(n.checked_mul(w).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
+                let mut next=*sum;next.add(other.negative,other.magnitude.times(w)?)?;
+                *sum=next;*count=total;Ok(())
+            }
+            (Self::Floating{sum,count},Self::Floating{sum:other,count:n})=>{
+                if n==0{return Ok(());}
+                let w=u64::try_from(weight).map_err(|_|QueryError::Overflow)?;
+                *count=count.checked_add(n.checked_mul(w).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
+                *sum+=other*(w as f64);Ok(())
+            }
+            _=>Err(QueryError::InvalidBindings),
+        }
+    }
+    pub(super) fn add_weighted(&mut self,v:&Value,weight:u128)->Result<(),QueryError>{
+        if weight==0||*v==Value::Null{return Ok(());}
+        let mut one=match *self{
+            Self::Exact{scale,..}=>Self::Exact{sum:ExactSum::default(),count:0,scale},
+            Self::Floating{..}=>Self::Floating{sum:0.0,count:0},
+        };
+        one.add(v)?;self.merge_weighted(one,weight)
     }
     pub(super) fn finish(self)->Result<Value,QueryError>{
         match self{
