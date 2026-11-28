@@ -361,12 +361,24 @@ impl Database{
                 }
             })
         }
+        let kind=s.joins.first().copied().unwrap_or(sql::JoinType::Inner);
+        // SEMI/ANTI expose only the left schema outside ON.
+        let output_bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
+            if kind.existence(){
+                if n.qualifier.as_ref().is_some_and(|q|q!=&s.relations[0].alias){
+                    return Err(error("SEMI/ANTI expose only the left input"));
+                }
+                let column=schemas[0].iter().position(|c|c==&n.column)
+                    .ok_or_else(||error(format!("unknown left column {}",n.column)))?;
+                Ok(ColumnRef{relation:0,column})
+            }else{bind(n)}
+        };
         let mut filters:Vec<Option<Predicate>>=vec![None;s.relations.len()];
         // Split only top-level conjunctions; OR and NOT remain intact.
         let mut pending:Vec<&Condition>=s.filter.iter().collect();
         while let Some(c)=pending.pop(){
             if let Condition::And(a,b)=c{pending.push(b);pending.push(a);continue;}
-            let(i,p)=local(c,&bind,&domains,&dictionaries)?;
+            let(i,p)=local(c,&output_bind,&domains,&dictionaries)?;
             filters[i]=Some(match filters[i].take(){
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
@@ -415,8 +427,8 @@ impl Database{
                     recodes.insert(c,map);
                 }
             }
-            if !count_only{
-                return self.select_join_rows(&s,&schemas,&domains,&dictionaries,&bind,&filters,&physical_equalities,&recodes);
+            if !count_only||kind!=sql::JoinType::Inner{
+                return self.select_join_rows(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
             }
             let plan=PreparedCountPlan::compile_recoded(&specs,&physical_equalities,self.limits.max_factor_rows,&recodes)?;
             // Each logical relation occurrence owns its own block wrappers

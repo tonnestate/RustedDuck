@@ -67,8 +67,14 @@ pub(crate) enum Condition {
 }
 pub(crate) enum OrderKey {Position(usize),Column(Name),All}
 pub(crate) struct Order {pub key:OrderKey,pub descending:bool,pub nulls_first:bool}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum JoinType{Inner,Left,Right,Full,Semi,Anti}
+impl JoinType{
+    pub(crate) fn outer(self)->bool{matches!(self,Self::Left|Self::Right|Self::Full)}
+    pub(crate) fn existence(self)->bool{matches!(self,Self::Semi|Self::Anti)}
+}
 pub(crate) struct Select {
-    pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,
+    pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub joins:Vec<JoinType>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
@@ -415,10 +421,21 @@ impl Parser {
             if !self.take(Token::Comma){break;}
         }
         self.word("from")?;
-        let mut relations=vec![self.relation()?];let mut equalities=Vec::new();
+        let mut relations=vec![self.relation()?];let mut equalities=Vec::new();let mut joins=Vec::new();
         loop{
-            let inner=self.eat("inner");
-            if !self.eat("join"){if inner{return Err("expected JOIN".into());}break;}
+            let explicit=if self.eat("inner"){Some(JoinType::Inner)}
+                else if self.eat("left"){Some(JoinType::Left)}
+                else if self.eat("right"){Some(JoinType::Right)}
+                else if self.eat("full"){Some(JoinType::Full)}
+                else if self.eat("semi"){Some(JoinType::Semi)}
+                else if self.eat("anti"){Some(JoinType::Anti)}
+                else{None};
+            if explicit.is_some_and(JoinType::outer){self.eat("outer");}
+            if !self.eat("join"){if explicit.is_some(){return Err("expected JOIN".into());}break;}
+            joins.push(explicit.unwrap_or(JoinType::Inner));
+            if joins.len()>1 && joins.iter().any(|j|*j!=JoinType::Inner){
+                return Err("outer/semi/anti joins currently require exactly two inputs".into());
+            }
             relations.push(self.relation()?);
             if relations.len()>16{return Err("too many relations".into());}
             self.word("on")?;
@@ -470,7 +487,7 @@ impl Parser {
                 if !self.eat("rows"){self.eat("row");}
             }else{break;}
         }
-        Ok(Select{items,relations,equalities,filter,groups,aliases,order,limit,offset})
+        Ok(Select{items,relations,equalities,joins,filter,groups,aliases,order,limit,offset})
     }
     fn statement(&mut self)->Result<Statement,String>{
         if self.eat("begin"){

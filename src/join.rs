@@ -5,9 +5,10 @@ use crate::predicate::{CacheLimit, Column, FilterProgram, Predicate, PredicateBl
 use crate::query::{QueryError, Table, BLOCK_ROWS};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JoinKind { Inner, Left, Semi, Anti }
+pub enum JoinKind { Inner, Left, Full, Semi, Anti }
 
 /// Limits are counts, not a byte/RSS cap. A streaming sink can observe
 /// earlier batches before an error; it must handle partial output.
@@ -113,8 +114,9 @@ impl PreparedJoin {
                 if prefix.is_some_and(|p|total>=p){break;}
                 let found=probe.lookup(row)?;
                 match self.kind {
-                    JoinKind::Inner|JoinKind::Left => {
+                    JoinKind::Inner|JoinKind::Left|JoinKind::Full => {
                         if let Some(matches)=found {
+                            if self.kind==JoinKind::Full{matches.matched.set(true);}
                             for &r in &matches.rows {
                                 batch.push(row,Some(r),&mut total,self.limits.max_output_rows)?;
                                 if batch.left.len()==BLOCK_ROWS {
@@ -122,7 +124,7 @@ impl PreparedJoin {
                                 }
                                 if prefix.is_some_and(|p|total>=p){break 'rows;}
                             }
-                        } else if self.kind==JoinKind::Left {
+                        } else if matches!(self.kind,JoinKind::Left|JoinKind::Full) {
                             batch.push(row,None,&mut total,self.limits.max_output_rows)?;
                         }
                     }
@@ -133,7 +135,30 @@ impl PreparedJoin {
                 if batch.left.len()==BLOCK_ROWS {batch.flush(block,right,self,cache,&mut sink)?;}
             }
             batch.flush(block,right,self,cache,&mut sink)
-        })
+        })?;
+        // A pure equality key matches every row in its build bucket or
+        // none of them. One bit per distinct key is sufficient; NULL
+        // keys never enter the index and are always unmatched.
+        if self.kind==JoinKind::Full{
+            right.visit_indexed(self.right_filter.as_ref(),|_,block,selection|{
+                if prefix.is_some_and(|p|total>=p){return Ok(());}
+                let keys:Vec<_>=self.right_keys.iter().map(|&c|block.column(c).expect("bound key")).collect();
+                let mut probe=Probe::new(&keys,&index,&self.right_maps)?;
+                let mut rows=Vec::new();
+                for row in selection.rows(){
+                    if prefix.is_some_and(|p|total>=p){break;}
+                    if probe.lookup(row)?.is_some_and(|e|e.matched.get()){continue;}
+                    add_total(&mut total,1,self.limits.max_output_rows)?;rows.push(row);
+                }
+                if !rows.is_empty(){
+                    let mut columns:Vec<_>=self.left_projection.iter().map(|_|Column::constant(None,rows.len())).collect();
+                    for &c in &self.right_projection{columns.push(block.column(c).expect("bound projection").take(&rows)?);}
+                    sink(PredicateBlock::from_columns(rows.len(),columns,cache)?)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// COUNT(*) over the join without generating joined rows. The
@@ -149,6 +174,7 @@ impl PreparedJoin {
             // A uniform tuple (including provably all-NULL keys) needs
             // only one probe and one multiplication for the entire block.
             if let Some(found)=probe.uniform {
+                if self.kind==JoinKind::Full{if let Some(e)=found{e.matched.set(true);}}
                 let weight=self.weight(found);
                 let delta=weight.checked_mul(selection.selected_count() as u128).ok_or(QueryError::Overflow)?;
                 return add_total(&mut total,delta,self.limits.max_output_rows);
@@ -158,7 +184,9 @@ impl PreparedJoin {
             // Dictionary resolution is reused by Probe across the block.
             let mut weights=HashMap::<u128,u128>::new();
             for row in selection.rows() {
-                let weight=self.weight(probe.lookup(row)?);
+                let found=probe.lookup(row)?;
+                if self.kind==JoinKind::Full{if let Some(e)=found{e.matched.set(true);}}
+                let weight=self.weight(found);
                 if weight!=0 {*weights.entry(weight).or_default()+=1;}
             }
             for (weight,n) in weights {
@@ -167,13 +195,28 @@ impl PreparedJoin {
             }
             Ok(())
         })?;
+        if self.kind==JoinKind::Full{
+            right.visit_indexed(self.right_filter.as_ref(),|_,block,selection|{
+                let keys:Vec<_>=self.right_keys.iter().map(|&c|block.column(c).expect("bound key")).collect();
+                let mut probe=Probe::new(&keys,&index,&self.right_maps)?;
+                if let Some(found)=probe.uniform{
+                    if !found.is_some_and(|e|e.matched.get()){
+                        add_total(&mut total,selection.selected_count() as u128,self.limits.max_output_rows)?;
+                    }
+                    return Ok(());
+                }
+                let mut n=0u128;
+                for row in selection.rows(){if !probe.lookup(row)?.is_some_and(|e|e.matched.get()){n+=1;}}
+                add_total(&mut total,n,self.limits.max_output_rows)
+            })?;
+        }
         Ok(total)
     }
 
     fn weight(&self,entry:Option<&Entry>)->u128 {
         match (self.kind,entry) {
-            (JoinKind::Inner,Some(e))|(JoinKind::Left,Some(e))=>e.count,
-            (JoinKind::Left,None)|(JoinKind::Semi,Some(_))|(JoinKind::Anti,None)=>1,
+            (JoinKind::Inner,Some(e))|(JoinKind::Left,Some(e))|(JoinKind::Full,Some(e))=>e.count,
+            (JoinKind::Left,None)|(JoinKind::Full,None)|(JoinKind::Semi,Some(_))|(JoinKind::Anti,None)=>1,
             _=>0,
         }
     }
@@ -181,7 +224,8 @@ impl PreparedJoin {
     fn build(&self,right:&mut Table,count_only:bool)->Result<Index,QueryError> {
         let mut index=Index::new(right,&self.right_keys,self.right_maps.iter().any(Option::is_some));
         let mut n=0usize;
-        let store_rows=!count_only && matches!(self.kind,JoinKind::Inner|JoinKind::Left);
+        let existence=matches!(self.kind,JoinKind::Semi|JoinKind::Anti);
+        let store_rows=!count_only && !existence;
         right.visit_indexed(self.right_filter.as_ref(),|block_id,block,selection| {
             let keys:Vec<&Column>=self.right_keys.iter().map(|&i|block.column(i).expect("bound key")).collect();
             let mut key=Vec::with_capacity(keys.len());
@@ -190,20 +234,16 @@ impl PreparedJoin {
                 if let Some(uniform)=uniform_key(&keys,&self.right_maps)? {
                     if let Some(k)=uniform {
                         let amount=selection.selected_count();
-                        n=n.checked_add(amount).ok_or(QueryError::Overflow)?;
-                        if n>self.limits.max_build_rows {return Err(QueryError::JoinBuildLimit);}
                         let e=index.entry(&k);
-                        e.count=e.count.checked_add(amount as u128).ok_or(QueryError::Overflow)?;
+                        add_build(e,amount,existence,&mut n,self.limits.max_build_rows)?;
                     }
                     return Ok(());
                 }
             }
             for row in selection.rows() {
                 if !read_key(&keys,&self.right_maps,row,&mut key)? {continue;}
-                n=n.checked_add(1).ok_or(QueryError::Overflow)?;
-                if n>self.limits.max_build_rows {return Err(QueryError::JoinBuildLimit);}
                 let e=index.entry(&key);
-                e.count=e.count.checked_add(1).ok_or(QueryError::Overflow)?;
+                add_build(e,1,existence,&mut n,self.limits.max_build_rows)?;
                 if store_rows {e.rows.push(RowRef{block:block_id,row});}
             }
             Ok(())
@@ -212,6 +252,15 @@ impl PreparedJoin {
     }
 }
 
+// For existence joins, collapse all duplicate build keys to a
+// single support element. The limit counts distinct keys, not rows.
+fn add_build(e:&mut Entry,amount:usize,existence:bool,n:&mut usize,limit:usize)->Result<(),QueryError>{
+    let delta=if existence{usize::from(e.count==0)}else{amount};
+    *n=n.checked_add(delta).ok_or(QueryError::Overflow)?;
+    if *n>limit{return Err(QueryError::JoinBuildLimit);}
+    if existence{e.count=1;}else{e.count=e.count.checked_add(amount as u128).ok_or(QueryError::Overflow)?;}
+    Ok(())
+}
 fn add_total(total:&mut u128,delta:u128,limit:u128)->Result<(),QueryError> {
     let next=total.checked_add(delta).ok_or(QueryError::Overflow)?;
     if next>limit {return Err(QueryError::JoinOutputLimit);}
@@ -222,7 +271,7 @@ fn add_total(total:&mut u128,delta:u128,limit:u128)->Result<(),QueryError> {
 #[derive(Clone,Copy)]
 struct RowRef {block:usize,row:usize}
 #[derive(Default)]
-struct Entry {count:u128,rows:Vec<RowRef>}
+struct Entry {count:u128,rows:Vec<RowRef>,matched:Cell<bool>}
 
 enum Index {
     Dense {lo:i64,slots:Vec<Option<Entry>>},

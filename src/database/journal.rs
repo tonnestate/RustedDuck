@@ -1113,6 +1113,50 @@ mod tests {
         assert!(db.execute("SELECT a.k FROM a JOIN b ON a.k=b.k AND a.n=a.n").is_err());
     }
     #[test]
+    fn outer_and_existence_joins_preserve_bags_and_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (k VARCHAR,n BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k VARCHAR,m BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('red',1),('red',2),('only-a',3),(NULL,4)").unwrap();
+        db.execute("INSERT INTO b VALUES ('only-b',10),('red',11),('red',12),(NULL,13)").unwrap();
+        for (sql,expected) in [
+            ("SELECT COUNT(*) FROM a LEFT JOIN b ON a.k=b.k",6),
+            ("SELECT COUNT(*) FROM a RIGHT OUTER JOIN b ON a.k=b.k",6),
+            ("SELECT COUNT(*) FROM a FULL OUTER JOIN b ON a.k=b.k",8),
+            ("SELECT COUNT(*) FROM a SEMI JOIN b ON a.k=b.k",2),
+            ("SELECT COUNT(*) FROM a ANTI JOIN b ON a.k=b.k",2),
+            ("SELECT COUNT(*) FROM a LEFT JOIN b ON a.k=b.k WHERE b.k IS NULL",2),
+            ("SELECT COUNT(*) FROM a RIGHT JOIN b ON a.k=b.k WHERE a.k IS NULL",2),
+            ("SELECT COUNT(*) FROM a FULL JOIN b ON a.k=b.k WHERE a.k IS NULL AND b.k IS NULL",2),
+            ("SELECT COUNT(*) FROM a LEFT JOIN b ON a.k=b.k WHERE b.m=11",2),
+            ("SELECT COUNT(*) FROM a LEFT JOIN b ON a.k=b.k WHERE b.m IS NULL",2),
+        ]{match db.execute(sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(expected)]],"{sql}"),
+            _=>panic!("expected rows"),
+        }}
+        let i=Value::Integer;let z=Value::Null;
+        for (sql,expected) in [
+            ("SELECT a.n,b.m FROM a FULL JOIN b ON a.k=b.k ORDER BY a.n,b.m",
+                vec![vec![i(1),i(11)],vec![i(1),i(12)],vec![i(2),i(11)],vec![i(2),i(12)],vec![i(3),z.clone()],vec![i(4),z.clone()],vec![z.clone(),i(10)],vec![z.clone(),i(13)]]),
+            ("SELECT a.n,b.m FROM a RIGHT JOIN b ON a.k=b.k ORDER BY b.m,a.n LIMIT 2",
+                vec![vec![z.clone(),i(10)],vec![i(1),i(11)]]),
+            ("SELECT n FROM a ANTI JOIN b ON a.k=b.k ORDER BY n",vec![vec![i(3)],vec![i(4)]]),
+            ("SELECT n FROM a SEMI JOIN b ON a.k=b.k WHERE k='red' ORDER BY n",vec![vec![i(1)],vec![i(2)]]),
+        ]{match db.execute(sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),_=>panic!("expected rows")
+        }}
+        match db.execute("SELECT * FROM a SEMI JOIN b ON a.k=b.k LIMIT 1").unwrap(){
+            ResultSet::Rows{columns,rows}=>{assert_eq!(columns,vec!["k","n"]);assert_eq!(rows.len(),1);}
+            _=>panic!("expected rows"),
+        }
+        assert!(db.execute("SELECT b.m FROM a ANTI JOIN b ON a.k=b.k").is_err());
+        assert!(db.execute("SELECT n FROM a SEMI JOIN b ON a.k=b.k WHERE b.m=11").is_err());
+        db.execute("CREATE TABLE empty (k VARCHAR)").unwrap();
+        match db.execute("SELECT COUNT(*) FROM empty FULL JOIN b ON empty.k=b.k").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(4)]]),_=>panic!("expected rows"),
+        }
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
