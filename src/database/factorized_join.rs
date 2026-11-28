@@ -5,6 +5,7 @@ use super::*;
 use crate::optimizer::KeyRecodes;
 use crate::predicate::{FilterProgram,Truth};
 use crate::sql::JoinType;
+use crate::query::{PreparedAggregate,Selection};
 use std::sync::Arc;
 
 type JoinKey=Option<Vec<i64>>; // None: SQL equality cannot match.
@@ -100,6 +101,74 @@ fn observed_lanes(types:&[LogicalType],columns:impl Iterator<Item=usize>)->Vec<u
     }
     lanes.sort_unstable();lanes.dedup();lanes
 }
+// Bind the native aggregate DAG once per relation. COUNT only needs a
+// validity lane, even for wide/text values. Signed coordinates preserve
+// numeric extrema; UBIGINT SUM needs its exact bias correction. Wide
+// extrema and lexical text extrema retain the logical-value fallback.
+struct BlockOp{slot:usize,kind:Agg,ty:LogicalType,index:usize,count:Option<usize>}
+struct BlockStats{plan:PreparedAggregate,fast:Vec<BlockOp>,slow:Vec<(usize,LocalOp)>,slow_lanes:Vec<usize>}
+impl BlockStats{
+    fn compile(types:&[LogicalType],ops:&[LocalOp])->Result<Self,QueryError>{
+        let mut native=Vec::new();let mut fast=Vec::new();let mut slow=Vec::new();
+        for (slot,&op) in ops.iter().enumerate(){
+            let ty=types[op.column];let c=wide::start(types,op.column);
+            let aggregate=match op.kind{
+                Agg::Count=>Aggregate::Count(c),
+                Agg::Sum if !ty.is_wide()&&ty!=LogicalType::Varchar=>Aggregate::Sum(c),
+                Agg::Min if !ty.is_wide()&&ty!=LogicalType::Varchar=>Aggregate::Min(c),
+                Agg::Max if !ty.is_wide()&&ty!=LogicalType::Varchar=>Aggregate::Max(c),
+                _=>{slow.push((slot,op));continue;}
+            };
+            let index=native.len();native.push(aggregate);
+            let count=if op.kind==Agg::Sum&&ty==LogicalType::UBigInt{
+                let count=native.len();native.push(Aggregate::Count(c));Some(count)
+            }else{None};
+            fast.push(BlockOp{slot,kind:op.kind,ty,index,count});
+        }
+        let slow_lanes=observed_lanes(types,slow.iter().map(|(_,op)|op.column));
+        Ok(Self{plan:PreparedAggregate::compile(wide::width(types),None,&native)?,fast,slow,slow_lanes})
+    }
+    fn accumulate(&self,state:&mut Profile,block:&PredicateBlock,selection:Selection<'_>,
+        types:&[LogicalType],dict:&Dictionary)->Result<(),QueryError>
+    {
+        let n=selection.selected_count() as u128;
+        state.n=checked_add(state.n,n)?;
+        if !self.fast.is_empty(){
+            let values=self.plan.selected_block(block,selection)?;
+            for op in &self.fast{
+                let value=match values[op.index]{
+                    AggregateValue::Count(n)=>Value::Count(n),
+                    AggregateValue::Integer(None)=>Value::Null,
+                    AggregateValue::Integer(Some(mut v))=>{
+                        if let Some(count)=op.count{
+                            let AggregateValue::Count(n)=values[count]else{return Err(QueryError::InvalidBindings);};
+                            let bias=i128::try_from(n).ok().and_then(|n|n.checked_mul(crate::types::UNSIGNED_BIAS))
+                                .ok_or(QueryError::Overflow)?;
+                            v=v.checked_add(bias).ok_or(QueryError::Overflow)?;
+                        }else if op.ty==LogicalType::UBigInt{
+                            v=v.checked_add(crate::types::UNSIGNED_BIAS).ok_or(QueryError::Overflow)?;
+                        }
+                        if op.ty==LogicalType::Boolean&&matches!(op.kind,Agg::Min|Agg::Max){Value::Boolean(v!=0)}
+                        else{Value::Integer(v)}
+                    }
+                };
+                weighted(&mut state.stats[op.slot],op.kind,&value,1)?;
+            }
+        }
+        // Only unsupported logical extrema need value decoding. Keep the
+        // old uniform-value shortcut for those, too.
+        if !self.slow.is_empty(){
+            let once=uniform(block,&self.slow_lanes);
+            for row in selection.rows(){
+                for &(slot,op) in &self.slow{
+                    add_local(&mut state.stats[slot],op,read(block,types,dict,op.column,row),if once{n}else{1})?;
+                }
+                if once{break;}
+            }
+        }
+        Ok(())
+    }
+}
 fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<&Predicate>,
     keys:&[(usize,Option<Arc<[i64]>>)],groups:&[usize],ops:&[LocalOp],preserve_support:bool,
     limit:usize)->Result<Side,QueryError>
@@ -127,13 +196,15 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
         let start=wide::start(types,c);
         [Some(start),types[c].is_wide().then_some(start+1)].into_iter().flatten()
     }).collect();
-    let mut lanes=observed_lanes(types,groups.iter().copied().chain(ops.iter().map(|op|op.column)));
+    // Profile identity depends only on join and grouping coordinates,
+    // never on the aggregate measure values.
+    let mut lanes=group_lanes.clone();
     lanes.extend(keys.iter().map(|(c,_)|*c));lanes.sort_unstable();lanes.dedup();
+    let stats=BlockStats::compile(types,ops)?;
     let mut profiles=Profiles::new();let mut size=0usize;
     table.visit_indexed(program.as_ref(),|_,block,selection|{
         let once=uniform(block,&lanes);let mut rows=selection.rows();
         while let Some(row)=rows.next(){
-            let n=if once{selection.selected_count() as u128}else{1};
             let k=key(block,row,keys)?;
             let g:GroupKey=group_lanes.iter().map(|&c|block.column(c).expect("bound group").get(row)).collect();
             let bucket=profiles.entry(k).or_default();
@@ -144,11 +215,16 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
                     stats:ops.iter().map(|op|initial(op.kind)).collect()});
             }
             let state=bucket.get_mut(&g).expect("profile");
-            state.n=checked_add(state.n,n)?;
-            for (&op,dst) in ops.iter().zip(&mut state.stats){
-                add_local(dst,op,read(block,types,dict,op.column,row),n)?;
+            if once{
+                stats.accumulate(state,block,selection,types,dict)?;
+                break;
             }
-            if once{break;}
+            // Distinct grouping keys within the block still take the
+            // exact per-row profile path.
+            state.n=checked_add(state.n,1)?;
+            for (&op,dst) in ops.iter().zip(&mut state.stats){
+                add_local(dst,op,read(block,types,dict,op.column,row),1)?;
+            }
         }
         Ok(())
     })?;

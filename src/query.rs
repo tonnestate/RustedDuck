@@ -390,6 +390,17 @@ impl PreparedAggregate {
     }
 
     pub fn operation_count(&self) -> usize { self.operations.len() }
+
+    /// Reuse the native aggregate kernels for one already-selected
+    /// block. No temporary table, filter evaluation, or row expansion.
+    pub(crate) fn selected_block(&self,block:&PredicateBlock,selection:Selection<'_>)
+        ->Result<Vec<AggregateValue>,QueryError>
+    {
+        if block.column_count()!=self.width{return Err(QueryError::SchemaWidth);}
+        let mut states=empty_aggregate_states(self);
+        aggregate_selection(block,selection,self,&mut states)?;
+        Ok(self.output.iter().map(|&i|states[i]).collect())
+    }
 }
 
 /// Bound GROUP BY with reusable aggregate and filter bindings.

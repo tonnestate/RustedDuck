@@ -1200,6 +1200,27 @@ mod tests {
         }
     }
     #[test]
+    fn factorized_profiles_reuse_native_aggregates_for_varying_measures(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (k BIGINT,g BIGINT,x BIGINT,u UBIGINT,b BOOLEAN,s VARCHAR,w HUGEINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,7,10,0,TRUE,'z',-1),(1,7,20,9223372036854775808,FALSE,'a',170141183460469231731687303715884105727),(1,7,30,18446744073709551615,NULL,NULL,NULL),(1,7,40,NULL,TRUE,'c',0)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(1),(1)").unwrap();
+        let i=Value::Integer;let c=Value::Count;
+        let u=u64::MAX as i128;let h=1i128<<63;
+        for (sql,expected) in [
+            ("SELECT a.g,COUNT(*),COUNT(a.u),SUM(a.x),MIN(a.x),MAX(a.x),SUM(a.u),MIN(a.u),MAX(a.u),SUM(a.b),MIN(a.b),MAX(a.b),MIN(a.s),MAX(a.w),COUNT(a.w) FROM a JOIN b ON a.k=b.k GROUP BY a.g",
+                vec![i(7),c(12),c(9),i(300),i(10),i(40),i(3*(h+u)),i(0),i(u),i(6),Value::Boolean(false),Value::Boolean(true),Value::Text(std::sync::Arc::from("a")),i(i128::MAX),c(9)]),
+            ("SELECT COUNT(*),SUM(a.x),MIN(a.x),MAX(a.x),SUM(a.u),COUNT(a.u),MIN(a.s) FROM a JOIN b ON a.k=b.k WHERE a.x>=20 AND a.x<=30",
+                vec![c(6),i(150),i(20),i(30),i(3*(h+u)),c(6),Value::Text(std::sync::Arc::from("a"))]),
+            ("SELECT COUNT(*),SUM(a.u),COUNT(a.u),MIN(a.u),MAX(a.u) FROM a JOIN b ON a.k=b.k WHERE a.x=40",
+                vec![c(3),Value::Null,c(0),Value::Null,Value::Null]),
+        ]{match db.execute(sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![expected],"{sql}"),
+            _=>panic!("expected rows"),
+        }}
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
