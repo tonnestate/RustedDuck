@@ -21,6 +21,7 @@ mod set_ops;
 mod cte;
 mod scalar;
 mod numeric_expr;
+mod mean;
 mod wide_select;
 mod relational;
 mod factorized_join;
@@ -654,6 +655,7 @@ impl Database{
                     _=>return Err(error("CTAS LIST columns are not supported")),
                 },
                 Item::Aggregate(Agg::Count,_)|Item::AggregateExpression(Agg::Count,_)=>LogicalType::BigInt,
+                Item::Aggregate(Agg::Avg,Some(n))=>numeric_expr::aggregate_type(Agg::Avg,ty(n)?)?,
                 Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_float()=>LogicalType::Double,
                 Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_decimal()=>{
                     let LogicalType::Decimal(t)=ty(n)? else{unreachable!()};
@@ -662,7 +664,7 @@ impl Database{
                 Item::Aggregate(Agg::Sum,_)=>LogicalType::HugeInt,
                 Item::AggregateExpression(a,e) if entries.len()==1=>{
                     let domains=&entries[0].types;
-                    if domains.iter().any(|t|t.is_float()||t.is_decimal())||numeric_expr::requires(e){
+                    if *a==Agg::Avg||domains.iter().any(|t|t.is_float()||t.is_decimal())||numeric_expr::requires(e){
                         numeric_expr::aggregate_type(*a,numeric_expr::bind(e,domains,&bind)?.ty)?
                     }else if *a==Agg::Sum{LogicalType::HugeInt}else{scalar::bind_scalar(e,domains,&bind)?.1}
                 },
@@ -1124,7 +1126,8 @@ impl Database{
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
-        if (floating||numeric_expr::items_require(&s.items))&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
+        let average=s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_)));
+        if (floating||average||numeric_expr::items_require(&s.items))&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
             return Err(error("FLOAT/DOUBLE/DECIMAL joins and DISTINCT aggregates not yet supported"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
@@ -1275,7 +1278,7 @@ impl Database{
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let types=self.catalog[&s.relations[0].table].types.clone();
-        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||*t==LogicalType::Varchar)||numeric_expr::items_require(&s.items)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
+        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||*t==LogicalType::Varchar)||average||numeric_expr::items_require(&s.items)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
@@ -1310,7 +1313,7 @@ impl Database{
                         (Agg::Sum,Some(c))=>Aggregate::Sum(c),(Agg::Min,Some(c))=>Aggregate::Min(c),
                         (Agg::Max,Some(c))=>Aggregate::Max(c),_=>return Err(error("missing aggregate column")),
                     };
-                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
                     let slot=operations.len();output.push((false,slot));operations.push(op);
                     if *a==Agg::Sum && c.is_some_and(|c|types[c]==LogicalType::UBigInt){
