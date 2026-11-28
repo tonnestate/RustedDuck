@@ -357,10 +357,31 @@ fn key_block<'a>(table:&'a Table,append:&'a [PredicateBlock],id:usize)
     else{Ok(crate::query::BlockRef::Borrowed(append.get(id-table.block_count())
         .ok_or(QueryError::InvalidBindings)?))}
 }
+type KeyInterval=(i64,i64,usize,bool,bool,usize);
+// Sweep sorted ranges into connected overlap components. Score only
+// components requiring exact work, using rows as a conservative proxy.
+fn key_groups(intervals:&[KeyInterval])->(usize,Vec<std::ops::Range<usize>>){
+    let mut groups=Vec::new();let mut cost=0usize;let mut start=0;
+    while start<intervals.len(){
+        let mut end=start+1;let mut high=intervals[start].1;
+        while end<intervals.len()&&intervals[end].0<=high{
+            high=high.max(intervals[end].1);end+=1;
+        }
+        let group=&intervals[start..end];
+        if group.iter().any(|p|p.3)&&!(group.len()==1&&group[0].4){
+            cost=group.iter().fold(cost,|n,p|n.saturating_add(p.5));
+            groups.push(start..end);
+        }
+        start=end;
+    }
+    (cost,groups)
+}
 // Immutable admitted blocks need no intra-block recheck. Partition by
-// overlapping first-lane ranges (connected interval components). No
-// equal tuple can cross components. Materialize keys only in ambiguous
-// components containing changed blocks. NULL tuples do not participate.
+// one physical key lane: equality of tuples implies equality there.
+// Try at most four lanes (including the low lane of a wide key and
+// the last coordinate of a composite key), using one synopsis pass.
+// Choose the partition with least estimated exact work. NULL tuples
+// do not participate. No extra permanent row-wise index is needed.
 fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys:&[KeyConstraint],
     dirty:Option<&BTreeSet<usize>>)->Result<(),DatabaseError>
 {
@@ -369,40 +390,45 @@ fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys
     let count=table.block_count().checked_add(append.len()).ok_or(QueryError::Overflow)?;
     for key in keys{
         let lanes=key_lanes(types,key);
-        let mut intervals=Vec::<(i64,i64,usize,bool,bool)>::new();
+        let mut axes=vec![lanes[0],*lanes.last().expect("nonempty key")];
+        if lanes.len()>2{axes.push(lanes[1]);axes.push(lanes[lanes.len()-2]);}
+        axes.sort_unstable();axes.dedup();
+        let mut partitions=vec![Vec::<KeyInterval>::new();axes.len()];
         for id in 0..count{
             let changed=dirty.map_or(true,|d|d.contains(&id));
             // An admitted disk synopsis suffices for unchanged ranges.
             // New/recovery blocks are always inspected directly.
             if !changed{
-                if let Some(summary)=table.disk_blocks().and_then(|d|d.summary(id)){
+                if let Some((summary,rows))=table.disk_blocks().and_then(|d|d.summary(id).zip(d.page_rows(id))){
                     if lanes.iter().any(|&i|summary[i].range.is_none()){continue;}
-                    if let Some((lo,hi))=summary[lanes[0]].range{
-                        intervals.push((lo,hi,id,false,true));continue;
+                    for (&axis,intervals) in axes.iter().zip(&mut partitions){
+                        let (lo,hi)=summary[axis].range.expect("nonempty range");
+                        intervals.push((lo,hi,id,false,true,rows));
                     }
+                    continue;
                 }
             }
             let block=key_block(table,append,id)?;
             if lanes.iter().any(|&i|block.column(i).expect("bound key lane").range().is_none()){continue;}
-            let (lo,hi)=block.column(lanes[0]).expect("bound key lane").range().expect("nonempty range");
-            intervals.push((lo,hi,id,changed,!changed||block_key_injective(&block,&lanes)));
-        }
-        intervals.sort_unstable();
-        let mut start=0;
-        while start<intervals.len(){
-            let mut end=start+1;let mut high=intervals[start].1;
-            while end<intervals.len()&&intervals[end].0<=high{
-                high=high.max(intervals[end].1);end+=1;
+            let injective=!changed||block_key_injective(&block,&lanes);
+            for (&axis,intervals) in axes.iter().zip(&mut partitions){
+                let (lo,hi)=block.column(axis).expect("bound key lane").range().expect("nonempty range");
+                intervals.push((lo,hi,id,changed,injective,block.row_count()));
             }
-            let group=&intervals[start..end];start=end;
-            if !group.iter().any(|p|p.3)||(group.len()==1&&group[0].4){continue;}
-            // The old-old relation is already certified. Materialize
-            // only dirty tuples; then probe them with the relevant old
-            // blocks. On admission/reopen all blocks are dirty, so the
-            // same algorithm also performs full validation.
+        }
+        let mut best=None;
+        for mut intervals in partitions{
+            intervals.sort_unstable();
+            let (cost,groups)=key_groups(&intervals);
+            if best.as_ref().map_or(true,|(old,_,_)|cost<*old){
+                best=Some((cost,intervals,groups));
+            }
+            if cost==0{break;}
+        }
+        let Some((_,intervals,groups))=best else{continue;};
+        for range in groups{
             let mut seen=BTreeSet::<Vec<i64>>::new();
-            for &(_,_,id,changed,_) in group{
-                if !changed{continue;}
+            for &(_,_,id,_,_,_) in &intervals[range]{
                 let block=key_block(table,append,id)?;
                 let columns=lanes.iter().map(|&i|block.column(i).expect("bound key lane")).collect::<Vec<_>>();
                 for row in 0..block.row_count(){
@@ -412,30 +438,6 @@ fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys
                         return Err(error("exact key verification limit"));
                     }
                     seen.insert(tuple);
-                }
-            }
-            if seen.is_empty(){continue;}
-            // The first tuple lane is the same coordinate used for
-            // interval partitioning. Narrow the probes to the actual
-            // dirty key extent, even within a transitive component.
-            let lo=seen.first().expect("nonempty keys")[0];
-            let hi=seen.last().expect("nonempty keys")[0];
-            let mut tuple=Vec::with_capacity(lanes.len());
-            for &(a,b,id,changed,_) in group{
-                if changed||b<lo||a>hi{continue;}
-                let block=key_block(table,append,id)?;
-                let columns=lanes.iter().map(|&i|block.column(i).expect("bound key lane")).collect::<Vec<_>>();
-                for row in 0..block.row_count(){
-                    let Some(first)=columns[0].get(row)else{continue;};
-                    if first<lo||first>hi{continue;}
-                    tuple.clear();tuple.push(first);
-                    for c in &columns[1..]{
-                        let Some(value)=c.get(row)else{break;};
-                        tuple.push(value);
-                    }
-                    if tuple.len()==lanes.len()&&seen.contains(tuple.as_slice()){
-                        return Err(error("UNIQUE or PRIMARY KEY constraint violation"));
-                    }
                 }
             }
         }
@@ -1206,6 +1208,20 @@ mod check_certificate_tests{
 #[cfg(test)]
 mod algebraic_key_tests{
     use super::*;
+    #[test]
+    fn adaptive_key_coordinate_avoids_constant_prefix_overlap(){
+        let first_axis=vec![(0,0,0,false,true,16),(0,0,1,true,true,16)];
+        let last_axis=vec![(0,15,0,false,true,16),(16,31,1,true,true,16)];
+        assert_eq!(key_groups(&first_axis).0,32);
+        assert_eq!(key_groups(&last_axis).0,0);
+        let block=|base|PredicateBlock::from_columns(16,vec![
+            Column::constant(Some(0),16),Column::affine(base,1,16).unwrap()],cache_limit()).unwrap();
+        let table=Table::new(2,vec![block(0)]).unwrap();
+        let keys=vec![KeyConstraint{columns:vec![0,1],primary:true}];
+        let types=[LogicalType::BigInt;2];let dirty=BTreeSet::from([1usize]);
+        validate_keys(&table,&[block(16)],&types,&keys,Some(&dirty)).unwrap();
+        assert!(validate_keys(&table,&[block(8)],&types,&keys,Some(&dirty)).is_err());
+    }
     #[test]
     fn affine_and_quadratic_key_certificates_and_overlaps(){
         let affine=Column::affine(0,1,16).unwrap();
