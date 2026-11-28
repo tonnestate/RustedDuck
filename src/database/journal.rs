@@ -71,8 +71,8 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
 }
 fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
     use std::fmt::Write;
-    let Statement::Create(name,columns,checks)=stmt else{return Err(error("expected materialized CREATE"));};
-    if !checks.is_empty(){return Err(error("CTAS must not copy CHECK constraints"));}
+    let Statement::Create(name,columns,checks,keys)=stmt else{return Err(error("expected materialized CREATE"));};
+    if !checks.is_empty()||!keys.is_empty(){return Err(error("CTAS must not copy constraints"));}
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
         write!(&mut out,"CREATE TABLE {name} (")?;
@@ -455,6 +455,23 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+    #[test]
+    fn keys_survive_recovery_checkpoint_and_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR UNIQUE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'x'),(2,NULL),(3,NULL)").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (4,'x')").is_err());
+        assert!(db.execute("UPDATE t SET id=1 WHERE id=2").is_err());
+        db.execute("INSERT INTO t VALUES (4,'y')").unwrap();
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (4,'z')").is_err());
+        assert!(db.execute("INSERT INTO t VALUES (5,'y')").is_err());
+        assert_eq!(count(&mut db),4);
     }
     #[test]
     fn check_constraints_survive_wal_checkpoint_compaction(){
