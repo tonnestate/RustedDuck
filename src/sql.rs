@@ -79,7 +79,7 @@ pub(crate) struct Select {
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType)>),Insert(String,Vec<Vec<Option<Input>>>),Drop(String),Select(Select),
+    Create(String,Vec<(String,LogicalType)>),Insert(String,Option<Vec<String>>,Vec<Vec<Option<Input>>>),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),
     Begin,Commit,Rollback,
@@ -170,6 +170,13 @@ impl Parser {
             return Ok(Some(Input::Text(s)));
         }
         Ok(self.literal()?.map(Input::Number))
+    }
+    // All currently admitted CREATE TABLE columns are nullable and
+    // have no declared default. DEFAULT therefore denotes SQL NULL.
+    // Keep this separate from input(): UPDATE default expressions are
+    // not admitted by this parser change.
+    fn insert_input(&mut self)->Result<Option<Input>,String>{
+        if self.eat("default"){Ok(None)}else{self.input()}
     }
     fn text_literal(&mut self)->Result<String,String>{
         match self.next(){Some(Token::Text(s))=>Ok(s),_=>Err("expected string literal".into())}
@@ -545,14 +552,24 @@ impl Parser {
                 if !self.take(Token::Comma){break;}
             }self.expect(Token::R)?;Ok(Statement::Create(name,columns))
         }else if self.eat("insert"){
-            self.word("into")?;let name=self.ident()?;self.word("values")?;
+            self.word("into")?;let name=self.ident()?;
+            if self.eat("by"){self.word("position")?;}
+            let columns=if self.take(Token::L){
+                let mut columns=vec![self.ident()?];
+                while self.take(Token::Comma){
+                    if columns.len()>=256{return Err("INSERT target column limit".into());}
+                    columns.push(self.ident()?);
+                }
+                self.expect(Token::R)?;Some(columns)
+            }else{None};
+            self.word("values")?;
             let mut rows=Vec::new();
             loop{
-                self.expect(Token::L)?;let mut row=vec![self.input()?];
-                while self.take(Token::Comma){row.push(self.input()?);}
+                self.expect(Token::L)?;let mut row=vec![self.insert_input()?];
+                while self.take(Token::Comma){row.push(self.insert_input()?);}
                 self.expect(Token::R)?;rows.push(row);
                 if !self.take(Token::Comma){break;}
-            }Ok(Statement::Insert(name,rows))
+            }Ok(Statement::Insert(name,columns,rows))
         }else if self.eat("update"){
             let name=self.ident()?;self.word("set")?;
             let mut assignments=Vec::new();
@@ -622,5 +639,43 @@ mod literal_predicate_tests{
         db.execute("DELETE FROM t WHERE x NOT BETWEEN 'b' AND 'c'").unwrap();
         count(&mut db,"SELECT COUNT(*) FROM t",4);
         count(&mut db,"SELECT COUNT(*) FROM t WHERE x IS NULL",1);
+    }
+}
+
+
+#[cfg(test)]
+mod insert_target_tests{
+    use crate::database::{Database,Limits,ResultSet,Value};
+    #[test]
+    fn named_insert_reorders_and_fills_native_null_lanes(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE t (id BIGINT, name VARCHAR, wide HUGEINT, flag BOOLEAN)").unwrap();
+        assert!(matches!(db.execute("INSERT INTO t (name,id) VALUES ('alpha',1),('beta',2)").unwrap(),ResultSet::Affected(2)));
+        db.execute("INSERT INTO t BY POSITION (wide,id,flag) VALUES (170141183460469231731687303715884105727,3,TRUE)").unwrap();
+        db.execute("INSERT INTO t (id,name,wide,flag) VALUES (4,DEFAULT,DEFAULT,DEFAULT)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name,wide,flag FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![
+            vec![Value::Integer(1),Value::Text("alpha".into()),Value::Null,Value::Null],
+            vec![Value::Integer(2),Value::Text("beta".into()),Value::Null,Value::Null],
+            vec![Value::Integer(3),Value::Null,Value::Integer(i128::MAX),Value::Boolean(true)],
+            vec![Value::Integer(4),Value::Null,Value::Null,Value::Null],
+        ]);
+    }
+
+    #[test]
+    fn invalid_insert_targets_do_not_publish_any_rows(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE t (id TINYINT, name VARCHAR)").unwrap();
+        db.execute("INSERT INTO t BY POSITION VALUES (1,'old')").unwrap();
+        for q in [
+            "INSERT INTO t (id,id) VALUES (2,3)",
+            "INSERT INTO t (missing) VALUES (1)",
+            "INSERT INTO t (id) VALUES (2,3)",
+            "INSERT INTO t (id,name) VALUES (2,'new'),(128,'overflow')",
+            "INSERT INTO t () VALUES (1)",
+            "INSERT INTO t BY NAME VALUES (2,'new')",
+        ]{assert!(db.execute(q).is_err(),"{q}");}
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name FROM t").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("old".into())]]);
     }
 }
