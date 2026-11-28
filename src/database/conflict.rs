@@ -194,7 +194,7 @@ fn validate_block(block:&mut PredicateBlock,required:&[usize],checks:&[crate::pr
 /// Deduplicate its non-NULL input keys before resolving actions (first
 /// input wins). No source row can update the same old row twice.
 pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut dictionary:Dictionary,
-    action:ConflictAction,max_rows:usize)->Result<ResultSet,DatabaseError>
+    action:ConflictAction,max_rows:usize,mut output:super::returning::Output)->Result<ResultSet,DatabaseError>
 {
     let [lanes]=arbiters else{return Err(error("UPSERT requires one conflict target"));};
     let width=entry.table.column_count();
@@ -202,7 +202,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
         return Err(error("UPSERT candidate cell limit"));
     }
     let plan=bind_assignments(entry,&mut dictionary,&action)?;
-    if rows.is_empty(){return Ok(ResultSet::Affected(0));}
+    if rows.is_empty(){return Ok(output.finish(0));}
     let mut work=MAX_WORK;
     charge(&mut work,rows.len().saturating_mul(lanes.len()))?;
     let candidates=rows.iter().filter_map(|row|tuple(row,lanes)).collect::<BTreeSet<_>>();
@@ -224,6 +224,10 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
     let count=entry.rows.checked_add(inserts.len()).ok_or(QueryError::Overflow)?;
     if count>max_rows{return Err(error("table row limit"));}
     let affected=inserts.len()+patches.values().map(BTreeMap::len).sum::<usize>();
+    if output.active(){
+        output.reserve_rows(affected)?;
+        for row in &inserts{output.push(&dictionary,|i|row[i])?;}
+    }
     let checks=super::compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;
     let required=super::required_lanes(&entry.types,&entry.not_null);
     let mut appended=Vec::new();
@@ -235,7 +239,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
         let dirty=(start..start+appended.len()).collect::<BTreeSet<_>>();
         super::validate_keys(&entry.table,&appended,&entry.types,&entry.keys,Some(&dirty))?;
         entry.table.blocks.extend(appended);entry.rows=count;entry.dictionary=dictionary;
-        return Ok(ResultSet::Affected(affected));
+        return Ok(output.finish(affected));
     }
 
     // Only touched columns of touched blocks get new codecs. Unchanged
@@ -260,6 +264,11 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
         }
         let mut b=PredicateBlock::from_columns(old.row_count(),columns,cache_limit()).map_err(QueryError::from)?;
         validate_block(&mut b,&required,&checks)?;
+        if output.active(){
+            for &row in patch.keys(){
+                output.push(&dictionary,|i|b.column(i).expect("bound column").get(row))?;
+            }
+        }
         replacements.insert(id,b);
     }
 
@@ -300,5 +309,5 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
     if table.logical_rows()!=count{return Err(error("UPSERT row count mismatch"));}
     super::validate_keys(&table,&[],&entry.types,&entry.keys,Some(&dirty))?;
     entry.table=table;entry.rows=count;entry.dictionary=dictionary;
-    Ok(ResultSet::Affected(affected))
+    Ok(output.finish(affected))
 }
