@@ -532,7 +532,7 @@ fn graph_ranges(inputs:&[GraphInput<'_>],ops:&[Vec<LocalOp>])->Result<Vec<Profil
                 weighted(dst,op.kind,value,1)?;
             }
         }
-        Ok(Profile{n:0,groups:Vec::new(),stats,moments:Vec::new()})
+        Ok(Profile{n:0,groups:Vec::new(),stats,moments:Vec::new(),means:Vec::new()})
     }).collect()
 }
 fn graph_aggregate(plans:&[MultiOp],values:&mut [Value],inputs:&[GraphInput<'_>],
