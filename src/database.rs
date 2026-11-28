@@ -1127,8 +1127,11 @@ impl Database{
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
         let average=s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_)));
-        if (floating||average||numeric_expr::items_require(&s.items))&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
-            return Err(error("FLOAT/DOUBLE/DECIMAL joins and DISTINCT aggregates not yet supported"));
+        let numeric_join=s.relations.len()==2&&average&&s.items.iter().all(|i|
+            matches!(i,Item::Column(_)|Item::Aggregate(Agg::Avg,Some(_))|Item::Aggregate(Agg::Count,_)));
+        if (floating||average||numeric_expr::items_require(&s.items))&&
+            (s.distinct_args.iter().any(|&v|v)||(s.relations.len()!=1&&!numeric_join)){
+            return Err(error("numeric joins currently admit two-input named-column AVG/COUNT and grouping only"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
@@ -1169,6 +1172,7 @@ impl Database{
                     }
                     (r.relation,wide::comparison(&domains[r.relation],r.column,*op,*value))}
                 Condition::Truth(n)=>{let r=bind(n)?;
+                    if domains[r.relation][r.column].is_decimal(){return Err(error("DECIMAL truth conversion not supported"));}
                     if domains[r.relation][r.column]==LogicalType::Varchar{return Err(error("VARCHAR cannot be used as BOOLEAN"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0))))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
@@ -1220,6 +1224,9 @@ impl Database{
             let mut text_keys=BTreeSet::new();let mut cross_text=false;
             for (a,b) in equalities{
                 let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
+                if ta.is_float()||tb.is_float()||ta.is_decimal()||tb.is_decimal(){
+                    if ta!=tb{return Err(error("numeric join keys require identical logical types and scales"));}
+                }
                 if ta==LogicalType::Varchar||tb==LogicalType::Varchar{
                     if ta!=tb{return Err(error("mixed text/numeric join requires an explicit common logical type"));}
                     cross_text|=s.relations[a.relation].table!=s.relations[b.relation].table;
