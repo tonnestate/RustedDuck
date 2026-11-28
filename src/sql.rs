@@ -2229,3 +2229,43 @@ mod compressed_numeric_sql_tests{
         assert_eq!(rows(db.execute("SELECT COUNT(TRY_CAST(x AS DECIMAL(2,0))) FROM t").unwrap()),vec![vec![Value::Count(1)]]);
     }
 }
+
+
+#[cfg(test)]
+mod average_sql_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows}
+    #[test]
+    fn masked_affine_integer_and_decimal_averages(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (i BIGINT,g BIGINT,x DECIMAL(6,2))").unwrap();
+        let data=(0..100).map(|i|format!("({i},7,0.{i:02})")).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO t VALUES {data}")).unwrap();
+        assert_eq!(rows(db.execute("SELECT AVG(i+1),AVG(x*x),COUNT(x*x),SUM(i) FROM t WHERE i BETWEEN 10 AND 19").unwrap()),
+            vec![vec![Value::float(15.5),Value::float(0.02185),Value::Count(10),Value::Integer(145)]]);
+        assert_eq!(rows(db.execute("SELECT g,AVG(x) FROM t WHERE i BETWEEN 10 AND 19 GROUP BY g").unwrap()),
+            vec![vec![Value::Integer(7),Value::float(0.145)]]);
+        assert_eq!(rows(db.execute("SELECT AVG(x) FROM t WHERE i>100").unwrap()),vec![vec![Value::Null]]);
+        db.execute("CREATE TABLE a AS SELECT AVG(x) AS v FROM t").unwrap();
+        assert_eq!(db.column_types("a"),Some([LogicalType::Double].as_slice()));
+    }
+    #[test]
+    fn wide_and_floating_averages_with_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (k BIGINT,u UHUGEINT,f DOUBLE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,340282366920938463463374607431768211455,1.5),(1,340282366920938463463374607431768211455,2.5),(2,NULL,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT k,AVG(u),AVG(f) FROM t GROUP BY k ORDER BY k").unwrap()),
+            vec![vec![Value::Integer(1),Value::float(u128::MAX as f64),Value::float(2.0)],vec![Value::Integer(2),Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT AVG(DISTINCT f) FROM t").is_err());
+    }
+    #[test]
+    fn recursive_average_all_uses_raw_candidates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,n BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1,3,6),(1,2,2),(2,0,NULL)").unwrap();
+        let q="CREATE TABLE result AS WITH RECURSIVE q USING KEY(k,AVG(v)) AS (SELECT * FROM seed UNION ALL SELECT k,n-1 AS n,v-1 AS v FROM q WHERE n>1) SELECT k,v FROM q";
+        db.execute(q).unwrap();
+        assert_eq!(db.column_types("result"),Some([LogicalType::BigInt,LogicalType::Double].as_slice()));
+        assert_eq!(rows(db.execute("SELECT * FROM result ORDER BY k").unwrap()),vec![vec![Value::Integer(1),Value::float(3.6)],vec![Value::Integer(2),Value::Null]]);
+    }
+}
