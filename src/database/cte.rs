@@ -24,22 +24,44 @@ type Row=Vec<Value>;
 struct Keyed{
     columns:Vec<usize>,
     index:HashMap<Row,usize>,
-    // MIN/MAX are closed over the anchor's logical type. No
-    // widened result domain or hidden aggregate state is necessary.
+    // Each admitted aggregate's finalized value is also a sufficient
+    // accumulator. SUM and COUNT have separate result domains.
     payload:Vec<(usize,Agg)>,
 }
-// Merge one candidate into the accumulated payload. Unspecified
-// payloads are LAST (including NULL), MIN/MAX ignore NULL. Comparison
-// is in the logical domain, not in dictionary or wide physical lanes.
-fn merge_payload(prior:&Row,mut candidate:Row,aggregates:&[(usize,Agg)])->Row{
+// Prior is a finalized accumulator, never an input candidate.
+// In particular COUNT must not count its own previous count as a row.
+fn merge_payload(prior:Option<&Row>,mut candidate:Row,aggregates:&[(usize,Agg)])->Result<Row,DatabaseError>{
     for &(i,kind) in aggregates{
-        let old=&prior[i];let new=&candidate[i];
-        if *old!=Value::Null&&( *new==Value::Null ||
-            super::compare_values(old,new,kind==Agg::Max,false)==Ordering::Less){
-            candidate[i]=old.clone();
-        }
+        let old=prior.map(|p|&p[i]).unwrap_or(&Value::Null);
+        let new=&candidate[i];
+        let value=match kind{
+            Agg::Min|Agg::Max=>{
+                if *old!=Value::Null&&(*new==Value::Null||
+                    super::compare_values(old,new,kind==Agg::Max,false)==Ordering::Less){
+                    old.clone()
+                }else{new.clone()}
+            }
+            Agg::Count=>{
+                let n=match old{Value::Null=>0,Value::Integer(n)=>*n,_=>return Err(QueryError::InvalidBindings.into())};
+                let n=n.checked_add(if *new==Value::Null{0}else{1}).ok_or(QueryError::Overflow)?;
+                if n>i64::MAX as i128{return Err(QueryError::Overflow.into());}
+                Value::Integer(n)
+            }
+            Agg::Sum=>{
+                if *new==Value::Null{old.clone()}else{
+                    let n=match new{
+                        Value::Integer(n)=>*n,
+                        Value::Boolean(b)=>i128::from(u8::from(*b)),
+                        _=>return Err(QueryError::InvalidBindings.into()),
+                    };
+                    let prior=match old{Value::Null=>0,Value::Integer(n)=>*n,_=>return Err(QueryError::InvalidBindings.into())};
+                    Value::Integer(prior.checked_add(n).ok_or(QueryError::Overflow)?)
+                }
+            }
+        };
+        candidate[i]=value;
     }
-    candidate
+    Ok(candidate)
 }
 impl Keyed{
     fn key(&self,row:&Row)->Row{self.columns.iter().map(|&i|row[i].clone()).collect()}
@@ -61,7 +83,7 @@ impl RecursionState{
             all,max_rows:max_rows.min(MAX_CTE_CELLS/width.max(1)),width,work:0}
     }
     fn admit(&mut self,rows:Vec<Row>,types:&[LogicalType])->Result<Vec<Row>,DatabaseError>{
-        self.work=self.work.checked_add(rows.len().checked_mul(self.width).ok_or_else(||error("recursive work overflow"))?)
+        self.work=self.work.checked_add(rows.len().checked_mul(self.width.max(wide::width(types))).ok_or_else(||error("recursive work overflow"))?)
             .ok_or_else(||error("recursive work overflow"))?;
         if self.work>MAX_RECURSIVE_CANDIDATE_CELLS{return Err(error("recursive candidate cell limit"));}
         self.dirty.clear();
@@ -77,14 +99,13 @@ impl RecursionState{
                 if self.all{delta.push(row.clone());}
                 let key=keyed.key(&row);
                 if let Some(&slot)=slots.get(&key){
-                    let merged=merge_payload(&final_rows[slot].1,row,&keyed.payload);
+                    let merged=merge_payload(Some(&final_rows[slot].1),row,&keyed.payload)?;
                     final_rows[slot].1=merged;
                 }else{
                     // Fold the previous epoch state exactly once,
                     // then every candidate including duplicates.
-                    let row=if let Some(&slot)=keyed.index.get(&key){
-                        merge_payload(&self.rows[slot],row,&keyed.payload)
-                    }else{row};
+                    let prior=keyed.index.get(&key).map(|&slot|&self.rows[slot]);
+                    let row=merge_payload(prior,row,&keyed.payload)?;
                     slots.insert(key.clone(),final_rows.len());final_rows.push((key,row));
                 }
             }
@@ -308,19 +329,35 @@ impl Database{
             }
             Ok::<_,DatabaseError>(indices)
         }).transpose()?;
-        let width=wide::width(&types);
-        let mut state=RecursionState::new(key,op.all,self.limits.max_table_rows,width);
-        if !payload.is_empty(){
-            let keyed=state.keyed.as_mut().ok_or_else(||error("recursive aggregate requires USING KEY"))?;
-            let mut bound=BTreeSet::new();
-            for (name,kind) in payload{
-                let i=names.iter().position(|n|n==&name).ok_or_else(||error("unknown recursive payload column"))?;
-                if keyed.columns.contains(&i)||!bound.insert(i){
-                    return Err(error("recursive aggregate cannot target a key or duplicate payload"));
-                }
-                keyed.payload.push((i,kind));
+        // Candidate columns have the anchor input domains; finalized
+        // state columns have aggregate result domains. UNION ALL reads
+        // raw candidates, UNION reads finalized changed state rows.
+        let mut result_types=types.clone();
+        let mut aggregates=Vec::new();
+        let mut bound=BTreeSet::new();
+        for (name,kind) in payload{
+            let i=names.iter().position(|n|n==&name).ok_or_else(||error("unknown recursive payload column"))?;
+            let keys=key.as_ref().ok_or_else(||error("recursive aggregate requires USING KEY"))?;
+            if keys.contains(&i)||!bound.insert(i){
+                return Err(error("recursive aggregate cannot target a key or duplicate payload"));
             }
+            result_types[i]=match kind{
+                Agg::Count=>LogicalType::BigInt,
+                Agg::Sum=>{
+                    if matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt){
+                        return Err(error("recursive SUM requires a supported signed/unsigned <=64-bit integer, HUGEINT or BOOLEAN"));
+                    }
+                    LogicalType::HugeInt
+                }
+                _=>types[i],
+            };
+            aggregates.push((i,kind));
         }
+        let width=wide::width(&result_types);
+        if width>256{return Err(error("recursive aggregate result width limit"));}
+        let frontier_types=if op.all{&types}else{&result_types};
+        let mut state=RecursionState::new(key,op.all,self.limits.max_table_rows,width);
+        if let Some(keyed)=state.keyed.as_mut(){keyed.payload=aggregates;}
         let mut delta=state.admit(rows,&types)?;
         let backup=self.catalog.remove(&name);
         let recurring_backup=self.catalog.remove(&recurring);
@@ -328,14 +365,14 @@ impl Database{
         let result=(||{
             for round in 0..=MAX_ROUNDS{
                 let empty=delta.is_empty();
-                let frontier=self.build_cte(names.clone(),types.clone(),std::mem::take(&mut delta))?;
+                let frontier=self.build_cte(names.clone(),frontier_types.to_vec(),std::mem::take(&mut delta))?;
                 self.catalog.insert(name.clone(),frontier);
                 // Allocate the recurring relation once. Each next
                 // epoch patches only the slots admitted after the
                 // preceding SELECT; the SELECT sees a complete snapshot.
                 if use_recurring!=0{
                     if round==0{
-                        let snapshot=self.build_cte(names.clone(),types.clone(),Vec::new())?;
+                        let snapshot=self.build_cte(names.clone(),result_types.clone(),Vec::new())?;
                         self.catalog.insert(recurring.clone(),snapshot);
                     }
                     let snapshot=self.catalog.get_mut(&recurring).ok_or_else(||error("missing recurring state"))?;
@@ -358,7 +395,7 @@ impl Database{
                 // the final state; transfer it without another recode.
                 self.catalog.remove(&recurring).ok_or_else(||error("missing final recurring state"))
             }else{
-                self.build_cte(names,types.clone(),state.rows)
+                self.build_cte(names,result_types.clone(),state.rows)
             }
         })();
         self.catalog.remove(&name);self.catalog.remove(&recurring);
@@ -372,6 +409,31 @@ impl Database{
 mod keyed_state_tests{
     use super::*;
     fn row(k:i128,v:i128)->Row{vec![Value::Integer(k),Value::Integer(v)]}
+    #[test]
+    fn sum_count_use_prior_accumulators_not_previous_candidate(){
+        let types=[LogicalType::BigInt,LogicalType::BigInt,LogicalType::Varchar];
+        let r=|n,t|vec![Value::Integer(1),n,t];
+        let mut s=RecursionState::new(Some(vec![0]),false,10,4);
+        s.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum),(2,Agg::Count)];
+        let input=vec![r(Value::Null,Value::Null),r(Value::Integer(4),Value::Text("x".into())),r(Value::Integer(4),Value::Text("x".into()))];
+        assert_eq!(s.admit(input,&types).unwrap(),vec![r(Value::Integer(8),Value::Integer(2))]);
+        assert_eq!(s.admit(vec![r(Value::Integer(-8),Value::Null)],&types).unwrap(),vec![r(Value::Integer(0),Value::Integer(2))]);
+        assert!(s.admit(vec![r(Value::Null,Value::Null)],&types).unwrap().is_empty());
+        assert!(s.dirty.is_empty());
+        let mut s=RecursionState::new(Some(vec![0]),true,10,4);
+        s.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum),(2,Agg::Count)];
+        let raw=r(Value::Null,Value::Null);
+        assert_eq!(s.admit(vec![raw.clone()],&types).unwrap(),vec![raw]);
+        assert_eq!(s.rows,vec![r(Value::Null,Value::Integer(0))]);
+    }
+    #[test]
+    fn sum_overflow_is_rejected(){
+        let types=[LogicalType::BigInt,LogicalType::HugeInt];
+        let mut s=RecursionState::new(Some(vec![0]),true,10,3);
+        s.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum)];
+        s.admit(vec![row(1,i128::MAX)],&types).unwrap();
+        assert!(s.admit(vec![row(1,1)],&types).is_err());
+    }
     #[test]
     fn aggregate_payloads_fold_prior_and_all_candidates(){
         let types=[LogicalType::BigInt;4];
