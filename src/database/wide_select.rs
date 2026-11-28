@@ -145,8 +145,11 @@ impl Database{
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",e.label())));
                     output.push(Output::Agg(operations.len()));
-                    operations.push(Operation{kind:*a,column:None,expression:Some(expressions.len())});
-                    expressions.push(bound);
+                    // Repeated SUM/COUNT/MIN/MAX arguments share one
+                    // bound expression and one evaluation per row.
+                    let slot=if let Some(i)=expressions.iter().position(|v|v==&bound){i}
+                        else{let i=expressions.len();expressions.push(bound);i};
+                    operations.push(Operation{kind:*a,column:None,expression:Some(slot)});
                 }
             }
         }
@@ -210,6 +213,7 @@ impl Database{
                 if cap==0{return Err(QueryError::GroupLimit.into());}
                 groups.insert(Vec::new(),(Vec::new(),operations.iter().copied().map(initial).collect()));
             }
+            let mut observed=Vec::with_capacity(expressions.len());
             table.visit_indexed(program.as_ref(),|_,block,selection|{
                 for row in selection.rows(){
                     let key=lanes.iter().map(|&c|block.column(c).expect("bound lane").get(row)).collect::<Vec<_>>();
@@ -218,8 +222,10 @@ impl Database{
                         groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(initial).collect()));
                     }
                     let (_,state)=groups.get_mut(&key).expect("group");
+                    observed.clear();
+                    for e in &expressions{observed.push(e.eval(block,types,&dictionary,row)?);}
                     for (dst,op) in state.iter_mut().zip(operations.iter().copied()){
-                        let value=if let Some(e)=op.expression{expressions[e].eval(block,types,&dictionary,row)?}
+                        let value=if let Some(e)=op.expression{observed[e].clone()}
                             else{op.column.map_or(Value::Integer(1),|c|read_value(block,types,&dictionary,c,row))};
                         accumulate(dst,op,value)?;
                     }
