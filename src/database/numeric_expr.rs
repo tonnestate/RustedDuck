@@ -111,9 +111,20 @@ pub(super) fn bind(e:&Scalar,types:&[LogicalType],column:&impl Fn(&Name)->Result
                 let ty=LogicalType::Decimal(decimal_type(w,s)?);
                 Bound{ty,expr:Expr::Binary(*op,Box::new(a),Box::new(b))}
             }else{
-                // Preserve the established integer DAG rather than
-                // introduce a competing integer coercion policy.
-                return Err(error("integer-only arithmetic in numeric expression path requires explicit DECIMAL or FLOAT CAST"));
+                // Reuse the narrow scalar binder's literal adoption and
+                // common integer domain. No implicit mixed signed/wide type.
+                if let Expr::Literal(Value::Integer(n))=&a.expr{
+                    if b.ty!=LogicalType::Boolean&&b.ty.accepts_literal(Some(*n)){
+                        a=literal(Value::Integer(*n),b.ty);
+                    }
+                }
+                if let Expr::Literal(Value::Integer(n))=&b.expr{
+                    if a.ty!=LogicalType::Boolean&&a.ty.accepts_literal(Some(*n)){
+                        b=literal(Value::Integer(*n),a.ty);
+                    }
+                }
+                let ty=a.ty.common(b.ty).ok_or_else(||error("unsupported integer arithmetic domain; use CAST"))?;
+                Bound{ty,expr:Expr::Binary(*op,Box::new(cast(a,ty,false)),Box::new(cast(b,ty,false)))}
             }
         }
         _=>return Err(error("Boolean expressions in numeric projection not yet supported")),
@@ -261,6 +272,12 @@ impl Bound{
                 if let LogicalType::Decimal(ty)=self.ty{
                     let (Value::Decimal(a),Value::Decimal(b))=(a,b)else{return Err(QueryError::InvalidBindings);};
                     Value::Decimal(a.arithmetic(b,*op,ty).map_err(|_|QueryError::Overflow)?)
+                }else if is_integer(self.ty){
+                    let (Value::Integer(a),Value::Integer(b))=(a,b)else{return Err(QueryError::InvalidBindings);};
+                    let n=match op{Arithmetic::Add=>a.checked_add(b),Arithmetic::Subtract=>a.checked_sub(b),Arithmetic::Multiply=>a.checked_mul(b)}.ok_or(QueryError::Overflow)?;
+                    let (lo,hi)=self.ty.logical_bounds().ok_or(QueryError::InvalidBindings)?;
+                    if n<lo||n>hi{return Err(QueryError::Overflow);}
+                    Value::Integer(n)
                 }else{
                     let a=a.as_float().ok_or(QueryError::InvalidBindings)?;
                     let b=b.as_float().ok_or(QueryError::InvalidBindings)?;
