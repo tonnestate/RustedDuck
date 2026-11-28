@@ -20,6 +20,7 @@ pub enum QueryError {
     NullableRetainedKey(Var),
     GroupLimit,
     JoinBuildLimit,
+    InputFactorLimit,
     JoinOutputLimit,
     Overflow,
     Predicate(PredicateError),

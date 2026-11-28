@@ -10,6 +10,7 @@ pub mod expression;
 mod simd;
 pub mod query;
 pub mod join;
+pub mod optimizer;
 mod reduce;
 mod quotient;
 mod substitution;
