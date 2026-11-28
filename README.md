@@ -172,7 +172,7 @@ The repository contains an initial implementation, not just a proposal.
 | Native vectors | Flat, constant, checked all-valid affine and validated u16 dictionary encodings |
 | Filter execution | Exact three-valued predicates, immutable-block cache, zone metadata, shared-expression DAG and wordwise evaluation |
 | Query execution | Borrowed block push scans, prepared scan/aggregate plans, checked integer COUNT/SUM/MIN/MAX |
-| Compressed computation | Dictionary comparisons, affine filter boundaries, shared selection moments and affine aggregates |
+| Compressed computation | Dictionary comparisons, affine filter boundaries, shared selection moments, affine aggregates and representation-preserving selections |
 | Hardware specialization | Monomorphized Rust kernels, const-generic aggregation, optional runtime AVX2 and little-endian AArch64 NEON comparison paths |
 | Relational bridge | Restricted exact inner-equijoin bag counts and grouped counts via the factor planner |
 

@@ -2,7 +2,7 @@
 //! only; no SQL parser, transactions, JIT or persistence is implied.
 //! The fast scan path never constructs sparse factors. Mathematical joins
 //! lower only observable/linked coordinates into the existing factor engine.
-use crate::predicate::{Column, FilterProgram, Predicate, PredicateBlock, PredicateError, TruthMask};
+use crate::predicate::{CacheLimit, Column, FilterProgram, Predicate, PredicateBlock, PredicateError, TruthMask};
 use crate::{evaluate_projected, Error, Factor, Key, Var};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -121,6 +121,17 @@ impl Table {
         self.visit_program(plan.filter.as_ref(), |block, selection| {
             sink(BatchView { block, projection: &plan.projection, selection })
         })
+    }
+
+    /// Execute a bound projection and filter as another in-memory table.
+    /// This is a pipeline handoff, not a row-by-row materialization.
+    pub fn project_prepared(&mut self, plan: &PreparedScan, limit: CacheLimit) -> Result<Self, QueryError> {
+        let mut blocks = Vec::new();
+        self.scan_prepared(plan, |batch| {
+            blocks.push(batch.to_block(limit)?);
+            Ok(())
+        })?;
+        Self::new(plan.projection.len(), blocks)
     }
 
     /// Fused scan/filter/aggregate. Each aggregation has a typed block loop;
@@ -503,6 +514,24 @@ impl<'a> BatchView<'a> {
         self.block.column(*self.projection.get(index)?)
     }
     pub fn selection(&self) -> Selection<'_> { self.selection }
+
+    /// Produce an independent logical block for downstream operators.
+    /// A single selected row map is built for all projected columns;
+    /// their immutable backing buffers remain shared where possible.
+    /// The new block has fresh snapshot-local predicate caches.
+    pub fn to_block(&self, limit: CacheLimit) -> Result<PredicateBlock, QueryError> {
+        let count = self.selection.selected_count();
+        let rows = self.selection.words.map(|_| self.selection.rows().collect::<Vec<_>>());
+        let mut columns = Vec::with_capacity(self.projection.len());
+        for &index in self.projection {
+            let column = self.block.column(index).expect("bound projection");
+            columns.push(match &rows {
+                Some(rows) => column.take(rows)?,
+                None => column.slice(0, self.selection.count)?,
+            });
+        }
+        Ok(PredicateBlock::from_columns(count, columns, limit)?)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

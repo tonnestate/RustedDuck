@@ -40,6 +40,7 @@ pub enum PredicateError {
     MissingColumn(usize),
     SchemaWidth,
     InvalidDictionaryCode,
+    InvalidRowIndex,
     SequenceOverflow,
 }
 
@@ -263,10 +264,10 @@ pub struct Column {
 }
 
 enum ColumnStorage {
-    Flat(Box<[i64]>),
+    Flat { values: Arc<[i64]>, offset: usize },
     Constant(i64),
     Affine { base: i64, step: i64 },
-    Dictionary { values: Box<[i64]>, codes: Box<[u16]> },
+    Dictionary { values: Arc<[i64]>, codes: Box<[u16]> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,7 +298,7 @@ impl Column {
         let range = values.iter().copied().fold(None, extend_range);
         let storage = match range {
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
-            _ => ColumnStorage::Flat(values.into_boxed_slice()),
+            _ => ColumnStorage::Flat { values: Arc::from(values), offset: 0 },
         };
         Self { storage, len, validity: None, range }
     }
@@ -317,7 +318,7 @@ impl Column {
         let storage = match range {
             None => ColumnStorage::Constant(0),
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
-            _ => ColumnStorage::Flat(values.into_boxed_slice()),
+            _ => ColumnStorage::Flat { values: Arc::from(values), offset: 0 },
         };
         Self { storage, len, validity: if has_null { Some(valid.into_boxed_slice()) } else { None }, range }
     }
@@ -373,14 +374,14 @@ impl Column {
         let storage = match range {
             None => ColumnStorage::Constant(0),
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
-            _ => ColumnStorage::Dictionary { values: values.into_boxed_slice(), codes: packed.into_boxed_slice() },
+            _ => ColumnStorage::Dictionary { values: Arc::from(values), codes: packed.into_boxed_slice() },
         };
         Ok(Self { storage, len, validity: if has_null { Some(valid.into_boxed_slice()) } else { None }, range })
     }
 
     pub fn encoding(&self) -> Encoding {
         match &self.storage {
-            ColumnStorage::Flat(_) => Encoding::Flat,
+            ColumnStorage::Flat { .. } => Encoding::Flat,
             ColumnStorage::Constant(_) => Encoding::Constant,
             ColumnStorage::Affine { .. } => Encoding::Affine,
             ColumnStorage::Dictionary { .. } => Encoding::Dictionary,
@@ -391,7 +392,10 @@ impl Column {
     pub fn is_empty(&self) -> bool { self.len == 0 }
     /// Borrow flat storage only. Compressed vectors are never expanded here.
     pub fn flat_values(&self) -> Option<&[i64]> {
-        match &self.storage { ColumnStorage::Flat(v) => Some(v), _ => None }
+        match &self.storage {
+            ColumnStorage::Flat { values, offset } => Some(&values[*offset..*offset + self.len]),
+            _ => None,
+        }
     }
     pub fn affine_parameters(&self) -> Option<(i64, i64)> {
         match &self.storage {
@@ -407,7 +411,7 @@ impl Column {
 
     fn raw_value(&self, row: usize) -> i64 {
         match &self.storage {
-            ColumnStorage::Flat(values) => values[row],
+            ColumnStorage::Flat { values, offset } => values[*offset + row],
             ColumnStorage::Constant(value) => *value,
             ColumnStorage::Affine { base, step } => {
                 // Constructor proves endpoint and intermediate bounds.
@@ -422,6 +426,94 @@ impl Column {
             if valid[row / 64] & (1u64 << (row % 64)) == 0 { return None; }
         }
         Some(self.raw_value(row))
+    }
+
+    /// Gather logical rows, preserving order, repetitions, and NULLs.
+    /// Existing flat and dictionary buffers are shared, never mutated.
+    /// Dictionary-of-dictionary selections compose their codes directly.
+    /// For an arithmetic index sequence, an affine input stays affine.
+    pub fn take(&self, rows: &[usize]) -> Result<Self, PredicateError> {
+        if rows.iter().any(|&row| row >= self.len) {
+            return Err(PredicateError::InvalidRowIndex);
+        }
+        let len = rows.len();
+        if len == 0 { return Ok(Self::constant(None, 0)); }
+
+        // Compose affine maps when the selected index sequence is affine.
+        // i128 handles subtraction of signed endpoints without i64 overflow.
+        if let Some((_, step)) = self.affine_parameters() {
+            let first = self.raw_value(rows[0]);
+            if len == 1 { return Ok(Self::constant(Some(first), 1)); }
+            let stride = rows[1] as i128 - rows[0] as i128;
+            if rows.windows(2).all(|pair| pair[1] as i128 - pair[0] as i128 == stride) {
+                if let Some(delta) = (step as i128).checked_mul(stride).and_then(|d| i64::try_from(d).ok()) {
+                    if let Ok(result) = Self::affine(first, delta, len) { return Ok(result); }
+                }
+            }
+        }
+
+        // Rebase validity and derive exact extrema of the selected rows.
+        // Metadata is recomputed for the new row universe; old predicate
+        // cache entries are never transferred to the new block.
+        let mut valid = vec![0u64; word_count(len)];
+        let mut has_null = false;
+        let mut range = None;
+        for (i, &row) in rows.iter().enumerate() {
+            if let Some(v) = self.get(row) {
+                valid[i / 64] |= 1u64 << (i % 64);
+                range = extend_range(range, v);
+            } else { has_null = true; }
+        }
+        let validity = if has_null { Some(valid.into_boxed_slice()) } else { None };
+        let storage = match range {
+            None => ColumnStorage::Constant(0),
+            Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
+            _ => match &self.storage {
+                ColumnStorage::Flat { values, offset } => {
+                    let contiguous = rows.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]));
+                    if contiguous {
+                        ColumnStorage::Flat { values: Arc::clone(values), offset: *offset + rows[0] }
+                    } else if rows.iter().all(|&row| u16::try_from(*offset + row).is_ok()) {
+                        ColumnStorage::Dictionary {
+                            values: Arc::clone(values),
+                            codes: rows.iter().map(|&row| (*offset + row) as u16).collect::<Vec<_>>().into_boxed_slice(),
+                        }
+                    } else {
+                        // This dictionary layout has u16 codes. An index
+                        // outside that range must not be truncated.
+                        ColumnStorage::Flat {
+                            values: Arc::from(rows.iter().map(|&row| self.get(row).unwrap_or(0)).collect::<Vec<_>>()),
+                            offset: 0,
+                        }
+                    }
+                }
+                ColumnStorage::Dictionary { values, codes } => ColumnStorage::Dictionary {
+                    values: Arc::clone(values),
+                    codes: rows.iter().map(|&row| codes[row]).collect::<Vec<_>>().into_boxed_slice(),
+                },
+                ColumnStorage::Affine { .. } => ColumnStorage::Flat {
+                    values: Arc::from(rows.iter().map(|&row| self.raw_value(row)).collect::<Vec<_>>()),
+                    offset: 0,
+                },
+                ColumnStorage::Constant(_) => unreachable!("constant range already handled"),
+            },
+        };
+        Ok(Self { storage, len, validity, range })
+    }
+
+    /// Take a half-open logical interval. The result shares flat backing
+    /// storage and preserves admissible affine and constant encodings.
+    pub fn slice(&self, start: usize, end: usize) -> Result<Self, PredicateError> {
+        if start > end || end > self.len { return Err(PredicateError::InvalidRowIndex); }
+        if start == end { return Ok(Self::constant(None, 0)); }
+        if let Some((_, step)) = self.affine_parameters() {
+            return Self::affine(self.raw_value(start), step, end - start);
+        }
+        if let ColumnStorage::Constant(value) = &self.storage {
+            if self.validity.is_none() { return Ok(Self::constant(Some(*value), end - start)); }
+            if self.range.is_none() { return Ok(Self::constant(None, end - start)); }
+        }
+        self.take(&(start..end).collect::<Vec<_>>())
     }
 
     /// Find a boundary in the increasing logical order without decoding.
