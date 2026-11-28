@@ -36,7 +36,8 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
     let Statement::Insert(name,columns,rows,conflict)=stmt else{return Err(error("expected materialized INSERT"));};
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
-        write!(&mut out,"INSERT INTO {name}")?;
+        if matches!(conflict,sql::ConflictAction::Replace){write!(&mut out,"INSERT OR REPLACE INTO {name}")?;}
+        else{write!(&mut out,"INSERT INTO {name}")?;}
         if let Some(columns)=columns{
             out.write_char('(')?;
             for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
@@ -64,14 +65,42 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
             }
             out.write_char(')')?;
         }
-        if let sql::ConflictAction::Ignore(target)=conflict{
+        let target=match conflict{
+            sql::ConflictAction::Ignore(target)|sql::ConflictAction::Update(target,_)=>Some(target),
+            _=>None,
+        };
+        if let Some(target)=target{
             out.write_str(" ON CONFLICT")?;
             if let Some(columns)=target{
                 out.write_char('(')?;
                 for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
                 out.write_char(')')?;
             }
-            out.write_str(" DO NOTHING")?;
+            match conflict{
+                sql::ConflictAction::Ignore(_)=>out.write_str(" DO NOTHING")?,
+                sql::ConflictAction::Update(_,assignments)=>{
+                    out.write_str(" DO UPDATE SET ")?;
+                    for (i,(name,value)) in assignments.iter().enumerate(){
+                        if i>0{out.write_char(',')?;}
+                        write!(&mut out,"{name}=")?;
+                        match value{
+                            sql::UpsertValue::Excluded(name)=>write!(&mut out,"EXCLUDED.{name}")?,
+                            sql::UpsertValue::Default=>out.write_str("DEFAULT")?,
+                            sql::UpsertValue::Literal(None)=>out.write_str("NULL")?,
+                            sql::UpsertValue::Literal(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
+                            sql::UpsertValue::Literal(Some(sql::Input::Text(s)))=>{
+                                out.write_char('\'')?;
+                                for part in s.split_inclusive('\''){
+                                    out.write_str(part)?;
+                                    if part.ends_with('\''){out.write_char('\'')?;}
+                                }
+                                out.write_char('\'')?;
+                            }
+                        }
+                    }
+                }
+                _=>return Err(std::fmt::Error),
+            }
         }
         Ok(())
     })();
@@ -481,6 +510,25 @@ mod tests {
         assert!(db.execute("INSERT INTO t VALUES (4,'z')").is_err());
         assert!(db.execute("INSERT INTO t VALUES (5,'y')").is_err());
         assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn upsert_select_replays_against_persistent_blocks(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'old'),(2,'keep')").unwrap();
+        db.execute("CREATE TABLE source AS SELECT * FROM t LIMIT 0").unwrap();
+        db.execute("INSERT INTO source VALUES (1,'changed'),(3,'new')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("INSERT INTO t SELECT * FROM source ORDER BY id ON CONFLICT(id) DO UPDATE SET s='O''Brien'").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT OR REPLACE INTO t VALUES (1,'rolled')").unwrap();
+        db.execute("ROLLBACK").unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,s FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("O'Brien".into())],
+            vec![Value::Integer(2),Value::Text("keep".into())],vec![Value::Integer(3),Value::Text("new".into())]]);
+        db.checkpoint().unwrap();db.compact().unwrap();
     }
     #[test]
     fn conflict_ignore_materialized_select_replays_and_rolls_back(){
