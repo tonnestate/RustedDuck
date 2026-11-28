@@ -125,7 +125,9 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
         let required=super::super::required_lanes(&types,&not_null);
         if !required.is_empty()||!programs.is_empty(){
             for id in 0..table.block_count(){
-                let mut block=table.block_at(id)?;
+                let crate::query::BlockRef::Owned(mut block)=table.block_at(id)?else{
+                    return Err(invalid("expected owned decoded manifest block").into());
+                };
                 if required.iter().any(|&i|!block.column(i).is_some_and(super::super::all_valid)){
                     return Err(invalid("manifest NOT NULL violation").into());
                 }
