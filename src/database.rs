@@ -33,7 +33,12 @@ impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
-pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
+pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Float(i64),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
+impl Value{
+    /// Canonical floating equality/order key, never an integer value.
+    pub fn float(v:f64)->Self{Self::Float(crate::numeric::double_key(v))}
+    pub fn as_float(&self)->Option<f64>{match self{Self::Float(k)=>Some(crate::numeric::double_from_key(*k)),_=>None}}
+}
 impl From<Option<i64>> for Value{
     fn from(v:Option<i64>)->Self{v.map_or(Self::Null,|x|Self::Integer(x as i128))}
 }
@@ -66,6 +71,7 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
                 (Value::Integer(a),Value::Integer(b))=>a.cmp(b),
                 (Value::Count(a)|Value::Unsigned(a),Value::Count(b)|Value::Unsigned(b))=>a.cmp(b),
                 (Value::Boolean(a),Value::Boolean(b))=>a.cmp(b),
+                (Value::Float(a),Value::Float(b))=>a.cmp(b),
                 (Value::Text(a),Value::Text(b))=>a.cmp(b),
                 (Value::TextList(a),Value::TextList(b))=>{
                     let mut cmp=Ordering::Equal;
@@ -529,6 +535,11 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::Integer(n)=>Some(Input::Number(Integer::Signed(n))),
         Value::Count(n)|Value::Unsigned(n)=>Some(Input::Number(Integer::Unsigned(n))),
         Value::Boolean(v)=>Some(Input::Number(Integer::Signed(i128::from(u8::from(v))))),
+        Value::Float(k)=>{
+            let v=crate::numeric::double_from_key(k);
+            if v.is_finite(){Some(Input::Real(format!("{v:e}")))}
+            else{Some(Input::Text(v.to_string()))}
+        }
         Value::Text(s)=>Some(Input::Text(s.to_string())),
         Value::TextList(_)=>return Err(error("INSERT SELECT list values are not supported")),
     }))
@@ -640,6 +651,7 @@ impl Database{
                     _=>return Err(error("CTAS LIST columns are not supported")),
                 },
                 Item::Aggregate(Agg::Count,_)|Item::AggregateExpression(Agg::Count,_)=>LogicalType::BigInt,
+                Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_float()=>LogicalType::Double,
                 Item::Aggregate(Agg::Sum,_)|Item::AggregateExpression(Agg::Sum,_)=>LogicalType::HugeInt,
                 Item::Aggregate(_,Some(n))=>ty(n)?,
                 Item::Expression(e)|Item::AggregateExpression(_,e) if entries.len()==1=>
@@ -699,6 +711,7 @@ impl Database{
         let index=entry.names.iter().position(|c|c==name).ok_or_else(||error("unknown column"))?;
         let source=entry.types[index];
         if source==target{return Ok(ResultSet::Affected(0));}
+        if source.is_float()||target.is_float(){return Err(error("ALTER TYPE involving FLOAT or DOUBLE not yet supported"));}
         if entry.keys.iter().any(|k|k.columns.contains(&index)){return Err(error("ALTER TYPE of key column not supported"));}
         if check_references(&entry.checks,name)?{return Err(error("ALTER TYPE of CHECK-dependent column not supported"));}
         if source==LogicalType::Varchar{return Err(error("ALTER TYPE from VARCHAR requires text cast support"));}
@@ -1094,6 +1107,10 @@ impl Database{
             domains.push(self.catalog[&r.table].types.clone());
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
+        let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()));
+        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
+            return Err(error("FLOAT/DOUBLE joins and DISTINCT aggregates not yet supported"));
+        }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
             for (i,r) in s.relations.iter().enumerate(){
@@ -1108,7 +1125,13 @@ impl Database{
         fn local(c:&Condition,bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,domains:&[Vec<LogicalType>],dictionaries:&[Dictionary])
             ->Result<(usize,Predicate),DatabaseError>{
             Ok(match c{
+                Condition::RealCompare(n,op,value)=>{let r=bind(n)?;
+                    let ty=domains[r.relation][r.column];
+                    (r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?)}
                 Condition::TextCompare(n,op,value)=>{let r=bind(n)?;
+                    if domains[r.relation][r.column].is_float(){
+                        return Ok((r.relation,crate::numeric::predicate(domains[r.relation][r.column],wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?));
+                    }
                     if domains[r.relation][r.column]!=LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
                     (r.relation,dictionaries[r.relation].compare(wide::start(&domains[r.relation],r.column),*op,value))}
                 Condition::Pattern(spec)=>{let r=bind(&spec.column)?;
@@ -1230,7 +1253,7 @@ impl Database{
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let types=self.catalog[&s.relations[0].table].types.clone();
-        if types.iter().any(|t|t.is_wide()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
+        if types.iter().any(|t|t.is_wide()||t.is_float()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
