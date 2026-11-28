@@ -213,9 +213,12 @@ impl PreparedCountPlan {
             let local:Vec<Factor<u128>>=component.iter().map(|&i|factors[i].take().expect("partitioned input")).collect();
             let count=match crate::forest::count(&local)? {
                 Some(count)=>count,
-                None=>{
-                    let result=evaluate_projected(local,&[])?;
-                    result.rows().values().next().copied().unwrap_or(0)
+                None=>match crate::normalize::count(&local)? {
+                    Some(count)=>count,
+                    None=>{
+                        let result=evaluate_projected(local,&[])?;
+                        result.rows().values().next().copied().unwrap_or(0)
+                    }
                 }
             };
             if count==0 {return Ok(0);}

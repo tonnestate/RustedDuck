@@ -12,6 +12,7 @@ pub mod query;
 pub mod join;
 pub mod optimizer;
 mod forest;
+mod normalize;
 mod reduce;
 mod quotient;
 mod substitution;
