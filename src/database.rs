@@ -662,6 +662,9 @@ impl Database{
                     LogicalType::Decimal(crate::numeric::DecimalType::new(38,t.scale()).expect("valid scale"))
                 },
                 Item::Aggregate(Agg::Sum,_)=>LogicalType::HugeInt,
+                Item::AggregateExpression(Agg::Avg,e) if entries.len()==2=>{
+                    factorized_join::cross_mean_type(e,&ty)?;LogicalType::Double
+                },
                 Item::AggregateExpression(a,e) if entries.len()==1=>{
                     let domains=&entries[0].types;
                     if *a==Agg::Avg||domains.iter().any(|t|t.is_float()||t.is_decimal())||numeric_expr::requires(e){
@@ -1128,10 +1131,10 @@ impl Database{
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
         let average=s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_)));
         let numeric_join=s.relations.len()==2&&average&&s.items.iter().all(|i|
-            matches!(i,Item::Column(_)|Item::Aggregate(Agg::Avg,Some(_))|Item::Aggregate(Agg::Count,_)));
+            matches!(i,Item::Column(_)|Item::Aggregate(Agg::Avg,Some(_))|Item::Aggregate(Agg::Count,_)|Item::AggregateExpression(Agg::Avg,_)));
         if (floating||average||numeric_expr::items_require(&s.items))&&
             (s.distinct_args.iter().any(|&v|v)||(s.relations.len()!=1&&!numeric_join)){
-            return Err(error("numeric joins currently admit two-input named-column AVG/COUNT and grouping only"));
+            return Err(error("numeric joins currently admit two-input AVG/COUNT and named grouping only"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
