@@ -3,7 +3,7 @@ use super::{error,DatabaseError,Dictionary,LogicalType,Value,wide};
 use crate::expression::Arithmetic;
 use crate::numeric::{self,Decimal,DecimalType};
 use crate::optimizer::ColumnRef;
-use crate::predicate::PredicateBlock;
+use crate::predicate::{Column,PredicateBlock};
 use crate::query::QueryError;
 use crate::sql::{Item,Name,Scalar};
 
@@ -156,7 +156,98 @@ fn convert(v:Value,t:LogicalType)->Result<Value,QueryError>{
     }
     Err(QueryError::InvalidBindings)
 }
+// Exact Newton coefficients on the original physical row coordinates.
+fn polynomial(c:&Column)->Option<[i128;3]>{
+    if c.validity_words().is_some(){return None;}
+    if let Some(v)=c.constant_value(){return Some([i128::from(v),0,0]);}
+    if let Some((a,b))=c.affine_parameters(){return Some([a.into(),b.into(),0]);}
+    c.quadratic_parameters().map(|(a,b,d)|[a.into(),b.into(),d.into()])
+}
+fn coefficients(p:[i128;3],len:usize)->Option<Column>{
+    if len==0{return Some(Column::constant(None,0));}
+    if len==1{return Some(Column::constant(Some(i64::try_from(p[0]).ok()?),1));}
+    Column::quadratic(i64::try_from(p[0]).ok()?,i64::try_from(p[1]).ok()?,i64::try_from(p[2]).ok()?,len).ok()
+}
+fn scale_column(c:Column,factor:i64)->Option<Column>{
+    if factor==1||c.range().is_none(){return Some(c);}
+    let p=polynomial(&c)?;
+    coefficients([p[0].checked_mul(factor.into())?,p[1].checked_mul(factor.into())?,p[2].checked_mul(factor.into())?],c.len())
+}
+fn polynomial_binary(a:Column,b:Column,op:Arithmetic)->Option<Column>{
+    if a.len()!=b.len(){return None;}
+    if a.range().is_none()||b.range().is_none(){return Some(Column::constant(None,a.len()));}
+    let (p,q)=(polynomial(&a)?,polynomial(&b)?);
+    let result=match op{
+        Arithmetic::Add=>[p[0].checked_add(q[0])?,p[1].checked_add(q[1])?,p[2].checked_add(q[2])?],
+        Arithmetic::Subtract=>[p[0].checked_sub(q[0])?,p[1].checked_sub(q[1])?,p[2].checked_sub(q[2])?],
+        Arithmetic::Multiply if p[1]==0&&p[2]==0=>return scale_column(b,i64::try_from(p[0]).ok()?),
+        Arithmetic::Multiply if q[1]==0&&q[2]==0=>return scale_column(a,i64::try_from(q[0]).ok()?),
+        Arithmetic::Multiply if p[2]==0&&q[2]==0=>{
+            let bd=p[1].checked_mul(q[1])?;
+            [p[0].checked_mul(q[0])?,
+                p[0].checked_mul(q[1])?.checked_add(p[1].checked_mul(q[0])?)?.checked_add(bd)?,
+                bd.checked_mul(2)?]
+        }
+        Arithmetic::Multiply=>return None,
+    };
+    coefficients(result,a.len())
+}
+fn narrow_scale(t:LogicalType)->Option<u8>{
+    match t{
+        LogicalType::Decimal(d) if d.physical_lanes()==1=>Some(d.scale()),
+        _ if (t.signed()||t.unsigned())&&t!=LogicalType::UBigInt=>Some(0),
+        _=>None,
+    }
+}
+fn range_ok(c:&Column,t:LogicalType)->bool{
+    match t{
+        LogicalType::Decimal(d) if d.physical_lanes()==1=>c.range().map_or(true,|(a,b)|d.accepts(a.into())&&d.accepts(b.into())),
+        _=>narrow_scale(t).is_some()&&t.accepts(c.range()),
+    }
+}
 impl Bound{
+    // Prove the complete block safe, including every intermediate.
+    // Failure is NOT an error: evaluate only the selected rows instead.
+    // Never use floating order coordinates or wide half-coordinates.
+    pub(super) fn compressed(&self,block:&PredicateBlock,types:&[LogicalType])->Option<Column>{
+        let target=narrow_scale(self.ty)?;
+        let len=block.row_count();
+        let c=match &self.expr{
+            Expr::Column(c)=>block.column(wide::start(types,*c))?.clone(),
+            Expr::Literal(v)=>{
+                let value=match v{
+                    Value::Null=>None,
+                    Value::Integer(n)=>Some(i64::try_from(*n).ok()?),
+                    Value::Decimal(d)=>Some(i64::try_from(d.coefficient()).ok()?),
+                    _=>return None,
+                };
+                Column::constant(value,len)
+            }
+            Expr::Cast(e,_)=>{
+                let source=narrow_scale(e.ty)?;
+                if target<source{return None;}
+                let input=e.compressed(block,types)?;
+                scale_column(input,10i64.checked_pow(u32::from(target-source))?)?
+            }
+            Expr::Binary(op,a,b)=>{
+                let (l,r)=(narrow_scale(a.ty)?,narrow_scale(b.ty)?);
+                let mut left=a.compressed(block,types)?;let mut right=b.compressed(block,types)?;
+                if *op!=Arithmetic::Multiply{
+                    left=scale_column(left,10i64.checked_pow(u32::from(target.checked_sub(l)?))?)?;
+                    right=scale_column(right,10i64.checked_pow(u32::from(target.checked_sub(r)?))?)?;
+                }else if l.checked_add(r)?!=target{return None;}
+                polynomial_binary(left,right,*op)?
+            }
+        };
+        range_ok(&c,self.ty).then_some(c)
+    }
+    pub(super) fn read_compressed(&self,c:&Column,row:usize)->Result<Value,QueryError>{
+        let Some(n)=c.get(row)else{return Ok(Value::Null);};
+        if let LogicalType::Decimal(d)=self.ty{
+            return Decimal::from_scaled(d,n.into()).map(Value::Decimal).map_err(|_|QueryError::Overflow);
+        }
+        Ok(Value::Integer(n.into()))
+    }
     pub(super) fn eval(&self,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Result<Value,QueryError>{
         Ok(match &self.expr{
             Expr::Column(c)=>super::wide_select::read_value_at(block,types[*c],dictionary,wide::start(types,*c),row),
