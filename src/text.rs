@@ -23,6 +23,14 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        if let LogicalType::Decimal(d)=t{
+            let text=match v{
+                None=>return Ok(vec![None;d.physical_lanes()]),
+                Some(crate::sql::Input::Number(n))=>n.to_string(),
+                Some(crate::sql::Input::Real(s)|crate::sql::Input::Text(s))=>s,
+            };
+            return crate::numeric::encode_decimal(d,&text);
+        }
         if t.is_float(){
             let text=match v{
                 None=>return Ok(vec![None]),
@@ -35,7 +43,7 @@ impl Dictionary{
             (LogicalType::Varchar,None)=>Ok(vec![None]),
             (LogicalType::Varchar,Some(crate::sql::Input::Text(s)))=>Ok(vec![Some(self.intern(&s)?)]),
             (LogicalType::Varchar,_)=>Err("VARCHAR requires a string literal".into()),
-            (_,Some(crate::sql::Input::Real(_)))=>Err("fractional literal requires FLOAT or DOUBLE".into()),
+            (_,Some(crate::sql::Input::Real(_)))=>Err("fractional literal requires FLOAT, DOUBLE or DECIMAL".into()),
             (_,Some(crate::sql::Input::Text(_)))=>Err("numeric column requires an integer literal".into()),
             (_,v)=>wide::encode_value(t,v.map(|v|match v{
                 crate::sql::Input::Number(n)=>n,_=>unreachable!()
