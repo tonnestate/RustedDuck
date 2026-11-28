@@ -79,12 +79,15 @@ pub(crate) struct Select {
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
+pub(crate) const MAX_KEYS:usize=32;
+pub(crate) const MAX_KEY_COLUMNS:usize=16;
+pub(crate) struct KeySpec{pub columns:Vec<String>,pub primary:bool}
 pub(crate) enum AlterAction{
     Add(String,LogicalType,Option<Input>),Drop(String),RenameColumn(String,String),RenameTable(String),
-    Type(String,LogicalType),SetDefault(String,Option<Input>),SetNotNull(String,bool),
+    Type(String,LogicalType),SetDefault(String,Option<Input>),SetNotNull(String,bool),AddKey(KeySpec),
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
+    Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>),
     InsertSelect(String,Option<Vec<String>>,bool,Select),CreateAs(String,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),Alter(String,AlterAction),
@@ -213,6 +216,20 @@ impl Parser {
     }
     // DEFAULT is not NULL: the target binder resolves the current
     // column default only after the explicit target order is known.
+    fn key_kind(&mut self)->Result<Option<bool>,String>{
+        if self.eat("primary"){self.word("key")?;Ok(Some(true))}
+        else if self.eat("unique"){Ok(Some(false))}
+        else{Ok(None)}
+    }
+    fn key_columns(&mut self,primary:bool)->Result<KeySpec,String>{
+        self.expect(Token::L)?;
+        let mut columns=vec![self.ident()?];
+        while self.take(Token::Comma){
+            if columns.len()>=MAX_KEY_COLUMNS{return Err("key column limit".into());}
+            columns.push(self.ident()?);
+        }
+        self.expect(Token::R)?;Ok(KeySpec{columns,primary})
+    }
     fn check_expression(&mut self,checks:&mut Vec<String>)->Result<(),String>{
         if checks.len()>=MAX_CHECKS{return Err("CHECK count limit".into());}
         self.expect(Token::L)?;
@@ -602,10 +619,16 @@ impl Parser {
                 return Ok(Statement::CreateAs(name,source));
             }
             self.expect(Token::L)?;
-            let mut columns=Vec::new();let mut checks=Vec::new();
+            let mut columns=Vec::new();let mut checks=Vec::new();let mut keys=Vec::new();
             loop{
                 if self.eat("check"){
                     self.check_expression(&mut checks)?;
+                    if !self.take(Token::Comma){break;}
+                    continue;
+                }
+                if let Some(primary)=self.key_kind()?{
+                    if keys.len()>=MAX_KEYS{return Err("key constraint limit".into());}
+                    keys.push(self.key_columns(primary)?);
                     if !self.take(Token::Comma){break;}
                     continue;
                 }
@@ -618,6 +641,9 @@ impl Parser {
                         seen_default=true;default=self.input()?;
                     }else if self.eat("check"){
                         self.check_expression(&mut checks)?;
+                    }else if let Some(primary)=self.key_kind()?{
+                        if keys.len()>=MAX_KEYS{return Err("key constraint limit".into());}
+                        keys.push(KeySpec{columns:vec![column.clone()],primary});
                     }else if self.eat("not"){
                         if seen_nullability{return Err("duplicate nullability".into());}
                         self.word("null")?;seen_nullability=true;not_null=true;
@@ -630,7 +656,7 @@ impl Parser {
                 if !self.take(Token::Comma){break;}
             }self.expect(Token::R)?;
             if columns.is_empty(){return Err("empty schema".into());}
-            Ok(Statement::Create(name,columns,checks))
+            Ok(Statement::Create(name,columns,checks,keys))
         }else if self.eat("insert"){
             self.word("into")?;let name=self.ident()?;
             let by_name=if self.eat("by"){
@@ -685,9 +711,12 @@ impl Parser {
         }else if self.eat("alter"){
             self.word("table")?;let table=self.ident()?;
             let action=if self.eat("add"){
-                self.eat("column");let name=self.ident()?;let ty=self.logical_type()?;
-                let default=if self.eat("default"){self.input()?}else{None};
-                AlterAction::Add(name,ty,default)
+                if let Some(primary)=self.key_kind()?{AlterAction::AddKey(self.key_columns(primary)?)}
+                else{
+                    self.eat("column");let name=self.ident()?;let ty=self.logical_type()?;
+                    let default=if self.eat("default"){self.input()?}else{None};
+                    AlterAction::Add(name,ty,default)
+                }
             }else if self.eat("alter"){
                 self.eat("column");let name=self.ident()?;
                 if self.eat("drop"){
@@ -1092,5 +1121,47 @@ mod certified_check_tests{
         assert_eq!(rows,vec![vec![Value::Text("good".into())],vec![Value::Null]]);
         assert!(db.execute("CREATE TABLE bad (x BIGINT CHECK (missing > 0))").is_err());
         assert!(db.column_types("bad").is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod key_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn primary_and_unique_are_atomic_and_null_aware(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, a VARCHAR, b HUGEINT, UNIQUE(a,b))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'x',7),(2,'x',NULL),(3,'x',NULL),(4,NULL,7)").unwrap();
+        for q in ["INSERT INTO t VALUES (5,'x',8),(6,'x',7)","INSERT INTO t VALUES (1,'y',8)",
+            "INSERT INTO t VALUES (NULL,'y',8)","UPDATE t SET id=1 WHERE id=2",
+            "UPDATE t SET b=7 WHERE id=2","ALTER TABLE t ALTER id DROP NOT NULL"]{
+            assert!(db.execute(q).is_err(),"{q}");
+        }
+        db.execute("UPDATE t SET b=8 WHERE id=2").unwrap();
+        db.execute("DELETE FROM t WHERE id=1").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'x',7)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM t").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Count(4)]]);
+    }
+    #[test]
+    fn add_keys_checks_existing_values_and_schema(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (payload BIGINT, a BIGINT,b BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (0,1,1),(0,1,2),(0,NULL,1)").unwrap();
+        assert!(db.execute("ALTER TABLE t ADD PRIMARY KEY (a,b)").is_err());
+        assert!(db.execute("ALTER TABLE t ADD UNIQUE (a)").is_err());
+        db.execute("DELETE FROM t WHERE a IS NULL").unwrap();
+        db.execute("ALTER TABLE t ADD PRIMARY KEY (a,b)").unwrap();
+        db.execute("ALTER TABLE t DROP payload").unwrap();
+        db.execute("ALTER TABLE t RENAME a TO x").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (1,1)").is_err());
+        assert!(db.execute("ALTER TABLE t ADD PRIMARY KEY (b)").is_err());
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t ADD UNIQUE (b)").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        db.execute("INSERT INTO t VALUES (2,1)").unwrap();
+        db.execute("CREATE TABLE c AS SELECT * FROM t LIMIT 0").unwrap();
+        db.execute("INSERT INTO c DEFAULT VALUES").unwrap();
     }
 }
