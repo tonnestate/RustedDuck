@@ -1633,5 +1633,9 @@ mod set_operation_tests{
         assert!(db.execute("SELECT x FROM a UNION ALL SELECT x FROM b").is_err());
         assert_eq!(rows(db.execute("SELECT x FROM a UNION ALL SELECT x FROM b LIMIT 2 OFFSET 4").unwrap()),
             vec![vec![Value::Text("z".into())],vec![Value::Text("a".into())]]);
+        // The nested INTERSECT ALL has three rows, exceeding the
+        // client result cap, but is never a separate client result.
+        assert_eq!(rows(db.execute("SELECT x FROM a WHERE x='absent' UNION ALL SELECT x FROM a INTERSECT ALL SELECT x FROM b LIMIT 2 OFFSET 1").unwrap()),
+            vec![vec![Value::Text("z".into())];2]);
     }
 }
