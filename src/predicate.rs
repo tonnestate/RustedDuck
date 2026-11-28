@@ -54,6 +54,7 @@ pub enum Predicate {
 pub enum PredicateError {
     ColumnLength,
     MissingColumn(usize),
+    SchemaWidth,
 }
 
 /// Two disjoint bitmaps: true and false. Unknown is implicit in neither.
@@ -346,5 +347,141 @@ impl PredicateBlock {
                 Ok(Arc::new(value.negate()))
             }
         }
+    }
+}
+
+/// A bound, immutable, topologically ordered predicate IR. Its only
+/// operations are total deterministic integer predicates and Kleene logic.
+/// No block-dependent state or cache ownership is stored in this program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Instruction {
+    Atom(Atom),
+    And(usize, usize),
+    Or(usize, usize),
+    Not(usize),
+}
+
+pub struct FilterProgram {
+    width: usize,
+    instructions: Vec<Instruction>,
+    root: usize,
+}
+
+impl FilterProgram {
+    /// Lower and bind once. Intern exact structural subexpressions, including
+    /// commuted AND/OR and idempotence. Do not apply two-valued tautologies:
+    /// p OR NOT p is UNKNOWN when p is UNKNOWN.
+    pub fn compile(width: usize, predicate: &Predicate) -> Result<Self, PredicateError> {
+        enum Task<'a> {
+            Visit(&'a Predicate),
+            And,
+            Or,
+            Not,
+        }
+        let mut tasks = vec![Task::Visit(predicate)];
+        let mut values: Vec<usize> = Vec::new();
+        let mut instructions = Vec::new();
+        let mut intern = BTreeMap::<Instruction, usize>::new();
+        while let Some(task) = tasks.pop() {
+            let inst = match task {
+                Task::Visit(Predicate::Atom(atom)) => {
+                    if atom.column() >= width {
+                        return Err(PredicateError::MissingColumn(atom.column()));
+                    }
+                    Instruction::Atom(*atom)
+                }
+                Task::Visit(Predicate::And(a, b)) => {
+                    tasks.push(Task::And);
+                    tasks.push(Task::Visit(b.as_ref()));
+                    tasks.push(Task::Visit(a.as_ref()));
+                    continue;
+                }
+                Task::Visit(Predicate::Or(a, b)) => {
+                    tasks.push(Task::Or);
+                    tasks.push(Task::Visit(b.as_ref()));
+                    tasks.push(Task::Visit(a.as_ref()));
+                    continue;
+                }
+                Task::Visit(Predicate::Not(a)) => {
+                    tasks.push(Task::Not);
+                    tasks.push(Task::Visit(a.as_ref()));
+                    continue;
+                }
+                Task::And | Task::Or => {
+                    let b = values.pop().expect("right operand");
+                    let a = values.pop().expect("left operand");
+                    if a == b {
+                        values.push(a);
+                        continue;
+                    }
+                    let (a, b) = (a.min(b), a.max(b));
+                    if matches!(task, Task::And) { Instruction::And(a, b) }
+                    else { Instruction::Or(a, b) }
+                }
+                Task::Not => Instruction::Not(values.pop().expect("operand")),
+            };
+            let index = *intern.entry(inst).or_insert_with(|| {
+                let index = instructions.len();
+                instructions.push(inst);
+                index
+            });
+            values.push(index);
+        }
+        let root = values.pop().expect("predicate root");
+        Ok(Self { width, instructions, root })
+    }
+
+    pub fn instruction_count(&self) -> usize { self.instructions.len() }
+    pub fn schema_width(&self) -> usize { self.width }
+
+    /// Reusable exact program, interpreted per bitmap word rather than per
+    /// tuple. Read each distinct atom once (the block cache may satisfy it).
+    /// Intermediate composite expressions occupy two words each, not a
+    /// complete bitmap per expression. Only the root mask is materialized.
+    /// No native machine code generation is performed yet.
+    pub fn evaluate(&self, block: &mut PredicateBlock) -> Result<Arc<TruthMask>, PredicateError> {
+        if block.column_count() != self.width { return Err(PredicateError::SchemaWidth); }
+        if let Instruction::Atom(atom) = self.instructions[self.root] {
+            return block.atom(atom);
+        }
+        let mut atoms = Vec::with_capacity(self.instructions.len());
+        for &inst in &self.instructions {
+            atoms.push(match inst {
+                Instruction::Atom(atom) => Some(block.atom(atom)?),
+                _ => None,
+            });
+        }
+        let n = block.row_count();
+        let words = n / 64 + (n % 64 != 0) as usize;
+        let mut yes = vec![0u64; words].into_boxed_slice();
+        let mut no = vec![0u64; words].into_boxed_slice();
+        let mut registers = vec![(0u64, 0u64); self.instructions.len()];
+        for word in 0..words {
+            for (i, &inst) in self.instructions.iter().enumerate() {
+                let result = match inst {
+                    Instruction::Atom(_) => {
+                        let mask = atoms[i].as_ref().expect("bound atomic mask");
+                        (mask.yes[word], mask.no[word])
+                    }
+                    Instruction::And(a, b) => {
+                        let (at, af) = registers[a];
+                        let (bt, bf) = registers[b];
+                        (at & bt, af | bf)
+                    }
+                    Instruction::Or(a, b) => {
+                        let (at, af) = registers[a];
+                        let (bt, bf) = registers[b];
+                        (at | bt, af & bf)
+                    }
+                    Instruction::Not(a) => {
+                        let (t, f) = registers[a];
+                        (f, t)
+                    }
+                };
+                registers[i] = result;
+            }
+            (yes[word], no[word]) = registers[self.root];
+        }
+        Ok(Arc::new(TruthMask { row_count: n, yes, no }))
     }
 }

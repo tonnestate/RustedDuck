@@ -53,6 +53,10 @@ The `query` module provides immutable nullable i64 blocks, borrowed push scans, 
 
 The existing mathematical core now uses native hash lookup for ordinary contraction, bounded exact shared-support pruning, immutable column extrema for uniform three-valued predicates, and run collapse before join-factor insertion. See [the DuckDB / pgRust / PNP-001 comparison](docs/EXECUTION_REVIEW.md). These are independent implementations, not copied upstream code.
 
+## Bound execution pipelines
+
+`FilterProgram` lowers exact three-valued predicates to a shared-expression instruction DAG and evaluates it wordwise with reusable registers. `PreparedScan` and `PreparedAggregate` bind once and execute repeatedly; repeated aggregate operations share state and preserve the original output order. Existing join-count input scans use the same filter IR. This is the first executable pipeline IR, not a native JIT. See [the design](docs/CONCEPT.md#eleventh-implementation-bound-pipeline-ir-and-exact-shared-expression-execution).
+
 ## Scope and compatibility
 
 Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.

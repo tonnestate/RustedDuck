@@ -2,7 +2,7 @@
 //! only; no SQL parser, transactions, JIT or persistence is implied.
 //! The fast scan path never constructs sparse factors. Mathematical joins
 //! lower only observable/linked coordinates into the existing factor engine.
-use crate::predicate::{Column, Predicate, PredicateBlock, PredicateError, TruthMask};
+use crate::predicate::{Column, FilterProgram, Predicate, PredicateBlock, PredicateError, TruthMask};
 use crate::{evaluate_projected, Error, Factor, Key, Var};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ pub const BLOCK_ROWS: usize = 2048;
 pub enum QueryError {
     BlockTooLarge,
     ColumnCount,
+    SchemaWidth,
     MissingColumn(usize),
     InvalidBindings,
     MissingVariable(Var),
@@ -67,19 +68,33 @@ impl Table {
         Ok(())
     }
 
-    fn visit<F>(&mut self, predicate: Option<&Predicate>, mut sink: F) -> Result<(), QueryError>
+    fn visit<F>(&mut self, predicate: Option<&Predicate>, sink: F) -> Result<(), QueryError>
     where F: for<'a> FnMut(&'a PredicateBlock, Selection<'a>) -> Result<(), QueryError> {
-        self.validate_predicate(predicate)?;
+        let program = predicate.map(|p| FilterProgram::compile(self.width, p)).transpose()?;
+        self.visit_program(program.as_ref(), sink)
+    }
+
+    fn visit_program<F>(&mut self, program: Option<&FilterProgram>, mut sink: F) -> Result<(), QueryError>
+    where F: for<'a> FnMut(&'a PredicateBlock, Selection<'a>) -> Result<(), QueryError> {
+        if program.is_some_and(|p| p.schema_width() != self.width) {
+            return Err(QueryError::SchemaWidth);
+        }
         for block in &mut self.blocks {
-            let mask: Option<Arc<TruthMask>> = match predicate {
-                Some(p) => Some(block.evaluate(p)?),
+            let mask: Option<Arc<TruthMask>> = match program {
+                Some(p) => Some(p.evaluate(block)?),
                 None => None,
             };
             let selection = Selection {
                 count: block.row_count(),
                 words: mask.as_ref().map(|m| m.true_words()),
             };
-            if selection.selected_count() != 0 {
+            let selected = selection.selected_count();
+            if selected != 0 {
+                // A proven all-true filter is the same physical selection
+                // as an unfiltered block, including all live tail bits.
+                let selection = if selected == block.row_count() {
+                    Selection { count: selected, words: None }
+                } else { selection };
                 sink(block, selection)?;
             }
         }
@@ -90,12 +105,21 @@ impl Table {
     /// copy or reorder column data. The view cannot outlive this callback.
     /// Input order is preserved; no SQL ORDER BY promise is made.
     pub fn scan<F>(
-        &mut self, predicate: Option<&Predicate>, projection: &[usize], mut sink: F,
+        &mut self, predicate: Option<&Predicate>, projection: &[usize], sink: F,
     ) -> Result<(), QueryError>
     where F: for<'a> FnMut(BatchView<'a>) -> Result<(), QueryError> {
-        for &column in projection { self.validate_column(column)?; }
-        self.visit(predicate, |block, selection| {
-            sink(BatchView { block, projection, selection })
+        let plan = PreparedScan::compile(self.width, predicate, projection)?;
+        self.scan_prepared(&plan, sink)
+    }
+
+    /// Execute a previously bound projection/filter plan on any table with
+    /// the same native integer schema width. No filter-tree lowering or
+    /// column-binding resolution is repeated for each block or execution.
+    pub fn scan_prepared<F>(&mut self, plan: &PreparedScan, mut sink: F) -> Result<(), QueryError>
+    where F: for<'a> FnMut(BatchView<'a>) -> Result<(), QueryError> {
+        if plan.width != self.width { return Err(QueryError::SchemaWidth); }
+        self.visit_program(plan.filter.as_ref(), |block, selection| {
+            sink(BatchView { block, projection: &plan.projection, selection })
         })
     }
 
@@ -104,14 +128,20 @@ impl Table {
     pub fn aggregate(
         &mut self, predicate: Option<&Predicate>, aggregates: &[Aggregate],
     ) -> Result<Vec<AggregateValue>, QueryError> {
-        for agg in aggregates {
-            if let Some(col) = agg.column() { self.validate_column(col)?; }
-        }
+        let plan = PreparedAggregate::compile(self.width, predicate, aggregates)?;
+        self.aggregate_prepared(&plan)
+    }
+
+    pub fn aggregate_prepared(
+        &mut self, plan: &PreparedAggregate,
+    ) -> Result<Vec<AggregateValue>, QueryError> {
+        if plan.width != self.width { return Err(QueryError::SchemaWidth); }
+        let aggregates = &plan.operations;
         let mut out: Vec<AggregateValue> = aggregates.iter().map(|agg| match agg {
             Aggregate::CountRows | Aggregate::Count(_) => AggregateValue::Count(0),
             Aggregate::Sum(_) | Aggregate::Min(_) | Aggregate::Max(_) => AggregateValue::Integer(None),
         }).collect();
-        self.visit(predicate, |block, selection| {
+        self.visit_program(plan.filter.as_ref(), |block, selection| {
             for (agg, state) in aggregates.iter().zip(out.iter_mut()) {
                 match (agg, state) {
                     (Aggregate::CountRows, AggregateValue::Count(n)) => {
@@ -155,8 +185,62 @@ impl Table {
             }
             Ok(())
         })?;
-        Ok(out)
+        // Restore the caller's requested order and multiplicity. Identical
+        // aggregate operations are evaluated only once.
+        Ok(plan.output.iter().map(|&i| out[i]).collect())
     }
+}
+
+/// Bound immutable scan plan. In the initial native schema, every column
+/// is nullable i64; width therefore identifies the supported physical types.
+pub struct PreparedScan {
+    width: usize,
+    filter: Option<FilterProgram>,
+    projection: Vec<usize>,
+}
+impl PreparedScan {
+    pub fn compile(width: usize, predicate: Option<&Predicate>, projection: &[usize])
+        -> Result<Self, QueryError>
+    {
+        for &col in projection {
+            if col >= width { return Err(QueryError::MissingColumn(col)); }
+        }
+        let filter = predicate.map(|p| FilterProgram::compile(width, p)).transpose()?;
+        Ok(Self { width, filter, projection: projection.to_vec() })
+    }
+}
+
+/// Bound aggregate pipeline. Exact duplicate operations share one state.
+/// The original output positions are preserved independently.
+pub struct PreparedAggregate {
+    width: usize,
+    filter: Option<FilterProgram>,
+    operations: Vec<Aggregate>,
+    output: Vec<usize>,
+}
+impl PreparedAggregate {
+    pub fn compile(width: usize, predicate: Option<&Predicate>, aggregates: &[Aggregate])
+        -> Result<Self, QueryError>
+    {
+        let filter = predicate.map(|p| FilterProgram::compile(width, p)).transpose()?;
+        let mut operations = Vec::new();
+        let mut output = Vec::with_capacity(aggregates.len());
+        let mut intern = BTreeMap::new();
+        for &op in aggregates {
+            if let Some(col) = op.column() {
+                if col >= width { return Err(QueryError::MissingColumn(col)); }
+            }
+            let index = *intern.entry(op).or_insert_with(|| {
+                let index = operations.len();
+                operations.push(op);
+                index
+            });
+            output.push(index);
+        }
+        Ok(Self { width, filter, operations, output })
+    }
+
+    pub fn operation_count(&self) -> usize { self.operations.len() }
 }
 
 #[derive(Clone, Copy)]
@@ -228,7 +312,7 @@ impl<'a> BatchView<'a> {
     pub fn selection(&self) -> Selection<'_> { self.selection }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Aggregate { CountRows, Count(usize), Sum(usize), Min(usize), Max(usize) }
 impl Aggregate {
     fn column(self) -> Option<usize> {
