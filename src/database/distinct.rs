@@ -4,7 +4,7 @@ use super::{bind_order,compare_values,error,finish_rows,wide_select,Database,Dat
     LogicalType,Name,ResultSet,Select,SortKey,Value};
 use crate::optimizer::ColumnRef;
 use crate::predicate::{Column,FilterProgram,Predicate,PredicateBlock};
-use crate::query::QueryError;
+use crate::query::{QueryError,Selection};
 use crate::sql::Item;
 use crate::wide;
 use std::cmp::Ordering;
@@ -41,6 +41,25 @@ fn lanes(types:&[LogicalType],columns:&[usize])->Vec<usize>{
     }
     out.into_iter().collect()
 }
+// All key coordinates must be constant. Lexicographic ordering then
+// needs only the first nonconstant sort field. An all-valid injective
+// affine numeric coordinate has an exact endpoint optimum even for a
+// filtered, noncontiguous selection. Text codes and wide pairs must not
+// be mistaken for a single numeric ordering coordinate.
+fn representative(block:&PredicateBlock,selection:Selection<'_>,key_lanes:&[usize],
+    order:&[SortKey],projection:&[usize],types:&[LogicalType])->Option<usize>
+{
+    if !key_lanes.iter().all(|&i|constant(block.column(i).expect("bound lane"))){return None;}
+    for &(slot,desc,_) in order{
+        let c=projection[slot];let ty=types[c];let lane=wide::start(types,c);
+        let col=block.column(lane).expect("bound order lane");
+        if constant(col)&&(!ty.is_wide()||constant(block.column(lane+1).expect("bound wide lane"))){continue;}
+        if ty.is_wide()||ty==LogicalType::Varchar||col.validity_words().is_some(){return None;}
+        let (_,step)=col.affine_parameters().filter(|&(_,step)|step!=0)?;
+        return if (step>0)==desc{selection.last_row()}else{selection.rows().next()};
+    }
+    selection.rows().next()
+}
 fn key(block:&PredicateBlock,lanes:&[usize],row:usize)->Key{
     lanes.iter().map(|&i|block.column(i).expect("bound DISTINCT lane").get(row)).collect()
 }
@@ -76,11 +95,7 @@ impl Database{
             let i=projection.len();projection.push(c);Ok(i)
         })?;
         let key_lanes=lanes(types,&key_columns);
-        let order_columns=order.iter().map(|&(i,_,_)|projection[i]).collect::<Vec<_>>();
-        let mut observed=key_lanes.clone();
-        observed.extend(lanes(types,&order_columns));
-        observed.sort_unstable();observed.dedup();
-        let entry=&mut self.catalog.get_mut(&s.relations[0].table).expect("bound table");
+        let entry=self.catalog.get_mut(&s.relations[0].table).expect("bound table");
         // UNIQUE alone is insufficient: SQL UNIQUE admits duplicate
         // NULL tuples. Every component of a covering key must also
         // have a certified NOT NULL constraint.
@@ -118,12 +133,11 @@ impl Database{
         }
         let width=key_lanes.len().checked_add(output_width).ok_or(QueryError::Overflow)?;
         table.visit_indexed(program.as_ref(),|_,block,selection|{
-            // If all observed coordinates are constant (including an
-            // all-NULL coordinate), every selected row is equivalent
-            // for key and order. The first is a valid representative.
-            let one=observed.iter().all(|&i|constant(block.column(i).expect("bound lane")));
-            let count=if one{1}else{usize::MAX};
-            for row in selection.rows().take(count){
+            // Certified constant groups with a constant or affine
+            // leading order have one sufficient observation.
+            let one=representative(block,selection,&key_lanes,&order,&projection,types);
+            let count=if one.is_some(){0}else{usize::MAX};
+            for row in one.into_iter().chain(selection.rows().take(count)){
                 let k=key(block,&key_lanes,row);
                 let read=|c:usize|wide_select::read_value_at(block,types[c],dictionary,wide::start(types,c),row);
                 if let Some(previous)=groups.get_mut(&k){
