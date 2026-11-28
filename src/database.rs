@@ -226,6 +226,28 @@ fn correct_unsigned_sums(values:&mut [AggregateValue],pairs:&[(usize,usize)])
     Ok(())
 }
 struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize,dictionary:Dictionary}
+fn bind_insert_targets(entry:&Entry,columns:Option<&[String]>)->Result<Vec<usize>,DatabaseError>{
+    let Some(columns)=columns else{return Ok((0..entry.names.len()).collect());};
+    let mut seen=BTreeSet::new();
+    columns.iter().map(|name|{
+        let column=entry.names.iter().position(|c|c==name)
+            .ok_or_else(||error(format!("unknown INSERT column {name}")))?;
+        if !seen.insert(column){return Err(error("duplicate INSERT column"));}
+        Ok(column)
+    }).collect()
+}
+fn insert_input_from_value(value:Value)->Result<Option<sql::Input>,DatabaseError>{
+    use sql::Input;
+    use wide::Integer;
+    Ok(match value{
+        Value::Null=>None,
+        Value::Integer(n)=>Some(Input::Number(Integer::Signed(n))),
+        Value::Count(n)|Value::Unsigned(n)=>Some(Input::Number(Integer::Unsigned(n))),
+        Value::Boolean(v)=>Some(Input::Number(Integer::Signed(i128::from(u8::from(v))))),
+        Value::Text(s)=>Some(Input::Text(s.to_string())),
+        Value::TextList(_)=>return Err(error("INSERT SELECT list values are not supported")),
+    })
+}
 pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits,transaction:Option<BTreeMap<String,Entry>>}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
@@ -259,6 +281,29 @@ impl Database{
     pub fn execute(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
         self.execute_statement(sql::parse(statement).map_err(DatabaseError::Sql)?)
     }
+    // Materialize the source against the current statement snapshot
+    // before acquiring a mutable destination. The same lowered VALUES
+    // mutation is used for in-memory execution and durable replay.
+    fn prepare_insert_select(&mut self,name:String,columns:Option<Vec<String>>,by_name:bool,source:Select)
+        ->Result<Statement,DatabaseError>
+    {
+        let entry=self.catalog.get(&name).ok_or_else(||error("unknown table"))?;
+        if !by_name{bind_insert_targets(entry,columns.as_deref())?;}
+        let ResultSet::Rows{columns:headings,rows}=self.select(source)?else{
+            return Err(error("INSERT SELECT requires rows"));
+        };
+        let columns=if by_name{Some(headings.clone())}else{columns};
+        let entry=&self.catalog[&name];
+        let targets=bind_insert_targets(entry,columns.as_deref())?;
+        if headings.len()!=targets.len()||rows.iter().any(|r|r.len()!=targets.len()){
+            return Err(error("INSERT SELECT column count mismatch"));
+        }
+        let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
+        if count>self.limits.max_table_rows{return Err(error("table row limit"));}
+        let rows=rows.into_iter().map(|r|r.into_iter().map(insert_input_from_value)
+            .collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
+        Ok(Statement::Insert(name,columns,rows))
+    }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
         match statement {
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
@@ -281,24 +326,19 @@ impl Database{
                 self.catalog.remove(&name).ok_or_else(||error("unknown table"))?;
                 Ok(ResultSet::Affected(0))
             }
+            Statement::InsertSelect(name,columns,by_name,source)=>{
+                let stmt=self.prepare_insert_select(name,columns,by_name,source)?;
+                self.execute_statement(stmt)
+            }
             Statement::Insert(name,columns,rows)=>{
                 let entry=self.catalog.get_mut(&name).ok_or_else(||error("unknown table"))?;
                 let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
                 if count>self.limits.max_table_rows{return Err(error("table row limit"));}
                 // Bind target names once per statement in the supplied
                 // order, independently of physical storage coordinates.
-                let targets:Vec<usize>=if let Some(columns)=columns{
-                    let mut seen=BTreeSet::new();
-                    let mut bound=Vec::with_capacity(columns.len());
-                    for name in columns{
-                        let column=entry.names.iter().position(|c|c==&name)
-                            .ok_or_else(||error(format!("unknown INSERT column {name}")))?;
-                        if !seen.insert(column){return Err(error("duplicate INSERT column"));}
-                        bound.push(column);
-                    }
-                    bound
-                }else{(0..entry.names.len()).collect()};
+                let targets=bind_insert_targets(entry,columns.as_deref())?;
                 if rows.iter().any(|r|r.len()!=targets.len()){return Err(error("INSERT column count mismatch"));}
+                if rows.is_empty(){return Ok(ResultSet::Affected(0));}
                 let target_lanes:Vec<_>=targets.iter().map(|&c|(wide::start(&entry.types,c),entry.types[c])).collect();
                 // Convert the full input before any catalog mutation.
                 // Omitted nullable columns begin with all physical NULL
