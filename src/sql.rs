@@ -1,13 +1,33 @@
 //! Restricted native SQL syntax. Every statement is fully parsed before
 //! execution. Identifiers are unquoted ASCII, folded to lowercase.
 use crate::predicate::Compare;
+use crate::expression::Arithmetic;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Int(i64), L, R, Comma, Dot, Star, Semi, Op(Compare) }
+enum Token { Word(String), Int(i128), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
-pub(crate) enum Item { Star, Column(Name), Aggregate(Agg,Option<Name>) }
+#[derive(Clone)]
+pub(crate) enum Scalar {
+    Column(Name),Literal(Option<i64>),
+    Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
+}
+impl Scalar {
+    pub(crate) fn label(&self)->String{
+        match self{
+            Self::Column(n)=>n.qualifier.as_ref().map_or_else(||n.column.clone(),|q|format!("{q}.{}",n.column)),
+            Self::Literal(Some(v))=>v.to_string(),
+            Self::Literal(None)=>"NULL".into(),
+            Self::Binary(op,a,b)=>{
+                let op=match op{Arithmetic::Add=>"+",Arithmetic::Subtract=>"-",Arithmetic::Multiply=>"*"};
+                format!("({} {op} {})",a.label(),b.label())
+            }
+        }
+    }
+}
+pub(crate) enum Item { Star, Column(Name), Aggregate(Agg,Option<Name>),
+    Expression(Scalar),AggregateExpression(Agg,Scalar) }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max}
 pub(crate) enum Condition {
@@ -38,10 +58,11 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
                 while i<b.len() && (b[i].is_ascii_alphanumeric()||b[i]==b'_'){i+=1;}
                 Token::Word(sql[start..i].to_ascii_lowercase())
             }
-            b'0'..=b'9'|b'-'|b'+'=>{
+            b'0'..=b'9'=>{
                 while i<b.len() && b[i].is_ascii_digit(){i+=1;}
-                Token::Int(sql[start..i].parse().map_err(|_|"invalid signed i64 literal")?)
+                Token::Int(sql[start..i].parse().map_err(|_|"integer literal out of range")?)
             }
+            b'+'=>Token::Plus,b'-'=>Token::Minus,
             b'('=>Token::L,b')'=>Token::R,b','=>Token::Comma,b'.'=>Token::Dot,
             b'*'=>Token::Star,b';'=>Token::Semi,b'='=>Token::Op(Compare::Eq),
             b'<'|b'>'|b'!'=>Token::Op(match(c,b.get(i).copied()){
@@ -56,7 +77,7 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
         if out.len()>200_000{return Err("too many SQL tokens".into());}
     }Ok(out)
 }
-struct Parser {tokens:Vec<Token>,at:usize,boolean_nodes:usize}
+struct Parser {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize}
 impl Parser {
     fn peek(&self)->Option<&Token>{self.tokens.get(self.at)}
     fn next(&mut self)->Option<Token>{let t=self.peek()?.clone();self.at+=1;Some(t)}
@@ -80,7 +101,55 @@ impl Parser {
     }
     fn literal(&mut self)->Result<Option<i64>,String>{
         if self.eat("null"){return Ok(None);}
-        match self.next(){Some(Token::Int(n))=>Ok(Some(n)),_=>Err("expected integer or NULL".into())}
+        let negative=self.take(Token::Minus);
+        if !negative{self.take(Token::Plus);}
+        match self.next(){
+            Some(Token::Int(n))=>i64::try_from(if negative{-n}else{n})
+                .map(Some).map_err(|_|"signed BIGINT literal out of range".into()),
+            _=>Err("expected integer or NULL".into()),
+        }
+    }
+    fn scalar_node(&mut self)->Result<(),String>{
+        self.scalar_nodes+=1;
+        if self.scalar_nodes>256{Err("scalar expression too large".into())}else{Ok(())}
+    }
+    fn primary(&mut self,depth:usize)->Result<Scalar,String>{
+        if depth>64{return Err("scalar nesting too deep".into());}
+        self.scalar_node()?;
+        if self.take(Token::L){
+            let e=self.scalar(depth+1)?;self.expect(Token::R)?;return Ok(e);
+        }
+        // Fold a signed numeric literal before range checking, admitting
+        // i64::MIN without first trying to represent its positive magnitude.
+        if matches!(self.peek(),Some(Token::Int(_))) ||
+            matches!(self.peek(),Some(Token::Plus|Token::Minus)) &&
+            matches!(self.tokens.get(self.at+1),Some(Token::Int(_)))
+        {return Ok(Scalar::Literal(self.literal()?));}
+        if self.eat("null"){return Ok(Scalar::Literal(None));}
+        if self.take(Token::Plus){return self.primary(depth+1);}
+        if self.take(Token::Minus){
+            return Ok(Scalar::Binary(Arithmetic::Subtract,Box::new(Scalar::Literal(Some(0))),
+                Box::new(self.primary(depth+1)?)));
+        }
+        Ok(Scalar::Column(self.name()?))
+    }
+    fn product(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.primary(depth)?;
+        while self.take(Token::Star){
+            self.scalar_node()?;
+            e=Scalar::Binary(Arithmetic::Multiply,Box::new(e),Box::new(self.primary(depth)?));
+        }
+        Ok(e)
+    }
+    fn scalar(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.product(depth)?;
+        loop{
+            let op=if self.take(Token::Plus){Arithmetic::Add}
+                else if self.take(Token::Minus){Arithmetic::Subtract}else{break;};
+            self.scalar_node()?;
+            e=Scalar::Binary(op,Box::new(e),Box::new(self.product(depth)?));
+        }
+        Ok(e)
     }
     fn relation(&mut self)->Result<Relation,String>{
         let table=self.ident()?;let alias=if self.eat("as"){self.ident()?}else{table.clone()};
@@ -88,15 +157,25 @@ impl Parser {
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
-        let start=self.at;let word=self.ident()?;
-        if self.take(Token::L){
+        if matches!(self.peek(),Some(Token::Word(_))) &&
+            self.tokens.get(self.at+1)==Some(&Token::L){
+            let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
-                "min"=>Agg::Min,"max"=>Agg::Max,_=>return Err("unsupported aggregate".into())};
-            let name=if self.take(Token::Star){
-                if agg!=Agg::Count{return Err("only COUNT accepts *".into());}None
-            }else{Some(self.name()?)};
-            self.expect(Token::R)?;Ok(Item::Aggregate(agg,name))
-        }else{self.at=start;Ok(Item::Column(self.name()?))}
+                "min"=>Agg::Min,"max"=>Agg::Max,_=>return Err("unsupported aggregate or function".into())};
+            if self.take(Token::Star){
+                if agg!=Agg::Count{return Err("only COUNT accepts *".into());}
+                self.expect(Token::R)?;return Ok(Item::Aggregate(agg,None));
+            }
+            let e=self.scalar(0)?;self.expect(Token::R)?;
+            return Ok(match e{
+                Scalar::Column(n)=>Item::Aggregate(agg,Some(n)),
+                e=>Item::AggregateExpression(agg,e),
+            });
+        }
+        Ok(match self.scalar(0)?{
+            Scalar::Column(n)=>Item::Column(n),
+            e=>Item::Expression(e),
+        })
     }
     fn node(&mut self)->Result<(),String>{
         self.boolean_nodes+=1;
@@ -127,6 +206,7 @@ impl Parser {
         Ok(c)
     }
     fn nonnegative(&mut self)->Result<usize,String>{
+        self.take(Token::Plus);
         match self.next(){Some(Token::Int(n))=>usize::try_from(n).map_err(|_|"expected nonnegative integer".into()),_=>Err("expected nonnegative integer".into())}
     }
     fn select(&mut self)->Result<Select,String>{
@@ -247,7 +327,7 @@ impl Parser {
     }
 }
 pub(crate) fn parse(sql:&str)->Result<Statement,String>{
-    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0};
+    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0};
     let s=p.statement()?;p.take(Token::Semi);
     if p.peek().is_some(){return Err(format!("unsupported trailing syntax at token {}",p.at));}
     Ok(s)

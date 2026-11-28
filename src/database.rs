@@ -11,6 +11,7 @@ use std::cell::RefCell;
 pub(crate) mod storage;
 mod journal;
 mod mutation;
+mod scalar;
 pub use journal::DurableDatabase;
 
 #[derive(Debug)]
@@ -318,6 +319,9 @@ impl Database{
             let count=plan.execute(&mut refs)?;
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
+        if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
+            return self.select_scalar(&s,&schemas[0],&bind,filters[0].as_ref());
+        }
         let group:Vec<usize>=s.groups.iter().map(|n|bind(n).map(|c|c.column)).collect::<Result<_,_>>()?;
         let aggregate=s.items.iter().any(|i|matches!(i,Item::Aggregate(..))) || !group.is_empty();
         let mut headings=Vec::new();let mut projection=Vec::new();
@@ -336,6 +340,7 @@ impl Database{
                         output.push((true,slot));
                     }else{projection.push(c);}
                 }
+                Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|c|c.column)).transpose()?;
                     let op=match(*a,c){

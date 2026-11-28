@@ -730,6 +730,36 @@ mod tests {
         assert!(super::super::page_can_improve(disk.summary(0).unwrap(),&[0],&[(0,false,false)],&[Value::Integer(4)]));
     }
     #[test]
+    fn sql_scalar_projection_and_streaming_aggregates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,10),(2,10),(3,20),(NULL,20)").unwrap();
+        let cases=[
+            ("SELECT x+2*3 AS a, (x+2)*3 AS b FROM t WHERE x IS NOT NULL ORDER BY x",
+                vec![vec![Value::Integer(7),Value::Integer(9)],vec![Value::Integer(8),Value::Integer(12)],vec![Value::Integer(9),Value::Integer(15)]]),
+            ("SELECT SUM(x*y), COUNT(x+1), MAX(x-1), MIN(x*2) FROM t",
+                vec![vec![Value::Integer(90),Value::Count(3),Value::Integer(2),Value::Integer(2)]]),
+            ("SELECT y, SUM(x*y) AS total FROM t GROUP BY y ORDER BY y",
+                vec![vec![Value::Integer(10),Value::Integer(30)],vec![Value::Integer(20),Value::Integer(60)]]),
+            ("SELECT SUM(x*y), COUNT(x+1) FROM t WHERE x > 100",
+                vec![vec![Value::Null,Value::Count(0)]]),
+            ("SELECT x*-2 AS a FROM t WHERE x IS NOT NULL ORDER BY a LIMIT 2",
+                vec![vec![Value::Integer(-6)],vec![Value::Integer(-4)]]),
+            ("SELECT -9223372036854775808 AS a FROM t LIMIT 1",
+                vec![vec![Value::Integer(i64::MIN as i128)]]),
+        ];
+        for (sql,expected) in cases{
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),
+                _=>panic!("expected rows"),
+            }
+        }
+        assert!(db.execute("SELECT x+9223372036854775807 FROM t").is_err());
+        assert!(db.execute("SELECT missing+1 FROM t").is_err());
+        db.execute("INSERT INTO t VALUES (9223372036854775807,0)").unwrap();
+        assert!(db.execute("SELECT x+1 FROM t WHERE y > 0").is_ok());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

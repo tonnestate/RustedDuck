@@ -244,6 +244,40 @@ impl Table {
         Self::new(program.output_count(),blocks)
     }
 
+    /// Stream computed columns block by block through the same filter
+    /// and expression DAG. A filtered-out row is never evaluated.
+    pub(crate) fn visit_expressions<F>(&mut self,predicate:Option<&Predicate>,
+        program:&crate::expression::ExpressionProgram,limit:CacheLimit,mut sink:F)
+        ->Result<(),QueryError>
+    where F:FnMut(&PredicateBlock)->Result<(),QueryError>
+    {
+        if program.schema_width()!=self.width{return Err(QueryError::SchemaWidth);}
+        let filter=predicate.map(|p|FilterProgram::compile(self.width,p)).transpose()?;
+        self.visit_program(filter.as_ref(),|block,selection|{
+            let rows=selection.words.map(|_|selection.rows().collect::<Vec<_>>());
+            let columns=program.execute(block,rows.as_deref())?;
+            let result=PredicateBlock::from_columns(selection.selected_count(),columns,limit)?;
+            sink(&result)
+        })
+    }
+
+    /// Keep only aggregate states and one computed block, rather than a
+    /// temporary table of all expression results.
+    pub(crate) fn group_expressions(&mut self,predicate:Option<&Predicate>,
+        program:&crate::expression::ExpressionProgram,keys:&[usize],
+        aggregates:&[Aggregate],max_groups:usize,limit:CacheLimit)
+        ->Result<Vec<GroupRow>,QueryError>
+    {
+        let plan=PreparedGroupBy::compile(program.output_count(),None,keys,aggregates,max_groups)?;
+        let mut groups=GroupTable::new(max_groups);
+        // A global aggregate returns one row even on empty input.
+        if keys.is_empty(){groups.resolve(&[],&plan.aggregate)?;}
+        self.visit_expressions(predicate,program,limit,|block|{
+            groups.consume(block,Selection{count:block.row_count(),words:None},&plan)
+        })?;
+        Ok(groups.finish(&plan.aggregate))
+    }
+
     /// Exact grouped aggregation over nullable integer keys. The caller
     /// provides an explicit cardinality budget, not an allocator/RSS bound.
     pub fn group_by(
