@@ -3,6 +3,7 @@
 //! not enumerated. The original SQL expression retains its own type guard.
 use super::*;
 use crate::tensor::TensorTrain;
+use crate::{Factor,Key,Semiring,Var};
 
 type MultiMonomial=Vec<Vec<usize>>;
 type MultiTerms=BTreeMap<MultiMonomial,i128>;
@@ -373,6 +374,160 @@ fn common_keys(n:usize,equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
     Ok(keys)
 }
 
+// Arbitrary equality classes may occur in only a subset of inputs or
+// contain several columns of one input. Each local factor is keyed by
+// its own class scope, not by an artificial global composite key.
+struct GraphLayout{
+    keys:Vec<Vec<(usize,Option<Arc<[i64]>>)>>,
+    classes:Vec<Vec<Var>>,
+}
+fn graph_layout(n:usize,equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
+    ->Result<GraphLayout,DatabaseError>
+{
+    let mut graph=BTreeMap::<ColumnRef,Vec<ColumnRef>>::new();
+    for &(a,b) in equalities{
+        if a.relation>=n||b.relation>=n{return Err(QueryError::InvalidBindings.into());}
+        graph.entry(a).or_default().push(b);graph.entry(b).or_default().push(a);
+    }
+    if graph.is_empty(){return Err(error("missing multiway join keys"));}
+    let mut seen=BTreeSet::new();
+    let mut layout=GraphLayout{keys:vec![Vec::new();n],classes:vec![Vec::new();n]};
+    let mut var=0u32;
+    for &start in graph.keys(){
+        if seen.contains(&start){continue;}
+        let mut stack=vec![start];let mut component=BTreeSet::new();
+        while let Some(c)=stack.pop(){
+            if !seen.insert(c){continue;}
+            component.insert(c);stack.extend(graph[&c].iter().copied());
+        }
+        for c in component{
+            layout.keys[c.relation].push((c.column,recodes.get(&c).cloned()));
+            layout.classes[c.relation].push(var);
+        }
+        var=var.checked_add(1).ok_or(QueryError::Overflow)?;
+    }
+    Ok(layout)
+}
+struct GraphInput<'a>{
+    scope:Vec<Var>,
+    rows:Vec<(Vec<Key>,&'a Profile)>,
+}
+fn graph_inputs<'a>(sides:&'a [Side],layout:&GraphLayout)->Result<Vec<GraphInput<'a>>,QueryError>{
+    let empty=GroupKey::new();
+    sides.iter().zip(&layout.classes).map(|(side,classes)|{
+        let scope:Vec<_>=classes.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+        let mut rows=Vec::new();
+        'profile: for (key,bucket) in &side.profiles{
+            let Some(key)=key else{continue;};
+            if key.len()!=classes.len(){return Err(QueryError::InvalidBindings);}
+            let mut projected=Vec::with_capacity(scope.len());
+            let mut last=None;
+            for (&var,&value) in classes.iter().zip(key){
+                if let Some((previous,old))=last{
+                    if previous==var{
+                        if old!=value{continue 'profile;}
+                        continue;
+                    }
+                }
+                last=Some((var,value));projected.push(crate::query::encode_i64(value));
+            }
+            rows.push((projected,bucket.get(&empty).ok_or(QueryError::InvalidBindings)?));
+        }
+        Ok(GraphInput{scope,rows})
+    }).collect()
+}
+
+// The signed SUM weight is intentionally not advertised as a natural
+// weight; count-only natural quotient optimizations must not use it.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct SignedWeight(i128);
+impl Semiring for SignedWeight{
+    fn zero()->Self{Self(0)}
+    fn one()->Self{Self(1)}
+    fn add(&self,rhs:&Self)->Result<Self,crate::Error>{
+        self.0.checked_add(rhs.0).map(Self).ok_or(crate::Error::Overflow)
+    }
+    fn mul(&self,rhs:&Self)->Result<Self,crate::Error>{
+        self.0.checked_mul(rhs.0).map(Self).ok_or(crate::Error::Overflow)
+    }
+}
+const MAX_GRAPH_WORK:usize=8_388_608;
+fn graph_charge(work:&mut usize,cost:usize)->Result<(),QueryError>{
+    *work=work.checked_sub(cost).ok_or(QueryError::InputFactorLimit)?;Ok(())
+}
+fn graph_contract<S:Semiring>(inputs:&[GraphInput<'_>],limit:usize,work:&mut usize,
+    mut weight:impl FnMut(usize,&Profile)->Result<S,QueryError>)->Result<S,QueryError>
+{
+    let mut factors=Vec::with_capacity(inputs.len());
+    for (s,input) in inputs.iter().enumerate(){
+        graph_charge(work,input.rows.len().saturating_mul(input.scope.len().saturating_add(1)))?;
+        let rows=input.rows.iter().map(|(k,p)|Ok((k.clone(),weight(s,p)?)))
+            .collect::<Result<Vec<_>,QueryError>>()?;
+        factors.push(Factor::new(input.scope.clone(),rows)?);
+    }
+    // Linear sparse messages for certified acyclic incidence graphs,
+    // including signed observations. Cycles use the existing general
+    // factor planner only within a conservative Cartesian support cap.
+    if let Some(v)=crate::forest::count_generic(&factors)?{return Ok(v);}
+    let bound=factors.iter().try_fold(1usize,|n,f|n.checked_mul(f.rows().len()))
+        .ok_or(QueryError::InputFactorLimit)?;
+    if bound>limit{return Err(QueryError::InputFactorLimit);}
+    let scope=factors.iter().map(|f|f.scope().len()).sum::<usize>();
+    graph_charge(work,bound.saturating_mul(scope.saturating_add(1)))?;
+    let result=crate::evaluate_projected(factors,&[])?;
+    Ok(result.rows().values().next().cloned().unwrap_or_else(S::zero))
+}
+
+// Independent conservative range certificate for a graph. Bounds
+// include locally eligible but globally unmatched profiles; rejection
+// is possible even for a query whose true joined values would fit.
+// A successful certificate covers every actual joined tuple.
+fn graph_ranges(inputs:&[GraphInput<'_>],ops:&[Vec<LocalOp>])->Result<Vec<Profile>,QueryError>{
+    inputs.iter().zip(ops).map(|(input,ops)|{
+        let mut stats=ops.iter().map(|op|initial(op.kind)).collect::<Vec<_>>();
+        for (_,profile) in &input.rows{
+            for ((dst,op),value) in stats.iter_mut().zip(ops).zip(&profile.stats){
+                weighted(dst,op.kind,value,1)?;
+            }
+        }
+        Ok(Profile{n:0,groups:Vec::new(),stats,moments:Vec::new()})
+    }).collect()
+}
+fn graph_aggregate(plans:&[MultiOp],values:&mut [Value],inputs:&[GraphInput<'_>],
+    ops:&[Vec<LocalOp>],limit:usize)->Result<(),QueryError>
+{
+    let mut work=MAX_GRAPH_WORK;
+    let count=graph_contract(inputs,limit,&mut work,|_,p|Ok(p.n))?;
+    if count==0{return Ok(());}
+    let bounds=graph_ranges(inputs,ops)?;
+    let refs:Vec<_>=bounds.iter().collect();
+    for (plan,dst) in plans.iter().zip(values){
+        match plan{
+            MultiOp::Star=>*dst=Value::Count(count),
+            MultiOp::Expression{kind,guard,slots,terms,..}=>{
+                range(guard,&refs)?;
+                // The count channel is independent of signed sums:
+                // zero from cancellation is not SQL NULL.
+                let valid=graph_contract(inputs,limit,&mut work,|s,p|Ok(p.moments[slots[s]].n))?;
+                if *kind==Agg::Count{*dst=Value::Count(valid);continue;}
+                if valid==0{continue;}
+                let mut total=0i128;
+                for term in terms{
+                    let value=graph_contract(inputs,limit,&mut work,|s,p|{
+                        let m=&p.moments[slots[s]];
+                        let v=m.sums[term.indices[s]].ok_or(QueryError::UncertifiedExpression)?;
+                        Ok(SignedWeight(v))
+                    })?;
+                    total=total.checked_add(term.coefficient.checked_mul(value.0)
+                        .ok_or(QueryError::UncertifiedExpression)?).ok_or(QueryError::UncertifiedExpression)?;
+                }
+                *dst=Value::Integer(total);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::database::factorized_join) fn select(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
     dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
     filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
@@ -401,7 +556,9 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
     if !(3..=MAX_AXES).contains(&n)||!s.groups.is_empty()||s.joins.iter().any(|j|*j!=JoinType::Inner){
         return Err(error("multiway tensor aggregation requires 3–8 inner inputs and no GROUP BY"));
     }
-    let keys=common_keys(n,equalities,recodes)?;
+    let common=common_keys(n,equalities,recodes).ok();
+    let layout=if common.is_none(){Some(graph_layout(n,equalities,recodes)?)}else{None};
+    let keys=if let Some(keys)=&common{keys}else{&layout.as_ref().expect("graph layout").keys};
     let mut ops=vec![Vec::new();n];let mut specs=vec![Vec::new();n];
     let mut plans=Vec::new();let mut headings=Vec::new();let mut values=Vec::new();
     for (item,alias) in s.items.iter().zip(&s.aliases){
@@ -432,6 +589,11 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
             &[],&ops[i],&specs[i],false,remaining)?;
         remaining=remaining.checked_sub(side.profiles.len()).ok_or(QueryError::InputFactorLimit)?;
         sides.push(side);
+    }
+    if let Some(layout)=layout{
+        let inputs=graph_inputs(&sides,&layout)?;
+        graph_aggregate(&plans,&mut values,&inputs,&ops,db.limits.max_factor_rows)?;
+        return finish_rows(vec![values],headings,&order,s.offset,s.limit,db.limits.max_result_rows);
     }
     let anchor=(0..n).min_by_key(|&i|sides[i].profiles.len()).expect("multiway inputs");
     let empty:GroupKey=Vec::new();
@@ -619,6 +781,47 @@ mod tests{
         let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
         // (2*a.x*b.x*c.x)^2 on the original joint validity mask.
         assert_eq!(rows,vec![vec![Value::Integer(3380),Value::Count(8),Value::Count(12)]]);
+    }
+    #[test]
+    fn graph_chain_aggregates_without_shared_global_key(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,j BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE c (j BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2),(1,3),(2,9),(NULL,99)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,10,4),(1,20,5),(2,30,7),(1,10,NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES (10,6),(10,-1),(20,2),(30,NULL)").unwrap();
+        let q="SELECT SUM(a.x*b.x*c.x), COUNT(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(150),Value::Count(6),Value::Count(11)]]);
+        let q="SELECT SUM(a.x*b.x*c.x), COUNT(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j WHERE c.j=30";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Null,Value::Count(0),Value::Count(1)]]);
+    }
+    #[test]
+    fn graph_cycle_and_zero_sum_remain_distinct_from_empty(){
+        let mut db=Database::new(Limits::default());
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t} (k BIGINT,j BIGINT,x BIGINT)")).unwrap();
+        }
+        db.execute("INSERT INTO a VALUES (1,2,1),(1,2,-1),(9,2,7)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,3,2),(2,4,8)").unwrap();
+        db.execute("INSERT INTO c VALUES (3,1,3),(4,9,5)").unwrap();
+        let q="SELECT SUM(a.x*b.x*c.x), COUNT(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.j=b.k JOIN c ON b.j=c.k AND c.j=a.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(280),Value::Count(3),Value::Count(3)]]);
+        let q="SELECT SUM(a.x*b.x*c.x), COUNT(a.x*b.x*c.x) FROM a JOIN b ON a.j=b.k JOIN c ON b.j=c.k AND c.j=a.k WHERE a.k=1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(0),Value::Count(2)]]);
+    }
+    #[test]
+    fn graph_class_enforces_multiple_local_coordinates(){
+        let a=ColumnRef{relation:0,column:0};
+        let b=ColumnRef{relation:1,column:0};
+        let b2=ColumnRef{relation:1,column:1};
+        let c=ColumnRef{relation:2,column:0};
+        let l=graph_layout(3,&[(a,b),(b,c),(b2,c)],&KeyRecodes::new()).unwrap();
+        assert_eq!(l.classes,vec![vec![0],vec![0,0],vec![0]]);
     }
     #[test]
     fn rejects_nonshared_join_coordinates(){
