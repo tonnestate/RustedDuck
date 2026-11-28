@@ -1124,7 +1124,7 @@ impl Database{
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
-        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
+        if (floating||numeric_expr::items_require(&s.items))&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
             return Err(error("FLOAT/DOUBLE/DECIMAL joins and DISTINCT aggregates not yet supported"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
