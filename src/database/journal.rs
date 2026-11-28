@@ -1249,6 +1249,32 @@ mod tests {
         assert!(db.execute("SELECT SUM(a.x*a.x) FROM a JOIN b ON a.k=b.k").is_err());
     }
     #[test]
+    fn symbolic_join_moments_preserve_local_correlations_and_joint_null_masks(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2,3),(1,4,5),(1,100,NULL),(1,NULL,6),(2,9,10)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7,11),(1,13,17),(1,NULL,19),(1,23,NULL),(3,4,5)").unwrap();
+        let i=Value::Integer;let c=Value::Count;let n=Value::Null;
+        for (sql,expected) in [
+            ("SELECT COUNT(*),COUNT(a.x*b.y+a.z*b.w),SUM(a.x*b.y+a.z*b.w),SUM((a.x*b.y)*(a.z*b.w)),SUM((a.x*b.y)*(a.x*b.y)),SUM((a.x+1)*b.y),SUM((a.x*b.y-a.x*b.y)+(a.z*b.w-a.z*b.w)) FROM a JOIN b ON a.k=b.k",
+                vec![vec![c(16),c(4),i(344),i(7748),i(7484940),i(4687),i(0)]]),
+            ("SELECT a.k,COUNT(a.x*b.y+a.z*b.w),SUM(a.x*b.y+a.z*b.w) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k ORDER BY a.k",
+                vec![vec![i(1),c(4),i(344)],vec![i(2),c(0),n.clone()]]),
+            ("SELECT SUM(a.x*b.y+a.z*b.w) FROM a JOIN b ON a.k=b.k WHERE a.x=100",
+                vec![vec![n.clone()]]),
+        ]{match db.execute(sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),_=>panic!("expected rows"),
+        }}
+        db.execute("CREATE TABLE p (k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE q (k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO p VALUES (1,9223372036854775807)").unwrap();
+        db.execute("INSERT INTO q VALUES (1,2)").unwrap();
+        // Algebraic cancellation cannot hide an overflowing child.
+        assert!(db.execute("SELECT SUM((p.x*q.y)-(p.x*q.y)) FROM p JOIN q ON p.k=q.k").is_err());
+        assert!(db.execute("SELECT COUNT((p.x*q.y)-(p.x*q.y)) FROM p JOIN q ON p.k=q.k").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

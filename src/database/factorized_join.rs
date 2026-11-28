@@ -8,6 +8,8 @@ use crate::sql::{JoinType,Scalar};
 use crate::expression::Arithmetic;
 use crate::query::{PreparedAggregate,Selection};
 use std::sync::Arc;
+mod symbolic;
+use symbolic::{MomentSpec,MomentState,SymbolicOp};
 
 type JoinKey=Option<Vec<i64>>; // None: SQL equality cannot match.
 type GroupKey=Vec<Option<i64>>;
@@ -15,7 +17,7 @@ type GroupKey=Vec<Option<i64>>;
 struct LocalOp{output:Option<usize>,kind:Agg,column:usize}
 #[derive(Clone,Copy)]
 enum Output{Group(usize),Agg(usize)}
-struct Profile{n:u128,groups:Vec<Value>,stats:Vec<Value>}
+struct Profile{n:u128,groups:Vec<Value>,stats:Vec<Value>,moments:Vec<MomentState>}
 type Bucket=BTreeMap<GroupKey,Profile>;
 type Profiles=BTreeMap<JoinKey,Bucket>;
 struct Side{
@@ -171,7 +173,7 @@ impl BlockStats{
     }
 }
 fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<&Predicate>,
-    keys:&[(usize,Option<Arc<[i64]>>)],groups:&[usize],ops:&[LocalOp],preserve_support:bool,
+    keys:&[(usize,Option<Arc<[i64]>>)],groups:&[usize],ops:&[LocalOp],moments:&[MomentSpec],preserve_support:bool,
     limit:usize)->Result<Side,QueryError>
 {
     let program=filter.map(|p|FilterProgram::compile(table.column_count(),p)).transpose()?;
@@ -212,12 +214,15 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
             if !bucket.contains_key(&g){
                 if size>=limit{return Err(QueryError::InputFactorLimit);}
                 size+=1;
+                symbolic::validate_slots(moments,size)?;
                 bucket.insert(g.clone(),Profile{n:0,groups:groups.iter().map(|&c|read(block,types,dict,c,row)).collect(),
-                    stats:ops.iter().map(|op|initial(op.kind)).collect()});
+                    stats:ops.iter().map(|op|initial(op.kind)).collect(),
+                    moments:moments.iter().map(MomentSpec::initial).collect()});
             }
             let state=bucket.get_mut(&g).expect("profile");
             if once{
                 stats.accumulate(state,block,selection,types,dict)?;
+                symbolic::add_selection(moments,&mut state.moments,block,selection)?;
                 break;
             }
             // Distinct grouping keys within the block still take the
@@ -226,6 +231,7 @@ fn collect(table:&mut Table,types:&[LogicalType],dict:&Dictionary,filter:Option<
             for (&op,dst) in ops.iter().zip(&mut state.stats){
                 add_local(dst,op,read(block,types,dict,op.column,row),1)?;
             }
+            for (spec,m) in moments.iter().zip(&mut state.moments){spec.add(m,block,row,1)?;}
         }
         Ok(())
     })?;
@@ -335,6 +341,7 @@ struct Contraction<'a>{
     kinds:&'a [Agg],
     count_star:&'a [usize],
     cross:&'a [CrossOp],
+    symbolic:&'a [SymbolicOp],
     result:BTreeMap<GroupKey,ResultGroup>,
     max_groups:usize,
     remaining:usize,
@@ -375,6 +382,9 @@ impl Contraction<'_>{
         for op in self.cross{
             op.merge(&mut dst.stats[op.output],sides.map(|s|s.map(|(_,p)|p)))?;
         }
+        for op in self.symbolic{
+            op.merge(&mut dst.stats[op.output],sides.map(|s|s.map(|(_,p)|p)))?;
+        }
         Ok(())
     }
 }
@@ -404,7 +414,8 @@ impl Database{
                 .ok_or_else(||error("column must appear in GROUP BY"))
         };
         let mut ops=[Vec::new(),Vec::new()];let mut kinds=Vec::new();
-        let mut count_star=Vec::new();let mut cross=Vec::new();let mut output=Vec::new();let mut headings=Vec::new();
+        let mut count_star=Vec::new();let mut cross=Vec::new();
+        let mut symbolic=Vec::new();let mut moments=[Vec::new(),Vec::new()];let mut output=Vec::new();let mut headings=Vec::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
             match item{
                 Item::Column(n)=>{
@@ -429,7 +440,11 @@ impl Database{
                 Item::AggregateExpression(a,e)=>{
                     if kind.existence(){return Err(error("cross-input expressions are not exposed by SEMI/ANTI JOIN"));}
                     let index=kinds.len();
-                    cross.push(CrossOp::bind(index,*a,e,domains,bind,&mut ops)?);
+                    if matches!(e,Scalar::Binary(_,x,y) if matches!(x.as_ref(),Scalar::Column(_))&&matches!(y.as_ref(),Scalar::Column(_))){
+                        cross.push(CrossOp::bind(index,*a,e,domains,bind,&mut ops)?);
+                    }else{
+                        symbolic.push(SymbolicOp::bind(index,*a,e,domains,bind,&mut ops,&mut moments)?);
+                    }
                     kinds.push(*a);output.push(Output::Agg(index));
                     let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{name}({})",e.label())));
@@ -449,11 +464,11 @@ impl Database{
         let pass_right=if preserve_left{null_pass(wide::width(&domains[1]),filters[1].as_ref())?}else{false};
         let mut left=self.catalog[&s.relations[0].table].table.query_view(cache_limit())?;
         let mut right=self.catalog[&s.relations[1].table].table.query_view(cache_limit())?;
-        let a=collect(&mut left,&domains[0],&dictionaries[0],filters[0].as_ref(),&keys[0],&groups[0],&ops[0],preserve_right,limit)?;
-        let b=collect(&mut right,&domains[1],&dictionaries[1],filters[1].as_ref(),&keys[1],&groups[1],&ops[1],preserve_left,limit)?;
+        let a=collect(&mut left,&domains[0],&dictionaries[0],filters[0].as_ref(),&keys[0],&groups[0],&ops[0],&moments[0],preserve_right,limit)?;
+        let b=collect(&mut right,&domains[1],&dictionaries[1],filters[1].as_ref(),&keys[1],&groups[1],&ops[1],&moments[1],preserve_left,limit)?;
         let group_lanes=[0,1].map(|i|groups[i].iter().map(|&c|if domains[i][c].is_wide(){2}else{1}).sum());
         let mut contraction=Contraction{groups:[&groups[0],&groups[1]],group_lanes,ops:[&ops[0],&ops[1]],
-            kinds:&kinds,count_star:&count_star,cross:&cross,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
+            kinds:&kinds,count_star:&count_star,cross:&cross,symbolic:&symbolic,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
         if groups.iter().all(Vec::is_empty){
             if self.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
             contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect()});

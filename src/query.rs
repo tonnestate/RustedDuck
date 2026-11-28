@@ -23,6 +23,8 @@ pub enum QueryError {
     InputFactorLimit,
     JoinOutputLimit,
     Overflow,
+    /// A bounded symbolic representation or range proof was inconclusive.
+    UncertifiedExpression,
     Storage(String),
     Predicate(PredicateError),
     Factor(Error),
