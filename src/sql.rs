@@ -76,6 +76,8 @@ impl JoinType{
     pub(crate) fn existence(self)->bool{matches!(self,Self::Semi|Self::Anti)}
 }
 pub(crate) struct Select {
+    // None = ALL, empty = DISTINCT, nonempty = DISTINCT ON columns.
+    pub distinct:Option<Vec<Name>>,
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub joins:Vec<JoinType>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
@@ -563,6 +565,19 @@ impl Parser {
         match self.next(){Some(Token::Int(n))=>usize::try_from(n).map_err(|_|"expected nonnegative integer".into()),_=>Err("expected nonnegative integer".into())}
     }
     fn select(&mut self)->Result<Select,String>{
+        let distinct=if self.eat("distinct"){
+            let mut columns=Vec::new();
+            if self.eat("on"){
+                self.expect(Token::L)?;
+                columns.push(self.name()?);
+                while self.take(Token::Comma){
+                    if columns.len()>=256{return Err("DISTINCT ON column limit".into());}
+                    columns.push(self.name()?);
+                }
+                self.expect(Token::R)?;
+            }
+            Some(columns)
+        }else{self.eat("all");None};
         let mut items=Vec::new();let mut aliases=Vec::new();
         loop{
             let item=self.item()?;
@@ -640,7 +655,7 @@ impl Parser {
                 if !self.eat("rows"){self.eat("row");}
             }else{break;}
         }
-        Ok(Select{items,relations,equalities,joins,filter,groups,aliases,order,limit,offset})
+        Ok(Select{distinct,items,relations,equalities,joins,filter,groups,aliases,order,limit,offset})
     }
     fn statement(&mut self)->Result<Statement,String>{
         if self.eat("begin"){
@@ -1410,5 +1425,54 @@ mod mutation_returning_tests{
         }
         assert_eq!(rows(db.execute("SELECT COUNT(*) FROM t").unwrap()).1,vec![vec![Value::Count(2)]]);
         assert_eq!(rows(db.execute("SELECT n FROM t WHERE id=1").unwrap()).1,vec![vec![Value::Integer(1)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod native_distinct_tests{
+    use crate::database::{Database,Limits,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn native_distinct_nulls_wide_values_and_slice(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x VARCHAR,w UHUGEINT)").unwrap();
+        db.execute("INSERT INTO t VALUES ('z',340282366920938463463374607431768211455),('z',340282366920938463463374607431768211455),('a',1),(NULL,NULL),(NULL,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT DISTINCT x,w FROM t ORDER BY x LIMIT 2 OFFSET 1").unwrap()),vec![
+            vec![Value::Text("z".into()),Value::Unsigned(u128::MAX)],vec![Value::Null,Value::Null]]);
+        assert_eq!(rows(db.execute("SELECT DISTINCT x AS label FROM t ORDER BY label").unwrap()),vec![
+            vec![Value::Text("a".into())],vec![Value::Text("z".into())],vec![Value::Null]]);
+        assert_eq!(rows(db.execute("SELECT DISTINCT x FROM t WHERE x IS NULL").unwrap()),vec![vec![Value::Null]]);
+    }
+    #[test]
+    fn distinct_on_selects_best_with_hidden_order_and_null_key(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (g BIGINT,x BIGINT,label VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1,'old'),(2,7,'other'),(NULL,2,'null-old')").unwrap();
+        db.execute("INSERT INTO t VALUES (1,9,'winner'),(NULL,5,'null-winner'),(2,NULL,'missing')").unwrap();
+        assert_eq!(rows(db.execute("SELECT DISTINCT ON(g) label FROM t ORDER BY x DESC NULLS LAST").unwrap()),vec![
+            vec![Value::Text("winner".into())],vec![Value::Text("other".into())],vec![Value::Text("null-winner".into())]]);
+        assert_eq!(rows(db.execute("SELECT DISTINCT ON(g) g,x FROM t ORDER BY x DESC LIMIT 1 OFFSET 1").unwrap()),vec![vec![Value::Integer(2),Value::Integer(7)]]);
+    }
+    #[test]
+    fn unique_key_identity_and_nonunique_nullable_key(){
+        let mut limits=Limits::default();limits.max_result_rows=1;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY,x BIGINT UNIQUE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,NULL),(2,NULL),(3,4)").unwrap();
+        assert_eq!(rows(db.execute("SELECT DISTINCT id FROM t LIMIT 1 OFFSET 1").unwrap()),vec![vec![Value::Integer(2)]]);
+        assert_eq!(rows(db.execute("SELECT DISTINCT x FROM t WHERE x IS NULL").unwrap()),vec![vec![Value::Null]]);
+        assert!(db.execute("SELECT DISTINCT x FROM t").is_err());
+    }
+    #[test]
+    fn materialized_distinct_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,2),(2,1),(3,1)").unwrap();
+        assert_eq!(rows(db.execute("SELECT DISTINCT x+y AS total FROM t ORDER BY total").unwrap()),vec![vec![Value::Integer(3)],vec![Value::Integer(4)]]);
+        db.execute("CREATE TABLE d AS SELECT DISTINCT y FROM t").unwrap();
+        assert_eq!(rows(db.execute("SELECT y FROM d ORDER BY y").unwrap()),vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
     }
 }
