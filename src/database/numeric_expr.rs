@@ -289,3 +289,37 @@ pub(super) fn aggregate_type(a:crate::sql::Agg,t:LogicalType)->Result<LogicalTyp
         Agg::Min|Agg::Max=>t,
     })
 }
+
+
+#[cfg(test)]
+mod compressed_tests{
+    use super::*;
+    fn ty(w:u8,s:u8)->LogicalType{LogicalType::Decimal(DecimalType::new(w,s).unwrap())}
+    fn block(columns:Vec<Column>,n:usize)->PredicateBlock{
+        PredicateBlock::from_columns(n,columns,super::super::cache_limit()).unwrap()
+    }
+    fn col(i:usize,t:LogicalType)->Bound{Bound{ty:t,expr:Expr::Column(i)}}
+    #[test]
+    fn affine_product_and_scale_alignment_preserve_polynomial_codecs(){
+        let types=[ty(6,2),ty(6,2)];
+        let b=block(vec![Column::affine(1,1,100).unwrap(),Column::affine(3,2,100).unwrap()],100);
+        let prod=Bound{ty:ty(12,4),expr:Expr::Binary(Arithmetic::Multiply,Box::new(col(0,types[0])),Box::new(col(1,types[1])))};
+        let c=prod.compressed(&b,&types).unwrap();
+        assert_eq!(c.quadratic_parameters(),Some((3,7,4)));
+        assert_eq!(c.get(10),Some(253));
+        let one=literal(Value::Decimal(Decimal::parse_exact(DecimalType::new(1,0).unwrap(),"1").unwrap()),ty(1,0));
+        let sum=Bound{ty:ty(13,4),expr:Expr::Binary(Arithmetic::Add,Box::new(prod),Box::new(one))};
+        let c=sum.compressed(&b,&types).unwrap();
+        assert_eq!(c.quadratic_parameters(),Some((10003,7,4)));
+    }
+    #[test]
+    fn uncertified_cast_nullable_and_float_blocks_fall_back(){
+        let types=[ty(3,0)];
+        let b=block(vec![Column::affine(99,1,3).unwrap()],3);
+        assert!(cast(col(0,types[0]),ty(2,0),false).compressed(&b,&types).is_none());
+        let b=block(vec![Column::from_nullable(vec![Some(1),None,Some(3)])],3);
+        let e=Bound{ty:ty(6,0),expr:Expr::Binary(Arithmetic::Multiply,Box::new(col(0,types[0])),Box::new(col(0,types[0])))};
+        assert!(e.compressed(&b,&types).is_none());
+        assert!(cast(col(0,types[0]),LogicalType::Double,false).compressed(&b,&types).is_none());
+    }
+}
