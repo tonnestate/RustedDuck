@@ -32,9 +32,18 @@ pub trait Semiring: Clone + Eq {
     /// weights should return equal keys. Collisions are checked by Eq;
     /// the default supports custom semirings without changing their API.
     fn quotient_weight_key(&self) -> Option<u128> { None }
+
+    /// Opt in only for exact natural-number weights: both conversions must
+    /// preserve equality, zero, one, addition and multiplication wherever
+    /// representable, with no modular reduction, rounding or saturation.
+    /// This is deliberately separate from a hash/fingerprint contribution.
+    fn quotient_natural(&self) -> Option<u128> { None }
+    fn quotient_from_natural(_value: u128) -> Option<Self> { None }
 }
 
 impl Semiring for u128 {
+    fn quotient_natural(&self) -> Option<u128> { Some(*self) }
+    fn quotient_from_natural(value: u128) -> Option<Self> { Some(value) }
     fn quotient_weight_key(&self) -> Option<u128> { Some(*self) }
     fn zero() -> Self { 0 }
     fn one() -> Self { 1 }
