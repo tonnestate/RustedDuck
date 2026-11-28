@@ -44,7 +44,7 @@ pub(super) fn validate_schema(name:&str,entry:&Entry,catalog:&Catalog)->Result<(
 }
 pub(super) fn impact(catalog:&Catalog,stmt:&Statement)->Result<Option<Impact>,DatabaseError>{
     let (name,append,changed,delete)=match stmt{
-        Statement::Insert(name,..)=>(name,true,None,false),
+        Statement::Insert(name,_,_,action)=>(name,!action.updates(),None,false),
         Statement::Update(name,assignments,_)=>{
             (name,false,Some(assignments.iter().map(|(n,_)|n.as_str()).collect::<BTreeSet<_>>()),false)
         }
