@@ -21,6 +21,53 @@ const MAX_JOURNAL:u64=256*1024*1024;
 fn journal_path(path:&Path)->PathBuf {
     let mut name=path.as_os_str().to_os_string();name.push(".wal");PathBuf::from(name)
 }
+// Query INSERTs are lowered to literal VALUES before admission. This
+// is a bounded writer: no expanded query result can create an oversized
+// journal string or bypass the existing SQL replay grammar.
+struct JournalSql(String);
+impl std::fmt::Write for JournalSql{
+    fn write_str(&mut self,s:&str)->std::fmt::Result{
+        if s.len()>MAX_RECORD.saturating_sub(self.0.len()){return Err(std::fmt::Error);}
+        self.0.push_str(s);Ok(())
+    }
+}
+fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
+    use std::fmt::Write;
+    let Statement::Insert(name,columns,rows)=stmt else{return Err(error("expected materialized INSERT"));};
+    let mut out=JournalSql(String::new());
+    let result=(||->std::fmt::Result{
+        write!(&mut out,"INSERT INTO {name}")?;
+        if let Some(columns)=columns{
+            out.write_char('(')?;
+            for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
+            out.write_char(')')?;
+        }
+        out.write_str(" VALUES ")?;
+        for (i,row) in rows.iter().enumerate(){
+            if i>0{out.write_char(',')?;}
+            out.write_char('(')?;
+            for (j,value) in row.iter().enumerate(){
+                if j>0{out.write_char(',')?;}
+                match value{
+                    None=>out.write_str("NULL")?,
+                    Some(sql::Input::Number(n))=>write!(&mut out,"{n}")?,
+                    Some(sql::Input::Text(s))=>{
+                        out.write_char('\'')?;
+                        for part in s.split_inclusive('\''){
+                            out.write_str(part)?;
+                            if part.ends_with('\''){out.write_char('\'')?;}
+                        }
+                        out.write_char('\'')?;
+                    }
+                }
+            }
+            out.write_char(')')?;
+        }
+        Ok(())
+    })();
+    result.map_err(|_|invalid("materialized INSERT exceeds journal record limit"))?;
+    Ok(out.0)
+}
 fn mutation(s:&Statement)->bool {
     matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..))
 }
@@ -201,6 +248,23 @@ impl DurableDatabase {
     pub fn execute(&mut self,sql_text:&str)->Result<ResultSet,DatabaseError> {
         self.healthy()?;
         let stmt=sql::parse(sql_text).map_err(DatabaseError::Sql)?;
+        // Persist the selected values, not the query: recovery never
+        // re-runs a SELECT with potentially different row ordering.
+        let materialized;
+        let (stmt,sql_text)=match stmt{
+            Statement::InsertSelect(name,columns,by_name,source)=>{
+                let lowered=self.db.prepare_insert_select(name,columns,by_name,source)?;
+                if matches!(&lowered,Statement::Insert(_,_,rows) if rows.is_empty()){
+                    return Ok(ResultSet::Affected(0));
+                }
+                materialized=materialized_insert(&lowered)?;
+                // Check token/statement limits before mutation. Replay
+                // consumes exactly this already validated literal SQL.
+                let stmt=sql::parse(&materialized).map_err(DatabaseError::Sql)?;
+                (stmt,materialized.as_str())
+            }
+            stmt=>(stmt,sql_text),
+        };
         match stmt {
             Statement::Begin=>{
                 self.db.begin()?;
@@ -335,6 +399,28 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+    #[test]
+    fn query_insert_recovery_records_values_not_select(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT,name VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'O''Brien')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t BY NAME SELECT name,id FROM t LIMIT 1").unwrap();
+        db.execute("COMMIT").unwrap();
+        let bytes=fs::read(journal_path(&path)).unwrap();
+        assert!(!bytes.windows(b"SELECT".len()).any(|w|w==b"SELECT"));
+        assert!(bytes.windows(b"O''Brien".len()).any(|w|w==b"O''Brien"));
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t SELECT id,name FROM t").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("O'Brien".into())];2]);
     }
     #[test]
     fn named_insert_replays_and_rolls_back_without_storage_changes(){
