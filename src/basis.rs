@@ -3,10 +3,10 @@
 //! verified nonnegative integral results are exported to the semiring.
 //! Every unsupported case, work limit, or arithmetic failure declines.
 use crate::{Factor, Key, Semiring, Var};
+use crate::planner::{Pair, Row, MAX_BASIS_ROWS};
 use std::collections::BTreeMap;
 
 const MAX_RANK: usize = 8;
-const MAX_INPUT_ROWS: u128 = 100_000;
 const MAX_WORK: u128 = 2_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,17 +77,6 @@ impl Rational {
 }
 
 type Sparse = BTreeMap<Vec<Key>, Rational>;
-type Row<'a, S> = (&'a [Key], &'a S);
-type Slices<'a, S> = BTreeMap<Key, Vec<Row<'a, S>>>;
-
-fn slices<S: Semiring>(f: &Factor<S>, pos: usize) -> Slices<'_, S> {
-    let mut result: Slices<'_, S> = BTreeMap::new();
-    for (row, value) in &f.rows {
-        result.entry(row[pos]).or_default().push((row.as_slice(), value));
-    }
-    result
-}
-
 fn boundary(row: &[Key], pos: usize) -> Vec<Key> {
     row[..pos].iter().chain(&row[pos + 1..]).copied().collect()
 }
@@ -142,39 +131,22 @@ struct BasisVector {
 /// A profile that reduces to zero is reconstructed by its recorded
 /// coefficients; a nonzero residual adds its normalized vector exactly.
 pub(super) fn try_contract<S: Semiring>(
-    a: &Factor<S>, b: &Factor<S>, var: Var,
+    pair: &Pair<'_, S>,
 ) -> Option<Factor<S>> {
-    // Only the explicit exact natural-number interface authorizes this path.
     S::quotient_from_natural(1)?;
-    let (left, right) = if a.rows.len() <= b.rows.len() { (a, b) } else { (b, a) };
-    let lp = left.scope.binary_search(&var).ok()?;
-    let rp = right.scope.binary_search(&var).ok()?;
-    if left.scope.len() <= 1 || right.scope.len() <= 1
-        || left.scope.iter().any(|v| *v != var && right.scope.binary_search(v).is_ok())
-    {
+    let (left, right, lp, rp) = (pair.left, pair.right, pair.lp, pair.rp);
+    let (ls, rs) = (&pair.ls, &pair.rs);
+    let (input, baseline, matched) = (pair.input, pair.baseline, pair.matched);
+    if input > MAX_BASIS_ROWS || matched < 3 || baseline <= input.saturating_mul(8) {
         return None;
     }
-    let input = (left.rows.len() as u128).checked_add(right.rows.len() as u128)?;
-    if input < 128 || input > MAX_INPUT_ROWS { return None; }
-    let ls = slices(left, lp);
-    let rs = slices(right, rp);
-    let mut baseline = 0u128;
-    let mut matched = 0usize;
-    for (k, lrows) in &ls {
-        if let Some(rrows) = rs.get(k) {
-            matched += 1;
-            baseline = baseline.saturating_add(
-                (lrows.len() as u128).saturating_mul(rrows.len() as u128));
-        }
-    }
-    if matched < 3 || baseline <= input.saturating_mul(8) { return None; }
     // Count sparse-coordinate work, not wall time. Rational operations can
     // cost more than native integer products; leave a conservative margin.
     let mut work = Work { remaining: (baseline / 2).min(MAX_WORK) };
     work.charge(input)?;
     let mut basis: Vec<BasisVector> = Vec::new();
 
-    for (k, lrows) in &ls {
+    for (k, lrows) in ls {
         let Some(rrows) = rs.get(k) else { continue; };
         work.charge((lrows.len() as u128).saturating_add(rrows.len() as u128))?;
         let mut residual = sparse_profile(lrows, lp)?;

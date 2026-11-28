@@ -21,6 +21,10 @@ sum_x (product of factors containing x) can replace those factors with a single 
 
 The initial kernel uses sparse factor tables, checked natural-number multiplicities and Boolean existence semantics. The last join in an elimination bucket can directly aggregate its projection, avoiding a separate full join result. It does not construct pinned-colouring gadgets. Sparse factors use exact u64 domain identifiers; domain restrictions must be represented explicitly when needed. Automatic boundary projection and shared-variable elimination are exposed by `evaluate_projected`; unary buckets are contracted without intermediate pairwise join tables. It is not yet a SQL engine.
 
+## Adaptive mathematical execution planner
+
+The planner chooses private projection, unary contraction, one functional selector, or ordinary bucket contraction using structural information. For eligible binary contractions, it shares key-slice indexes, computes matched pair counts, samples exact/primitive profiles and optionally probes a small modular rank. At most one expensive reduction is attempted per binary contraction; every rewrite is checked by its exact kernel and can fall back to direct execution. Policy limits are not benchmark-calibrated. See [the planner design](docs/CONCEPT.md#eighth-implementation-one-adaptive-mathematical-execution-planner).
+
 ## Semantic quotient elimination
 
 The factor kernel now optionally groups eliminated join keys with exactly identical weighted boundary profiles, preaggregates the opposite boundary per class, and contracts representatives. The adaptive route uses exact equality after hashing and falls back when its work guard rejects the quotient. It currently handles binary contractions with one shared eliminated variable and disjoint remaining scopes. See [the mathematical derivation](docs/CONCEPT.md#third-implementation-exact-semantic-quotient-contraction).
@@ -31,7 +35,7 @@ Natural-number weighted profiles are normalized by their greatest common divisor
 
 ## Bounded exact linear basis reduction
 
-When primitive-ray grouping declines, the natural-number contraction can try a sparse rational echelon basis. It reduces general linearly dependent profiles and accumulates the opposite factor during basis construction, returning only exact nonnegative integral results. Rank, input and coordinate-work limits and checked arithmetic trigger fallback. See [the T1 transfer and limitations](docs/CONCEPT.md#sixth-implementation-bounded-exact-sparse-linear-basis-reduction).
+When the adaptive planner selects linear reduction, the natural-number contraction can try a sparse rational echelon basis. It reduces general linearly dependent profiles and accumulates the opposite factor during basis construction, returning only exact nonnegative integral results. Rank, input and coordinate-work limits and checked arithmetic trigger fallback. See [the T1 transfer and limitations](docs/CONCEPT.md#sixth-implementation-bounded-exact-sparse-linear-basis-reduction).
 
 ## Functional selector substitution
 

@@ -3,19 +3,9 @@
 //! Proportional profiles then share one primitive vector, with their
 //! individual positive integer scales transferred to the opposite factor.
 use crate::{Error, Factor, Key, Semiring, Var};
+use crate::planner::{Pair, Row};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-
-type Row<'a, S> = (&'a [Key], &'a S);
-type Slices<'a, S> = BTreeMap<Key, Vec<Row<'a, S>>>;
-
-fn slices<S: Semiring>(f: &Factor<S>, pos: usize) -> Slices<'_, S> {
-    let mut out: Slices<'_, S> = BTreeMap::new();
-    for (key, weight) in &f.rows {
-        out.entry(key[pos]).or_default().push((key.as_slice(), weight));
-    }
-    out
-}
 
 fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
@@ -89,35 +79,16 @@ struct Class {
 /// Primitive profiles are checked by exact coordinates and integer division,
 /// or exact weight equality for semirings without natural-number support.
 pub(super) fn try_contract<S: Semiring>(
-    a: &Factor<S>, b: &Factor<S>, var: Var,
+    pair: &Pair<'_, S>, var: Var,
 ) -> Result<Option<Factor<S>>, Error> {
-    let (left, right) = if a.rows.len() <= b.rows.len() { (a, b) } else { (b, a) };
-    let lp = left.scope.binary_search(&var).map_err(|_| Error::MissingVariable(var))?;
-    let rp = right.scope.binary_search(&var).map_err(|_| Error::MissingVariable(var))?;
-    if left.scope.len() <= 1 || right.scope.len() <= 1
-        || left.scope.iter().any(|v| *v != var && right.scope.binary_search(v).is_ok())
-    {
-        return Ok(None);
-    }
-
-    let input = (left.rows.len() as u128).saturating_add(right.rows.len() as u128);
-    if input < 128 { return Ok(None); }
-    let ls = slices(left, lp);
-    let rs = slices(right, rp);
-    let mut baseline = 0u128;
-    let mut matched = 0usize;
-    for (k, lrows) in &ls {
-        if let Some(rrows) = rs.get(k) {
-            matched += 1;
-            baseline = baseline.saturating_add(
-                (lrows.len() as u128).saturating_mul(rrows.len() as u128));
-        }
-    }
+    let (left, right, lp, rp) = (pair.left, pair.right, pair.lp, pair.rp);
+    let (ls, rs) = (&pair.ls, &pair.rs);
+    let (input, baseline, matched) = (pair.input, pair.baseline, pair.matched);
     if matched < 2 || baseline <= input.saturating_mul(4) { return Ok(None); }
 
     let mut classes: Vec<Class> = Vec::new();
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (&k, rows) in &ls {
+    for (&k, rows) in ls {
         if !rs.contains_key(&k) { continue; }
         let scale = primitive_scale(rows);
         let hash = fingerprint(rows, lp, scale);
@@ -203,4 +174,24 @@ pub(super) fn try_contract<S: Semiring>(
         }
     }
     Ok(Some(out))
+}
+
+/// Small exact profile probe for admission only. Does not construct a
+/// quotient or aggregate any opposite-side weights.
+pub(super) fn sample_duplicates<S: Semiring>(pair: &Pair<'_, S>, sample: &[Key]) -> usize {
+    let mut reps: Vec<(Key, Option<u128>, u64)> = Vec::new();
+    let mut duplicates = 0usize;
+    for &k in sample {
+        let rows = &pair.ls[&k];
+        let scale = primitive_scale(rows);
+        let hash = fingerprint(rows, pair.lp, scale);
+        if reps.iter().any(|&(r, s, h)| {
+            hash == h && equal_profile(rows, scale, &pair.ls[&r], s, pair.lp)
+        }) {
+            duplicates += 1;
+        } else {
+            reps.push((k, scale, hash));
+        }
+    }
+    duplicates
 }

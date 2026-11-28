@@ -8,6 +8,7 @@ mod reduce;
 mod quotient;
 mod substitution;
 mod basis;
+mod planner;
 pub use reduce::evaluate_projected;
 
 pub type Var = u32;
@@ -134,18 +135,7 @@ impl<S: Semiring> Factor<S> {
         match (self.scope.binary_search(&var).is_ok(), rhs.scope.binary_search(&var).is_ok()) {
             (true, false) => self.sum_out(var)?.join(rhs),
             (false, true) => self.join(&rhs.sum_out(var)?),
-            (true, true) => {
-                // Optional optimization. Reordering checked arithmetic may
-                // fail in a different intermediate, so retry the original
-                // contraction if quotient construction or evaluation fails.
-                match quotient::try_contract(self, rhs, var) {
-                    Ok(Some(result)) => Ok(result),
-                    Ok(None) | Err(_) => match basis::try_contract(self, rhs, var) {
-                        Some(result) => Ok(result),
-                        None => self.contract(rhs, Some(var)),
-                    },
-                }
-            },
+            (true, true) => planner::contract_pair(self, rhs, var),
             (false, false) => Err(Error::MissingVariable(var)),
         }
     }
@@ -200,31 +190,12 @@ impl<S: Semiring> Factor<S> {
 pub fn eliminate<S: Semiring>(
     factors: &mut Vec<Factor<S>>, var: Var,
 ) -> Result<(), Error> {
-    // Construct before mutating; arithmetic failure leaves input intact.
-    let mut bucket: Vec<&Factor<S>> = factors.iter()
+    // Plan and execute against immutable inputs before replacing the bucket.
+    let bucket: Vec<&Factor<S>> = factors.iter()
         .filter(|f| f.scope.binary_search(&var).is_ok()).collect();
-    if bucket.is_empty() { return Err(Error::MissingVariable(var)); }
-    // A verified functional selector can remove the variable from every
-    // factor without forming their product at all. Preserve factorization.
-    if let Some(reduced) = substitution::try_substitute(&bucket, var)
-        .or_else(|| substitution::try_rekey(&bucket, var))
-    {
-        factors.retain(|f| f.scope.binary_search(&var).is_err());
-        factors.extend(reduced);
-        return Ok(());
-    }
-    bucket.sort_by_key(|f| f.rows.len());
-    let result = if bucket.len() == 1 {
-        bucket[0].sum_out(var)?
-    } else if bucket.iter().all(|f| f.scope.len() == 1) {
-        reduce::unary_bucket(&bucket)?
-    } else {
-        let mut acc = (*bucket[0]).clone();
-        for f in &bucket[1..bucket.len()-1] { acc = acc.join(*f)?; }
-        acc.join_sum_out(bucket[bucket.len()-1], var)?
-    };
+    let reduced = planner::execute_bucket(bucket, var)?;
     factors.retain(|f| f.scope.binary_search(&var).is_err());
-    factors.push(result);
+    factors.extend(reduced);
     Ok(())
 }
 

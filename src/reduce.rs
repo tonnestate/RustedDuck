@@ -1,6 +1,6 @@
 //! Algebraic boundary reduction: remove unobservable private dimensions
 //! before constructing join combinations, and fuse unary bucket contraction.
-use crate::{eliminate, evaluate, Error, Factor, Key, Semiring, Var};
+use crate::{eliminate, evaluate, planner, Error, Factor, Key, Semiring, Var};
 use std::collections::BTreeMap;
 
 impl<S: Semiring> Factor<S> {
@@ -96,20 +96,7 @@ pub fn evaluate_projected<S: Semiring>(
             }
         }
 
-        // Rank remaining shared variables using an upper bound on the number
-        // of matching combinations, not a measured runtime estimate.
-        let mut candidates: BTreeMap<Var, (u128, usize)> = BTreeMap::new();
-        for f in &factors {
-            for &v in &f.scope {
-                if retained.binary_search(&v).is_ok() { continue; }
-                let score = candidates.entry(v).or_insert((1, 0));
-                score.0 = score.0.saturating_mul(f.rows.len() as u128);
-                score.1 = score.1.saturating_add(f.scope.len());
-            }
-        }
-        let next = candidates.iter()
-            .min_by_key(|(v, score)| (score.0, score.1, **v))
-            .map(|(&v, _)| v);
+        let next = planner::next_variable(&factors, retained);
         match next {
             Some(v) => eliminate(&mut factors, v)?,
             None => return evaluate(factors, &[]),

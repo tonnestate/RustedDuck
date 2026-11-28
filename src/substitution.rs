@@ -14,22 +14,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The candidate policy is intentionally incomplete: only the cheapest
 /// structurally eligible selector is inspected for functionality.
 pub(super) fn try_substitute<S: Semiring>(
-    bucket: &[&Factor<S>], var: Var,
+    bucket: &[&Factor<S>], var: Var, selector_index: usize,
 ) -> Option<Vec<Factor<S>>> {
     if bucket.len() < 2 || bucket.iter().all(|f| f.scope.len() == 1) {
         return None;
     }
 
-    // Substitution must not introduce extra variables into any factor.
-    // Choose a small defining factor whose determinant is already present
-    // in every other factor. All bucket factors contain var.
-    let (selector_index, selector) = bucket.iter().copied().enumerate()
-        .filter(|(_, h)| {
-            h.scope.iter().filter(|&&d| d != var).all(|d| {
-                bucket.iter().all(|g| g.scope.binary_search(d).is_ok())
-            })
-        })
-        .min_by_key(|(i, h)| (h.rows.len(), h.scope.len(), *i))?;
+    // The planner selects one structurally eligible candidate.
+    let selector = *bucket.get(selector_index)?;
+    if !selector.scope.iter().filter(|&&d| d != var)
+        .all(|d| bucket.iter().all(|g| g.scope.binary_search(d).is_ok()))
+    {
+        return None;
+    }
 
     let vp = selector.scope.binary_search(&var).ok()?;
     let determinant: Vec<Var> = selector.scope.iter().copied()
@@ -94,24 +91,16 @@ pub(super) fn try_substitute<S: Semiring>(
 /// Only try multiway buckets where preserving separate boundaries can
 /// avoid the creation of a large intermediate product.
 pub(super) fn try_rekey<S: Semiring>(
-    bucket: &[&Factor<S>], var: Var,
+    bucket: &[&Factor<S>], var: Var, selector_index: usize,
 ) -> Option<Vec<Factor<S>>> {
     if bucket.len() < 3 { return None; }
 
-    // Only inspect one small binary selector. Require at least one other
-    // factor missing its determinant; the existing path handles the case
-    // where all factors already contain it.
-    let (selector_index, selector, determinant) = bucket.iter().copied()
-        .enumerate()
-        .filter_map(|(i, h)| {
-            if h.scope.len() != 2 { return None; }
-            let d = h.scope.iter().copied().find(|&v| v != var)?;
-            if bucket.iter().all(|g| g.scope.binary_search(&d).is_ok()) {
-                return None;
-            }
-            Some((i, h, d))
-        })
-        .min_by_key(|(i, h, _)| (h.rows.len(), *i))?;
+    let selector = *bucket.get(selector_index)?;
+    if selector.scope.len() != 2 { return None; }
+    let determinant = selector.scope.iter().copied().find(|&v| v != var)?;
+    if bucket.iter().all(|g| g.scope.binary_search(&determinant).is_ok()) {
+        return None;
+    }
 
     let vp = selector.scope.binary_search(&var).ok()?;
     let dp = selector.scope.binary_search(&determinant).ok()?;
