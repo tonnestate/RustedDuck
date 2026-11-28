@@ -131,6 +131,12 @@ impl DurableDatabase {
                 (db,meta)
             }
             Err(DatabaseError::Io(e)) if e.kind()==io::ErrorKind::NotFound && !wal_exists=>{
+                // A missing companion page store is not a missing database.
+                // Never overwrite an existing manifest or orphan page data.
+                let mut pages=path.as_os_str().to_os_string();pages.push(".pages");
+                if path.try_exists()? || PathBuf::from(pages).try_exists()? {
+                    return Err(e.into());
+                }
                 let db=Database::new(limits);
                 let meta=SnapshotMeta{id:new_identity()?,sequence:0};
                 storage::write_snapshot(&db,&path,Some(meta))?;
@@ -302,6 +308,19 @@ mod tests {
         assert_eq!(count(&mut db),4);
         db.checkpoint().unwrap();
         assert_eq!(fs::read(&pages).unwrap(),extended);
+    }
+    #[test]
+    fn missing_companions_do_not_replace_existing_manifest() {
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let before=fs::read(&path).unwrap();
+        let mut pages=path.as_os_str().to_os_string();pages.push(".pages");
+        fs::remove_file(PathBuf::from(pages)).unwrap();
+        fs::remove_file(journal_path(&path)).unwrap();
+        assert!(DurableDatabase::open(&path,Limits::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(),before);
     }
     #[test]
     fn incomplete_tail_and_failed_statement() {
