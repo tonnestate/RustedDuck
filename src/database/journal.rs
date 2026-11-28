@@ -84,7 +84,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
     Ok(out.0)
 }
 fn mutation(s:&Statement)->bool {
-    matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..))
+    matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..))
 }
 fn u64_at(bytes:&[u8])->u64 {
     u64::from_le_bytes(bytes.try_into().expect("fixed u64 field"))
@@ -451,6 +451,38 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+    #[test]
+    fn alter_table_replays_disk_schema_and_preserves_rename_pages(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT, name VARCHAR, wide HUGEINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'first',10),(2,NULL,20)").unwrap();
+        db.checkpoint().unwrap();
+        let pages=db.db.catalog["t"].table.disk_count();
+        assert!(pages>0);
+        db.execute("ALTER TABLE t RENAME COLUMN name TO label").unwrap();
+        db.execute("ALTER TABLE t RENAME TO renamed").unwrap();
+        assert_eq!(db.db.catalog["renamed"].table.disk_count(),pages);
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE renamed ADD COLUMN extra UHUGEINT").unwrap();
+        db.execute("ALTER TABLE renamed DROP COLUMN wide").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE renamed DROP COLUMN label").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.column_types("t").is_none());
+        assert_eq!(db.column_types("renamed"),Some([super::super::LogicalType::BigInt,super::super::LogicalType::Varchar,super::super::LogicalType::UHugeInt].as_slice()));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,label,extra FROM renamed ORDER BY id").unwrap()else{panic!("expected rows")};
+        let expected=vec![vec![Value::Integer(1),Value::Text("first".into()),Value::Null],
+            vec![Value::Integer(2),Value::Null,Value::Null]];
+        assert_eq!(rows,expected);
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,label,extra FROM renamed ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,expected);
     }
     #[test]
     fn ctas_journal_replays_schema_and_values_atomically(){
