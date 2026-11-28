@@ -176,6 +176,7 @@ The repository contains an initial implementation, not just a proposal.
 | Compressed computation | Dictionary comparisons, affine filter boundaries, shared selection moments, affine aggregates and representation-preserving selections |
 | Hardware specialization | Monomorphized Rust kernels, const-generic aggregation, optional runtime AVX2 and little-endian AArch64 NEON comparison paths |
 | Grouped aggregation | Exact nullable composite keys, compressed dictionary and uniform-key paths, bounded direct addressing, adaptive selection-based or rowwise aggregation |
+| Physical joins | Bound inner, left, semi and anti equijoins; dense/hash build index, compressed probe reuse, bounded projected output and count-only contraction |
 | Relational bridge | Restricted exact inner-equijoin bag counts and grouped counts via the factor planner |
 
 These features are implemented at source level, but compilation and independent correctness validation remain outstanding. There are no measured RustedDuck performance results yet. The initial core is intentionally dependency-free. The optional explicit SIMD module is the only current local unsafe-code exception; it remains disabled by default.

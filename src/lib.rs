@@ -9,6 +9,7 @@ pub mod expression;
 #[cfg(feature = "explicit-simd")]
 mod simd;
 pub mod query;
+pub mod join;
 mod reduce;
 mod quotient;
 mod substitution;

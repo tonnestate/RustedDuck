@@ -1,0 +1,327 @@
+//! Physical equality joins over immutable native blocks. Build only keys
+//! and row references; gather projected payloads at the output boundary.
+//! No SQL binder, concurrent mutation, spill, or residual ON predicates.
+use crate::predicate::{CacheLimit, Column, FilterProgram, Predicate, PredicateBlock};
+use crate::query::{QueryError, Table, BLOCK_ROWS};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind { Inner, Left, Semi, Anti }
+
+/// Limits are counts, not a byte/RSS cap. A streaming sink can observe
+/// earlier batches before an error; it must handle partial output.
+#[derive(Clone, Copy, Debug)]
+pub struct JoinLimits {
+    pub max_build_rows: usize,
+    pub max_output_rows: u128,
+}
+
+pub struct PreparedJoin {
+    kind: JoinKind,
+    left_width: usize,
+    right_width: usize,
+    left_keys: Vec<usize>,
+    right_keys: Vec<usize>,
+    left_projection: Vec<usize>,
+    right_projection: Vec<usize>,
+    left_filter: Option<FilterProgram>,
+    right_filter: Option<FilterProgram>,
+    limits: JoinLimits,
+}
+
+impl PreparedJoin {
+    /// Input filters are applied to each relation BEFORE the join. In
+    /// particular a right filter is not a post-LEFT-JOIN WHERE condition.
+    pub fn compile(
+        kind: JoinKind, left_width:usize, right_width:usize,
+        keys:&[(usize,usize)], left_projection:&[usize],right_projection:&[usize],
+        left_filter:Option<&Predicate>,right_filter:Option<&Predicate>,limits:JoinLimits,
+    )->Result<Self,QueryError> {
+        if keys.is_empty() || (matches!(kind,JoinKind::Semi|JoinKind::Anti) && !right_projection.is_empty()) {
+            return Err(QueryError::InvalidBindings);
+        }
+        for &(l,r) in keys {
+            if l>=left_width {return Err(QueryError::MissingColumn(l));}
+            if r>=right_width {return Err(QueryError::MissingColumn(r));}
+        }
+        for &c in left_projection {
+            if c>=left_width {return Err(QueryError::MissingColumn(c));}
+        }
+        for &c in right_projection {
+            if c>=right_width {return Err(QueryError::MissingColumn(c));}
+        }
+        Ok(Self {
+            kind,left_width,right_width,
+            left_keys:keys.iter().map(|p|p.0).collect(),
+            right_keys:keys.iter().map(|p|p.1).collect(),
+            left_projection:left_projection.to_vec(),right_projection:right_projection.to_vec(),
+            left_filter:left_filter.map(|p|FilterProgram::compile(left_width,p)).transpose()?,
+            right_filter:right_filter.map(|p|FilterProgram::compile(right_width,p)).transpose()?,
+            limits,
+        })
+    }
+
+    pub fn output_width(&self)->usize {self.left_projection.len()+self.right_projection.len()}
+
+    fn validate(&self,left:&Table,right:&Table)->Result<(),QueryError> {
+        if left.column_count()!=self.left_width || right.column_count()!=self.right_width {
+            return Err(QueryError::SchemaWidth);
+        }
+        Ok(())
+    }
+
+    /// Build a physical join index and stream projected blocks of at most
+    /// BLOCK_ROWS. Output order is not a SQL ORDER BY contract.
+    pub fn execute<F>(&self,left:&mut Table,right:&mut Table,cache:CacheLimit,mut sink:F)
+        ->Result<(),QueryError>
+    where F:FnMut(PredicateBlock)->Result<(),QueryError> {
+        self.validate(left,right)?;
+        let index=self.build(right,false)?;
+        let mut total=0u128;
+        left.visit_indexed(self.left_filter.as_ref(),|_,block,selection| {
+            let keys:Vec<&Column>=self.left_keys.iter().map(|&i|block.column(i).expect("bound key")).collect();
+            let mut probe=Probe::new(&keys,&index);
+            let mut batch=Output::new();
+            for row in selection.rows() {
+                let found=probe.lookup(row);
+                match self.kind {
+                    JoinKind::Inner|JoinKind::Left => {
+                        if let Some(matches)=found {
+                            for &r in &matches.rows {
+                                batch.push(row,Some(r),&mut total,self.limits.max_output_rows)?;
+                                if batch.left.len()==BLOCK_ROWS {
+                                    batch.flush(block,right,self,cache,&mut sink)?;
+                                }
+                            }
+                        } else if self.kind==JoinKind::Left {
+                            batch.push(row,None,&mut total,self.limits.max_output_rows)?;
+                        }
+                    }
+                    JoinKind::Semi if found.is_some() => batch.push(row,None,&mut total,self.limits.max_output_rows)?,
+                    JoinKind::Anti if found.is_none() => batch.push(row,None,&mut total,self.limits.max_output_rows)?,
+                    _=>{}
+                }
+                if batch.left.len()==BLOCK_ROWS {batch.flush(block,right,self,cache,&mut sink)?;}
+            }
+            batch.flush(block,right,self,cache,&mut sink)
+        })
+    }
+
+    /// COUNT(*) over the join without generating joined rows. The
+    /// build index stores counts only; probe multiplicities are reduced
+    /// per block, then combined with the exact matching build count.
+    pub fn count(&self,left:&mut Table,right:&mut Table)->Result<u128,QueryError> {
+        self.validate(left,right)?;
+        let index=self.build(right,true)?;
+        let mut total=0u128;
+        left.visit_indexed(self.left_filter.as_ref(),|_,block,selection| {
+            let keys:Vec<&Column>=self.left_keys.iter().map(|&i|block.column(i).expect("bound key")).collect();
+            let mut probe=Probe::new(&keys,&index);
+            // A uniform tuple (including provably all-NULL keys) needs
+            // only one probe and one multiplication for the entire block.
+            if let Some(found)=probe.uniform {
+                let weight=self.weight(found);
+                let delta=weight.checked_mul(selection.selected_count() as u128).ok_or(QueryError::Overflow)?;
+                return add_total(&mut total,delta,self.limits.max_output_rows);
+            }
+            // Equal observed build entries have the same continuation
+            // weight. Reduce probe rows by that weight before summation.
+            // Dictionary resolution is reused by Probe across the block.
+            let mut weights=HashMap::<u128,u128>::new();
+            for row in selection.rows() {
+                let weight=self.weight(probe.lookup(row));
+                if weight!=0 {*weights.entry(weight).or_default()+=1;}
+            }
+            for (weight,n) in weights {
+                let delta=weight.checked_mul(n).ok_or(QueryError::Overflow)?;
+                add_total(&mut total,delta,self.limits.max_output_rows)?;
+            }
+            Ok(())
+        })?;
+        Ok(total)
+    }
+
+    fn weight(&self,entry:Option<&Entry>)->u128 {
+        match (self.kind,entry) {
+            (JoinKind::Inner,Some(e))|(JoinKind::Left,Some(e))=>e.count,
+            (JoinKind::Left,None)|(JoinKind::Semi,Some(_))|(JoinKind::Anti,None)=>1,
+            _=>0,
+        }
+    }
+
+    fn build(&self,right:&mut Table,count_only:bool)->Result<Index,QueryError> {
+        let mut index=Index::new(right,&self.right_keys);
+        let mut n=0usize;
+        let store_rows=!count_only && matches!(self.kind,JoinKind::Inner|JoinKind::Left);
+        right.visit_indexed(self.right_filter.as_ref(),|block_id,block,selection| {
+            let keys:Vec<&Column>=self.right_keys.iter().map(|&i|block.column(i).expect("bound key")).collect();
+            let mut key=Vec::with_capacity(keys.len());
+            // Constant key count/existence build: no row references needed.
+            if !store_rows {
+                if let Some(uniform)=uniform_key(&keys) {
+                    if let Some(k)=uniform {
+                        let amount=selection.selected_count();
+                        n=n.checked_add(amount).ok_or(QueryError::Overflow)?;
+                        if n>self.limits.max_build_rows {return Err(QueryError::JoinBuildLimit);}
+                        let e=index.entry(&k);
+                        e.count=e.count.checked_add(amount as u128).ok_or(QueryError::Overflow)?;
+                    }
+                    return Ok(());
+                }
+            }
+            for row in selection.rows() {
+                if !read_key(&keys,row,&mut key) {continue;}
+                n=n.checked_add(1).ok_or(QueryError::Overflow)?;
+                if n>self.limits.max_build_rows {return Err(QueryError::JoinBuildLimit);}
+                let e=index.entry(&key);
+                e.count=e.count.checked_add(1).ok_or(QueryError::Overflow)?;
+                if store_rows {e.rows.push(RowRef{block:block_id,row});}
+            }
+            Ok(())
+        })?;
+        Ok(index)
+    }
+}
+
+fn add_total(total:&mut u128,delta:u128,limit:u128)->Result<(),QueryError> {
+    let next=total.checked_add(delta).ok_or(QueryError::Overflow)?;
+    if next>limit {return Err(QueryError::JoinOutputLimit);}
+    *total=next;
+    Ok(())
+}
+
+#[derive(Clone,Copy)]
+struct RowRef {block:usize,row:usize}
+#[derive(Default)]
+struct Entry {count:u128,rows:Vec<RowRef>}
+
+enum Index {
+    Dense {lo:i64,slots:Vec<Option<Entry>>},
+    Single(HashMap<i64,Entry>),
+    Composite(HashMap<Vec<i64>,Entry>),
+}
+
+impl Index {
+    fn new(right:&Table,keys:&[usize])->Self {
+        if keys.len()!=1 {return Self::Composite(HashMap::new());}
+        // Exact conservative bounds from all blocks, even when filtered.
+        // A sparse or very wide domain uses the normal hash index.
+        let mut bounds:Option<(i64,i64)>=None;
+        let mut rows=0usize;
+        for block in &right.blocks {
+            rows=rows.saturating_add(block.row_count());
+            if let Some((lo,hi))=block.column(keys[0]).expect("bound key").range() {
+                bounds=Some(bounds.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
+            }
+        }
+        if let Some((lo,hi))=bounds {
+            let span=hi as i128-lo as i128+1;
+            if span<=4096 && span<=2*(rows as i128) {
+                return Self::Dense{lo,slots:(0..span as usize).map(|_|None).collect()};
+            }
+        }
+        Self::Single(HashMap::new())
+    }
+
+    fn entry(&mut self,key:&[i64])->&mut Entry {
+        match self {
+            Self::Dense{lo,slots}=>slots[(key[0] as i128-*lo as i128) as usize].get_or_insert_with(Entry::default),
+            Self::Single(map)=>map.entry(key[0]).or_default(),
+            Self::Composite(map)=>{
+                if !map.contains_key(key) {map.insert(key.to_vec(),Entry::default());}
+                map.get_mut(key).expect("inserted key")
+            }
+        }
+    }
+
+    fn lookup(&self,key:&[i64])->Option<&Entry> {
+        match self {
+            Self::Dense{lo,slots}=>{
+                let pos=usize::try_from(key[0] as i128-*lo as i128).ok()?;
+                slots.get(pos)?.as_ref()
+            }
+            Self::Single(map)=>map.get(&key[0]),
+            Self::Composite(map)=>map.get(key),
+        }
+    }
+}
+
+fn read_key(columns:&[&Column],row:usize,out:&mut Vec<i64>)->bool {
+    out.clear();
+    for c in columns {
+        match c.get(row) {Some(v)=>out.push(v),None=>return false}
+    }
+    true
+}
+
+/// Some(None) means at least one key column is all NULL. Otherwise
+/// Some(Some(key)) requires every key column to be all-valid constant.
+fn uniform_key(columns:&[&Column])->Option<Option<Vec<i64>>> {
+    if columns.iter().any(|c|c.range().is_none()) {return Some(None);}
+    let tuple:Option<Vec<i64>>=columns.iter().map(|c|match c.range() {
+        Some((lo,hi)) if lo==hi && c.validity_words().is_none()=>Some(lo),
+        _=>None,
+    }).collect();
+    tuple.map(Some)
+}
+
+struct Probe<'a> {
+    columns:&'a [&'a Column],
+    index:&'a Index,
+    uniform:Option<Option<&'a Entry>>,
+    dictionary:Option<(&'a [i64],&'a [u16],Vec<Option<Option<&'a Entry>>>)>,
+    key:Vec<i64>,
+}
+impl<'a> Probe<'a> {
+    fn new(columns:&'a [&'a Column],index:&'a Index)->Self {
+        let uniform=uniform_key(columns).map(|k|k.and_then(|k|index.lookup(&k)));
+        let dictionary=if uniform.is_none() && columns.len()==1 {
+            columns[0].dictionary_parts().filter(|(d,_)|d.len()<=columns[0].len())
+                .map(|(d,c)|(d,c,vec![None;d.len()]))
+        } else {None};
+        Self {columns,index,uniform,dictionary,key:Vec::with_capacity(columns.len())}
+    }
+    fn lookup(&mut self,row:usize)->Option<&'a Entry> {
+        if let Some(found)=self.uniform {return found;}
+        if let Some((dict,codes,cache))=&mut self.dictionary {
+            if self.columns[0].validity_words().is_some_and(|v|v[row/64]&(1u64<<(row%64))==0) {return None;}
+            let code=usize::from(codes[row]);
+            let index=self.index;
+            return *cache[code].get_or_insert_with(||index.lookup(&[dict[code]]));
+        }
+        if !read_key(self.columns,row,&mut self.key) {return None;}
+        self.index.lookup(&self.key)
+    }
+}
+
+struct Output {left:Vec<usize>,right:Vec<Option<RowRef>>}
+impl Output {
+    fn new()->Self {Self{left:Vec::with_capacity(BLOCK_ROWS),right:Vec::with_capacity(BLOCK_ROWS)}}
+    fn push(&mut self,l:usize,r:Option<RowRef>,total:&mut u128,limit:u128)->Result<(),QueryError> {
+        add_total(total,1,limit)?;
+        self.left.push(l);
+        self.right.push(r);
+        Ok(())
+    }
+    fn flush<F>(&mut self,left:&PredicateBlock,right:&Table,plan:&PreparedJoin,cache:CacheLimit,sink:&mut F)->Result<(),QueryError>
+    where F:FnMut(PredicateBlock)->Result<(),QueryError> {
+        if self.left.is_empty() {return Ok(());}
+        let mut columns=Vec::with_capacity(plan.output_width());
+        for &c in &plan.left_projection {columns.push(left.column(c).expect("bound projection").take(&self.left)?);}
+        // If every build reference is in a single block, retain its
+        // encoded storage. Mixed blocks or unmatched rows gather only
+        // projected values into the bounded output, not entire payloads.
+        let common=self.right[0].filter(|r|self.right.iter().all(|v|v.is_some_and(|v|v.block==r.block)));
+        let rows=common.map(|_|self.right.iter().map(|v|v.expect("matched reference").row).collect::<Vec<_>>());
+        for &c in &plan.right_projection {
+            let col=match (common,&rows) {
+                (Some(r),Some(rows))=>right.blocks[r.block].column(c).expect("bound projection").take(rows)?,
+                _=>Column::from_nullable(self.right.iter().map(|r|r.and_then(|r|right.blocks[r.block].column(c).expect("bound projection").get(r.row))).collect()),
+            };
+            columns.push(col);
+        }
+        let block=PredicateBlock::from_columns(self.left.len(),columns,cache)?;
+        self.left.clear();self.right.clear();
+        sink(block)
+    }
+}

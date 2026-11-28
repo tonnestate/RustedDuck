@@ -19,6 +19,8 @@ pub enum QueryError {
     MissingVariable(Var),
     NullableRetainedKey(Var),
     GroupLimit,
+    JoinBuildLimit,
+    JoinOutputLimit,
     Overflow,
     Predicate(PredicateError),
     Factor(Error),
@@ -35,7 +37,7 @@ impl From<Error> for QueryError {
 /// A zero-block table retains its schema width.
 pub struct Table {
     width: usize,
-    blocks: Vec<PredicateBlock>,
+    pub(crate) blocks: Vec<PredicateBlock>,
 }
 
 impl Table {
@@ -77,10 +79,15 @@ impl Table {
 
     fn visit_program<F>(&mut self, program: Option<&FilterProgram>, mut sink: F) -> Result<(), QueryError>
     where F: for<'a> FnMut(&'a PredicateBlock, Selection<'a>) -> Result<(), QueryError> {
+        self.visit_indexed(program, |_,block,selection| sink(block,selection))
+    }
+
+    pub(crate) fn visit_indexed<F>(&mut self, program: Option<&FilterProgram>, mut sink:F) -> Result<(),QueryError>
+    where F: for<'a> FnMut(usize,&'a PredicateBlock,Selection<'a>) -> Result<(),QueryError> {
         if program.is_some_and(|p| p.schema_width() != self.width) {
             return Err(QueryError::SchemaWidth);
         }
-        for block in &mut self.blocks {
+        for (block_id,block) in self.blocks.iter_mut().enumerate() {
             let mask: Option<Arc<TruthMask>> = match program {
                 Some(p) => Some(p.evaluate(block)?),
                 None => None,
@@ -96,7 +103,7 @@ impl Table {
                 let selection = if selected == block.row_count() {
                     Selection { count: selected, words: None }
                 } else { selection };
-                sink(block, selection)?;
+                sink(block_id, block, selection)?;
             }
         }
         Ok(())
