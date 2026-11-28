@@ -231,7 +231,7 @@ enum MultiOp{
 }
 impl MultiOp{
     fn bind(kind:Agg,e:&Scalar,types:&[Vec<LogicalType>],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
-        ops:&mut [Vec<LocalOp>],specs:&mut [Vec<MomentSpec>])->Result<Self,DatabaseError>
+        ops:&mut [Vec<LocalOp>],specs:&mut [Vec<MomentSpec>],eliminate:bool,applied:&mut bool)->Result<Self,DatabaseError>
     {
         if !matches!(kind,Agg::Sum|Agg::Count){return Err(error("multiway algebraic joins support SUM and COUNT"));}
         let mut lanes=vec![BTreeSet::new();types.len()];
@@ -240,8 +240,12 @@ impl MultiOp{
         // representation, so simplification cannot erase strict validity
         // or any scalar overflow guard.
         let bound=bind_multi(e,types,bind,ops,&mut lanes,false,&mut work)?;
-        let structural=if kind==Agg::Sum{separated::compile_multi(e,types,bind).ok()}else{None};
-        let (local,terms)=if let Some((programs,terms))=structural{
+        let structural=if kind==Agg::Sum{
+            if eliminate{separated::compile_multi_with_elimination(e,types,bind,true).ok()}
+            else{separated::compile_multi(e,types,bind).ok().map(|(p,t)|(p,t,false))}
+        }else{None};
+        let (local,terms)=if let Some((programs,terms,reduced))=structural{
+            *applied|=reduced;
             let local:Vec<_>=programs.into_iter().enumerate().map(|(s,program)|MomentSpec{
                 lanes:lanes[s].iter().copied().collect(),
                 monomials:Vec::new(),program:Some(program),
@@ -369,6 +373,25 @@ pub(in crate::database::factorized_join) fn select(db:&Database,s:&Select,domain
     filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
     ->Result<ResultSet,DatabaseError>
 {
+    let mut applied=false;
+    match select_impl(db,s,domains,dictionaries,bind,filters,equalities,recodes,true,&mut applied){
+        Err(DatabaseError::Query(QueryError::UncertifiedExpression|QueryError::Overflow|QueryError::InputFactorLimit)) if applied=>{
+            // A transformed observation can exceed checked integer or
+            // profile limits even when the previous plan succeeds.
+            // Replan once without this optional elimination, from the
+            // same read-only snapshot. No partial result is published.
+            let mut ignored=false;
+            select_impl(db,s,domains,dictionaries,bind,filters,equalities,recodes,false,&mut ignored)
+        }
+        result=>result,
+    }
+}
+
+fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
+    dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
+    filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes,
+    eliminate:bool,applied:&mut bool)->Result<ResultSet,DatabaseError>
+{
     let n=domains.len();
     if !(3..=MAX_AXES).contains(&n)||!s.groups.is_empty()||s.joins.iter().any(|j|*j!=JoinType::Inner){
         return Err(error("multiway tensor aggregation requires 3–8 inner inputs and no GROUP BY"));
@@ -382,12 +405,12 @@ pub(in crate::database::factorized_join) fn select(db:&Database,s:&Select,domain
             Item::Aggregate(a,Some(name))=>{
                 let e=Scalar::Column(name.clone());
                 let label=if *a==Agg::Count{"count"}else{"sum"};
-                (*a,MultiOp::bind(*a,&e,domains,bind,&mut ops,&mut specs)?,
+                (*a,MultiOp::bind(*a,&e,domains,bind,&mut ops,&mut specs,eliminate,applied)?,
                     format!("{label}({})",name.column))
             }
             Item::AggregateExpression(a,e)=>{
                 let label=if *a==Agg::Count{"count"}else{"sum"};
-                (*a,MultiOp::bind(*a,e,domains,bind,&mut ops,&mut specs)?,
+                (*a,MultiOp::bind(*a,e,domains,bind,&mut ops,&mut specs,eliminate,applied)?,
                     format!("{label}({})",e.label()))
             }
             _=>return Err(error("multiway algebraic join requires scalar SUM or COUNT outputs")),
@@ -554,6 +577,28 @@ mod tests{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
         // 4^5 formal monomials, one separated term, five local sums.
         assert_eq!(rows,vec![vec![Value::Integer(537824)]]);
+    }
+    #[test]
+    fn pre_scan_observation_elimination_preserves_strict_sql_semantics(){
+        let mut db=Database::new(Limits::default());
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t} (k BIGINT,x BIGINT)")).unwrap();
+        }
+        db.execute("INSERT INTO a VALUES (1,2),(1,3),(1,NULL),(2,5)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,4),(1,6),(1,NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES (1,7),(1,8),(1,NULL)").unwrap();
+        let join="FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k";
+        let e="(2*a.x)*b.x+(3*a.x)*c.x";
+        let q=format!("SELECT SUM({e}), COUNT({e}), COUNT(*) {join}");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(650),Value::Count(8),Value::Count(27)]]);
+        let e="(a.x-a.x)*b.x+((a.x-a.x)*2)*c.x";
+        let q=format!("SELECT SUM({e}), COUNT({e}) {join}");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(0),Value::Count(8)]]);
+        let q=format!("SELECT SUM({e}), COUNT({e}) {join} WHERE a.k=2");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Null,Value::Count(0)]]);
     }
     #[test]
     fn rejects_nonshared_join_coordinates(){
