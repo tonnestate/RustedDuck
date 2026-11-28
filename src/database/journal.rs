@@ -337,6 +337,29 @@ mod tests {
         }
     }
     #[test]
+    fn named_insert_replays_and_rolls_back_without_storage_changes(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT,name VARCHAR,wide HUGEINT)").unwrap();
+        db.execute("INSERT INTO t (name,id) VALUES ('first',1)").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t (id,wide) VALUES (2,DEFAULT)").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (3)").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name,wide FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![
+            vec![Value::Integer(1),Value::Text("first".into()),Value::Null],
+            vec![Value::Integer(2),Value::Null,Value::Null],
+        ]);
+    }
+    #[test]
     fn replay_and_checkpoint_watermark() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
