@@ -4,6 +4,11 @@ use crate::{Factor,Key,Var};
 use crate::predicate::{Atom,Column,FilterProgram,Predicate};
 use crate::query::{encode_i64,QueryError,Table};
 use std::collections::{BTreeMap,BTreeSet,HashMap};
+use std::sync::Arc;
+
+// Query-local exact maps from native column IDs to a shared key space.
+// Filters are always evaluated in the original coordinate space.
+pub(crate) type KeyRecodes=BTreeMap<ColumnRef,Arc<[i64]>>;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub struct ColumnRef {
@@ -52,11 +57,13 @@ struct InputPlan {
     width:usize,
     filter:Option<FilterProgram>,
     bindings:Vec<(Var,Vec<usize>)>,
+    recodes:BTreeMap<usize,Arc<[i64]>>,
 }
 
 pub struct PreparedCountPlan {
     inputs:Vec<InputPlan>,
     classes:Vec<Vec<ColumnRef>>,
+    recoded_classes:Vec<bool>,
     summary:CountPlanSummary,
     max_input_factor_rows:usize,
 }
@@ -84,6 +91,15 @@ impl PreparedCountPlan {
     pub fn compile(relations:&[RelationSpec<'_>],equalities:&[(ColumnRef,ColumnRef)],
         max_input_factor_rows:usize)->Result<Self,QueryError>
     {
+        Self::compile_recoded(relations,equalities,max_input_factor_rows,&KeyRecodes::new())
+    }
+
+    /// The caller certifies that maps are injective within each source
+    /// and identify equal logical values across sources. All members
+    /// of an equality class must use the same coordinate convention.
+    pub(crate) fn compile_recoded(relations:&[RelationSpec<'_>],equalities:&[(ColumnRef,ColumnRef)],
+        max_input_factor_rows:usize,recodes:&KeyRecodes)->Result<Self,QueryError>
+    {
         if relations.is_empty() {return Err(QueryError::InvalidBindings);}
         // Bind every original filter even if an independent contradiction
         // later proves the result empty.
@@ -92,7 +108,7 @@ impl PreparedCountPlan {
         for r in relations {
             inputs.push(InputPlan {
                 width:r.width,filter:r.predicate.map(|p|FilterProgram::compile(r.width,p)).transpose()?,
-                bindings:Vec::new(),
+                bindings:Vec::new(),recodes:BTreeMap::new(),
             });
             atoms.push(conjuncts(r.predicate));
         }
@@ -116,9 +132,15 @@ impl PreparedCountPlan {
         let mut classes:Vec<Vec<ColumnRef>>=members.into_values().collect();
         classes.sort_by_key(|c|c[0]);
         let mut class_of=BTreeMap::<ColumnRef,usize>::new();
+        if recodes.keys().any(|c|!ids.contains_key(c)){return Err(QueryError::InvalidBindings);}
+        let mut recoded_classes=Vec::with_capacity(classes.len());
         for (i,class) in classes.iter().enumerate() {
             let var=Var::try_from(i).map_err(|_|QueryError::Overflow)?;
+            let recoded=recodes.contains_key(&class[0]);
+            if class.iter().any(|c|recodes.contains_key(c)!=recoded){return Err(QueryError::InvalidBindings);}
+            recoded_classes.push(recoded);
             for &c in class {
+                if let Some(map)=recodes.get(&c){inputs[c.relation].recodes.insert(c.column,map.clone());}
                 class_of.insert(c,i);
                 let bindings=&mut inputs[c.relation].bindings;
                 if bindings.last().is_some_and(|(v,_)|*v==var) {
@@ -136,7 +158,9 @@ impl PreparedCountPlan {
                     Atom::Compare{value:None,..}=>impossible=true,
                     Atom::IsNull{..} if class.is_some()=>impossible=true,
                     Atom::Compare{op,value:Some(value),..}=>{
-                        if let Some(class)=class {
+                        // Native numeric bounds/literals are not portable
+                        // across dictionary coordinate systems.
+                        if let Some(class)=class.filter(|_|!recoded_classes[class_of[&c]]) {
                             for &target in class {
                                 let next=Atom::Compare{column:target.column,op,value:Some(value)};
                                 if !atoms[target.relation].contains(&next) {
@@ -150,14 +174,49 @@ impl PreparedCountPlan {
             }
         }
         let propagated_atoms=inferred.iter().map(|a|a.len()).sum();
+        // Exact semijoin at the dictionary level, before any page load.
+        // Optional discovery is bounded; omitted filters do not affect
+        // correctness. IDs in these sets are still LOCAL physical IDs.
+        let mut membership:Vec<Vec<Predicate>>=(0..relations.len()).map(|_|Vec::new()).collect();
+        let mut work=1_048_576usize;
+        for (class,&recoded) in classes.iter().zip(&recoded_classes){
+            if !recoded{continue;}
+            let maps:Vec<_>=class.iter().map(|c|&recodes[c]).collect();
+            // Count all passes conservatively, including duplicate maps.
+            let cost=maps.iter().try_fold(0usize,|n,m|n.checked_add(m.len()))
+                .and_then(|n|n.checked_mul(3));
+            let Some(cost)=cost else{continue;};
+            if cost>work{continue;}work-=cost;
+            let smallest=maps.iter().min_by_key(|m|m.len()).expect("nonempty class");
+            let mut common:BTreeSet<i64>=smallest.iter().copied().collect();
+            for map in &maps{
+                if common.is_empty(){break;}
+                if Arc::ptr_eq(map,*smallest){continue;}
+                let mut next=BTreeSet::new();
+                for &v in map.iter(){if common.contains(&v){next.insert(v);}}
+                common=next;
+            }
+            if common.is_empty(){impossible=true;continue;}
+            for (c,map) in class.iter().zip(maps){
+                if common.len()==map.len(){continue;}
+                let values:Vec<i64>=map.iter().enumerate().filter_map(|(id,v)|
+                    common.contains(v).then_some(id as i64)).collect();
+                membership[c.relation].push(Predicate::Membership{column:c.column,values:values.into()});
+            }
+        }
         for (i,extra) in inferred.into_iter().enumerate() {
-            if extra.is_empty() {continue;}
+            if extra.is_empty() && membership[i].is_empty(){continue;}
             let mut predicate=relations[i].predicate.cloned();
             for atom in extra {
                 let next=Predicate::Atom(atom);
                 predicate=Some(match predicate {
                     Some(old)=>Predicate::And(Box::new(old),Box::new(next)),
                     None=>next,
+                });
+            }
+            for next in membership[i].drain(..){
+                predicate=Some(match predicate{
+                    Some(old)=>Predicate::And(Box::new(old),Box::new(next)),None=>next,
                 });
             }
             inputs[i].filter=predicate.as_ref().map(|p|FilterProgram::compile(inputs[i].width,p)).transpose()?;
@@ -167,7 +226,7 @@ impl PreparedCountPlan {
         let components:Vec<Vec<usize>>=groups.into_values().collect();
         let summary=CountPlanSummary{relations:relations.len(),equality_classes:classes.len(),
             components:components.len(),propagated_atoms,statically_empty:impossible};
-        Ok(Self{inputs,classes,summary,max_input_factor_rows})
+        Ok(Self{inputs,classes,recoded_classes,summary,max_input_factor_rows})
     }
 
     pub fn explain(&self)->CountPlanSummary {self.summary}
@@ -176,11 +235,12 @@ impl PreparedCountPlan {
     /// ranges of all members of each equality class. Disjoint or empty
     /// support proves zero, but overlapping ranges prove nothing.
     fn disjoint_ranges(&self,tables:&[&mut Table])->bool {
-        for class in &self.classes {
+        for (class,&recoded) in self.classes.iter().zip(&self.recoded_classes) {
             let (mut lower,mut upper)=(i64::MIN,i64::MAX);
             for &c in class {
                 let range=tables[c.relation].column_range(c.column);
                 let Some((lo,hi))=range else {return true;};
+                if recoded{continue;} // Local ID ranges are not comparable.
                 lower=lower.max(lo);upper=upper.min(hi);
                 if lower>upper {return true;}
             }
@@ -228,6 +288,13 @@ fn add_weight(rows:&mut HashMap<Vec<Key>,u128>,key:&[Key],weight:u128,limit:usiz
     Ok(())
 }
 
+fn recode(value:i64,map:Option<&Arc<[i64]>>)->Result<i64,QueryError>{
+    match map{
+        None=>Ok(value),
+        Some(m)=>usize::try_from(value).ok().and_then(|id|m.get(id)).copied()
+            .ok_or(QueryError::InvalidBindings),
+    }
+}
 fn collect_factor(table:&mut Table,input:&InputPlan,limit:usize)->Result<Factor<u128>,QueryError> {
     let scope=input.bindings.iter().map(|(v,_)|*v).collect();
     let mut rows=HashMap::<Vec<Key>,u128>::new();
@@ -235,23 +302,31 @@ fn collect_factor(table:&mut Table,input:&InputPlan,limit:usize)->Result<Factor<
         let columns:Vec<Vec<&Column>>=input.bindings.iter().map(|(_,cols)|
             cols.iter().map(|&c|block.column(c).expect("bound column")).collect()).collect();
         if columns.iter().flatten().any(|c|c.range().is_none()) {return Ok(());}
+        let maps:Vec<Vec<_>>=input.bindings.iter().map(|(_,cols)|
+            cols.iter().map(|c|input.recodes.get(c)).collect()).collect();
         let mut key=Vec::with_capacity(columns.len());
         // All participating columns provably constant and non-NULL:
         // verify local equality and count the entire selection at once.
         if columns.iter().flatten().all(|c|c.validity_words().is_none() &&
             c.range().is_some_and(|(lo,hi)|lo==hi)) {
-            for group in &columns {
-                let v=group[0].range().expect("nonempty range").0;
-                if group.iter().any(|c|c.range().expect("nonempty range").0!=v) {return Ok(());}
+            for (group,maps) in columns.iter().zip(&maps) {
+                let v=recode(group[0].range().expect("nonempty range").0,maps[0])?;
+                for (c,m) in group[1..].iter().zip(&maps[1..]){
+                    if recode(c.range().expect("nonempty range").0,*m)?!=v{return Ok(());}
+                }
                 key.push(encode_i64(v));
             }
             return add_weight(&mut rows,&key,selection.selected_count() as u128,limit);
         }
         'row: for row in selection.rows() {
             key.clear();
-            for group in &columns {
+            for (group,maps) in columns.iter().zip(&maps) {
                 let Some(v)=group[0].get(row) else {continue 'row;};
-                if group[1..].iter().any(|c|c.get(row)!=Some(v)) {continue 'row;}
+                let v=recode(v,maps[0])?;
+                for (c,m) in group[1..].iter().zip(&maps[1..]){
+                    let Some(w)=c.get(row)else{continue 'row;};
+                    if recode(w,*m)?!=v{continue 'row;}
+                }
                 key.push(encode_i64(v));
             }
             add_weight(&mut rows,&key,1,limit)?;

@@ -377,12 +377,14 @@ impl Database{
             let equalities=s.equalities.iter().map(|(a,b)|Ok((bind(a)?,bind(b)?)))
                 .collect::<Result<Vec<_>,DatabaseError>>()?;
             let mut physical_equalities=Vec::new();
+            let mut text_keys=BTreeSet::new();let mut cross_text=false;
             for (a,b) in equalities{
                 let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
                 if ta==LogicalType::Varchar||tb==LogicalType::Varchar{
-                    if ta!=tb||s.relations[a.relation].table!=s.relations[b.relation].table{
-                        return Err(error("text joins require a shared table dictionary"));
-                    }
+                    if ta!=tb{return Err(error("mixed text/numeric join requires an explicit common logical type"));}
+                    cross_text|=s.relations[a.relation].table!=s.relations[b.relation].table;
+                    text_keys.insert(ColumnRef{relation:a.relation,column:wide::start(&domains[a.relation],a.column)});
+                    text_keys.insert(ColumnRef{relation:b.relation,column:wide::start(&domains[b.relation],b.column)});
                 }else if ta.is_wide()||tb.is_wide(){
                     if ta!=tb{return Err(error("mixed wide join keys require a common logical type"));}
                 }else if (ta==LogicalType::UBigInt)!=(tb==LogicalType::UBigInt){
@@ -397,7 +399,23 @@ impl Database{
             }
             let specs:Vec<_>=domains.iter().zip(&filters).map(|(types,p)|
                 RelationSpec{width:wide::width(types),predicate:p.as_ref()}).collect();
-            let plan=PreparedCountPlan::compile(&specs,&physical_equalities,self.limits.max_factor_rows)?;
+            // A query-wide code assignment covers every connected text
+            // equality, including same-table edges linked transitively to
+            // another table. Pure self joins retain the original fast path.
+            let mut recodes=crate::optimizer::KeyRecodes::new();
+            if cross_text{
+                let mut canonical=crate::text::JoinDictionary::new();
+                let mut by_table=BTreeMap::<&str,std::sync::Arc<[i64]>>::new();
+                for c in text_keys{
+                    let table=s.relations[c.relation].table.as_str();
+                    let map=if let Some(map)=by_table.get(table){map.clone()}else{
+                        let map=canonical.map(&dictionaries[c.relation]).map_err(DatabaseError::Sql)?;
+                        by_table.insert(table,map.clone());map
+                    };
+                    recodes.insert(c,map);
+                }
+            }
+            let plan=PreparedCountPlan::compile_recoded(&specs,&physical_equalities,self.limits.max_factor_rows,&recodes)?;
             // Each logical relation occurrence owns its own block wrappers
             // and predicate caches; immutable column buffers can be shared.
             // This also permits self joins without aliasing mutable tables.

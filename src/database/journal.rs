@@ -1029,6 +1029,49 @@ mod tests {
         }
     }
     #[test]
+    fn cross_table_dictionary_joins_preserve_local_filters_and_multiplicity(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE a (s VARCHAR,t VARCHAR,n BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (s VARCHAR,n BIGINT)").unwrap();
+        db.execute("CREATE TABLE c (s VARCHAR)").unwrap();
+        db.execute("INSERT INTO a VALUES ('red','blue',1),('blue','blue',2),('red','red',1),(NULL,'red',1),('only-a','red',1)").unwrap();
+        db.execute("INSERT INTO b VALUES ('blue',2),('green',1),('red',1),('red',1),(NULL,1)").unwrap();
+        db.execute("INSERT INTO c VALUES ('only-c'),('red'),('red')").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        for (sql,expected) in [
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s",5),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s WHERE a.s='red'",4),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s WHERE b.s='blue'",1),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s WHERE a.s LIKE 'r%'",4),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s WHERE b.s IS NULL",0),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s AND a.n=b.n",5),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s AND a.t=b.s",3),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s JOIN c ON b.s=c.s",8),
+            ("SELECT COUNT(*) FROM a AS x JOIN a AS y ON x.s=y.s JOIN b ON y.s=b.s",9),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s WHERE a.s='only-a'",0),
+        ]{
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(expected)]],"{sql}"),
+                _=>panic!("expected rows"),
+            }
+        }
+        db.execute("CREATE TABLE disjoint (s VARCHAR)").unwrap();
+        db.execute("INSERT INTO disjoint VALUES ('not-in-a')").unwrap();
+        match db.execute("SELECT COUNT(*) FROM a JOIN disjoint ON a.s=disjoint.s").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(0)]]),
+            _=>panic!("expected rows"),
+        }
+        db.execute("INSERT INTO b VALUES ('only-a',1)").unwrap();
+        db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        match db.execute("SELECT COUNT(*) FROM a JOIN b ON a.s=b.s").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(6)]]),
+            _=>panic!("expected rows"),
+        }
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

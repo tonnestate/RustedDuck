@@ -297,6 +297,26 @@ impl Dictionary{
         Ok(result.into())
     }
 }
+/// Exact equality normalization for a query. Arc keys share the
+/// existing string bytes; only dictionary entries, never rows, are
+/// visited here. Each unique source table is normalized once.
+pub(crate) struct JoinDictionary{
+    keys:BTreeMap<Arc<str>,i64>,entries:usize,
+}
+impl JoinDictionary{
+    pub(crate) fn new()->Self{Self{keys:BTreeMap::new(),entries:0}}
+    pub(crate) fn map(&mut self,source:&Dictionary)->Result<Arc<[i64]>,String>{
+        self.entries=self.entries.checked_add(source.len()).ok_or("join dictionary overflow")?;
+        if self.entries>1_048_576{return Err("join dictionary entry limit".into());}
+        let mut map=Vec::with_capacity(source.len());
+        for value in source.values(){
+            let next=self.keys.len() as i64;
+            let id=*self.keys.entry(value.clone()).or_insert(next);
+            map.push(id);
+        }
+        Ok(map.into())
+    }
+}
 pub(crate) fn valid_range(t:LogicalType,range:Option<(i64,i64)>,count:usize)->bool{
     t.accepts(range) && (t!=LogicalType::Varchar||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
 }
