@@ -16,6 +16,7 @@ const JOURNALED_MAGIC:&[u8;8]=b"RDUCK002";
 const PAGED_MAGIC:&[u8;8]=b"RDUCK003";
 const GENERATION_MAGIC:&[u8;8]=b"RDUCK004";
 const INDEXED_MAGIC:&[u8;8]=b"RDUCK005";
+const CORRELATED_MAGIC:&[u8;8]=b"RDUCK006";
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -236,6 +237,7 @@ impl DiskBlocks {
     pub(crate) fn summary(&self,id:usize)->Option<&[ColumnSummary]> {
         self.0.pages.get(id)?.summary.as_deref()
     }
+    pub(crate) fn page_rows(&self,id:usize)->Option<usize>{self.0.pages.get(id).map(|p|p.rows)}
     pub(crate) fn rows(&self)->usize {self.0.rows}
     pub(crate) fn range(&self,col:usize)->Option<(i64,i64)> {
         self.0.ranges.get(col).copied().flatten()
@@ -256,7 +258,8 @@ impl DiskBlocks {
             return Err(invalid("snapshot page checksum mismatch").into());
         }
         if let Some(summary)=&page.summary{
-            if columns.iter().map(ColumnSummary::from_column).ne(summary.iter().copied()){
+            if columns.len()!=summary.len() || columns.iter().zip(summary.iter())
+                .any(|(c,s)|!s.agrees_with(ColumnSummary::from_column(c))){
                 return Err(invalid("page index metadata mismatch").into());
             }
         }
@@ -375,7 +378,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }

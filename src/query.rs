@@ -166,7 +166,7 @@ impl Table {
             let mut scratch=Vec::new();
             for id in 0..disk_count {
                 if let (Some(p),Some(summary))=(program,disk.summary(id)){
-                    if !p.may_match(summary,&mut scratch){continue;}
+                    if !p.may_match(summary,disk.page_rows(id).unwrap_or(0),&mut scratch){continue;}
                 }
                 let mut block=disk.load(id)?;
                 visit_one(id,&mut block,program,&mut sink)?;

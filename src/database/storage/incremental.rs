@@ -43,13 +43,13 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC{
+    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC{
         return Err(invalid("not a page manifest").into());
     }
     let mut id=[0;16];d.get(&mut id)?;
     let meta=SnapshotMeta{id,sequence:d.u64()?};
     let committed=d.u64()?;
-    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC {d.u8()?}else{0};
+    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC {d.u8()?}else{0};
     if slot>1{return Err(invalid("invalid page store slot").into());}
     let mut store=File::open(page_path(path,slot))?;
     let length=validate_store(&mut store,id)?;
@@ -98,7 +98,9 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
                 return Err(invalid("invalid page extent").into());
             }
             observed+=n;extents.push((offset,end));
-            let summary=if &magic==INDEXED_MAGIC{read_summary(&mut d,width,n)?}else{None};
+            let summary=if &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC{
+                read_summary(&mut d,width,n,&magic==CORRELATED_MAGIC)?
+            }else{None};
             pages.push(Page{offset,length,hash_before:OFFSET,hash_after,rows:n,summary});
         }
         if observed!=rows{return Err(invalid("manifest row count mismatch").into());}
@@ -115,7 +117,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     Ok((Database{catalog,limits,transaction:None},meta,committed,slot))
 }
 
-fn read_summary<R:Read>(d:&mut Decoder<R>,width:usize,rows:usize)
+fn read_summary<R:Read>(d:&mut Decoder<R>,width:usize,rows:usize,oriented:bool)
     ->io::Result<Option<Arc<[ColumnSummary]>>>
 {
     match d.u8()? {
@@ -125,18 +127,21 @@ fn read_summary<R:Read>(d:&mut Decoder<R>,width:usize,rows:usize)
             for _ in 0..width {
                 let tag=d.u8()?;
                 let summary=match tag {
-                    0=>ColumnSummary{range:None,has_null:true,stride:None},
-                    1..=3=>{
+                    0=>ColumnSummary{range:None,has_null:true,stride:None,descending:None},
+                    1..=5=>{
+                        if tag>3 && !oriented{return Err(invalid("unexpected oriented summary").into());}
                         let lo=d.i64()?;let hi=d.i64()?;
                         if lo>hi{return Err(invalid("invalid page index interval"));}
-                        let stride=if tag==3{
+                        let stride=if tag>=3{
                             let s=d.u64()?;
-                            if s==0 || lo as i128+(s as i128)*(rows as i128-1)!=hi as i128 {
+                            if s==0 || s>(1u64<<63) || (tag==4 && s>i64::MAX as u64) ||
+                                lo as i128+(s as i128)*(rows as i128-1)!=hi as i128 {
                                 return Err(invalid("invalid affine page index"));
                             }
                             Some(s)
                         }else{None};
-                        ColumnSummary{range:Some((lo,hi)),has_null:tag==2,stride}
+                        ColumnSummary{range:Some((lo,hi)),has_null:tag==2,stride,
+                            descending:match tag{4=>Some(false),5=>Some(true),_=>None}}
                     }
                     _=>return Err(invalid("invalid page index tag")),
                 };
@@ -152,7 +157,9 @@ fn write_summary<W:Write>(e:&mut Encoder<W>,summary:Option<&[ColumnSummary]>)->i
     e.u8(1)?;
     for s in summary {
         if let Some((lo,hi))=s.range{
-            e.u8(if s.stride.is_some(){3}else if s.has_null{2}else{1})?;
+            e.u8(if s.stride.is_some(){
+                match s.descending{Some(false)=>4,Some(true)=>5,None=>3}
+            }else if s.has_null{2}else{1})?;
             e.i64(lo)?;e.i64(hi)?;
             if let Some(stride)=s.stride{e.u64(stride)?;}
         }else{e.u8(0)?;}
@@ -200,7 +207,7 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     // Resolve any previously visible but uncertain manifest rename
     // before modifying a file which an older manifest could reference.
     sync_parent(path)?;
-    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC {
+    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
@@ -265,7 +272,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
 {
     atomic_write(path,|file|{
         let mut e=Encoder::new(BufWriter::new(file));
-        e.put(INDEXED_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
+        e.put(CORRELATED_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
         e.count(tables.len())?;
         for t in tables {
             e.name(t.name)?;e.count(t.entry.names.len())?;
@@ -324,7 +331,7 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut current=File::open(path)?;
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
-    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC {
+    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("compaction identity or sequence mismatch").into());
@@ -359,7 +366,9 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
                         let mut page=page.clone();
                         // Upgrade legacy metadata only during explicit
                         // compaction, not every ordinary checkpoint.
-                        if page.summary.is_none() && page.rows>=16{
+                        if page.rows>=16 && page.summary.as_ref().map_or(true,|s|
+                            s.iter().any(|c|c.stride.is_some() && c.descending.is_none()))
+                        {
                             page.summary=summarize(&source.read(i)?);
                         }
                         pages.push(copy_page(source,page,&mut dest,&mut end)?);

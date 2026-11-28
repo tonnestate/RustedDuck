@@ -779,11 +779,20 @@ pub(crate) struct ColumnSummary {
     pub range:Option<(i64,i64)>,
     pub has_null:bool,
     pub stride:Option<u64>,
+    // None on V5 summaries: magnitude known, row orientation unknown.
+    pub descending:Option<bool>,
 }
 impl ColumnSummary {
     pub(crate) fn from_column(c:&Column)->Self {
+        let affine=c.affine_parameters().filter(|&(_,step)|step!=0);
         Self{range:c.range(),has_null:c.validity_words().is_some(),
-            stride:c.affine_parameters().map(|(_,step)|step.unsigned_abs()).filter(|&s|s!=0)}
+            stride:affine.map(|(_,step)|step.unsigned_abs()),
+            descending:affine.map(|(_,step)|step<0)}
+    }
+    // A legacy summary does not assert an orientation.
+    pub(crate) fn agrees_with(self,mut decoded:Self)->bool {
+        if self.descending.is_none(){decoded.descending=None;}
+        self==decoded
     }
     fn possibilities(self,atom:Atom)->u8 {
         const T:u8=1;const F:u8=2;const U:u8=4;
@@ -823,6 +832,56 @@ fn possible_binary(a:u8,b:u8,and:bool)->u8 {
     }
     out
 }
+
+/// Piecewise constant truth possibilities on a common row coordinate.
+#[derive(Clone,Copy)]
+enum RowTruth {
+    Uniform(u8),
+    Interval{start:usize,end:usize,inside:u8,outside:u8},
+}
+impl RowTruth {
+    fn at(self,row:usize)->u8 {
+        match self {
+            Self::Uniform(x)=>x,
+            Self::Interval{start,end,inside,outside}=>{
+                if start<=row && row<end{inside}else{outside}
+            }
+        }
+    }
+    fn from_atom(summary:ColumnSummary,atom:Atom,rows:usize)->Self {
+        let fallback=Self::Uniform(summary.possibilities(atom));
+        let (Some((lo,hi)),Some(stride),Some(descending))=
+            (summary.range,summary.stride,summary.descending) else{return fallback;};
+        let Atom::Compare{op,value:Some(v),..}=atom else{return fallback;};
+        if summary.has_null || stride==0 || rows==0 ||
+            lo as i128+(stride as i128)*(rows as i128-1)!=hi as i128
+        {return fallback;}
+        // In the increasing value order, lower_bound is ceil(delta/d)
+        // and upper_bound is floor(delta/d)+1. Euclidean division handles
+        // values below the first term without signed rounding errors.
+        let delta=v as i128-lo as i128;
+        let d=stride as i128;
+        let q=delta.div_euclid(d);
+        let clamp=|i:i128|i.clamp(0,rows as i128) as usize;
+        let l=clamp(q+if delta.rem_euclid(d)!=0{1}else{0});
+        let h=clamp(q+1);
+        let (mut start,mut end,invert)=match op {
+            Compare::Eq=>(l,h,false),
+            Compare::Ne=>(l,h,true),
+            Compare::Lt=>(0,l,false),
+            Compare::Le=>(0,h,false),
+            Compare::Gt=>(h,rows,false),
+            Compare::Ge=>(l,rows,false),
+        };
+        if descending{(start,end)=(rows-end,rows-start);}
+        let (inside,outside)=if invert{(2,1)}else{(1,2)};
+        if start==end{return Self::Uniform(outside);}
+        if start==0 && end==rows{return Self::Uniform(inside);}
+        Self::Interval{start,end,inside,outside}
+    }
+}
+const MAX_SYNOPSIS_INSTRUCTIONS:usize=128;
+const MAX_SYNOPSIS_CUTS:usize=64;
 
 pub struct FilterProgram {
     width: usize,
@@ -933,7 +992,7 @@ impl FilterProgram {
 
     /// A false result certifies that no row can satisfy WHERE.
     /// Missing metadata and unknown correlations remain conservative.
-    pub(crate) fn may_match(&self,columns:&[ColumnSummary],scratch:&mut Vec<u8>)->bool {
+    pub(crate) fn may_match(&self,columns:&[ColumnSummary],rows:usize,scratch:&mut Vec<u8>)->bool {
         if columns.len()!=self.width{return true;}
         scratch.clear();
         for &inst in &self.instructions {
@@ -947,7 +1006,53 @@ impl FilterProgram {
             };
             scratch.push(value);
         }
-        scratch[self.root]&1!=0
+        if scratch[self.root]&1==0{return false;}
+        self.correlated_may_match(columns,rows,scratch)
+    }
+
+    /// Intersect truth intervals on the shared physical row axis.
+    /// On any half-open segment each oriented affine atom is constant;
+    /// all other atoms remain conservative global possibilities.
+    /// No row values or row-sized bitmaps are materialized here.
+    fn correlated_may_match(&self,columns:&[ColumnSummary],rows:usize,
+        scratch:&mut Vec<u8>)->bool
+    {
+        if rows==0 || self.instructions.len()>MAX_SYNOPSIS_INSTRUCTIONS{return true;}
+        let mut atoms=Vec::with_capacity(self.instructions.len());
+        let mut cuts=vec![0,rows];
+        let mut varying=0;
+        for &inst in &self.instructions {
+            let atom=match inst {
+                Instruction::Atom(a)=>RowTruth::from_atom(columns[a.column()],a,rows),
+                _=>RowTruth::Uniform(7),
+            };
+            if let RowTruth::Interval{start,end,..}=atom {
+                varying+=1;
+                cuts.push(start);cuts.push(end);
+                if cuts.len()>MAX_SYNOPSIS_CUTS{return true;}
+            }
+            atoms.push(atom);
+        }
+        // One varying atom cannot improve the independent abstraction.
+        if varying<2{return true;}
+        cuts.sort_unstable();cuts.dedup();
+        for segment in cuts.windows(2){
+            let row=segment[0];
+            scratch.clear();
+            for (i,&inst) in self.instructions.iter().enumerate(){
+                let value=match inst {
+                    Instruction::Atom(_)=>atoms[i].at(row),
+                    Instruction::And(a,b)=>possible_binary(scratch[a],scratch[b],true),
+                    Instruction::Or(a,b)=>possible_binary(scratch[a],scratch[b],false),
+                    Instruction::Not(a)=>{
+                        let x=scratch[a];((x&1)<<1)|((x&2)>>1)|(x&4)
+                    }
+                };
+                scratch.push(value);
+            }
+            if scratch[self.root]&1!=0{return true;}
+        }
+        false
     }
 
     pub fn instruction_count(&self) -> usize { self.instructions.len() }

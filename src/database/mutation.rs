@@ -74,9 +74,9 @@ impl Database {
         let mut changed=false;
         let mut scratch=Vec::new();
         for id in 0..entry.table.block_count() {
-            if let (Some(p),Some(summary))=(program.as_ref(),
-                entry.table.disk_blocks().and_then(|b|b.summary(id))){
-                if !p.may_match(summary,&mut scratch){
+            if let (Some(p),Some((summary,rows)))=(program.as_ref(),
+                entry.table.disk_blocks().and_then(|b|b.summary(id).zip(b.page_rows(id)))){
+                if !p.may_match(summary,rows,&mut scratch){
                     kept.push(id);
                     for (dst,s) in ranges.iter_mut().zip(summary){
                         if let Some((lo,hi))=s.range{

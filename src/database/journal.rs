@@ -559,6 +559,46 @@ mod tests {
         assert_eq!(count(&mut db),32);
     }
     #[test]
+    fn oriented_synopses_compose_across_columns_after_reopen() {
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT,y BIGINT,z BIGINT)").unwrap();
+        let values=(0..32).map(|i|format!("({},{},NULL)",i,31-i)).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        {
+            use crate::predicate::{Atom,Compare,FilterProgram,Predicate};
+            let disk=db.db.catalog["t"].table.disk_blocks().unwrap();
+            let summary=disk.summary(0).unwrap();
+            assert_eq!(summary[0].descending,Some(false));
+            assert_eq!(summary[1].descending,Some(true));
+            let x=Predicate::Atom(Atom::Compare{column:0,op:Compare::Lt,value:Some(8)});
+            let y=Predicate::Atom(Atom::Compare{column:1,op:Compare::Lt,value:Some(8)});
+            let mut scratch=Vec::new();
+            assert!(FilterProgram::compile(3,&x).unwrap().may_match(summary,32,&mut scratch));
+            assert!(FilterProgram::compile(3,&y).unwrap().may_match(summary,32,&mut scratch));
+            let both=Predicate::And(Box::new(x),Box::new(y));
+            assert!(!FilterProgram::compile(3,&both).unwrap().may_match(summary,32,&mut scratch));
+        }
+        for (sql,expected) in [
+            ("SELECT COUNT(*) FROM t WHERE x < 8 AND y < 8",0),
+            ("SELECT COUNT(*) FROM t WHERE NOT (x < 16 OR y < 16)",0),
+            ("SELECT COUNT(*) FROM t WHERE x < 8 AND y >= 24",8),
+            ("SELECT COUNT(*) FROM t WHERE x < 8 AND (y < 8 OR z = 1)",0),
+            ("SELECT COUNT(*) FROM t WHERE NOT (x < 8 AND z = 1)",24),
+        ] {
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(expected)]]),
+                _=>panic!("expected rows"),
+            }
+        }
+        assert!(matches!(db.execute("DELETE FROM t WHERE x < 8 AND y < 8").unwrap(),ResultSet::Affected(0)));
+        assert_eq!(db.db.catalog["t"].table.disk_count(),1);
+        db.compact().unwrap();
+        assert_eq!(count(&mut db),32);
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
