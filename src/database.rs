@@ -17,6 +17,7 @@ mod conflict;
 mod returning;
 mod distinct;
 mod distinct_aggregate;
+mod set_ops;
 mod scalar;
 mod wide_select;
 mod relational;
@@ -637,6 +638,9 @@ impl Database{
             };
             types.push(t);
         }
+        for (_,rhs) in &s.set_ops{
+            types=set_ops::common_schema(&types,&self.ctas_types(rhs)?)?;
+        }
         if types.is_empty()||wide::width(&types)>256{return Err(error("CTAS physical schema width limit"));}
         Ok(types)
     }
@@ -1059,6 +1063,7 @@ impl Database{
         }
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        if !s.set_ops.is_empty(){return self.select_set(s);}
         let distinct=s.distinct.take();
         // Non-column projections and joins retain the existing binder
         // and execution paths. In this bounded fallback, keep the first
