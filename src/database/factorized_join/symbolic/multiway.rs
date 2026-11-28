@@ -128,6 +128,103 @@ fn tensor_plan(shape:&[usize],terms:&[MultiTerm])->Option<TensorTrain>{
     if train.coefficient_count().checked_add(bonds)?<sparse{Some(train)}else{None}
 }
 
+
+const REACHABLE_BATCH:usize=32;
+const MAX_REACHABLE_PRODUCTS:usize=8192;
+
+#[derive(Clone)]
+struct ReachableTerm{coefficient:i128,indices:Vec<usize>}
+struct ReachablePlan{
+    // One vector per matched key and input. For reduced axes these are
+    // integer basis coordinates, not the original observation values.
+    coordinates:Vec<Vec<Vec<i128>>>,
+    terms:Vec<ReachableTerm>,
+}
+impl ReachablePlan{
+    fn contract(&self,row:usize)->Option<i128>{
+        let mut total=0i128;
+        for t in &self.terms{
+            let value=t.indices.iter().enumerate().try_fold(t.coefficient,|v,(s,&i)|
+                v.checked_mul(*self.coordinates.get(s)?.get(row)?.get(i)?))?;
+            total=total.checked_add(value)?;
+        }
+        Some(total)
+    }
+}
+
+// For an actual batch of reachable observation vectors M_s, certify
+// M_s = A_s B_s using the integer rank kernel. Pull B_s back into the
+// sparse coefficient tensor; the runtime then contracts A_s instead.
+// The identity is exact on this batch only, not on all future inputs.
+fn reachable_plan(mut coordinates:Vec<Vec<Vec<i128>>>,original:&[MultiTerm],
+    original_tensor:Option<&TensorTrain>)->Option<ReachablePlan>
+{
+    let axes=coordinates.len();
+    let rows=coordinates.first()?.len();
+    if !(3..=MAX_AXES).contains(&axes)||!(4..=REACHABLE_BATCH).contains(&rows)||
+        original.len()<4{return None;}
+    if coordinates.iter().any(|m|m.len()!=rows||m.first().map_or(true,|r|
+        r.is_empty()||r.len()>crate::tensor::MAX_DIM)||m.iter().any(|r|r.len()!=m[0].len())){
+        return None;
+    }
+    let sparse_cost=original.len().checked_mul(axes)?;
+    let old_cost=if let Some(t)=original_tensor{
+        let bonds=t.ranks().windows(2).try_fold(0usize,|n,p|n.checked_add(p[0].checked_mul(p[1])?))?;
+        sparse_cost.min(t.coefficient_count().checked_add(bonds)?)
+    }else{sparse_cost};
+    let budget=rows.checked_mul(old_cost)?;
+    let mut setup=coordinates.iter().try_fold(0usize,|n,m|
+        n.checked_add(rows.checked_mul(m[0].len())?))?;
+    if setup>=budget{return None;}
+    let mut terms=BTreeMap::<Vec<usize>,i128>::new();
+    for t in original{
+        if t.indices.len()!=axes||t.indices.iter().enumerate().any(|(s,&i)|i>=coordinates[s][0].len()){
+            return None;
+        }
+        let c=terms.get(&t.indices).copied().unwrap_or(0).checked_add(t.coefficient)?;
+        if c==0{terms.remove(&t.indices);}else{terms.insert(t.indices.clone(),c);}
+    }
+    let mut changed=false;
+    let mut products=0usize;
+    for axis in 0..axes{
+        if terms.is_empty(){break;}
+        let width=coordinates[axis][0].len();
+        if width<=1{continue;}
+        // This factorization checks every coefficient of every actual
+        // observed vector. No random projection or sampled certificate.
+        let (a,b,work)=crate::tensor::factor_costed(&coordinates[axis])?;
+        setup=setup.checked_add(work)?;
+        if setup>=budget{return None;}
+        let rank=b.len();
+        if rank>=width{continue;}
+        let work=terms.len().checked_mul(rank)?;
+        products=products.checked_add(work)?;
+        setup=setup.checked_add(work)?;
+        if products>MAX_REACHABLE_PRODUCTS||setup>=budget{return None;}
+        let mut reduced=BTreeMap::<Vec<usize>,i128>::new();
+        for (indices,c) in terms{
+            for (j,basis) in b.iter().enumerate(){
+                let delta=c.checked_mul(basis[indices[axis]])?;
+                if delta==0{continue;}
+                let mut key=indices.clone();key[axis]=j;
+                let next=reduced.get(&key).copied().unwrap_or(0).checked_add(delta)?;
+                if next==0{reduced.remove(&key);}else{reduced.insert(key,next);}
+                if reduced.len()>MAX_TERMS{return None;}
+            }
+        }
+        coordinates[axis]=a;terms=reduced;changed=true;
+    }
+    // Require fewer per-key contractions and enough estimated savings
+    // to repay basis discovery and coefficient substitution in this batch.
+    // These are arithmetic counts, not measured execution times.
+    let new_cost=terms.len().checked_mul(axes)?;
+    if !changed||new_cost>=old_cost||setup.checked_add(rows.checked_mul(new_cost)?)?>=budget{
+        return None;
+    }
+    Some(ReachablePlan{coordinates,terms:terms.into_iter().map(|(indices,coefficient)|
+        ReachableTerm{coefficient,indices}).collect()})
+}
+
 enum MultiOp{
     Star,
     Expression{kind:Agg,guard:Guard,slots:Vec<usize>,terms:Vec<MultiTerm>,tensor:Option<TensorTrain>},
@@ -181,7 +278,24 @@ impl MultiOp{
         }
         Ok(Self::Expression{kind,guard:bound.guard,slots,terms,tensor})
     }
-    fn merge(&self,dst:&mut Value,profiles:&[&Profile])->Result<(),QueryError>{
+    fn merge_batch(&self,dst:&mut Value,batch:&[Vec<&Profile>])->Result<(),QueryError>{
+        let reduced=if let Self::Expression{kind:Agg::Sum,slots,terms,tensor,..}=self{
+            // Original masks and guards are intentionally not reduced.
+            // Any missing (overflowed) moment disables speculation.
+            if batch.len()>=4&&terms.len()>=4{
+                let coordinates=(0..slots.len()).map(|s|batch.iter().map(|p|
+                    p[s].moments[slots[s]].sums.iter().copied().collect::<Option<Vec<_>>>())
+                    .collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>();
+                coordinates.and_then(|m|reachable_plan(m,terms,tensor.as_ref()))
+            }else{None}
+        }else{None};
+        for (row,profiles) in batch.iter().enumerate(){
+            let value=reduced.as_ref().and_then(|p|p.contract(row));
+            self.merge(dst,profiles,value)?;
+        }
+        Ok(())
+    }
+    fn merge(&self,dst:&mut Value,profiles:&[&Profile],reachable:Option<i128>)->Result<(),QueryError>{
         match self{
             Self::Star=>add_count(dst,profiles.iter().try_fold(1u128,|n,p|product(n,p.n))?),
             Self::Expression{kind,guard,slots,terms,tensor}=>{
@@ -193,12 +307,12 @@ impl MultiOp{
                 }
                 // Tensor contraction is optional. On checked arithmetic
                 // failure retry the original exact sparse representation.
-                let compressed=tensor.as_ref().and_then(|train|{
+                let compressed=reachable.or_else(||tensor.as_ref().and_then(|train|{
                     let obs:Vec<Vec<i128>>=moments.iter().map(|m|
                         m.sums.iter().copied().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
                     let refs:Vec<&[i128]>=obs.iter().map(Vec::as_slice).collect();
                     train.contract(&refs)
-                });
+                }));
                 let total=if let Some(v)=compressed{v}else{
                     let mut total=0i128;
                     for t in terms{
@@ -290,13 +404,23 @@ pub(in crate::database::factorized_join) fn select(db:&Database,s:&Select,domain
     }
     let anchor=(0..n).min_by_key(|&i|sides[i].profiles.len()).expect("multiway inputs");
     let empty:GroupKey=Vec::new();
+    // Batch only matching key profiles, not joined row tuples. Each
+    // certificate expires at the batch boundary; no cross-query reuse.
+    let mut batch=Vec::with_capacity(REACHABLE_BATCH);
     for k in sides[anchor].profiles.keys(){
         if k.is_none(){continue;}
         let profiles:Option<Vec<&Profile>>=sides.iter().map(|side|
             side.profiles.get(k)?.get(&empty)).collect();
         if let Some(profiles)=profiles{
-            for (p,v) in plans.iter().zip(&mut values){p.merge(v,&profiles)?;}
+            batch.push(profiles);
+            if batch.len()==REACHABLE_BATCH{
+                for (p,v) in plans.iter().zip(&mut values){p.merge_batch(v,&batch)?;}
+                batch.clear();
+            }
         }
+    }
+    if !batch.is_empty(){
+        for (p,v) in plans.iter().zip(&mut values){p.merge_batch(v,&batch)?;}
     }
     finish_rows(vec![values],headings,&order,s.offset,s.limit,db.limits.max_result_rows)
 }
@@ -304,6 +428,50 @@ pub(in crate::database::factorized_join) fn select(db:&Database,s:&Select,domain
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn reachable_basis_reduces_actual_interfaces_exactly(){
+        let axes=4;let rows=16;
+        // Full local width four, but every actual row on every axis
+        // belongs to a one-dimensional integer span.
+        let matrices:Vec<Vec<Vec<i128>>>=(0..axes).map(|s|(0..rows).map(|r|
+            (0..4).map(|i|(r as i128+1)*(i as i128+1)*(s as i128+1)).collect()
+        ).collect()).collect();
+        let terms:Vec<_>=(0..128).map(|i|MultiTerm{
+            coefficient:if i%3==0{-2}else{1},
+            indices:vec![i/64,(i/16)%4,(i/4)%4,i%4],
+        }).collect();
+        let plan=reachable_plan(matrices.clone(),&terms,None).expect("profitable reachable basis");
+        assert!(plan.terms.len()<=1);
+        assert!(plan.coordinates.iter().all(|m|m.iter().all(|r|r.len()==1)));
+        for row in 0..rows{
+            let direct:i128=terms.iter().map(|t|
+                t.indices.iter().enumerate().fold(t.coefficient,|v,(s,&i)|v*matrices[s][row][i])
+            ).sum();
+            assert_eq!(plan.contract(row),Some(direct));
+        }
+    }
+    #[test]
+    fn reachable_rejects_small_or_invalid_batches(){
+        let terms:Vec<_>=(0..4).map(|i|MultiTerm{coefficient:1,indices:vec![i,i,i]}).collect();
+        assert!(reachable_plan(vec![vec![vec![1;4];3];3],&terms,None).is_none());
+        let mut bad=vec![vec![vec![1;4];4];3];bad[0][2].pop();
+        assert!(reachable_plan(bad,&terms,None).is_none());
+    }
+    #[test]
+    fn multiway_observation_batches_preserve_sql_results(){
+        let mut db=Database::new(Limits::default());
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t} (k BIGINT,x BIGINT,y BIGINT)")).unwrap();
+            let rows=(1..=35).map(|k|format!("({k},1,2),({k},NULL,3)")).collect::<Vec<_>>().join(",");
+            db.execute(&format!("INSERT INTO {t} VALUES {rows}")).unwrap();
+        }
+        let q="SELECT SUM(a.x*b.x*c.x+a.y*b.y*c.y), COUNT(a.x*b.x*c.x), COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(315),Value::Count(35),Value::Count(280)]]);
+        let q="SELECT SUM(a.x*b.x*c.x+a.y*b.y*c.y), COUNT(a.x*b.x*c.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k WHERE a.k>32";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(27),Value::Count(3)]]);
+    }
     #[test]
     fn tensor_is_selected_for_dense_rank_one_terms(){
         let terms:Vec<_>=(0..27).map(|i|MultiTerm{coefficient:1,indices:vec![i/9,(i/3)%3,i%3]}).collect();
