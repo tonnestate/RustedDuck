@@ -126,7 +126,7 @@ impl FloatColumn{
     }
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord,Hash)]
 pub struct DecimalType{width:u8,scale:u8}
 impl DecimalType{
     pub fn new(width:u8,scale:u8)->Result<Self,NumericError>{
@@ -137,7 +137,7 @@ impl DecimalType{
     pub fn scale(self)->u8{self.scale}
     pub fn physical_lanes(self)->usize{if self.width<=18{1}else{2}}
     fn limit(self)->i128{10i128.pow(u32::from(self.width))}
-    fn accepts(self,n:i128)->bool{n.unsigned_abs()<(self.limit() as u128)}
+    pub(crate) fn accepts(self,n:i128)->bool{n.unsigned_abs()<(self.limit() as u128)}
 }
 impl Default for DecimalType{fn default()->Self{Self{width:18,scale:3}}}
 
@@ -153,7 +153,7 @@ fn rescale(n:i128,from:u8,to:u8)->Result<i128,NumericError>{
     }
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Decimal{ty:DecimalType,coefficient:i128}
 impl Decimal{
     pub fn from_scaled(ty:DecimalType,coefficient:i128)->Result<Self,NumericError>{
@@ -162,6 +162,19 @@ impl Decimal{
     }
     pub fn ty(self)->DecimalType{self.ty}
     pub fn coefficient(self)->i128{self.coefficient}
+    pub(crate) fn compare_numeric(self,rhs:Self)->std::cmp::Ordering{
+        if self.ty.scale==rhs.ty.scale{return self.coefficient.cmp(&rhs.coefficient);}
+        let sign=self.coefficient.signum().cmp(&rhs.coefficient.signum());
+        if !sign.is_eq(){return sign;}
+        if self.coefficient==0{return std::cmp::Ordering::Equal;}
+        // Compare decimal magnitude using bounded digit strings instead
+        // of multiplying a 38-digit coefficient beyond i128.
+        let a=self.coefficient.unsigned_abs().to_string();let b=rhs.coefficient.unsigned_abs().to_string();
+        let exponent=(a.len() as i32-i32::from(self.ty.scale)).cmp(&(b.len() as i32-i32::from(rhs.ty.scale)));
+        let cmp=if exponent.is_eq(){a.bytes().chain(std::iter::repeat(b'0')).take(a.len().max(b.len()))
+            .cmp(b.bytes().chain(std::iter::repeat(b'0')).take(a.len().max(b.len())))}else{exponent};
+        if self.coefficient<0{cmp.reverse()}else{cmp}
+    }
     /// Plain ASCII fixed-point literals, with no exponent syntax.
     /// Exact mode rejects discarded nonzero fractional digits.
     pub fn parse_exact(ty:DecimalType,text:&str)->Result<Self,NumericError>{
@@ -216,6 +229,29 @@ impl Decimal{
         Self::from_scaled(target,n)
     }
 }
+/// Bind a fixed-point comparison without rounding the predicate's RHS.
+/// The initial SQL subset rejects non-representable constants rather
+/// than silently replacing them by a rounded value.
+pub(crate) fn decimal_predicate(types:&[LogicalType],column:usize,op:Compare,text:&str)->Result<Predicate,String>{
+    let LogicalType::Decimal(ty)=types[column]else{return Err("DECIMAL comparison requires DECIMAL".into());};
+    let d=Decimal::parse_exact(ty,text).map_err(|e|format!("DECIMAL comparison: {e:?}"))?;
+    Ok(wide::comparison(types,column,op,Some(Integer::Signed(d.coefficient()))))
+}
+pub(crate) fn decimal_encode(ty:DecimalType,text:Option<&str>)->Result<Vec<Option<i64>>,String>{
+    let Some(text)=text else{return Ok(vec![None;ty.physical_lanes()]);};
+    let d=Decimal::parse_rounded(ty,text).map_err(|e|format!("DECIMAL literal: {e:?}"))?;
+    let n=d.coefficient();
+    if ty.physical_lanes()==1{Ok(vec![Some(n as i64)])}
+    else{
+        let (h,l)=wide::split(LogicalType::HugeInt,Integer::Signed(n)).expect("signed i128");
+        Ok(vec![Some(h),Some(l)])
+    }
+}
+pub(crate) fn decimal_read(ty:DecimalType,h:i64,l:Option<i64>)->Option<Decimal>{
+    let n=if ty.physical_lanes()==1{h as i128}else{wide::combine(LogicalType::HugeInt,h,l?)?.as_i128()?};
+    Decimal::from_scaled(ty,n).ok()
+}
+
 impl fmt::Display for Decimal{
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
         let n=self.coefficient.unsigned_abs();
