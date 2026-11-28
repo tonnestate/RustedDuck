@@ -566,10 +566,8 @@ mod tests{
         let zero=dag.node(Node::Binary(Arithmetic::Subtract,x,x)).unwrap();
         let two=dag.node(Node::Literal(2)).unwrap();
         let zero2=dag.node(Node::Binary(Arithmetic::Multiply,zero,two)).unwrap();
-        let terms=MultiRoots::from([(vec![zero,y,one],1),(vec![zero2,one,y],1)]);
-        // Use valid local coordinates for every axis.
         let z=dag.node(Node::Column(2,0)).unwrap();
-        let mut terms=terms;terms.remove(&vec![zero2,one,y]);terms.insert(vec![zero2,one,z],1);
+        let terms=MultiRoots::from([(vec![zero,y,one],1),(vec![zero2,one,z],1)]);
         assert!(MultiDag::eliminate_axis(&mut dag,&terms,0,one).unwrap().is_empty());
     }
     #[test]
