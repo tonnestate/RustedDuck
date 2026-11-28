@@ -11,14 +11,14 @@ use std::collections::BTreeMap;
 pub(super) fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
     ->Result<(Expression,LogicalType),DatabaseError>
 {
-    if types.iter().any(|t|t.is_float()){return Err(error("scalar expressions on FLOAT/DOUBLE schemas not yet supported"));}
+    if types.iter().any(|t|t.is_float()||t.is_decimal()){return Err(error("scalar expressions on FLOAT/DOUBLE schemas not yet supported"));}
     Ok(match e{
         Scalar::Column(n)=>{let c=bind(n)?.column;(Expression::Column(c),types[c])},
         Scalar::Literal(v)=>(Expression::Literal(*v),LogicalType::BigInt),
         Scalar::WideLiteral(_)=>return Err(error("wide integer literal requires explicit supported CAST")),
         Scalar::Boolean(v)=>(Expression::Literal(Some(if *v{1}else{0})),LogicalType::Boolean),
         Scalar::Cast(e,t,try_cast)=>{
-            if t.is_wide()||t.is_float()||*t==LogicalType::Varchar{return Err(error("wide CAST requires wide expression binding (not yet implemented)"));}
+            if t.is_wide()||t.is_float()||t.is_decimal()||*t==LogicalType::Varchar{return Err(error("wide CAST requires wide expression binding (not yet implemented)"));}
             if let Scalar::WideLiteral(v)=e.as_ref(){
                 let physical=match crate::wide::encode_value(*t,Some(*v)).map(|lanes|lanes[0]){
                     Some(v)=>v,None if *try_cast=>None,None=>return Err(error("integer cast out of range")),
