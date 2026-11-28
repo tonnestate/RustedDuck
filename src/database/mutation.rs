@@ -16,7 +16,7 @@ fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
     columns.iter().position(|c|c==&name.column)
         .ok_or_else(||error(format!("unknown column {}",name.column)))
 }
-fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType],dictionary:&Dictionary)->Result<Predicate,DatabaseError>{
+pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType],dictionary:&Dictionary)->Result<Predicate,DatabaseError>{
     Ok(match c {
         Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
             if types[col]!=super::LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
@@ -60,8 +60,10 @@ impl Database {
         let mut dictionary=entry.dictionary.clone();
         let mut updates=BTreeMap::<usize,Option<i64>>::new();
         let deleting=assignments.is_none();let mut violates_not_null=false;
+        let mut changed_columns=std::collections::BTreeSet::new();
         if let Some(assignments)=assignments {
             for (name,value) in assignments {
+                changed_columns.insert(name.clone());
                 let col=entry.names.iter().position(|c|c==&name)
                     .ok_or_else(||error(format!("unknown column {name}")))?;
                 let values=dictionary.encode(entry.types[col],value).map_err(DatabaseError::Sql)?;
@@ -76,6 +78,8 @@ impl Database {
         let filter=condition.map(|c|predicate(c,table,&entry.names,&entry.types,&entry.dictionary)).transpose()?;
         let program=filter.as_ref().map(|p|FilterProgram::compile(width,p))
             .transpose().map_err(QueryError::from)?;
+        let checks=if deleting{Vec::new()}else{super::compile_checks(&entry.checks,&entry.names,
+            &entry.types,&dictionary,Some(&changed_columns))?};
         let disk_count=entry.table.disk_count();
         let mut kept=Vec::new();
         let mut ranges=vec![None::<(i64,i64)>;width];
@@ -143,8 +147,12 @@ impl Database {
                     };
                     columns.push(column);
                 }
-                resident.push(PredicateBlock::from_columns(n,columns,cache_limit())
-                    .map_err(QueryError::from)?);
+                let mut replacement=PredicateBlock::from_columns(n,columns,cache_limit())
+                    .map_err(QueryError::from)?;
+                // Old blocks were valid. Only changed blocks and
+                // predicates observing the assigned columns need a test.
+                super::validate_check_block(&checks,&mut replacement)?;
+                resident.push(replacement);
             }
         }
         if changed {
