@@ -71,6 +71,21 @@ pub(crate) fn canonical_key(ty:LogicalType,key:i64)->bool{
     }
 }
 pub(crate) fn predicate(ty:LogicalType,column:usize,op:Compare,text:&str)->Result<Predicate,String>{
+    if let LogicalType::Decimal(t)=ty{
+        let d=Decimal::parse_exact(t,text).map_err(|e|format!("DECIMAL comparison requires exact literal: {e:?}"))?;
+        let n=d.coefficient();
+        if t.physical_lanes()==1{return Ok(Predicate::Atom(Atom::Compare{column,op,value:Some(n as i64)}));}
+        let (h,l)=wide::split(LogicalType::HugeInt,Integer::Signed(n)).expect("signed decimal");
+        let a=|column,op,value|Predicate::Atom(Atom::Compare{column,op,value:Some(value)});
+        let and=|a,b|Predicate::And(Box::new(a),Box::new(b));
+        let or=|a,b|Predicate::Or(Box::new(a),Box::new(b));
+        return Ok(match op{
+            Compare::Eq=>and(a(column,Compare::Eq,h),a(column+1,Compare::Eq,l)),
+            Compare::Ne=>or(a(column,Compare::Ne,h),a(column+1,Compare::Ne,l)),
+            Compare::Lt|Compare::Le=>or(a(column,Compare::Lt,h),and(a(column,Compare::Eq,h),a(column+1,op,l))),
+            Compare::Gt|Compare::Ge=>or(a(column,Compare::Gt,h),and(a(column,Compare::Eq,h),a(column+1,op,l))),
+        });
+    }
     Ok(Predicate::Atom(Atom::Compare{column,op,value:Some(literal_key(ty,text)?)}))
 }
 
@@ -126,7 +141,7 @@ impl FloatColumn{
     }
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord,Hash)]
 pub struct DecimalType{width:u8,scale:u8}
 impl DecimalType{
     pub fn new(width:u8,scale:u8)->Result<Self,NumericError>{
@@ -153,7 +168,7 @@ fn rescale(n:i128,from:u8,to:u8)->Result<i128,NumericError>{
     }
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Decimal{ty:DecimalType,coefficient:i128}
 impl Decimal{
     pub fn from_scaled(ty:DecimalType,coefficient:i128)->Result<Self,NumericError>{
@@ -214,6 +229,30 @@ impl Decimal{
             }
         };
         Self::from_scaled(target,n)
+    }
+}
+pub(crate) fn encode_decimal(t:DecimalType,text:&str)->Result<Vec<Option<i64>>,String>{
+    let d=Decimal::parse_rounded(t,text).map_err(|e|format!("invalid DECIMAL literal: {e:?}"))?;
+    if t.physical_lanes()==1{return Ok(vec![Some(d.coefficient() as i64)]);}
+    let (h,l)=wide::split(LogicalType::HugeInt,Integer::Signed(d.coefficient())).expect("signed decimal");
+    Ok(vec![Some(h),Some(l)])
+}
+pub(crate) fn decode_decimal(t:DecimalType,h:i64,l:Option<i64>)->Option<Decimal>{
+    let n=if t.physical_lanes()==1{h as i128}else{wide::combine(LogicalType::HugeInt,h,l?)?.as_i128()?};
+    Decimal::from_scaled(t,n).ok()
+}
+pub(crate) fn compare_decimal(a:Decimal,b:Decimal)->std::cmp::Ordering{
+    use std::cmp::Ordering;
+    let (x,y)=(a.coefficient(),b.coefficient());
+    let (s,t)=(a.ty().scale(),b.ty().scale());
+    if s==t{return x.cmp(&y);}
+    if s>t{return compare_decimal(b,a).reverse();}
+    match y.cmp(&0){
+        Ordering::Equal=>return x.cmp(&0),_=>{}
+    }
+    match x.checked_mul(10i128.pow(u32::from(t-s))){
+        Some(n)=>n.cmp(&y),
+        None=>if x<0{Ordering::Less}else{Ordering::Greater},
     }
 }
 impl fmt::Display for Decimal{
