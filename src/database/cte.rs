@@ -9,7 +9,8 @@ use std::collections::{BTreeMap,BTreeSet,HashSet,HashMap};
 use crate::predicate::PredicateBlock;
 use crate::query::{BLOCK_ROWS,QueryError};
 use super::Value;
-use crate::sql::SetKind;
+use crate::sql::{Agg,SetKind};
+use std::cmp::Ordering;
 
 const MAX_CTE_CELLS:usize=8_388_608;
 const MAX_ROUNDS:usize=1024;
@@ -23,6 +24,22 @@ type Row=Vec<Value>;
 struct Keyed{
     columns:Vec<usize>,
     index:HashMap<Row,usize>,
+    // MIN/MAX are closed over the anchor's logical type. No
+    // widened result domain or hidden aggregate state is necessary.
+    payload:Vec<(usize,Agg)>,
+}
+// Merge one candidate into the accumulated payload. Unspecified
+// payloads are LAST (including NULL), MIN/MAX ignore NULL. Comparison
+// is in the logical domain, not in dictionary or wide physical lanes.
+fn merge_payload(prior:&Row,mut candidate:Row,aggregates:&[(usize,Agg)])->Row{
+    for &(i,kind) in aggregates{
+        let old=&prior[i];let new=&candidate[i];
+        if *old!=Value::Null&&( *new==Value::Null ||
+            super::compare_values(old,new,kind==Agg::Max,false)==Ordering::Less){
+            candidate[i]=old.clone();
+        }
+    }
+    candidate
 }
 impl Keyed{
     fn key(&self,row:&Row)->Row{self.columns.iter().map(|&i|row[i].clone()).collect()}
@@ -40,7 +57,7 @@ struct RecursionState{
 }
 impl RecursionState{
     fn new(key:Option<Vec<usize>>,all:bool,max_rows:usize,width:usize)->Self{
-        Self{rows:Vec::new(),dirty:Vec::new(),seen:HashSet::new(),keyed:key.map(|columns|Keyed{columns,index:HashMap::new()}),
+        Self{rows:Vec::new(),dirty:Vec::new(),seen:HashSet::new(),keyed:key.map(|columns|Keyed{columns,index:HashMap::new(),payload:Vec::new()}),
             all,max_rows:max_rows.min(MAX_CTE_CELLS/width.max(1)),width,work:0}
     }
     fn admit(&mut self,rows:Vec<Row>,types:&[LogicalType])->Result<Vec<Row>,DatabaseError>{
@@ -59,8 +76,17 @@ impl RecursionState{
                 let row=super::set_ops::normalize_row(row,types)?;
                 if self.all{delta.push(row.clone());}
                 let key=keyed.key(&row);
-                if let Some(&slot)=slots.get(&key){final_rows[slot].1=row;}
-                else{slots.insert(key.clone(),final_rows.len());final_rows.push((key,row));}
+                if let Some(&slot)=slots.get(&key){
+                    let merged=merge_payload(&final_rows[slot].1,row,&keyed.payload);
+                    final_rows[slot].1=merged;
+                }else{
+                    // Fold the previous epoch state exactly once,
+                    // then every candidate including duplicates.
+                    let row=if let Some(&slot)=keyed.index.get(&key){
+                        merge_payload(&self.rows[slot],row,&keyed.payload)
+                    }else{row};
+                    slots.insert(key.clone(),final_rows.len());final_rows.push((key,row));
+                }
             }
             for (key,row) in final_rows{
                 if let Some(&slot)=keyed.index.get(&key){
@@ -215,7 +241,7 @@ impl Database{
     }
     fn cte_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
         if cte.recursive&&(cte.key.is_some()||references(&cte.source,&cte.name)!=0||references(&cte.source,&format!("recurring.{}",cte.name))!=0){return self.recursive_entry(cte,cells);}
-        let Cte{name:_,columns,source,recursive:_,key:_}=cte;
+        let Cte{name:_,columns,source,recursive:_,key:_,payload:_}=cte;
         if identity(&source){
             let table=&source.relations[0].table;
             let old=self.catalog.get(table).ok_or_else(||error(format!("unknown table {table}")))?;
@@ -257,7 +283,7 @@ impl Database{
     // the current frontier only; recurring.<name> is the accumulated
     // snapshot at the start of the round, never a partial update.
     fn recursive_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
-        let Cte{name,columns,mut source,key,..}=cte;
+        let Cte{name,columns,mut source,key,payload,..}=cte;
         let recurring=format!("recurring.{name}");
         if source.set_ops.len()!=1||!source.order.is_empty()||source.limit.is_some()||source.offset!=0{
             return Err(error("recursive CTE requires anchor UNION [ALL] recursive term"));
@@ -284,6 +310,17 @@ impl Database{
         }).transpose()?;
         let width=wide::width(&types);
         let mut state=RecursionState::new(key,op.all,self.limits.max_table_rows,width);
+        if !payload.is_empty(){
+            let keyed=state.keyed.as_mut().ok_or_else(||error("recursive aggregate requires USING KEY"))?;
+            let mut bound=BTreeSet::new();
+            for (name,kind) in payload{
+                let i=names.iter().position(|n|n==&name).ok_or_else(||error("unknown recursive payload column"))?;
+                if keyed.columns.contains(&i)||!bound.insert(i){
+                    return Err(error("recursive aggregate cannot target a key or duplicate payload"));
+                }
+                keyed.payload.push((i,kind));
+            }
+        }
         let mut delta=state.admit(rows,&types)?;
         let backup=self.catalog.remove(&name);
         let recurring_backup=self.catalog.remove(&recurring);
@@ -335,6 +372,42 @@ impl Database{
 mod keyed_state_tests{
     use super::*;
     fn row(k:i128,v:i128)->Row{vec![Value::Integer(k),Value::Integer(v)]}
+    #[test]
+    fn aggregate_payloads_fold_prior_and_all_candidates(){
+        let types=[LogicalType::BigInt;4];
+        let r=|a,b,c,d|vec![Value::Integer(a),b,c,d];
+        let v=Value::Integer;
+        let mut s=RecursionState::new(Some(vec![0]),false,10,4);
+        s.keyed.as_mut().unwrap().payload=vec![(1,Agg::Min),(2,Agg::Max)];
+        let initial=r(1,v(8),Value::Null,v(1));
+        assert_eq!(s.admit(vec![initial],&types).unwrap().len(),1);
+        let expected=r(1,v(3),v(9),Value::Null);
+        assert_eq!(s.admit(vec![r(1,v(3),v(9),v(2)),r(1,v(7),Value::Null,Value::Null)],&types).unwrap(),vec![expected.clone()]);
+        assert_eq!(s.rows,vec![expected.clone()]);
+        assert!(s.admit(vec![r(1,Value::Null,v(4),Value::Null)],&types).unwrap().is_empty());
+        assert!(s.dirty.is_empty());
+        assert_eq!(s.rows,vec![expected]);
+    }
+    #[test]
+    fn aggregate_union_all_forwards_raw_inputs_and_syncs_final_values(){
+        let db=Database::default();
+        let types=vec![LogicalType::BigInt,LogicalType::UHugeInt];
+        let mut s=RecursionState::new(Some(vec![0]),true,10,3);
+        s.keyed.as_mut().unwrap().payload=vec![(1,Agg::Max)];
+        let mut e=db.build_cte(vec!["k".into(),"v".into()],types.clone(),Vec::new()).unwrap();
+        let mut work=0;
+        let high=vec![Value::Integer(1),Value::Unsigned(u128::MAX)];
+        let low=vec![Value::Integer(1),Value::Unsigned(0)];
+        let candidates=vec![high.clone(),low.clone()];
+        assert_eq!(s.admit(candidates.clone(),&types).unwrap(),candidates);
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        let before=work;
+        assert_eq!(s.admit(vec![low.clone()],&types).unwrap(),vec![low]);
+        sync_recurring(&mut e,&s,&mut work).unwrap();
+        assert_eq!(work,before);
+        assert_eq!(s.rows,vec![high.clone()]);
+        assert_eq!(super::super::wide_select::read_value_at(&e.table.blocks[0],types[1],&e.dictionary,1,0),high[1]);
+    }
     #[test]
     fn keyed_union_compares_final_epoch_not_transient_payload(){
         let types=[LogicalType::BigInt;2];
