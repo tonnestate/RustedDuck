@@ -14,6 +14,7 @@ pub mod optimizer;
 mod forest;
 mod normalize;
 mod separator;
+mod transform;
 mod reduce;
 mod quotient;
 mod substitution;

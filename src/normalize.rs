@@ -1,8 +1,9 @@
 //! Exact incidence-block normalization for scalar factor queries.
 //! Coordinates with identical incident factor sets become a compound
 //! coordinate. Only observed compound states are assigned identifiers.
-//! Admit this route only if the resulting incidence graph is a forest.
-use crate::{forest,Error,Factor,Key,Var};
+//! Shared compound coordinates strictly reduce incidence cycle rank.
+//! The result remains available to subsequent exact transformations.
+use crate::{Error,Factor,Key,Var};
 use std::collections::{BTreeMap,HashMap};
 
 struct Block {
@@ -14,34 +15,14 @@ struct Block {
     codes:HashMap<Vec<Key>,Key>,
 }
 
-struct UnionFind {parent:Vec<usize>,size:Vec<usize>}
-impl UnionFind {
-    fn new(n:usize)->Self {Self{parent:(0..n).collect(),size:vec![1;n]}}
-    fn root(&mut self,mut x:usize)->usize {
-        while self.parent[x]!=x {
-            self.parent[x]=self.parent[self.parent[x]];
-            x=self.parent[x];
-        }
-        x
-    }
-    fn connect(&mut self,a:usize,b:usize)->bool {
-        let (mut a,mut b)=(self.root(a),self.root(b));
-        if a==b {return false;}
-        if self.size[a]<self.size[b] {std::mem::swap(&mut a,&mut b);}
-        self.parent[b]=a;
-        self.size[a]+=self.size[b];
-        true
-    }
-}
-
-/// A structural admission certificate precedes all tuple scans.
-/// None means no admitted block-normalized forest; keep the original
-/// factors untouched and use the ordinary exact elimination planner.
+/// Return an exact, smaller scalar factor representation, not a count.
+/// Private variables are kept separate for marginalization. At least
+/// one compound block must reduce the shared incidence cycle rank.
 /// The work guard is a coordinate-visit proxy, not a byte/RSS guarantee.
-pub(crate) fn count(factors:&[Factor<u128>])->Result<Option<u128>,Error> {
+pub(crate) fn rewrite(factors:&[Factor<u128>])->Result<Option<Vec<Factor<u128>>>,Error> {
     const MAX_SCOPE_INCIDENCES:usize=16_384;
     const MAX_INPUT_CELLS:usize=262_144;
-    if factors.iter().any(|f|f.rows().is_empty()) {return Ok(Some(0));}
+    if factors.iter().any(|f|f.rows().is_empty()) {return Ok(Some(vec![Factor::scalar(0)]));}
     let mut incidences=0usize;
     let mut cells=0usize;
     for f in factors {
@@ -59,21 +40,25 @@ pub(crate) fn count(factors:&[Factor<u128>])->Result<Option<u128>,Error> {
     for (v,signature) in by_var {
         by_signature.entry(signature).or_default().push(v);
     }
-    if by_signature.values().all(|vs|vs.len()==1) {return Ok(None);}
-    let mut blocks:Vec<Block>=by_signature.into_iter().map(|(incident,variables)| {
+    if !by_signature.iter().any(|(incident,vs)|incident.len()>1 && vs.len()>1) {
+        return Ok(None);
+    }
+    let mut blocks=Vec::<Block>::new();
+    for (incident,variables) in by_signature {
         let anchor=*incident.iter().min_by_key(|&&i|(factors[i].rows().len(),i)).expect("nonempty incidence");
-        Block{representative:variables[0],variables,incident,anchor,codes:HashMap::new()}
-    }).collect();
-    blocks.sort_by_key(|b|b.representative);
-
-    // Check acyclicity of the normalized bipartite graph. Each block
-    // has exactly one edge per incident factor; singleton blocks stay.
-    let mut uf=UnionFind::new(factors.len()+blocks.len());
-    for (j,b) in blocks.iter().enumerate() {
-        for &i in &b.incident {
-            if !uf.connect(i,factors.len()+j) {return Ok(None);}
+        if incident.len()==1 {
+            for v in variables {
+                blocks.push(Block{representative:v,variables:vec![v],incident:incident.clone(),anchor,codes:HashMap::new()});
+            }
+        } else {
+            blocks.push(Block{representative:variables[0],variables,incident,anchor,codes:HashMap::new()});
         }
     }
+    blocks.sort_by_key(|b|b.representative);
+    // Merging t variables with d identical incident factors preserves
+    // connected components and removes (t-1)*d edges and (t-1) nodes.
+    // For t,d>=2 the incidence cycle rank strictly decreases, even
+    // if other cycles remain. Subsequent transformations can use it.
 
     // Only observed tuples in a smallest incident factor can contribute
     // to the product. No enumeration of Cartesian domain combinations.
@@ -132,11 +117,9 @@ pub(crate) fn count(factors:&[Factor<u128>])->Result<Option<u128>,Error> {
             let entry=rows.entry(key.clone()).or_default();
             *entry=entry.checked_add(weight).ok_or(Error::Overflow)?;
         }
-        if rows.is_empty() {return Ok(Some(0));}
+        if rows.is_empty() {return Ok(Some(vec![Factor::scalar(0)]));}
         normalized.push(Factor::new(scope,rows)?);
     }
-    // Codebooks and layouts have no consumer during message passing.
-    drop(blocks);
-    drop(layouts);
-    forest::count(&normalized)
+    // Codebooks and layouts are released before the next plan stage.
+    Ok(Some(normalized))
 }

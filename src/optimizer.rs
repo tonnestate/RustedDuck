@@ -1,6 +1,6 @@
 //! Bound logical optimizer for COUNT(*) over inner equality-join graphs.
 //! No SQL parser, outer-join rewriting, or cost-optimality claim.
-use crate::{evaluate_projected,Factor,Key,Var};
+use crate::{Factor,Key,Var};
 use crate::predicate::{Atom,Column,FilterProgram,Predicate};
 use crate::query::{encode_i64,QueryError,Table};
 use std::collections::{BTreeMap,BTreeSet,HashMap};
@@ -57,7 +57,6 @@ struct InputPlan {
 pub struct PreparedCountPlan {
     inputs:Vec<InputPlan>,
     classes:Vec<Vec<ColumnRef>>,
-    components:Vec<Vec<usize>>,
     summary:CountPlanSummary,
     max_input_factor_rows:usize,
 }
@@ -168,7 +167,7 @@ impl PreparedCountPlan {
         let components:Vec<Vec<usize>>=groups.into_values().collect();
         let summary=CountPlanSummary{relations:relations.len(),equality_classes:classes.len(),
             components:components.len(),propagated_atoms,statically_empty:impossible};
-        Ok(Self{inputs,classes,components,summary,max_input_factor_rows})
+        Ok(Self{inputs,classes,summary,max_input_factor_rows})
     }
 
     pub fn explain(&self)->CountPlanSummary {self.summary}
@@ -208,26 +207,10 @@ impl PreparedCountPlan {
             if factor.rows().is_empty() {return Ok(0);}
             factors.push(Some(factor));
         }
-        let mut counts=Vec::with_capacity(self.components.len());
-        for component in &self.components {
-            let local:Vec<Factor<u128>>=component.iter().map(|&i|factors[i].take().expect("partitioned input")).collect();
-            let count=match crate::forest::count(&local)? {
-                Some(count)=>count,
-                None=>match crate::normalize::count(&local)? {
-                    Some(count)=>count,
-                    None=>match crate::separator::count(&local)? {
-                        Some(count)=>count,
-                        None=>{
-                            let result=evaluate_projected(local,&[])?;
-                            result.rows().values().next().copied().unwrap_or(0)
-                        }
-                    }
-                }
-            };
-            if count==0 {return Ok(0);}
-            counts.push(count);
-        }
-        counts.into_iter().try_fold(1u128,|a,b|a.checked_mul(b).ok_or(QueryError::Overflow))
+        // Initial logical components remain in EXPLAIN. The execution
+        // engine recomputes them on actual factor scopes after rewrites.
+        let local:Vec<Factor<u128>>=factors.into_iter().map(|f|f.expect("collected input")).collect();
+        Ok(crate::transform::count(local)?)
     }
 }
 
