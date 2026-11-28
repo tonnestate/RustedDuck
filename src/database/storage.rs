@@ -1,7 +1,7 @@
 //! Versioned native columnar snapshots for the embedded SQL catalog.
 //! Snapshot payloads are independent of journal records. V2 stores a
 //! database identity and the last incorporated journal sequence.
-use super::{cache_limit,Database,DatabaseError,Entry,Limits,LogicalType};
+use super::{cache_limit,Database,DatabaseError,Entry,Limits,LogicalType,Dictionary};
 use crate::predicate::{Column,ColumnSummary,PredicateBlock};
 use crate::query::{QueryError,Table,BLOCK_ROWS};
 use std::collections::{BTreeMap,BTreeSet};
@@ -229,7 +229,7 @@ fn summarize(block:&PredicateBlock)->Option<Arc<[ColumnSummary]>> {
 }
 struct Directory {
     file:Arc<Mutex<File>>,pages:Vec<Page>,ranges:Vec<Option<(i64,i64)>>,rows:usize,
-    store:Option<([u8;16],u8)>,types:Arc<[LogicalType]>,
+    store:Option<([u8;16],u8)>,types:Arc<[LogicalType]>,text_count:usize,
 }
 /// Share a validated directory and pin the immutable snapshot inode.
 #[derive(Clone)]
@@ -251,7 +251,7 @@ impl DiskBlocks {
             rows=rows.checked_add(page.rows).ok_or(QueryError::Overflow)?;
             pages.push(page);
         }
-        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store,types:self.0.types.clone()})))
+        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store,types:self.0.types.clone(),text_count:self.0.text_count})))
     }
     pub(crate) fn summary(&self,id:usize)->Option<&[ColumnSummary]> {
         self.0.pages.get(id)?.summary.as_deref()
@@ -284,7 +284,7 @@ impl DiskBlocks {
             return Err(invalid("snapshot page checksum mismatch").into());
         }
         let lane_types=crate::wide::lane_types(&self.0.types);
-        if !crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!t.accepts(c.range())){
+        if !crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!crate::text::valid_range(*t,c.range(),self.0.text_count)){
             return Err(invalid("page value outside logical type").into());
         }
         if let Some(summary)=&page.summary{
@@ -300,6 +300,30 @@ fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<
     if !typed{return Ok(vec![LogicalType::BigInt;width]);}
     (0..width).map(|_|LogicalType::from_tag(d.u8()?).ok_or_else(||invalid("invalid logical type tag"))).collect()
 }
+fn write_dictionary<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
+    if entry.types.contains(&LogicalType::Varchar){
+        e.count(entry.dictionary.len())?;
+        for s in entry.dictionary.values(){e.count(s.len())?;e.put(s.as_bytes())?;}
+    }
+    Ok(())
+}
+fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<Dictionary>{
+    let mut dictionary=Dictionary::default();
+    if types.contains(&LogicalType::Varchar){
+        let n=d.count(crate::text::MAX_ENTRIES)?;
+        let mut remaining=crate::text::MAX_BYTES;
+        for i in 0..n{
+            let size=d.count(remaining)?;remaining-=size;
+            if size as u64>d.remaining{return Err(invalid("truncated text dictionary"));}
+            let mut bytes=vec![0;size];d.get(&mut bytes)?;
+            let s=String::from_utf8(bytes).map_err(|_|invalid("invalid dictionary UTF-8"))?;
+            if dictionary.intern(&s).map_err(|_|invalid("dictionary limit"))? != i as i64{
+                return Err(invalid("duplicate text dictionary value"));
+            }
+        }
+    }
+    Ok(dictionary)
+}
 fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),DatabaseError>{
     let mut e=Encoder::new(output);
     let typed=db.catalog.values().any(|e|e.types.iter().any(|t|*t!=LogicalType::BigInt));
@@ -313,6 +337,7 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
         e.name(name)?;e.count(entry.names.len())?;
         for c in &entry.names{e.name(c)?;}
         if typed{for t in &entry.types{e.u8(*t as u8)?;}}
+        write_dictionary(&mut e,entry)?;
         e.count(entry.rows)?;e.count(entry.table.block_count())?;
         let mut observed=0usize;
         for id in 0..entry.table.block_count(){
@@ -354,6 +379,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             names.push(c);
         }
         let types=read_types(&mut d,width,typed)?;
+        let dictionary=read_dictionary(&mut d,&types)?;
         let lane_types=crate::wide::lane_types(&types);let width=lane_types.len();
         if width>256{return Err(invalid("physical schema width limit").into());}
         let rows=d.count(limits.max_table_rows)?;
@@ -374,7 +400,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             let mut columns=Vec::with_capacity(width);
             for (range,t) in ranges.iter_mut().zip(&lane_types){
                 let c=read_column(&mut d,n)?;
-                if !t.accepts(c.range()){return Err(invalid("snapshot value outside logical type").into());}
+                if !crate::text::valid_range(*t,c.range(),dictionary.len()){return Err(invalid("snapshot value outside logical type").into());}
                 if let Some((lo,hi))=c.range(){
                     *range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
                 }
@@ -385,9 +411,9 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),
+            file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),text_count:dictionary.len(),
         })));
-        catalog.insert(name,Entry{names,types,table,rows});
+        catalog.insert(name,Entry{names,types,table,rows,dictionary});
     }
     d.finish()?;
     Ok((Database{catalog,limits,transaction:None},meta))

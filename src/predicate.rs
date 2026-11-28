@@ -29,6 +29,7 @@ impl Atom {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Predicate {
     Atom(Atom),
+    Membership{column:usize,values:Arc<[i64]>},
     And(Box<Predicate>, Box<Predicate>),
     Or(Box<Predicate>, Box<Predicate>),
     Not(Box<Predicate>),
@@ -155,6 +156,21 @@ impl TruthMask {
     // Each closure type is specialized by the Rust compiler. A dense
     // comparison is evaluated independently of NULL validity, then masked.
     // Unknown = neither TRUE nor FALSE. Tail padding never becomes live.
+    fn membership(cells:&Column,values:&[i64])->Self{
+        let n=cells.len();let words=word_count(n);
+        let mut yes=vec![0u64;words].into_boxed_slice();
+        let mut no=vec![0u64;words].into_boxed_slice();
+        let possible=ColumnSummary::from_column(cells).membership(values);
+        if possible&1==0 || possible&2==0{
+            let dest=if possible&1!=0{&mut yes}else{&mut no};
+            for i in 0..words{
+                dest[i]=cells.validity_words().map_or(low_bits((n-i*64).min(64)),|v|v[i]);
+            }
+        }else{
+            Self::compare_values(cells,0,&mut yes,&mut no,|v,_|values.binary_search(&v).is_ok());
+        }
+        Self{row_count:n,yes,no}
+    }
     fn compare_values<F: Fn(i64, i64) -> bool>(
         cells: &Column, value: i64, yes: &mut [u64], no: &mut [u64], compare: F,
     ) {
@@ -864,6 +880,11 @@ impl PredicateBlock {
     pub fn evaluate(&mut self, predicate: &Predicate) -> Result<Arc<TruthMask>, PredicateError> {
         match predicate {
             Predicate::Atom(atom) => self.atom(*atom),
+            Predicate::Membership{column,values}=>{
+                if values.windows(2).any(|p|p[0]>=p[1]){return Err(PredicateError::InvalidRowIndex);}
+                let c=self.column(*column).ok_or(PredicateError::MissingColumn(*column))?;
+                Ok(Arc::new(TruthMask::membership(c,values)))
+            }
             Predicate::And(a, b) | Predicate::Or(a, b) => {
                 let left = self.evaluate(a)?;
                 let right = self.evaluate(b)?;
@@ -883,6 +904,7 @@ impl PredicateBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Instruction {
     Atom(Atom),
+    Membership(usize,usize),
     And(usize, usize),
     Or(usize, usize),
     Not(usize),
@@ -909,6 +931,15 @@ impl ColumnSummary {
     pub(crate) fn agrees_with(self,mut decoded:Self)->bool {
         if self.descending.is_none(){decoded.descending=None;}
         self==decoded
+    }
+    fn membership(self,values:&[i64])->u8{
+        let Some((lo,hi))=self.range else{return 4;};
+        let a=values.partition_point(|&v|v<lo);
+        let b=values.partition_point(|&v|v<=hi);
+        let n=(b-a) as i128;
+        (if self.has_null{4}else{0}) |
+        (if n>0{1}else{0}) |
+        (if n<(hi as i128-lo as i128+1){2}else{0})
     }
     fn possibilities(self,atom:Atom)->u8 {
         const T:u8=1;const F:u8=2;const U:u8=4;
@@ -1003,6 +1034,7 @@ pub struct FilterProgram {
     width: usize,
     instructions: Vec<Instruction>,
     root: usize,
+    sets:Vec<Arc<[i64]>>,
 }
 
 impl FilterProgram {
@@ -1020,6 +1052,8 @@ impl FilterProgram {
         let mut values: Vec<usize> = Vec::new();
         let mut instructions = Vec::new();
         let mut intern = BTreeMap::<Instruction, usize>::new();
+        let mut sets=Vec::<Arc<[i64]>>::new();
+        let mut set_ids=BTreeMap::<Arc<[i64]>,usize>::new();
         while let Some(task) = tasks.pop() {
             let inst = match task {
                 Task::Visit(Predicate::Atom(atom)) => {
@@ -1027,6 +1061,14 @@ impl FilterProgram {
                         return Err(PredicateError::MissingColumn(atom.column()));
                     }
                     Instruction::Atom(*atom)
+                }
+                Task::Visit(Predicate::Membership{column,values})=>{
+                    if *column>=width{return Err(PredicateError::MissingColumn(*column));}
+                    if values.windows(2).any(|p|p[0]>=p[1]){return Err(PredicateError::InvalidRowIndex);}
+                    let id=*set_ids.entry(values.clone()).or_insert_with(||{
+                        let id=sets.len();sets.push(values.clone());id
+                    });
+                    Instruction::Membership(*column,id)
                 }
                 Task::Visit(Predicate::And(a, b)) => {
                     tasks.push(Task::And);
@@ -1088,7 +1130,7 @@ impl FilterProgram {
             match instructions[i] {
                 Instruction::And(a,b)|Instruction::Or(a,b)=>{live[a]=true;live[b]=true;}
                 Instruction::Not(a)=>live[a]=true,
-                Instruction::Atom(_)=>{}
+                Instruction::Atom(_)|Instruction::Membership(..)=>{}
             }
         }
         let mut map=vec![0usize;instructions.len()];
@@ -1101,9 +1143,10 @@ impl FilterProgram {
                 Instruction::Or(a,b)=>Instruction::Or(map[a],map[b]),
                 Instruction::Not(a)=>Instruction::Not(map[a]),
                 Instruction::Atom(a)=>Instruction::Atom(a),
+                Instruction::Membership(c,s)=>Instruction::Membership(c,s),
             });
         }
-        Ok(Self { width, instructions:compact, root:map[root] })
+        Ok(Self { width, instructions:compact, root:map[root],sets })
     }
 
     /// A false result certifies that no row can satisfy WHERE.
@@ -1114,6 +1157,7 @@ impl FilterProgram {
         for &inst in &self.instructions {
             let value=match inst {
                 Instruction::Atom(atom)=>columns[atom.column()].possibilities(atom),
+                Instruction::Membership(c,s)=>columns[c].membership(&self.sets[s]),
                 Instruction::And(a,b)=>possible_binary(scratch[a],scratch[b],true),
                 Instruction::Or(a,b)=>possible_binary(scratch[a],scratch[b],false),
                 Instruction::Not(a)=>{
@@ -1140,6 +1184,7 @@ impl FilterProgram {
         for &inst in &self.instructions {
             let atom=match inst {
                 Instruction::Atom(a)=>RowTruth::from_atom(columns[a.column()],a,rows),
+                Instruction::Membership(c,s)=>RowTruth::Uniform(columns[c].membership(&self.sets[s])),
                 _=>RowTruth::Uniform(7),
             };
             if let RowTruth::Interval{start,end,..}=atom {
@@ -1157,7 +1202,7 @@ impl FilterProgram {
             scratch.clear();
             for (i,&inst) in self.instructions.iter().enumerate(){
                 let value=match inst {
-                    Instruction::Atom(_)=>atoms[i].at(row),
+                    Instruction::Atom(_)|Instruction::Membership(..)=>atoms[i].at(row),
                     Instruction::And(a,b)=>possible_binary(scratch[a],scratch[b],true),
                     Instruction::Or(a,b)=>possible_binary(scratch[a],scratch[b],false),
                     Instruction::Not(a)=>{
@@ -1188,6 +1233,7 @@ impl FilterProgram {
         for &inst in &self.instructions {
             atoms.push(match inst {
                 Instruction::Atom(atom) => Some(block.atom(atom)?),
+                Instruction::Membership(c,s)=>Some(Arc::new(TruthMask::membership(block.column(c).expect("bound column"),&self.sets[s]))),
                 _ => None,
             });
         }
@@ -1199,7 +1245,7 @@ impl FilterProgram {
         for word in 0..words {
             for (i, &inst) in self.instructions.iter().enumerate() {
                 let result = match inst {
-                    Instruction::Atom(_) => {
+                    Instruction::Atom(_)|Instruction::Membership(..) => {
                         let mask = atoms[i].as_ref().expect("bound atomic mask");
                         (mask.yes[word], mask.no[word])
                     }

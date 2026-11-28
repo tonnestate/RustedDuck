@@ -15,6 +15,7 @@ mod mutation;
 mod scalar;
 mod wide_select;
 use crate::wide;
+use crate::text::Dictionary;
 pub use journal::DurableDatabase;
 
 #[derive(Debug)]
@@ -23,7 +24,7 @@ impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128)}
+pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Text(std::sync::Arc<str>)}
 impl From<Option<i64>> for Value{
     fn from(v:Option<i64>)->Self{v.map_or(Self::Null,|x|Self::Integer(x as i128))}
 }
@@ -56,6 +57,7 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
                 (Value::Integer(a),Value::Integer(b))=>a.cmp(b),
                 (Value::Count(a)|Value::Unsigned(a),Value::Count(b)|Value::Unsigned(b))=>a.cmp(b),
                 (Value::Boolean(a),Value::Boolean(b))=>a.cmp(b),
+                (Value::Text(a),Value::Text(b))=>a.cmp(b),
                 (Value::Integer(a),Value::Count(b)|Value::Unsigned(b))=>if *a<0{Ordering::Less}else{(*a as u128).cmp(b)},
                 (Value::Count(a)|Value::Unsigned(a),Value::Integer(b))=>if *b<0{Ordering::Greater}else{a.cmp(&(*b as u128))},
                 _=>unreachable!("non-null values"),
@@ -210,7 +212,7 @@ fn correct_unsigned_sums(values:&mut [AggregateValue],pairs:&[(usize,usize)])
     }
     Ok(())
 }
-struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize}
+struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize,dictionary:Dictionary}
 pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits,transaction:Option<BTreeMap<String,Entry>>}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
@@ -226,7 +228,7 @@ impl Database{
         let mut backup=BTreeMap::new();
         for (name,entry) in &self.catalog {
             backup.insert(name.clone(),Entry{
-                names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,
+                names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,dictionary:entry.dictionary.clone(),
                 table:entry.table.query_view(cache_limit())?,
             });
         }
@@ -259,7 +261,7 @@ impl Database{
                 let width=wide::width(&types);
                 if width>256{return Err(error("physical schema width limit"));}
                 let table=Table::new(width,Vec::new())?;
-                self.catalog.insert(name,Entry{names,types,table,rows:0});
+                self.catalog.insert(name,Entry{names,types,table,rows:0,dictionary:Dictionary::default()});
                 Ok(ResultSet::Affected(0))
             }
             Statement::Drop(name)=>{
@@ -272,10 +274,11 @@ impl Database{
                 if count>self.limits.max_table_rows{return Err(error("table row limit"));}
                 if rows.iter().any(|r|r.len()!=entry.names.len()){return Err(error("INSERT column count mismatch"));}
                 // Convert the full input before any catalog mutation.
+                let mut dictionary=entry.dictionary.clone();
                 let rows=rows.into_iter().map(|row|{
                     let mut lanes=Vec::with_capacity(entry.table.column_count());
                     for (v,&t) in row.into_iter().zip(&entry.types){
-                        lanes.extend(wide::encode_value(t,v).ok_or_else(||error(format!("value out of range for {t:?}")))?);
+                        lanes.extend(dictionary.encode(t,v).map_err(DatabaseError::Sql)?);
                     }
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
@@ -289,7 +292,7 @@ impl Database{
                     blocks.push(PredicateBlock::from_columns(chunk.len(),columns,cache_limit())
                         .map_err(QueryError::from)?);
                 }
-                entry.table.blocks.extend(blocks);entry.rows=count;
+                entry.table.blocks.extend(blocks);entry.rows=count;entry.dictionary=dictionary;
                 Ok(ResultSet::Affected(rows.len()))
             }
             Statement::Update(name,assignments,filter)=>self.mutate(&name,Some(assignments),filter.as_ref()),
@@ -299,11 +302,12 @@ impl Database{
     }
     fn select(&mut self,s:Select)->Result<ResultSet,DatabaseError>{
         let mut aliases=BTreeSet::new();
-        let mut schemas=Vec::new();let mut domains=Vec::new();
+        let mut schemas=Vec::new();let mut domains=Vec::new();let mut dictionaries=Vec::new();
         for r in &s.relations{
             if !aliases.insert(r.alias.as_str()){return Err(error("duplicate relation alias"));}
             schemas.push(self.catalog.get(&r.table).ok_or_else(||error(format!("unknown table {}",r.table)))?.names.clone());
             domains.push(self.catalog[&r.table].types.clone());
+            dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
@@ -316,18 +320,26 @@ impl Database{
             }
             found.ok_or_else(||error(format!("unknown column {}",n.column)))
         };
-        fn local(c:&Condition,bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,domains:&[Vec<LogicalType>])
+        fn local(c:&Condition,bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,domains:&[Vec<LogicalType>],dictionaries:&[Dictionary])
             ->Result<(usize,Predicate),DatabaseError>{
             Ok(match c{
+                Condition::TextCompare(n,op,value)=>{let r=bind(n)?;
+                    if domains[r.relation][r.column]!=LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
+                    (r.relation,dictionaries[r.relation].compare(wide::start(&domains[r.relation],r.column),*op,value))}
+                Condition::Regex(spec)=>{let r=bind(&spec.column)?;
+                    if domains[r.relation][r.column]!=LogicalType::Varchar{return Err(error("regex requires VARCHAR"));}
+                    (r.relation,dictionaries[r.relation].regex_predicate(wide::start(&domains[r.relation],r.column),spec).map_err(DatabaseError::Sql)?)}
                 Condition::Compare(n,op,value)=>{let r=bind(n)?;
+                    if domains[r.relation][r.column]==LogicalType::Varchar && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,*op,*value))}
                 Condition::Truth(n)=>{let r=bind(n)?;
+                    if domains[r.relation][r.column]==LogicalType::Varchar{return Err(error("VARCHAR cannot be used as BOOLEAN"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0))))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
                     (r.relation,wide::is_null(&domains[r.relation],r.column))}
-                Condition::Not(a)=>{let(i,p)=local(a,bind,domains)?;(i,Predicate::Not(Box::new(p)))}
+                Condition::Not(a)=>{let(i,p)=local(a,bind,domains,dictionaries)?;(i,Predicate::Not(Box::new(p)))}
                 Condition::And(a,b)|Condition::Or(a,b)=>{
-                    let(i,p)=local(a,bind,domains)?;let(j,q)=local(b,bind,domains)?;
+                    let(i,p)=local(a,bind,domains,dictionaries)?;let(j,q)=local(b,bind,domains,dictionaries)?;
                     if i!=j{return Err(error("cross-relation Boolean subtree is unsupported"));}
                     (i,if matches!(c,Condition::And(..)){Predicate::And(Box::new(p),Box::new(q))}
                         else{Predicate::Or(Box::new(p),Box::new(q))})
@@ -339,7 +351,7 @@ impl Database{
         let mut pending:Vec<&Condition>=s.filter.iter().collect();
         while let Some(c)=pending.pop(){
             if let Condition::And(a,b)=c{pending.push(b);pending.push(a);continue;}
-            let(i,p)=local(c,&bind,&domains)?;
+            let(i,p)=local(c,&bind,&domains,&dictionaries)?;
             filters[i]=Some(match filters[i].take(){
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
@@ -353,7 +365,11 @@ impl Database{
             let mut physical_equalities=Vec::new();
             for (a,b) in equalities{
                 let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
-                if ta.is_wide()||tb.is_wide(){
+                if ta==LogicalType::Varchar||tb==LogicalType::Varchar{
+                    if ta!=tb||s.relations[a.relation].table!=s.relations[b.relation].table{
+                        return Err(error("text joins require a shared table dictionary"));
+                    }
+                }else if ta.is_wide()||tb.is_wide(){
                     if ta!=tb{return Err(error("mixed wide join keys require a common logical type"));}
                 }else if (ta==LogicalType::UBigInt)!=(tb==LogicalType::UBigInt){
                     return Err(error("mixed UBIGINT join keys require explicit common representation"));
@@ -383,7 +399,7 @@ impl Database{
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let types=self.catalog[&s.relations[0].table].types.clone();
-        if types.iter().any(|t|t.is_wide()){
+        if types.iter().any(|t|t.is_wide()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
@@ -409,7 +425,7 @@ impl Database{
                         output.push((true,slot));
                     }else{projection.push(c);}
                 }
-                Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
+                Item::Regex(_)|Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|c|c.column)).transpose()?;
                     output_types.push(if matches!(a,Agg::Min|Agg::Max){c.map_or(LogicalType::BigInt,|c|types[c])}else{LogicalType::BigInt});

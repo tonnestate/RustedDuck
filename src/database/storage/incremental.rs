@@ -74,6 +74,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
             names.push(c);
         }
         let types=read_types(&mut d,width,&magic==TYPED_MAGIC)?;
+        let dictionary=read_dictionary(&mut d,&types)?;
         let lane_types=crate::wide::lane_types(&types);let width=lane_types.len();
         if width>256{return Err(invalid("physical schema width limit").into());}
         let rows=d.count(limits.max_table_rows)?;
@@ -89,7 +90,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
                 }
                 _=>return Err(invalid("invalid range tag").into()),
             };
-            if !t.accepts(r){return Err(invalid("catalog range outside logical type").into());}
+            if !crate::text::valid_range(*t,r,dictionary.len()){return Err(invalid("catalog range outside logical type").into());}
             ranges.push(r);
         }
         let count=d.count(rows)?;
@@ -109,9 +110,9 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
         }
         if observed!=rows{return Err(invalid("manifest row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:store.clone(),pages,ranges,rows,store:Some((id,slot)),types:Arc::from(types.clone()),
+            file:store.clone(),pages,ranges,rows,store:Some((id,slot)),types:Arc::from(types.clone()),text_count:dictionary.len(),
         })));
-        catalog.insert(name,Entry{names,types,table,rows});
+        catalog.insert(name,Entry{names,types,table,rows,dictionary});
     }
     d.finish()?;
     extents.sort_unstable();
@@ -286,6 +287,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
             e.name(t.name)?;e.count(t.entry.names.len())?;
             for c in &t.entry.names{e.name(c)?;}
             for ty in &t.entry.types{e.u8(*ty as u8)?;}
+            write_dictionary(&mut e,t.entry)?;
             e.count(t.entry.rows)?;
             for i in 0..t.entry.table.column_count() {
                 if let Some((lo,hi))=t.entry.table.column_range(i){

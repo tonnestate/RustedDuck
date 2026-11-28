@@ -17,7 +17,7 @@ fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<Colum
         Scalar::WideLiteral(_)=>return Err(error("wide integer literal requires explicit supported CAST")),
         Scalar::Boolean(v)=>(Expression::Literal(Some(if *v{1}else{0})),LogicalType::Boolean),
         Scalar::Cast(e,t,try_cast)=>{
-            if t.is_wide(){return Err(error("wide CAST requires wide expression binding (not yet implemented)"));}
+            if t.is_wide()||*t==LogicalType::Varchar{return Err(error("wide CAST requires wide expression binding (not yet implemented)"));}
             if let Scalar::WideLiteral(v)=e.as_ref(){
                 let physical=match crate::wide::encode_value(*t,Some(*v)).map(|lanes|lanes[0]){
                     Some(v)=>v,None if *try_cast=>None,None=>return Err(error("integer cast out of range")),
@@ -107,6 +107,7 @@ impl Database{
         let mut output=Vec::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
             match item{
+                Item::Regex(_)=>return Err(error("regex requires text projection path")),
                 Item::Star=>{
                     if aggregated{return Err(error("star in aggregate projection"));}
                     for (c,n) in schema.iter().enumerate(){

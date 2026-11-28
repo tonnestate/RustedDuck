@@ -9,6 +9,7 @@ mod representation;
 pub mod expression;
 pub mod types;
 pub mod wide;
+mod text;
 #[cfg(feature = "explicit-simd")]
 mod simd;
 pub mod query;

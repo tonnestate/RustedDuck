@@ -4,7 +4,8 @@
 use super::{cache_limit,error,Database,DatabaseError,ResultSet};
 use crate::predicate::{Atom,Column,FilterProgram,Predicate,PredicateBlock,TruthMask};
 use crate::query::{QueryError,Table};
-use crate::sql::{Condition,Name};
+use crate::sql::{Condition,Name,Input};
+use crate::text::Dictionary;
 use crate::wide;
 use std::collections::BTreeMap;
 
@@ -15,20 +16,28 @@ fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
     columns.iter().position(|c|c==&name.column)
         .ok_or_else(||error(format!("unknown column {}",name.column)))
 }
-fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType])->Result<Predicate,DatabaseError>{
+fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType],dictionary:&Dictionary)->Result<Predicate,DatabaseError>{
     Ok(match c {
+        Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
+            if types[col]!=super::LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
+            dictionary.compare(wide::start(types,col),*op,value)},
+        Condition::Regex(spec)=>{let col=bind(&spec.column,table,columns)?;
+            if types[col]!=super::LogicalType::Varchar{return Err(error("regex requires VARCHAR"));}
+            dictionary.regex_predicate(wide::start(types,col),spec).map_err(DatabaseError::Sql)?},
         Condition::Compare(n,op,value)=>{
             let col=bind(n,table,columns)?;
+            if types[col]==super::LogicalType::Varchar && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
             wide::comparison(types,col,*op,*value)
         },
         Condition::Truth(n)=>{let col=bind(n,table,columns)?;
+            if types[col]==super::LogicalType::Varchar{return Err(error("VARCHAR cannot be used as BOOLEAN"));}
             wide::comparison(types,col,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0)))},
         Condition::IsNull(n)=>wide::is_null(types,bind(n,table,columns)?),
-        Condition::Not(a)=>Predicate::Not(Box::new(predicate(a,table,columns,types)?)),
-        Condition::And(a,b)=>Predicate::And(Box::new(predicate(a,table,columns,types)?),
-            Box::new(predicate(b,table,columns,types)?)),
-        Condition::Or(a,b)=>Predicate::Or(Box::new(predicate(a,table,columns,types)?),
-            Box::new(predicate(b,table,columns,types)?)),
+        Condition::Not(a)=>Predicate::Not(Box::new(predicate(a,table,columns,types,dictionary)?)),
+        Condition::And(a,b)=>Predicate::And(Box::new(predicate(a,table,columns,types,dictionary)?),
+            Box::new(predicate(b,table,columns,types,dictionary)?)),
+        Condition::Or(a,b)=>Predicate::Or(Box::new(predicate(a,table,columns,types,dictionary)?),
+            Box::new(predicate(b,table,columns,types,dictionary)?)),
     })
 }
 fn clone_block(b:&PredicateBlock)->Result<PredicateBlock,QueryError>{
@@ -40,18 +49,19 @@ fn selected(mask:Option<&TruthMask>,i:usize)->bool{
 }
 
 impl Database {
-    pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<wide::Integer>)>>,
+    pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<Input>)>>,
         condition:Option<&Condition>)->Result<ResultSet,DatabaseError>
     {
         let entry=self.catalog.get_mut(table).ok_or_else(||error("unknown table"))?;
         let width=entry.table.column_count();
+        let mut dictionary=entry.dictionary.clone();
         let mut updates=BTreeMap::<usize,Option<i64>>::new();
         let deleting=assignments.is_none();
         if let Some(assignments)=assignments {
             for (name,value) in assignments {
                 let col=entry.names.iter().position(|c|c==&name)
                     .ok_or_else(||error(format!("unknown column {name}")))?;
-                let values=wide::encode_value(entry.types[col],value).ok_or_else(||error(format!("value out of range for {:?}",entry.types[col])))?;
+                let values=dictionary.encode(entry.types[col],value).map_err(DatabaseError::Sql)?;
                 let start=wide::start(&entry.types,col);
                 for (i,value) in values.into_iter().enumerate(){
                     if updates.insert(start+i,value).is_some(){return Err(error("duplicate UPDATE column"));}
@@ -59,7 +69,7 @@ impl Database {
             }
             if updates.is_empty(){return Err(error("empty UPDATE"));}
         }
-        let filter=condition.map(|c|predicate(c,table,&entry.names,&entry.types)).transpose()?;
+        let filter=condition.map(|c|predicate(c,table,&entry.names,&entry.types,&entry.dictionary)).transpose()?;
         let program=filter.as_ref().map(|p|FilterProgram::compile(width,p))
             .transpose().map_err(QueryError::from)?;
         let disk_count=entry.table.disk_count();
@@ -83,7 +93,8 @@ impl Database {
                 }
             }
             // Do not mutate source blocks or caches during staging.
-            let mut block=clone_block(&entry.table.block_at(id)?)?;
+            let source=entry.table.block_at(id)?;
+            let mut block=clone_block(&source)?;
             let n=block.row_count();
             let mask=program.as_ref().map(|p|p.evaluate(&mut block))
                 .transpose().map_err(QueryError::from)?;
@@ -140,7 +151,7 @@ impl Database {
             let rows=if deleting{entry.rows.checked_sub(affected).ok_or(QueryError::Overflow)?}
                 else{entry.rows};
             if next.logical_rows()!=rows{return Err(error("mutation row count mismatch"));}
-            entry.table=next;entry.rows=rows;
+            entry.table=next;entry.rows=rows;entry.dictionary=dictionary;
         }
         Ok(ResultSet::Affected(affected))
     }

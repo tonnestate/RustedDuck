@@ -113,6 +113,7 @@ impl Table {
         while let Some(p) = pending.pop() {
             match p {
                 Predicate::Atom(atom) => self.validate_column(atom.column())?,
+                Predicate::Membership{column,..}=>self.validate_column(*column)?,
                 Predicate::And(a, b) | Predicate::Or(a, b) => {
                     pending.push(a.as_ref());
                     pending.push(b.as_ref());

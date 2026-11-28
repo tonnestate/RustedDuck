@@ -885,6 +885,59 @@ mod tests {
         match db.execute("SELECT y FROM t WHERE x = -1").unwrap(){ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Unsigned(u128::MAX-1)]]),_=>panic!("expected rows")}
     }
     #[test]
+    fn text_dictionary_regex_masks_and_recovery(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (i BIGINT,email VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'a@example.de'),(2,'a@example.de'),(3,'bad'),(4,NULL),(5,'O''Brien'),(6,'')").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.db.catalog["t"].dictionary.len(),4);
+        for (sql,expected) in [
+            ("SELECT COUNT(*) FROM t WHERE regexp_matches(email, '@example[.]de {
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        let before=fs::metadata(&wal).unwrap().len();
+        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
+        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
+        drop(db);
+        OpenOptions::new().append(true).open(&wal).unwrap().write_all(&[1,2,3]).unwrap();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),0);
+        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
+    }
+}
+)",2),
+            ("SELECT COUNT(*) FROM t WHERE NOT regexp_matches(email, '@')",3),
+            ("SELECT COUNT(*) FROM t WHERE regexp_full_match(email, '[a-z]+')",1),
+            ("SELECT COUNT(*) FROM t WHERE regexp_matches(email, 'o''brien','i')",1),
+            ("SELECT COUNT(*) FROM t WHERE NOT regexp_matches(email, NULL)",0),
+            ("SELECT COUNT(*) FROM t WHERE email = ''",1),
+            ("SELECT COUNT(*) FROM t AS a JOIN t AS b ON a.email=b.email",7),
+        ]{match db.execute(sql).unwrap(){ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(expected)]],"{sql}"),_=>panic!("expected rows")}}
+        match db.execute("SELECT regexp_matches(email,'@') AS valid FROM t ORDER BY i").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![
+                vec![Value::Boolean(true)],vec![Value::Boolean(true)],vec![Value::Boolean(false)],
+                vec![Value::Null],vec![Value::Boolean(false)],vec![Value::Boolean(false)]]),
+            _=>panic!("expected rows")
+        }
+        assert!(db.execute("SELECT COUNT(*) FROM t WHERE regexp_matches(email, '(')").is_err());
+        db.execute("BEGIN").unwrap();
+        db.execute("UPDATE t SET email = 'new' WHERE regexp_full_match(email,'bad')").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(db.db.catalog["t"].dictionary.len(),4);
+        db.execute("UPDATE t SET email = 'new' WHERE regexp_full_match(email,'bad')").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        match db.execute("SELECT email FROM t WHERE i = 3").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Text(std::sync::Arc::from("new"))]]),
+            _=>panic!("expected rows")
+        }
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

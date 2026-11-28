@@ -2,7 +2,11 @@
 use super::*;
 use crate::predicate::FilterProgram;
 
-fn read_value(block:&PredicateBlock,types:&[LogicalType],c:usize,row:usize)->Value{
+fn read_value(block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,c:usize,row:usize)->Value{
+    if types[c]==LogicalType::Varchar{
+        return block.column(wide::start(types,c)).and_then(|c|c.get(row))
+            .map_or(Value::Null,|id|Value::Text(dictionary.get(id).expect("validated dictionary ID").clone()));
+    }
     match wide::value(block,types,c,row){
         None=>Value::Null,
         Some(wide::Integer::Signed(v)) if types[c]==LogicalType::Boolean=>Value::Boolean(v!=0),
@@ -10,13 +14,24 @@ fn read_value(block:&PredicateBlock,types:&[LogicalType],c:usize,row:usize)->Val
         Some(wide::Integer::Unsigned(v))=>Value::Unsigned(v),
     }
 }
+enum Projection{Column(usize),Regex(usize,Option<std::sync::Arc<[i64]>>)}
+impl Projection{
+    fn read(&self,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Value{
+        match self{
+            Self::Column(c)=>read_value(block,types,dictionary,*c,row),
+            Self::Regex(c,Some(ids))=>block.column(wide::start(types,*c)).and_then(|c|c.get(row))
+                .map_or(Value::Null,|id|Value::Boolean(ids.binary_search(&id).is_ok())),
+            Self::Regex(_,None)=>Value::Null,
+        }
+    }
+}
 #[derive(Clone,Copy)]
 enum Output{Key(usize),Agg(usize)}
 #[derive(Clone,Copy)]
 struct Operation{kind:Agg,column:Option<usize>}
 fn initial(op:Operation)->Value{if op.kind==Agg::Count{Value::Count(0)}else{Value::Null}}
-fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalType],row:usize)->Result<(),QueryError>{
-    let value=op.column.map_or(Value::Integer(1),|c|read_value(block,types,c,row));
+fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Result<(),QueryError>{
+    let value=op.column.map_or(Value::Integer(1),|c|read_value(block,types,dictionary,c,row));
     if value==Value::Null{return Ok(());}
     if op.kind==Agg::Count{
         let Value::Count(n)=dst else{return Err(QueryError::InvalidBindings);};
@@ -35,6 +50,7 @@ impl Database{
         bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,filter:Option<&Predicate>)
         ->Result<ResultSet,DatabaseError>
     {
+        let dictionary=self.catalog[&s.relations[0].table].dictionary.clone();
         let group:Vec<usize>=s.groups.iter().map(|n|bind(n).map(|c|c.column)).collect::<Result<_,_>>()?;
         let aggregated=!group.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)));
         let mut headings=Vec::new();let mut projection=Vec::new();
@@ -43,19 +59,27 @@ impl Database{
             match item{
                 Item::Star=>{
                     if aggregated{return Err(error("star in aggregate projection"));}
-                    headings.extend(schema.iter().cloned());projection.extend(0..schema.len());
+                    headings.extend(schema.iter().cloned());projection.extend((0..schema.len()).map(Projection::Column));
                 }
                 Item::Column(n)=>{
                     let c=bind(n)?.column;headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
                     if aggregated{
                         let key=group.iter().position(|&i|i==c).ok_or_else(||error("column must appear in GROUP BY"))?;
                         output.push(Output::Key(key));
-                    }else{projection.push(c);}
+                    }else{projection.push(Projection::Column(c));}
+                }
+                Item::Regex(spec)=>{
+                    if aggregated{return Err(error("regex aggregate projection not yet supported"));}
+                    let c=bind(&spec.column)?.column;
+                    if types[c]!=LogicalType::Varchar{return Err(error("regex requires VARCHAR"));}
+                    let ids=dictionary.regex_ids(spec).map_err(DatabaseError::Sql)?;
+                    projection.push(Projection::Regex(c,ids));
+                    headings.push(alias.clone().unwrap_or_else(||if spec.full{"regexp_full_match".into()}else{"regexp_matches".into()}));
                 }
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|r|r.column)).transpose()?;
                     if c.is_none()&&*a!=Agg::Count{return Err(error("missing aggregate column"));}
-                    if *a==Agg::Sum && c.is_some_and(|c|types[c]==LogicalType::UHugeInt){return Err(error("UHUGEINT SUM not yet supported"));}
+                    if *a==Agg::Sum && c.is_some_and(|c|matches!(types[c],LogicalType::UHugeInt|LogicalType::Varchar)){return Err(error("SUM not supported for this type"));}
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
                     output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c});
@@ -70,8 +94,8 @@ impl Database{
                 if let Some(i)=output.iter().position(|v|matches!(v,Output::Key(k) if *k==key)){return Ok(i);}
                 let i=output.len();output.push(Output::Key(key));Ok(i)
             }else{
-                if let Some(i)=projection.iter().position(|&v|v==c){return Ok(i);}
-                let i=projection.len();projection.push(c);Ok(i)
+                if let Some(i)=projection.iter().position(|v|matches!(v,Projection::Column(i) if *i==c)){return Ok(i);}
+                let i=projection.len();projection.push(Projection::Column(c));Ok(i)
             }
         })?;
         let table=&mut self.catalog.get_mut(&s.relations[0].table).expect("bound table").table;
@@ -93,10 +117,10 @@ impl Database{
                     let key=lanes.iter().map(|&c|block.column(c).expect("bound lane").get(row)).collect::<Vec<_>>();
                     if !groups.contains_key(&key){
                         if groups.len()>=cap{return Err(QueryError::GroupLimit);}
-                        groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,c,row)).collect(),operations.iter().copied().map(initial).collect()));
+                        groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(initial).collect()));
                     }
                     let (_,state)=groups.get_mut(&key).expect("group");
-                    for (dst,op) in state.iter_mut().zip(operations.iter().copied()){accumulate(dst,op,block,types,row)?;}
+                    for (dst,op) in state.iter_mut().zip(operations.iter().copied()){accumulate(dst,op,block,types,&dictionary,row)?;}
                 }
                 Ok(())
             })?;
@@ -110,7 +134,7 @@ impl Database{
                     if skip>0{skip-=1;continue;}
                     if rows.len()>=cap{break;}
                     if rows.len()>=max{return Err(QueryError::JoinOutputLimit);}
-                    rows.push(projection.iter().map(|&c|read_value(block,types,c,row)).collect());
+                    rows.push(projection.iter().map(|v|v.read(block,types,&dictionary,row)).collect());
                 }
                 Ok(())
             })?;
@@ -119,7 +143,7 @@ impl Database{
             let bound=self.limits.max_table_rows;
             table.visit_indexed(program.as_ref(),|_,block,selection|{
                 if selection.selected_count()>bound.saturating_sub(rows.len()){return Err(QueryError::JoinOutputLimit);}
-                for row in selection.rows(){rows.push(projection.iter().map(|&c|read_value(block,types,c,row)).collect());}
+                for row in selection.rows(){rows.push(projection.iter().map(|v|v.read(block,types,&dictionary,row)).collect());}
                 Ok(())
             })?;
         }

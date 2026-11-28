@@ -6,7 +6,7 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Int(u128), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
+enum Token { Word(String), Text(String), Int(u128), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
@@ -34,12 +34,14 @@ impl Scalar {
         }
     }
 }
-pub(crate) enum Item { Star, Column(Name), Aggregate(Agg,Option<Name>),
+pub(crate) enum Input{Number(Integer),Text(String)}
+pub(crate) struct RegexSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub full:bool}
+pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec), Aggregate(Agg,Option<Name>),
     Expression(Scalar),AggregateExpression(Agg,Scalar) }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max}
 pub(crate) enum Condition {
-    Compare(Name,Compare,Option<Integer>), IsNull(Name), Truth(Name),
+    Compare(Name,Compare,Option<Integer>), TextCompare(Name,Compare,String), Regex(RegexSpec), IsNull(Name), Truth(Name),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 pub(crate) enum OrderKey {Position(usize),Column(Name),All}
@@ -50,8 +52,8 @@ pub(crate) struct Select {
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType)>),Insert(String,Vec<Vec<Option<Integer>>>),Drop(String),Select(Select),
-    Update(String,Vec<(String,Option<Integer>)>,Option<Condition>),
+    Create(String,Vec<(String,LogicalType)>),Insert(String,Vec<Vec<Option<Input>>>),Drop(String),Select(Select),
+    Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),
     Begin,Commit,Rollback,
 }
@@ -69,6 +71,18 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
             b'0'..=b'9'=>{
                 while i<b.len() && b[i].is_ascii_digit(){i+=1;}
                 Token::Int(sql[start..i].parse().map_err(|_|"integer literal out of range")?)
+            }
+            b'\''=>{
+                let mut value=Vec::new();
+                loop{
+                    let Some(&c)=b.get(i)else{return Err("unterminated string literal".into());};
+                    i+=1;
+                    if c==b'\''{
+                        if b.get(i)==Some(&b'\''){value.push(c);i+=1;}
+                        else{break;}
+                    }else{value.push(c);}
+                }
+                Token::Text(String::from_utf8(value).map_err(|_|"invalid UTF-8 literal")?)
             }
             b'+'=>Token::Plus,b'-'=>Token::Minus,
             b'('=>Token::L,b')'=>Token::R,b','=>Token::Comma,b'.'=>Token::Dot,
@@ -122,6 +136,24 @@ impl Parser {
             }
             _=>Err("expected integer or NULL".into()),
         }
+    }
+    fn input(&mut self)->Result<Option<Input>,String>{
+        if matches!(self.peek(),Some(Token::Text(_))){
+            let Some(Token::Text(s))=self.next()else{unreachable!()};
+            return Ok(Some(Input::Text(s)));
+        }
+        Ok(self.literal()?.map(Input::Number))
+    }
+    fn text_literal(&mut self)->Result<String,String>{
+        match self.next(){Some(Token::Text(s))=>Ok(s),_=>Err("expected string literal".into())}
+    }
+    fn regex_function(&mut self)->Result<Option<RegexSpec>,String>{
+        let full=self.eat("regexp_full_match");
+        if !full&&!self.eat("regexp_matches"){return Ok(None);}
+        self.expect(Token::L)?;let column=self.name()?;self.expect(Token::Comma)?;
+        let pattern=if self.eat("null"){None}else{Some(self.text_literal()?)};
+        let options=if self.take(Token::Comma){self.text_literal()?}else{String::new()};
+        self.expect(Token::R)?;Ok(Some(RegexSpec{column,pattern,options,full}))
     }
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
@@ -212,6 +244,7 @@ impl Parser {
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
+        if let Some(spec)=self.regex_function()?{return Ok(Item::Regex(spec));}
         if matches!(self.peek(),Some(Token::Word(w)) if w!="cast" && w!="try_cast" && w!="not") &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
@@ -241,6 +274,7 @@ impl Parser {
         self.node()?;
         if self.eat("not"){return Ok(Condition::Not(Box::new(self.atom(depth+1)?)));}
         if self.take(Token::L){let c=self.disjunction(depth+1)?;self.expect(Token::R)?;return Ok(c);}
+        if let Some(spec)=self.regex_function()?{return Ok(Condition::Regex(spec));}
         let n=self.name()?;
         if self.eat("is"){
             let not=self.eat("not");self.word("null")?;
@@ -249,6 +283,7 @@ impl Parser {
         }
         if !matches!(self.peek(),Some(Token::Op(_))){return Ok(Condition::Truth(n));}
         let Some(Token::Op(op))=self.next()else{unreachable!()};
+        if matches!(self.peek(),Some(Token::Text(_))){return Ok(Condition::TextCompare(n,op,self.text_literal()?));}
         Ok(Condition::Compare(n,op,self.literal()?))
     }
     fn conjunction(&mut self,depth:usize)->Result<Condition,String>{
@@ -356,8 +391,8 @@ impl Parser {
             self.word("into")?;let name=self.ident()?;self.word("values")?;
             let mut rows=Vec::new();
             loop{
-                self.expect(Token::L)?;let mut row=vec![self.literal()?];
-                while self.take(Token::Comma){row.push(self.literal()?);}
+                self.expect(Token::L)?;let mut row=vec![self.input()?];
+                while self.take(Token::Comma){row.push(self.input()?);}
                 self.expect(Token::R)?;rows.push(row);
                 if !self.take(Token::Comma){break;}
             }Ok(Statement::Insert(name,rows))
@@ -366,7 +401,7 @@ impl Parser {
             let mut assignments=Vec::new();
             loop {
                 let col=self.ident()?;self.expect(Token::Op(Compare::Eq))?;
-                assignments.push((col,self.literal()?));
+                assignments.push((col,self.input()?));
                 if !self.take(Token::Comma){break;}
             }
             let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
