@@ -88,9 +88,14 @@ pub(crate) enum AlterAction{
     Add(String,LogicalType,Option<Input>),Drop(String),RenameColumn(String,String),RenameTable(String),
     Type(String,LogicalType),SetDefault(String,Option<Input>),SetNotNull(String,bool),AddKey(KeySpec),
 }
-pub(crate) enum ConflictAction{Error,Ignore(Option<Vec<String>>)}
+pub(crate) enum UpsertValue{Excluded(String),Literal(Option<Input>),Default}
+pub(crate) enum ConflictAction{
+    Error,Ignore(Option<Vec<String>>),
+    Update(Option<Vec<String>>,Vec<(String,UpsertValue)>),Replace,
+}
 impl ConflictAction{
-    pub(crate) fn ignores(&self)->bool{matches!(self,Self::Ignore(_))}
+    pub(crate) fn handles_conflict(&self)->bool{!matches!(self,Self::Error)}
+    pub(crate) fn updates(&self)->bool{matches!(self,Self::Update(..)|Self::Replace)}
 }
 pub(crate) enum Statement {
     Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>,ConflictAction),
@@ -222,15 +227,26 @@ impl Parser {
     }
     // DEFAULT is not NULL: the target binder resolves the current
     // column default only after the explicit target order is known.
-    fn conflict_action(&mut self,ignore:bool)->Result<ConflictAction,String>{
-        if self.eat("on"){
-            if ignore{return Err("duplicate INSERT conflict action".into());}
-            self.word("conflict")?;
-            let columns=if self.peek()==Some(&Token::L){Some(self.key_columns(false)?.columns)}else{None};
-            self.word("do")?;self.word("nothing")?;
-            Ok(ConflictAction::Ignore(columns))
-        }else if ignore{Ok(ConflictAction::Ignore(None))}
-        else{Ok(ConflictAction::Error)}
+    fn conflict_action(&mut self,prefix:ConflictAction)->Result<ConflictAction,String>{
+        if !self.eat("on"){return Ok(prefix);}
+        if prefix.handles_conflict(){return Err("duplicate INSERT conflict action".into());}
+        self.word("conflict")?;
+        let columns=if self.peek()==Some(&Token::L){Some(self.key_columns(false)?.columns)}else{None};
+        self.word("do")?;
+        if self.eat("nothing"){return Ok(ConflictAction::Ignore(columns));}
+        self.word("update")?;self.word("set")?;
+        let mut assignments=Vec::new();
+        loop{
+            if assignments.len()>=256{return Err("UPSERT assignment limit".into());}
+            let column=self.ident()?;self.expect(Token::Op(Compare::Eq))?;
+            let value=if self.eat("excluded"){
+                self.expect(Token::Dot)?;UpsertValue::Excluded(self.ident()?)
+            }else if self.eat("default"){UpsertValue::Default}
+            else{UpsertValue::Literal(self.input()?)};
+            assignments.push((column,value));
+            if !self.take(Token::Comma){break;}
+        }
+        Ok(ConflictAction::Update(columns,assignments))
     }
     fn foreign_reference(&mut self,columns:Vec<String>)->Result<ForeignSpec,String>{
         let parent=self.ident()?;
@@ -693,7 +709,10 @@ impl Parser {
             if columns.is_empty(){return Err("empty schema".into());}
             Ok(Statement::Create(name,columns,checks,keys,foreign))
         }else if self.eat("insert"){
-            let ignore=if self.eat("or"){self.word("ignore")?;true}else{false};
+            let prefix=if self.eat("or"){
+                if self.eat("ignore"){ConflictAction::Ignore(None)}
+                else{self.word("replace")?;ConflictAction::Replace}
+            }else{ConflictAction::Error};
             self.word("into")?;let name=self.ident()?;
             let by_name=if self.eat("by"){
                 if self.eat("name"){true}else{self.word("position")?;false}
@@ -714,14 +733,14 @@ impl Parser {
             if self.eat("select"){
                 let source=self.select()?;
                 if wrapped{self.expect(Token::R)?;}
-                let conflict=self.conflict_action(ignore)?;
+                let conflict=self.conflict_action(prefix)?;
                 return Ok(Statement::InsertSelect(name,columns,by_name,source,conflict));
             }
             if wrapped||by_name{return Err("expected SELECT for query INSERT".into());}
             if self.eat("default"){
                 if columns.is_some(){return Err("DEFAULT VALUES requires no target list".into());}
                 self.word("values")?;
-                let conflict=self.conflict_action(ignore)?;
+                let conflict=self.conflict_action(prefix)?;
                 return Ok(Statement::Insert(name,Some(Vec::new()),vec![Vec::new()],conflict));
             }
             self.word("values")?;
@@ -731,7 +750,7 @@ impl Parser {
                 while self.take(Token::Comma){row.push(self.insert_input()?);}
                 self.expect(Token::R)?;rows.push(row);
                 if !self.take(Token::Comma){break;}
-            }let conflict=self.conflict_action(ignore)?;
+            }let conflict=self.conflict_action(prefix)?;
             Ok(Statement::Insert(name,columns,rows,conflict))
         }else if self.eat("update"){
             let name=self.ident()?;self.word("set")?;
@@ -1282,5 +1301,41 @@ mod conflict_ignore_tests{
         assert!(db.execute("INSERT INTO t VALUES (NULL,1,0) ON CONFLICT DO NOTHING").is_err());
         let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM t").unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Count(2)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod native_upsert_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn upsert_copies_excluded_and_replaces_only_conflicting_rows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, label VARCHAR DEFAULT 'base', n BIGINT DEFAULT 7 CHECK(n>=0))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'old',2),(2,'keep',3)").unwrap();
+        assert!(matches!(db.execute("INSERT INTO t (id,n) VALUES (1,9),(3,4),(1,10) ON CONFLICT(id) DO UPDATE SET n=EXCLUDED.n").unwrap(),ResultSet::Affected(2)));
+        db.execute("INSERT OR REPLACE INTO t VALUES (2,'new',5)").unwrap();
+        db.execute("INSERT INTO t (id,n) VALUES (3,1) ON CONFLICT DO UPDATE SET label='O''Brien', n=DEFAULT").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,label,n FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("old".into()),Value::Integer(9)],
+            vec![Value::Integer(2),Value::Text("new".into()),Value::Integer(5)],
+            vec![Value::Integer(3),Value::Text("O'Brien".into()),Value::Integer(7)]]);
+        assert!(db.execute("INSERT INTO t VALUES (1,'changed',0),(4,'new',0) ON CONFLICT DO UPDATE SET n=-1").is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM t").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Count(3)]]);
+    }
+    #[test]
+    fn upsert_foreign_and_nonarbiter_collisions_are_atomic(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE p (id BIGINT PRIMARY KEY, code VARCHAR UNIQUE)").unwrap();
+        db.execute("CREATE TABLE c (id BIGINT REFERENCES p(id))").unwrap();
+        db.execute("INSERT INTO p VALUES (1,'a'),(2,'b')").unwrap();
+        db.execute("INSERT INTO c VALUES (1)").unwrap();
+        assert!(db.execute("INSERT INTO p VALUES (1,'z') ON CONFLICT(id) DO UPDATE SET id=3").is_err());
+        assert!(db.execute("INSERT INTO p VALUES (1,'b') ON CONFLICT(id) DO UPDATE SET code=EXCLUDED.code").is_err());
+        db.execute("INSERT INTO p VALUES (1,'z') ON CONFLICT(id) DO UPDATE SET code=EXCLUDED.code").unwrap();
+        assert!(db.execute("INSERT INTO p VALUES (1,'z') ON CONFLICT DO UPDATE SET code='x'").is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,code FROM p ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("z".into())],vec![Value::Integer(2),Value::Text("b".into())]]);
     }
 }
