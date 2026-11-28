@@ -419,6 +419,19 @@ impl Parser {
     }
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
+        if name=="decimal"||name=="numeric"{
+            let mut width=18;let mut scale=3;
+            if self.take(Token::L)&&!self.take(Token::R){
+                width=self.nonnegative()?;scale=0;
+                if self.take(Token::Comma){
+                    if !self.take(Token::R){scale=self.nonnegative()?;self.expect(Token::R)?;}
+                }else{self.expect(Token::R)?;}
+            }
+            let width=u8::try_from(width).map_err(|_|"invalid DECIMAL width")?;
+            let scale=u8::try_from(scale).map_err(|_|"invalid DECIMAL scale")?;
+            return crate::numeric::DecimalType::new(width,scale).map(LogicalType::Decimal)
+                .map_err(|_|"DECIMAL requires 1 <= width <= 38 and 0 <= scale <= width".into());
+        }
         if name=="double"{self.eat("precision");}
         LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))
     }
