@@ -210,9 +210,14 @@ impl PreparedCountPlan {
         }
         let mut counts=Vec::with_capacity(self.components.len());
         for component in &self.components {
-            let local=component.iter().map(|&i|factors[i].take().expect("partitioned input")).collect();
-            let result=evaluate_projected(local,&[])?;
-            let count=result.rows().values().next().copied().unwrap_or(0);
+            let local:Vec<Factor<u128>>=component.iter().map(|&i|factors[i].take().expect("partitioned input")).collect();
+            let count=match crate::forest::count(&local)? {
+                Some(count)=>count,
+                None=>{
+                    let result=evaluate_projected(local,&[])?;
+                    result.rows().values().next().copied().unwrap_or(0)
+                }
+            };
             if count==0 {return Ok(0);}
             counts.push(count);
         }

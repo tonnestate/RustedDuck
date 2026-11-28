@@ -11,6 +11,7 @@ mod simd;
 pub mod query;
 pub mod join;
 pub mod optimizer;
+mod forest;
 mod reduce;
 mod quotient;
 mod substitution;

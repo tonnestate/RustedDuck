@@ -3,7 +3,7 @@
 //! reduction. Samples never authorize a semantic rewrite: the selected
 //! kernel must independently establish its exact algebraic conditions.
 use crate::{basis, quotient, reduce, substitution, Error, Factor, Key, Semiring, Var};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) type Row<'a, S> = (&'a [Key], &'a S);
 pub(super) type Slices<'a, S> = BTreeMap<Key, Vec<Row<'a, S>>>;
@@ -265,19 +265,64 @@ pub(super) fn execute_bucket<S: Semiring>(
     Ok(vec![acc.join_sum_out(bucket[bucket.len()-1], var)?])
 }
 
-/// Cheap global ordering: Cartesian support-product upper bound, then
-/// distinct boundary width (not sum of repeated scope widths). No factor
-/// scans or speculative evaluation while comparing variables.
+/// Compare elimination costs using observed support, when the complete
+/// histogram construction is within a small explicit work budget.
+/// For v with factors F_i, sum_k product_i n_i(k) counts all combinations
+/// consistent on v; other shared coordinates can only reduce that number.
+/// The metric ignores weights (multiplicities), which affect result values,
+/// not the number of stored factor rows. It is not a latency prediction.
 pub(super) fn next_variable<S: Semiring>(factors: &[Factor<S>], retained: &[Var]) -> Option<Var> {
-    let mut candidates: BTreeMap<Var, (u128, BTreeSet<Var>)> = BTreeMap::new();
-    for f in factors {
-        for &v in &f.scope {
-            if retained.binary_search(&v).is_ok() { continue; }
-            let entry = candidates.entry(v).or_insert_with(|| (1, BTreeSet::new()));
-            entry.0 = entry.0.saturating_mul(f.rows.len() as u128);
-            entry.1.extend(f.scope.iter().copied().filter(|&u| u != v));
+    const MAX_HISTOGRAM_CELLS:usize=32_768;
+    struct Candidate {
+        cartesian:u128,
+        input:u128,
+        boundary:BTreeSet<Var>,
+        positions:Vec<(usize,usize)>,
+    }
+    let mut candidates=BTreeMap::<Var,Candidate>::new();
+    let mut work=0usize;
+    for (i,f) in factors.iter().enumerate() {
+        for (pos,&v) in f.scope.iter().enumerate() {
+            if retained.binary_search(&v).is_ok() {continue;}
+            let c=candidates.entry(v).or_insert_with(||Candidate {
+                cartesian:1,input:0,boundary:BTreeSet::new(),positions:Vec::new()
+            });
+            c.cartesian=c.cartesian.saturating_mul(f.rows.len() as u128);
+            c.input=c.input.saturating_add(f.rows.len() as u128);
+            c.boundary.extend(f.scope.iter().copied().filter(|&u|u!=v));
+            c.positions.push((i,pos));
+            work=work.saturating_add(f.rows.len());
         }
     }
-    candidates.iter().min_by_key(|(v, (cost, boundary))| (*cost, boundary.len(), **v))
-        .map(|(&v, _)| v)
+    if candidates.len()<2 || work>MAX_HISTOGRAM_CELLS {
+        return candidates.iter().min_by_key(|(v,c)|(c.cartesian,c.boundary.len(),**v)).map(|(&v,_)|v);
+    }
+
+    candidates.iter().map(|(&v,c)| {
+        let mut histograms=Vec::<HashMap<Key,u128>>::with_capacity(c.positions.len());
+        for &(i,pos) in &c.positions {
+            let mut h=HashMap::<Key,u128>::new();
+            for row in factors[i].rows.keys() {*h.entry(row[pos]).or_default()+=1;}
+            histograms.push(h);
+        }
+        histograms.sort_by_key(|h|h.len());
+        let mut matched=0u128;
+        if let Some(first)=histograms.first() {
+            'key: for (k,&n) in first {
+                let mut product=n;
+                for h in &histograms[1..] {
+                    match h.get(k) {
+                        Some(&m)=>product=product.saturating_mul(m),
+                        None=>continue 'key,
+                    }
+                }
+                matched=matched.saturating_add(product);
+            }
+        }
+        // A shared-key-only count may be large while a unary bucket
+        // needs only support intersection; price the actual unary kernel.
+        let unary=c.positions.iter().all(|&(i,_)|factors[i].scope.len()==1);
+        let work=if unary {c.input} else {c.input.saturating_add(matched)};
+        ((matched!=0,work,c.boundary.len(),matched,v),v)
+    }).min_by_key(|(score,_)|*score).map(|(_,v)|v)
 }
