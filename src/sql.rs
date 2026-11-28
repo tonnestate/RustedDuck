@@ -68,7 +68,7 @@ impl PatternSpec{
 pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSpec),Pattern(PatternSpec), Aggregate(Agg,Option<Name>),
     Expression(Scalar),AggregateExpression(Agg,Scalar) }
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(crate) enum Agg {Count,Sum,Min,Max}
+pub(crate) enum Agg {Count,Sum,Min,Max,Avg}
 #[derive(Clone)]
 pub(crate) enum Condition {
     Compare(Name,Compare,Option<Integer>), RealCompare(Name,Compare,String), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
@@ -543,7 +543,7 @@ impl Parser {
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
-                "min"=>Agg::Min,"max"=>Agg::Max,_=>return Err("unsupported aggregate or function".into())};
+                "min"=>Agg::Min,"max"=>Agg::Max,"avg"=>Agg::Avg,_=>return Err("unsupported aggregate or function".into())};
             if self.eat("distinct"){
                 let name=self.name()?;self.expect(Token::R)?;
                 return Ok(Item::Aggregate(agg,Some(name)));
@@ -671,8 +671,8 @@ impl Parser {
                     let n=self.ident()?;
                     if self.take(Token::L){
                         let kind=match n.as_str(){
-                            "min"=>Agg::Min,"max"=>Agg::Max,"sum"=>Agg::Sum,"count"=>Agg::Count,
-                            _=>return Err("recursive payload aggregate currently supports MIN, MAX, SUM and COUNT".into()),
+                            "min"=>Agg::Min,"max"=>Agg::Max,"sum"=>Agg::Sum,"count"=>Agg::Count,"avg"=>Agg::Avg,
+                            _=>return Err("recursive payload aggregate currently supports MIN, MAX, SUM, COUNT and AVG".into()),
                         };
                         if payload.len()>=256{return Err("recursive payload width limit".into());}
                         let column=self.ident()?;self.expect(Token::R)?;
@@ -1984,7 +1984,7 @@ mod recursive_payload_tests{
     fn recursive_payload_binding_rejects_ambiguous_specifications(){
         let mut db=Database::default();
         db.execute("CREATE TABLE seed (k BIGINT,v BIGINT)").unwrap();
-        for spec in ["k,min(k)","k,min(v),max(v)","k,max(absent)","k,avg(v)","min(v)"]{
+        for spec in ["k,min(k)","k,min(v),max(v)","k,max(absent)","k,avg(absent)","min(v)"]{
             let q=format!("WITH RECURSIVE q USING KEY({spec}) AS (SELECT * FROM seed UNION SELECT * FROM q) SELECT * FROM q");
             assert!(db.execute(&q).is_err(),"{q}");
             assert!(db.column_types("q").is_none());
