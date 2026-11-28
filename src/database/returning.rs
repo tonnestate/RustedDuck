@@ -65,6 +65,11 @@ impl Output{
                 }
                 Some(h) if f.ty==LogicalType::Boolean=>Value::Boolean(h!=0),
                 Some(h) if f.ty.is_float()=>Value::Float(crate::numeric::logical_key(f.ty,h)),
+                Some(h) if f.ty.is_decimal()=>{
+                    let LogicalType::Decimal(d)=f.ty else{unreachable!()};
+                    let l=if f.ty.is_wide(){get(f.lane+1)}else{None};
+                    Value::Decimal(crate::numeric::decode_decimal(d,h,l).ok_or(QueryError::InvalidBindings)?)
+                }
                 Some(h) if f.ty.is_wide()=>{
                     let l=get(f.lane+1).ok_or(QueryError::InvalidBindings)?;
                     match wide::combine(f.ty,h,l).ok_or(QueryError::InvalidBindings)?{
