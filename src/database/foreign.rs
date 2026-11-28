@@ -108,8 +108,13 @@ fn check(child:&Entry,parent:&Entry,fk:&ForeignSpec,first:usize,trust:bool,work:
         let block=child.table.block_at(id)?;
         let columns=child_lanes.iter().map(|&i|block.column(i).expect("bound child lane")).collect::<Vec<_>>();
         if columns.iter().any(|c|c.range().is_none()){continue;}
-        charge(work,block.row_count().saturating_mul(width))?;
-        for row in 0..block.row_count(){
+        // A certified all-valid constant tuple contributes exactly
+        // one element to the required support, regardless of block size.
+        let rows=if columns.iter().all(|c|c.validity_words().is_none()&&c.constant_value().is_some()){
+            1
+        }else{block.row_count()};
+        charge(work,rows.saturating_mul(width))?;
+        for row in 0..rows{
             let Some(mut tuple)=columns.iter().map(|c|c.get(row)).collect::<Option<Vec<_>>>()else{continue;};
             for &i in &text_positions{
                 let code=tuple[i];
