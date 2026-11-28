@@ -13,7 +13,7 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),WideLiteral(Integer),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
+    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
     Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
@@ -24,6 +24,7 @@ impl Scalar {
             Self::Literal(Some(v))=>v.to_string(),
             Self::Literal(None)=>"NULL".into(),
             Self::WideLiteral(v)=>v.to_string(),
+            Self::RealLiteral(v)=>v.clone(),
             Self::Boolean(v)=>v.to_string(),
             Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
             Self::Not(a)=>format!("(NOT {})",a.label()),
@@ -445,6 +446,7 @@ impl Parser {
         if self.take(Token::L){
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;return Ok(e);
         }
+        if let Some(n)=self.real_literal(){return Ok(Scalar::RealLiteral(n));}
         // Fold a signed numeric literal before range checking, admitting
         // i64::MIN without first trying to represent its positive magnitude.
         if matches!(self.peek(),Some(Token::Int(_))) ||
