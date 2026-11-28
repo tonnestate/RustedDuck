@@ -199,20 +199,20 @@ impl DurableDatabase {
     /// recovery validates it but skips incorporated sequence numbers.
     pub fn checkpoint(&mut self)->Result<(),DatabaseError> {
         self.healthy()?;
-        storage::write_snapshot(&self.db,&self.path,Some(self.meta))?;
-        // Reopen the new base before rotating the journal; keep the old
-        // descriptor and delta until the entire checkpoint succeeds.
-        let (paged,meta)=storage::read_snapshot(&self.path,self.db.limits)?;
-        if meta!=Some(self.meta){return Err(invalid("checkpoint identity changed").into());}
-        let wal=journal_path(&self.path);
-        let rotated=(||->Result<File,DatabaseError>{
+        let result=(||->Result<(Database,File),DatabaseError>{
+            storage::incremental_checkpoint(&self.db,&self.path,self.meta)?;
+            let (paged,meta)=storage::read_snapshot(&self.path,self.db.limits)?;
+            if meta!=Some(self.meta){return Err(invalid("checkpoint identity changed").into());}
+            let wal=journal_path(&self.path);
             publish_journal(&wal,self.meta)?;
             let mut f=open_log(&wal)?;
             f.seek(SeekFrom::Start(HEADER))?;
-            Ok(f)
+            Ok((paged,f))
         })();
-        match rotated {
-            Ok(f)=>{self.log=f;self.bytes=HEADER;self.db=paged;Ok(())}
+        match result {
+            Ok((paged,f))=>{self.log=f;self.bytes=HEADER;self.db=paged;Ok(())}
+            // Publication might already have succeeded. Never retry
+            // against the old in-memory page directory.
             Err(e)=>{self.poisoned=true;Err(e)}
         }
     }
@@ -278,6 +278,30 @@ mod tests {
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         assert_eq!(count(&mut db),5);
         assert_eq!(db.db.catalog["t"].table.blocks.len(),0);
+    }
+    #[test]
+    fn incremental_checkpoint_preserves_existing_pages() {
+        let temp=Temp::new();let path=temp.path();
+        let mut pages=path.as_os_str().to_os_string();pages.push(".pages");
+        let pages=PathBuf::from(pages);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(2)").unwrap();
+        db.checkpoint().unwrap();
+        let prefix=fs::read(&pages).unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(fs::read(&pages).unwrap(),prefix);
+        db.execute("INSERT INTO t VALUES (3),(4)").unwrap();
+        db.checkpoint().unwrap();
+        let extended=fs::read(&pages).unwrap();
+        assert!(extended.len()>prefix.len() && extended.starts_with(&prefix));
+        drop(db);
+        // Model an append interrupted before manifest publication.
+        OpenOptions::new().append(true).open(&pages).unwrap().write_all(&[1,2,3]).unwrap();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),4);
+        db.checkpoint().unwrap();
+        assert_eq!(fs::read(&pages).unwrap(),extended);
     }
     #[test]
     fn incomplete_tail_and_failed_statement() {

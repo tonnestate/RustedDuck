@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicU64,Ordering};
 
 const MAGIC:&[u8;8]=b"RDUCK001";
 const JOURNALED_MAGIC:&[u8;8]=b"RDUCK002";
+const PAGED_MAGIC:&[u8;8]=b"RDUCK003";
+mod incremental;
+pub(super) use incremental::checkpoint as incremental_checkpoint;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct SnapshotMeta {pub id:[u8;16],pub sequence:u64}
 const MAX_BYTES:u64=256*1024*1024;
@@ -195,6 +198,7 @@ fn charge_cells(remaining:&mut usize,rows:usize,width:usize)->io::Result<()>{
 struct Page {offset:u64,length:u64,hash_before:u64,hash_after:u64,rows:usize}
 struct Directory {
     file:Arc<Mutex<File>>,pages:Vec<Page>,ranges:Vec<Option<(i64,i64)>>,rows:usize,
+    store:Option<[u8;16]>,
 }
 /// Share a validated directory and pin the immutable snapshot inode.
 #[derive(Clone)]
@@ -298,7 +302,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:file.clone(),pages,ranges,rows,
+            file:file.clone(),pages,ranges,rows,store:None,
         })));
         catalog.insert(name,Entry{names,table,rows});
     }
@@ -329,9 +333,15 @@ impl Database{
 pub(super) fn read_snapshot(path:&Path,limits:Limits)
     ->Result<(Database,Option<SnapshotMeta>),DatabaseError>
 {
-    let file=File::open(path)?;
+    let mut file=File::open(path)?;
     let metadata=file.metadata()?;
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
+    let mut magic=[0;8];file.read_exact(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
+    if &magic==PAGED_MAGIC {
+        let (db,meta,_)=incremental::read(path,file,limits)?;
+        return Ok((db,Some(meta)));
+    }
     let reader=BufReader::new(file.try_clone()?);
     decode(reader,metadata.len(),limits,Arc::new(Mutex::new(file)))
 }

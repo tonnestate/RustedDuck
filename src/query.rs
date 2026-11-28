@@ -63,6 +63,7 @@ impl Table {
     pub fn column_count(&self) -> usize { self.width }
     pub fn block_count(&self) -> usize {self.disk_count()+self.blocks.len()}
     fn disk_count(&self)->usize {self.disk.as_ref().map_or(0,|d|d.len())}
+    pub(crate) fn disk_blocks(&self)->Option<&crate::database::storage::DiskBlocks>{self.disk.as_ref()}
     pub(crate) fn from_disk(width:usize,disk:crate::database::storage::DiskBlocks)->Self {
         Self{width,blocks:Vec::new(),disk:Some(disk)}
     }
