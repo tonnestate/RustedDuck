@@ -379,8 +379,11 @@ fn multi_cut<S:Semiring>(factors:&[Factor<S>],required:&[Var],work:&mut usize)
         }).collect();
         let mut assignments=vec![Vec::<Key>::new()];
         for v in &selected{
-            assignments=assignments.into_iter().flat_map(|prefix|
-                domains[v].iter().map(move |&x|{let mut p=prefix.clone();p.push(x);p})).collect();
+            let mut next=Vec::with_capacity(assignments.len()*domains[v].len());
+            for prefix in assignments{
+                for &x in &domains[v]{let mut p=prefix.clone();p.push(x);next.push(p);}
+            }
+            assignments=next;
         }
         if !charge(work,branches.saturating_mul(incidences.saturating_add(factors.len()))){break;}
         assignments.retain(|row|projections.iter().all(|(positions,support)|{
@@ -487,6 +490,39 @@ mod rank_tests{
         fn add(&self,rhs:&Self)->Result<Self,Error>{self.0.checked_add(rhs.0).map(Self).ok_or(Error::Overflow)}
         fn mul(&self,rhs:&Self)->Result<Self,Error>{self.0.checked_mul(rhs.0).map(Self).ok_or(Error::Overflow)}
     }
+    #[test]
+    fn higher_order_rank_split_reconstructs_sparse_signed_tensor(){
+        let f=Factor::new(vec![0,1,2],(0..4u64).flat_map(|x|
+            (0..3u64).flat_map(move|y|(0..2u64).map(move|z|
+                (vec![x,y,z],Z((x as i128-1)*(y as i128+z as i128+1))))))).unwrap();
+        let mut work=1_000_000;
+        let (a,b,rank)=rank_split_cut(&f,1,3,&mut work,|w|Some(w.0),|n|Some(Z(n))).unwrap();
+        assert_eq!(rank,1);
+        assert_eq!(a.join_sum_out(&b,3).unwrap(),f);
+    }
+
+    fn two_cycles()->Vec<Factor<Z>>{
+        let center=Factor::new(vec![0,1,2,3],(0..2u64).flat_map(|a|
+            (0..2u64).flat_map(move|b|(0..2u64).flat_map(move|c|
+                (0..2u64).map(move|d|(vec![a,b,c,d],Z(1))))))).unwrap();
+        let mut factors=vec![center];
+        for scope in [vec![0,4],vec![1,4],vec![2,5],vec![3,5]]{
+            factors.push(Factor::new(scope,(0..2u64).flat_map(|a|
+                (0..2u64).map(move|b|(vec![a,b],Z(1))))).unwrap());
+        }
+        factors
+    }
+
+    #[test]
+    fn joint_feedback_set_and_rank_network_break_two_cycles(){
+        let f=two_cycles();
+        let mut work=1_000_000;
+        assert_eq!(count_weighted(&f,None,&mut work).unwrap(),None);
+        assert_eq!(count_multi(&f,&mut work).unwrap(),Some(Z(64)));
+        assert_eq!(count_network(&f,&mut work,|w|Some(w.0),|n|Some(Z(n))).unwrap(),Some(Z(64)));
+        assert_eq!(count_multi(&f,&mut 1usize).unwrap(),None);
+    }
+
     #[test]
     fn signed_rank_separator_matches_triangle(){
         let m=Factor::new(vec![0,1],(0..8u64).flat_map(|x|(0..8u64).map(move|y|
