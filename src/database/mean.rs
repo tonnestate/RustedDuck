@@ -30,6 +30,18 @@ impl Magnitude{
         }
         Ok(result)
     }
+    fn multiply(self,mut rhs:Self)->Result<Self,QueryError>{
+        let mut a=self;let mut result=Self::default();
+        while !rhs.zero(){
+            if rhs.lo&1!=0{result=result.add(a)?;}
+            rhs.lo=(rhs.lo>>1)|(rhs.hi<<127);rhs.hi>>=1;
+            if !rhs.zero(){a=a.twice()?;}
+        }
+        Ok(result)
+    }
+    fn scale(mut self,n:u8)->Result<Self,QueryError>{
+        for _ in 0..n{self=self.times_ten()?;}Ok(self)
+    }
     fn zero(self)->bool{self.hi==0&&self.lo==0}
 }
 #[derive(Clone,Copy,Default)]
@@ -138,6 +150,29 @@ impl Mean{
             Self::Floating{..}=>Self::Floating{sum:0.0,count:0},
         };
         one.add(v)?;self.merge_weighted(one,weight)
+    }
+    // Each input is a local non-NULL profile. The caller has certified
+    // the scalar domain at the four extrema before contracting it.
+    pub(super) fn merge_cross(&mut self,a:Self,b:Self,op:crate::expression::Arithmetic)->Result<(),QueryError>{
+        use crate::expression::Arithmetic;
+        let (Self::Exact{sum,count,scale},Self::Exact{sum:x,count:n,scale:s},Self::Exact{sum:y,count:m,scale:t})=(self,a,b)
+            else{return Err(QueryError::InvalidBindings);};
+        if n==0||m==0{return Ok(());}
+        let total=count.checked_add(n.checked_mul(m).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
+        let mut next=*sum;
+        match op{
+            Arithmetic::Multiply=>{
+                if s.checked_add(t)!=Some(*scale){return Err(QueryError::InvalidBindings);}
+                next.add(x.negative^y.negative,x.magnitude.multiply(y.magnitude)?)?;
+            }
+            Arithmetic::Add|Arithmetic::Subtract=>{
+                let l=scale.checked_sub(s).ok_or(QueryError::InvalidBindings)?;
+                let r=scale.checked_sub(t).ok_or(QueryError::InvalidBindings)?;
+                next.add(x.negative,x.magnitude.times(m)?.scale(l)?)?;
+                next.add(y.negative^(op==Arithmetic::Subtract),y.magnitude.times(n)?.scale(r)?)?;
+            }
+        }
+        *sum=next;*count=total;Ok(())
     }
     pub(super) fn finish(self)->Result<Value,QueryError>{
         match self{
