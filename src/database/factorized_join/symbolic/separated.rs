@@ -330,6 +330,13 @@ pub(super) fn compile(e:&Scalar,types:&[Vec<LogicalType>],
 // checked evaluator and observation program as the two-input compiler.
 // A separated term has one local root per input and a scalar coefficient.
 type MultiRoots=BTreeMap<Vec<usize>,i128>;
+
+// Shared attempt budget for the complete expression.
+const MAX_INTERFACE_ATTEMPTS:usize=64;
+struct InterfaceReduction{remaining:usize,applied:bool}
+impl InterfaceReduction{
+    fn disabled()->Self{Self{remaining:0,applied:false}}
+}
 struct MultiDag{
     dag:Dag,
     axes:usize,
@@ -428,7 +435,38 @@ impl MultiDag{
         Some(out)
     }
 
+    // Each accepted axis rewrite strictly reduces its observation
+    // count, never grows its live DAG or sparse term count, and cannot
+    // introduce roots on other axes. Revisit earlier axes when later
+    // rewrites change their downstream contexts. Bound rejected attempts.
+    fn close_interfaces(dag:&mut Dag,terms:&mut MultiRoots,axes:usize,one:usize,
+        reduction:&mut InterfaceReduction)
+    {
+        while reduction.remaining>0&&!terms.is_empty(){
+            let mut changed=false;
+            for axis in 0..axes{
+                if reduction.remaining==0||terms.is_empty(){break;}
+                let mut roots=terms.keys().map(|p|p[axis]);
+                let Some(first)=roots.next()else{break;};
+                if !roots.any(|root|root!=first){continue;}
+                reduction.remaining-=1;
+                let mut trial=dag.clone();
+                if let Some(reduced)=Self::eliminate_axis(&mut trial,terms,axis,one){
+                    *dag=trial;*terms=reduced;
+                    changed=true;reduction.applied=true;
+                }
+            }
+            if !changed{break;}
+        }
+    }
+
+    #[cfg(test)]
     fn separate(&mut self,id:usize,one:usize)->Result<MultiRoots,QueryError>{
+        self.separate_with_reduction(id,one,&mut InterfaceReduction::disabled())
+    }
+    fn separate_with_reduction(&mut self,id:usize,one:usize,reduction:&mut InterfaceReduction)
+        ->Result<MultiRoots,QueryError>
+    {
         if let Some(terms)=self.memo.get(&id){return Ok(terms.clone());}
         let mask=self.dag.masks[id];
         let mut out=MultiRoots::new();
@@ -442,7 +480,8 @@ impl MultiDag{
             }
         }else{
             let Node::Binary(op,a,b)=self.dag.nodes[id]else{return Err(QueryError::InvalidBindings);};
-            let left=self.separate(a,one)?;let right=self.separate(b,one)?;
+            let left=self.separate_with_reduction(a,one,reduction)?;
+            let right=self.separate_with_reduction(b,one,reduction)?;
             match op{
                 Arithmetic::Add|Arithmetic::Subtract=>{
                     out=left;
@@ -481,6 +520,12 @@ impl MultiDag{
                 if reduced.len()<out.len(){self.dag=trial;out=reduced;}
             }
         }
+        // Reduce intermediate interfaces before their parents form
+        // mixed products. Every rewrite is an identity of local
+        // functions, not a product-of-sums approximation.
+        if mask.count_ones()>1{
+            Self::close_interfaces(&mut self.dag,&mut out,self.axes,one,reduction);
+        }
         if out.len()>MAX_TERMS{return Err(QueryError::InputFactorLimit);}
         self.memo.insert(id,out.clone());Ok(out)
     }
@@ -503,18 +548,11 @@ pub(super) fn compile_multi_with_elimination(e:&Scalar,types:&[Vec<LogicalType>]
     let mut compiler=MultiDag{dag:Dag::default(),axes:types.len(),memo:BTreeMap::new(),work:0};
     let root=compiler.dag.bind(e,types,bind)?;
     let one=compiler.dag.node(Node::Literal(1))?;
-    let mut terms=compiler.separate(root,one)?;
-    let mut eliminated=false;
-    if eliminate{
-        // Transactional bounded passes: rejected candidates do not
-        // consume the live DAG's node budget.
-        for axis in 0..types.len(){
-            let mut trial=compiler.dag.clone();
-            if let Some(reduced)=MultiDag::eliminate_axis(&mut trial,&terms,axis,one){
-                compiler.dag=trial;terms=reduced;eliminated=true;
-            }
-        }
-    }
+    let mut reduction=if eliminate{
+        InterfaceReduction{remaining:MAX_INTERFACE_ATTEMPTS,applied:false}
+    }else{InterfaceReduction::disabled()};
+    let terms=compiler.separate_with_reduction(root,one,&mut reduction)?;
+    let eliminated=reduction.applied;
     // Backward observation selection: only roots used by the final
     // separated interface, and their reachable local nodes, are kept.
     let roots:Vec<Vec<usize>>=(0..types.len()).map(|s|
@@ -538,6 +576,54 @@ mod tests{
             _=>panic!("invalid column"),
         }
     }
+    #[test]
+    fn later_axis_unlocks_earlier_interface(){
+        let mut dag=Dag::default();
+        let one=dag.node(Node::Literal(1)).unwrap();
+        let zero=dag.node(Node::Literal(0)).unwrap();
+        let x=dag.node(Node::Column(0,0)).unwrap();
+        let w=dag.node(Node::Column(0,1)).unwrap();
+        let plus=dag.node(Node::Binary(Arithmetic::Add,x,w)).unwrap();
+        let minus=dag.node(Node::Binary(Arithmetic::Subtract,x,w)).unwrap();
+        let y=dag.node(Node::Column(1,0)).unwrap();
+        let same=dag.node(Node::Binary(Arithmetic::Add,y,zero)).unwrap();
+        let z=dag.node(Node::Column(2,0)).unwrap();
+        let mut terms=MultiRoots::from([(vec![plus,y,z],1),(vec![minus,same,z],1)]);
+        // Axis zero is full rank until axis one's equal functions
+        // have been identified. No numerical data is used.
+        assert!(MultiDag::eliminate_axis(&mut dag.clone(),&terms,0,one).is_none());
+        let mut reduction=InterfaceReduction{remaining:8,applied:false};
+        MultiDag::close_interfaces(&mut dag,&mut terms,3,one,&mut reduction);
+        assert!(reduction.applied);
+        assert_eq!(terms.len(),1);
+        let (roots,&coefficient)=terms.iter().next().unwrap();
+        assert_eq!(roots[1],y);
+        assert_eq!(roots[2],z);
+        for a in -3i128..=3{for b in -3i128..=3{
+            assert_eq!(coefficient*evaluate(&dag,roots[0],&[a,b],&[0,0]),2*a);
+        }}
+        assert!(reduction.remaining<8);
+    }
+
+    #[test]
+    fn interface_attempt_budget_is_shared_and_exhaustible(){
+        let mut dag=Dag::default();
+        let one=dag.node(Node::Literal(1)).unwrap();
+        let x=dag.node(Node::Column(0,0)).unwrap();
+        let w=dag.node(Node::Column(0,1)).unwrap();
+        let y=dag.node(Node::Column(1,0)).unwrap();
+        let z=dag.node(Node::Column(1,1)).unwrap();
+        let mut terms=MultiRoots::from([(vec![x,y,one],1),(vec![w,z,one],1)]);
+        let original=terms.clone();
+        let mut reduction=InterfaceReduction{remaining:1,applied:false};
+        MultiDag::close_interfaces(&mut dag,&mut terms,3,one,&mut reduction);
+        assert_eq!(reduction.remaining,0);
+        assert!(!reduction.applied);
+        assert_eq!(terms,original);
+        MultiDag::close_interfaces(&mut dag,&mut terms,3,one,&mut reduction);
+        assert_eq!(terms,original);
+    }
+
     #[test]
     fn eliminate_observations_before_local_program_construction(){
         let mut dag=Dag::default();
