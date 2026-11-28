@@ -139,17 +139,38 @@ impl MultiOp{
         if !matches!(kind,Agg::Sum|Agg::Count){return Err(error("multiway algebraic joins support SUM and COUNT"));}
         let mut lanes=vec![BTreeSet::new();types.len()];
         let mut work=0usize;
-        let bound=bind_multi(e,types,bind,ops,&mut lanes,kind==Agg::Sum,&mut work)?;
-        let local:Vec<MomentSpec>=(0..types.len()).map(|s|MomentSpec{
-            lanes:lanes[s].iter().copied().collect(),
-            monomials:bound.terms.keys().map(|m|m[s].clone()).collect::<BTreeSet<_>>().into_iter().collect(),
-            program:None,
-        }).collect();
-        let terms:Vec<_>=bound.terms.into_iter().map(|(m,coefficient)|MultiTerm{
-            coefficient,indices:m.iter().enumerate().map(|(s,m)|
-                local[s].monomials.binary_search(m).expect("bound multiway moment")).collect(),
-        }).collect();
-        let shape:Vec<_>=local.iter().map(|s|s.monomials.len()).collect();
+        // First bind the original SQL semantics independently of either
+        // representation, so simplification cannot erase strict validity
+        // or any scalar overflow guard.
+        let bound=bind_multi(e,types,bind,ops,&mut lanes,false,&mut work)?;
+        let structural=if kind==Agg::Sum{separated::compile_multi(e,types,bind).ok()}else{None};
+        let (local,terms)=if let Some((programs,terms))=structural{
+            let local:Vec<_>=programs.into_iter().enumerate().map(|(s,program)|MomentSpec{
+                lanes:lanes[s].iter().copied().collect(),
+                monomials:Vec::new(),program:Some(program),
+            }).collect();
+            let terms:Vec<_>=terms.into_iter().map(|(coefficient,indices)|MultiTerm{
+                coefficient,indices,
+            }).collect();
+            (local,terms)
+        }else{
+            // The original bounded polynomial path is retained for
+            // expressions where structural compilation cannot succeed.
+            let polynomial=if kind==Agg::Sum{
+                bind_multi(e,types,bind,ops,&mut lanes,true,&mut work)?.terms
+            }else{MultiTerms::new()};
+            let local:Vec<MomentSpec>=(0..types.len()).map(|s|MomentSpec{
+                lanes:lanes[s].iter().copied().collect(),
+                monomials:polynomial.keys().map(|m|m[s].clone()).collect::<BTreeSet<_>>().into_iter().collect(),
+                program:None,
+            }).collect();
+            let terms:Vec<_>=polynomial.into_iter().map(|(m,coefficient)|MultiTerm{
+                coefficient,indices:m.iter().enumerate().map(|(s,m)|
+                    local[s].monomials.binary_search(m).expect("bound multiway moment")).collect(),
+            }).collect();
+            (local,terms)
+        };
+        let shape:Vec<_>=local.iter().map(|s|s.slots()-1).collect();
         let tensor=tensor_plan(&shape,&terms);
         let mut slots=Vec::with_capacity(types.len());
         for (s,spec) in local.into_iter().enumerate(){
@@ -321,6 +342,47 @@ mod tests{
         let q="SELECT SUM(a.x-a.x), COUNT(a.x-a.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Integer(0),Value::Count(8_000)]]);
+    }
+    #[test]
+    fn high_degree_local_dags_without_polynomial_expansion(){
+        let mut db=Database::new(Limits::default());
+        for table in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {table} (k BIGINT,x BIGINT,y BIGINT)")).unwrap();
+            db.execute(&format!("INSERT INTO {table} VALUES (1,1,1),(1,2,1),(1,NULL,1)")).unwrap();
+        }
+        let local=|t:&str|std::iter::repeat(format!("({t}.x+{t}.y)")).take(4)
+            .collect::<Vec<_>>().join("*");
+        let e=["a","b","c"].iter().map(|t|format!("({})",local(t))).collect::<Vec<_>>().join("*");
+        let q=format!("SELECT SUM({e}), COUNT({e}) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
+        // Each local valid sum is 2^4+3^4=97. Formal degree=12.
+        assert_eq!(rows,vec![vec![Value::Integer(912673),Value::Count(8)]]);
+    }
+    #[test]
+    fn mixed_structural_grouping_and_original_nulls(){
+        let mut db=Database::new(Limits::default());
+        for table in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {table} (k BIGINT,x BIGINT,y BIGINT)")).unwrap();
+        }
+        db.execute("INSERT INTO a VALUES (1,2,3),(1,4,5),(1,NULL,9)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,3,1),(1,2,2)").unwrap();
+        db.execute("INSERT INTO c VALUES (1,1,2),(1,2,3)").unwrap();
+        let join="FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k";
+        let q=format!("SELECT SUM((a.x*b.x+a.y*b.x)*c.x), SUM((a.x*b.x-a.x*b.x)*c.x), COUNT((a.x*b.x-a.x*b.x)*c.x) {join}");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(210),Value::Integer(0),Value::Count(8)]]);
+    }
+    #[test]
+    fn independent_sums_never_construct_dense_expansion(){
+        let mut db=Database::new(Limits::default());
+        for t in ["a","b","c","d","e"]{
+            db.execute(&format!("CREATE TABLE {t} (k BIGINT,x BIGINT,y BIGINT,z BIGINT,w BIGINT)")).unwrap();
+            db.execute(&format!("INSERT INTO {t} VALUES (1,1,2,3,4),(1,1,1,1,1)")).unwrap();
+        }
+        let q="SELECT SUM((a.x+a.y+a.z+a.w)*(b.x+b.y+b.z+b.w)*(c.x+c.y+c.z+c.w)*(d.x+d.y+d.z+d.w)*(e.x+e.y+e.z+e.w)) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k JOIN d ON c.k=d.k JOIN e ON d.k=e.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        // 4^5 formal monomials, one separated term, five local sums.
+        assert_eq!(rows,vec![vec![Value::Integer(537824)]]);
     }
     #[test]
     fn rejects_nonshared_join_coordinates(){
