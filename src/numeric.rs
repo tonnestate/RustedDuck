@@ -1,0 +1,358 @@
+//! Typed numeric columns over the existing compressed coordinate engine.
+//! This is a Rust API, not yet a SQL catalog type registration. In
+//! particular, float order keys must never enter integer arithmetic.
+use crate::expression::Arithmetic;
+use crate::predicate::{Atom,Column,Compare,Predicate,PredicateError};
+use crate::types::LogicalType;
+use crate::wide::{self,Integer};
+use std::fmt;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum NumericError{
+    InvalidType,InvalidLiteral,Inexact,Overflow,SchemaMismatch,
+    Predicate(PredicateError),
+}
+impl From<PredicateError> for NumericError{
+    fn from(e:PredicateError)->Self{Self::Predicate(e)}
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum FloatPrecision{Float,Double}
+
+// For negative IEEE values invert the low bits but retain the sign
+// bit; positive values already have ascending signed coordinates.
+// Canonicalize signed zero and every NaN to SQL equality classes.
+// Canonical NaN sorts above +infinity, NULL remains separate validity.
+pub fn double_key(v:f64)->i64{
+    let bits=if v==0.0{0}else if v.is_nan(){0x7ff8_0000_0000_0000}else{v.to_bits()};
+    (if bits>>63!=0{bits^0x7fff_ffff_ffff_ffff}else{bits}) as i64
+}
+fn double_from_key(key:i64)->f64{
+    let bits=key as u64;
+    f64::from_bits(if key<0{bits^0x7fff_ffff_ffff_ffff}else{bits})
+}
+pub fn float_key(v:f32)->i64{
+    let bits=if v==0.0{0}else if v.is_nan(){0x7fc0_0000}else{v.to_bits()};
+    (if bits>>31!=0{bits^0x7fff_ffff}else{bits}) as i32 as i64
+}
+fn float_from_key(key:i64)->f32{
+    let key=key as i32;
+    let bits=key as u32;
+    f32::from_bits(if key<0{bits^0x7fff_ffff}else{bits})
+}
+
+#[derive(Clone)]
+pub struct FloatColumn{precision:FloatPrecision,coordinates:Column}
+impl FloatColumn{
+    pub fn from_f32(values:&[Option<f32>])->Self{
+        Self{precision:FloatPrecision::Float,coordinates:crate::representation::choose(
+            values.iter().map(|v|v.map(float_key)).collect())}
+    }
+    pub fn from_f64(values:&[Option<f64>])->Self{
+        Self{precision:FloatPrecision::Double,coordinates:crate::representation::choose(
+            values.iter().map(|v|v.map(double_key)).collect())}
+    }
+    pub fn precision(&self)->FloatPrecision{self.precision}
+    pub fn len(&self)->usize{self.coordinates.len()}
+    pub fn is_empty(&self)->bool{self.len()==0}
+    /// Read-only order coordinates, suitable for equality, sorting,
+    /// range pruning and predicate masks, NOT numeric arithmetic.
+    pub fn coordinates(&self)->&Column{&self.coordinates}
+    pub fn get(&self,row:usize)->Option<f64>{
+        self.coordinates.get(row).map(|key|match self.precision{
+            FloatPrecision::Float=>f64::from(float_from_key(key)),
+            FloatPrecision::Double=>double_from_key(key),
+        })
+    }
+    /// RHS is explicitly rounded to the column's own precision.
+    pub fn comparison(&self,lane:usize,op:Compare,rhs:Option<f64>)->Predicate{
+        Predicate::Atom(Atom::Compare{column:lane,op,value:rhs.map(|v|match self.precision{
+            FloatPrecision::Float=>float_key(v as f32),FloatPrecision::Double=>double_key(v),
+        })})
+    }
+    pub fn arithmetic(&self,rhs:&Self,op:Arithmetic)->Result<Self,NumericError>{
+        if self.precision!=rhs.precision||self.len()!=rhs.len(){return Err(NumericError::SchemaMismatch);}
+        // Never add/multiply the encoded sort keys. FLOAT operations
+        // run in binary32; DOUBLE operations in binary64.
+        match self.precision{
+            FloatPrecision::Float=>{
+                let values=(0..self.len()).map(|i|{
+                    let a=self.get(i)? as f32;let b=rhs.get(i)? as f32;
+                    Some(match op{Arithmetic::Add=>a+b,Arithmetic::Subtract=>a-b,Arithmetic::Multiply=>a*b})
+                }).collect::<Vec<_>>();
+                Ok(Self::from_f32(&values))
+            }
+            FloatPrecision::Double=>{
+                let values=(0..self.len()).map(|i|{
+                    let a=self.get(i)?;let b=rhs.get(i)?;
+                    Some(match op{Arithmetic::Add=>a+b,Arithmetic::Subtract=>a-b,Arithmetic::Multiply=>a*b})
+                }).collect::<Vec<_>>();
+                Ok(Self::from_f64(&values))
+            }
+        }
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DecimalType{width:u8,scale:u8}
+impl DecimalType{
+    pub fn new(width:u8,scale:u8)->Result<Self,NumericError>{
+        if width==0||width>38||scale>width{return Err(NumericError::InvalidType);}
+        Ok(Self{width,scale})
+    }
+    pub fn width(self)->u8{self.width}
+    pub fn scale(self)->u8{self.scale}
+    pub fn physical_lanes(self)->usize{if self.width<=18{1}else{2}}
+    fn limit(self)->i128{10i128.pow(u32::from(self.width))}
+    fn accepts(self,n:i128)->bool{n.unsigned_abs()<(self.limit() as u128)}
+}
+impl Default for DecimalType{fn default()->Self{Self{width:18,scale:3}}}
+
+fn rescale(n:i128,from:u8,to:u8)->Result<i128,NumericError>{
+    if n==0||from==to{return Ok(n);}
+    if to>from{
+        let factor=10i128.checked_pow(u32::from(to-from)).ok_or(NumericError::Overflow)?;
+        n.checked_mul(factor).ok_or(NumericError::Overflow)
+    }else{
+        let factor=10i128.checked_pow(u32::from(from-to)).ok_or(NumericError::Inexact)?;
+        if n%factor!=0{return Err(NumericError::Inexact);}
+        Ok(n/factor)
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Decimal{ty:DecimalType,coefficient:i128}
+impl Decimal{
+    pub fn from_scaled(ty:DecimalType,coefficient:i128)->Result<Self,NumericError>{
+        if !ty.accepts(coefficient){return Err(NumericError::Overflow);}
+        Ok(Self{ty,coefficient})
+    }
+    pub fn ty(self)->DecimalType{self.ty}
+    pub fn coefficient(self)->i128{self.coefficient}
+    /// Plain ASCII fixed-point literals, with no exponent syntax.
+    /// Exact mode rejects discarded nonzero fractional digits.
+    pub fn parse_exact(ty:DecimalType,text:&str)->Result<Self,NumericError>{
+        Self::parse(ty,text,false)
+    }
+    /// Explicit half-away-from-zero rounding at the target scale.
+    pub fn parse_rounded(ty:DecimalType,text:&str)->Result<Self,NumericError>{
+        Self::parse(ty,text,true)
+    }
+    fn parse(ty:DecimalType,text:&str,round:bool)->Result<Self,NumericError>{
+        if text.is_empty()||text.len()>256{return Err(NumericError::InvalidLiteral);}
+        let (negative,digits)=if let Some(s)=text.strip_prefix('-'){(true,s)}
+            else if let Some(s)=text.strip_prefix('+'){(false,s)}else{(false,text)};
+        let mut coefficient=0i128;let mut point=false;let mut fraction=0usize;
+        let mut any=false;let mut discarded=false;let mut round_up=false;
+        for b in digits.bytes(){
+            if b==b'.'&&!point{point=true;continue;}
+            if !b.is_ascii_digit(){return Err(NumericError::InvalidLiteral);}
+            any=true;let d=b-b'0';
+            if point&&fraction>=usize::from(ty.scale){
+                if !round&&d!=0{return Err(NumericError::Inexact);}
+                if !discarded{round_up=d>=5;discarded=true;}
+                continue;
+            }
+            if point{fraction+=1;}
+            coefficient=coefficient.checked_mul(10).and_then(|v|v.checked_add(i128::from(d)))
+                .ok_or(NumericError::Overflow)?;
+        }
+        if !any{return Err(NumericError::InvalidLiteral);}
+        coefficient=rescale(coefficient,fraction as u8,ty.scale)?;
+        if round&&round_up{coefficient=coefficient.checked_add(1).ok_or(NumericError::Overflow)?;}
+        if negative{coefficient=-coefficient;}
+        Self::from_scaled(ty,coefficient)
+    }
+    pub fn rescale_exact(self,target:DecimalType)->Result<Self,NumericError>{
+        Self::from_scaled(target,rescale(self.coefficient,self.ty.scale,target.scale)?)
+    }
+    /// The caller binds the exact result type. Intermediate i128
+    /// overflow or inexact rescaling is rejected, never rounded.
+    pub fn arithmetic(self,rhs:Self,op:Arithmetic,target:DecimalType)->Result<Self,NumericError>{
+        let n=match op{
+            Arithmetic::Add|Arithmetic::Subtract=>{
+                let a=rescale(self.coefficient,self.ty.scale,target.scale)?;
+                let b=rescale(rhs.coefficient,rhs.ty.scale,target.scale)?;
+                (if op==Arithmetic::Add{a.checked_add(b)}else{a.checked_sub(b)}).ok_or(NumericError::Overflow)?
+            }
+            Arithmetic::Multiply=>{
+                let n=self.coefficient.checked_mul(rhs.coefficient).ok_or(NumericError::Overflow)?;
+                rescale(n,self.ty.scale+rhs.ty.scale,target.scale)?
+            }
+        };
+        Self::from_scaled(target,n)
+    }
+}
+impl fmt::Display for Decimal{
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+        let n=self.coefficient.unsigned_abs();
+        if self.coefficient<0{f.write_str("-")?;}
+        if self.ty.scale==0{return write!(f,"{n}");}
+        let factor=10u128.pow(u32::from(self.ty.scale));
+        write!(f,"{}.{:0width$}",n/factor,n%factor,width=usize::from(self.ty.scale))
+    }
+}
+
+/// DECIMAL up to precision 18 reuses one existing column; wider
+/// decimals reuse the joint signed HUGEINT coordinate pair.
+#[derive(Clone)]
+pub struct DecimalColumn{ty:DecimalType,lanes:Vec<Column>}
+impl DecimalColumn{
+    pub fn from_scaled(ty:DecimalType,values:&[Option<i128>])->Result<Self,NumericError>{
+        let mut high=Vec::with_capacity(values.len());let mut low=Vec::new();
+        if ty.physical_lanes()==2{low.reserve(values.len());}
+        for &value in values{
+            if value.is_some_and(|n|!ty.accepts(n)){return Err(NumericError::Overflow);}
+            if ty.physical_lanes()==1{high.push(value.map(|n|n as i64));}
+            else{
+                let pair=value.map(|n|wide::split(LogicalType::HugeInt,Integer::Signed(n)).expect("signed i128"));
+                high.push(pair.map(|p|p.0));low.push(pair.map(|p|p.1));
+            }
+        }
+        let mut lanes=vec![crate::representation::choose(high)];
+        if ty.physical_lanes()==2{lanes.push(crate::representation::choose(low));}
+        Ok(Self{ty,lanes})
+    }
+    pub fn ty(&self)->DecimalType{self.ty}
+    pub fn len(&self)->usize{self.lanes[0].len()}
+    pub fn is_empty(&self)->bool{self.len()==0}
+    pub fn lanes(&self)->&[Column]{&self.lanes}
+    pub fn get(&self,row:usize)->Option<Decimal>{
+        let h=self.lanes[0].get(row)?;
+        let coefficient=if self.lanes.len()==1{h as i128}else{
+            wide::combine(LogicalType::HugeInt,h,self.lanes[1].get(row)?)?.as_i128()?
+        };
+        Some(Decimal{ty:self.ty,coefficient})
+    }
+    /// Predicate over a block containing these lanes starting at 0.
+    /// The RHS must be exactly representable in the declared type.
+    pub fn comparison(&self,op:Compare,rhs:Option<Decimal>)->Result<Predicate,NumericError>{
+        let n=rhs.map(|v|v.rescale_exact(self.ty).map(|v|v.coefficient)).transpose()?;
+        Ok(if self.lanes.len()==1{Predicate::Atom(Atom::Compare{column:0,op,value:n.map(|v|v as i64)})}
+            else{wide::comparison(&[LogicalType::HugeInt],0,op,n.map(Integer::Signed))})
+    }
+    pub fn arithmetic(&self,rhs:&Self,op:Arithmetic,target:DecimalType)->Result<Self,NumericError>{
+        if self.len()!=rhs.len(){return Err(NumericError::SchemaMismatch);}
+        let direct=match op{
+            Arithmetic::Add|Arithmetic::Subtract=>self.ty.scale==target.scale&&rhs.ty.scale==target.scale,
+            Arithmetic::Multiply=>self.ty.scale+rhs.ty.scale==target.scale,
+        };
+        // Same-coordinate narrow arithmetic can preserve affine or
+        // quadratic codecs. A certified range admits the result.
+        if direct&&self.lanes.len()==1&&rhs.lanes.len()==1&&target.physical_lanes()==1{
+            if let Ok(c)=self.lanes[0].arithmetic(&rhs.lanes[0],op){
+                if c.range().map_or(true,|(lo,hi)|target.accepts(lo as i128)&&target.accepts(hi as i128)){
+                    return Ok(Self{ty:target,lanes:vec![c]});
+                }
+            }
+        }
+        let values=(0..self.len()).map(|i|match(self.get(i),rhs.get(i)){
+            (Some(a),Some(b))=>a.arithmetic(b,op,target).map(|v|Some(v.coefficient)),
+            _=>Ok(None),
+        }).collect::<Result<Vec<_>,_>>()?;
+        Self::from_scaled(target,&values)
+    }
+}
+
+/// Mergeable exact sufficient statistics for integer AVG. Neither
+/// floating addition nor a history of input values is needed.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct IntegerMean{sum:i128,count:u64}
+impl IntegerMean{
+    pub fn add(&mut self,v:Option<i128>)->Result<(),NumericError>{
+        if let Some(v)=v{self.merge(Self{sum:v,count:1})?;}Ok(())
+    }
+    pub fn merge(&mut self,rhs:Self)->Result<(),NumericError>{
+        let sum=self.sum.checked_add(rhs.sum).ok_or(NumericError::Overflow)?;
+        let count=self.count.checked_add(rhs.count).ok_or(NumericError::Overflow)?;
+        *self=Self{sum,count};Ok(())
+    }
+    pub fn exact(&self)->Option<(i128,u64)>{(self.count!=0).then_some((self.sum,self.count))}
+    pub fn average(&self)->Option<f64>{self.exact().map(|(n,d)|rounded_ratio(n,d))}
+}
+
+// Correct nearest-even rounding of the exact rational, not division
+// of two independently rounded floats. Nonzero ratios in this domain
+// are normal binary64 values (exponent -64 through 127).
+fn rounded_ratio(n:i128,d:u64)->f64{
+    if n==0{return 0.0;}
+    let sign=if n<0{1u64<<63}else{0};
+    let n=n.unsigned_abs();let d=u128::from(d);
+    let mut e=(127-n.leading_zeros() as i32)-(127-d.leading_zeros() as i32);
+    let below=if e>=0{n<d<<(e as u32)}else{(n<<((-e) as u32))<d};
+    if below{e-=1;}
+    let shift=52-e;
+    let (a,b)=if shift>=0{(n<<(shift as u32),d)}else{(n,d<<((-shift) as u32))};
+    let mut q=a/b;let r=a%b;
+    if r>b-r||(r==b-r&&q&1!=0){q+=1;}
+    if q==(1u128<<53){q>>=1;e+=1;}
+    f64::from_bits(sign|(((e+1023) as u64)<<52)|(q as u64&0x000f_ffff_ffff_ffff))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::predicate::{CacheLimit,PredicateBlock};
+    fn limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
+    #[test]
+    fn float_sql_order_and_null_masks(){
+        let values=[Some(f64::NEG_INFINITY),Some(-1.0),Some(-0.0),Some(0.0),Some(1.0),
+            Some(f64::INFINITY),Some(f64::NAN),None];
+        let c=FloatColumn::from_f64(&values);
+        let mut b=PredicateBlock::from_columns(c.len(),vec![c.coordinates().clone()],limit()).unwrap();
+        assert_eq!(double_key(-0.0),double_key(0.0));
+        assert_eq!(double_key(-f64::NAN),double_key(f64::NAN));
+        let m=b.evaluate(&c.comparison(0,Compare::Gt,Some(0.0))).unwrap();
+        assert_eq!((m.true_count(),m.false_count(),m.unknown_count()),(3,4,1));
+        assert_eq!(b.evaluate(&c.comparison(0,Compare::Eq,Some(f64::NAN))).unwrap().true_count(),1);
+    }
+    #[test]
+    fn binary32_arithmetic_is_not_coordinate_arithmetic(){
+        let a=FloatColumn::from_f32(&[Some(16_777_216.0),Some(f32::INFINITY),None]);
+        let b=FloatColumn::from_f32(&[Some(1.0),Some(f32::NEG_INFINITY),Some(1.0)]);
+        let c=a.arithmetic(&b,Arithmetic::Add).unwrap();
+        assert_eq!(c.get(0),Some(16_777_216.0));assert!(c.get(1).unwrap().is_nan());assert_eq!(c.get(2),None);
+    }
+    #[test]
+    fn decimal_parse_round_and_boundaries(){
+        let t=DecimalType::new(4,2).unwrap();
+        assert_eq!(Decimal::parse_exact(t,"-12.30").unwrap().coefficient(),-1230);
+        assert_eq!(Decimal::parse_rounded(t,"-1.235").unwrap().to_string(),"-1.24");
+        assert_eq!(Decimal::parse_exact(t,"1.001"),Err(NumericError::Inexact));
+        assert_eq!(Decimal::parse_rounded(t,"99.995"),Err(NumericError::Overflow));
+        let w=DecimalType::new(38,0).unwrap();
+        assert_eq!(Decimal::parse_exact(w,"99999999999999999999999999999999999999").unwrap().coefficient(),10i128.pow(38)-1);
+        assert!(DecimalType::new(39,0).is_err());
+    }
+    #[test]
+    fn decimal_affine_addition_keeps_native_coordinates(){
+        let t=DecimalType::new(12,2).unwrap();
+        let a=DecimalColumn::from_scaled(t,&[Some(100),Some(200),Some(300),Some(400)]).unwrap();
+        let b=DecimalColumn::from_scaled(t,&[Some(20);4]).unwrap();
+        let c=a.arithmetic(&b,Arithmetic::Add,t).unwrap();
+        assert_eq!(c.get(3).unwrap().to_string(),"4.20");
+        assert_eq!(c.lanes()[0].affine_parameters(),Some((120,100)));
+    }
+    #[test]
+    fn wide_decimal_comparison_preserves_joint_coordinates(){
+        let t=DecimalType::new(38,2).unwrap();
+        let n=1i128<<64;
+        let c=DecimalColumn::from_scaled(t,&[Some(-n),Some(n),Some(n+1),None]).unwrap();
+        let mut b=PredicateBlock::from_columns(c.len(),c.lanes().to_vec(),limit()).unwrap();
+        let p=c.comparison(Compare::Gt,Some(Decimal::from_scaled(t,n).unwrap())).unwrap();
+        let m=b.evaluate(&p).unwrap();
+        assert_eq!((m.true_count(),m.false_count(),m.unknown_count()),(1,2,1));
+    }
+    #[test]
+    fn exact_mean_merge_and_ties_even(){
+        let mut a=IntegerMean::default();assert_eq!(a.average(),None);
+        a.add(Some(1)).unwrap();a.add(None).unwrap();
+        let mut b=IntegerMean::default();b.add(Some(2)).unwrap();a.merge(b).unwrap();
+        assert_eq!(a.exact(),Some((3,2)));assert_eq!(a.average(),Some(1.5));
+        assert_eq!(rounded_ratio((1i128<<53)+1,1),(1u64<<53) as f64);
+        assert_eq!(rounded_ratio((1i128<<53)+3,1),((1u64<<53)+4) as f64);
+        assert_eq!(rounded_ratio(i128::MIN,1),i128::MIN as f64);
+        let mut c=IntegerMean{sum:i128::MAX,count:1};let before=c;
+        assert_eq!(c.add(Some(1)),Err(NumericError::Overflow));assert_eq!(c,before);
+    }
+}
