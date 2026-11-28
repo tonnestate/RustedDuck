@@ -390,7 +390,7 @@ impl Contraction<'_>{
                 if let Some((_,p))=p{keys.extend(p.groups.iter().cloned());}
                 else{keys.extend(std::iter::repeat(Value::Null).take(self.groups[i].len()));}
             }
-            self.result.insert(key.clone(),ResultGroup{keys,stats:self.kinds.iter().copied().map(initial).collect(),means:self.mean_types.iter().map(|t|t.map(Mean::new).transpose()).collect::<Result<Vec<_>,_>>()?});
+            self.result.insert(key.clone(),ResultGroup{keys,stats:self.kinds.iter().copied().map(initial).collect(),means:if self.mean_types.iter().any(Option::is_some){self.mean_types.iter().map(|t|t.map(Mean::new).transpose()).collect::<Result<Vec<_>,_>>()?}else{Vec::new()}});
         }
         let dst=self.result.get_mut(&key).expect("group");
         // Missing side represents one NULL-extended tuple, not zero
@@ -513,7 +513,7 @@ impl Database{
             kinds:&kinds,mean_types:&mean_types,count_star:&count_star,cross:&cross,symbolic:&symbolic,result:BTreeMap::new(),max_groups:self.limits.max_groups,remaining:limit};
         if groups.iter().all(Vec::is_empty){
             if self.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
-            contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect(),means:mean_types.iter().map(|t|t.map(Mean::new).transpose()).collect::<Result<Vec<_>,_>>()?});
+            contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect(),means:if mean_types.iter().any(Option::is_some){mean_types.iter().map(|t|t.map(Mean::new).transpose()).collect::<Result<Vec<_>,_>>()?}else{Vec::new()}});
         }
         for (k,ga) in &a.profiles{
             let matched=b.contains(k);
