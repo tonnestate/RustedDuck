@@ -88,7 +88,7 @@ pub(crate) enum SetKind{Union,Intersect,Except}
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct SetOp{pub kind:SetKind,pub all:bool,pub by_name:bool}
 #[derive(Clone)]
-pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select,pub recursive:bool}
+pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select,pub recursive:bool,pub key:Option<Vec<String>>}
 #[derive(Clone)]
 pub(crate) struct Select {
     pub ctes:Vec<Cte>,
@@ -471,7 +471,12 @@ impl Parser {
         Ok(e)
     }
     fn relation(&mut self)->Result<Relation,String>{
-        let table=self.ident()?;let alias=if self.eat("as"){self.ident()?}else{table.clone()};
+        let first=self.ident()?;
+        let (table,default_alias)=if self.take(Token::Dot){
+            if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
+            let name=self.ident()?;(format!("recurring.{name}"),name)
+        }else{(first.clone(),first)};
+        let alias=if self.eat("as"){self.ident()?}else{default_alias};
         Ok(Relation{table,alias})
     }
     fn item(&mut self)->Result<Item,String>{
@@ -610,13 +615,23 @@ impl Parser {
                 }
                 self.expect(Token::R)?;Some(columns)
             }else{None};
+            let key=if self.eat("using"){
+                if !recursive{return Err("USING KEY requires WITH RECURSIVE".into());}
+                self.word("key")?;self.expect(Token::L)?;
+                let mut key=vec![self.ident()?];
+                while self.take(Token::Comma){
+                    if key.len()>=MAX_KEY_COLUMNS{return Err("recursive key width limit".into());}
+                    key.push(self.ident()?);
+                }
+                self.expect(Token::R)?;Some(key)
+            }else{None};
             self.word("as")?;
             self.eat("materialized");
             self.expect(Token::L)?;
             self.word("select")?;
             let source=self.select()?;
             self.expect(Token::R)?;
-            ctes.push(Cte{name,columns,source,recursive});
+            ctes.push(Cte{name,columns,source,recursive,key});
             if !self.take(Token::Comma){break;}
         }
         self.word("select")?;
@@ -1831,5 +1846,49 @@ mod recursive_cte_tests{
         db.execute("INSERT INTO seed VALUES (1)").unwrap();
         db.execute("INSERT INTO result WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION SELECT n+1 AS n FROM q WHERE n<4) SELECT n FROM q").unwrap();
         assert_eq!(rows(db.execute("SELECT n FROM result ORDER BY n").unwrap()),(1..=4).map(|i|vec![Value::Integer(i)]).collect::<Vec<_>>());
+    }
+}
+
+
+#[cfg(test)]
+mod keyed_cte_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn keyed_recursion_overwrites_payload_and_terminates_on_unchanged(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1,1),(2,2)").unwrap();
+        assert_eq!(rows(db.execute("WITH RECURSIVE q(k,v) USING KEY(k) AS (SELECT * FROM seed UNION SELECT k,v+1 AS v FROM q WHERE v<4) SELECT k,v FROM q ORDER BY k").unwrap()),
+            vec![vec![Value::Integer(1),Value::Integer(4)],vec![Value::Integer(2),Value::Integer(4)]]);
+        assert_eq!(rows(db.execute("WITH RECURSIVE q(k,v) USING KEY(k) AS (SELECT * FROM seed UNION SELECT * FROM q) SELECT COUNT(*) FROM q").unwrap()),vec![vec![Value::Count(2)]]);
+        assert!(db.execute("WITH RECURSIVE q(k,v) USING KEY(k) AS (SELECT * FROM seed UNION ALL SELECT * FROM q) SELECT * FROM q").is_err());
+    }
+    #[test]
+    fn recurring_snapshot_is_distinct_from_frontier(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1,10),(2,20)").unwrap();
+        db.execute("CREATE TABLE edge (src BIGINT,dst BIGINT)").unwrap();
+        db.execute("INSERT INTO edge VALUES (1,3),(3,4)").unwrap();
+        let q="WITH RECURSIVE q(k,v) USING KEY(k) AS (SELECT * FROM seed UNION SELECT e.dst,a.v FROM q AS f JOIN edge AS e ON f.k=e.src JOIN recurring.q AS a ON f.v=a.v) SELECT k,v FROM q ORDER BY k";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(20)],vec![Value::Integer(3),Value::Integer(10)],vec![Value::Integer(4),Value::Integer(10)]]);
+        let q="WITH RECURSIVE q(k,v) USING KEY(k) AS (SELECT * FROM seed UNION SELECT f.k,a.v FROM q AS f JOIN recurring.q AS a ON f.k=a.k) SELECT k,v FROM q ORDER BY k";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(20)]]);
+        assert!(db.execute("SELECT * FROM recurring.q").is_err());
+        assert!(db.column_types("q").is_none());
+    }
+    #[test]
+    fn keyed_composite_alias_binding_and_cleanup(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed (a BIGINT,b VARCHAR,v BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1,'x',2),(1,'y',3)").unwrap();
+        let q="WITH RECURSIVE q(a,b,v) USING KEY(a,b) AS (SELECT * FROM seed UNION SELECT a,b,v+1 AS v FROM q WHERE v<4) SELECT a,b,v FROM q ORDER BY b";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![vec![Value::Integer(1),Value::Text("x".into()),Value::Integer(4)],vec![Value::Integer(1),Value::Text("y".into()),Value::Integer(4)]]);
+        assert!(db.execute("WITH RECURSIVE q USING KEY(missing) AS (SELECT * FROM seed UNION SELECT * FROM q) SELECT * FROM q").is_err());
+        assert!(db.execute("WITH RECURSIVE q USING KEY(a,a) AS (SELECT * FROM seed UNION SELECT * FROM q) SELECT * FROM q").is_err());
+        assert!(db.column_types("q").is_none());
     }
 }
