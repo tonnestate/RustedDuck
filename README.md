@@ -35,7 +35,7 @@ When primitive-ray grouping declines, the natural-number contraction can try a s
 
 ## Functional selector substitution
 
-The elimination engine can recognize a partial functional selector from exact nonzero support and remove its determined variable from the entire bucket without multiplying its factors. Selector weights are preserved once; missing or incompatible values are discarded. The determinant must already be present in every other bucket factor. See [the derivation](docs/CONCEPT.md#fourth-implementation-functional-selector-substitution).
+The elimination engine can recognize a partial functional selector from exact nonzero support and remove its determined variable from the entire bucket without multiplying its factors. Selector weights are preserved once; missing or incompatible values are discarded. The original selector path requires the determinant in every other factor. For multiway buckets, verified partial bijections additionally allow inverse-coordinate replacement when some dependent factors lack the determinant; this is the useful relational specialization of the research's affine substitution, without constructing SAT encodings. See [the derivation](docs/CONCEPT.md#fourth-implementation-functional-selector-substitution).
 
 ## Exact predicate reuse
 

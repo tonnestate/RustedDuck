@@ -206,7 +206,9 @@ pub fn eliminate<S: Semiring>(
     if bucket.is_empty() { return Err(Error::MissingVariable(var)); }
     // A verified functional selector can remove the variable from every
     // factor without forming their product at all. Preserve factorization.
-    if let Some(reduced) = substitution::try_substitute(&bucket, var) {
+    if let Some(reduced) = substitution::try_substitute(&bucket, var)
+        .or_else(|| substitution::try_rekey(&bucket, var))
+    {
         factors.retain(|f| f.scope.binary_search(&var).is_err());
         factors.extend(reduced);
         return Ok(());
