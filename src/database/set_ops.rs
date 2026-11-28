@@ -90,6 +90,12 @@ pub(super) fn common_schema(left:&[LogicalType],right:&[LogicalType])->Result<Ve
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
     if a==b{return Some(a);}
+    if a.is_decimal()||b.is_decimal(){
+        let (Decimal(a),Decimal(b))=(a,b)else{return None;};
+        let scale=a.scale().max(b.scale());
+        let digits=(a.width()-a.scale()).max(b.width()-b.scale());
+        return crate::numeric::DecimalType::new(digits+scale,scale).ok().map(Decimal);
+    }
     if a.is_float()||b.is_float(){return (a.is_float()&&b.is_float()).then_some(Double);}
     if matches!(a,Varchar|Boolean)||matches!(b,Varchar|Boolean){return None;}
     if a==UHugeInt||b==UHugeInt{
@@ -109,6 +115,10 @@ fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
 fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
     if value==Value::Null{return Ok(value);}
     match ty{
+        LogicalType::Decimal(t)=>match value{
+            Value::Decimal(d)=>d.rescale_exact(t).map(Value::Decimal).map_err(|_|QueryError::Overflow),
+            _=>Err(QueryError::InvalidBindings),
+        },
         LogicalType::Float|LogicalType::Double=>value.as_float().map(|v|Value::float(if ty==LogicalType::Float{f64::from(v as f32)}else{v})).ok_or(QueryError::InvalidBindings),
         LogicalType::Varchar=>if matches!(&value,Value::Text(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Boolean=>if matches!(&value,Value::Boolean(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
