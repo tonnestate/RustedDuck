@@ -319,7 +319,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
         for t in tables {
             e.name(t.name)?;e.count(t.entry.names.len())?;
             for c in &t.entry.names{e.name(c)?;}
-            for ty in &t.entry.types{e.u8(*ty as u8)?;}
+            for &ty in &t.entry.types{write_type(&mut e,ty)?;}
             write_dictionary(&mut e,t.entry)?;
             if defaults{write_defaults(&mut e,t.entry)?;}
             if constraints{write_not_null(&mut e,t.entry)?;}
