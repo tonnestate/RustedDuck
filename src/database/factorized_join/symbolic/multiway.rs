@@ -282,7 +282,10 @@ impl MultiOp{
         let reduced=if let Self::Expression{kind:Agg::Sum,slots,terms,tensor,..}=self{
             // Original masks and guards are intentionally not reduced.
             // Any missing (overflowed) moment disables speculation.
-            if batch.len()>=4&&terms.len()>=4{
+            if batch.len()>=4&&terms.len()>=4&&slots.iter().enumerate().all(|(s,&slot)|{
+                let width=batch[0][s].moments[slot].sums.len();
+                width>0&&width<=crate::tensor::MAX_DIM
+            }){
                 let coordinates=(0..slots.len()).map(|s|batch.iter().map(|p|
                     p[s].moments[slots[s]].sums.iter().copied().collect::<Option<Vec<_>>>())
                     .collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>();
