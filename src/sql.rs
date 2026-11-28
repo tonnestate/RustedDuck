@@ -11,7 +11,7 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
+    Column(Name),Literal(Option<i64>),WideLiteral(i128),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
     Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
@@ -21,6 +21,7 @@ impl Scalar {
             Self::Column(n)=>n.qualifier.as_ref().map_or_else(||n.column.clone(),|q|format!("{q}.{}",n.column)),
             Self::Literal(Some(v))=>v.to_string(),
             Self::Literal(None)=>"NULL".into(),
+            Self::WideLiteral(v)=>v.to_string(),
             Self::Boolean(v)=>v.to_string(),
             Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
             Self::Not(a)=>format!("(NOT {})",a.label()),
@@ -37,7 +38,7 @@ pub(crate) enum Item { Star, Column(Name), Aggregate(Agg,Option<Name>),
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max}
 pub(crate) enum Condition {
-    Compare(Name,Compare,Option<i64>), IsNull(Name), Truth(Name),
+    Compare(Name,Compare,Option<i128>), IsNull(Name), Truth(Name),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 pub(crate) enum OrderKey {Position(usize),Column(Name),All}
@@ -48,8 +49,8 @@ pub(crate) struct Select {
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 pub(crate) enum Statement {
-    Create(String,Vec<(String,LogicalType)>),Insert(String,Vec<Vec<Option<i64>>>),Drop(String),Select(Select),
-    Update(String,Vec<(String,Option<i64>)>,Option<Condition>),
+    Create(String,Vec<(String,LogicalType)>),Insert(String,Vec<Vec<Option<i128>>>),Drop(String),Select(Select),
+    Update(String,Vec<(String,Option<i128>)>,Option<Condition>),
     Delete(String,Option<Condition>),
     Begin,Commit,Rollback,
 }
@@ -105,15 +106,14 @@ impl Parser {
         if self.take(Token::Dot){Ok(Name{qualifier:Some(first),column:self.ident()?})}
         else{Ok(Name{qualifier:None,column:first})}
     }
-    fn literal(&mut self)->Result<Option<i64>,String>{
+    fn literal(&mut self)->Result<Option<i128>,String>{
         if self.eat("null"){return Ok(None);}
         if self.eat("true"){return Ok(Some(1));}
         if self.eat("false"){return Ok(Some(0));}
         let negative=self.take(Token::Minus);
         if !negative{self.take(Token::Plus);}
         match self.next(){
-            Some(Token::Int(n))=>i64::try_from(if negative{-n}else{n})
-                .map(Some).map_err(|_|"signed BIGINT literal out of range".into()),
+            Some(Token::Int(n))=>Ok(Some(if negative{-n}else{n})),
             _=>Err("expected integer or NULL".into()),
         }
     }
@@ -136,7 +136,13 @@ impl Parser {
         if matches!(self.peek(),Some(Token::Int(_))) ||
             matches!(self.peek(),Some(Token::Plus|Token::Minus)) &&
             matches!(self.tokens.get(self.at+1),Some(Token::Int(_)))
-        {return Ok(Scalar::Literal(self.literal()?));}
+        {
+            let v=self.literal()?;
+            return Ok(match v{
+                Some(v)=>match i64::try_from(v){Ok(v)=>Scalar::Literal(Some(v)),Err(_)=>Scalar::WideLiteral(v)},
+                None=>Scalar::Literal(None),
+            });
+        }
         if self.eat("null"){return Ok(Scalar::Literal(None));}
         if self.eat("true"){return Ok(Scalar::Boolean(true));}
         if self.eat("false"){return Ok(Scalar::Boolean(false));}

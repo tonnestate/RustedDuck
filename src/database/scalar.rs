@@ -1,6 +1,6 @@
 //! SQL binding of scalar projections and aggregate arguments to the
 //! existing immutable expression DAG; no parallel execution engine.
-use super::{bind_order,cache_limit,error,finish_rows,typed_result,Database,DatabaseError,ResultSet,Value,LogicalType};
+use super::{bind_order,cache_limit,error,finish_rows,typed_result,correct_unsigned_sums,Database,DatabaseError,ResultSet,Value,LogicalType};
 use crate::expression::{Expression,ExpressionProgram};
 use crate::optimizer::ColumnRef;
 use crate::predicate::Predicate;
@@ -14,10 +14,18 @@ fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<Colum
     Ok(match e{
         Scalar::Column(n)=>{let c=bind(n)?.column;(Expression::Column(c),types[c])},
         Scalar::Literal(v)=>(Expression::Literal(*v),LogicalType::BigInt),
+        Scalar::WideLiteral(_)=>return Err(error("wide integer literal requires explicit supported CAST")),
         Scalar::Boolean(v)=>(Expression::Literal(Some(if *v{1}else{0})),LogicalType::Boolean),
         Scalar::Cast(e,t,try_cast)=>{
-            let (input,_)=bind_scalar(e,types,bind)?;
-            (Expression::Cast{input:Box::new(input),target:*t,try_cast:*try_cast},*t)
+            if let Scalar::WideLiteral(v)=e.as_ref(){
+                let physical=match t.convert(Some(*v)){
+                    Some(v)=>v,None if *try_cast=>None,None=>return Err(error("integer cast out of range")),
+                };
+                (Expression::Literal(physical),*t)
+            }else{
+                let (input,source)=bind_scalar(e,types,bind)?;
+                (Expression::Recode{input:Box::new(input),source,target:*t,try_cast:*try_cast},*t)
+            }
         }
         Scalar::Not(a)=>{
             let (input,ty)=bind_scalar(a,types,bind)?;
@@ -36,23 +44,30 @@ fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<Colum
             (Expression::Logic{conjunction:*and,left:Box::new(left),right:Box::new(right)},LogicalType::Boolean)
         }
         Scalar::Binary(op,a,b)=>{
-            let (left,mut lt)=bind_scalar(a,types,bind)?;
-            let (right,mut rt)=bind_scalar(b,types,bind)?;
-            // Integer literals that fit may adopt the other operand's
-            // type. Reject unresolved narrower literal/mixed overloads.
+            let (mut left,mut lt)=bind_scalar(a,types,bind)?;
+            let (mut right,mut rt)=bind_scalar(b,types,bind)?;
+            // Literal adoption must change the physical coordinate too.
             if let Scalar::Literal(v)=a.as_ref(){
-                if rt!=LogicalType::Boolean && rt.accepts(v.map(|n|(n,n))){lt=rt;}
-                else if rt!=LogicalType::BigInt{return Err(error("explicit integer CAST required"));}
+                if rt!=LogicalType::Boolean && rt.accepts_literal(v.map(i128::from)){
+                    lt=rt;left=Expression::Literal(rt.convert(v.map(i128::from)).expect("admitted literal"));
+                }else if rt!=LogicalType::BigInt{return Err(error("explicit integer CAST required"));}
             }
             if let Scalar::Literal(v)=b.as_ref(){
-                if lt!=LogicalType::Boolean && lt.accepts(v.map(|n|(n,n))){rt=lt;}
-                else if lt!=LogicalType::BigInt{return Err(error("explicit integer CAST required"));}
+                if lt!=LogicalType::Boolean && lt.accepts_literal(v.map(i128::from)){
+                    rt=lt;right=Expression::Literal(lt.convert(v.map(i128::from)).expect("admitted literal"));
+                }else if lt!=LogicalType::BigInt{return Err(error("explicit integer CAST required"));}
             }
             let target=lt.common(rt).ok_or_else(||error("unsupported arithmetic type combination; use CAST"))?;
-            let result=Expression::Binary{op:*op,left:Box::new(left),right:Box::new(right)};
-            (if target==LogicalType::BigInt{result}else{
-                Expression::Cast{input:Box::new(result),target,try_cast:false}
-            },target)
+            if target==LogicalType::UBigInt{
+                if lt!=target{left=Expression::Recode{input:Box::new(left),source:lt,target,try_cast:false};}
+                if rt!=target{right=Expression::Recode{input:Box::new(right),source:rt,target,try_cast:false};}
+                (Expression::UnsignedBinary{op:*op,left:Box::new(left),right:Box::new(right)},target)
+            }else{
+                let result=Expression::Binary{op:*op,left:Box::new(left),right:Box::new(right)};
+                (if target==LogicalType::BigInt{result}else{
+                    Expression::Cast{input:Box::new(result),target,try_cast:false}
+                },target)
+            }
         }
     })
 }
@@ -83,7 +98,7 @@ impl Database{
         let mut expressions=Vec::new();
         let mut slots=BTreeMap::new();
         let keys:Vec<_>=group.iter().map(|&c|column(&mut expressions,&mut slots,c)).collect();
-        let mut headings=Vec::new();let mut boolean=Vec::new();
+        let mut headings=Vec::new();let mut output_types=Vec::new();let mut unsigned_sums=Vec::new();
         let mut operations=Vec::new();
         // Nonaggregate output maps to computed columns. Aggregate output
         // maps to grouping positions or aggregate operation positions.
@@ -95,13 +110,13 @@ impl Database{
                     if aggregated{return Err(error("star in aggregate projection"));}
                     for (c,n) in schema.iter().enumerate(){
                         projection.push(column(&mut expressions,&mut slots,c));headings.push(n.clone());
-                        boolean.push(types[c]==LogicalType::Boolean);
+                        output_types.push(types[c]);
                     }
                 }
                 Item::Column(n)=>{
                     let c=bind(n)?.column;
                     headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
-                    boolean.push(types[c]==LogicalType::Boolean);
+                    output_types.push(types[c]);
                     if aggregated{
                         let key=group.iter().position(|&x|x==c).ok_or_else(||error("column must appear in GROUP BY"))?;
                         output.push((true,key));
@@ -112,20 +127,26 @@ impl Database{
                     headings.push(alias.clone().unwrap_or_else(||e.label()));
                     projection.push(expressions.len());
                     let (expr,ty)=bind_scalar(e,types,bind)?;expressions.push(expr);
-                    boolean.push(ty==LogicalType::Boolean);
+                    output_types.push(ty);
                 }
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|r|column(&mut expressions,&mut slots,r.column))).transpose()?;
                     let source=n.as_ref().map(|n|bind(n).map(|r|types[r.column])).transpose()?;
-                    boolean.push(matches!(a,Agg::Min|Agg::Max)&&source==Some(LogicalType::Boolean));
+                    output_types.push(if matches!(a,Agg::Min|Agg::Max){source.unwrap_or(LogicalType::BigInt)}else{LogicalType::BigInt});
                     headings.push(alias.clone().unwrap_or_else(||agg_label(*a,n.as_ref().map_or("*",|n|n.column.as_str()))));
-                    output.push((false,operations.len()));operations.push(aggregate(*a,c)?);
+                    let slot=operations.len();output.push((false,slot));operations.push(aggregate(*a,c)?);
+                    if *a==Agg::Sum && source==Some(LogicalType::UBigInt){
+                        unsigned_sums.push((slot,operations.len()));operations.push(Aggregate::Count(c.expect("sum source")));
+                    }
                 }
                 Item::AggregateExpression(a,e)=>{
                     let slot=expressions.len();let (expr,ty)=bind_scalar(e,types,bind)?;expressions.push(expr);
-                    boolean.push(matches!(a,Agg::Min|Agg::Max)&&ty==LogicalType::Boolean);
+                    output_types.push(if matches!(a,Agg::Min|Agg::Max){ty}else{LogicalType::BigInt});
                     headings.push(alias.clone().unwrap_or_else(||agg_label(*a,&e.label())));
-                    output.push((false,operations.len()));operations.push(aggregate(*a,Some(slot))?);
+                    let index=operations.len();output.push((false,index));operations.push(aggregate(*a,Some(slot))?);
+                    if *a==Agg::Sum && ty==LogicalType::UBigInt{
+                        unsigned_sums.push((index,operations.len()));operations.push(Aggregate::Count(slot));
+                    }
                 }
             }
         }
@@ -145,7 +166,8 @@ impl Database{
         let table=&mut self.catalog.get_mut(&s.relations[0].table).expect("bound table").table;
         let mut rows=Vec::new();
         if aggregated{
-            for g in table.group_expressions(filter,&program,&keys,&operations,self.limits.max_groups,cache_limit())?{
+            for mut g in table.group_expressions(filter,&program,&keys,&operations,self.limits.max_groups,cache_limit())?{
+                correct_unsigned_sums(&mut g.values,&unsigned_sums)?;
                 rows.push(output.iter().map(|&(key,i)|if key{Value::from(g.keys[i])}
                     else{Value::from(g.values[i])}).collect());
             }
@@ -162,7 +184,7 @@ impl Database{
                 }
                 Ok(())
             })?;
-            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&boolean));
+            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&output_types));
         }else{
             let bound=self.limits.max_table_rows;
             table.visit_expressions(filter,&program,cache_limit(),|block|{
@@ -173,6 +195,6 @@ impl Database{
                 Ok(())
             })?;
         }
-        finish_rows(rows,headings,&order,s.offset,s.limit,self.limits.max_result_rows).map(|r|typed_result(r,&boolean))
+        finish_rows(rows,headings,&order,s.offset,s.limit,self.limits.max_result_rows).map(|r|typed_result(r,&output_types))
     }
 }

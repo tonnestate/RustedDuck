@@ -179,15 +179,33 @@ fn finish_rows(mut rows:Vec<Vec<Value>>,headings:Vec<String>,keys:&[SortKey],
 }
 
 // Boolean conversion occurs only after numeric sorting and aggregation.
-fn typed_result(mut result:ResultSet,boolean:&[bool])->ResultSet{
+fn typed_result(mut result:ResultSet,types:&[LogicalType])->ResultSet{
     if let ResultSet::Rows{rows,..}=&mut result{
         for row in rows{
-            for (v,&b) in row.iter_mut().zip(boolean){
-                if b {if let Value::Integer(n)=v{*v=Value::Boolean(*n!=0);}}
+            for (v,&t) in row.iter_mut().zip(types){
+                if let Value::Integer(n)=v{
+                    if t==LogicalType::Boolean{*v=Value::Boolean(*n!=0);}
+                    else if t==LogicalType::UBigInt{*n+=crate::types::UNSIGNED_BIAS;}
+                }
             }
         }
     }
     result
+}
+// Add the logical bias per valid value, not per physical row. SUM
+// of an empty/all-NULL selection stays NULL.
+fn correct_unsigned_sums(values:&mut [AggregateValue],pairs:&[(usize,usize)])
+    ->Result<(),DatabaseError>
+{
+    for &(sum,count) in pairs{
+        if let AggregateValue::Integer(Some(physical))=values[sum]{
+            let AggregateValue::Count(n)=values[count] else{return Err(error("invalid aggregate count"));};
+            let bias=i128::try_from(n).ok().and_then(|n|n.checked_mul(crate::types::UNSIGNED_BIAS))
+                .ok_or(QueryError::Overflow)?;
+            values[sum]=AggregateValue::Integer(Some(physical.checked_add(bias).ok_or(QueryError::Overflow)?));
+        }
+    }
+    Ok(())
 }
 struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize}
 pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits,transaction:Option<BTreeMap<String,Entry>>}
@@ -243,14 +261,17 @@ impl Database{
                 self.catalog.remove(&name).ok_or_else(||error("unknown table"))?;
                 Ok(ResultSet::Affected(0))
             }
-            Statement::Insert(name,mut rows)=>{
+            Statement::Insert(name,rows)=>{
                 let entry=self.catalog.get_mut(&name).ok_or_else(||error("unknown table"))?;
                 let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
                 if count>self.limits.max_table_rows{return Err(error("table row limit"));}
                 if rows.iter().any(|r|r.len()!=entry.names.len()){return Err(error("INSERT column count mismatch"));}
-                for row in &mut rows{for (v,t) in row.iter_mut().zip(&entry.types){
-                    *v=t.convert(*v).ok_or_else(||error(format!("value out of range for {t:?}")))?;
-                }}
+                // Convert the full input before any catalog mutation.
+                let rows=rows.into_iter().map(|row|{
+                    row.into_iter().zip(&entry.types).map(|(v,t)|
+                        t.convert(v).ok_or_else(||error(format!("value out of range for {t:?}"))))
+                        .collect::<Result<Vec<_>,DatabaseError>>()
+                }).collect::<Result<Vec<_>,DatabaseError>>()?;
                 // Stage complete native blocks before changing the catalog.
                 let mut blocks=Vec::new();
                 for chunk in rows.chunks(BLOCK_ROWS){
@@ -271,10 +292,11 @@ impl Database{
     }
     fn select(&mut self,s:Select)->Result<ResultSet,DatabaseError>{
         let mut aliases=BTreeSet::new();
-        let mut schemas=Vec::new();
+        let mut schemas=Vec::new();let mut domains=Vec::new();
         for r in &s.relations{
             if !aliases.insert(r.alias.as_str()){return Err(error("duplicate relation alias"));}
             schemas.push(self.catalog.get(&r.table).ok_or_else(||error(format!("unknown table {}",r.table)))?.names.clone());
+            domains.push(self.catalog[&r.table].types.clone());
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
@@ -287,18 +309,18 @@ impl Database{
             }
             found.ok_or_else(||error(format!("unknown column {}",n.column)))
         };
-        fn local(c:&Condition,bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
+        fn local(c:&Condition,bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,domains:&[Vec<LogicalType>])
             ->Result<(usize,Predicate),DatabaseError>{
             Ok(match c{
                 Condition::Compare(n,op,value)=>{let r=bind(n)?;
-                    (r.relation,Predicate::Atom(Atom::Compare{column:r.column,op:*op,value:*value}))}
+                    (r.relation,Predicate::Atom(domains[r.relation][r.column].comparison(r.column,*op,*value)))}
                 Condition::Truth(n)=>{let r=bind(n)?;
-                    (r.relation,Predicate::Atom(Atom::Compare{column:r.column,op:crate::predicate::Compare::Ne,value:Some(0)}))}
+                    (r.relation,Predicate::Atom(domains[r.relation][r.column].comparison(r.column,crate::predicate::Compare::Ne,Some(0))))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
                     (r.relation,Predicate::Atom(Atom::IsNull{column:r.column}))}
-                Condition::Not(a)=>{let(i,p)=local(a,bind)?;(i,Predicate::Not(Box::new(p)))}
+                Condition::Not(a)=>{let(i,p)=local(a,bind,domains)?;(i,Predicate::Not(Box::new(p)))}
                 Condition::And(a,b)|Condition::Or(a,b)=>{
-                    let(i,p)=local(a,bind)?;let(j,q)=local(b,bind)?;
+                    let(i,p)=local(a,bind,domains)?;let(j,q)=local(b,bind,domains)?;
                     if i!=j{return Err(error("cross-relation Boolean subtree is unsupported"));}
                     (i,if matches!(c,Condition::And(..)){Predicate::And(Box::new(p),Box::new(q))}
                         else{Predicate::Or(Box::new(p),Box::new(q))})
@@ -310,7 +332,7 @@ impl Database{
         let mut pending:Vec<&Condition>=s.filter.iter().collect();
         while let Some(c)=pending.pop(){
             if let Condition::And(a,b)=c{pending.push(b);pending.push(a);continue;}
-            let(i,p)=local(c,&bind)?;
+            let(i,p)=local(c,&bind,&domains)?;
             filters[i]=Some(match filters[i].take(){
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
@@ -321,6 +343,11 @@ impl Database{
                 return Err(error("multi-table SELECT currently supports COUNT(*) only"));}
             let equalities=s.equalities.iter().map(|(a,b)|Ok((bind(a)?,bind(b)?)))
                 .collect::<Result<Vec<_>,DatabaseError>>()?;
+            for &(a,b) in &equalities{
+                if (domains[a.relation][a.column]==LogicalType::UBigInt)!=(domains[b.relation][b.column]==LogicalType::UBigInt){
+                    return Err(error("mixed UBIGINT join keys require explicit common representation"));
+                }
+            }
             let specs:Vec<_>=schemas.iter().zip(&filters).map(|(cols,p)|
                 RelationSpec{width:cols.len(),predicate:p.as_ref()}).collect();
             let plan=PreparedCountPlan::compile(&specs,&equalities,self.limits.max_factor_rows)?;
@@ -344,7 +371,7 @@ impl Database{
         }
         let group:Vec<usize>=s.groups.iter().map(|n|bind(n).map(|c|c.column)).collect::<Result<_,_>>()?;
         let aggregate=s.items.iter().any(|i|matches!(i,Item::Aggregate(..))) || !group.is_empty();
-        let mut headings=Vec::new();let mut projection=Vec::new();let mut boolean=Vec::new();
+        let mut headings=Vec::new();let mut projection=Vec::new();let mut output_types=Vec::new();let mut unsigned_sums=Vec::new();
         let mut operations=Vec::new();let mut output=Vec::new();
         // output: (is grouping key, slot) for aggregate queries.
         for (item,alias) in s.items.iter().zip(&s.aliases){
@@ -352,11 +379,11 @@ impl Database{
                 Item::Star=>{
                     if aggregate{return Err(error("star in aggregate projection"));}
                     projection.extend(0..schemas[0].len());headings.extend(schemas[0].iter().cloned());
-                    boolean.extend(types.iter().map(|t|*t==LogicalType::Boolean));
+                    output_types.extend(types.iter().copied());
                 }
                 Item::Column(n)=>{
                     let c=bind(n)?.column;headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
-                    boolean.push(types[c]==LogicalType::Boolean);
+                    output_types.push(types[c]);
                     if aggregate{
                         let slot=group.iter().position(|&x|x==c).ok_or_else(||error("column must appear in GROUP BY"))?;
                         output.push((true,slot));
@@ -365,7 +392,7 @@ impl Database{
                 Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|c|c.column)).transpose()?;
-                    boolean.push(matches!(a,Agg::Min|Agg::Max)&&c.is_some_and(|c|types[c]==LogicalType::Boolean));
+                    output_types.push(if matches!(a,Agg::Min|Agg::Max){c.map_or(LogicalType::BigInt,|c|types[c])}else{LogicalType::BigInt});
                     let op=match(*a,c){
                         (Agg::Count,None)=>Aggregate::CountRows,(Agg::Count,Some(c))=>Aggregate::Count(c),
                         (Agg::Sum,Some(c))=>Aggregate::Sum(c),(Agg::Min,Some(c))=>Aggregate::Min(c),
@@ -373,7 +400,10 @@ impl Database{
                     };
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
-                    output.push((false,operations.len()));operations.push(op);
+                    let slot=operations.len();output.push((false,slot));operations.push(op);
+                    if *a==Agg::Sum && c.is_some_and(|c|types[c]==LogicalType::UBigInt){
+                        unsigned_sums.push((slot,operations.len()));operations.push(Aggregate::Count(c.expect("sum source")));
+                    }
                 }
             }
         }
@@ -394,7 +424,8 @@ impl Database{
         let table=&mut self.catalog.get_mut(&s.relations[0].table).expect("bound table").table;
         let mut rows=Vec::new();
         if aggregate{
-            for g in table.group_by(filters[0].as_ref(),&group,&operations,self.limits.max_groups)?{
+            for mut g in table.group_by(filters[0].as_ref(),&group,&operations,self.limits.max_groups)?{
+                correct_unsigned_sums(&mut g.values,&unsigned_sums)?;
                 rows.push(output.iter().map(|&(key,i)|if key{Value::from(g.keys[i])}
                     else{Value::from(g.values[i])}).collect());
             }
@@ -414,9 +445,9 @@ impl Database{
                 }
                 Ok(())
             })?;
-            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&boolean));
+            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&output_types));
         }else if s.limit==Some(0){
-            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&boolean));
+            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&output_types));
         }else if let Some(k)=s.limit.and_then(|n|n.checked_add(s.offset))
             .filter(|&k|k>0 && k<table.logical_rows() && k<=self.limits.max_table_rows)
         {
@@ -434,6 +465,6 @@ impl Database{
                 }Ok(())
             })?;
         }
-        finish_rows(rows,headings,&keys,s.offset,s.limit,self.limits.max_result_rows).map(|r|typed_result(r,&boolean))
+        finish_rows(rows,headings,&keys,s.offset,s.limit,self.limits.max_result_rows).map(|r|typed_result(r,&output_types))
     }
 }

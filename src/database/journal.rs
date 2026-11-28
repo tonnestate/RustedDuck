@@ -819,6 +819,43 @@ mod tests {
         assert!(db.execute("SELECT a AND i FROM t").is_err());
     }
     #[test]
+    fn ubigint_full_domain_and_coordinate_transport(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x UBIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (0),(9223372036854775808),(18446744073709551615),(NULL)").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (-1)").is_err());
+        assert!(db.execute("INSERT INTO t VALUES (18446744073709551616)").is_err());
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("t"),Some(&[super::super::LogicalType::UBigInt][..]));
+        let m=u64::MAX as i128;let b=1i128<<63;
+        for (sql,expected) in [
+            ("SELECT x FROM t ORDER BY x DESC LIMIT 2",vec![vec![Value::Integer(m)],vec![Value::Integer(b)]]),
+            ("SELECT SUM(x),MIN(x),MAX(x),COUNT(x) FROM t",vec![vec![Value::Integer(m+b),Value::Integer(0),Value::Integer(m),Value::Count(3)]]),
+            ("SELECT x+1, TRY_CAST(x AS BIGINT) FROM t WHERE x = 9223372036854775808",
+                vec![vec![Value::Integer(b+1),Value::Null]]),
+            ("SELECT CAST(18446744073709551615 AS UBIGINT) FROM t LIMIT 1",vec![vec![Value::Integer(m)]]),
+            ("SELECT COUNT(*) FROM t WHERE NOT (x > 18446744073709551616)",vec![vec![Value::Count(3)]]),
+            ("SELECT SUM(x+1) FROM t WHERE x < 18446744073709551615",vec![vec![Value::Integer(b+2)]]),
+        ]{
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),
+                _=>panic!("expected rows"),
+            }
+        }
+        assert!(db.execute("SELECT x+1 FROM t WHERE x = 18446744073709551615").is_err());
+        db.execute("UPDATE t SET x = 18446744073709551614 WHERE x = 0").unwrap();
+        db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        match db.execute("SELECT COUNT(*) FROM t AS a JOIN t AS b ON a.x=b.x").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Count(3)]]),
+            _=>panic!("expected rows"),
+        }
+        db.execute("CREATE TABLE s (x BIGINT)").unwrap();
+        assert!(db.execute("SELECT COUNT(*) FROM t JOIN s ON t.x=s.x").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

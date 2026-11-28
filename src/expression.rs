@@ -22,6 +22,8 @@ pub enum Expression {
     Column(usize),
     Literal(Option<i64>),
     Cast{input:Box<Expression>,target:LogicalType,try_cast:bool},
+    Recode{input:Box<Expression>,source:LogicalType,target:LogicalType,try_cast:bool},
+    UnsignedBinary{op:Arithmetic,left:Box<Expression>,right:Box<Expression>},
     Not(Box<Expression>),
     Logic{conjunction:bool,left:Box<Expression>,right:Box<Expression>},
     Binary { op: Arithmetic, left: Box<Expression>, right: Box<Expression> },
@@ -32,7 +34,8 @@ enum Node {
     Column(usize),
     Literal(Option<i64>),
     Binary(Arithmetic,usize,usize),
-    Cast(usize,LogicalType,bool),
+    Cast(usize,LogicalType,LogicalType,bool),
+    UnsignedBinary(Arithmetic,usize,usize),
     Not(usize),Logic(bool,usize,usize),
 }
 
@@ -64,7 +67,7 @@ pub struct ExpressionProgram {
 
 impl ExpressionProgram {
     pub fn compile(width:usize, expressions:&[Expression]) -> Result<Self,PredicateError> {
-        enum Task<'a> { Visit(&'a Expression), Binary(Arithmetic),Cast(LogicalType,bool),Not,Logic(bool) }
+        enum Task<'a> { Visit(&'a Expression), Binary(Arithmetic),Cast(LogicalType,LogicalType,bool),UnsignedBinary(Arithmetic),Not,Logic(bool) }
         let mut nodes=Vec::new();
         let mut intern=BTreeMap::<Node,usize>::new();
         let mut outputs=Vec::with_capacity(expressions.len());
@@ -92,9 +95,20 @@ impl ExpressionProgram {
                         Node::Logic(and,a,b)
                     }
                     Task::Visit(Expression::Cast{input,target,try_cast})=>{
-                        work.push(Task::Cast(*target,*try_cast));work.push(Task::Visit(input.as_ref()));continue;
+                        work.push(Task::Cast(LogicalType::BigInt,*target,*try_cast));work.push(Task::Visit(input.as_ref()));continue;
                     }
-                    Task::Cast(t,b)=>Node::Cast(stack.pop().expect("cast operand"),t,b),
+                    Task::Visit(Expression::Recode{input,source,target,try_cast})=>{
+                        work.push(Task::Cast(*source,*target,*try_cast));work.push(Task::Visit(input.as_ref()));continue;
+                    }
+                    Task::Cast(s,t,b)=>Node::Cast(stack.pop().expect("cast operand"),s,t,b),
+                    Task::Visit(Expression::UnsignedBinary{op,left,right})=>{
+                        work.push(Task::UnsignedBinary(*op));work.push(Task::Visit(right.as_ref()));
+                        work.push(Task::Visit(left.as_ref()));continue;
+                    }
+                    Task::UnsignedBinary(op)=>{
+                        let b=stack.pop().expect("right operand");let a=stack.pop().expect("left operand");
+                        Node::UnsignedBinary(op,a,b)
+                    }
                     Task::Visit(Expression::Binary {op,left,right}) => {
                         work.push(Task::Binary(*op));
                         work.push(Task::Visit(right.as_ref()));
@@ -135,7 +149,7 @@ impl ExpressionProgram {
         let mut uses=vec![0usize;self.nodes.len()];
         for &node in &self.nodes {
             match node{
-                Node::Binary(_,a,b)|Node::Logic(_,a,b)=>{uses[a]+=1;uses[b]+=1;}
+                Node::Binary(_,a,b)|Node::UnsignedBinary(_,a,b)|Node::Logic(_,a,b)=>{uses[a]+=1;uses[b]+=1;}
                 Node::Cast(a,..)|Node::Not(a)=>uses[a]+=1,
                 _=>{}
             }
@@ -149,10 +163,10 @@ impl ExpressionProgram {
                     RuntimeValue::column(match rows{Some(r)=>input.take(r)?,None=>input.clone()})
                 }
                 Node::Literal(v)=>RuntimeValue::column(Column::constant(v,len)),
-                Node::Cast(a,t,try_cast)=>{
+                Node::Cast(a,s,t,try_cast)=>{
                     let input=values[a].as_mut().expect("live cast");
                     input.ensure_column();
-                    let result=t.cast(input.column.as_ref().expect("column"),try_cast)?;
+                    let result=t.cast_from(input.column.as_ref().expect("column"),s,try_cast)?;
                     uses[a]-=1;if uses[a]==0{values[a]=None;}
                     RuntimeValue::column(result)
                 }
@@ -173,11 +187,14 @@ impl ExpressionProgram {
                     }
                     RuntimeValue::truth(result)
                 }
-                Node::Binary(op,a,b)=>{
+                Node::Binary(op,a,b)|Node::UnsignedBinary(op,a,b)=>{
                     values[a].as_mut().expect("live left").ensure_column();
                     values[b].as_mut().expect("live right").ensure_column();
-                    let result=values[a].as_ref().expect("left").column.as_ref().expect("column")
-                        .arithmetic(values[b].as_ref().expect("right").column.as_ref().expect("column"),op)?;
+                    let left=values[a].as_ref().expect("left").column.as_ref().expect("column");
+                    let right=values[b].as_ref().expect("right").column.as_ref().expect("column");
+                    let result=if matches!(node,Node::UnsignedBinary(..)){
+                        LogicalType::unsigned_binary(left,right,op)?
+                    }else{left.arithmetic(right,op)?};
                     for operand in [a,b]{
                         uses[operand]-=1;if uses[operand]==0{values[operand]=None;}
                     }

@@ -14,17 +14,20 @@ fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
     columns.iter().position(|c|c==&name.column)
         .ok_or_else(||error(format!("unknown column {}",name.column)))
 }
-fn predicate(c:&Condition,table:&str,columns:&[String])->Result<Predicate,DatabaseError>{
+fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType])->Result<Predicate,DatabaseError>{
     Ok(match c {
-        Condition::Compare(n,op,value)=>Predicate::Atom(Atom::Compare{
-            column:bind(n,table,columns)?,op:*op,value:*value}),
-        Condition::Truth(n)=>Predicate::Atom(Atom::Compare{column:bind(n,table,columns)?,op:crate::predicate::Compare::Ne,value:Some(0)}),
+        Condition::Compare(n,op,value)=>{
+            let col=bind(n,table,columns)?;
+            Predicate::Atom(types[col].comparison(col,*op,*value))
+        },
+        Condition::Truth(n)=>{let col=bind(n,table,columns)?;
+            Predicate::Atom(types[col].comparison(col,crate::predicate::Compare::Ne,Some(0)))},
         Condition::IsNull(n)=>Predicate::Atom(Atom::IsNull{column:bind(n,table,columns)?}),
-        Condition::Not(a)=>Predicate::Not(Box::new(predicate(a,table,columns)?)),
-        Condition::And(a,b)=>Predicate::And(Box::new(predicate(a,table,columns)?),
-            Box::new(predicate(b,table,columns)?)),
-        Condition::Or(a,b)=>Predicate::Or(Box::new(predicate(a,table,columns)?),
-            Box::new(predicate(b,table,columns)?)),
+        Condition::Not(a)=>Predicate::Not(Box::new(predicate(a,table,columns,types)?)),
+        Condition::And(a,b)=>Predicate::And(Box::new(predicate(a,table,columns,types)?),
+            Box::new(predicate(b,table,columns,types)?)),
+        Condition::Or(a,b)=>Predicate::Or(Box::new(predicate(a,table,columns,types)?),
+            Box::new(predicate(b,table,columns,types)?)),
     })
 }
 fn clone_block(b:&PredicateBlock)->Result<PredicateBlock,QueryError>{
@@ -36,7 +39,7 @@ fn selected(mask:Option<&TruthMask>,i:usize)->bool{
 }
 
 impl Database {
-    pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<i64>)>>,
+    pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<i128>)>>,
         condition:Option<&Condition>)->Result<ResultSet,DatabaseError>
     {
         let entry=self.catalog.get_mut(table).ok_or_else(||error("unknown table"))?;
@@ -52,7 +55,7 @@ impl Database {
             }
             if updates.is_empty(){return Err(error("empty UPDATE"));}
         }
-        let filter=condition.map(|c|predicate(c,table,&entry.names)).transpose()?;
+        let filter=condition.map(|c|predicate(c,table,&entry.names,&entry.types)).transpose()?;
         let program=filter.as_ref().map(|p|FilterProgram::compile(width,p))
             .transpose().map_err(QueryError::from)?;
         let disk_count=entry.table.disk_count();
