@@ -1327,6 +1327,25 @@ mod tests {
         }
     }
     #[test]
+    fn adaptive_integer_rank_join_retains_joint_validity(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,2),(1,3,4),(1,9,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,5,6),(1,7,8),(1,NULL,10)").unwrap();
+        let e="(a.x*b.y+a.z*b.w)+(a.x+a.z)*(b.y+b.w)";
+        let zero="(a.x*b.y+a.z*b.y)-(a.x+a.z)*b.y";
+        let sql=format!("SELECT SUM({e}),COUNT({e}),SUM({zero}),COUNT({zero}) FROM a JOIN b ON a.k=b.k");
+        match db.execute(&sql).unwrap(){
+            // zero references no b.w: three right rows, but only two y values.
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(392),Value::Count(4),Value::Integer(0),Value::Count(4)]]),
+            _=>panic!("expected rows"),
+        }
+        db.execute("INSERT INTO a VALUES (2,9223372036854775807,0)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,2,0)").unwrap();
+        assert!(db.execute("SELECT SUM((a.x*b.y+a.z*b.y)-(a.x+a.z)*b.y) FROM a JOIN b ON a.k=b.k").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

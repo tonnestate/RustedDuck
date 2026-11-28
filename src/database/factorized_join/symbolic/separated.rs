@@ -1,12 +1,15 @@
 //! Bounded structural separation without expanding local polynomials.
 //! Original SQL type and overflow certification remains in symbolic.rs.
 use super::*;
+mod rank;
 
 const MAX_NODES:usize=1024;
 // Bound mixed expansion independently of the final observation count.
 const MAX_PAIR_WORK:usize=4096;
 const MAX_TEMP_TERMS:usize=1024;
 type PairTerms=BTreeMap<[usize;2],i128>;
+type LinearForm=BTreeMap<usize,i128>;
+const MAX_MATRIX_PRODUCTS:usize=8192;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 enum Node{Column(usize,usize),Literal(i128),Binary(Arithmetic,usize,usize)}
@@ -189,6 +192,98 @@ impl Dag{
         if out.len()>MAX_TERMS{return Err(QueryError::InputFactorLimit);}
         self.separated.insert(id,out.clone());Ok(out)
     }
+    // Expand only linear combinations of existing local DAG roots.
+    // Products of two nonliteral expressions remain opaque basis nodes.
+    // This recovers coefficients hidden by earlier regrouping without
+    // expanding the underlying nonlinear polynomials.
+    fn linear_form(&self,id:usize,one:usize,memo:&mut BTreeMap<usize,LinearForm>)->Option<LinearForm>{
+        if let Some(v)=memo.get(&id){return Some(v.clone());}
+        let mut form=LinearForm::new();
+        match self.nodes[id]{
+            Node::Literal(v)=>{if v!=0{form.insert(one,v);}}
+            Node::Binary(op,a,b) if op!=Arithmetic::Multiply=>{
+                form=self.linear_form(a,one,memo)?;
+                let rhs=self.linear_form(b,one,memo)?;
+                Self::add_scaled(&mut form,&rhs,if op==Arithmetic::Subtract{-1}else{1})?;
+            }
+            Node::Binary(Arithmetic::Multiply,a,b)=>{
+                let scaled=match (self.nodes[a],self.nodes[b]){
+                    (Node::Literal(c),_)=>Some((c,b)),
+                    (_,Node::Literal(c))=>Some((c,a)),
+                    _=>None,
+                };
+                if let Some((c,root))=scaled{
+                    Self::add_scaled(&mut form,&self.linear_form(root,one,memo)?,c)?;
+                }else{form.insert(id,1);}
+            }
+            _=>{form.insert(id,1);}
+        }
+        memo.insert(id,form.clone());Some(form)
+    }
+    fn add_scaled(out:&mut LinearForm,input:&LinearForm,scale:i128)->Option<()>{
+        for (&root,&c) in input{
+            let v=out.get(&root).copied().unwrap_or(0).checked_add(c.checked_mul(scale)?)?;
+            if v==0{out.remove(&root);}else{out.insert(root,v);}
+            if out.len()>rank::MAX_DIM{return None;}
+        }
+        Some(())
+    }
+    fn weighted_root(&mut self,roots:&[usize],coeffs:impl Iterator<Item=i128>)->Result<usize,QueryError>{
+        let mut nodes=Vec::new();
+        for (&root,c) in roots.iter().zip(coeffs){
+            if c==0{continue;}
+            if c==1{nodes.push(root);}
+            else{
+                let scale=self.node(Node::Literal(c))?;
+                nodes.push(self.node(Node::Binary(Arithmetic::Multiply,root,scale))?);
+            }
+        }
+        if nodes.is_empty(){return self.node(Node::Literal(0));}
+        while nodes.len()>1{
+            let mut next=Vec::with_capacity((nodes.len()+1)/2);
+            for p in nodes.chunks(2){
+                next.push(if p.len()==2{self.node(Node::Binary(Arithmetic::Add,p[0],p[1]))?}else{p[0]});
+            }
+            nodes=next;
+        }
+        Ok(nodes[0])
+    }
+    fn rank_reduce(&mut self,terms:&PairTerms,one:usize)->Option<PairTerms>{
+        if terms.len()<2{return None;}
+        let mut memo=BTreeMap::new();let mut basis=[BTreeSet::new(),BTreeSet::new()];
+        let mut forms=Vec::new();let mut work=0usize;
+        for (pair,&c) in terms{
+            let a=self.linear_form(pair[0],one,&mut memo)?;
+            let b=self.linear_form(pair[1],one,&mut memo)?;
+            basis[0].extend(a.keys().copied());basis[1].extend(b.keys().copied());
+            if basis.iter().any(|s|s.len()>rank::MAX_DIM){return None;}
+            work=work.checked_add(a.len().checked_mul(b.len())?)?;
+            if work>MAX_MATRIX_PRODUCTS{return None;}
+            forms.push((a,b,c));
+        }
+        let [a,b]=basis.map(|s|s.into_iter().collect::<Vec<_>>());
+        if a.is_empty()||b.is_empty(){return Some(PairTerms::new());}
+        let mut matrix=vec![vec![0i128;b.len()];a.len()];
+        for (x,y,c) in forms{for (i,ci) in &x{for (j,cj) in &y{
+            let i=a.binary_search(i).ok()?;let j=b.binary_search(j).ok()?;
+            let delta=c.checked_mul(*ci)?.checked_mul(*cj)?;
+            matrix[i][j]=matrix[i][j].checked_add(delta)?;
+        }}}
+        let (u,v)=rank::factor(&matrix)?;
+        let r=v.len();
+        if r>=terms.len(){return None;}
+        // Require fewer contractions without increasing total observed
+        // roots. This is a conservative structural cost heuristic.
+        let old_roots=(0..2).map(|s|terms.keys().map(|p|p[s]).collect::<BTreeSet<_>>().len()).sum::<usize>();
+        if 2*r>old_roots{return None;}
+        let mut out=PairTerms::new();
+        for k in 0..r{
+            let left=self.weighted_root(&a,u.iter().map(|row|row[k])).ok()?;
+            let right=self.weighted_root(&b,v[k].iter().copied()).ok()?;
+            Self::put(&mut out,[left,right],1).ok()?;
+        }
+        if out.len()<terms.len(){Some(out)}else{None}
+    }
     fn program(&self,side:usize,roots:&[usize])->Result<Program,QueryError>{
         let mut needed=BTreeSet::new();let mut stack=roots.to_vec();
         while let Some(id)=stack.pop(){
@@ -215,7 +310,14 @@ pub(super) fn compile(e:&Scalar,types:&[Vec<LogicalType>],
     let mut dag=Dag::default();
     let root=dag.bind(e,types,bind)?;
     let one=dag.node(Node::Literal(1))?;
-    let separated=dag.separate(root,one)?;
+    let mut separated=dag.separate(root,one)?;
+    // Final bounded rank discovery is optional and transactional.
+    // The original program stays available if compilation/certificate
+    // arithmetic fails. Original SQL guards live outside this DAG.
+    let mut trial=dag.clone();
+    if let Some(reduced)=trial.rank_reduce(&separated,one){
+        dag=trial;separated=reduced;
+    }
     let roots=[0,1].map(|s|separated.keys().map(|p|p[s]).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
     let programs=[dag.program(0,&roots[0])?,dag.program(1,&roots[1])?];
     let terms=separated.into_iter().map(|(p,coefficient)|Term{
@@ -274,6 +376,28 @@ mod tests{
             let eval=|t:&PairTerms|t.iter().map(|(p,c)|*c*evaluate(&dag,p[0],&left,&right)*evaluate(&dag,p[1],&left,&right)).sum::<i128>();
             assert_eq!(eval(&terms),eval(&reduced));
         }}
+    }
+    #[test]
+    fn rank_reduces_distinct_local_linear_combinations(){
+        let mut dag=Dag::default();
+        let x=dag.node(Node::Column(0,0)).unwrap();
+        let z=dag.node(Node::Column(0,1)).unwrap();
+        let y=dag.node(Node::Column(1,0)).unwrap();
+        let w=dag.node(Node::Column(1,1)).unwrap();
+        let one=dag.node(Node::Literal(1)).unwrap();
+        let a=dag.node(Node::Binary(Arithmetic::Add,x,z)).unwrap();
+        let b=dag.node(Node::Binary(Arithmetic::Add,y,w)).unwrap();
+        let terms=PairTerms::from([([x,y],1),([z,w],1),([a,b],1)]);
+        let reduced=dag.rank_reduce(&terms,one).unwrap();
+        assert_eq!(reduced.len(),2);
+        // No equal root pair exists in the source representation.
+        for x in [-2,0,3]{for z in [-1,2]{for y in [-3,1]{for w in [-2,4]{
+            let (l,r)=([x,z],[y,w]);
+            let calc=|t:&PairTerms|t.iter().map(|(p,c)|*c*evaluate(&dag,p[0],&l,&r)*evaluate(&dag,p[1],&l,&r)).sum::<i128>();
+            assert_eq!(calc(&terms),calc(&reduced));
+        }}}}
+        let cancel=PairTerms::from([([x,y],1),([z,y],1),([a,y],-1)]);
+        assert!(dag.rank_reduce(&cancel,one).unwrap().is_empty());
     }
     #[test]
     fn recursive_rank_one_structure_does_not_expand_degree(){
