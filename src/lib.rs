@@ -13,6 +13,7 @@ mod text;
 #[cfg(feature = "explicit-simd")]
 mod simd;
 pub mod query;
+pub mod tensor;
 pub mod join;
 pub mod optimizer;
 pub mod database;
