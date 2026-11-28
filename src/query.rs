@@ -759,15 +759,18 @@ impl ColumnGroup {
             }
         }
 
-        // Full quadratic blocks: sum C(i,2) = C(n,3).
+        // Quadratic v_i = a + b*i + c*C(i,2): SUM = a*M0 + b*M1 + c*M2 with
+        // shared selection moments (full blocks: M2 = C(n,3)). Quadratic
+        // columns carry no NULLs, so selected rows are the valid rows.
         // Preserve checked-fold semantics using the absolute-bound guard.
-        if flags==F_SUM && selection.words.is_none(){
+        if flags==F_SUM{
             if let Some((a,b,d))=column.quadratic_parameters(){
-                let n=column.len() as i128;
+                let m=moments.get_or_insert_with(||selection.moments());
                 let prior=state.sum.unwrap_or(0);
-                let bound=(lo as i128).abs().max((hi as i128).abs())*n;
-                if prior.checked_add(bound).is_some() && prior.checked_sub(bound).is_some(){
-                    let delta=a as i128*n+b as i128*n*(n-1)/2+d as i128*n*(n-1)*(n-2)/6;
+                let bound=(lo as i128).abs().max((hi as i128).abs())*m.count as i128;
+                if m.count>0 && prior.checked_add(bound).is_some() && prior.checked_sub(bound).is_some(){
+                    let m2=*m.pair_sum.get_or_insert_with(||selection.pair_moment(m.index_sum));
+                    let delta=a as i128*m.count as i128+b as i128*m.index_sum+d as i128*m2;
                     state.sum=Some(prior.checked_add(delta).ok_or(QueryError::Overflow)?);
                     flags=0;
                 }
@@ -834,6 +837,8 @@ struct SelectionMoments {
     index_sum: i128,
     first: usize,
     last: usize,
+    /// Lazily computed M2 = sum of C(i,2) over selected rows.
+    pair_sum: Option<i128>,
 }
 
 #[derive(Clone, Copy)]
@@ -870,6 +875,7 @@ impl<'a> Selection<'a> {
                 index_sum: n * (n - 1) / 2,
                 first: 0,
                 last: self.count.saturating_sub(1),
+                pair_sum: None,
             };
         }
         const POS: [u64; 6] = [
@@ -877,7 +883,7 @@ impl<'a> Selection<'a> {
             0xf0f0_f0f0_f0f0_f0f0, 0xff00_ff00_ff00_ff00,
             0xffff_0000_ffff_0000, 0xffff_ffff_0000_0000,
         ];
-        let mut m = SelectionMoments { count: 0, index_sum: 0, first: 0, last: 0 };
+        let mut m = SelectionMoments { count: 0, index_sum: 0, first: 0, last: 0, pair_sum: None };
         for (i, &bits) in self.words.expect("masked selection").iter().enumerate() {
             if bits == 0 { continue; }
             let n = bits.count_ones() as usize;
@@ -890,6 +896,40 @@ impl<'a> Selection<'a> {
             }
         }
         m
+    }
+
+    /// Exact M2 = sum of C(i,2) over selected rows, independent of column
+    /// data. Per word, p^2 = sum_k 4^k b_k + 2 sum_{j<k} 2^(j+k) b_j b_k
+    /// over the six position bits, so 21 popcounts give sum p^2; the word
+    /// offset is folded in algebraically. Full blocks use C(n,3).
+    fn pair_moment(self, index_sum: i128) -> i128 {
+        let Some(words) = self.words else {
+            let n = self.count as i128;
+            return if n < 3 { 0 } else { n * (n - 1) * (n - 2) / 6 };
+        };
+        const POS: [u64; 6] = [
+            0xaaaa_aaaa_aaaa_aaaa, 0xcccc_cccc_cccc_cccc,
+            0xf0f0_f0f0_f0f0_f0f0, 0xff00_ff00_ff00_ff00,
+            0xffff_0000_ffff_0000, 0xffff_ffff_0000_0000,
+        ];
+        let mut squares: i128 = 0;
+        for (i, &bits) in words.iter().enumerate() {
+            if bits == 0 { continue; }
+            let n = bits.count_ones() as i128;
+            let base = (i * 64) as i128;
+            let mut sp: i128 = 0;
+            let mut sp2: i128 = 0;
+            for (k, mk) in POS.iter().enumerate() {
+                let ck = (bits & *mk).count_ones() as i128;
+                sp += ck << k;
+                sp2 += ck << (2 * k);
+                for (j, mj) in POS.iter().enumerate().take(k) {
+                    sp2 += ((bits & *mk & *mj).count_ones() as i128) << (j + k + 1);
+                }
+            }
+            squares += n * base * base + 2 * base * sp + sp2;
+        }
+        (squares - index_sum) / 2
     }
 
     pub fn rows(self) -> SelectedRows<'a> {
@@ -1063,4 +1103,60 @@ pub fn inner_join_counts(
         factors.push(factor);
     }
     Ok(evaluate_projected(factors, retained)?)
+}
+
+#[cfg(test)]
+mod moment_tests {
+    use super::*;
+
+    fn lcg(s: &mut u64) -> u64 { *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *s >> 11 }
+
+    /// M2 = sum C(i,2) from popcount formula equals brute force, any mask.
+    #[test]
+    fn pair_moment_matches_bruteforce() {
+        let mut s = 7u64;
+        for len in [1usize, 2, 3, 63, 64, 65, 200, 1000] {
+            let nw = len.div_ceil(64);
+            for density in [0u64, 1, 8, 32, 63, 64] {
+                let mut words = vec![0u64; nw];
+                for r in 0..len {
+                    if density == 64 || (lcg(&mut s) % 64) < density { words[r / 64] |= 1 << (r % 64); }
+                }
+                let sel = Selection { count: len, words: Some(&words) };
+                let m = sel.moments();
+                let brute: i128 = sel.rows().map(|i| (i * i.saturating_sub(1) / 2) as i128).sum();
+                assert_eq!(sel.pair_moment(m.index_sum), brute, "len {len} density {density}");
+            }
+            let full = Selection { count: len, words: None };
+            let brute: i128 = (0..len).map(|i| (i * i.saturating_sub(1) / 2) as i128).sum();
+            assert_eq!(full.pair_moment(full.moments().index_sum), brute);
+        }
+    }
+
+    /// Masked quadratic SUM through shared moments equals the row-by-row sum,
+    /// and one moments cache serves several columns.
+    #[test]
+    fn masked_quadratic_sum_matches_rowwise() {
+        let mut s = 11u64;
+        for (a, b, c, len) in [(5i64, -3i64, 2i64, 500usize), (-100, 40, -7, 1000), (0, 0, 1, 64), (9, 1, 3, 3)] {
+            let col = Column::quadratic(a, b, c, len).unwrap();
+            let col2 = Column::quadratic(a + 1, b, c, len).unwrap();
+            let nw = len.div_ceil(64);
+            let mut words = vec![0u64; nw];
+            for r in 0..len { if lcg(&mut s) % 3 != 0 { words[r / 64] |= 1 << (r % 64); } }
+            let sel = Selection { count: len, words: Some(&words) };
+            let mut moments = None;
+            for c_ in [&col, &col2] {
+                let mut g = ColumnGroup::new(0);
+                g.sum = Some(0);
+                let mut out = [AggregateValue::Integer(None)];
+                g.execute(c_, sel, &mut moments, &mut out).unwrap();
+                let want: i128 = sel.rows().map(|i| c_.get(i).unwrap() as i128).sum();
+                let got = match out[0] { AggregateValue::Integer(v) => v.unwrap_or(0), _ => unreachable!() };
+                assert_eq!(got, want);
+            }
+            let m = moments.expect("moments computed once and shared");
+            assert!(m.pair_sum.is_some(), "M2 path taken, not row fold");
+        }
+    }
 }
