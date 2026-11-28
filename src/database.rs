@@ -15,6 +15,7 @@ mod mutation;
 mod foreign;
 mod conflict;
 mod returning;
+mod distinct;
 mod scalar;
 mod wide_select;
 mod relational;
@@ -28,7 +29,7 @@ pub enum DatabaseError {Sql(String),Query(QueryError),Io(std::io::Error)}
 impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self::Io(e)}}
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq,Hash)]
 pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
 impl From<Option<i64>> for Value{
     fn from(v:Option<i64>)->Self{v.map_or(Self::Null,|x|Self::Integer(x as i128))}
@@ -1056,7 +1057,21 @@ impl Database{
             Statement::Select(s)=>self.select(s),
         }
     }
-    fn select(&mut self,s:Select)->Result<ResultSet,DatabaseError>{
+    fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        let distinct=s.distinct.take();
+        // Non-column projections and joins retain the existing binder
+        // and execution paths. In this bounded fallback, keep the first
+        // occurrence in the existing ORDER BY order, before slicing.
+        if let Some(on)=distinct.as_ref(){
+            let native=s.relations.len()==1&&s.groups.is_empty()&&
+                s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)));
+            if !native{
+                if !on.is_empty(){return Err(error("DISTINCT ON currently requires a single-table column projection"));}
+                let offset=s.offset;let limit=s.limit;s.offset=0;s.limit=None;
+                let result=self.select(s)?;
+                return distinct::finish_materialized(result,offset,limit,self.limits.max_result_rows);
+            }
+        }
         let mut aliases=BTreeSet::new();
         let mut schemas=Vec::new();let mut domains=Vec::new();let mut dictionaries=Vec::new();
         for r in &s.relations{
@@ -1126,6 +1141,9 @@ impl Database{
             filters[i]=Some(match filters[i].take(){
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
+        }
+        if let Some(on)=distinct.as_ref(){
+            return self.select_distinct(&s,on,&schemas[0],&domains[0],&bind,filters[0].as_ref());
         }
         if s.relations.len()>1{
             let count_only=s.groups.is_empty() && s.items.len()==1 &&
