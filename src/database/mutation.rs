@@ -83,7 +83,7 @@ impl Database {
         let disk_count=entry.table.disk_count();
         let mut kept=Vec::new();
         let mut ranges=vec![None::<(i64,i64)>;width];
-        let mut resident=Vec::new();
+        let mut resident=Vec::new();let mut dirty_resident=Vec::new();
         let mut affected=0usize;
         let mut changed=false;
         let mut scratch=Vec::new();
@@ -152,7 +152,7 @@ impl Database {
                 // Old blocks were valid. Only changed blocks and
                 // predicates observing the assigned columns need a test.
                 super::validate_check_block(&checks,&mut replacement)?;
-                resident.push(replacement);
+                dirty_resident.push(resident.len());resident.push(replacement);
             }
         }
         if changed {
@@ -164,6 +164,15 @@ impl Database {
             let rows=if deleting{entry.rows.checked_sub(affected).ok_or(QueryError::Overflow)?}
                 else{entry.rows};
             if next.logical_rows()!=rows{return Err(error("mutation row count mismatch"));}
+            if !deleting{
+                let keys:Vec<_>=entry.keys.iter().filter(|k|k.columns.iter()
+                    .any(|&i|changed_columns.contains(&entry.names[i]))).cloned().collect();
+                if !keys.is_empty(){
+                    let base=next.disk_count();
+                    let dirty=dirty_resident.into_iter().map(|i|base+i).collect();
+                    super::validate_keys(&next,&[],&entry.types,&keys,Some(&dirty))?;
+                }
+            }
             entry.table=next;entry.rows=rows;entry.dictionary=dictionary;
         }
         Ok(ResultSet::Affected(affected))
