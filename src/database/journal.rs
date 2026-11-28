@@ -68,6 +68,21 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
     result.map_err(|_|invalid("materialized INSERT exceeds journal record limit"))?;
     Ok(out.0)
 }
+fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
+    use std::fmt::Write;
+    let Statement::Create(name,columns)=stmt else{return Err(error("expected materialized CREATE"));};
+    let mut out=JournalSql(String::new());
+    let result=(||->std::fmt::Result{
+        write!(&mut out,"CREATE TABLE {name} (")?;
+        for (i,(name,ty)) in columns.iter().enumerate(){
+            if i!=0{out.write_char(',')?;}
+            write!(&mut out,"{name} {ty:?}")?;
+        }
+        out.write_char(')')
+    })();
+    result.map_err(|_|invalid("materialized CREATE exceeds journal record limit"))?;
+    Ok(out.0)
+}
 fn mutation(s:&Statement)->bool {
     matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..))
 }
@@ -248,6 +263,10 @@ impl DurableDatabase {
     pub fn execute(&mut self,sql_text:&str)->Result<ResultSet,DatabaseError> {
         self.healthy()?;
         let stmt=sql::parse(sql_text).map_err(DatabaseError::Sql)?;
+        let stmt=match stmt{
+            Statement::CreateAs(name,source)=>return self.execute_ctas(name,source),
+            other=>other,
+        };
         // Persist the selected values, not the query: recovery never
         // re-runs a SELECT with potentially different row ordering.
         let materialized;
@@ -308,6 +327,39 @@ impl DurableDatabase {
                 Ok(result)
             }
         }
+    }
+
+    fn execute_ctas(&mut self,name:String,source:sql::Select)->Result<ResultSet,DatabaseError>{
+        let (create,insert)=self.db.prepare_ctas(name,source)?;
+        let schema=materialized_create(&create)?;
+        sql::parse(&schema).map_err(DatabaseError::Sql)?;
+        let mut records=vec![schema];
+        if matches!(&insert,Statement::Insert(_,_,rows) if !rows.is_empty()){
+            let data=materialized_insert(&insert)?;
+            sql::parse(&data).map_err(DatabaseError::Sql)?;
+            records.push(data);
+        }
+        // A CTAS is one atomic WAL frame in autocommit, or two ordinary
+        // members of the enclosing transaction. No new WAL format.
+        let base=self.pending.as_ref().map_or(BATCH_MAGIC.len(),Vec::len);
+        let length=records.iter().try_fold(base,|n,s|n.checked_add(4)?.checked_add(s.len()))
+            .ok_or_else(||invalid("CTAS journal length overflow"))?;
+        self.admit(length)?;
+        let result=self.db.install_ctas(create,insert)?;
+        if let Some(batch)=&mut self.pending{
+            for record in records{
+                batch.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                batch.extend_from_slice(record.as_bytes());
+            }
+        }else{
+            let mut batch=Vec::with_capacity(length);batch.extend_from_slice(BATCH_MAGIC);
+            for record in records{
+                batch.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                batch.extend_from_slice(record.as_bytes());
+            }
+            self.append(&batch)?;
+        }
+        Ok(result)
     }
 
     fn admit(&self,len:usize)->Result<(u64,u64),DatabaseError>{
@@ -399,6 +451,32 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+    #[test]
+    fn ctas_journal_replays_schema_and_values_atomically(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE s (id BIGINT,name VARCHAR)").unwrap();
+        db.execute("INSERT INTO s VALUES (1,'O''Brien'),(2,NULL)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE t AS SELECT * FROM s").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TABLE empty AS SELECT * FROM s LIMIT 0").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TABLE gone AS SELECT * FROM s").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let bytes=fs::read(journal_path(&path)).unwrap();
+        assert!(!bytes.windows(b"SELECT".len()).any(|w|w==b"SELECT"));
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        assert!(db.column_types("gone").is_none());
+        assert_eq!(db.column_types("empty"),db.column_types("s"));
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("O'Brien".into())],vec![Value::Integer(2),Value::Null]]);
     }
     #[test]
     fn query_insert_recovery_records_values_not_select(){
