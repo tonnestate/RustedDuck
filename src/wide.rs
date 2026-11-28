@@ -36,7 +36,7 @@ pub fn combine(ty:LogicalType,high:i64,low:i64)->Option<Integer>{
 pub struct WideColumn{ty:LogicalType,high:Column,low:Column}
 impl WideColumn{
     pub fn from_values(ty:LogicalType,values:&[Option<Integer>])->Result<Self,PredicateError>{
-        if !ty.is_wide(){return Err(PredicateError::SchemaWidth);}
+        if !matches!(ty,LogicalType::HugeInt|LogicalType::UHugeInt){return Err(PredicateError::SchemaWidth);}
         let mut high=Vec::with_capacity(values.len());let mut low=Vec::with_capacity(values.len());
         for v in values{
             let pair=v.map(|v|split(ty,v).ok_or(PredicateError::ArithmeticOverflow)).transpose()?;
@@ -45,7 +45,7 @@ impl WideColumn{
         Ok(Self{ty,high:crate::representation::choose(high),low:crate::representation::choose(low)})
     }
     pub fn from_lanes(ty:LogicalType,high:Column,low:Column)->Result<Self,PredicateError>{
-        if !ty.is_wide()||high.len()!=low.len()||high.validity_words()!=low.validity_words(){
+        if !matches!(ty,LogicalType::HugeInt|LogicalType::UHugeInt)||high.len()!=low.len()||high.validity_words()!=low.validity_words(){
             return Err(PredicateError::ColumnLength);
         }
         Ok(Self{ty,high,low})
