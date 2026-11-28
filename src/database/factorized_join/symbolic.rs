@@ -3,6 +3,7 @@
 //! independently of cancellation in the normalized polynomial.
 use super::*;
 mod separated;
+pub(super) mod multiway;
 use separated::Program;
 
 const MAX_TERMS:usize=128;
