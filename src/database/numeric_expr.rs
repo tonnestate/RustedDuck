@@ -43,11 +43,11 @@ fn integer_decimal(b:Bound)->Result<Bound,DatabaseError>{
     Ok(cast(b,LogicalType::Decimal(decimal_type(width,0)?),false))
 }
 fn real(text:&str)->Result<Bound,DatabaseError>{
-    if text.contains(['e','E']){
+    if text.contains('e')||text.contains('E'){
         let k=numeric::literal_key(LogicalType::Double,text).map_err(DatabaseError::Sql)?;
         return Ok(literal(Value::Float(k),LogicalType::Double));
     }
-    let raw=text.trim_start_matches(['-','+']);
+    let raw=text.strip_prefix('-').or_else(||text.strip_prefix('+')).unwrap_or(text);
     let (a,b)=raw.split_once('.').unwrap_or((raw,""));
     let scale=u8::try_from(b.len()).map_err(|_|error("decimal literal scale"))?;
     let width=u8::try_from(a.trim_start_matches('0').len()+b.len()).map_err(|_|error("decimal literal width"))?.max(1);
