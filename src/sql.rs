@@ -2113,7 +2113,7 @@ mod decimal_sql_tests{
         assert_eq!(db.column_types("c"),Some([LogicalType::Decimal(DecimalType::new(12,4).unwrap())].as_slice()));
         assert_eq!(rows(db.execute("SELECT DISTINCT x FROM c ORDER BY x").unwrap()),vec![vec![decimal(12,4,12000)],vec![decimal(12,4,23000)],vec![Value::Null]]);
         assert_eq!(rows(db.execute("SELECT SUM(x) FROM c WHERE x IS NULL").unwrap()),vec![vec![Value::Null]]);
-        assert!(db.execute("SELECT x+1 FROM c").is_err());
+        assert_eq!(rows(db.execute("SELECT x+1 AS y FROM c WHERE x=1.2000").unwrap()),vec![vec![decimal(13,4,22000)]]);
         assert!(db.execute("SELECT x FROM c WHERE x=1.20001").is_err());
     }
     #[test]
