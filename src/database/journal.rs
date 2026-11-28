@@ -599,6 +599,36 @@ mod tests {
         assert_eq!(count(&mut db),32);
     }
     #[test]
+    fn relational_residual_codec_roundtrips_and_mutates(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT,y BIGINT,z BIGINT)").unwrap();
+        let values=(0i64..32).map(|i|{
+            let x=i*i*i;let y=x+19;format!("({x},{y},{})",x*y)
+        }).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        db.checkpoint().unwrap();drop(db);
+        // Initial store: header, row count, one flat column, two
+        // descriptors. Prove the write path actually elided payloads.
+        let mut pages=path.as_os_str().to_os_string();pages.push(".pages");
+        assert!(fs::metadata(PathBuf::from(pages)).unwrap().len()<350);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let expected=(0i64..32).map(|i|{let x=i*i*i;(x*(x+19)) as i128}).sum::<i128>();
+        match db.execute("SELECT SUM(z) FROM t").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(expected)]]),
+            _=>panic!("expected rows"),
+        }
+        // SQL columns remain independent logical values. Changing a
+        // source does not implicitly modify a previously related target.
+        db.execute("UPDATE t SET x = 777 WHERE x = 8").unwrap();
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        match db.execute("SELECT SUM(z) FROM t").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(expected)]]),
+            _=>panic!("expected rows"),
+        }
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

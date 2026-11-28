@@ -43,13 +43,13 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC && &magic!=ADAPTIVE_MAGIC{
+    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC && &magic!=ADAPTIVE_MAGIC && &magic!=RESIDUAL_MAGIC{
         return Err(invalid("not a page manifest").into());
     }
     let mut id=[0;16];d.get(&mut id)?;
     let meta=SnapshotMeta{id,sequence:d.u64()?};
     let committed=d.u64()?;
-    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC {d.u8()?}else{0};
+    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC {d.u8()?}else{0};
     if slot>1{return Err(invalid("invalid page store slot").into());}
     let mut store=File::open(page_path(path,slot))?;
     let length=validate_store(&mut store,id)?;
@@ -98,8 +98,8 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
                 return Err(invalid("invalid page extent").into());
             }
             observed+=n;extents.push((offset,end));
-            let summary=if &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC{
-                read_summary(&mut d,width,n,&magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC)?
+            let summary=if &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC{
+                read_summary(&mut d,width,n,&magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC)?
             }else{None};
             pages.push(Page{offset,length,hash_before:OFFSET,hash_after,rows:n,summary});
         }
@@ -183,7 +183,7 @@ fn append_page(file:&mut impl Write,end:&mut u64,block:&PredicateBlock,width:usi
     {
         let mut e=Encoder::new(&mut bytes);
         e.count(n)?;
-        for i in 0..width {write_column(&mut e,block.column(i).expect("bound column"),true)?;}
+        residual::write_block(&mut e,&block)?;
         digest=e.hash;
         // The digest is stored in the manifest, not in the page payload.
     }
@@ -211,7 +211,7 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     // Resolve any previously visible but uncertain manifest rename
     // before modifying a file which an older manifest could reference.
     sync_parent(path)?;
-    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC {
+    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
@@ -276,7 +276,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
 {
     atomic_write(path,|file|{
         let mut e=Encoder::new(BufWriter::new(file));
-        e.put(ADAPTIVE_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
+        e.put(RESIDUAL_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
         e.count(tables.len())?;
         for t in tables {
             e.name(t.name)?;e.count(t.entry.names.len())?;
@@ -335,7 +335,7 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut current=File::open(path)?;
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
-    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC {
+    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("compaction identity or sequence mismatch").into());

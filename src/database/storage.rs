@@ -18,6 +18,8 @@ const GENERATION_MAGIC:&[u8;8]=b"RDUCK004";
 const INDEXED_MAGIC:&[u8;8]=b"RDUCK005";
 const CORRELATED_MAGIC:&[u8;8]=b"RDUCK006";
 const ADAPTIVE_MAGIC:&[u8;8]=b"RDUCK007";
+const RESIDUAL_MAGIC:&[u8;8]=b"RDUCK008";
+mod residual;
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -157,7 +159,11 @@ fn write_column<W:Write>(e:&mut Encoder<W>,c:&Column,quadratic:bool)->io::Result
     Ok(())
 }
 fn read_column<R:Read>(d:&mut Decoder<R>,n:usize)->Result<Column,DatabaseError>{
-    Ok(match d.u8()?{
+    let tag=d.u8()?;
+    read_column_tag(d,n,tag)
+}
+fn read_column_tag<R:Read>(d:&mut Decoder<R>,n:usize,tag:u8)->Result<Column,DatabaseError>{
+    Ok(match tag{
         0=>Column::constant(None,n),
         1=>{
             let v=d.i64()?;let mask=read_valid(d,n)?;
@@ -263,7 +269,14 @@ impl DiskBlocks {
         let n=d.count(BLOCK_ROWS)?;
         if n!=page.rows{return Err(invalid("page row count changed").into());}
         let mut columns=Vec::with_capacity(self.0.ranges.len());
-        for _ in &self.0.ranges{columns.push(read_column(&mut d,n)?);}
+        let mut depths=Vec::with_capacity(self.0.ranges.len());
+        for _ in &self.0.ranges{
+            let tag=d.u8()?;
+            let (column,depth)=if matches!(tag,6|7){
+                residual::read(&mut d,n,tag,&columns,&depths)?
+            }else{(read_column_tag(&mut d,n,tag)?,0)};
+            columns.push(column);depths.push(depth);
+        }
         if d.remaining!=0 || d.hash!=page.hash_after {
             return Err(invalid("snapshot page checksum mismatch").into());
         }
@@ -388,7 +401,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }
