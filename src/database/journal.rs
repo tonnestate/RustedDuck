@@ -1311,7 +1311,7 @@ mod tests {
         let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
         db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
         db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
-        db.execute("INSERT INTO a VALUES (1,2,3),(1,-1,4),(1,9,NULL)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2,3),(1,-1,4),(1,2,NULL)").unwrap();
         db.execute("INSERT INTO b VALUES (1,1,2),(1,2,-1),(1,NULL,3)").unwrap();
         let mut x="a.x".to_owned();
         for _ in 0..4{x=format!("({x}*{x})");}
