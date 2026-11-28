@@ -2115,6 +2115,16 @@ mod decimal_sql_tests{
         assert!(db.execute("SELECT x FROM c WHERE x=1.20001").is_err());
     }
     #[test]
+    fn decimal_masked_affine_aggregate_uses_scaled_coefficients(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (i BIGINT,x DECIMAL(18,2))").unwrap();
+        let data=(0..100).map(|i|format!("({i},{}.{:02})",i/100,i%100)).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO t VALUES {data}")).unwrap();
+        assert_eq!(rows(db.execute("SELECT COUNT(x),SUM(x),MIN(x),MAX(x) FROM t WHERE i BETWEEN 10 AND 19").unwrap()),
+            vec![vec![Value::Count(10),decimal(38,2,145),decimal(18,2,10),decimal(18,2,19)]]);
+        assert_eq!(rows(db.execute("SELECT SUM(x) FROM t WHERE i>100").unwrap()),vec![vec![Value::Null]]);
+    }
+    #[test]
     fn decimal_constraints_and_wide_predicate(){
         let mut db=Database::default();
         db.execute("CREATE TABLE t (x DECIMAL(38,2) PRIMARY KEY CHECK(x>=0))").unwrap();
