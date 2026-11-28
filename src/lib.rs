@@ -1,7 +1,7 @@
 //! Exact sparse factor execution. No SQL compatibility is claimed yet.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub mod predicate;
 pub mod query;
@@ -161,22 +161,44 @@ impl<S: Semiring> Factor<S> {
             }
         }).collect();
 
-        // Index only the smaller factor on its shared coordinates.
-        let mut index: BTreeMap<Vec<Key>, Vec<(&Vec<Key>, &S)>> = BTreeMap::new();
-        for (key, weight) in &right.rows {
-            let shared_key = shared.iter().map(|&(_, j)| key[j]).collect();
-            index.entry(shared_key).or_default().push((key, weight));
-        }
         let mut out = Self { scope, rows: BTreeMap::new() };
-        for (lk, lw) in &left.rows {
-            let shared_key: Vec<Key> = shared.iter().map(|&(i, _)| lk[i]).collect();
-            if let Some(matches) = index.get(&shared_key) {
-                for &(rk, rw) in matches {
-                    let weight = lw.mul(rw)?;
-                    let key = projection.iter().map(|&(l, i)| {
-                        if l { lk[i] } else { rk[i] }
-                    }).collect();
-                    out.accumulate(key, weight)?;
+        // Same exact projection and arithmetic for both lookup layouts.
+        let mut emit = |lk: &[Key], lw: &S, rk: &[Key], rw: &S| -> Result<(), Error> {
+            let weight = lw.mul(rw)?;
+            let key = projection.iter().map(|&(l, i)| {
+                if l { lk[i] } else { rk[i] }
+            }).collect();
+            out.accumulate(key, weight)
+        };
+        // Index only the smaller factor. A single shared key needs no
+        // temporary Vec allocation on either side of the join.
+        if let [(i, j)] = shared.as_slice() {
+            let mut index: HashMap<Key, Vec<(&Vec<Key>, &S)>> = HashMap::new();
+            for (key, weight) in &right.rows {
+                index.entry(key[*j]).or_default().push((key, weight));
+            }
+            for (lk, lw) in &left.rows {
+                if let Some(matches) = index.get(&lk[*i]) {
+                    for &(rk, rw) in matches { emit(lk, lw, rk, rw)?; }
+                }
+            }
+        } else if shared.is_empty() {
+            // Cartesian product: no lookup structure is necessary.
+            for (lk, lw) in &left.rows {
+                for (rk, rw) in &right.rows { emit(lk, lw, rk, rw)?; }
+            }
+        } else {
+            let mut index: HashMap<Vec<Key>, Vec<(&Vec<Key>, &S)>> = HashMap::new();
+            for (key, weight) in &right.rows {
+                let shared_key = shared.iter().map(|&(_, j)| key[j]).collect();
+                index.entry(shared_key).or_default().push((key, weight));
+            }
+            let mut probe = Vec::with_capacity(shared.len());
+            for (lk, lw) in &left.rows {
+                probe.clear();
+                probe.extend(shared.iter().map(|&(i, _)| lk[i]));
+                if let Some(matches) = index.get(probe.as_slice()) {
+                    for &(rk, rw) in matches { emit(lk, lw, rk, rw)?; }
                 }
             }
         }

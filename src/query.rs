@@ -295,6 +295,11 @@ pub fn inner_join_counts(
             }).collect();
         let scope = relevant.iter().map(|&(var, _, _)| var).collect();
         let mut factor = Factor { scope, rows: BTreeMap::new() };
+        // Collapse consecutive equal projected keys across block boundaries.
+        // Filtering can remove rows within a run without changing its count.
+        let mut last = Vec::with_capacity(relevant.len());
+        let mut probe = Vec::with_capacity(relevant.len());
+        let mut run = 0u128;
         input.table.visit(input.predicate, |block, selection| {
             if relevant.is_empty() {
                 factor.accumulate(Vec::new(), selection.selected_count() as u128)?;
@@ -308,15 +313,24 @@ pub fn inner_join_counts(
                 for (i, &(_, _, shared)) in relevant.iter().enumerate() {
                     if shared && columns[i].get(row).is_none() { continue 'row; }
                 }
-                let mut key = Vec::with_capacity(relevant.len());
+                probe.clear();
                 for (i, &(var, _, _)) in relevant.iter().enumerate() {
                     let value = columns[i].get(row).ok_or(QueryError::NullableRetainedKey(var))?;
-                    key.push(encode_i64(value));
+                    probe.push(encode_i64(value));
                 }
-                factor.accumulate(key, 1)?;
+                if run != 0 && last == probe {
+                    run = run.checked_add(1).ok_or(QueryError::Overflow)?;
+                } else {
+                    if run != 0 {
+                        factor.accumulate(std::mem::take(&mut last), run)?;
+                    }
+                    std::mem::swap(&mut last, &mut probe);
+                    run = 1;
+                }
             }
             Ok(())
         })?;
+        if run != 0 { factor.accumulate(last, run)?; }
         factors.push(factor);
     }
     Ok(evaluate_projected(factors, retained)?)

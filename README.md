@@ -49,6 +49,10 @@ The independent `predicate` module evaluates nullable integer comparisons and IS
 
 The `query` module provides immutable nullable i64 blocks, borrowed push scans, exact filter selections, direct integer COUNT/SUM/MIN/MAX, and a restricted inner-equijoin count bridge to the adaptive factor planner. Simple operations bypass the mathematical factor engine. The bridge preserves multiplicity, drops shared NULL join keys and rejects unsupported private retained NULL keys. This is a physical execution API, not a SQL parser or persistent database. See [the execution design](docs/CONCEPT.md#ninth-implementation-native-column-blocks-and-fused-query-execution).
 
+## Retrospective physical execution improvements
+
+The existing mathematical core now uses native hash lookup for ordinary contraction, bounded exact shared-support pruning, immutable column extrema for uniform three-valued predicates, and run collapse before join-factor insertion. See [the DuckDB / pgRust / PNP-001 comparison](docs/EXECUTION_REVIEW.md). These are independent implementations, not copied upstream code.
+
 ## Scope and compatibility
 
 Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.

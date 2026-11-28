@@ -72,6 +72,54 @@ impl TruthMask {
         let words = n / 64 + (n % 64 != 0) as usize;
         let mut yes = vec![0u64; words].into_boxed_slice();
         let mut no = vec![0u64; words].into_boxed_slice();
+        // Uniform truth on the non-NULL range can be proved without
+        // reading a single value. Preserve NULL as UNKNOWN for comparisons.
+        let uniform = match atom {
+            Atom::IsNull { .. } => {
+                for i in 0..words {
+                    let live = if i + 1 == words && n % 64 != 0 {
+                        (1u64 << (n % 64)) - 1
+                    } else { u64::MAX };
+                    let valid = cells.validity_words().map_or(live, |v| v[i]);
+                    yes[i] = live & !valid;
+                    no[i] = valid;
+                }
+                return Self { row_count: n, yes, no };
+            }
+            Atom::Compare { value: None, .. } => {
+                return Self { row_count: n, yes, no };
+            }
+            Atom::Compare { op, value: Some(v), .. } => {
+                let Some((lo, hi)) = cells.range() else {
+                    return Self { row_count: n, yes, no };
+                };
+                match op {
+                    Compare::Eq if v < lo || v > hi => Some(false),
+                    Compare::Ne if v < lo || v > hi => Some(true),
+                    Compare::Eq if lo == hi => Some(lo == v),
+                    Compare::Ne if lo == hi => Some(lo != v),
+                    Compare::Lt if hi < v => Some(true),
+                    Compare::Lt if lo >= v => Some(false),
+                    Compare::Le if hi <= v => Some(true),
+                    Compare::Le if lo > v => Some(false),
+                    Compare::Gt if lo > v => Some(true),
+                    Compare::Gt if hi <= v => Some(false),
+                    Compare::Ge if lo >= v => Some(true),
+                    Compare::Ge if hi < v => Some(false),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(truth) = uniform {
+            let destination = if truth { &mut yes } else { &mut no };
+            for i in 0..words {
+                let live = if i + 1 == words && n % 64 != 0 {
+                    (1u64 << (n % 64)) - 1
+                } else { u64::MAX };
+                destination[i] = cells.validity_words().map_or(live, |v| v[i]);
+            }
+            return Self { row_count: n, yes, no };
+        }
         for i in 0..n {
             let cell = cells.get(i);
             let bit = 1u64 << (i % 64);
@@ -153,11 +201,20 @@ pub struct CacheStats {
 pub struct Column {
     values: Box<[i64]>,
     validity: Option<Box<[u64]>>,
+    range: Option<(i64, i64)>,
+}
+
+fn extend_range(range: Option<(i64, i64)>, value: i64) -> Option<(i64, i64)> {
+    Some(match range {
+        None => (value, value),
+        Some((lo, hi)) => (lo.min(value), hi.max(value)),
+    })
 }
 
 impl Column {
     pub fn from_values(values: Vec<i64>) -> Self {
-        Self { values: values.into_boxed_slice(), validity: None }
+        let range = values.iter().copied().fold(None, extend_range);
+        Self { values: values.into_boxed_slice(), validity: None, range }
     }
 
     pub fn from_nullable(cells: Vec<Option<i64>>) -> Self {
@@ -165,18 +222,22 @@ impl Column {
         let mut values = Vec::with_capacity(n);
         let mut valid = vec![0u64; n / 64 + (n % 64 != 0) as usize];
         let mut has_null = false;
+        let mut range = None;
         for (i, cell) in cells.into_iter().enumerate() {
             match cell {
-                Some(v) => { values.push(v); valid[i / 64] |= 1u64 << (i % 64); }
+                Some(v) => { values.push(v); range = extend_range(range, v); valid[i / 64] |= 1u64 << (i % 64); }
                 None => { values.push(0); has_null = true; }
             }
         }
         Self {
             values: values.into_boxed_slice(),
             validity: if has_null { Some(valid.into_boxed_slice()) } else { None },
+            range,
         }
     }
 
+    /// Exact non-NULL extrema, derived when the immutable vector is built.
+    pub fn range(&self) -> Option<(i64, i64)> { self.range }
     pub fn len(&self) -> usize { self.values.len() }
     pub fn is_empty(&self) -> bool { self.values.is_empty() }
     pub fn values(&self) -> &[i64] { &self.values }

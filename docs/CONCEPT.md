@@ -199,3 +199,7 @@ The direct path is deliberately not a universal algebra interpreter:
 - Sources are in memory. There is no global memory limit, spill, parallel scheduler, MVCC, persistence or compiled IR. Push callbacks may have consumed prior blocks before an error; this is not a transactional output interface. The direct scan and aggregation path avoids factor-table conversion entirely. The join path still uses BTreeMap factor materialization per source, which can be costly; future typed physical planning must choose direct joins when more appropriate.
 
 The transfer follows PNP-001 17584 (finite factor representation) and T38 (retain only observable dimensions), using their efficient applicable consequences rather than graph gadget construction. No new dependencies, CI or cloud resources. Performance remains unmeasured.
+
+## Tenth implementation: retrospective DuckDB / pgRust execution review
+
+See [the architecture review](EXECUTION_REVIEW.md) for all previous core components, exact support pruning, native hash lookup, zone-based predicate resolution and run collapse. No external source code or dependencies are imported. These physical improvements complement the existing mathematical planner; no measured runtime advantage is claimed.
