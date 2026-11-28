@@ -1,4 +1,4 @@
-//! In-memory native SQL session. One catalog, one execution engine.
+//! Native SQL session with explicit columnar snapshot checkpoints. One catalog, one execution engine.
 //! Deliberately limited SQL subset; unsupported syntax is rejected.
 use crate::optimizer::{ColumnRef,PreparedCountPlan,RelationSpec};
 use crate::predicate::{Atom,CacheLimit,Column,Predicate,PredicateBlock};
@@ -6,8 +6,11 @@ use crate::query::{Aggregate,AggregateValue,QueryError,Table,BLOCK_ROWS};
 use crate::sql::{self,Agg,Condition,Item,Name,Select,Statement};
 use std::collections::{BTreeMap,BTreeSet};
 
+mod storage;
+
 #[derive(Debug)]
-pub enum DatabaseError {Sql(String),Query(QueryError)}
+pub enum DatabaseError {Sql(String),Query(QueryError),Io(std::io::Error)}
+impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self::Io(e)}}
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq)]

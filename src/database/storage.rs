@@ -1,0 +1,298 @@
+//! Versioned native columnar snapshots for the embedded SQL catalog.
+//! No WAL, multiwriter coordination, or DuckDB file-format compatibility.
+use super::{cache_limit,Database,DatabaseError,Entry,Limits};
+use crate::predicate::{Column,PredicateBlock};
+use crate::query::{QueryError,Table,BLOCK_ROWS};
+use std::collections::{BTreeMap,BTreeSet};
+use std::fs::{self,File,OpenOptions};
+use std::io::{self,BufReader,BufWriter,Read,Write};
+use std::path::{Path,PathBuf};
+use std::sync::atomic::{AtomicU64,Ordering};
+
+const MAGIC:&[u8;8]=b"RDUCK001";
+const MAX_BYTES:u64=256*1024*1024;
+const MAX_CELLS:usize=16*1024*1024;
+const MAX_NAME:usize=1_048_576;
+const OFFSET:u64=0xcbf29ce484222325;
+const PRIME:u64=0x100000001b3;
+static TEMP_ID:AtomicU64=AtomicU64::new(0);
+
+fn invalid(message:&str)->io::Error {io::Error::new(io::ErrorKind::InvalidData,message)}
+fn hash(mut h:u64,bytes:&[u8])->u64 {
+    for &b in bytes {h=(h^u64::from(b)).wrapping_mul(PRIME);}
+    h
+}
+struct Encoder<W>{inner:W,hash:u64,bytes:u64}
+impl<W:Write> Encoder<W>{
+    fn new(inner:W)->Self{Self{inner,hash:OFFSET,bytes:0}}
+    fn put(&mut self,bytes:&[u8])->io::Result<()>{
+        let n=self.bytes.checked_add(bytes.len() as u64).ok_or_else(||invalid("size overflow"))?;
+        if n>MAX_BYTES-8{return Err(invalid("snapshot byte limit"));}
+        self.inner.write_all(bytes)?;self.hash=hash(self.hash,bytes);self.bytes=n;Ok(())
+    }
+    fn u8(&mut self,v:u8)->io::Result<()>{self.put(&[v])}
+    fn u16(&mut self,v:u16)->io::Result<()>{self.put(&v.to_le_bytes())}
+    fn u64(&mut self,v:u64)->io::Result<()>{self.put(&v.to_le_bytes())}
+    fn i64(&mut self,v:i64)->io::Result<()>{self.put(&v.to_le_bytes())}
+    fn count(&mut self,n:usize)->io::Result<()>{self.u64(u64::try_from(n).map_err(|_|invalid("count overflow"))?)}
+    fn name(&mut self,s:&str)->io::Result<()>{
+        if !identifier(s){return Err(invalid("invalid catalog identifier"));}
+        self.count(s.len())?;self.put(s.as_bytes())
+    }
+    fn finish(mut self)->io::Result<()>{self.inner.write_all(&self.hash.to_le_bytes())?;self.inner.flush()}
+}
+struct Decoder<R>{inner:R,hash:u64,remaining:u64}
+impl<R:Read> Decoder<R>{
+    fn new(inner:R,size:u64)->io::Result<Self>{
+        if size<16||size>MAX_BYTES{return Err(invalid("snapshot size"));}
+        Ok(Self{inner,hash:OFFSET,remaining:size-8})
+    }
+    fn get(&mut self,bytes:&mut [u8])->io::Result<()>{
+        self.remaining=self.remaining.checked_sub(bytes.len() as u64).ok_or_else(||invalid("truncated snapshot"))?;
+        self.inner.read_exact(bytes)?;self.hash=hash(self.hash,bytes);Ok(())
+    }
+    fn u8(&mut self)->io::Result<u8>{let mut a=[0;1];self.get(&mut a)?;Ok(a[0])}
+    fn u16(&mut self)->io::Result<u16>{let mut a=[0;2];self.get(&mut a)?;Ok(u16::from_le_bytes(a))}
+    fn u64(&mut self)->io::Result<u64>{let mut a=[0;8];self.get(&mut a)?;Ok(u64::from_le_bytes(a))}
+    fn i64(&mut self)->io::Result<i64>{let mut a=[0;8];self.get(&mut a)?;Ok(i64::from_le_bytes(a))}
+    fn count(&mut self,max:usize)->io::Result<usize>{
+        let n=usize::try_from(self.u64()?).map_err(|_|invalid("count overflow"))?;
+        if n>max{return Err(invalid("snapshot count limit"));}Ok(n)
+    }
+    fn name(&mut self)->io::Result<String>{
+        let n=self.count(MAX_NAME)?;
+        if n as u64>self.remaining{return Err(invalid("truncated name"));}
+        let mut b=vec![0;n];self.get(&mut b)?;
+        let s=String::from_utf8(b).map_err(|_|invalid("invalid identifier UTF-8"))?;
+        if !identifier(&s){return Err(invalid("invalid catalog identifier"));}Ok(s)
+    }
+    fn finish(mut self)->io::Result<()>{
+        if self.remaining!=0{return Err(invalid("unexpected snapshot payload"));}
+        let mut digest=[0;8];self.inner.read_exact(&mut digest)?;
+        if u64::from_le_bytes(digest)!=self.hash{return Err(invalid("snapshot checksum mismatch"));}
+        let mut extra=[0;1];
+        if self.inner.read(&mut extra)?!=0{return Err(invalid("trailing snapshot bytes"));}
+        Ok(())
+    }
+}
+fn identifier(s:&str)->bool{
+    let b=s.as_bytes();
+    !b.is_empty()&&b.len()<=MAX_NAME&&(b[0].is_ascii_lowercase()||b[0]==b'_')
+        &&b.iter().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||*c==b'_')
+}
+fn valid(words:Option<&[u64]>,i:usize)->bool{
+    words.map_or(true,|w|w[i/64]&(1u64<<(i%64))!=0)
+}
+fn write_valid<W:Write>(e:&mut Encoder<W>,c:&Column)->io::Result<()>{
+    if let Some(words)=c.validity_words(){
+        e.u8(1)?;
+        for &w in words{e.u64(w)?;}
+    }else{e.u8(0)?;}
+    Ok(())
+}
+fn read_valid<R:Read>(d:&mut Decoder<R>,n:usize)->io::Result<Option<Vec<u64>>>{
+    match d.u8()?{
+        0=>Ok(None),
+        1=>{
+            let count=n/64+usize::from(n%64!=0);
+            let mut words=Vec::with_capacity(count);
+            for _ in 0..count{words.push(d.u64()?);}
+            if n%64!=0&&words.last().is_some_and(|&w|w>>(n%64)!=0){
+                return Err(invalid("nonzero validity padding"));
+            }
+            Ok(Some(words))
+        }
+        _=>Err(invalid("invalid validity flag")),
+    }
+}
+
+/// Each block is independently encoded: null, constant, affine,
+/// compact dictionary, or raw signed i64. NULL payloads are normalized.
+fn write_column<W:Write>(e:&mut Encoder<W>,c:&Column)->io::Result<()>{
+    let Some((lo,hi))=c.range() else{return e.u8(0);};
+    if lo==hi{e.u8(1)?;e.i64(lo)?;return write_valid(e,c);}
+    if let Some((base,step))=c.affine_parameters(){
+        e.u8(2)?;e.i64(base)?;return e.i64(step);
+    }
+    if let Some((dict,codes))=c.dictionary_parts(){
+        // A selected vector can reference a large parent dictionary.
+        // Persist only referenced valid entries, never the whole parent.
+        let mut remap=BTreeMap::<u16,u16>::new();
+        let mut values=Vec::new();
+        let mut packed=Vec::with_capacity(c.len());
+        for (i,&code) in codes.iter().enumerate(){
+            if !valid(c.validity_words(),i){packed.push(0);continue;}
+            let next=u16::try_from(values.len()).map_err(|_|invalid("dictionary size"))?;
+            let id=*remap.entry(code).or_insert_with(||{values.push(dict[usize::from(code)]);next});
+            packed.push(id);
+        }
+        e.u8(3)?;e.count(values.len())?;write_valid(e,c)?;
+        for value in values{e.i64(value)?;}
+        for code in packed{e.u16(code)?;}
+        return Ok(());
+    }
+    e.u8(4)?;write_valid(e,c)?;
+    if let Some(values)=c.flat_values(){
+        for (i,&v) in values.iter().enumerate(){e.i64(if valid(c.validity_words(),i){v}else{0})?;}
+    }else{
+        for i in 0..c.len(){e.i64(c.get(i).unwrap_or(0))?;}
+    }
+    Ok(())
+}
+fn read_column<R:Read>(d:&mut Decoder<R>,n:usize)->Result<Column,DatabaseError>{
+    Ok(match d.u8()?{
+        0=>Column::constant(None,n),
+        1=>{
+            let v=d.i64()?;let mask=read_valid(d,n)?;
+            if mask.is_none(){Column::constant(Some(v),n)}
+            else{Column::from_nullable((0..n).map(|i|valid(mask.as_deref(),i).then_some(v)).collect())}
+        }
+        2=>{
+            let a=d.i64()?;let b=d.i64()?;
+            Column::affine(a,b,n).map_err(QueryError::from)?
+        }
+        3=>{
+            let count=d.count(n)?;
+            if count==0{return Err(invalid("empty dictionary").into());}
+            let mask=read_valid(d,n)?;
+            let mut values=Vec::with_capacity(count);
+            for _ in 0..count{values.push(d.i64()?);}
+            let mut codes=Vec::with_capacity(n);
+            for i in 0..n{
+                let code=d.u16()?;
+                if valid(mask.as_deref(),i){
+                    if usize::from(code)>=count{return Err(invalid("dictionary code out of range").into());}
+                    codes.push(Some(code));
+                }else{codes.push(None);}
+            }
+            Column::dictionary(values,codes).map_err(QueryError::from)?
+        }
+        4=>{
+            let mask=read_valid(d,n)?;
+            if mask.is_none(){
+                let mut values=Vec::with_capacity(n);for _ in 0..n{values.push(d.i64()?);}
+                Column::from_values(values)
+            }else{
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{let v=d.i64()?;values.push(valid(mask.as_deref(),i).then_some(v));}
+                Column::from_nullable(values)
+            }
+        }
+        _=>return Err(invalid("unknown column encoding").into()),
+    })
+}
+fn charge_cells(remaining:&mut usize,rows:usize,width:usize)->io::Result<()>{
+    let n=rows.checked_mul(width).ok_or_else(||invalid("cell count overflow"))?;
+    *remaining=remaining.checked_sub(n).ok_or_else(||invalid("snapshot logical cell limit"))?;
+    Ok(())
+}
+fn encode<W:Write>(db:&Database,output:W)->io::Result<()>{
+    let mut e=Encoder::new(output);e.put(MAGIC)?;e.count(db.catalog.len())?;
+    let mut remaining=MAX_CELLS;
+    for (name,entry) in &db.catalog{
+        charge_cells(&mut remaining,entry.rows,entry.names.len())?;
+        e.name(name)?;e.count(entry.names.len())?;
+        for c in &entry.names{e.name(c)?;}
+        e.count(entry.rows)?;e.count(entry.table.blocks.len())?;
+        let mut observed=0usize;
+        for block in &entry.table.blocks{
+            let n=block.row_count();
+            if n==0||n>BLOCK_ROWS||block.column_count()!=entry.names.len(){
+                return Err(invalid("invalid block shape"));
+            }
+            observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
+            e.count(n)?;
+            for i in 0..block.column_count(){write_column(&mut e,block.column(i).expect("bound column"))?;}
+        }
+        if observed!=entry.rows{return Err(invalid("catalog row count mismatch"));}
+    }
+    e.finish()
+}
+fn decode<R:Read>(reader:R,size:u64,limits:Limits)->Result<Database,DatabaseError>{
+    let mut d=Decoder::new(reader,size)?;
+    let mut magic=[0;8];d.get(&mut magic)?;
+    if &magic!=MAGIC{return Err(invalid("unsupported snapshot format or version").into());}
+    let tables=d.count(limits.max_tables)?;
+    let mut catalog=BTreeMap::new();let mut remaining=MAX_CELLS;
+    for _ in 0..tables{
+        let name=d.name()?;
+        if catalog.contains_key(&name){return Err(invalid("duplicate table").into());}
+        let width=d.count(256)?;
+        if width==0{return Err(invalid("empty schema").into());}
+        let mut names=Vec::with_capacity(width);
+        let mut unique=BTreeSet::new();
+        for _ in 0..width{
+            let c=d.name()?;
+            if !unique.insert(c.clone()){return Err(invalid("duplicate column").into());}
+            names.push(c);
+        }
+        let rows=d.count(limits.max_table_rows)?;
+        charge_cells(&mut remaining,rows,width)?;
+        let blocks=d.count(rows)?;
+        // Do not reserve a claimed block count before validating records.
+        let mut loaded=Vec::new();
+        let mut observed=0usize;
+        for _ in 0..blocks{
+            let n=d.count(BLOCK_ROWS.min(rows-observed))?;
+            if n==0{return Err(invalid("empty block").into());}
+            observed+=n;
+            let mut columns=Vec::with_capacity(width);
+            for _ in 0..width{columns.push(read_column(&mut d,n)?);}
+            loaded.push(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
+        let table=Table::new(width,loaded)?;
+        catalog.insert(name,Entry{names,table,rows});
+    }
+    d.finish()?;
+    Ok(Database{catalog,limits})
+}
+
+struct Temporary{path:PathBuf,armed:bool}
+impl Drop for Temporary{
+    fn drop(&mut self){if self.armed{let _=fs::remove_file(&self.path);}}
+}
+
+impl Database{
+    /// Load a complete committed snapshot. On malformed data return an
+    /// error; no partially loaded database becomes visible.
+    pub fn open(path:impl AsRef<Path>,limits:Limits)->Result<Self,DatabaseError>{
+        let file=File::open(path)?;
+        let metadata=file.metadata()?;
+        if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
+        decode(BufReader::new(file),metadata.len(),limits)
+    }
+
+    /// Explicit checkpoint. Write a new sibling file, flush and sync
+    /// it before replacing the target. On Unix also sync the directory.
+    /// Caller must ensure exclusive ownership of the database path.
+    pub fn checkpoint(&self,path:impl AsRef<Path>)->Result<(),DatabaseError>{
+        let path=path.as_ref();
+        let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+        let name=path.file_name().ok_or_else(||invalid("invalid snapshot path"))?;
+        let mut opened=None;
+        for _ in 0..32{
+            let mut tmp=std::ffi::OsString::from(".");
+            tmp.push(name);
+            tmp.push(format!(".tmp-{}-{}",std::process::id(),TEMP_ID.fetch_add(1,Ordering::Relaxed)));
+            let temp=parent.join(tmp);
+            match OpenOptions::new().write(true).create_new(true).open(&temp){
+                Ok(file)=>{opened=Some((temp,file));break;}
+                Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        let (temp,file)=opened.ok_or_else(||invalid("could not reserve checkpoint file"))?;
+        let mut guard=Temporary{path:temp,armed:true};
+        encode(self,BufWriter::new(&file))?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&guard.path,path)?;
+        guard.armed=false;
+        // A failure here occurs AFTER publication. Report it rather
+        // than claiming durability; the new file may already be visible.
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+}

@@ -10,7 +10,7 @@ What began as research into the structure and complexity of computation is becom
 
 [PNP-001 research](https://github.com/tonnestate/FruitStack-Eval/tree/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export) · [Architecture](docs/CONCEPT.md) · [Compatibility contract](docs/COMPATIBILITY.md)
 
-> **Development status:** experimental execution kernel, pre-alpha. The current implementation has not yet been build-validated or benchmarked. A restricted in-memory SQL front end and shell are implemented in source. Full SQL compatibility, persistence, transactions and native JIT remain development targets.
+> **Development status:** experimental execution kernel, pre-alpha. The current implementation has not yet been build-validated or benchmarked. A restricted in-memory SQL front end and shell are implemented in source. Versioned native columnar snapshot persistence is implemented in source. Full SQL compatibility, transactional recovery and native JIT remain development targets.
 
 ## From fundamental research to real-world computation
 
@@ -171,7 +171,7 @@ The repository contains an initial implementation, not just a proposal.
 | Physical contraction | Hash-indexed ordinary joins, bounded exact shared-support pruning, run collapse |
 | Native vectors | Flat, constant, checked all-valid affine and validated u16 dictionary encodings |
 | Filter execution | Exact three-valued predicates, immutable-block cache, zone metadata, shared-expression DAG, three-valued absorption/double-negation, dead-node elimination and wordwise evaluation |
-| SQL entry point | In-memory catalog, BIGINT CREATE/INSERT/DROP, SELECT with three-valued Boolean filters, single-table aggregates/GROUP BY and multi-table inner-equality COUNT(*) |
+| SQL entry point | Embedded catalog, BIGINT CREATE/INSERT/DROP, SELECT with three-valued Boolean filters, single-table aggregates/GROUP BY and multi-table inner-equality COUNT(*) |
 | Query execution | Borrowed block push scans, prepared scan/aggregate plans, checked integer COUNT/SUM/MIN/MAX |
 | Expression execution | Bound shared arithmetic DAG, strict checked i64 operations, constant/affine/dictionary preservation, selected-row evaluation |
 | Compressed computation | Dictionary comparisons, affine filter boundaries, shared selection moments, affine aggregates and representation-preserving selections |
@@ -209,7 +209,7 @@ See [CONCEPT.md](docs/CONCEPT.md) for the detailed implementation history, deriv
 
 - **Adaptive algebraic vectors:** representation-preserving computation, dictionary, bit-packed, periodic and polynomial encodings where justified; hardware-aware batch sizing and explicit cost-based materialization.
 - **A native query compiler:** typed semantic and physical IR, precompiled specialized kernels, adaptive native compilation and parallel execution. Cranelift is a candidate, not an integrated dependency.
-- **A unified storage engine:** compact columnar storage for analytics, efficient transactional access, bounded memory, spill, indexing, recovery and concurrency.
+- **A unified storage engine:** extend native compressed snapshots into page-based incremental storage, bounded memory, spill, indexing, recovery and concurrency.
 - **DuckDB compatibility:** embedded API, CLI, SQL semantics, language bindings and analytical file interoperability.
 - **MariaDB compatibility:** client/server protocol, SQL dialect, sessions, prepared statements, transactions and existing client ecosystems.
 
@@ -244,4 +244,12 @@ INSERT INTO keys VALUES (1), (3);
 SELECT COUNT(*) FROM orders AS o JOIN keys AS k ON o.id = k.id;
 ```
 
-These are intended usage examples, not observed execution output. SQL support is restricted to nullable BIGINT, unquoted ASCII identifiers, explicit AS table aliases, literal comparisons, IS [NOT] NULL, AND/OR/NOT with parentheses, projections, COUNT/SUM/MIN/MAX, single-table GROUP BY and qualified inner equality JOIN ... ON with scalar COUNT(*). Multi-table WHERE supports local Boolean subtrees combined by AND. Unsupported syntax fails explicitly. No persistence, transactions, protocol, general SQL conformance or SQL compatibility claim.
+These are intended usage examples, not observed execution output. SQL support is restricted to nullable BIGINT, unquoted ASCII identifiers, explicit AS table aliases, literal comparisons, IS [NOT] NULL, AND/OR/NOT with parentheses, projections, COUNT/SUM/MIN/MAX, single-table GROUP BY and qualified inner equality JOIN ... ON with scalar COUNT(*). Multi-table WHERE supports local Boolean subtrees combined by AND. Unsupported syntax fails explicitly. No transactions, WAL, protocol, general SQL conformance or SQL compatibility claim.
+
+## Native persistent snapshots
+
+```sh
+cargo run --release -- example.rduck
+```
+
+The optional file path loads an existing native snapshot or starts an empty database if the file does not exist. Use `.checkpoint` to explicitly save; successful mutations are also checkpointed on clean shell exit. An interrupted process can lose changes since the last checkpoint. The embedded Rust API exposes `Database::open(path, limits)` and `Database::checkpoint(path)`. The versioned native format stores the catalog and independently encoded nullable BIGINT blocks (all-NULL, constant, affine, dictionary, flat). It is not a DuckDB or MariaDB file format. Loading validates the full snapshot and checksum before returning a database. Exclusive ownership of a file is the caller's responsibility; no WAL, automatic crash recovery, concurrent writers, incremental page updates or lazy disk scans yet. Source-level implementation; not build-validated.
