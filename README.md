@@ -1,6 +1,6 @@
 # RustedDuck
 
-A ground-up analytical database in Rust, targeting DuckDB compatibility at its public interfaces. Internal execution is not required to reproduce DuckDB's architecture. Performance and resource efficiency are objectives, not measured claims.
+A ground-up database in Rust, targeting both DuckDB and MariaDB compatibility at their public interfaces. One native execution and storage architecture serves both embedded analytical workloads and client/server transactional workloads. Internal execution is not required to reproduce either database's architecture. Performance and resource efficiency are objectives, not measured claims.
 
 ## Mathematical foundation
 
@@ -21,6 +21,6 @@ The initial kernel uses sparse factor tables, checked natural-number multiplicit
 
 ## Scope and compatibility
 
-Target: DuckDB SQL semantics, public APIs and data interoperability, with file format compatibility a distinct future obligation. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.
+Both DuckDB and MariaDB compatibility are first-class development targets. See [the compatibility contract](docs/COMPATIBILITY.md) for scope, semantic boundaries and component reuse. DuckDB and MariaDB physical file formats are distinct compatibility obligations, not a requirement to use either format internally. No compatibility or speedup is claimed at this stage. SQL NULL, three-valued predicates, typed arithmetic and overflow behavior, outer joins, floating-point ordering, transaction semantics and persistent storage require explicit implementation. Semiring laws alone do not authorize arbitrary SQL rewrites.
 
 Rust first, no external dependencies for the initial core, no CI or cloud resources. No benchmark or test runs are part of this initial change.
