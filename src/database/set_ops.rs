@@ -133,6 +133,11 @@ impl Database{
     // simple scans. Complex admitted operands retain existing SELECT
     // execution and its bounds.
     fn set_operand(&mut self,s:Select,types:&[LogicalType])->Result<(Vec<String>,Runs),DatabaseError>{
+        if !s.set_ops.is_empty()&&s.order.is_empty()&&s.limit.is_none()&&s.offset==0{
+            // A nested INTERSECT term is still a bag, not a client
+            // result. Preserve multiplicities across precedence levels.
+            return self.set_runs(s,types);
+        }
         let native=s.set_ops.is_empty()&&s.relations.len()==1&&s.groups.is_empty()&&s.distinct.is_none()
             &&s.order.is_empty()&&s.limit.is_none()&&s.offset==0
             &&s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)));
@@ -182,16 +187,20 @@ impl Database{
         })?;
         Ok((columns,runs))
     }
-    pub(super) fn select_set(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
-        let types=self.ctas_types(&s)?;
+    fn set_runs(&mut self,mut s:Select,types:&[LogicalType])->Result<(Vec<String>,Runs),DatabaseError>{
         let ops=std::mem::take(&mut s.set_ops);
-        let order=std::mem::take(&mut s.order);let limit=s.limit.take();let offset=std::mem::take(&mut s.offset);
-        let (headings,mut result)=self.set_operand(s,&types)?;
-        let keys=bind_order(&order,&headings,|_|Err(error("set ORDER BY requires an output column")))?;
+        let (headings,mut result)=self.set_operand(s,types)?;
         for (op,rhs) in ops{
-            let (_,right)=self.set_operand(rhs,&types)?;
+            let (_,right)=self.set_operand(rhs,types)?;
             result=apply(op,result,right)?;
         }
+        Ok((headings,result))
+    }
+    pub(super) fn select_set(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        let types=self.ctas_types(&s)?;
+        let order=std::mem::take(&mut s.order);let limit=s.limit.take();let offset=std::mem::take(&mut s.offset);
+        let (headings,result)=self.set_runs(s,&types)?;
+        let keys=bind_order(&order,&headings,|_|Err(error("set ORDER BY requires an output column")))?;
         finish(result,headings,&keys,offset,limit,self.limits.max_result_rows)
     }
 }
