@@ -831,7 +831,7 @@ mod alter_table_tests{
         db.execute("INSERT INTO t VALUES (7)").unwrap();
         for q in ["ALTER TABLE t DROP COLUMN x","ALTER TABLE t DROP COLUMN missing",
             "ALTER TABLE t ADD x BIGINT","ALTER TABLE t ADD y BIGINT DEFAULT 5",
-            "ALTER TABLE t RENAME COLUMN missing TO y","ALTER TABLE t ALTER x TYPE VARCHAR"]{
+            "ALTER TABLE t RENAME COLUMN missing TO y","ALTER TABLE t ALTER x TYPE VARCHAR USING x"]{
             assert!(db.execute(q).is_err(),"{q}");
         }
         db.execute("BEGIN").unwrap();
