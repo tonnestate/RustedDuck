@@ -43,13 +43,13 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC && &magic!=ADAPTIVE_MAGIC && &magic!=RESIDUAL_MAGIC && &magic!=TYPED_MAGIC && &magic!=DEFAULT_MANIFEST && &magic!=CONSTRAINT_MANIFEST{
+    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC && &magic!=ADAPTIVE_MAGIC && &magic!=RESIDUAL_MAGIC && &magic!=TYPED_MAGIC && &magic!=DEFAULT_MANIFEST && &magic!=CONSTRAINT_MANIFEST && &magic!=CHECK_MANIFEST{
         return Err(invalid("not a page manifest").into());
     }
     let mut id=[0;16];d.get(&mut id)?;
     let meta=SnapshotMeta{id,sequence:d.u64()?};
     let committed=d.u64()?;
-    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST {d.u8()?}else{0};
+    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST {d.u8()?}else{0};
     if slot>1{return Err(invalid("invalid page store slot").into());}
     let mut store=File::open(page_path(path,slot))?;
     let length=validate_store(&mut store,id)?;
@@ -73,11 +73,14 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
             if !unique.insert(c.clone()){return Err(invalid("duplicate column").into());}
             names.push(c);
         }
-        let types=read_types(&mut d,width,&magic==TYPED_MAGIC||&magic==DEFAULT_MANIFEST||&magic==CONSTRAINT_MANIFEST)?;
+        let types=read_types(&mut d,width,&magic==TYPED_MAGIC||&magic==DEFAULT_MANIFEST||&magic==CONSTRAINT_MANIFEST||&magic==CHECK_MANIFEST)?;
         let dictionary=read_dictionary(&mut d,&types)?;
-        let has_constraints=&magic==CONSTRAINT_MANIFEST;
+        let has_checks=&magic==CHECK_MANIFEST;
+        let has_constraints=has_checks||&magic==CONSTRAINT_MANIFEST;
         let defaults=read_defaults(&mut d,&types,&dictionary,&magic==DEFAULT_MANIFEST||has_constraints)?;
         let not_null=read_not_null(&mut d,types.len(),has_constraints)?;
+        let checks=read_checks(&mut d,has_checks)?;
+        let programs=super::super::compile_checks(&checks,&names,&types,&dictionary,None)?;
         let lane_types=crate::wide::lane_types(&types);let width=lane_types.len();
         if width>256{return Err(invalid("physical schema width limit").into());}
         let rows=d.count(limits.max_table_rows)?;
@@ -106,8 +109,8 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
                 return Err(invalid("invalid page extent").into());
             }
             observed+=n;extents.push((offset,end));
-            let summary=if &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST{
-                read_summary(&mut d,width,n,&magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST)?
+            let summary=if &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST{
+                read_summary(&mut d,width,n,&magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST)?
             }else{None};
             pages.push(Page{offset,length,hash_before:OFFSET,hash_after,rows:n,summary});
         }
@@ -117,8 +120,19 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
         })));
         // Validate constrained pages against their actual decoded
         // masks, including pages without a summary, before admission.
-        super::super::validate_not_null_table(&table,&types,&not_null,false)?;
-        catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults,not_null});
+        // One decoded pass for both kinds of constraint. Do not
+        // trust a summary from a not-yet-admitted disk payload.
+        let required=super::super::required_lanes(&types,&not_null);
+        if !required.is_empty()||!programs.is_empty(){
+            for id in 0..table.block_count(){
+                let mut block=table.block_at(id)?;
+                if required.iter().any(|&i|!block.column(i).is_some_and(super::super::all_valid)){
+                    return Err(invalid("manifest NOT NULL violation").into());
+                }
+                super::super::validate_check_block(&programs,&mut block)?;
+            }
+        }
+        catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults,not_null,checks});
     }
     d.finish()?;
     extents.sort_unstable();
@@ -222,13 +236,13 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     // Resolve any previously visible but uncertain manifest rename
     // before modifying a file which an older manifest could reference.
     sync_parent(path)?;
-    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST {
+    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
         }
         (end,slot)
-    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED {
+    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED || &magic==CHECK_JOURNALED {
         let pages_path=page_path(path,0);
         // No V2 manifest references the page store. A matching existing
         // file may be an abandoned first migration; a foreign one is
@@ -287,9 +301,10 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
 {
     atomic_write(path,|file|{
         let mut e=Encoder::new(BufWriter::new(file));
-        let constraints=tables.iter().any(|t|t.entry.not_null.iter().any(|&v|v));
+        let checks=tables.iter().any(|t|!t.entry.checks.is_empty());
+        let constraints=checks||tables.iter().any(|t|t.entry.not_null.iter().any(|&v|v));
         let defaults=constraints||tables.iter().any(|t|t.entry.defaults.iter().any(Option::is_some));
-        e.put(if constraints{CONSTRAINT_MANIFEST}else if defaults{DEFAULT_MANIFEST}else{TYPED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
+        e.put(if checks{CHECK_MANIFEST}else if constraints{CONSTRAINT_MANIFEST}else if defaults{DEFAULT_MANIFEST}else{TYPED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
         e.count(tables.len())?;
         for t in tables {
             e.name(t.name)?;e.count(t.entry.names.len())?;
@@ -298,6 +313,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
             write_dictionary(&mut e,t.entry)?;
             if defaults{write_defaults(&mut e,t.entry)?;}
             if constraints{write_not_null(&mut e,t.entry)?;}
+            if checks{write_checks(&mut e,t.entry)?;}
             e.count(t.entry.rows)?;
             for i in 0..t.entry.table.column_count() {
                 if let Some((lo,hi))=t.entry.table.column_range(i){
@@ -352,13 +368,13 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut current=File::open(path)?;
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
-    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST {
+    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("compaction identity or sequence mismatch").into());
         }
         (Some(slot),end)
-    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED{
+    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED || &magic==CHECK_JOURNALED{
         (None,HEADER)
     }else{return Err(invalid("unsupported durable compaction base").into());};
     let target=active.map_or(0,|slot|1-slot);
