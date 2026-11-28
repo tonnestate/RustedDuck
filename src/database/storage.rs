@@ -28,6 +28,9 @@ const DEFAULT_JOURNALED:&[u8;8]=b"RDUCK014";
 const CONSTRAINT_MANIFEST:&[u8;8]=b"RDUCK015";
 const CONSTRAINT_SNAPSHOT:&[u8;8]=b"RDUCK016";
 const CONSTRAINT_JOURNALED:&[u8;8]=b"RDUCK017";
+const CHECK_MANIFEST:&[u8;8]=b"RDUCK018";
+const CHECK_SNAPSHOT:&[u8;8]=b"RDUCK019";
+const CHECK_JOURNALED:&[u8;8]=b"RDUCK020";
 mod residual;
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
@@ -376,14 +379,36 @@ fn read_not_null<R:Read>(d:&mut Decoder<R>,width:usize,enabled:bool)->io::Result
     if !enabled{return Ok(vec![false;width]);}
     (0..width).map(|_|match d.u8()?{0=>Ok(false),1=>Ok(true),_=>Err(invalid("invalid NOT NULL tag"))}).collect()
 }
+fn write_checks<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
+    if entry.checks.len()>crate::sql::MAX_CHECKS{return Err(invalid("CHECK count limit"));}
+    e.count(entry.checks.len())?;
+    for s in &entry.checks{
+        if s.len()>crate::sql::MAX_CHECK_BYTES{return Err(invalid("CHECK expression length limit"));}
+        e.count(s.len())?;e.put(s.as_bytes())?;
+    }
+    Ok(())
+}
+fn read_checks<R:Read>(d:&mut Decoder<R>,enabled:bool)->io::Result<Vec<String>>{
+    if !enabled{return Ok(Vec::new());}
+    let count=d.count(crate::sql::MAX_CHECKS)?;
+    let mut checks=Vec::with_capacity(count);
+    for _ in 0..count{
+        let n=d.count(crate::sql::MAX_CHECK_BYTES)?;
+        if n as u64>d.remaining{return Err(invalid("truncated CHECK expression"));}
+        let mut bytes=vec![0;n];d.get(&mut bytes)?;
+        checks.push(String::from_utf8(bytes).map_err(|_|invalid("invalid CHECK UTF-8"))?);
+    }
+    Ok(checks)
+}
 fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),DatabaseError>{
     let mut e=Encoder::new(output);
-    let constraints=db.catalog.values().any(|e|e.not_null.iter().any(|&v|v));
+    let checks=db.catalog.values().any(|e|!e.checks.is_empty());
+    let constraints=checks||db.catalog.values().any(|e|e.not_null.iter().any(|&v|v));
     let defaults=constraints||db.catalog.values().any(|e|e.defaults.iter().any(Option::is_some));
     let typed=defaults||db.catalog.values().any(|e|e.types.iter().any(|t|*t!=LogicalType::BigInt));
     if let Some(meta)=meta {
-        e.put(if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
-    }else{e.put(if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
+        e.put(if checks{CHECK_JOURNALED}else if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
+    }else{e.put(if checks{CHECK_SNAPSHOT}else if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
     e.count(db.catalog.len())?;
     let mut remaining=MAX_CELLS;
     for (name,entry) in &db.catalog{
@@ -394,6 +419,7 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
         write_dictionary(&mut e,entry)?;
         if defaults{write_defaults(&mut e,entry)?;}
         if constraints{write_not_null(&mut e,entry)?;}
+        if checks{write_checks(&mut e,entry)?;}
         e.count(entry.rows)?;e.count(entry.table.block_count())?;
         let mut observed=0usize;
         for id in 0..entry.table.block_count(){
@@ -414,11 +440,12 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    let has_constraints=&magic==CONSTRAINT_SNAPSHOT||&magic==CONSTRAINT_JOURNALED;
+    let has_checks=&magic==CHECK_SNAPSHOT||&magic==CHECK_JOURNALED;
+    let has_constraints=has_checks||&magic==CONSTRAINT_SNAPSHOT||&magic==CONSTRAINT_JOURNALED;
     let has_defaults=has_constraints||&magic==DEFAULT_SNAPSHOT||&magic==DEFAULT_JOURNALED;
     let typed=has_defaults||&magic==TYPED_SNAPSHOT || &magic==TYPED_JOURNALED;
-    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT||&magic==DEFAULT_SNAPSHOT||&magic==CONSTRAINT_SNAPSHOT{None}
-    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED||&magic==DEFAULT_JOURNALED||&magic==CONSTRAINT_JOURNALED{
+    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT||&magic==DEFAULT_SNAPSHOT||&magic==CONSTRAINT_SNAPSHOT||&magic==CHECK_SNAPSHOT{None}
+    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED||&magic==DEFAULT_JOURNALED||&magic==CONSTRAINT_JOURNALED||&magic==CHECK_JOURNALED{
         let mut id=[0;16];d.get(&mut id)?;
         Some(SnapshotMeta{id,sequence:d.u64()?})
     }else{return Err(invalid("unsupported snapshot format or version").into());};
@@ -440,6 +467,8 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         let dictionary=read_dictionary(&mut d,&types)?;
         let defaults=read_defaults(&mut d,&types,&dictionary,has_defaults)?;
         let not_null=read_not_null(&mut d,types.len(),has_constraints)?;
+        let checks=read_checks(&mut d,has_checks)?;
+        let programs=super::compile_checks(&checks,&names,&types,&dictionary,None)?;
         let required=super::required_lanes(&types,&not_null);
         let lane_types=crate::wide::lane_types(&types);let width=lane_types.len();
         if width>256{return Err(invalid("physical schema width limit").into());}
@@ -469,13 +498,17 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             }
             if !crate::wide::validate_pairs(&types,&columns){return Err(invalid("wide NULL mask mismatch").into());}
             if required.iter().any(|&i|!super::all_valid(&columns[i])){return Err(invalid("snapshot NOT NULL violation").into());}
+            if !programs.is_empty(){
+                let mut block=PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?;
+                super::validate_check_block(&programs,&mut block)?;
+            }
             pages.push(Page{offset,length:before-d.remaining,hash_before,hash_after:d.hash,rows:n,summary:None});
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
             file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),text_count:dictionary.len(),
         })));
-        catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults,not_null});
+        catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults,not_null,checks});
     }
     d.finish()?;
     Ok((Database{catalog,limits,transaction:None},meta))
@@ -510,7 +543,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }
