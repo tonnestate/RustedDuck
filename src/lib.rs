@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod predicate;
 mod representation;
 pub mod expression;
+pub mod types;
 #[cfg(feature = "explicit-simd")]
 mod simd;
 pub mod query;

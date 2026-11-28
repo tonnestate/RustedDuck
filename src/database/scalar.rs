@@ -1,6 +1,6 @@
 //! SQL binding of scalar projections and aggregate arguments to the
 //! existing immutable expression DAG; no parallel execution engine.
-use super::{bind_order,cache_limit,error,finish_rows,Database,DatabaseError,ResultSet,Value};
+use super::{bind_order,cache_limit,error,finish_rows,typed_result,Database,DatabaseError,ResultSet,Value,LogicalType};
 use crate::expression::{Expression,ExpressionProgram};
 use crate::optimizer::ColumnRef;
 use crate::predicate::Predicate;
@@ -8,14 +8,36 @@ use crate::query::{Aggregate,QueryError};
 use crate::sql::{Agg,Item,Name,Scalar,Select};
 use std::collections::BTreeMap;
 
-fn bind_scalar(e:&Scalar,bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
-    ->Result<Expression,DatabaseError>
+fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
+    ->Result<(Expression,LogicalType),DatabaseError>
 {
     Ok(match e{
-        Scalar::Column(n)=>Expression::Column(bind(n)?.column),
-        Scalar::Literal(v)=>Expression::Literal(*v),
-        Scalar::Binary(op,a,b)=>Expression::Binary{op:*op,left:Box::new(bind_scalar(a,bind)?),
-            right:Box::new(bind_scalar(b,bind)?)},
+        Scalar::Column(n)=>{let c=bind(n)?.column;(Expression::Column(c),types[c])},
+        Scalar::Literal(v)=>(Expression::Literal(*v),LogicalType::BigInt),
+        Scalar::Boolean(v)=>(Expression::Literal(Some(if *v{1}else{0})),LogicalType::Boolean),
+        Scalar::Cast(e,t,try_cast)=>{
+            let (input,_)=bind_scalar(e,types,bind)?;
+            (Expression::Cast{input:Box::new(input),target:*t,try_cast:*try_cast},*t)
+        }
+        Scalar::Binary(op,a,b)=>{
+            let (left,mut lt)=bind_scalar(a,types,bind)?;
+            let (right,mut rt)=bind_scalar(b,types,bind)?;
+            // Integer literals that fit may adopt the other operand's
+            // type. Reject unresolved narrower literal/mixed overloads.
+            if let Scalar::Literal(v)=a.as_ref(){
+                if rt!=LogicalType::Boolean && rt.accepts(v.map(|n|(n,n))){lt=rt;}
+                else if rt!=LogicalType::BigInt{return Err(error("explicit integer CAST required"));}
+            }
+            if let Scalar::Literal(v)=b.as_ref(){
+                if lt!=LogicalType::Boolean && lt.accepts(v.map(|n|(n,n))){rt=lt;}
+                else if lt!=LogicalType::BigInt{return Err(error("explicit integer CAST required"));}
+            }
+            let target=lt.common(rt).ok_or_else(||error("unsupported arithmetic type combination; use CAST"))?;
+            let result=Expression::Binary{op:*op,left:Box::new(left),right:Box::new(right)};
+            (if target==LogicalType::BigInt{result}else{
+                Expression::Cast{input:Box::new(result),target,try_cast:false}
+            },target)
+        }
     })
 }
 fn aggregate(a:Agg,c:Option<usize>)->Result<Aggregate,DatabaseError>{
@@ -35,7 +57,7 @@ fn column(expressions:&mut Vec<Expression>,slots:&mut BTreeMap<usize,usize>,c:us
     })
 }
 impl Database{
-    pub(super) fn select_scalar(&mut self,s:&Select,schema:&[String],
+    pub(super) fn select_scalar(&mut self,s:&Select,schema:&[String],types:&[LogicalType],
         bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,filter:Option<&Predicate>)
         ->Result<ResultSet,DatabaseError>
     {
@@ -45,7 +67,7 @@ impl Database{
         let mut expressions=Vec::new();
         let mut slots=BTreeMap::new();
         let keys:Vec<_>=group.iter().map(|&c|column(&mut expressions,&mut slots,c)).collect();
-        let mut headings=Vec::new();
+        let mut headings=Vec::new();let mut boolean=Vec::new();
         let mut operations=Vec::new();
         // Nonaggregate output maps to computed columns. Aggregate output
         // maps to grouping positions or aggregate operation positions.
@@ -57,11 +79,13 @@ impl Database{
                     if aggregated{return Err(error("star in aggregate projection"));}
                     for (c,n) in schema.iter().enumerate(){
                         projection.push(column(&mut expressions,&mut slots,c));headings.push(n.clone());
+                        boolean.push(types[c]==LogicalType::Boolean);
                     }
                 }
                 Item::Column(n)=>{
                     let c=bind(n)?.column;
                     headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
+                    boolean.push(types[c]==LogicalType::Boolean);
                     if aggregated{
                         let key=group.iter().position(|&x|x==c).ok_or_else(||error("column must appear in GROUP BY"))?;
                         output.push((true,key));
@@ -71,15 +95,19 @@ impl Database{
                     if aggregated{return Err(error("computed GROUP BY projection not yet supported"));}
                     headings.push(alias.clone().unwrap_or_else(||e.label()));
                     projection.push(expressions.len());
-                    expressions.push(bind_scalar(e,bind)?);
+                    let (expr,ty)=bind_scalar(e,types,bind)?;expressions.push(expr);
+                    boolean.push(ty==LogicalType::Boolean);
                 }
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|r|column(&mut expressions,&mut slots,r.column))).transpose()?;
+                    let source=n.as_ref().map(|n|bind(n).map(|r|types[r.column])).transpose()?;
+                    boolean.push(matches!(a,Agg::Min|Agg::Max)&&source==Some(LogicalType::Boolean));
                     headings.push(alias.clone().unwrap_or_else(||agg_label(*a,n.as_ref().map_or("*",|n|n.column.as_str()))));
                     output.push((false,operations.len()));operations.push(aggregate(*a,c)?);
                 }
                 Item::AggregateExpression(a,e)=>{
-                    let slot=expressions.len();expressions.push(bind_scalar(e,bind)?);
+                    let slot=expressions.len();let (expr,ty)=bind_scalar(e,types,bind)?;expressions.push(expr);
+                    boolean.push(matches!(a,Agg::Min|Agg::Max)&&ty==LogicalType::Boolean);
                     headings.push(alias.clone().unwrap_or_else(||agg_label(*a,&e.label())));
                     output.push((false,operations.len()));operations.push(aggregate(*a,Some(slot))?);
                 }
@@ -118,7 +146,7 @@ impl Database{
                 }
                 Ok(())
             })?;
-            return Ok(ResultSet::Rows{columns:headings,rows});
+            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&boolean));
         }else{
             let bound=self.limits.max_table_rows;
             table.visit_expressions(filter,&program,cache_limit(),|block|{
@@ -129,6 +157,6 @@ impl Database{
                 Ok(())
             })?;
         }
-        finish_rows(rows,headings,&order,s.offset,s.limit,self.limits.max_result_rows)
+        finish_rows(rows,headings,&order,s.offset,s.limit,self.limits.max_result_rows).map(|r|typed_result(r,&boolean))
     }
 }

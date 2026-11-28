@@ -2,6 +2,7 @@
 //! evaluation-order promises beyond this explicitly admitted operator set.
 use crate::predicate::{Column, PredicateBlock, PredicateError};
 use std::collections::BTreeMap;
+use crate::types::LogicalType;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Arithmetic { Add, Subtract, Multiply }
@@ -20,6 +21,7 @@ impl Arithmetic {
 pub enum Expression {
     Column(usize),
     Literal(Option<i64>),
+    Cast{input:Box<Expression>,target:LogicalType,try_cast:bool},
     Binary { op: Arithmetic, left: Box<Expression>, right: Box<Expression> },
 }
 
@@ -28,6 +30,7 @@ enum Node {
     Column(usize),
     Literal(Option<i64>),
     Binary(Arithmetic,usize,usize),
+    Cast(usize,LogicalType,bool),
 }
 
 /// A topologically ordered, bound expression DAG. Identical subexpressions
@@ -41,7 +44,7 @@ pub struct ExpressionProgram {
 
 impl ExpressionProgram {
     pub fn compile(width:usize, expressions:&[Expression]) -> Result<Self,PredicateError> {
-        enum Task<'a> { Visit(&'a Expression), Binary(Arithmetic) }
+        enum Task<'a> { Visit(&'a Expression), Binary(Arithmetic),Cast(LogicalType,bool) }
         let mut nodes=Vec::new();
         let mut intern=BTreeMap::<Node,usize>::new();
         let mut outputs=Vec::with_capacity(expressions.len());
@@ -55,6 +58,10 @@ impl ExpressionProgram {
                         Node::Column(*i)
                     }
                     Task::Visit(Expression::Literal(v)) => Node::Literal(*v),
+                    Task::Visit(Expression::Cast{input,target,try_cast})=>{
+                        work.push(Task::Cast(*target,*try_cast));work.push(Task::Visit(input.as_ref()));continue;
+                    }
+                    Task::Cast(t,b)=>Node::Cast(stack.pop().expect("cast operand"),t,b),
                     Task::Visit(Expression::Binary {op,left,right}) => {
                         work.push(Task::Binary(*op));
                         work.push(Task::Visit(right.as_ref()));
@@ -95,6 +102,7 @@ impl ExpressionProgram {
         let mut uses=vec![0usize;self.nodes.len()];
         for &node in &self.nodes {
             if let Node::Binary(_,a,b)=node { uses[a]+=1; uses[b]+=1; }
+            if let Node::Cast(a,..)=node{uses[a]+=1;}
         }
         for &i in &self.outputs { uses[i]+=1; }
         let mut values:Vec<Option<Column>>=(0..self.nodes.len()).map(|_|None).collect();
@@ -105,6 +113,11 @@ impl ExpressionProgram {
                     match rows { Some(r)=>input.take(r)?, None=>input.clone() }
                 }
                 Node::Literal(v)=>Column::constant(v,len),
+                Node::Cast(a,t,try_cast)=>{
+                    let result=t.cast(values[a].as_ref().expect("live cast"),try_cast)?;
+                    uses[a]-=1;if uses[a]==0{values[a]=None;}
+                    result
+                }
                 Node::Binary(op,a,b)=>{
                     let result=values[a].as_ref().expect("live left").arithmetic(
                         values[b].as_ref().expect("live right"),op)?;

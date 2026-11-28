@@ -1,7 +1,7 @@
 //! Versioned native columnar snapshots for the embedded SQL catalog.
 //! Snapshot payloads are independent of journal records. V2 stores a
 //! database identity and the last incorporated journal sequence.
-use super::{cache_limit,Database,DatabaseError,Entry,Limits};
+use super::{cache_limit,Database,DatabaseError,Entry,Limits,LogicalType};
 use crate::predicate::{Column,ColumnSummary,PredicateBlock};
 use crate::query::{QueryError,Table,BLOCK_ROWS};
 use std::collections::{BTreeMap,BTreeSet};
@@ -19,6 +19,9 @@ const INDEXED_MAGIC:&[u8;8]=b"RDUCK005";
 const CORRELATED_MAGIC:&[u8;8]=b"RDUCK006";
 const ADAPTIVE_MAGIC:&[u8;8]=b"RDUCK007";
 const RESIDUAL_MAGIC:&[u8;8]=b"RDUCK008";
+const TYPED_MAGIC:&[u8;8]=b"RDUCK009";
+const TYPED_SNAPSHOT:&[u8;8]=b"RDUCK010";
+const TYPED_JOURNALED:&[u8;8]=b"RDUCK011";
 mod residual;
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
@@ -226,7 +229,7 @@ fn summarize(block:&PredicateBlock)->Option<Arc<[ColumnSummary]>> {
 }
 struct Directory {
     file:Arc<Mutex<File>>,pages:Vec<Page>,ranges:Vec<Option<(i64,i64)>>,rows:usize,
-    store:Option<([u8;16],u8)>,
+    store:Option<([u8;16],u8)>,types:Arc<[LogicalType]>,
 }
 /// Share a validated directory and pin the immutable snapshot inode.
 #[derive(Clone)]
@@ -248,7 +251,7 @@ impl DiskBlocks {
             rows=rows.checked_add(page.rows).ok_or(QueryError::Overflow)?;
             pages.push(page);
         }
-        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store})))
+        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store,types:self.0.types.clone()})))
     }
     pub(crate) fn summary(&self,id:usize)->Option<&[ColumnSummary]> {
         self.0.pages.get(id)?.summary.as_deref()
@@ -280,6 +283,9 @@ impl DiskBlocks {
         if d.remaining!=0 || d.hash!=page.hash_after {
             return Err(invalid("snapshot page checksum mismatch").into());
         }
+        if columns.iter().zip(self.0.types.iter()).any(|(c,t)|!t.accepts(c.range())){
+            return Err(invalid("page value outside logical type").into());
+        }
         if let Some(summary)=&page.summary{
             if columns.len()!=summary.len() || columns.iter().zip(summary.iter())
                 .any(|(c,s)|!s.agrees_with(ColumnSummary::from_column(c))){
@@ -289,17 +295,23 @@ impl DiskBlocks {
         Ok(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?)
     }
 }
+fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<LogicalType>>{
+    if !typed{return Ok(vec![LogicalType::BigInt;width]);}
+    (0..width).map(|_|LogicalType::from_tag(d.u8()?).ok_or_else(||invalid("invalid logical type tag"))).collect()
+}
 fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),DatabaseError>{
     let mut e=Encoder::new(output);
+    let typed=db.catalog.values().any(|e|e.types.iter().any(|t|*t!=LogicalType::BigInt));
     if let Some(meta)=meta {
-        e.put(JOURNALED_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;
-    }else{e.put(MAGIC)?;}
+        e.put(if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
+    }else{e.put(if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
     e.count(db.catalog.len())?;
     let mut remaining=MAX_CELLS;
     for (name,entry) in &db.catalog{
         charge_cells(&mut remaining,entry.rows,entry.names.len())?;
         e.name(name)?;e.count(entry.names.len())?;
         for c in &entry.names{e.name(c)?;}
+        if typed{for t in &entry.types{e.u8(*t as u8)?;}}
         e.count(entry.rows)?;e.count(entry.table.block_count())?;
         let mut observed=0usize;
         for id in 0..entry.table.block_count(){
@@ -320,8 +332,9 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    let meta=if &magic==MAGIC{None}
-    else if &magic==JOURNALED_MAGIC{
+    let typed=&magic==TYPED_SNAPSHOT || &magic==TYPED_JOURNALED;
+    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT{None}
+    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED{
         let mut id=[0;16];d.get(&mut id)?;
         Some(SnapshotMeta{id,sequence:d.u64()?})
     }else{return Err(invalid("unsupported snapshot format or version").into());};
@@ -339,6 +352,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             if !unique.insert(c.clone()){return Err(invalid("duplicate column").into());}
             names.push(c);
         }
+        let types=read_types(&mut d,width,typed)?;
         let rows=d.count(limits.max_table_rows)?;
         charge_cells(&mut remaining,rows,width)?;
         let blocks=d.count(rows)?;
@@ -354,8 +368,9 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             if n==0{return Err(invalid("empty block").into());}
             observed+=n;
             // Decode and validate one column at a time, then discard it.
-            for range in &mut ranges{
+            for (range,t) in ranges.iter_mut().zip(&types){
                 let c=read_column(&mut d,n)?;
+                if !t.accepts(c.range()){return Err(invalid("snapshot value outside logical type").into());}
                 if let Some((lo,hi))=c.range(){
                     *range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
                 }
@@ -364,9 +379,9 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:file.clone(),pages,ranges,rows,store:None,
+            file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),
         })));
-        catalog.insert(name,Entry{names,table,rows});
+        catalog.insert(name,Entry{names,types,table,rows});
     }
     d.finish()?;
     Ok((Database{catalog,limits,transaction:None},meta))
@@ -401,7 +416,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }

@@ -193,6 +193,7 @@ impl DurableDatabase {
     }
 
     pub fn in_transaction(&self)->bool{self.pending.is_some()}
+    pub fn column_types(&self,name:&str)->Option<&[super::LogicalType]>{self.db.column_types(name)}
 
     /// Explicit transactions use a single framed commit record. Failed
     /// statements do not enter the batch; successful preceding members
@@ -758,6 +759,38 @@ mod tests {
         assert!(db.execute("SELECT missing+1 FROM t").is_err());
         db.execute("INSERT INTO t VALUES (9223372036854775807,0)").unwrap();
         assert!(db.execute("SELECT x+1 FROM t WHERE y > 0").is_ok());
+    }
+    #[test]
+    fn typed_domains_casts_and_persistence(){
+        use crate::types::LogicalType::*;
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x TINYINT,y UINTEGER,b BOOLEAN)").unwrap();
+        db.execute("INSERT INTO t VALUES (127,4294967295,TRUE),(-128,0,FALSE),(NULL,NULL,NULL)").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (128,1,TRUE)").is_err());
+        assert!(db.execute("UPDATE t SET y = -1").is_err());
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("t"),Some(&[TinyInt,UInteger,Boolean][..]));
+        assert!(db.execute("UPDATE t SET x = -129").is_err());
+        assert!(db.execute("SELECT x+1 FROM t WHERE b").is_err());
+        for (sql,expected) in [
+            ("SELECT b FROM t ORDER BY b",vec![vec![Value::Boolean(false)],vec![Value::Boolean(true)],vec![Value::Null]]),
+            ("SELECT CAST(x AS BIGINT)+1,TRY_CAST(y AS TINYINT),b FROM t WHERE b",
+                vec![vec![Value::Integer(128),Value::Null,Value::Boolean(true)]]),
+            ("SELECT COUNT(*),SUM(b),MIN(b),MAX(b) FROM t",
+                vec![vec![Value::Count(3),Value::Integer(1),Value::Boolean(false),Value::Boolean(true)]]),
+        ]{
+            match db.execute(sql).unwrap(){
+                ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),
+                _=>panic!("expected rows"),
+            }
+        }
+        assert!(db.execute("SELECT CAST(y AS TINYINT) FROM t WHERE b").is_err());
+        db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("t"),Some(&[TinyInt,UInteger,Boolean][..]));
+        assert!(db.execute("INSERT INTO t VALUES (0,-1,FALSE)").is_err());
     }
     #[test]
     fn incomplete_tail_and_failed_statement() {

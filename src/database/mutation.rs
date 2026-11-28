@@ -18,6 +18,7 @@ fn predicate(c:&Condition,table:&str,columns:&[String])->Result<Predicate,Databa
     Ok(match c {
         Condition::Compare(n,op,value)=>Predicate::Atom(Atom::Compare{
             column:bind(n,table,columns)?,op:*op,value:*value}),
+        Condition::Truth(n)=>Predicate::Atom(Atom::Compare{column:bind(n,table,columns)?,op:crate::predicate::Compare::Ne,value:Some(0)}),
         Condition::IsNull(n)=>Predicate::Atom(Atom::IsNull{column:bind(n,table,columns)?}),
         Condition::Not(a)=>Predicate::Not(Box::new(predicate(a,table,columns)?)),
         Condition::And(a,b)=>Predicate::And(Box::new(predicate(a,table,columns)?),
@@ -46,6 +47,7 @@ impl Database {
             for (name,value) in assignments {
                 let col=entry.names.iter().position(|c|c==&name)
                     .ok_or_else(||error(format!("unknown column {name}")))?;
+                let value=entry.types[col].convert(value).ok_or_else(||error(format!("value out of range for {:?}",entry.types[col])))?;
                 if updates.insert(col,value).is_some(){return Err(error("duplicate UPDATE column"));}
             }
             if updates.is_empty(){return Err(error("empty UPDATE"));}

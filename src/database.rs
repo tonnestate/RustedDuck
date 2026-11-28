@@ -5,6 +5,7 @@ use crate::predicate::{Atom,CacheLimit,Column,Predicate,PredicateBlock};
 use crate::query::{Aggregate,AggregateValue,QueryError,Table,BLOCK_ROWS};
 use crate::sql::{self,Agg,Condition,Item,Name,Order,OrderKey,Select,Statement};
 use std::cmp::Ordering;
+pub use crate::types::LogicalType;
 use std::collections::{BTreeMap,BTreeSet,BinaryHeap};
 use std::cell::RefCell;
 
@@ -20,7 +21,7 @@ impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum Value {Null,Integer(i128),Count(u128)}
+pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool)}
 impl From<Option<i64>> for Value{
     fn from(v:Option<i64>)->Self{v.map_or(Self::Null,|x|Self::Integer(x as i128))}
 }
@@ -177,13 +178,25 @@ fn finish_rows(mut rows:Vec<Vec<Value>>,headings:Vec<String>,keys:&[SortKey],
     Ok(ResultSet::Rows{columns:headings,rows})
 }
 
-struct Entry{names:Vec<String>,table:Table,rows:usize}
+// Boolean conversion occurs only after numeric sorting and aggregation.
+fn typed_result(mut result:ResultSet,boolean:&[bool])->ResultSet{
+    if let ResultSet::Rows{rows,..}=&mut result{
+        for row in rows{
+            for (v,&b) in row.iter_mut().zip(boolean){
+                if b {if let Value::Integer(n)=v{*v=Value::Boolean(*n!=0);}}
+            }
+        }
+    }
+    result
+}
+struct Entry{names:Vec<String>,types:Vec<LogicalType>,table:Table,rows:usize}
 pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits,transaction:Option<BTreeMap<String,Entry>>}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
 impl Database{
     pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),limits,transaction:None}}
     pub fn in_transaction(&self)->bool{self.transaction.is_some()}
+    pub fn column_types(&self,name:&str)->Option<&[LogicalType]>{self.catalog.get(name).map(|e|e.types.as_slice())}
 
     // A snapshot of catalog metadata, disk directories and shared
     // immutable column buffers. Predicate caches are not copied.
@@ -192,7 +205,7 @@ impl Database{
         let mut backup=BTreeMap::new();
         for (name,entry) in &self.catalog {
             backup.insert(name.clone(),Entry{
-                names:entry.names.clone(),rows:entry.rows,
+                names:entry.names.clone(),types:entry.types.clone(),rows:entry.rows,
                 table:entry.table.query_view(cache_limit())?,
             });
         }
@@ -219,21 +232,25 @@ impl Database{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{
                     return Err(error("catalog or schema limit"));}
-                if columns.iter().collect::<BTreeSet<_>>().len()!=columns.len(){
+                if columns.iter().map(|(n,_)|n).collect::<BTreeSet<_>>().len()!=columns.len(){
                     return Err(error("duplicate column"));}
                 let table=Table::new(columns.len(),Vec::new())?;
-                self.catalog.insert(name,Entry{names:columns,table,rows:0});
+                let (names,types)=columns.into_iter().unzip();
+                self.catalog.insert(name,Entry{names,types,table,rows:0});
                 Ok(ResultSet::Affected(0))
             }
             Statement::Drop(name)=>{
                 self.catalog.remove(&name).ok_or_else(||error("unknown table"))?;
                 Ok(ResultSet::Affected(0))
             }
-            Statement::Insert(name,rows)=>{
+            Statement::Insert(name,mut rows)=>{
                 let entry=self.catalog.get_mut(&name).ok_or_else(||error("unknown table"))?;
                 let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
                 if count>self.limits.max_table_rows{return Err(error("table row limit"));}
                 if rows.iter().any(|r|r.len()!=entry.names.len()){return Err(error("INSERT column count mismatch"));}
+                for row in &mut rows{for (v,t) in row.iter_mut().zip(&entry.types){
+                    *v=t.convert(*v).ok_or_else(||error(format!("value out of range for {t:?}")))?;
+                }}
                 // Stage complete native blocks before changing the catalog.
                 let mut blocks=Vec::new();
                 for chunk in rows.chunks(BLOCK_ROWS){
@@ -275,6 +292,8 @@ impl Database{
             Ok(match c{
                 Condition::Compare(n,op,value)=>{let r=bind(n)?;
                     (r.relation,Predicate::Atom(Atom::Compare{column:r.column,op:*op,value:*value}))}
+                Condition::Truth(n)=>{let r=bind(n)?;
+                    (r.relation,Predicate::Atom(Atom::Compare{column:r.column,op:crate::predicate::Compare::Ne,value:Some(0)}))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
                     (r.relation,Predicate::Atom(Atom::IsNull{column:r.column}))}
                 Condition::Not(a)=>{let(i,p)=local(a,bind)?;(i,Predicate::Not(Box::new(p)))}
@@ -319,12 +338,13 @@ impl Database{
             let count=plan.execute(&mut refs)?;
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
+        let types=self.catalog[&s.relations[0].table].types.clone();
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
-            return self.select_scalar(&s,&schemas[0],&bind,filters[0].as_ref());
+            return self.select_scalar(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         let group:Vec<usize>=s.groups.iter().map(|n|bind(n).map(|c|c.column)).collect::<Result<_,_>>()?;
         let aggregate=s.items.iter().any(|i|matches!(i,Item::Aggregate(..))) || !group.is_empty();
-        let mut headings=Vec::new();let mut projection=Vec::new();
+        let mut headings=Vec::new();let mut projection=Vec::new();let mut boolean=Vec::new();
         let mut operations=Vec::new();let mut output=Vec::new();
         // output: (is grouping key, slot) for aggregate queries.
         for (item,alias) in s.items.iter().zip(&s.aliases){
@@ -332,9 +352,11 @@ impl Database{
                 Item::Star=>{
                     if aggregate{return Err(error("star in aggregate projection"));}
                     projection.extend(0..schemas[0].len());headings.extend(schemas[0].iter().cloned());
+                    boolean.extend(types.iter().map(|t|*t==LogicalType::Boolean));
                 }
                 Item::Column(n)=>{
                     let c=bind(n)?.column;headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
+                    boolean.push(types[c]==LogicalType::Boolean);
                     if aggregate{
                         let slot=group.iter().position(|&x|x==c).ok_or_else(||error("column must appear in GROUP BY"))?;
                         output.push((true,slot));
@@ -343,6 +365,7 @@ impl Database{
                 Item::Expression(_)|Item::AggregateExpression(..)=>unreachable!("scalar path selected above"),
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|c|c.column)).transpose()?;
+                    boolean.push(matches!(a,Agg::Min|Agg::Max)&&c.is_some_and(|c|types[c]==LogicalType::Boolean));
                     let op=match(*a,c){
                         (Agg::Count,None)=>Aggregate::CountRows,(Agg::Count,Some(c))=>Aggregate::Count(c),
                         (Agg::Sum,Some(c))=>Aggregate::Sum(c),(Agg::Min,Some(c))=>Aggregate::Min(c),
@@ -391,9 +414,9 @@ impl Database{
                 }
                 Ok(())
             })?;
-            return Ok(ResultSet::Rows{columns:headings,rows});
+            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&boolean));
         }else if s.limit==Some(0){
-            return Ok(ResultSet::Rows{columns:headings,rows});
+            return Ok(typed_result(ResultSet::Rows{columns:headings,rows},&boolean));
         }else if let Some(k)=s.limit.and_then(|n|n.checked_add(s.offset))
             .filter(|&k|k>0 && k<table.logical_rows() && k<=self.limits.max_table_rows)
         {
@@ -411,6 +434,6 @@ impl Database{
                 }Ok(())
             })?;
         }
-        finish_rows(rows,headings,&keys,s.offset,s.limit,self.limits.max_result_rows)
+        finish_rows(rows,headings,&keys,s.offset,s.limit,self.limits.max_result_rows).map(|r|typed_result(r,&boolean))
     }
 }

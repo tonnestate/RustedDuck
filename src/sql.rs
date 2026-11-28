@@ -2,6 +2,7 @@
 //! execution. Identifiers are unquoted ASCII, folded to lowercase.
 use crate::predicate::Compare;
 use crate::expression::Arithmetic;
+use crate::types::LogicalType;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 enum Token { Word(String), Int(i128), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
@@ -10,7 +11,7 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),
+    Column(Name),Literal(Option<i64>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
 }
 impl Scalar {
@@ -19,6 +20,8 @@ impl Scalar {
             Self::Column(n)=>n.qualifier.as_ref().map_or_else(||n.column.clone(),|q|format!("{q}.{}",n.column)),
             Self::Literal(Some(v))=>v.to_string(),
             Self::Literal(None)=>"NULL".into(),
+            Self::Boolean(v)=>v.to_string(),
+            Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
             Self::Binary(op,a,b)=>{
                 let op=match op{Arithmetic::Add=>"+",Arithmetic::Subtract=>"-",Arithmetic::Multiply=>"*"};
                 format!("({} {op} {})",a.label(),b.label())
@@ -31,7 +34,7 @@ pub(crate) enum Item { Star, Column(Name), Aggregate(Agg,Option<Name>),
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max}
 pub(crate) enum Condition {
-    Compare(Name,Compare,Option<i64>), IsNull(Name),
+    Compare(Name,Compare,Option<i64>), IsNull(Name), Truth(Name),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 pub(crate) enum OrderKey {Position(usize),Column(Name),All}
@@ -42,7 +45,7 @@ pub(crate) struct Select {
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 pub(crate) enum Statement {
-    Create(String,Vec<String>),Insert(String,Vec<Vec<Option<i64>>>),Drop(String),Select(Select),
+    Create(String,Vec<(String,LogicalType)>),Insert(String,Vec<Vec<Option<i64>>>),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<i64>)>,Option<Condition>),
     Delete(String,Option<Condition>),
     Begin,Commit,Rollback,
@@ -101,6 +104,8 @@ impl Parser {
     }
     fn literal(&mut self)->Result<Option<i64>,String>{
         if self.eat("null"){return Ok(None);}
+        if self.eat("true"){return Ok(Some(1));}
+        if self.eat("false"){return Ok(Some(0));}
         let negative=self.take(Token::Minus);
         if !negative{self.take(Token::Plus);}
         match self.next(){
@@ -108,6 +113,10 @@ impl Parser {
                 .map(Some).map_err(|_|"signed BIGINT literal out of range".into()),
             _=>Err("expected integer or NULL".into()),
         }
+    }
+    fn logical_type(&mut self)->Result<LogicalType,String>{
+        let name=self.ident()?;
+        LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))
     }
     fn scalar_node(&mut self)->Result<(),String>{
         self.scalar_nodes+=1;
@@ -126,6 +135,15 @@ impl Parser {
             matches!(self.tokens.get(self.at+1),Some(Token::Int(_)))
         {return Ok(Scalar::Literal(self.literal()?));}
         if self.eat("null"){return Ok(Scalar::Literal(None));}
+        if self.eat("true"){return Ok(Scalar::Boolean(true));}
+        if self.eat("false"){return Ok(Scalar::Boolean(false));}
+        let try_cast=self.eat("try_cast");
+        if try_cast||self.eat("cast"){
+            self.expect(Token::L)?;
+            let e=self.scalar(depth+1)?;self.word("as")?;
+            let ty=self.logical_type()?;self.expect(Token::R)?;
+            return Ok(Scalar::Cast(Box::new(e),ty,try_cast));
+        }
         if self.take(Token::Plus){return self.primary(depth+1);}
         if self.take(Token::Minus){
             return Ok(Scalar::Binary(Arithmetic::Subtract,Box::new(Scalar::Literal(Some(0))),
@@ -157,7 +175,7 @@ impl Parser {
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
-        if matches!(self.peek(),Some(Token::Word(_))) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if w!="cast" && w!="try_cast") &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
@@ -192,7 +210,8 @@ impl Parser {
             let c=Condition::IsNull(n);
             return Ok(if not{Condition::Not(Box::new(c))}else{c});
         }
-        let Some(Token::Op(op))=self.next()else{return Err("expected comparison".into());};
+        if !matches!(self.peek(),Some(Token::Op(_))){return Ok(Condition::Truth(n));}
+        let Some(Token::Op(op))=self.next()else{unreachable!()};
         Ok(Condition::Compare(n,op,self.literal()?))
     }
     fn conjunction(&mut self,depth:usize)->Result<Condition,String>{
@@ -292,9 +311,8 @@ impl Parser {
             self.word("table")?;let name=self.ident()?;self.expect(Token::L)?;
             let mut columns=Vec::new();
             loop{
-                columns.push(self.ident()?);
-                // Only BIGINT promises the entire supported i64 domain.
-                self.word("bigint")?;
+                let column=self.ident()?;let ty=self.logical_type()?;
+                columns.push((column,ty));
                 if !self.take(Token::Comma){break;}
             }self.expect(Token::R)?;Ok(Statement::Create(name,columns))
         }else if self.eat("insert"){

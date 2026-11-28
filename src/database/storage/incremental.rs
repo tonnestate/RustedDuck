@@ -43,13 +43,13 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC && &magic!=ADAPTIVE_MAGIC && &magic!=RESIDUAL_MAGIC{
+    if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC && &magic!=ADAPTIVE_MAGIC && &magic!=RESIDUAL_MAGIC && &magic!=TYPED_MAGIC{
         return Err(invalid("not a page manifest").into());
     }
     let mut id=[0;16];d.get(&mut id)?;
     let meta=SnapshotMeta{id,sequence:d.u64()?};
     let committed=d.u64()?;
-    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC {d.u8()?}else{0};
+    let slot=if &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC {d.u8()?}else{0};
     if slot>1{return Err(invalid("invalid page store slot").into());}
     let mut store=File::open(page_path(path,slot))?;
     let length=validate_store(&mut store,id)?;
@@ -73,10 +73,11 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
             if !unique.insert(c.clone()){return Err(invalid("duplicate column").into());}
             names.push(c);
         }
+        let types=read_types(&mut d,width,&magic==TYPED_MAGIC)?;
         let rows=d.count(limits.max_table_rows)?;
         charge_cells(&mut remaining,rows,width)?;
         let mut ranges=Vec::with_capacity(width);
-        for _ in 0..width {
+        for t in &types {
             let r=match d.u8()? {
                 0=>None,
                 1=>{
@@ -86,6 +87,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
                 }
                 _=>return Err(invalid("invalid range tag").into()),
             };
+            if !t.accepts(r){return Err(invalid("catalog range outside logical type").into());}
             ranges.push(r);
         }
         let count=d.count(rows)?;
@@ -98,16 +100,16 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
                 return Err(invalid("invalid page extent").into());
             }
             observed+=n;extents.push((offset,end));
-            let summary=if &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC{
-                read_summary(&mut d,width,n,&magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC)?
+            let summary=if &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC{
+                read_summary(&mut d,width,n,&magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC)?
             }else{None};
             pages.push(Page{offset,length,hash_before:OFFSET,hash_after,rows:n,summary});
         }
         if observed!=rows{return Err(invalid("manifest row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:store.clone(),pages,ranges,rows,store:Some((id,slot)),
+            file:store.clone(),pages,ranges,rows,store:Some((id,slot)),types:Arc::from(types.clone()),
         })));
-        catalog.insert(name,Entry{names,table,rows});
+        catalog.insert(name,Entry{names,types,table,rows});
     }
     d.finish()?;
     extents.sort_unstable();
@@ -211,13 +213,13 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     // Resolve any previously visible but uncertain manifest rename
     // before modifying a file which an older manifest could reference.
     sync_parent(path)?;
-    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC {
+    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
         }
         (end,slot)
-    }else if &magic==JOURNALED_MAGIC {
+    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED {
         let pages_path=page_path(path,0);
         // No V2 manifest references the page store. A matching existing
         // file may be an abandoned first migration; a foreign one is
@@ -276,11 +278,12 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
 {
     atomic_write(path,|file|{
         let mut e=Encoder::new(BufWriter::new(file));
-        e.put(RESIDUAL_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
+        e.put(TYPED_MAGIC)?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
         e.count(tables.len())?;
         for t in tables {
             e.name(t.name)?;e.count(t.entry.names.len())?;
             for c in &t.entry.names{e.name(c)?;}
+            for ty in &t.entry.types{e.u8(*ty as u8)?;}
             e.count(t.entry.rows)?;
             for i in 0..t.entry.names.len() {
                 if let Some((lo,hi))=t.entry.table.column_range(i){
@@ -335,13 +338,13 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut current=File::open(path)?;
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
-    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC {
+    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("compaction identity or sequence mismatch").into());
         }
         (Some(slot),end)
-    }else if &magic==JOURNALED_MAGIC{
+    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED{
         (None,HEADER)
     }else{return Err(invalid("unsupported durable compaction base").into());};
     let target=active.map_or(0,|slot|1-slot);
