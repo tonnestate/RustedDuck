@@ -59,13 +59,14 @@ impl Database {
         let width=entry.table.column_count();
         let mut dictionary=entry.dictionary.clone();
         let mut updates=BTreeMap::<usize,Option<i64>>::new();
-        let deleting=assignments.is_none();
+        let deleting=assignments.is_none();let mut violates_not_null=false;
         if let Some(assignments)=assignments {
             for (name,value) in assignments {
                 let col=entry.names.iter().position(|c|c==&name)
                     .ok_or_else(||error(format!("unknown column {name}")))?;
                 let values=dictionary.encode(entry.types[col],value).map_err(DatabaseError::Sql)?;
                 let start=wide::start(&entry.types,col);
+                violates_not_null|=entry.not_null[col]&&values.iter().any(Option::is_none);
                 for (i,value) in values.into_iter().enumerate(){
                     if updates.insert(start+i,value).is_some(){return Err(error("duplicate UPDATE column"));}
                 }
@@ -102,6 +103,7 @@ impl Database {
             let mask=program.as_ref().map(|p|p.evaluate(&mut block))
                 .transpose().map_err(QueryError::from)?;
             let hits=mask.as_ref().map_or(n,|m|m.true_count());
+            if hits!=0&&violates_not_null{return Err(error("NOT NULL constraint violation"));}
             affected=affected.checked_add(hits).ok_or(QueryError::Overflow)?;
             // SQL counts matched rows, but identical literal assignments
             // do not require a replacement page.
