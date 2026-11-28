@@ -2077,3 +2077,50 @@ mod floating_sql_tests{
         assert!(db.execute("SELECT a.f FROM a JOIN b ON a.f=b.f").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod decimal_sql_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    use crate::numeric::{Decimal,DecimalType};
+    fn decimal(w:u8,s:u8,n:i128)->Value{Value::Decimal(Decimal::from_scaled(DecimalType::new(w,s).unwrap(),n).unwrap())}
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows}
+    #[test]
+    fn decimal_type_defaults_and_exact_projection(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, a DECIMAL(18,2) DEFAULT 1.25, b NUMERIC(38,4))").unwrap();
+        db.execute("INSERT INTO t (id,b) VALUES (1,123456789012345678901234567890.1234),(2,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT a,b FROM t WHERE id=1").unwrap()),vec![vec![decimal(18,2,125),decimal(38,4,1234567890123456789012345678901234)]]);
+        assert_eq!(rows(db.execute("UPDATE t SET a=-1.235 WHERE id=2 RETURNING a").unwrap()),vec![vec![decimal(18,2,-124)]]);
+        assert_eq!(rows(db.execute("SELECT id FROM t WHERE a<0").unwrap()),vec![vec![Value::Integer(2)]]);
+        assert_eq!(rows(db.execute("SELECT SUM(a),MIN(a),MAX(a),COUNT(b) FROM t").unwrap()),vec![vec![decimal(38,2,1),decimal(18,2,-124),decimal(18,2,125),Value::Count(1)]]);
+        assert!(db.execute("INSERT INTO t VALUES (3,10000000000000000.00,NULL)").is_err());
+        assert!(db.execute("CREATE TABLE invalid (a DECIMAL(39,0))").is_err());
+        assert!(db.execute("CREATE TABLE invalid (a DECIMAL(4,5))").is_err());
+        db.execute("CREATE TABLE defaults (a DECIMAL,b DECIMAL(9),c NUMERIC())").unwrap();
+        assert_eq!(db.column_types("defaults"),Some([LogicalType::Decimal(DecimalType::default()),LogicalType::Decimal(DecimalType::new(9,0).unwrap()),LogicalType::Decimal(DecimalType::default())].as_slice()));
+    }
+    #[test]
+    fn decimal_null_distinct_union_scale_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (x DECIMAL(9,2))").unwrap();
+        db.execute("CREATE TABLE b (x DECIMAL(12,4))").unwrap();
+        db.execute("INSERT INTO a VALUES (1.20),(1.20),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1.2000),(2.3000),(NULL)").unwrap();
+        db.execute("CREATE TABLE c AS SELECT x FROM a UNION SELECT x FROM b").unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::Decimal(DecimalType::new(12,4).unwrap())].as_slice()));
+        assert_eq!(rows(db.execute("SELECT DISTINCT x FROM c ORDER BY x").unwrap()),vec![vec![decimal(12,4,12000)],vec![decimal(12,4,23000)],vec![Value::Null]]);
+        assert_eq!(rows(db.execute("SELECT SUM(x) FROM c WHERE x IS NULL").unwrap()),vec![vec![Value::Null]]);
+        assert!(db.execute("SELECT x+1 FROM c").is_err());
+        assert!(db.execute("SELECT x FROM c WHERE x=1.20001").is_err());
+    }
+    #[test]
+    fn decimal_constraints_and_wide_predicate(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (x DECIMAL(38,2) PRIMARY KEY CHECK(x>=0))").unwrap();
+        db.execute("INSERT INTO t VALUES (184467440737095516.16),(184467440737095516.17)").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (-0.01)").is_err());
+        assert!(db.execute("INSERT INTO t VALUES (184467440737095516.160)").is_err());
+        assert_eq!(rows(db.execute("DELETE FROM t WHERE x>184467440737095516.16 RETURNING x").unwrap()),vec![vec![decimal(38,2,18446744073709551617)]]);
+    }
+}
