@@ -793,6 +793,32 @@ mod tests {
         assert!(db.execute("INSERT INTO t VALUES (0,-1,FALSE)").is_err());
     }
     #[test]
+    fn boolean_expression_dag_preserves_all_nine_truth_pairs(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (i BIGINT,a BOOLEAN,b BOOLEAN)").unwrap();
+        db.execute("INSERT INTO t VALUES (0,FALSE,FALSE),(1,FALSE,TRUE),(2,FALSE,NULL),(3,TRUE,FALSE),(4,TRUE,TRUE),(5,TRUE,NULL),(6,NULL,FALSE),(7,NULL,TRUE),(8,NULL,NULL)").unwrap();
+        use Value::{Boolean as B,Null as N};
+        match db.execute("SELECT a AND b, a OR b, NOT (a AND b) FROM t ORDER BY i").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![
+                vec![B(false),B(false),B(true)],
+                vec![B(false),B(true),B(true)],
+                vec![B(false),N,B(true)],
+                vec![B(false),B(true),B(true)],
+                vec![B(true),B(true),B(false)],
+                vec![N,B(true),N],
+                vec![B(false),N,B(true)],
+                vec![N,B(true),N],
+                vec![N,N,N],
+            ]),
+            _=>panic!("expected rows"),
+        }
+        match db.execute("SELECT SUM(a AND b), COUNT(a OR b), SUM(NOT a AND b) FROM t").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(1),Value::Count(6),Value::Integer(1)]]),
+            _=>panic!("expected rows"),
+        }
+        assert!(db.execute("SELECT a AND i FROM t").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

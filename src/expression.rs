@@ -1,6 +1,6 @@
 //! Bound strict signed-i64 expressions. No SQL coercion, volatility or
 //! evaluation-order promises beyond this explicitly admitted operator set.
-use crate::predicate::{Column, PredicateBlock, PredicateError};
+use crate::predicate::{Column, PredicateBlock, PredicateError, TruthMask};
 use std::collections::BTreeMap;
 use crate::types::LogicalType;
 
@@ -22,6 +22,8 @@ pub enum Expression {
     Column(usize),
     Literal(Option<i64>),
     Cast{input:Box<Expression>,target:LogicalType,try_cast:bool},
+    Not(Box<Expression>),
+    Logic{conjunction:bool,left:Box<Expression>,right:Box<Expression>},
     Binary { op: Arithmetic, left: Box<Expression>, right: Box<Expression> },
 }
 
@@ -31,8 +33,26 @@ enum Node {
     Literal(Option<i64>),
     Binary(Arithmetic,usize,usize),
     Cast(usize,LogicalType,bool),
+    Not(usize),Logic(bool,usize,usize),
 }
 
+// A DAG slot can keep its native column, truth mask, or both. Convert
+// once only on demand; logical chains never expand intermediate masks.
+struct RuntimeValue {column:Option<Column>,truth:Option<TruthMask>}
+impl RuntimeValue {
+    fn column(c:Column)->Self{Self{column:Some(c),truth:None}}
+    fn truth(t:TruthMask)->Self{Self{column:None,truth:Some(t)}}
+    fn ensure_truth(&mut self){
+        if self.truth.is_none(){
+            self.truth=Some(TruthMask::from_boolean(self.column.as_ref().expect("live value")));
+        }
+    }
+    fn ensure_column(&mut self){
+        if self.column.is_none(){
+            self.column=Some(self.truth.as_ref().expect("live mask").boolean_column());
+        }
+    }
+}
 /// A topologically ordered, bound expression DAG. Identical subexpressions
 /// share one evaluation. No reassociation or cancellation across checked
 /// operations: overflow is observable.
@@ -44,7 +64,7 @@ pub struct ExpressionProgram {
 
 impl ExpressionProgram {
     pub fn compile(width:usize, expressions:&[Expression]) -> Result<Self,PredicateError> {
-        enum Task<'a> { Visit(&'a Expression), Binary(Arithmetic),Cast(LogicalType,bool) }
+        enum Task<'a> { Visit(&'a Expression), Binary(Arithmetic),Cast(LogicalType,bool),Not,Logic(bool) }
         let mut nodes=Vec::new();
         let mut intern=BTreeMap::<Node,usize>::new();
         let mut outputs=Vec::with_capacity(expressions.len());
@@ -58,6 +78,19 @@ impl ExpressionProgram {
                         Node::Column(*i)
                     }
                     Task::Visit(Expression::Literal(v)) => Node::Literal(*v),
+                    Task::Visit(Expression::Not(input))=>{
+                        work.push(Task::Not);work.push(Task::Visit(input.as_ref()));continue;
+                    }
+                    Task::Visit(Expression::Logic{conjunction,left,right})=>{
+                        work.push(Task::Logic(*conjunction));
+                        work.push(Task::Visit(right.as_ref()));work.push(Task::Visit(left.as_ref()));continue;
+                    }
+                    Task::Not=>Node::Not(stack.pop().expect("not operand")),
+                    Task::Logic(and)=>{
+                        let b=stack.pop().expect("right logic operand");
+                        let a=stack.pop().expect("left logic operand");
+                        Node::Logic(and,a,b)
+                    }
                     Task::Visit(Expression::Cast{input,target,try_cast})=>{
                         work.push(Task::Cast(*target,*try_cast));work.push(Task::Visit(input.as_ref()));continue;
                     }
@@ -101,40 +134,65 @@ impl ExpressionProgram {
         // Count uses including outputs; release dead temporaries promptly.
         let mut uses=vec![0usize;self.nodes.len()];
         for &node in &self.nodes {
-            if let Node::Binary(_,a,b)=node { uses[a]+=1; uses[b]+=1; }
-            if let Node::Cast(a,..)=node{uses[a]+=1;}
+            match node{
+                Node::Binary(_,a,b)|Node::Logic(_,a,b)=>{uses[a]+=1;uses[b]+=1;}
+                Node::Cast(a,..)|Node::Not(a)=>uses[a]+=1,
+                _=>{}
+            }
         }
         for &i in &self.outputs { uses[i]+=1; }
-        let mut values:Vec<Option<Column>>=(0..self.nodes.len()).map(|_|None).collect();
+        let mut values:Vec<Option<RuntimeValue>>=(0..self.nodes.len()).map(|_|None).collect();
         for (i,&node) in self.nodes.iter().enumerate() {
             let value=match node {
-                Node::Column(c) => {
+                Node::Column(c)=>{
                     let input=block.column(c).expect("bound column");
-                    match rows { Some(r)=>input.take(r)?, None=>input.clone() }
+                    RuntimeValue::column(match rows{Some(r)=>input.take(r)?,None=>input.clone()})
                 }
-                Node::Literal(v)=>Column::constant(v,len),
+                Node::Literal(v)=>RuntimeValue::column(Column::constant(v,len)),
                 Node::Cast(a,t,try_cast)=>{
-                    let result=t.cast(values[a].as_ref().expect("live cast"),try_cast)?;
+                    let input=values[a].as_mut().expect("live cast");
+                    input.ensure_column();
+                    let result=t.cast(input.column.as_ref().expect("column"),try_cast)?;
                     uses[a]-=1;if uses[a]==0{values[a]=None;}
-                    result
+                    RuntimeValue::column(result)
+                }
+                Node::Not(a)=>{
+                    let input=values[a].as_mut().expect("live not");
+                    input.ensure_truth();
+                    let result=input.truth.as_ref().expect("mask").negate();
+                    uses[a]-=1;if uses[a]==0{values[a]=None;}
+                    RuntimeValue::truth(result)
+                }
+                Node::Logic(and,a,b)=>{
+                    values[a].as_mut().expect("live left").ensure_truth();
+                    values[b].as_mut().expect("live right").ensure_truth();
+                    let result=values[a].as_ref().expect("left").truth.as_ref().expect("mask")
+                        .combine(values[b].as_ref().expect("right").truth.as_ref().expect("mask"),and);
+                    for operand in [a,b]{
+                        uses[operand]-=1;if uses[operand]==0{values[operand]=None;}
+                    }
+                    RuntimeValue::truth(result)
                 }
                 Node::Binary(op,a,b)=>{
-                    let result=values[a].as_ref().expect("live left").arithmetic(
-                        values[b].as_ref().expect("live right"),op)?;
-                    for operand in [a,b] {
-                        uses[operand]-=1;
-                        if uses[operand]==0 { values[operand]=None; }
+                    values[a].as_mut().expect("live left").ensure_column();
+                    values[b].as_mut().expect("live right").ensure_column();
+                    let result=values[a].as_ref().expect("left").column.as_ref().expect("column")
+                        .arithmetic(values[b].as_ref().expect("right").column.as_ref().expect("column"),op)?;
+                    for operand in [a,b]{
+                        uses[operand]-=1;if uses[operand]==0{values[operand]=None;}
                     }
-                    result
+                    RuntimeValue::column(result)
                 }
             };
-            if uses[i]!=0 { values[i]=Some(value); }
+            if uses[i]!=0{values[i]=Some(value);}
         }
         let mut result=Vec::with_capacity(self.outputs.len());
-        for &i in &self.outputs {
+        for &i in &self.outputs{
             uses[i]-=1;
-            result.push(if uses[i]==0 { values[i].take().expect("live output") }
-                else { values[i].as_ref().expect("live output").clone() });
+            let value=values[i].as_mut().expect("live output");
+            value.ensure_column();
+            result.push(if uses[i]==0{value.column.take().expect("column")}
+                else{value.column.as_ref().expect("column").clone()});
         }
         Ok(result)
     }

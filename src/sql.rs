@@ -13,6 +13,7 @@ pub(crate) struct Relation {pub table:String,pub alias:String}
 pub(crate) enum Scalar {
     Column(Name),Literal(Option<i64>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
+    Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
 impl Scalar {
     pub(crate) fn label(&self)->String{
@@ -22,6 +23,8 @@ impl Scalar {
             Self::Literal(None)=>"NULL".into(),
             Self::Boolean(v)=>v.to_string(),
             Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
+            Self::Not(a)=>format!("(NOT {})",a.label()),
+            Self::Logic(and,a,b)=>format!("({} {} {})",a.label(),if *and{"AND"}else{"OR"},b.label()),
             Self::Binary(op,a,b)=>{
                 let op=match op{Arithmetic::Add=>"+",Arithmetic::Subtract=>"-",Arithmetic::Multiply=>"*"};
                 format!("({} {op} {})",a.label(),b.label())
@@ -159,7 +162,7 @@ impl Parser {
         }
         Ok(e)
     }
-    fn scalar(&mut self,depth:usize)->Result<Scalar,String>{
+    fn sum(&mut self,depth:usize)->Result<Scalar,String>{
         let mut e=self.product(depth)?;
         loop{
             let op=if self.take(Token::Plus){Arithmetic::Add}
@@ -169,13 +172,34 @@ impl Parser {
         }
         Ok(e)
     }
+    fn scalar_not(&mut self,depth:usize)->Result<Scalar,String>{
+        if depth>64{return Err("scalar nesting too deep".into());}
+        if self.eat("not"){
+            self.scalar_node()?;return Ok(Scalar::Not(Box::new(self.scalar_not(depth+1)?)));
+        }
+        self.sum(depth)
+    }
+    fn scalar_and(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.scalar_not(depth)?;
+        while self.eat("and"){
+            self.scalar_node()?;e=Scalar::Logic(true,Box::new(e),Box::new(self.scalar_not(depth)?));
+        }
+        Ok(e)
+    }
+    fn scalar(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.scalar_and(depth)?;
+        while self.eat("or"){
+            self.scalar_node()?;e=Scalar::Logic(false,Box::new(e),Box::new(self.scalar_and(depth)?));
+        }
+        Ok(e)
+    }
     fn relation(&mut self)->Result<Relation,String>{
         let table=self.ident()?;let alias=if self.eat("as"){self.ident()?}else{table.clone()};
         Ok(Relation{table,alias})
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
-        if matches!(self.peek(),Some(Token::Word(w)) if w!="cast" && w!="try_cast") &&
+        if matches!(self.peek(),Some(Token::Word(w)) if w!="cast" && w!="try_cast" && w!="not") &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,

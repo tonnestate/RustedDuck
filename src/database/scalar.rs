@@ -19,6 +19,22 @@ fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<Colum
             let (input,_)=bind_scalar(e,types,bind)?;
             (Expression::Cast{input:Box::new(input),target:*t,try_cast:*try_cast},*t)
         }
+        Scalar::Not(a)=>{
+            let (input,ty)=bind_scalar(a,types,bind)?;
+            if ty!=LogicalType::Boolean && !matches!(a.as_ref(),Scalar::Literal(None)){
+                return Err(error("NOT requires BOOLEAN; use CAST"));
+            }
+            (Expression::Not(Box::new(input)),LogicalType::Boolean)
+        }
+        Scalar::Logic(and,a,b)=>{
+            let (left,lt)=bind_scalar(a,types,bind)?;
+            let (right,rt)=bind_scalar(b,types,bind)?;
+            if (lt!=LogicalType::Boolean && !matches!(a.as_ref(),Scalar::Literal(None))) ||
+                (rt!=LogicalType::Boolean && !matches!(b.as_ref(),Scalar::Literal(None))){
+                return Err(error("AND/OR require BOOLEAN; use CAST"));
+            }
+            (Expression::Logic{conjunction:*and,left:Box::new(left),right:Box::new(right)},LogicalType::Boolean)
+        }
         Scalar::Binary(op,a,b)=>{
             let (left,mut lt)=bind_scalar(a,types,bind)?;
             let (right,mut rt)=bind_scalar(b,types,bind)?;

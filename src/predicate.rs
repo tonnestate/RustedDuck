@@ -199,7 +199,7 @@ impl TruthMask {
         }
     }
 
-    fn combine(&self, rhs: &Self, conjunction: bool) -> Self {
+    pub(crate) fn combine(&self, rhs: &Self, conjunction: bool) -> Self {
         debug_assert_eq!(self.row_count, rhs.row_count);
         let yes = self.yes.iter().zip(rhs.yes.iter())
             .map(|(&a, &b)| if conjunction { a & b } else { a | b })
@@ -210,8 +210,19 @@ impl TruthMask {
         Self { row_count: self.row_count, yes, no }
     }
 
-    fn negate(&self) -> Self {
+    pub(crate) fn negate(&self) -> Self {
         Self { row_count: self.row_count, yes: self.no.clone(), no: self.yes.clone() }
+    }
+
+    pub(crate) fn from_boolean(column:&Column)->Self{
+        Self::scan(Atom::Compare{column:0,op:Compare::Ne,value:Some(0)},column)
+    }
+
+    pub(crate) fn boolean_column(&self)->Column{
+        let cells=(0..self.row_count).map(|row|match self.at(row).expect("live mask row"){
+            Truth::True=>Some(1),Truth::False=>Some(0),Truth::Unknown=>None,
+        }).collect();
+        crate::representation::choose(cells)
     }
 
     fn bitmap_bytes(&self) -> usize {
