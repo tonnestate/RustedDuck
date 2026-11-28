@@ -162,6 +162,19 @@ mod tests{
         assert_eq!(m.finish().unwrap(),Value::float(u128::MAX as f64));
     }
     #[test]
+    fn weighted_wide_mean_and_count_overflow(){
+        let mut a=Mean::new(LogicalType::UHugeInt).unwrap();
+        a.add_weighted(&Value::Unsigned(u128::MAX),u64::MAX as u128).unwrap();
+        assert_eq!(a.finish().unwrap(),Value::float(u128::MAX as f64));
+        assert!(a.add_weighted(&Value::Unsigned(1),1).is_err());
+        let mut a=Mean::new(LogicalType::HugeInt).unwrap();
+        let mut b=Mean::new(LogicalType::HugeInt).unwrap();
+        b.add(&Value::Integer(i128::MAX)).unwrap();
+        b.add(&Value::Integer(i128::MIN)).unwrap();
+        a.merge_weighted(b,1_000_000_000).unwrap();
+        assert_eq!(a.finish().unwrap(),Value::float(-0.5));
+    }
+    #[test]
     fn scaled_exact_mean_and_ties(){
         let ty=crate::numeric::DecimalType::new(38,38).unwrap();
         let mut m=Mean::new(LogicalType::Decimal(ty)).unwrap();
