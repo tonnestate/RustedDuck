@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod predicate;
 mod reduce;
 mod quotient;
+mod substitution;
 pub use reduce::evaluate_projected;
 
 pub type Var = u32;
@@ -180,8 +181,9 @@ impl<S: Semiring> Factor<S> {
 }
 
 /// Eliminate one variable from its entire bucket by distributivity.
-/// Factor scopes outside the bucket are untouched. For the last pair,
-/// fuse join with projection to avoid the full intermediate join.
+/// Factor scopes outside the bucket are untouched. A functional selector
+/// may leave several independent reduced factors rather than one product.
+/// Otherwise fuse the last join with projection where applicable.
 pub fn eliminate<S: Semiring>(
     factors: &mut Vec<Factor<S>>, var: Var,
 ) -> Result<(), Error> {
@@ -189,6 +191,13 @@ pub fn eliminate<S: Semiring>(
     let mut bucket: Vec<&Factor<S>> = factors.iter()
         .filter(|f| f.scope.binary_search(&var).is_ok()).collect();
     if bucket.is_empty() { return Err(Error::MissingVariable(var)); }
+    // A verified functional selector can remove the variable from every
+    // factor without forming their product at all. Preserve factorization.
+    if let Some(reduced) = substitution::try_substitute(&bucket, var) {
+        factors.retain(|f| f.scope.binary_search(&var).is_err());
+        factors.extend(reduced);
+        return Ok(());
+    }
     bucket.sort_by_key(|f| f.rows.len());
     let result = if bucket.len() == 1 {
         bucket[0].sum_out(var)?

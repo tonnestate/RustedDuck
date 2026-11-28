@@ -25,6 +25,10 @@ The initial kernel uses sparse factor tables, checked natural-number multiplicit
 
 The factor kernel now optionally groups eliminated join keys with exactly identical weighted boundary profiles, preaggregates the opposite boundary per class, and contracts representatives. The adaptive route uses exact equality after hashing and falls back when its work guard rejects the quotient. It currently handles binary contractions with one shared eliminated variable and disjoint remaining scopes. See [the mathematical derivation](docs/CONCEPT.md#third-implementation-exact-semantic-quotient-contraction).
 
+## Functional selector substitution
+
+The elimination engine can recognize a partial functional selector from exact nonzero support and remove its determined variable from the entire bucket without multiplying its factors. Selector weights are preserved once; missing or incompatible values are discarded. The determinant must already be present in every other bucket factor. See [the derivation](docs/CONCEPT.md#fourth-implementation-functional-selector-substitution).
+
 ## Exact predicate reuse
 
 The independent `predicate` module evaluates nullable integer comparisons and IS NULL on immutable owned blocks. It retains true and false bitmaps (unknown implicit), derives AND/OR/NOT wordwise, and bounds resident atomic-cache entries and bitmap payload. Cache identity is local to the immutable block; MVCC and full SQL typing are not implemented. See [the development concept](docs/CONCEPT.md#second-implementation-exact-predicate-reuse-with-three-valued-logic).
