@@ -2073,7 +2073,7 @@ mod floating_sql_tests{
         db.execute("CREATE TABLE s AS SELECT SUM(f) AS v FROM c").unwrap();
         assert_eq!(db.column_types("s"),Some([LogicalType::Double].as_slice()));
         assert_eq!(rows(db.execute("SELECT v FROM s").unwrap()),vec![vec![Value::float(1.75)]]);
-        assert!(db.execute("SELECT f+1 FROM a").is_err());
+        assert_eq!(rows(db.execute("SELECT f+1 FROM a WHERE f=0.25").unwrap()),vec![vec![Value::float(1.25)]]);
         assert!(db.execute("SELECT CAST(f AS BIGINT) FROM a").is_err());
         assert!(db.execute("SELECT COUNT(DISTINCT f) FROM a").is_err());
         assert!(db.execute("SELECT a.f FROM a JOIN b ON a.f=b.f").is_err());
@@ -2134,5 +2134,64 @@ mod decimal_sql_tests{
         assert!(db.execute("INSERT INTO t VALUES (-0.01)").is_err());
         assert!(db.execute("INSERT INTO t VALUES (184467440737095516.160)").is_err());
         assert_eq!(rows(db.execute("DELETE FROM t WHERE x>184467440737095516.16 RETURNING x").unwrap()),vec![vec![decimal(38,2,18446744073709551617)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod numeric_expression_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    use crate::numeric::{Decimal,DecimalType};
+    fn d(w:u8,s:u8,n:i128)->Value{Value::Decimal(Decimal::from_scaled(DecimalType::new(w,s).unwrap(),n).unwrap())}
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows}
+    #[test]
+    fn decimal_expression_types_and_grouped_aggregate(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (k BIGINT, a DECIMAL(9,2), b DECIMAL(8,3))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,12.34,2.500),(1,-1.00,2.000),(2,NULL,1.000)").unwrap();
+        db.execute("CREATE TABLE c AS SELECT a+b AS s,a-b AS diff,a*b AS p FROM t WHERE k=1").unwrap();
+        let types=[LogicalType::Decimal(DecimalType::new(11,3).unwrap()),
+            LogicalType::Decimal(DecimalType::new(11,3).unwrap()),
+            LogicalType::Decimal(DecimalType::new(17,5).unwrap())];
+        assert_eq!(db.column_types("c"),Some(types.as_slice()));
+        assert_eq!(rows(db.execute("SELECT s,diff,p FROM c ORDER BY p DESC").unwrap()),vec![
+            vec![d(11,3,14840),d(11,3,9840),d(17,5,3085000)],
+            vec![d(11,3,1000),d(11,3,-3000),d(17,5,-200000)]]);
+        assert_eq!(rows(db.execute("SELECT k,SUM(a*b) AS s,COUNT(a*b) AS n FROM t GROUP BY k ORDER BY k").unwrap()),
+            vec![vec![Value::Integer(1),d(38,5,2885000),Value::Count(2)],vec![Value::Integer(2),Value::Null,Value::Count(0)]]);
+    }
+    #[test]
+    fn cast_exact_decimal_rounding_and_try_cast(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, x DECIMAL(12,3))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,-1.235),(2,123.456),(3,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT CAST(x AS DECIMAL(6,2)),CAST(x AS BIGINT),TRY_CAST(x AS DECIMAL(3,2)) FROM t ORDER BY id").unwrap()),
+            vec![vec![d(6,2,-124),Value::Integer(-1),d(3,2,-124)],vec![d(6,2,12346),Value::Integer(123),Value::Null],vec![Value::Null,Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT CAST(x AS DECIMAL(3,2)) FROM t WHERE id=2").is_err());
+        assert_eq!(rows(db.execute("SELECT CAST(x AS DECIMAL(3,2)) FROM t WHERE id=1").unwrap()),vec![vec![d(3,2,-124)]]);
+        assert_eq!(rows(db.execute("SELECT CAST(1.005 AS DECIMAL(4,2)),CAST(id AS DECIMAL(6,2)) FROM t WHERE id=1").unwrap()),vec![vec![d(4,2,101),d(6,2,100)]]);
+    }
+    #[test]
+    fn float_expression_uses_declared_precision(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (f FLOAT,d DOUBLE)").unwrap();
+        db.execute("INSERT INTO t VALUES (16777216,16777216),(NULL,NULL)").unwrap();
+        db.execute("CREATE TABLE c AS SELECT f+1 AS a,d+1 AS b,f+d AS c FROM t").unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::Float,LogicalType::Double,LogicalType::Double].as_slice()));
+        assert_eq!(rows(db.execute("SELECT a,b,c FROM c ORDER BY a").unwrap()),vec![
+            vec![Value::float(16777216.0),Value::float(16777217.0),Value::float(33554432.0)],
+            vec![Value::Null,Value::Null,Value::Null]]);
+        assert_eq!(rows(db.execute("SELECT SUM(f+1) FROM t").unwrap()),vec![vec![Value::float(16777216.0)]]);
+        assert!(db.execute("SELECT CAST(f AS DECIMAL(18,2)) FROM t").is_err());
+    }
+    #[test]
+    fn numeric_literals_on_integer_schema_and_decimal_width_limit(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert_eq!(rows(db.execute("SELECT 0.1+0.2,CAST(id AS DOUBLE)+0.5e0 FROM t").unwrap()),
+            vec![vec![d(2,1,3),Value::float(1.5)]]);
+        assert!(db.execute("SELECT CAST(id AS DECIMAL(38,0))+1 FROM t").is_err());
+        assert!(db.execute("SELECT CAST(id AS DECIMAL(38,0))*CAST(id AS DECIMAL(2,0)) FROM t").is_err());
     }
 }
