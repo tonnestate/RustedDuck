@@ -49,9 +49,10 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
             for (j,value) in row.iter().enumerate(){
                 if j>0{out.write_char(',')?;}
                 match value{
-                    None=>out.write_str("NULL")?,
-                    Some(sql::Input::Number(n))=>write!(&mut out,"{n}")?,
-                    Some(sql::Input::Text(s))=>{
+                    sql::InsertCell::Default=>out.write_str("DEFAULT")?,
+                    sql::InsertCell::Value(None)=>out.write_str("NULL")?,
+                    sql::InsertCell::Value(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
+                    sql::InsertCell::Value(Some(sql::Input::Text(s)))=>{
                         out.write_char('\'')?;
                         for part in s.split_inclusive('\''){
                             out.write_str(part)?;
@@ -74,7 +75,9 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
         write!(&mut out,"CREATE TABLE {name} (")?;
-        for (i,(name,ty)) in columns.iter().enumerate(){
+        for (i,(name,ty,default)) in columns.iter().enumerate(){
+            // CTAS deliberately copies only names and types.
+            if default.is_some(){return Err(std::fmt::Error);}
             if i!=0{out.write_char(',')?;}
             write!(&mut out,"{name} {ty:?}")?;
         }
@@ -451,6 +454,31 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+    #[test]
+    fn column_defaults_survive_wal_checkpoint_compaction_and_reopen(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("ALTER TABLE t ADD name VARCHAR DEFAULT 'first'").unwrap();
+        db.execute("ALTER TABLE t ADD wide HUGEINT DEFAULT 170141183460469231731687303715884105727").unwrap();
+        db.execute("ALTER TABLE t ALTER name SET DEFAULT 'later'").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (2)").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.checkpoint().unwrap();
+        db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("INSERT INTO t (id,name) VALUES (3,NULL)").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (4)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name,wide FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        let w=Value::Integer(i128::MAX);
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("first".into()),w.clone()],
+            vec![Value::Integer(2),Value::Text("later".into()),w.clone()],
+            vec![Value::Integer(3),Value::Null,w.clone()],
+            vec![Value::Integer(4),Value::Text("later".into()),w]]);
     }
     #[test]
     fn alter_type_replays_checked_coordinate_transport(){
