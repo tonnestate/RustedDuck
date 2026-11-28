@@ -894,21 +894,7 @@ mod tests {
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         assert_eq!(db.db.catalog["t"].dictionary.len(),4);
         for (sql,expected) in [
-            ("SELECT COUNT(*) FROM t WHERE regexp_matches(email, '@example[.]de {
-        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        db.execute("CREATE TABLE t (x BIGINT)").unwrap();
-        let before=fs::metadata(&wal).unwrap().len();
-        assert!(db.execute("INSERT INTO t VALUES (1,2)").is_err());
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-        drop(db);
-        OpenOptions::new().append(true).open(&wal).unwrap().write_all(&[1,2,3]).unwrap();
-        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        assert_eq!(count(&mut db),0);
-        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
-    }
-}
-)",2),
+            ("SELECT COUNT(*) FROM t WHERE regexp_matches(email, '@example[.]de$')",2),
             ("SELECT COUNT(*) FROM t WHERE NOT regexp_matches(email, '@')",3),
             ("SELECT COUNT(*) FROM t WHERE regexp_full_match(email, '[a-z]+')",1),
             ("SELECT COUNT(*) FROM t WHERE regexp_matches(email, 'o''brien','i')",1),
