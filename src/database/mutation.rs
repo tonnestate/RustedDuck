@@ -19,8 +19,10 @@ fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
 pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType],dictionary:&Dictionary)->Result<Predicate,DatabaseError>{
     Ok(match c {
         Condition::RealCompare(n,op,value)=>{let col=bind(n,table,columns)?;
-            crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql)?},
+            if types[col].is_decimal(){crate::numeric::decimal_predicate(types,col,*op,value).map_err(DatabaseError::Sql)?}
+            else{crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql)?}},
         Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
+            if types[col].is_decimal(){return crate::numeric::decimal_predicate(types,col,*op,value).map_err(DatabaseError::Sql);}
             if types[col].is_float(){return crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql);}
             if types[col]!=super::LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
             dictionary.compare(wide::start(types,col),*op,value)},
@@ -33,6 +35,9 @@ pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super:
         Condition::Compare(n,op,value)=>{
             let col=bind(n,table,columns)?;
             if types[col]==super::LogicalType::Varchar && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
+            if types[col].is_decimal(){
+                if let Some(v)=value{return crate::numeric::decimal_predicate(types,col,*op,&v.to_string()).map_err(DatabaseError::Sql);}
+            }
             wide::comparison(types,col,*op,*value)
         },
         Condition::Truth(n)=>{let col=bind(n,table,columns)?;
