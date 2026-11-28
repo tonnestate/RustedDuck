@@ -7,6 +7,7 @@ pub mod predicate;
 mod reduce;
 mod quotient;
 mod substitution;
+mod basis;
 pub use reduce::evaluate_projected;
 
 pub type Var = u32;
@@ -139,7 +140,10 @@ impl<S: Semiring> Factor<S> {
                 // contraction if quotient construction or evaluation fails.
                 match quotient::try_contract(self, rhs, var) {
                     Ok(Some(result)) => Ok(result),
-                    Ok(None) | Err(_) => self.contract(rhs, Some(var)),
+                    Ok(None) | Err(_) => match basis::try_contract(self, rhs, var) {
+                        Some(result) => Ok(result),
+                        None => self.contract(rhs, Some(var)),
+                    },
                 }
             },
             (false, false) => Err(Error::MissingVariable(var)),

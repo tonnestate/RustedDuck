@@ -29,6 +29,10 @@ The factor kernel now optionally groups eliminated join keys with exactly identi
 
 Natural-number weighted profiles are normalized by their greatest common divisor in the adaptive quotient path, so proportional profiles can share one primitive vector. Their individual integer scales are transferred to the opposite factor. Exact equality remains mandatory; other semirings retain equality-only grouping unless explicitly opting into the exact natural-number interface. This is a restricted exact factorization, not full linear rank reduction. See [the derivation](docs/CONCEPT.md#fifth-implementation-exact-primitive-ray-basis-reduction).
 
+## Bounded exact linear basis reduction
+
+When primitive-ray grouping declines, the natural-number contraction can try a sparse rational echelon basis. It reduces general linearly dependent profiles and accumulates the opposite factor during basis construction, returning only exact nonnegative integral results. Rank, input and coordinate-work limits and checked arithmetic trigger fallback. See [the T1 transfer and limitations](docs/CONCEPT.md#sixth-implementation-bounded-exact-sparse-linear-basis-reduction).
+
 ## Functional selector substitution
 
 The elimination engine can recognize a partial functional selector from exact nonzero support and remove its determined variable from the entire bucket without multiplying its factors. Selector weights are preserved once; missing or incompatible values are discarded. The determinant must already be present in every other bucket factor. See [the derivation](docs/CONCEPT.md#fourth-implementation-functional-selector-substitution).
