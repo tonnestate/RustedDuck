@@ -80,7 +80,7 @@ pub(crate) struct Select {
 }
 pub(crate) enum Statement {
     Create(String,Vec<(String,LogicalType)>),Insert(String,Option<Vec<String>>,Vec<Vec<Option<Input>>>),
-    InsertSelect(String,Option<Vec<String>>,bool,Select),Drop(String),Select(Select),
+    InsertSelect(String,Option<Vec<String>>,bool,Select),CreateAs(String,Select),Drop(String),Select(Select),
     Update(String,Vec<(String,Option<Input>)>,Option<Condition>),
     Delete(String,Option<Condition>),
     Begin,Commit,Rollback,
@@ -545,7 +545,14 @@ impl Parser {
         }else if self.eat("rollback"){
             self.eat("work");Ok(Statement::Rollback)
         }else if self.eat("create"){
-            self.word("table")?;let name=self.ident()?;self.expect(Token::L)?;
+            self.word("table")?;let name=self.ident()?;
+            if self.eat("as"){
+                let wrapped=self.take(Token::L);self.word("select")?;
+                let source=self.select()?;
+                if wrapped{self.expect(Token::R)?;}
+                return Ok(Statement::CreateAs(name,source));
+            }
+            self.expect(Token::L)?;
             let mut columns=Vec::new();
             loop{
                 let column=self.ident()?;let ty=self.logical_type()?;
@@ -725,5 +732,41 @@ mod insert_select_tests{
         db.execute("INSERT INTO t BY NAME SELECT wide,id FROM s WHERE id=1").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT id,wide FROM t").unwrap()else{panic!("expected rows")};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Unsigned(u128::MAX)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod ctas_tests{
+    use crate::database::{Database,Limits,LogicalType,ResultSet,Value};
+    #[test]
+    fn ctas_preserves_types_and_empty_schema(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE s (id TINYINT,name VARCHAR,wide UHUGEINT,flag BOOLEAN)").unwrap();
+        db.execute("INSERT INTO s VALUES (1,'one',340282366920938463463374607431768211455,TRUE),(2,NULL,NULL,NULL)").unwrap();
+        assert!(matches!(db.execute("CREATE TABLE t AS SELECT name,id,wide,flag FROM s ORDER BY id").unwrap(),ResultSet::Affected(2)));
+        assert_eq!(db.column_types("t"),Some([LogicalType::Varchar,LogicalType::TinyInt,LogicalType::UHugeInt,LogicalType::Boolean].as_slice()));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name,wide,flag FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("one".into()),Value::Unsigned(u128::MAX),Value::Boolean(true)],
+            vec![Value::Integer(2),Value::Null,Value::Null,Value::Null]]);
+        db.execute("CREATE TABLE empty AS (SELECT * FROM s LIMIT 0)").unwrap();
+        assert_eq!(db.column_types("empty"),db.column_types("s"));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM empty").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Count(0)]]);
+    }
+    #[test]
+    fn ctas_aggregates_and_failed_creation_are_atomic(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE s (x BIGINT)").unwrap();
+        db.execute("INSERT INTO s VALUES (9223372036854775807),(9223372036854775807)").unwrap();
+        db.execute("CREATE TABLE totals AS SELECT SUM(x) AS total, COUNT(*) AS n FROM s").unwrap();
+        assert_eq!(db.column_types("totals"),Some([LogicalType::HugeInt,LogicalType::BigInt].as_slice()));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT * FROM totals").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(18446744073709551614),Value::Integer(2)]]);
+        for q in ["CREATE TABLE bad AS SELECT x,x FROM s","CREATE TABLE bad AS SELECT missing FROM s",
+            "CREATE TABLE bad AS SELECT x+1 AS overflow FROM s"]{
+            assert!(db.execute(q).is_err(),"{q}");assert!(db.column_types("bad").is_none());
+        }
+        assert!(db.execute("CREATE TABLE totals AS SELECT x FROM s").is_err());
     }
 }
