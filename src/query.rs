@@ -876,7 +876,7 @@ impl<'a> Selection<'a> {
             Some(words) => words.iter().map(|w| w.count_ones() as usize).sum(),
         }
     }
-    fn valid_count(self, column: &Column) -> usize {
+    pub(crate) fn valid_count(self, column: &Column) -> usize {
         match (self.words, column.validity_words()) {
             (None, None) => self.count,
             (Some(words), None) | (None, Some(words)) =>
