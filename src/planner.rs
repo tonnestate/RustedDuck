@@ -206,7 +206,7 @@ pub(super) fn contract_pair<S: Semiring>(
     let optimized = match choose_pair(&pair) {
         PairPlan::Direct => None,
         PairPlan::Quotient => quotient::try_contract(&pair, var).ok().flatten(),
-        PairPlan::Basis => basis::try_contract(&pair, var),
+        PairPlan::Basis => basis::try_contract(&pair),
     };
     // Never attempt another expensive method after rejection.
     match optimized {
