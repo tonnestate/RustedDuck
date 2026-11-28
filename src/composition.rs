@@ -49,20 +49,35 @@ impl RepeatedTransition {
     {
         self.count_vectors(steps,&self.endpoint(left),self.endpoint(right))
     }
-    fn count_vectors(&self,mut steps:u64,left:&[u128],mut right:Vec<u128>)->Option<u128> {
+    fn count_vectors(&self,steps:u64,left:&[u128],right:Vec<u128>)->Option<u128> {
+        self.count_vectors_limited(steps,left,right,None)
+    }
+    fn count_vectors_limited(&self,mut steps:u64,left:&[u128],mut right:Vec<u128>,
+        limit:Option<usize>)->Option<u128>
+    {
         let d=self.domain.len();
         if left.iter().all(|&x|x==0) || right.iter().all(|&x|x==0) {return Some(0);}
         if steps==0 {return dot(left,&right);}
+        let squares=(u64::BITS-1-steps.leading_zeros()) as usize;
+        let bits=steps.count_ones() as usize;
+        let dense=d*d*d*squares+d*d*bits;
+        let allowed=limit.unwrap_or(usize::MAX);
         // An invariant one-dimensional observable: M*1=lambda*1.
         // This is a sufficient condition for scalar powering, not a
         // claim of minimum observable rank.
-        if right.iter().all(|&x|x==1) {
+        if d*d+squares+bits<=allowed && right.iter().all(|&x|x==1) {
             if let Some(lambda)=self.uniform_row_sum() {
                 if lambda==0 {return Some(0);}
                 let n=left.iter().try_fold(0u128,|s,&x|s.checked_add(x))?;
                 return n.checked_mul(power(lambda,steps)?);
             }
         }
+        // Exact closure and polynomial powering are an optional
+        // alternative. Charge setup as well as reduced evaluation;
+        // do not select a lower rank merely because it exists.
+        if let Some(value)=crate::observable::try_count(&self.matrix,d,left,&right,
+            steps,allowed.min(dense)/2) {return Some(value);}
+        if dense>allowed {return None;}
         let mut matrix=self.matrix.clone();
         while steps!=0 {
             if steps&1!=0 {right=apply(&matrix,&right,d)?;}
@@ -192,7 +207,11 @@ pub(crate) fn try_count(factors:&[Factor<u128>])->Option<u128> {
         else if closed {cube.saturating_mul(squares+bits.saturating_sub(1))}
         else {cube.saturating_mul(squares).saturating_add(d*d*bits)};
     let baseline=edges.saturating_mul(reference.rows.len());
-    if arithmetic.saturating_mul(2)>baseline {return None;}
+    if closed && arithmetic.saturating_mul(2)>baseline {return None;}
+    // For paths a certified low-rank observable may fit even if dense
+    // powering does not. Require at least enough budget for setup.
+    if !closed && arithmetic.saturating_mul(2)>baseline &&
+        (d*d+2*d).saturating_mul(8)>baseline {return None;}
 
     let first_pos=reference.scope.binary_search(&source).ok()?;
     for &(i,source) in &path[1..] {
@@ -224,5 +243,5 @@ pub(crate) fn try_count(factors:&[Factor<u128>])->Option<u128> {
     }
     let left=weights(&operator.domain,factors,unary.get(&start))?;
     let right=weights(&operator.domain,factors,unary.get(&current))?;
-    operator.count_vectors(exp,&left,right)
+    operator.count_vectors_limited(exp,&left,right,Some(baseline/2))
 }

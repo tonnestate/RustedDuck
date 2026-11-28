@@ -39,7 +39,7 @@ impl Rational {
         Some(Self { n: n / g, d: d / g })
     }
 
-    fn from_natural(n: u128) -> Option<Self> {
+    pub(crate) fn from_natural(n: u128) -> Option<Self> {
         Self::new(i128::try_from(n).ok()?, 1)
     }
 
@@ -71,7 +71,7 @@ impl Rational {
         self.mul(Self::new(rhs.d, rhs.n)?)
     }
 
-    fn natural(self) -> Option<u128> {
+    pub(crate) fn natural(self) -> Option<u128> {
         if self.d != 1 || self.n < 0 { return None; }
         u128::try_from(self.n).ok()
     }

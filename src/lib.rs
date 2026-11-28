@@ -20,6 +20,7 @@ mod affine;
 mod semantic;
 mod memo;
 pub mod composition;
+mod observable;
 mod reduce;
 mod quotient;
 mod substitution;
