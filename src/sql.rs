@@ -78,7 +78,7 @@ impl JoinType{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum SetKind{Union,Intersect,Except}
 #[derive(Clone,Copy,Debug)]
-pub(crate) struct SetOp{pub kind:SetKind,pub all:bool}
+pub(crate) struct SetOp{pub kind:SetKind,pub all:bool,pub by_name:bool}
 pub(crate) struct Select {
     pub set_ops:Vec<(SetOp,Select)>,
     // None = ALL, empty = DISTINCT, nonempty = DISTINCT ON columns.
@@ -585,8 +585,9 @@ impl Parser {
                 else if self.eat("except"){SetKind::Except}else{break;};
             budget=budget.checked_sub(1).ok_or("set operation limit")?;
             let all=self.eat("all");if !all{self.eat("distinct");}
+            let by_name=if kind==SetKind::Union&&self.eat("by"){self.word("name")?;true}else{false};
             self.word("select")?;
-            select.set_ops.push((SetOp{kind,all},self.set_term(&mut budget)?));
+            select.set_ops.push((SetOp{kind,all,by_name},self.set_term(&mut budget)?));
         }
         let (order,limit,offset)=self.select_tail()?;
         select.order=order;select.limit=limit;select.offset=offset;
@@ -598,7 +599,7 @@ impl Parser {
             *budget=budget.checked_sub(1).ok_or("set operation limit")?;
             let all=self.eat("all");if !all{self.eat("distinct");}
             self.word("select")?;
-            select.set_ops.push((SetOp{kind:SetKind::Intersect,all},self.select_core()?));
+            select.set_ops.push((SetOp{kind:SetKind::Intersect,all,by_name:false},self.select_core()?));
         }
         Ok(select)
     }
@@ -1637,5 +1638,55 @@ mod set_operation_tests{
         // client result cap, but is never a separate client result.
         assert_eq!(rows(db.execute("SELECT x FROM a WHERE x='absent' UNION ALL SELECT x FROM a INTERSECT ALL SELECT x FROM b LIMIT 2 OFFSET 1").unwrap()),
             vec![vec![Value::Text("z".into())];2]);
+    }
+}
+
+
+#[cfg(test)]
+mod union_by_name_tests{
+    use crate::database::{Database,Limits,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->(Vec<String>,Vec<Vec<Value>>){
+        let ResultSet::Rows{columns,rows}=r else{panic!("expected rows")};(columns,rows)
+    }
+    #[test]
+    fn aligns_columns_and_nulls_before_duplicate_elimination(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (id BIGINT, name VARCHAR)").unwrap();
+        db.execute("CREATE TABLE b (name VARCHAR, id BIGINT, amount INTEGER)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'a'),(1,'a'),(2,'b')").unwrap();
+        db.execute("INSERT INTO b VALUES ('a',1,NULL),('c',3,7)").unwrap();
+        let (names,out)=rows(db.execute("SELECT * FROM a UNION BY NAME SELECT * FROM b ORDER BY id").unwrap());
+        assert_eq!(names,vec!["id","name","amount"]);
+        assert_eq!(out,vec![vec![Value::Integer(1),Value::Text("a".into()),Value::Null],
+            vec![Value::Integer(2),Value::Text("b".into()),Value::Null],
+            vec![Value::Integer(3),Value::Text("c".into()),Value::Integer(7)]]);
+        assert_eq!(rows(db.execute("SELECT * FROM a UNION ALL BY NAME SELECT * FROM b").unwrap()).1.len(),5);
+        assert!(db.execute("SELECT id,id FROM a UNION BY NAME SELECT * FROM b").is_err());
+    }
+    #[test]
+    fn empty_branches_widen_schema_and_preserve_ctas_and_insert(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (id TINYINT)").unwrap();
+        db.execute("CREATE TABLE b (id UTINYINT, note VARCHAR)").unwrap();
+        db.execute("CREATE TABLE c (flag BOOLEAN)").unwrap();
+        db.execute("INSERT INTO b VALUES (255,'b')").unwrap();
+        db.execute("CREATE TABLE result AS SELECT * FROM a UNION ALL BY NAME SELECT * FROM b UNION ALL BY NAME SELECT * FROM c").unwrap();
+        assert_eq!(db.column_types("result"),Some([LogicalType::SmallInt,LogicalType::Varchar,LogicalType::Boolean].as_slice()));
+        assert_eq!(rows(db.execute("SELECT * FROM result").unwrap()).1,vec![vec![Value::Integer(255),Value::Text("b".into()),Value::Null]]);
+        db.execute("INSERT INTO result BY NAME SELECT * FROM a UNION ALL BY NAME SELECT * FROM b").unwrap();
+        assert_eq!(rows(db.execute("SELECT COUNT(*) FROM result").unwrap()).1,vec![vec![Value::Count(2)]]);
+    }
+    #[test]
+    fn compressed_runs_and_mixed_positional_chain(){
+        let mut limits=Limits::default();limits.max_result_rows=2;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a (x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(1),(1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(2),(2)").unwrap();
+        assert_eq!(rows(db.execute("SELECT * FROM a UNION ALL BY NAME SELECT * FROM b LIMIT 2 OFFSET 3").unwrap()).1,
+            vec![vec![Value::Integer(1),Value::Null],vec![Value::Null,Value::Integer(2)]]);
+        assert_eq!(rows(db.execute("SELECT x AS y FROM a UNION BY NAME SELECT y FROM b EXCEPT SELECT y FROM b ORDER BY y").unwrap()).1,
+            vec![vec![Value::Integer(1)]]);
     }
 }
