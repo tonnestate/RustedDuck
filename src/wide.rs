@@ -124,7 +124,7 @@ pub(crate) fn comparison(types:&[LogicalType],column:usize,op:Compare,v:Option<I
     let Some(v)=v else{return atom(c,op,None);};
     // Only NULL and zero truth tests may reach this decimal path;
     // ordinary decimal comparisons bind exact scaled literals separately.
-    if let LogicalType::Decimal(d)=ty{
+    if ty.is_decimal(){
         return crate::numeric::predicate(ty,c,op,&v.to_string()).expect("bound decimal truth test");
     }
     if ty.is_float(){return atom(c,op,Some(crate::numeric::literal_key(ty,&v.to_string()).expect("integer to float")));}
