@@ -64,6 +64,7 @@ impl Output{
                     Value::Text(dictionary.get(h).ok_or(QueryError::InvalidBindings)?.clone())
                 }
                 Some(h) if f.ty==LogicalType::Boolean=>Value::Boolean(h!=0),
+                Some(h) if f.ty.is_float()=>Value::Float(crate::numeric::logical_key(f.ty,h)),
                 Some(h) if f.ty.is_wide()=>{
                     let l=get(f.lane+1).ok_or(QueryError::InvalidBindings)?;
                     match wide::combine(f.ty,h,l).ok_or(QueryError::InvalidBindings)?{
