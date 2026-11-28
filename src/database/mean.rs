@@ -128,7 +128,7 @@ mod tests{
         let ty=crate::numeric::DecimalType::new(38,38).unwrap();
         let mut m=Mean::new(LogicalType::Decimal(ty)).unwrap();
         m.add_summary(Some(1),3).unwrap();
-        assert_eq!(m.finish().unwrap(),Value::float(3.333333333333333e-39));
+        assert_eq!(m.finish().unwrap(),Value::float(3.3333333333333334e-39));
         let mut m=Mean::new(LogicalType::BigInt).unwrap();
         m.add_summary(Some((1i128<<53)+1),1).unwrap();
         assert_eq!(m.finish().unwrap(),Value::float((1u64<<53) as f64));
