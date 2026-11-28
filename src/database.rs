@@ -281,17 +281,34 @@ impl Database{
                 self.catalog.remove(&name).ok_or_else(||error("unknown table"))?;
                 Ok(ResultSet::Affected(0))
             }
-            Statement::Insert(name,rows)=>{
+            Statement::Insert(name,columns,rows)=>{
                 let entry=self.catalog.get_mut(&name).ok_or_else(||error("unknown table"))?;
                 let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
                 if count>self.limits.max_table_rows{return Err(error("table row limit"));}
-                if rows.iter().any(|r|r.len()!=entry.names.len()){return Err(error("INSERT column count mismatch"));}
+                // Bind target names once per statement in the supplied
+                // order, independently of physical storage coordinates.
+                let targets:Vec<usize>=if let Some(columns)=columns{
+                    let mut seen=BTreeSet::new();
+                    let mut bound=Vec::with_capacity(columns.len());
+                    for name in columns{
+                        let column=entry.names.iter().position(|c|c==&name)
+                            .ok_or_else(||error(format!("unknown INSERT column {name}")))?;
+                        if !seen.insert(column){return Err(error("duplicate INSERT column"));}
+                        bound.push(column);
+                    }
+                    bound
+                }else{(0..entry.names.len()).collect()};
+                if rows.iter().any(|r|r.len()!=targets.len()){return Err(error("INSERT column count mismatch"));}
+                let target_lanes:Vec<_>=targets.iter().map(|&c|(wide::start(&entry.types,c),entry.types[c])).collect();
                 // Convert the full input before any catalog mutation.
+                // Omitted nullable columns begin with all physical NULL
+                // lanes, including both coordinates of 128-bit types.
                 let mut dictionary=entry.dictionary.clone();
                 let rows=rows.into_iter().map(|row|{
-                    let mut lanes=Vec::with_capacity(entry.table.column_count());
-                    for (v,&t) in row.into_iter().zip(&entry.types){
-                        lanes.extend(dictionary.encode(t,v).map_err(DatabaseError::Sql)?);
+                    let mut lanes=vec![None;entry.table.column_count()];
+                    for (v,&(start,t)) in row.into_iter().zip(&target_lanes){
+                        let encoded=dictionary.encode(t,v).map_err(DatabaseError::Sql)?;
+                        lanes[start..start+encoded.len()].copy_from_slice(&encoded);
                     }
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
