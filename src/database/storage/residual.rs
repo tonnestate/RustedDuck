@@ -157,6 +157,18 @@ pub(super) fn read<R:Read>(d:&mut Decoder<R>,n:usize,tag:u8,
     if let Relation::Offset(a,delta)=relation{
         return Ok((Column::offset_view(&previous[a],delta).map_err(QueryError::from)?,depth));
     }
+    // ADD/SUB/MUL stay non-materializing views: one streaming pass certifies
+    // checked arithmetic on every jointly valid row and fixes exact extrema.
+    if let Relation::Binary(a,b,op)=relation{
+        let view_op=match op{Op::Add=>Some(crate::predicate::ViewOp::Add),
+            Op::Sub=>Some(crate::predicate::ViewOp::Sub),Op::Mul=>Some(crate::predicate::ViewOp::Mul),Op::Xor=>None};
+        if let Some(vo)=view_op{
+            let (x,y)=(previous.get(a).ok_or_else(||invalid("invalid residual source"))?,
+                previous.get(b).ok_or_else(||invalid("invalid residual source"))?);
+            let view=Column::binary_view(x,y,vo).map_err(|_|invalid("residual arithmetic overflow"))?;
+            return Ok((view,depth));
+        }
+    }
     let columns:Vec<_>=previous.iter().collect();
     let mut values=Vec::with_capacity(n);
     for row in 0..n{

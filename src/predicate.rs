@@ -308,10 +308,20 @@ enum ColumnStorage {
     Quadratic { base:i64, first:i64, second:i64 },
     Dictionary { values: Arc<[i64]>, codes: Arc<[u16]> },
     Offset { source:Arc<Column>, delta:i64 },
+    Binary { a:Arc<Column>, b:Arc<Column>, op:ViewOp },
+}
+
+/// Checked strict binary operators admitted as non-materializing views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewOp { Add, Sub, Mul }
+impl ViewOp {
+    pub(crate) fn apply(self, x: i64, y: i64) -> Option<i64> {
+        match self { Self::Add => x.checked_add(y), Self::Sub => x.checked_sub(y), Self::Mul => x.checked_mul(y) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Encoding { Flat, Constant, Affine, Quadratic, Dictionary, Offset }
+pub enum Encoding { Flat, Constant, Affine, Quadratic, Dictionary, Offset, Binary }
 
 fn extend_range(range: Option<(i64, i64)>, value: i64) -> Option<(i64, i64)> {
     Some(match range {
@@ -462,6 +472,51 @@ impl Column {
             len:source.len,validity:source.validity.clone(),range})
     }
 
+    /// Strict checked binary view over two immutable logical columns of equal
+    /// length. One streaming pass certifies that no jointly valid row
+    /// overflows and records the exact extrema; no target vector is built.
+    /// Validity is the intersection of the source masks (one bit per row).
+    pub(crate) fn binary_view(a:&Self,b:&Self,op:ViewOp)->Result<Self,PredicateError>{
+        if a.len!=b.len{return Err(PredicateError::ColumnLength);}
+        let validity:Option<Arc<[u64]>>=match (&a.validity,&b.validity){
+            (None,None)=>None,
+            (Some(w),None)|(None,Some(w))=>Some(Arc::clone(w)),
+            (Some(x),Some(y))=>Some(x.iter().zip(y.iter()).map(|(&p,&q)|p&q).collect::<Vec<_>>().into()),
+        };
+        let mut range=None;
+        for row in 0..a.len{
+            if let (Some(x),Some(y))=(a.get(row),b.get(row)){
+                let v=op.apply(x,y).ok_or(PredicateError::ArithmeticOverflow)?;
+                range=extend_range(range,v);
+            }
+        }
+        Ok(Self{storage:ColumnStorage::Binary{a:Arc::new(a.clone()),b:Arc::new(b.clone()),op},
+            len:a.len,validity,range})
+    }
+    pub(crate) fn binary_parts(&self)->Option<(&Self,&Self,ViewOp)>{
+        match &self.storage{ColumnStorage::Binary{a,b,op}=>Some((a.as_ref(),b.as_ref(),*op)),_=>None}
+    }
+    pub(crate) fn offset_parts(&self)->Option<(&Self,i64)>{
+        match &self.storage{ColumnStorage::Offset{source,delta}=>Some((source.as_ref(),*delta)),_=>None}
+    }
+    /// Value of an all-valid constant column, usable as a coefficient.
+    pub(crate) fn constant_value(&self)->Option<i64>{
+        match (&self.storage,&self.validity){(ColumnStorage::Constant(v),None)=>Some(*v),_=>None}
+    }
+    /// Identity of the immutable physical source: equal keys imply equal
+    /// logical columns (shared buffers or equal parameters, same validity).
+    pub(crate) fn leaf_key(&self)->[u64;6]{
+        let vk=self.validity.as_ref().map_or(0,|v|v.as_ptr() as u64);
+        match &self.storage{
+            ColumnStorage::Flat{values,offset}=>[1,values.as_ptr() as u64+8*(*offset as u64),self.len as u64,vk,0,0],
+            ColumnStorage::Dictionary{values,codes}=>[2,values.as_ptr() as u64,codes.as_ptr() as u64,vk,self.len as u64,0],
+            ColumnStorage::Constant(v)=>[3,*v as u64,self.len as u64,vk,0,0],
+            ColumnStorage::Affine{base,step}=>[4,*base as u64,*step as u64,self.len as u64,vk,0],
+            ColumnStorage::Quadratic{base,first,second}=>[5,*base as u64,*first as u64,*second as u64,self.len as u64,vk],
+            _=>[0,self as *const Self as u64,self.len as u64,vk,0,0],
+        }
+    }
+
     /// Compose offsets in a wider integer coordinate. The private
     /// constructor is only used for bounded acyclic disk descriptors.
     pub(crate) fn offset_root(&self)->Option<(&Self,i128)>{
@@ -483,6 +538,7 @@ impl Column {
             ColumnStorage::Quadratic { .. } => Encoding::Quadratic,
             ColumnStorage::Dictionary { .. } => Encoding::Dictionary,
             ColumnStorage::Offset { .. } => Encoding::Offset,
+            ColumnStorage::Binary { .. } => Encoding::Binary,
         }
     }
     pub fn range(&self) -> Option<(i64, i64)> { self.range }
@@ -538,6 +594,10 @@ impl Column {
             ColumnStorage::Dictionary { values, codes } => values[usize::from(codes[row])],
             ColumnStorage::Offset{source,delta}=>source.get(row).map_or(0,|v|
                 v.checked_add(*delta).expect("certified offset")),
+            ColumnStorage::Binary{a,b,op}=>match (a.get(row),b.get(row)){
+                (Some(x),Some(y))=>op.apply(x,y).expect("certified binary view"),
+                _=>0,
+            },
         }
     }
     pub fn get(&self, row: usize) -> Option<i64> {
@@ -721,7 +781,7 @@ impl Column {
                     values: Arc::clone(values),
                     codes: Arc::from(rows.iter().map(|&row| codes[row]).collect::<Vec<_>>()),
                 },
-                ColumnStorage::Offset{..} => ColumnStorage::Flat {
+                ColumnStorage::Offset{..} | ColumnStorage::Binary{..} => ColumnStorage::Flat {
                     values:Arc::from(rows.iter().map(|&row| self.get(row).unwrap_or(0)).collect::<Vec<_>>()),
                     offset:0,
                 },

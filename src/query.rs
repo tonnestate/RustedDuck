@@ -593,8 +593,9 @@ fn aggregate_selection(block:&PredicateBlock,selection:Selection<'_>,plan:&Prepa
 {
     if let Some(slot)=plan.count_rows {add_count(&mut out[slot],selection.selected_count())?;}
     let mut moments=None;
+    let mut obs=residual::Observations::default();
     for group in &plan.groups {
-        group.execute(block.column(group.column).expect("bound aggregate column"),selection,&mut moments,out)?;
+        group.execute(block.column(group.column).expect("bound aggregate column"),selection,&mut moments,&mut obs,out)?;
     }
     Ok(())
 }
@@ -668,7 +669,8 @@ impl ColumnGroup {
     }
 
     fn execute(
-        &self, column: &Column, selection: Selection<'_>, moments: &mut Option<SelectionMoments>, out: &mut [AggregateValue],
+        &self, column: &Column, selection: Selection<'_>, moments: &mut Option<SelectionMoments>,
+        obs: &mut residual::Observations, out: &mut [AggregateValue],
     ) -> Result<(), QueryError> {
         let count = if self.count.is_some() {
             let count = selection.valid_count(column);
@@ -715,6 +717,21 @@ impl ColumnGroup {
                 state.max = Some(state.max.map_or(v, |old| old.max(v)));
             }
             flags &= !(F_MIN | F_MAX);
+        }
+
+        // Certified residual views (ADD/SUB/MUL over shared sources): SUM from
+        // observations shared across all residual columns of this selection.
+        // Same absolute-bound guard keeps the checked ordered-SUM semantics.
+        if flags & F_SUM!=0 && (column.binary_parts().is_some() || column.offset_root().is_some_and(|(r,_)|r.binary_parts().is_some())){
+            let n=count.unwrap_or_else(||selection.valid_count(column));
+            let prior=state.sum.unwrap_or(0);
+            let bound=(lo as i128).abs().max((hi as i128).abs())*n as i128;
+            if n>0 && prior.checked_add(bound).is_some() && prior.checked_sub(bound).is_some(){
+                if let Some(delta)=residual::sum(column,selection,obs){
+                    state.sum=Some(prior.checked_add(delta).ok_or(QueryError::Overflow)?);
+                    flags&=!F_SUM;
+                }
+            }
         }
 
         // Transport aggregates through the certified offset. Sum the
@@ -830,6 +847,9 @@ impl ColumnGroup {
         Ok(())
     }
 }
+
+mod residual;
+use crate::predicate::ViewOp;
 
 #[derive(Clone, Copy)]
 struct SelectionMoments {
@@ -1150,7 +1170,7 @@ mod moment_tests {
                 let mut g = ColumnGroup::new(0);
                 g.sum = Some(0);
                 let mut out = [AggregateValue::Integer(None)];
-                g.execute(c_, sel, &mut moments, &mut out).unwrap();
+                g.execute(c_, sel, &mut moments, &mut residual::Observations::default(), &mut out).unwrap();
                 let want: i128 = sel.rows().map(|i| c_.get(i).unwrap() as i128).sum();
                 let got = match out[0] { AggregateValue::Integer(v) => v.unwrap_or(0), _ => unreachable!() };
                 assert_eq!(got, want);
@@ -1159,4 +1179,99 @@ mod moment_tests {
             assert!(m.pair_sum.is_some(), "M2 path taken, not row fold");
         }
     }
+
+    fn run_sum(c: &Column, sel: Selection<'_>, obs: &mut residual::Observations, init: Option<i128>) -> Result<Option<i128>, QueryError> {
+        let mut g = ColumnGroup::new(0);
+        g.sum = Some(0);
+        let mut out = [AggregateValue::Integer(init)];
+        g.execute(c, sel, &mut None, obs, &mut out)?;
+        match out[0] { AggregateValue::Integer(v) => Ok(v), _ => unreachable!() }
+    }
+
+    /// z1=x+y, z2=x-y, z3=2x+3y+5, z4=x*y and w=z1-y (=x): five residual SUMs
+    /// need only M0, SUM(x), SUM(y), SUM(xy) under the joint mask; nothing is
+    /// materialized, w's cancelled source is not re-observed, and results equal
+    /// the row-by-row SQL sums with different NULL positions in x and y.
+    #[test]
+    fn shared_residual_observations_match_rowwise() {
+        let n = 300usize;
+        let mut s = 5u64;
+        let x = Column::from_nullable((0..n).map(|i| if lcg(&mut s) % 7 == 0 { None } else { Some(i as i64 * 3 - 100) }).collect());
+        let y = Column::from_nullable((0..n).map(|i| if lcg(&mut s) % 5 == 0 { None } else { Some(1000 - (i as i64) * 2 + (i as i64 % 7)) }).collect());
+        let two = Column::constant(Some(2), n);
+        let three = Column::constant(Some(3), n);
+        use crate::predicate::ViewOp::*;
+        let z1 = Column::binary_view(&x, &y, Add).unwrap();
+        let z2 = Column::binary_view(&x, &y, Sub).unwrap();
+        let t2x = Column::binary_view(&two, &x, Mul).unwrap();
+        let t3y = Column::binary_view(&three, &y, Mul).unwrap();
+        let z3 = Column::offset_view(&Column::binary_view(&t2x, &t3y, Add).unwrap(), 5).unwrap();
+        let z4 = Column::binary_view(&x, &y, Mul).unwrap();
+        let w = Column::binary_view(&z1, &y, Sub).unwrap();
+        for c in [&z1, &z2, &z3, &z4, &w] { assert!(c.binary_parts().is_some() || c.offset_parts().is_some()); }
+        let mut words = vec![0u64; n.div_ceil(64)];
+        for r in 0..n { if lcg(&mut s) % 4 != 0 { words[r / 64] |= 1 << (r % 64); } }
+        let sel = Selection { count: n, words: Some(&words) };
+        let mut obs = residual::Observations::default();
+        for c in [&z1, &z2, &z3, &z4, &w] {
+            let want: i128 = sel.rows().filter_map(|i| c.get(i)).map(|v| v as i128).sum();
+            assert_eq!(run_sum(c, sel, &mut obs, None).unwrap().unwrap_or(0), want);
+        }
+        // M0 (served free from the mask), SUM(x), SUM(y), SUM(xy): 4 observations
+        // (cached terms include the empty monomial), each source read once.
+        assert_eq!(obs.computed, 4, "observations must be deduplicated across columns");
+        let valid = sel.rows().filter(|&i| x.get(i).is_some() && y.get(i).is_some()).count();
+        assert_eq!(obs.value_reads, 4 * valid);
+    }
+
+    /// If the checked-order guard cannot certify safety the residual path is
+    /// declined and the ordinary fold reports the same overflow.
+    #[test]
+    fn residual_sum_falls_back_when_unsafe() {
+        let n = 64usize;
+        let x = Column::from_nullable((0..n).map(|i| Some(i as i64 + 1)).collect());
+        let y = Column::from_nullable((0..n).map(|i| Some(2 * i as i64 + 1)).collect());
+        let z = Column::binary_view(&x, &y, crate::predicate::ViewOp::Add).unwrap();
+        let sel = Selection { count: n, words: None };
+        let flat = Column::from_nullable(z.materialize());
+        let near = Some(i128::MAX - 10);
+        let a = run_sum(&z, sel, &mut residual::Observations::default(), near);
+        let b = run_sum(&flat, sel, &mut residual::Observations::default(), near);
+        assert!(matches!(a, Err(QueryError::Overflow)) && matches!(b, Err(QueryError::Overflow)));
+    }
+
+    /// Measurement (cargo test --release residual_bench -- --ignored --nocapture):
+    /// five residual SUMs, shared-observation views vs materialized targets.
+    #[test]
+    #[ignore]
+    fn residual_bench() {
+        use crate::predicate::ViewOp::*;
+        let n = BLOCK_ROWS;
+        let mut s = 3u64;
+        let x = Column::from_nullable((0..n).map(|_| if lcg(&mut s) % 9 == 0 { None } else { Some((lcg(&mut s) % 1000) as i64) }).collect());
+        let y = Column::from_nullable((0..n).map(|_| if lcg(&mut s) % 6 == 0 { None } else { Some((lcg(&mut s) % 1000) as i64) }).collect());
+        let two = Column::constant(Some(2), n);
+        let three = Column::constant(Some(3), n);
+        let z1 = Column::binary_view(&x, &y, Add).unwrap();
+        let z2 = Column::binary_view(&x, &y, Sub).unwrap();
+        let z3 = Column::offset_view(&Column::binary_view(&Column::binary_view(&two, &x, Mul).unwrap(),
+            &Column::binary_view(&three, &y, Mul).unwrap(), Add).unwrap(), 5).unwrap();
+        let z4 = Column::binary_view(&x, &y, Mul).unwrap();
+        let w = Column::binary_view(&z1, &y, Sub).unwrap();
+        let views = [z1, z2, z3, z4, w];
+        let flats: Vec<Column> = views.iter().map(|v| Column::from_nullable(v.materialize())).collect();
+        let sel = Selection { count: n, words: None };
+        let time = |f: &mut dyn FnMut()| { let mut best = u128::MAX; for _ in 0..200 { let t = std::time::Instant::now(); f(); best = best.min(t.elapsed().as_micros()); } best };
+        let mut r1 = vec![]; let mut r2 = vec![];
+        let tv = time(&mut || { let mut o = residual::Observations::default(); r1 = views.iter().map(|c| run_sum(c, sel, &mut o, None).unwrap()).collect(); });
+        let tm = time(&mut || { r2 = flats.iter().map(|c| run_sum(c, sel, &mut residual::Observations::default(), None).unwrap()).collect(); });
+        assert_eq!(r1, r2);
+        let valid = (0..n).filter(|&i| x.get(i).is_some() && y.get(i).is_some()).count();
+        eprintln!("rows {n} jointly valid {valid}");
+        // The crate forbids unsafe, so no counting allocator: target bytes are structural.
+        let target_bytes: usize = flats.iter().map(|c| 8 * c.len() + c.validity_words().map_or(0, |w| 8 * w.len())).sum();
+        eprintln!("view path:    exec {tv} us, persistent target bytes 0 (mask {} B), source reads 4*{valid}", 8 * n.div_ceil(64));
+        eprintln!("materialized: exec {tm} us, persistent target bytes {target_bytes}, target reads 5*{valid} per exec (+10*{n} source reads at load)");
+    }
 }
+
