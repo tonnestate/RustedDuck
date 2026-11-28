@@ -10,7 +10,7 @@ What began as research into the structure and complexity of computation is becom
 
 [PNP-001 research](https://github.com/tonnestate/FruitStack-Eval/tree/056bc96a17aa9d2812c20b51eebec0ce6c74f343/results/PNP-001-research-graph-export) · [Architecture](docs/CONCEPT.md) · [Compatibility contract](docs/COMPATIBILITY.md)
 
-> **Development status:** experimental execution kernel, pre-alpha. The current implementation has not yet been build-validated or benchmarked. SQL compatibility, persistence, transactions and native JIT are development targets, not available product features.
+> **Development status:** experimental execution kernel, pre-alpha. The current implementation has not yet been build-validated or benchmarked. A restricted in-memory SQL front end and shell are implemented in source. Full SQL compatibility, persistence, transactions and native JIT remain development targets.
 
 ## From fundamental research to real-world computation
 
@@ -117,7 +117,7 @@ flowchart TD
     K -.-> V
 ```
 
-The diagram is the target architecture, not a claim that every layer exists today. The current core exposes a physical Rust API and exact sparse factor operations.
+The diagram is the target architecture, not a claim that every layer exists today. The current core exposes a physical Rust API, exact sparse factor operations and a restricted native SQL front end.
 
 The governing rule is to minimize **total** execution cost:
 
@@ -170,7 +170,8 @@ The repository contains an initial implementation, not just a proposal.
 | Adaptive factor planner | Shared indexes, cost guards, semantic quotient, primitive-ray normalization, bounded rational basis reduction, conventional fallback |
 | Physical contraction | Hash-indexed ordinary joins, bounded exact shared-support pruning, run collapse |
 | Native vectors | Flat, constant, checked all-valid affine and validated u16 dictionary encodings |
-| Filter execution | Exact three-valued predicates, immutable-block cache, zone metadata, shared-expression DAG and wordwise evaluation |
+| Filter execution | Exact three-valued predicates, immutable-block cache, zone metadata, shared-expression DAG, three-valued absorption/double-negation, dead-node elimination and wordwise evaluation |
+| SQL entry point | In-memory catalog, BIGINT CREATE/INSERT/DROP, SELECT with three-valued Boolean filters, single-table aggregates/GROUP BY and multi-table inner-equality COUNT(*) |
 | Query execution | Borrowed block push scans, prepared scan/aggregate plans, checked integer COUNT/SUM/MIN/MAX |
 | Expression execution | Bound shared arithmetic DAG, strict checked i64 operations, constant/affine/dictionary preservation, selected-row evaluation |
 | Compressed computation | Dictionary comparisons, affine filter boundaries, shared selection moments, affine aggregates and representation-preserving selections |
@@ -229,3 +230,18 @@ Our ambition is to demonstrate that fundamental research in computational comple
 RustedDuck is where that mathematics becomes executable.
 
 **Research deeply. Compute less.**
+
+## Native SQL shell (source-level pre-alpha)
+
+Run `cargo run --release` in a Rust toolchain. One complete statement per line; `.quit` exits. Example:
+
+```sql
+CREATE TABLE orders (id BIGINT, amount BIGINT);
+INSERT INTO orders VALUES (1, 100), (2, NULL), (3, 300);
+SELECT COUNT(*), SUM(amount) FROM orders WHERE id > 0 AND (amount >= 100 OR amount IS NULL);
+CREATE TABLE keys (id BIGINT);
+INSERT INTO keys VALUES (1), (3);
+SELECT COUNT(*) FROM orders AS o JOIN keys AS k ON o.id = k.id;
+```
+
+These are intended usage examples, not observed execution output. SQL support is restricted to nullable BIGINT, unquoted ASCII identifiers, explicit AS table aliases, literal comparisons, IS [NOT] NULL, AND/OR/NOT with parentheses, projections, COUNT/SUM/MIN/MAX, single-table GROUP BY and qualified inner equality JOIN ... ON with scalar COUNT(*). Multi-table WHERE supports local Boolean subtrees combined by AND. Unsupported syntax fails explicitly. No persistence, transactions, protocol, general SQL conformance or SQL compatibility claim.

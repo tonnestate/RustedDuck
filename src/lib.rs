@@ -11,6 +11,8 @@ mod simd;
 pub mod query;
 pub mod join;
 pub mod optimizer;
+pub mod database;
+mod sql;
 mod forest;
 mod normalize;
 mod separator;

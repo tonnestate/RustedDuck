@@ -1,0 +1,181 @@
+//! Restricted native SQL syntax. Every statement is fully parsed before
+//! execution. Identifiers are unquoted ASCII, folded to lowercase.
+use crate::predicate::Compare;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum Token { Word(String), Int(i64), L, R, Comma, Dot, Star, Semi, Op(Compare) }
+#[derive(Clone)]
+pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
+pub(crate) struct Relation {pub table:String,pub alias:String}
+pub(crate) enum Item { Star, Column(Name), Aggregate(Agg,Option<Name>) }
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum Agg {Count,Sum,Min,Max}
+pub(crate) enum Condition {
+    Compare(Name,Compare,Option<i64>), IsNull(Name),
+    And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
+}
+pub(crate) struct Select {
+    pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,
+    pub filter:Option<Condition>,pub groups:Vec<Name>,
+}
+pub(crate) enum Statement {
+    Create(String,Vec<String>),Insert(String,Vec<Vec<Option<i64>>>),Drop(String),Select(Select),
+}
+fn lex(sql:&str)->Result<Vec<Token>,String> {
+    if sql.len()>1_048_576 {return Err("statement too large".into());}
+    let b=sql.as_bytes();let mut i=0;let mut out=Vec::new();
+    while i<b.len() {
+        let c=b[i];if c.is_ascii_whitespace(){i+=1;continue;}
+        let start=i;i+=1;
+        let t=match c {
+            b'a'..=b'z'|b'A'..=b'Z'|b'_'=>{
+                while i<b.len() && (b[i].is_ascii_alphanumeric()||b[i]==b'_'){i+=1;}
+                Token::Word(sql[start..i].to_ascii_lowercase())
+            }
+            b'0'..=b'9'|b'-'|b'+'=>{
+                while i<b.len() && b[i].is_ascii_digit(){i+=1;}
+                Token::Int(sql[start..i].parse().map_err(|_|"invalid signed i64 literal")?)
+            }
+            b'('=>Token::L,b')'=>Token::R,b','=>Token::Comma,b'.'=>Token::Dot,
+            b'*'=>Token::Star,b';'=>Token::Semi,b'='=>Token::Op(Compare::Eq),
+            b'<'|b'>'|b'!'=>Token::Op(match(c,b.get(i).copied()){
+                (b'<',Some(b'='))=>{i+=1;Compare::Le}
+                (b'>',Some(b'='))=>{i+=1;Compare::Ge}
+                (b'<',Some(b'>'))|(b'!',Some(b'='))=>{i+=1;Compare::Ne}
+                (b'<',_)=>Compare::Lt,(b'>',_)=>Compare::Gt,
+                _=>return Err("invalid comparison".into()),
+            }),
+            _=>return Err(format!("unsupported SQL character at byte {start}")),
+        };out.push(t);
+        if out.len()>200_000{return Err("too many SQL tokens".into());}
+    }Ok(out)
+}
+struct Parser {tokens:Vec<Token>,at:usize,boolean_nodes:usize}
+impl Parser {
+    fn peek(&self)->Option<&Token>{self.tokens.get(self.at)}
+    fn next(&mut self)->Option<Token>{let t=self.peek()?.clone();self.at+=1;Some(t)}
+    fn take(&mut self,t:Token)->bool{if self.peek()==Some(&t){self.at+=1;true}else{false}}
+    fn eat(&mut self,w:&str)->bool{
+        if matches!(self.peek(),Some(Token::Word(s)) if s==w){self.at+=1;true}else{false}
+    }
+    fn expect(&mut self,t:Token)->Result<(),String>{
+        if self.take(t.clone()){Ok(())}else{Err(format!("expected {t:?} at token {}",self.at))}
+    }
+    fn word(&mut self,w:&str)->Result<(),String>{
+        if self.eat(w){Ok(())}else{Err(format!("expected {w} at token {}",self.at))}
+    }
+    fn ident(&mut self)->Result<String,String>{
+        match self.next(){Some(Token::Word(w))=>Ok(w),_=>Err("expected identifier".into())}
+    }
+    fn name(&mut self)->Result<Name,String>{
+        let first=self.ident()?;
+        if self.take(Token::Dot){Ok(Name{qualifier:Some(first),column:self.ident()?})}
+        else{Ok(Name{qualifier:None,column:first})}
+    }
+    fn literal(&mut self)->Result<Option<i64>,String>{
+        if self.eat("null"){return Ok(None);}
+        match self.next(){Some(Token::Int(n))=>Ok(Some(n)),_=>Err("expected integer or NULL".into())}
+    }
+    fn relation(&mut self)->Result<Relation,String>{
+        let table=self.ident()?;let alias=if self.eat("as"){self.ident()?}else{table.clone()};
+        Ok(Relation{table,alias})
+    }
+    fn item(&mut self)->Result<Item,String>{
+        if self.take(Token::Star){return Ok(Item::Star);}
+        let start=self.at;let word=self.ident()?;
+        if self.take(Token::L){
+            let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
+                "min"=>Agg::Min,"max"=>Agg::Max,_=>return Err("unsupported aggregate".into())};
+            let name=if self.take(Token::Star){
+                if agg!=Agg::Count{return Err("only COUNT accepts *".into());}None
+            }else{Some(self.name()?)};
+            self.expect(Token::R)?;Ok(Item::Aggregate(agg,name))
+        }else{self.at=start;Ok(Item::Column(self.name()?))}
+    }
+    fn node(&mut self)->Result<(),String>{
+        self.boolean_nodes+=1;
+        if self.boolean_nodes>256{Err("Boolean expression too large".into())}else{Ok(())}
+    }
+    fn atom(&mut self,depth:usize)->Result<Condition,String>{
+        if depth>64{return Err("Boolean nesting too deep".into());}
+        self.node()?;
+        if self.eat("not"){return Ok(Condition::Not(Box::new(self.atom(depth+1)?)));}
+        if self.take(Token::L){let c=self.disjunction(depth+1)?;self.expect(Token::R)?;return Ok(c);}
+        let n=self.name()?;
+        if self.eat("is"){
+            let not=self.eat("not");self.word("null")?;
+            let c=Condition::IsNull(n);
+            return Ok(if not{Condition::Not(Box::new(c))}else{c});
+        }
+        let Some(Token::Op(op))=self.next()else{return Err("expected comparison".into());};
+        Ok(Condition::Compare(n,op,self.literal()?))
+    }
+    fn conjunction(&mut self,depth:usize)->Result<Condition,String>{
+        let mut c=self.atom(depth)?;
+        while self.eat("and"){self.node()?;c=Condition::And(Box::new(c),Box::new(self.atom(depth)?));}
+        Ok(c)
+    }
+    fn disjunction(&mut self,depth:usize)->Result<Condition,String>{
+        let mut c=self.conjunction(depth)?;
+        while self.eat("or"){self.node()?;c=Condition::Or(Box::new(c),Box::new(self.conjunction(depth)?));}
+        Ok(c)
+    }
+    fn select(&mut self)->Result<Select,String>{
+        let mut items=vec![self.item()?];while self.take(Token::Comma){items.push(self.item()?);}
+        self.word("from")?;
+        let mut relations=vec![self.relation()?];let mut equalities=Vec::new();
+        loop{
+            let inner=self.eat("inner");
+            if !self.eat("join"){if inner{return Err("expected JOIN".into());}break;}
+            relations.push(self.relation()?);
+            if relations.len()>16{return Err("too many relations".into());}
+            self.word("on")?;
+            loop{
+                let a=self.name()?;self.expect(Token::Op(Compare::Eq))?;let b=self.name()?;
+                // Bind ON names at the actual join stage, not to future inputs.
+                for n in [&a,&b] {
+                    if n.qualifier.as_ref().map_or(true,|q|!relations.iter().any(|r|&r.alias==q)){
+                        return Err("JOIN ON requires qualified columns of current inputs".into());
+                    }
+                }
+                equalities.push((a,b));
+                if !self.eat("and"){break;}
+            }
+        }
+        let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
+        let mut groups=Vec::new();
+        if self.eat("group"){self.word("by")?;groups.push(self.name()?);
+            while self.take(Token::Comma){groups.push(self.name()?);}}
+        Ok(Select{items,relations,equalities,filter,groups})
+    }
+    fn statement(&mut self)->Result<Statement,String>{
+        if self.eat("create"){
+            self.word("table")?;let name=self.ident()?;self.expect(Token::L)?;
+            let mut columns=Vec::new();
+            loop{
+                columns.push(self.ident()?);
+                // Only BIGINT promises the entire supported i64 domain.
+                self.word("bigint")?;
+                if !self.take(Token::Comma){break;}
+            }self.expect(Token::R)?;Ok(Statement::Create(name,columns))
+        }else if self.eat("insert"){
+            self.word("into")?;let name=self.ident()?;self.word("values")?;
+            let mut rows=Vec::new();
+            loop{
+                self.expect(Token::L)?;let mut row=vec![self.literal()?];
+                while self.take(Token::Comma){row.push(self.literal()?);}
+                self.expect(Token::R)?;rows.push(row);
+                if !self.take(Token::Comma){break;}
+            }Ok(Statement::Insert(name,rows))
+        }else if self.eat("drop"){
+            self.word("table")?;Ok(Statement::Drop(self.ident()?))
+        }else if self.eat("select"){Ok(Statement::Select(self.select()?))}
+        else{Err("unsupported SQL statement".into())}
+    }
+}
+pub(crate) fn parse(sql:&str)->Result<Statement,String>{
+    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0};
+    let s=p.statement()?;p.take(Token::Semi);
+    if p.peek().is_some(){return Err(format!("unsupported trailing syntax at token {}",p.at));}
+    Ok(s)
+}

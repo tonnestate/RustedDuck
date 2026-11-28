@@ -826,10 +826,23 @@ impl FilterProgram {
                         continue;
                     }
                     let (a, b) = (a.min(b), a.max(b));
-                    if matches!(task, Task::And) { Instruction::And(a, b) }
-                    else { Instruction::Or(a, b) }
+                    let and = matches!(task, Task::And);
+                    // Strong Kleene AND/OR form a distributive lattice.
+                    // Absorption is valid even for UNKNOWN; excluded
+                    // middle and contradiction are NOT Boolean constants.
+                    let absorbs = |outer:usize, inner:usize| match (and,instructions[inner]) {
+                        (true,Instruction::Or(x,y)) | (false,Instruction::And(x,y)) => outer==x || outer==y,
+                        _=>false,
+                    };
+                    if absorbs(a,b) {values.push(a);continue;}
+                    if absorbs(b,a) {values.push(b);continue;}
+                    if and {Instruction::And(a,b)} else {Instruction::Or(a,b)}
                 }
-                Task::Not => Instruction::Not(values.pop().expect("operand")),
+                Task::Not => {
+                    let a=values.pop().expect("operand");
+                    if let Instruction::Not(b)=instructions[a] {values.push(b);continue;}
+                    Instruction::Not(a)
+                },
             };
             let index = *intern.entry(inst).or_insert_with(|| {
                 let index = instructions.len();
@@ -839,7 +852,31 @@ impl FilterProgram {
             values.push(index);
         }
         let root = values.pop().expect("predicate root");
-        Ok(Self { width, instructions, root })
+        // Remove all unreachable instructions before evaluating any atom.
+        // Topological instruction order permits a single reverse walk.
+        let mut live=vec![false;instructions.len()];
+        live[root]=true;
+        for i in (0..instructions.len()).rev() {
+            if !live[i] {continue;}
+            match instructions[i] {
+                Instruction::And(a,b)|Instruction::Or(a,b)=>{live[a]=true;live[b]=true;}
+                Instruction::Not(a)=>live[a]=true,
+                Instruction::Atom(_)=>{}
+            }
+        }
+        let mut map=vec![0usize;instructions.len()];
+        let mut compact=Vec::new();
+        for (i,inst) in instructions.into_iter().enumerate(){
+            if !live[i] {continue;}
+            map[i]=compact.len();
+            compact.push(match inst{
+                Instruction::And(a,b)=>Instruction::And(map[a],map[b]),
+                Instruction::Or(a,b)=>Instruction::Or(map[a],map[b]),
+                Instruction::Not(a)=>Instruction::Not(map[a]),
+                Instruction::Atom(a)=>Instruction::Atom(a),
+            });
+        }
+        Ok(Self { width, instructions:compact, root:map[root] })
     }
 
     pub fn instruction_count(&self) -> usize { self.instructions.len() }
