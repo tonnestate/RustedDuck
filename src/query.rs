@@ -954,6 +954,15 @@ impl<'a> Selection<'a> {
         (squares - index_sum) / 2
     }
 
+    /// Exact last selected row without enumerating selected values.
+    pub(crate) fn last_row(self)->Option<usize>{
+        match self.words{
+            None=>self.count.checked_sub(1),
+            Some(words)=>words.iter().enumerate().rev().find(|(_,w)|**w!=0)
+                .map(|(i,&w)|i*64+63-w.leading_zeros() as usize),
+        }
+    }
+
     pub fn rows(self) -> SelectedRows<'a> {
         SelectedRows { selection: self, next: 0, word: 0, pending: 0 }
     }
