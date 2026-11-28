@@ -8,6 +8,65 @@ use crate::sql::{Item,Name,Select,SetKind,SetOp};
 use crate::wide;
 use std::collections::{HashMap,HashSet};
 
+pub(super) fn has_named(s:&Select)->bool{
+    s.set_ops.iter().any(|(op,rhs)|op.by_name||has_named(rhs))
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Schema{names:Vec<String>,types:Vec<LogicalType>}
+struct Alignment{output:Schema,left:Vec<Option<usize>>,right:Vec<Option<usize>>}
+struct NamedPlan{core:Schema,steps:Vec<(SetOp,NamedPlan,Alignment)>,output:Schema}
+
+fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseError>{
+    let (names,types,l,r)=if op.by_name{
+        // Names are folded by the existing unquoted identifier parser.
+        // Duplicate names on either side cannot define a function.
+        let index=|names:&[String]|->Result<HashMap<String,usize>,DatabaseError>{
+            let mut out=HashMap::new();
+            for (i,n) in names.iter().enumerate(){
+                if out.insert(n.clone(),i).is_some(){return Err(error("duplicate UNION BY NAME column"));}
+            }
+            Ok(out)
+        };
+        let li=index(&left.names)?;let ri=index(&right.names)?;
+        let mut names=left.names.clone();
+        names.extend(right.names.iter().filter(|n|!li.contains_key(*n)).cloned());
+        if names.len()>256{return Err(error("UNION BY NAME width limit"));}
+        let l:Vec<_>=names.iter().map(|n|li.get(n).copied()).collect();
+        let r:Vec<_>=names.iter().map(|n|ri.get(n).copied()).collect();
+        let types=l.iter().zip(&r).map(|(&a,&b)|match(a,b){
+            (Some(a),Some(b))=>common(left.types[a],right.types[b]).ok_or_else(||error("UNION BY NAME requires a lossless common type")),
+            (Some(a),None)=>Ok(left.types[a]),(None,Some(b))=>Ok(right.types[b]),
+            _=>Err(error("invalid UNION BY NAME mapping")),
+        }).collect::<Result<Vec<_>,_>>()?;
+        (names,types,l,r)
+    }else{
+        let types=common_schema(&left.types,&right.types)?;
+        let positions:Vec<_>=(0..types.len()).map(Some).collect();
+        (left.names.clone(),types,positions.clone(),positions)
+    };
+    if wide::width(&types)>256{return Err(error("set operation physical width limit"));}
+    Ok(Alignment{output:Schema{names,types},left:l,right:r})
+}
+
+// A schema mapping changes one run, not every occurrence. The fast
+// identity case keeps all existing row storage and multiplicities.
+fn remap(runs:Runs,source:&Schema,target:&Schema,map:&[Option<usize>])->Result<Runs,QueryError>{
+    if runs.width!=source.types.len()||map.len()!=target.types.len(){return Err(QueryError::InvalidBindings);}
+    if source.types==target.types&&map.iter().enumerate().all(|(i,&c)|c==Some(i)){return Ok(runs);}
+    let mut out=Runs::new(target.types.len());
+    for (row,n) in runs.items{
+        let mut values=Vec::with_capacity(map.len());
+        for (&slot,&ty) in map.iter().zip(&target.types){
+            values.push(match slot{
+                Some(i)=>normalize(row.get(i).ok_or(QueryError::InvalidBindings)?.clone(),ty)?,
+                None=>Value::Null,
+            });
+        }
+        out.push(values,n)?;
+    }
+    Ok(out)
+}
+
 const MAX_RUN_CELLS:usize=8_388_608;
 type Row=Vec<Value>;
 struct Runs{width:usize,items:Vec<(Row,usize)>}
@@ -129,6 +188,53 @@ fn finish(mut runs:Runs,headings:Vec<String>,order:&[super::SortKey],offset:usiz
     Ok(ResultSet::Rows{columns:headings,rows})
 }
 impl Database{
+    // Build the complete alignment plan before reading any data.
+    // Even an empty branch contributes names and declared types.
+    fn named_plan(&self,s:&Select)->Result<NamedPlan,DatabaseError>{
+        let types=self.ctas_core_types(s)?;
+        let visible=if s.joins.first().is_some_and(|j|j.existence()){1}else{s.relations.len()};
+        let mut names=Vec::new();
+        for (item,alias) in s.items.iter().zip(&s.aliases){
+            match item{
+                Item::Star=>{
+                    for rel in s.relations.iter().take(visible){
+                        names.extend(self.catalog.get(&rel.table).ok_or_else(||error("unknown set operand table"))?.names.iter().cloned());
+                    }
+                }
+                Item::Column(n)=>names.push(alias.clone().unwrap_or_else(||n.column.clone())),
+                _=>names.push(alias.clone().ok_or_else(||error("UNION BY NAME expressions require AS aliases"))?),
+            }
+        }
+        if names.len()!=types.len(){return Err(error("set operand schema mismatch"));}
+        let core=Schema{names,types};
+        let mut output=core.clone();let mut steps=Vec::new();
+        for &(op,ref rhs) in &s.set_ops{
+            let plan=self.named_plan(rhs)?;
+            let mapping=alignment(op,&output,&plan.output)?;
+            output=mapping.output.clone();
+            steps.push((op,plan,mapping));
+        }
+        Ok(NamedPlan{core,steps,output})
+    }
+    pub(super) fn named_set_types(&self,s:&Select)->Result<Vec<LogicalType>,DatabaseError>{
+        Ok(self.named_plan(s)?.output.types)
+    }
+    fn named_runs(&mut self,mut s:Select,plan:NamedPlan)->Result<Runs,DatabaseError>{
+        let ops=std::mem::take(&mut s.set_ops);
+        let NamedPlan{core,steps,output:_}=plan;
+        let (_,mut runs)=self.set_operand(s,&core.types)?;
+        let mut schema=core;
+        if ops.len()!=steps.len(){return Err(error("set operation plan mismatch"));}
+        for ((_,rhs),(op,rplan,mapping)) in ops.into_iter().zip(steps){
+            let right_schema=rplan.output.clone();
+            let right=self.named_runs(rhs,rplan)?;
+            runs=remap(runs,&schema,&mapping.output,&mapping.left)?;
+            let right=remap(right,&right_schema,&mapping.output,&mapping.right)?;
+            runs=apply(op,runs,right)?;
+            schema=mapping.output;
+        }
+        Ok(runs)
+    }
     // This path avoids the intermediate client-result-row limit for
     // simple scans. Complex admitted operands retain existing SELECT
     // execution and its bounds.
@@ -197,6 +303,14 @@ impl Database{
         Ok((headings,result))
     }
     pub(super) fn select_set(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        if has_named(&s){
+            let plan=self.named_plan(&s)?;
+            let headings=plan.output.names.clone();
+            let order=std::mem::take(&mut s.order);let limit=s.limit.take();let offset=std::mem::take(&mut s.offset);
+            let keys=bind_order(&order,&headings,|_|Err(error("set ORDER BY requires an output column")))?;
+            let runs=self.named_runs(s,plan)?;
+            return finish(runs,headings,&keys,offset,limit,self.limits.max_result_rows);
+        }
         let types=self.ctas_types(&s)?;
         let order=std::mem::take(&mut s.order);let limit=s.limit.take();let offset=std::mem::take(&mut s.offset);
         let (headings,result)=self.set_runs(s,&types)?;
@@ -212,7 +326,7 @@ mod tests{
         let mut a=Runs::new(1);let mut b=Runs::new(1);
         a.push(vec![Value::Null],1_000_000).unwrap();
         b.push(vec![Value::Null],999_997).unwrap();
-        let r=apply(SetOp{kind:SetKind::Except,all:true},a,b).unwrap();
+        let r=apply(SetOp{kind:SetKind::Except,all:true,by_name:false},a,b).unwrap();
         assert_eq!(r.items,vec![(vec![Value::Null],3)]);
     }
 }
