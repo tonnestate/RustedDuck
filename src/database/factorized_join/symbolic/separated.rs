@@ -463,6 +463,30 @@ mod tests{
         }
     }
     #[test]
+    fn multiway_repeated_squaring_preserves_local_dag(){
+        let mut m=MultiDag{dag:Dag::default(),axes:3,memo:BTreeMap::new(),work:0};
+        let one=m.dag.node(Node::Literal(1)).unwrap();
+        let mut local=Vec::new();
+        for axis in 0..3{
+            let mut root=m.dag.node(Node::Column(axis,0)).unwrap();
+            for _ in 0..20{
+                root=m.dag.node(Node::Binary(Arithmetic::Multiply,root,root)).unwrap();
+            }
+            local.push(root);
+        }
+        let ab=m.dag.node(Node::Binary(Arithmetic::Multiply,local[0],local[1])).unwrap();
+        let abc=m.dag.node(Node::Binary(Arithmetic::Multiply,ab,local[2])).unwrap();
+        let terms=m.separate(abc,one).unwrap();
+        assert_eq!(terms.len(),1);
+        assert_eq!(terms.get(&local),Some(&1));
+        for axis in 0..3{
+            let p=m.dag.program(axis,&[local[axis]]).unwrap();
+            assert_eq!(p.nodes.len(),21);
+            assert_eq!(p.len(),1);
+        }
+        assert_eq!(m.work,2);
+    }
+    #[test]
     fn mixed_squares_share_pairs_and_keep_local_subgraphs(){
         let mut dag=Dag::default();
         let x=dag.node(Node::Column(0,0)).unwrap();
