@@ -95,7 +95,7 @@ fn accumulate(dst:&mut Value,op:Operation,value:Value)->Result<(),QueryError>{
 struct ComputedAggregate{
     plan:PreparedAggregate,
     sources:Vec<(bool,usize)>, // (computed expression, source index)
-    result_types:Vec<Option<crate::numeric::DecimalType>>,
+    result_types:Vec<Option<LogicalType>>,
 }
 impl ComputedAggregate{
     fn bind(operations:&[Operation],expressions:&[super::numeric_expr::Bound],types:&[LogicalType])
@@ -116,9 +116,12 @@ impl ComputedAggregate{
                 if !(ty.is_decimal()&&!ty.is_wide()||(ty.signed()||ty.unsigned())&&ty!=LogicalType::UBigInt){return Ok(None);}
                 None
             }else{
-                let LogicalType::Decimal(d)=ty else{return Ok(None);};
-                if d.physical_lanes()!=1{return Ok(None);}
-                Some(if op.kind==Agg::Sum{crate::numeric::DecimalType::new(38,d.scale()).expect("valid scale")}else{d})
+                if let LogicalType::Decimal(d)=ty{
+                    if d.physical_lanes()!=1{return Ok(None);}
+                    Some(LogicalType::Decimal(if op.kind==Agg::Sum{crate::numeric::DecimalType::new(38,d.scale()).expect("valid scale")}else{d}))
+                }else if (ty.signed()||ty.unsigned())&&ty!=LogicalType::UBigInt{
+                    Some(ty)
+                }else{return Ok(None);}
             };
             let slot=*slots.entry((computed,index)).or_insert_with(||{
                 let i=sources.len();sources.push((computed,index));i
@@ -146,10 +149,11 @@ impl ComputedAggregate{
         // This preserves the checked row-fold error semantics.
         let limit=10i128.pow(38)-1;
         let bound=(selection.selected_count() as i128)*(10i128.pow(18)-1);
-        for (op,state) in operations.iter().zip(states.iter()){
+        for ((op,state),ty) in operations.iter().zip(states.iter()).zip(&self.result_types){
             if op.kind==Agg::Sum{
-                let prior=match state{State::Value(Value::Null)=>0,State::Value(Value::Decimal(d))=>d.coefficient(),_=>return Ok(false)};
-                if prior.unsigned_abs()>((limit-bound) as u128){return Ok(false);}
+                let prior=match state{State::Value(Value::Null)=>0,State::Value(Value::Decimal(d))=>d.coefficient(),State::Value(Value::Integer(n))=>*n,_=>return Ok(false)};
+                let max=if ty.is_some_and(|t|t.is_decimal()){limit-bound}else{i128::MAX-(selection.selected_count() as i128)*(1i128<<63)};
+                if prior.unsigned_abs()>(max as u128){return Ok(false);}
             }
         }
         let computed=PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?;
@@ -170,7 +174,9 @@ impl ComputedAggregate{
                 AggregateValue::Integer(None)=>{},
                 AggregateValue::Integer(Some(n))=>{
                     let ty=ty.ok_or(QueryError::InvalidBindings)?;
-                    let value=Value::Decimal(crate::numeric::Decimal::from_scaled(ty,n).map_err(|_|QueryError::Overflow)?);
+                    let value=if let LogicalType::Decimal(ty)=ty{
+                        Value::Decimal(crate::numeric::Decimal::from_scaled(ty,n).map_err(|_|QueryError::Overflow)?)
+                    }else{Value::Integer(n)};
                     accumulate(state,*op,value)?;
                 }
             }
