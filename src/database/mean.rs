@@ -197,6 +197,24 @@ mod tests{
         assert_eq!(m.finish().unwrap(),Value::float(u128::MAX as f64));
     }
     #[test]
+    fn cross_mean_uses_multiword_product_and_checked_pair_count(){
+        use crate::expression::Arithmetic;
+        let input=LogicalType::Decimal(crate::numeric::DecimalType::new(18,0).unwrap());
+        let target=LogicalType::Decimal(crate::numeric::DecimalType::new(36,0).unwrap());
+        let mut a=Mean::new(input).unwrap();let mut b=Mean::new(input).unwrap();
+        let d=crate::numeric::Decimal::from_scaled(crate::numeric::DecimalType::new(18,0).unwrap(),999_999_999_999_999_999).unwrap();
+        a.add_weighted(&Value::Decimal(d),1_000_000_000).unwrap();
+        b.add_weighted(&Value::Decimal(d),1_000_000_000).unwrap();
+        let mut m=Mean::new(target).unwrap();
+        m.merge_cross(a,b,Arithmetic::Multiply).unwrap();
+        assert_eq!(m.finish().unwrap(),Value::float(1e36));
+        let mut a=Mean::new(LogicalType::BigInt).unwrap();
+        a.add_weighted(&Value::Integer(1),1u128<<32).unwrap();
+        let mut m=Mean::new(LogicalType::BigInt).unwrap();
+        assert!(m.merge_cross(a,a,Arithmetic::Multiply).is_err());
+        assert_eq!(m.finish().unwrap(),Value::Null);
+    }
+    #[test]
     fn weighted_wide_mean_and_count_overflow(){
         let mut a=Mean::new(LogicalType::UHugeInt).unwrap();
         a.add_weighted(&Value::Unsigned(u128::MAX),u64::MAX as u128).unwrap();
