@@ -785,7 +785,7 @@ impl WeightPolynomial{
     }
 }
 #[derive(Clone,Debug)]
-enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(WeightPolynomial)}
+enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>)}
 #[derive(Clone,Debug)]
 struct WeightPayload{
     lanes:WeightLanes,
@@ -793,11 +793,11 @@ struct WeightPayload{
 }
 impl WeightPayload{
     fn new(v:Vec<ChannelValue>)->Self{Self{lanes:WeightLanes::Dense(v.into_boxed_slice()),max_scale:std::sync::OnceLock::new()}}
-    fn polynomial(p:WeightPolynomial)->Self{Self{lanes:WeightLanes::Polynomial(p),max_scale:std::sync::OnceLock::new()}}
+    fn polynomial(p:WeightPolynomial)->Self{Self{lanes:WeightLanes::Polynomial(Box::new(p)),max_scale:std::sync::OnceLock::new()}}
     fn len(&self)->usize{match &self.lanes{WeightLanes::Dense(v)=>v.len(),WeightLanes::Polynomial(p)=>p.len}}
     fn get(&self,i:usize)->ChannelValue{match &self.lanes{WeightLanes::Dense(v)=>v[i],WeightLanes::Polynomial(p)=>p.get(i)}}
     fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_ {(0..self.len()).map(move |i|self.get(i))}
-    fn poly(&self)->Option<WeightPolynomial>{match &self.lanes{WeightLanes::Polynomial(p)=>Some(*p),_=>None}}
+    fn poly(&self)->Option<WeightPolynomial>{match &self.lanes{WeightLanes::Polynomial(p)=>Some(**p),_=>None}}
     fn limit(&self)->u128{
         *self.max_scale.get_or_init(||{
             if let Some(p)=self.poly(){return p.limit();}
@@ -873,6 +873,27 @@ impl Weight{
     // Normalize only on the optional, charged dictionary path.
     // Euclid's algorithm is metered, including unsuccessful trials.
     fn primitive(&self,work:&mut usize)->Option<Self>{
+        // For a certified Newton sequence the GCD of the first
+        // three values equals the GCD of its integer coefficients.
+        // Thus normalization need not traverse every polynomial lane.
+        if let Some(p)=self.poly(){
+            let mut gcd=0u128;
+            for v in [p.a,p.b,p.c]{
+                *work=work.checked_sub(1)?;
+                let mut n=v.unsigned_abs();
+                while n!=0{
+                    *work=work.checked_sub(1)?;
+                    let r=gcd%n;gcd=n;n=r;
+                }
+                if gcd==1{return None;}
+            }
+            if gcd<=1{return None;}
+            *work=work.checked_sub(6)?;
+            let scale=self.1.checked_mul(gcd)?;
+            let div=|v:i128|signed_magnitude(v.unsigned_abs()/gcd,v<0);
+            let primitive=WeightPolynomial::new(p.len,p.natural,div(p.a)?,div(p.b)?,div(p.c)?)?;
+            return Self::from_poly(primitive).at_scale(scale);
+        }
         let mut gcd=0u128;
         for v in self.base_iter(){
             *work=work.checked_sub(1)?;
@@ -939,7 +960,7 @@ fn scaled_product(base:&Weight,a:&Weight,b:&Weight,work:&mut usize)->Result<Weig
     if let Some(s)=a.1.checked_mul(b.1){
         // Cache the admissible scale once for this immutable base.
         if s!=1&&base.0.as_ref().is_some_and(|p|p.max_scale.get().is_none()){
-            graph_charge(work,base.len())?;
+            graph_charge(work,if base.poly().is_some(){3}else{base.len()})?;
         }
         if let Some(v)=base.at_scale(s){return Ok(v);}
     }
@@ -975,10 +996,12 @@ impl WeightPool{
         let width=value.len();
         // Polynomial discovery is separate from dictionary hit rate:
         // unique vectors can still have a three-coefficient encoding.
-        let mut trial=(*work/8).min(16_384);let before=trial;
-        let compressed=value.compress(&mut trial);
-        *work-=before-trial;
-        let value=compressed.unwrap_or(value);
+        let value=if width>=8&&value.poly().is_none(){
+            let mut trial=(*work/8).min(16_384);let before=trial;
+            let compressed=value.compress(&mut trial);
+            *work-=before-trial;
+            compressed.unwrap_or(value)
+        }else{value};
         if self.disabled||width<MIN_WEIGHT_WIDTH||width>MAX_WEIGHT_POOL_CELLS{return value;}
         let cost=lookup_units(self.values.len()).saturating_mul(width);
         // Keep work for the mandatory sparse operation.
@@ -2940,6 +2963,16 @@ mod polynomial_weight_compression_tests{
         let y=pool.intern(Weight::from(a.iter().map(|v|scale_value(v,3).unwrap()).collect::<Vec<_>>()),&mut work);
         assert!(std::sync::Arc::ptr_eq(x.0.as_ref().unwrap(),y.0.as_ref().unwrap()));
         assert_eq!(y.to_vec(),a.iter().map(|v|scale_value(v,3).unwrap()).collect::<Vec<_>>());
+    }
+    #[test]
+    fn polynomial_primitive_normalization_is_coefficient_only(){
+        let a=encoded(4096,6,-12,18);
+        let mut work=100;
+        let p=a.primitive(&mut work).unwrap();
+        assert_eq!(p.1,6);
+        let b=p.poly().unwrap();
+        assert_eq!((b.a,b.b,b.c),(1,-2,3));
+        assert_eq!(p,a);assert!(work>0);
     }
     #[test]
     fn natural_boundary_and_overflow_fall_back_exactly(){
