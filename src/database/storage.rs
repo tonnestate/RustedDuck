@@ -316,10 +316,10 @@ fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<
     (0..width).map(|_|{
         let tag=d.u8()?;
         if tag==25{return Err(invalid("legacy hexadecimal BLOB snapshot requires logical export and reimport"));}
-        if tag==28||tag==30{
+        if tag==28||tag==30||tag==32{
             let n=d.u64()?;
             if n==0||n>crate::list::MAX_ELEMENTS as u64{return Err(invalid("invalid ARRAY dimension"));}
-            return Ok(if tag==30{LogicalType::TextArray(n as u32)}else{LogicalType::BigIntArray(n as u32)});
+            return Ok(match tag{30=>LogicalType::TextArray(n as u32),32=>LogicalType::BoolArray(n as u32),_=>LogicalType::BigIntArray(n as u32)});
         }
         if tag==14{
             let width=d.u8()?;let scale=d.u8()?;
@@ -340,7 +340,7 @@ fn write_dictionary<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
         e.count(entry.dictionary.len())?;
         for s in entry.dictionary.values(){e.count(s.len())?;e.put(s.as_bytes())?;}
     }
-    if entry.types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_))){write_binary_dictionary(e,&entry.dictionary)?;}
+    if entry.types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_))){write_binary_dictionary(e,&entry.dictionary)?;}
     Ok(())
 }
 fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<Dictionary>{
@@ -358,7 +358,7 @@ fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<D
             }
         }
     }
-    if types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_))){read_binary_dictionary(d,&mut dictionary)?;}
+    if types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_))){read_binary_dictionary(d,&mut dictionary)?;}
     Ok(dictionary)
 }
 // Front-code consecutive binary dictionary entries only when the
@@ -406,7 +406,7 @@ fn read_binary_dictionary<R:Read>(d:&mut Decoder<R>,dictionary:&mut Dictionary)-
 // and logical type certificate as data pages. No page codec changes.
 fn validate_blob_keys(types:&[LogicalType],columns:&[crate::predicate::Column],dictionary:&Dictionary)->bool{
     for (i,t) in types.iter().enumerate(){
-        if !matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)){continue;}
+        if !matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)){continue;}
         let Some(c)=columns.get(crate::wide::start(types,i))else{return false;};
         let mut checked=std::collections::BTreeSet::new();
         for row in 0..c.len(){
@@ -422,7 +422,7 @@ fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Opti
     if lanes.len()!=defaults.len()||lanes.iter().zip(defaults).any(|(&t,&v)|
         !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.count_for(t))||
         (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))||
-        (matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_))&&v.is_some_and(|x|!dictionary.get_blob(x).is_some_and(|b|crate::list::valid_binary_for(t,b))))){
+        (matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_))&&v.is_some_and(|x|!dictionary.get_blob(x).is_some_and(|b|crate::list::valid_binary_for(t,b))))){
         return Err(invalid("default outside logical domain"));
     }
     let mut start=0;

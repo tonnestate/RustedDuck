@@ -322,6 +322,7 @@ pub(crate) fn text_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
 }
 pub(crate) fn valid_binary_for(ty:LogicalType,bytes:&[u8])->bool{
     if ty.is_bigint_sequence(){valid_for(ty,bytes)}
+    else if ty.is_bool_sequence(){bool_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.is_text_sequence(){text_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else{ty==LogicalType::Blob}
 }
@@ -341,5 +342,90 @@ mod text_sequence_tests{
         assert!(seq("['']")<seq("['a']"));
         assert!(seq("['a']")<seq("['aa']"));
         assert!(seq("['aa']")<seq("[NULL]"));
+    }
+}
+
+ // 00 terminator; 01 FALSE; 10 TRUE; 11 NULL. Most significant
+ // symbol first. Canonical zero padding makes byte order identical
+ // to lexicographic SQL element order (NULLS LAST).
+fn bool_symbol(v:Option<bool>)->u8{match v{Some(false)=>1,Some(true)=>2,None=>3}}
+fn bool_encode(v:&[Option<bool>])->Vec<u8>{
+    let mut bytes=vec![0;v.len()/4+1];
+    for (i,&v) in v.iter().enumerate(){bytes[i/4]|=bool_symbol(v)<<(6-2*(i%4));}
+    bytes
+}
+pub(crate) fn bool_decode(bytes:&[u8])->Option<Vec<Option<bool>>>{
+    if bytes.is_empty()||bytes.len()>MAX_ELEMENTS/4+1{return None;}
+    let mut out=Vec::new();
+    for (i,&b) in bytes.iter().enumerate(){
+        for j in 0..4{
+            let shift=6-2*j;
+            let symbol=(b>>shift)&3;
+            if symbol==0{
+                if i+1!=bytes.len()||b&((1u8<<shift)-1)!=0{return None;}
+                return Some(out);
+            }
+            if out.len()>=MAX_ELEMENTS{return None;}
+            out.push(match symbol{1=>Some(false),2=>Some(true),3=>None,_=>unreachable!()});
+        }
+    }
+    None
+}
+pub fn bool_format(v:&[Option<bool>])->String{
+    format!("[{}]",v.iter().map(|v|match v{Some(true)=>"true",Some(false)=>"false",None=>"NULL"}).collect::<Vec<_>>().join(", "))
+}
+pub(crate) fn bool_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
+    let inner=s.trim().strip_prefix('[').and_then(|v|v.strip_suffix(']')).ok_or("invalid BOOLEAN LIST literal")?.trim();
+    let mut v=Vec::new();
+    if !inner.is_empty(){
+        for field in inner.split(','){
+            if v.len()>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+            let x=field.trim();
+            v.push(if x.eq_ignore_ascii_case("true"){Some(true)}else if x.eq_ignore_ascii_case("false"){Some(false)}
+                else if x.eq_ignore_ascii_case("null"){None}else{return Err("invalid BOOLEAN LIST element".into());});
+        }
+    }
+    if ty.array_length().is_some_and(|n|n as usize!=v.len()){return Err("ARRAY dimension mismatch".into());}
+    Ok(bool_encode(&v))
+}
+pub(crate) fn bool_compare(a:&[Option<bool>],b:&[Option<bool>])->std::cmp::Ordering{
+    a.iter().copied().map(bool_symbol).cmp(b.iter().copied().map(bool_symbol))
+}
+pub(crate) fn bool_apply(f:Function,bytes:&[u8],arg:Option<i64>)->Option<Output>{
+    let mut v=bool_decode(bytes)?;
+    let scalar=|x:Option<bool>|Output::Scalar(x.map(i64::from));
+    Some(match f{
+        Function::Length=>Output::Scalar(Some(v.len() as i64)),
+        Function::Extract=>scalar(arg.and_then(|i|index(i,v.len())).and_then(|i|v[i])),
+        Function::Contains=>scalar(arg.map(|a|v.contains(&Some(a!=0)))),
+        Function::Min=>scalar(v.iter().copied().flatten().min()),
+        Function::Max=>scalar(v.iter().copied().flatten().max()),
+        Function::Sort=>{v.sort_unstable_by_key(|&x|bool_symbol(x));Output::List(Some(bool_encode(&v)))}
+        Function::Reverse=>{v.reverse();Output::List(Some(bool_encode(&v)))}
+        Function::Distinct=>{
+            let mut out=Vec::new();
+            for x in [false,true]{if v.contains(&Some(x)){out.push(Some(x));}}
+            Output::List(Some(bool_encode(&out)))
+        }
+        _=>return None,
+    })
+}
+#[cfg(test)]
+mod bool_sequence_tests{
+    use super::*;
+    #[test]
+    fn canonical_packing_and_order(){
+        let mut lists=vec![vec![]];
+        for _ in 0..5{
+            let old=lists.clone();
+            for v in old{for x in [Some(false),Some(true),None]{let mut w=v.clone();w.push(x);lists.push(w);}}
+        }
+        lists.sort_by(|a,b|bool_compare(a,b));lists.dedup();
+        let enc=lists.iter().map(|v|bool_encode(v)).collect::<Vec<_>>();
+        assert!(enc.windows(2).all(|p|p[0]<p[1]));
+        for (v,b) in lists.iter().zip(&enc){assert_eq!(bool_decode(b),Some(v.clone()));}
+        assert_eq!(bool_encode(&vec![Some(true);65536]).len(),16385);
+        for bad in [&[][..],&[0,0],&[0x01],&[0xff]]{assert!(bool_decode(bad).is_none());}
+        assert!(bool_encode_for(LogicalType::BoolArray(2),"[true]").is_err());
     }
 }

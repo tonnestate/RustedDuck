@@ -135,6 +135,8 @@ fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::Uuid=>if matches!(&value,Value::Uuid(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Blob=>if matches!(&value,Value::Blob(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BigIntList=>if matches!(&value,Value::BigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::BoolList=>if matches!(&value,Value::BoolList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::BoolArray(n)=>if matches!(&value,Value::BoolList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::TextList=>if matches!(&value,Value::TextList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::TextArray(n)=>if matches!(&value,Value::TextList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BigIntArray(n)=>if matches!(&value,Value::BigIntList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},

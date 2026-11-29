@@ -281,26 +281,30 @@ impl Parser {
     }
     fn sequence_literal(&mut self)->Result<(String,LogicalType),String>{
         self.expect(Token::LB)?;
-        let mut ints=Vec::new();let mut strings=Vec::new();
-        let mut has_int=false;let mut has_text=false;
+        let mut ints=Vec::new();let mut strings=Vec::new();let mut bools=Vec::new();
+        let mut has_int=false;let mut has_text=false;let mut has_bool=false;
         if !self.take(Token::RB){
             loop{
                 if ints.len()>=crate::list::MAX_ELEMENTS{return Err("LIST element limit".into());}
-                if self.eat("null"){ints.push(None);strings.push(None);}
+                if self.eat("null"){ints.push(None);strings.push(None);bools.push(None);}
+                else if matches!(self.peek(),Some(Token::Word(w)) if w=="true"||w=="false"){
+                    let value=self.eat("true");if !value{self.word("false")?;}
+                    has_bool=true;bools.push(Some(value));ints.push(None);strings.push(None);
+                }
                 else if matches!(self.peek(),Some(Token::Text(_))){
-                    has_text=true;strings.push(Some(std::sync::Arc::<str>::from(self.text_literal()?)));ints.push(None);
+                    has_text=true;strings.push(Some(std::sync::Arc::<str>::from(self.text_literal()?)));ints.push(None);bools.push(None);
                 }else{
                     if matches!(self.peek(),Some(Token::Word(_))){return Err("LIST requires integers, strings or NULL".into());}
                     has_int=true;
                     let value=self.literal()?.and_then(|n|n.as_i128()).and_then(|n|i64::try_from(n).ok()).ok_or("BIGINT LIST element out of range")?;
-                    ints.push(Some(value));strings.push(None);
+                    ints.push(Some(value));strings.push(None);bools.push(None);
                 }
-                if has_int&&has_text{return Err("mixed LIST literal types not yet supported".into());}
+                if u8::from(has_int)+u8::from(has_text)+u8::from(has_bool)>1{return Err("mixed LIST literal types not yet supported".into());}
                 if self.take(Token::RB){break;}
                 self.expect(Token::Comma)?;
             }
         }
-        Ok(if has_text{(crate::list::text_format(&strings),LogicalType::TextList)}else{(crate::list::format(&ints),LogicalType::BigIntList)})
+        Ok(if has_bool{(crate::list::bool_format(&bools),LogicalType::BoolList)}else if has_text{(crate::list::text_format(&strings),LogicalType::TextList)}else{(crate::list::format(&ints),LogicalType::BigIntList)})
     }
     fn input(&mut self)->Result<Option<Input>,String>{
         if self.peek()==Some(&Token::LB){return Ok(Some(Input::Text(self.sequence_literal()?.0)));}
@@ -453,12 +457,13 @@ impl Parser {
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
         if self.take(Token::LB){
-            let text=match LogicalType::parse(&name){Some(LogicalType::BigInt)=>false,Some(LogicalType::Varchar)=>true,_=>return Err("only BIGINT and VARCHAR sequences supported".into())};
-            if self.take(Token::RB){return Ok(if text{LogicalType::TextList}else{LogicalType::BigIntList});}
+            let element=LogicalType::parse(&name).ok_or("unsupported LIST element type")?;
+            if !matches!(element,LogicalType::BigInt|LogicalType::Varchar|LogicalType::Boolean){return Err("only BIGINT, VARCHAR and BOOLEAN sequences supported".into());}
+            if self.take(Token::RB){return Ok(match element{LogicalType::Varchar=>LogicalType::TextList,LogicalType::Boolean=>LogicalType::BoolList,_=>LogicalType::BigIntList});}
             let n=self.nonnegative()?;
             if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension must be between 1 and 65536".into());}
             self.expect(Token::RB)?;
-            return Ok(if text{LogicalType::TextArray(n as u32)}else{LogicalType::BigIntArray(n as u32)});
+            return Ok(match element{LogicalType::Varchar=>LogicalType::TextArray(n as u32),LogicalType::Boolean=>LogicalType::BoolArray(n as u32),_=>LogicalType::BigIntArray(n as u32)});
         }
         if name=="decimal"||name=="numeric"{
             let t=if self.take(Token::L){
