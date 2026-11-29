@@ -556,10 +556,16 @@ fn graph_ranges(inputs:&[&GraphInput<'_>],ops:&[Vec<LocalOp>])->Result<Vec<Profi
     }).collect()
 }
 fn graph_aggregate(plans:&[MultiOp],values:&mut [MultiState],inputs:&[&GraphInput<'_>],
-    ops:&[Vec<LocalOp>],limit:usize,work:&mut usize)->Result<bool,QueryError>
+    ops:&[Vec<LocalOp>],limit:usize,work:&mut usize,known_support:bool)->Result<bool,QueryError>
 {
-    let count=graph_contract(inputs,limit,work,|_,p|Ok(p.n))?;
-    if count==0{return Ok(false);}
+    // When existential projection already certified the group, no
+    // cardinality contraction is required unless COUNT(*) observes it.
+    let count=if !known_support||plans.iter().any(|p|matches!(p,MultiOp::Star)){
+        let n=graph_contract(inputs,limit,work,|_,p|Ok(p.n))?;
+        if n==0{return Ok(false);}
+        n
+    }else{0};
+    if plans.is_empty(){return Ok(true);}
     let bounds=graph_ranges(inputs,ops)?;
     let refs:Vec<_>=bounds.iter().collect();
     for (plan,dst) in plans.iter().zip(values){
@@ -799,14 +805,18 @@ fn grouped_graph(sides:&[Side],layout:&GraphLayout,plans:&[MultiOp],kinds:&[Agg]
     let fallback=candidate_bound.is_some_and(|n|n<=limit);
     let mut optional=if fallback{work/2}else{work};
     let before=optional;
-    let support=reachable_groups(&axes,max_groups.min(limit),&mut optional);
+    let support=reachable_groups(&axes,max_groups,&mut optional);
     work-=before-optional;
-    let mut emit=|ix:&[usize]|->Result<(),QueryError>{
+    let mut emit=|ix:&[usize],known_support:bool|->Result<(),QueryError>{
         let inputs=ix.iter().enumerate().map(|(s,&i)|&axes[s][i]).collect::<Vec<_>>();
-        graph_charge(&mut work,inputs.iter().zip(ops).fold(1usize,|n,(input,ops)|
-            n.saturating_add(input.rows.len().saturating_mul(ops.len().saturating_add(1)))))?;
+        if known_support&&plans.is_empty(){
+            graph_charge(&mut work,outputs.len().saturating_add(inputs.len()).max(1))?;
+        }else{
+            graph_charge(&mut work,inputs.iter().zip(ops).fold(1usize,|n,(input,ops)|
+                n.saturating_add(input.rows.len().saturating_mul(ops.len().saturating_add(1)))))?;
+        }
         let mut states=fresh_states(kinds);
-        if graph_aggregate(plans,&mut states,&inputs,ops,limit,&mut work)?{
+        if graph_aggregate(plans,&mut states,&inputs,ops,limit,&mut work,known_support)?{
             if rows.len()>=max_groups{return Err(QueryError::GroupLimit);}
             let keys=inputs.iter().flat_map(|input|input.rows[0].1.groups.iter().cloned()).collect::<Vec<_>>();
             rows.push(output_row(&keys,states,plans,outputs)?);
@@ -814,9 +824,12 @@ fn grouped_graph(sides:&[Side],layout:&GraphLayout,plans:&[MultiOp],kinds:&[Agg]
         Ok(())
     };
     match support{
-        Ok(groups)=>{for ix in groups{emit(&ix)?;}},
+        Ok(groups)=>{
+            if groups.len()>limit{return Err(QueryError::InputFactorLimit);}
+            for ix in groups{emit(&ix,true)?;}
+        },
         Err(QueryError::InputFactorLimit) if fallback=>{
-            let mut remaining=limit;choices(&axes,&mut remaining,&mut emit)?;
+            let mut remaining=limit;choices(&axes,&mut remaining,|ix|emit(ix,false))?;
         }
         Err(e)=>return Err(e),
     }
@@ -923,7 +936,7 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
         let inputs=graph_inputs(&sides,&layout)?;
         let refs=inputs.iter().collect::<Vec<_>>();
         let mut work=MAX_GRAPH_WORK;
-        graph_aggregate(&plans,&mut values,&refs,&ops,db.limits.max_factor_rows,&mut work)?;
+        graph_aggregate(&plans,&mut values,&refs,&ops,db.limits.max_factor_rows,&mut work,false)?;
         let row=output_row(&[],values,&plans,&outputs)?;
         return finish_rows(vec![row],headings,&order,s.offset,s.limit,db.limits.max_result_rows);
     }
@@ -1373,5 +1386,61 @@ mod grouped_multiway_tests{
         assert!(matches!(db.execute(q),Err(DatabaseError::Query(QueryError::GroupLimit))));
         let mut remaining=1;
         assert!(matches!(choices(&[vec![1,2],vec![3]],&mut remaining,|_|Ok(())),Err(QueryError::InputFactorLimit)));
+    }
+}
+
+
+#[cfg(test)]
+mod reachable_group_projection_tests{
+    use super::*;
+    #[test]
+    fn diagonal_chain_rejects_cartesian_candidate_explosion(){
+        let m=1000usize;
+        let p=Profile{n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let axes:Vec<Vec<GraphInput<'_>>>=(0..5).map(|s|{
+            let scope=if s==0{vec![0]}else if s==4{vec![3]}else{vec![s as Var-1,s as Var]};
+            (0..m).map(|g|GraphInput{scope:scope.clone(),
+                rows:vec![(vec![g as Key;scope.len()],&p)]}).collect()
+        }).collect();
+        let mut work=MAX_GRAPH_WORK;
+        let result=reachable_groups(&axes,m,&mut work).unwrap();
+        assert_eq!(result.len(),m);
+        assert!(result.iter().enumerate().all(|(g,k)|*k==vec![g;5]));
+        assert!(work>0);
+        let mut work=MAX_GRAPH_WORK;
+        assert!(matches!(reachable_groups(&axes,m-1,&mut work),Err(QueryError::GroupLimit)));
+        let mut work=1;
+        assert!(matches!(reachable_groups(&axes,m,&mut work),Err(QueryError::InputFactorLimit)));
+    }
+    #[test]
+    fn cyclic_support_requires_global_consistency(){
+        let p=Profile{n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        // All pairwise projections are nonempty; the cycle is impossible.
+        let axes=vec![
+            vec![GraphInput{scope:vec![0,1],rows:vec![(vec![0,0],&p),(vec![1,1],&p)]}],
+            vec![GraphInput{scope:vec![1,2],rows:vec![(vec![0,0],&p),(vec![1,1],&p)]}],
+            vec![GraphInput{scope:vec![0,2],rows:vec![(vec![0,1],&p),(vec![1,0],&p)]}],
+        ];
+        let mut work=MAX_GRAPH_WORK;
+        assert!(reachable_groups(&axes,10,&mut work).unwrap().is_empty());
+    }
+    #[test]
+    fn sql_sparse_group_support_exceeds_old_candidate_cap(){
+        let mut db=Database::new(Limits{max_factor_rows:1000,max_groups:100,..Limits::default()});
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t}(k BIGINT,j BIGINT,g BIGINT,v BIGINT)")).unwrap();
+            let rows=(0..40).map(|i|format!("({i},{i},{i},2)")).collect::<Vec<_>>().join(",");
+            db.execute(&format!("INSERT INTO {t} VALUES {rows}")).unwrap();
+        }
+        let q="SELECT a.g,b.g,c.g,AVG(a.v*b.v*c.v),COUNT(*) FROM a JOIN b ON a.j=b.k JOIN c ON b.j=c.k GROUP BY a.g,b.g,c.g ORDER BY a.g";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows.len(),40);
+        for (i,row) in rows.iter().enumerate(){
+            let v=Value::Integer(i as i128);
+            assert_eq!(row,&vec![v.clone(),v.clone(),v,Value::float(8.0),Value::Count(1)]);
+        }
+        let q="SELECT a.g,b.g,c.g FROM a JOIN b ON a.j=b.k JOIN c ON b.j=c.k GROUP BY a.g,b.g,c.g";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows.len(),40);
     }
 }
