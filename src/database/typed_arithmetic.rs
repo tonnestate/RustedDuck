@@ -85,6 +85,7 @@ enum Kind{
     SequenceCount(Box<Bound>,bool),
     SequenceApproxCountDistinct(Box<Bound>),
     MapOperation(crate::list::Function,Vec<Bound>),
+    MapAccess(crate::list::Function,Vec<Bound>),
     SequenceBitStringAgg(Box<Bound>,Option<(i64,i64)>),
     BitStringCast(Box<Bound>,bool),
     BitScalar(crate::list::Function,Vec<Bound>),
@@ -309,6 +310,46 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Some((lo,hi))
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
+            }
+            if matches!(f,Function::MapExtract|Function::MapExtractValue|Function::MapContains|Function::MapKeys|Function::MapValues|Function::MapConcat){
+                let default=LogicalType::map_type(LogicalType::BigInt,LogicalType::BigInt).ok_or_else(||error("MAP type"))?;
+                if *f==Function::MapConcat{
+                    let mut inputs=Vec::new();let mut ty=None;
+                    for e in args{
+                        if matches!(e,Scalar::Literal(None)){inputs.push(None);continue;}
+                        let b=bind(e,types,resolve)?;
+                        if !b.ty.is_map(){return Err(error("MAP_CONCAT requires MAP inputs"));}
+                        if ty.is_some_and(|t|t!=b.ty){return Err(error("MAP_CONCAT requires identical MAP child types"));}
+                        ty=Some(b.ty);inputs.push(Some(b));
+                    }
+                    let ty=ty.unwrap_or(default);
+                    let inputs=inputs.into_iter().map(|b|b.unwrap_or(Bound{ty,kind:Kind::Constant(vec![None])})).collect();
+                    return Ok(Bound{ty,kind:Kind::MapAccess(*f,inputs)});
+                }
+                let map=if matches!(&args[0],Scalar::Literal(None)){Bound{ty:default,kind:Kind::Constant(vec![None])}}else{bind(&args[0],types,resolve)?};
+                let (key,value)=map.ty.map_children().ok_or_else(||error("MAP function requires MAP input"))?;
+                let mut inputs=vec![map];
+                if matches!(f,Function::MapExtract|Function::MapExtractValue|Function::MapContains){
+                    let e=&args[1];
+                    let b=if matches!(e,Scalar::Literal(None)){
+                        Bound{ty:key,kind:Kind::Constant(vec![None;wide::width(&[key])])}
+                    }else{
+                        let b=bind(e,types,resolve)?;
+                        if b.ty==key{b}
+                        else if (integer_type(b.ty)&&integer_type(key))||(literal_text(e).is_some()&&(integer_type(key)||key.is_decimal()||key.is_float())){
+                            bind(&Scalar::Cast(Box::new(e.clone()),key,false),types,resolve)?
+                        }else{return Err(error("MAP lookup key type mismatch; use explicit CAST"));}
+                    };
+                    if b.ty!=key{return Err(error("MAP lookup key type mismatch"));}
+                    inputs.push(b);
+                }
+                let ty=match f{
+                    Function::MapContains=>LogicalType::Boolean,
+                    Function::MapExtractValue=>value,
+                    Function::MapKeys=>crate::list::sequence_construct_type(key,None).ok_or_else(||error("MAP key LIST domain not implemented"))?,
+                    _=>crate::list::sequence_construct_type(value,None).ok_or_else(||error("MAP value LIST domain not implemented"))?,
+                };
+                return Ok(Bound{ty,kind:Kind::MapAccess(*f,inputs)});
             }
             if matches!(f,Function::Histogram|Function::MapConstruct|Function::MapCardinality){
                 let mut bound=Vec::new();
@@ -1959,6 +2000,60 @@ impl Bound{
                     cache.insert(id,v);values.push(v);
                 }
                 vec![crate::representation::choose(values)]
+            }
+            Kind::MapAccess(f,args)=>{
+                use crate::list::Function as F;
+                use crate::nested::NestedValue as V;
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let key=inputs.iter().flat_map(|lanes|lanes.iter().map(|c|c.get(i))).collect::<Vec<_>>();
+                    let v=if let Some(v)=cache.get(&key){v.clone()}else{
+                        let result=if *f==F::MapConcat{
+                            let mut maps=Vec::with_capacity(key.len());
+                            for id in &key{
+                                let b=id.map(|id|dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)).transpose()?;
+                                if let Some(b)=b{charge(work,b.len(),16)?;}
+                                maps.push(b.map(|b|b.as_ref()));
+                            }
+                            let out=crate::nested::catalog_map_concat(self.ty,&maps).map_err(|_|QueryError::InvalidBindings)?;
+                            vec![intern_map_result(out,work,dictionary)?]
+                        }else if let Some(id)=key[0]{
+                            let map_type=args[0].ty;
+                            let (kt,vt)=map_type.map_children().ok_or(QueryError::InvalidBindings)?;
+                            let schema=crate::nested::catalog_map_schema(map_type).ok_or(QueryError::InvalidBindings)?;
+                            let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                            charge(work,bytes.len(),16)?;
+                            match f{
+                                F::MapKeys|F::MapValues=>{
+                                    let seq=if *f==F::MapKeys{schema.map_keys(bytes)}else{schema.map_values(bytes)}.map_err(|_|QueryError::InvalidBindings)?;
+                                    let V::Sequence(seq)=seq else{return Err(QueryError::InvalidBindings);};
+                                    let out=crate::list::map_child_list(if *f==F::MapKeys{kt}else{vt},&seq).map_err(|_|QueryError::InvalidBindings)?;
+                                    vec![intern_map_result(Some(out),work,dictionary)?]
+                                }
+                                F::MapExtract|F::MapExtractValue|F::MapContains=>{
+                                    let needle=map_scalar_from_coordinates(kt,&inputs[1],i,dictionary)?;
+                                    let found=schema.map_lookup(bytes,&needle).map_err(|_|QueryError::InvalidBindings)?;
+                                    match f{
+                                        F::MapContains=>vec![if needle==V::Null{None}else{Some(i64::from(found.is_some()))}],
+                                        F::MapExtractValue=>map_scalar_to_coordinates(vt,found.unwrap_or(V::Null),dictionary)?,
+                                        _=>{
+                                            let seq=found.into_iter().collect::<Vec<_>>();
+                                            let out=crate::list::map_child_list(vt,&seq).map_err(|_|QueryError::InvalidBindings)?;
+                                            vec![intern_map_result(Some(out),work,dictionary)?]
+                                        }
+                                    }
+                                }
+                                _=>return Err(QueryError::InvalidBindings),
+                            }
+                        }else{vec![None;width]};
+                        if result.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(key,result.clone());result
+                    };
+                    for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::MapOperation(f,args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
@@ -3827,5 +3922,72 @@ mod bitstring_scalar_sql_tests{
         assert!(db.execute("SELECT b & CAST('1' AS BIT) FROM t").is_err());
         db.execute("CREATE TABLE out AS SELECT set_bit(b,0,0) AS b,get_bit(b,0) AS i FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BitString,LogicalType::Integer][..]));
+    }
+}
+
+
+fn intern_map_result(bytes:Option<Vec<u8>>,work:&mut usize,dictionary:&mut Dictionary)->Result<Option<i64>,QueryError>{
+    if let Some(bytes)=bytes{
+        charge(work,bytes.len(),1)?;
+        Ok(Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?))
+    }else{Ok(None)}
+}
+fn map_scalar_from_coordinates(t:LogicalType,lanes:&[Column],i:usize,dictionary:&Dictionary)->Result<crate::nested::NestedValue,QueryError>{
+    use crate::nested::NestedValue as V;
+    let Some(h)=lanes.first().ok_or(QueryError::InvalidBindings)?.get(i)else{return Ok(V::Null);};
+    Ok(match t{
+        LogicalType::BigInt|LogicalType::UBigInt=>V::Integer(t.decode(h)),
+        LogicalType::Boolean=>match h{0=>V::Boolean(false),1=>V::Boolean(true),_=>return Err(QueryError::InvalidBindings)},
+        LogicalType::Varchar=>V::Text(dictionary.get(h).ok_or(QueryError::InvalidBindings)?.to_string()),
+        LogicalType::Float|LogicalType::Double=>V::FloatKey(h),
+        LogicalType::Decimal(d)=>V::Decimal(numeric::decode_decimal(d,h,lanes.get(1).and_then(|c|c.get(i))).ok_or(QueryError::InvalidBindings)?.coefficient()),
+        _=>return Err(QueryError::InvalidBindings),
+    })
+}
+fn map_scalar_to_coordinates(t:LogicalType,v:crate::nested::NestedValue,dictionary:&mut Dictionary)->Result<Vec<Option<i64>>,QueryError>{
+    use crate::nested::NestedValue as V;
+    Ok(match (t,v){
+        (t,V::Null)=>vec![None;wide::width(&[t])],
+        (LogicalType::BigInt,V::Integer(v))=>vec![Some(i64::try_from(v).map_err(|_|QueryError::Overflow)?)],
+        (LogicalType::UBigInt,V::Integer(v))=>wide::encode_value(t,Some(wide::Integer::Unsigned(u64::try_from(v).map_err(|_|QueryError::Overflow)? as u128))).ok_or(QueryError::Overflow)?,
+        (LogicalType::Boolean,V::Boolean(v))=>vec![Some(i64::from(v))],
+        (LogicalType::Varchar,V::Text(v))=>vec![Some(dictionary.intern(&v).map_err(|_|QueryError::JoinOutputLimit)?)],
+        (LogicalType::Float|LogicalType::Double,V::FloatKey(v))=>vec![Some(v)],
+        (LogicalType::Decimal(d),V::Decimal(v))=>{
+            if d.physical_lanes()==1{vec![Some(i64::try_from(v).map_err(|_|QueryError::Overflow)?)]}
+            else{wide::encode_value(LogicalType::HugeInt,Some(wide::Integer::Signed(v))).ok_or(QueryError::Overflow)?}
+        }
+        _=>return Err(QueryError::InvalidBindings),
+    })
+}
+#[cfg(test)]
+mod map_access_sql_tests{
+    use super::*;
+    #[test]
+    fn map_lookup_null_missing_and_merge(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,k BIGINT[],v VARCHAR[],q BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[3,1],['a',NULL],1),(2,[3,1],['a',NULL],9),(3,[],[],NULL),(4,NULL,NULL,1)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT map_extract(map(k,v),q),map_extract_value(map(k,v),q),map_contains(map(k,v),q),map_keys(map(k,v)),map_values(map(k,v)),map_values(map_concat(map(k,v),map([3,2],['z','c']),NULL)) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let texts=|v:Vec<Option<&str>>|Value::TextList(v.into_iter().map(|v|v.map(Into::into)).collect::<Vec<_>>().into());
+        let keys=|v:Vec<i64>|Value::BigIntList(v.into_iter().map(Some).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![texts(vec![None]),Value::Null,Value::Boolean(true),keys(vec![3,1]),texts(vec![Some("a"),None]),texts(vec![Some("z"),None,Some("c")])]);
+        assert_eq!(rows[1][0],texts(vec![]));assert_eq!(rows[1][1],Value::Null);assert_eq!(rows[1][2],Value::Boolean(false));
+        assert_eq!(rows[2][0],texts(vec![]));assert_eq!(rows[2][1],Value::Null);assert_eq!(rows[2][3],keys(vec![]));
+        assert_eq!(&rows[3][..5],&[Value::Null,Value::Null,Value::Null,Value::Null,Value::Null]);
+        assert_eq!(rows[3][5],texts(vec![Some("z"),Some("c")]));
+        db.execute("CREATE TABLE out AS SELECT map_extract_value(list_histogram(k),3) AS n,map_keys(list_histogram(k)) AS k FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::UBigInt,LogicalType::BigIntList][..]));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT n FROM out WHERE n IS NOT NULL").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Unsigned(1)],vec![Value::Unsigned(1)]]);
+    }
+    #[test]
+    fn wide_decimal_map_lookup(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(k DECIMAL(38,2)[],v DECIMAL(38,2)[],q DECIMAL(38,2))").unwrap();
+        db.execute("INSERT INTO t VALUES ([0.01,2.00],[999999999999999999999999999999999999.99,NULL],0.01)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT map_extract_value(map(k,v),q),map_contains(map(k,v),q) FROM t").unwrap()else{panic!("rows")};
+        let d=DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![Value::Decimal(Decimal::from_scaled(d,10i128.pow(38)-1).unwrap()),Value::Boolean(true)]);
     }
 }

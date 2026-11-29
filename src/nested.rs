@@ -572,3 +572,47 @@ pub fn format_catalog_map(key:u16,value:u16,b:&[u8])->Result<String,NestedError>
     }
     out.push('}');Ok(out)
 }
+
+
+// Merge maps in argument order, preserving the original position of
+// each key. The last occurrence replaces only the associated value.
+pub(crate) fn catalog_map_concat(t:LogicalType,inputs:&[Option<&[u8]>])->Result<Option<Vec<u8>>,NestedError>{
+    let schema=catalog_map_schema(t).ok_or(NestedError::InvalidSchema)?;
+    let NestedType::Map(key,_)=&schema else{return Err(NestedError::InvalidSchema);};
+    let mut positions=std::collections::BTreeMap::<Vec<u8>,usize>::new();
+    let mut entries:Vec<(NestedValue,NestedValue)>=Vec::new();
+    let mut seen=false;
+    for bytes in inputs.iter().flatten(){
+        let NestedValue::Map(map)=schema.decode_value(bytes)? else{return Err(NestedError::TypeMismatch);};
+        seen=true;
+        for (k,v) in map{
+            let encoded=key.encode_value(&k)?;
+            if let Some(&i)=positions.get(&encoded){entries[i].1=v;}
+            else{
+                if entries.len()>=MAX_ELEMENTS{return Err(NestedError::Limit);}
+                positions.insert(encoded,entries.len());
+                entries.push((k,v));
+            }
+        }
+    }
+    if !seen{return Ok(None);}
+    schema.encode_value(&NestedValue::Map(entries)).map(Some)
+}
+#[cfg(test)]
+mod catalog_map_concat_tests{
+    use super::*;
+    #[test]
+    fn stable_order_last_value_and_null_maps(){
+        let t=LogicalType::map_type(LogicalType::BigInt,LogicalType::Varchar).unwrap();
+        let schema=catalog_map_schema(t).unwrap();
+        let a=NestedValue::Map(vec![(NestedValue::Integer(3),NestedValue::Text("a".into())),(NestedValue::Integer(1),NestedValue::Text("b".into()))]);
+        let b=NestedValue::Map(vec![(NestedValue::Integer(3),NestedValue::Null),(NestedValue::Integer(2),NestedValue::Text("c".into()))]);
+        let x=schema.encode_value(&a).unwrap();let y=schema.encode_value(&b).unwrap();
+        let out=catalog_map_concat(t,&[Some(&x),None,Some(&y)]).unwrap().unwrap();
+        assert_eq!(schema.decode_value(&out),Ok(NestedValue::Map(vec![(NestedValue::Integer(3),NestedValue::Null),(NestedValue::Integer(1),NestedValue::Text("b".into())),(NestedValue::Integer(2),NestedValue::Text("c".into()))])));
+        assert_eq!(catalog_map_concat(t,&[None,None]),Ok(None));
+        let empty=schema.encode_value(&NestedValue::Map(vec![])).unwrap();
+        assert_eq!(catalog_map_concat(t,&[None,Some(&empty)]),Ok(Some(empty.clone())));
+        assert_eq!(catalog_map_concat(t,&[Some(&x),Some(&empty)]),Ok(Some(x)));
+    }
+}
