@@ -24,6 +24,7 @@ mod typed_arithmetic;
 mod wide_select;
 mod relational;
 mod factorized_join;
+mod statistical_aggregate;
 use crate::wide;
 use crate::text::Dictionary;
 pub use journal::DurableDatabase;
@@ -718,6 +719,14 @@ impl Database{
                     typed_arithmetic::aggregate_type(*a,typed_arithmetic::output_type(e,&entries[0].types,&bind)?)?,
                 Item::Aggregate(Agg::Sum,_)|Item::AggregateExpression(Agg::Sum,_)=>LogicalType::HugeInt,
                 Item::Aggregate(_,Some(n))=>ty(n)?,
+                Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(stat),args))=>{
+                    if args.len()!=stat.arity(){return Err(error("invalid statistical arity"));}
+                    for arg in args{
+                        let sql::Scalar::Column(n)=arg else{return Err(error("statistics requires named columns"));};
+                        if !statistical_aggregate::measure(ty(n)?){return Err(error("statistics requires signed integer columns"));}
+                    }
+                    if *stat==crate::statistics::Statistic::Count{LogicalType::BigInt}else{LogicalType::Double}
+                }
                 Item::Expression(e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
                     typed_arithmetic::output_type(e,&entries[0].types,&bind)?,
@@ -1198,7 +1207,7 @@ impl Database{
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
         if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
-        if s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(_),_)))){return Err(error("statistical aggregates currently require unfiltered numeric series with direct output columns"));}
+        if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
         if !s.ctes.is_empty()||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
         let distinct=s.distinct.take();
@@ -1334,6 +1343,10 @@ impl Database{
             filters[i]=Some(match filters[i].take(){
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
+        }
+        if statistical_aggregate::has_statistics(&s){
+            if s.relations.len()!=1||s.distinct_args.iter().any(|&v|v){return Err(error("statistical joins and DISTINCT arguments are not yet supported"));}
+            return self.select_statistics(&s,&domains[0],&dictionaries[0],&bind,filters[0].as_ref());
         }
         if let Some(on)=distinct.as_ref(){
             return self.select_distinct(&s,on,&schemas[0],&domains[0],&bind,filters[0].as_ref());

@@ -870,6 +870,22 @@ pub struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
+    /// Internal masks are generated from live row positions only.
+    pub(crate) fn from_mask(count:usize,words:&'a [u64])->Self{
+        debug_assert_eq!(words.len(),(count+63)/64);
+        Self{count,words:Some(words)}
+    }
+    /// Exact selected-index moments over the intersection of two
+    /// validity masks and the SQL TRUE selection.
+    pub(crate) fn paired_polynomial_moments(self,x:&Column,y:&Column)->(i128,i128,i128){
+        if x.range().is_none()||y.range().is_none(){return (0,0,0);}
+        let a=x.validity_words();let b=y.validity_words();
+        if a.is_none()&&b.is_none(){return self.polynomial_moments();}
+        let words=(0..(self.count+63)/64).map(|i|{
+            self.words.map_or(u64::MAX,|m|m[i]) & a.map_or(u64::MAX,|m|m[i]) & b.map_or(u64::MAX,|m|m[i])
+        }).collect::<Vec<_>>();
+        Self::from_mask(self.count,&words).polynomial_moments()
+    }
     pub fn selected_count(self) -> usize {
         match self.words {
             None => self.count,

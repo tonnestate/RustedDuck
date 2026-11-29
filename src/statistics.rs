@@ -3,19 +3,19 @@
 //! Integer origins are retained until differences are taken, preserving
 //! unit spacing even near the endpoints of the BIGINT domain.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Statistic{VarPop,VarSamp,StddevPop,StddevSamp,CovarPop,CovarSamp,Corr,Slope,Intercept,R2,Count,AvgX,AvgY}
+pub(crate) enum Statistic{VarPop,VarSamp,StddevPop,StddevSamp,CovarPop,CovarSamp,Corr,Slope,Intercept,R2,Count,AvgX,AvgY,Sxx,Syy}
 impl Statistic{
    pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
        "var_pop"=>Self::VarPop,"var_samp"|"variance"=>Self::VarSamp,
        "stddev_pop"=>Self::StddevPop,"stddev_samp"|"stddev"=>Self::StddevSamp,
        "covar_pop"=>Self::CovarPop,"covar_samp"|"regr_sxy"=>Self::CovarSamp,"corr"=>Self::Corr,
        "regr_slope"=>Self::Slope,"regr_intercept"=>Self::Intercept,"regr_r2"=>Self::R2,
-       "regr_count"=>Self::Count,"regr_avgx"=>Self::AvgX,"regr_avgy"=>Self::AvgY,_=>return None,
+       "regr_count"=>Self::Count,"regr_avgx"=>Self::AvgX,"regr_avgy"=>Self::AvgY,"regr_sxx"=>Self::Sxx,"regr_syy"=>Self::Syy,_=>return None,
    })}
    pub(crate) fn name(self)->&'static str{match self{
        Self::VarPop=>"var_pop",Self::VarSamp=>"var_samp",Self::StddevPop=>"stddev_pop",Self::StddevSamp=>"stddev_samp",
        Self::CovarPop=>"covar_pop",Self::CovarSamp=>"covar_samp",Self::Corr=>"corr",Self::Slope=>"regr_slope",
-       Self::Intercept=>"regr_intercept",Self::R2=>"regr_r2",Self::Count=>"regr_count",Self::AvgX=>"regr_avgx",Self::AvgY=>"regr_avgy",
+       Self::Intercept=>"regr_intercept",Self::R2=>"regr_r2",Self::Count=>"regr_count",Self::AvgX=>"regr_avgx",Self::AvgY=>"regr_avgy",Self::Sxx=>"regr_sxx",Self::Syy=>"regr_syy",
    }}
    pub(crate) fn arity(self)->usize{if matches!(self,Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp){1}else{2}}
 }
@@ -40,6 +40,20 @@ impl PairMoments{
        let nf=n as f64;
        let center=(n-1) as f64*0.5;
        let q=(count as f64)*((n-1) as f64)*(nf+1.0)/12.0;
+       let dx=dx as f64;let dy=dy as f64;
+       self.merge(Self{count,ox:x0,oy:y0,mx:dx*center,my:dy*center,xx:dx*dx*q,yy:dy*dy*q,xy:dx*dy*q})
+   }
+   /// The selected-index moments are integer-exact. Compute the central
+   /// numerator before conversion to DOUBLE, avoiding cancellation.
+   pub(crate) fn add_selected_affine(&mut self,x0:i64,dx:i64,y0:i64,dy:i64,n:i128,sum:i128,pairs:i128)->Option<()>{
+       if n==0{return Some(());}
+       if n<0{return None;}
+       let square=pairs.checked_mul(2)?.checked_add(sum)?;
+       let central=n.checked_mul(square)?.checked_sub(sum.checked_mul(sum)?)?;
+       if central<0{return None;}
+       let count=u128::try_from(n).ok()?;
+       let center=sum as f64/n as f64;
+       let q=central as f64/n as f64;
        let dx=dx as f64;let dy=dy as f64;
        self.merge(Self{count,ox:x0,oy:y0,mx:dx*center,my:dy*center,xx:dx*dx*q,yy:dy*dy*q,xy:dx*dy*q})
    }
@@ -72,7 +86,7 @@ impl PairMoments{
                (-k).mul_add(self.ox as f64,self.oy as f64)+(-k).mul_add(self.mx,self.my)
            },
            R2=>if self.xx==0.0{return None;}else if self.yy==0.0{1.0}else{let r=corr();r*r},
-           Count=>n,AvgX=>self.ox as f64+self.mx,AvgY=>self.oy as f64+self.my,
+           Count=>n,AvgX=>self.ox as f64+self.mx,AvgY=>self.oy as f64+self.my,Sxx=>self.xx/sample()?,Syy=>self.yy/sample()?,
        })
    }
 }
