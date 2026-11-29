@@ -600,6 +600,19 @@ mod tests {
         assert_eq!(rows,vec![row("12.35"),row("12.35"),row("-10.00")]);
     }
     #[test]
+    fn date_catalog_and_wal_roundtrip(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t(d DATE DEFAULT '1970-01-01')").unwrap();
+        db.execute("INSERT INTO t VALUES ('2000-02-29'),(NULL)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT d FROM t").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Date][..]));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT d FROM out ORDER BY d").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Date(11016)],vec![Value::Null]]);
+    }
+    #[test]
     fn floating_catalog_values_and_materialized_wal_roundtrip(){
         let temp=Temp::new();let path=temp.path();
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

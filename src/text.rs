@@ -23,6 +23,11 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        if t==LogicalType::Date{return match v{
+            None=>Ok(vec![None]),
+            Some(crate::sql::Input::Text(s))=>Ok(vec![Some(i64::from(crate::temporal::parse_date(&s)?))]),
+            _=>Err("DATE requires a calendar literal".into()),
+        };}
         if let LogicalType::Decimal(d)=t{
             let text=match v{
                 None=>return Ok(vec![None;d.physical_lanes()]),

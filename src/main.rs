@@ -41,6 +41,7 @@ fn main()->io::Result<()>{
                         Value::Null=>"NULL".into(),Value::Integer(n)=>n.to_string(),Value::Count(n)|Value::Unsigned(n)=>n.to_string(),Value::Boolean(b)=>b.to_string(),Value::Text(s)=>s.to_string(),
                         Value::Float(k)=>Value::Float(k).as_float().expect("floating value").to_string(),
                         Value::Decimal(d)=>d.to_string(),
+                        Value::Date(d)=>rustedduck::temporal::format_date(d),
                         Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|format!("{:?}",s))).collect::<Vec<_>>().join(", ")),
                     }).collect();
                     writeln!(stdout,"{}",cells.join("\t"))?;

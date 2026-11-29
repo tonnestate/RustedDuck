@@ -90,6 +90,7 @@ pub(super) fn common_schema(left:&[LogicalType],right:&[LogicalType])->Result<Ve
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
     if a==b{return Some(a);}
+    if a==Date||b==Date{return None;}
     if a.is_decimal()||b.is_decimal(){
         let (Decimal(a),Decimal(b))=(a,b)else{return None;};
         let scale=a.scale().max(b.scale());
@@ -121,6 +122,7 @@ fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         },
         LogicalType::Float|LogicalType::Double=>value.as_float().map(|v|Value::float(if ty==LogicalType::Float{f64::from(v as f32)}else{v})).ok_or(QueryError::InvalidBindings),
         LogicalType::Varchar=>if matches!(&value,Value::Text(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Date=>if matches!(&value,Value::Date(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Boolean=>if matches!(&value,Value::Boolean(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UHugeInt=>{
             let n=match value{Value::Count(n)|Value::Unsigned(n)=>n,
