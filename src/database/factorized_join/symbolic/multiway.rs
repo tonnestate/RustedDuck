@@ -818,7 +818,8 @@ fn finish_weights(rows:&mut WeightRows,pool:&mut WeightPool,work:&mut usize){
     // even if the insertion-phase heuristic had disabled interning.
     *pool=WeightPool::default();
     for value in rows.values_mut(){
-        if pool.disabled{break;}
+        if pool.disabled||*work==0{break;}
+        *work-=1;
         *value=pool.intern(value.clone(),work);
     }
 }
@@ -2494,6 +2495,8 @@ mod shared_weight_compression_tests{
         let mut pool=WeightPool::default();let mut work=MAX_GRAPH_WORK;
         let a=pool.intern(vector(3),&mut work);let b=pool.intern(vector(5),&mut work);
         let aa=a.clone();let bb=b.clone();
+        let big=Weight::from(vec![Natural(u128::MAX);8]);
+        let two=Weight::from(vec![Natural(2);8]);
         let mut cache=ProductCache::default();
         let first=cache.multiply(&a,&b,&mut work).unwrap();
         let before=work;let second=cache.multiply(&aa,&bb,&mut work).unwrap();
@@ -2502,8 +2505,6 @@ mod shared_weight_compression_tests{
         let mut changed=second.clone();changed.add(&first).unwrap();
         assert_eq!(first.as_slice()[1],Signed(15));assert_eq!(changed.as_slice()[1],Signed(30));
         assert_eq!(a.as_slice()[1],Signed(3));assert_eq!(b.as_slice()[1],Signed(5));
-        let big=Weight::from(vec![Natural(u128::MAX);8]);
-        let two=Weight::from(vec![Natural(2);8]);
         assert!(matches!(cache.multiply(&big,&two,&mut work),Err(QueryError::Overflow)));
         assert_eq!(cache.values.len(),1);
     }
