@@ -1,4 +1,6 @@
-# RustedDuck
+![RustedDuck banner](docs/B2FAA90E-CBDF-4C7A-9CA2-5E8492EB4784.png)
+
+# <img src="docs/45CB72A0-1C65-4B22-A5A3-BAF69F741214.png" alt="RustedDuck icon" width="48" height="48" align="absmiddle"> RustedDuck
 
 > “If it looks like a duck, waddles like a duck, and quacks like a duck, then it probably is a duck.”
 >
