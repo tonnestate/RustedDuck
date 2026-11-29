@@ -1,5 +1,4 @@
-//! Binary values backed by a canonical hexadecimal dictionary spelling.
-//! This is an exact compatibility representation, not a raw-byte codec.
+//! SQL binary literal parsing and lossless raw-byte dictionary encoding.
 fn nibble(b:u8)->Option<u8>{
     match b{b'0'..=b'9'=>Some(b-b'0'),b'a'..=b'f'=>Some(b-b'a'+10),b'A'..=b'F'=>Some(b-b'A'+10),_=>None}
 }

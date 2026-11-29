@@ -100,7 +100,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
                 }
                 _=>return Err(invalid("invalid range tag").into()),
             };
-            if !crate::text::valid_range(*t,r,dictionary.len()){return Err(invalid("catalog range outside logical type").into());}
+            if !crate::text::valid_range(*t,r,dictionary.count_for(*t)){return Err(invalid("catalog range outside logical type").into());}
             ranges.push(r);
         }
         let count=d.count(rows)?;
@@ -120,7 +120,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
         }
         if observed!=rows{return Err(invalid("manifest row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:store.clone(),pages,ranges,rows,store:Some((id,slot)),types:Arc::from(types.clone()),text_count:dictionary.len(),
+            file:store.clone(),pages,ranges,rows,store:Some((id,slot)),types:Arc::from(types.clone()),text_count:dictionary.len(),dictionary:dictionary.clone(),
         })));
         // Validate constrained pages against their actual decoded
         // masks, including pages without a summary, before admission.

@@ -9,7 +9,7 @@ fn read_value(block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,
 // Used by both the typed scan and the physical relational join.
 pub(super) fn read_value_at(block:&PredicateBlock,t:LogicalType,dictionary:&Dictionary,lane:usize,row:usize)->Value{
     let Some(h)=block.column(lane).and_then(|c|c.get(row))else{return Value::Null;};
-    if t==LogicalType::Blob{return Value::Blob(crate::blob::decode(dictionary.get(h).expect("validated BLOB ID")).expect("validated BLOB key").into());}
+    if t==LogicalType::Blob{return Value::Blob(dictionary.get_blob(h).expect("validated BLOB ID").clone());}
     if t==LogicalType::Varchar{return Value::Text(dictionary.get(h).expect("validated dictionary ID").clone());}
     if t==LogicalType::Boolean{return Value::Boolean(h!=0);}
     if t==LogicalType::Date{return Value::Date(i32::try_from(h).expect("validated DATE coordinate"));}

@@ -21,7 +21,7 @@ pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super:
         Condition::RealCompare(n,op,value)=>{let col=bind(n,table,columns)?;
             crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql)?},
         Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
-            if types[col]==super::LogicalType::Blob{let key=crate::blob::key(&crate::blob::parse(value).map_err(DatabaseError::Sql)?);return Ok(dictionary.compare(wide::start(types,col),*op,&key));}
+            if types[col]==super::LogicalType::Blob{let bytes=crate::blob::parse(value).map_err(DatabaseError::Sql)?;return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
             if types[col]==super::LogicalType::Uuid{return crate::uuid::predicate(types,col,*op,value).map_err(DatabaseError::Sql);}
             if types[col]==super::LogicalType::Interval{return Err(error("INTERVAL comparison normalization not yet supported"));}
             if types[col].is_temporal(){return crate::temporal::temporal_predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql);}

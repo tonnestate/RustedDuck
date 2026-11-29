@@ -299,7 +299,7 @@ impl DiskBlocks {
             return Err(invalid("snapshot page checksum mismatch").into());
         }
         let lane_types=crate::wide::lane_types(&self.0.types);
-        if !validate_blob_keys(&self.0.types,&columns,&self.0.dictionary)||!crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!crate::text::valid_range(*t,c.range(),self.0.text_count)){
+        if !validate_blob_keys(&self.0.types,&columns,&self.0.dictionary)||!crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!crate::text::valid_range(*t,c.range(),self.0.dictionary.count_for(*t))){
             return Err(invalid("page value outside logical type").into());
         }
         if let Some(summary)=&page.summary{
@@ -315,6 +315,7 @@ fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<
     if !typed{return Ok(vec![LogicalType::BigInt;width]);}
     (0..width).map(|_|{
         let tag=d.u8()?;
+        if tag==25{return Err(invalid("legacy hexadecimal BLOB snapshot requires logical export and reimport"));}
         if tag==14{
             let width=d.u8()?;let scale=d.u8()?;
             return crate::numeric::DecimalType::new(width,scale).map(LogicalType::Decimal)
@@ -333,6 +334,7 @@ fn write_dictionary<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
         e.count(entry.dictionary.len())?;
         for s in entry.dictionary.values(){e.count(s.len())?;e.put(s.as_bytes())?;}
     }
+    if entry.types.contains(&LogicalType::Blob){write_binary_dictionary(e,&entry.dictionary)?;}
     Ok(())
 }
 fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<Dictionary>{
@@ -350,7 +352,49 @@ fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<D
             }
         }
     }
+    if types.contains(&LogicalType::Blob){read_binary_dictionary(d,&mut dictionary)?;}
     Ok(dictionary)
+}
+// Front-code consecutive binary dictionary entries only when the
+// certified shared prefix saves more bytes than its length field.
+// IDs and reconstructed raw values remain unchanged.
+const BINARY_PREFIX_FLAG:u64=1u64<<63;
+fn write_binary_dictionary<W:Write>(e:&mut Encoder<W>,dictionary:&Dictionary)->io::Result<()>{
+    e.count(dictionary.blob_len())?;
+    let mut previous:&[u8]=&[];
+    for bytes in dictionary.blob_values(){
+        let prefix=previous.iter().zip(bytes.iter()).take_while(|(a,b)|a==b).count();
+        if prefix>8{
+            e.u64(BINARY_PREFIX_FLAG|bytes.len() as u64)?;
+            e.count(prefix)?;e.put(&bytes[prefix..])?;
+        }else{e.count(bytes.len())?;e.put(bytes)?;}
+        previous=bytes;
+    }
+    Ok(())
+}
+fn read_binary_dictionary<R:Read>(d:&mut Decoder<R>,dictionary:&mut Dictionary)->io::Result<()>{
+    let n=d.count(crate::text::MAX_ENTRIES)?;
+    let mut remaining=crate::text::MAX_BYTES;
+    for id in 0..n{
+        let record=d.u64()?;
+        let size=usize::try_from(record&!BINARY_PREFIX_FLAG).map_err(|_|invalid("binary size overflow"))?;
+        if size>remaining{return Err(invalid("binary dictionary byte limit"));}
+        remaining-=size;
+        let mut bytes=Vec::with_capacity(size);
+        if record&BINARY_PREFIX_FLAG!=0{
+            let prefix=d.count(size)?;
+            let previous=id.checked_sub(1).and_then(|i|dictionary.get_blob(i as i64)).ok_or_else(||invalid("missing binary prefix base"))?;
+            if prefix<=8||prefix>previous.len(){return Err(invalid("invalid binary prefix certificate"));}
+            bytes.extend_from_slice(&previous[..prefix]);
+        }
+        let suffix=size-bytes.len();
+        if suffix as u64>d.remaining{return Err(invalid("truncated binary dictionary"));}
+        let offset=bytes.len();bytes.resize(size,0);d.get(&mut bytes[offset..])?;
+        if dictionary.intern_blob(&bytes).map_err(|_|invalid("binary dictionary limit"))?!=id as i64{
+            return Err(invalid("duplicate binary dictionary value"));
+        }
+    }
+    Ok(())
 }
 // Defaults are native physical coordinates with the same dictionary
 // and logical type certificate as data pages. No page codec changes.
@@ -361,7 +405,7 @@ fn validate_blob_keys(types:&[LogicalType],columns:&[crate::predicate::Column],d
         let mut checked=std::collections::BTreeSet::new();
         for row in 0..c.len(){
             if let Some(id)=c.get(row){
-                if checked.insert(id)&&!dictionary.get(id).is_some_and(|s|crate::blob::valid_key(s)){return false;}
+                if checked.insert(id)&&dictionary.get_blob(id).is_none(){return false;}
             }
         }
     }
@@ -370,9 +414,9 @@ fn validate_blob_keys(types:&[LogicalType],columns:&[crate::predicate::Column],d
 fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Option<i64>])->io::Result<()>{
     let lanes=crate::wide::lane_types(types);
     if lanes.len()!=defaults.len()||lanes.iter().zip(defaults).any(|(&t,&v)|
-        !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.len())||
+        !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.count_for(t))||
         (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))||
-        (t==LogicalType::Blob&&v.is_some_and(|x|!dictionary.get(x).is_some_and(|s|crate::blob::valid_key(s))))){
+        (t==LogicalType::Blob&&v.is_some_and(|x|dictionary.get_blob(x).is_none()))){
         return Err(invalid("default outside logical domain"));
     }
     let mut start=0;
@@ -581,7 +625,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             let mut columns=Vec::with_capacity(width);
             for (range,t) in ranges.iter_mut().zip(&lane_types){
                 let c=read_column(&mut d,n)?;
-                if !crate::text::valid_range(*t,c.range(),dictionary.len()){return Err(invalid("snapshot value outside logical type").into());}
+                if !crate::text::valid_range(*t,c.range(),dictionary.count_for(*t)){return Err(invalid("snapshot value outside logical type").into());}
                 if let Some((lo,hi))=c.range(){
                     *range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
                 }

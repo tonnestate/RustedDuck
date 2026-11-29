@@ -1948,3 +1948,30 @@ mod tests {
         assert_eq!(fs::metadata(&wal).unwrap().len(),before);
     }
 }
+
+#[cfg(all(test,unix))]
+mod native_binary_recovery_tests{
+    use super::*;
+    #[test]
+    fn raw_binary_snapshot_checkpoint_and_wal(){
+        let path=std::env::temp_dir().join(format!("rustedduck-binary-{}-{}.db",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(b BLOB)").unwrap();
+            db.execute(r"INSERT INTO t VALUES ('abcdefghijklmnop\x00'),('abcdefghijklmnop\xFF'),(''),(NULL)").unwrap();
+            db.checkpoint().unwrap();
+            db.execute("CREATE TABLE out AS SELECT b FROM t").unwrap();
+        }
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            let ResultSet::Rows{rows,..}=db.execute("SELECT b FROM out ORDER BY b").unwrap()else{panic!("rows")};
+            let mut a=b"abcdefghijklmnop".to_vec();a.push(0);
+            let mut b=b"abcdefghijklmnop".to_vec();b.push(255);
+            assert_eq!(rows,vec![vec![super::super::Value::Blob(Vec::<u8>::new().into())],vec![super::super::Value::Blob(a.into())],vec![super::super::Value::Blob(b.into())],vec![super::super::Value::Null]]);
+            db.compact().unwrap();
+        }
+        let _=std::fs::remove_file(&path);
+        for suffix in [".wal",".pages",".pages.alt",".lock"]{let _=std::fs::remove_file(format!("{}{suffix}",path.display()));}
+    }
+}

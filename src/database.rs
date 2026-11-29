@@ -965,7 +965,7 @@ impl Database{
         let mut defaults=entry.defaults.clone();
         if let Some(range)=drop_lanes{defaults.drain(range);}
         defaults.extend(add_defaults);
-        if !types.contains(&LogicalType::Varchar){dictionary=Dictionary::default();}
+        if !types.iter().any(|t|matches!(t,LogicalType::Varchar|LogicalType::Blob)){dictionary=Dictionary::default();}
         entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;entry.not_null=not_null;entry.keys=keys;
         Ok(ResultSet::Affected(0))
     }
@@ -1206,7 +1206,7 @@ impl Database{
                     let ty=domains[r.relation][r.column];
                     (r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?)}
                 Condition::TextCompare(n,op,value)=>{let r=bind(n)?;
-                    if domains[r.relation][r.column]==LogicalType::Blob{let key=crate::blob::key(&crate::blob::parse(value).map_err(DatabaseError::Sql)?);return Ok((r.relation,dictionaries[r.relation].compare(wide::start(&domains[r.relation],r.column),*op,&key)));}
+                    if domains[r.relation][r.column]==LogicalType::Blob{let bytes=crate::blob::parse(value).map_err(DatabaseError::Sql)?;return Ok((r.relation,dictionaries[r.relation].compare_blob(wide::start(&domains[r.relation],r.column),*op,&bytes)));}
                     if domains[r.relation][r.column]==LogicalType::Uuid{return Ok((r.relation,crate::uuid::predicate(&domains[r.relation],r.column,*op,value).map_err(DatabaseError::Sql)?));}
                     if domains[r.relation][r.column]==LogicalType::Interval{return Err(error("INTERVAL comparison normalization not yet supported"));}
                     if domains[r.relation][r.column].is_temporal(){

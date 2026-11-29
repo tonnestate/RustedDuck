@@ -63,7 +63,7 @@ enum Kind{
     TemporalDiff(crate::temporal::Part,Box<Bound>,Box<Bound>,bool),
     TemporalCall(crate::temporal::CalendarCall,Vec<Bound>),
     TextCast(Box<Bound>,bool),
-    BlobLiteral(Option<String>),
+    BlobLiteral(Option<Vec<u8>>),
     BlobCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -145,7 +145,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             if *target==LogicalType::Blob{
                 if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
                 if let Scalar::TextLiteral(text)=input.as_ref(){
-                    let value=match crate::blob::parse(text){Ok(v)=>Some(crate::blob::key(&v)),Err(_) if *try_cast=>None,Err(e)=>return Err(error(e))};
+                    let value=match crate::blob::parse(text){Ok(v)=>Some(v),Err(_) if *try_cast=>None,Err(e)=>return Err(error(e))};
                     return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(value)});
                 }
                 let b=bind(input,types,resolve)?;
@@ -764,7 +764,7 @@ impl Bound{
                 vec![crate::representation::choose(values)]
             }
             Kind::BlobLiteral(key)=>{
-                vec![Column::constant(key.as_deref().map(|k|dictionary.intern(k).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
+                vec![Column::constant(key.as_deref().map(|k|dictionary.intern_blob(k).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
             }
             Kind::BlobCast(b,try_cast)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
@@ -774,13 +774,14 @@ impl Bound{
                 for i in 0..n{
                     let Some(id)=c.get(i)else{values.push(None);continue;};
                     if let Some(v)=cache.get(&id){values.push(*v);continue;}
-                    let text=dictionary.get(id).ok_or(QueryError::InvalidBindings)?;
-                    let converted=if b.ty==LogicalType::Blob{
-                        Ok(crate::blob::format(&crate::blob::decode(text).ok_or(QueryError::InvalidBindings)?))
-                    }else{crate::blob::parse(text).map(|v|crate::blob::key(&v))};
-                    let value=match converted{
-                        Ok(s)=>Some(dictionary.intern(&s).map_err(|_|QueryError::JoinOutputLimit)?),
-                        Err(_) if *try_cast=>None,Err(_)=>return Err(QueryError::Overflow),
+                    let value=if b.ty==LogicalType::Blob{
+                        let text=crate::blob::format(dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?);
+                        Some(dictionary.intern(&text).map_err(|_|QueryError::JoinOutputLimit)?)
+                    }else{
+                        match crate::blob::parse(dictionary.get(id).ok_or(QueryError::InvalidBindings)?){
+                            Ok(bytes)=>Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?),
+                            Err(_) if *try_cast=>None,Err(_)=>return Err(QueryError::Overflow),
+                        }
                     };
                     cache.insert(id,value);values.push(value);
                 }

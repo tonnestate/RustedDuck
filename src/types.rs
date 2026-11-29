@@ -7,7 +7,7 @@ pub(crate) const UNSIGNED_BIAS:i128=1i128<<63;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 #[repr(u8)]
 pub enum LogicalType{BigInt=0,TinyInt=1,SmallInt=2,Integer=3,
-    UTinyInt=4,USmallInt=5,UInteger=6,Boolean=7,UBigInt=8,HugeInt=9,UHugeInt=10,Varchar=11,Float=12,Double=13,Decimal(crate::numeric::DecimalType)=14,Date=15,Time=16,Timestamp=17,Interval=18,TimestampS=19,TimestampMs=20,TimestampNs=21,TimestampTz=22,TimeTz=23,Uuid=24,Blob=25}
+    UTinyInt=4,USmallInt=5,UInteger=6,Boolean=7,UBigInt=8,HugeInt=9,UHugeInt=10,Varchar=11,Float=12,Double=13,Decimal(crate::numeric::DecimalType)=14,Date=15,Time=16,Timestamp=17,Interval=18,TimestampS=19,TimestampMs=20,TimestampNs=21,TimestampTz=22,TimeTz=23,Uuid=24,Blob=26}
 impl LogicalType{
     pub(crate) fn parse(s:&str)->Option<Self>{
         Some(match s{
@@ -30,11 +30,11 @@ impl LogicalType{
         Self::BigInt=>0,Self::TinyInt=>1,Self::SmallInt=>2,Self::Integer=>3,
         Self::UTinyInt=>4,Self::USmallInt=>5,Self::UInteger=>6,Self::Boolean=>7,
         Self::UBigInt=>8,Self::HugeInt=>9,Self::UHugeInt=>10,Self::Varchar=>11,
-        Self::Float=>12,Self::Double=>13,Self::Decimal(_)=>14,Self::Date=>15,Self::Time=>16,Self::Timestamp=>17,Self::Interval=>18,Self::TimestampS=>19,Self::TimestampMs=>20,Self::TimestampNs=>21,Self::TimestampTz=>22,Self::TimeTz=>23,Self::Uuid=>24,Self::Blob=>25,
+        Self::Float=>12,Self::Double=>13,Self::Decimal(_)=>14,Self::Date=>15,Self::Time=>16,Self::Timestamp=>17,Self::Interval=>18,Self::TimestampS=>19,Self::TimestampMs=>20,Self::TimestampNs=>21,Self::TimestampTz=>22,Self::TimeTz=>23,Self::Uuid=>24,Self::Blob=>26,
     }}
     pub(crate) fn from_tag(tag:u8)->Option<Self>{Some(match tag{
         0=>Self::BigInt,1=>Self::TinyInt,2=>Self::SmallInt,3=>Self::Integer,
-        4=>Self::UTinyInt,5=>Self::USmallInt,6=>Self::UInteger,7=>Self::Boolean,8=>Self::UBigInt,9=>Self::HugeInt,10=>Self::UHugeInt,11=>Self::Varchar,12=>Self::Float,13=>Self::Double,15=>Self::Date,16=>Self::Time,17=>Self::Timestamp,18=>Self::Interval,19=>Self::TimestampS,20=>Self::TimestampMs,21=>Self::TimestampNs,22=>Self::TimestampTz,23=>Self::TimeTz,24=>Self::Uuid,25=>Self::Blob,
+        4=>Self::UTinyInt,5=>Self::USmallInt,6=>Self::UInteger,7=>Self::Boolean,8=>Self::UBigInt,9=>Self::HugeInt,10=>Self::UHugeInt,11=>Self::Varchar,12=>Self::Float,13=>Self::Double,15=>Self::Date,16=>Self::Time,17=>Self::Timestamp,18=>Self::Interval,19=>Self::TimestampS,20=>Self::TimestampMs,21=>Self::TimestampNs,22=>Self::TimestampTz,23=>Self::TimeTz,24=>Self::Uuid,26=>Self::Blob,
         _=>return None,
     })}
     /// Bounds of the physical signed coordinate, not the logical SQL domain.

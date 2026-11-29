@@ -9,9 +9,38 @@ pub(crate) const MAX_BYTES:usize=16*1024*1024;
 #[derive(Clone,Default)]
 struct Data{values:Vec<Arc<str>>,ids:BTreeMap<Arc<str>,i64>,bytes:usize}
 #[derive(Clone,Default)]
-pub(crate) struct Dictionary(Arc<Data>);
+pub(crate) struct Dictionary(Arc<Data>,Arc<BinaryData>);
+#[derive(Clone,Default)]
+struct BinaryData{values:Vec<Arc<[u8]>>,ids:BTreeMap<Arc<[u8]>,i64>,bytes:usize}
 impl Dictionary{
     pub(crate) fn len(&self)->usize{self.0.values.len()}
+    pub(crate) fn blob_len(&self)->usize{self.1.values.len()}
+    pub(crate) fn blob_values(&self)->&[Arc<[u8]>]{&self.1.values}
+    pub(crate) fn get_blob(&self,id:i64)->Option<&Arc<[u8]>>{self.1.values.get(usize::try_from(id).ok()?)}
+    pub(crate) fn blob_id(&self,bytes:&[u8])->Option<i64>{self.1.ids.get(bytes).copied()}
+    pub(crate) fn intern_blob(&mut self,bytes:&[u8])->Result<i64,String>{
+        if let Some(id)=self.blob_id(bytes){return Ok(id);}
+        let total=self.1.bytes.checked_add(bytes.len()).ok_or("binary size overflow")?;
+        if self.blob_len()>=MAX_ENTRIES||total>MAX_BYTES{return Err("table binary dictionary limit".into());}
+        let data=Arc::make_mut(&mut self.1);
+        let id=data.values.len() as i64;let bytes:Arc<[u8]>=Arc::from(bytes);
+        data.values.push(bytes.clone());data.ids.insert(bytes,id);data.bytes=total;
+        Ok(id)
+    }
+    pub(crate) fn count_for(&self,ty:LogicalType)->usize{
+        if ty==LogicalType::Blob{self.blob_len()}else{self.len()}
+    }
+    pub(crate) fn compare_blob(&self,column:usize,op:Compare,value:&[u8])->Predicate{
+        if matches!(op,Compare::Eq|Compare::Ne){
+            return Predicate::Atom(Atom::Compare{column,op,value:Some(self.blob_id(value).unwrap_or(-1))});
+        }
+        let ids=self.1.values.iter().enumerate().filter_map(|(i,s)|{
+            let cmp=s.as_ref().cmp(value);
+            let yes=match op{Compare::Lt=>cmp.is_lt(),Compare::Le=>cmp.is_le(),Compare::Gt=>cmp.is_gt(),Compare::Ge=>cmp.is_ge(),_=>unreachable!()};
+            yes.then_some(i as i64)
+        }).collect::<Vec<_>>();
+        Predicate::Membership{column,values:ids.into()}
+    }
     pub(crate) fn values(&self)->&[Arc<str>]{&self.0.values}
     pub(crate) fn get(&self,id:i64)->Option<&Arc<str>>{self.0.values.get(usize::try_from(id).ok()?)}
     pub(crate) fn intern(&mut self,s:&str)->Result<i64,String>{
@@ -23,7 +52,7 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
-        if t==LogicalType::Blob{return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let key=crate::blob::key(&crate::blob::parse(&s)?);self.intern(&key).map(|id|vec![Some(id)])},_=>Err("BLOB requires a byte literal".into())};}
+        if t==LogicalType::Blob{return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::blob::parse(&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BLOB requires a byte literal".into())};}
         if t==LogicalType::Uuid{return match v{None=>Ok(vec![None,None]),Some(crate::sql::Input::Text(s))=>crate::uuid::encode(&s),_=>Err("UUID requires a hexadecimal literal".into())};}
         if t==LogicalType::Interval{return match v{
             None=>Ok(vec![None,None]),
@@ -348,4 +377,23 @@ impl JoinDictionary{
 }
 pub(crate) fn valid_range(t:LogicalType,range:Option<(i64,i64)>,count:usize)->bool{
     t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob)||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
+}
+
+#[cfg(test)]
+mod binary_dictionary_tests{
+    use super::*;
+    #[test]
+    fn independent_domains_and_copy_on_write(){
+        let mut d=Dictionary::default();
+        assert_eq!(d.intern("ff"),Ok(0));
+        assert_eq!(d.intern_blob(&[0,255]),Ok(0));
+        assert_eq!(d.intern_blob(&[0,255]),Ok(0));
+        assert_eq!(d.intern_blob(b"ff"),Ok(1));
+        assert_eq!(d.get(0).unwrap().as_ref(),"ff");
+        assert_eq!(d.get_blob(0).unwrap().as_ref(),&[0,255]);
+        let old=d.clone();
+        assert_eq!(d.intern_blob(&[]),Ok(2));
+        assert_eq!(old.blob_len(),2);
+        assert_eq!(old.get_blob(2),None);
+    }
 }

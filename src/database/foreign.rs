@@ -91,10 +91,11 @@ fn charge(work:&mut usize,n:usize)->Result<(),DatabaseError>{
 }
 fn check(child:&Entry,parent:&Entry,fk:&ForeignSpec,first:usize,trust:bool,work:&mut usize)->Result<(),DatabaseError>{
     let (left,right)=binding(child,parent,fk)?;
-    let mut child_lanes=Vec::new();let mut parent_lanes=Vec::new();let mut text_positions=BTreeSet::new();
+    let mut child_lanes=Vec::new();let mut parent_lanes=Vec::new();let mut text_positions=BTreeSet::new();let mut blob_positions=BTreeSet::new();
     for (&a,&b) in left.iter().zip(&right){
         let x=crate::wide::start(&child.types,a);let y=crate::wide::start(&parent.types,b);
-        if matches!(child.types[a],LogicalType::Varchar|LogicalType::Blob){text_positions.insert(child_lanes.len());}
+        if child.types[a]==LogicalType::Varchar{text_positions.insert(child_lanes.len());}
+        if child.types[a]==LogicalType::Blob{blob_positions.insert(child_lanes.len());}
         child_lanes.push(x);parent_lanes.push(y);
         if child.types[a].is_wide(){child_lanes.push(x+1);parent_lanes.push(y+1);}
     }
@@ -102,6 +103,7 @@ fn check(child:&Entry,parent:&Entry,fk:&ForeignSpec,first:usize,trust:bool,work:
     // Translate once per encountered distinct code; a missing parent
     // spelling is an actual violation, not a NULL coordinate.
     let mut translation=BTreeMap::<i64,Option<i64>>::new();
+    let mut binary_translation=BTreeMap::<i64,Option<i64>>::new();
     let mut pending=BTreeSet::<Vec<i64>>::new();
     let width=child_lanes.len();
     for id in first..child.table.block_count(){
@@ -124,6 +126,15 @@ fn check(child:&Entry,parent:&Entry,fk:&ForeignSpec,first:usize,trust:bool,work:
                     let crate::predicate::Predicate::Atom(crate::predicate::Atom::Compare{value:Some(v),..})=p
                         else{return Err(error("invalid dictionary translation"));};
                     let v=(v>=0).then_some(v);translation.insert(code,v);v
+                };
+                tuple[i]=mapped.ok_or_else(||error("FOREIGN KEY constraint violation"))?;
+            }
+            for &i in &blob_positions{
+                let code=tuple[i];
+                let mapped=if let Some(&v)=binary_translation.get(&code){v}else{
+                    let bytes=child.dictionary.get_blob(code).ok_or_else(||error("invalid child binary dictionary code"))?;
+                    let v=parent.dictionary.blob_id(bytes);
+                    binary_translation.insert(code,v);v
                 };
                 tuple[i]=mapped.ok_or_else(||error("FOREIGN KEY constraint violation"))?;
             }
