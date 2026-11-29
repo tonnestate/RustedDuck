@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -105,6 +105,8 @@ impl Function{
         "list_unique"|"array_unique"=>Self::Unique,
         "list_product"=>Self::Product,"list_median"=>Self::Median,
         "list_mode"=>Self::Mode,"list_entropy"=>Self::Entropy,
+        "list_skewness"=>Self::Skewness,"list_kurtosis"=>Self::Kurtosis,
+        "list_kurtosis_pop"=>Self::KurtosisPop,"list_mad"=>Self::Mad,
         "list_var_pop"=>Self::VarPop,"list_var_samp"|"list_variance"=>Self::VarSamp,
         "list_stddev_pop"=>Self::StddevPop,"list_stddev_samp"|"list_stddev"=>Self::StddevSamp,
         "list_count"=>Self::Count,
@@ -128,12 +130,14 @@ impl Function{
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
         Self::Product=>"list_product",Self::Median=>"list_median",
         Self::Mode=>"list_mode",Self::Entropy=>"list_entropy",
+        Self::Skewness=>"list_skewness",Self::Kurtosis=>"list_kurtosis",
+        Self::KurtosisPop=>"list_kurtosis_pop",Self::Mad=>"list_mad",
         Self::VarPop=>"list_var_pop",Self::VarSamp=>"list_var_samp",
         Self::StddevPop=>"list_stddev_pop",Self::StddevSamp=>"list_stddev_samp",
         Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1810,7 +1814,7 @@ mod sequence_stride_count_tests{
 
 impl Function{
     pub(crate) fn is_statistic(self)->bool{
-        matches!(self,Self::Product|Self::Median|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp)
+        matches!(self,Self::Product|Self::Median|Self::Mad|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp)
     }
 }
 // Exact signed midpoint, including coefficients whose sum would overflow.
@@ -1822,7 +1826,7 @@ fn decimal_midpoint(a:i128,b:i128)->i128{
 }
 pub(crate) fn statistic_type(f:Function,t:LogicalType)->Option<LogicalType>{
     if !vector_numeric(t){return None;}
-    if f==Function::Median{
+    if matches!(f,Function::Median|Function::Mad){
         if let Some(d)=t.decimal_element(){return Some(LogicalType::Decimal(d));}
         if t.float_element()==Some(LogicalType::Float){return Some(LogicalType::Float);}
     }
@@ -1832,6 +1836,10 @@ pub(crate) fn sequence_statistic(f:Function,t:LogicalType,bytes:&[u8])->Result<O
     let result=statistic_type(f,t).ok_or("statistic requires a numeric sequence")?;
     let n=vector_len(t,bytes)?;
     let stride=fixed_stride(t).ok_or("invalid statistic input")?;
+    if f==Function::Mad{return sequence_mad(t,bytes);}
+    if matches!(f,Function::Skewness|Function::Kurtosis|Function::KurtosisPop){
+        return higher_moments(f,t,bytes,stride);
+    }
     if f==Function::Median{
         let mut keys=sequence_keys(t,bytes)?.into_iter().flatten().collect::<Vec<_>>();
         let count=keys.len();
@@ -2021,5 +2029,143 @@ mod sequence_frequency_tests{
             let h=distinct.iter().map(|(_,k)|{let p=*k as f64/n as f64;-p*p.log2()}).sum::<f64>();
             assert!((sequence_entropy(t,&b).unwrap()-h).abs()<1e-14);
         }
+    }
+}
+
+
+// Online central moments. Update high-order moments before lower ones;
+// every recurrence uses the previous M2 and M3.
+fn higher_moments(f:Function,t:LogicalType,b:&[u8],stride:usize)->Result<Output,String>{
+    let mut count=0usize;
+    let (mut mean,mut m2,mut m3,mut m4)=(0.0f64,0.0f64,0.0f64,0.0f64);
+    for p in b.chunks_exact(stride){
+        if p[0]==1{
+            if p[1..].iter().any(|&v|v!=0){return Err("invalid NULL cell".into());}
+            continue;
+        }
+        let x=vector_value(t,p)?;
+        let old=count as f64;
+        count+=1;
+        if count==1{mean=x;continue;}
+        let n=count as f64;
+        let delta=x-mean;
+        let dn=delta/n;
+        let dn2=dn*dn;
+        let term=delta*dn*old;
+        mean+=dn;
+        if f!=Function::Skewness{
+            m4+=term*dn2*(n*n-3.0*n+3.0)+6.0*dn2*m2-4.0*dn*m3;
+        }
+        m3+=term*dn*(n-2.0)-3.0*dn*m2;
+        m2+=term;
+    }
+    let minimum=match f{Function::Skewness=>3,Function::Kurtosis=>4,Function::KurtosisPop=>2,_=>return Err("invalid moment".into())};
+    if count<minimum{return Ok(Output::Scalar(None));}
+    if !mean.is_finite()||!m2.is_finite()||!m3.is_finite()||
+        (f!=Function::Skewness&&!m4.is_finite()){return Err("statistical moment out of range".into());}
+    if m2<=0.0{return Ok(Output::Scalar(None));}
+    let n=count as f64;
+    let value=if f==Function::Skewness{
+        let g1=n.sqrt()*(m3/m2)/m2.sqrt();
+        (n*(n-1.0)).sqrt()/(n-2.0)*g1
+    }else{
+        let ratio=n*(m4/m2)/m2;
+        if f==Function::KurtosisPop{ratio-3.0}
+        else{(n-1.0)*((n+1.0)*ratio-3.0*(n-1.0))/((n-2.0)*(n-3.0))}
+    };
+    if !value.is_finite(){return Err("statistical moment out of range".into());}
+    Ok(Output::Scalar(Some(crate::numeric::double_key(value))))
+}
+fn middle_pair<T:Copy+Ord>(v:&mut [T])->Option<(T,T)>{
+    let n=v.len();if n==0{return None;}
+    let (left,mid,_)=v.select_nth_unstable(n/2);
+    let hi=*mid;
+    Some((if n%2==0{*left.iter().max()?}else{hi},hi))
+}
+fn sequence_mad(t:LogicalType,b:&[u8])->Result<Output,String>{
+    let keys=sequence_keys(t,b)?;
+    if let Some(d)=t.decimal_element(){
+        let mut v=keys.into_iter().flatten().map(|p|{
+            decimal_decode_element(d,p).flatten().map(|v|v.coefficient()).ok_or("invalid DECIMAL MAD")
+        }).collect::<Result<Vec<_>,_>>()?;
+        let Some((lo,hi))=middle_pair(&mut v)else{return Ok(Output::Wide(None));};
+        let center=decimal_midpoint(lo,hi);
+        // Opposite signs can differ by more than i128::MAX, but never
+        // exceed u128. Preserve the full distance until selection.
+        let mut deviations=v.into_iter().map(|x|x.abs_diff(center)).collect::<Vec<_>>();
+        let (lo,hi)=middle_pair(&mut deviations).ok_or("missing MAD")?;
+        let midpoint=lo+(hi-lo)/2;
+        let coeff=i128::try_from(midpoint).map_err(|_|"DECIMAL MAD overflow")?;
+        Decimal::from_scaled(d,coeff).map_err(|_|"DECIMAL MAD overflow")?;
+        return Ok(Output::Wide(Some(coeff)));
+    }
+    if t.is_bigint_sequence(){
+        let mut v=keys.into_iter().flatten().map(|p|{
+            let raw=u64::from_be_bytes(p[1..].try_into().map_err(|_|"invalid BIGINT MAD")?);
+            Ok::<_,&str>(i128::from((raw^(1u64<<63))as i64))
+        }).collect::<Result<Vec<_>,_>>()?;
+        let Some((lo,hi))=middle_pair(&mut v)else{return Ok(Output::Scalar(None));};
+        // Twice the center and twice each deviation retain half-integer
+        // medians even beyond the exact integer range of binary64.
+        let center2=lo+hi;
+        let mut deviations=v.into_iter().map(|x|(2*x-center2).abs()).collect::<Vec<_>>();
+        let (lo,hi)=middle_pair(&mut deviations).ok_or("missing MAD")?;
+        let value=crate::numeric::scaled_mean(lo+hi,4,0).ok_or("invalid integer MAD")?;
+        return Ok(Output::Scalar(Some(crate::numeric::double_key(value))));
+    }
+    let element=t.float_element().ok_or("invalid MAD type")?;
+    let center=match sequence_statistic(Function::Median,t,b)?{
+        Output::Scalar(Some(k))=>if element==LogicalType::Float{f64::from(crate::numeric::float_from_key(k))}else{crate::numeric::double_from_key(k)},
+        Output::Scalar(None)=>return Ok(Output::Scalar(None)),
+        _=>return Err("invalid median result".into()),
+    };
+    let mut deviations=Vec::new();
+    for p in keys.into_iter().flatten(){
+        let x=vector_value(t,p)?;
+        let distance=(x-center).abs();
+        deviations.push(if element==LogicalType::Float{
+            crate::numeric::float_key(distance as f32)
+        }else{crate::numeric::double_key(distance)});
+    }
+    let (lo,hi)=middle_pair(&mut deviations).ok_or("missing MAD")?;
+    let decode=|k|if element==LogicalType::Float{f64::from(crate::numeric::float_from_key(k))}else{crate::numeric::double_from_key(k)};
+    let a=decode(lo);let b=decode(hi);
+    let value=if lo==hi{a}else if (a+b).is_finite(){(a+b)*0.5}else{a*0.5+b*0.5};
+    Ok(Output::Scalar(Some(if element==LogicalType::Float{crate::numeric::float_key(value as f32)}else{crate::numeric::double_key(value)})))
+}
+
+#[cfg(test)]
+mod higher_statistic_tests{
+    use super::*;
+    #[test]
+    fn moments_and_degenerate_inputs(){
+        let t=LogicalType::BigIntList;
+        let run=|f,b:&[u8]|match sequence_statistic(f,t,b).unwrap(){
+            Output::Scalar(v)=>v.map(crate::numeric::double_from_key),_=>panic!("scalar result"),
+        };
+        let b=encode(&[Some(1),None,Some(2),Some(3),Some(4)]);
+        assert!(run(Function::Skewness,&b).unwrap().abs()<1e-14);
+        assert!((run(Function::Kurtosis,&b).unwrap()+1.2).abs()<1e-12);
+        assert!((run(Function::KurtosisPop,&b).unwrap()+1.36).abs()<1e-12);
+        assert_eq!(run(Function::Mad,&b),Some(1.0));
+        let c=encode(&[Some(7);4]);
+        for f in [Function::Skewness,Function::Kurtosis,Function::KurtosisPop]{
+            assert_eq!(run(f,&c),None);assert_eq!(run(f,&[]),None);
+        }
+        assert_eq!(run(Function::Kurtosis,&encode(&[Some(1),Some(2),Some(3)])),None);
+        assert_eq!(run(Function::Mad,&c),Some(0.0));
+        assert_eq!(run(Function::Mad,&encode(&[Some(i64::MAX-1),Some(i64::MAX)])),Some(0.5));
+    }
+    #[test]
+    fn wide_decimal_and_float_mad(){
+        let d=DecimalType::new(38,2).unwrap();
+        let max=10i128.pow(38)-1;
+        let b=decimal_encode(d,&[Some(Decimal::from_scaled(d,-max).unwrap()),Some(Decimal::from_scaled(d,max).unwrap())]);
+        assert!(matches!(sequence_statistic(Function::Mad,LogicalType::DecimalList(d),&b),Ok(Output::Wide(Some(v))) if v==max));
+        let b=decimal_encode(d,&[Some(Decimal::from_scaled(d,-max).unwrap()),Some(Decimal::from_scaled(d,max-2).unwrap()),Some(Decimal::from_scaled(d,max).unwrap())]);
+        assert!(matches!(sequence_statistic(Function::Mad,LogicalType::DecimalList(d),&b),Ok(Output::Wide(Some(2)))));
+        let t=LogicalType::FloatList;
+        let b=float_encode_for(t,"[1,2,3,4,NULL]").unwrap();
+        assert!(matches!(sequence_statistic(Function::Mad,t,&b),Ok(Output::Scalar(Some(v))) if crate::numeric::float_from_key(v)==1.0));
     }
 }

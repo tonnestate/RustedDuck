@@ -149,6 +149,8 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     "min"=>Function::Min,"max"=>Function::Max,
                     "product"=>Function::Product,"median"=>Function::Median,
                     "mode"=>Function::Mode,"entropy"=>Function::Entropy,
+                    "skewness"=>Function::Skewness,"kurtosis"=>Function::Kurtosis,
+                    "kurtosis_pop"=>Function::KurtosisPop,"mad"=>Function::Mad,
                     "var_pop"=>Function::VarPop,"var_samp"|"variance"=>Function::VarSamp,
                     "stddev_pop"=>Function::StddevPop,"stddev_samp"|"stddev"=>Function::StddevSamp,
                     _=>return Err(error("LIST_AGGREGATE function not yet supported")),
@@ -1620,7 +1622,7 @@ impl Bound{
                     let Some(id)=ids[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
                     let v=if let Some(v)=cache.get(&id){v.clone()}else{
                         let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
-                        charge(work,bytes.len(),if *f==crate::list::Function::Median{4}else{1})?;
+                        charge(work,bytes.len(),match f{crate::list::Function::Mad=>8,crate::list::Function::Median=>4,_=>1})?;
                         let v=match crate::list::sequence_statistic(*f,input.ty,bytes).map_err(|_|QueryError::InvalidBindings)?{
                             crate::list::Output::Scalar(v)=>vec![v],
                             crate::list::Output::Wide(v)=>{
@@ -3248,5 +3250,27 @@ mod frequency_aggregate_sql_tests{
         assert_eq!(rows[3],vec![Value::Null;8]);
         db.execute("CREATE TABLE out AS SELECT list_mode(s) AS s,list_mode(d) AS d,list_mode(f) AS f,list_entropy(b) AS h FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Varchar,LogicalType::Decimal(d),LogicalType::Float,LogicalType::Double][..]));
+    }
+}
+
+#[cfg(test)]
+mod higher_statistic_sql_tests{
+    use super::*;
+    #[test]
+    fn higher_statistics_and_mad_projection(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],f FLOAT[],d DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,2,NULL,3,4],[1,2,3,4],[1.00,2.00,3.00,4.00]),(2,[1,1,1,1],[],[]),(3,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_skewness(l),list_kurtosis(l),list_kurtosis_pop(l),list_mad(l),list_mad(f),list_aggregate(d,'mad') FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let d=DecimalType::new(38,2).unwrap();
+        assert!(rows[0][0].as_float().unwrap().abs()<1e-12);
+        assert!((rows[0][1].as_float().unwrap()+1.2).abs()<1e-12);
+        assert!((rows[0][2].as_float().unwrap()+1.36).abs()<1e-12);
+        assert_eq!(rows[0][3],Value::float(1.0));assert_eq!(rows[0][4],Value::float(1.0));
+        assert_eq!(rows[0][5],Value::Decimal(Decimal::from_scaled(d,100).unwrap()));
+        assert_eq!(rows[1],vec![Value::Null,Value::Null,Value::Null,Value::float(0.0),Value::Null,Value::Null]);
+        assert_eq!(rows[2],vec![Value::Null;6]);
+        db.execute("CREATE TABLE out AS SELECT list_mad(f) AS f,list_mad(d) AS d,list_kurtosis(l) AS k FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Float,LogicalType::Decimal(d),LogicalType::Double][..]));
     }
 }
