@@ -721,7 +721,7 @@ fn divide_value(v:ChannelValue,d:u128)->ChannelValue{
 // Exact Newton basis a+b*i+c*C(i,2). The interval certificate
 // bounds products and prefix sums for every index, not just endpoints.
 // Unsupported mixed types and uncertain bounds keep the dense path.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct WeightPolynomial{len:usize,natural:bool,a:i128,b:i128,c:i128,lo:i128,hi:i128}
 impl WeightPolynomial{
     fn new(len:usize,natural:bool,a:i128,b:i128,c:i128)->Option<Self>{
@@ -793,7 +793,16 @@ impl WeightPolynomial{
 // Flat, nonrecursive segment directory. Each end is exclusive and
 // strictly increasing. A local polynomial has its own origin.
 #[derive(Clone,Debug)]
-enum WeightPiece{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>)}
+enum WeightPiece{Dense(std::sync::Arc<[ChannelValue]>),Polynomial(std::sync::Arc<WeightPolynomial>)}
+impl WeightPiece{
+    fn same_storage(&self,rhs:&Self)->bool{
+        match (self,rhs){
+            (Self::Dense(a),Self::Dense(b))=>std::sync::Arc::ptr_eq(a,b),
+            (Self::Polynomial(a),Self::Polynomial(b))=>std::sync::Arc::ptr_eq(a,b),
+            _=>false,
+        }
+    }
+}
 #[derive(Clone,Debug)]
 struct WeightSegment{end:usize,piece:WeightPiece}
 #[derive(Clone,Debug)]
@@ -815,6 +824,14 @@ impl PiecewiseWeights{
                 WeightPiece::Polynomial(_)=>std::mem::size_of::<WeightPolynomial>(),
             })))
     }
+    // Only an exact matching directory can certify equality without
+    // touching individual lanes. Different segmentations still use
+    // the representation-independent logical comparison.
+    fn same_storage(&self,rhs:&Self)->bool{
+        self.len==rhs.len&&self.segments.len()==rhs.segments.len()&&
+            self.segments.iter().zip(&rhs.segments).all(|(a,b)|
+                a.end==b.end&&a.piece.same_storage(&b.piece))
+    }
     fn worthwhile(&self)->bool{
         // Include directory and polynomial metadata. Allocator overhead
         // is not included; require at least 25% estimated payload saving.
@@ -824,11 +841,11 @@ impl PiecewiseWeights{
     fn push_dense(&mut self,values:Vec<ChannelValue>){
         if values.is_empty(){return;}
         self.len+=values.len();
-        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Dense(values.into_boxed_slice())});
+        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Dense(std::sync::Arc::from(values))});
     }
     fn push_poly(&mut self,p:WeightPolynomial){
         self.len+=p.len;
-        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Polynomial(Box::new(p))});
+        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Polynomial(std::sync::Arc::new(p))});
     }
     fn detect(v:&[ChannelValue],work:&mut usize)->Option<Self>{
         if v.len()<16{return None;}
@@ -916,6 +933,9 @@ impl PartialOrd for WeightPayload{fn partial_cmp(&self,b:&Self)->Option<std::cmp
 impl Ord for WeightPayload{
     fn cmp(&self,b:&Self)->std::cmp::Ordering{
         if let (Some(a),Some(b))=(self.poly(),b.poly()){if a==b{return std::cmp::Ordering::Equal;}}
+        if let (WeightLanes::Piecewise(a),WeightLanes::Piecewise(b))=(&self.lanes,&b.lanes){
+            if a.same_storage(b){return std::cmp::Ordering::Equal;}
+        }
         self.iter().cmp(b.iter())
     }
 }
@@ -935,6 +955,9 @@ impl Ord for Weight{
         if self.1==b.1{
             if let (Some(a),Some(b))=(&self.0,&b.0){
                 if std::sync::Arc::ptr_eq(a,b){return std::cmp::Ordering::Equal;}
+                // The same positive scalar preserves typed
+                // lexicographic order, including variant boundaries.
+                return a.cmp(b);
             }
         }
         // Residual signatures compare the logical typed vector,
@@ -1251,6 +1274,90 @@ fn finish_weights(rows:&mut WeightRows,pool:&mut WeightPool,work:&mut usize){
 struct Support{scope:Vec<Var>,rows:WeightRows}
 type SupportIndex<'a>=BTreeMap<Vec<Key>,Vec<(&'a Vec<Key>,&'a Weight)>>;
 
+// One bounded segment dictionary per projected_groups attempt.
+// Intern payloads rather than absolute offsets, so the same exact
+// local polynomial or dense residual can occur anywhere in a factor.
+// No digest or sampled certificate establishes equality.
+const MAX_SHARED_SEGMENTS:usize=4096;
+const MAX_SHARED_SEGMENT_BYTES:usize=2*1024*1024;
+#[derive(Default)]
+struct SegmentPool{
+    dense:BTreeSet<std::sync::Arc<[ChannelValue]>>,
+    polynomial:BTreeSet<std::sync::Arc<WeightPolynomial>>,
+    bytes:usize,
+}
+impl SegmentPool{
+    fn can_insert(&self,bytes:usize)->bool{
+        self.dense.len().saturating_add(self.polynomial.len())<MAX_SHARED_SEGMENTS&&
+            self.bytes.saturating_add(bytes)<=MAX_SHARED_SEGMENT_BYTES
+    }
+    fn intern(&mut self,piece:&WeightPiece,work:&mut usize)->Option<WeightPiece>{
+        // Includes a conservative width-based comparison allowance.
+        // Entries and retained payload bytes are separately capped.
+        let overhead=std::mem::size_of::<WeightPiece>().saturating_add(2*std::mem::size_of::<usize>());
+        match piece{
+            WeightPiece::Dense(v)=>{
+                if v.len()<4{return None;}
+                let cost=lookup_units(self.dense.len()).saturating_mul(v.len()).saturating_add(1);
+                *work=work.checked_sub(cost)?;
+                if let Some(old)=self.dense.get::<[ChannelValue]>(v.as_ref()){
+                    if !std::sync::Arc::ptr_eq(v,old){return Some(WeightPiece::Dense(old.clone()));}
+                    return None;
+                }
+                let bytes=v.len().saturating_mul(std::mem::size_of::<ChannelValue>()).saturating_add(overhead);
+                if self.can_insert(bytes){self.bytes+=bytes;self.dense.insert(v.clone());}
+            }
+            WeightPiece::Polynomial(p)=>{
+                *work=work.checked_sub(lookup_units(self.polynomial.len()).saturating_mul(7).saturating_add(1))?;
+                if let Some(old)=self.polynomial.get(p){
+                    if !std::sync::Arc::ptr_eq(p,old){return Some(WeightPiece::Polynomial(old.clone()));}
+                    return None;
+                }
+                let bytes=std::mem::size_of::<WeightPolynomial>().saturating_add(overhead);
+                if self.can_insert(bytes){self.bytes+=bytes;self.polynomial.insert(p.clone());}
+            }
+        }
+        None
+    }
+    fn share_payload(&mut self,source:&WeightArc,work:&mut usize)->Option<WeightArc>{
+        let WeightLanes::Piecewise(p)=&source.lanes else{return None;};
+        // Charge directory traversal and a possible shallow copy.
+        *work=work.checked_sub(p.segments.len().saturating_mul(2))?;
+        let mut replacement:Option<PiecewiseWeights>=None;
+        for (i,s) in p.segments.iter().enumerate(){
+            if let Some(piece)=self.intern(&s.piece,work){
+                replacement.get_or_insert_with(||p.as_ref().clone()).segments[i].piece=piece;
+            }
+        }
+        replacement.map(|p|std::sync::Arc::new(WeightPayload::piecewise(p)))
+    }
+}
+// Preserve full-vector sharing as well as subsegment sharing.
+// Keep source allocations alive until this factor's rewrite ends:
+// allocation identities cannot be recycled during memoization.
+fn share_factor_segments(factor:&mut Support,pool:&mut SegmentPool,work:&mut usize){
+    let mut trial=(*work/8).min(65_536);let before=trial;
+    let mut rewritten=BTreeMap::<usize,(WeightArc,WeightArc)>::new();
+    for weight in factor.rows.values_mut(){
+        if trial==0{break;}
+        trial-=1;
+        if !weight.is_piecewise(){continue;}
+        let Some(source)=weight.0.as_ref()else{continue;};
+        let cost=lookup_units(rewritten.len());
+        let Some(remaining)=trial.checked_sub(cost)else{break;};
+        trial=remaining;
+        let key=std::sync::Arc::as_ptr(source) as usize;
+        if let Some((_,target))=rewritten.get(&key){
+            weight.0=Some(target.clone());continue;
+        }
+        if rewritten.len()>=MAX_SHARED_SEGMENTS{continue;}
+        let target=pool.share_payload(source,&mut trial).unwrap_or_else(||source.clone());
+        rewritten.insert(key,(source.clone(),target.clone()));
+        weight.0=Some(target);
+    }
+    *work-=before-trial;
+}
+
 // Exact observational quotient of the eliminated interface.
 // A right fiber is the complete residual support AND every weight
 // vector, not a histogram, rank estimate or unverified fingerprint.
@@ -1395,7 +1502,7 @@ impl Support{
         Ok(Self{scope,rows})
     }
 }
-fn support_join_order(bucket:&mut Vec<Support>,omit:&[Var],work:&mut usize)->Result<Support,QueryError>{
+fn support_join_order(bucket:&mut Vec<Support>,omit:&[Var],segments:&mut SegmentPool,work:&mut usize)->Result<Support,QueryError>{
     // Prefer a small connected pair. Scope-only planning is bounded
     // because the number of input factors never exceeds MAX_AXES.
     while bucket.len()>1{
@@ -1409,7 +1516,9 @@ fn support_join_order(bucket:&mut Vec<Support>,omit:&[Var],work:&mut usize)->Res
         let (_,_,i,j)=best.ok_or(QueryError::InvalidBindings)?;
         let b=bucket.remove(j);let a=bucket.remove(i);
         let drop=if bucket.is_empty(){omit}else{&[]};
-        bucket.push(a.join(b,drop,work)?);
+        let mut joined=a.join(b,drop,work)?;
+        share_factor_segments(&mut joined,segments,work);
+        bucket.push(joined);
     }
     bucket.pop().ok_or(QueryError::InvalidBindings)
 }
@@ -1433,7 +1542,7 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
     ->Result<Vec<(Vec<usize>,Vec<ChannelValue>)>,QueryError>{
     if axes.is_empty()||axes.iter().any(Vec::is_empty){return Ok(Vec::new());}
     let first=axes.iter().flat_map(|a|a[0].scope.iter().copied()).max().map_or(Ok(0),|v|v.checked_add(1).ok_or(QueryError::Overflow))?;
-    let mut group_vars=Vec::new();let mut factors=Vec::new();
+    let mut group_vars=Vec::new();let mut factors=Vec::new();let mut segments=SegmentPool::default();
     for (i,axis) in axes.iter().enumerate(){
         let var=first.checked_add(u32::try_from(i).map_err(|_|QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
         let retain=axis.len()>1;
@@ -1452,7 +1561,9 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
             }
         }
         finish_weights(&mut rows,&mut pool,work);
-        factors.push(Support{scope,rows});
+        let mut factor=Support{scope,rows};
+        share_factor_segments(&mut factor,&mut segments,work);
+        factors.push(factor);
     }
     // Eliminate hidden variables with identical current factor
     // incidence together. No other factor can observe any coordinate
@@ -1471,12 +1582,14 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
             if incidence.binary_search(&i).is_ok(){bucket.push(f);}else{rest.push(f);}
         }
         factors=rest;
-        let reduced=if bucket.len()==1{bucket.pop().expect("nonempty bucket").project(&omit,work)?}
-            else{support_join_order(&mut bucket,&omit,work)?};
+        let reduced=if bucket.len()==1{
+            let mut factor=bucket.pop().expect("nonempty bucket").project(&omit,work)?;
+            share_factor_segments(&mut factor,&mut segments,work);factor
+        }else{support_join_order(&mut bucket,&omit,&mut segments,work)?};
         if reduced.rows.is_empty(){return Ok(Vec::new());}
         factors.push(reduced);
     }
-    let final_support=support_join_order(&mut factors,&[],work)?;
+    let final_support=support_join_order(&mut factors,&[],&mut segments,work)?;
     if final_support.scope!=group_vars{return Err(QueryError::InvalidBindings);}
     if final_support.rows.len()>max_groups{return Err(QueryError::GroupLimit);}
     graph_charge(work,final_support.rows.len().saturating_mul(axes.len().saturating_add(1).saturating_add(channel_width)))?;
@@ -3198,5 +3311,81 @@ mod piecewise_weight_compression_tests{
         let v=(0..512).map(|i|if i%2==0{Natural(i)}else{Signed(i as i128)}).collect::<Vec<_>>();
         let mut work=MAX_GRAPH_WORK;
         assert!(Weight::from(v).compress_piecewise(&mut work).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod structural_segment_sharing_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn segmented(unique:i128,reverse:bool)->Weight{
+        let mut p=PiecewiseWeights{segments:Vec::new(),len:0};
+        let common=WeightPolynomial::new(64,false,-7,3,2).unwrap();
+        let other=WeightPolynomial::new(64,true,unique,1,0).unwrap();
+        let residual=vec![Natural(1),Signed(-1),Natural(2),Signed(4),Natural(0),Signed(0)];
+        if reverse{p.push_poly(other);p.push_dense(residual);p.push_poly(common);}
+        else{p.push_poly(common);p.push_dense(residual);p.push_poly(other);}
+        Weight::from_pieces(p)
+    }
+    fn pieces(w:&Weight)->&[WeightSegment]{
+        let WeightLanes::Piecewise(p)=&w.0.as_ref().unwrap().lanes else{panic!("expected piecewise")};
+        &p.segments
+    }
+    #[test]
+    fn exact_subsegments_are_shared_across_factors_and_offsets(){
+        let a=segmented(1,false);let b=segmented(8,true);
+        let expected_a=a.to_vec();let expected_b=b.to_vec();
+        let mut left=Support{scope:vec![0],rows:[
+            (vec![0],a.clone()),(vec![1],a)
+        ].into_iter().collect()};
+        let mut right=Support{scope:vec![1],rows:[
+            (vec![0],b.clone()),(vec![1],b.at_scale(2).unwrap())
+        ].into_iter().collect()};
+        let mut pool=SegmentPool::default();let mut work=MAX_GRAPH_WORK;
+        share_factor_segments(&mut left,&mut pool,&mut work);
+        share_factor_segments(&mut right,&mut pool,&mut work);
+        let x=&left.rows[&vec![0]];let y=&right.rows[&vec![0]];
+        assert!(pieces(x)[0].piece.same_storage(&pieces(y)[2].piece));
+        assert!(pieces(x)[1].piece.same_storage(&pieces(y)[1].piece));
+        assert!(!pieces(x)[2].piece.same_storage(&pieces(y)[0].piece));
+        assert!(std::sync::Arc::ptr_eq(y.0.as_ref().unwrap(),right.rows[&vec![1]].0.as_ref().unwrap()));
+        assert_eq!(x.to_vec(),expected_a);assert_eq!(y.to_vec(),expected_b);
+        assert_eq!(right.rows[&vec![1]].to_vec(),expected_b.into_iter().map(|v|scale_value(v,2).unwrap()).collect::<Vec<_>>());
+        assert_eq!(pool.polynomial.len(),3);assert_eq!(pool.dense.len(),1);
+    }
+    #[test]
+    fn typed_equality_and_alternative_layouts_are_unchanged(){
+        let a=segmented(1,false);let b=segmented(1,false);
+        let mut pool=SegmentPool::default();let mut work=MAX_GRAPH_WORK;
+        let mut factor=Support{scope:vec![0],rows:[(vec![0],a),(vec![1],b)].into_iter().collect()};
+        share_factor_segments(&mut factor,&mut pool,&mut work);
+        let x=&factor.rows[&vec![0]];let y=&factor.rows[&vec![1]];
+        assert_eq!(x,y);
+        assert_eq!(x, &Weight::from(x.to_vec()));
+        let WeightLanes::Piecewise(px)=&x.0.as_ref().unwrap().lanes else{panic!()};
+        let WeightLanes::Piecewise(py)=&y.0.as_ref().unwrap().lanes else{panic!()};
+        assert!(px.same_storage(py));
+        let p=WeightPiece::Dense(std::sync::Arc::from(vec![Natural(0);8]));
+        let q=WeightPiece::Dense(std::sync::Arc::from(vec![Signed(0);8]));
+        assert!(pool.intern(&p,&mut work).is_none());
+        assert!(pool.intern(&q,&mut work).is_none());
+        assert_eq!(pool.dense.len(),3);
+        assert!(x.at_scale(2).unwrap().cmp(x).is_lt());
+    }
+    #[test]
+    fn sharing_is_optional_and_bounded(){
+        let a=segmented(1,false);let before=a.to_vec();
+        let mut factor=Support{scope:vec![0],rows:[(vec![0],a)].into_iter().collect()};
+        let mut pool=SegmentPool::default();let mut work=1;
+        share_factor_segments(&mut factor,&mut pool,&mut work);
+        assert_eq!(factor.rows[&vec![0]].to_vec(),before);
+        assert!(pool.dense.is_empty()&&pool.polynomial.is_empty());
+        pool.bytes=MAX_SHARED_SEGMENT_BYTES;
+        let mut work=MAX_GRAPH_WORK;
+        share_factor_segments(&mut factor,&mut pool,&mut work);
+        assert_eq!(factor.rows[&vec![0]].to_vec(),before);
+        assert!(pool.dense.is_empty()&&pool.polynomial.is_empty());
     }
 }
