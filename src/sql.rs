@@ -2250,3 +2250,50 @@ mod typed_aggregate_sql_tests{
         assert_eq!(rows(db.execute("SELECT total FROM s").unwrap()),vec![vec![Value::float(8.5)]]);
     }
 }
+
+
+#[cfg(test)]
+mod native_avg_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn integer_avg_grouped_and_computed(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (g BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1),(1,2),(1,NULL),(2,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT g,AVG(v),AVG(v*2),COUNT(v) FROM t GROUP BY g ORDER BY g").unwrap()),
+            vec![vec![Value::Integer(1),Value::float(1.5),Value::float(3.0),Value::Count(2)],
+            vec![Value::Integer(2),Value::Null,Value::Null,Value::Count(0)]]);
+        assert_eq!(rows(db.execute("SELECT AVG(v) FROM t WHERE g=3").unwrap()),vec![vec![Value::Null]]);
+    }
+    #[test]
+    fn decimal_avg_masked_product_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT,a DECIMAL(6,2),b DECIMAL(6,2))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1.00,2.00),(2,2.00,4.00),(3,3.00,6.00),(4,4.00,8.00)").unwrap();
+        db.execute("CREATE TABLE s AS SELECT AVG(a*b) AS mean FROM t WHERE id<>2").unwrap();
+        assert_eq!(db.column_types("s"),Some([LogicalType::Double].as_slice()));
+        assert_eq!(rows(db.execute("SELECT mean FROM s").unwrap()),vec![vec![Value::float(52.0/3.0)]]);
+    }
+    #[test]
+    fn floating_avg_ignores_null_and_retains_nonfinite_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (a FLOAT,b DOUBLE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1.25,2.0),(2.0,3.0),(NULL,4.0)").unwrap();
+        assert_eq!(rows(db.execute("SELECT AVG(a*b),AVG(a),AVG(b) FROM t").unwrap()),
+            vec![vec![Value::float(4.25),Value::float(1.625),Value::float(3.0)]]);
+        db.execute("INSERT INTO t VALUES (NULL,'NaN')").unwrap();
+        assert_eq!(rows(db.execute("SELECT AVG(b) FROM t").unwrap()),vec![vec![Value::float(f64::NAN)]]);
+    }
+    #[test]
+    fn avg_unsupported_paths_fail_closed(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (k BIGINT,v VARCHAR)").unwrap();
+        for q in ["SELECT AVG(v) FROM t","SELECT AVG(DISTINCT k) FROM t",
+            "SELECT AVG(a.k) FROM t AS a JOIN t AS b ON a.k=b.k","SELECT AVG(*) FROM t"]{
+            assert!(db.execute(q).is_err(),"{q}");
+        }
+    }
+}
