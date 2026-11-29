@@ -1744,7 +1744,7 @@ impl Database{
         options.max_work=options.max_work.min(*work);
         if options.max_work==0{return Err(QueryError::InputFactorLimit.into());}
         let result=g.personalized_pagerank(&seeds,options).map_err(|e|error(format!("PPR: {e:?}")))?;
-        let per_step=g.node_count().checked_mul(4).and_then(|n|n.checked_add(g.edge_count())).ok_or(QueryError::Overflow)?;
+        let per_step=g.iteration_work_units().ok_or(QueryError::Overflow)?;
         let used=per_step.checked_mul(result.iterations).ok_or(QueryError::Overflow)?;
         *work=work.checked_sub(used).ok_or(QueryError::InputFactorLimit)?;
         let n=source.top_k.min(g.node_count());

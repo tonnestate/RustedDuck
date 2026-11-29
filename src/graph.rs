@@ -1,7 +1,8 @@
 //! Native weighted directed graph and query-personalized PageRank.
 //! Separate immutable CSR topology from per-query restart probabilities.
 //! This is floating-point graph ranking, not the exact semiring engine.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,HashMap};
+use std::hash::{Hash,Hasher,DefaultHasher};
 
 const MAX_NODES:usize=1_000_000;
 const MAX_EDGES:usize=8_000_000;
@@ -56,6 +57,9 @@ pub struct WeightedGraph{
     offsets:Vec<usize>,
     targets:Vec<usize>,
     probabilities:Vec<f64>,
+    // When present, each vertex points to an interned outgoing profile.
+    profile_of:Option<Vec<usize>>,
+    logical_edges:usize,
 }
 impl WeightedGraph{
     pub fn new(nodes:&[i64],edges:&[Edge])->Result<Self,GraphError>{
@@ -96,10 +100,109 @@ impl WeightedGraph{
             }
             offsets.push(targets.len());
         }
-        Ok(Self{nodes,offsets,targets,probabilities})
+        let logical_edges=targets.len();
+        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges};
+        graph.compress_profiles();
+        Ok(graph)
     }
     pub fn node_count(&self)->usize{self.nodes.len()}
-    pub fn edge_count(&self)->usize{self.targets.len()}
+    /// Number of distinct positive source-target pairs before sharing.
+    pub fn edge_count(&self)->usize{self.logical_edges}
+    /// Number of stored transitions after admission of shared profiles.
+    pub fn stored_edge_count(&self)->usize{self.targets.len()}
+    pub fn transition_profile_count(&self)->usize{self.offsets.len()-1}
+    pub fn uses_profile_compression(&self)->bool{self.profile_of.is_some()}
+    /// Work accounting proxy, shared by native iteration and SQL.
+    /// No assertion about wall-clock speed is made.
+    pub fn iteration_work_units(&self)->Option<usize>{
+        let n=self.node_count();
+        if self.uses_profile_compression(){
+            n.checked_mul(4)?.checked_add(self.transition_profile_count().checked_mul(3)?)?.checked_add(self.stored_edge_count())
+        }else{
+            n.checked_mul(5)?.checked_add(self.stored_edge_count())
+        }
+    }
+    /// Factor identical normalized transition rows into a shared CSR.
+    /// Fingerprints propose candidates; full target IDs and binary64
+    /// probability bits must match. No approximate equality is admitted.
+    /// Each vertex keeps its independent score and restart coordinate.
+    fn compress_profiles(&mut self){
+        if self.profile_of.is_some()||self.nodes.len()<2||self.targets.is_empty(){return;}
+        let n=self.node_count();
+        let mut candidates=HashMap::<(usize,u64),Vec<usize>>::new();
+        let mut representatives=Vec::<usize>::new();
+        let mut mapping=Vec::with_capacity(n);
+        let mut stored=0usize;
+        for i in 0..n{
+            let lo=self.offsets[i];let hi=self.offsets[i+1];
+            let mut hasher=DefaultHasher::new();
+            for k in lo..hi{
+                self.targets[k].hash(&mut hasher);
+                self.probabilities[k].to_bits().hash(&mut hasher);
+            }
+            let key=(hi-lo,hasher.finish());
+            let bucket=candidates.entry(key).or_default();
+            let found=bucket.iter().copied().find(|&id|{
+                let j=representatives[id];
+                let a=self.offsets[j];let b=self.offsets[j+1];
+                self.targets[a..b]==self.targets[lo..hi] &&
+                    self.probabilities[a..b].iter().zip(&self.probabilities[lo..hi]).all(|(x,y)|x.to_bits()==y.to_bits())
+            });
+            let id=if let Some(id)=found{id}else{
+                // Bound hash-collision comparison work; on failure
+                // retain the original graph without modification.
+                if bucket.len()>=8{return;}
+                let id=representatives.len();
+                representatives.push(i);
+                bucket.push(id);
+                stored+=hi-lo;
+                id
+            };
+            mapping.push(id);
+        }
+        let groups=representatives.len();
+        if groups==n{return;}
+        // Require a strict saving in both resident CSR payload bytes
+        // (including the vertex->profile map) and iteration work proxy.
+        let usize_bytes=std::mem::size_of::<usize>() as u128;
+        let edge_bytes=usize_bytes+std::mem::size_of::<f64>() as u128;
+        let old_bytes=(n as u128+1)*usize_bytes+self.logical_edges as u128*edge_bytes;
+        let new_bytes=(n as u128+groups as u128+1)*usize_bytes+stored as u128*edge_bytes;
+        let old_work=5*n+self.logical_edges;
+        let new_work=4*n+3*groups+stored;
+        if new_bytes>=old_bytes||new_work>=old_work{return;}
+        let mut offsets=Vec::with_capacity(groups+1);
+        let mut targets=Vec::with_capacity(stored);
+        let mut probabilities=Vec::with_capacity(stored);
+        offsets.push(0);
+        for j in representatives{
+            let lo=self.offsets[j];let hi=self.offsets[j+1];
+            targets.extend_from_slice(&self.targets[lo..hi]);
+            probabilities.extend_from_slice(&self.probabilities[lo..hi]);
+            offsets.push(targets.len());
+        }
+        self.offsets=offsets;self.targets=targets;self.probabilities=probabilities;
+        self.profile_of=Some(mapping);
+    }
+    fn transition_step(&self,score:&[f64],p:&[f64],damping:f64,next:&mut [f64],mass:&mut [f64]){
+        let dangling=if let Some(mapping)=&self.profile_of{
+            mass.fill(0.0);
+            for (&id,&v) in mapping.iter().zip(score){mass[id]+=v;}
+            mass.iter().enumerate().filter(|(j,_)|self.offsets[*j]==self.offsets[*j+1]).map(|(_,v)|*v).sum::<f64>()
+        }else{
+            score.iter().enumerate().filter(|(j,_)|self.offsets[*j]==self.offsets[*j+1]).map(|(_,v)|*v).sum::<f64>()
+        };
+        let reset=(1.0-damping)+damping*dangling;
+        for (v,s) in next.iter_mut().zip(p){*v=reset*s;}
+        let source_mass=if self.profile_of.is_some(){&*mass}else{score};
+        for (j,&v) in source_mass.iter().enumerate(){
+            if v==0.0{continue;}
+            let weighted=damping*v;
+            for k in self.offsets[j]..self.offsets[j+1]{
+                next[self.targets[k]]+=weighted*self.probabilities[k];
+            }
+        }
+    }
     fn restart(&self,seeds:&[Seed])->Result<Vec<f64>,GraphError>{
         if seeds.is_empty(){return Err(GraphError::EmptySeeds);}
         if seeds.len()>MAX_SEEDS{return Err(GraphError::SizeLimit);}
@@ -130,7 +233,8 @@ impl WeightedGraph{
         let p=self.restart(seeds)?;
         let mut score=p.clone();
         let mut next=vec![0.0;score.len()];
-        let work_per_step=score.len().checked_mul(4).and_then(|n|n.checked_add(self.targets.len())).ok_or(GraphError::WorkLimit)?;
+        let work_per_step=self.iteration_work_units().ok_or(GraphError::WorkLimit)?;
+        let mut mass=vec![0.0;self.profile_of.as_ref().map_or(0,|_|self.transition_profile_count())];
         let mut remaining=o.max_work;
         let mut iterations=0;
         let mut step=0.0;
@@ -139,16 +243,7 @@ impl WeightedGraph{
         if !converged{
             for i in 0..o.max_iterations{
                 remaining=remaining.checked_sub(work_per_step).ok_or(GraphError::WorkLimit)?;
-                let dangling=score.iter().enumerate().filter(|(j,_)|self.offsets[*j]==self.offsets[*j+1]).map(|(_,v)|*v).sum::<f64>();
-                let reset=(1.0-o.damping)+o.damping*dangling;
-                for (v,s) in next.iter_mut().zip(&p){*v=reset*s;}
-                for (j,&v) in score.iter().enumerate(){
-                    if v==0.0{continue;}
-                    let mass=o.damping*v;
-                    for k in self.offsets[j]..self.offsets[j+1]{
-                        next[self.targets[k]]+=mass*self.probabilities[k];
-                    }
-                }
+                self.transition_step(&score,&p,o.damping,&mut next,&mut mass);
                 if next.iter().any(|v|!v.is_finite()||*v<0.0){return Err(GraphError::NumericalFailure);}
                 step=score.iter().zip(&next).map(|(a,b)|(a-b).abs()).sum();
                 estimate=o.damping*step/(1.0-o.damping);
@@ -186,6 +281,61 @@ mod tests{
         near(r.scores[2].score,0.0);
         let r=g.personalized_pagerank(&[seed(3)],PprOptions::default()).unwrap();
         near(r.scores[2].score,1.0);
+    }
+    #[test]
+    fn shared_profiles_preserve_arbitrary_vertex_personalization(){
+        let nodes=(0..12).collect::<Vec<i64>>();
+        let mut edges=Vec::new();
+        for src in 0..8{
+            // Different integer scales normalize to identical rows.
+            for dst in 8..12{edges.push(e(src,dst,(src+1) as f64));}
+        }
+        let g=WeightedGraph::new(&nodes,&edges).unwrap();
+        assert!(g.uses_profile_compression());
+        assert_eq!(g.edge_count(),32);
+        assert_eq!(g.stored_edge_count(),4);
+        assert_eq!(g.transition_profile_count(),2);
+        // Construct the exact admitted dense CSR from the shared rows;
+        // compare the same transition probabilities and seed vectors.
+        let mut dense=g.clone();
+        let mapping=dense.profile_of.take().unwrap();
+        let mut offsets=vec![0];
+        let mut targets=Vec::new();let mut probabilities=Vec::new();
+        for id in mapping{
+            let lo=dense.offsets[id];let hi=dense.offsets[id+1];
+            targets.extend_from_slice(&dense.targets[lo..hi]);
+            probabilities.extend_from_slice(&dense.probabilities[lo..hi]);
+            offsets.push(targets.len());
+        }
+        dense.offsets=offsets;dense.targets=targets;dense.probabilities=probabilities;
+        assert!(g.iteration_work_units().unwrap()<dense.iteration_work_units().unwrap());
+        for seeds in [vec![seed(0)],vec![seed(7)],vec![Seed{node:0,weight:1.0},Seed{node:1,weight:3.0},Seed{node:11,weight:2.0}]]{
+            let a=g.personalized_pagerank(&seeds,PprOptions::default()).unwrap();
+            let b=dense.personalized_pagerank(&seeds,PprOptions::default()).unwrap();
+            assert!(a.converged&&b.converged);
+            for (x,y) in a.scores.iter().zip(&b.scores){near(x.score,y.score);}
+            near(a.probability_mass,1.0);
+        }
+        let r=g.personalized_pagerank(&[seed(0)],PprOptions::default()).unwrap();
+        assert!(r.scores[0].score>0.0);
+        assert_eq!(r.scores[1].score,0.0);
+    }
+    #[test]
+    fn distinct_profiles_are_never_merged_by_target_support_alone(){
+        let nodes=(0..12).collect::<Vec<i64>>();
+        let mut edges=Vec::new();
+        for src in 0..8{for dst in 8..12{
+            let w=if src==7&&dst==8{2.0}else{1.0};
+            edges.push(e(src,dst,w));
+        }}
+        let g=WeightedGraph::new(&nodes,&edges).unwrap();
+        assert!(g.uses_profile_compression());
+        assert_eq!(g.transition_profile_count(),3);
+        assert_eq!(g.stored_edge_count(),8);
+        let r=g.personalized_pagerank(&[seed(7)],PprOptions::default()).unwrap();
+        near(r.scores[8].score/r.scores[9].score,2.0);
+        let r=g.personalized_pagerank(&[seed(0)],PprOptions::default()).unwrap();
+        near(r.scores[8].score/r.scores[9].score,1.0);
     }
     #[test]
     fn weights_validation_and_bounded_convergence(){
