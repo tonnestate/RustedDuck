@@ -833,6 +833,7 @@ fn reachable_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
 // SUM, COUNT, AVG and repeated outputs need only one channel.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 enum Observation{Rows,Valid(usize),Moment(usize,usize)}
+#[derive(Clone)]
 enum ProjectedOutput{Star(usize),Expression{kind:Agg,valid:usize,terms:Vec<(i128,usize)>}}
 fn intern_observation(channels:&mut Vec<Vec<Observation>>,ids:&mut BTreeMap<Vec<Observation>,usize>,
     key:Vec<Observation>,work:&mut usize)->Result<usize,QueryError>{
@@ -908,10 +909,34 @@ fn observe_channel(c:Observation,p:&Profile)->Result<ChannelValue,QueryError>{
         }
     })
 }
-struct RankChannel{source:usize,basis:Option<Vec<i128>>}
-struct RankedObservations{axis:usize,channels:Vec<RankChannel>,requests:Vec<ProjectedOutput>}
-fn direct_channel(source:usize,channels:&mut Vec<RankChannel>,map:&mut [Vec<(i128,usize)>]){
-    let i=channels.len();channels.push(RankChannel{source,basis:None});map[source].push((1,i));
+// A channel retains a local coordinate on every axis. Basis IDs
+// are axis-local; an immutable certified row can be reused by many
+// separable products. COUNT/support never enter a signed basis.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+enum RankCoordinate{Original(Observation),Basis(usize)}
+impl RankCoordinate{
+    fn signed(self)->bool{matches!(self,Self::Basis(_)|Self::Original(Observation::Moment(..)))}
+}
+struct RankedObservations{
+    channels:Vec<Vec<RankCoordinate>>,
+    basis:Vec<Vec<std::sync::Arc<[i128]>>>,
+    requests:Vec<ProjectedOutput>,
+    reduced_axes:Vec<usize>,
+}
+impl RankedObservations{
+    fn original(observations:&[Vec<Observation>],requests:&[ProjectedOutput],axes:usize)->Self{
+        Self{
+            channels:observations.iter().map(|c|c.iter().copied().map(RankCoordinate::Original).collect()).collect(),
+            basis:vec![Vec::new();axes],requests:requests.to_vec(),reduced_axes:Vec::new(),
+        }
+    }
+    fn observe(&self,axis:usize,c:RankCoordinate,row:usize,p:&Profile)->Result<ChannelValue,QueryError>{
+        match c{
+            RankCoordinate::Original(o)=>observe_channel(o,p),
+            RankCoordinate::Basis(i)=>self.basis[axis].get(i).and_then(|b|b.get(row)).copied()
+                .map(ChannelValue::Signed).ok_or(QueryError::InvalidBindings),
+        }
+    }
 }
 fn rewrite_observations(requests:&[ProjectedOutput],map:&[Vec<(i128,usize)>],work:&mut usize)
     ->Result<Vec<ProjectedOutput>,QueryError>{
@@ -932,44 +957,59 @@ fn rewrite_observations(requests:&[ProjectedOutput],map:&[Vec<(i128,usize)>],wor
         }
     })).collect()
 }
-fn rank_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observation>],
-    requests:&[ProjectedOutput],max_groups:usize,work:&mut usize)->Result<Option<RankedObservations>,QueryError>{
-    if observations.len()<2||axes.is_empty(){return Ok(None);}
-    let before=*work;
-    let mut best:Option<(usize,usize,Vec<Vec<usize>>)>=None;
-    // A linear combination is valid globally when every other local
-    // multiplier is identical. Never mix natural/count channels with
-    // signed moment channels, even if their observed values coincide.
-    for axis in 0..axes.len(){
-        let mut buckets=BTreeMap::<Vec<Observation>,Vec<usize>>::new();
-        graph_charge(work,observations.len().saturating_mul(axes.len().saturating_add(1)))?;
-        for (i,c) in observations.iter().enumerate(){
-            if !c.iter().all(|v|matches!(v,Observation::Moment(..))){continue;}
-            let key=c.iter().enumerate().filter_map(|(j,&v)|(j!=axis).then_some(v)).collect();
-            buckets.entry(key).or_default().push(i);
-        }
-        let groups=buckets.into_values().filter(|v|v.len()>1).collect::<Vec<_>>();
-        let score=groups.iter().map(|v|v.len()-1).sum::<usize>();
-        let size=|axis:usize|axes[axis].iter().map(|a|a.rows.len()).sum::<usize>();
-        if score>0&&best.as_ref().map_or(true,|(old,previous,_)|score>*old||score==*old&&size(axis)<size(*previous)){
-            best=Some((score,axis,groups));
-        }
+fn rank_buckets(plan:&RankedObservations,axis:usize,work:&mut usize)
+    ->Result<Vec<Vec<usize>>,QueryError>{
+    let mut buckets=BTreeMap::<Vec<RankCoordinate>,Vec<usize>>::new();
+    for (i,c) in plan.channels.iter().enumerate(){
+        graph_charge(work,c.len().saturating_add(1))?;
+        if !c.iter().all(|v|v.signed()){continue;}
+        let key=c.iter().enumerate().filter_map(|(j,&v)|(j!=axis).then_some(v)).collect();
+        buckets.entry(key).or_default().push(i);
     }
-    let Some((_,axis,groups))=best else{return Ok(None);};
+    let mut groups=buckets.into_values().filter(|v|v.len()>1).collect::<Vec<_>>();
+    // Canonical ordering makes the same local family reusable across
+    // different other-axis multipliers, including transformed ones.
+    for block in &mut groups{block.sort_by_key(|&i|plan.channels[i][axis]);}
+    Ok(groups)
+}
+type LocalCertificate=(Vec<Vec<i128>>,Vec<usize>);
+fn rank_stage(axes:&[Vec<GraphInput<'_>>],plan:&RankedObservations,axis:usize,
+    groups:Vec<Vec<usize>>,work:&mut usize)->Result<Option<RankedObservations>,QueryError>{
+    if groups.is_empty(){return Ok(None);}
     let n=axes[axis].iter().map(|a|a.rows.len()).sum::<usize>();
-    let mut channels=Vec::new();let mut map=vec![Vec::new();observations.len()];
-    let mut handled=vec![false;observations.len()];
+    graph_charge(work,plan.channels.len().saturating_mul(axes.len().saturating_add(1))
+        .saturating_add(plan.basis.iter().map(Vec::len).sum::<usize>()))?;
+    let mut basis=plan.basis.clone();
+    let mut channels=Vec::new();let mut map=vec![Vec::new();plan.channels.len()];
+    let mut handled=vec![false;plan.channels.len()];
+    let mut cache=BTreeMap::<Vec<RankCoordinate>,Option<LocalCertificate>>::new();
     for group in groups{
         for block in group.chunks(crate::tensor::MAX_DIM){
             if block.len()<2{continue;}
-            graph_charge(work,block.len().saturating_mul(n))?;
-            let matrix=block.iter().map(|&i|axes[axis].iter().flat_map(|a|a.rows.iter()).map(|(_,p)|
-                match observe_channel(observations[i][axis],p)?{
-                    ChannelValue::Signed(v)=>Ok(v),_=>Err(QueryError::InvalidBindings)
-                }).collect::<Result<Vec<_>,QueryError>>()).collect::<Result<Vec<_>,QueryError>>()?;
-            if let Some((u,basis))=observation_basis(matrix,work)?{
+            graph_charge(work,block.len().saturating_mul(2))?;
+            let key=block.iter().map(|&i|plan.channels[i][axis]).collect::<Vec<_>>();
+            if !cache.contains_key(&key){
+                graph_charge(work,key.len().saturating_mul(n))?;
+                let matrix=key.iter().map(|&c|axes[axis].iter().flat_map(|a|a.rows.iter()).enumerate().map(|(row,(_,p))|
+                    match plan.observe(axis,c,row,p)?{
+                        ChannelValue::Signed(v)=>Ok(v),_=>Err(QueryError::InvalidBindings)
+                    }).collect::<Result<Vec<_>,QueryError>>()).collect::<Result<Vec<_>,QueryError>>()?;
+                let certificate=if let Some((u,rows))=observation_basis(matrix,work)?{
+                    let mut ids=Vec::new();
+                    for row in rows{
+                        let id=basis[axis].len();
+                        basis[axis].push(std::sync::Arc::from(row));ids.push(id);
+                    }
+                    Some((u,ids))
+                }else{None};
+                cache.insert(key.clone(),certificate);
+            }
+            if let Some((u,ids))=cache.get(&key).and_then(Option::as_ref){
+                graph_charge(work,ids.len().saturating_mul(axes.len()).saturating_add(block.len().saturating_mul(ids.len().saturating_add(1))))?;
                 let start=channels.len();
-                for row in basis{channels.push(RankChannel{source:block[0],basis:Some(row)});}
+                for &id in ids{
+                    let mut c=plan.channels[block[0]].clone();c[axis]=RankCoordinate::Basis(id);channels.push(c);
+                }
                 for (j,&i) in block.iter().enumerate(){
                     handled[i]=true;
                     map[i]=u[j].iter().enumerate().filter_map(|(k,&c)|(c!=0).then_some((c,start+k))).collect();
@@ -977,22 +1017,67 @@ fn rank_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observation>
             }
         }
     }
-    for i in 0..observations.len(){if !handled[i]{direct_channel(i,&mut channels,&mut map);}}
-    if channels.len()>=observations.len(){return Ok(None);}
-    let rewritten=rewrite_observations(requests,&map,work)?;
-    // Admission estimate only, not a runtime guarantee. Include full
-    // certificate work, input lanes and output reconstruction terms.
+    for i in 0..plan.channels.len(){if !handled[i]{
+        let j=channels.len();channels.push(plan.channels[i].clone());map[i].push((1,j));
+    }}
+    if channels.len()>=plan.channels.len(){return Ok(None);}
+    let requests=rewrite_observations(&plan.requests,&map,work)?;
+    let mut reduced_axes=plan.reduced_axes.clone();reduced_axes.push(axis);
+    Ok(Some(RankedObservations{channels,basis,requests,reduced_axes}))
+}
+fn projected_term_count(requests:&[ProjectedOutput])->usize{
+    requests.iter().fold(0usize,|n,v|n.saturating_add(match v{
+        ProjectedOutput::Star(_)=>1,ProjectedOutput::Expression{terms,..}=>terms.len().saturating_add(1)
+    }))
+}
+fn rank_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observation>],
+    requests:&[ProjectedOutput],max_groups:usize,work:&mut usize)->Result<Option<RankedObservations>,QueryError>{
+    if observations.len()<2||axes.is_empty(){return Ok(None);}
+    let before=*work;
     let input=axes.iter().flat_map(|a|a.iter()).map(|a|a.rows.len()).sum::<usize>();
     let groups=axes.iter().fold(1usize,|n,a|n.saturating_mul(a.len())).min(max_groups);
-    let term_count=|r:&[ProjectedOutput]|r.iter().map(|v|match v{
-        ProjectedOutput::Star(_)=>1,ProjectedOutput::Expression{terms,..}=>terms.len().saturating_add(1)
-    }).sum::<usize>();
-    let savings=(observations.len()-channels.len()).saturating_mul(input.saturating_add(groups));
-    let old=term_count(requests);let new=term_count(&rewritten);
+    let old=projected_term_count(requests);
+    graph_charge(work,observations.len().saturating_mul(axes.len().saturating_add(1)).saturating_add(old))?;
+    let mut plan=RankedObservations::original(observations,requests,axes.len());
+    // Each admitted stage strictly reduces channel width. Re-score
+    // after each stage: a common basis can expose dependencies on
+    // another axis which did not share original observation IDs.
+    // Two sweeps bound discovery even when many axes are eligible.
+    'sweeps: for _ in 0..2{
+        let start=plan.channels.len();
+        let mut pending=(0..axes.len()).collect::<BTreeSet<_>>();
+        while !pending.is_empty(){
+            let mut best=None;
+            for &axis in &pending{
+                let buckets=match rank_buckets(&plan,axis,work){
+                    Ok(v)=>v,Err(QueryError::InputFactorLimit)=>break 'sweeps,Err(e)=>return Err(e),
+                };
+                let score=buckets.iter().map(|v|v.len()-1).sum::<usize>();
+                let size=axes[axis].iter().map(|a|a.rows.len()).sum::<usize>();
+                let key=(score,std::cmp::Reverse(size),std::cmp::Reverse(axis));
+                if score>0&&best.as_ref().map_or(true,|(old,_,_)|key>*old){best=Some((key,axis,buckets));}
+            }
+            let Some((_,axis,buckets))=best else{break;};
+            pending.remove(&axis);
+            match rank_stage(axes,&plan,axis,buckets,work){
+                Ok(Some(next))=>plan=next,
+                Ok(None)|Err(QueryError::UncertifiedExpression|QueryError::Overflow)=>{},
+                Err(QueryError::InputFactorLimit)=>break 'sweeps,
+                Err(e)=>return Err(e),
+            }
+        }
+        if plan.channels.len()==start{break;}
+    }
+    if plan.channels.len()>=observations.len(){return Ok(None);}
+    // Full discovery and coefficient rewrite costs are charged even
+    // when an attempted stage was discarded. This is a conservative
+    // logical admission estimate, not a measured runtime guarantee.
+    let new=projected_term_count(&plan.requests);
+    let savings=(observations.len()-plan.channels.len()).saturating_mul(input.saturating_add(groups));
     let gain=savings.saturating_add(old.saturating_sub(new).saturating_mul(groups));
     let cost=(before-*work).saturating_add(new.saturating_sub(old).saturating_mul(groups));
     if gain<=cost{return Ok(None);}
-    Ok(Some(RankedObservations{axis,channels,requests:rewritten}))
+    Ok(Some(plan))
 }
 fn contract_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observation>],
     ranked:Option<&RankedObservations>,max_groups:usize,work:&mut usize)
@@ -1001,14 +1086,7 @@ fn contract_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observat
         let mut ordinal=vec![0usize;axes.len()];
         projected_groups(axes,max_groups,work,plan.channels.len(),|axis,p|{
             let row=ordinal[axis];ordinal[axis]+=1;
-            plan.channels.iter().map(|c|{
-                if axis==plan.axis{
-                    if let Some(values)=&c.basis{
-                        return values.get(row).copied().map(ChannelValue::Signed).ok_or(QueryError::InvalidBindings);
-                    }
-                }
-                observe_channel(observations[c.source][axis],p)
-            }).collect()
+            plan.channels.iter().map(|c|plan.observe(axis,c[axis],row,p)).collect()
         })
     }else{
         projected_groups(axes,max_groups,work,observations.len(),|axis,p|
@@ -1879,9 +1957,9 @@ mod observational_rank_quotient_tests{
         requests.push(ProjectedOutput::Expression{kind:Agg::Sum,valid:1,terms:vec![(2,2),(-1,3)]});
         let mut work=MAX_GRAPH_WORK;
         let plan=rank_observations(&axes,&observations,&requests,1,&mut work).unwrap().unwrap();
-        assert_eq!(plan.axis,0);
+        assert_eq!(plan.reduced_axes,vec![0]);
         assert_eq!(plan.channels.len(),3);
-        assert_eq!(plan.channels.iter().filter(|c|c.basis.is_some()).count(),1);
+        assert_eq!(plan.channels.iter().filter(|c|matches!(c[0],RankCoordinate::Basis(_))).count(),1);
         let before=contract_observations(&axes,&observations,None,1,&mut work).unwrap();
         let after=contract_observations(&axes,&observations,Some(&plan),1,&mut work).unwrap();
         assert_eq!(before.len(),1);assert_eq!(after.len(),1);
