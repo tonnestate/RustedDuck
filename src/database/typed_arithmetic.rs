@@ -87,6 +87,7 @@ enum Kind{
     MapOperation(crate::list::Function,Vec<Bound>),
     MapAccess(crate::list::Function,Vec<Bound>),
     StructPack(Vec<Bound>),
+    StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,String),
     MapEntries(Box<Bound>,bool),
     UnsignedSequenceCall(crate::list::Function,Vec<Bound>),
@@ -330,13 +331,51 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let ty=crate::nested::intern_catalog_schema(&crate::nested::NestedType::Struct(fields)).map_err(|e|error(format!("STRUCT schema: {e:?}")))?;
                 return Ok(Bound{ty,kind:Kind::StructPack(bound)});
             }
-            if *f==Function::StructExtract{
+            if matches!(f,Function::StructInsert|Function::StructUpdate|Function::StructConcat){
+                use crate::nested as ns;
+                let mut inputs=Vec::new();
+                let (schema,plan)=if *f==Function::StructConcat{
+                    let mut schemas=Vec::new();
+                    for e in args{
+                        let b=bind(e,types,resolve)?;
+                        schemas.push(ns::catalog_schema(b.ty).map_err(|_|error("STRUCT_CONCAT requires STRUCT inputs"))?);
+                        inputs.push(b);
+                    }
+                    ns::struct_concat_plan(&schemas)
+                }else{
+                    let base=bind(&args[0],types,resolve)?;
+                    let schema=ns::catalog_schema(base.ty).map_err(|_|error("STRUCT input required"))?;
+                    inputs.push(base);
+                    let mut fields=Vec::new();
+                    for pair in args[1..].chunks_exact(2){
+                        let Scalar::TextLiteral(name)=&pair[0]else{return Err(error("STRUCT requires named arguments"));};
+                        let b=if matches!(&pair[1],Scalar::Literal(None)){
+                            Bound{ty:LogicalType::BigInt,kind:Kind::Constant(vec![None])}
+                        }else if let Scalar::Literal(Some(v))=&pair[1]{
+                            bind(&Scalar::Cast(Box::new(pair[1].clone()),if i32::try_from(*v).is_ok(){LogicalType::Integer}else{LogicalType::BigInt},false),types,resolve)?
+                        }else{bind(&pair[1],types,resolve)?};
+                        fields.push(ns::Field{name:name.clone(),ty:ns::catalog_schema(b.ty).map_err(|_|error("unsupported STRUCT child type"))?});
+                        inputs.push(b);
+                    }
+                    ns::struct_edit_plan(&schema,&fields,*f==Function::StructUpdate)
+                }.map_err(|e|error(format!("STRUCT projection: {e:?}")))?;
+                let ty=ns::intern_catalog_schema(&schema).map_err(|e|error(format!("STRUCT schema: {e:?}")))?;
+                return Ok(Bound{ty,kind:Kind::StructProject(inputs,plan)});
+            }
+            if matches!(f,Function::StructExtract|Function::StructExtractAt){
                 let input=bind(&args[0],types,resolve)?;
-                let Scalar::TextLiteral(name)=&args[1]else{return Err(error("STRUCT_EXTRACT requires a constant field name"));};
                 let schema=crate::nested::catalog_schema(input.ty).map_err(|_|error("STRUCT schema required"))?;
-                let (_,child)=schema.field(name).map_err(|_|error("unknown STRUCT field"))?;
+                let name=if *f==Function::StructExtractAt{
+                    let index=literal_text(&args[1]).flatten().and_then(|v|v.parse::<usize>().ok()).and_then(|v|v.checked_sub(1)).ok_or_else(||error("STRUCT_EXTRACT_AT requires positive constant index"))?;
+                    let crate::nested::NestedType::Struct(fields)=&schema else{return Err(error("STRUCT schema required"));};
+                    fields.get(index).ok_or_else(||error("STRUCT index out of range"))?.name.clone()
+                }else{
+                    let Scalar::TextLiteral(name)=&args[1]else{return Err(error("STRUCT_EXTRACT requires a constant field name"));};
+                    name.clone()
+                };
+                let (_,child)=schema.field(&name).map_err(|_|error("unknown STRUCT field"))?;
                 let ty=crate::nested::catalog_type(child).map_err(|_|error("unsupported STRUCT field type"))?;
-                return Ok(Bound{ty,kind:Kind::StructExtract(Box::new(input),name.clone())});
+                return Ok(Bound{ty,kind:Kind::StructExtract(Box::new(input),name)});
             }
             if matches!(f,Function::MapEntries|Function::MapFromEntries){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
@@ -362,7 +401,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             }
             if *f==Function::Subscript{
                 let base=bind(&args[0],types,resolve)?;
-                let operation=if base.ty.is_map(){Function::MapExtractValue}else{Function::Extract};
+                let operation=if base.ty.is_map(){Function::MapExtractValue}
+                    else if base.ty.is_nested()&&matches!(crate::nested::catalog_schema(base.ty),Ok(crate::nested::NestedType::Struct(_))){Function::StructExtract}
+                    else{Function::Extract};
                 return bind(&Scalar::ListCall(operation,args.clone()),types,resolve);
             }
             if matches!(f,Function::MapExtract|Function::MapExtractValue|Function::MapContains|Function::MapContainsEntry|Function::MapContainsValue|Function::MapKeys|Function::MapValues|Function::MapConcat){
@@ -2114,6 +2155,24 @@ impl Bound{
                         let bytes=schema.encode_value(&crate::nested::NestedValue::Struct(children)).map_err(|_|QueryError::InvalidBindings)?;
                         let v=intern_map_result(Some(bytes),work,dictionary)?.ok_or(QueryError::InvalidBindings)?;
                         cache.insert(key,v);v
+                    };
+                    out.push(Some(id));
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::StructProject(args,plan)=>{
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let schema=crate::nested::catalog_schema(self.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,i64>::new();let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let key=inputs.iter().flat_map(|lanes|lanes.iter().map(|c|c.get(i))).collect::<Vec<_>>();
+                    let id=if let Some(v)=cache.get(&key){*v}else{
+                        let children=args.iter().zip(&inputs).map(|(arg,lanes)|nested_from_coordinates(arg.ty,lanes,i,dictionary,work)).collect::<Result<Vec<_>,_>>()?;
+                        charge(work,plan.len(),1)?;
+                        let v=crate::nested::struct_project(&children,plan).map_err(|_|QueryError::InvalidBindings)?;
+                        let b=schema.encode_value(&v).map_err(|_|QueryError::InvalidBindings)?;
+                        let id=intern_map_result(Some(b),work,dictionary)?.ok_or(QueryError::InvalidBindings)?;
+                        cache.insert(key,id);id
                     };
                     out.push(Some(id));
                 }
@@ -4325,5 +4384,26 @@ mod native_struct_snapshot_tests{
         let ResultSet::Rows{rows:b,..}=restored.execute(sql).unwrap()else{panic!("rows")};
         assert_eq!(a,b);
         assert_eq!(b,vec![vec![Value::Integer(1),Value::Unsigned(2)],vec![Value::Integer(2),Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod native_struct_edit_sql_tests{
+    use super::*;
+    #[test]
+    fn update_insert_concat_and_postfix(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,n VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (7,'x'),(8,NULL)").unwrap();
+        let sql="SELECT (struct_update(struct_pack(a:=id,b:=n),a:=n,c:=id)).a,struct_insert(struct_pack(a:=id),b:=n)['b'],struct_extract_at(struct_concat(struct_pack(a:=id),struct_pack(b:=n)),1),struct_extract(struct_concat(CAST(NULL AS STRUCT(a BIGINT)),struct_pack(b:=id)),'a') FROM t ORDER BY id";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text("x".into()),Value::Text("x".into()),Value::Integer(7),Value::Null],vec![Value::Null,Value::Null,Value::Integer(8),Value::Null]]);
+        assert!(db.execute("SELECT struct_insert(struct_pack(a:=id),a:=n) FROM t").is_err());
+        assert!(db.execute("SELECT struct_concat(struct_pack(a:=id),struct_pack(a:=n)) FROM t").is_err());
+        assert!(db.execute("SELECT struct_update(struct_pack(a:=id),a:=n,a:=id) FROM t").is_err());
+        db.execute("CREATE TABLE out AS SELECT struct_update(struct_pack(a:=id),a:=n) AS s FROM t").unwrap();
+        let schema=crate::nested::catalog_schema(db.column_types("out").unwrap()[0]).unwrap();
+        assert_eq!(schema.field("a").unwrap().1,&crate::nested::NestedType::Scalar(LogicalType::Varchar));
     }
 }

@@ -47,6 +47,10 @@ impl Scalar {
             }
             Self::ListCall(f @ crate::list::Function::Comparison(_),args) if args.len()==2=>format!("({} {} {})",args[0].label(),f.name(),args[1].label()),
             Self::ListCall(f @ crate::list::Function::IsNull(_),args) if args.len()==1=>format!("({} {})",args[0].label(),f.name()),
+            Self::ListCall(f @ (crate::list::Function::StructInsert|crate::list::Function::StructUpdate),args) if args.len()>=3=>{
+                let tail=args[1..].chunks_exact(2).map(|p|if let Scalar::TextLiteral(name)=&p[0]{format!("{name}:={}",p[1].label())}else{String::new()}).collect::<Vec<_>>().join(",");
+                format!("{}({},{tail})",f.name(),args[0].label())
+            }
             Self::ListCall(crate::list::Function::StructPack,args)=>format!("struct_pack({})",args.chunks_exact(2).map(|p|if let Scalar::TextLiteral(name)=&p[0]{format!("{name}:={}",p[1].label())}else{String::new()}).collect::<Vec<_>>().join(",")),
             Self::ListCall(crate::list::Function::Subscript,args) if args.len()==2=>format!("{}[{}]",args[0].label(),args[1].label()),
             Self::ListCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
@@ -597,10 +601,14 @@ impl Parser {
             if let Some(function)=list{
                 let push_front=matches!(self.peek(),Some(Token::Word(w)) if w=="array_push_front");
                 self.next();self.expect(Token::L)?;
-                if function==crate::list::Function::StructPack{
+                if matches!(function,crate::list::Function::StructPack|crate::list::Function::StructInsert|crate::list::Function::StructUpdate){
                     let mut args=Vec::new();
+                    if function!=crate::list::Function::StructPack{
+                        args.push(self.scalar(depth+1)?);
+                        self.expect(Token::Comma)?;
+                    }
                     loop{
-                        if args.len()>=128{return Err("STRUCT_PACK field limit".into());}
+                        if args.len()>=128{return Err("STRUCT named argument limit".into());}
                         let field=self.ident()?;
                         self.expect(Token::Colon)?;self.expect(Token::Op(Compare::Eq))?;
                         args.push(Scalar::TextLiteral(field));
@@ -726,10 +734,16 @@ impl Parser {
     }
     fn indexed_primary(&mut self,depth:usize)->Result<Scalar,String>{
         let mut e=self.primary(depth)?;
-        while self.take(Token::LB){
-            self.scalar_node()?;
-            let index=self.scalar(depth+1)?;self.expect(Token::RB)?;
-            e=Scalar::ListCall(crate::list::Function::Subscript,vec![e,index]);
+        loop{
+            if self.take(Token::LB){
+                self.scalar_node()?;
+                let index=self.scalar(depth+1)?;self.expect(Token::RB)?;
+                e=Scalar::ListCall(crate::list::Function::Subscript,vec![e,index]);
+            }else if self.take(Token::Dot){
+                self.scalar_node()?;
+                let field=self.ident()?;
+                e=Scalar::ListCall(crate::list::Function::StructExtract,vec![e,Scalar::TextLiteral(field)]);
+            }else{break;}
         }
         Ok(e)
     }

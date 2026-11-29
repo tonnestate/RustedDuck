@@ -868,3 +868,89 @@ mod catalog_descriptor_tests{
         assert_eq!(ty.decode_value(&bytes),Ok(v));
     }
 }
+
+
+/// A bound field source is either an entire argument or a child of a
+/// STRUCT argument. A NULL STRUCT contributes NULL for each child.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct StructSource{pub arg:usize,pub field:Option<usize>}
+pub(crate) fn struct_edit_plan(base:&NestedType,changes:&[Field],update:bool)->Result<(NestedType,Vec<StructSource>),NestedError>{
+    let NestedType::Struct(existing)=base else{return Err(NestedError::TypeMismatch);};
+    base.validate()?;
+    let mut fields=existing.clone();
+    let mut sources=(0..existing.len()).map(|i|StructSource{arg:0,field:Some(i)}).collect::<Vec<_>>();
+    let mut seen=BTreeSet::new();
+    for (i,field) in changes.iter().enumerate(){
+        if !seen.insert(field.name.to_ascii_lowercase()){return Err(NestedError::DuplicateField);}
+        let source=StructSource{arg:i+1,field:None};
+        if let Some(position)=fields.iter().position(|f|f.name.eq_ignore_ascii_case(&field.name)){
+            if !update{return Err(NestedError::DuplicateField);}
+            fields[position].ty=field.ty.clone();
+            sources[position]=source;
+        }else{
+            fields.push(field.clone());sources.push(source);
+        }
+    }
+    let schema=NestedType::Struct(fields);
+    schema.validate()?;
+    Ok((schema,sources))
+}
+pub(crate) fn struct_concat_plan(inputs:&[NestedType])->Result<(NestedType,Vec<StructSource>),NestedError>{
+    let mut fields=Vec::new();let mut sources=Vec::new();
+    for (arg,schema) in inputs.iter().enumerate(){
+        let NestedType::Struct(children)=schema else{return Err(NestedError::TypeMismatch);};
+        schema.validate()?;
+        if children.len()>MAX_FIELDS.saturating_sub(fields.len()){return Err(NestedError::Limit);}
+        for (i,field) in children.iter().enumerate(){
+            fields.push(field.clone());sources.push(StructSource{arg,field:Some(i)});
+        }
+    }
+    let schema=NestedType::Struct(fields);
+    schema.validate()?;
+    Ok((schema,sources))
+}
+/// Materialize the statically resolved projection, without searching
+/// field names or coercing child types at row-evaluation time.
+pub(crate) fn struct_project(values:&[NestedValue],sources:&[StructSource])->Result<NestedValue,NestedError>{
+    let mut out=Vec::with_capacity(sources.len());
+    for src in sources{
+        let arg=values.get(src.arg).ok_or(NestedError::TypeMismatch)?;
+        let value=match src.field{
+            None=>arg.clone(),
+            Some(i)=>match arg{
+                NestedValue::Null=>NestedValue::Null,
+                NestedValue::Struct(children)=>children.get(i).ok_or(NestedError::TypeMismatch)?.clone(),
+                _=>return Err(NestedError::TypeMismatch),
+            },
+        };
+        out.push(value);
+    }
+    Ok(NestedValue::Struct(out))
+}
+#[cfg(test)]
+mod struct_edit_tests{
+    use super::*;
+    fn field(name:&str,t:LogicalType)->Field{Field{name:name.into(),ty:NestedType::Scalar(t)}}
+    #[test]
+    fn update_order_type_and_duplicate_rules(){
+        let base=NestedType::Struct(vec![field("a",LogicalType::BigInt),field("b",LogicalType::Boolean)]);
+        let changes=vec![field("c",LogicalType::UBigInt),field("A",LogicalType::Varchar)];
+        let (ty,plan)=struct_edit_plan(&base,&changes,true).unwrap();
+        assert_eq!(ty,NestedType::Struct(vec![field("a",LogicalType::Varchar),field("b",LogicalType::Boolean),field("c",LogicalType::UBigInt)]));
+        let v=struct_project(&[NestedValue::Struct(vec![NestedValue::Integer(1),NestedValue::Boolean(true)]),NestedValue::Integer(i128::from(u64::MAX)),NestedValue::Text("x".into())],&plan).unwrap();
+        assert_eq!(v,NestedValue::Struct(vec![NestedValue::Text("x".into()),NestedValue::Boolean(true),NestedValue::Integer(i128::from(u64::MAX))]));
+        assert_eq!(ty.decode_value(&ty.encode_value(&v).unwrap()),Ok(v));
+        assert_eq!(struct_edit_plan(&base,&changes,false),Err(NestedError::DuplicateField));
+        assert_eq!(struct_edit_plan(&base,&[field("x",LogicalType::BigInt),field("X",LogicalType::BigInt)],true),Err(NestedError::DuplicateField));
+    }
+    #[test]
+    fn concat_null_children_and_conflicts(){
+        let a=NestedType::Struct(vec![field("a",LogicalType::BigInt)]);
+        let b=NestedType::Struct(vec![field("b",LogicalType::Varchar)]);
+        let (ty,plan)=struct_concat_plan(&[a.clone(),b]).unwrap();
+        let v=struct_project(&[NestedValue::Null,NestedValue::Struct(vec![NestedValue::Text("v".into())])],&plan).unwrap();
+        assert_eq!(v,NestedValue::Struct(vec![NestedValue::Null,NestedValue::Text("v".into())]));
+        assert_eq!(ty.decode_value(&ty.encode_value(&v).unwrap()),Ok(v));
+        assert_eq!(struct_concat_plan(&[a.clone(),a]),Err(NestedError::DuplicateField));
+    }
+}
