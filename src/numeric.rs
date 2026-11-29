@@ -403,9 +403,18 @@ pub(crate) fn scaled_mean(coefficient:i128,count:u64,scale:u8)->Option<f64>{
     if count==0||scale>38{return None;}
     if coefficient==0{return Some(0.0);}
     if scale==0{return Some(rounded_ratio(coefficient,count));}
-    let mut n=RatioWord::from_u128(coefficient.unsigned_abs());
     let mut d=RatioWord::from_u128(count as u128);
     for _ in 0..scale{d=d.mul_small(10);}
+    Some(rounded_words(coefficient,d))
+}
+/// Exact rational with a full-width JOIN multiplicity denominator.
+pub(crate) fn wide_count_mean(coefficient:i128,count:u128)->Option<f64>{
+    if count==0{return None;}
+    if coefficient==0{return Some(0.0);}
+    Some(rounded_words(coefficient,RatioWord::from_u128(count)))
+}
+fn rounded_words(coefficient:i128,mut d:RatioWord)->f64{
+    let mut n=RatioWord::from_u128(coefficient.unsigned_abs());
     let mut e=0i32;
     while n.cmp(&d).is_lt(){n=n.mul_small(2);e-=1;}
     loop{
@@ -421,7 +430,7 @@ pub(crate) fn scaled_mean(coefficient:i128,count:u64,scale:u8)->Option<f64>{
     if half.is_gt()||(half.is_eq()&&q&1!=0){q+=1;}
     if q==1u64<<53{q>>=1;e+=1;}
     let sign=if coefficient<0{1u64<<63}else{0};
-    Some(f64::from_bits(sign|(((e+1023) as u64)<<52)|(q&0x000f_ffff_ffff_ffff)))
+    f64::from_bits(sign|(((e+1023) as u64)<<52)|(q&0x000f_ffff_ffff_ffff))
 }
 
 // Correct nearest-even rounding of the exact rational, not division
