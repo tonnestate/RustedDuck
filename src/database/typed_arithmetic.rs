@@ -38,6 +38,7 @@ enum Kind{
     Binary(Arithmetic,Box<Bound>,Box<Bound>),
     WidenFloat(Box<Bound>),
     DecimalCast(Box<Bound>,bool),
+    IntegerCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
 fn decimal_type(w:u8,s:u8)->Result<DecimalType,DatabaseError>{
@@ -93,7 +94,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             if b.ty==LogicalType::Float&&*target==LogicalType::Double{return Ok(widen(b));}
             if b.ty.is_decimal()&&target.is_decimal(){
                 Bound{ty:*target,kind:Kind::DecimalCast(Box::new(b),*try_cast)}
-            }else{return Err(error("unsupported numeric CAST; use an admitted typed literal or DECIMAL rescale"));}
+            }else if b.ty.signed()||b.ty.unsigned()||matches!(b.ty,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean){
+                Bound{ty:*target,kind:Kind::IntegerCast(Box::new(b),*try_cast)}
+            }else{return Err(error("unsupported numeric CAST; use an admitted numeric source"));}
         }
         Scalar::Binary(op,a,b)=>{
             let mut l=bind(a,types,resolve)?;let mut r=bind(b,types,resolve)?;
@@ -153,6 +156,33 @@ fn charge(work:&mut usize,n:usize,width:usize)->Result<(),QueryError>{
     if *work>MAX_EVAL_CELLS{return Err(QueryError::JoinOutputLimit);}
     Ok(())
 }
+// Convert the logical integer, never its biased or split storage key.
+// Decimal scaling is exact; floating casts round directly in target precision.
+fn integer_numeric_cast(v:wide::Integer,target:LogicalType)->Result<Vec<Option<i64>>,QueryError>{
+    Ok(match target{
+        LogicalType::Decimal(t)=>{
+            let coeff=v.as_i128().ok_or(QueryError::Overflow)?
+                .checked_mul(10i128.pow(u32::from(t.scale()))).ok_or(QueryError::Overflow)?;
+            let d=Decimal::from_scaled(t,coeff).map_err(|_|QueryError::Overflow)?;
+            if t.physical_lanes()==1{vec![Some(i64::try_from(d.coefficient()).map_err(|_|QueryError::Overflow)?)]}
+            else{
+                let (h,l)=wide::split(LogicalType::HugeInt,wide::Integer::Signed(d.coefficient()))
+                    .ok_or(QueryError::Overflow)?;
+                vec![Some(h),Some(l)]
+            }
+        }
+        LogicalType::Float=>{
+            let f=match v{wide::Integer::Signed(x)=>x as f32,wide::Integer::Unsigned(x)=>x as f32};
+            if !f.is_finite(){return Err(QueryError::Overflow);}
+            vec![Some(numeric::float_key(f))]
+        }
+        LogicalType::Double=>{
+            let f=match v{wide::Integer::Signed(x)=>x as f64,wide::Integer::Unsigned(x)=>x as f64};
+            vec![Some(numeric::double_key(f))]
+        }
+        _=>return Err(QueryError::InvalidBindings),
+    })
+}
 impl Bound{
     fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize)->Result<Vec<Column>,QueryError>{
         let width=wide::width(&[self.ty]);
@@ -177,6 +207,33 @@ impl Bound{
                 let mut lanes=b.eval(block,selected,n,work)?;
                 let c=lanes.pop().ok_or(QueryError::InvalidBindings)?;
                 vec![crate::representation::choose((0..n).map(|i|c.get(i).map(|k|numeric::logical_key(b.ty,k))).collect())]
+            }
+            Kind::IntegerCast(b,try_cast)=>{
+                let input=b.eval(block,selected,n,work)?;
+                let width=wide::width(&[self.ty]);
+                let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let high=input.first().ok_or(QueryError::InvalidBindings)?.get(i);
+                    let value=if matches!(b.ty,LogicalType::HugeInt|LogicalType::UHugeInt){
+                        let low=input.get(1).ok_or(QueryError::InvalidBindings)?.get(i);
+                        match (high,low){
+                            (None,None)=>None,
+                            (Some(h),Some(l))=>Some(wide::combine(b.ty,h,l).ok_or(QueryError::InvalidBindings)?),
+                            _=>return Err(QueryError::InvalidBindings),
+                        }
+                    }else{high.map(|v|wide::Integer::Signed(b.ty.decode(v)))};
+                    let encoded=value.map(|v|integer_numeric_cast(v,self.ty)).transpose();
+                    match encoded{
+                        Ok(Some(lanes))=>{
+                            if lanes.len()!=width{return Err(QueryError::InvalidBindings);}
+                            for (col,lane) in out.iter_mut().zip(lanes){col.push(lane);}
+                        }
+                        Ok(None)=>for col in &mut out{col.push(None);},
+                        Err(_) if *try_cast=>for col in &mut out{col.push(None);},
+                        Err(e)=>return Err(e),
+                    }
+                }
+                out.into_iter().map(crate::representation::choose).collect()
             }
             Kind::DecimalCast(b,try_cast)=>{
                 let c=decimal_column(b.ty,b.eval(block,selected,n,work)?)?;
@@ -573,5 +630,38 @@ mod tests{
         let c=a.arithmetic(&b,Arithmetic::Multiply).unwrap();
         assert_eq!(c.get(127),Some(2.5));
         assert_eq!(c.coordinates().encoding(),crate::predicate::Encoding::Constant);
+    }
+}
+
+#[cfg(test)]
+mod integer_numeric_cast_tests{
+    use super::*;
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    fn dec(w:u8,s:u8,text:&str)->Value{
+        Value::Decimal(Decimal::parse_exact(DecimalType::new(w,s).unwrap(),text).unwrap())
+    }
+    #[test]
+    fn integer_casts_use_logical_values_and_target_precision(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, a BIGINT, b UBIGINT, c HUGEINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,16777217,18446744073709551615,-100000000000000000000),(2,NULL,NULL,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT CAST(a AS FLOAT),CAST(a AS DOUBLE),CAST(b AS DECIMAL(20,0)),CAST(c AS DECIMAL(30,2)) FROM t ORDER BY id").unwrap()),
+            vec![vec![Value::float(16777216.0),Value::float(16777217.0),dec(20,0,"18446744073709551615"),dec(30,2,"-100000000000000000000.00")],
+                vec![Value::Null,Value::Null,Value::Null,Value::Null]]);
+        db.execute("CREATE TABLE out AS SELECT CAST(a AS DOUBLE) AS x FROM t").unwrap();
+        assert_eq!(db.column_types("out").unwrap().as_ref(), &[LogicalType::Double]);
+    }
+    #[test]
+    fn integer_to_decimal_overflow_is_row_local_only_for_try_cast(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, n UHUGEINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,12),(2,340282366920938463463374607431768211455),(3,NULL)").unwrap();
+        assert!(db.execute("SELECT CAST(n AS DECIMAL(5,2)) FROM t").is_err());
+        assert_eq!(rows(db.execute("SELECT TRY_CAST(n AS DECIMAL(5,2)) FROM t ORDER BY id").unwrap()),
+            vec![vec![dec(5,2,"12.00")],vec![Value::Null],vec![Value::Null]]);
+        assert_eq!(rows(db.execute("SELECT CAST(n AS DECIMAL(5,2)) FROM t WHERE id=1").unwrap()),vec![vec![dec(5,2,"12.00")]]);
+        assert_eq!(rows(db.execute("SELECT CAST(n AS DOUBLE) FROM t WHERE id=2").unwrap()),vec![vec![Value::float(u128::MAX as f64)]]);
     }
 }
