@@ -85,6 +85,7 @@ pub struct WeightedGraph{
     quotient:Option<ProfileQuotient>,
     linear_basis:Option<linear_basis::LinearBasis>,
     resolvent_cache:resolvent::FactorCache,
+    krylov_cache:krylov::CertificateCache,
 }
 #[derive(Clone,Debug)]
 struct ProfileQuotient{
@@ -134,7 +135,7 @@ impl WeightedGraph{
     // Private constructor for already validated and normalized rows.
     fn from_normalized_csr(nodes:Vec<i64>,offsets:Vec<usize>,targets:Vec<usize>,probabilities:Vec<f64>,resolvent_cache:resolvent::FactorCache)->Self{
         let logical_edges=targets.len();
-        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None,linear_basis:None,resolvent_cache};
+        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None,linear_basis:None,resolvent_cache,krylov_cache:krylov::CertificateCache::default()};
         graph.compress_profiles();
         graph.build_profile_quotient();
         graph.linear_basis=linear_basis::LinearBasis::discover(&graph);
@@ -147,6 +148,7 @@ impl WeightedGraph{
     pub fn updated_snapshot(&self,nodes:&[i64],edges:&[Edge])->Result<Self,GraphError>{
         let mut next=Self::new(nodes,edges)?;
         next.resolvent_cache=self.resolvent_cache.clone();
+        next.krylov_cache=self.krylov_cache.clone();
         Ok(next)
     }
     pub fn node_count(&self)->usize{self.nodes.len()}
@@ -262,6 +264,7 @@ impl WeightedGraph{
     /// Rank of a certified exact dyadic row factorization, if admitted.
     /// Number of reusable reduced system factorizations in this snapshot.
     pub fn cached_resolvent_count(&self)->usize{self.resolvent_cache.len()}
+    pub fn cached_krylov_count(&self)->usize{self.krylov_cache.len()}
     pub fn linear_basis_rank(&self)->Option<usize>{self.linear_basis.as_ref().map(linear_basis::LinearBasis::rank)}
     pub fn has_profile_quotient(&self)->bool{self.profile_of.is_some()&&self.quotient.is_some()}
     pub fn quotient_edge_count(&self)->Option<usize>{self.quotient.as_ref().filter(|_|self.profile_of.is_some()).map(|q|q.targets.len())}

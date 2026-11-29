@@ -77,6 +77,7 @@ pub struct DynamicGraph{
     profiles:QuotientIndex,
     basis:Option<Certificate>,
     cache:FactorCache,
+    krylov_cache:super::krylov::CertificateCache,
 }
 fn valid_weight(w:f64)->Result<(),GraphError>{
     if !w.is_finite()||w<0.0{return Err(GraphError::InvalidWeight);}
@@ -125,7 +126,7 @@ impl DynamicGraph{
         };
         profiles.update(rows.iter().map(|(id,row)|(id,Some(row.normalized.as_slice()))),&mut work,&initial_charge)?;
         let basis=if rows.len()<=4096{Certificate::build(rows.iter().map(|(id,_)|id).collect(),&profiles)}else{None};
-        Ok(Self{rows,incoming:Index::from_sorted(&incoming),raw_edges,logical_edges,profiles,basis,cache:FactorCache::default()})
+        Ok(Self{rows,incoming:Index::from_sorted(&incoming),raw_edges,logical_edges,profiles,basis,cache:FactorCache::default(),krylov_cache:super::krylov::CertificateCache::default()})
     }
     pub fn node_count(&self)->usize{self.rows.len()}
     pub fn raw_edge_count(&self)->usize{self.raw_edges}
@@ -333,7 +334,7 @@ impl DynamicGraph{
             None
         };
         let mut graph=WeightedGraph{nodes,offsets,targets,probabilities,profile_of,logical_edges:logical,
-            quotient,linear_basis:None,resolvent_cache:self.cache.clone()};
+            quotient,linear_basis:None,resolvent_cache:self.cache.clone(),krylov_cache:self.krylov_cache.clone()};
         graph.linear_basis=self.basis.as_ref().and_then(|b|b.plan(&graph,&self.profiles))
             .or_else(||super::linear_basis::LinearBasis::discover(&graph));
         graph
