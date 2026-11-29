@@ -23,6 +23,7 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        if t==LogicalType::Uuid{return match v{None=>Ok(vec![None,None]),Some(crate::sql::Input::Text(s))=>crate::uuid::encode(&s),_=>Err("UUID requires a hexadecimal literal".into())};}
         if t==LogicalType::Interval{return match v{
             None=>Ok(vec![None,None]),
             Some(crate::sql::Input::Text(s))=>{let (h,l)=crate::temporal::Interval::parse(&s)?.lanes();Ok(vec![Some(h),Some(l)])},

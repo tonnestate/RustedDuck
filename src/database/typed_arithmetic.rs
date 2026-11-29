@@ -15,11 +15,11 @@ const MAX_GROUP_CELLS:usize=8_388_608;
 
 fn numeric_type(t:LogicalType)->bool{t.is_float()||t.is_decimal()}
 fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)}
-pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal())}
+pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||t==LogicalType::Uuid)}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)||requires_typed(e),
+        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid)||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
@@ -140,6 +140,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             Bound{ty,kind:Kind::TemporalPart(part,Box::new(b),*truncate)}
         }
         Scalar::Cast(input,target,try_cast)=>{
+            if *target==LogicalType::Uuid{
+                if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::Constant(vec![None,None])});}
+                if let Scalar::TextLiteral(text)=input.as_ref(){
+                    let v=match crate::uuid::encode(text){Ok(v)=>v,Err(_) if *try_cast=>vec![None,None],Err(e)=>return Err(error(e))};
+                    return Ok(Bound{ty:*target,kind:Kind::Constant(v)});
+                }
+                let b=bind(input,types,resolve)?;
+                if b.ty==*target{return Ok(b);}
+                if b.ty==LogicalType::Varchar{return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});}
+                return Err(error("UUID cast requires UUID or VARCHAR"));
+            }
             if target.is_temporal(){
                 if let Scalar::TextLiteral(text)=input.as_ref(){
                     let result=if *target==LogicalType::Interval{
@@ -160,7 +171,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             if *target==LogicalType::Varchar{
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
-                if numeric_type(b.ty)||integer_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz){
+                if numeric_type(b.ty)||integer_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid){
                     return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});
                 }
                 return Err(error("unsupported VARCHAR CAST source"));
@@ -463,6 +474,7 @@ fn text_integer(text:&str)->Option<wide::Integer>{
 }
 fn parse_text_numeric(text:&str,target:LogicalType)->Result<Vec<Option<i64>>,QueryError>{
     match target{
+        LogicalType::Uuid=>crate::uuid::encode(text).map_err(|_|QueryError::Overflow),
         LogicalType::Interval=>crate::temporal::Interval::parse(text).map(|v|{let(h,l)=v.lanes();vec![Some(h),Some(l)]}).map_err(|_|QueryError::Overflow),
         t if t.is_temporal()=>crate::temporal::parse_coordinate(t,text).map(|d|vec![Some(d)]).map_err(|_|QueryError::Overflow),
         LogicalType::Decimal(t)=>numeric::encode_decimal(t,text.trim()).map_err(|_|QueryError::Overflow),
@@ -486,6 +498,7 @@ fn numeric_text_at(source:LogicalType,lanes:&[Column],i:usize)->Result<Option<St
         LogicalType::Timestamp=>crate::temporal::format_timestamp(h),
         LogicalType::TimestampTz=>crate::temporal::format_timestamp_tz(h),
         LogicalType::TimeTz=>crate::temporal::format_time_tz(h),
+        LogicalType::Uuid=>crate::uuid::format(crate::uuid::decode(h,lanes.get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?)),
         t if t.timestamp_units().is_some()=>crate::temporal::format_precise_timestamp(t,h),
         LogicalType::Interval=>crate::temporal::Interval::from_lanes(h,lanes.get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?).format(),
         LogicalType::HugeInt|LogicalType::UHugeInt=>{
@@ -869,14 +882,14 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
         Agg::Avg=>match ty{
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz=>return Err(error("AVG requires supported numeric input")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid=>return Err(error("AVG requires supported numeric input")),
             _=>LogicalType::Double,
         },
         Agg::Min|Agg::Max=>ty,
         Agg::Sum=>match ty{
             LogicalType::Decimal(t)=>LogicalType::Decimal(decimal_type(38,t.scale())?),
             t if t.is_float()=>LogicalType::Double,
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz=>return Err(error("SUM not supported for this type")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid=>return Err(error("SUM not supported for this type")),
             _=>LogicalType::HugeInt,
         },
     })

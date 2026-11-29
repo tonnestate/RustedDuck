@@ -19,14 +19,14 @@ fn unbias(v:i64)->u64{(v as u64)^(1u64<<63)}
 pub fn split(ty:LogicalType,value:Integer)->Option<(i64,i64)>{
     let bits=match ty{
         LogicalType::HugeInt=>value.as_i128()? as u128,
-        LogicalType::UHugeInt=>value.as_u128()?,
+        LogicalType::UHugeInt|LogicalType::Uuid=>value.as_u128()?,
         _=>return None,
     };
     let high=(bits>>64) as u64;
     Some((if ty==LogicalType::HugeInt{high as i64}else{bias(high)},bias(bits as u64)))
 }
 pub fn combine(ty:LogicalType,high:i64,low:i64)->Option<Integer>{
-    let high=match ty{LogicalType::HugeInt=>high as u64,LogicalType::UHugeInt=>unbias(high),_=>return None};
+    let high=match ty{LogicalType::HugeInt=>high as u64,LogicalType::UHugeInt|LogicalType::Uuid=>unbias(high),_=>return None};
     let bits=((high as u128)<<64)|unbias(low) as u128;
     Some(if ty==LogicalType::HugeInt{Integer::Signed(bits as i128)}else{Integer::Unsigned(bits)})
 }
@@ -101,7 +101,7 @@ pub(crate) fn validate_pairs(types:&[LogicalType],columns:&[Column])->bool{
     true
 }
 pub(crate) fn encode_value(t:LogicalType,v:Option<Integer>)->Option<Vec<Option<i64>>>{
-    if t.is_decimal(){return None;}
+    if t.is_decimal()||t==LogicalType::Uuid{return None;}
     if t.is_float(){return match v{None=>Some(vec![None]),Some(v)=>crate::numeric::literal_key(t,&v.to_string()).ok().map(|n|vec![Some(n)])};}
     if t.is_wide(){
         return match v{None=>Some(vec![None,None]),Some(v)=>split(t,v).map(|(h,l)|vec![Some(h),Some(l)])};
