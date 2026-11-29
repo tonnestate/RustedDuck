@@ -68,7 +68,7 @@ impl PatternSpec{
 pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSpec),Pattern(PatternSpec), Aggregate(Agg,Option<Name>),
     Expression(Scalar),AggregateExpression(Agg,Scalar) }
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(crate) enum Agg {Count,Sum,Min,Max}
+pub(crate) enum Agg {Count,Sum,Min,Max,Avg}
 #[derive(Clone)]
 pub(crate) enum Condition {
     Compare(Name,Compare,Option<Integer>), RealCompare(Name,Compare,String), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
@@ -541,7 +541,7 @@ impl Parser {
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
-                "min"=>Agg::Min,"max"=>Agg::Max,_=>return Err("unsupported aggregate or function".into())};
+                "min"=>Agg::Min,"max"=>Agg::Max,"avg"=>Agg::Avg,_=>return Err("unsupported aggregate or function".into())};
             if self.eat("distinct"){
                 let name=self.name()?;self.expect(Token::R)?;
                 return Ok(Item::Aggregate(agg,Some(name)));
