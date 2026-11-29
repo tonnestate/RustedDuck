@@ -34,7 +34,7 @@ impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
-pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Float(i64),Decimal(crate::numeric::Decimal),Date(i32),Time(i64),Timestamp(i64),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
+pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Float(i64),Decimal(crate::numeric::Decimal),Date(i32),Time(i64),Timestamp(i64),Interval(crate::temporal::Interval),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
 impl Value{
     /// Canonical floating equality/order key, never an integer value.
     pub fn float(v:f64)->Self{Self::Float(crate::numeric::double_key(v))}
@@ -76,6 +76,10 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
                 (Value::Decimal(a),Value::Decimal(b))=>crate::numeric::compare_decimal(*a,*b),
                 (Value::Date(a),Value::Date(b))=>a.cmp(b),
                 (Value::Time(a),Value::Time(b))|(Value::Timestamp(a),Value::Timestamp(b))=>a.cmp(b),
+                (Value::Interval(a),Value::Interval(b))=>{
+                    let key=|v:&crate::temporal::Interval| (i128::from(v.months)*30+i128::from(v.days))*i128::from(crate::temporal::MICROS_PER_DAY)+i128::from(v.micros);
+                    key(a).cmp(&key(b))
+                },
                 (Value::Text(a),Value::Text(b))=>a.cmp(b),
                 (Value::TextList(a),Value::TextList(b))=>{
                     let mut cmp=Ordering::Equal;
@@ -548,6 +552,7 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::Date(d)=>Some(Input::Text(crate::temporal::format_date(d))),
         Value::Time(t)=>Some(Input::Text(crate::temporal::format_time(t))),
         Value::Timestamp(t)=>Some(Input::Text(crate::temporal::format_timestamp(t))),
+        Value::Interval(v)=>Some(Input::Text(v.format())),
         Value::Text(s)=>Some(Input::Text(s.to_string())),
         Value::TextList(_)=>return Err(error("INSERT SELECT list values are not supported")),
     }))
@@ -867,6 +872,7 @@ impl Database{
             }
             AlterAction::AddKey(spec)=>{
                 let key=bind_key(spec,&entry.names)?;
+                if key.columns.iter().any(|&i|entry.types[i]==LogicalType::Interval){return Err(error("INTERVAL key normalization not yet supported"));}
                 if key.primary{for &i in &key.columns{not_null[i]=true;}}
                 keys.push(key);
                 validate_key_schema(&keys,entry.types.len(),&not_null)?;
@@ -1023,6 +1029,7 @@ impl Database{
                 let table=Table::new(width,Vec::new())?;
                 compile_checks(&checks,&names,&types,&dictionary,None)?;
                 let keys=specs.into_iter().map(|s|bind_key(s,&names)).collect::<Result<Vec<_>,_>>()?;
+                if keys.iter().any(|k|k.columns.iter().any(|&i|types[i]==LogicalType::Interval)){return Err(error("INTERVAL key normalization not yet supported"));}
                 for key in &keys{if key.primary{for &i in &key.columns{not_null[i]=true;}}}
                 validate_key_schema(&keys,types.len(),&not_null)?;
                 let entry=Entry{names,types,table,rows:0,dictionary,defaults,not_null,checks,keys,foreign};
@@ -1154,6 +1161,10 @@ impl Database{
         if avg&&s.distinct_args.iter().any(|&v|v){
             return Err(error("AVG with DISTINCT aggregates not yet supported"));
         }
+        let intervals=domains.iter().any(|d|d.contains(&LogicalType::Interval));
+        if intervals&&(distinct.is_some()||!s.groups.is_empty()||s.distinct_args.iter().any(|&v|v)){
+            return Err(error("INTERVAL grouping and DISTINCT normalization not yet supported"));
+        }
         let calendar=domains.iter().any(|d|d.iter().any(|t|t.is_temporal()));
         if calendar&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
             return Err(error("temporal joins and DISTINCT aggregates not yet supported"));
@@ -1180,6 +1191,7 @@ impl Database{
                     let ty=domains[r.relation][r.column];
                     (r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?)}
                 Condition::TextCompare(n,op,value)=>{let r=bind(n)?;
+                    if domains[r.relation][r.column]==LogicalType::Interval{return Err(error("INTERVAL comparison normalization not yet supported"));}
                     if domains[r.relation][r.column].is_temporal(){
                         return Ok((r.relation,crate::temporal::temporal_predicate(domains[r.relation][r.column],wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?));
                     }
@@ -1201,10 +1213,10 @@ impl Database{
                             return Ok((r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,&v.to_string()).map_err(DatabaseError::Sql)?));
                         }
                     }
-                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
+                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,*op,*value))}
                 Condition::Truth(n)=>{let r=bind(n)?;
-                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
+                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0))))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
                     (r.relation,wide::is_null(&domains[r.relation],r.column))}
@@ -1316,7 +1328,7 @@ impl Database{
         if typed_arithmetic::query_typed(&s,&types){
             return self.select_typed_arithmetic(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
-        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp))||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
+        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval))||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
@@ -1566,5 +1578,23 @@ mod time_timestamp_sql_tests{
         db.execute("CREATE TABLE d AS SELECT CAST(s AS TIME) AS v FROM t WHERE id=1").unwrap();
         assert_eq!(rows(db.execute("SELECT CAST(v AS VARCHAR) FROM d").unwrap()),vec![vec![Value::Text("12:00:00.001".into())]]);
         assert_eq!(rows(db.execute("SELECT v FROM d UNION SELECT v FROM d").unwrap()),vec![vec![Value::Time(43_200_001_000)]]);
+    }
+}
+
+#[cfg(test)]
+mod interval_sql_tests{
+    use super::*;
+    #[test]
+    fn interval_storage_arithmetic_cast_and_null(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, a INTERVAL, b INTERVAL)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'1 month -2 days 3 microseconds','2 months 3 days 4 microseconds'),(2,NULL,'1 day')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a+b,a-b,CAST(a AS VARCHAR) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        use crate::temporal::Interval;
+        assert_eq!(rows,vec![vec![Value::Interval(Interval{months:3,days:1,micros:7}),Value::Interval(Interval{months:-1,days:-5,micros:-1}),Value::Text("1 months -2 days 3 microseconds".into())],vec![Value::Null;3]]);
+        db.execute("CREATE TABLE out AS SELECT a+b AS v FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Interval][..]));
+        assert!(db.execute("SELECT DISTINCT a FROM t").is_err());
+        assert!(db.execute("CREATE TABLE bad(v INTERVAL PRIMARY KEY)").is_err());
     }
 }

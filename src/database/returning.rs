@@ -67,6 +67,7 @@ impl Output{
                 Some(h) if f.ty==LogicalType::Date=>Value::Date(i32::try_from(h).map_err(|_|QueryError::InvalidBindings)?),
                 Some(h) if f.ty==LogicalType::Time=>Value::Time(h),
                 Some(h) if f.ty==LogicalType::Timestamp=>Value::Timestamp(h),
+                Some(h) if f.ty==LogicalType::Interval=>Value::Interval(crate::temporal::Interval::from_lanes(h,get(f.lane+1).ok_or(QueryError::InvalidBindings)?)),
                 Some(h) if f.ty.is_float()=>Value::Float(crate::numeric::logical_key(f.ty,h)),
                 Some(h) if f.ty.is_decimal()=>{
                     let LogicalType::Decimal(d)=f.ty else{unreachable!()};

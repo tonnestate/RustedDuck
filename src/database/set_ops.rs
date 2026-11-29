@@ -44,6 +44,7 @@ fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseErro
         let positions:Vec<_>=(0..types.len()).map(Some).collect();
         (left.names.clone(),types,positions.clone(),positions)
     };
+    if types.contains(&LogicalType::Interval){return Err(error("INTERVAL set normalization not yet supported"));}
     if wide::width(&types)>256{return Err(error("set operation physical width limit"));}
     Ok(Alignment{output:Schema{names,types},left:l,right:r})
 }
@@ -89,6 +90,7 @@ pub(super) fn common_schema(left:&[LogicalType],right:&[LogicalType])->Result<Ve
 }
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
+    if a==Interval||b==Interval{return None;}
     if a==b{return Some(a);}
     if a.is_temporal()||b.is_temporal(){return None;}
     if a.is_decimal()||b.is_decimal(){

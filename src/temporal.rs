@@ -238,3 +238,73 @@ mod temporal_arithmetic_tests{
         assert_eq!(affine_binary_certificate(Arithmetic::Subtract,Date,Date,(0,99),(1,100),(0,1),(1,1)),Some((-1,0)));
     }
 }
+
+// Three independent components, stored losslessly in two signed lanes.
+// No conversion of calendar months to fixed days in arithmetic.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub struct Interval{pub months:i32,pub days:i32,pub micros:i64}
+impl Interval{
+    pub fn lanes(self)->(i64,i64){
+        ((i64::from(self.months)<<32)|i64::from(self.days as u32),self.micros)
+    }
+    pub fn from_lanes(h:i64,l:i64)->Self{
+        Self{months:(h>>32) as i32,days:h as i32,micros:l}
+    }
+    pub fn parse(text:&str)->Result<Self,String>{
+        let mut fields=text.split_whitespace();
+        let mut m=0i128;let mut d=0i128;let mut u=0i128;
+        let mut seen=false;
+        while let Some(value)=fields.next(){
+            seen=true;
+            if value.contains(':'){
+                let (negative,time)=if let Some(v)=value.strip_prefix('-'){(true,v)}
+                    else{(false,value.strip_prefix('+').unwrap_or(value))};
+                let n=i128::from(parse_time(time)?);
+                u=u.checked_add(if negative{-n}else{n}).ok_or("INTERVAL overflow")?;
+                continue;
+            }
+            let n=value.parse::<i128>().map_err(|_|"INTERVAL requires integer unit quantities")?;
+            let unit=fields.next().ok_or("INTERVAL unit missing")?.to_ascii_lowercase();
+            let (dst,factor)=match unit.as_str(){
+                "year"|"years"=>(&mut m,12),
+                "month"|"months"=>(&mut m,1),
+                "week"|"weeks"=>(&mut d,7),
+                "day"|"days"=>(&mut d,1),
+                "hour"|"hours"=>(&mut u,3_600_000_000),
+                "minute"|"minutes"=>(&mut u,60_000_000),
+                "second"|"seconds"=>(&mut u,1_000_000),
+                "millisecond"|"milliseconds"=>(&mut u,1000),
+                "microsecond"|"microseconds"=>(&mut u,1),
+                _=>return Err("unsupported INTERVAL unit".into()),
+            };
+            *dst=dst.checked_add(n.checked_mul(factor).ok_or("INTERVAL overflow")?).ok_or("INTERVAL overflow")?;
+        }
+        if !seen{return Err("empty INTERVAL".into());}
+        Ok(Self{months:i32::try_from(m).map_err(|_|"INTERVAL months overflow")?,
+            days:i32::try_from(d).map_err(|_|"INTERVAL days overflow")?,
+            micros:i64::try_from(u).map_err(|_|"INTERVAL microseconds overflow")?})
+    }
+    pub fn format(self)->String{
+        format!("{} months {} days {} microseconds",self.months,self.days,self.micros)
+    }
+    pub fn arithmetic(self,rhs:Self,subtract:bool)->Option<Self>{
+        Some(if subtract{Self{months:self.months.checked_sub(rhs.months)?,days:self.days.checked_sub(rhs.days)?,micros:self.micros.checked_sub(rhs.micros)?}}
+            else{Self{months:self.months.checked_add(rhs.months)?,days:self.days.checked_add(rhs.days)?,micros:self.micros.checked_add(rhs.micros)?}})
+    }
+}
+#[cfg(test)]
+mod interval_tests{
+    use super::*;
+    #[test]
+    fn exact_components_and_lane_roundtrip(){
+        let a=Interval::parse("1 year -2 months 3 weeks -4 days 05:06:07.000008").unwrap();
+        assert_eq!(a,Interval{months:10,days:17,micros:18_367_000_008});
+        for a in [a,Interval{months:i32::MIN,days:i32::MAX,micros:i64::MIN},Interval{months:i32::MAX,days:i32::MIN,micros:i64::MAX}]{
+            let (h,l)=a.lanes();assert_eq!(Interval::from_lanes(h,l),a);
+            assert_eq!(Interval::parse(&a.format()).unwrap(),a);
+        }
+        assert!(Interval::parse("2147483648 months").is_err());
+        assert!(Interval::parse("9223372036854775808 microseconds").is_err());
+        assert!(Interval::parse("1 nonsense").is_err());
+    }
+}

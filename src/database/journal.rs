@@ -600,6 +600,19 @@ mod tests {
         assert_eq!(rows,vec![row("12.35"),row("12.35"),row("-10.00")]);
     }
     #[test]
+    fn interval_catalog_and_recovery(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t(v INTERVAL DEFAULT '1 month -2 days 3 microseconds')").unwrap();
+        db.execute("INSERT INTO t VALUES (DEFAULT),(NULL)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE out AS SELECT v FROM t").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT v FROM out ORDER BY v").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Interval(crate::temporal::Interval{months:1,days:-2,micros:3})],vec![Value::Null]]);
+    }
+    #[test]
     fn time_timestamp_checkpoint_and_wal_roundtrip(){
         let temp=Temp::new();let path=temp.path();
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

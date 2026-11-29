@@ -44,6 +44,7 @@ fn main()->io::Result<()>{
                         Value::Date(d)=>rustedduck::temporal::format_date(d),
                         Value::Time(t)=>rustedduck::temporal::format_time(t),
                         Value::Timestamp(t)=>rustedduck::temporal::format_timestamp(t),
+                        Value::Interval(v)=>v.format(),
                         Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|format!("{:?}",s))).collect::<Vec<_>>().join(", ")),
                     }).collect();
                     writeln!(stdout,"{}",cells.join("\t"))?;
