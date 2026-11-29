@@ -70,13 +70,17 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
         "length"|"len"|"array_length"|"list_length"=>Self::Length,
         "list_extract"|"array_extract"|"list_element"|"array_element"=>Self::Extract,
         "list_contains"|"list_has"|"array_contains"|"array_has"=>Self::Contains,
+        "list_position"|"list_indexof"|"array_position"|"array_indexof"=>Self::Position,
+        "list_has_any"|"array_has_any"=>Self::HasAny,
+        "list_has_all"|"array_has_all"=>Self::HasAll,
+        "list_intersect"|"array_intersect"=>Self::Intersect,
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
@@ -87,6 +91,7 @@ impl Function{
     })}
     pub(crate) fn name(self)->&'static str{match self{
         Self::Length=>"length",Self::Extract=>"list_extract",Self::Contains=>"list_contains",
+        Self::Position=>"list_position",Self::HasAny=>"list_has_any",Self::HasAll=>"list_has_all",Self::Intersect=>"list_intersect",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
@@ -96,12 +101,12 @@ impl Function{
         Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
-        if matches!(self,Self::Concat|Self::StrictConcat)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
+        if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
         else{LogicalType::BigInt}
     }
     pub(crate) fn result_type(self)->LogicalType{match self{
-        Self::Length|Self::Extract|Self::Min|Self::Max=>LogicalType::BigInt,
-        Self::Sum=>LogicalType::HugeInt,Self::Avg=>LogicalType::Double,Self::Contains=>LogicalType::Boolean,_=>LogicalType::BigIntList,
+        Self::Length|Self::Extract|Self::Min|Self::Max|Self::Position=>LogicalType::BigInt,
+        Self::Sum=>LogicalType::HugeInt,Self::Avg=>LogicalType::Double,Self::Contains|Self::HasAny|Self::HasAll=>LogicalType::Boolean,_=>LogicalType::BigIntList,
     }}
     pub(crate) fn apply(self,lists:&[Option<&[u8]>],args:&[Option<i64>])->Result<Output,String>{
         if self==Self::Concat||self==Self::StrictConcat{
@@ -976,5 +981,122 @@ mod sequence_singleton_tests{
         }
         assert!(sequence_singleton(LogicalType::BoolList,Some(2),None,None).is_err());
         assert!(sequence_singleton(LogicalType::DecimalList(d),None,Some(1),None).is_err());
+    }
+}
+
+// Non-NULL keys borrow the existing canonical element bytes. Packed
+// BOOLEAN values instead use one of two static single-symbol keys.
+// No SQL scalar reconstruction or lossy numerical casts are needed.
+fn sequence_keys<'a>(t:LogicalType,b:&'a[u8])->Result<Vec<Option<&'a[u8]>>,String>{
+    let t=list_domain(t).ok_or("invalid sequence type")?;
+    if b.len()>crate::text::MAX_BYTES{return Err("LIST byte limit".into());}
+    if let Some(stride)=fixed_stride(t){
+        if b.len()%stride!=0||b.len()/stride>MAX_ELEMENTS{return Err("invalid LIST length".into());}
+        let mut out=Vec::with_capacity(b.len()/stride);
+        for p in b.chunks_exact(stride){
+            let good=if let Some(d)=t.decimal_element(){decimal_decode_element(d,p).is_some()}
+                else if let Some(e)=t.float_element(){float_decode_element(e,p).is_some()}
+                else{p[0]==0||(p[0]==1&&p[1..].iter().all(|&x|x==0))};
+            if !good{return Err("invalid LIST element".into());}
+            out.push(if p[0]==0{Some(p)}else{None});
+        }
+        return Ok(out);
+    }
+    if t.is_bool_sequence(){
+        let v=bool_decode(b).ok_or("invalid BOOLEAN LIST")?;
+        return Ok(v.into_iter().map(|v|v.map(|v|if v{&b"\x02"[..]}else{&b"\x01"[..]})).collect());
+    }
+    if t.is_text_sequence(){
+        let mut out=Vec::new();let mut i=0;
+        while i<b.len(){
+            if out.len()>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+            let start=i;
+            match b[i]{
+                1=>{i+=1;out.push(None);}
+                0=>{
+                    i+=1;
+                    loop{
+                        let c=*b.get(i).ok_or("truncated VARCHAR element")?;i+=1;
+                        if c==0{
+                            let e=*b.get(i).ok_or("truncated VARCHAR escape")?;i+=1;
+                            match e{0=>break,1=>{},_=>return Err("invalid VARCHAR escape".into())}
+                        }
+                    }
+                    // Escaping adds only ASCII after NUL; UTF-8 validity
+                    // is equivalent before and after that transformation.
+                    std::str::from_utf8(&b[start+1..i-2]).map_err(|_|"invalid UTF-8 LIST element")?;
+                    out.push(Some(&b[start..i]));
+                }
+                _=>return Err("invalid VARCHAR marker".into()),
+            }
+        }
+        return Ok(out);
+    }
+    Err("invalid sequence type".into())
+}
+pub(crate) fn sequence_search(f:Function,t:LogicalType,list:&[u8],singleton:&[u8])->Result<Output,String>{
+    let values=sequence_keys(t,list)?;
+    let needle=sequence_keys(t,singleton)?;
+    if needle.len()!=1{return Err("expected singleton LIST".into());}
+    match f{
+        Function::Position=>Ok(Output::Scalar(values.iter().position(|v|*v==needle[0]).map(|i|(i+1)as i64))),
+        Function::Contains=>Ok(Output::Scalar(needle[0].map(|n|i64::from(values.iter().flatten().any(|v|*v==n))))),
+        _=>Err("invalid LIST search".into()),
+    }
+}
+pub(crate) fn sequence_set(f:Function,t:LogicalType,a:&[u8],b:&[u8])->Result<Output,String>{
+    use std::collections::HashSet;
+    let left=sequence_keys(t,a)?;
+    let right=sequence_keys(t,b)?;
+    match f{
+        Function::HasAny=>{
+            let set:HashSet<&[u8]>=left.into_iter().flatten().collect();
+            Ok(Output::Scalar(Some(i64::from(right.into_iter().flatten().any(|v|set.contains(v))))))
+        }
+        Function::HasAll=>{
+            let set:HashSet<&[u8]>=left.into_iter().flatten().collect();
+            Ok(Output::Scalar(Some(i64::from(right.into_iter().flatten().all(|v|set.contains(v))))))
+        }
+        Function::Intersect=>{
+            let mut set:HashSet<&[u8]>=right.into_iter().flatten().collect();
+            // Removing the matching key guarantees uniqueness. The order
+            // of first appearance in the left input is deterministic.
+            let common=left.into_iter().flatten().filter(|v|set.remove(*v));
+            if t.is_bool_sequence(){
+                let v=common.map(|v|Some(v[0]==2)).collect::<Vec<_>>();
+                Ok(Output::List(Some(bool_encode(&v))))
+            }else{
+                let mut out=Vec::new();
+                for v in common{out.extend_from_slice(v);}
+                Ok(Output::List(Some(out)))
+            }
+        }
+        _=>Err("invalid LIST set operation".into()),
+    }
+}
+#[cfg(test)]
+mod sequence_set_tests{
+    use super::*;
+    #[test]
+    fn exact_sets_and_first_position(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,a,b,expected) in [
+            (LogicalType::BigIntList,encode(&[Some(2),None,Some(1),Some(2)]),encode(&[Some(1),Some(2),None]),encode(&[Some(2),Some(1)])),
+            (LogicalType::BoolList,bool_encode(&[Some(true),None,Some(false),Some(true)]),bool_encode(&[Some(false),Some(true),None]),bool_encode(&[Some(true),Some(false)])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['ü',NULL,'a\0','ü']").unwrap(),text_encode_for(LogicalType::TextList,"['a\0','ü',NULL]").unwrap(),text_encode_for(LogicalType::TextList,"['ü','a\0']").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[NaN,NULL,-0,NaN]").unwrap(),float_encode_for(LogicalType::FloatList,"[0,NaN,NULL]").unwrap(),float_encode_for(LogicalType::FloatList,"[NaN,0]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[NaN,NULL,-0,NaN]").unwrap(),float_encode_for(LogicalType::DoubleList,"[0,NaN,NULL]").unwrap(),float_encode_for(LogicalType::DoubleList,"[NaN,0]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,NULL,1.01,999999999999999999999999999999999999.99]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[1.01,999999999999999999999999999999999999.99,NULL]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,1.01]").unwrap()),
+        ]{
+            assert!(matches!(sequence_set(Function::HasAny,t,&a,&b),Ok(Output::Scalar(Some(1)))));
+            assert!(matches!(sequence_set(Function::HasAll,t,&a,&b),Ok(Output::Scalar(Some(1)))));
+            assert!(matches!(sequence_set(Function::Intersect,t,&a,&b),Ok(Output::List(Some(v))) if v==expected));
+            let one=sequence_slice(t,Some(&a),Some(1),Some(1)).unwrap().unwrap();
+            assert!(matches!(sequence_search(Function::Position,t,&a,&one),Ok(Output::Scalar(Some(1)))));
+            let null=sequence_singleton(t,None,None,None).unwrap();
+            assert!(matches!(sequence_search(Function::Position,t,&a,&null),Ok(Output::Scalar(Some(2)))));
+            assert!(matches!(sequence_set(Function::HasAll,t,&a,&null),Ok(Output::Scalar(Some(1)))));
+            assert!(matches!(sequence_set(Function::HasAny,t,&a,&null),Ok(Output::Scalar(Some(0)))));
+        }
     }
 }

@@ -71,6 +71,8 @@ enum Kind{
     TextSequenceCall(crate::list::Function,Vec<Bound>),
     SequenceEdit(crate::list::Function,Vec<Bound>),
     SequencePush(Box<Bound>,Box<Bound>,bool),
+    SequenceSearch(crate::list::Function,Box<Bound>,Box<Bound>,LogicalType),
+    SequenceSet(crate::list::Function,Box<Bound>,Box<Bound>,LogicalType),
     BoolSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCast(Box<Bound>,bool),
@@ -124,6 +126,53 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if matches!(f,Function::HasAny|Function::HasAll|Function::Intersect){
+                let a=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
+                let b=if matches!(&args[1],Scalar::Literal(None)){None}else{Some(bind(&args[1],types,resolve)?)};
+                let domain=a.as_ref().or(b.as_ref()).map(|b|list_domain(b.ty).ok_or_else(||error("LIST set operation requires sequence operands"))).transpose()?.unwrap_or(LogicalType::BigIntList);
+                if a.iter().chain(b.iter()).any(|b|list_domain(b.ty)!=Some(domain)){return Err(error("LIST element types must match; use explicit CAST"));}
+                let a=a.unwrap_or(Bound{ty:domain,kind:Kind::Constant(vec![None])});
+                let b=b.unwrap_or(Bound{ty:domain,kind:Kind::Constant(vec![None])});
+                let ty=if *f==Function::Intersect{domain}else{LogicalType::Boolean};
+                return Ok(Bound{ty,kind:Kind::SequenceSet(*f,Box::new(a),Box::new(b),domain)});
+            }
+            if matches!(f,Function::Position|Function::Contains){
+                let list=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
+                let domain=if let Some(b)=&list{
+                    list_domain(b.ty).ok_or_else(||error("LIST search requires sequence input"))?
+                }else if matches!(&args[1],Scalar::Literal(None)){LogicalType::BigIntList}
+                else{
+                    let b=bind(&args[1],types,resolve)?;
+                    match b.ty{
+                        LogicalType::Varchar=>LogicalType::TextList,
+                        LogicalType::Boolean=>LogicalType::BoolList,
+                        LogicalType::Float=>LogicalType::FloatList,
+                        LogicalType::Double=>LogicalType::DoubleList,
+                        LogicalType::Decimal(d)=>LogicalType::DecimalList(d),
+                        t if integer_type(t)=>LogicalType::BigIntList,
+                        _=>return Err(error("unsupported LIST element domain")),
+                    }
+                };
+                let element=crate::list::sequence_element(domain).ok_or_else(||error("invalid LIST element type"))?;
+                let list=list.unwrap_or(Bound{ty:domain,kind:Kind::Constant(vec![None])});
+                let value=if matches!(&args[1],Scalar::Literal(None)){
+                    Bound{ty:element,kind:Kind::Constant(vec![None;wide::width(&[element])])}
+                }else{
+                    let b=bind(&args[1],types,resolve)?;
+                    if b.ty==element{b}
+                    else if (numeric_type(element)||integer_type(element))&&(numeric_type(b.ty)||integer_type(b.ty)){
+                        // Require an explicit cast rather than accidentally
+                        // rounding a needle into an equal stored coordinate.
+                        if integer_type(element)&&integer_type(b.ty)||element==LogicalType::Double&&b.ty==LogicalType::Float{
+                            bind(&Scalar::Cast(Box::new(args[1].clone()),element,false),types,resolve)?
+                        }else if matches!(&args[1],Scalar::Literal(Some(_))|Scalar::WideLiteral(_))&&integer_type(element){
+                            bind(&Scalar::Cast(Box::new(args[1].clone()),element,false),types,resolve)?
+                        }else{return Err(error("LIST search requires explicit CAST to element type"));}
+                    }else{return Err(error("LIST search element type mismatch"));}
+                };
+                let ty=if *f==Function::Position{LogicalType::BigInt}else{LogicalType::Boolean};
+                return Ok(Bound{ty,kind:Kind::SequenceSearch(*f,Box::new(list),Box::new(value),domain)});
+            }
             if matches!(f,Function::Append|Function::Prepend){
                 let prepend=*f==Function::Prepend;
                 let (list_expr,element_expr)=if prepend{(&args[1],&args[0])}else{(&args[0],&args[1])};
@@ -1136,6 +1185,52 @@ impl Bound{
                     let v=match result{
                         crate::list::Output::Scalar(v)=>v,
                         crate::list::Output::List(Some(bytes))=>Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?),
+                        _=>return Err(QueryError::InvalidBindings),
+                    };
+                    cache.insert(key,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::SequenceSearch(f,list,element,domain)=>{
+                let lists=list.eval(block,selected,n,work,dictionary)?;
+                let elements=element.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<(i64,Option<i64>,Option<i64>),Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=lists[0].get(i)else{values.push(None);continue;};
+                    let h=elements[0].get(i);
+                    let lo=elements.get(1).and_then(|c|c.get(i));
+                    let key=(id,h,lo);
+                    if let Some(v)=cache.get(&key){values.push(*v);continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    let text=if element.ty==LogicalType::Varchar{
+                        h.map(|id|dictionary.get(id).map(|s|s.as_ref()).ok_or(QueryError::InvalidBindings)).transpose()?
+                    }else{None};
+                    charge(work,bytes.len(),1)?;
+                    if let Some(t)=text{charge(work,t.len(),1)?;}
+                    let one=crate::list::sequence_singleton(*domain,h,lo,text).map_err(|_|QueryError::InvalidBindings)?;
+                    let output=crate::list::sequence_search(*f,*domain,bytes,&one).map_err(|_|QueryError::InvalidBindings)?;
+                    let crate::list::Output::Scalar(v)=output else{return Err(QueryError::InvalidBindings);};
+                    cache.insert(key,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::SequenceSet(f,a,b,domain)=>{
+                let a=a.eval(block,selected,n,work,dictionary)?;
+                let b=b.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<(i64,i64),Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let (Some(a),Some(b))=(a[0].get(i),b[0].get(i))else{values.push(None);continue;};
+                    let key=(a,b);
+                    if let Some(v)=cache.get(&key){values.push(*v);continue;}
+                    let left=dictionary.get_blob(a).ok_or(QueryError::InvalidBindings)?;
+                    let right=dictionary.get_blob(b).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,left.len(),4)?;charge(work,right.len(),4)?;
+                    let output=crate::list::sequence_set(*f,*domain,left,right).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=match output{
+                        crate::list::Output::Scalar(v)=>v,
+                        crate::list::Output::List(Some(v))=>Some(dictionary.intern_blob(&v).map_err(|_|QueryError::JoinOutputLimit)?),
                         _=>return Err(QueryError::InvalidBindings),
                     };
                     cache.insert(key,v);values.push(v);
@@ -2197,5 +2292,23 @@ mod typed_sequence_push_sql_tests{
         assert_eq!(rows[1],vec![text(vec![Some("z")]),text(vec![Some("z")]),text(vec![Some("z")]),Value::BoolList(vec![None].into()),Value::FloatList(vec![Some(numeric::double_key(2.5))].into()),Value::DecimalList(vec![None].into())]);
         db.execute("CREATE TABLE out AS SELECT list_append(b,true) AS b,list_append(d,v) AS d FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BoolList,LogicalType::DecimalList(d)][..]));
+    }
+}
+
+#[cfg(test)]
+mod typed_sequence_set_sql_tests{
+    use super::*;
+    #[test]
+    fn positions_sets_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l VARCHAR[],r VARCHAR[3],a BIGINT[],b BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,['b',NULL,'a','b'],['a','b',NULL],[2,1,2,NULL],[1,2,NULL]),(2,NULL,['a','b',NULL],[],[NULL]),(3,[],[NULL,NULL,NULL],NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_position(l,'b'),list_position(l,NULL),list_has_all(l,r),list_has_any(l,r),list_intersect(l,r),list_intersect(a,b),list_has_all(a,b) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let text=|v:Vec<Option<&str>>|Value::TextList(v.into_iter().map(|x|x.map(std::sync::Arc::<str>::from)).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![Value::Integer(1),Value::Integer(2),Value::Boolean(true),Value::Boolean(true),text(vec![Some("b"),Some("a")]),Value::BigIntList(vec![Some(2),Some(1)].into()),Value::Boolean(true)]);
+        assert_eq!(rows[1],vec![Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::BigIntList(vec![].into()),Value::Boolean(true)]);
+        assert_eq!(rows[2],vec![Value::Null,Value::Null,Value::Boolean(true),Value::Boolean(false),text(vec![]),Value::Null,Value::Null]);
+        db.execute("CREATE TABLE out AS SELECT list_intersect(l,r) AS l FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::TextList][..]));
     }
 }
