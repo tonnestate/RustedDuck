@@ -22,6 +22,7 @@ mod text;
 #[cfg(feature = "explicit-simd")]
 mod simd;
 pub mod query;
+pub mod graph;
 pub mod tensor;
 pub mod join;
 pub mod optimizer;

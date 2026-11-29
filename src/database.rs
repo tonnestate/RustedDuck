@@ -25,6 +25,7 @@ mod wide_select;
 mod relational;
 mod factorized_join;
 mod statistical_aggregate;
+mod graph;
 use crate::wide;
 use crate::text::Dictionary;
 pub use journal::DurableDatabase;
