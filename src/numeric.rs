@@ -371,6 +371,59 @@ impl IntegerMean{
     pub fn average(&self)->Option<f64>{self.exact().map(|(n,d)|rounded_ratio(n,d))}
 }
 
+// Exact denominator count * 10^scale may exceed u128. Four
+// little-endian lanes are enough: denominator < 2^191, normalized
+// numerator/remainder < 2^192. No arbitrary-precision dependency.
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct RatioWord([u64;4]);
+impl RatioWord{
+    fn from_u128(n:u128)->Self{Self([n as u64,(n>>64) as u64,0,0])}
+    fn cmp(&self,b:&Self)->std::cmp::Ordering{
+        self.0.iter().rev().cmp(b.0.iter().rev())
+    }
+    fn mul_small(self,n:u64)->Self{
+        let mut out=[0;4];let mut carry=0u128;
+        for (slot,v) in out.iter_mut().zip(self.0){
+            let t=v as u128*n as u128+carry;*slot=t as u64;carry=t>>64;
+        }
+        debug_assert_eq!(carry,0);Self(out)
+    }
+    fn sub(self,b:Self)->Self{
+        let mut out=[0;4];let mut borrow=false;
+        for i in 0..4{
+            let (v,a)=self.0[i].overflowing_sub(b.0[i]);
+            let (v,c)=v.overflowing_sub(u64::from(borrow));out[i]=v;borrow=a||c;
+        }
+        debug_assert!(!borrow);Self(out)
+    }
+}
+/// Round the exact coefficient/(count*10^scale) to binary64 once,
+/// ties to even. The admitted nonzero range is entirely normal.
+pub(crate) fn scaled_mean(coefficient:i128,count:u64,scale:u8)->Option<f64>{
+    if count==0||scale>38{return None;}
+    if coefficient==0{return Some(0.0);}
+    if scale==0{return Some(rounded_ratio(coefficient,count));}
+    let mut n=RatioWord::from_u128(coefficient.unsigned_abs());
+    let mut d=RatioWord::from_u128(count as u128);
+    for _ in 0..scale{d=d.mul_small(10);}
+    let mut e=0i32;
+    while n.cmp(&d).is_lt(){n=n.mul_small(2);e-=1;}
+    loop{
+        let next=d.mul_small(2);if n.cmp(&next).is_lt(){break;}
+        d=next;e+=1;
+    }
+    let mut q=1u64;let mut r=n.sub(d);
+    for _ in 0..52{
+        r=r.mul_small(2);q<<=1;
+        if !r.cmp(&d).is_lt(){r=r.sub(d);q|=1;}
+    }
+    let half=r.mul_small(2).cmp(&d);
+    if half.is_gt()||(half.is_eq()&&q&1!=0){q+=1;}
+    if q==1u64<<53{q>>=1;e+=1;}
+    let sign=if coefficient<0{1u64<<63}else{0};
+    Some(f64::from_bits(sign|(((e+1023) as u64)<<52)|(q&0x000f_ffff_ffff_ffff)))
+}
+
 // Correct nearest-even rounding of the exact rational, not division
 // of two independently rounded floats. Nonzero ratios in this domain
 // are normal binary64 values (exponent -64 through 127).
