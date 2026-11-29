@@ -948,6 +948,14 @@ impl Parser {
             }
             let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
             Ok(Statement::Update(name,assignments,filter))
+        }else if self.eat("truncate"){
+            self.eat("table");
+            let name=self.ident()?;
+            if !matches!(self.peek(),None|Some(Token::Semi)){
+                return Err("unsupported TRUNCATE syntax".into());
+            }
+            // DuckDB TRUNCATE is an unfiltered DELETE, including transaction semantics.
+            Ok(Statement::Delete(name,None))
         }else if self.eat("delete"){
             self.word("from")?;let name=self.ident()?;
             let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
@@ -2338,5 +2346,50 @@ mod factorized_avg_tests{
         assert_eq!(rows(db.execute("SELECT mean FROM result").unwrap()),vec![vec![Value::float(108.0/5.0)]]);
         assert_eq!(rows(db.execute("SELECT AVG(a.v),AVG(a.v*b.w) FROM a JOIN b ON a.k=b.k WHERE a.k=99").unwrap()),
             vec![vec![Value::Null,Value::Null]]);
+    }
+}
+
+#[cfg(test)]
+mod truncate_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn count(db:&mut Database,table:&str,expected:u128){
+        let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT COUNT(*) FROM {table}")).unwrap()
+            else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Count(expected)]]);
+    }
+    #[test]
+    fn truncate_alias_preserves_schema_and_transaction_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY,n BIGINT DEFAULT 7)").unwrap();
+        db.execute("INSERT INTO t(id) VALUES (1),(2)").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("TRUNCATE TABLE t").unwrap();
+        count(&mut db,"t",0);
+        db.execute("ROLLBACK").unwrap();
+        count(&mut db,"t",2);
+        db.execute("TRUNCATE t;").unwrap();
+        count(&mut db,"t",0);
+        db.execute("INSERT INTO t(id) VALUES (1)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT n FROM t").unwrap()
+            else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7)]]);
+        for q in ["TRUNCATE missing","TRUNCATE t WHERE id=1","TRUNCATE t RETURNING *","TRUNCATE t, t"]{
+            assert!(db.execute(q).is_err(),"{q}");
+        }
+        count(&mut db,"t",1);
+    }
+    #[test]
+    fn truncate_preserves_foreign_key_checks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE p (id BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE c (id BIGINT REFERENCES p(id))").unwrap();
+        db.execute("INSERT INTO p VALUES (1)").unwrap();
+        db.execute("INSERT INTO c VALUES (1)").unwrap();
+        assert!(db.execute("TRUNCATE p").is_err());
+        count(&mut db,"p",1);
+        db.execute("TRUNCATE c").unwrap();
+        db.execute("TRUNCATE p").unwrap();
+        count(&mut db,"p",0);
+        count(&mut db,"c",0);
     }
 }
