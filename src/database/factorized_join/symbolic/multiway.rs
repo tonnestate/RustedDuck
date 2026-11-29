@@ -1169,3 +1169,82 @@ mod multiway_avg_tests{
         assert_eq!(rows(db.execute("SELECT mean FROM result").unwrap()),vec![vec![Value::float(36.0)]]);
     }
 }
+
+
+#[cfg(test)]
+mod grouped_multiway_tests{
+    use super::*;
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    fn text(s:&str)->Value{Value::Text(s.into())}
+    #[test]
+    fn common_key_group_profiles_accumulate_across_keys(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE a(k BIGINT,g VARCHAR,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,g VARCHAR,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'x',2),(1,'x',4),(1,NULL,NULL),(2,'x',10)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,'p',3),(1,'q',5),(2,'p',2),(2,'p',NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES (1,1),(1,2),(2,3)").unwrap();
+        let q="SELECT a.g,b.g,SUM(a.v*b.v*c.v),AVG(a.v*b.v*c.v),COUNT(a.v*b.v*c.v),COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k GROUP BY a.g,b.g ORDER BY a.g,b.g";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![
+            vec![text("x"),text("p"),Value::Integer(114),Value::float(22.8),Value::Count(5),Value::Count(6)],
+            vec![text("x"),text("q"),Value::Integer(90),Value::float(22.5),Value::Count(4),Value::Count(4)],
+            vec![Value::Null,text("p"),Value::Null,Value::Null,Value::Count(0),Value::Count(2)],
+            vec![Value::Null,text("q"),Value::Null,Value::Null,Value::Count(0),Value::Count(2)]
+        ]);
+    }
+    #[test]
+    fn graph_group_partitions_hidden_order_and_ctas(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE a(k BIGINT,g VARCHAR,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,j BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(j BIGINT,g VARCHAR,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'A',2),(1,'A',4),(2,'B',9),(3,'C',7)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7,3),(1,8,NULL),(2,7,-1),(2,9,10),(4,7,100)").unwrap();
+        db.execute("INSERT INTO c VALUES (7,'X',2),(7,'X',4),(8,'Y',10),(9,'Z',NULL)").unwrap();
+        let join="FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j GROUP BY a.g,c.g";
+        let q=format!("CREATE TABLE result AS SELECT a.g AS ga,c.g AS gc,AVG(a.v*b.v*c.v) AS mean,COUNT(*) AS n {join}");
+        db.execute(&q).unwrap();
+        assert_eq!(db.column_types("result"),Some([LogicalType::Varchar,LogicalType::Varchar,LogicalType::Double,LogicalType::BigInt].as_slice()));
+        assert_eq!(rows(db.execute("SELECT ga,gc,mean,n FROM result ORDER BY ga,gc").unwrap()),vec![
+            vec![text("A"),text("X"),Value::float(27.0),Value::Integer(4)],
+            vec![text("A"),text("Y"),Value::Null,Value::Integer(2)],
+            vec![text("B"),text("X"),Value::float(-27.0),Value::Integer(2)],
+            vec![text("B"),text("Z"),Value::Null,Value::Integer(1)],
+        ]);
+        let q=format!("SELECT a.g {join} ORDER BY c.g,a.g");
+        assert_eq!(rows(db.execute(&q).unwrap()),vec![vec![text("A")],vec![text("B")],vec![text("A")],vec![text("B")]]);
+    }
+    #[test]
+    fn cyclic_group_validity_distinguishes_empty_and_null(){
+        let mut db=Database::new(Limits::default());
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t}(k BIGINT,j BIGINT,v BIGINT)")).unwrap();
+        }
+        db.execute("INSERT INTO a VALUES (1,2,2),(1,2,4),(1,3,100)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,3,3),(2,3,5),(3,3,NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES (3,1,2),(3,1,4),(3,2,100)").unwrap();
+        let join="FROM a JOIN b ON a.j=b.k JOIN c ON b.j=c.k AND c.j=a.k";
+        let q=format!("SELECT a.j,AVG(a.v*b.v*c.v),COUNT(*) {join} GROUP BY a.j ORDER BY a.j");
+        assert_eq!(rows(db.execute(&q).unwrap()),vec![
+            vec![Value::Integer(2),Value::float(36.0),Value::Count(8)],
+            vec![Value::Integer(3),Value::Null,Value::Count(2)]
+        ]);
+        let q=format!("SELECT a.j,AVG(a.v*b.v*c.v) {join} WHERE a.j=99 GROUP BY a.j");
+        assert!(rows(db.execute(&q).unwrap()).is_empty());
+    }
+    #[test]
+    fn grouped_common_admission_caps_combinations_and_groups(){
+        let mut db=Database::new(Limits{max_groups:1,..Limits::default()});
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t}(k BIGINT,v BIGINT)")).unwrap();
+            db.execute(&format!("INSERT INTO {t} VALUES(1,1),(1,2)")).unwrap();
+        }
+        let q="SELECT a.v,AVG(b.v*c.v) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k GROUP BY a.v";
+        assert!(matches!(db.execute(q),Err(DatabaseError::Query(QueryError::GroupLimit))));
+        let mut remaining=1;
+        assert!(matches!(choices(&[vec![1,2],vec![3]],&mut remaining,|_|Ok(())),Err(QueryError::InputFactorLimit)));
+    }
+}
