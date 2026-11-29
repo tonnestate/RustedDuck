@@ -28,14 +28,16 @@ impl Scalar {
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
             Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
-            Self::ListCall(crate::list::Function::Transform,args) if args.len()==4=>{
+            Self::ListCall(f @ (crate::list::Function::Transform|crate::list::Function::Filter),args) if args.len()==4=>{
                 let params=match (&args[1],&args[2]){
                     (Self::TextLiteral(p),Self::TextLiteral(i)) if i.is_empty()=>p.clone(),
                     (Self::TextLiteral(p),Self::TextLiteral(i))=>format!("{p}, {i}"),
                     _=>String::new(),
                 };
-                format!("list_transform({}, lambda {}: {})",args[0].label(),params,args[3].label())
+                format!("{}({}, lambda {}: {})",f.name(),args[0].label(),params,args[3].label())
             }
+            Self::ListCall(f @ crate::list::Function::Comparison(_),args) if args.len()==2=>format!("({} {} {})",args[0].label(),f.name(),args[1].label()),
+            Self::ListCall(f @ crate::list::Function::IsNull(_),args) if args.len()==1=>format!("({} {})",args[0].label(),f.name()),
             Self::ListCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::BinaryCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::TemporalCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
@@ -530,7 +532,7 @@ impl Parser {
             if let Some(function)=list{
                 let push_front=matches!(self.peek(),Some(Token::Word(w)) if w=="array_push_front");
                 self.next();self.expect(Token::L)?;
-                if function==crate::list::Function::Transform{
+                if matches!(function,crate::list::Function::Transform|crate::list::Function::Filter){
                     let list=self.scalar(depth+1)?;
                     self.expect(Token::Comma)?;self.word("lambda")?;
                     let param=self.ident()?;
@@ -654,6 +656,17 @@ impl Parser {
         if self.eat("not"){
             self.scalar_node()?;return Ok(Scalar::Not(Box::new(self.scalar_not(depth+1)?)));
         }
+        let mut e=self.scalar_concat(depth)?;
+        if let Some(Token::Op(op))=self.peek().cloned(){
+            self.next();self.scalar_node()?;
+            e=Scalar::ListCall(crate::list::Function::Comparison(op),vec![e,self.scalar_concat(depth)?]);
+        }else if self.eat("is"){
+            let not=self.eat("not");self.word("null")?;self.scalar_node()?;
+            e=Scalar::ListCall(crate::list::Function::IsNull(not),vec![e]);
+        }
+        Ok(e)
+    }
+    fn scalar_concat(&mut self,depth:usize)->Result<Scalar,String>{
         let mut e=self.sum(depth)?;
         while self.take(Token::Concat){
             self.scalar_node()?;

@@ -77,7 +77,11 @@ enum Kind{
     VectorCross(Box<Bound>,Box<Bound>),
     SequenceResize(Box<Bound>,Box<Bound>,Box<Bound>),
     SequenceSelect(Box<Bound>,Box<Bound>,bool),
-    LambdaTransform(Box<Bound>,Box<Bound>,bool),
+    LambdaTransform(Box<Bound>,Box<Bound>,bool,bool),
+    Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
+    IsNull(Box<Bound>,bool),
+    BooleanNot(Box<Bound>),
+    BooleanLogic(bool,Box<Bound>,Box<Bound>),
     BoolSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCast(Box<Bound>,bool),
@@ -131,7 +135,37 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
-            if *f==Function::Transform{
+            if let Function::Comparison(op)=f{
+                let local=|n:&Name|resolve(n);
+                let mut a=aggregate_input(&args[0],types,&local)?;
+                let mut b=aggregate_input(&args[1],types,&local)?;
+                if matches!(&args[0],Scalar::Literal(None)){
+                    a=Bound{ty:b.ty,kind:Kind::Constant(vec![None;wide::width(&[b.ty])])};
+                }
+                if matches!(&args[1],Scalar::Literal(None)){
+                    b=Bound{ty:a.ty,kind:Kind::Constant(vec![None;wide::width(&[a.ty])])};
+                }
+                // Compare exact signed integers and DECIMAL using the
+                // rational comparison below. No rounding to a narrow type.
+                let exact=|t:LogicalType|t.signed()||t.is_decimal();
+                if a.ty.is_float()&&!b.ty.is_float(){
+                    if let Some(text)=literal_text(&args[1]){b=constant(a.ty,text.as_deref(),false)?;}
+                }
+                if b.ty.is_float()&&!a.ty.is_float(){
+                    if let Some(text)=literal_text(&args[0]){a=constant(b.ty,text.as_deref(),false)?;}
+                }
+                if !((exact(a.ty)&&exact(b.ty))||(a.ty.is_float()&&b.ty.is_float())||
+                    (a.ty==b.ty&&matches!(a.ty,LogicalType::Varchar|LogicalType::Boolean))){
+                    return Err(error("unsupported scalar comparison; use explicit CAST"));
+                }
+                return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::Comparison(*op,Box::new(a),Box::new(b))});
+            }
+            if let Function::IsNull(not)=f{
+                let local=|n:&Name|resolve(n);
+                let a=aggregate_input(&args[0],types,&local)?;
+                return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::IsNull(Box::new(a),*not)});
+            }
+            if matches!(f,Function::Transform|Function::Filter){
                 let (Scalar::TextLiteral(param),Scalar::TextLiteral(index))=(&args[1],&args[2])else{return Err(error("invalid lambda parameters"));};
                 let list=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
@@ -147,8 +181,15 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Err(error("unknown lambda parameter; outer references not yet supported"))
                 };
                 let body=aggregate_input(&args[3],&local_types,&local)?;
-                let ty=crate::list::lambda_output_domain(body.ty).ok_or_else(||error("lambda result requires a supported homogeneous element type"))?;
-                return Ok(Bound{ty,kind:Kind::LambdaTransform(Box::new(list),Box::new(body),!index.is_empty())});
+                let filter=*f==Function::Filter;
+                let body=if filter&&matches!(&args[3],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![None])}
+                }else{body};
+                let ty=if filter{
+                    if body.ty!=LogicalType::Boolean{return Err(error("LIST_FILTER requires BOOLEAN predicate"));}
+                    list_domain(list.ty).ok_or_else(||error("invalid LIST type"))?
+                }else{crate::list::lambda_output_domain(body.ty).ok_or_else(||error("lambda result requires a supported homogeneous element type"))?};
+                return Ok(Bound{ty,kind:Kind::LambdaTransform(Box::new(list),Box::new(body),!index.is_empty(),filter)});
             }
             if matches!(f,Function::Resize|Function::Select|Function::Where){
                 let list=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
@@ -414,6 +455,14 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty,kind:Kind::BinaryCall(*f,bound)}
         }
         Scalar::Boolean(v)=>Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![Some(if *v{1}else{0})])},
+        Scalar::Not(a)=>{
+            let a=bind_boolean(a,types,resolve)?;
+            Bound{ty:LogicalType::Boolean,kind:Kind::BooleanNot(Box::new(a))}
+        }
+        Scalar::Logic(and,a,b)=>{
+            let a=bind_boolean(a,types,resolve)?;let b=bind_boolean(b,types,resolve)?;
+            Bound{ty:LogicalType::Boolean,kind:Kind::BooleanLogic(*and,Box::new(a),Box::new(b))}
+        }
         Scalar::Column(n)=>{
             let c=resolve(n)?.column;
             Bound{ty:types[c],kind:Kind::Input(wide::start(types,c))}
@@ -716,6 +765,28 @@ fn float_column(ty:LogicalType,c:Column)->FloatColumn{
 fn decimal_column(ty:LogicalType,lanes:Vec<Column>)->Result<DecimalColumn,QueryError>{
     let LogicalType::Decimal(d)=ty else{return Err(QueryError::InvalidBindings);};
     DecimalColumn::from_bound_lanes(d,lanes).map_err(|_|QueryError::InvalidBindings)
+}
+fn bind_boolean(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    if matches!(e,Scalar::Literal(None)){return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![None])});}
+    let b=bind(e,types,resolve)?;
+    if b.ty!=LogicalType::Boolean{return Err(error("BOOLEAN expression required"));}
+    Ok(b)
+}
+fn compare_coordinates(at:LogicalType,a:&[Column],bt:LogicalType,b:&[Column],i:usize,dictionary:&Dictionary)->Result<Option<std::cmp::Ordering>,QueryError>{
+    let (Some(x),Some(y))=(a[0].get(i),b[0].get(i))else{return Ok(None);};
+    let exact=|t:LogicalType,lanes:&[Column],h:i64|->Result<Decimal,QueryError>{
+        if let LogicalType::Decimal(d)=t{
+            numeric::decode_decimal(d,h,lanes.get(1).and_then(|c|c.get(i))).ok_or(QueryError::InvalidBindings)
+        }else if t.signed(){
+            Decimal::from_scaled(DecimalType::new(19,0).map_err(|_|QueryError::InvalidBindings)?,i128::from(h)).map_err(|_|QueryError::InvalidBindings)
+        }else{Err(QueryError::InvalidBindings)}
+    };
+    Ok(Some(if at.is_float()&&bt.is_float(){
+        numeric::logical_key(at,x).cmp(&numeric::logical_key(bt,y))
+    }else if at==LogicalType::Varchar&&bt==LogicalType::Varchar{
+        dictionary.get(x).ok_or(QueryError::InvalidBindings)?.cmp(dictionary.get(y).ok_or(QueryError::InvalidBindings)?)
+    }else if at==LogicalType::Boolean&&bt==LogicalType::Boolean{x.cmp(&y)}
+    else{numeric::compare_decimal(exact(at,a,x)?,exact(bt,b,y)?)}))
 }
 fn charge(work:&mut usize,n:usize,width:usize)->Result<(),QueryError>{
     *work=work.checked_add(n.checked_mul(width).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
@@ -1303,7 +1374,41 @@ impl Bound{
                 }
                 vec![crate::representation::choose(values)]
             }
-            Kind::LambdaTransform(list,body,index)=>{
+            Kind::Comparison(op,a,b)=>{
+                use std::cmp::Ordering::{Less,Equal,Greater};
+                use crate::predicate::Compare;
+                let left=a.eval(block,selected,n,work,dictionary)?;
+                let right=b.eval(block,selected,n,work,dictionary)?;
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let v=compare_coordinates(a.ty,&left,b.ty,&right,i,dictionary)?.map(|c|i64::from(match op{
+                        Compare::Eq=>c==Equal,Compare::Ne=>c!=Equal,Compare::Lt=>c==Less,
+                        Compare::Le=>c!=Greater,Compare::Gt=>c==Greater,Compare::Ge=>c!=Less,
+                    }));
+                    values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::IsNull(a,not)=>{
+                let input=a.eval(block,selected,n,work,dictionary)?;
+                vec![crate::representation::choose((0..n).map(|i|Some(i64::from(input[0].get(i).is_none()!=*not))).collect())]
+            }
+            Kind::BooleanNot(a)=>{
+                let input=a.eval(block,selected,n,work,dictionary)?;
+                vec![crate::representation::choose((0..n).map(|i|input[0].get(i).map(|v|i64::from(v==0))).collect())]
+            }
+            Kind::BooleanLogic(and,a,b)=>{
+                let left=a.eval(block,selected,n,work,dictionary)?;
+                let right=b.eval(block,selected,n,work,dictionary)?;
+                let v=(0..n).map(|i|match(left[0].get(i),right[0].get(i)){
+                    (Some(0),_)|(_,Some(0)) if *and=>Some(0),
+                    (Some(1),_)|(_,Some(1)) if !*and=>Some(1),
+                    (Some(x),Some(y))=>Some(if *and{x&y}else{x|y}),
+                    _=>None,
+                }).collect();
+                vec![crate::representation::choose(v)]
+            }
+            Kind::LambdaTransform(list,body,index,filter)=>{
                 let lists=list.eval(block,selected,n,work,dictionary)?;
                 let mut cache=BTreeMap::<i64,i64>::new();
                 let mut values=Vec::with_capacity(n);
@@ -1321,7 +1426,10 @@ impl Bound{
                         let children=PredicateBlock::from_columns(count,lanes,cache_limit()).map_err(QueryError::from)?;
                         body.eval(&children,None,count,work,dictionary)?
                     };
-                    let out=crate::list::lambda_output(self.ty,&output,count,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                    let out=if *filter{
+                        crate::list::lambda_filter(self.ty,&bytes,output.first().ok_or(QueryError::InvalidBindings)?)
+                    }else{crate::list::lambda_output(self.ty,&output,count,dictionary)}
+                        .map_err(|_|QueryError::InvalidBindings)?;
                     charge(work,out.len(),1)?;
                     let v=dictionary.intern_blob(&out).map_err(|_|QueryError::JoinOutputLimit)?;
                     cache.insert(id,v);values.push(Some(v));
@@ -2620,5 +2728,26 @@ mod lambda_transform_sql_tests{
         db.execute("INSERT INTO t VALUES ([1.25,NULL],[999999999999999999999999999999999999.99,NULL])").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT f,d,list_transform(f,lambda x: x),list_transform(d,lambda x: x) FROM t").unwrap()else{panic!("rows")};
         assert_eq!(rows[0][0],rows[0][2]);assert_eq!(rows[0][1],rows[0][3]);
+    }
+}
+
+#[cfg(test)]
+mod lambda_filter_sql_tests{
+    use super::*;
+    #[test]
+    fn predicate_comparison_and_exact_filter(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],s VARCHAR[],d DECIMAL(38,2)[],f DOUBLE[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,NULL,3,4],['a',NULL,'z'],[1.01,999999999999999999999999999999999999.99],[1.5,NULL,3.5]),(2,[],[],[],[]),(3,NULL,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_filter(l,lambda x: x>2 AND x<4),list_filter(l,lambda x,i: i=2 OR x=4),list_filter(s,lambda x: x IS NULL OR x='z'),list_filter(d,lambda x: x>1.01),list_filter(f,lambda x: x>=2.0) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let ints=|v:Vec<Option<i64>>|Value::BigIntList(v.into());
+        let texts=|v:Vec<Option<&str>>|Value::TextList(v.into_iter().map(|x|x.map(std::sync::Arc::<str>::from)).collect::<Vec<_>>().into());
+        let d=DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![ints(vec![Some(3)]),ints(vec![None,Some(4)]),texts(vec![None,Some("z")]),Value::DecimalList(vec![Some(Decimal::from_scaled(d,10i128.pow(38)-1).unwrap())].into()),Value::FloatList(vec![Some(numeric::double_key(3.5))].into())]);
+        assert_eq!(rows[1],vec![ints(vec![]),ints(vec![]),texts(vec![]),Value::DecimalList(vec![].into()),Value::FloatList(vec![].into())]);
+        assert_eq!(rows[2],vec![Value::Null;5]);
+        db.execute("CREATE TABLE out AS SELECT list_filter(l,lambda x: x IS NOT NULL) AS l FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntList][..]));
+        assert!(db.execute("SELECT list_filter(l,lambda x: x) FROM t").is_err());
     }
 }
