@@ -694,19 +694,130 @@ fn channel_combine(a:ChannelValue,b:ChannelValue,multiply:bool)->Result<ChannelV
         _=>Err(QueryError::InvalidBindings),
     }
 }
-fn accumulate_channels(rows:&mut BTreeMap<Vec<Key>,Vec<ChannelValue>>,key:Vec<Key>,value:Vec<ChannelValue>)->Result<(),QueryError>{
+// Query-local immutable weight vectors. Boolean-only factors have
+// no payload allocation. Shared vectors are copied only on mutation;
+// support is the key's presence, never the numerical payload.
+type WeightArc=std::sync::Arc<[ChannelValue]>;
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Weight(Option<WeightArc>);
+impl From<Vec<ChannelValue>> for Weight{
+    fn from(v:Vec<ChannelValue>)->Self{
+        Self(if v.is_empty(){None}else{Some(std::sync::Arc::from(v))})
+    }
+}
+impl Weight{
+    fn as_slice(&self)->&[ChannelValue]{self.0.as_deref().unwrap_or(&[])}
+    fn len(&self)->usize{self.as_slice().len()}
+    fn add(&mut self,rhs:&Self)->Result<(),QueryError>{
+        if self.len()!=rhs.len(){return Err(QueryError::InvalidBindings);}
+        if let Some(a)=&mut self.0{
+            // A cached product or another key may share this payload.
+            // Never mutate it in place unless this row owns it.
+            for (dst,&v) in std::sync::Arc::make_mut(a).iter_mut().zip(rhs.as_slice()){
+                *dst=channel_combine(*dst,v,false)?;
+            }
+        }
+        Ok(())
+    }
+    fn shared_id(&self)->Option<usize>{
+        let a=self.0.as_ref()?;
+        (std::sync::Arc::strong_count(a)>1).then(||std::sync::Arc::as_ptr(a) as *const ChannelValue as usize)
+    }
+}
+type WeightRows=BTreeMap<Vec<Key>,Weight>;
+const MAX_WEIGHT_POOL_ENTRIES:usize=4096;
+const MAX_WEIGHT_POOL_CELLS:usize=65_536;
+const MIN_WEIGHT_WIDTH:usize=4;
+fn lookup_units(n:usize)->usize{
+    (usize::BITS-(n.saturating_add(1)).leading_zeros()) as usize
+}
+// Bounded exact interning. BTreeSet compares the entire typed slice;
+// equal signed and natural magnitudes are NOT interchangeable.
+// Failed or unprofitable discovery is optional, never a correctness
+// condition. Disable on low reuse to avoid a permanent second copy
+// of a high-cardinality factor.
+#[derive(Default)]
+struct WeightPool{
+    values:BTreeSet<WeightArc>,
+    cells:usize,
+    probes:usize,
+    hits:usize,
+    disabled:bool,
+}
+impl WeightPool{
+    fn intern(&mut self,value:Weight,work:&mut usize)->Weight{
+        let Some(a)=value.0.as_ref()else{return value;};
+        let width=a.len();
+        if self.disabled||width<MIN_WEIGHT_WIDTH||width>MAX_WEIGHT_POOL_CELLS{return value;}
+        let cost=lookup_units(self.values.len()).saturating_mul(width);
+        // Keep work for the mandatory sparse operation.
+        if cost>*work/8{return value;}
+        *work-=cost;
+        self.probes+=1;
+        if let Some(old)=self.values.get(a.as_ref()){
+            self.hits+=1;return Weight(Some(old.clone()));
+        }
+        if self.probes>=128&&self.hits.saturating_mul(16)<self.probes{
+            self.values.clear();self.cells=0;self.disabled=true;return value;
+        }
+        if self.values.len()<MAX_WEIGHT_POOL_ENTRIES&&self.cells.saturating_add(width)<=MAX_WEIGHT_POOL_CELLS{
+            self.cells+=width;self.values.insert(a.clone());
+        }
+        value
+    }
+}
+// Inputs to one sparse join are immutable and live for the complete
+// cache lifetime. A pair of shared allocation identities is therefore
+// an exact key, not a hash of the numerical payload. Only nonempty
+// vectors with actual shared ownership are candidates.
+#[derive(Default)]
+struct ProductCache{values:BTreeMap<(usize,usize),Weight>,cells:usize}
+impl ProductCache{
+    fn multiply(&mut self,a:&Weight,b:&Weight,work:&mut usize)->Result<Weight,QueryError>{
+        if a.len()!=b.len(){return Err(QueryError::InvalidBindings);}
+        let width=a.len();
+        let candidate=if width>=MIN_WEIGHT_WIDTH{
+            a.shared_id().zip(b.shared_id())
+        }else{None};
+        let key=candidate.filter(|_|{
+            let cost=lookup_units(self.values.len());
+            cost<width&&cost<=*work/8
+        });
+        if let Some(k)=key{
+            *work-=lookup_units(self.values.len());
+            if let Some(v)=self.values.get(&k){return Ok(v.clone());}
+        }
+        graph_charge(work,width)?;
+        let value=Weight::from(a.as_slice().iter().zip(b.as_slice())
+            .map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?);
+        if let Some(k)=key{
+            if self.values.len()<MAX_WEIGHT_POOL_ENTRIES&&self.cells.saturating_add(width)<=MAX_WEIGHT_POOL_CELLS{
+                self.cells+=width;self.values.insert(k,value.clone());
+            }
+        }
+        Ok(value)
+    }
+}
+fn accumulate_channels(rows:&mut WeightRows,key:Vec<Key>,value:Weight,pool:&mut WeightPool,work:&mut usize)
+    ->Result<(),QueryError>{
     use std::collections::btree_map::Entry;
     match rows.entry(key){
-        Entry::Vacant(e)=>{e.insert(value);}
-        Entry::Occupied(mut e)=>{
-            if e.get().len()!=value.len(){return Err(QueryError::InvalidBindings);}
-            for (dst,v) in e.get_mut().iter_mut().zip(value){*dst=channel_combine(*dst,v,false)?;}
-        }
+        Entry::Vacant(e)=>{e.insert(pool.intern(value,work));}
+        Entry::Occupied(mut e)=>{e.get_mut().add(&value)?;}
     }
     Ok(())
 }
-struct Support{scope:Vec<Var>,rows:BTreeMap<Vec<Key>,Vec<ChannelValue>>}
-type SupportIndex<'a>=BTreeMap<Vec<Key>,Vec<(&'a Vec<Key>,&'a Vec<ChannelValue>)>>;
+// Accumulated rows may converge to identical weights. Re-intern them
+// once after a projection/join, rather than retaining every obsolete
+// intermediate accumulator in the dictionary.
+fn finish_weights(rows:&mut WeightRows,pool:&mut WeightPool,work:&mut usize){
+    for value in rows.values_mut(){
+        if pool.disabled{break;}
+        *value=pool.intern(value.clone(),work);
+    }
+}
+struct Support{scope:Vec<Var>,rows:WeightRows}
+type SupportIndex<'a>=BTreeMap<Vec<Key>,Vec<(&'a Vec<Key>,&'a Weight)>>;
 
 // Exact observational quotient of the eliminated interface.
 // A right fiber is the complete residual support AND every weight
@@ -714,7 +825,7 @@ type SupportIndex<'a>=BTreeMap<Vec<Key>,Vec<(&'a Vec<Key>,&'a Vec<ChannelValue>)
 // Only coordinates in the eliminated interface may be removed.
 fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
     projection:&[(bool,usize)],omit:&[Var],index:&SupportIndex<'_>,work:&mut usize)
-    ->Result<Option<BTreeMap<Vec<Key>,Vec<ChannelValue>>>,QueryError>{
+    ->Result<Option<WeightRows>,QueryError>{
     if omit.is_empty()||index.len()<2{return Ok(None);}
     if omit.iter().any(|v|match (a.scope.binary_search(v),b.scope.binary_search(v)){
         (Ok(i),Ok(j))=>!shared.contains(&(i,j)),_=>true
@@ -728,7 +839,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
         let keep=if left{&keep_a}else{&keep_b};
         keep.binary_search(&i).map(|p|(left,p)).map_err(|_|QueryError::InvalidBindings)
     }).collect::<Result<Vec<_>,_>>()?;
-    let width=a.rows.values().next().map_or(0,Vec::len);
+    let width=a.rows.values().next().map_or(0,Weight::len);
     // Exact ordered signatures: residual keys and borrowed weight
     // vectors. Key equality cannot erase zero-valued support.
     type Signature<'a>=Vec<(Vec<Key>,&'a [ChannelValue])>;
@@ -749,7 +860,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
     for (signature,&id) in &classes{fibers[id]=Some(signature);}
     // Distributivity: within an equal right-residual class, sum left
     // weights at the same retained coordinates before multiplication.
-    let mut left=BTreeMap::<(usize,Vec<Key>),Vec<ChannelValue>>::new();
+    let mut left=BTreeMap::<(usize,Vec<Key>),Weight>::new();
     let mut original_pairs=0usize;
     for (row,value) in &a.rows{
         graph_charge(work,shared.len().saturating_add(1))?;
@@ -762,12 +873,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
         use std::collections::btree_map::Entry;
         match left.entry((class,residual)){
             Entry::Vacant(e)=>{e.insert(value.clone());}
-            Entry::Occupied(mut e)=>{
-                if e.get().len()!=value.len(){return Err(QueryError::InvalidBindings);}
-                for (dst,&v) in e.get_mut().iter_mut().zip(value){
-                    *dst=channel_combine(*dst,v,false)?;
-                }
-            }
+            Entry::Occupied(mut e)=>{e.get_mut().add(value)?;}
         }
     }
     let reduced_pairs=left.keys().fold(0usize,|n,(class,_)|
@@ -777,17 +883,18 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
     // replace the ordinary path merely because two signatures match.
     let saved=original_pairs.saturating_sub(reduced_pairs).saturating_mul(pair_cost);
     if saved<=before-*work{return Ok(None);}
-    let mut rows=BTreeMap::new();
+    let mut rows=BTreeMap::new();let mut pool=WeightPool::default();
     for ((class,l),lv) in left{
         let fiber=fibers[class].ok_or(QueryError::InvalidBindings)?;
         graph_charge(work,fiber.len().saturating_mul(pair_cost))?;
         for (r,rv) in fiber{
             if lv.len()!=rv.len(){return Err(QueryError::InvalidBindings);}
-            let values=lv.iter().zip(*rv).map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?;
+            let values=Weight::from(lv.as_slice().iter().zip(*rv).map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?);
             let key=residual_projection.iter().map(|&(is_left,i)|if is_left{l[i]}else{r[i]}).collect();
-            accumulate_channels(&mut rows,key,values)?;
+            accumulate_channels(&mut rows,key,values,&mut pool,work)?;
         }
     }
+    finish_weights(&mut rows,&mut pool,work);
     Ok(Some(rows))
 }
 impl Support{
@@ -802,12 +909,13 @@ impl Support{
         graph_charge(work,self.rows.len().saturating_mul(self.scope.len().saturating_add(1)))?;
         let keep=self.scope.iter().enumerate().filter_map(|(i,v)|omit.binary_search(v).is_err().then_some(i)).collect::<Vec<_>>();
         let scope=keep.iter().map(|&i|self.scope[i]).collect();
-        let mut rows=BTreeMap::new();
+        let mut rows=BTreeMap::new();let mut pool=WeightPool::default();
         for (key,values) in self.rows{
             graph_charge(work,values.len())?;
             let residual=keep.iter().map(|&i|key[i]).collect();
-            accumulate_channels(&mut rows,residual,values)?;
+            accumulate_channels(&mut rows,residual,values,&mut pool,work)?;
         }
+        finish_weights(&mut rows,&mut pool,work);
         Ok(Self{scope,rows})
     }
     fn join(self,rhs:Self,omit:&[Var],work:&mut usize)->Result<Self,QueryError>{
@@ -839,19 +947,19 @@ impl Support{
                 Err(e)=>return Err(e),
             }
         }
-        let mut rows=BTreeMap::new();
+        let mut rows=BTreeMap::new();let mut pool=WeightPool::default();let mut products=ProductCache::default();
         for (l,lv) in &a.rows{
             let key=shared.iter().map(|&(i,_)|l[i]).collect::<Vec<_>>();
             if let Some(matches)=index.get(&key){
-                graph_charge(work,matches.len().saturating_mul(scope.len().saturating_add(1).saturating_add(lv.len().saturating_mul(2))))?;
+                graph_charge(work,matches.len().saturating_mul(scope.len().saturating_add(1).saturating_add(lv.len())))?;
                 for &(r,rv) in matches{
-                    if lv.len()!=rv.len(){return Err(QueryError::InvalidBindings);}
-                    let values=lv.iter().zip(rv).map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?;
+                    let values=products.multiply(lv,rv,work)?;
                     let key=projection.iter().map(|&(left,i)|if left{l[i]}else{r[i]}).collect();
-                    accumulate_channels(&mut rows,key,values)?;
+                    accumulate_channels(&mut rows,key,values,&mut pool,work)?;
                 }
             }
         }
+        finish_weights(&mut rows,&mut pool,work);
         Ok(Self{scope,rows})
     }
 }
@@ -899,7 +1007,7 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
         let retain=axis.len()>1;
         if retain{group_vars.push(var);}
         let mut scope=axis[0].scope.clone();if retain{scope.push(var);}
-        let mut rows=BTreeMap::new();
+        let mut rows=BTreeMap::new();let mut pool=WeightPool::default();
         for (group,input) in axis.iter().enumerate(){
             if input.scope!=axis[0].scope{return Err(QueryError::InvalidBindings);}
             graph_charge(work,input.rows.len().saturating_mul(scope.len().saturating_add(1).saturating_add(channel_width)))?;
@@ -908,9 +1016,10 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
                 let mut key=key.clone();if retain{key.push(group);}
                 let value=observe(i,p)?;
                 if value.len()!=channel_width{return Err(QueryError::InvalidBindings);}
-                accumulate_channels(&mut rows,key,value)?;
+                accumulate_channels(&mut rows,key,Weight::from(value),&mut pool,work)?;
             }
         }
+        finish_weights(&mut rows,&mut pool,work);
         factors.push(Support{scope,rows});
     }
     // Eliminate hidden variables with identical current factor
@@ -946,7 +1055,7 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
             let i=usize::try_from(row[pos]).map_err(|_|QueryError::Overflow)?;pos+=1;
             if i>=axis.len(){return Err(QueryError::InvalidBindings);}Ok(i)
         }).collect::<Result<Vec<_>,QueryError>>()?;
-        Ok((ix,values))
+        Ok((ix,values.as_slice().to_vec()))
     }).collect()
 }
 fn reachable_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize)->Result<Vec<Vec<usize>>,QueryError>{
@@ -2184,10 +2293,10 @@ mod observational_fiber_compression_tests{
 
     fn repeated()->(Support,Support){
         let a=Support{scope:vec![0,1],rows:(0..16).flat_map(|x|
-            (0..256).map(move |k|(vec![x,k],vec![Natural(1),Signed(x as i128-8),Signed(0),Signed(2)]))
+            (0..256).map(move |k|(vec![x,k],Weight::from(vec![Natural(1),Signed(x as i128-8),Signed(0),Signed(2)])))
         ).collect()};
         let b=Support{scope:vec![1,2],rows:(0..256).flat_map(|k|
-            (0..16).map(move |y|(vec![k,y],vec![Natural(1),Signed(y as i128-8),Signed(0),Signed(3)]))
+            (0..16).map(move |y|(vec![k,y],Weight::from(vec![Natural(1),Signed(y as i128-8),Signed(0),Signed(3)])))
         ).collect()};
         (a,b)
     }
@@ -2201,7 +2310,7 @@ mod observational_fiber_compression_tests{
             .unwrap().expect("profitable repeated residual quotient");
         assert_eq!(result.len(),256);
         for x in 0..16{for y in 0..16{
-            assert_eq!(result[&vec![x,y]],vec![
+            assert_eq!(result[&vec![x,y]].as_slice(),vec![
                 Natural(256),Signed(256*(x as i128-8)*(y as i128-8)),Signed(0),Signed(1536)
             ]);
         }}
@@ -2218,12 +2327,12 @@ mod observational_fiber_compression_tests{
     #[test]
     fn zero_weight_support_and_checked_preaggregation_fallback(){
         let a=Support{scope:vec![0],rows:[
-            (vec![0],vec![Natural(u128::MAX),Signed(i128::MAX)]),
-            (vec![1],vec![Natural(1),Signed(1)]),
+            (vec![0],Weight::from(vec![Natural(u128::MAX),Signed(i128::MAX)])),
+            (vec![1],Weight::from(vec![Natural(1),Signed(1)])),
         ].into_iter().collect()};
         let b=Support{scope:vec![0],rows:[
-            (vec![0],vec![Natural(0),Signed(0)]),
-            (vec![1],vec![Natural(0),Signed(0)]),
+            (vec![0],Weight::from(vec![Natural(0),Signed(0)])),
+            (vec![1],Weight::from(vec![Natural(0),Signed(0)])),
         ].into_iter().collect()};
         let mut index=SupportIndex::new();
         for (row,v) in &b.rows{index.entry(row.clone()).or_default().push((row,v));}
@@ -2232,23 +2341,23 @@ mod observational_fiber_compression_tests{
         drop(index);
         let result=a.join(b,&[0],&mut work).unwrap();
         assert_eq!(result.rows.len(),1);
-        assert_eq!(result.rows[&Vec::new()],vec![Natural(0),Signed(0)]);
+        assert_eq!(result.rows[&Vec::new()].as_slice(),vec![Natural(0),Signed(0)]);
     }
     #[test]
     fn retained_shared_coordinates_are_not_merged(){
         let a=Support{scope:vec![0,1],rows:[
-            (vec![0,0],vec![Signed(2)]),(vec![0,1],vec![Signed(3)]),
-            (vec![1,0],vec![Signed(7)]),(vec![1,1],vec![Signed(11)]),
+            (vec![0,0],Weight::from(vec![Signed(2)])),(vec![0,1],Weight::from(vec![Signed(3)])),
+            (vec![1,0],Weight::from(vec![Signed(7)])),(vec![1,1],Weight::from(vec![Signed(11)])),
         ].into_iter().collect()};
         let b=Support{scope:vec![0,1],rows:[
-            (vec![0,0],vec![Signed(5)]),(vec![0,1],vec![Signed(5)]),
-            (vec![1,0],vec![Signed(5)]),(vec![1,1],vec![Signed(5)]),
+            (vec![0,0],Weight::from(vec![Signed(5)])),(vec![0,1],Weight::from(vec![Signed(5)])),
+            (vec![1,0],Weight::from(vec![Signed(5)])),(vec![1,1],Weight::from(vec![Signed(5)])),
         ].into_iter().collect()};
         let mut work=MAX_GRAPH_WORK;
         let result=a.join(b,&[1],&mut work).unwrap();
         assert_eq!(result.scope,vec![0]);
-        assert_eq!(result.rows[&vec![0]],vec![Signed(25)]);
-        assert_eq!(result.rows[&vec![1]],vec![Signed(90)]);
+        assert_eq!(result.rows[&vec![0]].as_slice(),vec![Signed(25)]);
+        assert_eq!(result.rows[&vec![1]].as_slice(),vec![Signed(90)]);
     }
 }
 
@@ -2263,11 +2372,11 @@ mod joint_interface_compression_tests{
         // retained rows per fiber. Each complete right fiber is equal.
         let a=Support{scope:vec![0,1,2],rows:(0..16).flat_map(|x|
             (0..8).flat_map(move |k|(0..8).map(move |j|
-                (vec![x,k,j],vec![Natural(1),Signed(x as i128-8),Signed(0)])))
+                (vec![x,k,j],Weight::from(vec![Natural(1),Signed(x as i128-8),Signed(0)]))))
         ).collect()};
         let b=Support{scope:vec![1,2,3],rows:(0..8).flat_map(|k|
             (0..8).flat_map(move |j|(0..16).map(move |y|
-                (vec![k,j,y],vec![Natural(1),Signed(y as i128-8),Signed(0)])))
+                (vec![k,j,y],Weight::from(vec![Natural(1),Signed(y as i128-8),Signed(0)]))))
         ).collect()};
         (a,b)
     }
@@ -2281,7 +2390,7 @@ mod joint_interface_compression_tests{
             .unwrap().expect("profitable composite interface");
         assert_eq!(compressed.len(),256);
         for x in 0..16{for y in 0..16{
-            assert_eq!(compressed[&vec![x,y]],vec![Natural(64),Signed(64*(x as i128-8)*(y as i128-8)),Signed(0)]);
+            assert_eq!(compressed[&vec![x,y]].as_slice(),vec![Natural(64),Signed(64*(x as i128-8)*(y as i128-8)),Signed(0)]);
         }}
         drop(index);
         let actual=a.join(b,&[1,2],&mut work).unwrap();
@@ -2310,8 +2419,8 @@ mod joint_interface_compression_tests{
             Ok(vec![Natural(p.n),Signed(if axis==0{0}else{p.n as i128})])
         }).unwrap();
         assert_eq!(result,vec![
-            (vec![0,0,0],vec![Natural(24),Signed(0)]),
-            (vec![1,0,0],vec![Natural(1),Signed(0)]),
+            (vec![0,0,0],Weight::from(vec![Natural(24),Signed(0)])),
+            (vec![1,0,0],Weight::from(vec![Natural(1),Signed(0)])),
         ]);
     }
     #[test]
@@ -2330,17 +2439,17 @@ mod joint_interface_compression_tests{
     #[test]
     fn composite_projection_retains_shared_boundary_and_zero_support(){
         let a=Support{scope:vec![0,1,2],rows:[
-            (vec![0,0,0],vec![Signed(3)]),(vec![0,1,1],vec![Signed(-3)]),
-            (vec![1,0,0],vec![Signed(7)]),
+            (vec![0,0,0],Weight::from(vec![Signed(3)])),(vec![0,1,1],Weight::from(vec![Signed(-3)])),
+            (vec![1,0,0],Weight::from(vec![Signed(7)])),
         ].into_iter().collect()};
         let b=Support{scope:vec![0,1,2],rows:[
-            (vec![0,0,0],vec![Signed(2)]),(vec![0,1,1],vec![Signed(2)]),
-            (vec![1,0,0],vec![Signed(5)]),
+            (vec![0,0,0],Weight::from(vec![Signed(2)])),(vec![0,1,1],Weight::from(vec![Signed(2)])),
+            (vec![1,0,0],Weight::from(vec![Signed(5)])),
         ].into_iter().collect()};
         let mut work=MAX_GRAPH_WORK;
         let result=a.join(b,&[1,2],&mut work).unwrap();
         assert_eq!(result.scope,vec![0]);assert_eq!(result.rows.len(),2);
-        assert_eq!(result.rows[&vec![0]],vec![Signed(0)]);
-        assert_eq!(result.rows[&vec![1]],vec![Signed(35)]);
+        assert_eq!(result.rows[&vec![0]].as_slice(),vec![Signed(0)]);
+        assert_eq!(result.rows[&vec![1]].as_slice(),vec![Signed(35)]);
     }
 }
