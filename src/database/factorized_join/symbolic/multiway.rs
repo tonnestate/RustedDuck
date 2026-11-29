@@ -683,7 +683,7 @@ fn grouped_graph_inputs<'a>(sides:&'a [Side],layout:&GraphLayout,work:&mut usize
 // work allowance; no unbounded call to evaluate_projected is needed.
 // A key's presence is Boolean support, even when every numerical
 // channel is zero. Empty vectors recover the Boolean-only projection.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 enum ChannelValue{Natural(u128),Signed(i128)}
 fn channel_combine(a:ChannelValue,b:ChannelValue,multiply:bool)->Result<ChannelValue,QueryError>{
     match (a,b){
@@ -706,6 +706,82 @@ fn accumulate_channels(rows:&mut BTreeMap<Vec<Key>,Vec<ChannelValue>>,key:Vec<Ke
     Ok(())
 }
 struct Support{scope:Vec<Var>,rows:BTreeMap<Vec<Key>,Vec<ChannelValue>>}
+type SupportIndex<'a>=BTreeMap<Vec<Key>,Vec<(&'a Vec<Key>,&'a Vec<ChannelValue>)>>;
+
+// Exact observational quotient of the eliminated interface.
+// A right fiber is the complete residual support AND every weight
+// vector, not a histogram, rank estimate or unverified fingerprint.
+// Only the coordinate being eliminated may be removed from its key.
+fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
+    projection:&[(bool,usize)],omit:Var,index:&SupportIndex<'_>,work:&mut usize)
+    ->Result<Option<BTreeMap<Vec<Key>,Vec<ChannelValue>>>,QueryError>{
+    let (Ok(ai),Ok(bi))=(a.scope.binary_search(&omit),b.scope.binary_search(&omit))else{return Ok(None);};
+    if index.len()<2||!shared.contains(&(ai,bi)){return Ok(None);}
+    let before=*work;
+    let width=a.rows.values().next().map_or(0,Vec::len);
+    // Exact ordered signatures: residual keys and borrowed weight
+    // vectors. Key equality cannot erase zero-valued support.
+    type Signature<'a>=Vec<(Vec<Key>,&'a [ChannelValue])>;
+    let mut classes=BTreeMap::<Signature<'_>,usize>::new();
+    let mut membership=BTreeMap::<&Vec<Key>,usize>::new();
+    for (key,fiber) in index{
+        graph_charge(work,fiber.len().saturating_mul(b.scope.len().saturating_add(width).saturating_add(1)))?;
+        let signature=fiber.iter().map(|(row,value)|{
+            let mut residual=(**row).clone();residual.remove(bi);
+            (residual,value.as_slice())
+        }).collect::<Vec<_>>();
+        let next=classes.len();
+        let id=*classes.entry(signature).or_insert(next);
+        membership.insert(key,id);
+    }
+    if classes.len()==index.len(){return Ok(None);}
+    let mut fibers=vec![None;classes.len()];
+    for (signature,&id) in &classes{fibers[id]=Some(signature);}
+    // Distributivity: within an equal right-residual class, sum left
+    // weights at the same retained coordinates before multiplication.
+    let mut left=BTreeMap::<(usize,Vec<Key>),Vec<ChannelValue>>::new();
+    let mut original_pairs=0usize;
+    for (row,value) in &a.rows{
+        graph_charge(work,shared.len().saturating_add(1))?;
+        let key=shared.iter().map(|&(i,_)|row[i]).collect::<Vec<_>>();
+        let Some(&class)=membership.get(&&key)else{continue;};
+        let fiber=fibers[class].ok_or(QueryError::InvalidBindings)?;
+        original_pairs=original_pairs.saturating_add(fiber.len());
+        graph_charge(work,a.scope.len().saturating_add(width).saturating_add(1))?;
+        let mut residual=row.clone();residual.remove(ai);
+        use std::collections::btree_map::Entry;
+        match left.entry((class,residual)){
+            Entry::Vacant(e)=>{e.insert(value.clone());}
+            Entry::Occupied(mut e)=>{
+                if e.get().len()!=value.len(){return Err(QueryError::InvalidBindings);}
+                for (dst,&v) in e.get_mut().iter_mut().zip(value){
+                    *dst=channel_combine(*dst,v,false)?;
+                }
+            }
+        }
+    }
+    let reduced_pairs=left.keys().fold(0usize,|n,(class,_)|
+        n.saturating_add(fibers[*class].map_or(0,Vec::len)));
+    let pair_cost=scope.len().saturating_add(1).saturating_add(width.saturating_mul(2));
+    // Include failed discovery and left pre-aggregation work. Do not
+    // replace the ordinary path merely because two signatures match.
+    let saved=original_pairs.saturating_sub(reduced_pairs).saturating_mul(pair_cost);
+    if saved<=before-*work{return Ok(None);}
+    let mut rows=BTreeMap::new();
+    for ((class,l),lv) in left{
+        let fiber=fibers[class].ok_or(QueryError::InvalidBindings)?;
+        graph_charge(work,fiber.len().saturating_mul(pair_cost))?;
+        for (r,rv) in fiber{
+            if lv.len()!=rv.len(){return Err(QueryError::InvalidBindings);}
+            let values=lv.iter().zip(*rv).map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?;
+            let key=projection.iter().map(|&(is_left,i)|{
+                if is_left{l[i-usize::from(i>ai)]}else{r[i-usize::from(i>bi)]}
+            }).collect();
+            accumulate_channels(&mut rows,key,values)?;
+        }
+    }
+    Ok(Some(rows))
+}
 impl Support{
     fn project(self,var:Var,work:&mut usize)->Result<Self,QueryError>{
         let pos=self.scope.binary_search(&var).map_err(|_|QueryError::InvalidBindings)?;
@@ -727,9 +803,21 @@ impl Support{
             Ok(i)=>(true,i),Err(_)=>(false,b.scope.binary_search(v).expect("union scope"))
         }).collect::<Vec<_>>();
         graph_charge(work,a.rows.len().saturating_add(b.rows.len()).saturating_mul(shared.len().saturating_add(1)))?;
-        let mut index=BTreeMap::<Vec<Key>,Vec<(&Vec<Key>,&Vec<ChannelValue>)>>::new();
+        let mut index=SupportIndex::new();
         for (row,v) in &b.rows{
             index.entry(shared.iter().map(|&(_,j)|row[j]).collect()).or_default().push((row,v));
+        }
+        // Only a fused elimination can identify different shared
+        // keys. The ordinary sparse join remains the exact fallback.
+        if let Some(var)=omit{
+            let mut trial=*work/2;let before=trial;
+            let attempt=fiber_quotient(&a,&b,&shared,&scope,&projection,var,&index,&mut trial);
+            *work-=before-trial;
+            match attempt{
+                Ok(Some(rows))=>return Ok(Self{scope,rows}),
+                Ok(None)|Err(QueryError::InputFactorLimit|QueryError::UncertifiedExpression|QueryError::Overflow)=>{},
+                Err(e)=>return Err(e),
+            }
         }
         let mut rows=BTreeMap::new();
         for (l,lv) in &a.rows{
