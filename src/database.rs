@@ -589,11 +589,11 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::DecimalList(v)=>Some(Input::Text(crate::list::decimal_format(&v))),
     }))
 }
-pub struct Database{catalog:BTreeMap<String,Entry>,limits:Limits,transaction:Option<BTreeMap<String,Entry>>}
+pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>)>}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
 impl Database{
-    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),limits,transaction:None}}
+    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),type_aliases:BTreeMap::new(),limits,transaction:None}}
     pub fn in_transaction(&self)->bool{self.transaction.is_some()}
     pub fn column_types(&self,name:&str)->Option<&[LogicalType]>{self.catalog.get(name).map(|e|e.types.as_slice())}
 
@@ -609,7 +609,7 @@ impl Database{
                 table:entry.table.query_view(cache_limit())?,
             });
         }
-        self.transaction=Some(backup);
+        self.transaction=Some((backup,self.type_aliases.clone()));
         Ok(())
     }
     fn commit(&mut self)->Result<(),DatabaseError>{
@@ -617,11 +617,13 @@ impl Database{
         Ok(())
     }
     fn rollback(&mut self)->Result<(),DatabaseError>{
-        self.catalog=self.transaction.take().ok_or_else(||error("no active transaction"))?;
+        let (catalog,aliases)=self.transaction.take().ok_or_else(||error("no active transaction"))?;
+        self.catalog=catalog;self.type_aliases=aliases;
         Ok(())
     }
     pub fn execute(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
-        self.execute_statement(sql::parse(statement).map_err(DatabaseError::Sql)?)
+        let stmt=sql::parse_with_types(statement,&self.type_aliases).map_err(DatabaseError::Sql)?;
+        self.execute_statement(stmt)
     }
     // Materialize the source against the current statement snapshot
     // before acquiring a mutable destination. The same lowered VALUES
@@ -1001,6 +1003,7 @@ impl Database{
                 let skip=match inner.as_ref(){
                     Statement::Create(name,..)|Statement::CreateAs(name,_)=>self.catalog.contains_key(name),
                     Statement::Drop(name)=>!self.catalog.contains_key(name),
+                    Statement::DropType(name)=>!self.type_aliases.contains_key(name),
                     _=>return Err(error("invalid conditional DDL")),
                 };
                 Ok(if skip{None}else{Some(*inner)})
@@ -1047,6 +1050,29 @@ impl Database{
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
             Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
             Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
+            Statement::CreateType(name,ty)=>{
+                if !valid_type_alias_name(&name){return Err(error("reserved or invalid type name"));}
+                if self.type_aliases.contains_key(&name){return Err(error("type already exists"));}
+                if self.type_aliases.len()>=1024{return Err(error("type catalog limit"));}
+                let schema=crate::nested::catalog_schema(ty).map_err(|_|error("unsupported named type schema"))?;
+                let bytes=schema.encode_schema().map_err(|_|error("invalid named type schema"))?;
+                if bytes.len()>crate::nested::MAX_CATALOG_SCHEMA_BYTES{return Err(error("named type schema limit"));}
+                self.type_aliases.insert(name,ty);
+                Ok(ResultSet::Affected(0))
+            }
+            Statement::DropType(name)=>{
+                let ty=*self.type_aliases.get(&name).ok_or_else(||error("unknown type"))?;
+                let schema=crate::nested::catalog_schema(ty).map_err(|_|error("invalid named type"))?;
+                // Structural dependency protection: the catalog interns
+                // descriptors, not nominal identities. This deliberately
+                // rejects even an independently declared identical shape.
+                let used=self.catalog.values().flat_map(|e|e.types.iter().copied())
+                    .chain(self.type_aliases.iter().filter(|(n,_)|*n!=&name).map(|(_,t)|*t))
+                    .any(|t|crate::nested::catalog_schema(t).is_ok_and(|s|crate::nested::schema_contains(&s,&schema)));
+                if used{return Err(error("cannot drop structurally referenced type"));}
+                self.type_aliases.remove(&name);
+                Ok(ResultSet::Affected(0))
+            }
             Statement::Create(name,columns,checks,specs,foreign)=>{
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{
@@ -1873,5 +1899,35 @@ mod native_map_sql_tests{
         assert!(db.execute("SELECT map([1,1],['a','b']) FROM m").is_err());
         assert!(db.execute("SELECT map([NULL],['a']) FROM m").is_err());
         assert!(db.execute("SELECT map([1,2],['a']) FROM m").is_err());
+    }
+}
+
+
+fn valid_type_alias_name(name:&str)->bool{
+    !name.is_empty()&&name.len()<=255&&name.bytes().enumerate().all(|(i,b)|b==b'_'||b.is_ascii_lowercase()||(i>0&&b.is_ascii_digit()))&&
+        LogicalType::parse(name).is_none()&&!matches!(name,"tuple"|"struct"|"union"|"enum"|"map"|"decimal"|"numeric"|"time"|"timestamp"|"double")
+}
+
+#[cfg(test)]
+mod named_type_catalog_tests{
+    use super::*;
+    #[test]
+    fn named_types_transaction_and_dependencies(){
+        let mut db=Database::default();
+        db.execute("CREATE TYPE mood AS ENUM('z','a')").unwrap();
+        db.execute("CREATE TYPE payload AS STRUCT(state mood,values BIGINT[])").unwrap();
+        db.execute("CREATE TABLE t(id BIGINT,m mood,p payload)").unwrap();
+        db.execute("INSERT INTO t(id,m) VALUES (1,'a')").unwrap();
+        assert!(db.execute("DROP TYPE mood").is_err());
+        assert!(db.execute("DROP TYPE payload").is_err());
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TYPE temporary_type AS ENUM('x')").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert!(db.execute("CREATE TABLE x(v temporary_type)").is_err());
+        db.execute("DROP TABLE t").unwrap();
+        db.execute("DROP TYPE payload").unwrap();
+        db.execute("DROP TYPE mood").unwrap();
+        db.execute("DROP TYPE IF EXISTS mood").unwrap();
+        assert!(db.execute("CREATE TABLE x(v mood)").is_err());
     }
 }

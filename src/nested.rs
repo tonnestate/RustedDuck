@@ -1844,3 +1844,15 @@ mod enum_range_tests{
         assert!(enum_range_labels(&t,Some(3),None).is_err());
     }
 }
+
+
+pub(crate) fn schema_contains(schema:&NestedType,needle:&NestedType)->bool{
+    if schema==needle{return true;}
+    match schema{
+        NestedType::Struct(fields)|NestedType::Union(fields)=>fields.iter().any(|f|schema_contains(&f.ty,needle)),
+        NestedType::Tuple(children)=>children.iter().any(|c|schema_contains(c,needle)),
+        NestedType::List(c)|NestedType::Array(c,_)=>schema_contains(c,needle),
+        NestedType::Map(k,v)=>schema_contains(k,needle)||schema_contains(v,needle),
+        _=>false,
+    }
+}

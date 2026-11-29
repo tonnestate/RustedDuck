@@ -37,6 +37,9 @@ const KEY_JOURNALED:&[u8;8]=b"RDUCK023";
 const FK_MANIFEST:&[u8;8]=b"RDUCK024";
 const FK_SNAPSHOT:&[u8;8]=b"RDUCK025";
 const FK_JOURNALED:&[u8;8]=b"RDUCK026";
+const TYPE_MANIFEST:&[u8;8]=b"RDUCK027";
+const TYPE_SNAPSHOT:&[u8;8]=b"RDUCK028";
+const TYPE_JOURNALED:&[u8;8]=b"RDUCK029";
 mod residual;
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
@@ -565,15 +568,17 @@ fn read_foreign<R:Read>(d:&mut Decoder<R>,enabled:bool)->Result<Vec<crate::sql::
 }
 fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),DatabaseError>{
     let mut e=Encoder::new(output);
-    let foreign=db.catalog.values().any(|e|!e.foreign.is_empty());
+    let named=!db.type_aliases.is_empty();
+    let foreign=named||db.catalog.values().any(|e|!e.foreign.is_empty());
     let keys=foreign||db.catalog.values().any(|e|!e.keys.is_empty());
     let checks=keys||db.catalog.values().any(|e|!e.checks.is_empty());
     let constraints=checks||db.catalog.values().any(|e|e.not_null.iter().any(|&v|v));
     let defaults=constraints||db.catalog.values().any(|e|e.defaults.iter().any(Option::is_some));
     let typed=defaults||db.catalog.values().any(|e|e.types.iter().any(|t|*t!=LogicalType::BigInt));
     if let Some(meta)=meta {
-        e.put(if foreign{FK_JOURNALED}else if keys{KEY_JOURNALED}else if checks{CHECK_JOURNALED}else if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
-    }else{e.put(if foreign{FK_SNAPSHOT}else if keys{KEY_SNAPSHOT}else if checks{CHECK_SNAPSHOT}else if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
+        e.put(if named{TYPE_JOURNALED}else if foreign{FK_JOURNALED}else if keys{KEY_JOURNALED}else if checks{CHECK_JOURNALED}else if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
+    }else{e.put(if named{TYPE_SNAPSHOT}else if foreign{FK_SNAPSHOT}else if keys{KEY_SNAPSHOT}else if checks{CHECK_SNAPSHOT}else if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
+    if named{write_type_aliases(&mut e,&db.type_aliases)?;}
     e.count(db.catalog.len())?;
     let mut remaining=MAX_CELLS;
     for (name,entry) in &db.catalog{
@@ -607,17 +612,19 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    let has_foreign=&magic==FK_SNAPSHOT||&magic==FK_JOURNALED;
+    let named=&magic==TYPE_SNAPSHOT||&magic==TYPE_JOURNALED;
+    let has_foreign=named||&magic==FK_SNAPSHOT||&magic==FK_JOURNALED;
     let has_keys=has_foreign||&magic==KEY_SNAPSHOT||&magic==KEY_JOURNALED;
     let has_checks=has_keys||&magic==CHECK_SNAPSHOT||&magic==CHECK_JOURNALED;
     let has_constraints=has_checks||&magic==CONSTRAINT_SNAPSHOT||&magic==CONSTRAINT_JOURNALED;
     let has_defaults=has_constraints||&magic==DEFAULT_SNAPSHOT||&magic==DEFAULT_JOURNALED;
     let typed=has_defaults||&magic==TYPED_SNAPSHOT || &magic==TYPED_JOURNALED;
-    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT||&magic==DEFAULT_SNAPSHOT||&magic==CONSTRAINT_SNAPSHOT||&magic==CHECK_SNAPSHOT||&magic==KEY_SNAPSHOT||&magic==FK_SNAPSHOT{None}
-    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED||&magic==DEFAULT_JOURNALED||&magic==CONSTRAINT_JOURNALED||&magic==CHECK_JOURNALED||&magic==KEY_JOURNALED||&magic==FK_JOURNALED{
+    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT||&magic==DEFAULT_SNAPSHOT||&magic==CONSTRAINT_SNAPSHOT||&magic==CHECK_SNAPSHOT||&magic==KEY_SNAPSHOT||&magic==FK_SNAPSHOT||&magic==TYPE_SNAPSHOT{None}
+    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED||&magic==DEFAULT_JOURNALED||&magic==CONSTRAINT_JOURNALED||&magic==CHECK_JOURNALED||&magic==KEY_JOURNALED||&magic==FK_JOURNALED||&magic==TYPE_JOURNALED{
         let mut id=[0;16];d.get(&mut id)?;
         Some(SnapshotMeta{id,sequence:d.u64()?})
     }else{return Err(invalid("unsupported snapshot format or version").into());};
+    let type_aliases=if named{read_type_aliases(&mut d)?}else{BTreeMap::new()};
     let tables=d.count(limits.max_tables)?;
     let mut catalog=BTreeMap::new();let mut remaining=MAX_CELLS;
     for _ in 0..tables{
@@ -684,7 +691,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
     }
     d.finish()?;
     super::foreign::validate_catalog(&catalog)?;
-    Ok((Database{catalog,limits,transaction:None},meta))
+    Ok((Database{catalog,type_aliases,limits,transaction:None},meta))
 }
 
 struct Temporary{path:PathBuf,armed:bool}
@@ -716,7 +723,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }
@@ -761,3 +768,27 @@ pub(super) fn atomic_write(path:&Path,write:impl FnOnce(&File)->Result<(),Databa
         File::open(parent)?.sync_all()?;
         Ok(())
     }
+
+
+fn write_type_aliases<W:Write>(e:&mut Encoder<W>,aliases:&BTreeMap<String,LogicalType>)->io::Result<()>{
+    if aliases.len()>1024{return Err(invalid("type catalog limit"));}
+    e.count(aliases.len())?;
+    for (name,ty) in aliases{
+        if !super::valid_type_alias_name(name){return Err(invalid("invalid type alias"));}
+        e.name(name)?;write_type(e,*ty)?;
+    }
+    Ok(())
+}
+fn read_type_aliases<R:Read>(d:&mut Decoder<R>)->io::Result<BTreeMap<String,LogicalType>>{
+    let count=d.count(1024)?;
+    let mut out=BTreeMap::new();
+    for _ in 0..count{
+        let name=d.name()?;
+        if !super::valid_type_alias_name(&name){return Err(invalid("invalid type alias"));}
+        let ty=read_types(d,1,true)?[0];
+        let schema=crate::nested::catalog_schema(ty).map_err(|_|invalid("invalid named type schema"))?;
+        schema.validate().map_err(|_|invalid("invalid named type schema"))?;
+        if out.insert(name,ty).is_some(){return Err(invalid("duplicate type alias"));}
+    }
+    Ok(out)
+}

@@ -153,6 +153,7 @@ impl ConflictAction{
 pub(crate) enum ReturnItem{Star,Column(Name,Option<String>)}
 pub(crate) enum Statement {
     ConditionalDdl(Box<Statement>),
+    CreateType(String,LogicalType),DropType(String),
     Returning(Box<Statement>,Vec<ReturnItem>),
     Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>,ConflictAction),
     InsertSelect(String,Option<Vec<String>>,bool,Select,ConflictAction),CreateAs(String,Select),Drop(String),Select(Select),
@@ -246,7 +247,8 @@ fn render_tokens(tokens:&[Token])->String{
 }
 pub(crate) fn parse_check(source:&str)->Result<Condition,String>{
     if source.len()>MAX_CHECK_BYTES{return Err("CHECK expression length limit".into());}
-    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0};
+    let aliases=std::collections::BTreeMap::new();
+    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases:&aliases};
     let c=p.disjunction(0)?;
     if p.peek().is_some(){return Err("unexpected CHECK expression token".into());}
     Ok(c)
@@ -263,8 +265,8 @@ pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<Str
     if n.qualifier.is_some(){return Err("qualified CHECK column not supported".into());}
     out.insert(n.column.clone());Ok(())
 }
-struct Parser {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize}
-impl Parser {
+struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>}
+impl Parser<'_> {
     fn peek(&self)->Option<&Token>{self.tokens.get(self.at)}
     fn next(&mut self)->Option<Token>{let t=self.peek()?.clone();self.at+=1;Some(t)}
     fn take(&mut self,t:Token)->bool{if self.peek()==Some(&t){self.at+=1;true}else{false}}
@@ -590,7 +592,7 @@ impl Parser {
         if name=="timestamp"&&self.eat("with"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::TimestampTz);}
         if name=="timestamp"&&self.eat("without"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::Timestamp);}
         if name=="double"{self.eat("precision");}
-        let t=LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))?;
+        let t=LogicalType::parse(&name).or_else(||self.aliases.get(&name).copied()).ok_or_else(||format!("unsupported SQL type {name}"))?;
         self.sequence_type_suffix(t)
     }
     fn sequence_type_suffix(&mut self,mut t:LogicalType)->Result<LogicalType,String>{
@@ -1195,6 +1197,12 @@ impl Parser {
         }else if self.eat("rollback"){
             self.eat("work");Ok(Statement::Rollback)
         }else if self.eat("create"){
+            if self.eat("type"){
+                let name=self.ident()?;
+                self.word("as")?;
+                let ty=self.logical_type()?;
+                return Ok(Statement::CreateType(name,ty));
+            }
             self.word("table")?;
             let conditional=if self.eat("if"){self.word("not")?;self.word("exists")?;true}else{false};
             let name=self.ident()?;
@@ -1355,6 +1363,11 @@ impl Parser {
             }else{return Err("unsupported ALTER TABLE action".into());};
             Ok(Statement::Alter(table,action))
         }else if self.eat("drop"){
+            if self.eat("type"){
+                let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
+                let stmt=Statement::DropType(self.ident()?);
+                return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
+            }
             self.word("table")?;
             let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
             let stmt=Statement::Drop(self.ident()?);
@@ -1365,7 +1378,10 @@ impl Parser {
     }
 }
 pub(crate) fn parse(sql:&str)->Result<Statement,String>{
-    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0};
+    parse_with_types(sql,&std::collections::BTreeMap::new())
+}
+pub(crate) fn parse_with_types(sql:&str,aliases:&std::collections::BTreeMap<String,LogicalType>)->Result<Statement,String>{
+    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases};
     let mut s=p.statement()?;
     if p.eat("returning"){
         if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){

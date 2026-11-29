@@ -142,7 +142,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
 fn mutation(s:&Statement)->bool {
     match s{
         Statement::Returning(inner,_)|Statement::ConditionalDdl(inner)=>mutation(inner),
-        _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
+        _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::CreateType(..)|Statement::DropType(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
     }
 }
 fn u64_at(bytes:&[u8])->u64 {
@@ -172,10 +172,11 @@ fn new_identity()->io::Result<[u8;16]> {
 }
 
 /// Decode a single legacy SQL mutation or a complete transaction frame.
-/// All member statements are parsed before any member is replayed.
-fn decode_mutation(bytes:&[u8])->Result<Statement,DatabaseError>{
+/// Validate member frame lengths first; parse in replay order because
+/// CREATE TYPE may introduce aliases used by subsequent members.
+fn decode_mutation(db:&Database,bytes:&[u8])->Result<Statement,DatabaseError>{
     let text=std::str::from_utf8(bytes).map_err(|_|invalid("journal statement UTF-8"))?;
-    let stmt=sql::parse(text).map_err(|_|invalid("journal statement cannot be parsed"))?;
+    let stmt=sql::parse_with_types(text,&db.type_aliases).map_err(|_|invalid("journal statement cannot be parsed"))?;
     if !mutation(&stmt){return Err(invalid("non-mutation journal record").into());}
     // Projection and its client result budget are not durable state.
     Ok(match stmt{Statement::Returning(inner,_)=>*inner,stmt=>stmt})
@@ -188,14 +189,14 @@ fn replay(db:&mut Database,bytes:&[u8])->Result<(),DatabaseError>{
             let n=u32_at(&rest[..4]) as usize;
             rest=&rest[4..];
             if n==0 || n>rest.len(){return Err(invalid("invalid transaction member length").into());}
-            statements.push(decode_mutation(&rest[..n])?);
+            statements.push(&rest[..n]);
             rest=&rest[n..];
         }
         if statements.is_empty(){return Err(invalid("empty transaction frame").into());}
         // Recovery is private until the entire log has validated. If
         // a member fails, open fails and the partial catalog is dropped.
-        for stmt in statements{db.execute_statement(stmt)?;}
-    }else{db.execute_statement(decode_mutation(bytes)?)?;}
+        for member in statements{let stmt=decode_mutation(db,member)?;db.execute_statement(stmt)?;}
+    }else{let stmt=decode_mutation(db,bytes)?;db.execute_statement(stmt)?;}
     Ok(())
 }
 
@@ -322,7 +323,7 @@ impl DurableDatabase {
     /// remain pending until COMMIT or ROLLBACK.
     pub fn execute(&mut self,sql_text:&str)->Result<ResultSet,DatabaseError> {
         self.healthy()?;
-        let stmt=sql::parse(sql_text).map_err(DatabaseError::Sql)?;
+        let stmt=sql::parse_with_types(sql_text,&self.db.type_aliases).map_err(DatabaseError::Sql)?;
         let Some(stmt)=self.db.resolve_conditional_ddl(stmt)? else{return Ok(ResultSet::Affected(0));};
         let stmt=match stmt{
             Statement::CreateAs(name,source)=>return self.execute_ctas(name,source),
