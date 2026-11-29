@@ -1136,21 +1136,26 @@ fn unified_grouped(axes:&[Vec<GraphInput<'_>>],plans:&[MultiOp],kinds:&[Agg],out
         Err(e)=>return Err(e),
     };
     *work-=before-trial;
-    // A failed rank contraction must not publish partial results.
-    // Retry the original observations within the remaining allowance.
-    let mut active=None;
-    let result=if let Some(plan)=ranked.as_ref(){
+    // Include final coefficient reconstruction in the speculative
+    // transaction. Overflow there must also retry the original weighted
+    // plan, not unnecessarily discard it for a per-group fallback.
+    if let Some(plan)=ranked.as_ref(){
         let mut trial=*work/2;let before=trial;
-        let result=contract_observations(axes,&channels,Some(plan),max_groups,&mut trial);
+        let result=contract_observations(axes,&channels,Some(plan),max_groups,&mut trial)
+            .and_then(|rows|finalize_observations(axes,plans,kinds,outputs,&plan.requests,rows,limit,&mut trial));
         *work-=before-trial;
         match result{
-            Ok(rows)=>{active=Some(plan);rows},
-            Err(QueryError::InputFactorLimit|QueryError::UncertifiedExpression|QueryError::Overflow)=>
-                contract_observations(axes,&channels,None,max_groups,work)?,
+            Ok(rows)=>return Ok(rows),
+            Err(QueryError::InputFactorLimit|QueryError::UncertifiedExpression|QueryError::Overflow)=>{},
             Err(e)=>return Err(e),
         }
-    }else{contract_observations(axes,&channels,None,max_groups,work)?};
-    let requests=active.map_or(requests.as_slice(),|p|p.requests.as_slice());
+    }
+    let result=contract_observations(axes,&channels,None,max_groups,work)?;
+    finalize_observations(axes,plans,kinds,outputs,&requests,result,limit,work)
+}
+fn finalize_observations(axes:&[Vec<GraphInput<'_>>],plans:&[MultiOp],kinds:&[Agg],outputs:&[GroupOutput],
+    requests:&[ProjectedOutput],result:Vec<(Vec<usize>,Vec<ChannelValue>)>,limit:usize,work:&mut usize)
+    ->Result<Vec<Vec<Value>>,QueryError>{
     if result.len()>limit{return Err(QueryError::InputFactorLimit);}
     let mut rows=Vec::with_capacity(result.len());
     for (ix,values) in result{
@@ -1974,5 +1979,74 @@ mod observational_rank_quotient_tests{
         let original=requests.iter().map(|r|evaluate(r,&before[0].1)).collect::<Vec<_>>();
         let reduced=plan.requests.iter().map(|r|evaluate(r,&after[0].1)).collect::<Vec<_>>();
         assert_eq!(original,vec![3,24,48,72,96,0]);assert_eq!(original,reduced);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_observational_rank_tests{
+    use super::*;
+    fn profile(v:i128)->Profile{
+        Profile{n:1,groups:Vec::new(),stats:Vec::new(),
+            moments:vec![MomentState{n:1,sums:(1i128..=4).map(|k|Some(k*v)).collect()}]}
+    }
+    #[test]
+    fn shared_certificates_enable_two_axis_reduction(){
+        let a=(1i128..=3).map(profile).collect::<Vec<_>>();
+        let b=(2i128..=4).map(profile).collect::<Vec<_>>();
+        let c=profile(1);
+        let axes=vec![
+            vec![GraphInput{scope:vec![0],rows:a.iter().enumerate().map(|(i,p)|(vec![i as Key],p)).collect()}],
+            vec![GraphInput{scope:vec![0,1],rows:b.iter().enumerate().map(|(i,p)|(vec![i as Key,i as Key],p)).collect()}],
+            vec![GraphInput{scope:vec![1],rows:(0..4096).map(|i|(vec![i],&c)).collect()}],
+        ];
+        let mut observations=vec![vec![Observation::Rows;3],vec![Observation::Valid(0);3]];
+        for i in 0..4{for j in 0..4{
+            observations.push(vec![Observation::Moment(0,i),Observation::Moment(0,j),Observation::Moment(0,0)]);
+        }}
+        let mut requests=vec![ProjectedOutput::Star(0)];
+        requests.extend((2..18).map(|i|ProjectedOutput::Expression{kind:Agg::Sum,valid:1,terms:vec![(1,i)]}));
+        let mut work=MAX_GRAPH_WORK;
+        let plan=rank_observations(&axes,&observations,&requests,1,&mut work).unwrap().unwrap();
+        assert_eq!(plan.reduced_axes,vec![0,1]);
+        assert_eq!(plan.channels.len(),3);
+        assert_eq!(plan.basis[0].len(),1);assert_eq!(plan.basis[1].len(),1);
+        assert!(plan.channels.iter().any(|c|matches!(c[0],RankCoordinate::Basis(_))&&matches!(c[1],RankCoordinate::Basis(_))));
+        let original=contract_observations(&axes,&observations,None,1,&mut work).unwrap();
+        let reduced=contract_observations(&axes,&observations,Some(&plan),1,&mut work).unwrap();
+        assert_eq!(original.len(),1);assert_eq!(reduced.len(),1);
+        assert_eq!(original[0].0,reduced[0].0);
+        let evaluate=|r:&ProjectedOutput,v:&[ChannelValue]|match r{
+            ProjectedOutput::Star(i)=>natural(v,*i).unwrap() as i128,
+            ProjectedOutput::Expression{valid,terms,..}=>{
+                assert_eq!(natural(v,*valid).unwrap(),3);
+                terms.iter().map(|&(c,i)|c*signed(v,i).unwrap()).sum()
+            }
+        };
+        let raw=requests.iter().map(|r|evaluate(r,&original[0].1)).collect::<Vec<_>>();
+        let compressed=plan.requests.iter().map(|r|evaluate(r,&reduced[0].1)).collect::<Vec<_>>();
+        assert_eq!(raw[0],3);assert_eq!(raw[1],20);assert_eq!(raw[16],320);
+        assert_eq!(raw,compressed);
+    }
+    #[test]
+    fn failed_second_stage_preserves_first_stage(){
+        let a=profile(1);let b=profile(2);
+        let mut extreme=profile(1);
+        extreme.moments[0].sums=vec![Some(-1),Some(i128::MIN),Some(0),Some(0)];
+        let axes=vec![
+            vec![GraphInput{scope:vec![0],rows:vec![(vec![0],&a),(vec![1],&b)]}],
+            vec![GraphInput{scope:vec![0,1],rows:vec![(vec![0,0],&extreme)]}],
+            vec![GraphInput{scope:vec![1],rows:vec![(vec![0],&a)]}],
+        ];
+        let observations=(0..2).flat_map(|i|(0..2).map(move |j|
+            vec![Observation::Moment(0,i),Observation::Moment(0,j),Observation::Moment(0,0)])).collect::<Vec<_>>();
+        let plan=RankedObservations::original(&observations,&[],3);
+        let mut work=MAX_GRAPH_WORK;
+        let buckets=rank_buckets(&plan,0,&mut work).unwrap();
+        let first=rank_stage(&axes,&plan,0,buckets,&mut work).unwrap().unwrap();
+        assert_eq!(first.channels.len(),2);
+        let buckets=rank_buckets(&first,1,&mut work).unwrap();
+        assert!(matches!(rank_stage(&axes,&first,1,buckets,&mut work),Err(QueryError::UncertifiedExpression)));
+        assert_eq!(first.channels.len(),2);assert_eq!(first.reduced_axes,vec![0]);
     }
 }
