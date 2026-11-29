@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,First,Last,AnyValue,FSum,FAvg,Sem,StringAgg,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,BitStringAgg,Histogram,MapConstruct,MapCardinality,MapExtract,MapExtractValue,MapContains,MapKeys,MapValues,MapConcat,BitCount,BitLength,BitOctetLength,BitGet,BitSet,BitPosition,BitPad,BitwiseAnd,BitwiseOr,BitwiseXor,BitwiseNot,BitShiftLeft,BitShiftRight,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,ApproxCountDistinct,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Subscript,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,First,Last,AnyValue,FSum,FAvg,Sem,StringAgg,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,BitStringAgg,Histogram,MapConstruct,MapCardinality,MapExtract,MapExtractValue,MapContains,MapContainsEntry,MapContainsValue,MapKeys,MapValues,MapConcat,BitCount,BitLength,BitOctetLength,BitGet,BitSet,BitPosition,BitPad,BitwiseAnd,BitwiseOr,BitwiseXor,BitwiseNot,BitShiftLeft,BitShiftRight,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,ApproxCountDistinct,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -114,6 +114,7 @@ impl Function{
         "list_bitstring_agg"=>Self::BitStringAgg,
         "list_histogram"=>Self::Histogram,"map"=>Self::MapConstruct,"cardinality"=>Self::MapCardinality,
         "map_extract"|"element_at"=>Self::MapExtract,"map_extract_value"=>Self::MapExtractValue,"map_contains"=>Self::MapContains,
+        "map_contains_entry"=>Self::MapContainsEntry,"map_contains_value"=>Self::MapContainsValue,
         "map_keys"=>Self::MapKeys,"map_values"=>Self::MapValues,"map_concat"=>Self::MapConcat,
         "bit_count"=>Self::BitCount,"bit_length"=>Self::BitLength,"get_bit"=>Self::BitGet,"set_bit"=>Self::BitSet,"bit_position"=>Self::BitPosition,"bitstring"=>Self::BitPad,"xor"=>Self::BitwiseXor,
         "list_skewness"=>Self::Skewness,"list_kurtosis"=>Self::Kurtosis,
@@ -126,7 +127,7 @@ impl Function{
         "list_reverse"|"array_reverse"=>Self::Reverse,_=>return None,
     })}
     pub(crate) fn name(self)->&'static str{match self{
-        Self::Length=>"length",Self::Extract=>"list_extract",Self::Contains=>"list_contains",
+        Self::Length=>"length",Self::Extract=>"list_extract",Self::Subscript=>"subscript",Self::Contains=>"list_contains",
         Self::Position=>"list_position",Self::HasAny=>"list_has_any",Self::HasAll=>"list_has_all",Self::Intersect=>"list_intersect",
         Self::InnerProduct=>"list_inner_product",Self::NegativeInnerProduct=>"list_negative_inner_product",
         Self::Distance=>"list_distance",Self::CosineSimilarity=>"list_cosine_similarity",Self::CosineDistance=>"list_cosine_distance",
@@ -146,7 +147,7 @@ impl Function{
         Self::BoolAnd=>"list_bool_and",Self::BoolOr=>"list_bool_or",
         Self::BitAnd=>"list_bit_and",Self::BitOr=>"list_bit_or",Self::BitXor=>"list_bit_xor",Self::BitStringAgg=>"list_bitstring_agg",
         Self::Histogram=>"list_histogram",Self::MapConstruct=>"map",Self::MapCardinality=>"cardinality",
-        Self::MapExtract=>"map_extract",Self::MapExtractValue=>"map_extract_value",Self::MapContains=>"map_contains",Self::MapKeys=>"map_keys",Self::MapValues=>"map_values",Self::MapConcat=>"map_concat",
+        Self::MapExtract=>"map_extract",Self::MapExtractValue=>"map_extract_value",Self::MapContains=>"map_contains",Self::MapContainsEntry=>"map_contains_entry",Self::MapContainsValue=>"map_contains_value",Self::MapKeys=>"map_keys",Self::MapValues=>"map_values",Self::MapConcat=>"map_concat",
         Self::BitCount=>"bit_count",Self::BitLength=>"bit_length",Self::BitOctetLength=>"octet_length",Self::BitGet=>"get_bit",Self::BitSet=>"set_bit",Self::BitPosition=>"bit_position",Self::BitPad=>"bitstring",Self::BitwiseAnd=>"&",Self::BitwiseOr=>"|",Self::BitwiseXor=>"xor",Self::BitwiseNot=>"~",Self::BitShiftLeft=>"<<",Self::BitShiftRight=>">>",
         Self::Skewness=>"list_skewness",Self::Kurtosis=>"list_kurtosis",
         Self::KurtosisPop=>"list_kurtosis_pop",Self::Mad=>"list_mad",
@@ -155,7 +156,7 @@ impl Function{
         Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::ApproxCountDistinct=>"list_approx_count_distinct",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::ApproxCountDistinct|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::First|Self::Last|Self::AnyValue|Self::FSum|Self::FAvg|Self::Sem|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::StringAgg=>n==1||n==2,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>(2..=4).contains(&n),Self::BitStringAgg=>n==1||n==3,Self::Histogram|Self::MapCardinality|Self::MapKeys|Self::MapValues=>n==1,Self::MapConcat=>(2..=64).contains(&n),Self::MapConstruct=>n==2,Self::BitCount|Self::BitLength|Self::BitwiseNot=>n==1,Self::BitSet=>n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::ApproxCountDistinct|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::First|Self::Last|Self::AnyValue|Self::FSum|Self::FAvg|Self::Sem|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::StringAgg=>n==1||n==2,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>(2..=4).contains(&n),Self::BitStringAgg=>n==1||n==3,Self::Histogram|Self::MapCardinality|Self::MapKeys|Self::MapValues=>n==1,Self::MapConcat=>(2..=64).contains(&n),Self::MapConstruct=>n==2,Self::MapContainsEntry=>n==3,Self::BitCount|Self::BitLength|Self::BitwiseNot=>n==1,Self::BitSet=>n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}

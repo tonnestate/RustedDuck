@@ -47,6 +47,7 @@ impl Scalar {
             }
             Self::ListCall(f @ crate::list::Function::Comparison(_),args) if args.len()==2=>format!("({} {} {})",args[0].label(),f.name(),args[1].label()),
             Self::ListCall(f @ crate::list::Function::IsNull(_),args) if args.len()==1=>format!("({} {})",args[0].label(),f.name()),
+            Self::ListCall(crate::list::Function::Subscript,args) if args.len()==2=>format!("{}[{}]",args[0].label(),args[1].label()),
             Self::ListCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::BinaryCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::TemporalCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
@@ -675,7 +676,7 @@ impl Parser {
         while self.take(Token::LB){
             self.scalar_node()?;
             let index=self.scalar(depth+1)?;self.expect(Token::RB)?;
-            e=Scalar::ListCall(crate::list::Function::Extract,vec![e,index]);
+            e=Scalar::ListCall(crate::list::Function::Subscript,vec![e,index]);
         }
         Ok(e)
     }

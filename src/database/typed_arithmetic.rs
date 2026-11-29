@@ -312,7 +312,12 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
             }
-            if matches!(f,Function::MapExtract|Function::MapExtractValue|Function::MapContains|Function::MapKeys|Function::MapValues|Function::MapConcat){
+            if *f==Function::Subscript{
+                let base=bind(&args[0],types,resolve)?;
+                let operation=if base.ty.is_map(){Function::MapExtractValue}else{Function::Extract};
+                return bind(&Scalar::ListCall(operation,args.clone()),types,resolve);
+            }
+            if matches!(f,Function::MapExtract|Function::MapExtractValue|Function::MapContains|Function::MapContainsEntry|Function::MapContainsValue|Function::MapKeys|Function::MapValues|Function::MapConcat){
                 let default=LogicalType::map_type(LogicalType::BigInt,LogicalType::BigInt).ok_or_else(||error("MAP type"))?;
                 if *f==Function::MapConcat{
                     let mut inputs=Vec::new();let mut ty=None;
@@ -330,22 +335,16 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let map=if matches!(&args[0],Scalar::Literal(None)){Bound{ty:default,kind:Kind::Constant(vec![None])}}else{bind(&args[0],types,resolve)?};
                 let (key,value)=map.ty.map_children().ok_or_else(||error("MAP function requires MAP input"))?;
                 let mut inputs=vec![map];
-                if matches!(f,Function::MapExtract|Function::MapExtractValue|Function::MapContains){
-                    let e=&args[1];
-                    let b=if matches!(e,Scalar::Literal(None)){
-                        Bound{ty:key,kind:Kind::Constant(vec![None;wide::width(&[key])])}
-                    }else{
-                        let b=bind(e,types,resolve)?;
-                        if b.ty==key{b}
-                        else if (integer_type(b.ty)&&integer_type(key))||(literal_text(e).is_some()&&(integer_type(key)||key.is_decimal()||key.is_float())){
-                            bind(&Scalar::Cast(Box::new(e.clone()),key,false),types,resolve)?
-                        }else{return Err(error("MAP lookup key type mismatch; use explicit CAST"));}
-                    };
-                    if b.ty!=key{return Err(error("MAP lookup key type mismatch"));}
-                    inputs.push(b);
+                if matches!(f,Function::MapExtract|Function::MapExtractValue|Function::MapContains|Function::MapContainsEntry){
+                    inputs.push(bind_map_child(&args[1],key,types,resolve)?);
+                }
+                if *f==Function::MapContainsValue{
+                    inputs.push(bind_map_child(&args[1],value,types,resolve)?);
+                }else if *f==Function::MapContainsEntry{
+                    inputs.push(bind_map_child(&args[2],value,types,resolve)?);
                 }
                 let ty=match f{
-                    Function::MapContains=>LogicalType::Boolean,
+                    Function::MapContains|Function::MapContainsEntry|Function::MapContainsValue=>LogicalType::Boolean,
                     Function::MapExtractValue=>value,
                     Function::MapKeys=>crate::list::sequence_construct_type(key,None).ok_or_else(||error("MAP key LIST domain not implemented"))?,
                     _=>crate::list::sequence_construct_type(value,None).ok_or_else(||error("MAP value LIST domain not implemented"))?,
@@ -2081,11 +2080,20 @@ impl Bound{
                                     let out=crate::list::map_child_list(if *f==F::MapKeys{kt}else{vt},&seq).map_err(|_|QueryError::InvalidBindings)?;
                                     vec![intern_map_result(Some(out),work,dictionary)?]
                                 }
-                                F::MapExtract|F::MapExtractValue|F::MapContains=>{
+                                F::MapContains|F::MapContainsValue=>{
+                                    let values=*f==F::MapContainsValue;
+                                    let needle=map_scalar_from_coordinates(if values{vt}else{kt},&inputs[1],i,dictionary)?;
+                                    vec![schema.map_contains_child(bytes,&needle,values).map_err(|_|QueryError::InvalidBindings)?.map(i64::from)]
+                                }
+                                F::MapContainsEntry=>{
+                                    let k=map_scalar_from_coordinates(kt,&inputs[1],i,dictionary)?;
+                                    let v=map_scalar_from_coordinates(vt,&inputs[2],i,dictionary)?;
+                                    vec![schema.map_contains_entry(bytes,&k,&v).map_err(|_|QueryError::InvalidBindings)?.map(i64::from)]
+                                }
+                                F::MapExtract|F::MapExtractValue=>{
                                     let needle=map_scalar_from_coordinates(kt,&inputs[1],i,dictionary)?;
                                     let found=schema.map_lookup(bytes,&needle).map_err(|_|QueryError::InvalidBindings)?;
                                     match f{
-                                        F::MapContains=>vec![if needle==V::Null{None}else{Some(i64::from(found.is_some()))}],
                                         F::MapExtractValue=>map_scalar_to_coordinates(vt,found.unwrap_or(V::Null),dictionary)?,
                                         _=>{
                                             let seq=found.into_iter().collect::<Vec<_>>();
@@ -3981,6 +3989,18 @@ fn intern_map_result(bytes:Option<Vec<u8>>,work:&mut usize,dictionary:&mut Dicti
         Ok(Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?))
     }else{Ok(None)}
 }
+fn bind_map_child(e:&Scalar,target:LogicalType,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    if matches!(e,Scalar::Literal(None)){
+        return Ok(Bound{ty:target,kind:Kind::Constant(vec![None;wide::width(&[target])])});
+    }
+    let b=bind(e,types,resolve)?;
+    if b.ty==target{return Ok(b);}
+    if (integer_type(b.ty)&&integer_type(target))||(literal_text(e).is_some()&&(integer_type(target)||target.is_decimal()||target.is_float())){
+        let b=bind(&Scalar::Cast(Box::new(e.clone()),target,false),types,resolve)?;
+        if b.ty==target{return Ok(b);}
+    }
+    Err(error("MAP child type mismatch; use explicit CAST"))
+}
 fn map_scalar_from_coordinates(t:LogicalType,lanes:&[Column],i:usize,dictionary:&Dictionary)->Result<crate::nested::NestedValue,QueryError>{
     use crate::nested::NestedValue as V;
     let Some(h)=lanes.first().ok_or(QueryError::InvalidBindings)?.get(i)else{return Ok(V::Null);};
@@ -4076,5 +4096,31 @@ mod unsigned_list_persistence_tests{
         std::fs::remove_file(&path).unwrap();
         assert_eq!(restored.column_types("t"),Some(&[LogicalType::UBigIntList,LogicalType::UBigIntArray(2)][..]));
         assert_eq!(restored.execute("SELECT u,a FROM t").unwrap(),db.execute("SELECT u,a FROM t").unwrap());
+    }
+}
+
+
+#[cfg(test)]
+mod map_entry_sql_tests{
+    use super::*;
+    #[test]
+    fn map_subscripts_and_membership(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,k BIGINT[],v VARCHAR[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,2],['a',NULL]),(2,[],[]),(3,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT map(k,v)[1],map(k,v)[9],map_contains_entry(map(k,v),2,NULL),map_contains_entry(map(k,v),1,NULL),map_contains_value(map(k,v),'a'),map_contains_value(map(k,v),NULL),map_contains(map(k,v),NULL),k[-1] FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Text("a".into()),Value::Null,Value::Boolean(true),Value::Boolean(false),Value::Boolean(true),Value::Null,Value::Null,Value::Integer(2)]);
+        assert_eq!(rows[1],vec![Value::Null,Value::Null,Value::Boolean(false),Value::Boolean(false),Value::Boolean(false),Value::Boolean(false),Value::Boolean(false),Value::Null]);
+        assert_eq!(rows[2],vec![Value::Null;8]);
+        db.execute("CREATE TABLE out AS SELECT list_histogram(k)[1] AS n FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::UBigInt][..]));
+    }
+    #[test]
+    fn exact_decimal_pair_membership_and_unsigned_histogram(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(k DECIMAL(38,2)[],v DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES ([0.01],[999999999999999999999999999999999999.99])").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT map_contains_entry(map(k,v),0.01,999999999999999999999999999999999999.99),map_contains_value(map(k,v),999999999999999999999999999999999999.98),map_contains_entry(list_histogram(k),0.01,1) FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Boolean(true),Value::Boolean(false),Value::Boolean(true)]);
     }
 }

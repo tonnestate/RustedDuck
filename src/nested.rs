@@ -616,3 +616,123 @@ mod catalog_map_concat_tests{
         assert_eq!(catalog_map_concat(t,&[Some(&x),Some(&empty)]),Ok(Some(x)));
     }
 }
+
+
+impl NestedType{
+    /// Exact entry membership: a NULL field is equal to a NULL field,
+    /// matching equality of STRUCT values. An absent key is never a match.
+    pub fn map_contains_entry(&self,bytes:&[u8],needle_key:&NestedValue,needle_value:&NestedValue)->Result<Option<bool>,NestedError>{
+        let Self::Map(k,v)=self else{return Err(NestedError::TypeMismatch);};
+        // Check the typed search operands even if the map is empty.
+        k.encode_value(needle_key)?;
+        v.encode_value(needle_value)?;
+        match self.decode_value(bytes)?{
+            NestedValue::Null=>Ok(None),
+            NestedValue::Map(entries)=>Ok(Some(entries.iter().any(|(key,value)|key==needle_key&&value==needle_value))),
+            _=>Err(NestedError::TypeMismatch),
+        }
+    }
+    /// Scalar membership follows DuckDB's list_contains semantics:
+    /// an empty collection never contains anything; a NULL needle on a
+    /// nonempty collection yields NULL; stored NULL values do not match.
+    pub fn map_contains_child(&self,bytes:&[u8],needle:&NestedValue,values:bool)->Result<Option<bool>,NestedError>{
+        let Self::Map(k,v)=self else{return Err(NestedError::TypeMismatch);};
+        let child=if values{v}else{k};
+        child.encode_value(needle)?;
+        match self.decode_value(bytes)?{
+            NestedValue::Null=>Ok(None),
+            NestedValue::Map(entries)=>{
+                if entries.is_empty(){return Ok(Some(false));}
+                if *needle==NestedValue::Null{return Ok(None);}
+                Ok(Some(entries.iter().any(|(k,v)|if values{v==needle}else{k==needle})))
+            }
+            _=>Err(NestedError::TypeMismatch),
+        }
+    }
+    /// MAP_ENTRIES has the logical result LIST<STRUCT<key: K,value: V>>.
+    pub fn map_entries_type(&self)->Result<NestedType,NestedError>{
+        let Self::Map(k,v)=self else{return Err(NestedError::TypeMismatch);};
+        self.validate()?;
+        let result=Self::List(Box::new(Self::Struct(vec![
+            Field{name:"key".into(),ty:(**k).clone()},
+            Field{name:"value".into(),ty:(**v).clone()},
+        ])));
+        result.validate()?;
+        Ok(result)
+    }
+    pub fn map_entries(&self,bytes:&[u8])->Result<NestedValue,NestedError>{
+        let ty=self.map_entries_type()?;
+        let result=match self.decode_value(bytes)?{
+            NestedValue::Null=>NestedValue::Null,
+            NestedValue::Map(entries)=>NestedValue::Sequence(entries.into_iter().map(|(k,v)|NestedValue::Struct(vec![k,v])).collect()),
+            _=>return Err(NestedError::TypeMismatch),
+        };
+        ty.encode_value(&result)?;
+        Ok(result)
+    }
+    /// Reverse conversion. Validate every entry and reject NULL or
+    /// repeated keys, preserving the original entry order.
+    pub fn map_from_entries(&self,entries:&NestedValue)->Result<NestedValue,NestedError>{
+        let ty=self.map_entries_type()?;
+        ty.encode_value(entries)?;
+        let result=match entries{
+            NestedValue::Null=>NestedValue::Null,
+            NestedValue::Sequence(values)=>{
+                let mut out=Vec::with_capacity(values.len());
+                for entry in values{
+                    match entry{
+                        NestedValue::Null=>return Err(NestedError::NullKey),
+                        NestedValue::Struct(pair) if pair.len()==2=>out.push((pair[0].clone(),pair[1].clone())),
+                        _=>return Err(NestedError::TypeMismatch),
+                    }
+                }
+                NestedValue::Map(out)
+            }
+            _=>return Err(NestedError::TypeMismatch),
+        };
+        self.encode_value(&result)?;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod native_map_entry_tests{
+    use super::*;
+    #[test]
+    fn null_safe_entry_and_scalar_membership(){
+        let ty=NestedType::Map(Box::new(NestedType::Scalar(LogicalType::BigInt)),Box::new(NestedType::Scalar(LogicalType::Varchar)));
+        let k=NestedValue::Integer(1);let v=NestedValue::Text("x".into());
+        let b=ty.encode_value(&NestedValue::Map(vec![(k.clone(),NestedValue::Null),(NestedValue::Integer(2),v.clone())])).unwrap();
+        assert_eq!(ty.map_contains_entry(&b,&k,&NestedValue::Null),Ok(Some(true)));
+        assert_eq!(ty.map_contains_entry(&b,&k,&v),Ok(Some(false)));
+        assert_eq!(ty.map_contains_entry(&b,&NestedValue::Null,&NestedValue::Null),Ok(Some(false)));
+        assert_eq!(ty.map_contains_child(&b,&v,true),Ok(Some(true)));
+        assert_eq!(ty.map_contains_child(&b,&NestedValue::Null,true),Ok(None));
+        assert_eq!(ty.map_contains_child(&b,&NestedValue::Null,false),Ok(None));
+        let empty=ty.encode_value(&NestedValue::Map(vec![])).unwrap();
+        assert_eq!(ty.map_contains_child(&empty,&NestedValue::Null,true),Ok(Some(false)));
+        assert_eq!(ty.map_contains_child(&empty,&NestedValue::Null,false),Ok(Some(false)));
+        let null=ty.encode_value(&NestedValue::Null).unwrap();
+        assert_eq!(ty.map_contains_entry(&null,&k,&v),Ok(None));
+        assert_eq!(ty.map_contains_child(&null,&v,true),Ok(None));
+        let mut malformed=b.clone();malformed.push(0);
+        assert!(ty.map_contains_entry(&malformed,&k,&NestedValue::Null).is_err());
+    }
+    #[test]
+    fn entries_roundtrip_and_key_constraints(){
+        let ty=NestedType::Map(Box::new(NestedType::Scalar(LogicalType::UBigInt)),Box::new(NestedType::Scalar(LogicalType::Varchar)));
+        let k=NestedValue::Integer(i128::from(u64::MAX));
+        let v=NestedValue::Text("ü\0".into());
+        let entries=NestedValue::Sequence(vec![NestedValue::Struct(vec![k.clone(),v]),NestedValue::Struct(vec![NestedValue::Integer(0),NestedValue::Null])]);
+        let map=ty.map_from_entries(&entries).unwrap();
+        let b=ty.encode_value(&map).unwrap();
+        assert_eq!(ty.map_entries(&b),Ok(entries.clone()));
+        let schema=ty.map_entries_type().unwrap();
+        assert_eq!(schema.decode_value(&schema.encode_value(&entries).unwrap()),Ok(entries));
+        assert_eq!(ty.map_from_entries(&NestedValue::Null),Ok(NestedValue::Null));
+        assert_eq!(ty.map_from_entries(&NestedValue::Sequence(vec![])),Ok(NestedValue::Map(vec![])));
+        assert_eq!(ty.map_from_entries(&NestedValue::Sequence(vec![NestedValue::Null])),Err(NestedError::NullKey));
+        let e=NestedValue::Struct(vec![k,NestedValue::Null]);
+        assert_eq!(ty.map_from_entries(&NestedValue::Sequence(vec![e.clone(),e])),Err(NestedError::DuplicateKey));
+    }
+}
