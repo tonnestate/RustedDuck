@@ -2204,3 +2204,49 @@ mod typed_arithmetic_sql_tests{
         assert!(db.execute("SELECT id+0.25 FROM t").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod typed_aggregate_sql_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    use crate::numeric::{Decimal,DecimalType};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    fn dec(w:u8,s:u8,text:&str)->Value{
+        Value::Decimal(Decimal::parse_exact(DecimalType::new(w,s).unwrap(),text).unwrap())
+    }
+    #[test]
+    fn computed_decimal_aggregates_and_masked_polynomial_sum(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT,a DECIMAL(6,2),b DECIMAL(6,2))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1.00,2.00),(2,2.00,4.00),(3,3.00,6.00),(4,4.00,8.00)").unwrap();
+        let q="SELECT SUM(a*b),SUM(a+b),COUNT(a*b),MIN(a*b),MAX(a*b) FROM t WHERE id<>2";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![vec![dec(38,4,"52.0000"),
+            dec(38,2,"24.00"),Value::Count(3),dec(12,4,"2.0000"),dec(12,4,"32.0000")]]);
+        db.execute("CREATE TABLE c AS SELECT SUM(a*b) AS total FROM t").unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::Decimal(DecimalType::new(38,4).unwrap())].as_slice()));
+        assert_eq!(rows(db.execute("SELECT total FROM c").unwrap()),vec![vec![dec(38,4,"60.0000")]]);
+    }
+    #[test]
+    fn computed_aggregates_group_null_and_empty(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (g BIGINT,a DECIMAL(6,2),b DECIMAL(6,2))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1.00,2.00),(1,NULL,4.00),(2,NULL,NULL)").unwrap();
+        let q="SELECT g,SUM(a*b),COUNT(a*b),COUNT(*) FROM t GROUP BY g ORDER BY g";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![
+            vec![Value::Integer(1),dec(38,4,"2.0000"),Value::Count(1),Value::Count(2)],
+            vec![Value::Integer(2),Value::Null,Value::Count(0),Value::Count(1)]]);
+        assert_eq!(rows(db.execute("SELECT SUM(a*b),COUNT(a*b),MAX(a*b) FROM t WHERE g=3").unwrap()),
+            vec![vec![Value::Null,Value::Count(0),Value::Null]]);
+    }
+    #[test]
+    fn floating_computed_sum_and_ctas_type(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (a FLOAT,b DOUBLE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1.25,2.0),(2.0,3.0),(NULL,4.0)").unwrap();
+        db.execute("CREATE TABLE s AS SELECT SUM(a*b) AS total FROM t").unwrap();
+        assert_eq!(db.column_types("s"),Some([LogicalType::Double].as_slice()));
+        assert_eq!(rows(db.execute("SELECT total FROM s").unwrap()),vec![vec![Value::float(8.5)]]);
+    }
+}
