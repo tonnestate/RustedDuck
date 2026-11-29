@@ -83,6 +83,7 @@ enum Kind{
     SequenceConstruct(Vec<Bound>),
     SequenceOrder(Box<Bound>,bool,bool,bool),
     SequenceCount(Box<Bound>,bool),
+    SequenceApproxCountDistinct(Box<Bound>),
     SequenceStatistic(crate::list::Function,Box<Bound>),
     SequenceFrequency(Box<Bound>,bool),
     SequenceEndpoint(Box<Bound>,bool,bool),
@@ -205,7 +206,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }
                 let [input,Scalar::TextLiteral(name)]=args.as_slice()else{return Err(error("LIST_AGGREGATE requires a supported constant aggregate name and no extra arguments"));};
                 let op=match name.to_ascii_lowercase().as_str(){
-                    "count"=>Function::Count,"sum"=>Function::Sum,"avg"|"mean"=>Function::Avg,
+                    "count"=>Function::Count,"approx_count_distinct"=>Function::ApproxCountDistinct,"sum"=>Function::Sum,"avg"|"mean"=>Function::Avg,
                     "min"=>Function::Min,"max"=>Function::Max,
                     "product"=>Function::Product,"median"=>Function::Median,
                     "mode"=>Function::Mode,"entropy"=>Function::Entropy,
@@ -260,6 +261,13 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }else{bind(&args[0],types,resolve)?};
                 let ty=crate::list::statistic_type(*f,input.ty).ok_or_else(||error("LIST statistic requires supported numeric input"))?;
                 return Ok(Bound{ty,kind:Kind::SequenceStatistic(*f,Box::new(input))});
+            }
+            if *f==Function::ApproxCountDistinct{
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                if list_domain(input.ty).is_none(){return Err(error("approximate distinct count requires sequence input"));}
+                return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::SequenceApproxCountDistinct(Box::new(input))});
             }
             if matches!(f,Function::Count|Function::Unique){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
@@ -1849,6 +1857,21 @@ impl Bound{
                     for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
                 }
                 values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::SequenceApproxCountDistinct(input)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{values.push(None);continue;};
+                    if let Some(v)=cache.get(&id){values.push(Some(*v));continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,bytes.len(),if input.ty.is_bool_sequence(){4}else{1})?;
+                    charge(work,64,1)?;
+                    let v=crate::list::sequence_approx_count_distinct(input.ty,bytes).map_err(|_|QueryError::InvalidBindings)?;
+                    cache.insert(id,v);values.push(Some(v));
+                }
+                vec![crate::representation::choose(values)]
             }
             Kind::SequenceCount(input,unique)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
@@ -3578,5 +3601,23 @@ mod compensated_any_value_sql_tests{
         for row in &rows[1..]{assert_eq!(*row,vec![Value::Null;6]);}
         db.execute("CREATE TABLE out AS SELECT list_fsum(l) AS f,list_favg(l) AS a,list_any_value(d) AS d FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Double,LogicalType::Double,LogicalType::Decimal(d)][..]));
+    }
+}
+
+#[cfg(test)]
+mod approximate_cardinality_sql_tests{
+    use super::*;
+    #[test]
+    fn cardinality_projection_and_result_type(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],s VARCHAR[3])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[NULL,9,9],['ü',NULL,'ü']),(2,[],NULL),(3,[NULL],[NULL,NULL,NULL]),(4,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_approx_count_distinct(l),list_aggregate(l,'approx_count_distinct'),list_approx_count_distinct(s) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(1);3]);
+        assert_eq!(rows[1],vec![Value::Integer(0),Value::Integer(0),Value::Null]);
+        assert_eq!(rows[2],vec![Value::Integer(0);3]);
+        assert_eq!(rows[3],vec![Value::Null;3]);
+        db.execute("CREATE TABLE out AS SELECT list_approx_count_distinct(s) AS c FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
     }
 }

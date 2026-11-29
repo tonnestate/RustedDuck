@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,First,Last,AnyValue,FSum,FAvg,Sem,StringAgg,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,First,Last,AnyValue,FSum,FAvg,Sem,StringAgg,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,ApproxCountDistinct,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -103,6 +103,7 @@ impl Function{
         "list_sort"|"array_sort"=>Self::Sort,
         "list_reverse_sort"|"array_reverse_sort"=>Self::ReverseSort,
         "list_unique"|"array_unique"=>Self::Unique,
+        "list_approx_count_distinct"=>Self::ApproxCountDistinct,
         "list_product"=>Self::Product,"list_median"=>Self::Median,
         "list_mode"=>Self::Mode,"list_entropy"=>Self::Entropy,
         "list_first"=>Self::First,"list_last"=>Self::Last,
@@ -143,10 +144,10 @@ impl Function{
         Self::KurtosisPop=>"list_kurtosis_pop",Self::Mad=>"list_mad",
         Self::VarPop=>"list_var_pop",Self::VarSamp=>"list_var_samp",
         Self::StddevPop=>"list_stddev_pop",Self::StddevSamp=>"list_stddev_samp",
-        Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
+        Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::ApproxCountDistinct=>"list_approx_count_distinct",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::First|Self::Last|Self::AnyValue|Self::FSum|Self::FAvg|Self::Sem|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::StringAgg=>n==1||n==2,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::ApproxCountDistinct|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::First|Self::Last|Self::AnyValue|Self::FSum|Self::FAvg|Self::Sem|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::StringAgg=>n==1||n==2,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1035,32 +1036,47 @@ mod sequence_singleton_tests{
 // Non-NULL keys borrow the existing canonical element bytes. Packed
 // BOOLEAN values instead use one of two static single-symbol keys.
 // No SQL scalar reconstruction or lossy numerical casts are needed.
-fn sequence_keys<'a>(t:LogicalType,b:&'a[u8])->Result<Vec<Option<&'a[u8]>>,String>{
+fn visit_sequence_keys<'a>(t:LogicalType,b:&'a[u8],mut visit:impl FnMut(Option<&'a[u8]>))->Result<usize,String>{
     let t=list_domain(t).ok_or("invalid sequence type")?;
     if b.len()>crate::text::MAX_BYTES{return Err("LIST byte limit".into());}
     if let Some(stride)=fixed_stride(t){
         if b.len()%stride!=0||b.len()/stride>MAX_ELEMENTS{return Err("invalid LIST length".into());}
-        let mut out=Vec::with_capacity(b.len()/stride);
+        let count=b.len()/stride;
         for p in b.chunks_exact(stride){
             let good=if let Some(d)=t.decimal_element(){decimal_decode_element(d,p).is_some()}
                 else if let Some(e)=t.float_element(){float_decode_element(e,p).is_some()}
                 else{p[0]==0||(p[0]==1&&p[1..].iter().all(|&x|x==0))};
             if !good{return Err("invalid LIST element".into());}
-            out.push(if p[0]==0{Some(p)}else{None});
+            visit(if p[0]==0{Some(p)}else{None});
         }
-        return Ok(out);
+        return Ok(count);
     }
     if t.is_bool_sequence(){
-        let v=bool_decode(b).ok_or("invalid BOOLEAN LIST")?;
-        return Ok(v.into_iter().map(|v|v.map(|v|if v{&b"\x02"[..]}else{&b"\x01"[..]})).collect());
+        if b.is_empty()||b.len()>MAX_ELEMENTS/4+1{return Err("invalid BOOLEAN LIST".into());}
+        let mut count=0usize;
+        for (i,&byte) in b.iter().enumerate(){
+            for j in 0..4{
+                let shift=6-2*j;
+                let symbol=(byte>>shift)&3;
+                if symbol==0{
+                    if i+1!=b.len()||byte&((1u8<<shift)-1)!=0{return Err("invalid BOOLEAN LIST terminator".into());}
+                    return Ok(count);
+                }
+                if count>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+                count+=1;
+                visit(match symbol{1=>Some(&b"\x01"[..]),2=>Some(&b"\x02"[..]),3=>None,_=>unreachable!()});
+            }
+        }
+        return Err("missing BOOLEAN LIST terminator".into());
     }
     if t.is_text_sequence(){
-        let mut out=Vec::new();let mut i=0;
+        let mut count=0usize;let mut i=0;
         while i<b.len(){
-            if out.len()>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+            if count>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+            count+=1;
             let start=i;
             match b[i]{
-                1=>{i+=1;out.push(None);}
+                1=>{i+=1;visit(None);}
                 0=>{
                     i+=1;
                     loop{
@@ -1073,14 +1089,19 @@ fn sequence_keys<'a>(t:LogicalType,b:&'a[u8])->Result<Vec<Option<&'a[u8]>>,Strin
                     // Escaping adds only ASCII after NUL; UTF-8 validity
                     // is equivalent before and after that transformation.
                     std::str::from_utf8(&b[start+1..i-2]).map_err(|_|"invalid UTF-8 LIST element")?;
-                    out.push(Some(&b[start..i]));
+                    visit(Some(&b[start..i]));
                 }
                 _=>return Err("invalid VARCHAR marker".into()),
             }
         }
-        return Ok(out);
+        return Ok(count);
     }
     Err("invalid sequence type".into())
+}
+fn sequence_keys<'a>(t:LogicalType,b:&'a[u8])->Result<Vec<Option<&'a[u8]>>,String>{
+    let mut keys=Vec::new();
+    visit_sequence_keys(t,b,|key|keys.push(key))?;
+    Ok(keys)
 }
 pub(crate) fn sequence_search(f:Function,t:LogicalType,list:&[u8],singleton:&[u8])->Result<Output,String>{
     let values=sequence_keys(t,list)?;
@@ -2673,5 +2694,120 @@ mod compensated_and_any_value_tests{
             assert_eq!(sequence_any_value(t,&gather_keys(t,[None,None]).unwrap()),Ok(None));
             assert_eq!(sequence_any_value(t,&gather_keys(t,std::iter::empty::<Option<&[u8]>>()).unwrap()),Ok(None));
         }
+    }
+}
+
+
+// Native deterministic hash of a canonical cell. The byte hash is
+// independent of row position, dictionary ID and process hash seeds.
+fn cardinality_hash(bytes:&[u8])->u64{
+    let mut h=0xcbf29ce484222325u64;
+    for &b in bytes{h=(h^u64::from(b)).wrapping_mul(0x100000001b3);}
+    h=(h^(h>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    h=(h^(h>>27)).wrapping_mul(0x94d049bb133111eb);
+    h^(h>>31)
+}
+#[derive(Clone,Debug)]
+struct CardinalitySketch{registers:[u8;64]}
+impl CardinalitySketch{
+    fn new()->Self{Self{registers:[0;64]}}
+    fn insert(&mut self,hash:u64){
+        let index=(hash&63)as usize;
+        let rank=((hash>>6)|(1u64<<58)).trailing_zeros()as u8+1;
+        self.registers[index]=self.registers[index].max(rank);
+    }
+    #[cfg(test)]
+    fn merge(&mut self,other:&Self){
+        for (a,b) in self.registers.iter_mut().zip(other.registers){*a=(*a).max(b);}
+    }
+    // Ertl's corrected HLL estimator. Use register histograms rather
+    // than counting individual distinct values. An empty sketch is zero.
+    fn estimate(&self)->u64{
+        let mut counts=[0u32;60];
+        for &r in &self.registers{counts[r as usize]+=1;}
+        if counts[0]==64{return 0;}
+        let m=64.0;
+        let mut z=m*hll_tau(1.0-f64::from(counts[59])/m);
+        for k in (1..=58).rev(){z=(z+f64::from(counts[k]))*0.5;}
+        z+=m*hll_sigma(f64::from(counts[0])/m);
+        (m*m/(2.0*std::f64::consts::LN_2*z)).round() as u64
+    }
+}
+fn hll_sigma(mut x:f64)->f64{
+    if x==1.0{return f64::INFINITY;}
+    let mut z=x;let mut weight=1.0;
+    loop{
+        x*=x;
+        let next=z+weight*x;
+        if next==z{return z;}
+        z=next;weight*=2.0;
+    }
+}
+fn hll_tau(mut x:f64)->f64{
+    if x==0.0||x==1.0{return 0.0;}
+    let mut z=1.0-x;let mut weight=1.0;
+    loop{
+        x=x.sqrt();weight*=0.5;
+        let next=z-weight*(1.0-x)*(1.0-x);
+        if next==z{return z/3.0;}
+        z=next;
+    }
+}
+pub(crate) fn sequence_approx_count_distinct(t:LogicalType,b:&[u8])->Result<i64,String>{
+    let mut sketch=CardinalitySketch::new();
+    let count=visit_sequence_keys(t,b,|key|{
+        if let Some(key)=key{sketch.insert(cardinality_hash(key));}
+    })?;
+    if t.array_length().is_some_and(|n|n as usize!=count){
+        return Err("invalid sequence dimension".into());
+    }
+    i64::try_from(sketch.estimate()).map_err(|_|"cardinality estimate overflow".into())
+}
+#[cfg(test)]
+mod native_cardinality_tests{
+    use super::*;
+    #[test]
+    fn register_merge_and_duplicate_idempotence(){
+        let mut direct=CardinalitySketch::new();
+        let mut a=CardinalitySketch::new();let mut b=CardinalitySketch::new();
+        for i in 0..10000u64{
+            let h=cardinality_hash(&i.to_be_bytes());
+            direct.insert(h);direct.insert(h);
+            if i%2==0{a.insert(h)}else{b.insert(h)}
+        }
+        a.merge(&b);
+        assert_eq!(a.registers,direct.registers);
+        assert_eq!(a.estimate(),direct.estimate());
+        assert_eq!(CardinalitySketch::new().estimate(),0);
+    }
+    #[test]
+    fn cardinality_reference_and_duplicate_invariance(){
+        let t=LogicalType::BigIntList;
+        for n in [1,10,100,1000,10000]{
+            let values=(0..n).map(|i|Some(i as i64)).collect::<Vec<_>>();
+            let a=sequence_approx_count_distinct(t,&encode(&values)).unwrap();
+            let doubled=values.iter().rev().chain(values.iter()).copied().chain([None]).collect::<Vec<_>>();
+            assert_eq!(sequence_approx_count_distinct(t,&encode(&doubled)),Ok(a));
+            assert!((a as f64-n as f64).abs()<=1.0+n as f64*0.5);
+        }
+        assert_eq!(sequence_approx_count_distinct(t,&[]),Ok(0));
+        assert_eq!(sequence_approx_count_distinct(t,&encode(&[None,None])),Ok(0));
+    }
+    #[test]
+    fn all_domains_nulls_and_canonical_cells(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,b) in [
+            (LogicalType::BigIntList,encode(&[None,Some(i64::MIN),Some(i64::MIN)])),
+            (LogicalType::BoolList,bool_encode(&[None,Some(false),Some(false)])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"[NULL,'ü','ü']").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[NULL,1.25,1.25]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[NULL,1.25,1.25]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[NULL,999999999999999999999999999999999999.99,999999999999999999999999999999999999.99]").unwrap()),
+        ]{
+            assert_eq!(sequence_approx_count_distinct(t,&b),Ok(1));
+            assert_eq!(sequence_approx_count_distinct(t,&gather_keys(t,[None,None]).unwrap()),Ok(0));
+        }
+        assert!(sequence_approx_count_distinct(LogicalType::BoolList,&[0xff]).is_err());
+        assert!(sequence_approx_count_distinct(LogicalType::BigIntArray(2),&encode(&[Some(1)])).is_err());
     }
 }
