@@ -718,28 +718,109 @@ fn divide_value(v:ChannelValue,d:u128)->ChannelValue{
         ChannelValue::Signed(n)=>ChannelValue::Signed(signed_magnitude(n.unsigned_abs()/d,n<0).expect("exact magnitude division")),
     }
 }
+// Exact Newton basis a+b*i+c*C(i,2). The interval certificate
+// bounds products and prefix sums for every index, not just endpoints.
+// Unsupported mixed types and uncertain bounds keep the dense path.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct WeightPolynomial{len:usize,natural:bool,a:i128,b:i128,c:i128,lo:i128,hi:i128}
+impl WeightPolynomial{
+    fn new(len:usize,natural:bool,a:i128,b:i128,c:i128)->Option<Self>{
+        if len<8{return None;}
+        let n=i128::try_from(len-1).ok()?;
+        let t=n.checked_mul(n-1)?.checked_div(2)?;
+        let bmax=b.checked_mul(n)?;let cmax=c.checked_mul(t)?;
+        let lo=a.checked_add(bmax.min(0))?.checked_add(cmax.min(0))?;
+        let hi=a.checked_add(bmax.max(0))?.checked_add(cmax.max(0))?;
+        if natural&&lo<0{return None;}
+        Some(Self{len,natural,a,b,c,lo,hi})
+    }
+    fn integer(v:ChannelValue,natural:bool)->Option<i128>{
+        match v{
+            ChannelValue::Natural(n) if natural=>i128::try_from(n).ok(),
+            ChannelValue::Signed(n) if !natural=>Some(n),_=>None,
+        }
+    }
+    fn detect(v:&[ChannelValue],work:&mut usize)->Option<Self>{
+        if v.len()<8{return None;}
+        *work=work.checked_sub(6)?;
+        let natural=matches!(v[0],ChannelValue::Natural(_));
+        let a=Self::integer(v[0],natural)?;
+        let y=Self::integer(v[1],natural)?;
+        let z=Self::integer(v[2],natural)?;
+        let b=y.checked_sub(a)?;let c=z.checked_sub(y)?.checked_sub(b)?;
+        let p=Self::new(v.len(),natural,a,b,c)?;
+        for (i,&value) in v.iter().enumerate(){
+            *work=work.checked_sub(1)?;
+            if p.get(i)!=value{return None;}
+        }
+        Some(p)
+    }
+    fn get(&self,i:usize)->ChannelValue{
+        let i=i as i128;
+        let v=self.a+self.b*i+self.c*(i*(i-1)/2);
+        if self.natural{ChannelValue::Natural(v as u128)}else{ChannelValue::Signed(v)}
+    }
+    fn degree(&self)->usize{if self.c!=0{2}else if self.b!=0{1}else{0}}
+    fn scaled(&self,s:u128)->Option<Self>{
+        let scale=|v:i128|signed_magnitude(v.unsigned_abs().checked_mul(s)?,v<0);
+        Self::new(self.len,self.natural,scale(self.a)?,scale(self.b)?,scale(self.c)?)
+    }
+    fn add(self,rhs:Self)->Option<Self>{
+        if self.len!=rhs.len||self.natural!=rhs.natural{return None;}
+        Self::new(self.len,self.natural,self.a.checked_add(rhs.a)?,self.b.checked_add(rhs.b)?,self.c.checked_add(rhs.c)?)
+    }
+    fn product(self,rhs:Self)->Option<Self>{
+        if self.len!=rhs.len||self.natural!=rhs.natural||self.degree()+rhs.degree()>2{return None;}
+        let a=self.a.checked_mul(rhs.a)?;
+        let cross=self.b.checked_mul(rhs.b)?;
+        let b=self.a.checked_mul(rhs.b)?.checked_add(self.b.checked_mul(rhs.a)?)?.checked_add(cross)?;
+        let c=self.a.checked_mul(rhs.c)?.checked_add(self.c.checked_mul(rhs.a)?)?.checked_add(cross.checked_mul(2)?)?;
+        Self::new(self.len,self.natural,a,b,c)
+    }
+    fn limit(&self)->u128{
+        let cap=if self.natural{u128::MAX}else{i128::MAX as u128};
+        let upper=if self.hi>0{cap/(self.hi as u128)}else{u128::MAX};
+        let lower=if self.lo<0{(1u128<<127)/self.lo.unsigned_abs()}else{u128::MAX};
+        upper.min(lower)
+    }
+}
+#[derive(Clone,Debug)]
+enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(WeightPolynomial)}
 #[derive(Clone,Debug)]
 struct WeightPayload{
-    lanes:Box<[ChannelValue]>,
+    lanes:WeightLanes,
     max_scale:std::sync::OnceLock<u128>,
 }
 impl WeightPayload{
-    fn new(v:Vec<ChannelValue>)->Self{Self{lanes:v.into_boxed_slice(),max_scale:std::sync::OnceLock::new()}}
+    fn new(v:Vec<ChannelValue>)->Self{Self{lanes:WeightLanes::Dense(v.into_boxed_slice()),max_scale:std::sync::OnceLock::new()}}
+    fn polynomial(p:WeightPolynomial)->Self{Self{lanes:WeightLanes::Polynomial(p),max_scale:std::sync::OnceLock::new()}}
+    fn len(&self)->usize{match &self.lanes{WeightLanes::Dense(v)=>v.len(),WeightLanes::Polynomial(p)=>p.len}}
+    fn get(&self,i:usize)->ChannelValue{match &self.lanes{WeightLanes::Dense(v)=>v[i],WeightLanes::Polynomial(p)=>p.get(i)}}
+    fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_ {(0..self.len()).map(move |i|self.get(i))}
+    fn poly(&self)->Option<WeightPolynomial>{match &self.lanes{WeightLanes::Polynomial(p)=>Some(*p),_=>None}}
     fn limit(&self)->u128{
-        *self.max_scale.get_or_init(||self.lanes.iter().map(|&v|{
-            let cap=match v{
-                ChannelValue::Natural(_)=>u128::MAX,
-                ChannelValue::Signed(n) if n<0=>1u128<<127,
-                ChannelValue::Signed(_)=>i128::MAX as u128,
-            };
-            let n=magnitude(v);if n==0{u128::MAX}else{cap/n}
-        }).min().unwrap_or(u128::MAX))
+        *self.max_scale.get_or_init(||{
+            if let Some(p)=self.poly(){return p.limit();}
+            self.iter().map(|v|{
+                let cap=match v{
+                    ChannelValue::Natural(_)=>u128::MAX,
+                    ChannelValue::Signed(n) if n<0=>1u128<<127,
+                    ChannelValue::Signed(_)=>i128::MAX as u128,
+                };
+                let n=magnitude(v);if n==0{u128::MAX}else{cap/n}
+            }).min().unwrap_or(u128::MAX)
+        })
     }
 }
-impl PartialEq for WeightPayload{fn eq(&self,b:&Self)->bool{self.lanes==b.lanes}}
+impl PartialEq for WeightPayload{fn eq(&self,b:&Self)->bool{self.cmp(b).is_eq()}}
 impl Eq for WeightPayload{}
 impl PartialOrd for WeightPayload{fn partial_cmp(&self,b:&Self)->Option<std::cmp::Ordering>{Some(self.cmp(b))}}
-impl Ord for WeightPayload{fn cmp(&self,b:&Self)->std::cmp::Ordering{self.lanes.cmp(&b.lanes)}}
+impl Ord for WeightPayload{
+    fn cmp(&self,b:&Self)->std::cmp::Ordering{
+        if let (Some(a),Some(b))=(self.poly(),b.poly()){if a==b{return std::cmp::Ordering::Equal;}}
+        self.iter().cmp(b.iter())
+    }
+}
 type WeightArc=std::sync::Arc<WeightPayload>;
 #[derive(Clone,Debug)]
 struct Weight(Option<WeightArc>,u128);
@@ -764,11 +845,23 @@ impl Ord for Weight{
     }
 }
 impl Weight{
-    fn base(&self)->&[ChannelValue]{self.0.as_ref().map_or(&[] as &[ChannelValue],|p|p.lanes.as_ref())}
-    fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{
-        self.base().iter().map(move |&v|scale_value(v,self.1).expect("certified weight scale"))
+    fn from_poly(p:WeightPolynomial)->Self{
+        Self(Some(std::sync::Arc::new(WeightPayload::polynomial(p))),1)
     }
-    fn len(&self)->usize{self.base().len()}
+    fn base_iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{
+        (0..self.len()).map(move |i|self.0.as_ref().expect("nonempty weight").get(i))
+    }
+    fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{
+        self.base_iter().map(move |v|scale_value(v,self.1).expect("certified weight scale"))
+    }
+    fn len(&self)->usize{self.0.as_ref().map_or(0,|p|p.len())}
+    fn poly(&self)->Option<WeightPolynomial>{self.0.as_ref()?.poly()}
+    fn compress(&self,work:&mut usize)->Option<Self>{
+        let p=self.0.as_ref()?;
+        let WeightLanes::Dense(v)=&p.lanes else{return None;};
+        let poly=WeightPolynomial::detect(v,work)?;
+        Self::from_poly(poly).at_scale(self.1)
+    }
     fn to_vec(&self)->Vec<ChannelValue>{self.iter().collect()}
     fn at_scale(&self,s:u128)->Option<Self>{
         if s==0{return None;}
@@ -781,7 +874,7 @@ impl Weight{
     // Euclid's algorithm is metered, including unsuccessful trials.
     fn primitive(&self,work:&mut usize)->Option<Self>{
         let mut gcd=0u128;
-        for &v in self.base(){
+        for v in self.base_iter(){
             *work=work.checked_sub(1)?;
             let mut n=magnitude(v);
             while n!=0{
@@ -794,7 +887,7 @@ impl Weight{
         let scale=self.1.checked_mul(gcd)?;
         // Every division is exact by the GCD construction.
         *work=work.checked_sub(self.len().saturating_mul(2))?;
-        let base=Weight::from(self.base().iter().map(|&v|divide_value(v,gcd)).collect::<Vec<_>>());
+        let base=Weight::from(self.base_iter().map(|v|divide_value(v,gcd)).collect::<Vec<_>>());
         base.at_scale(scale)
     }
     fn add(&mut self,rhs:&Self)->Result<(),QueryError>{
@@ -806,17 +899,24 @@ impl Weight{
                 }
             }
         }
-        if self.1==1{
+        if let (Some(a),Some(b))=(self.poly(),rhs.poly()){
+            if let Some(p)=a.scaled(self.1).and_then(|a|b.scaled(rhs.1).and_then(|b|a.add(b))){
+                *self=Self::from_poly(p);return Ok(());
+            }
+        }
+        if self.1==1&&self.0.as_ref().is_some_and(|p|matches!(&p.lanes,WeightLanes::Dense(_))){
             if let Some(a)=&mut self.0{
                 let p=std::sync::Arc::make_mut(a);
                 p.max_scale.take();
-                for (dst,v) in p.lanes.iter_mut().zip(rhs.iter()){
-                    *dst=channel_combine(*dst,v,false)?;
+                if let WeightLanes::Dense(lanes)=&mut p.lanes{
+                    for (dst,v) in lanes.iter_mut().zip(rhs.iter()){
+                        *dst=channel_combine(*dst,v,false)?;
+                    }
                 }
             }
         }else{
-            // Different bases: stream the lanes, never allocate a
-            // decompressed copy of either input.
+            // Uncertified result: stream logical lanes. No decompressed
+            // input allocation and no partial polynomial publication.
             let lanes=self.iter().zip(rhs.iter()).map(|(a,b)|channel_combine(a,b,false)).collect::<Result<Vec<_>,_>>()?;
             *self=Self::from(lanes);
         }
@@ -829,8 +929,11 @@ impl Weight{
 }
 fn base_product(a:&Weight,b:&Weight)->Result<Weight,QueryError>{
     if a.len()!=b.len(){return Err(QueryError::InvalidBindings);}
-    Ok(Weight::from(a.base().iter().zip(b.base())
-        .map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?))
+    if let (Some(a),Some(b))=(a.poly(),b.poly()){
+        if let Some(p)=a.product(b){return Ok(Weight::from_poly(p));}
+    }
+    Ok(Weight::from(a.base_iter().zip(b.base_iter())
+        .map(|(a,b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?))
 }
 fn scaled_product(base:&Weight,a:&Weight,b:&Weight,work:&mut usize)->Result<Weight,QueryError>{
     if let Some(s)=a.1.checked_mul(b.1){
@@ -870,6 +973,12 @@ struct WeightPool{
 impl WeightPool{
     fn intern(&mut self,value:Weight,work:&mut usize)->Weight{
         let width=value.len();
+        // Polynomial discovery is separate from dictionary hit rate:
+        // unique vectors can still have a three-coefficient encoding.
+        let mut trial=(*work/8).min(16_384);let before=trial;
+        let compressed=value.compress(&mut trial);
+        *work-=before-trial;
+        let value=compressed.unwrap_or(value);
         if self.disabled||width<MIN_WEIGHT_WIDTH||width>MAX_WEIGHT_POOL_CELLS{return value;}
         let cost=lookup_units(self.values.len()).saturating_mul(width);
         // Keep work for the mandatory sparse operation.
@@ -881,7 +990,10 @@ impl WeightPool{
             self.hits+=1;return Weight(Some(old.clone()),value.1);
         }
         let mut trial=(*work/8).min(16_384);let before=trial;
-        let normalized=value.primitive(&mut trial);
+        let normalized=value.primitive(&mut trial).map(|w|{
+            // Preserve polynomial encoding after proportional division.
+            let compressed=w.compress(&mut trial);compressed.unwrap_or(w)
+        });
         *work-=before-trial;
         // Exact base equality is sufficient even with different
         // scales. A normalization that exhausts its allowance leaves
@@ -2741,7 +2853,7 @@ mod proportional_weight_compression_tests{
         let mut work=MAX_GRAPH_WORK;let mut pool=WeightPool::default();
         let extreme=Weight::from(vec![Signed(i128::MIN),Signed(0),Signed(0),Signed(0)]);
         let normalized=pool.intern(extreme.clone(),&mut work);
-        assert_eq!(normalized.1,1u128<<127);assert_eq!(normalized.base()[0],Signed(-1));
+        assert_eq!(normalized.1,1u128<<127);assert_eq!(normalized.base_iter().next().unwrap(),Signed(-1));
         assert_eq!(normalized,extreme);
         let mut sum=normalized.clone();
         assert!(matches!(sum.add(&normalized),Err(QueryError::UncertifiedExpression)));
@@ -2774,5 +2886,72 @@ mod proportional_weight_compression_tests{
             let s=136*(key[0] as u128+1);
             assert_eq!(w.to_vec()[0],Natural(2*s));assert_eq!(w.to_vec()[4],Signed(0));
         }
+    }
+}
+
+
+#[cfg(test)]
+mod polynomial_weight_compression_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn encoded(n:usize,a:i128,b:i128,c:i128)->Weight{
+        let mut work=MAX_GRAPH_WORK;
+        let dense=Weight::from((0..n).map(|i|{
+            let i=i as i128;Signed(a+b*i+c*i*(i-1)/2)
+        }).collect::<Vec<_>>());
+        dense.compress(&mut work).unwrap()
+    }
+    #[test]
+    fn exact_polynomial_detection_checks_every_lane_and_type(){
+        let mut work=MAX_GRAPH_WORK;
+        let p=encoded(128,-7,3,2);
+        assert_eq!(p.poly().unwrap().degree(),2);
+        assert_eq!(p.to_vec()[127],Signed(-7+3*127+127*126));
+        let mut values=p.to_vec();values[127]=Signed(999);
+        assert!(Weight::from(values).compress(&mut work).is_none());
+        let mut mixed=p.to_vec();mixed[4]=Natural(0);
+        assert!(Weight::from(mixed).compress(&mut work).is_none());
+        let mut work=1;
+        assert!(Weight::from(p.to_vec()).compress(&mut work).is_none());
+    }
+    #[test]
+    fn affine_product_and_polynomial_addition_remain_encoded(){
+        let a=encoded(128,2,3,0);let b=encoded(128,-4,5,0);
+        let product=base_product(&a,&b).unwrap();
+        assert_eq!(product.poly().unwrap().degree(),2);
+        let dense=a.iter().zip(b.iter()).map(|(x,y)|channel_combine(x,y,true).unwrap()).collect::<Vec<_>>();
+        assert_eq!(product.to_vec(),dense);
+        let mut sum=product.clone();sum.add(&a).unwrap();
+        assert!(sum.poly().is_some());
+        assert_eq!(sum.to_vec(),product.iter().zip(a.iter()).map(|(x,y)|channel_combine(x,y,false).unwrap()).collect::<Vec<_>>());
+        let cubic=base_product(&product,&a).unwrap();
+        assert!(cubic.poly().is_none());
+        assert_eq!(cubic.to_vec(),product.iter().zip(a.iter()).map(|(x,y)|channel_combine(x,y,true).unwrap()).collect::<Vec<_>>());
+    }
+    #[test]
+    fn dense_and_polynomial_keys_compare_logical_values(){
+        let a=encoded(64,2,2,0);
+        let dense=Weight::from(a.to_vec());
+        assert_eq!(a,dense);
+        let mut work=MAX_GRAPH_WORK;
+        let mut pool=WeightPool::default();
+        let x=pool.intern(dense,&mut work);
+        let y=pool.intern(Weight::from(a.iter().map(|v|scale_value(v,3).unwrap()).collect::<Vec<_>>()),&mut work);
+        assert!(std::sync::Arc::ptr_eq(x.0.as_ref().unwrap(),y.0.as_ref().unwrap()));
+        assert_eq!(y.to_vec(),a.iter().map(|v|scale_value(v,3).unwrap()).collect::<Vec<_>>());
+    }
+    #[test]
+    fn natural_boundary_and_overflow_fall_back_exactly(){
+        let mut work=MAX_GRAPH_WORK;
+        let a=Weight::from(vec![Natural(i128::MAX as u128);16]).compress(&mut work).unwrap();
+        let b=Weight::from(vec![Natural(2);16]).compress(&mut work).unwrap();
+        let product=base_product(&a,&b).unwrap();
+        assert!(product.poly().is_none());
+        assert_eq!(product.to_vec(),vec![Natural(u128::MAX-1);16]);
+        let s=encoded(16,i128::MIN,0,0);
+        let one=encoded(16,-1,0,0);
+        assert!(matches!(base_product(&s,&one),Err(QueryError::UncertifiedExpression)));
+        assert!(WeightPolynomial::new(16,true,1,-1,0).is_none());
     }
 }
