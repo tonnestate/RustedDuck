@@ -18,7 +18,7 @@ fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,Logica
 pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob))}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
-        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)=>true,
+        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)=>true,
         Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob)||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
@@ -64,6 +64,8 @@ enum Kind{
     TemporalCall(crate::temporal::CalendarCall,Vec<Bound>),
     TextCast(Box<Bound>,bool),
     BlobLiteral(Option<Vec<u8>>),
+    StringLiteral(Option<String>),
+    BinaryCall(crate::blob::Function,Vec<Bound>),
     BlobCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -108,6 +110,16 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         return constant(ty,text.as_deref(),false);
     }
     Ok(match e{
+        Scalar::TextLiteral(s)=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(s.clone()))},
+        Scalar::BinaryCall(f,args)=>{
+            let mut bound=Vec::new();
+            for e in args{
+                let b=if matches!(e,Scalar::Literal(None)){Bound{ty:f.null_input(),kind:Kind::Constant(vec![None])}}else{bind(e,types,resolve)?};
+                bound.push(b);
+            }
+            let ty=f.result_type(&bound.iter().map(|b|b.ty).collect::<Vec<_>>()).ok_or_else(||error("unsupported binary function argument types"))?;
+            Bound{ty,kind:Kind::BinaryCall(*f,bound)}
+        }
         Scalar::Boolean(v)=>Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![Some(if *v{1}else{0})])},
         Scalar::Column(n)=>{
             let c=resolve(n)?.column;
@@ -761,6 +773,34 @@ impl Bound{
                         Ok(v)=>Ok(Some(v)),Err(_) if *try_cast=>Ok(None),Err(_)=>Err(QueryError::Overflow),
                     }
                 }).collect::<Result<Vec<_>,_>>()?;
+                vec![crate::representation::choose(values)]
+            }
+            Kind::StringLiteral(s)=>{
+                vec![Column::constant(s.as_deref().map(|s|dictionary.intern(s).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
+            }
+            Kind::BinaryCall(f,args)=>{
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<(i64,Option<i64>),i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(a)=inputs[0][0].get(i)else{values.push(None);continue;};
+                    let b=if inputs.len()==2{match inputs[1][0].get(i){Some(b)=>Some(b),None=>{values.push(None);continue;}}}else{None};
+                    let key=(a,b);
+                    if let Some(v)=cache.get(&key){values.push(Some(*v));continue;}
+                    let bytes=|j:usize,id:i64|->Result<&[u8],QueryError>{
+                        if args[j].ty==LogicalType::Blob{dictionary.get_blob(id).map(|s|s.as_ref()).ok_or(QueryError::InvalidBindings)}
+                        else{dictionary.get(id).map(|s|s.as_bytes()).ok_or(QueryError::InvalidBindings)}
+                    };
+                    let left=bytes(0,a)?;
+                    let right=b.map(|b|bytes(1,b)).transpose()?;
+                    let result=f.apply(left,right).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=match result{
+                        crate::blob::Output::Bytes(bytes)=>dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?,
+                        crate::blob::Output::Text(s)=>dictionary.intern(&s).map_err(|_|QueryError::JoinOutputLimit)?,
+                        crate::blob::Output::Length(n)=>n,
+                    };
+                    cache.insert(key,v);values.push(Some(v));
+                }
                 vec![crate::representation::choose(values)]
             }
             Kind::BlobLiteral(key)=>{
@@ -1530,5 +1570,23 @@ mod timetz_sql_tests{
         db.execute("CREATE TABLE out AS SELECT a FROM t WHERE a='13:00:00+01'").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::TimeTz][..]));
         assert!(db.execute("INSERT INTO t VALUES (5,'12:00:00+16')").is_err());
+    }
+}
+
+#[cfg(test)]
+mod binary_function_sql_tests{
+    use super::*;
+    #[test]
+    fn nested_binary_functions_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,b BLOB)").unwrap();
+        db.execute(r"INSERT INTO t VALUES (1,'A\x00\xFF'),(2,NULL),(3,'')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT HEX(b),OCTET_LENGTH(b),HEX(FROM_BASE64(BASE64(b))),HEX(b || UNHEX('AB')),DECODE(ENCODE('ü')) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let text=|s:&str|Value::Text(s.into());
+        assert_eq!(rows,vec![vec![text("4100FF"),Value::Integer(3),text("4100FF"),text("4100FFAB"),text("ü")],
+            vec![Value::Null,Value::Null,Value::Null,Value::Null,text("ü")],
+            vec![text(""),Value::Integer(0),text(""),text("AB"),text("ü")]]);
+        db.execute("CREATE TABLE out AS SELECT UNHEX(HEX(b)) AS b FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Blob][..]));
     }
 }

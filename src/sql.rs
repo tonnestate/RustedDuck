@@ -6,14 +6,14 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
+enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, L, R, Comma, Dot, Star, Semi, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),TemporalDiff(String,Box<Scalar>,Box<Scalar>,bool),TemporalCall(crate::temporal::CalendarCall,Vec<Scalar>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
+    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),TemporalDiff(String,Box<Scalar>,Box<Scalar>,bool),TemporalCall(crate::temporal::CalendarCall,Vec<Scalar>),BinaryCall(crate::blob::Function,Vec<Scalar>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
     Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
@@ -28,6 +28,7 @@ impl Scalar {
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
             Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
+            Self::BinaryCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::TemporalCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::Boolean(v)=>v.to_string(),
             Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
@@ -182,6 +183,7 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
                 Token::Real(sql[start..i].to_owned())
             }
             b'+'=>Token::Plus,b'-'=>Token::Minus,
+            b'|' if b.get(i)==Some(&b'|')=>{i+=1;Token::Concat},
             b'('=>Token::L,b')'=>Token::R,b','=>Token::Comma,b'.'=>Token::Dot,
             b'*'=>Token::Star,b';'=>Token::Semi,b'='=>Token::Op(Compare::Eq),
             b'<'|b'>'|b'!'=>Token::Op(match(c,b.get(i).copied()){
@@ -205,7 +207,7 @@ fn render_tokens(tokens:&[Token])->String{
     tokens.iter().map(|t|match t{
         Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
-        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::L=>"(".into(),Token::R=>")".into(),
+        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::L=>"(".into(),Token::R=>")".into(),
         Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
             Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
@@ -468,6 +470,18 @@ impl Parser {
             return Ok(Scalar::TemporalPart(part,Box::new(e),false));
         }
         if self.tokens.get(self.at+1)==Some(&Token::L){
+            let binary=match self.peek(){Some(Token::Word(w))=>crate::blob::Function::parse(w),_=>None};
+            if let Some(function)=binary{
+                self.next();self.expect(Token::L)?;
+                let mut args=vec![self.scalar(depth+1)?];
+                while self.take(Token::Comma){
+                    if args.len()>=2{return Err("binary function argument limit".into());}
+                    args.push(self.scalar(depth+1)?);
+                }
+                self.expect(Token::R)?;
+                if args.len()!=function.arity(){return Err("invalid binary function arity".into());}
+                return Ok(Scalar::BinaryCall(function,args));
+            }
             let function=match self.peek(){Some(Token::Word(w))=>crate::temporal::CalendarCall::parse(w),_=>None};
             if let Some(function)=function{
                 self.next();self.expect(Token::L)?;
@@ -550,7 +564,12 @@ impl Parser {
         if self.eat("not"){
             self.scalar_node()?;return Ok(Scalar::Not(Box::new(self.scalar_not(depth+1)?)));
         }
-        self.sum(depth)
+        let mut e=self.sum(depth)?;
+        while self.take(Token::Concat){
+            self.scalar_node()?;
+            e=Scalar::BinaryCall(crate::blob::Function::Concat,vec![e,self.sum(depth)?]);
+        }
+        Ok(e)
     }
     fn scalar_and(&mut self,depth:usize)->Result<Scalar,String>{
         let mut e=self.scalar_not(depth)?;
@@ -589,7 +608,7 @@ impl Parser {
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none()) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
