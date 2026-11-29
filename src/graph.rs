@@ -5,6 +5,8 @@ use std::collections::{BTreeMap,HashMap};
 use std::hash::{Hash,Hasher,DefaultHasher};
 mod linear_basis;
 mod resolvent;
+mod dynamic;
+pub use dynamic::{DynamicGraph,GraphEdit,GraphUpdateStats};
 
 const MAX_NODES:usize=1_000_000;
 const MAX_EDGES:usize=8_000_000;
@@ -122,12 +124,16 @@ impl WeightedGraph{
             }
             offsets.push(targets.len());
         }
+        Ok(Self::from_normalized_csr(nodes,offsets,targets,probabilities,resolvent::FactorCache::default()))
+    }
+    // Private constructor for already validated and normalized rows.
+    fn from_normalized_csr(nodes:Vec<i64>,offsets:Vec<usize>,targets:Vec<usize>,probabilities:Vec<f64>,resolvent_cache:resolvent::FactorCache)->Self{
         let logical_edges=targets.len();
-        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None,linear_basis:None,resolvent_cache:resolvent::FactorCache::default()};
+        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None,linear_basis:None,resolvent_cache};
         graph.compress_profiles();
         graph.build_profile_quotient();
         graph.linear_basis=linear_basis::LinearBasis::discover(&graph);
-        Ok(graph)
+        graph
     }
     /// Admit a new immutable graph from a complete replacement snapshot.
     /// The bounded matrix cache is shared, but every transition profile

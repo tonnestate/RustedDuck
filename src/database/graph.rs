@@ -1,7 +1,7 @@
 //! Read graph coordinates directly from native columnar tables. No
 //! SQL text synthesis, no separate graph store, no mutation.
 use super::*;
-use crate::graph::{Edge,Seed,WeightedGraph};
+use crate::graph::{DynamicGraph,Edge,Seed,WeightedGraph};
 
 fn column(e:&Entry,name:&str)->Result<usize,DatabaseError>{
     e.names.iter().position(|v|v==name).ok_or_else(||error(format!("unknown graph column {name}")))
@@ -39,6 +39,15 @@ impl Database{
     /// Build a reusable graph snapshot from ordinary relational tables.
     /// Node IDs must be unique; every edge endpoint must be present.
     pub fn load_weighted_graph(&self,node_table:&str,node_id:&str,edge_table:&str,source:&str,target:&str,edge_weight:Option<&str>)->Result<WeightedGraph,DatabaseError>{
+        let (nodes,edges)=self.graph_inputs(node_table,node_id,edge_table,source,target,edge_weight)?;
+        WeightedGraph::new(&nodes,&edges).map_err(|e|error(format!("graph admission: {e:?}")))
+    }
+    /// Load an editable versioned graph from native relational columns.
+    pub fn load_dynamic_graph(&self,node_table:&str,node_id:&str,edge_table:&str,source:&str,target:&str,edge_weight:Option<&str>)->Result<DynamicGraph,DatabaseError>{
+        let (nodes,edges)=self.graph_inputs(node_table,node_id,edge_table,source,target,edge_weight)?;
+        DynamicGraph::new(&nodes,&edges).map_err(|e|error(format!("graph admission: {e:?}")))
+    }
+    fn graph_inputs(&self,node_table:&str,node_id:&str,edge_table:&str,source:&str,target:&str,edge_weight:Option<&str>)->Result<(Vec<i64>,Vec<Edge>),DatabaseError>{
         let n=self.catalog.get(node_table).ok_or_else(||error("unknown graph node table"))?;
         let e=self.catalog.get(edge_table).ok_or_else(||error("unknown graph edge table"))?;
         if n.rows>self.limits.max_factor_rows||e.rows>self.limits.max_factor_rows||n.rows>1_000_000||e.rows>8_000_000{return Err(QueryError::InputFactorLimit.into());}
@@ -57,7 +66,7 @@ impl Database{
                 edges.push(Edge{source:id(&block,source,row)?,target:id(&block,target,row)?,weight:weight(e,&block,w,row)?});
             }
         }
-        WeightedGraph::new(&nodes,&edges).map_err(|e|error(format!("graph admission: {e:?}")))
+        Ok((nodes,edges))
     }
     /// Read query-specific restart weights from a native seed relation.
     pub fn load_pagerank_seeds(&self,table:&str,node_id:&str,seed_weight:Option<&str>)->Result<Vec<Seed>,DatabaseError>{
