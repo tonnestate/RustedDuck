@@ -809,3 +809,105 @@ mod text_list_function_tests{
         assert!(text_apply(Function::Sort,&[0,0,2],None,None).is_err());
     }
 }
+
+ // Shared sequence editing across the existing homogeneous codecs.
+ // ARRAY inputs produce LIST outputs; the element domain is unchanged.
+pub(crate) fn list_domain(t:LogicalType)->Option<LogicalType>{
+    Some(match t{
+        LogicalType::BigIntList|LogicalType::BigIntArray(_)=>LogicalType::BigIntList,
+        LogicalType::TextList|LogicalType::TextArray(_)=>LogicalType::TextList,
+        LogicalType::BoolList|LogicalType::BoolArray(_)=>LogicalType::BoolList,
+        LogicalType::FloatList|LogicalType::FloatArray(_)=>LogicalType::FloatList,
+        LogicalType::DoubleList|LogicalType::DoubleArray(_)=>LogicalType::DoubleList,
+        LogicalType::DecimalList(d)|LogicalType::DecimalArray(d,_)=>LogicalType::DecimalList(d),
+        _=>return None,
+    })
+}
+fn fixed_stride(t:LogicalType)->Option<usize>{
+    if t.is_bigint_sequence(){Some(9)}
+    else if let Some(e)=t.float_element(){Some(float_stride(e))}
+    else{t.decimal_element().map(decimal_stride)}
+}
+fn slice_bounds(n:usize,begin:i64,end:i64)->std::ops::Range<usize>{
+    let n=n as i128;
+    let norm=|i:i64|if i<0{n+i128::from(i)+1}else{i128::from(i)};
+    let start=(norm(begin)-1).clamp(0,n) as usize;
+    let stop=norm(end).clamp(0,n) as usize;
+    start..stop.max(start)
+}
+pub(crate) fn sequence_concat(t:LogicalType,inputs:&[Option<&[u8]>],strict:bool)->Result<Option<Vec<u8>>,String>{
+    let t=list_domain(t).ok_or("invalid sequence type")?;
+    if strict&&inputs.iter().any(Option::is_none){return Ok(None);}
+    if let Some(stride)=fixed_stride(t){
+        let mut out=Vec::new();
+        for b in inputs.iter().flatten(){
+            if b.len()%stride!=0{return Err("invalid sequence bytes".into());}
+            let total=out.len().checked_add(b.len()).ok_or("LIST byte limit")?;
+            if total/stride>MAX_ELEMENTS||total>crate::text::MAX_BYTES{return Err("LIST limit".into());}
+            out.extend_from_slice(b);
+        }
+        return Ok(Some(out));
+    }
+    if t.is_bool_sequence(){
+        let mut out=Vec::new();
+        for b in inputs.iter().flatten(){
+            let v=bool_decode(b).ok_or("invalid BOOLEAN LIST")?;
+            if v.len()>MAX_ELEMENTS-out.len(){return Err("LIST element limit".into());}
+            out.extend(v);
+        }
+        return Ok(Some(bool_encode(&out)));
+    }
+    if t.is_text_sequence(){
+        let mut out=Vec::new();let mut count=0usize;
+        for b in inputs.iter().flatten(){
+            let v=text_decode(b).ok_or("invalid VARCHAR LIST")?;
+            if v.len()>MAX_ELEMENTS-count||b.len()>crate::text::MAX_BYTES-out.len(){return Err("LIST limit".into());}
+            count+=v.len();out.extend_from_slice(b);
+        }
+        return Ok(Some(out));
+    }
+    Err("invalid sequence type".into())
+}
+pub(crate) fn sequence_slice(t:LogicalType,bytes:Option<&[u8]>,begin:Option<i64>,end:Option<i64>)->Result<Option<Vec<u8>>,String>{
+    let (Some(b),Some(begin),Some(end))=(bytes,begin,end)else{return Ok(None);};
+    let t=list_domain(t).ok_or("invalid sequence type")?;
+    if let Some(stride)=fixed_stride(t){
+        if b.len()%stride!=0||b.len()/stride>MAX_ELEMENTS{return Err("invalid sequence bytes".into());}
+        let r=slice_bounds(b.len()/stride,begin,end);
+        return Ok(Some(b[r.start*stride..r.end*stride].to_vec()));
+    }
+    if t.is_bool_sequence(){
+        let v=bool_decode(b).ok_or("invalid BOOLEAN LIST")?;
+        return Ok(Some(bool_encode(&v[slice_bounds(v.len(),begin,end)])));
+    }
+    if t.is_text_sequence(){
+        let v=text_decode(b).ok_or("invalid VARCHAR LIST")?;
+        return text_encode(&v[slice_bounds(v.len(),begin,end)]).map(Some);
+    }
+    Err("invalid sequence type".into())
+}
+#[cfg(test)]
+mod sequence_edit_tests{
+    use super::*;
+    #[test]
+    fn typed_concat_slice_and_limits(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,a,b,expected) in [
+            (LogicalType::BigIntList,encode(&[Some(1),None]),encode(&[Some(2)]),encode(&[Some(1),None,Some(2)])),
+            (LogicalType::BoolList,bool_encode(&[Some(true),None]),bool_encode(&[Some(false)]),bool_encode(&[Some(true),None,Some(false)])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['ü',NULL]").unwrap(),text_encode_for(LogicalType::TextList,"['']").unwrap(),text_encode_for(LogicalType::TextList,"['ü',NULL,'']").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[1.5,NULL]").unwrap(),float_encode_for(LogicalType::FloatList,"[2.5]").unwrap(),float_encode_for(LogicalType::FloatList,"[1.5,NULL,2.5]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[1.5,NULL]").unwrap(),float_encode_for(LogicalType::DoubleList,"[2.5]").unwrap(),float_encode_for(LogicalType::DoubleList,"[1.5,NULL,2.5]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[1.01,NULL]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[2.02]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[1.01,NULL,2.02]").unwrap()),
+        ]{
+            assert_eq!(sequence_concat(t,&[Some(&a),None,Some(&b)],false),Ok(Some(expected.clone())));
+            assert_eq!(sequence_concat(t,&[Some(&a),None],true),Ok(None));
+            assert_eq!(sequence_slice(t,Some(&expected),Some(-1),Some(-1)),Ok(Some(b)));
+            assert_eq!(sequence_slice(t,Some(&expected),Some(1),Some(2)),Ok(Some(a)));
+            assert_eq!(sequence_slice(t,Some(&expected),None,Some(2)),Ok(None));
+        }
+        let max=bool_encode(&vec![Some(true);MAX_ELEMENTS]);
+        let one=bool_encode(&[Some(false)]);
+        assert!(sequence_concat(LogicalType::BoolList,&[Some(&max),Some(&one)],false).is_err());
+    }
+}

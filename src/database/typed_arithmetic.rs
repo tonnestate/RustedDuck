@@ -69,6 +69,7 @@ enum Kind{
     ListCall(crate::list::Function,Vec<Bound>),
     ArrayCast(Box<Bound>,bool),
     TextSequenceCall(crate::list::Function,Vec<Bound>),
+    SequenceEdit(crate::list::Function,Vec<Bound>),
     BoolSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCast(Box<Bound>,bool),
@@ -121,6 +122,27 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         Scalar::TextLiteral(s)=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(s.clone()))},
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
+            use crate::list::{Function,list_domain};
+            if matches!(f,Function::Concat|Function::StrictConcat|Function::Slice){
+                let count=if *f==Function::Slice{1}else{args.len()};
+                let mut bound=Vec::with_capacity(args.len());
+                let mut domain=None;
+                for e in &args[..count]{
+                    if matches!(e,Scalar::Literal(None)){bound.push(None);continue;}
+                    let b=bind(e,types,resolve)?;
+                    let t=list_domain(b.ty).ok_or_else(||error("LIST operation requires sequence input"))?;
+                    if domain.is_some_and(|d|d!=t){return Err(error("LIST element types must match; use explicit CAST"));}
+                    domain=Some(t);bound.push(Some(b));
+                }
+                let ty=domain.unwrap_or(LogicalType::BigIntList);
+                let mut bound=bound.into_iter().map(|b|b.unwrap_or(Bound{ty,kind:Kind::Constant(vec![None])})).collect::<Vec<_>>();
+                if *f==Function::Slice{
+                    for e in &args[1..]{
+                        bound.push(bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::BigInt,false),types,resolve)?);
+                    }
+                }
+                return Ok(Bound{ty,kind:Kind::SequenceEdit(*f,bound)});
+            }
             let first=if matches!(args.first(),Some(Scalar::Literal(None))){None}else{Some(bind(&args[0],types,resolve)?)};
             if let Some(element)=first.as_ref().and_then(|b|b.ty.decimal_element()){
                 use crate::list::Function;
@@ -212,7 +234,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
                 let b=if matches!(e,Scalar::Literal(None)){Bound{ty:f.null_input(),kind:Kind::Constant(vec![None])}}else{bind(e,types,resolve)?};
                 bound.push(b);
             }
-            if *f==crate::blob::Function::Concat&&bound.iter().any(|b|b.ty.is_bigint_sequence()){
+            if *f==crate::blob::Function::Concat&&bound.iter().any(|b|b.ty.is_sequence()){
                 return bind(&Scalar::ListCall(crate::list::Function::StrictConcat,args.clone()),types,resolve);
             }
             let ty=f.result_type(&bound.iter().map(|b|b.ty).collect::<Vec<_>>()).ok_or_else(||error("unsupported binary function argument types"))?;
@@ -1080,6 +1102,30 @@ impl Bound{
                         crate::list::Output::List(Some(bytes))=>Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?),
                         _=>return Err(QueryError::InvalidBindings),
                     };
+                    cache.insert(key,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::SequenceEdit(f,args)=>{
+                use crate::list::Function;
+                let inputs=args.iter().map(|b|b.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let key=inputs.iter().map(|lanes|lanes[0].get(i)).collect::<Vec<_>>();
+                    if let Some(v)=cache.get(&key){values.push(*v);continue;}
+                    let count=if *f==Function::Slice{1}else{args.len()};
+                    let mut bytes=Vec::with_capacity(count);
+                    for id in &key[..count]{
+                        let b=id.map(|id|dictionary.get_blob(id).map(|s|s.as_ref()).ok_or(QueryError::InvalidBindings)).transpose()?;
+                        if let Some(b)=b{charge(work,b.len(),1)?;}
+                        bytes.push(b);
+                    }
+                    let out=if *f==Function::Slice{
+                        crate::list::sequence_slice(self.ty,bytes[0],key[1],key[2])
+                    }else{crate::list::sequence_concat(self.ty,&bytes,*f==Function::StrictConcat)}
+                        .map_err(|_|QueryError::InvalidBindings)?;
+                    let v=out.map(|b|dictionary.intern_blob(&b).map_err(|_|QueryError::JoinOutputLimit)).transpose()?;
                     cache.insert(key,v);values.push(v);
                 }
                 vec![crate::representation::choose(values)]
@@ -2048,5 +2094,23 @@ mod text_list_extended_sql_tests{
         assert_eq!(rows[2],vec![Value::Null;6]);
         db.execute("CREATE TABLE sorted AS SELECT list_sort(a) AS l FROM t").unwrap();
         assert_eq!(db.column_types("sorted"),Some(&[LogicalType::TextList][..]));
+    }
+}
+
+#[cfg(test)]
+mod typed_sequence_edit_sql_tests{
+    use super::*;
+    #[test]
+    fn typed_concat_slice_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l VARCHAR[],a VARCHAR[2],b BOOLEAN[],d DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,['a',NULL],['b','c'],[true,NULL],[1.01,2.02]),(2,NULL,['b','c'],NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_concat(l,a),l || a,list_slice(a,-1,-1),list_concat(b,[false]),list_slice(d,2,2) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let list=|v:Vec<Option<&str>>|Value::TextList(v.into_iter().map(|v|v.map(std::sync::Arc::<str>::from)).collect::<Vec<_>>().into());
+        let d=crate::numeric::DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![list(vec![Some("a"),None,Some("b"),Some("c")]),list(vec![Some("a"),None,Some("b"),Some("c")]),list(vec![Some("c")]),Value::BoolList(vec![Some(true),None,Some(false)].into()),Value::DecimalList(vec![Some(Decimal::from_scaled(d,202).unwrap())].into())]);
+        assert_eq!(rows[1],vec![list(vec![Some("b"),Some("c")]),Value::Null,list(vec![Some("c")]),Value::BoolList(vec![Some(false)].into()),Value::Null]);
+        db.execute("CREATE TABLE out AS SELECT list_concat(l,a) AS l,list_slice(d,1,1) AS d FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::TextList,LogicalType::DecimalList(d)][..]));
     }
 }
