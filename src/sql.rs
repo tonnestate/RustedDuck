@@ -495,12 +495,12 @@ impl Parser {
         }
         if self.take(Token::LB){
             let element=LogicalType::parse(&name).ok_or("unsupported LIST element type")?;
-            if !matches!(element,LogicalType::BigInt|LogicalType::Varchar|LogicalType::Boolean|LogicalType::Float|LogicalType::Double){return Err("unsupported LIST element type".into());}
-            if self.take(Token::RB){return Ok(match element{LogicalType::Varchar=>LogicalType::TextList,LogicalType::Boolean=>LogicalType::BoolList,LogicalType::Float=>LogicalType::FloatList,LogicalType::Double=>LogicalType::DoubleList,_=>LogicalType::BigIntList});}
+            if !matches!(element,LogicalType::BigInt|LogicalType::UBigInt|LogicalType::Varchar|LogicalType::Boolean|LogicalType::Float|LogicalType::Double){return Err("unsupported LIST element type".into());}
+            if self.take(Token::RB){return Ok(match element{LogicalType::Varchar=>LogicalType::TextList,LogicalType::Boolean=>LogicalType::BoolList,LogicalType::Float=>LogicalType::FloatList,LogicalType::Double=>LogicalType::DoubleList,LogicalType::UBigInt=>LogicalType::UBigIntList,_=>LogicalType::BigIntList});}
             let n=self.nonnegative()?;
             if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension must be between 1 and 65536".into());}
             self.expect(Token::RB)?;
-            return Ok(match element{LogicalType::Varchar=>LogicalType::TextArray(n as u32),LogicalType::Boolean=>LogicalType::BoolArray(n as u32),LogicalType::Float=>LogicalType::FloatArray(n as u32),LogicalType::Double=>LogicalType::DoubleArray(n as u32),_=>LogicalType::BigIntArray(n as u32)});
+            return Ok(match element{LogicalType::Varchar=>LogicalType::TextArray(n as u32),LogicalType::Boolean=>LogicalType::BoolArray(n as u32),LogicalType::Float=>LogicalType::FloatArray(n as u32),LogicalType::Double=>LogicalType::DoubleArray(n as u32),LogicalType::UBigInt=>LogicalType::UBigIntArray(n as u32),_=>LogicalType::BigIntArray(n as u32)});
         }
         if name=="decimal"||name=="numeric"{
             let t=if self.take(Token::L){

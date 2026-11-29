@@ -54,6 +54,7 @@ fn main()->io::Result<()>{
                         Value::Map(k,v,b)=>rustedduck::nested::format_catalog_map(k,v,&b).expect("validated MAP"),
                         Value::BitString(v)=>rustedduck::bitstring::format_encoded(&v).expect("validated BITSTRING"),
                         Value::BigIntList(v)=>rustedduck::list::format(&v),
+                        Value::UBigIntList(v)=>rustedduck::list::unsigned_format(&v),
                         Value::Interval(v)=>v.format(),
                         Value::DecimalList(items)=>rustedduck::list::decimal_format(&items),
                         Value::FloatList(items)=>rustedduck::list::float_format(&items),

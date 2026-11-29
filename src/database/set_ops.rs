@@ -136,6 +136,8 @@ fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::Blob=>if matches!(&value,Value::Blob(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Map(k,v)=>if matches!(&value,Value::Map(a,b,_) if *a==k&&*b==v){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BitString=>if matches!(&value,Value::BitString(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::UBigIntList=>if matches!(&value,Value::UBigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::UBigIntArray(n)=>if matches!(&value,Value::UBigIntList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BigIntList=>if matches!(&value,Value::BigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::DecimalList(d)=>if matches!(&value,Value::DecimalList(v) if v.iter().flatten().all(|x|x.ty()==d)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::DecimalArray(d,n)=>if matches!(&value,Value::DecimalList(v) if v.len()==n as usize&&v.iter().flatten().all(|x|x.ty()==d)){Ok(value)}else{Err(QueryError::InvalidBindings)},

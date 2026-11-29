@@ -15,11 +15,11 @@ const MAX_GROUP_CELLS:usize=8_388_608;
 
 fn numeric_type(t:LogicalType)->bool{t.is_float()||t.is_decimal()}
 fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)}
-pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)))}
+pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)))}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)|Scalar::ListCall(..)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||requires_typed(e),
+        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
@@ -86,6 +86,7 @@ enum Kind{
     SequenceApproxCountDistinct(Box<Bound>),
     MapOperation(crate::list::Function,Vec<Bound>),
     MapAccess(crate::list::Function,Vec<Bound>),
+    UnsignedSequenceCall(crate::list::Function,Vec<Bound>),
     SequenceBitStringAgg(Box<Bound>,Option<(i64,i64)>),
     BitStringCast(Box<Bound>,bool),
     BitScalar(crate::list::Function,Vec<Bound>),
@@ -706,6 +707,18 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 return Ok(Bound{ty,kind:Kind::SequenceEdit(*f,bound)});
             }
             let first=if matches!(args.first(),Some(Scalar::Literal(None))){None}else{Some(bind(&args[0],types,resolve)?)};
+            if first.as_ref().is_some_and(|b|b.ty.is_ubigint_sequence()){
+                let ty=match f{
+                    Function::Length=>LogicalType::BigInt,
+                    Function::Extract|Function::Min|Function::Max=>LogicalType::UBigInt,
+                    Function::Sum=>LogicalType::HugeInt,Function::Avg=>LogicalType::Double,
+                    Function::Distinct|Function::Reverse=>LogicalType::UBigIntList,
+                    _=>return Err(error("UBIGINT LIST overload not yet supported")),
+                };
+                let mut bound=vec![first.expect("checked input")];
+                if *f==Function::Extract{bound.push(bind(&Scalar::Cast(Box::new(args[1].clone()),LogicalType::BigInt,false),types,resolve)?);}
+                return Ok(Bound{ty,kind:Kind::UnsignedSequenceCall(*f,bound)});
+            }
             if let Some(element)=first.as_ref().and_then(|b|b.ty.decimal_element()){
                 use crate::list::Function;
                 let ty=match f{
@@ -919,6 +932,18 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 if b.ty.is_text_sequence(){return Ok(Bound{ty:*target,kind:Kind::ArrayCast(Box::new(b),*try_cast)});}
                 return Err(error("VARCHAR LIST/ARRAY requires a matching element type"));
             }
+            if target.is_ubigint_sequence(){
+                if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
+                let spelling=match input.as_ref(){Scalar::TextLiteral(s)=>Some(s),Scalar::Cast(inner,t,false) if t.is_sequence()=>match inner.as_ref(){Scalar::TextLiteral(s)=>Some(s),_=>None},_=>None};
+                if let Some(s)=spelling{
+                    let bytes=match crate::list::unsigned_encode_for(*target,s){Ok(v)=>Some(v),Err(_) if *try_cast=>None,Err(e)=>return Err(error(e))};
+                    return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(bytes)});
+                }
+                let b=bind(input,types,resolve)?;
+                if b.ty==*target{return Ok(b);}
+                if b.ty.is_ubigint_sequence(){return Ok(Bound{ty:*target,kind:Kind::ArrayCast(Box::new(b),*try_cast)});}
+                return Err(error("UBIGINT LIST cast requires UBIGINT sequence or literal"));
+            }
             if target.is_bigint_sequence(){
                 if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
                 if let Scalar::TextLiteral(text)=input.as_ref(){
@@ -1115,7 +1140,7 @@ pub(super) fn output_type(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)
 }
 
 fn aggregate_input(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
-    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
+    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
         let (expr,ty)=super::scalar::bind_scalar(e,types,resolve)?;
         let program=crate::expression::ExpressionProgram::compile(types.len(),&[expr]).map_err(QueryError::from)?;
         Ok(Bound{ty,kind:Kind::IntegerExpression(program)})
@@ -2001,6 +2026,30 @@ impl Bound{
                 }
                 vec![crate::representation::choose(values)]
             }
+            Kind::UnsignedSequenceCall(f,args)=>{
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<(i64,Option<i64>),Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=inputs[0][0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let index=inputs.get(1).and_then(|c|c[0].get(i));
+                    let key=(id,index);
+                    let v=if let Some(v)=cache.get(&key){v.clone()}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                        charge(work,bytes.len(),if *f==crate::list::Function::Distinct{(usize::BITS-bytes.len().max(1).leading_zeros())as usize}else{1})?;
+                        let result=crate::list::unsigned_apply(*f,Some(bytes),index).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=match result{
+                            crate::list::Output::Scalar(v)=>vec![v],
+                            crate::list::Output::Wide(v)=>wide::encode_value(LogicalType::HugeInt,v.map(wide::Integer::Signed)).ok_or(QueryError::Overflow)?,
+                            crate::list::Output::List(v)=>vec![intern_map_result(v,work,dictionary)?],
+                        };
+                        cache.insert(key,v.clone());v
+                    };
+                    if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                    for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
+            }
             Kind::MapAccess(f,args)=>{
                 use crate::list::Function as F;
                 use crate::nested::NestedValue as V;
@@ -2719,14 +2768,14 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
         Agg::Avg=>match ty{
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("AVG requires supported numeric input")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("AVG requires supported numeric input")),
             _=>LogicalType::Double,
         },
         Agg::Min|Agg::Max=>ty,
         Agg::Sum=>match ty{
             LogicalType::Decimal(t)=>LogicalType::Decimal(decimal_type(38,t.scale())?),
             t if t.is_float()=>LogicalType::Double,
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("SUM not supported for this type")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("SUM not supported for this type")),
             _=>LogicalType::HugeInt,
         },
     })
@@ -3989,5 +4038,23 @@ mod map_access_sql_tests{
         let ResultSet::Rows{rows,..}=db.execute("SELECT map_extract_value(map(k,v),q),map_contains(map(k,v),q) FROM t").unwrap()else{panic!("rows")};
         let d=DecimalType::new(38,2).unwrap();
         assert_eq!(rows[0],vec![Value::Decimal(Decimal::from_scaled(d,10i128.pow(38)-1).unwrap()),Value::Boolean(true)]);
+    }
+}
+
+
+#[cfg(test)]
+mod unsigned_list_sql_tests{
+    use super::*;
+    #[test]
+    fn unsigned_projection_histogram_and_persistence_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(u UBIGINT[],a UBIGINT[2],k BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES ([0,18446744073709551615,NULL],[9223372036854775808,0],[1,1,2])").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_min(u),list_max(u),list_extract(a,1),map_values(list_histogram(k)),map_extract(list_histogram(k),1),list_sort(u) FROM t").unwrap()else{panic!("rows")};
+        let list=|v:Vec<Option<u64>>|Value::UBigIntList(v.into());
+        assert_eq!(rows[0],vec![Value::Unsigned(0),Value::Unsigned(u64::MAX as u128),Value::Unsigned(1u128<<63),list(vec![Some(2),Some(1)]),list(vec![Some(2)]),list(vec![Some(0),Some(u64::MAX),None])]);
+        db.execute("CREATE TABLE out AS SELECT map_values(list_histogram(k)) AS c,CAST(a AS UBIGINT[]) AS a FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::UBigIntList,LogicalType::UBigIntList][..]));
+        assert!(db.execute("INSERT INTO t VALUES ([-1],[0,1],[1])").is_err());
     }
 }

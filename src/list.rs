@@ -414,7 +414,7 @@ pub(crate) fn text_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
     text_encode(&values)
 }
 pub(crate) fn valid_binary_for(ty:LogicalType,bytes:&[u8])->bool{
-    if ty.is_bigint_sequence(){valid_for(ty,bytes)}
+    if ty.is_bigint_sequence()||ty.is_ubigint_sequence(){valid_for(ty,bytes)}
     else if ty.decimal_element().is_some(){decimal_decode(ty,bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.float_element().is_some(){float_decode(ty,bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.is_bool_sequence(){bool_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
@@ -879,6 +879,7 @@ mod text_list_function_tests{
 pub(crate) fn list_domain(t:LogicalType)->Option<LogicalType>{
     Some(match t{
         LogicalType::BigIntList|LogicalType::BigIntArray(_)=>LogicalType::BigIntList,
+        LogicalType::UBigIntList|LogicalType::UBigIntArray(_)=>LogicalType::UBigIntList,
         LogicalType::TextList|LogicalType::TextArray(_)=>LogicalType::TextList,
         LogicalType::BoolList|LogicalType::BoolArray(_)=>LogicalType::BoolList,
         LogicalType::FloatList|LogicalType::FloatArray(_)=>LogicalType::FloatList,
@@ -890,6 +891,7 @@ pub(crate) fn list_domain(t:LogicalType)->Option<LogicalType>{
 pub(crate) fn sequence_element(t:LogicalType)->Option<LogicalType>{
     Some(match list_domain(t)?{
         LogicalType::BigIntList=>LogicalType::BigInt,
+        LogicalType::UBigIntList=>LogicalType::UBigInt,
         LogicalType::TextList=>LogicalType::Varchar,
         LogicalType::BoolList=>LogicalType::Boolean,
         LogicalType::FloatList=>LogicalType::Float,
@@ -903,7 +905,7 @@ pub(crate) fn sequence_element(t:LogicalType)->Option<LogicalType>{
 pub(crate) fn sequence_singleton(t:LogicalType,h:Option<i64>,lo:Option<i64>,text:Option<&str>)->Result<Vec<u8>,String>{
     let element=sequence_element(t).ok_or("invalid sequence type")?;
     match element{
-        LogicalType::BigInt=>Ok(encode(&[h])),
+        LogicalType::BigInt|LogicalType::UBigInt=>Ok(encode(&[h])),
         LogicalType::Boolean=>{
             let v=match h{None=>None,Some(0)=>Some(false),Some(1)=>Some(true),_=>return Err("invalid BOOLEAN coordinate".into())};
             Ok(bool_encode(&[v]))
@@ -927,7 +929,7 @@ pub(crate) fn sequence_singleton(t:LogicalType,h:Option<i64>,lo:Option<i64>,text
     }
 }
 fn fixed_stride(t:LogicalType)->Option<usize>{
-    if t.is_bigint_sequence(){Some(9)}
+    if t.is_bigint_sequence()||t.is_ubigint_sequence(){Some(9)}
     else if let Some(e)=t.float_element(){Some(float_stride(e))}
     else{t.decimal_element().map(decimal_stride)}
 }
@@ -1526,7 +1528,7 @@ mod sequence_mask_tests{
 
 // Adapt existing homogeneous child encodings to the scalar executor.
 pub(crate) fn lambda_input(t:LogicalType,b:&[u8],dictionary:&mut crate::text::Dictionary)->Result<Vec<crate::predicate::Column>,String>{
-    let lanes=if t.is_bigint_sequence(){
+    let lanes=if t.is_bigint_sequence()||t.is_ubigint_sequence(){
         vec![decode(b).ok_or("invalid BIGINT LIST")?]
     }else if t.is_bool_sequence(){
         vec![bool_decode(b).ok_or("invalid BOOLEAN LIST")?.into_iter().map(|v|v.map(i64::from)).collect()]
@@ -1557,6 +1559,7 @@ pub(crate) fn lambda_input(t:LogicalType,b:&[u8],dictionary:&mut crate::text::Di
 pub(crate) fn lambda_output_domain(t:LogicalType)->Option<LogicalType>{
     Some(match t{
         t if t.signed()=>LogicalType::BigIntList,
+        LogicalType::UBigInt=>LogicalType::UBigIntList,
         LogicalType::Boolean=>LogicalType::BoolList,
         LogicalType::Varchar=>LogicalType::TextList,
         LogicalType::Float=>LogicalType::FloatList,
@@ -1568,7 +1571,7 @@ pub(crate) fn lambda_output_domain(t:LogicalType)->Option<LogicalType>{
 pub(crate) fn lambda_output(t:LogicalType,lanes:&[crate::predicate::Column],n:usize,dictionary:&crate::text::Dictionary)->Result<Vec<u8>,String>{
     if n>MAX_ELEMENTS||lanes.len()!=crate::wide::width(&[sequence_element(t).ok_or("invalid lambda type")?])||lanes.iter().any(|c|c.len()!=n){return Err("invalid lambda output shape".into());}
     let h=&lanes[0];
-    if t.is_bigint_sequence(){return Ok(encode(&(0..n).map(|i|h.get(i)).collect::<Vec<_>>()));}
+    if t.is_bigint_sequence()||t.is_ubigint_sequence(){return Ok(encode(&(0..n).map(|i|h.get(i)).collect::<Vec<_>>()));}
     if t.is_bool_sequence(){
         let mut v=Vec::with_capacity(n);
         for i in 0..n{v.push(match h.get(i){None=>None,Some(0)=>Some(false),Some(1)=>Some(true),_=>return Err("invalid BOOLEAN lambda result".into())});}
@@ -1711,6 +1714,7 @@ pub(crate) fn sequence_construct_type(element:LogicalType,array:Option<u32>)->Op
         (t,None)=>t,
         (_,Some(0))=>return None,
         (LogicalType::BigIntList,Some(n))=>LogicalType::BigIntArray(n),
+        (LogicalType::UBigIntList,Some(n))=>LogicalType::UBigIntArray(n),
         (LogicalType::TextList,Some(n))=>LogicalType::TextArray(n),
         (LogicalType::BoolList,Some(n))=>LogicalType::BoolArray(n),
         (LogicalType::FloatList,Some(n))=>LogicalType::FloatArray(n),
@@ -2843,6 +2847,7 @@ pub fn sequence_histogram(t:LogicalType,b:&[u8])->Result<(crate::nested::NestedT
                 let raw=u64::from_be_bytes(key[1..].try_into().map_err(|_|"invalid BIGINT histogram key")?);
                 V::Integer(i128::from((raw^(1u64<<63))as i64))
             }
+            LogicalType::UBigInt=>V::Integer(i128::from(u64::from_be_bytes(key[1..].try_into().map_err(|_|"invalid UBIGINT histogram key")?))),
             LogicalType::Boolean=>V::Boolean(key==[2]),
             LogicalType::Varchar=>{
                 let decoded=text_decode(key).and_then(|mut v|v.pop().flatten()).ok_or("invalid text histogram key")?;
@@ -2904,6 +2909,7 @@ fn nested_sequence_value(t:LogicalType,b:&[u8])->Result<crate::nested::NestedVal
     let element=sequence_element(t).ok_or("unsupported MAP input")?;
     let domain=list_domain(t).ok_or("unsupported MAP input")?;
     let values=match element{
+        LogicalType::UBigInt=>unsigned_decode(b).ok_or("invalid UBIGINT list")?.into_iter().map(|x|x.map_or(V::Null,|x|V::Integer(i128::from(x)))).collect(),
         LogicalType::BigInt=>decode(b).ok_or("invalid BIGINT list")?.into_iter().map(|x|x.map_or(V::Null,|x|V::Integer(i128::from(x)))).collect::<Vec<_>>(),
         LogicalType::Boolean=>bool_decode(b).ok_or("invalid BOOLEAN list")?.into_iter().map(|x|x.map_or(V::Null,V::Boolean)).collect(),
         LogicalType::Varchar=>text_decode(b).ok_or("invalid VARCHAR list")?.into_iter().map(|x|x.map_or(V::Null,|x|V::Text(x.to_string()))).collect(),
@@ -2935,6 +2941,7 @@ pub(crate) fn map_child_list(t:LogicalType,values:&[crate::nested::NestedValue])
     }
     let bytes=match t{
         LogicalType::BigInt=>encode(&collect_values!(V::Integer(v)=>i64::try_from(*v).map_err(|_|"BIGINT MAP child overflow")?)),
+        LogicalType::UBigInt=>unsigned_encode(&collect_values!(V::Integer(v)=>u64::try_from(*v).map_err(|_|"UBIGINT MAP child overflow")?)),
         LogicalType::Boolean=>bool_encode(&collect_values!(V::Boolean(v)=>*v)),
         LogicalType::Varchar=>text_encode(&collect_values!(V::Text(v)=>Arc::<str>::from(v.as_str())))?,
         LogicalType::Float|LogicalType::Double=>float_encode(t,&collect_values!(V::FloatKey(v)=>*v)),
@@ -2943,4 +2950,83 @@ pub(crate) fn map_child_list(t:LogicalType,values:&[crate::nested::NestedValue])
     };
     if bytes.len()>crate::text::MAX_BYTES{return Err("LIST byte limit".into());}
     Ok(bytes)
+}
+
+
+// The physical UBIGINT lane is biased by 2^63. The existing signed
+// codec's sign-bit transform cancels this bias, giving raw big-endian
+// unsigned payloads with the same NULL markers and lexical order.
+pub(crate) fn unsigned_encode(v:&[Option<u64>])->Vec<u8>{
+    encode(&v.iter().map(|v|v.map(|x|(x^(1u64<<63))as i64)).collect::<Vec<_>>())
+}
+pub(crate) fn unsigned_decode(b:&[u8])->Option<Vec<Option<u64>>>{
+    Some(decode(b)?.into_iter().map(|v|v.map(|x|(x as u64)^(1u64<<63))).collect())
+}
+pub(crate) fn unsigned_encode_for(t:LogicalType,s:&str)->Result<Vec<u8>,String>{
+    let inner=s.trim().strip_prefix('[').and_then(|v|v.strip_suffix(']')).ok_or("invalid UBIGINT LIST literal")?.trim();
+    let mut values=Vec::new();
+    if !inner.is_empty(){
+        for field in inner.split(','){
+            if values.len()>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+            let field=field.trim();
+            values.push(if field.eq_ignore_ascii_case("null"){None}else{Some(field.parse::<u64>().map_err(|_|"invalid UBIGINT LIST element")?)});
+        }
+    }
+    if t.array_length().is_some_and(|n|n as usize!=values.len()){return Err("ARRAY dimension mismatch".into());}
+    Ok(unsigned_encode(&values))
+}
+pub fn unsigned_format(v:&[Option<u64>])->String{
+    use std::fmt::Write;
+    let mut s=String::from("[");
+    for (i,v) in v.iter().enumerate(){
+        if i!=0{s.push_str(", ");}
+        if let Some(v)=v{write!(&mut s,"{v}").expect("String writer");}else{s.push_str("NULL");}
+    }
+    s.push(']');s
+}
+pub(crate) fn unsigned_compare(a:&[Option<u64>],b:&[Option<u64>])->std::cmp::Ordering{
+    for (a,b) in a.iter().zip(b){
+        let cmp=match(a,b){(Some(a),Some(b))=>a.cmp(b),(Some(_),None)=>std::cmp::Ordering::Less,(None,Some(_))=>std::cmp::Ordering::Greater,(None,None)=>std::cmp::Ordering::Equal};
+        if !cmp.is_eq(){return cmp;}
+    }
+    a.len().cmp(&b.len())
+}
+pub(crate) fn unsigned_apply(f:Function,bytes:Option<&[u8]>,index:Option<i64>)->Result<Output,String>{
+    if matches!(f,Function::Sum|Function::Avg){
+        let mut sum=0i128;let mut count=0u64;
+        if let Some(bytes)=bytes{
+            if !valid(bytes){return Err("invalid UBIGINT LIST".into());}
+            for p in bytes.chunks_exact(9){
+                if p[0]==0{
+                    sum+=i128::from(u64::from_be_bytes(p[1..].try_into().map_err(|_|"invalid UBIGINT element")?));
+                    count+=1;
+                }
+            }
+        }
+        return Ok(if f==Function::Sum{Output::Wide((count!=0).then_some(sum))}
+            else{Output::Scalar(if count==0{None}else{crate::numeric::scaled_mean(sum,count,0).map(crate::numeric::double_key)})});
+    }
+    if let Some(bytes)=bytes{if !valid(bytes){return Err("invalid UBIGINT LIST".into());}}
+    f.apply(&[bytes],&[None,index])
+}
+#[cfg(test)]
+mod unsigned_sequence_tests{
+    use super::*;
+    #[test]
+    fn exact_unsigned_codec_order_and_sum(){
+        let t=LogicalType::UBigIntList;
+        let v=[Some(0),Some(1u64<<63),Some(u64::MAX),None];
+        let b=unsigned_encode(&v);
+        assert_eq!(unsigned_decode(&b),Some(v.to_vec()));
+        assert_eq!(unsigned_encode_for(t,&unsigned_format(&v)),Ok(b.clone()));
+        assert!(unsigned_encode_for(t,"[-1]").is_err());
+        assert!(unsigned_encode_for(t,"[18446744073709551616]").is_err());
+        assert!(unsigned_encode_for(LogicalType::UBigIntArray(2),"[1]").is_err());
+        assert!(valid_binary_for(t,&b));
+        assert!(matches!(unsigned_apply(Function::Sum,Some(&b),None),Ok(Output::Wide(Some(x))) if x==i128::from(u64::MAX)+i128::from(1u64<<63)));
+        assert!(matches!(unsigned_apply(Function::Max,Some(&b),None),Ok(Output::Scalar(Some(i64::MAX)))));
+        assert!(matches!(unsigned_apply(Function::Min,Some(&b),None),Ok(Output::Scalar(Some(i64::MIN)))));
+        let vals=[Some(0),Some(1),Some((1u64<<63)-1),Some(1u64<<63),Some(u64::MAX),None];
+        for a in vals{for b in vals{assert_eq!(unsigned_compare(&[a],&[b]),unsigned_encode(&[a]).cmp(&unsigned_encode(&[b])));}}
+    }
 }
