@@ -2292,8 +2292,51 @@ mod native_avg_tests{
         let mut db=Database::default();
         db.execute("CREATE TABLE t (k BIGINT,v VARCHAR)").unwrap();
         for q in ["SELECT AVG(v) FROM t","SELECT AVG(DISTINCT k) FROM t",
-            "SELECT AVG(a.k) FROM t AS a JOIN t AS b ON a.k=b.k","SELECT AVG(*) FROM t"]{
+            "SELECT AVG(a.k) FROM t AS a JOIN t AS b ON a.k=b.k JOIN t AS c ON b.k=c.k","SELECT AVG(*) FROM t"]{
             assert!(db.execute(q).is_err(),"{q}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod factorized_avg_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    fn setup()->Database{
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a (k BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2),(1,4),(1,NULL),(2,9),(3,12),(NULL,15)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,3),(1,5),(1,NULL),(2,7),(4,20),(NULL,22)").unwrap();
+        db
+    }
+    #[test]
+    fn avg_weighted_by_matching_multiplicity_and_nonnull_count(){
+        let mut db=setup();
+        let q="SELECT AVG(a.v),AVG(b.w),AVG(a.v*b.w),COUNT(*) FROM a JOIN b ON a.k=b.k";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![vec![
+            Value::float(27.0/7.0),Value::float(31.0/7.0),Value::float(111.0/5.0),Value::Count(10)]]);
+    }
+    #[test]
+    fn avg_outer_join_and_grouped_null_extension(){
+        let mut db=setup();
+        let q="SELECT a.k,AVG(a.v),AVG(b.w),AVG(a.v+b.w) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k ORDER BY a.k";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![
+            vec![Value::Integer(1),Value::float(3.0),Value::float(4.0),Value::float(7.0)],
+            vec![Value::Integer(2),Value::float(9.0),Value::float(7.0),Value::float(16.0)],
+            vec![Value::Integer(3),Value::float(12.0),Value::Null,Value::Null],
+            vec![Value::Null,Value::float(15.0),Value::Null,Value::Null]]);
+    }
+    #[test]
+    fn avg_symbolic_ctas_and_empty_input(){
+        let mut db=setup();
+        db.execute("CREATE TABLE result AS SELECT AVG((a.v+1)*(b.w-1)) AS mean FROM a JOIN b ON a.k=b.k").unwrap();
+        assert_eq!(db.column_types("result"),Some([LogicalType::Double].as_slice()));
+        assert_eq!(rows(db.execute("SELECT mean FROM result").unwrap()),vec![vec![Value::float(108.0/5.0)]]);
+        assert_eq!(rows(db.execute("SELECT AVG(a.v),AVG(a.v*b.w) FROM a JOIN b ON a.k=b.k WHERE a.k=99").unwrap()),
+            vec![vec![Value::Null,Value::Null]]);
     }
 }
