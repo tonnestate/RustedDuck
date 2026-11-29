@@ -1587,3 +1587,63 @@ mod reachable_group_projection_tests{
         assert_eq!(rows.len(),40);
     }
 }
+
+
+#[cfg(test)]
+mod unified_observation_tests{
+    use super::*;
+    #[test]
+    fn weighted_projection_preserves_support_and_sums_across_hidden_keys(){
+        use ChannelValue::{Natural,Signed};
+        let profile=|n|Profile{n,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let p=profile(2);let q=profile(3);let z=profile(1);
+        // Two hidden keys produce the same output group. A separate
+        // group is reachable but all its numerical channels are zero.
+        let axes=vec![
+            vec![
+                GraphInput{scope:vec![0],rows:vec![(vec![0],&p),(vec![1],&q)]},
+                GraphInput{scope:vec![0],rows:vec![(vec![2],&z)]},
+            ],
+            vec![GraphInput{scope:vec![0,1],rows:vec![(vec![0,0],&q),(vec![1,0],&p),(vec![2,1],&z)]}],
+            vec![GraphInput{scope:vec![1],rows:vec![(vec![0],&p),(vec![1],&z)]}],
+        ];
+        let mut work=MAX_GRAPH_WORK;
+        let result=projected_groups(&axes,2,&mut work,3,|axis,p|{
+            let valid=if p.n==1{0}else{p.n};
+            let sum=if axis==0&&p.n==3{-3}else{valid as i128};
+            Ok(vec![Natural(p.n),Natural(valid),Signed(sum)])
+        }).unwrap();
+        assert_eq!(result,vec![
+            (vec![0,0,0],vec![Natural(24),Natural(24),Signed(0)]),
+            (vec![1,0,0],vec![Natural(1),Natural(0),Signed(0)]),
+        ]);
+        let mut work=MAX_GRAPH_WORK;
+        let result=projected_groups(&axes,2,&mut work,0,|_,_|Ok(Vec::new())).unwrap();
+        assert_eq!(result.len(),2);
+    }
+    #[test]
+    fn observation_interning_is_exact_and_domain_sensitive(){
+        let mut channels=Vec::new();let mut ids=BTreeMap::new();let mut work=100;
+        let a=vec![Observation::Valid(0),Observation::Valid(1)];
+        assert_eq!(intern_observation(&mut channels,&mut ids,a.clone(),&mut work).unwrap(),0);
+        assert_eq!(intern_observation(&mut channels,&mut ids,a,&mut work).unwrap(),0);
+        assert_eq!(intern_observation(&mut channels,&mut ids,vec![Observation::Moment(0,0),Observation::Moment(1,0)],&mut work).unwrap(),1);
+        assert_eq!(channels.len(),2);
+    }
+    #[test]
+    fn sql_unified_group_contraction_reuses_validity_and_distinguishes_zero(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE a(k BIGINT,g BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,j BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(j BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,2),(1,1,-2),(2,1,3),(3,2,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7,3),(2,8,2),(3,9,1)").unwrap();
+        db.execute("INSERT INTO c VALUES (7,2),(8,4),(9,1)").unwrap();
+        let q="SELECT a.g,SUM(a.v*b.v*c.v),AVG(a.v*b.v*c.v),COUNT(a.v*b.v*c.v),COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j GROUP BY a.g ORDER BY a.g";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![
+            vec![Value::Integer(1),Value::Integer(24),Value::float(8.0),Value::Count(3),Value::Count(3)],
+            vec![Value::Integer(2),Value::Null,Value::Null,Value::Count(0),Value::Count(1)],
+        ]);
+    }
+}
