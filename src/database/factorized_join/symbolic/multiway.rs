@@ -719,13 +719,15 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
     if omit.iter().any(|v|match (a.scope.binary_search(v),b.scope.binary_search(v)){
         (Ok(i),Ok(j))=>!shared.contains(&(i,j)),_=>true
     }){return Ok(None);}
+    let before=*work;
+    graph_charge(work,a.scope.len().saturating_add(b.scope.len()).saturating_add(shared.len())
+        .saturating_add(projection.len()).saturating_add(omit.len()))?;
     let keep_a=a.scope.iter().enumerate().filter_map(|(i,v)|omit.binary_search(v).is_err().then_some(i)).collect::<Vec<_>>();
     let keep_b=b.scope.iter().enumerate().filter_map(|(i,v)|omit.binary_search(v).is_err().then_some(i)).collect::<Vec<_>>();
     let residual_projection=projection.iter().map(|&(left,i)|{
         let keep=if left{&keep_a}else{&keep_b};
         keep.binary_search(&i).map(|p|(left,p)).map_err(|_|QueryError::InvalidBindings)
     }).collect::<Result<Vec<_>,_>>()?;
-    let before=*work;
     let width=a.rows.values().next().map_or(0,Vec::len);
     // Exact ordered signatures: residual keys and borrowed weight
     // vectors. Key equality cannot erase zero-valued support.
@@ -2287,6 +2289,30 @@ mod joint_interface_compression_tests{
         let ordinary=a.join(b,&[],&mut work).unwrap().project(&[1,2],&mut work).unwrap();
         assert_eq!(actual.scope,vec![0,3]);assert_eq!(actual.rows,compressed);
         assert_eq!(actual.rows,ordinary.rows);
+    }
+    #[test]
+    fn projected_groups_eliminates_composite_keys_without_merging_groups(){
+        let p=Profile{n:2,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let q=Profile{n:3,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let z=Profile{n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let axes=vec![
+            vec![
+                GraphInput{scope:vec![0,1],rows:vec![(vec![0,0],&p),(vec![0,1],&q)]},
+                GraphInput{scope:vec![0,1],rows:vec![(vec![1,0],&z)]},
+            ],
+            vec![GraphInput{scope:vec![0,1,2],rows:vec![
+                (vec![0,0,0],&z),(vec![0,1,0],&p),(vec![1,0,1],&z)
+            ]}],
+            vec![GraphInput{scope:vec![2],rows:vec![(vec![0],&q),(vec![1],&z)]}],
+        ];
+        let mut work=MAX_GRAPH_WORK;
+        let result=projected_groups(&axes,2,&mut work,2,|axis,p|{
+            Ok(vec![Natural(p.n),Signed(if axis==0{0}else{p.n as i128})])
+        }).unwrap();
+        assert_eq!(result,vec![
+            (vec![0,0,0],vec![Natural(24),Signed(0)]),
+            (vec![1,0,0],vec![Natural(1),Signed(0)]),
+        ]);
     }
     #[test]
     fn incidence_classes_exclude_retained_and_external_coordinates(){
