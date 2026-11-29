@@ -1493,3 +1493,114 @@ mod recursive_lambda_codec_tests{
         assert_eq!(recursive_cells(&schema,&out).unwrap().unwrap().len(),MAX_ELEMENTS);
     }
 }
+
+
+/// Aggregate recursive element spans using exact canonical key equality.
+/// MIN/MAX are streaming comparisons; frequency statistics retain one
+/// borrowed key per distinct non-NULL child. MODE ties retain first input
+/// occurrence, matching the existing scalar-list implementation.
+pub(crate) fn recursive_aggregate(schema:&NestedType,bytes:&[u8],f:crate::list::Function)->Result<NestedValue,NestedError>{
+    use crate::list::Function as F;
+    use NestedValue as V;
+    let child=sequence_child(schema).ok_or(NestedError::TypeMismatch)?;
+    let Some(cells)=recursive_cells(schema,bytes)? else{return Ok(V::Null);};
+    let keys=cells.into_iter().filter(|v|v.first()==Some(&1));
+    if matches!(f,F::Min|F::Max){
+        let key=if f==F::Min{keys.min()}else{keys.max()};
+        return key.map(|v|child.decode_value(v)).transpose().map(|v|v.unwrap_or(V::Null));
+    }
+    let mut frequencies=std::collections::BTreeMap::<&[u8],(usize,usize)>::new();
+    let mut total=0usize;
+    for (i,key) in keys.enumerate(){
+        let state=frequencies.entry(key).or_insert((0,i));
+        state.0+=1;
+        total+=1;
+    }
+    Ok(match f{
+        F::Mode=>{
+            let mut best:Option<(&[u8],usize,usize)>=None;
+            for (key,(count,first)) in frequencies{
+                if best.is_none_or(|(_,n,i)|count>n||(count==n&&first<i)){
+                    best=Some((key,count,first));
+                }
+            }
+            best.map(|(key,_,_)|child.decode_value(key)).transpose()?.unwrap_or(V::Null)
+        }
+        F::Entropy=>{
+            let mut sum=0.0f64;
+            let mut error=0.0f64;
+            if total>0&&frequencies.len()>1{
+                for (count,_) in frequencies.into_values(){
+                    let p=count as f64/total as f64;
+                    let y= -p*p.log2()-error;
+                    let next=sum+y;
+                    error=(next-sum)-y;
+                    sum=next;
+                }
+            }
+            V::FloatKey(numeric::double_key(sum))
+        }
+        F::Histogram=>{
+            if frequencies.is_empty(){V::Null}
+            else{
+                let map_schema=NestedType::Map(Box::new(child.clone()),Box::new(NestedType::Scalar(LogicalType::UBigInt)));
+                // A MAP adds one count node per distinct key. Bound
+                // cumulative encoding as entries are constructed, rather
+                // than allocating a complete unbounded decoded result.
+                map_schema.validate()?;
+                let count_schema=NestedType::Scalar(LogicalType::UBigInt);
+                let mut encoded=vec![1];
+                let mut nodes=1usize;
+                let mut entries=Vec::with_capacity(frequencies.len());
+                for (key,(count,_)) in frequencies{
+                    let value=child.decode_value(key)?;
+                    let count=V::Integer(count as i128);
+                    child.write_value(&value,&mut encoded,&mut nodes)?;
+                    count_schema.write_value(&count,&mut encoded,&mut nodes)?;
+                    entries.push((value,count));
+                }
+                byte(&mut encoded,0)?;
+                V::Map(entries)
+            }
+        }
+        _=>return Err(NestedError::TypeMismatch),
+    })
+}
+#[cfg(test)]
+mod recursive_aggregate_tests{
+    use super::*;
+    use NestedValue as V;
+    use crate::list::Function as F;
+    #[test]
+    fn exact_recursive_frequency_and_extrema(){
+        let child=NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)));
+        let schema=NestedType::List(Box::new(child));
+        let a=V::Sequence(vec![V::Integer(1)]);
+        let b=V::Sequence(vec![V::Integer(1),V::Null]);
+        let c=V::Sequence(vec![]);
+        let bytes=schema.encode_value(&V::Sequence(vec![b.clone(),a.clone(),V::Null,a.clone(),b.clone(),c.clone()])).unwrap();
+        let run=|f|recursive_aggregate(&schema,&bytes,f).unwrap();
+        assert_eq!(run(F::Min),c);
+        assert_eq!(run(F::Max),b);
+        assert_eq!(run(F::Mode),b);
+        assert_eq!(run(F::Histogram),V::Map(vec![(c,V::Integer(1)),(a,V::Integer(2)),(b,V::Integer(2))]));
+        let expected= -2.0f64*0.4*0.4f64.log2()-0.2*0.2f64.log2();
+        let V::FloatKey(key)=run(F::Entropy)else{panic!("entropy")};
+        assert!((key as i128-i128::from(numeric::double_key(expected))).abs()<=2);
+    }
+    #[test]
+    fn empty_null_and_invalid_recursive_inputs(){
+        let schema=NestedType::List(Box::new(NestedType::Tuple(vec![NestedType::Scalar(LogicalType::BigInt)])));
+        for input in [vec![],vec![V::Null]]{
+            let bytes=schema.encode_value(&V::Sequence(input)).unwrap();
+            for f in [F::Min,F::Max,F::Mode,F::Histogram]{
+                assert_eq!(recursive_aggregate(&schema,&bytes,f),Ok(V::Null));
+            }
+            assert_eq!(recursive_aggregate(&schema,&bytes,F::Entropy),Ok(V::FloatKey(numeric::double_key(0.0))));
+        }
+        for f in [F::Min,F::Max,F::Mode,F::Histogram,F::Entropy]{
+            assert_eq!(recursive_aggregate(&schema,&[2],f),Ok(V::Null));
+            assert!(recursive_aggregate(&schema,&[1],f).is_err());
+        }
+    }
+}

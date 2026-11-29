@@ -90,6 +90,7 @@ enum Kind{
     RecursiveConstruct(Vec<Bound>),
     RecursiveSequence(crate::list::Function,Vec<Bound>),
     RecursiveKeyOp(Box<Bound>,crate::list::Function,bool,bool),
+    RecursiveAggregate(Box<Bound>,crate::list::Function),
     RecursiveSetOp(crate::list::Function,Box<Bound>,Box<Bound>),
     RecursiveSelection(crate::list::Function,Vec<Bound>),
     RecursiveArrayCast(Box<Bound>,bool),
@@ -339,6 +340,21 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }else{bind(&args[0],types,resolve)?};
                 let ty=crate::list::bit_fold_type(*f,input.ty).ok_or_else(||error("LIST bit aggregate requires BOOLEAN or BIGINT elements matching its operation"))?;
                 return Ok(Bound{ty,kind:Kind::SequenceBitFold(*f,Box::new(input))});
+            }
+            if matches!(f,Function::Min|Function::Max|Function::Mode|Function::Entropy|Function::Histogram)&&!matches!(&args[0],Scalar::Literal(None)){
+                let input=bind(&args[0],types,resolve)?;
+                if input.ty.is_nested(){
+                    use crate::nested as ns;
+                    let schema=ns::catalog_schema(input.ty).map_err(|_|error("invalid recursive schema"))?;
+                    let child=ns::sequence_child(&schema).ok_or_else(||error("recursive aggregate requires sequence input"))?;
+                    let ty=match f{
+                        Function::Entropy=>LogicalType::Double,
+                        Function::Histogram=>ns::catalog_type(&ns::NestedType::Map(Box::new(child.clone()),Box::new(ns::NestedType::Scalar(LogicalType::UBigInt))))
+                            .map_err(|_|error("recursive histogram result schema"))?,
+                        _=>ns::catalog_type(child).map_err(|_|error("unsupported aggregate child type"))?,
+                    };
+                    return Ok(Bound{ty,kind:Kind::RecursiveAggregate(Box::new(input),*f)});
+                }
             }
             if matches!(f,Function::Mode|Function::Entropy){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
@@ -2302,6 +2318,27 @@ impl Bound{
                     };
                     if v.len()!=width{return Err(QueryError::InvalidBindings);}
                     for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::RecursiveAggregate(input,f)=>{
+                use crate::nested as ns;
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let schema=ns::catalog_schema(input.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let result=if let Some(v)=cache.get(&id){v.clone()}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                        let factor=(usize::BITS-bytes.len().max(1).leading_zeros())as usize;
+                        charge(work,bytes.len(),factor.max(4))?;
+                        let v=ns::recursive_aggregate(&schema,bytes,*f).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=nested_to_coordinates(self.ty,v,dictionary,work)?;
+                        if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(id,v.clone());v
+                    };
+                    for (lane,v) in values.iter_mut().zip(result){lane.push(v);}
                 }
                 values.into_iter().map(crate::representation::choose).collect()
             }
@@ -4946,5 +4983,24 @@ mod recursive_lambda_sql_tests{
         db.execute("INSERT INTO t VALUES (7)").unwrap();
         assert!(db.execute("SELECT list_reduce([[1],[2]],lambda a,x: length(x)) FROM t").is_err());
         assert!(db.execute("SELECT list_filter([[1]],lambda x: x) FROM t").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_aggregate_sql_tests{
+    use super::*;
+    #[test]
+    fn recursive_aggregates_and_histogram_entries(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7),(8)").unwrap();
+        let sql="SELECT list_min([[2],[1],NULL])[1],list_max([[1],[2]])[1],list_mode([[2],[1],[1],[2]])[1],list_entropy([[1],[2],[1],[2],NULL]),struct_extract(map_entries(list_aggregate([[2],[1],[1]],'histogram'))[1],'value'),list_aggregate([[1],[2]],'max')[1] FROM t";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        let expected=vec![Value::Integer(1),Value::Integer(2),Value::Integer(2),Value::float(1.0),Value::Unsigned(2),Value::Integer(2)];
+        assert_eq!(rows,vec![expected.clone(),expected]);
+        db.execute("CREATE TABLE out AS SELECT list_histogram([row(id),row(id)]) AS h FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(map_entries(h)[1],'value') FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Unsigned(2)],vec![Value::Unsigned(2)]]);
     }
 }
