@@ -1329,6 +1329,9 @@ impl SegmentLibrary{
         }
     }
     fn share_factor(&mut self,factor:&mut Support,work:&mut usize){
+        // All rows of a factor have the same channel width. Small and
+        // Boolean-only factors cannot contain a certified polynomial.
+        if factor.rows.values().next().map_or(true,|w|w.len()<8){return;}
         let mut trial=(*work/8).min(Self::MAX_PASS_WORK);let before=trial;
         // Hold both old and new parents until the pass ends. Pointer
         // identities cannot be recycled during a memoized lookup.
@@ -3381,6 +3384,9 @@ mod shared_segment_library_tests{
         assert!(lib.poly(&b,&mut work).is_none());
         assert_eq!(lib.polys.len(),2);
         let mut factor=factor(100,1);let before=factor.rows[&vec![0]].to_vec();
+        let mut boolean=Support{scope:vec![0],rows:[(vec![0],Weight::from(Vec::new()))].into_iter().collect()};
+        let mut ample=MAX_GRAPH_WORK;lib.share_factor(&mut boolean,&mut ample);
+        assert_eq!(ample,MAX_GRAPH_WORK);assert_eq!(boolean.rows.len(),1);
         let mut work=1;lib.share_factor(&mut factor,&mut work);
         assert_eq!(work,1);assert_eq!(factor.rows[&vec![0]].to_vec(),before);
         assert_eq!(lib.polys.len(),2);
