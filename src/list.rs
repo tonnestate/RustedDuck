@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -87,6 +87,8 @@ impl Function{
         "list_cosine_similarity"|"array_cosine_similarity"=>Self::CosineSimilarity,
         "list_cosine_distance"|"array_cosine_distance"=>Self::CosineDistance,
         "array_cross_product"=>Self::CrossProduct,
+        "list_resize"|"array_resize"=>Self::Resize,
+        "list_select"|"array_select"=>Self::Select,
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
@@ -101,13 +103,14 @@ impl Function{
         Self::InnerProduct=>"list_inner_product",Self::NegativeInnerProduct=>"list_negative_inner_product",
         Self::Distance=>"list_distance",Self::CosineSimilarity=>"list_cosine_similarity",Self::CosineDistance=>"list_cosine_distance",
         Self::CrossProduct=>"array_cross_product",
+        Self::Resize=>"list_resize",Self::Select=>"list_select",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
         Self::Sort=>"list_sort",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1318,5 +1321,89 @@ mod cross_product_tests{
         let b=float_encode_for(LogicalType::DoubleList,"[0,1,0]").unwrap();
         assert_eq!(vector_cross(LogicalType::BigIntList,&a,LogicalType::DoubleList,&b,LogicalType::DoubleArray(3)).unwrap(),
             float_encode_for(LogicalType::DoubleArray(3),"[0,0,1]").unwrap());
+    }
+}
+
+// Rebuild a homogeneous sequence from borrowed canonical keys.
+// Bound output growth before copying, including repeated VARCHAR keys.
+fn gather_keys<'a>(t:LogicalType,keys:impl IntoIterator<Item=Option<&'a[u8]>>)->Result<Vec<u8>,String>{
+    let t=list_domain(t).ok_or("invalid sequence type")?;
+    if t.is_bool_sequence(){
+        let mut v=Vec::new();
+        for key in keys{
+            if v.len()>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+            v.push(match key{None=>None,Some([1])=>Some(false),Some([2])=>Some(true),_=>return Err("invalid BOOLEAN key".into())});
+        }
+        return Ok(bool_encode(&v));
+    }
+    let stride=fixed_stride(t);
+    let mut null=[0u8;17];null[0]=1;
+    let null=&null[..stride.unwrap_or(1)];
+    let mut out=Vec::new();
+    for (i,key) in keys.into_iter().enumerate(){
+        if i>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+        let p=key.unwrap_or(null);
+        if p.len()>crate::text::MAX_BYTES.saturating_sub(out.len()){return Err("LIST byte limit".into());}
+        out.extend_from_slice(p);
+    }
+    Ok(out)
+}
+
+pub(crate) fn sequence_resize(t:LogicalType,bytes:&[u8],size:Option<i64>,fill:&[u8])->Result<Vec<u8>,String>{
+    let size=usize::try_from(size.unwrap_or(0)).map_err(|_|"LIST size must be nonnegative")?;
+    if size>MAX_ELEMENTS{return Err("LIST element limit".into());}
+    let values=sequence_keys(t,bytes)?;
+    let fill=sequence_keys(t,fill)?;
+    if fill.len()!=1{return Err("LIST_RESIZE requires one fill element".into());}
+    let keep=size.min(values.len());
+    gather_keys(t,values[..keep].iter().copied().chain(std::iter::repeat(fill[0]).take(size-keep)))
+}
+
+pub(crate) fn sequence_select(t:LogicalType,bytes:&[u8],indices:&[u8])->Result<Vec<u8>,String>{
+    let values=sequence_keys(t,bytes)?;
+    let indices=decode(indices).ok_or("invalid BIGINT index list")?;
+    let mut selected=Vec::with_capacity(indices.len());
+    for idx in indices{
+        let idx=idx.ok_or("NULL index in LIST_SELECT")?;
+        // Unlike list_extract, list_select does not use negative indexing.
+        let key=idx.checked_sub(1).and_then(|i|usize::try_from(i).ok())
+            .and_then(|i|values.get(i)).copied().flatten();
+        selected.push(key);
+    }
+    gather_keys(t,selected)
+}
+
+#[cfg(test)]
+mod sequence_gather_tests{
+    use super::*;
+    #[test]
+    fn resize_and_select_all_domains(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,a,fill,extended,selected) in [
+            (LogicalType::BigIntList,encode(&[Some(7),None]),encode(&[Some(8)]),encode(&[Some(7),None,Some(8),Some(8)]),encode(&[None,Some(7),None,None,Some(7)])),
+            (LogicalType::BoolList,bool_encode(&[Some(true),None]),bool_encode(&[Some(false)]),bool_encode(&[Some(true),None,Some(false),Some(false)]),bool_encode(&[None,Some(true),None,None,Some(true)])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['ü',NULL]").unwrap(),text_encode_for(LogicalType::TextList,"['x']").unwrap(),text_encode_for(LogicalType::TextList,"['ü',NULL,'x','x']").unwrap(),text_encode_for(LogicalType::TextList,"[NULL,'ü',NULL,NULL,'ü']").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[1.25,NULL]").unwrap(),float_encode_for(LogicalType::FloatList,"[2.5]").unwrap(),float_encode_for(LogicalType::FloatList,"[1.25,NULL,2.5,2.5]").unwrap(),float_encode_for(LogicalType::FloatList,"[NULL,1.25,NULL,NULL,1.25]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[1.25,NULL]").unwrap(),float_encode_for(LogicalType::DoubleList,"[2.5]").unwrap(),float_encode_for(LogicalType::DoubleList,"[1.25,NULL,2.5,2.5]").unwrap(),float_encode_for(LogicalType::DoubleList,"[NULL,1.25,NULL,NULL,1.25]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,NULL]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[0.01]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,NULL,0.01,0.01]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[NULL,999999999999999999999999999999999999.99,NULL,NULL,999999999999999999999999999999999999.99]").unwrap()),
+        ]{
+            assert_eq!(sequence_resize(t,&a,Some(4),&fill),Ok(extended));
+            assert_eq!(sequence_resize(t,&a,Some(2),&fill),Ok(a.clone()));
+            assert_eq!(sequence_resize(t,&a,Some(1),&fill),sequence_slice(t,Some(&a),Some(1),Some(1)).map(|v|v.unwrap()));
+            let empty=sequence_slice(t,Some(&a),Some(2),Some(1)).unwrap().unwrap();
+            assert_eq!(sequence_resize(t,&a,None,&fill),Ok(empty));
+            assert_eq!(sequence_select(t,&a,&encode(&[Some(2),Some(1),Some(0),Some(-1),Some(1)])),Ok(selected));
+            assert!(sequence_select(t,&a,&encode(&[None])).is_err());
+            assert!(sequence_resize(t,&a,Some(-1),&fill).is_err());
+            assert!(sequence_resize(t,&a,Some(MAX_ELEMENTS as i64+1),&fill).is_err());
+        }
+    }
+    #[test]
+    fn repeated_text_is_bounded_before_copy(){
+        let text="a".repeat(1024);
+        let b=sequence_singleton(LogicalType::TextList,Some(0),None,Some(&text)).unwrap();
+        assert!(sequence_resize(LogicalType::TextList,&b,Some(MAX_ELEMENTS as i64),&b).is_err());
+        let idx=encode(&vec![Some(1);MAX_ELEMENTS]);
+        assert!(sequence_select(LogicalType::TextList,&b,&idx).is_err());
     }
 }

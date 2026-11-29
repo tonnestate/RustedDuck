@@ -75,6 +75,8 @@ enum Kind{
     SequenceSet(crate::list::Function,Box<Bound>,Box<Bound>,LogicalType),
     VectorFold(crate::list::Function,Box<Bound>,Box<Bound>),
     VectorCross(Box<Bound>,Box<Bound>),
+    SequenceResize(Box<Bound>,Box<Bound>,Box<Bound>),
+    SequenceSelect(Box<Bound>,Box<Bound>),
     BoolSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCast(Box<Bound>,bool),
@@ -128,6 +130,30 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if matches!(f,Function::Resize|Function::Select){
+                let list=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
+                let ty=list.as_ref().map(|b|list_domain(b.ty).ok_or_else(||error("LIST operation requires sequence input"))).transpose()?.unwrap_or(LogicalType::BigIntList);
+                let list=list.unwrap_or(Bound{ty,kind:Kind::Constant(vec![None])});
+                if *f==Function::Select{
+                    let indices=if matches!(&args[1],Scalar::Literal(None)){
+                        Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                    }else{bind(&args[1],types,resolve)?};
+                    if !indices.ty.is_bigint_sequence(){return Err(error("LIST_SELECT requires BIGINT indices"));}
+                    return Ok(Bound{ty,kind:Kind::SequenceSelect(Box::new(list),Box::new(indices))});
+                }
+                let size=bind(&Scalar::Cast(Box::new(args[1].clone()),LogicalType::BigInt,false),types,resolve)?;
+                let element=crate::list::sequence_element(ty).ok_or_else(||error("invalid LIST element type"))?;
+                let fill=if args.len()==2||matches!(&args[2],Scalar::Literal(None)){
+                    Bound{ty:element,kind:Kind::Constant(vec![None;wide::width(&[element])])}
+                }else{
+                    let b=bind(&args[2],types,resolve)?;
+                    if b.ty==element{b}
+                    else if (numeric_type(element)||integer_type(element))&&(numeric_type(b.ty)||integer_type(b.ty)){
+                        bind(&Scalar::Cast(Box::new(args[2].clone()),element,false),types,resolve)?
+                    }else{return Err(error("LIST_RESIZE fill type mismatch; use explicit CAST"));}
+                };
+                return Ok(Bound{ty,kind:Kind::SequenceResize(Box::new(list),Box::new(size),Box::new(fill))});
+            }
             if *f==Function::CrossProduct{
                 let a=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
                 let b=if matches!(&args[1],Scalar::Literal(None)){None}else{Some(bind(&args[1],types,resolve)?)};
@@ -1247,6 +1273,54 @@ impl Bound{
                     let output=crate::list::sequence_search(*f,*domain,bytes,&one).map_err(|_|QueryError::InvalidBindings)?;
                     let crate::list::Output::Scalar(v)=output else{return Err(QueryError::InvalidBindings);};
                     cache.insert(key,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::SequenceResize(list,size,fill)=>{
+                let lists=list.eval(block,selected,n,work,dictionary)?;
+                let sizes=size.eval(block,selected,n,work,dictionary)?;
+                let fills=fill.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<(i64,Option<i64>,Option<i64>,Option<i64>),i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=lists[0].get(i)else{values.push(None);continue;};
+                    let size=sizes[0].get(i);
+                    let h=fills[0].get(i);let lo=fills.get(1).and_then(|c|c.get(i));
+                    let key=(id,size,h,lo);
+                    if let Some(v)=cache.get(&key){values.push(Some(*v));continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    let text=if fill.ty==LogicalType::Varchar{
+                        h.map(|id|dictionary.get(id).map(|s|s.as_ref()).ok_or(QueryError::InvalidBindings)).transpose()?
+                    }else{None};
+                    charge(work,bytes.len(),1)?;
+                    if let Some(t)=text{charge(work,t.len(),1)?;}
+                    let count=usize::try_from(size.unwrap_or(0)).map_err(|_|QueryError::InvalidBindings)?;
+                    if count>crate::list::MAX_ELEMENTS{return Err(QueryError::JoinOutputLimit);}
+                    charge(work,count,1)?;
+                    let one=crate::list::sequence_singleton(self.ty,h,lo,text).map_err(|_|QueryError::InvalidBindings)?;
+                    let out=crate::list::sequence_resize(self.ty,bytes,size,&one).map_err(|_|QueryError::InvalidBindings)?;
+                    charge(work,out.len(),1)?;
+                    let v=dictionary.intern_blob(&out).map_err(|_|QueryError::JoinOutputLimit)?;
+                    cache.insert(key,v);values.push(Some(v));
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::SequenceSelect(list,indices)=>{
+                let lists=list.eval(block,selected,n,work,dictionary)?;
+                let indices=indices.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<(i64,i64),i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let (Some(a),Some(b))=(lists[0].get(i),indices[0].get(i))else{values.push(None);continue;};
+                    let key=(a,b);
+                    if let Some(v)=cache.get(&key){values.push(Some(*v));continue;}
+                    let bytes=dictionary.get_blob(a).ok_or(QueryError::InvalidBindings)?;
+                    let idx=dictionary.get_blob(b).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,bytes.len(),1)?;charge(work,idx.len(),1)?;
+                    let out=crate::list::sequence_select(self.ty,bytes,idx).map_err(|_|QueryError::InvalidBindings)?;
+                    charge(work,out.len(),1)?;
+                    let v=dictionary.intern_blob(&out).map_err(|_|QueryError::JoinOutputLimit)?;
+                    cache.insert(key,v);values.push(Some(v));
                 }
                 vec![crate::representation::choose(values)]
             }
@@ -2420,5 +2494,26 @@ mod vector_cross_sql_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::FloatArray(3),LogicalType::DoubleArray(3)][..]));
         assert!(db.execute("SELECT array_cross_product(x,[1,2]) FROM t").is_err());
         assert!(db.execute("SELECT array_cross_product(x,[1,NULL,3]) FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sequence_gather_sql_tests{
+    use super::*;
+    #[test]
+    fn resize_and_select_projection(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l VARCHAR[2],s BIGINT,idx BIGINT[],d DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,['a',NULL],4,[2,1,0,-1,1],[1.01]),(2,['b','c'],NULL,[],[2.02]),(3,NULL,4,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_resize(l,s,'x'),list_select(l,idx),list_resize(d,2),list_resize(l,1) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let text=|v:Vec<Option<&str>>|Value::TextList(v.into_iter().map(|x|x.map(std::sync::Arc::<str>::from)).collect::<Vec<_>>().into());
+        let d=DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![text(vec![Some("a"),None,Some("x"),Some("x")]),text(vec![None,Some("a"),None,None,Some("a")]),Value::DecimalList(vec![Some(Decimal::from_scaled(d,101).unwrap()),None].into()),text(vec![Some("a")])]);
+        assert_eq!(rows[1],vec![text(vec![]),text(vec![]),Value::DecimalList(vec![Some(Decimal::from_scaled(d,202).unwrap()),None].into()),text(vec![Some("b")])]);
+        assert_eq!(rows[2],vec![Value::Null;4]);
+        assert!(db.execute("SELECT list_select(l,[NULL]) FROM t").is_err());
+        assert!(db.execute("SELECT list_resize(l,-1) FROM t").is_err());
+        db.execute("CREATE TABLE out AS SELECT list_resize(l,3) AS l,list_select(d,[1]) AS d FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::TextList,LogicalType::DecimalList(d)][..]));
     }
 }
