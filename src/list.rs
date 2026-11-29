@@ -2213,6 +2213,9 @@ pub(crate) fn sequence_quantile(t:LogicalType,b:&[u8],q:QuantileProbability,cont
         let upper=*upper;let lower=*left.iter().max().ok_or("invalid quantile rank")?;
         if descending{(upper,lower)}else{(lower,upper)}
     };
+    interpolate_quantile(t,result,a,b,fraction)
+}
+fn interpolate_quantile(t:LogicalType,result:LogicalType,a:&[u8],b:&[u8],fraction:f64)->Result<Output,String>{
     if let Some(d)=t.decimal_element(){
         let coeff=|key:&[u8]|decimal_decode_element(d,key).flatten().map(|v|v.coefficient()).ok_or("invalid DECIMAL quantile");
         let v=crate::numeric::quantile_interpolate_coeff(coeff(a)?,coeff(b)?,fraction).ok_or("invalid decimal interpolation")?;
@@ -2363,5 +2366,130 @@ mod sequence_bit_fold_tests{
             assert!(sequence_bit_fold(f,t,&[1;9]).is_err());
             assert!(sequence_bit_fold(f,LogicalType::BigIntArray(2),&encode(&[Some(1)])).is_err());
         }
+    }
+}
+
+
+// Select only requested order statistics. Each recursion partitions
+// disjoint subranges around the middle requested rank. The caller
+// supplies sorted unique ranks; selected keys borrow the input bytes.
+fn multi_select<'a>(keys:&mut [&'a[u8]],base:usize,ranks:&[usize],out:&mut [&'a[u8]]){
+    if ranks.is_empty(){return;}
+    let m=ranks.len()/2;
+    let pivot=ranks[m]-base;
+    let (left,selected,right)=keys.select_nth_unstable(pivot);
+    out[m]=*selected;
+    let (before,tail)=out.split_at_mut(m);
+    multi_select(left,base,&ranks[..m],before);
+    multi_select(right,ranks[m]+1,&ranks[m+1..],&mut tail[1..]);
+}
+pub(crate) fn quantile_many_direction(qs:&[QuantileProbability])->Result<bool,String>{
+    if qs.len()>MAX_ELEMENTS{return Err("quantile parameter list limit".into());}
+    let mut positive=false;let mut negative=false;
+    for q in qs{
+        if !q.fraction.is_finite()||q.fraction.abs()>1.0||
+            q.exact.is_some_and(|(num,den)|den==0||num>den){
+            return Err("invalid quantile probability".into());
+        }
+        positive|=q.fraction>0.0;
+        negative|=q.fraction.is_sign_negative();
+    }
+    if positive&&negative{return Err("quantile parameters must have consistent signs".into());}
+    Ok(negative)
+}
+pub(crate) fn sequence_quantiles(t:LogicalType,b:&[u8],qs:&[QuantileProbability],continuous:bool)->Result<Option<Vec<u8>>,String>{
+    let result=quantile_type(t,continuous).ok_or("unsupported quantile type")?;
+    let domain=sequence_construct_type(result,None).ok_or("unsupported quantile result")?;
+    let descending=quantile_many_direction(qs)?;
+    let mut keys=sequence_keys(t,b)?.into_iter().flatten().collect::<Vec<_>>();
+    let n=keys.len();
+    if n==0{return Ok(None);}
+    let rank=|i:usize|if descending{n-1-i}else{i};
+    let mut requests=Vec::with_capacity(qs.len());
+    let mut ranks=Vec::with_capacity(qs.len()*2);
+    for q in qs{
+        let p=q.fraction.abs();
+        let (lo,hi,fraction)=if continuous{
+            let position=(n-1)as f64*p;
+            let low=position.floor() as usize;
+            (rank(low),rank(position.ceil() as usize),position-low as f64)
+        }else{
+            let i=if let Some((num,den))=q.exact{
+                crate::numeric::quantile_decimal_rank(n,num,den).ok_or("invalid exact quantile")?
+            }else{((n as f64*p).ceil() as usize).saturating_sub(1).min(n-1)};
+            (rank(i),rank(i),0.0)
+        };
+        requests.push((lo,hi,fraction));
+        ranks.push(lo);ranks.push(hi);
+    }
+    ranks.sort_unstable();ranks.dedup();
+    let mut selected=vec![&[][..];ranks.len()];
+    multi_select(&mut keys,0,&ranks,&mut selected);
+    let at=|r:usize|selected[ranks.binary_search(&r).expect("planned quantile rank")];
+    if !continuous{
+        return gather_keys(domain,requests.into_iter().map(|(r,_,_)|Some(at(r)))).map(Some);
+    }
+    if let LogicalType::Decimal(d)=result{
+        let mut values=Vec::with_capacity(requests.len());
+        for (lo,hi,fraction) in requests{
+            let Output::Wide(Some(v))=interpolate_quantile(t,result,at(lo),at(hi),fraction)?else{return Err("invalid DECIMAL quantile".into());};
+            values.push(Some(Decimal::from_scaled(d,v).map_err(|_|"DECIMAL quantile overflow")?));
+        }
+        return Ok(Some(decimal_encode(d,&values)));
+    }
+    let mut values=Vec::with_capacity(requests.len());
+    for (lo,hi,fraction) in requests{
+        let Output::Scalar(Some(v))=interpolate_quantile(t,result,at(lo),at(hi),fraction)?else{return Err("invalid numeric quantile".into());};
+        values.push(Some(v));
+    }
+    Ok(Some(float_encode(result,&values)))
+}
+
+#[cfg(test)]
+mod sequence_multi_quantile_tests{
+    use super::*;
+    fn q(fraction:f64)->QuantileProbability{QuantileProbability{fraction,exact:None}}
+    #[test]
+    fn shared_ranks_preserve_parameter_order_and_duplicates(){
+        let t=LogicalType::BigIntList;
+        let b=encode(&[Some(40),Some(10),None,Some(30),Some(20)]);
+        let qs=[q(0.75),q(0.0),q(0.25),q(1.0),q(0.25)];
+        assert_eq!(sequence_quantiles(t,&b,&qs,false),Ok(Some(encode(&[Some(30),Some(10),Some(10),Some(40),Some(10)]))));
+        let expected=float_encode_for(LogicalType::DoubleList,"[32.5,10,17.5,40,17.5]").unwrap();
+        assert_eq!(sequence_quantiles(t,&b,&qs,true),Ok(Some(expected)));
+        assert_eq!(sequence_quantiles(t,&b,&[q(-0.25),q(0.0),q(-1.0)],false),Ok(Some(encode(&[Some(40),Some(40),Some(10)]))));
+        assert_eq!(sequence_quantiles(t,&b,&[],false),Ok(Some(vec![])));
+        assert_eq!(sequence_quantiles(t,&[],&qs,true),Ok(None));
+        assert!(sequence_quantiles(t,&b,&[q(-0.5),q(0.5)],true).is_err());
+        assert!(sequence_quantiles(t,&b,&[q(f64::NAN)],false).is_err());
+    }
+    #[test]
+    fn shared_selection_matches_sorted_reference(){
+        for n in 1..=64usize{
+            let v=(0..n).map(|i|Some((i*37%23)as i64-11)).collect::<Vec<_>>();
+            let b=encode(&v);
+            let mut sorted=v.clone();sorted.sort_unstable();
+            let qs=(0..=16).rev().map(|i|q(i as f64/16.0)).collect::<Vec<_>>();
+            let expected=qs.iter().map(|q|sorted[((n as f64*q.fraction).ceil()as usize).saturating_sub(1)]).collect::<Vec<_>>();
+            assert_eq!(sequence_quantiles(LogicalType::BigIntList,&b,&qs,false),Ok(Some(encode(&expected))));
+            let expected=qs.iter().map(|q|match sequence_quantile(LogicalType::BigIntList,&b,*q,true).unwrap(){
+                Output::Scalar(v)=>v,_=>panic!("scalar quantile")
+            }).collect::<Vec<_>>();
+            assert_eq!(sequence_quantiles(LogicalType::BigIntList,&b,&qs,true),Ok(Some(float_encode(LogicalType::Double,&expected))));
+        }
+    }
+    #[test]
+    fn decimal_and_ordinal_multi_quantiles(){
+        let d=DecimalType::new(38,2).unwrap();
+        let t=LogicalType::DecimalList(d);
+        let b=decimal_encode_for(t,"[-999999999999999999999999999999999999.99,999999999999999999999999999999999999.99]").unwrap();
+        let expected=decimal_encode_for(t,"[0.00,-999999999999999999999999999999999999.99,999999999999999999999999999999999999.99]").unwrap();
+        assert_eq!(sequence_quantiles(t,&b,&[q(0.5),q(0.0),q(1.0)],true),Ok(Some(expected)));
+        let t=LogicalType::TextList;
+        let b=text_encode_for(t,"['z',NULL,'a','b']").unwrap();
+        assert_eq!(sequence_quantiles(t,&b,&[q(1.0),q(0.0),q(0.5)],false),Ok(Some(text_encode_for(t,"['z','a','b']").unwrap())));
+        let t=LogicalType::BoolList;
+        let b=bool_encode(&[Some(true),None,Some(false)]);
+        assert_eq!(sequence_quantiles(t,&b,&[q(1.0),q(0.0)],false),Ok(Some(bool_encode(&[Some(true),Some(false)]))));
     }
 }
