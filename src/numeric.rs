@@ -388,6 +388,16 @@ impl RatioWord{
         }
         debug_assert_eq!(carry,0);Self(out)
     }
+    fn add(self,b:Self)->Self{
+        let mut out=[0;4];let mut carry=0u128;
+        for i in 0..4{
+            let sum=u128::from(self.0[i])+u128::from(b.0[i])+carry;
+            out[i]=sum as u64;carry=sum>>64;
+        }
+        // A list contains at most 65536 coefficients, each below 10^38.
+        debug_assert_eq!(carry,0);
+        Self(out)
+    }
     fn sub(self,b:Self)->Self{
         let mut out=[0;4];let mut borrow=false;
         for i in 0..4{
@@ -413,8 +423,11 @@ pub(crate) fn wide_count_mean(coefficient:i128,count:u128)->Option<f64>{
     if coefficient==0{return Some(0.0);}
     Some(rounded_words(coefficient,RatioWord::from_u128(count)))
 }
-fn rounded_words(coefficient:i128,mut d:RatioWord)->f64{
-    let mut n=RatioWord::from_u128(coefficient.unsigned_abs());
+fn rounded_words(coefficient:i128,d:RatioWord)->f64{
+    rounded_magnitude(RatioWord::from_u128(coefficient.unsigned_abs()),coefficient<0,d)
+}
+fn rounded_magnitude(mut n:RatioWord,negative:bool,mut d:RatioWord)->f64{
+    if n==RatioWord::from_u128(0){return 0.0;}
     let mut e=0i32;
     while n.cmp(&d).is_lt(){n=n.mul_small(2);e-=1;}
     loop{
@@ -429,8 +442,41 @@ fn rounded_words(coefficient:i128,mut d:RatioWord)->f64{
     let half=r.mul_small(2).cmp(&d);
     if half.is_gt()||(half.is_eq()&&q&1!=0){q+=1;}
     if q==1u64<<53{q>>=1;e+=1;}
-    let sign=if coefficient<0{1u64<<63}else{0};
+    let sign=if negative{1u64<<63}else{0};
     f64::from_bits(sign|(((e+1023) as u64)<<52)|(q&0x000f_ffff_ffff_ffff))
+}
+// Exact bounded list accumulator. Separate positive and negative
+// magnitudes avoid rejecting transient overflow before cancellation.
+pub(crate) struct DecimalListAccumulator{
+    positive:RatioWord,negative:RatioWord,count:u64,
+}
+impl DecimalListAccumulator{
+    pub(crate) fn new()->Self{
+        Self{positive:RatioWord::from_u128(0),negative:RatioWord::from_u128(0),count:0}
+    }
+    pub(crate) fn push(&mut self,n:i128){
+        let v=RatioWord::from_u128(n.unsigned_abs());
+        if n<0{self.negative=self.negative.add(v);}else{self.positive=self.positive.add(v);}
+        self.count+=1;
+    }
+    fn magnitude(&self)->(RatioWord,bool){
+        if self.positive.cmp(&self.negative).is_lt(){(self.negative.sub(self.positive),true)}
+        else{(self.positive.sub(self.negative),false)}
+    }
+    pub(crate) fn sum(&self)->Result<Option<i128>,NumericError>{
+        if self.count==0{return Ok(None);}
+        let (m,negative)=self.magnitude();
+        if !m.cmp(&RatioWord::from_u128(10u128.pow(38))).is_lt(){return Err(NumericError::Overflow);}
+        let v=((u128::from(m.0[1])<<64)|u128::from(m.0[0])) as i128;
+        Ok(Some(if negative{-v}else{v}))
+    }
+    pub(crate) fn mean(&self,scale:u8)->Option<f64>{
+        if self.count==0||scale>38{return None;}
+        let (m,negative)=self.magnitude();
+        let mut d=RatioWord::from_u128(u128::from(self.count));
+        for _ in 0..scale{d=d.mul_small(10);}
+        Some(rounded_magnitude(m,negative,d))
+    }
 }
 
 // Correct nearest-even rounding of the exact rational, not division
@@ -545,5 +591,26 @@ mod wide_join_mean_tests{
         assert_eq!(wide_count_mean(-1,1u128<<80),Some(-2.0f64.powi(-80)));
         assert_eq!(wide_count_mean(i128::MIN,u128::MAX),Some(-0.5));
         assert_eq!(wide_count_mean(0,u128::MAX),Some(0.0));
+    }
+}
+
+#[cfg(test)]
+mod decimal_list_accumulator_tests{
+    use super::*;
+    #[test]
+    fn exact_wide_sum_cancellation_and_mean(){
+        let m=10i128.pow(38)-1;
+        let mut a=DecimalListAccumulator::new();
+        assert_eq!(a.sum(),Ok(None));assert_eq!(a.mean(0),None);
+        for _ in 0..32768{a.push(m);}
+        assert_eq!(a.sum(),Err(NumericError::Overflow));
+        assert_eq!(a.mean(0),scaled_mean(m,1,0));
+        for _ in 0..32767{a.push(-m);}
+        a.push(-m+1);
+        assert_eq!(a.sum(),Ok(Some(1)));
+        assert_eq!(a.mean(38),scaled_mean(1,65536,38));
+        let mut a=DecimalListAccumulator::new();
+        a.push(-m);a.push(-m);a.push(m);a.push(m-1);
+        assert_eq!(a.sum(),Ok(Some(-1)));assert_eq!(a.mean(2),Some(-0.0025));
     }
 }

@@ -127,6 +127,8 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
                 let ty=match f{
                     Function::Length=>LogicalType::BigInt,
                     Function::Extract|Function::Min|Function::Max=>LogicalType::Decimal(element),
+                    Function::Sum=>LogicalType::Decimal(crate::numeric::DecimalType::new(38,element.scale()).map_err(|_|error("invalid DECIMAL SUM type"))?),
+                    Function::Avg=>LogicalType::Double,
                     Function::Sort|Function::Distinct|Function::Reverse=>LogicalType::DecimalList(element),
                     _=>return Err(error("DECIMAL LIST function overload not yet supported"))
                 };
@@ -141,6 +143,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
                 let ty=match f{
                     Function::Length=>LogicalType::BigInt,
                     Function::Extract|Function::Min|Function::Max=>element,
+                    Function::Sum|Function::Avg=>LogicalType::Double,
                     Function::Sort|Function::Distinct|Function::Reverse=>if element==LogicalType::Float{LogicalType::FloatList}else{LogicalType::DoubleList},
                     _=>return Err(error("floating LIST function overload not yet supported"))
                 };
@@ -982,7 +985,8 @@ impl Bound{
                             }else{1};
                             charge(work,bytes.len(),factor)?;
                         }
-                        let result=crate::list::decimal_apply(*f,args[0].ty,bytes,arg).ok_or(QueryError::InvalidBindings)?;
+                        let result=crate::list::decimal_apply(*f,args[0].ty,bytes,arg)
+                            .ok_or(if *f==crate::list::Function::Sum{QueryError::Overflow}else{QueryError::InvalidBindings})?;
                         let v=match result{
                             crate::list::Output::Scalar(v)=>vec![v],
                             crate::list::Output::Wide(v)=>{
@@ -1986,5 +1990,22 @@ mod list_aggregate_sql_tests{
             Value::BigIntList(vec![Some(1),Some(2)].into()),Value::BigIntList(vec![None,Some(2),Some(1),Some(2)].into())]);
         db.execute("CREATE TABLE out AS SELECT list_sum(l) AS s,list_avg(l) AS a FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::HugeInt,LogicalType::Double][..]));
+    }
+}
+
+#[cfg(test)]
+mod numeric_list_aggregate_sql_tests{
+    use super::*;
+    #[test]
+    fn aggregates_and_output_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,f FLOAT[],d DOUBLE[],c DECIMAL(8,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1.5,NULL,2.5],[1.5,2.5],[1.01,2.02]),(2,[],[],[]),(3,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_sum(f),list_avg(d),list_sum(c),list_avg(c) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let ty=crate::numeric::DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![Value::float(4.0),Value::float(2.0),Value::Decimal(crate::numeric::Decimal::from_scaled(ty,303).unwrap()),Value::float(1.515)]);
+        assert_eq!(rows[1],vec![Value::Null;4]);assert_eq!(rows[2],vec![Value::Null;4]);
+        db.execute("CREATE TABLE out AS SELECT list_sum(f) AS f,list_sum(c) AS c,list_avg(c) AS a FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Double,LogicalType::Decimal(ty),LogicalType::Double][..]));
     }
 }

@@ -510,6 +510,19 @@ pub(crate) fn float_apply(f:Function,ty:LogicalType,bytes:&[u8],arg:Option<i64>)
             let Some(i)=arg.and_then(|i|index(i,n))else{return Some(Output::Scalar(None));};
             Some(Output::Scalar(float_decode(ty,&bytes[i*stride..(i+1)*stride])?[0]))
         }
+        Function::Sum|Function::Avg=>{
+            // Ordinary SUM is order-sensitive in DuckDB. Do not silently
+            // substitute compensated FSUM or a reordered summation.
+            let mut sum=0.0f64;let mut count=0u64;
+            for k in float_decode(ty,bytes)?.into_iter().flatten(){
+                let v=if element==LogicalType::Float{f64::from(crate::numeric::float_from_key(k))}
+                    else{crate::numeric::double_from_key(k)};
+                sum+=v;count+=1;
+            }
+            Some(Output::Scalar(if count==0{None}else{
+                Some(crate::numeric::double_key(if f==Function::Avg{sum/count as f64}else{sum}))
+            }))
+        }
         Function::Min|Function::Max=>{
             let keys=float_decode(ty,bytes)?;
             let v=if f==Function::Min{keys.into_iter().flatten().min()}else{keys.into_iter().flatten().max()};
@@ -627,6 +640,12 @@ pub(crate) fn decimal_apply(f:Function,ty:LogicalType,bytes:&[u8],arg:Option<i64
             let Some(i)=arg.and_then(|i|index(i,n))else{return Some(Output::Wide(None));};
             Some(Output::Wide(decimal_decode(ty,&bytes[i*stride..(i+1)*stride])?[0].map(Decimal::coefficient)))
         }
+        Function::Sum|Function::Avg=>{
+            let mut accumulator=crate::numeric::DecimalListAccumulator::new();
+            for v in decimal_decode(ty,bytes)?.into_iter().flatten(){accumulator.push(v.coefficient());}
+            if f==Function::Sum{Some(Output::Wide(accumulator.sum().ok()?))}
+            else{Some(Output::Scalar(accumulator.mean(d.scale()).map(crate::numeric::double_key)))}
+        }
         Function::Min|Function::Max=>{
             let keys=decimal_decode(ty,bytes)?.into_iter().flatten().map(Decimal::coefficient);
             Some(Output::Wide(if f==Function::Min{keys.min()}else{keys.max()}))
@@ -665,5 +684,28 @@ mod decimal_sequence_tests{
         let wide=decimal_convert(narrow,ty,&a).unwrap();
         assert_eq!(decimal_format(&decimal_decode(ty,&wide).unwrap()),"[1.24, -1.24, NULL]");
         assert!(decimal_encode_for(LogicalType::DecimalArray(d,2),"[1]").is_err());
+    }
+}
+
+#[cfg(test)]
+mod numeric_list_aggregate_tests{
+    use super::*;
+    #[test]
+    fn floating_and_decimal_aggregates(){
+        for ty in [LogicalType::FloatList,LogicalType::DoubleList]{
+            let b=float_encode_for(ty,"[1.5,NULL,2.5]").unwrap();
+            assert!(matches!(float_apply(Function::Sum,ty,&b,None),Some(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k)==4.0));
+            assert!(matches!(float_apply(Function::Avg,ty,&b,None),Some(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k)==2.0));
+            let b=float_encode_for(ty,"[NULL]").unwrap();
+            assert!(matches!(float_apply(Function::Sum,ty,&b,None),Some(Output::Scalar(None))));
+            let b=float_encode_for(ty,"[inf,-inf]").unwrap();
+            assert!(matches!(float_apply(Function::Avg,ty,&b,None),Some(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k).is_nan()));
+        }
+        let ty=LogicalType::DecimalList(DecimalType::new(38,2).unwrap());
+        let b=decimal_encode_for(ty,"[1.01,2.02,NULL]").unwrap();
+        assert!(matches!(decimal_apply(Function::Sum,ty,&b,None),Some(Output::Wide(Some(303)))));
+        assert!(matches!(decimal_apply(Function::Avg,ty,&b,None),Some(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k)==1.515));
+        let b=decimal_encode_for(ty,"[NULL]").unwrap();
+        assert!(matches!(decimal_apply(Function::Sum,ty,&b,None),Some(Output::Wide(None))));
     }
 }
