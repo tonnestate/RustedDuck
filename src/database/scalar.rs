@@ -16,7 +16,7 @@ pub(super) fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->R
         Scalar::Column(n)=>{let c=bind(n)?.column;(Expression::Column(c),types[c])},
         Scalar::Literal(v)=>(Expression::Literal(*v),LogicalType::BigInt),
         Scalar::WideLiteral(_)=>return Err(error("wide integer literal requires explicit supported CAST")),
-        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)=>return Err(error("literal or temporal function requires typed arithmetic binding")),
+        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)|Scalar::ListCall(..)=>return Err(error("literal or temporal function requires typed arithmetic binding")),
         Scalar::Boolean(v)=>(Expression::Literal(Some(if *v{1}else{0})),LogicalType::Boolean),
         Scalar::Cast(e,t,try_cast)=>{
             if t.is_wide()||t.is_float()||t.is_decimal()||*t==LogicalType::Varchar{return Err(error("wide CAST requires wide expression binding (not yet implemented)"));}

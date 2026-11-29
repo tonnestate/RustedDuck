@@ -18,7 +18,7 @@ fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,Logica
 pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList))}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
-        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)=>true,
+        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)|Scalar::ListCall(..)=>true,
         Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList)||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
@@ -66,6 +66,7 @@ enum Kind{
     BlobLiteral(Option<Vec<u8>>),
     StringLiteral(Option<String>),
     BinaryCall(crate::blob::Function,Vec<Bound>),
+    ListCall(crate::list::Function,Vec<Bound>),
     BlobCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -111,11 +112,29 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
     }
     Ok(match e{
         Scalar::TextLiteral(s)=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(s.clone()))},
+        Scalar::ListCall(f,args)=>{
+            if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
+            let mut bound=Vec::new();
+            for (i,e) in args.iter().enumerate(){
+                let target=f.input_type(i);
+                let b=if matches!(e,Scalar::Literal(None)){
+                    Bound{ty:target,kind:Kind::Constant(vec![None])}
+                }else if target==LogicalType::BigInt{
+                    bind(&Scalar::Cast(Box::new(e.clone()),target,false),types,resolve)?
+                }else{bind(e,types,resolve)?};
+                if b.ty!=target{return Err(error("LIST function requires BIGINT[] or BIGINT argument"));}
+                bound.push(b);
+            }
+            Bound{ty:f.result_type(),kind:Kind::ListCall(*f,bound)}
+        }
         Scalar::BinaryCall(f,args)=>{
             let mut bound=Vec::new();
             for e in args{
                 let b=if matches!(e,Scalar::Literal(None)){Bound{ty:f.null_input(),kind:Kind::Constant(vec![None])}}else{bind(e,types,resolve)?};
                 bound.push(b);
+            }
+            if *f==crate::blob::Function::Concat&&bound.iter().any(|b|b.ty==LogicalType::BigIntList){
+                return bind(&Scalar::ListCall(crate::list::Function::StrictConcat,args.clone()),types,resolve);
             }
             let ty=f.result_type(&bound.iter().map(|b|b.ty).collect::<Vec<_>>()).ok_or_else(||error("unsupported binary function argument types"))?;
             Bound{ty,kind:Kind::BinaryCall(*f,bound)}
@@ -787,6 +806,29 @@ impl Bound{
             }
             Kind::StringLiteral(s)=>{
                 vec![Column::constant(s.as_deref().map(|s|dictionary.intern(s).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
+            }
+            Kind::ListCall(f,args)=>{
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let key=inputs.iter().map(|lanes|lanes[0].get(i)).collect::<Vec<_>>();
+                    if let Some(v)=cache.get(&key){values.push(*v);continue;}
+                    let mut list_bytes=Vec::new();
+                    for (j,id) in key.iter().enumerate(){
+                        if f.input_type(j)==LogicalType::BigIntList{
+                            list_bytes.push(id.map(|id|dictionary.get_blob(id).map(|s|s.as_ref()).ok_or(QueryError::InvalidBindings)).transpose()?);
+                        }
+                    }
+                    let result=f.apply(&list_bytes,&key).map_err(|_|QueryError::InvalidBindings)?;
+                    let value=match result{
+                        crate::list::Output::Scalar(v)=>v,
+                        crate::list::Output::List(None)=>None,
+                        crate::list::Output::List(Some(bytes))=>Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?),
+                    };
+                    cache.insert(key,value);values.push(value);
+                }
+                vec![crate::representation::choose(values)]
             }
             Kind::BinaryCall(f,args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
@@ -1598,5 +1640,21 @@ mod binary_function_sql_tests{
             vec![text(""),Value::Integer(0),text(""),text("AB"),text("ü")]]);
         db.execute("CREATE TABLE out AS SELECT UNHEX(HEX(b)) AS b FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Blob][..]));
+    }
+}
+
+#[cfg(test)]
+mod list_function_sql_tests{
+    use super::*;
+    #[test]
+    fn list_operations_projection(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[4,NULL,6]),(2,[]),(3,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT length(l),list_extract(l,-1),l[1],list_contains(l,6),list_slice(l,2,3),list_concat(l,[9]),l || [9] FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let l=|v:Vec<Option<i64>>|Value::BigIntList(v.into());
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(6),Value::Integer(4),Value::Boolean(true),l(vec![None,Some(6)]),l(vec![Some(4),None,Some(6),Some(9)]),l(vec![Some(4),None,Some(6),Some(9)])],
+            vec![Value::Integer(0),Value::Null,Value::Null,Value::Boolean(false),l(vec![]),l(vec![Some(9)]),l(vec![Some(9)])],
+            vec![Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,l(vec![Some(9)]),Value::Null]]);
     }
 }
