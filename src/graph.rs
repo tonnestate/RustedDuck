@@ -3,6 +3,7 @@
 //! This is floating-point graph ranking, not the exact semiring engine.
 use std::collections::{BTreeMap,HashMap};
 use std::hash::{Hash,Hasher,DefaultHasher};
+mod linear_basis;
 
 const MAX_NODES:usize=1_000_000;
 const MAX_EDGES:usize=8_000_000;
@@ -43,6 +44,7 @@ pub struct PprResult{
     /// Number of coordinates advanced by the iterative solver.
     pub state_dimension:usize,
     pub used_profile_quotient:bool,
+    pub used_linear_basis:bool,
 }
 impl PprResult{
     pub fn ranked(&self,limit:usize)->Vec<Rank>{
@@ -66,6 +68,7 @@ pub struct WeightedGraph{
     profile_of:Option<Vec<usize>>,
     logical_edges:usize,
     quotient:Option<ProfileQuotient>,
+    linear_basis:Option<linear_basis::LinearBasis>,
 }
 #[derive(Clone,Debug)]
 struct ProfileQuotient{
@@ -111,9 +114,10 @@ impl WeightedGraph{
             offsets.push(targets.len());
         }
         let logical_edges=targets.len();
-        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None};
+        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None,linear_basis:None};
         graph.compress_profiles();
         graph.build_profile_quotient();
+        graph.linear_basis=linear_basis::LinearBasis::discover(&graph);
         Ok(graph)
     }
     pub fn node_count(&self)->usize{self.nodes.len()}
@@ -226,6 +230,8 @@ impl WeightedGraph{
         if combined>=old||self.iteration_work_units().is_none_or(|full|reduced>=full){return;}
         self.quotient=Some(ProfileQuotient{offsets,targets,probabilities});
     }
+    /// Rank of a certified exact dyadic row factorization, if admitted.
+    pub fn linear_basis_rank(&self)->Option<usize>{self.linear_basis.as_ref().map(linear_basis::LinearBasis::rank)}
     pub fn has_profile_quotient(&self)->bool{self.profile_of.is_some()&&self.quotient.is_some()}
     pub fn quotient_edge_count(&self)->Option<usize>{self.quotient.as_ref().filter(|_|self.profile_of.is_some()).map(|q|q.targets.len())}
     fn lift_profile_mass(&self,mass:&[f64],p:&[f64],damping:f64,next:&mut [f64]){
@@ -289,7 +295,7 @@ impl WeightedGraph{
         let probability_mass=score.iter().sum();
         Ok(Some(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations:steps+1,converged:estimate<=o.tolerance,l1_step:step,estimated_l1_error:estimate,
-            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true}))
+            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true,used_linear_basis:false}))
     }
     fn transition_step(&self,score:&[f64],p:&[f64],damping:f64,next:&mut [f64],mass:&mut [f64]){
         let dangling=if let Some(mapping)=&self.profile_of{
@@ -338,7 +344,17 @@ impl WeightedGraph{
             return Err(GraphError::InvalidOptions);
         }
         let p=self.restart(seeds)?;
-        if let Some(result)=self.try_profile_solver(&p,o)?{return Ok(result);}
+        let mut o=o;
+        let original_budget=o.max_work;
+        if let Some(basis)=&self.linear_basis{
+            let (result,spent)=basis.try_solve(self,&p,o)?;
+            if let Some(result)=result{return Ok(result);}
+            o.max_work=o.max_work.checked_sub(spent).ok_or(GraphError::WorkLimit)?;
+        }
+        if let Some(mut result)=self.try_profile_solver(&p,o)?{
+            result.work_units=result.work_units.checked_add(original_budget-o.max_work).ok_or(GraphError::WorkLimit)?;
+            return Ok(result);
+        }
         let mut score=p.clone();
         let mut next=vec![0.0;score.len()];
         let work_per_step=self.iteration_work_units().ok_or(GraphError::WorkLimit)?;
@@ -363,7 +379,7 @@ impl WeightedGraph{
         let probability_mass=score.iter().sum();
         Ok(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations,converged,l1_step:step,estimated_l1_error:estimate,probability_mass,
-            work_units:o.max_work-remaining,state_dimension:self.node_count(),used_profile_quotient:false})
+            work_units:original_budget-remaining,state_dimension:self.node_count(),used_profile_quotient:false,used_linear_basis:false})
     }
 }
 #[cfg(test)]

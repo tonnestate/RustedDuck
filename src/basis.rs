@@ -45,6 +45,27 @@ impl Rational {
 
     pub(crate) fn is_zero(self) -> bool { self.n == 0 }
 
+    /// Convert a finite nonnegative binary64 exactly, or decline when
+    /// its dyadic numerator/denominator cannot fit checked i128.
+    pub(crate) fn from_probability(v:f64)->Option<Self>{
+        if !v.is_finite()||v<0.0||v>1.0{return None;}
+        if v==0.0{return Some(Self::ZERO);}
+        let bits=v.to_bits();
+        let exp=((bits>>52)&0x7ff) as i32;
+        let mut mantissa=(bits&((1u64<<52)-1))|if exp==0{0}else{1u64<<52};
+        let mut power=if exp==0{-1074}else{exp-1023-52};
+        let zeros=mantissa.trailing_zeros();
+        mantissa>>=zeros;power+=zeros as i32;
+        if power>=0{
+            if power>126{return None;}
+            Self::new(i128::from(mantissa).checked_mul(1i128<<power)?,1)
+        }else{
+            if power < -126{return None;}
+            Self::new(i128::from(mantissa),1i128<<(-power))
+        }
+    }
+    pub(crate) fn as_f64(self)->f64{self.n as f64/self.d as f64}
+
     pub(crate) fn neg(self) -> Option<Self> {
         Self::new(self.n.checked_neg()?, self.d)
     }
