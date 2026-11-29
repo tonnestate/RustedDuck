@@ -681,13 +681,41 @@ fn grouped_graph_inputs<'a>(sides:&'a [Side],layout:&GraphLayout,work:&mut usize
 // factors carry only join coordinates and local group IDs, not values.
 // All index construction and compatible pair visits consume a shared
 // work allowance; no unbounded call to evaluate_projected is needed.
-struct Support{scope:Vec<Var>,rows:BTreeSet<Vec<Key>>}
+// A key's presence is Boolean support, even when every numerical
+// channel is zero. Empty vectors recover the Boolean-only projection.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ChannelValue{Natural(u128),Signed(i128)}
+fn channel_combine(a:ChannelValue,b:ChannelValue,multiply:bool)->Result<ChannelValue,QueryError>{
+    match (a,b){
+        (ChannelValue::Natural(a),ChannelValue::Natural(b))=>Ok(ChannelValue::Natural(
+            (if multiply{a.checked_mul(b)}else{a.checked_add(b)}).ok_or(QueryError::Overflow)?)),
+        (ChannelValue::Signed(a),ChannelValue::Signed(b))=>Ok(ChannelValue::Signed(
+            (if multiply{a.checked_mul(b)}else{a.checked_add(b)}).ok_or(QueryError::UncertifiedExpression)?)),
+        _=>Err(QueryError::InvalidBindings),
+    }
+}
+fn accumulate_channels(rows:&mut BTreeMap<Vec<Key>,Vec<ChannelValue>>,key:Vec<Key>,value:Vec<ChannelValue>)->Result<(),QueryError>{
+    use std::collections::btree_map::Entry;
+    match rows.entry(key){
+        Entry::Vacant(e)=>{e.insert(value);}
+        Entry::Occupied(mut e)=>{
+            if e.get().len()!=value.len(){return Err(QueryError::InvalidBindings);}
+            for (dst,v) in e.get_mut().iter_mut().zip(value){*dst=channel_combine(*dst,v,false)?;}
+        }
+    }
+    Ok(())
+}
+struct Support{scope:Vec<Var>,rows:BTreeMap<Vec<Key>,Vec<ChannelValue>>}
 impl Support{
     fn project(self,var:Var,work:&mut usize)->Result<Self,QueryError>{
         let pos=self.scope.binary_search(&var).map_err(|_|QueryError::InvalidBindings)?;
         graph_charge(work,self.rows.len().saturating_mul(self.scope.len().saturating_add(1)))?;
         let mut scope=self.scope;scope.remove(pos);
-        let rows=self.rows.into_iter().map(|mut k|{k.remove(pos);k}).collect();
+        let mut rows=BTreeMap::new();
+        for (mut key,values) in self.rows{
+            graph_charge(work,values.len())?;
+            key.remove(pos);accumulate_channels(&mut rows,key,values)?;
+        }
         Ok(Self{scope,rows})
     }
     fn join(self,rhs:Self,omit:Option<Var>,work:&mut usize)->Result<Self,QueryError>{
@@ -699,17 +727,20 @@ impl Support{
             Ok(i)=>(true,i),Err(_)=>(false,b.scope.binary_search(v).expect("union scope"))
         }).collect::<Vec<_>>();
         graph_charge(work,a.rows.len().saturating_add(b.rows.len()).saturating_mul(shared.len().saturating_add(1)))?;
-        let mut index=BTreeMap::<Vec<Key>,Vec<&Vec<Key>>>::new();
-        for row in &b.rows{
-            index.entry(shared.iter().map(|&(_,j)|row[j]).collect()).or_default().push(row);
+        let mut index=BTreeMap::<Vec<Key>,Vec<(&Vec<Key>,&Vec<ChannelValue>)>>::new();
+        for (row,v) in &b.rows{
+            index.entry(shared.iter().map(|&(_,j)|row[j]).collect()).or_default().push((row,v));
         }
-        let mut rows=BTreeSet::new();
-        for l in &a.rows{
+        let mut rows=BTreeMap::new();
+        for (l,lv) in &a.rows{
             let key=shared.iter().map(|&(i,_)|l[i]).collect::<Vec<_>>();
             if let Some(matches)=index.get(&key){
-                graph_charge(work,matches.len().saturating_mul(scope.len().saturating_add(1)))?;
-                for r in matches{
-                    rows.insert(projection.iter().map(|&(left,i)|if left{l[i]}else{r[i]}).collect());
+                graph_charge(work,matches.len().saturating_mul(scope.len().saturating_add(1).saturating_add(lv.len().saturating_mul(2))))?;
+                for &(r,rv) in matches{
+                    if lv.len()!=rv.len(){return Err(QueryError::InvalidBindings);}
+                    let values=lv.iter().zip(rv).map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?;
+                    let key=projection.iter().map(|&(left,i)|if left{l[i]}else{r[i]}).collect();
+                    accumulate_channels(&mut rows,key,values)?;
                 }
             }
         }
@@ -734,7 +765,9 @@ fn support_join_order(bucket:&mut Vec<Support>,omit:Option<Var>,work:&mut usize)
     }
     bucket.pop().ok_or(QueryError::InvalidBindings)
 }
-fn reachable_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize)->Result<Vec<Vec<usize>>,QueryError>{
+fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize,
+    channel_width:usize,mut observe:impl FnMut(usize,&Profile)->Result<Vec<ChannelValue>,QueryError>)
+    ->Result<Vec<(Vec<usize>,Vec<ChannelValue>)>,QueryError>{
     if axes.is_empty()||axes.iter().any(Vec::is_empty){return Ok(Vec::new());}
     let first=axes.iter().flat_map(|a|a[0].scope.iter().copied()).max().map_or(Ok(0),|v|v.checked_add(1).ok_or(QueryError::Overflow))?;
     let mut group_vars=Vec::new();let mut factors=Vec::new();
@@ -743,14 +776,16 @@ fn reachable_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
         let retain=axis.len()>1;
         if retain{group_vars.push(var);}
         let mut scope=axis[0].scope.clone();if retain{scope.push(var);}
-        let mut rows=BTreeSet::new();
+        let mut rows=BTreeMap::new();
         for (group,input) in axis.iter().enumerate(){
             if input.scope!=axis[0].scope{return Err(QueryError::InvalidBindings);}
-            graph_charge(work,input.rows.len().saturating_mul(scope.len().saturating_add(1)))?;
+            graph_charge(work,input.rows.len().saturating_mul(scope.len().saturating_add(1).saturating_add(channel_width)))?;
             let group=Key::try_from(group).map_err(|_|QueryError::Overflow)?;
-            for (key,_) in &input.rows{
+            for (key,p) in &input.rows{
                 let mut key=key.clone();if retain{key.push(group);}
-                rows.insert(key);
+                let value=observe(i,p)?;
+                if value.len()!=channel_width{return Err(QueryError::InvalidBindings);}
+                accumulate_channels(&mut rows,key,value)?;
             }
         }
         factors.push(Support{scope,rows});
@@ -778,15 +813,111 @@ fn reachable_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
     let final_support=support_join_order(&mut factors,None,work)?;
     if final_support.scope!=group_vars{return Err(QueryError::InvalidBindings);}
     if final_support.rows.len()>max_groups{return Err(QueryError::GroupLimit);}
-    graph_charge(work,final_support.rows.len().saturating_mul(axes.len().saturating_add(1)))?;
-    final_support.rows.into_iter().map(|row|{
+    graph_charge(work,final_support.rows.len().saturating_mul(axes.len().saturating_add(1).saturating_add(channel_width)))?;
+    final_support.rows.into_iter().map(|(row,values)|{
         let mut pos=0;
-        axes.iter().map(|axis|{
+        let ix=axes.iter().map(|axis|{
             if axis.len()==1{return Ok(0);}
             let i=usize::try_from(row[pos]).map_err(|_|QueryError::Overflow)?;pos+=1;
             if i>=axis.len(){return Err(QueryError::InvalidBindings);}Ok(i)
-        }).collect()
+        }).collect::<Result<Vec<_>,QueryError>>()?;
+        Ok((ix,values))
     }).collect()
+}
+fn reachable_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize)->Result<Vec<Vec<usize>>,QueryError>{
+    Ok(projected_groups(axes,max_groups,work,0,|_,_|Ok(Vec::new()))?.into_iter().map(|(ix,_)|ix).collect())
+}
+
+// An observation is a separable product of local profile statistics.
+// Intern exact vectors of local requests, so identical products across
+// SUM, COUNT, AVG and repeated outputs need only one channel.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+enum Observation{Rows,Valid(usize),Moment(usize,usize)}
+enum ProjectedOutput{Star(usize),Expression{kind:Agg,valid:usize,terms:Vec<(i128,usize)>}}
+fn intern_observation(channels:&mut Vec<Vec<Observation>>,ids:&mut BTreeMap<Vec<Observation>,usize>,
+    key:Vec<Observation>,work:&mut usize)->Result<usize,QueryError>{
+    graph_charge(work,key.len().saturating_add(1))?;
+    if let Some(&i)=ids.get(&key){return Ok(i);}
+    if channels.len()>=1024{return Err(QueryError::InputFactorLimit);}
+    let i=channels.len();ids.insert(key.clone(),i);channels.push(key);Ok(i)
+}
+fn natural(v:&[ChannelValue],i:usize)->Result<u128,QueryError>{
+    match v.get(i){Some(ChannelValue::Natural(n))=>Ok(*n),_=>Err(QueryError::InvalidBindings)}
+}
+fn signed(v:&[ChannelValue],i:usize)->Result<i128,QueryError>{
+    match v.get(i){Some(ChannelValue::Signed(n))=>Ok(*n),_=>Err(QueryError::InvalidBindings)}
+}
+fn unified_grouped(axes:&[Vec<GraphInput<'_>>],plans:&[MultiOp],kinds:&[Agg],outputs:&[GroupOutput],
+    ops:&[Vec<LocalOp>],max_groups:usize,limit:usize,work:&mut usize)->Result<Vec<Vec<Value>>,QueryError>{
+    if axes.iter().any(Vec::is_empty){return Ok(Vec::new());}
+    // One conservative scalar certificate for the whole query. If it
+    // fails, the existing narrower per-group guards may still succeed.
+    let mut bounds=Vec::new();
+    for (axis,ops) in axes.iter().zip(ops){
+        let mut stats=ops.iter().map(|op|initial(op.kind)).collect::<Vec<_>>();
+        for input in axis{
+            graph_charge(work,input.rows.len().saturating_mul(ops.len().saturating_add(1)))?;
+            for (_,profile) in &input.rows{
+                for ((dst,op),v) in stats.iter_mut().zip(ops).zip(&profile.stats){
+                    weighted(dst,op.kind,v,1)?;
+                }
+            }
+        }
+        bounds.push(Profile{n:0,groups:Vec::new(),stats,moments:Vec::new()});
+    }
+    let refs=bounds.iter().collect::<Vec<_>>();
+    let mut channels=Vec::new();let mut ids=BTreeMap::new();let mut requests=Vec::new();
+    for plan in plans{
+        requests.push(match plan{
+            MultiOp::Star=>ProjectedOutput::Star(intern_observation(&mut channels,&mut ids,vec![Observation::Rows;axes.len()],work)?),
+            MultiOp::Expression{kind,guard,slots,terms,..}=>{
+                range(guard,&refs)?;
+                let valid=intern_observation(&mut channels,&mut ids,slots.iter().copied().map(Observation::Valid).collect(),work)?;
+                let terms=terms.iter().map(|t|{
+                    let key=slots.iter().zip(&t.indices).map(|(&s,&i)|Observation::Moment(s,i)).collect();
+                    Ok((t.coefficient,intern_observation(&mut channels,&mut ids,key,work)?))
+                }).collect::<Result<Vec<_>,QueryError>>()?;
+                ProjectedOutput::Expression{kind:*kind,valid,terms}
+            }
+        });
+    }
+    let result=projected_groups(axes,max_groups,work,channels.len(),|axis,p|{
+        channels.iter().map(|c|Ok(match c[axis]{
+            Observation::Rows=>ChannelValue::Natural(p.n),
+            Observation::Valid(s)=>ChannelValue::Natural(p.moments[s].n),
+            Observation::Moment(s,i)=>{
+                let m=&p.moments[s];
+                ChannelValue::Signed(if m.n==0{0}else{m.sums[i].ok_or(QueryError::UncertifiedExpression)?})
+            }
+        })).collect()
+    })?;
+    if result.len()>limit{return Err(QueryError::InputFactorLimit);}
+    let mut rows=Vec::with_capacity(result.len());
+    for (ix,values) in result{
+        graph_charge(work,outputs.len().saturating_add(axes.len()).saturating_add(requests.iter().map(|r|match r{
+            ProjectedOutput::Star(_)=>1,ProjectedOutput::Expression{terms,..}=>terms.len().saturating_add(1)
+        }).sum::<usize>()).max(1))?;
+        let keys=ix.iter().enumerate().flat_map(|(s,&i)|axes[s][i].rows[0].1.groups.iter().cloned()).collect::<Vec<_>>();
+        let mut states=fresh_states(kinds);
+        for (state,request) in states.iter_mut().zip(&requests){
+            match request{
+                ProjectedOutput::Star(i)=>state.value=Value::Count(natural(&values,*i)?),
+                ProjectedOutput::Expression{kind,valid,terms}=>{
+                    let n=natural(&values,*valid)?;
+                    if *kind==Agg::Count{state.value=Value::Count(n);continue;}
+                    if n==0{continue;}
+                    let sum=terms.iter().try_fold(0i128,|sum,(c,i)|{
+                        let delta=c.checked_mul(signed(&values,*i)?).ok_or(QueryError::UncertifiedExpression)?;
+                        sum.checked_add(delta).ok_or(QueryError::UncertifiedExpression)
+                    })?;
+                    state.value=Value::Integer(sum);
+                    if *kind==Agg::Avg{state.valid=n;}
+                }
+            }
+        }
+        rows.push(output_row(&keys,states,plans,outputs)?);
+    }
+    Ok(rows)
 }
 
 // General equality graph: restrict each local factor to its selected
@@ -798,6 +929,18 @@ fn grouped_graph(sides:&[Side],layout:&GraphLayout,plans:&[MultiOp],kinds:&[Agg]
 {
     let mut work=MAX_GRAPH_WORK;
     let axes=grouped_graph_inputs(sides,layout,&mut work)?;
+    // The projected weighted plan is speculative. Keep the existing
+    // per-group rank/separator path if its global guards or work fail.
+    if !plans.is_empty(){
+        let mut optional=work/2;let before=optional;
+        let result=unified_grouped(&axes,plans,kinds,outputs,ops,max_groups,limit,&mut optional);
+        work-=before-optional;
+        match result{
+            Ok(rows)=>return Ok(rows),
+            Err(QueryError::InputFactorLimit|QueryError::UncertifiedExpression|QueryError::Overflow)=>{},
+            Err(e)=>return Err(e),
+        }
+    }
     let mut rows=Vec::new();
     // Reserve half the available allowance when the old bounded path
     // is admissible. Failed optional support discovery is charged.
