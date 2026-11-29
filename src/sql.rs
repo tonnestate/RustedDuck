@@ -10,7 +10,9 @@ enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, C
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
-pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>}
+pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>,pub unnest_source:Option<UnnestSource>}
+#[derive(Clone)]
+pub(crate) struct UnnestSource{pub input:Scalar,pub ordinality:bool,pub columns:Option<Vec<String>>}
 #[derive(Clone)]
 pub(crate) struct SeriesSource{pub args:Vec<Option<i64>>,pub temporal:Option<TemporalSeries>,pub inclusive:bool,pub ordinality:bool,pub columns:Option<Vec<String>>}
 #[derive(Clone,Copy)]
@@ -930,6 +932,21 @@ impl Parser<'_> {
     }
     fn relation(&mut self)->Result<Relation,String>{
         let first=self.ident()?;
+        if first=="unnest"&&self.take(Token::L){
+            let input=self.scalar(0)?;
+            self.expect(Token::R)?;
+            let ordinality=if self.eat("with"){self.word("ordinality")?;true}else{false};
+            let alias=if self.eat("as"){self.ident()?}else{first.clone()};
+            let columns=if self.take(Token::L){
+                let mut names=vec![self.ident()?];
+                while self.take(Token::Comma){
+                    if names.len()>=2{return Err("UNNEST column alias width".into());}
+                    names.push(self.ident()?);
+                }
+                self.expect(Token::R)?;Some(names)
+            }else{None};
+            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:Some(UnnestSource{input,ordinality,columns})});
+        }
         if matches!(first.as_str(),"range"|"generate_series")&&self.take(Token::L){
             let mut args=Vec::new();
             let temporal=if matches!(self.peek(),Some(Token::Word(w)) if w=="date"||w=="timestamp")||
@@ -962,7 +979,7 @@ impl Parser<'_> {
                 Some(names)
             }else{None};
             let inclusive=first=="generate_series";
-            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,temporal,inclusive,ordinality,columns})});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,temporal,inclusive,ordinality,columns}),unnest_source:None});
         }
         if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
             let document=self.json_argument()?;
@@ -970,14 +987,14 @@ impl Parser<'_> {
             self.expect(Token::R)?;
             let alias=if self.eat("as"){self.ident()?}else{first.clone()};
             let tree=first=="json_tree";
-            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None});
+            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None,unnest_source:None});
         }
         let (table,default_alias)=if self.take(Token::Dot){
             if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
             let name=self.ident()?;(format!("recurring.{name}"),name)
         }else{(first.clone(),first)};
         let alias=if self.eat("as"){self.ident()?}else{default_alias};
-        Ok(Relation{table,alias,json_source:None,series_source:None})
+        Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None})
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
@@ -1211,7 +1228,7 @@ impl Parser<'_> {
         }
         let first=if self.eat("from"){self.relation()?}
         else if items.iter().any(|i|matches!(i,Item::Expression(Scalar::ListCall(crate::list::Function::Unnest,_)))){
-            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None}
+            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None,unnest_source:None}
         }else{return Err("expected from".into());};
         let mut relations=vec![first];let mut equalities=Vec::new();let mut joins=Vec::new();
         loop{
@@ -1221,7 +1238,7 @@ impl Parser<'_> {
                 self.eat("lateral");
                 if relations.len()!=1{return Err("JSON lateral expansion currently requires one preceding table".into());}
                 let relation=self.relation()?;
-                if relation.json_source.is_none(){return Err("CROSS JOIN currently requires JSON table function".into());}
+                if relation.json_source.is_none()&&relation.unnest_source.is_none(){return Err("CROSS JOIN currently requires JSON or UNNEST table function".into());}
                 relations.push(relation);joins.push(JoinType::Inner);break;
             }
             let explicit=if self.eat("inner"){Some(JoinType::Inner)}
@@ -1242,7 +1259,7 @@ impl Parser<'_> {
             if relations.len()>16{return Err("too many relations".into());}
             self.word("on")?;
             if lateral{
-                if relations.len()!=2||relations[1].json_source.is_none()||!matches!(joins[0],JoinType::Inner|JoinType::Left){
+                if relations.len()!=2||(relations[1].json_source.is_none()&&relations[1].unnest_source.is_none())||!matches!(joins[0],JoinType::Inner|JoinType::Left){
                     return Err("unsupported LATERAL join shape".into());
                 }
                 self.word("true")?;break;

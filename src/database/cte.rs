@@ -252,6 +252,7 @@ impl Database{
                 backups.push((name,old));
             }
             self.materialize_series_sources(&mut s,&mut cells,&mut backups)?;
+            self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
             run(self,s)
@@ -372,6 +373,11 @@ impl Database{
         let mut names=right_names.clone();names.push("_rd_json_correlation".into());
         let mut right_entry=self.build_cte(names,right_types,right_rows)?;
         *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?=".json_correlation".into();
+        self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
+    }
+    fn install_correlated_sources(&mut self,s:&mut Select,left_entry:Entry,right_entry:Entry,visible_left:Vec<String>,right_names:Vec<String>,_cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let left_alias=s.relations[0].alias.clone();
+        let right_alias=s.relations[1].alias.clone();
         // Rewrite star before adding hidden keys to the visible binder.
         let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
         for ((item,alias),arg) in std::mem::take(&mut s.items).into_iter().zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
@@ -384,7 +390,7 @@ impl Database{
         s.items=items;s.aliases=aliases;s.distinct_args=distinct;
         for (i,entry) in [left_entry,right_entry].into_iter().enumerate(){
             let mut ordinal=backups.len();
-            let name=loop{let name=format!(".json_lateral_{ordinal}");if !self.catalog.contains_key(&name){break name;}ordinal=ordinal.checked_add(1).ok_or_else(||error("lateral scope overflow"))?;};
+            let name=loop{let name=format!(".correlated_source_{ordinal}");if !self.catalog.contains_key(&name){break name;}ordinal=ordinal.checked_add(1).ok_or_else(||error("lateral scope overflow"))?;};
             self.catalog.insert(name.clone(),entry);s.relations[i].table=name.clone();backups.push((name,None));
         }
         s.equalities.push((sql::Name{qualifier:Some(left_alias),column:".json_correlation".into()},sql::Name{qualifier:Some(right_alias),column:".json_correlation".into()}));
@@ -762,7 +768,7 @@ mod json_lateral_tests{
 
 
 pub(super) fn has_unnest_sources(s:&Select)->bool{
-    s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::ListCall(crate::list::Function::Unnest,_))))||
+    s.relations.iter().any(|r|r.unnest_source.is_some())||s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::ListCall(crate::list::Function::Unnest,_))))||
         s.set_ops.iter().any(|(_,rhs)|has_unnest_sources(rhs))
 }
 struct UnnestProjection{
@@ -891,7 +897,7 @@ impl Database{
         let entry=self.build_cte(names.clone(),output_types,output)?;
         let name=temporary_relation_name(&self.catalog,backups.len(),"unnest")?;
         self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
-        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None}];
+        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None,unnest_source:None}];
         s.items=names.into_iter().map(|column|Item::Column(Name{qualifier:None,column})).collect();
         s.aliases=output_names.into_iter().map(Some).collect();s.distinct_args=vec![false;s.items.len()];s.filter=None;
         Ok(())
@@ -1181,5 +1187,151 @@ mod temporal_series_tests{
         let b=entry.table.block_at(0).unwrap();
         assert_eq!(b.column(0).unwrap().affine_parameters(),Some((0,1)));
         assert_eq!(b.column(1).unwrap().affine_parameters(),Some((1,1)));
+    }
+}
+
+
+/// FROM UNNEST is a row-producing sequence function. Unlike SELECT
+/// UNNEST, a STRUCT-valued element is one logical output column.
+fn from_unnest_schema(ty:LogicalType,untyped_null:bool,source:&sql::UnnestSource)->Result<(crate::nested::NestedType,LogicalType,Vec<String>,Vec<LogicalType>),DatabaseError>{
+    use crate::nested::{self as ns,NestedType as T};
+    let schema=if untyped_null{T::List(Box::new(T::Scalar(LogicalType::BigInt)))}
+        else{ns::catalog_schema(ty).map_err(|_|error("unsupported FROM UNNEST input"))?};
+    let child=ns::sequence_child(&schema).ok_or_else(||error("FROM UNNEST requires LIST or ARRAY"))?;
+    let child_ty=ns::catalog_type(child).map_err(|_|error("unsupported UNNEST element type"))?;
+    let child=child.clone();
+    let mut names=vec!["unnest".to_owned()];let mut types=vec![child_ty];
+    if source.ordinality{names.push("ordinality".into());types.push(LogicalType::BigInt);}
+    if let Some(aliases)=&source.columns{
+        if aliases.len()>names.len(){return Err(error("UNNEST alias width mismatch"));}
+        for (n,a) in names.iter_mut().zip(aliases){*n=a.clone();}
+    }
+    if names.iter().collect::<BTreeSet<_>>().len()!=names.len(){return Err(error("duplicate UNNEST output name"));}
+    Ok((child,child_ty,names,types))
+}
+fn from_unnest_rows(value:crate::nested::NestedValue,child:&crate::nested::NestedType,child_ty:LogicalType,ordinality:bool,dictionary:&mut super::Dictionary,work:&mut usize,bytes:&mut usize,remaining:usize)->Result<Vec<Vec<Value>>,DatabaseError>{
+    use crate::nested::NestedValue as V;
+    let values=match value{V::Null=>return Ok(Vec::new()),V::Sequence(v)=>v,_=>return Err(error("invalid FROM UNNEST input"))};
+    if values.len()>remaining{return Err(error("FROM UNNEST row limit"));}
+    let mut rows=Vec::with_capacity(values.len());
+    for (i,v) in values.into_iter().enumerate(){
+        let encoded=child.encode_value(&v).map_err(|_|error("invalid UNNEST element"))?;
+        *bytes=bytes.checked_add(encoded.len()).ok_or_else(||error("UNNEST byte overflow"))?;
+        if *bytes>crate::text::MAX_BYTES{return Err(error("UNNEST byte limit"));}
+        let v=super::typed_arithmetic::unnest_output_value(child_ty,v,dictionary,work)?;
+        let mut row=vec![v];
+        if ordinality{row.push(Value::Integer(i as i128+1));}
+        rows.push(row);
+    }
+    Ok(rows)
+}
+impl Database{
+    fn materialize_from_unnest(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.relations.len()==2&&s.relations[0].unnest_source.is_none()&&s.relations[1].unnest_source.is_some()&&s.equalities.is_empty()&&s.joins.len()==1{
+            if !matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left){return Err(error("unsupported UNNEST lateral join"));}
+            self.correlated_from_unnest(s,cells,backups)?;
+        }
+        for relation in &mut s.relations{
+            let Some(source)=relation.unnest_source.take()else{continue;};
+            let entry=self.constant_from_unnest(source,cells,backups)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"from_unnest")?;
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_from_unnest(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn constant_from_unnest(&mut self,source:sql::UnnestSource,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<Entry,DatabaseError>{
+        let unit=self.build_cte(vec!["_unit".into()],vec![LogicalType::BigInt],vec![vec![Value::Integer(1)]])?;
+        let name=temporary_relation_name(&self.catalog,backups.len(),"from_unnest_unit")?;
+        self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
+        let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+            items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None}],
+            equalities:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
+        let (types,result)=self.select_typed(query)?;
+        let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
+        let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
+        let ty=*types.first().ok_or_else(||error("missing UNNEST input type"))?;
+        let (child,child_ty,names,types)=from_unnest_schema(ty,matches!(&source.input,sql::Scalar::Literal(None)),&source)?;
+        let nested=super::typed_arithmetic::unnest_input_value(ty,&value)?;
+        let mut dictionary=super::Dictionary::default();
+        let rows=from_unnest_rows(nested,&child,child_ty,source.ordinality,&mut dictionary,&mut 0,&mut 0,self.limits.max_table_rows)?;
+        charge(cells,rows.len().max(1),wide::width(&types))?;
+        self.build_cte(names,types,rows)
+    }
+    fn correlated_from_unnest(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let source=s.relations[1].unnest_source.take().ok_or_else(||error("missing UNNEST source"))?;
+        let left_alias=s.relations[0].alias.clone();
+        if left_alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
+        let sql::Scalar::Column(column)=&source.input else{return Err(error("correlated FROM UNNEST currently requires a preceding column"));};
+        if column.qualifier.as_ref().is_some_and(|q|q!=&left_alias){return Err(error("invalid UNNEST correlation qualifier"));}
+        let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown UNNEST preceding table"))?;
+        let col=left.names.iter().position(|n|n==&column.column).ok_or_else(||error("unknown UNNEST input column"))?;
+        let ty=left.types[col];let lane=wide::start(&left.types,col);
+        let (child,child_ty,right_names,mut right_types)=from_unnest_schema(ty,false,&source)?;
+        let left_width=left.table.column_count();
+        if left_width>=256||wide::width(&right_types)>=256{return Err(error("UNNEST lateral width limit"));}
+        right_types.push(LogicalType::BigInt);
+        let mut keys=BTreeMap::<i64,i64>::new();let mut blocks=Vec::new();let mut right_rows=Vec::new();
+        let mut dictionary=super::Dictionary::default();let mut work=0usize;let mut bytes=0usize;
+        charge(cells,left.rows.max(1),left_width+1)?;
+        for b in 0..left.table.block_count(){
+            let block=left.table.block_at(b)?;
+            let mut correlation=Vec::with_capacity(block.row_count());
+            for row in 0..block.row_count(){
+                let Some(key)=block.column(lane).and_then(|c|c.get(row))else{correlation.push(None);continue;};
+                if let Some(&id)=keys.get(&key){correlation.push(Some(id));continue;}
+                if keys.len()>=crate::text::MAX_ENTRIES{return Err(error("UNNEST distinct input limit"));}
+                let bytes_in=left.dictionary.get_blob(key).ok_or_else(||error("invalid UNNEST dictionary coordinate"))?;
+                bytes=bytes.checked_add(bytes_in.len()).ok_or_else(||error("UNNEST input byte overflow"))?;
+                if bytes>crate::text::MAX_BYTES{return Err(error("UNNEST input byte limit"));}
+                let value=if ty.is_nested(){crate::nested::catalog_schema(ty).and_then(|t|t.decode_value(bytes_in)).map_err(|_|error("invalid UNNEST payload"))?}
+                    else{crate::list::nested_sequence_value(ty,bytes_in).map_err(DatabaseError::Sql)?};
+                let remaining=self.limits.max_table_rows.saturating_sub(right_rows.len());
+                let expanded=from_unnest_rows(value,&child,child_ty,source.ordinality,&mut dictionary,&mut work,&mut bytes,remaining)?;
+                charge(cells,expanded.len(),wide::width(&right_types))?;
+                let id=i64::try_from(keys.len()).map_err(|_|error("UNNEST correlation overflow"))?;
+                for mut row in expanded{row.push(Value::Integer(i128::from(id)));right_rows.push(row);}
+                keys.insert(key,id);correlation.push(Some(id));
+            }
+            let mut columns=(0..left_width).map(|i|block.column(i).expect("bound column").clone()).collect::<Vec<_>>();
+            columns.push(crate::representation::choose(correlation));
+            blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let visible_left=left.names.clone();
+        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut types=left.types.clone();types.push(LogicalType::BigInt);
+        let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
+            defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        let mut names=right_names.clone();
+        let mut suffix=0usize;
+        let hidden=loop{let name=format!("_rd_correlation_{suffix}");if !names.contains(&name){break name;}suffix+=1;};
+        names.push(hidden);
+        let mut right_entry=self.build_cte(names,right_types,right_rows)?;
+        *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?=".json_correlation".into();
+        self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
+    }
+}
+#[cfg(test)]
+mod from_unnest_tests{
+    use super::*;
+    #[test]
+    fn standalone_ordinality_and_ctas(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x,n FROM unnest([7,NULL,9]) WITH ORDINALITY AS u(x,n) ORDER BY n").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(1)],vec![Value::Null,Value::Integer(2)],vec![Value::Integer(9),Value::Integer(3)]]);
+        db.execute("CREATE TABLE out AS SELECT * FROM unnest(CAST(NULL AS BIGINT[])) WITH ORDINALITY").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn correlated_duplicates_empty_and_null(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,a BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[5,NULL]),(2,[5,NULL]),(3,[]),(4,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,u.x,u.n FROM t LEFT JOIN LATERAL unnest(t.a) WITH ORDINALITY AS u(x,n) ON TRUE ORDER BY t.id,u.n").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(5),Value::Integer(1)],vec![Value::Integer(1),Value::Null,Value::Integer(2)],vec![Value::Integer(2),Value::Integer(5),Value::Integer(1)],vec![Value::Integer(2),Value::Null,Value::Integer(2)],vec![Value::Integer(3),Value::Null,Value::Null],vec![Value::Integer(4),Value::Null,Value::Null]]);
+        let ResultSet::Rows{columns,..}=db.execute("SELECT * FROM t,unnest(t.a) AS u(x)").unwrap()else{panic!("rows")};
+        assert_eq!(columns,vec!["id","a","x"]);
+        assert_eq!(db.catalog.len(),1);
     }
 }
