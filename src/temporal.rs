@@ -394,3 +394,84 @@ mod calendar_interval_tests{
         assert!(timestamp_difference(i64::MAX,0).is_err());
     }
 }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Part{Year,Quarter,Month,Day,DayOfYear,DayOfWeek,IsoDayOfWeek,Hour,Minute,Second,Millisecond,Microsecond}
+impl Part{
+    pub(crate) fn parse(text:&str)->Option<Self>{
+        use Part::*;
+        Some(match text.to_ascii_lowercase().as_str(){
+            "year"|"years"|"y"=>Year,"quarter"|"quarters"=>Quarter,"month"|"months"=>Month,
+            "day"|"days"|"dayofmonth"=>Day,"doy"|"dayofyear"=>DayOfYear,
+            "dow"|"dayofweek"=>DayOfWeek,"isodow"=>IsoDayOfWeek,
+            "hour"|"hours"=>Hour,"minute"|"minutes"=>Minute,"second"|"seconds"=>Second,
+            "millisecond"|"milliseconds"=>Millisecond,"microsecond"|"microseconds"=>Microsecond,
+            _=>return None,
+        })
+    }
+    pub(crate) fn output_type(self,ty:LogicalType,truncate:bool)->Option<LogicalType>{
+        use Part::*;
+        let clock=matches!(self,Hour|Minute|Second|Millisecond|Microsecond);
+        if truncate{
+            if !matches!(ty,LogicalType::Date|LogicalType::Timestamp)||matches!(self,DayOfYear|DayOfWeek|IsoDayOfWeek){return None;}
+            return Some(LogicalType::Timestamp);
+        }
+        if !(matches!(ty,LogicalType::Date|LogicalType::Timestamp)||(ty==LogicalType::Time&&clock)){return None;}
+        if ty==LogicalType::Date&&clock{return None;}
+        Some(LogicalType::BigInt)
+    }
+    pub(crate) fn evaluate(self,ty:LogicalType,v:i64,truncate:bool)->Result<Option<i64>,String>{
+        use Part::*;
+        let infinite=(ty==LogicalType::Date&&(v==i64::from(i32::MIN)||v==i64::from(i32::MAX)))||
+            (ty==LogicalType::Timestamp&&(v==i64::MIN||v==i64::MAX));
+        if infinite{
+            return if truncate{Ok(Some(if v<0{i64::MIN}else{i64::MAX}))}else{Ok(None)};
+        }
+        let (day,time)=match ty{
+            LogicalType::Date=>(i32::try_from(v).map_err(|_|"invalid DATE")?,0),
+            LogicalType::Timestamp=>(timestamp_to_date(v),v.rem_euclid(MICROS_PER_DAY)),
+            LogicalType::Time=>(0,v),
+            _=>return Err("unsupported temporal input".into()),
+        };
+        let (y,m,d)=civil_parts(day);
+        if truncate{
+            let (new_day,new_time)=match self{
+                Year=>(coordinate(y,1,1),0),
+                Quarter=>(coordinate(y,((m-1)/3)*3+1,1),0),
+                Month=>(coordinate(y,m,1),0),
+                Day=>(i64::from(day),0),
+                Hour|Minute|Second|Millisecond|Microsecond=>{
+                    let unit=match self{Hour=>3_600_000_000,Minute=>60_000_000,Second=>1_000_000,Millisecond=>1000,_=>1};
+                    (i64::from(day),time.div_euclid(unit)*unit)
+                }
+                _=>return Err("unsupported DATE_TRUNC part".into()),
+            };
+            let n=i64::try_from(i128::from(new_day)*i128::from(MICROS_PER_DAY)+i128::from(new_time)).map_err(|_|"DATE_TRUNC overflow")?;
+            if n==i64::MIN||n==i64::MAX{return Err("DATE_TRUNC overflow".into());}
+            return Ok(Some(n));
+        }
+        Ok(Some(match self{
+            Year=>y,Quarter=>(m-1)/3+1,Month=>m,Day=>d,
+            DayOfYear=>i64::from(day)-coordinate(y,1,1)+1,
+            DayOfWeek=>(i64::from(day)+4).rem_euclid(7),
+            IsoDayOfWeek=>(i64::from(day)+3).rem_euclid(7)+1,
+            Hour=>time/3_600_000_000,Minute=>(time/60_000_000)%60,
+            Second=>(time/1_000_000)%60,Millisecond=>(time/1000)%60_000,
+            Microsecond=>time%60_000_000,
+        }))
+    }
+}
+#[cfg(test)]
+mod part_tests{
+    use super::*;
+    #[test]
+    fn exact_calendar_parts_and_truncation(){
+        let t=parse_timestamp("2000-02-29 12:34:56.123456").unwrap();
+        assert_eq!(Part::DayOfYear.evaluate(LogicalType::Timestamp,t,false),Ok(Some(60)));
+        assert_eq!(Part::IsoDayOfWeek.evaluate(LogicalType::Timestamp,t,false),Ok(Some(2)));
+        assert_eq!(Part::Microsecond.evaluate(LogicalType::Timestamp,t,false),Ok(Some(56_123_456)));
+        assert_eq!(Part::Month.evaluate(LogicalType::Timestamp,t,true),Ok(Some(parse_timestamp("2000-02-01").unwrap())));
+        assert_eq!(Part::Hour.evaluate(LogicalType::Timestamp,-1,true),Ok(Some(-3_600_000_000)));
+        assert_eq!(Part::Year.evaluate(LogicalType::Date,i64::from(i32::MAX),false),Ok(None));
+    }
+}
