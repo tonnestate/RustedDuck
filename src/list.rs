@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -93,6 +93,7 @@ impl Function{
         "list_transform"|"list_apply"|"array_transform"|"array_apply"|"apply"=>Self::Transform,
         "list_filter"|"array_filter"|"filter"=>Self::Filter,
         "list_reduce"|"array_reduce"|"reduce"=>Self::Reduce,
+        "range"=>Self::Range,"generate_series"=>Self::GenerateSeries,
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
@@ -108,6 +109,7 @@ impl Function{
         Self::Distance=>"list_distance",Self::CosineSimilarity=>"list_cosine_similarity",Self::CosineDistance=>"list_cosine_distance",
         Self::CrossProduct=>"array_cross_product",
         Self::Resize=>"list_resize",Self::Select=>"list_select",Self::Where=>"list_where",Self::Transform=>"list_transform",Self::Filter=>"list_filter",Self::Reduce=>"list_reduce",
+        Self::Range=>"range",Self::GenerateSeries=>"generate_series",
         Self::Comparison(op)=>match op{crate::predicate::Compare::Eq=>"=",crate::predicate::Compare::Ne=>"<>",crate::predicate::Compare::Lt=>"<",crate::predicate::Compare::Le=>"<=",crate::predicate::Compare::Gt=>">",crate::predicate::Compare::Ge=>">="},
         Self::IsNull(false)=>"is null",Self::IsNull(true)=>"is not null",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
@@ -116,7 +118,7 @@ impl Function{
         Self::Sort=>"list_sort",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1570,5 +1572,75 @@ mod lambda_filter_codec_tests{
         assert_eq!(lambda_filter(t,&b,&mask).unwrap(),decimal_encode_for(t,"[999999999999999999999999999999999999.99,NULL]").unwrap());
         assert!(lambda_filter(t,&b,&crate::representation::choose(vec![Some(1)])).is_err());
         assert!(lambda_filter(t,&b,&crate::representation::choose(vec![Some(2),None,None,None])).is_err());
+    }
+}
+
+
+// Determine the exact cardinality before any allocation. i128 covers
+// the full signed-i64 endpoint difference and the inclusive endpoint.
+pub(crate) fn range_count(start:i64,stop:i64,step:i64,inclusive:bool)->Result<usize,String>{
+    if step==0||(start>stop&&step>0)||(start<stop&&step<0){return Ok(0);}
+    let diff=(i128::from(stop)-i128::from(start)).abs();
+    let stride=i128::from(step).abs();
+    let n=diff/stride+i128::from(inclusive||diff%stride!=0);
+    if n>MAX_ELEMENTS as i128{return Err("LIST element limit".into());}
+    Ok(n as usize)
+}
+pub(crate) fn range_encode(start:i64,stop:i64,step:i64,inclusive:bool)->Result<Vec<u8>,String>{
+    let n=range_count(start,stop,step,inclusive)?;
+    let mut out=Vec::with_capacity(n*9);
+    for i in 0..n{
+        let v=i128::from(start)+(i as i128)*i128::from(step);
+        let v=i64::try_from(v).map_err(|_|"range coordinate overflow")?;
+        out.push(0);out.extend_from_slice(&((v as u64)^(1u64<<63)).to_be_bytes());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod integer_range_tests{
+    use super::*;
+    #[test]
+    fn exact_endpoints_and_limits(){
+        for (start,stop,step,inclusive,expected) in [
+            (0,5,1,false,vec![0,1,2,3,4]),
+            (0,5,1,true,vec![0,1,2,3,4,5]),
+            (5,-1,-2,false,vec![5,3,1]),
+            (5,-1,-2,true,vec![5,3,1,-1]),
+            (0,5,2,true,vec![0,2,4]),
+            (0,5,2,false,vec![0,2,4]),
+            (5,0,1,true,vec![]),
+            (0,5,-1,false,vec![]),
+            (0,5,0,true,vec![]),
+            (7,7,-1,true,vec![7]),
+            (7,7,1,false,vec![]),
+            (i64::MAX-1,i64::MAX,1,true,vec![i64::MAX-1,i64::MAX]),
+            (i64::MIN+1,i64::MIN,-1,true,vec![i64::MIN+1,i64::MIN]),
+            (i64::MAX,i64::MIN,i64::MIN,true,vec![i64::MAX,-1]),
+            (i64::MIN,i64::MAX,i64::MAX,true,vec![i64::MIN,-1,i64::MAX-1]),
+        ]{
+            let bytes=range_encode(start,stop,step,inclusive).unwrap();
+            assert_eq!(decode(&bytes),Some(expected.into_iter().map(Some).collect()));
+        }
+        assert_eq!(range_count(0,MAX_ELEMENTS as i64,1,false),Ok(MAX_ELEMENTS));
+        assert!(range_count(0,MAX_ELEMENTS as i64,1,true).is_err());
+        assert!(range_encode(i64::MIN,i64::MAX,1,false).is_err());
+    }
+    #[test]
+    fn exhaustive_small_range_matches_reference(){
+        for a in -8i64..=8{
+            for b in -8i64..=8{
+                for step in -5i64..=5{
+                    for inclusive in [false,true]{
+                        let mut expected=Vec::new();
+                        let mut v=a;
+                        while (step>0&&(v<b||inclusive&&v==b))||(step<0&&(v>b||inclusive&&v==b)){
+                            expected.push(Some(v));v+=step;
+                        }
+                        assert_eq!(decode(&range_encode(a,b,step,inclusive).unwrap()),Some(expected));
+                    }
+                }
+            }
+        }
     }
 }

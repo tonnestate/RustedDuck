@@ -79,6 +79,7 @@ enum Kind{
     SequenceSelect(Box<Bound>,Box<Bound>,bool),
     LambdaTransform(Box<Bound>,Box<Bound>,bool,bool),
     LambdaReduce(Box<Bound>,Box<Bound>,Option<Box<Bound>>,bool),
+    IntegerRange(Vec<Bound>,bool),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
     BooleanNot(Box<Bound>),
@@ -136,6 +137,16 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if matches!(f,Function::Range|Function::GenerateSeries){
+                let mut bound=Vec::with_capacity(3);
+                let constant=|v|Bound{ty:LogicalType::BigInt,kind:Kind::Constant(vec![Some(v)])};
+                if args.len()==1{bound.push(constant(0));}
+                for e in args{
+                    bound.push(bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::BigInt,false),types,resolve)?);
+                }
+                if bound.len()==2{bound.push(constant(1));}
+                return Ok(Bound{ty:LogicalType::BigIntList,kind:Kind::IntegerRange(bound,*f==Function::GenerateSeries)});
+            }
             if let Function::Comparison(op)=f{
                 let local=|n:&Name|resolve(n);
                 let mut a=aggregate_input(&args[0],types,&local)?;
@@ -1442,6 +1453,22 @@ impl Bound{
                     _=>None,
                 }).collect();
                 vec![crate::representation::choose(v)]
+            }
+            Kind::IntegerRange(args,inclusive)=>{
+                let input=args.iter().map(|b|b.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<(i64,i64,i64),i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let (Some(a),Some(b),Some(step))=(input[0][0].get(i),input[1][0].get(i),input[2][0].get(i))else{values.push(None);continue;};
+                    let key=(a,b,step);
+                    if let Some(v)=cache.get(&key){values.push(Some(*v));continue;}
+                    let count=crate::list::range_count(a,b,step,*inclusive).map_err(|_|QueryError::JoinOutputLimit)?;
+                    charge(work,count,9)?;
+                    let bytes=crate::list::range_encode(a,b,step,*inclusive).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?;
+                    cache.insert(key,v);values.push(Some(v));
+                }
+                vec![crate::representation::choose(values)]
             }
             Kind::LambdaReduce(list,body,initial,index)=>{
                 let lists=list.eval(block,selected,n,work,dictionary)?;
@@ -2849,5 +2876,25 @@ mod lambda_reduce_sql_tests{
         db.execute("INSERT INTO t VALUES ([true,NULL,false],['a','b'],[1.25,2.5],[1.01,2.02])").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT list_reduce(b,lambda a,x: a OR x),list_reduce(s,lambda a,x: x),list_reduce(f,lambda a,x: a+x),list_reduce(d,lambda a,x: x) FROM t").unwrap()else{panic!("rows")};
         assert_eq!(rows[0],vec![Value::Boolean(true),Value::Text("b".into()),Value::float(3.75),Value::Decimal(Decimal::from_scaled(DecimalType::new(38,2).unwrap(),202).unwrap())]);
+    }
+}
+
+#[cfg(test)]
+mod integer_range_sql_tests{
+    use super::*;
+    #[test]
+    fn scalar_range_series_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,a BIGINT,b BIGINT,s BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1,5,2),(2,5,1,-2),(3,NULL,5,1),(4,1,5,0)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT range(a,b,s),generate_series(a,b,s),range(b),generate_series(a,b) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let list=|v:Vec<i64>|Value::BigIntList(v.into_iter().map(Some).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![list(vec![1,3]),list(vec![1,3,5]),list(vec![0,1,2,3,4]),list(vec![1,2,3,4,5])]);
+        assert_eq!(rows[1],vec![list(vec![5,3]),list(vec![5,3,1]),list(vec![0]),list(vec![])]);
+        assert_eq!(rows[2],vec![Value::Null,Value::Null,list(vec![0,1,2,3,4]),Value::Null]);
+        assert_eq!(rows[3],vec![list(vec![]),list(vec![]),list(vec![0,1,2,3,4]),list(vec![1,2,3,4,5])]);
+        db.execute("CREATE TABLE out AS SELECT range(a,b,s) AS l FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntList][..]));
+        assert!(db.execute("SELECT range(65537) FROM t").is_err());
     }
 }
