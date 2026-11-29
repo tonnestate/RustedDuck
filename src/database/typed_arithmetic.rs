@@ -204,6 +204,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
     Ok(match e{
         Scalar::TextLiteral(s)=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(s.clone()))},
         Scalar::ListCall(f,args)=>{
+            if matches!(f,crate::list::Function::Statistical(_)){return Err(error("statistical aggregate requires supported series query"));}
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
             if crate::bitstring::scalar_function(*f){

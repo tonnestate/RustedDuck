@@ -1485,6 +1485,8 @@ impl ClosedSeriesStats{
         Some(Self{count,sum,min:first.min(last),max:first.max(last)})
     }
 }
+#[derive(Clone,Copy)]
+enum SeriesOutput{Basic(Agg,Option<usize>),Stat(crate::statistics::Statistic,usize,usize)}
 #[derive(Default)]
 struct ClosedSeriesTotal{count:u128,sum:i128,min:Option<i128>,max:Option<i128>,absolute_bound:u128}
 impl ClosedSeriesTotal{
@@ -1546,15 +1548,29 @@ impl Database{
         }
         if names.iter().collect::<BTreeSet<_>>().len()!=names.len(){return Ok(None);}
         let mut outputs=Vec::new();let mut headings=Vec::new();
+        let bind_column=|name:&sql::Name|->Option<usize>{
+            if name.qualifier.as_ref().is_some_and(|q|q!=&right.alias){return None;}
+            if name.qualifier.is_none()&&left.is_some_and(|(_,e)|e.names.contains(&name.column)){return None;}
+            names.iter().position(|v|v==&name.column)
+        };
         for (item,alias) in s.items.iter().zip(&s.aliases){
+            if let Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(stat),args))=item{
+                if args.len()!=stat.arity(){return Ok(None);}
+                let sql::Scalar::Column(y)=&args[0]else{return Ok(None);};
+                let Some(y)=bind_column(y)else{return Ok(None);};
+                let x=if stat.arity()==2{
+                    let sql::Scalar::Column(x)=&args[1]else{return Ok(None);};
+                    let Some(x)=bind_column(x)else{return Ok(None);};x
+                }else{y};
+                outputs.push(SeriesOutput::Stat(*stat,y,x));
+                headings.push(alias.clone().unwrap_or_else(||format!("{}({})",stat.name(),args.iter().map(sql::Scalar::label).collect::<Vec<_>>().join(","))));
+                continue;
+            }
             let Item::Aggregate(kind,name)=item else{return Ok(None);};
             let index=if let Some(name)=name{
-                if name.qualifier.as_ref().is_some_and(|q|q!=&right.alias){return Ok(None);}
-                if name.qualifier.is_none()&&left.is_some_and(|(_,e)|e.names.contains(&name.column)){return Ok(None);}
-                let Some(i)=names.iter().position(|v|v==&name.column)else{return Ok(None);};
-                Some(i)
+                let Some(i)=bind_column(name)else{return Ok(None);};Some(i)
             }else if *kind==Agg::Count{None}else{return Ok(None);};
-            outputs.push((*kind,index));
+            outputs.push(SeriesOutput::Basic(*kind,index));
             let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",Agg::Min=>"min",Agg::Max=>"max"};
             headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",name.as_ref().map_or("*",|n|n.column.as_str()))));
         }
@@ -1597,6 +1613,9 @@ impl Database{
         let preserve_left=correlated&&s.joins[0]==sql::JoinType::Left;
         let mut star=0u128;let mut distinct_rows=0u128;
         let mut values=ClosedSeriesTotal::default();let mut ordinals=ClosedSeriesTotal::default();
+        let mut pairs=[[crate::statistics::PairMoments::default();2];2];
+        let mut needed=[[false;2];2];
+        for output in &outputs{if let SeriesOutput::Stat(_,y,x)=*output{needed[y][x]=true;}}
         for (key,m) in multiplicities{
             let n=if let Some((a,z,d))=key{series_count(a,z,d,source.inclusive)?}else{0};
             distinct_rows=distinct_rows.checked_add(n).ok_or(QueryError::Overflow)?;
@@ -1610,18 +1629,23 @@ impl Database{
             let Some((a,_,d))=key else{return Ok(None);};
             let Some(stats)=ClosedSeriesStats::new(a,d,n)else{return Ok(None);};
             if values.add(stats,m).is_none(){return Ok(None);}
+            let starts=[a,1];let steps=[d,1];
+            for y in 0..2{for x in 0..2{if needed[y][x]&&pairs[y][x].add_affine(starts[x],steps[x],starts[y],steps[y],n,m).is_none(){return Ok(None);}}}
             if source.ordinality{
                 let Some(stats)=ClosedSeriesStats::new(1,1,n)else{return Ok(None);};
                 if ordinals.add(stats,m).is_none(){return Ok(None);}
             }
         }
         let mut row=Vec::with_capacity(outputs.len());
-        for (kind,index) in outputs{
-            let v=match index{
-                None=>Some(Value::Count(star)),
-                Some(0)=>values.value(kind),
-                Some(1)=>ordinals.value(kind),
-                _=>return Ok(None),
+        for output in outputs{
+            let v=match output{
+                SeriesOutput::Basic(kind,index)=>match index{
+                    None=>Some(Value::Count(star)),Some(0)=>values.value(kind),Some(1)=>ordinals.value(kind),_=>return Ok(None),
+                },
+                SeriesOutput::Stat(kind,y,x)=>{
+                    let p=&pairs[y][x];
+                    Some(if kind==crate::statistics::Statistic::Count{Value::Count(p.count)}else{p.value(kind).map_or(Value::Null,Value::float)})
+                }
             };
             let Some(v)=v else{return Ok(None);};row.push(v);
         }
@@ -1667,5 +1691,24 @@ mod closed_series_aggregate_tests{
         let Statement::Select(s)=crate::sql::parse("SELECT sum(x) FROM range(10) AS r(x) WHERE x>2").unwrap()else{panic!("select")};
         assert!(db.try_closed_series_aggregate(&s).unwrap().is_none());
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+#[cfg(test)]
+mod closed_series_statistical_tests{
+    use super::*;
+    #[test]
+    fn sql_statistics_and_null_extension(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT var_pop(x),var_samp(x),covar_pop(x,n),corr(x,n),regr_slope(x,n),regr_intercept(x,n),regr_count(x,n) FROM range(10,18,2) WITH ORDINALITY AS r(x,n)").unwrap()else{panic!("rows")};
+        let row=&rows[0];
+        for (i,want) in [(0,5.0),(1,20.0/3.0),(2,2.5),(3,1.0),(4,2.0),(5,8.0)]{
+            assert!((row[i].as_float().unwrap()-want).abs()<1e-12);
+        }
+        assert_eq!(row[6],Value::Count(4));
+        db.execute("CREATE TABLE t(n BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (4),(4),(0),(NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT count(*),regr_count(r.x,r.n),var_pop(r.x) FROM t LEFT JOIN LATERAL range(t.n) WITH ORDINALITY AS r(x,n) ON TRUE").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(10),Value::Count(8),Value::float(1.25)]]);
     }
 }

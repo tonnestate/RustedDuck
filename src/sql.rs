@@ -1018,6 +1018,12 @@ impl Parser<'_> {
         if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
+            if let Some(stat)=crate::statistics::Statistic::parse(&word){
+                let mut args=vec![Scalar::Column(self.name()?)];
+                if stat.arity()==2{self.expect(Token::Comma)?;args.push(Scalar::Column(self.name()?));}
+                self.expect(Token::R)?;
+                return Ok(Item::Expression(Scalar::ListCall(crate::list::Function::Statistical(stat),args)));
+            }
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
                 "min"=>Agg::Min,"max"=>Agg::Max,"avg"=>Agg::Avg,_=>return Err("unsupported aggregate or function".into())};
             if self.eat("distinct"){

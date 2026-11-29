@@ -1198,6 +1198,7 @@ impl Database{
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
         if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
+        if s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(_),_)))){return Err(error("statistical aggregates currently require unfiltered numeric series with direct output columns"));}
         if !s.ctes.is_empty()||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
         let distinct=s.distinct.take();

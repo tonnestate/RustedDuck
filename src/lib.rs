@@ -10,6 +10,7 @@ pub mod expression;
 pub mod types;
 pub mod wide;
 pub mod numeric;
+pub(crate) mod statistics;
 pub mod temporal;
 pub mod uuid;
 pub mod blob;

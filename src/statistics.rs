@@ -1,0 +1,110 @@
+
+//! Mergeable centered second moments for paired integer observations.
+//! Integer origins are retained until differences are taken, preserving
+//! unit spacing even near the endpoints of the BIGINT domain.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) enum Statistic{VarPop,VarSamp,StddevPop,StddevSamp,CovarPop,CovarSamp,Corr,Slope,Intercept,R2,Count,AvgX,AvgY}
+impl Statistic{
+   pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
+       "var_pop"=>Self::VarPop,"var_samp"|"variance"=>Self::VarSamp,
+       "stddev_pop"=>Self::StddevPop,"stddev_samp"|"stddev"=>Self::StddevSamp,
+       "covar_pop"=>Self::CovarPop,"covar_samp"|"regr_sxy"=>Self::CovarSamp,"corr"=>Self::Corr,
+       "regr_slope"=>Self::Slope,"regr_intercept"=>Self::Intercept,"regr_r2"=>Self::R2,
+       "regr_count"=>Self::Count,"regr_avgx"=>Self::AvgX,"regr_avgy"=>Self::AvgY,_=>return None,
+   })}
+   pub(crate) fn name(self)->&'static str{match self{
+       Self::VarPop=>"var_pop",Self::VarSamp=>"var_samp",Self::StddevPop=>"stddev_pop",Self::StddevSamp=>"stddev_samp",
+       Self::CovarPop=>"covar_pop",Self::CovarSamp=>"covar_samp",Self::Corr=>"corr",Self::Slope=>"regr_slope",
+       Self::Intercept=>"regr_intercept",Self::R2=>"regr_r2",Self::Count=>"regr_count",Self::AvgX=>"regr_avgx",Self::AvgY=>"regr_avgy",
+   }}
+   pub(crate) fn arity(self)->usize{if matches!(self,Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp){1}else{2}}
+}
+#[derive(Clone,Copy,Debug,Default)]
+pub(crate) struct PairMoments{
+   pub count:u128,
+   ox:i64,oy:i64,
+   mx:f64,my:f64,
+   xx:f64,yy:f64,xy:f64,
+}
+impl PairMoments{
+   /// Add m copies of (x0 + dx*i, y0 + dy*i), 0 <= i < n.
+   /// No row enumeration; exact counts, integer endpoint checks, then
+   /// centered floating moments in the SQL DOUBLE result domain.
+   pub(crate) fn add_affine(&mut self,x0:i64,dx:i64,y0:i64,dy:i64,n:u128,m:u128)->Option<()>{
+       if n==0||m==0{return Some(());}
+       let last=i128::try_from(n-1).ok()?;
+       for (a,d) in [(x0,dx),(y0,dy)]{
+           i64::try_from(i128::from(a).checked_add(i128::from(d).checked_mul(last)?)?).ok()?;
+       }
+       let count=n.checked_mul(m)?;
+       let nf=n as f64;
+       let center=(n-1) as f64*0.5;
+       let q=(count as f64)*((n-1) as f64)*(nf+1.0)/12.0;
+       let dx=dx as f64;let dy=dy as f64;
+       self.merge(Self{count,ox:x0,oy:y0,mx:dx*center,my:dy*center,xx:dx*dx*q,yy:dy*dy*q,xy:dx*dy*q})
+   }
+   pub(crate) fn merge(&mut self,b:Self)->Option<()>{
+       if b.count==0{return Some(());}
+       if self.count==0{*self=b;return Some(());}
+       let count=self.count.checked_add(b.count)?;
+       let dx=(i128::from(b.ox)-i128::from(self.ox)) as f64+b.mx-self.mx;
+       let dy=(i128::from(b.oy)-i128::from(self.oy)) as f64+b.my-self.my;
+       let weight=b.count as f64/count as f64;
+       let cross=self.count as f64*weight;
+       let next=Self{count,ox:self.ox,oy:self.oy,mx:self.mx+dx*weight,my:self.my+dy*weight,
+           xx:self.xx+b.xx+dx*dx*cross,yy:self.yy+b.yy+dy*dy*cross,xy:self.xy+b.xy+dx*dy*cross};
+       if [next.mx,next.my,next.xx,next.yy,next.xy].iter().any(|v|!v.is_finite()){return None;}
+       *self=next;Some(())
+   }
+   pub(crate) fn value(&self,kind:Statistic)->Option<f64>{
+       use Statistic::*;
+       if self.count==0{return None;}
+       let n=self.count as f64;
+       let sample=||if self.count>1{Some((self.count-1) as f64)}else{None};
+       let corr=||if self.xx==0.0||self.yy==0.0{f64::NAN}else{(self.xy/self.xx.sqrt()/self.yy.sqrt()).clamp(-1.0,1.0)};
+       let slope=||if self.xx==0.0{None}else{Some(self.xy/self.xx)};
+       Some(match kind{
+           VarPop=>self.yy/n,VarSamp=>self.yy/sample()?,
+           StddevPop=>(self.yy/n).sqrt(),StddevSamp=>(self.yy/sample()?).sqrt(),
+           CovarPop=>self.xy/n,CovarSamp=>self.xy/sample()?,Corr=>corr(),
+           Slope=>slope()?,Intercept=>{
+               let k=slope()?;
+               (-k).mul_add(self.ox as f64,self.oy as f64)+(-k).mul_add(self.mx,self.my)
+           },
+           R2=>if self.xx==0.0{return None;}else if self.yy==0.0{1.0}else{let r=corr();r*r},
+           Count=>n,AvgX=>self.ox as f64+self.mx,AvgY=>self.oy as f64+self.my,
+       })
+   }
+}
+#[cfg(test)]
+mod tests{
+   use super::*;
+   #[test]
+   fn exact_spacing_near_bigint_limits(){
+       let mut p=PairMoments::default();
+       p.add_affine(1,1,i64::MAX-3,1,4,3).unwrap();
+       assert_eq!(p.count,12);
+       assert_eq!(p.value(Statistic::VarPop),Some(1.25));
+       assert_eq!(p.value(Statistic::Slope),Some(1.0));
+       assert!((p.value(Statistic::Corr).unwrap()-1.0).abs()<1e-14);
+   }
+   #[test]
+   fn weighted_merges_and_singletons(){
+       let mut p=PairMoments::default();
+       p.add_affine(1,1,10,-2,3,2).unwrap();
+       p.add_affine(1,1,20,3,2,1).unwrap();
+       let data=[(1.,10.),(2.,8.),(3.,6.),(1.,10.),(2.,8.),(3.,6.),(1.,20.),(2.,23.)];
+       let mx=data.iter().map(|p|p.0).sum::<f64>()/8.0;
+       let my=data.iter().map(|p|p.1).sum::<f64>()/8.0;
+       let v=data.iter().map(|p|(p.1-my)*(p.1-my)).sum::<f64>()/8.0;
+       let c=data.iter().map(|p|(p.0-mx)*(p.1-my)).sum::<f64>()/7.0;
+       assert!((p.value(Statistic::VarPop).unwrap()-v).abs()<1e-12);
+       assert!((p.value(Statistic::CovarSamp).unwrap()-c).abs()<1e-12);
+       let mut q=PairMoments::default();
+       assert_eq!(q.value(Statistic::VarPop),None);
+       q.add_affine(0,1,7,1,1,1).unwrap();
+       assert_eq!(q.value(Statistic::VarPop),Some(0.0));
+       assert_eq!(q.value(Statistic::VarSamp),None);
+       assert!(q.value(Statistic::Corr).unwrap().is_nan());
+   }
+}
