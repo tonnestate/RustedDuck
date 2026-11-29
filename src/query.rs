@@ -889,6 +889,10 @@ impl<'a> Selection<'a> {
     /// data. For each mask word, binary position weights are counted by
     /// six popcounts. Full blocks need only the arithmetic-series formula.
     /// Table construction bounds the row count by BLOCK_ROWS.
+    pub(crate) fn polynomial_moments(self)->(i128,i128,i128){
+        let m=self.moments();
+        (m.count as i128,m.index_sum,self.pair_moment(m.index_sum))
+    }
     fn moments(self) -> SelectionMoments {
         if self.words.is_none() {
             let n = self.count as i128;
