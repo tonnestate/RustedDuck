@@ -552,7 +552,7 @@ fn graph_ranges(inputs:&[&GraphInput<'_>],ops:&[Vec<LocalOp>])->Result<Vec<Profi
                 weighted(dst,op.kind,value,1)?;
             }
         }
-        Ok(Profile{n:0,groups:Vec::new(),stats,moments:Vec::new()})
+        Ok(Profile{pairs:Vec::new(),n:0,groups:Vec::new(),stats,moments:Vec::new()})
     }).collect()
 }
 fn graph_aggregate(plans:&[MultiOp],values:&mut [MultiState],inputs:&[&GraphInput<'_>],
@@ -2091,7 +2091,7 @@ fn unified_grouped(axes:&[Vec<GraphInput<'_>>],plans:&[MultiOp],kinds:&[Agg],out
                 }
             }
         }
-        bounds.push(Profile{n:0,groups:Vec::new(),stats,moments:Vec::new()});
+        bounds.push(Profile{pairs:Vec::new(),n:0,groups:Vec::new(),stats,moments:Vec::new()});
     }
     let refs=bounds.iter().collect::<Vec<_>>();
     let mut channels=Vec::new();let mut ids=BTreeMap::new();let mut requests=Vec::new();
@@ -2308,7 +2308,7 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
     for i in 0..n{
         let mut table=db.catalog[&s.relations[i].table].table.query_view(cache_limit())?;
         let side=collect(&mut table,&domains[i],&dictionaries[i],filters[i].as_ref(),&keys[i],
-            &groups[i],&ops[i],&specs[i],false,remaining)?;
+            &groups[i],&ops[i],&specs[i],false,remaining,&[])?;
         let profiles=side.profiles.values().try_fold(0usize,|n,b|n.checked_add(b.len())).ok_or(QueryError::Overflow)?;
         remaining=remaining.checked_sub(profiles).ok_or(QueryError::InputFactorLimit)?;
         sides.push(side);
@@ -2786,7 +2786,7 @@ mod reachable_group_projection_tests{
     #[test]
     fn diagonal_chain_rejects_cartesian_candidate_explosion(){
         let m=1000usize;
-        let p=Profile{n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let p=Profile{pairs:Vec::new(),n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
         let axes:Vec<Vec<GraphInput<'_>>>=(0..5).map(|s|{
             let scope=if s==0{vec![0]}else if s==4{vec![3]}else{vec![s as Var-1,s as Var]};
             (0..m).map(|g|GraphInput{scope:scope.clone(),
@@ -2804,7 +2804,7 @@ mod reachable_group_projection_tests{
     }
     #[test]
     fn cyclic_support_requires_global_consistency(){
-        let p=Profile{n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let p=Profile{pairs:Vec::new(),n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
         // All pairwise projections are nonempty; the cycle is impossible.
         let axes=vec![
             vec![GraphInput{scope:vec![0,1],rows:vec![(vec![0,0],&p),(vec![1,1],&p)]}],
@@ -2842,7 +2842,7 @@ mod unified_observation_tests{
     #[test]
     fn weighted_projection_preserves_support_and_sums_across_hidden_keys(){
         use ChannelValue::{Natural,Signed};
-        let profile=|n|Profile{n,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let profile=|n|Profile{pairs:Vec::new(),n,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
         let p=profile(2);let q=profile(3);let z=profile(1);
         // Two hidden keys produce the same output group. A separate
         // group is reachable but all its numerical channels are zero.
@@ -2926,11 +2926,11 @@ mod observational_rank_quotient_tests{
     }
     #[test]
     fn ranked_projection_reduces_signed_lanes_but_not_validity(){
-        let local:Vec<_>=(1i128..=3).map(|v|Profile{
+        let local:Vec<_>=(1i128..=3).map(|v|Profile{pairs:Vec::new(),
             n:1,groups:Vec::new(),stats:Vec::new(),
             moments:vec![MomentState{n:1,sums:(1i128..=4).map(|k|Some(k*v)).collect()}],
         }).collect();
-        let other=Profile{n:1,groups:Vec::new(),stats:Vec::new(),
+        let other=Profile{pairs:Vec::new(),n:1,groups:Vec::new(),stats:Vec::new(),
             moments:vec![MomentState{n:1,sums:vec![Some(2)]}]};
         let axes=vec![
             vec![GraphInput{scope:vec![0],rows:local.iter().enumerate().map(|(i,p)|(vec![i as Key],p)).collect()}],
@@ -2969,7 +2969,7 @@ mod observational_rank_quotient_tests{
 mod recursive_observational_rank_tests{
     use super::*;
     fn profile(v:i128)->Profile{
-        Profile{n:1,groups:Vec::new(),stats:Vec::new(),
+        Profile{pairs:Vec::new(),n:1,groups:Vec::new(),stats:Vec::new(),
             moments:vec![MomentState{n:1,sums:(1i128..=4).map(|k|Some(k*v)).collect()}]}
     }
     #[test]
@@ -3149,9 +3149,9 @@ mod joint_interface_compression_tests{
     }
     #[test]
     fn projected_groups_eliminates_composite_keys_without_merging_groups(){
-        let p=Profile{n:2,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
-        let q=Profile{n:3,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
-        let z=Profile{n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let p=Profile{pairs:Vec::new(),n:2,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let q=Profile{pairs:Vec::new(),n:3,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
+        let z=Profile{pairs:Vec::new(),n:1,groups:Vec::new(),stats:Vec::new(),moments:Vec::new()};
         let axes=vec![
             vec![
                 GraphInput{scope:vec![0,1],rows:vec![(vec![0,0],&p),(vec![0,1],&q)]},

@@ -1344,9 +1344,11 @@ impl Database{
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
         }
-        if statistical_aggregate::has_statistics(&s){
-            if s.relations.len()!=1||s.distinct_args.iter().any(|&v|v){return Err(error("statistical joins and DISTINCT arguments are not yet supported"));}
-            return self.select_statistics(&s,&domains[0],&dictionaries[0],&bind,filters[0].as_ref());
+        let statistics=statistical_aggregate::has_statistics(&s);
+        if statistics{
+            if s.distinct_args.iter().any(|&v|v){return Err(error("DISTINCT statistical arguments are not yet supported"));}
+            if s.relations.len()==1{return self.select_statistics(&s,&domains[0],&dictionaries[0],&bind,filters[0].as_ref());}
+            if s.relations.len()!=2{return Err(error("statistical joins currently require two inputs"));}
         }
         if let Some(on)=distinct.as_ref(){
             return self.select_distinct(&s,on,&schemas[0],&domains[0],&bind,filters[0].as_ref());
@@ -1399,7 +1401,7 @@ impl Database{
                     recodes.insert(c,map);
                 }
             }
-            let aggregate=!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)));
+            let aggregate=statistics||!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)));
             if aggregate && (!count_only || (kind.outer()&&filters.iter().any(Option::is_some))){
                 return self.select_factorized_join(&s,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
             }

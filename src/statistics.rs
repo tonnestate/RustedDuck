@@ -57,6 +57,24 @@ impl PairMoments{
        let dx=dx as f64;let dy=dy as f64;
        self.merge(Self{count,ox:x0,oy:y0,mx:dx*center,my:dy*center,xx:dx*dx*q,yy:dy*dy*q,xy:dx*dy*q})
    }
+   /// Repeating observations scales counts and central sums, not means.
+   pub(crate) fn repeated(mut self,m:u128)->Option<Self>{
+       if m==0||self.count==0{return Some(Self::default());}
+       self.count=self.count.checked_mul(m)?;
+       let w=m as f64;
+       self.xx*=w;self.yy*=w;self.xy*=w;
+       if [self.xx,self.yy,self.xy].iter().any(|v|!v.is_finite()){return None;}
+       Some(self)
+   }
+   /// Cartesian product of two valid univariate profiles. Centered
+   /// cross sum is zero inside a product; merge adds between-key terms.
+   pub(crate) fn cartesian(x:Self,y:Self)->Option<Self>{
+       if x.count==0||y.count==0{return Some(Self::default());}
+       let count=x.count.checked_mul(y.count)?;
+       let xx=x.xx*y.count as f64;let yy=y.yy*x.count as f64;
+       if !xx.is_finite()||!yy.is_finite(){return None;}
+       Some(Self{count,ox:x.ox,oy:y.oy,mx:x.mx,my:y.my,xx,yy,xy:0.0})
+   }
    pub(crate) fn merge(&mut self,b:Self)->Option<()>{
        if b.count==0{return Some(());}
        if self.count==0{*self=b;return Some(());}

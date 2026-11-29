@@ -42,16 +42,10 @@ fn merge_basic(dst:&mut AggregateValue,src:AggregateValue,op:Aggregate)->Result<
 fn affine(c:&Column)->Option<(i64,i64)>{
     c.affine_parameters().or_else(||c.range().and_then(|(a,b)|(a==b).then_some((a,0))))
 }
-fn accumulate(state:&mut State,block:&PredicateBlock,selection:Selection<'_>,ops:&[Aggregate],native:&PreparedAggregate,pairs:&[(usize,usize)])->Result<(),QueryError>{
-    if !ops.is_empty(){
-        for ((dst,src),op) in state.native.iter_mut().zip(native.selected_block(block,selection)?).zip(ops){
-            merge_basic(dst,src,*op)?;
-        }
-    }
-    for (state,&(x,y)) in state.pairs.iter_mut().zip(pairs){
+pub(super) fn accumulate_pair(state:&mut PairMoments,block:&PredicateBlock,selection:Selection<'_>,x:usize,y:usize)->Result<(),QueryError>{
         let x=block.column(x).ok_or(QueryError::InvalidBindings)?;
         let y=block.column(y).ok_or(QueryError::InvalidBindings)?;
-        if x.range().is_none()||y.range().is_none(){continue;}
+        if x.range().is_none()||y.range().is_none(){return Ok(());}
         if let (Some((a,d)),Some((b,e)))=(affine(x),affine(y)){
             let (n,s,p)=selection.paired_polynomial_moments(x,y);
             state.add_selected_affine(a,d,b,e,n,s,p).ok_or(QueryError::Overflow)?;
@@ -62,6 +56,16 @@ fn accumulate(state:&mut State,block:&PredicateBlock,selection:Selection<'_>,ops
                 }
             }
         }
+    Ok(())
+}
+fn accumulate(state:&mut State,block:&PredicateBlock,selection:Selection<'_>,ops:&[Aggregate],native:&PreparedAggregate,pairs:&[(usize,usize)])->Result<(),QueryError>{
+    if !ops.is_empty(){
+        for ((dst,src),op) in state.native.iter_mut().zip(native.selected_block(block,selection)?).zip(ops){
+            merge_basic(dst,src,*op)?;
+        }
+    }
+    for (state,&(x,y)) in state.pairs.iter_mut().zip(pairs){
+        accumulate_pair(state,block,selection,x,y)?;
     }
     Ok(())
 }
