@@ -1465,3 +1465,207 @@ mod correlated_series_tests{
         assert_eq!(rows,vec![vec![Value::Count(300000)]]);
     }
 }
+
+
+/// Sufficient statistics for one exact arithmetic progression. The
+/// division precedes multiplication, including negative endpoint sums.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ClosedSeriesStats{count:u128,sum:i128,min:i128,max:i128}
+impl ClosedSeriesStats{
+    fn new(start:i64,step:i64,count:u128)->Option<Self>{
+        if count==0{return None;}
+        let n=i128::try_from(count).ok()?;
+        let first=i128::from(start);
+        let last=first.checked_add(i128::from(step).checked_mul(n-1)?)?;
+        i64::try_from(last).ok()?;
+        let pair=first.checked_add(last)?;
+        let sum=if n%2==0{(n/2).checked_mul(pair)?}else{
+            if pair%2!=0{return None;}(pair/2).checked_mul(n)?
+        };
+        Some(Self{count,sum,min:first.min(last),max:first.max(last)})
+    }
+}
+#[derive(Default)]
+struct ClosedSeriesTotal{count:u128,sum:i128,min:Option<i128>,max:Option<i128>,absolute_bound:u128}
+impl ClosedSeriesTotal{
+    /// Conservative certificate: even a differently ordered dense
+    /// accumulation cannot overflow i128. Decline the shortcut on
+    /// certificate failure instead of changing overflow semantics.
+    fn add(&mut self,s:ClosedSeriesStats,multiplicity:u128)->Option<()>{
+        let n=s.count.checked_mul(multiplicity)?;
+        let bound=s.min.unsigned_abs().max(s.max.unsigned_abs()).checked_mul(n)?;
+        self.absolute_bound=self.absolute_bound.checked_add(bound)?;
+        if self.absolute_bound>i128::MAX as u128{return None;}
+        self.count=self.count.checked_add(n)?;
+        self.sum=self.sum.checked_add(s.sum.checked_mul(i128::try_from(multiplicity).ok()?)?)?;
+        self.min=Some(self.min.map_or(s.min,|v|v.min(s.min)));
+        self.max=Some(self.max.map_or(s.max,|v|v.max(s.max)));
+        Some(())
+    }
+    fn value(&self,kind:Agg)->Option<Value>{
+        Some(match kind{
+            Agg::Count=>Value::Count(self.count),
+            Agg::Sum=>if self.count==0{Value::Null}else{Value::Integer(self.sum)},
+            Agg::Min=>self.min.map_or(Value::Null,Value::Integer),
+            Agg::Max=>self.max.map_or(Value::Null,Value::Integer),
+            Agg::Avg=>if self.count==0{Value::Null}else{Value::float(crate::numeric::wide_count_mean(self.sum,self.count)?)},
+        })
+    }
+}
+impl Database{
+    /// Narrow, optional source-level contraction. Ineligible queries
+    /// fall through to the existing typed/factorized executor. In
+    /// particular, do not move WHERE, DISTINCT or GROUP BY across
+    /// expansion. No right-hand table or sequence block is constructed.
+    pub(super) fn try_closed_series_aggregate(&self,s:&Select)->Result<Option<ResultSet>,DatabaseError>{
+        if !s.ctes.is_empty()||!s.set_ops.is_empty()||s.distinct.is_some()||
+            s.distinct_args.iter().any(|&v|v)||!s.groups.is_empty()||s.filter.is_some()||
+            !s.order.is_empty()||!s.equalities.is_empty()||s.items.is_empty()||
+            s.items.len()!=s.aliases.len()||self.limits.max_groups==0||self.limits.max_factor_rows==0{
+            return Ok(None);
+        }
+        let correlated=match s.relations.len(){1 if s.joins.is_empty()=>false,2 if s.joins.len()==1&&matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left)=>true,_=>return Ok(None)};
+        let right=&s.relations[usize::from(correlated)];
+        let Some(source)=right.series_source.as_ref()else{return Ok(None);};
+        if source.temporal.is_some(){return Ok(None);}
+        let left=if correlated{
+            let relation=&s.relations[0];
+            if relation.series_source.is_some()||relation.json_source.is_some()||relation.unnest_source.is_some()||relation.alias==right.alias{return Ok(None);}
+            let Some(entry)=self.catalog.get(&relation.table)else{return Ok(None);};
+            // Existing join executor rejects various wide/nested domains.
+            // Admit only ordinary signed BIGINT-family columns here.
+            if entry.types.iter().any(|t|!matches!(t,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::BigInt)){return Ok(None);}
+            if entry.table.column_count()>=256{return Ok(None);}
+            Some((relation,entry))
+        }else{None};
+        let mut names=vec![if source.inclusive{"generate_series".to_owned()}else{"range".to_owned()}];
+        if source.ordinality{names.push("ordinality".into());}
+        if let Some(aliases)=&source.columns{
+            if aliases.len()>names.len(){return Ok(None);}
+            for (dst,name) in names.iter_mut().zip(aliases){*dst=name.clone();}
+        }
+        if names.iter().collect::<BTreeSet<_>>().len()!=names.len(){return Ok(None);}
+        let mut outputs=Vec::new();let mut headings=Vec::new();
+        for (item,alias) in s.items.iter().zip(&s.aliases){
+            let Item::Aggregate(kind,name)=item else{return Ok(None);};
+            let index=if let Some(name)=name{
+                if name.qualifier.as_ref().is_some_and(|q|q!=&right.alias){return Ok(None);}
+                if name.qualifier.is_none()&&left.is_some_and(|(_,e)|e.names.contains(&name.column)){return Ok(None);}
+                let Some(i)=names.iter().position(|v|v==&name.column)else{return Ok(None);};
+                Some(i)
+            }else if *kind==Agg::Count{None}else{return Ok(None);};
+            outputs.push((*kind,index));
+            let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",Agg::Min=>"min",Agg::Max=>"max"};
+            headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",name.as_ref().map_or("*",|n|n.column.as_str()))));
+        }
+        // Count input multiplicities by normalized numeric argument
+        // triples. Uniform blocks contribute in one step.
+        let mut multiplicities=BTreeMap::<Option<(i64,i64,i64)>,u128>::new();
+        if let Some((relation,entry))=left{
+            if source.args.len()!=source.input_columns.len()||!(1..=3).contains(&source.args.len()){return Ok(None);}
+            let mut bindings=Vec::new();
+            for name in &source.input_columns{
+                let Some(name)=name else{bindings.push(None);continue;};
+                if name.qualifier.as_ref().is_some_and(|q|q!=&relation.alias){return Ok(None);}
+                let Some(col)=entry.names.iter().position(|n|n==&name.column)else{return Ok(None);};
+                bindings.push(Some(wide::start(&entry.types,col)));
+            }
+            for b in 0..entry.table.block_count(){
+                let block=entry.table.block_at(b)?;
+                let len=block.row_count();
+                if len==0{continue;}
+                let uniform=bindings.iter().flatten().all(|&lane|{
+                    let c=block.column(lane).expect("bound series lane");
+                    match c.range(){None=>true,Some((a,b))=>a==b&&c.validity_words().is_none()}
+                });
+                for row in 0..if uniform{1}else{len}{
+                    let mut values=[Some(0),None,Some(1)];
+                    let offset=if source.args.len()==1{1}else{0};
+                    for (i,(constant,lane)) in source.args.iter().zip(&bindings).enumerate(){
+                        values[i+offset]=if let Some(lane)=lane{block.column(*lane).and_then(|c|c.get(row))}else{*constant};
+                    }
+                    let key=match values{[Some(a),Some(z),Some(d)]=>Some((a,z,d)),_=>None};
+                    if !multiplicities.contains_key(&key)&&multiplicities.len()>=self.limits.max_factor_rows.min(crate::text::MAX_ENTRIES){return Ok(None);}
+                    let m=multiplicities.entry(key).or_default();
+                    *m=m.checked_add(if uniform{len as u128}else{1}).ok_or(QueryError::Overflow)?;
+                }
+            }
+        }else{
+            let parameters=series_parameters(source)?;
+            multiplicities.insert(parameters,1);
+        }
+        let preserve_left=correlated&&s.joins[0]==sql::JoinType::Left;
+        let mut star=0u128;let mut distinct_rows=0u128;
+        let mut values=ClosedSeriesTotal::default();let mut ordinals=ClosedSeriesTotal::default();
+        for (key,m) in multiplicities{
+            let n=if let Some((a,z,d))=key{series_count(a,z,d,source.inclusive)?}else{0};
+            distinct_rows=distinct_rows.checked_add(n).ok_or(QueryError::Overflow)?;
+            // Retain the existing logical right-relation cap.
+            if distinct_rows>self.limits.max_table_rows as u128{return Ok(None);}
+            if n==0{
+                if preserve_left{star=star.checked_add(m).ok_or(QueryError::Overflow)?;}
+                continue;
+            }
+            star=star.checked_add(n.checked_mul(m).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
+            let Some((a,_,d))=key else{return Ok(None);};
+            let Some(stats)=ClosedSeriesStats::new(a,d,n)else{return Ok(None);};
+            if values.add(stats,m).is_none(){return Ok(None);}
+            if source.ordinality{
+                let Some(stats)=ClosedSeriesStats::new(1,1,n)else{return Ok(None);};
+                if ordinals.add(stats,m).is_none(){return Ok(None);}
+            }
+        }
+        let mut row=Vec::with_capacity(outputs.len());
+        for (kind,index) in outputs{
+            let v=match index{
+                None=>Some(Value::Count(star)),
+                Some(0)=>values.value(kind),
+                Some(1)=>ordinals.value(kind),
+                _=>return Ok(None),
+            };
+            let Some(v)=v else{return Ok(None);};row.push(v);
+        }
+        super::finish_rows(vec![row],headings,&[],s.offset,s.limit,self.limits.max_result_rows).map(Some)
+    }
+}
+#[cfg(test)]
+mod closed_series_aggregate_tests{
+    use super::*;
+    #[test]
+    fn exact_progression_statistics(){
+        for a in -12i64..=12{
+            for d in -5i64..=5{
+                if d==0{continue;}
+                for n in 1u128..=20{
+                    let stats=ClosedSeriesStats::new(a,d,n).unwrap();
+                    let v=(0..n).map(|i|i128::from(a)+i128::from(d)*i as i128).collect::<Vec<_>>();
+                    assert_eq!(stats.sum,v.iter().sum::<i128>());
+                    assert_eq!(stats.min,*v.iter().min().unwrap());
+                    assert_eq!(stats.max,*v.iter().max().unwrap());
+                }
+            }
+        }
+        assert_eq!(ClosedSeriesStats::new(i64::MIN,1,1u128<<64).unwrap().sum,i128::from(i64::MIN));
+        assert!(ClosedSeriesStats::new(i64::MAX,1,2).is_none());
+    }
+    #[test]
+    fn source_contraction_matches_existing_execution(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,a BIGINT,z BIGINT,d BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,0,5,2),(2,0,5,2),(3,5,0,-2),(4,5,0,1),(5,NULL,5,1)").unwrap();
+        for sql in [
+            "SELECT count(*),count(r.x),sum(r.x),avg(r.x),min(r.x),max(r.x),sum(r.n) FROM t LEFT JOIN LATERAL range(t.a,t.z,t.d) WITH ORDINALITY AS r(x,n) ON TRUE",
+            "SELECT count(*),count(r.x),sum(r.x),avg(r.x),min(r.x),max(r.x) FROM t,generate_series(t.a,t.z,t.d) AS r(x)",
+            "SELECT count(*),sum(x),avg(x),min(x),max(x),sum(n) FROM range(-7,8,2) WITH ORDINALITY AS r(x,n)",
+            "SELECT count(*),count(x),sum(x),avg(x),min(x),max(x) FROM range(0) AS r(x)",
+        ]{
+            let Statement::Select(s)=crate::sql::parse(sql).unwrap()else{panic!("select")};
+            let ResultSet::Rows{columns:a,rows:x}=db.try_closed_series_aggregate(&s).unwrap().expect("closed route")else{panic!("rows")};
+            let ResultSet::Rows{columns:b,rows:y}=db.with_ctes(s,|db,q|db.select(q)).unwrap()else{panic!("rows")};
+            assert_eq!(a,b,"{sql}");assert_eq!(x,y,"{sql}");
+        }
+        let Statement::Select(s)=crate::sql::parse("SELECT sum(x) FROM range(10) AS r(x) WHERE x>2").unwrap()else{panic!("select")};
+        assert!(db.try_closed_series_aggregate(&s).unwrap().is_none());
+        assert_eq!(db.catalog.len(),1);
+    }
+}
