@@ -20,6 +20,8 @@ pub struct Field{pub name:String,pub ty:NestedType}
 pub enum NestedType{
     Scalar(LogicalType),
     Struct(Vec<Field>),
+    /// Unnamed ordered product; unlike STRUCT, field names do not exist.
+    Tuple(Vec<NestedType>),
     List(Box<NestedType>),
     Array(Box<NestedType>,u32),
     Map(Box<NestedType>,Box<NestedType>),
@@ -82,6 +84,10 @@ impl NestedType{
                     f.ty.validate_at(depth+1,nodes)?;
                 }
             }
+            Self::Tuple(children)=>{
+                if children.len()>MAX_FIELDS{return Err(NestedError::Limit);}
+                for child in children{child.validate_at(depth+1,nodes)?;}
+            }
             Self::List(t)=>t.validate_at(depth+1,nodes)?,
             Self::Map(k,v)=>{k.validate_at(depth+1,nodes)?;v.validate_at(depth+1,nodes)?;}
             Self::Array(t,n)=>{
@@ -117,6 +123,10 @@ impl NestedType{
                     byte(out,f.name.len() as u8)?;append(out,f.name.as_bytes())?;
                     f.ty.write_schema(out)?;
                 }
+            }
+            Self::Tuple(children)=>{
+                byte(out,5)?;append(out,&(children.len() as u16).to_be_bytes())?;
+                for child in children{child.write_schema(out)?;}
             }
             Self::List(t)=>{byte(out,2)?;t.write_schema(out)?;}
             Self::Array(t,n)=>{byte(out,3)?;append(out,&n.to_be_bytes())?;t.write_schema(out)?;}
@@ -155,6 +165,13 @@ impl NestedType{
                     fields.push(Field{name,ty});
                 }
                 Self::Struct(fields)
+            }
+            5=>{
+                let n=u16::from_be_bytes(r.fixed()?) as usize;
+                if n>MAX_FIELDS{return Err(NestedError::Limit);}
+                let mut children=Vec::with_capacity(n);
+                for _ in 0..n{children.push(Self::read_schema(r,depth+1,nodes)?);}
+                Self::Tuple(children)
             }
             2=>Self::List(Box::new(Self::read_schema(r,depth+1,nodes)?)),
             4=>Self::Map(Box::new(Self::read_schema(r,depth+1,nodes)?),Box::new(Self::read_schema(r,depth+1,nodes)?)),
@@ -214,6 +231,10 @@ impl NestedType{
                 }
                 byte(out,0)?;
             }
+            (Self::Tuple(children),NestedValue::Struct(values))=>{
+                if children.len()!=values.len(){return Err(NestedError::DimensionMismatch);}
+                for (child,v) in children.iter().zip(values){child.write_value(v,out,nodes)?;}
+            }
             (Self::Struct(fields),NestedValue::Struct(values))=>{
                 if fields.len()!=values.len(){return Err(NestedError::DimensionMismatch);}
                 for (f,v) in fields.iter().zip(values){f.ty.write_value(v,out,nodes)?;}
@@ -268,6 +289,11 @@ impl NestedType{
                 let mut v=Vec::with_capacity(fields.len());
                 for f in fields{v.push(f.ty.read_value(r,nodes)?);}
                 NestedValue::Struct(v)
+            }
+            Self::Tuple(children)=>{
+                let mut values=Vec::with_capacity(children.len());
+                for child in children{values.push(child.read_value(r,nodes)?);}
+                NestedValue::Struct(values)
             }
             Self::Map(key,value)=>{
                 let mut entries=Vec::new();
@@ -353,13 +379,24 @@ impl NestedType{
     /// Typed field extraction. A NULL struct produces a NULL field.
     /// Full validation is intentional; a later SQL integration can add
     /// a certified offset index without changing the encoding.
-    pub fn extract_field(&self,bytes:&[u8],name:&str)->Result<NestedValue,NestedError>{
-        let (i,_)=self.field(name)?;
+    pub fn field_at(&self,i:usize)->Result<&NestedType,NestedError>{
+        match self{
+            Self::Struct(fields)=>fields.get(i).map(|f|&f.ty),
+            Self::Tuple(children)=>children.get(i),
+            _=>return Err(NestedError::TypeMismatch),
+        }.ok_or(NestedError::UnknownField)
+    }
+    pub fn extract_at(&self,bytes:&[u8],i:usize)->Result<NestedValue,NestedError>{
+        self.field_at(i)?;
         match self.decode_value(bytes)?{
             NestedValue::Null=>Ok(NestedValue::Null),
-            NestedValue::Struct(mut values)=>Ok(values.remove(i)),
+            NestedValue::Struct(values)=>values.into_iter().nth(i).ok_or(NestedError::InvalidEncoding),
             _=>Err(NestedError::TypeMismatch),
         }
+    }
+    pub fn extract_field(&self,bytes:&[u8],name:&str)->Result<NestedValue,NestedError>{
+        let (i,_)=self.field(name)?;
+        self.extract_at(bytes,i)
     }
 }
 
@@ -816,6 +853,10 @@ pub(crate) fn catalog_sql_type(t:LogicalType)->Result<String,NestedError>{
                 }
                 format!("STRUCT({})",out.join(","))
             }
+            NestedType::Tuple(children)=>{
+                if children.is_empty(){"TUPLE".into()}
+                else{format!("TUPLE({})",children.iter().map(spelling).collect::<Result<Vec<_>,_>>()?.join(","))}
+            }
             NestedType::List(t)=>format!("{}[]",spelling(t)?),
             NestedType::Array(t,n)=>format!("{}[{n}]",spelling(t)?),
             NestedType::Map(k,v)=>format!("MAP({},{})",spelling(k)?,spelling(v)?),
@@ -837,6 +878,10 @@ pub fn format_catalog_nested(schema_bytes:&[u8],bytes:&[u8])->Result<String,Nest
             (NestedType::Struct(fields),NestedValue::Struct(values))=>{
                 let mut out=Vec::new();for (f,v) in fields.iter().zip(values){out.push(format!("{}: {}",f.name,render(&f.ty,v)?));}
                 format!("{{{}}}",out.join(", "))
+            }
+            (NestedType::Tuple(children),NestedValue::Struct(values))=>{
+                let out=children.iter().zip(values).map(|(t,v)|render(t,v)).collect::<Result<Vec<_>,_>>()?;
+                format!("({}{})",out.join(", "),if out.len()==1{","}else{""})
             }
             (NestedType::List(t)|NestedType::Array(t,_),NestedValue::Sequence(values))=>format!("[{}]",values.iter().map(|v|render(t,v)).collect::<Result<Vec<_>,_>>()?.join(", ")),
             (NestedType::Map(k,v),NestedValue::Map(entries))=>{
@@ -896,6 +941,20 @@ pub(crate) fn struct_edit_plan(base:&NestedType,changes:&[Field],update:bool)->R
     Ok((schema,sources))
 }
 pub(crate) fn struct_concat_plan(inputs:&[NestedType])->Result<(NestedType,Vec<StructSource>),NestedError>{
+    if matches!(inputs.first(),Some(NestedType::Tuple(_))){
+        let mut fields=Vec::new();let mut sources=Vec::new();
+        for (arg,schema) in inputs.iter().enumerate(){
+            let NestedType::Tuple(children)=schema else{return Err(NestedError::TypeMismatch);};
+            schema.validate()?;
+            if children.len()>MAX_FIELDS.saturating_sub(fields.len()){return Err(NestedError::Limit);}
+            for (i,child) in children.iter().enumerate(){
+                fields.push(child.clone());sources.push(StructSource{arg,field:Some(i)});
+            }
+        }
+        let schema=NestedType::Tuple(fields);
+        schema.validate()?;
+        return Ok((schema,sources));
+    }
     let mut fields=Vec::new();let mut sources=Vec::new();
     for (arg,schema) in inputs.iter().enumerate(){
         let NestedType::Struct(children)=schema else{return Err(NestedError::TypeMismatch);};
@@ -952,5 +1011,46 @@ mod struct_edit_tests{
         assert_eq!(v,NestedValue::Struct(vec![NestedValue::Null,NestedValue::Text("v".into())]));
         assert_eq!(ty.decode_value(&ty.encode_value(&v).unwrap()),Ok(v));
         assert_eq!(struct_concat_plan(&[a.clone(),a]),Err(NestedError::DuplicateField));
+    }
+}
+
+
+#[cfg(test)]
+mod native_tuple_tests{
+    use super::*;
+    #[test]
+    fn tuple_schema_is_distinct_and_roundtrips(){
+        let t=NestedType::Tuple(vec![NestedType::Scalar(LogicalType::UBigInt),NestedType::Scalar(LogicalType::Varchar)]);
+        let named=NestedType::Struct(vec![Field{name:"a".into(),ty:NestedType::Scalar(LogicalType::UBigInt)},Field{name:"b".into(),ty:NestedType::Scalar(LogicalType::Varchar)}]);
+        assert_ne!(t.encode_schema().unwrap(),named.encode_schema().unwrap());
+        let schema=t.encode_schema().unwrap();
+        assert_eq!(NestedType::decode_schema(&schema),Ok(t.clone()));
+        let v=NestedValue::Struct(vec![NestedValue::Integer(i128::from(u64::MAX)),NestedValue::Text("x".into())]);
+        let b=t.encode_value(&v).unwrap();
+        assert_eq!(t.decode_value(&b),Ok(v.clone()));
+        assert_eq!(t.extract_at(&b,0),Ok(NestedValue::Integer(i128::from(u64::MAX))));
+        assert_eq!(t.extract_at(&b,1),Ok(NestedValue::Text("x".into())));
+        assert!(t.extract_field(&b,"a").is_err());
+        assert!(t.extract_at(&b,2).is_err());
+        assert_eq!(t.extract_at(&[2],0),Ok(NestedValue::Null));
+        assert_eq!(catalog_sql_type(intern_catalog_schema(&t).unwrap()).unwrap(),"TUPLE(UBIGINT,VARCHAR)");
+        for n in 0..schema.len(){assert!(NestedType::decode_schema(&schema[..n]).is_err());}
+        for n in 0..b.len(){assert!(t.decode_value(&b[..n]).is_err());}
+    }
+    #[test]
+    fn empty_single_and_concat_tuple_identity(){
+        let empty=NestedType::Tuple(vec![]);
+        let single=NestedType::Tuple(vec![NestedType::Scalar(LogicalType::BigInt)]);
+        let v=NestedValue::Struct(vec![]);
+        let b=empty.encode_value(&v).unwrap();
+        assert_eq!(empty.decode_value(&b),Ok(v.clone()));
+        assert_ne!(b,empty.encode_value(&NestedValue::Null).unwrap());
+        assert_eq!(format_catalog_nested(&empty.encode_schema().unwrap(),&b).unwrap(),"()");
+        let x=NestedValue::Struct(vec![NestedValue::Integer(42)]);
+        assert_eq!(format_catalog_nested(&single.encode_schema().unwrap(),&single.encode_value(&x).unwrap()).unwrap(),"(42,)");
+        let (ty,plan)=struct_concat_plan(&[empty,single.clone(),single]).unwrap();
+        let value=struct_project(&[v,x,NestedValue::Null],&plan).unwrap();
+        assert_eq!(value,NestedValue::Struct(vec![NestedValue::Integer(42),NestedValue::Null]));
+        assert_eq!(ty.decode_value(&ty.encode_value(&value).unwrap()),Ok(value));
     }
 }

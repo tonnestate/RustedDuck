@@ -88,7 +88,7 @@ enum Kind{
     MapAccess(crate::list::Function,Vec<Bound>),
     StructPack(Vec<Bound>),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
-    StructExtract(Box<Bound>,String),
+    StructExtract(Box<Bound>,usize),
     MapEntries(Box<Bound>,bool),
     UnsignedSequenceCall(crate::list::Function,Vec<Bound>),
     SequenceBitStringAgg(Box<Bound>,Option<(i64,i64)>),
@@ -316,6 +316,20 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
             }
+            if *f==Function::Row{
+                let mut children=Vec::new();let mut bound=Vec::new();
+                for e in args{
+                    let b=if matches!(e,Scalar::Literal(None)){
+                        Bound{ty:LogicalType::BigInt,kind:Kind::Constant(vec![None])}
+                    }else if let Scalar::Literal(Some(v))=e{
+                        bind(&Scalar::Cast(Box::new(e.clone()),if i32::try_from(*v).is_ok(){LogicalType::Integer}else{LogicalType::BigInt},false),types,resolve)?
+                    }else{bind(e,types,resolve)?};
+                    children.push(crate::nested::catalog_schema(b.ty).map_err(|e|error(format!("TUPLE child: {e:?}")))?);
+                    bound.push(b);
+                }
+                let ty=crate::nested::intern_catalog_schema(&crate::nested::NestedType::Tuple(children)).map_err(|e|error(format!("TUPLE schema: {e:?}")))?;
+                return Ok(Bound{ty,kind:Kind::StructPack(bound)});
+            }
             if *f==Function::StructPack{
                 let mut fields=Vec::new();let mut bound=Vec::new();
                 for pair in args.chunks_exact(2){
@@ -364,18 +378,20 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             }
             if matches!(f,Function::StructExtract|Function::StructExtractAt){
                 let input=bind(&args[0],types,resolve)?;
-                let schema=crate::nested::catalog_schema(input.ty).map_err(|_|error("STRUCT schema required"))?;
-                let name=if *f==Function::StructExtractAt{
-                    let index=literal_text(&args[1]).flatten().and_then(|v|v.parse::<usize>().ok()).and_then(|v|v.checked_sub(1)).ok_or_else(||error("STRUCT_EXTRACT_AT requires positive constant index"))?;
-                    let crate::nested::NestedType::Struct(fields)=&schema else{return Err(error("STRUCT schema required"));};
-                    fields.get(index).ok_or_else(||error("STRUCT index out of range"))?.name.clone()
+                let schema=crate::nested::catalog_schema(input.ty).map_err(|_|error("STRUCT or TUPLE schema required"))?;
+                let tuple=matches!(&schema,crate::nested::NestedType::Tuple(_));
+                let (index,child)=if *f==Function::StructExtractAt||tuple{
+                    if !matches!(&args[1],Scalar::Literal(Some(_))|Scalar::WideLiteral(_)){
+                        return Err(error("positional extraction requires a constant integer"));
+                    }
+                    let i=literal_text(&args[1]).flatten().and_then(|v|v.parse::<usize>().ok()).and_then(|v|v.checked_sub(1)).ok_or_else(||error("STRUCT index must be positive"))?;
+                    (i,schema.field_at(i).map_err(|_|error("STRUCT index out of range"))?)
                 }else{
                     let Scalar::TextLiteral(name)=&args[1]else{return Err(error("STRUCT_EXTRACT requires a constant field name"));};
-                    name.clone()
+                    schema.field(name).map_err(|_|error("unknown STRUCT field"))?
                 };
-                let (_,child)=schema.field(&name).map_err(|_|error("unknown STRUCT field"))?;
                 let ty=crate::nested::catalog_type(child).map_err(|_|error("unsupported STRUCT field type"))?;
-                return Ok(Bound{ty,kind:Kind::StructExtract(Box::new(input),name)});
+                return Ok(Bound{ty,kind:Kind::StructExtract(Box::new(input),index)});
             }
             if matches!(f,Function::MapEntries|Function::MapFromEntries){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
@@ -402,7 +418,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             if *f==Function::Subscript{
                 let base=bind(&args[0],types,resolve)?;
                 let operation=if base.ty.is_map(){Function::MapExtractValue}
-                    else if base.ty.is_nested()&&matches!(crate::nested::catalog_schema(base.ty),Ok(crate::nested::NestedType::Struct(_))){Function::StructExtract}
+                    else if base.ty.is_nested()&&matches!(crate::nested::catalog_schema(base.ty),Ok(crate::nested::NestedType::Struct(_)|crate::nested::NestedType::Tuple(_))){Function::StructExtract}
                     else{Function::Extract};
                 return bind(&Scalar::ListCall(operation,args.clone()),types,resolve);
             }
@@ -2178,7 +2194,7 @@ impl Bound{
                 }
                 vec![crate::representation::choose(out)]
             }
-            Kind::StructExtract(input,name)=>{
+            Kind::StructExtract(input,index)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
                 let schema=crate::nested::catalog_schema(input.ty).map_err(|_|QueryError::InvalidBindings)?;
                 let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
@@ -2188,7 +2204,7 @@ impl Bound{
                     let v=if let Some(v)=cache.get(&id){v.clone()}else{
                         let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
                         charge(work,bytes.len(),4)?;
-                        let value=schema.extract_field(bytes,name).map_err(|_|QueryError::InvalidBindings)?;
+                        let value=schema.extract_at(bytes,*index).map_err(|_|QueryError::InvalidBindings)?;
                         let v=nested_to_coordinates(self.ty,value,dictionary,work)?;
                         if v.len()!=width{return Err(QueryError::InvalidBindings);}
                         cache.insert(id,v.clone());v
@@ -4405,5 +4421,43 @@ mod native_struct_edit_sql_tests{
         db.execute("CREATE TABLE out AS SELECT struct_update(struct_pack(a:=id),a:=n) AS s FROM t").unwrap();
         let schema=crate::nested::catalog_schema(db.column_types("out").unwrap()[0]).unwrap();
         assert_eq!(schema.field("a").unwrap().1,&crate::nested::NestedType::Scalar(LogicalType::Varchar));
+    }
+}
+
+
+#[cfg(test)]
+mod native_tuple_sql_tests{
+    use super::*;
+    #[test]
+    fn row_constructor_and_positional_fields(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,n VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (7,'x'),(8,NULL)").unwrap();
+        let sql="SELECT row(id,n)[1],struct_extract(row(id,n),2),(id,n)[1],(id,)[1],(id),struct_extract(struct_concat(row(),row(id),row(n)),2) FROM t ORDER BY id";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Text("x".into()),Value::Integer(7),Value::Integer(7),Value::Integer(7),Value::Text("x".into())],vec![Value::Integer(8),Value::Null,Value::Integer(8),Value::Integer(8),Value::Integer(8),Value::Null]]);
+        assert!(db.execute("SELECT row(id,n)[0] FROM t").is_err());
+        assert!(db.execute("SELECT row(id,n)[3] FROM t").is_err());
+        assert!(db.execute("SELECT struct_extract(row(id,n),'name') FROM t").is_err());
+        assert!(db.execute("SELECT struct_concat(row(id),struct_pack(a:=id)) FROM t").is_err());
+    }
+    #[test]
+    fn tuple_declared_type_snapshot_roundtrip(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,n VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (7,'x'),(8,NULL)").unwrap();
+        db.execute("CREATE TABLE out(r TUPLE(BIGINT,VARCHAR),e TUPLE)").unwrap();
+        db.execute("INSERT INTO out SELECT row(id,n),() FROM t").unwrap();
+        db.execute("INSERT INTO out VALUES (NULL,NULL)").unwrap();
+        let path=std::env::temp_dir().join(format!("rustedduck-tuple-{}-{:?}.db",std::process::id(),std::thread::current().id()));
+        db.checkpoint(&path).unwrap();
+        let mut restored=Database::open(&path,crate::database::Limits::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(db.column_types("out"),restored.column_types("out"));
+        let sql="SELECT struct_extract(r,1),struct_extract(r,2),e FROM out";
+        let ResultSet::Rows{rows:a,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        let ResultSet::Rows{rows:b,..}=restored.execute(sql).unwrap()else{panic!("rows")};
+        assert_eq!(a,b);
+        assert_eq!(b[2],vec![Value::Null;3]);
     }
 }

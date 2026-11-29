@@ -493,6 +493,30 @@ impl Parser {
     fn logical_type_at(&mut self,depth:usize)->Result<LogicalType,String>{
         if depth>crate::nested::MAX_DEPTH{return Err("nested type depth limit".into());}
         let name=self.ident()?;
+        if name=="tuple"{
+            let mut children=Vec::new();
+            if self.take(Token::L)&&!self.take(Token::R){
+                loop{
+                    if children.len()>=crate::nested::MAX_FIELDS{return Err("TUPLE field limit".into());}
+                    let ty=crate::nested::catalog_schema(self.logical_type_at(depth+1)?).map_err(|e|format!("TUPLE child: {e:?}"))?;
+                    children.push(ty);
+                    if !self.take(Token::Comma){break;}
+                }
+                self.expect(Token::R)?;
+            }
+            let mut schema=crate::nested::NestedType::Tuple(children);
+            while self.take(Token::LB){
+                if self.take(Token::RB){schema=crate::nested::NestedType::List(Box::new(schema));}
+                else{
+                    let n=self.nonnegative()?;
+                    if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension limit".into());}
+                    self.expect(Token::RB)?;
+                    schema=crate::nested::NestedType::Array(Box::new(schema),n as u32);
+                }
+                schema.validate().map_err(|e|format!("TUPLE schema: {e:?}"))?;
+            }
+            return crate::nested::intern_catalog_schema(&schema).map_err(|e|format!("TUPLE schema: {e:?}"));
+        }
         if name=="struct"{
             self.expect(Token::L)?;
             let mut fields=Vec::new();
@@ -580,7 +604,16 @@ impl Parser {
         self.scalar_node()?;
         if self.peek()==Some(&Token::LB){let (text,ty)=self.sequence_literal()?;return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(text)),ty,false));}
         if self.take(Token::L){
-            let e=self.scalar(depth+1)?;self.expect(Token::R)?;return Ok(e);
+            if self.take(Token::R){return Ok(Scalar::ListCall(crate::list::Function::Row,Vec::new()));}
+            let e=self.scalar(depth+1)?;
+            if !self.take(Token::Comma){self.expect(Token::R)?;return Ok(e);}
+            let mut args=vec![e];
+            while !self.take(Token::R){
+                if args.len()>=64{return Err("TUPLE argument limit".into());}
+                args.push(self.scalar(depth+1)?);
+                if !self.take(Token::Comma){self.expect(Token::R)?;break;}
+            }
+            return Ok(Scalar::ListCall(crate::list::Function::Row,args));
         }
         if let Some(v)=self.real_literal(){return Ok(Scalar::RealLiteral(v));}
         if matches!(self.peek(),Some(Token::Text(_))){return Ok(Scalar::TextLiteral(self.text_literal()?));}
