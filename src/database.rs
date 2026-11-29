@@ -659,6 +659,9 @@ impl Database{
                     let LogicalType::Decimal(d)=ty(n)? else{unreachable!()};
                     LogicalType::Decimal(crate::numeric::DecimalType::new(38,d.scale()).expect("valid scale"))
                 },
+                Item::AggregateExpression(a,e) if entries.len()==1&&
+                    (typed_arithmetic::schema_typed(&entries[0].types)||typed_arithmetic::requires_typed(e))=>
+                    typed_arithmetic::aggregate_type(*a,typed_arithmetic::output_type(e,&entries[0].types,&bind)?)?,
                 Item::Aggregate(Agg::Sum,_)|Item::AggregateExpression(Agg::Sum,_)=>LogicalType::HugeInt,
                 Item::Aggregate(_,Some(n))=>ty(n)?,
                 Item::Expression(e) if entries.len()==1&&
