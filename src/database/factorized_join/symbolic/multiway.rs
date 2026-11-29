@@ -671,6 +671,118 @@ fn grouped_graph_inputs<'a>(sides:&'a [Side],layout:&GraphLayout,work:&mut usize
     }).collect()
 }
 
+// Exact existential projection over the Boolean semiring. These
+// factors carry only join coordinates and local group IDs, not values.
+// All index construction and compatible pair visits consume a shared
+// work allowance; no unbounded call to evaluate_projected is needed.
+struct Support{scope:Vec<Var>,rows:BTreeSet<Vec<Key>>}
+impl Support{
+    fn project(self,var:Var,work:&mut usize)->Result<Self,QueryError>{
+        let pos=self.scope.binary_search(&var).map_err(|_|QueryError::InvalidBindings)?;
+        graph_charge(work,self.rows.len().saturating_mul(self.scope.len().saturating_add(1)))?;
+        let mut scope=self.scope;scope.remove(pos);
+        let rows=self.rows.into_iter().map(|mut k|{k.remove(pos);k}).collect();
+        Ok(Self{scope,rows})
+    }
+    fn join(self,rhs:Self,omit:Option<Var>,work:&mut usize)->Result<Self,QueryError>{
+        let (a,b)=if self.rows.len()>=rhs.rows.len(){(self,rhs)}else{(rhs,self)};
+        let shared=a.scope.iter().enumerate().filter_map(|(i,v)|b.scope.binary_search(v).ok().map(|j|(i,j))).collect::<Vec<_>>();
+        let scope=a.scope.iter().chain(&b.scope).copied().filter(|v|Some(*v)!=omit)
+            .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let projection=scope.iter().map(|v|match a.scope.binary_search(v){
+            Ok(i)=>(true,i),Err(_)=>(false,b.scope.binary_search(v).expect("union scope"))
+        }).collect::<Vec<_>>();
+        graph_charge(work,a.rows.len().saturating_add(b.rows.len()).saturating_mul(shared.len().saturating_add(1)))?;
+        let mut index=BTreeMap::<Vec<Key>,Vec<&Vec<Key>>>::new();
+        for row in &b.rows{
+            index.entry(shared.iter().map(|&(_,j)|row[j]).collect()).or_default().push(row);
+        }
+        let mut rows=BTreeSet::new();
+        for l in &a.rows{
+            let key=shared.iter().map(|&(i,_)|l[i]).collect::<Vec<_>>();
+            if let Some(matches)=index.get(&key){
+                graph_charge(work,matches.len().saturating_mul(scope.len().saturating_add(1)))?;
+                for r in matches{
+                    rows.insert(projection.iter().map(|&(left,i)|if left{l[i]}else{r[i]}).collect());
+                }
+            }
+        }
+        Ok(Self{scope,rows})
+    }
+}
+fn support_join_order(bucket:&mut Vec<Support>,omit:Option<Var>,work:&mut usize)->Result<Support,QueryError>{
+    // Prefer a small connected pair. Scope-only planning is bounded
+    // because the number of input factors never exceeds MAX_AXES.
+    while bucket.len()>1{
+        let mut best=None;
+        for i in 0..bucket.len(){for j in i+1..bucket.len(){
+            let a=&bucket[i];let b=&bucket[j];
+            let connected=a.scope.iter().any(|v|b.scope.binary_search(v).is_ok());
+            let score=(!connected,a.rows.len().saturating_mul(b.rows.len()),i,j);
+            if best.map_or(true,|old|score<old){best=Some(score);}
+        }}
+        let (_,_,i,j)=best.ok_or(QueryError::InvalidBindings)?;
+        let b=bucket.remove(j);let a=bucket.remove(i);
+        let drop=if bucket.is_empty(){omit}else{None};
+        bucket.push(a.join(b,drop,work)?);
+    }
+    bucket.pop().ok_or(QueryError::InvalidBindings)
+}
+fn reachable_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize)->Result<Vec<Vec<usize>>,QueryError>{
+    if axes.is_empty()||axes.iter().any(Vec::is_empty){return Ok(Vec::new());}
+    let first=axes.iter().flat_map(|a|a[0].scope.iter().copied()).max().map_or(Ok(0),|v|v.checked_add(1).ok_or(QueryError::Overflow))?;
+    let mut group_vars=Vec::new();let mut factors=Vec::new();
+    for (i,axis) in axes.iter().enumerate(){
+        let var=first.checked_add(u32::try_from(i).map_err(|_|QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
+        let retain=axis.len()>1;
+        if retain{group_vars.push(var);}
+        let mut scope=axis[0].scope.clone();if retain{scope.push(var);}
+        let mut rows=BTreeSet::new();
+        for (group,input) in axis.iter().enumerate(){
+            if input.scope!=axis[0].scope{return Err(QueryError::InvalidBindings);}
+            graph_charge(work,input.rows.len().saturating_mul(scope.len().saturating_add(1)))?;
+            let group=Key::try_from(group).map_err(|_|QueryError::Overflow)?;
+            for (key,_) in &input.rows{
+                let mut key=key.clone();if retain{key.push(group);}
+                rows.insert(key);
+            }
+        }
+        factors.push(Support{scope,rows});
+    }
+    // Eliminate every hidden equality variable. Score candidates by a
+    // conservative bucket cardinality product and scope width.
+    loop{
+        let hidden=factors.iter().flat_map(|f|f.scope.iter().copied()).filter(|v|*v<first)
+            .collect::<BTreeSet<_>>();
+        if hidden.is_empty(){break;}
+        graph_charge(work,hidden.len().saturating_mul(factors.len()))?;
+        let var=hidden.into_iter().min_by_key(|v|{
+            let bucket=factors.iter().filter(|f|f.scope.binary_search(v).is_ok());
+            let (size,width)=bucket.fold((1usize,0usize),|(n,w),f|
+                (n.saturating_mul(f.rows.len()),w.saturating_add(f.scope.len())));
+            (size,width,*v)
+        }).ok_or(QueryError::InvalidBindings)?;
+        let (mut bucket,rest):(Vec<_>,Vec<_>)=factors.into_iter().partition(|f|f.scope.binary_search(&var).is_ok());
+        factors=rest;
+        let reduced=if bucket.len()==1{bucket.pop().expect("nonempty bucket").project(var,work)?}
+            else{support_join_order(&mut bucket,Some(var),work)?};
+        if reduced.rows.is_empty(){return Ok(Vec::new());}
+        factors.push(reduced);
+    }
+    let final_support=support_join_order(&mut factors,None,work)?;
+    if final_support.scope!=group_vars{return Err(QueryError::InvalidBindings);}
+    if final_support.rows.len()>max_groups{return Err(QueryError::GroupLimit);}
+    graph_charge(work,final_support.rows.len().saturating_mul(axes.len().saturating_add(1)))?;
+    final_support.rows.into_iter().map(|row|{
+        let mut pos=0;
+        axes.iter().map(|axis|{
+            if axis.len()==1{return Ok(0);}
+            let i=usize::try_from(row[pos]).map_err(|_|QueryError::Overflow)?;pos+=1;
+            if i>=axis.len(){return Err(QueryError::InvalidBindings);}Ok(i)
+        }).collect()
+    }).collect()
+}
+
 // General equality graph: restrict each local factor to its selected
 // group partition, then run the ordinary forest/separator/network
 // contraction. A group exists iff its independent row-count channel
@@ -680,8 +792,16 @@ fn grouped_graph(sides:&[Side],layout:&GraphLayout,plans:&[MultiOp],kinds:&[Agg]
 {
     let mut work=MAX_GRAPH_WORK;
     let axes=grouped_graph_inputs(sides,layout,&mut work)?;
-    let mut remaining=limit;let mut rows=Vec::new();
-    choices(&axes,&mut remaining,|ix|{
+    let mut rows=Vec::new();
+    // Reserve half the available allowance when the old bounded path
+    // is admissible. Failed optional support discovery is charged.
+    let candidate_bound=axes.iter().try_fold(1usize,|n,a|n.checked_mul(a.len()));
+    let fallback=candidate_bound.is_some_and(|n|n<=limit);
+    let mut optional=if fallback{work/2}else{work};
+    let before=optional;
+    let support=reachable_groups(&axes,max_groups.min(limit),&mut optional);
+    work-=before-optional;
+    let mut emit=|ix:&[usize]|->Result<(),QueryError>{
         let inputs=ix.iter().enumerate().map(|(s,&i)|&axes[s][i]).collect::<Vec<_>>();
         graph_charge(&mut work,inputs.iter().zip(ops).fold(1usize,|n,(input,ops)|
             n.saturating_add(input.rows.len().saturating_mul(ops.len().saturating_add(1)))))?;
@@ -692,7 +812,14 @@ fn grouped_graph(sides:&[Side],layout:&GraphLayout,plans:&[MultiOp],kinds:&[Agg]
             rows.push(output_row(&keys,states,plans,outputs)?);
         }
         Ok(())
-    })?;
+    };
+    match support{
+        Ok(groups)=>{for ix in groups{emit(&ix)?;}},
+        Err(QueryError::InputFactorLimit) if fallback=>{
+            let mut remaining=limit;choices(&axes,&mut remaining,&mut emit)?;
+        }
+        Err(e)=>return Err(e),
+    }
     Ok(rows)
 }
 
