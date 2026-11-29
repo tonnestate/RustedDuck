@@ -848,3 +848,23 @@ pub fn format_catalog_nested(schema_bytes:&[u8],bytes:&[u8])->Result<String,Nest
     }
     render(&schema,&schema.decode_value(bytes)?)
 }
+
+
+#[cfg(test)]
+mod catalog_descriptor_tests{
+    use super::*;
+    #[test]
+    fn canonical_schema_interning_and_field_names(){
+        let ty=NestedType::Struct(vec![Field{name:"x".into(),ty:NestedType::Scalar(LogicalType::BigInt)},Field{name:"items".into(),ty:NestedType::List(Box::new(NestedType::Scalar(LogicalType::UBigInt)))}]);
+        let a=intern_catalog_schema(&ty).unwrap();
+        let b=intern_catalog_schema(&NestedType::decode_schema(&ty.encode_schema().unwrap()).unwrap()).unwrap();
+        assert_eq!(a,b);
+        let (LogicalType::Nested(a),LogicalType::Nested(b))=(a,b)else{panic!("nested descriptor")};
+        assert_eq!(a.as_ptr(),b.as_ptr());
+        assert_eq!(catalog_sql_type(LogicalType::Nested(a)).unwrap(),"STRUCT(x BIGINT,items UBIGINT[])");
+        let v=NestedValue::Struct(vec![NestedValue::Integer(3),NestedValue::Sequence(vec![NestedValue::Integer(i128::from(u64::MAX))])]);
+        let bytes=ty.encode_value(&v).unwrap();
+        assert!(valid_catalog_nested(LogicalType::Nested(a),&bytes));
+        assert_eq!(ty.decode_value(&bytes),Ok(v));
+    }
+}

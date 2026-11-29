@@ -339,7 +339,14 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 return Ok(Bound{ty,kind:Kind::StructExtract(Box::new(input),name.clone())});
             }
             if matches!(f,Function::MapEntries|Function::MapFromEntries){
-                let input=bind(&args[0],types,resolve)?;
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    let ty=LogicalType::map_type(LogicalType::BigInt,LogicalType::BigInt).ok_or_else(||error("MAP type"))?;
+                    let ty=if *f==Function::MapEntries{ty}else{
+                        let schema=crate::nested::catalog_schema(ty).and_then(|s|s.map_entries_type()).map_err(|_|error("MAP entries schema"))?;
+                        crate::nested::catalog_type(&schema).map_err(|_|error("MAP entries schema"))?
+                    };
+                    Bound{ty,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
                 let schema=crate::nested::catalog_schema(input.ty).map_err(|_|error("MAP entries schema required"))?;
                 let result=if *f==Function::MapEntries{
                     schema.map_entries_type().map_err(|_|error("MAP_ENTRIES requires MAP"))?
@@ -4295,5 +4302,28 @@ mod native_struct_sql_tests{
         db.execute("INSERT INTO out SELECT struct_pack(id:=id,child:=struct_pack(name:=n)) FROM t").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(struct_extract(s,'child'),'name') FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Text("x".into())]]);
+    }
+}
+
+
+#[cfg(test)]
+mod native_struct_snapshot_tests{
+    use super::*;
+    #[test]
+    fn struct_and_entries_snapshot_roundtrip(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,k BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,1,2]),(2,[])").unwrap();
+        db.execute("CREATE TABLE out AS SELECT struct_pack(id:=id,entries:=map_entries(list_histogram(k))) AS s FROM t").unwrap();
+        let path=std::env::temp_dir().join(format!("rustedduck-struct-{}-{:?}.db",std::process::id(),std::thread::current().id()));
+        db.checkpoint(&path).unwrap();
+        let mut restored=Database::open(&path,crate::database::Limits::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(restored.column_types("out"),db.column_types("out"));
+        let sql="SELECT struct_extract(s,'id'),map_extract_value(map_from_entries(struct_extract(s,'entries')),1) FROM out";
+        let ResultSet::Rows{rows:a,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        let ResultSet::Rows{rows:b,..}=restored.execute(sql).unwrap()else{panic!("rows")};
+        assert_eq!(a,b);
+        assert_eq!(b,vec![vec![Value::Integer(1),Value::Unsigned(2)],vec![Value::Integer(2),Value::Null]]);
     }
 }

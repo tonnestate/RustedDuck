@@ -515,13 +515,24 @@ impl Parser {
         }
         if name=="map"{
             self.expect(Token::L)?;
-            if matches!(self.peek(),Some(Token::Word(w)) if w=="map"){return Err("nested MAP catalog types not yet supported".into());}
             let key=self.logical_type_at(depth+1)?;
             self.expect(Token::Comma)?;
-            if matches!(self.peek(),Some(Token::Word(w)) if w=="map"){return Err("nested MAP catalog types not yet supported".into());}
             let value=self.logical_type_at(depth+1)?;
             self.expect(Token::R)?;
-            return LogicalType::map_type(key,value).ok_or("unsupported MAP child type".into());
+            let key=crate::nested::catalog_schema(key).map_err(|e|format!("MAP key schema: {e:?}"))?;
+            let value=crate::nested::catalog_schema(value).map_err(|e|format!("MAP value schema: {e:?}"))?;
+            let mut schema=crate::nested::NestedType::Map(Box::new(key),Box::new(value));
+            while self.take(Token::LB){
+                if self.take(Token::RB){schema=crate::nested::NestedType::List(Box::new(schema));}
+                else{
+                    let n=self.nonnegative()?;
+                    if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension limit".into());}
+                    self.expect(Token::RB)?;
+                    schema=crate::nested::NestedType::Array(Box::new(schema),n as u32);
+                }
+                schema.validate().map_err(|e|format!("MAP schema: {e:?}"))?;
+            }
+            return crate::nested::catalog_type(&schema).map_err(|e|format!("MAP schema: {e:?}"));
         }
         if self.take(Token::LB){
             let element=LogicalType::parse(&name).ok_or("unsupported LIST element type")?;
