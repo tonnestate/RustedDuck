@@ -985,8 +985,12 @@ impl Bound{
                             }else{1};
                             charge(work,bytes.len(),factor)?;
                         }
-                        let result=crate::list::decimal_apply(*f,args[0].ty,bytes,arg)
-                            .ok_or(if *f==crate::list::Function::Sum{QueryError::Overflow}else{QueryError::InvalidBindings})?;
+                        let result=if matches!(f,crate::list::Function::Sum|crate::list::Function::Avg){
+                            crate::list::decimal_aggregate(*f,args[0].ty,bytes).map_err(|e|match e{
+                                crate::numeric::NumericError::Overflow=>QueryError::Overflow,
+                                _=>QueryError::InvalidBindings,
+                            })?
+                        }else{crate::list::decimal_apply(*f,args[0].ty,bytes,arg).ok_or(QueryError::InvalidBindings)?};
                         let v=match result{
                             crate::list::Output::Scalar(v)=>vec![v],
                             crate::list::Output::Wide(v)=>{

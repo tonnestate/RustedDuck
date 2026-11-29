@@ -452,13 +452,16 @@ fn float_encode(element:LogicalType,values:&[Option<i64>])->Vec<u8>{
 fn float_decode(ty:LogicalType,bytes:&[u8])->Option<Vec<Option<i64>>>{
     let element=ty.float_element()?;let stride=float_stride(element);
     if bytes.len()%stride!=0||bytes.len()/stride>MAX_ELEMENTS{return None;}
-    bytes.chunks_exact(stride).map(|p|{
-        if p[0]==1{return p[1..].iter().all(|&b|b==0).then_some(None);}
-        if p[0]!=0{return None;}
-        let key=if stride==5{(u32::from_be_bytes(p[1..].try_into().ok()?)^(1u32<<31))as i32 as i64}
-            else{(u64::from_be_bytes(p[1..].try_into().ok()?)^(1u64<<63))as i64};
-        crate::numeric::canonical_key(element,key).then_some(Some(key))
-    }).collect()
+    bytes.chunks_exact(stride).map(|p|float_decode_element(element,p)).collect()
+}
+fn float_decode_element(element:LogicalType,p:&[u8])->Option<Option<i64>>{
+    let stride=float_stride(element);
+    if p.len()!=stride{return None;}
+    if p[0]==1{return p[1..].iter().all(|&b|b==0).then_some(None);}
+    if p[0]!=0{return None;}
+    let key=if stride==5{(u32::from_be_bytes(p[1..].try_into().ok()?)^(1u32<<31))as i32 as i64}
+        else{(u64::from_be_bytes(p[1..].try_into().ok()?)^(1u64<<63))as i64};
+    crate::numeric::canonical_key(element,key).then_some(Some(key))
 }
 pub(crate) fn float_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
     let element=ty.float_element().ok_or("invalid floating LIST type")?;
@@ -514,10 +517,13 @@ pub(crate) fn float_apply(f:Function,ty:LogicalType,bytes:&[u8],arg:Option<i64>)
             // Ordinary SUM is order-sensitive in DuckDB. Do not silently
             // substitute compensated FSUM or a reordered summation.
             let mut sum=0.0f64;let mut count=0u64;
-            for k in float_decode(ty,bytes)?.into_iter().flatten(){
-                let v=if element==LogicalType::Float{f64::from(crate::numeric::float_from_key(k))}
-                    else{crate::numeric::double_from_key(k)};
-                sum+=v;count+=1;
+            if n>MAX_ELEMENTS{return None;}
+            for p in bytes.chunks_exact(stride){
+                if let Some(k)=float_decode_element(element,p)?{
+                    let v=if element==LogicalType::Float{f64::from(crate::numeric::float_from_key(k))}
+                        else{crate::numeric::double_from_key(k)};
+                    sum+=v;count+=1;
+                }
             }
             Some(Output::Scalar(if count==0{None}else{
                 Some(crate::numeric::double_key(if f==Function::Avg{sum/count as f64}else{sum}))
@@ -586,13 +592,16 @@ fn decimal_encode(d:DecimalType,values:&[Option<Decimal>])->Vec<u8>{
 pub(crate) fn decimal_decode(ty:LogicalType,bytes:&[u8])->Option<Vec<Option<Decimal>>>{
     let d=ty.decimal_element()?;let stride=decimal_stride(d);
     if bytes.len()%stride!=0||bytes.len()/stride>MAX_ELEMENTS{return None;}
-    bytes.chunks_exact(stride).map(|p|{
-        if p[0]==1{return p[1..].iter().all(|&b|b==0).then_some(None);}
-        if p[0]!=0{return None;}
-        let n=if stride==9{((u64::from_be_bytes(p[1..].try_into().ok()?)^(1u64<<63))as i64)as i128}
-            else{(u128::from_be_bytes(p[1..].try_into().ok()?)^(1u128<<127))as i128};
-        Some(Some(Decimal::from_scaled(d,n).ok()?))
-    }).collect()
+    bytes.chunks_exact(stride).map(|p|decimal_decode_element(d,p)).collect()
+}
+fn decimal_decode_element(d:DecimalType,p:&[u8])->Option<Option<Decimal>>{
+    let stride=decimal_stride(d);
+    if p.len()!=stride{return None;}
+    if p[0]==1{return p[1..].iter().all(|&b|b==0).then_some(None);}
+    if p[0]!=0{return None;}
+    let n=if stride==9{((u64::from_be_bytes(p[1..].try_into().ok()?)^(1u64<<63))as i64)as i128}
+        else{(u128::from_be_bytes(p[1..].try_into().ok()?)^(1u128<<127))as i128};
+    Some(Some(Decimal::from_scaled(d,n).ok()?))
 }
 pub(crate) fn decimal_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
     let d=ty.decimal_element().ok_or("invalid DECIMAL LIST type")?;
@@ -630,6 +639,24 @@ pub(crate) fn decimal_convert(source:LogicalType,target:LogicalType,bytes:&[u8])
     }).collect::<Option<Vec<_>>>()?;
     Some(decimal_encode(d,&v))
 }
+// Preserve the distinction between malformed storage and arithmetic overflow.
+pub(crate) fn decimal_aggregate(f:Function,ty:LogicalType,bytes:&[u8])->Result<Output,crate::numeric::NumericError>{
+    use crate::numeric::{DecimalListAccumulator,NumericError};
+    let d=ty.decimal_element().ok_or(NumericError::InvalidType)?;
+    let stride=decimal_stride(d);
+    if bytes.len()%stride!=0||bytes.len()/stride>MAX_ELEMENTS{return Err(NumericError::InvalidLiteral);}
+    let mut accumulator=DecimalListAccumulator::new();
+    for p in bytes.chunks_exact(stride){
+        if let Some(v)=decimal_decode_element(d,p).ok_or(NumericError::InvalidLiteral)?{
+            accumulator.push(v.coefficient());
+        }
+    }
+    match f{
+        Function::Sum=>Ok(Output::Wide(accumulator.sum()?)),
+        Function::Avg=>Ok(Output::Scalar(accumulator.mean(d.scale()).map(crate::numeric::double_key))),
+        _=>Err(NumericError::InvalidType),
+    }
+}
 pub(crate) fn decimal_apply(f:Function,ty:LogicalType,bytes:&[u8],arg:Option<i64>)->Option<Output>{
     let d=ty.decimal_element()?;let stride=decimal_stride(d);
     if bytes.len()%stride!=0{return None;}
@@ -640,12 +667,7 @@ pub(crate) fn decimal_apply(f:Function,ty:LogicalType,bytes:&[u8],arg:Option<i64
             let Some(i)=arg.and_then(|i|index(i,n))else{return Some(Output::Wide(None));};
             Some(Output::Wide(decimal_decode(ty,&bytes[i*stride..(i+1)*stride])?[0].map(Decimal::coefficient)))
         }
-        Function::Sum|Function::Avg=>{
-            let mut accumulator=crate::numeric::DecimalListAccumulator::new();
-            for v in decimal_decode(ty,bytes)?.into_iter().flatten(){accumulator.push(v.coefficient());}
-            if f==Function::Sum{Some(Output::Wide(accumulator.sum().ok()?))}
-            else{Some(Output::Scalar(accumulator.mean(d.scale()).map(crate::numeric::double_key)))}
-        }
+        Function::Sum|Function::Avg=>decimal_aggregate(f,ty,bytes).ok(),
         Function::Min|Function::Max=>{
             let keys=decimal_decode(ty,bytes)?.into_iter().flatten().map(Decimal::coefficient);
             Some(Output::Wide(if f==Function::Min{keys.min()}else{keys.max()}))
@@ -707,5 +729,27 @@ mod numeric_list_aggregate_tests{
         assert!(matches!(decimal_apply(Function::Avg,ty,&b,None),Some(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k)==1.515));
         let b=decimal_encode_for(ty,"[NULL]").unwrap();
         assert!(matches!(decimal_apply(Function::Sum,ty,&b,None),Some(Output::Wide(None))));
+    }
+}
+
+#[cfg(test)]
+mod streamed_numeric_aggregate_tests{
+    use super::*;
+    #[test]
+    fn exact_cancellation_and_error_classification(){
+        use crate::numeric::NumericError;
+        let ty=LogicalType::DecimalList(DecimalType::new(38,0).unwrap());
+        let m=10i128.pow(38)-1;
+        let b=decimal_encode_for(ty,&format!("[{m},{m},NULL,-{m}]")).unwrap();
+        assert!(matches!(decimal_aggregate(Function::Sum,ty,&b),Ok(Output::Wide(Some(v))) if v==m));
+        let b=decimal_encode_for(ty,&format!("[{m},{m}]")).unwrap();
+        assert!(matches!(decimal_aggregate(Function::Sum,ty,&b),Err(NumericError::Overflow)));
+        assert!(matches!(decimal_aggregate(Function::Avg,ty,&b),Ok(Output::Scalar(Some(k))) if k==crate::numeric::double_key(m as f64)));
+        assert!(matches!(decimal_aggregate(Function::Sum,ty,&[0;16]),Err(NumericError::InvalidLiteral)));
+        let b=decimal_encode_for(ty,"[NULL,NULL]").unwrap();
+        assert!(matches!(decimal_aggregate(Function::Sum,ty,&b),Ok(Output::Wide(None))));
+        let ty=LogicalType::DoubleList;
+        let b=float_encode_for(ty,"[1e16,1,-1e16]").unwrap();
+        assert!(matches!(float_apply(Function::Sum,ty,&b,None),Some(Output::Scalar(Some(k))) if k==crate::numeric::double_key(0.0)));
     }
 }
