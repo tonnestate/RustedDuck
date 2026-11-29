@@ -85,6 +85,8 @@ enum Kind{
     SequenceCount(Box<Bound>,bool),
     SequenceStatistic(crate::list::Function,Box<Bound>),
     SequenceFrequency(Box<Bound>,bool),
+    SequenceEndpoint(Box<Bound>,bool),
+    SequenceStringAgg(Box<Bound>,Option<String>),
     SequenceBitFold(crate::list::Function,Box<Bound>),
     SequenceQuantile(Box<Bound>,crate::list::QuantileProbability,bool),
     SequenceQuantiles(Box<Bound>,Vec<crate::list::QuantileProbability>,bool),
@@ -178,6 +180,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             use crate::list::{Function,list_domain};
             if *f==Function::Aggregate{
                 if let [input,Scalar::TextLiteral(name),prob]=args.as_slice(){
+                    if matches!(name.to_ascii_lowercase().as_str(),"string_agg"|"group_concat"){
+                        return bind(&Scalar::ListCall(Function::StringAgg,vec![input.clone(),prob.clone()]),types,resolve);
+                    }
                     let continuous=match name.to_ascii_lowercase().as_str(){
                         "quantile_cont"=>true,
                         "quantile_disc"|"quantile"=>false,
@@ -204,6 +209,8 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     "min"=>Function::Min,"max"=>Function::Max,
                     "product"=>Function::Product,"median"=>Function::Median,
                     "mode"=>Function::Mode,"entropy"=>Function::Entropy,
+                    "first"|"arbitrary"=>Function::First,"last"=>Function::Last,
+                    "sem"=>Function::Sem,"string_agg"|"group_concat"=>Function::StringAgg,
                     "bool_and"=>Function::BoolAnd,"bool_or"=>Function::BoolOr,
                     "bit_and"=>Function::BitAnd,"bit_or"=>Function::BitOr,"bit_xor"=>Function::BitXor,
                     "skewness"=>Function::Skewness,"kurtosis"=>Function::Kurtosis,
@@ -213,6 +220,22 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     _=>return Err(error("LIST_AGGREGATE function not yet supported")),
                 };
                 return bind(&Scalar::ListCall(op,vec![input.clone()]),types,resolve);
+            }
+            if matches!(f,Function::First|Function::Last|Function::StringAgg){
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:if *f==Function::StringAgg{LogicalType::TextList}else{LogicalType::BigIntList},kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                let child=crate::list::sequence_element(input.ty).ok_or_else(||error("LIST aggregate requires a supported sequence"))?;
+                if *f==Function::StringAgg{
+                    let separator=match args.get(1){
+                        None=>Some(",".to_owned()),
+                        Some(Scalar::TextLiteral(v))=>Some(v.clone()),
+                        Some(Scalar::Literal(None))=>None,
+                        _=>return Err(error("LIST_STRING_AGG separator must be a constant string or NULL")),
+                    };
+                    return Ok(Bound{ty:LogicalType::Varchar,kind:Kind::SequenceStringAgg(Box::new(input),separator)});
+                }
+                return Ok(Bound{ty:child,kind:Kind::SequenceEndpoint(Box::new(input),*f==Function::Last)});
             }
             if matches!(f,Function::BoolAnd|Function::BoolOr|Function::BitAnd|Function::BitOr|Function::BitXor){
                 let default=if matches!(f,Function::BoolAnd|Function::BoolOr){LogicalType::BoolList}else{LogicalType::BigIntList};
@@ -1708,6 +1731,62 @@ impl Bound{
                     let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
                     charge(work,bytes.len(),if input.ty.is_bool_sequence(){4}else{1})?;
                     let v=crate::list::sequence_bit_fold(*f,input.ty,bytes).map_err(|_|QueryError::InvalidBindings)?;
+                    cache.insert(id,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::SequenceEndpoint(input,last)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let result=if let Some(v)=cache.get(&id){v.clone()}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                        charge(work,bytes.len(),if input.ty.is_bool_sequence(){4}else{1})?;
+                        let single=crate::list::sequence_endpoint(input.ty,bytes,*last).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=if let Some(single)=single{
+                            let domain=crate::list::list_domain(input.ty).ok_or(QueryError::InvalidBindings)?;
+                            let lanes=crate::list::lambda_input(domain,&single,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                            if lanes.len()!=width||lanes.iter().any(|c|c.len()!=1){return Err(QueryError::InvalidBindings);}
+                            lanes.iter().map(|c|c.get(0)).collect()
+                        }else{vec![None;width]};
+                        cache.insert(id,v.clone());v
+                    };
+                    for (lane,v) in values.iter_mut().zip(result){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::SequenceStringAgg(input,separator)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let (Some(id),Some(separator))=(ids[0].get(i),separator.as_deref())else{values.push(None);continue;};
+                    if let Some(v)=cache.get(&id){values.push(*v);continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?.clone();
+                    charge(work,bytes.len(),if input.ty.is_bool_sequence(){4}else{1})?;
+                    let result=if input.ty.is_text_sequence(){
+                        crate::list::sequence_string_agg(input.ty,&bytes,separator).map_err(|_|QueryError::InvalidBindings)?
+                    }else{
+                        // Use the same scalar-to-VARCHAR conversion as CAST.
+                        // DECIMAL is formatted from its exact coefficients.
+                        let child=crate::list::sequence_element(input.ty).ok_or(QueryError::InvalidBindings)?;
+                        let lanes=crate::list::lambda_input(input.ty,&bytes,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                        let count=lanes.first().ok_or(QueryError::InvalidBindings)?.len();
+                        if input.ty.array_length().is_some_and(|n|n as usize!=count){return Err(QueryError::InvalidBindings);}
+                        let mut out=String::new();let mut seen=false;
+                        for j in 0..count{
+                            if let Some(text)=numeric_text_at(child,&lanes,j)?{
+                                crate::list::append_aggregate_text(&mut out,&mut seen,separator,&text).map_err(|_|QueryError::JoinOutputLimit)?;
+                            }
+                        }
+                        seen.then_some(out)
+                    };
+                    let v=if let Some(text)=result{
+                        charge(work,text.len(),1)?;
+                        Some(dictionary.intern(&text).map_err(|_|QueryError::JoinOutputLimit)?)
+                    }else{None};
                     cache.insert(id,v);values.push(v);
                 }
                 vec![crate::representation::choose(values)]
@@ -3456,5 +3535,27 @@ mod multi_quantile_sql_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::DoubleList,LogicalType::TextList][..]));
         assert!(db.execute("SELECT list_aggregate(l,'quantile_disc',[-0.5,0.5]) FROM t").is_err());
         assert!(db.execute("SELECT list_aggregate(l,'quantile_disc',[NULL]) FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod endpoint_sem_string_sql_tests{
+    use super::*;
+    #[test]
+    fn positional_sem_and_string_aggregate_projection(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],s VARCHAR[],d DECIMAL(38,2)[2])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[NULL,1,2],['',NULL,'ü'],[1.01,2.02]),(2,[1,NULL],[],NULL),(3,[],[NULL],NULL),(4,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_first(l),list_last(l),list_string_agg(s),list_aggregate(s,'string_agg','|'),list_string_agg(l),list_aggregate(d,'last'),list_string_agg(d) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let d=DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![Value::Null,Value::Integer(2),Value::Text(",ü".into()),Value::Text("|ü".into()),Value::Text("1,2".into()),Value::Decimal(Decimal::from_scaled(d,202).unwrap()),Value::Text("1.01,2.02".into())]);
+        assert_eq!(rows[1],vec![Value::Integer(1),Value::Null,Value::Null,Value::Null,Value::Text("1".into()),Value::Null,Value::Null]);
+        assert_eq!(rows[2],vec![Value::Null;7]);assert_eq!(rows[3],vec![Value::Null;7]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_sem(l),list_aggregate(l,'sem'),list_string_agg(l,NULL),list_aggregate(s,'group_concat','') FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert!((rows[0][0].as_float().unwrap()-0.5/2.0f64.sqrt()).abs()<1e-14);
+        assert_eq!(rows[0][0],rows[0][1]);assert_eq!(rows[0][2],Value::Null);assert_eq!(rows[0][3],Value::Text("ü".into()));
+        assert_eq!(rows[1][0],Value::float(0.0));assert_eq!(rows[2][0],Value::Null);assert_eq!(rows[3][0],Value::Null);
+        db.execute("CREATE TABLE out AS SELECT list_last(d) AS d,list_sem(l) AS e,list_string_agg(s) AS s FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Decimal(d),LogicalType::Double,LogicalType::Varchar][..]));
     }
 }

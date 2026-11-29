@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,First,Last,Sem,StringAgg,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -105,6 +105,8 @@ impl Function{
         "list_unique"|"array_unique"=>Self::Unique,
         "list_product"=>Self::Product,"list_median"=>Self::Median,
         "list_mode"=>Self::Mode,"list_entropy"=>Self::Entropy,
+        "list_first"=>Self::First,"list_last"=>Self::Last,
+        "list_sem"=>Self::Sem,"list_string_agg"=>Self::StringAgg,
         "list_bool_and"=>Self::BoolAnd,"list_bool_or"=>Self::BoolOr,
         "list_bit_and"=>Self::BitAnd,"list_bit_or"=>Self::BitOr,"list_bit_xor"=>Self::BitXor,
         "list_skewness"=>Self::Skewness,"list_kurtosis"=>Self::Kurtosis,
@@ -132,6 +134,7 @@ impl Function{
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
         Self::Product=>"list_product",Self::Median=>"list_median",
         Self::Mode=>"list_mode",Self::Entropy=>"list_entropy",
+        Self::First=>"list_first",Self::Last=>"list_last",Self::Sem=>"list_sem",Self::StringAgg=>"list_string_agg",
         Self::BoolAnd=>"list_bool_and",Self::BoolOr=>"list_bool_or",
         Self::BitAnd=>"list_bit_and",Self::BitOr=>"list_bit_or",Self::BitXor=>"list_bit_xor",
         Self::Skewness=>"list_skewness",Self::Kurtosis=>"list_kurtosis",
@@ -141,7 +144,7 @@ impl Function{
         Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::First|Self::Last|Self::Sem|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::StringAgg=>n==1||n==2,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1818,7 +1821,7 @@ mod sequence_stride_count_tests{
 
 impl Function{
     pub(crate) fn is_statistic(self)->bool{
-        matches!(self,Self::Product|Self::Median|Self::Mad|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp)
+        matches!(self,Self::Product|Self::Median|Self::Mad|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp|Self::Sem)
     }
 }
 // Exact signed midpoint, including coefficients whose sum would overflow.
@@ -1900,6 +1903,7 @@ pub(crate) fn sequence_statistic(f:Function,t:LogicalType,bytes:&[u8])->Result<O
     if sample&&count<2{return Ok(Output::Scalar(None));}
     let value=match f{
         Function::Product=>product,
+        Function::Sem=>(m2/count as f64).sqrt()/(count as f64).sqrt(),
         Function::VarPop|Function::VarSamp|Function::StddevPop|Function::StddevSamp=>{
             let variance=if count==1{0.0}else{m2/(count-usize::from(sample))as f64};
             if matches!(f,Function::StddevPop|Function::StddevSamp){variance.sqrt()}else{variance}
@@ -2491,5 +2495,108 @@ mod sequence_multi_quantile_tests{
         let t=LogicalType::BoolList;
         let b=bool_encode(&[Some(true),None,Some(false)]);
         assert_eq!(sequence_quantiles(t,&b,&[q(1.0),q(0.0)],false),Ok(Some(bool_encode(&[Some(true),Some(false)]))));
+    }
+}
+
+
+// Positional aggregates retain NULL, unlike min/max/mode. Validate the
+// input dimension, then preserve the selected native cell unchanged.
+pub(crate) fn sequence_endpoint(t:LogicalType,b:&[u8],last:bool)->Result<Option<Vec<u8>>,String>{
+    let keys=sequence_keys(t,b)?;
+    if t.array_length().is_some_and(|n|n as usize!=keys.len()){
+        return Err("invalid sequence dimension".into());
+    }
+    let key=if last{keys.last()}else{keys.first()};
+    match key.copied().flatten(){
+        None=>Ok(None),
+        Some(key)=>gather_keys(t,[Some(key)]).map(Some),
+    }
+}
+
+// Bounded join with the empty-string/NULL distinction kept explicitly.
+// Accept borrowed text or freshly formatted scalar values.
+pub(crate) fn append_aggregate_text(out:&mut String,seen:&mut bool,separator:&str,value:&str)->Result<(),String>{
+    let extra=value.len().checked_add(if *seen{separator.len()}else{0}).ok_or("string aggregate size overflow")?;
+    if extra>crate::text::MAX_BYTES.saturating_sub(out.len()){
+        return Err("string aggregate byte limit".into());
+    }
+    if *seen{out.push_str(separator);}
+    out.push_str(value);
+    *seen=true;
+    Ok(())
+}
+pub(crate) fn sequence_string_agg(t:LogicalType,b:&[u8],separator:&str)->Result<Option<String>,String>{
+    if !t.is_text_sequence(){return Err("VARCHAR sequence required".into());}
+    let keys=sequence_keys(t,b)?;
+    if t.array_length().is_some_and(|n|n as usize!=keys.len()){
+        return Err("invalid sequence dimension".into());
+    }
+    let mut out=String::new();let mut seen=false;
+    for key in keys.into_iter().flatten(){
+        // A canonical text cell is marker, escaped UTF-8, terminator.
+        let body=&key[1..key.len()-2];
+        if !body.contains(&0){
+            let text=std::str::from_utf8(body).map_err(|_|"invalid UTF-8")?;
+            append_aggregate_text(&mut out,&mut seen,separator,text)?;
+        }else{
+            let mut decoded=Vec::with_capacity(body.len());let mut i=0;
+            while i<body.len(){
+                let c=body[i];decoded.push(c);i+=if c==0{2}else{1};
+            }
+            let text=std::str::from_utf8(&decoded).map_err(|_|"invalid UTF-8")?;
+            append_aggregate_text(&mut out,&mut seen,separator,text)?;
+        }
+    }
+    Ok(seen.then_some(out))
+}
+
+#[cfg(test)]
+mod endpoint_and_string_aggregate_tests{
+    use super::*;
+    #[test]
+    fn exact_endpoints_and_null_positions(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,b,first,last) in [
+            (LogicalType::BigIntList,encode(&[Some(i64::MIN),None,Some(i64::MAX)]),encode(&[Some(i64::MIN)]),encode(&[Some(i64::MAX)])),
+            (LogicalType::BoolList,bool_encode(&[Some(false),None,Some(true)]),bool_encode(&[Some(false)]),bool_encode(&[Some(true)])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['',NULL,'ü']").unwrap(),text_encode_for(LogicalType::TextList,"['']").unwrap(),text_encode_for(LogicalType::TextList,"['ü']").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[1,NULL,2]").unwrap(),float_encode_for(LogicalType::FloatList,"[1]").unwrap(),float_encode_for(LogicalType::FloatList,"[2]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[1,NULL,2]").unwrap(),float_encode_for(LogicalType::DoubleList,"[1]").unwrap(),float_encode_for(LogicalType::DoubleList,"[2]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[0.01,NULL,999999999999999999999999999999999999.99]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[0.01]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99]").unwrap()),
+        ]{
+            assert_eq!(sequence_endpoint(t,&b,false),Ok(Some(first.clone())));
+            assert_eq!(sequence_endpoint(t,&b,true),Ok(Some(last.clone())));
+            let first_key=sequence_keys(t,&first).unwrap()[0];
+            let last_key=sequence_keys(t,&last).unwrap()[0];
+            let b=gather_keys(t,[None,first_key,last_key,None]).unwrap();
+            assert_eq!(sequence_endpoint(t,&b,false),Ok(None));
+            assert_eq!(sequence_endpoint(t,&b,true),Ok(None));
+            let empty=gather_keys(t,std::iter::empty::<Option<&[u8]>>()).unwrap();
+            assert_eq!(sequence_endpoint(t,&empty,false),Ok(None));
+        }
+    }
+    #[test]
+    fn string_aggregate_preserves_empty_and_embedded_nul(){
+        let t=LogicalType::TextList;
+        let b=text_encode(&[Some("".into()),None,Some("a\0b".into()),Some("ü".into())]).unwrap();
+        assert_eq!(sequence_string_agg(t,&b,"|"),Ok(Some("|a\0b|ü".into())));
+        assert_eq!(sequence_string_agg(t,&b,""),Ok(Some("a\0bü".into())));
+        assert_eq!(sequence_string_agg(t,&[1,1],","),Ok(None));
+        assert_eq!(sequence_string_agg(t,&[],","),Ok(None));
+        assert_eq!(sequence_string_agg(t,&text_encode_for(t,"['']").unwrap(),","),Ok(Some(String::new())));
+        let mut out="x".repeat(crate::text::MAX_BYTES);
+        let mut seen=true;
+        assert!(append_aggregate_text(&mut out,&mut seen,",","").is_err());
+    }
+    #[test]
+    fn standard_error_matches_population_reference(){
+        let t=LogicalType::BigIntList;
+        let run=|v:&[Option<i64>]|match sequence_statistic(Function::Sem,t,&encode(v)).unwrap(){
+            Output::Scalar(v)=>v.map(crate::numeric::double_from_key),_=>panic!("scalar SEM")
+        };
+        assert_eq!(run(&[]),None);
+        assert_eq!(run(&[None]),None);
+        assert_eq!(run(&[Some(1)]),Some(0.0));
+        assert!((run(&[Some(1),None,Some(2),Some(2),Some(2),Some(2)]).unwrap()-0.17888543819998318).abs()<1e-14);
     }
 }
