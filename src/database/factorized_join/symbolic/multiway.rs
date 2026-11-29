@@ -743,6 +743,7 @@ struct WeightPool{
     probes:usize,
     hits:usize,
     disabled:bool,
+    changed:bool,
 }
 impl WeightPool{
     fn intern(&mut self,value:Weight,work:&mut usize)->Weight{
@@ -754,7 +755,7 @@ impl WeightPool{
         if cost>*work/8{return value;}
         *work-=cost;
         self.probes+=1;
-        if let Some(old)=self.values.get(a.as_ref()){
+        if let Some(old)=self.values.get::<[ChannelValue]>(a.as_ref()){
             self.hits+=1;return Weight(Some(old.clone()));
         }
         if self.probes>=128&&self.hits.saturating_mul(16)<self.probes{
@@ -771,9 +772,9 @@ impl WeightPool{
 // an exact key, not a hash of the numerical payload. Only nonempty
 // vectors with actual shared ownership are candidates.
 #[derive(Default)]
-struct ProductCache{values:BTreeMap<(usize,usize),Weight>,cells:usize}
-impl ProductCache{
-    fn multiply(&mut self,a:&Weight,b:&Weight,work:&mut usize)->Result<Weight,QueryError>{
+struct ProductCache<'a>{values:BTreeMap<(usize,usize),(&'a Weight,&'a Weight,Weight)>,cells:usize}
+impl<'a> ProductCache<'a>{
+    fn multiply(&mut self,a:&'a Weight,b:&'a Weight,work:&mut usize)->Result<Weight,QueryError>{
         if a.len()!=b.len(){return Err(QueryError::InvalidBindings);}
         let width=a.len();
         let candidate=if width>=MIN_WEIGHT_WIDTH{
@@ -785,14 +786,14 @@ impl ProductCache{
         });
         if let Some(k)=key{
             *work-=lookup_units(self.values.len());
-            if let Some(v)=self.values.get(&k){return Ok(v.clone());}
+            if let Some((_,_,v))=self.values.get(&k){return Ok(v.clone());}
         }
         graph_charge(work,width)?;
         let value=Weight::from(a.as_slice().iter().zip(b.as_slice())
             .map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?);
         if let Some(k)=key{
             if self.values.len()<MAX_WEIGHT_POOL_ENTRIES&&self.cells.saturating_add(width)<=MAX_WEIGHT_POOL_CELLS{
-                self.cells+=width;self.values.insert(k,value.clone());
+                self.cells+=width;self.values.insert(k,(a,b,value.clone()));
             }
         }
         Ok(value)
@@ -803,7 +804,7 @@ fn accumulate_channels(rows:&mut WeightRows,key:Vec<Key>,value:Weight,pool:&mut 
     use std::collections::btree_map::Entry;
     match rows.entry(key){
         Entry::Vacant(e)=>{e.insert(pool.intern(value,work));}
-        Entry::Occupied(mut e)=>{e.get_mut().add(&value)?;}
+        Entry::Occupied(mut e)=>{e.get_mut().add(&value)?;pool.changed=true;}
     }
     Ok(())
 }
@@ -811,6 +812,11 @@ fn accumulate_channels(rows:&mut WeightRows,key:Vec<Key>,value:Weight,pool:&mut 
 // once after a projection/join, rather than retaining every obsolete
 // intermediate accumulator in the dictionary.
 fn finish_weights(rows:&mut WeightRows,pool:&mut WeightPool,work:&mut usize){
+    if !pool.changed{return;}
+    // Old accumulator versions are no longer relevant. Start a fresh
+    // bounded dictionary so convergent outputs can still be shared
+    // even if the insertion-phase heuristic had disabled interning.
+    *pool=WeightPool::default();
     for value in rows.values_mut(){
         if pool.disabled{break;}
         *value=pool.intern(value.clone(),work);
@@ -2419,8 +2425,8 @@ mod joint_interface_compression_tests{
             Ok(vec![Natural(p.n),Signed(if axis==0{0}else{p.n as i128})])
         }).unwrap();
         assert_eq!(result,vec![
-            (vec![0,0,0],Weight::from(vec![Natural(24),Signed(0)])),
-            (vec![1,0,0],Weight::from(vec![Natural(1),Signed(0)])),
+            (vec![0,0,0],vec![Natural(24),Signed(0)]),
+            (vec![1,0,0],vec![Natural(1),Signed(0)]),
         ]);
     }
     #[test]
@@ -2451,5 +2457,83 @@ mod joint_interface_compression_tests{
         assert_eq!(result.scope,vec![0]);assert_eq!(result.rows.len(),2);
         assert_eq!(result.rows[&vec![0]].as_slice(),vec![Signed(0)]);
         assert_eq!(result.rows[&vec![1]].as_slice(),vec![Signed(35)]);
+    }
+}
+
+
+#[cfg(test)]
+mod shared_weight_compression_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn vector(n:i128)->Weight{
+        Weight::from(vec![Natural(1),Signed(n),Signed(-n),Signed(0),Signed(2),Signed(3),Signed(4),Signed(5)])
+    }
+    fn same(a:&Weight,b:&Weight)->bool{
+        match (&a.0,&b.0){
+            (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),
+            (None,None)=>true,_=>false,
+        }
+    }
+    #[test]
+    fn exact_interning_is_typed_and_copy_on_write(){
+        let mut pool=WeightPool::default();let mut work=MAX_GRAPH_WORK;
+        let a=pool.intern(vector(7),&mut work);
+        let b=pool.intern(vector(7),&mut work);
+        assert!(same(&a,&b));
+        let mut c=b.clone();c.add(&vector(1)).unwrap();
+        assert_eq!(a.as_slice(),vector(7).as_slice());
+        assert_eq!(c.as_slice()[1],Signed(8));assert!(!same(&a,&c));
+        let natural=pool.intern(Weight::from(vec![Natural(0);8]),&mut work);
+        let signed=pool.intern(Weight::from(vec![Signed(0);8]),&mut work);
+        assert!(!same(&natural,&signed));assert_ne!(natural,signed);
+        assert!(Weight::from(Vec::new()).0.is_none());
+    }
+    #[test]
+    fn repeated_immutable_products_are_reused_without_mutating_inputs(){
+        let mut pool=WeightPool::default();let mut work=MAX_GRAPH_WORK;
+        let a=pool.intern(vector(3),&mut work);let b=pool.intern(vector(5),&mut work);
+        let aa=a.clone();let bb=b.clone();
+        let mut cache=ProductCache::default();
+        let first=cache.multiply(&a,&b,&mut work).unwrap();
+        let before=work;let second=cache.multiply(&aa,&bb,&mut work).unwrap();
+        assert!(same(&first,&second));assert!(before-work<a.len());
+        assert_eq!(cache.values.len(),1);
+        let mut changed=second.clone();changed.add(&first).unwrap();
+        assert_eq!(first.as_slice()[1],Signed(15));assert_eq!(changed.as_slice()[1],Signed(30));
+        assert_eq!(a.as_slice()[1],Signed(3));assert_eq!(b.as_slice()[1],Signed(5));
+        let big=Weight::from(vec![Natural(u128::MAX);8]);
+        let two=Weight::from(vec![Natural(2);8]);
+        assert!(matches!(cache.multiply(&big,&two,&mut work),Err(QueryError::Overflow)));
+        assert_eq!(cache.values.len(),1);
+    }
+    #[test]
+    fn sparse_join_retains_shared_vectors_and_zero_support(){
+        let mut work=MAX_GRAPH_WORK;
+        let mut pool=WeightPool::default();
+        let a=pool.intern(vector(0),&mut work);
+        let b=pool.intern(vector(2),&mut work);
+        let left=Support{scope:vec![0,1],rows:(0..32).map(|i|(vec![i,0],a.clone())).collect()};
+        let right=Support{scope:vec![1,2],rows:(0..32).map(|i|(vec![0,i],b.clone())).collect()};
+        let result=left.join(right,&[1],&mut work).unwrap();
+        assert_eq!(result.rows.len(),1024);
+        let first=result.rows.values().next().unwrap();
+        assert!(result.rows.values().all(|v|same(v,first)));
+        assert_eq!(first.as_slice()[1],Signed(0));assert_eq!(first.as_slice()[0],Natural(1));
+        let result=result.project(&[0],&mut work).unwrap();
+        assert_eq!(result.rows.len(),32);
+        let first=result.rows.values().next().unwrap();
+        assert!(result.rows.values().all(|v|same(v,first)));
+        assert_eq!(first.as_slice()[0],Natural(32));assert_eq!(first.as_slice()[1],Signed(0));
+    }
+    #[test]
+    fn high_cardinality_and_small_budget_decline_optional_interning(){
+        let mut pool=WeightPool::default();let mut work=MAX_GRAPH_WORK;
+        for i in 0..128{let _=pool.intern(vector(i),&mut work);}
+        assert!(pool.disabled);assert!(pool.values.is_empty());assert_eq!(pool.cells,0);
+        let mut pool=WeightPool::default();let mut work=1;
+        let v=pool.intern(vector(1),&mut work);
+        assert_eq!(v.as_slice(),vector(1).as_slice());assert_eq!(work,1);
+        assert!(pool.values.is_empty());
     }
 }
