@@ -173,11 +173,22 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             }
             if let Some(first)=first.filter(|b|b.ty.is_text_sequence()){
                 use crate::list::Function;
-                let ty=match f{Function::Length=>LogicalType::BigInt,Function::Extract=>LogicalType::Varchar,
-                    _=>return Err(error("VARCHAR LIST function overload not yet supported"))};
+                let ty=match f{
+                    Function::Length=>LogicalType::BigInt,
+                    Function::Extract|Function::Min|Function::Max=>LogicalType::Varchar,
+                    Function::Contains=>LogicalType::Boolean,
+                    Function::Sort|Function::Distinct|Function::Reverse=>LogicalType::TextList,
+                    _=>return Err(error("VARCHAR LIST function overload not yet supported"))
+                };
                 let mut bound=vec![first];
                 if *f==Function::Extract{
                     let b=bind(&Scalar::Cast(Box::new(args[1].clone()),LogicalType::BigInt,false),types,resolve)?;
+                    bound.push(b);
+                }else if *f==Function::Contains{
+                    let b=if matches!(&args[1],Scalar::Literal(None)){
+                        Bound{ty:LogicalType::Varchar,kind:Kind::Constant(vec![None])}
+                    }else{bind(&args[1],types,resolve)?};
+                    if b.ty!=LogicalType::Varchar{return Err(error("VARCHAR LIST membership requires VARCHAR"));}
                     bound.push(b);
                 }
                 return Ok(Bound{ty,kind:Kind::TextSequenceCall(*f,bound)});
@@ -1083,11 +1094,19 @@ impl Bound{
                     let key=(id,index);
                     if let Some(v)=cache.get(&key){values.push(*v);continue;}
                     let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
-                    charge(work,bytes.len(),1)?;
-                    let elements=crate::list::text_decode(bytes).ok_or(QueryError::InvalidBindings)?;
-                    let v=if *f==crate::list::Function::Length{Some(elements.len() as i64)}else{
-                        index.and_then(|i|crate::list::index(i,elements.len())).and_then(|i|elements[i].as_deref())
-                            .map(|s|dictionary.intern(s).map_err(|_|QueryError::JoinOutputLimit)).transpose()?
+                    use crate::list::{Function,TextOutput};
+                    let factor=if matches!(f,Function::Sort|Function::Distinct){
+                        (usize::BITS-bytes.len().max(1).leading_zeros())as usize
+                    }else{1};
+                    charge(work,bytes.len(),factor)?;
+                    let needle=if *f==Function::Contains{
+                        index.map(|id|dictionary.get(id).map(|s|s.as_ref()).ok_or(QueryError::InvalidBindings)).transpose()?
+                    }else{None};
+                    let output=crate::list::text_apply(*f,bytes,index,needle).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=match output{
+                        TextOutput::Scalar(v)=>v,
+                        TextOutput::Text(v)=>v.as_deref().map(|s|dictionary.intern(s).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,
+                        TextOutput::List(bytes)=>Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?),
                     };
                     cache.insert(key,v);values.push(v);
                 }
@@ -2011,5 +2030,23 @@ mod numeric_list_aggregate_sql_tests{
         assert_eq!(rows[1],vec![Value::Null;4]);assert_eq!(rows[2],vec![Value::Null;4]);
         db.execute("CREATE TABLE out AS SELECT list_sum(f) AS f,list_sum(c) AS c,list_avg(c) AS a FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Double,LogicalType::Decimal(ty),LogicalType::Double][..]));
+    }
+}
+
+#[cfg(test)]
+mod text_list_extended_sql_tests{
+    use super::*;
+    #[test]
+    fn varchar_list_functions_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l VARCHAR[],a VARCHAR[2])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,['z',NULL,'a','z'],['z','a']),(2,[],[NULL,NULL]),(3,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_contains(l,'a'),list_min(l),list_max(a),list_sort(l),list_distinct(l),list_reverse(a) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let list=|v:Vec<Option<&str>>|Value::TextList(v.into_iter().map(|x|x.map(std::sync::Arc::<str>::from)).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![Value::Boolean(true),Value::Text("a".into()),Value::Text("z".into()),list(vec![Some("a"),Some("z"),Some("z"),None]),list(vec![Some("a"),Some("z")]),list(vec![Some("a"),Some("z")])]);
+        assert_eq!(rows[1],vec![Value::Boolean(false),Value::Null,Value::Null,list(vec![]),list(vec![]),list(vec![None,None])]);
+        assert_eq!(rows[2],vec![Value::Null;6]);
+        db.execute("CREATE TABLE sorted AS SELECT list_sort(a) AS l FROM t").unwrap();
+        assert_eq!(db.column_types("sorted"),Some(&[LogicalType::TextList][..]));
     }
 }

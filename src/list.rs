@@ -315,6 +315,37 @@ pub(crate) fn text_decode(bytes:&[u8])->Option<Vec<Option<Arc<str>>>>{
     }
     Some(out)
 }
+pub(crate) enum TextOutput{
+    Scalar(Option<i64>),
+    Text(Option<Arc<str>>),
+    List(Vec<u8>),
+}
+// These operations preserve the declared UTF-8 byte collation and
+// distinguish NULL elements from zero-length strings.
+pub(crate) fn text_apply(f:Function,bytes:&[u8],arg:Option<i64>,needle:Option<&str>)->Result<TextOutput,String>{
+    let mut elements=text_decode(bytes).ok_or("invalid VARCHAR LIST bytes")?;
+    let cmp=|a:&Option<Arc<str>>,b:&Option<Arc<str>>|match(a,b){
+        (Some(a),Some(b))=>a.cmp(b),
+        (Some(_),None)=>std::cmp::Ordering::Less,
+        (None,Some(_))=>std::cmp::Ordering::Greater,
+        (None,None)=>std::cmp::Ordering::Equal,
+    };
+    Ok(match f{
+        Function::Length=>TextOutput::Scalar(Some(elements.len() as i64)),
+        Function::Extract=>TextOutput::Text(arg.and_then(|i|index(i,elements.len())).and_then(|i|elements[i].clone())),
+        Function::Contains=>TextOutput::Scalar(needle.map(|s|i64::from(elements.iter().flatten().any(|v|v.as_ref()==s)))),
+        Function::Min=>TextOutput::Text(elements.into_iter().flatten().min()),
+        Function::Max=>TextOutput::Text(elements.into_iter().flatten().max()),
+        Function::Sort=>{elements.sort_unstable_by(cmp);TextOutput::List(text_encode(&elements)?)}
+        Function::Distinct=>{
+            elements.retain(Option::is_some);
+            elements.sort_unstable_by(cmp);elements.dedup();
+            TextOutput::List(text_encode(&elements)?)
+        }
+        Function::Reverse=>{elements.reverse();TextOutput::List(text_encode(&elements)?)}
+        _=>return Err("unsupported VARCHAR LIST function".into()),
+    })
+}
 pub(crate) fn text_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
     let values=text_parse(s)?;
     if ty.array_length().is_some_and(|n|n as usize!=values.len()){return Err("ARRAY dimension mismatch".into());}
@@ -751,5 +782,30 @@ mod streamed_numeric_aggregate_tests{
         let ty=LogicalType::DoubleList;
         let b=float_encode_for(ty,"[1e16,1,-1e16]").unwrap();
         assert!(matches!(float_apply(Function::Sum,ty,&b,None),Some(Output::Scalar(Some(k))) if k==crate::numeric::double_key(0.0)));
+    }
+}
+
+#[cfg(test)]
+mod text_list_function_tests{
+    use super::*;
+    #[test]
+    fn text_sort_distinct_and_membership(){
+        let ty=LogicalType::TextList;
+        let b=text_encode_for(ty,"['ü', NULL, '', 'a', 'ü']").unwrap();
+        let same=|f,expected:&str|assert!(matches!(text_apply(f,&b,None,None),
+            Ok(TextOutput::List(v)) if v==text_encode_for(ty,expected).unwrap()));
+        same(Function::Sort,"['','a','ü','ü',NULL]");
+        same(Function::Distinct,"['','a','ü']");
+        same(Function::Reverse,"['ü','a','',NULL,'ü']");
+        assert!(matches!(text_apply(Function::Min,&b,None,None),Ok(TextOutput::Text(Some(v))) if v.is_empty()));
+        assert!(matches!(text_apply(Function::Max,&b,None,None),Ok(TextOutput::Text(Some(v))) if v.as_ref()=="ü"));
+        assert!(matches!(text_apply(Function::Contains,&b,None,Some("")),Ok(TextOutput::Scalar(Some(1)))));
+        assert!(matches!(text_apply(Function::Contains,&b,None,Some("x")),Ok(TextOutput::Scalar(Some(0)))));
+        assert!(matches!(text_apply(Function::Contains,&b,None,None),Ok(TextOutput::Scalar(None))));
+        assert!(matches!(text_apply(Function::Extract,&b,Some(-1),None),Ok(TextOutput::Text(Some(v))) if v.as_ref()=="ü"));
+        let empty=text_encode_for(ty,"[]").unwrap();
+        assert!(matches!(text_apply(Function::Min,&empty,None,None),Ok(TextOutput::Text(None))));
+        assert!(matches!(text_apply(Function::Distinct,&empty,None,None),Ok(TextOutput::List(v)) if v.is_empty()));
+        assert!(text_apply(Function::Sort,&[0,0,2],None,None).is_err());
     }
 }
