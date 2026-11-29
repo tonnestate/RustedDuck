@@ -6,6 +6,7 @@ use std::hash::{Hash,Hasher,DefaultHasher};
 mod linear_basis;
 mod resolvent;
 mod dynamic;
+mod persistent_index;
 pub use dynamic::{DynamicGraph,GraphEdit,GraphUpdateStats};
 
 const MAX_NODES:usize=1_000_000;
