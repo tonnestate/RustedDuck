@@ -263,6 +263,9 @@ impl Database{
         result
     }
     fn materialize_json_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.relations.len()==2&&s.relations[0].json_source.is_none()&&s.relations[1].json_source.is_some()&&s.equalities.is_empty()&&s.joins.len()==1{
+            self.materialize_json_lateral(s,cells,backups)?;
+        }
         for relation in &mut s.relations{
             let Some(source)=relation.json_source.take()else{continue;};
             let entry=self.json_relation(source,cells)?;
@@ -281,28 +284,123 @@ impl Database{
         for (_,rhs) in &mut s.set_ops{self.materialize_json_sources(rhs,cells,backups)?;}
         Ok(())
     }
+    /// Correlation is a finite quotient over the pair of physical input
+    /// coordinates. The left scan adds one synthetic lane; the right
+    /// relation expands each distinct non-null pair once.
+    fn materialize_json_lateral(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        use crate::nested::{NestedType as T,NestedValue as V};
+        let source=s.relations[1].json_source.take().ok_or_else(||error("missing JSON lateral source"))?;
+        let left_alias=s.relations[0].alias.clone();
+        let right_alias=s.relations[1].alias.clone();
+        if left_alias==right_alias{return Err(error("duplicate relation alias"));}
+        let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown lateral source table"))?;
+        let json=crate::nested::catalog_type(&T::Json).map_err(|_|error("invalid JSON type"))?;
+        let LogicalType::Nested(schema)=json else{return Err(error("invalid JSON schema"));};
+        // Resolve only against the preceding relation. A forward or
+        // unrelated qualifier is an error, even for an empty table.
+        let bind_arg=|arg:&sql::JsonArgument,document:bool|->Result<Option<(usize,LogicalType)>,DatabaseError>{
+            match arg{
+                sql::JsonArgument::Literal(_)=>Ok(None),
+                sql::JsonArgument::Column(name)=>{
+                    if name.qualifier.as_ref().is_some_and(|q|q!=&left_alias){return Err(error("invalid lateral input qualifier"));}
+                    let col=left.names.iter().position(|n|n==&name.column).ok_or_else(||error("unknown lateral input column"))?;
+                    let ty=left.types[col];
+                    if ty!=LogicalType::Varchar&&!(document&&ty==json){return Err(error("JSON lateral requires JSON or VARCHAR document and VARCHAR path"));}
+                    Ok(Some((wide::start(&left.types,col),ty)))
+                }
+            }
+        };
+        let document=bind_arg(&source.document,true)?;
+        let path=bind_arg(&source.path,false)?;
+        let left_width=left.table.column_count();
+        if left_width>=256{return Err(error("lateral physical schema width limit"));}
+        let mut keys=BTreeMap::<(Option<i64>,Option<i64>),i64>::new();
+        let mut blocks=Vec::new();
+        let mut right_rows=Vec::new();
+        let mut fragment_bytes=0usize;
+        let right_names=["key","value","type","atom","id","parent","fullkey","path","rowid"].into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let mut right_types=vec![LogicalType::Varchar,json,LogicalType::Varchar,json,LogicalType::UBigInt,LogicalType::UBigInt,LogicalType::Varchar,LogicalType::Varchar,LogicalType::BigInt];
+        right_types.push(LogicalType::BigInt);
+        charge(cells,left.rows.max(1),left_width+1)?;
+        for b in 0..left.table.block_count(){
+            let block=left.table.block_at(b)?;
+            let mut correlation=Vec::with_capacity(block.row_count());
+            for row in 0..block.row_count(){
+                let physical=|arg:Option<(usize,LogicalType)>|arg.and_then(|(lane,_)|block.column(lane).and_then(|c|c.get(row)));
+                let key=(physical(document),physical(path));
+                let null=|arg:&sql::JsonArgument,bound:Option<(usize,LogicalType)>,id:Option<i64>|match arg{
+                    sql::JsonArgument::Literal(v)=>v.is_none(),
+                    sql::JsonArgument::Column(_)=>bound.is_none()||id.is_none(),
+                };
+                if null(&source.document,document,key.0)||null(&source.path,path,key.1){correlation.push(None);continue;}
+                if let Some(&id)=keys.get(&key){correlation.push(Some(id));continue;}
+                if keys.len()>=crate::text::MAX_ENTRIES{return Err(error("lateral distinct input limit"));}
+                let read=|arg:&sql::JsonArgument,bound:Option<(usize,LogicalType)>,id:Option<i64>|->Result<String,DatabaseError>{
+                    if let sql::JsonArgument::Literal(Some(v))=arg{return Ok(v.clone());}
+                    let (_,ty)=bound.ok_or_else(||error("missing lateral binding"))?;
+                    let id=id.ok_or_else(||error("missing lateral input"))?;
+                    if ty==LogicalType::Varchar{return left.dictionary.get(id).map(|s|s.to_string()).ok_or_else(||error("invalid lateral text coordinate"));}
+                    let bytes=left.dictionary.get_blob(id).ok_or_else(||error("invalid lateral JSON coordinate"))?;
+                    match T::Json.decode_value(bytes).map_err(|_|error("invalid lateral JSON value"))?{V::Json(v)=>Ok(v),_=>Err(error("invalid lateral JSON value"))}
+                };
+                let doc=read(&source.document,document,key.0)?;
+                let p=read(&source.path,path,key.1)?;
+                fragment_bytes=fragment_bytes.checked_add(doc.len()).and_then(|n|n.checked_add(p.len())).ok_or_else(||error("lateral input byte overflow"))?;
+                if fragment_bytes>crate::text::MAX_BYTES{return Err(error("lateral input byte limit"));}
+                let remaining=self.limits.max_table_rows.min(MAX_CTE_CELLS/10).saturating_sub(right_rows.len());
+                let expanded=crate::json::expand(&doc,&p,source.tree,remaining).map_err(|e|error(format!("JSON lateral expansion: {e:?}")))?;
+                for r in &expanded{
+                    fragment_bytes=fragment_bytes.checked_add(r.value.len()).and_then(|n|n.checked_add(r.atom.as_ref().map_or(0,String::len))).and_then(|n|n.checked_add(r.fullkey.len())).and_then(|n|n.checked_add(r.path.len())).and_then(|n|n.checked_add(r.key.as_ref().map_or(0,String::len))).ok_or_else(||error("lateral fragment byte overflow"))?;
+                    if fragment_bytes>crate::text::MAX_BYTES{return Err(error("lateral fragment byte limit"));}
+                }
+                charge(cells,expanded.len(),10)?;
+                let id=i64::try_from(keys.len()).map_err(|_|error("lateral coordinate overflow"))?;
+                for mut r in json_rows(schema,expanded)?{r.push(Value::Integer(i128::from(id)));right_rows.push(r);}
+                keys.insert(key,id);correlation.push(Some(id));
+            }
+            let mut columns=(0..left_width).map(|i|block.column(i).expect("bound column").clone()).collect::<Vec<_>>();
+            columns.push(crate::representation::choose(correlation));
+            blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let visible_left=left.names.clone();
+        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut types=left.types.clone();types.push(LogicalType::BigInt);
+        let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
+            defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        let mut names=right_names.clone();names.push("_rd_json_correlation".into());
+        let mut right_entry=self.build_cte(names,right_types,right_rows)?;
+        *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?=".json_correlation".into();
+        // Rewrite star before adding hidden keys to the visible binder.
+        let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+        for ((item,alias),arg) in std::mem::take(&mut s.items).into_iter().zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+            if matches!(item,Item::Star){
+                for (qualifier,columns) in [(&left_alias,&visible_left),(&right_alias,&right_names)]{
+                    for column in columns{items.push(Item::Column(sql::Name{qualifier:Some(qualifier.clone()),column:column.clone()}));aliases.push(None);distinct.push(false);}
+                }
+            }else{items.push(item);aliases.push(alias);distinct.push(arg);}
+        }
+        s.items=items;s.aliases=aliases;s.distinct_args=distinct;
+        for (i,entry) in [left_entry,right_entry].into_iter().enumerate(){
+            let mut ordinal=backups.len();
+            let name=loop{let name=format!(".json_lateral_{ordinal}");if !self.catalog.contains_key(&name){break name;}ordinal=ordinal.checked_add(1).ok_or_else(||error("lateral scope overflow"))?;};
+            self.catalog.insert(name.clone(),entry);s.relations[i].table=name.clone();backups.push((name,None));
+        }
+        s.equalities.push((sql::Name{qualifier:Some(left_alias),column:".json_correlation".into()},sql::Name{qualifier:Some(right_alias),column:".json_correlation".into()}));
+        Ok(())
+    }
     fn json_relation(&self,source:sql::JsonSource,cells:&mut usize)->Result<Entry,DatabaseError>{
         use crate::nested::{NestedType as T,NestedValue as V};
         let json=crate::nested::catalog_type(&T::Json).map_err(|_|error("invalid JSON result type"))?;
         let LogicalType::Nested(schema)=json else{return Err(error("invalid JSON result type"));};
         let names=["key","value","type","atom","id","parent","fullkey","path","rowid"].into_iter().map(str::to_owned).collect::<Vec<_>>();
         let types=vec![LogicalType::Varchar,json,LogicalType::Varchar,json,LogicalType::UBigInt,LogicalType::UBigInt,LogicalType::Varchar,LogicalType::Varchar,LogicalType::BigInt];
-        let rows=match (&source.document,&source.path){
+        let (sql::JsonArgument::Literal(doc),sql::JsonArgument::Literal(path))=(source.document,source.path)else{return Err(error("correlated JSON source requires CROSS JOIN or LATERAL ON TRUE"));};
+        let rows=match (&doc,&path){
             (Some(doc),Some(path))=>crate::json::expand(doc,path,source.tree,self.limits.max_table_rows.min(MAX_CTE_CELLS/9)).map_err(|e|error(format!("JSON expansion: {e:?}")))?,
             _=>Vec::new(),
         };
         charge(cells,rows.len().max(1),wide::width(&types))?;
-        let json_value=|s:String|->Result<Value,DatabaseError>{
-            let encoded=T::Json.encode_value(&V::Json(s)).map_err(|_|error("invalid expanded JSON value"))?;
-            Ok(Value::Nested(schema,encoded.into()))
-        };
-        let text=|s:Option<String>|s.map(|s|Value::Text(s.into())).unwrap_or(Value::Null);
-        let rows=rows.into_iter().map(|r|Ok(vec![
-            text(r.key),json_value(r.value)?,Value::Text(r.type_name.into()),
-            r.atom.map(json_value).transpose()?.unwrap_or(Value::Null),
-            Value::Unsigned(r.id.into()),r.parent.map(|p|Value::Unsigned(p.into())).unwrap_or(Value::Null),
-            Value::Text(r.fullkey.into()),Value::Text(r.path.into()),Value::Integer(r.rowid.into()),
-        ])).collect::<Result<Vec<_>,DatabaseError>>()?;
+        let rows=json_rows(schema,rows)?;
         self.build_cte(names,types,rows)
     }
     fn cte_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
@@ -620,5 +718,42 @@ mod json_relation_sql_tests{
         assert_eq!(db.catalog.len(),2);
         assert!(db.execute("SELECT * FROM json_each('invalid')").is_err());
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+fn json_rows(schema:&'static [u8],rows:Vec<crate::json::TreeRow>)->Result<Vec<Vec<Value>>,DatabaseError>{
+        let json_value=|s:String|->Result<Value,DatabaseError>{
+            let encoded=T::Json.encode_value(&V::Json(s)).map_err(|_|error("invalid expanded JSON value"))?;
+            Ok(Value::Nested(schema,encoded.into()))
+        };
+        let text=|s:Option<String>|s.map(|s|Value::Text(s.into())).unwrap_or(Value::Null);
+        rows.into_iter().map(|r|Ok(vec![
+            text(r.key),json_value(r.value)?,Value::Text(r.type_name.into()),
+            r.atom.map(json_value).transpose()?.unwrap_or(Value::Null),
+            Value::Unsigned(r.id.into()),r.parent.map(|p|Value::Unsigned(p.into())).unwrap_or(Value::Null),
+            Value::Text(r.fullkey.into()),Value::Text(r.path.into()),Value::Integer(r.rowid.into()),
+        ])).collect::<Result<Vec<_>,DatabaseError>>()
+
+}
+
+
+#[cfg(test)]
+mod json_lateral_tests{
+    use super::*;
+    #[test]
+    fn correlated_duplicate_documents_and_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,j JSON,p VARCHAR)").unwrap();
+        db.execute(r#"INSERT INTO t VALUES (1,'{"a":[10,20]}','$.a'),(2,'{"a":[10,20]}','$.a'),(3,NULL,'$'),(4,'{"a":[]}','$.a'),(5,'{"a":[10,20]}','$.absent')"#).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,e.key,e.id FROM t, json_each(t.j,t.p) AS e ORDER BY t.id,e.id").unwrap()else{panic!("rows")};
+        let row=|i,k,n|vec![Value::Integer(i),Value::Text(k),Value::Unsigned(n)];
+        assert_eq!(rows,vec![row(1,"0".into(),3),row(1,"1".into(),4),row(2,"0".into(),3),row(2,"1".into(),4)]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,e.key FROM t LEFT JOIN LATERAL json_each(t.j,t.p) AS e ON TRUE ORDER BY t.id,e.key").unwrap()else{panic!("rows")};
+        assert_eq!(rows.len(),7);
+        assert_eq!(&rows[4..],&[vec![Value::Integer(3),Value::Null],vec![Value::Integer(4),Value::Null],vec![Value::Integer(5),Value::Null]]);
+        let ResultSet::Rows{columns,..}=db.execute("SELECT * FROM t CROSS JOIN LATERAL json_each(t.j,t.p) AS e").unwrap()else{panic!("rows")};
+        assert_eq!(columns.len(),12);assert!(!columns.iter().any(|c|c.contains("correlation")));
+        assert!(db.execute("SELECT * FROM t, json_each(other.j) AS e").is_err());
+        assert_eq!(db.catalog.len(),1);
     }
 }

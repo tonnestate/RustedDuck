@@ -12,7 +12,9 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
 pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>}
 #[derive(Clone)]
-pub(crate) struct JsonSource{pub document:Option<String>,pub path:Option<String>,pub tree:bool}
+pub(crate) struct JsonSource{pub document:JsonArgument,pub path:JsonArgument,pub tree:bool}
+#[derive(Clone)]
+pub(crate) enum JsonArgument{Literal(Option<String>),Column(Name)}
 #[derive(Clone)]
 pub(crate) enum Scalar {
     Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),TemporalDiff(String,Box<Scalar>,Box<Scalar>,bool),TemporalCall(crate::temporal::CalendarCall,Vec<Scalar>),BinaryCall(crate::blob::Function,Vec<Scalar>),ListCall(crate::list::Function,Vec<Scalar>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
@@ -893,13 +895,16 @@ impl Parser<'_> {
         }
         Ok(e)
     }
+    fn json_argument(&mut self)->Result<JsonArgument,String>{
+        if self.eat("null"){return Ok(JsonArgument::Literal(None));}
+        if matches!(self.peek(),Some(Token::Text(_))){return Ok(JsonArgument::Literal(Some(self.text_literal()?)));}
+        Ok(JsonArgument::Column(self.name()?))
+    }
     fn relation(&mut self)->Result<Relation,String>{
         let first=self.ident()?;
         if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
-            let document=if self.eat("null"){None}else{Some(self.text_literal()?)};
-            let path=if self.take(Token::Comma){
-                if self.eat("null"){None}else{Some(self.text_literal()?)}
-            }else{Some("$".into())};
+            let document=self.json_argument()?;
+            let path=if self.take(Token::Comma){self.json_argument()?}else{JsonArgument::Literal(Some("$".into()))};
             self.expect(Token::R)?;
             let alias=if self.eat("as"){self.ident()?}else{first.clone()};
             let tree=first=="json_tree";
@@ -1145,6 +1150,15 @@ impl Parser<'_> {
         self.word("from")?;
         let mut relations=vec![self.relation()?];let mut equalities=Vec::new();let mut joins=Vec::new();
         loop{
+            let comma=self.take(Token::Comma);
+            let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};
+            if comma||cross{
+                self.eat("lateral");
+                if relations.len()!=1{return Err("JSON lateral expansion currently requires one preceding table".into());}
+                let relation=self.relation()?;
+                if relation.json_source.is_none(){return Err("CROSS JOIN currently requires JSON table function".into());}
+                relations.push(relation);joins.push(JoinType::Inner);break;
+            }
             let explicit=if self.eat("inner"){Some(JoinType::Inner)}
                 else if self.eat("left"){Some(JoinType::Left)}
                 else if self.eat("right"){Some(JoinType::Right)}
@@ -1158,9 +1172,16 @@ impl Parser<'_> {
             if joins.len()>1 && joins.iter().any(|j|*j!=JoinType::Inner){
                 return Err("outer/semi/anti joins currently require exactly two inputs".into());
             }
+            let lateral=self.eat("lateral");
             relations.push(self.relation()?);
             if relations.len()>16{return Err("too many relations".into());}
             self.word("on")?;
+            if lateral{
+                if relations.len()!=2||relations[1].json_source.is_none()||!matches!(joins[0],JoinType::Inner|JoinType::Left){
+                    return Err("unsupported LATERAL join shape".into());
+                }
+                self.word("true")?;break;
+            }
             loop{
                 let a=self.name()?;self.expect(Token::Op(Compare::Eq))?;let b=self.name()?;
                 // Bind ON names at the actual join stage, not to future inputs.
