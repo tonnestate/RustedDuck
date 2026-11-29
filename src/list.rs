@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -94,6 +94,7 @@ impl Function{
         "list_filter"|"array_filter"|"filter"=>Self::Filter,
         "list_reduce"|"array_reduce"|"reduce"=>Self::Reduce,
         "range"=>Self::Range,"generate_series"=>Self::GenerateSeries,
+        "list_value"|"list_pack"=>Self::ListValue,"array_value"=>Self::ArrayValue,
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
@@ -110,6 +111,7 @@ impl Function{
         Self::CrossProduct=>"array_cross_product",
         Self::Resize=>"list_resize",Self::Select=>"list_select",Self::Where=>"list_where",Self::Transform=>"list_transform",Self::Filter=>"list_filter",Self::Reduce=>"list_reduce",
         Self::Range=>"range",Self::GenerateSeries=>"generate_series",
+        Self::ListValue=>"list_value",Self::ArrayValue=>"array_value",
         Self::Comparison(op)=>match op{crate::predicate::Compare::Eq=>"=",crate::predicate::Compare::Ne=>"<>",crate::predicate::Compare::Lt=>"<",crate::predicate::Compare::Le=>"<=",crate::predicate::Compare::Gt=>">",crate::predicate::Compare::Ge=>">="},
         Self::IsNull(false)=>"is null",Self::IsNull(true)=>"is not null",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
@@ -118,7 +120,7 @@ impl Function{
         Self::Sort=>"list_sort",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1642,5 +1644,47 @@ mod integer_range_tests{
                 }
             }
         }
+    }
+}
+
+
+pub(crate) fn sequence_construct_type(element:LogicalType,array:Option<u32>)->Option<LogicalType>{
+    let list=lambda_output_domain(element)?;
+    Some(match (list,array){
+        (t,None)=>t,
+        (_,Some(0))=>return None,
+        (LogicalType::BigIntList,Some(n))=>LogicalType::BigIntArray(n),
+        (LogicalType::TextList,Some(n))=>LogicalType::TextArray(n),
+        (LogicalType::BoolList,Some(n))=>LogicalType::BoolArray(n),
+        (LogicalType::FloatList,Some(n))=>LogicalType::FloatArray(n),
+        (LogicalType::DoubleList,Some(n))=>LogicalType::DoubleArray(n),
+        (LogicalType::DecimalList(d),Some(n))=>LogicalType::DecimalArray(d,n),
+        _=>return None,
+    })
+}
+
+#[cfg(test)]
+mod sequence_construct_tests{
+    use super::*;
+    #[test]
+    fn constructor_domain_and_coordinate_roundtrip(){
+        let d=DecimalType::new(38,2).unwrap();
+        let mut dictionary=crate::text::Dictionary::default();
+        for (t,b) in [
+            (LogicalType::BigIntList,encode(&[Some(i64::MIN),None,Some(i64::MAX)])),
+            (LogicalType::BoolList,bool_encode(&[Some(false),None,Some(true)])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['ü',NULL,'a']").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[1.25,NULL,-2.5]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[1.25,NULL,-2.5]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,NULL,0.01]").unwrap()),
+        ]{
+            let array=sequence_construct_type(sequence_element(t).unwrap(),Some(3)).unwrap();
+            let columns=lambda_input(t,&b,&mut dictionary).unwrap();
+            let output=lambda_output(array,&columns,3,&dictionary).unwrap();
+            assert_eq!(output,b);
+            assert!(valid_binary_for(array,&output));
+            assert_eq!(list_domain(array),Some(t));
+        }
+        assert!(sequence_construct_type(LogicalType::BigInt,Some(0)).is_none());
     }
 }

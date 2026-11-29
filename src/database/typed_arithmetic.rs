@@ -80,6 +80,7 @@ enum Kind{
     LambdaTransform(Box<Bound>,Box<Bound>,bool,bool),
     LambdaReduce(Box<Bound>,Box<Bound>,Option<Box<Bound>>,bool),
     IntegerRange(Vec<Bound>,bool),
+    SequenceConstruct(Vec<Bound>),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
     BooleanNot(Box<Bound>),
@@ -137,6 +138,33 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if matches!(f,Function::ListValue|Function::ArrayValue){
+                let outer=|n:&Name|resolve(n);
+                let mut bound=Vec::with_capacity(args.len());
+                let mut element=None;
+                for e in args{
+                    if matches!(e,Scalar::Literal(None)){bound.push(None);continue;}
+                    // Integral literal tokens are not fixed-point literals.
+                    let b=if matches!(e,Scalar::Literal(Some(_))){
+                        bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::BigInt,false),types,resolve)?
+                    }else{aggregate_input(e,types,&outer)?};
+                    let t=if b.ty.signed(){LogicalType::BigInt}else{b.ty};
+                    if crate::list::lambda_output_domain(t).is_none(){return Err(error("unsupported sequence element domain"));}
+                    element=Some(if let Some(prev)=element{construct_common(prev,t)?}else{t});
+                    bound.push(Some(b));
+                }
+                let element=element.unwrap_or(LogicalType::BigInt);
+                let mut inputs=Vec::with_capacity(bound.len());
+                for b in bound{
+                    inputs.push(match b{
+                        None=>Bound{ty:element,kind:Kind::Constant(vec![None;wide::width(&[element])])},
+                        Some(b)=>construct_cast(b,element)?,
+                    });
+                }
+                let dim=(*f==Function::ArrayValue).then_some(args.len() as u32);
+                let ty=crate::list::sequence_construct_type(element,dim).ok_or_else(||error("unsupported sequence constructor type"))?;
+                return Ok(Bound{ty,kind:Kind::SequenceConstruct(inputs)});
+            }
             if matches!(f,Function::Range|Function::GenerateSeries){
                 let mut bound=Vec::with_capacity(3);
                 let constant=|v|Bound{ty:LogicalType::BigInt,kind:Kind::Constant(vec![Some(v)])};
@@ -812,6 +840,36 @@ fn decimal_column(ty:LogicalType,lanes:Vec<Column>)->Result<DecimalColumn,QueryE
     let LogicalType::Decimal(d)=ty else{return Err(QueryError::InvalidBindings);};
     DecimalColumn::from_bound_lanes(d,lanes).map_err(|_|QueryError::InvalidBindings)
 }
+// Common supported scalar domain for list/array constructors.
+// BIGINT is the existing homogeneous signed-integer list domain.
+fn construct_common(a:LogicalType,b:LogicalType)->Result<LogicalType,DatabaseError>{
+    if a==b{return Ok(a);}
+    let num=|t:LogicalType|t.signed()||t.is_float()||t.is_decimal();
+    if !num(a)||!num(b){return Err(error("sequence elements require a common type; use explicit CAST"));}
+    if a.is_float()||b.is_float(){return Ok(LogicalType::Double);}
+    let shape=|t:LogicalType|match t{
+        LogicalType::Decimal(d)=>(d.width()-d.scale(),d.scale()),
+        _=>(19,0),
+    };
+    let (aw,as_)=shape(a);let(bw,bs)=shape(b);
+    let scale=as_.max(bs);
+    Ok(LogicalType::Decimal(decimal_type(aw.max(bw)+scale,scale)?))
+}
+fn construct_cast(b:Bound,target:LogicalType)->Result<Bound,DatabaseError>{
+    if b.ty==target{return Ok(b);}
+    let kind=if target==LogicalType::BigInt&&b.ty.signed(){
+        Kind::RoundedIntegerCast(Box::new(b),false)
+    }else if target==LogicalType::Double&&b.ty==LogicalType::Float{
+        Kind::WidenFloat(Box::new(b))
+    }else if target.is_decimal()&&b.ty.is_decimal(){
+        Kind::DecimalCast(Box::new(b),false)
+    }else if target.is_float()&&b.ty.is_decimal(){
+        Kind::RealNumericCast(Box::new(b),false)
+    }else if (target.is_float()||target.is_decimal())&&b.ty.signed(){
+        Kind::IntegerCast(Box::new(b),false)
+    }else{return Err(error("unsupported sequence element conversion"));};
+    Ok(Bound{ty:target,kind})
+}
 fn bind_boolean(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
     if matches!(e,Scalar::Literal(None)){return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![None])});}
     let b=bind(e,types,resolve)?;
@@ -1453,6 +1511,28 @@ impl Bound{
                     _=>None,
                 }).collect();
                 vec![crate::representation::choose(v)]
+            }
+            Kind::SequenceConstruct(args)=>{
+                let inputs=args.iter().map(|b|b.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let element=crate::list::sequence_element(self.ty).ok_or(QueryError::InvalidBindings)?;
+                let width=wide::width(&[element]);
+                let mut cache=BTreeMap::<Vec<Option<i64>>,i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let mut key=Vec::with_capacity(args.len()*width);
+                    for lanes in &inputs{
+                        if lanes.len()!=width{return Err(QueryError::InvalidBindings);}
+                        key.extend(lanes.iter().map(|c|c.get(i)));
+                    }
+                    if let Some(v)=cache.get(&key){values.push(Some(*v));continue;}
+                    charge(work,args.len(),width)?;
+                    let cols=(0..width).map(|k|crate::representation::choose(key.chunks_exact(width).map(|v|v[k]).collect())).collect::<Vec<_>>();
+                    let bytes=crate::list::lambda_output(self.ty,&cols,args.len(),dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                    charge(work,bytes.len(),1)?;
+                    let v=dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?;
+                    cache.insert(key,v);values.push(Some(v));
+                }
+                vec![crate::representation::choose(values)]
             }
             Kind::IntegerRange(args,inclusive)=>{
                 let input=args.iter().map(|b|b.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
@@ -2896,5 +2976,35 @@ mod integer_range_sql_tests{
         db.execute("CREATE TABLE out AS SELECT range(a,b,s) AS l FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntList][..]));
         assert!(db.execute("SELECT range(65537) FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sequence_constructor_sql_tests{
+    use super::*;
+    #[test]
+    fn dynamic_list_and_array_values(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,a BIGINT,b BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,2,3),(2,NULL,4)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_value(a,b,a+b,NULL),array_value(a,b),list_value(),list_pack(NULL,NULL) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let list=|v:Vec<Option<i64>>|Value::BigIntList(v.into());
+        assert_eq!(rows[0],vec![list(vec![Some(2),Some(3),Some(5),None]),list(vec![Some(2),Some(3)]),list(vec![]),list(vec![None,None])]);
+        assert_eq!(rows[1],vec![list(vec![None,Some(4),None,None]),list(vec![None,Some(4)]),list(vec![]),list(vec![None,None])]);
+        db.execute("CREATE TABLE out AS SELECT array_value(a,b) AS a,list_value(a,b) AS l FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntArray(2),LogicalType::BigIntList][..]));
+        assert!(db.execute("SELECT array_value() FROM t").is_err());
+    }
+    #[test]
+    fn exact_decimal_and_text_constructor_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(a DECIMAL(20,2),b DECIMAL(20,4),s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1.01,2.0202,'ü')").unwrap();
+        db.execute("CREATE TABLE out AS SELECT array_value(a,b,NULL) AS d,list_value(s,'x',NULL) AS s FROM t").unwrap();
+        let d=DecimalType::new(22,4).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::DecimalArray(d,3),LogicalType::TextList][..]));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT d,s FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0][0],Value::DecimalList(vec![Some(Decimal::from_scaled(d,10100).unwrap()),Some(Decimal::from_scaled(d,20202).unwrap()),None].into()));
+        assert_eq!(rows[0][1],Value::TextList(vec![Some("ü".into()),Some("x".into()),None].into()));
     }
 }

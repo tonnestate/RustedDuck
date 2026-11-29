@@ -566,6 +566,10 @@ impl Parser {
                     self.expect(Token::R)?;
                     return Ok(Scalar::ListCall(function,vec![list,Scalar::TextLiteral(param),Scalar::TextLiteral(index),body]));
                 }
+                if self.take(Token::R){
+                    if !function.accepts_arity(0){return Err("invalid LIST function arity".into());}
+                    return Ok(Scalar::ListCall(function,Vec::new()));
+                }
                 let mut args=vec![self.scalar(depth+1)?];
                 while self.take(Token::Comma){
                     if args.len()>=64{return Err("LIST function argument limit".into());}
