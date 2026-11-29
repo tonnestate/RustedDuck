@@ -93,6 +93,7 @@ pub(crate) fn validate_pairs(types:&[LogicalType],columns:&[Column])->bool{
             }
             c+=2;
         }else{
+            if t==LogicalType::TimeTz&&(0..columns[c].len()).any(|i|columns[c].get(i).is_some_and(|v|crate::temporal::decode_time_tz(v).is_none())){return false;}
             if t.is_float()&&(0..columns[c].len()).any(|i|columns[c].get(i).is_some_and(|v|!crate::numeric::canonical_key(t,v))){return false;}
             c+=1;
         }

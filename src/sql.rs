@@ -436,6 +436,8 @@ impl Parser {
             }else{crate::numeric::DecimalType::default()};
             return Ok(LogicalType::Decimal(t));
         }
+        if name=="time"&&self.eat("with"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::TimeTz);}
+        if name=="time"&&self.eat("without"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::Time);}
         if name=="timestamp"&&self.eat("with"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::TimestampTz);}
         if name=="timestamp"&&self.eat("without"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::Timestamp);}
         if name=="double"{self.eat("precision");}

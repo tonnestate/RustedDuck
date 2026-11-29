@@ -128,13 +128,15 @@ pub fn format_timestamp(n:i64)->String{
 }
 pub(crate) fn parse_coordinate(t:crate::types::LogicalType,text:&str)->Result<i64,String>{
     use crate::types::LogicalType::*;
-    match t{Date=>parse_date(text).map(i64::from),Time=>parse_time(text),Timestamp=>parse_timestamp(text),TimestampS|TimestampMs|TimestampNs=>parse_precise_timestamp(t,text),TimestampTz=>parse_timestamp_tz(text),_=>Err("not a temporal type".into())}
+    match t{Date=>parse_date(text).map(i64::from),Time=>parse_time(text),Timestamp=>parse_timestamp(text),TimestampS|TimestampMs|TimestampNs=>parse_precise_timestamp(t,text),TimestampTz=>parse_timestamp_tz(text),TimeTz=>parse_time_tz(text),_=>Err("not a temporal type".into())}
 }
 pub(crate) fn temporal_predicate(t:crate::types::LogicalType,column:usize,op:Compare,text:&str)->Result<Predicate,String>{
     Ok(Predicate::Atom(Atom::Compare{column,op,value:Some(parse_coordinate(t,text)?)}))
 }
 pub(crate) fn cast_coordinate(source:crate::types::LogicalType,target:crate::types::LogicalType,n:i64)->Result<i64,String>{
     use crate::types::LogicalType::*;
+    if source==TimeTz&&target==Time{return decode_time_tz(n).map(|(local,_)|local).ok_or("invalid TIMETZ coordinate".into());}
+    if source==Time&&target==TimeTz{return encode_time_tz(n,0);}
     if source==TimestampTz||target==TimestampTz{
         let source=if source==TimestampTz{Timestamp}else{source};
         let target=if target==TimestampTz{Timestamp}else{target};
@@ -822,5 +824,80 @@ mod timezone_tests{
         for v in [-1,0,1,1_000_000,i64::MIN,i64::MAX]{
             assert_eq!(parse_timestamp_tz(&format_timestamp_tz(v)),Ok(v));
         }
+    }
+}
+
+// A mixed-radix coordinate ordered by UTC-relative time and then
+// reverse offset. Retains the original civil time and offset exactly.
+// No modulo-day normalization: ordering follows the SQL TIME TZ domain.
+const TZ_MAX_OFFSET:i64=57_599;
+const TZ_RADIX:i64=2*TZ_MAX_OFFSET+1;
+pub(crate) const TIME_TZ_MAX_KEY:i64=(MICROS_PER_DAY+2*TZ_MAX_OFFSET*MICROS_PER_SECOND)*TZ_RADIX+TZ_RADIX-1;
+pub(crate) fn encode_time_tz(local:i64,offset:i64)->Result<i64,String>{
+    if !(0..=MICROS_PER_DAY).contains(&local)||!(-TZ_MAX_OFFSET..=TZ_MAX_OFFSET).contains(&offset){
+        return Err("TIMETZ out of range".into());
+    }
+    let reverse=TZ_MAX_OFFSET-offset;
+    Ok((local+reverse*MICROS_PER_SECOND)*TZ_RADIX+reverse)
+}
+pub(crate) fn decode_time_tz(key:i64)->Option<(i64,i64)>{
+    if !(0..=TIME_TZ_MAX_KEY).contains(&key){return None;}
+    let reverse=key%TZ_RADIX;
+    let local=key/TZ_RADIX-reverse*MICROS_PER_SECOND;
+    if !(0..=MICROS_PER_DAY).contains(&local){return None;}
+    Some((local,TZ_MAX_OFFSET-reverse))
+}
+pub fn parse_time_tz(text:&str)->Result<i64,String>{
+    let s=text.trim();
+    if let Some(base)=s.strip_suffix('Z').or_else(||s.strip_suffix('z')).or_else(||s.strip_suffix(" UTC")){
+        return encode_time_tz(parse_time(base.trim_end())?,0);
+    }
+    let Some((at,sign))=s.char_indices().find(|(_,c)|*c=='+'||*c=='-')else{
+        return encode_time_tz(parse_time(s)?,0);
+    };
+    let raw=&s[at+1..];
+    let digit=|v:&str|->Result<i64,String>{
+        if v.len()!=2||!v.bytes().all(|b|b.is_ascii_digit()){return Err("invalid TIME offset".into());}
+        v.parse().map_err(|_|"invalid TIME offset".into())
+    };
+    let(h,m,sec)=if raw.contains(':'){
+        let fields=raw.split(':').collect::<Vec<_>>();
+        match fields.as_slice(){[h,m]=>(digit(h)?,digit(m)?,0),[h,m,s]=>(digit(h)?,digit(m)?,digit(s)?),_=>return Err("invalid TIME offset".into())}
+    }else{
+        if !raw.is_ascii(){return Err("invalid TIME offset".into());}
+        match raw.len(){2=>(digit(raw)?,0,0),4=>(digit(&raw[..2])?,digit(&raw[2..])?,0),6=>(digit(&raw[..2])?,digit(&raw[2..4])?,digit(&raw[4..])?),_=>return Err("invalid TIME offset".into())}
+    };
+    if m>59||sec>59{return Err("TIME offset out of range".into());}
+    let offset=(h*3600+m*60+sec)*if sign=='-'{-1}else{1};
+    encode_time_tz(parse_time(s[..at].trim_end())?,offset)
+}
+pub fn format_time_tz(key:i64)->String{
+    let Some((local,offset))=decode_time_tz(key)else{return "invalid TIMETZ".into();};
+    let sign=if offset<0{'-'}else{'+'};
+    let n=offset.abs();
+    let mut out=format!("{}{sign}{:02}",format_time(local),n/3600);
+    if n%3600!=0{out.push_str(&format!(":{:02}",(n/60)%60));}
+    if n%60!=0{out.push_str(&format!(":{:02}",n%60));}
+    out
+}
+#[cfg(test)]
+mod time_tz_tests{
+    use super::*;
+    #[test]
+    fn exact_offset_order_and_roundtrip(){
+        let a=parse_time_tz("13:00:00+01").unwrap();
+        let b=parse_time_tz("12:00:00+00").unwrap();
+        let c=parse_time_tz("11:00:00-01").unwrap();
+        assert!(a<b&&b<c);
+        for local in [0,1,43_200_000_001,MICROS_PER_DAY]{
+            for offset in [-TZ_MAX_OFFSET,-3600,0,19800,TZ_MAX_OFFSET]{
+                let key=encode_time_tz(local,offset).unwrap();
+                assert_eq!(decode_time_tz(key),Some((local,offset)));
+                assert_eq!(parse_time_tz(&format_time_tz(key)),Ok(key));
+            }
+        }
+        assert!(parse_time_tz("12:00:00+16").is_err());
+        assert!(parse_time_tz("12:00:00+01:60").is_err());
+        assert!(decode_time_tz(1).is_none());
     }
 }

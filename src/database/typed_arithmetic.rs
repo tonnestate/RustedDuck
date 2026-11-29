@@ -19,7 +19,7 @@ pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz)||requires_typed(e),
+        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
@@ -152,7 +152,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
                 if b.ty==LogicalType::Varchar{return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});}
-                if ((b.ty.timestamp_units().is_some()||b.ty==LogicalType::TimestampTz)&&(target.timestamp_units().is_some()||matches!(target,LogicalType::Date|LogicalType::Time|LogicalType::TimestampTz)))||(b.ty==LogicalType::Date&&(target.timestamp_units().is_some()||*target==LogicalType::TimestampTz)){
+                if matches!((b.ty,*target),(LogicalType::Time,LogicalType::TimeTz)|(LogicalType::TimeTz,LogicalType::Time))||((b.ty.timestamp_units().is_some()||b.ty==LogicalType::TimestampTz)&&(target.timestamp_units().is_some()||matches!(target,LogicalType::Date|LogicalType::Time|LogicalType::TimestampTz|LogicalType::TimeTz)))||(b.ty==LogicalType::Date&&(target.timestamp_units().is_some()||*target==LogicalType::TimestampTz)){
                     return Ok(Bound{ty:*target,kind:Kind::TemporalCast(Box::new(b),*try_cast)});
                 }
                 return Err(error("unsupported temporal CAST"));
@@ -160,7 +160,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             if *target==LogicalType::Varchar{
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
-                if numeric_type(b.ty)||integer_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz){
+                if numeric_type(b.ty)||integer_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz){
                     return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});
                 }
                 return Err(error("unsupported VARCHAR CAST source"));
@@ -285,7 +285,7 @@ pub(super) fn output_type(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)
 }
 
 fn aggregate_input(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
-    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz)){
+    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
         let (expr,ty)=super::scalar::bind_scalar(e,types,resolve)?;
         let program=crate::expression::ExpressionProgram::compile(types.len(),&[expr]).map_err(QueryError::from)?;
         Ok(Bound{ty,kind:Kind::IntegerExpression(program)})
@@ -485,6 +485,7 @@ fn numeric_text_at(source:LogicalType,lanes:&[Column],i:usize)->Result<Option<St
         LogicalType::Time=>crate::temporal::format_time(h),
         LogicalType::Timestamp=>crate::temporal::format_timestamp(h),
         LogicalType::TimestampTz=>crate::temporal::format_timestamp_tz(h),
+        LogicalType::TimeTz=>crate::temporal::format_time_tz(h),
         t if t.timestamp_units().is_some()=>crate::temporal::format_precise_timestamp(t,h),
         LogicalType::Interval=>crate::temporal::Interval::from_lanes(h,lanes.get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?).format(),
         LogicalType::HugeInt|LogicalType::UHugeInt=>{
@@ -868,14 +869,14 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
         Agg::Avg=>match ty{
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz=>return Err(error("AVG requires supported numeric input")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz=>return Err(error("AVG requires supported numeric input")),
             _=>LogicalType::Double,
         },
         Agg::Min|Agg::Max=>ty,
         Agg::Sum=>match ty{
             LogicalType::Decimal(t)=>LogicalType::Decimal(decimal_type(38,t.scale())?),
             t if t.is_float()=>LogicalType::Double,
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz=>return Err(error("SUM not supported for this type")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz=>return Err(error("SUM not supported for this type")),
             _=>LogicalType::HugeInt,
         },
     })
@@ -1462,5 +1463,21 @@ mod timestamptz_sql_tests{
         db.execute("CREATE TABLE out AS SELECT a FROM t WHERE a='1970-01-01T00:00:00Z'").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::TimestampTz][..]));
         assert!(db.execute("INSERT INTO t VALUES (4,'1970-01-01 00:00:00 Europe/Berlin')").is_err());
+    }
+}
+
+#[cfg(test)]
+mod timetz_sql_tests{
+    use super::*;
+    #[test]
+    fn time_zone_order_filter_cast_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,a TIME WITH TIME ZONE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'11:00:00-01'),(2,'13:00:00+01'),(3,'12:00:00+00'),(4,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,CAST(a AS VARCHAR) FROM t ORDER BY a").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Text("13:00:00+01".into())],vec![Value::Integer(3),Value::Text("12:00:00+00".into())],vec![Value::Integer(1),Value::Text("11:00:00-01".into())],vec![Value::Integer(4),Value::Null]]);
+        db.execute("CREATE TABLE out AS SELECT a FROM t WHERE a='13:00:00+01'").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::TimeTz][..]));
+        assert!(db.execute("INSERT INTO t VALUES (5,'12:00:00+16')").is_err());
     }
 }
