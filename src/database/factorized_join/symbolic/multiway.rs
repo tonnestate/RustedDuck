@@ -973,3 +973,54 @@ mod tests{
         assert!(common_keys(3,&[(a,b),(b2,c)],&KeyRecodes::new()).is_err());
     }
 }
+
+
+#[cfg(test)]
+mod multiway_avg_tests{
+    use super::*;
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn shared_key_avg_strict_masks_and_cancellation(){
+        let mut db=Database::new(Limits::default());
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t}(k BIGINT,v BIGINT)")).unwrap();
+        }
+        db.execute("INSERT INTO a VALUES (1,2),(1,4),(1,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,3),(1,5)").unwrap();
+        db.execute("INSERT INTO c VALUES (1,1),(1,2),(1,NULL)").unwrap();
+        let join="FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k";
+        let q=format!("SELECT AVG(a.v),AVG(a.v*b.v*c.v),AVG((a.v+b.v)*c.v),AVG(a.v-a.v),COUNT(*) {join}");
+        assert_eq!(rows(db.execute(&q).unwrap()),vec![vec![Value::float(3.0),
+            Value::float(18.0),Value::float(10.5),Value::float(0.0),Value::Count(18)]]);
+        let q=format!("SELECT AVG(a.v*b.v*c.v),COUNT(*) {join} WHERE a.k=9");
+        assert_eq!(rows(db.execute(&q).unwrap()),vec![vec![Value::Null,Value::Count(0)]]);
+    }
+    #[test]
+    fn graph_chain_avg_and_unused_axis_multiplicity(){
+        let mut db=Database::new(Limits::default());
+        db.execute("CREATE TABLE a(k BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,j BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(j BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2),(1,4)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7,3),(1,7,5),(1,8,NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES (7,2),(7,4),(8,100)").unwrap();
+        let q="SELECT AVG(a.v*b.v*c.v),AVG(c.v),COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![vec![Value::float(36.0),Value::float(22.4),Value::Count(10)]]);
+    }
+    #[test]
+    fn cyclic_graph_avg_and_ctas(){
+        let mut db=Database::new(Limits::default());
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t}(k BIGINT,j BIGINT,v BIGINT)")).unwrap();
+        }
+        db.execute("INSERT INTO a VALUES (1,2,2),(1,2,4),(1,3,100)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,3,3),(2,3,5),(3,3,NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES (3,1,2),(3,1,4),(3,2,100)").unwrap();
+        let q="CREATE TABLE result AS SELECT AVG(a.v*b.v*c.v) AS mean FROM a JOIN b ON a.j=b.k JOIN c ON b.j=c.k AND c.j=a.k";
+        db.execute(q).unwrap();
+        assert_eq!(db.column_types("result"),Some([LogicalType::Double].as_slice()));
+        assert_eq!(rows(db.execute("SELECT mean FROM result").unwrap()),vec![vec![Value::float(36.0)]]);
+    }
+}
