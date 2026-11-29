@@ -101,6 +101,7 @@ impl LinearBasis{
         let cost=super::resolvent::cost(r,n,full,4*r*n);
         let baseline=g.quotient.as_ref().map_or(full,|q|5*g.transition_profile_count()+q.targets.len());
         if cost>o.max_work/2||cost>=baseline.saturating_mul(o.max_iterations){return (None,0);}
+        let mut spent=cost;
         let result=(||{
             let mut rhs=vec![0.0;r];
             for (i,&w) in p.iter().enumerate(){
@@ -112,14 +113,16 @@ impl LinearBasis{
                 a[i][i]=1.0;
                 for j in 0..r{a[j][i]-=o.damping*self.m[i][j];}
             }
-            let z=super::resolvent::solve(a,rhs)?;
+            let (z,reused)=g.resolvent_cache.solve(a,rhs);
+            spent=super::resolvent::reused_cost(cost,r,reused);
+            let z=z?;
             let mut score=p.to_vec();
             for (row,&v) in self.v.iter().zip(&z){
                 for (s,&b) in score.iter_mut().zip(row){*s+=(o.damping*v)*b;}
             }
-            super::resolvent::finalize(g,p,o,score,cost,r,true,false)
+            super::resolvent::finalize(g,p,o,score,spent,r,true,false,reused)
         })();
-        (result,cost)
+        (result,spent)
     }
     fn lift(&self,p:&[f64],z:&[f64],dangling:f64,damping:f64,out:&mut [f64]){
         let reset=1.0-damping+damping*dangling;
@@ -198,7 +201,7 @@ impl LinearBasis{
         }
         Ok((Some(PprResult{scores:g.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations:steps+1,converged:true,l1_step:step,estimated_l1_error:estimate,probability_mass,
-            work_units:spent,state_dimension:r+1,used_profile_quotient:false,used_linear_basis:true,used_resolvent:false}),spent))
+            work_units:spent,state_dimension:r+1,used_profile_quotient:false,used_linear_basis:true,used_resolvent:false,reused_resolvent_factorization:false}),spent))
     }
 }
 #[cfg(test)]

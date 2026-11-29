@@ -49,6 +49,8 @@ pub struct PprResult{
     /// A direct stationary solve has zero power iterations. In this
     /// case l1_step is the full-space fixed-point residual.
     pub used_resolvent:bool,
+    /// The immutable reduced system reused an existing LU factorization.
+    pub reused_resolvent_factorization:bool,
 }
 impl PprResult{
     pub fn ranked(&self,limit:usize)->Vec<Rank>{
@@ -73,6 +75,7 @@ pub struct WeightedGraph{
     logical_edges:usize,
     quotient:Option<ProfileQuotient>,
     linear_basis:Option<linear_basis::LinearBasis>,
+    resolvent_cache:resolvent::FactorCache,
 }
 #[derive(Clone,Debug)]
 struct ProfileQuotient{
@@ -118,7 +121,7 @@ impl WeightedGraph{
             offsets.push(targets.len());
         }
         let logical_edges=targets.len();
-        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None,linear_basis:None};
+        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None,linear_basis:None,resolvent_cache:resolvent::FactorCache::default()};
         graph.compress_profiles();
         graph.build_profile_quotient();
         graph.linear_basis=linear_basis::LinearBasis::discover(&graph);
@@ -235,6 +238,8 @@ impl WeightedGraph{
         self.quotient=Some(ProfileQuotient{offsets,targets,probabilities});
     }
     /// Rank of a certified exact dyadic row factorization, if admitted.
+    /// Number of reusable reduced system factorizations in this snapshot.
+    pub fn cached_resolvent_count(&self)->usize{self.resolvent_cache.len()}
     pub fn linear_basis_rank(&self)->Option<usize>{self.linear_basis.as_ref().map(linear_basis::LinearBasis::rank)}
     pub fn has_profile_quotient(&self)->bool{self.profile_of.is_some()&&self.quotient.is_some()}
     pub fn quotient_edge_count(&self)->Option<usize>{self.quotient.as_ref().filter(|_|self.profile_of.is_some()).map(|q|q.targets.len())}
@@ -299,7 +304,7 @@ impl WeightedGraph{
         let probability_mass=score.iter().sum();
         Ok(Some(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations:steps+1,converged:estimate<=o.tolerance,l1_step:step,estimated_l1_error:estimate,
-            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true,used_linear_basis:false,used_resolvent:false}))
+            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true,used_linear_basis:false,used_resolvent:false,reused_resolvent_factorization:false}))
     }
     fn transition_step(&self,score:&[f64],p:&[f64],damping:f64,next:&mut [f64],mass:&mut [f64]){
         let dangling=if let Some(mapping)=&self.profile_of{
@@ -401,7 +406,7 @@ impl WeightedGraph{
         let probability_mass=score.iter().sum();
         Ok(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations,converged,l1_step:step,estimated_l1_error:estimate,probability_mass,
-            work_units:original_budget-remaining,state_dimension:self.node_count(),used_profile_quotient:false,used_linear_basis:false,used_resolvent:false})
+            work_units:original_budget-remaining,state_dimension:self.node_count(),used_profile_quotient:false,used_linear_basis:false,used_resolvent:false,reused_resolvent_factorization:false})
     }
 }
 #[cfg(test)]
