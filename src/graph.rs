@@ -38,6 +38,11 @@ pub struct PprResult{
     /// floating-point rounding error bound.
     pub estimated_l1_error:f64,
     pub probability_mass:f64,
+    /// Estimated iteration and reconstruction work, not elapsed time.
+    pub work_units:usize,
+    /// Number of coordinates advanced by the iterative solver.
+    pub state_dimension:usize,
+    pub used_profile_quotient:bool,
 }
 impl PprResult{
     pub fn ranked(&self,limit:usize)->Vec<Rank>{
@@ -60,6 +65,11 @@ pub struct WeightedGraph{
     // When present, each vertex points to an interned outgoing profile.
     profile_of:Option<Vec<usize>>,
     logical_edges:usize,
+    quotient:Option<ProfileQuotient>,
+}
+#[derive(Clone,Debug)]
+struct ProfileQuotient{
+    offsets:Vec<usize>,targets:Vec<usize>,probabilities:Vec<f64>,
 }
 impl WeightedGraph{
     pub fn new(nodes:&[i64],edges:&[Edge])->Result<Self,GraphError>{
@@ -101,8 +111,9 @@ impl WeightedGraph{
             offsets.push(targets.len());
         }
         let logical_edges=targets.len();
-        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges};
+        let mut graph=Self{nodes,offsets,targets,probabilities,profile_of:None,logical_edges,quotient:None};
         graph.compress_profiles();
+        graph.build_profile_quotient();
         Ok(graph)
     }
     pub fn node_count(&self)->usize{self.nodes.len()}
@@ -184,6 +195,102 @@ impl WeightedGraph{
         self.offsets=offsets;self.targets=targets;self.probabilities=probabilities;
         self.profile_of=Some(mapping);
     }
+    /// Q = B C, where B stores the unique source rows and C assigns
+    /// individual vertices to those rows. This is a closed mass state,
+    /// not a quotient that makes the individual vertex scores equal.
+    fn build_profile_quotient(&mut self){
+        let Some(mapping)=&self.profile_of else{return;};
+        let groups=self.transition_profile_count();
+        let mut offsets=vec![0];
+        let mut targets=Vec::new();let mut probabilities=Vec::new();
+        for j in 0..groups{
+            let mut row=BTreeMap::<usize,f64>::new();
+            for k in self.offsets[j]..self.offsets[j+1]{
+                *row.entry(mapping[self.targets[k]]).or_default()+=self.probabilities[k];
+            }
+            for (id,p) in row{
+                if !p.is_finite()||p<0.0{return;}
+                if p>0.0{targets.push(id);probabilities.push(p);}
+            }
+            offsets.push(targets.len());
+        }
+        let word=std::mem::size_of::<usize>() as u128;
+        let edge=word+std::mem::size_of::<f64>() as u128;
+        let n=self.node_count() as u128;
+        let old=(n+1)*word+self.logical_edges as u128*edge;
+        let combined=(n+2*(groups as u128+1))*word+(self.stored_edge_count()+targets.len()) as u128*edge;
+        let reduced=5*groups+targets.len();
+        // Keep the original sharing-only representation if the
+        // additional quotient would erase its resident storage gain
+        // or fail to reduce the estimated iteration work.
+        if combined>=old||self.iteration_work_units().is_none_or(|full|reduced>=full){return;}
+        self.quotient=Some(ProfileQuotient{offsets,targets,probabilities});
+    }
+    pub fn has_profile_quotient(&self)->bool{self.profile_of.is_some()&&self.quotient.is_some()}
+    pub fn quotient_edge_count(&self)->Option<usize>{self.quotient.as_ref().filter(|_|self.profile_of.is_some()).map(|q|q.targets.len())}
+    fn lift_profile_mass(&self,mass:&[f64],p:&[f64],damping:f64,next:&mut [f64]){
+        let dangling=mass.iter().enumerate().filter(|(j,_)|self.offsets[*j]==self.offsets[*j+1]).map(|(_,v)|*v).sum::<f64>();
+        let reset=(1.0-damping)+damping*dangling;
+        for (v,s) in next.iter_mut().zip(p){*v=reset*s;}
+        for (j,&v) in mass.iter().enumerate(){
+            if v==0.0{continue;}
+            let weighted=damping*v;
+            for k in self.offsets[j]..self.offsets[j+1]{
+                next[self.targets[k]]+=weighted*self.probabilities[k];
+            }
+        }
+    }
+    /// Run only the profile mass recurrence. The final two vertex
+    /// iterates are reconstructed to report the original L1 step.
+    /// The algebra is exact over the admitted matrix in real arithmetic;
+    /// changed summation order may introduce ordinary binary64 error.
+    fn try_profile_solver(&self,p:&[f64],o:PprOptions)->Result<Option<PprResult>,GraphError>{
+        let (Some(mapping),Some(q))=(&self.profile_of,&self.quotient)else{return Ok(None);};
+        if o.damping==0.0||o.max_iterations<4{return Ok(None);}
+        let g=self.transition_profile_count();let n=self.node_count();
+        let per=5*g+q.targets.len();
+        let init=n+g;
+        let lift=2*(3*n+2*g+self.stored_edge_count());
+        let overhead=init.checked_add(lift).ok_or(GraphError::WorkLimit)?;
+        let full=self.iteration_work_units().ok_or(GraphError::WorkLimit)?;
+        let candidate=per.checked_mul(o.max_iterations-1).and_then(|v|v.checked_add(overhead)).ok_or(GraphError::WorkLimit)?;
+        // Conservative admission uses the configured maximum horizon.
+        // On very fast convergence the one-off lifts may still cost more.
+        if candidate>=full.saturating_mul(o.max_iterations)||overhead.saturating_add(per)>o.max_work{return Ok(None);}
+        let mut restart=vec![0.0;g];
+        for (&id,&v) in mapping.iter().zip(p){restart[id]+=v;}
+        let mut current=restart.clone();let mut previous=vec![0.0;g];
+        let mut used=overhead;let mut steps=0usize;
+        for _ in 0..o.max_iterations-1{
+            used=used.checked_add(per).ok_or(GraphError::WorkLimit)?;
+            if used>o.max_work{return Err(GraphError::WorkLimit);}
+            let dangling=current.iter().enumerate().filter(|(j,_)|q.offsets[*j]==q.offsets[*j+1]).map(|(_,v)|*v).sum::<f64>();
+            let reset=(1.0-o.damping)+o.damping*dangling;
+            for (v,s) in previous.iter_mut().zip(&restart){*v=reset*s;}
+            for (j,&v) in current.iter().enumerate(){
+                if v==0.0{continue;}
+                let mass=o.damping*v;
+                for k in q.offsets[j]..q.offsets[j+1]{previous[q.targets[k]]+=mass*q.probabilities[k];}
+            }
+            if previous.iter().any(|v|!v.is_finite()||*v<0.0){return Err(GraphError::NumericalFailure);}
+            let delta=current.iter().zip(&previous).map(|(a,b)|(a-b).abs()).sum::<f64>();
+            std::mem::swap(&mut current,&mut previous);
+            steps+=1;
+            // ||r_(t+1)-r_t||_1 <= damping * ||q_t-q_(t-1)||_1.
+            // Use extra margin, then measure the actual lifted L1 step.
+            if o.damping*o.damping*delta/(1.0-o.damping)<=o.tolerance*0.5{break;}
+        }
+        let mut score=vec![0.0;n];let mut before=vec![0.0;n];
+        self.lift_profile_mass(&current,p,o.damping,&mut score);
+        self.lift_profile_mass(&previous,p,o.damping,&mut before);
+        if score.iter().chain(&before).any(|v|!v.is_finite()||*v<0.0){return Err(GraphError::NumericalFailure);}
+        let step=score.iter().zip(&before).map(|(a,b)|(a-b).abs()).sum::<f64>();
+        let estimate=o.damping*step/(1.0-o.damping);
+        let probability_mass=score.iter().sum();
+        Ok(Some(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
+            iterations:steps+1,converged:estimate<=o.tolerance,l1_step:step,estimated_l1_error:estimate,
+            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true}))
+    }
     fn transition_step(&self,score:&[f64],p:&[f64],damping:f64,next:&mut [f64],mass:&mut [f64]){
         let dangling=if let Some(mapping)=&self.profile_of{
             mass.fill(0.0);
@@ -231,6 +338,7 @@ impl WeightedGraph{
             return Err(GraphError::InvalidOptions);
         }
         let p=self.restart(seeds)?;
+        if let Some(result)=self.try_profile_solver(&p,o)?{return Ok(result);}
         let mut score=p.clone();
         let mut next=vec![0.0;score.len()];
         let work_per_step=self.iteration_work_units().ok_or(GraphError::WorkLimit)?;
@@ -254,7 +362,8 @@ impl WeightedGraph{
         }
         let probability_mass=score.iter().sum();
         Ok(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
-            iterations,converged,l1_step:step,estimated_l1_error:estimate,probability_mass})
+            iterations,converged,l1_step:step,estimated_l1_error:estimate,probability_mass,
+            work_units:o.max_work-remaining,state_dimension:self.node_count(),used_profile_quotient:false})
     }
 }
 #[cfg(test)]
@@ -336,6 +445,45 @@ mod tests{
         near(r.scores[8].score/r.scores[9].score,2.0);
         let r=g.personalized_pagerank(&[seed(0)],PprOptions::default()).unwrap();
         near(r.scores[8].score/r.scores[9].score,1.0);
+    }
+    #[test]
+    fn closed_profile_solver_preserves_finite_horizon_and_seed_identity(){
+        let nodes=(0..120).collect::<Vec<i64>>();
+        let mut edges=Vec::new();
+        // Three distinct outgoing profiles, including a dangling row.
+        for src in 0..80{for dst in 80..110{edges.push(e(src,dst,1.0));}}
+        for src in 80..110{for dst in 0..80{edges.push(e(src,dst,1.0));}}
+        let g=WeightedGraph::new(&nodes,&edges).unwrap();
+        assert!(g.has_profile_quotient());
+        assert_eq!(g.transition_profile_count(),3);
+        assert_eq!(g.quotient_edge_count(),Some(2));
+        let mut reference=g.clone();reference.quotient=None;
+        let seeds=[Seed{node:0,weight:1.0},Seed{node:1,weight:3.0},Seed{node:119,weight:2.0}];
+        let o=PprOptions{max_iterations:7,tolerance:1e-30,..PprOptions::default()};
+        let a=g.personalized_pagerank(&seeds,o).unwrap();
+        let b=reference.personalized_pagerank(&seeds,o).unwrap();
+        assert!(a.used_profile_quotient);assert_eq!(a.state_dimension,3);
+        assert_eq!(a.iterations,7);assert_eq!(b.iterations,7);
+        for (x,y) in a.scores.iter().zip(&b.scores){near(x.score,y.score);}
+        near(a.l1_step,b.l1_step);
+        assert!(a.work_units<b.work_units);
+        let a=g.personalized_pagerank(&seeds,PprOptions::default()).unwrap();
+        let b=reference.personalized_pagerank(&seeds,PprOptions::default()).unwrap();
+        assert!(a.converged&&b.converged);
+        for (x,y) in a.scores.iter().zip(&b.scores){near(x.score,y.score);}
+        assert!(a.scores[1].score>a.scores[0].score);
+        near(a.probability_mass,1.0);
+    }
+    #[test]
+    fn short_horizon_retains_vertex_iteration(){
+        let nodes=(0..100).collect::<Vec<i64>>();
+        let edges=(0..90).flat_map(|src|(90..100).map(move |dst|e(src,dst,1.0))).collect::<Vec<_>>();
+        let g=WeightedGraph::new(&nodes,&edges).unwrap();
+        assert!(g.has_profile_quotient());
+        let r=g.personalized_pagerank(&[seed(0)],PprOptions{max_iterations:1,..PprOptions::default()}).unwrap();
+        assert!(!r.used_profile_quotient);assert_eq!(r.iterations,1);
+        assert_eq!(r.state_dimension,100);assert_eq!(r.work_units,g.iteration_work_units().unwrap());
+        near(r.scores[0].score,0.15);near(r.scores[90].score,0.085);
     }
     #[test]
     fn weights_validation_and_bounded_convergence(){
