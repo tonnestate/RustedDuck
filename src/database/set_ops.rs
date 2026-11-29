@@ -130,6 +130,7 @@ fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::TimestampS=>if matches!(&value,Value::TimestampS(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::TimestampMs=>if matches!(&value,Value::TimestampMs(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::TimestampNs=>if matches!(&value,Value::TimestampNs(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TimestampTz=>if matches!(&value,Value::TimestampTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Boolean=>if matches!(&value,Value::Boolean(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UHugeInt=>{
             let n=match value{Value::Count(n)|Value::Unsigned(n)=>n,

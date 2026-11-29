@@ -128,13 +128,19 @@ pub fn format_timestamp(n:i64)->String{
 }
 pub(crate) fn parse_coordinate(t:crate::types::LogicalType,text:&str)->Result<i64,String>{
     use crate::types::LogicalType::*;
-    match t{Date=>parse_date(text).map(i64::from),Time=>parse_time(text),Timestamp=>parse_timestamp(text),TimestampS|TimestampMs|TimestampNs=>parse_precise_timestamp(t,text),_=>Err("not a temporal type".into())}
+    match t{Date=>parse_date(text).map(i64::from),Time=>parse_time(text),Timestamp=>parse_timestamp(text),TimestampS|TimestampMs|TimestampNs=>parse_precise_timestamp(t,text),TimestampTz=>parse_timestamp_tz(text),_=>Err("not a temporal type".into())}
 }
 pub(crate) fn temporal_predicate(t:crate::types::LogicalType,column:usize,op:Compare,text:&str)->Result<Predicate,String>{
     Ok(Predicate::Atom(Atom::Compare{column,op,value:Some(parse_coordinate(t,text)?)}))
 }
 pub(crate) fn cast_coordinate(source:crate::types::LogicalType,target:crate::types::LogicalType,n:i64)->Result<i64,String>{
     use crate::types::LogicalType::*;
+    if source==TimestampTz||target==TimestampTz{
+        let source=if source==TimestampTz{Timestamp}else{source};
+        let target=if target==TimestampTz{Timestamp}else{target};
+        if source==target{return Ok(n);}
+        return cast_coordinate(source,target,n);
+    }
     if source.timestamp_units().is_some()&&target.timestamp_units().is_some(){return rescale_timestamp(source,target,n);}
     if source==Date&&target.timestamp_units().is_some(){return rescale_timestamp(Timestamp,target,date_to_timestamp(i32::try_from(n).map_err(|_|"invalid DATE")?)?);}
     if source.timestamp_units().is_some()&&matches!(target,Date|Time)&&source!=Timestamp{return cast_coordinate(Timestamp,target,rescale_timestamp(source,Timestamp,n)?);}
@@ -762,4 +768,59 @@ mod timestamp_precision_tests{
         }
     }
     fn i64_type()->LogicalType{LogicalType::TimestampNs}
+}
+
+// UTC is the deterministic session zone for this initial TIMESTAMPTZ
+// implementation. Named zones and daylight-saving transitions are not
+// approximated using a fixed offset.
+pub fn parse_timestamp_tz(text:&str)->Result<i64,String>{
+    let s=text.trim();
+    if let Some(base)=s.strip_suffix('Z').or_else(||s.strip_suffix('z')).or_else(||s.strip_suffix(" UTC")){
+        return parse_timestamp(base.trim_end());
+    }
+    // Offset signs are recognized only after a date/time separator.
+    // Date hyphens and the BC suffix are not time-zone offsets.
+    let split=s.find(|c|c==' '||c=='T');
+    let offset=split.and_then(|i|s[i+1..].char_indices().find(|(_,c)|*c=='+'||*c=='-').map(|(j,c)|(i+1+j,c)));
+    let Some((at,sign))=offset else{return parse_timestamp(s);};
+    let raw=&s[at+1..];
+    let digit=|v:&str|->Result<i64,String>{
+        if v.len()!=2||!v.bytes().all(|b|b.is_ascii_digit()){return Err("invalid UTC offset".into());}
+        v.parse().map_err(|_|"invalid UTC offset".into())
+    };
+    let (h,m,sec)=if raw.contains(':'){
+        let fields=raw.split(':').collect::<Vec<_>>();
+        match fields.as_slice(){[h,m]=>(digit(h)?,digit(m)?,0),[h,m,s]=>(digit(h)?,digit(m)?,digit(s)?),_=>return Err("invalid UTC offset".into())}
+    }else{
+        if !raw.is_ascii(){return Err("invalid UTC offset".into());}
+        match raw.len(){2=>(digit(raw)?,0,0),4=>(digit(&raw[..2])?,digit(&raw[2..])?,0),6=>(digit(&raw[..2])?,digit(&raw[2..4])?,digit(&raw[4..])?),_=>return Err("invalid UTC offset".into())}
+    };
+    if h>23||m>59||sec>59{return Err("UTC offset out of range".into());}
+    let local=parse_timestamp(s[..at].trim_end())?;
+    if local==i64::MIN||local==i64::MAX{return Err("invalid offset on infinity".into());}
+    let delta=(h*3600+m*60+sec)*1_000_000;
+    let utc=if sign=='+'{local.checked_sub(delta)}else{local.checked_add(delta)}.ok_or("TIMESTAMPTZ overflow")?;
+    if utc==i64::MIN||utc==i64::MAX{return Err("TIMESTAMPTZ overflow".into());}
+    Ok(utc)
+}
+pub fn format_timestamp_tz(n:i64)->String{
+    if n==i64::MIN||n==i64::MAX{return format_timestamp(n);}
+    format!("{}+00",format_timestamp(n))
+}
+#[cfg(test)]
+mod timezone_tests{
+    use super::*;
+    #[test]
+    fn explicit_offsets_and_utc_roundtrip(){
+        assert_eq!(parse_timestamp_tz("1970-01-01 01:00:00+01"),Ok(0));
+        assert_eq!(parse_timestamp_tz("1969-12-31 19:00:00-05:00"),Ok(0));
+        assert_eq!(parse_timestamp_tz("1970-01-01 05:30:00+0530"),Ok(0));
+        assert_eq!(parse_timestamp_tz("1970-01-01T00:00:00Z"),Ok(0));
+        assert_eq!(parse_timestamp_tz("1970-01-01 00:00:00.000001+00:00"),Ok(1));
+        assert!(parse_timestamp_tz("1970-01-01 00:00:00+24:00").is_err());
+        assert!(parse_timestamp_tz("1970-01-01 00:00:00 Europe/Berlin").is_err());
+        for v in [-1,0,1,1_000_000,i64::MIN,i64::MAX]{
+            assert_eq!(parse_timestamp_tz(&format_timestamp_tz(v)),Ok(v));
+        }
+    }
 }

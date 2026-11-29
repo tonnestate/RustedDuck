@@ -346,7 +346,7 @@ impl Database{
                 Agg::Avg=>return Err(error("recursive AVG payload not yet supported")),
                 Agg::Count=>LogicalType::BigInt,
                 Agg::Sum=>{
-                    if types[i].is_float()||types[i].is_decimal()||matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs){
+                    if types[i].is_float()||types[i].is_decimal()||matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz){
                         return Err(error("recursive SUM requires a supported signed/unsigned <=64-bit integer, HUGEINT or BOOLEAN"));
                     }
                     LogicalType::HugeInt
