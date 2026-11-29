@@ -992,7 +992,7 @@ impl Weight{
         }
         Ok(Some(Self::from_pieces(out)))
     }
-    fn base_iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{"
+    fn base_iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{
         (0..self.len()).map(move |i|self.0.as_ref().expect("nonempty weight").get(i))
     }
     fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{
