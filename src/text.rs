@@ -27,6 +27,16 @@ impl Dictionary{
         data.values.push(bytes.clone());data.ids.insert(bytes,id);data.bytes=total;
         Ok(id)
     }
+    // The catalog must supply the schema; dictionary IDs remain physical
+    // coordinates and never stand in for logical type identity.
+    pub(crate) fn intern_nested(&mut self,ty:&crate::nested::NestedType,value:&crate::nested::NestedValue)->Result<i64,crate::nested::NestedError>{
+        let bytes=ty.encode_value(value)?;
+        self.intern_blob(&bytes).map_err(|_|crate::nested::NestedError::Limit)
+    }
+    pub(crate) fn get_nested(&self,ty:&crate::nested::NestedType,id:i64)->Result<crate::nested::NestedValue,crate::nested::NestedError>{
+        let bytes=self.get_blob(id).ok_or(crate::nested::NestedError::InvalidEncoding)?;
+        ty.decode_value(bytes)
+    }
     pub(crate) fn count_for(&self,ty:LogicalType)->usize{
         if matches!(ty,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){self.blob_len()}else{self.len()}
     }
