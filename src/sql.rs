@@ -47,6 +47,7 @@ impl Scalar {
             }
             Self::ListCall(f @ crate::list::Function::Comparison(_),args) if args.len()==2=>format!("({} {} {})",args[0].label(),f.name(),args[1].label()),
             Self::ListCall(f @ crate::list::Function::IsNull(_),args) if args.len()==1=>format!("({} {})",args[0].label(),f.name()),
+            Self::ListCall(crate::list::Function::StructPack,args)=>format!("struct_pack({})",args.chunks_exact(2).map(|p|if let Scalar::TextLiteral(name)=&p[0]{format!("{name}:={}",p[1].label())}else{String::new()}).collect::<Vec<_>>().join(",")),
             Self::ListCall(crate::list::Function::Subscript,args) if args.len()==2=>format!("{}[{}]",args[0].label(),args[1].label()),
             Self::ListCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::BinaryCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
@@ -483,14 +484,42 @@ impl Parser {
         self.expect(Token::R)?;Ok(Some(TextSpec{column,pattern,options,op}))
     }
     fn logical_type(&mut self)->Result<LogicalType,String>{
+        self.logical_type_at(1)
+    }
+    fn logical_type_at(&mut self,depth:usize)->Result<LogicalType,String>{
+        if depth>crate::nested::MAX_DEPTH{return Err("nested type depth limit".into());}
         let name=self.ident()?;
+        if name=="struct"{
+            self.expect(Token::L)?;
+            let mut fields=Vec::new();
+            loop{
+                if fields.len()>=crate::nested::MAX_FIELDS{return Err("STRUCT field limit".into());}
+                let name=self.ident()?;
+                let ty=crate::nested::catalog_schema(self.logical_type_at(depth+1)?).map_err(|e|format!("STRUCT field: {e:?}"))?;
+                fields.push(crate::nested::Field{name,ty});
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;
+            let mut schema=crate::nested::NestedType::Struct(fields);
+            while self.take(Token::LB){
+                if self.take(Token::RB){schema=crate::nested::NestedType::List(Box::new(schema));}
+                else{
+                    let n=self.nonnegative()?;
+                    if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension limit".into());}
+                    self.expect(Token::RB)?;
+                    schema=crate::nested::NestedType::Array(Box::new(schema),n as u32);
+                }
+                schema.validate().map_err(|e|format!("nested type: {e:?}"))?;
+            }
+            return crate::nested::intern_catalog_schema(&schema).map_err(|e|format!("STRUCT type: {e:?}"));
+        }
         if name=="map"{
             self.expect(Token::L)?;
             if matches!(self.peek(),Some(Token::Word(w)) if w=="map"){return Err("nested MAP catalog types not yet supported".into());}
-            let key=self.logical_type()?;
+            let key=self.logical_type_at(depth+1)?;
             self.expect(Token::Comma)?;
             if matches!(self.peek(),Some(Token::Word(w)) if w=="map"){return Err("nested MAP catalog types not yet supported".into());}
-            let value=self.logical_type()?;
+            let value=self.logical_type_at(depth+1)?;
             self.expect(Token::R)?;
             return LogicalType::map_type(key,value).ok_or("unsupported MAP child type".into());
         }
@@ -557,6 +586,19 @@ impl Parser {
             if let Some(function)=list{
                 let push_front=matches!(self.peek(),Some(Token::Word(w)) if w=="array_push_front");
                 self.next();self.expect(Token::L)?;
+                if function==crate::list::Function::StructPack{
+                    let mut args=Vec::new();
+                    loop{
+                        if args.len()>=128{return Err("STRUCT_PACK field limit".into());}
+                        let field=self.ident()?;
+                        self.expect(Token::Colon)?;self.expect(Token::Op(Compare::Eq))?;
+                        args.push(Scalar::TextLiteral(field));
+                        args.push(self.scalar(depth+1)?);
+                        if !self.take(Token::Comma){break;}
+                    }
+                    self.expect(Token::R)?;
+                    return Ok(Scalar::ListCall(function,args));
+                }
                 if function==crate::list::Function::Reduce{
                     let list=self.scalar(depth+1)?;
                     self.expect(Token::Comma)?;self.word("lambda")?;

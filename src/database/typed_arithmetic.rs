@@ -15,11 +15,11 @@ const MAX_GROUP_CELLS:usize=8_388_608;
 
 fn numeric_type(t:LogicalType)->bool{t.is_float()||t.is_decimal()}
 fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)}
-pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)))}
+pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)))}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)|Scalar::ListCall(..)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||requires_typed(e),
+        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
@@ -86,6 +86,9 @@ enum Kind{
     SequenceApproxCountDistinct(Box<Bound>),
     MapOperation(crate::list::Function,Vec<Bound>),
     MapAccess(crate::list::Function,Vec<Bound>),
+    StructPack(Vec<Bound>),
+    StructExtract(Box<Bound>,String),
+    MapEntries(Box<Bound>,bool),
     UnsignedSequenceCall(crate::list::Function,Vec<Bound>),
     SequenceBitStringAgg(Box<Bound>,Option<(i64,i64)>),
     BitStringCast(Box<Bound>,bool),
@@ -311,6 +314,44 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Some((lo,hi))
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
+            }
+            if *f==Function::StructPack{
+                let mut fields=Vec::new();let mut bound=Vec::new();
+                for pair in args.chunks_exact(2){
+                    let Scalar::TextLiteral(name)=&pair[0]else{return Err(error("STRUCT_PACK requires named fields"));};
+                    let b=if matches!(&pair[1],Scalar::Literal(None)){
+                        Bound{ty:LogicalType::BigInt,kind:Kind::Constant(vec![None])}
+                    }else if let Scalar::Literal(Some(v))=&pair[1]{
+                        bind(&Scalar::Cast(Box::new(pair[1].clone()),if i32::try_from(*v).is_ok(){LogicalType::Integer}else{LogicalType::BigInt},false),types,resolve)?
+                    }else{bind(&pair[1],types,resolve)?};
+                    let ty=crate::nested::catalog_schema(b.ty).map_err(|e|error(format!("STRUCT field: {e:?}")))?;
+                    fields.push(crate::nested::Field{name:name.clone(),ty});bound.push(b);
+                }
+                let ty=crate::nested::intern_catalog_schema(&crate::nested::NestedType::Struct(fields)).map_err(|e|error(format!("STRUCT schema: {e:?}")))?;
+                return Ok(Bound{ty,kind:Kind::StructPack(bound)});
+            }
+            if *f==Function::StructExtract{
+                let input=bind(&args[0],types,resolve)?;
+                let Scalar::TextLiteral(name)=&args[1]else{return Err(error("STRUCT_EXTRACT requires a constant field name"));};
+                let schema=crate::nested::catalog_schema(input.ty).map_err(|_|error("STRUCT schema required"))?;
+                let (_,child)=schema.field(name).map_err(|_|error("unknown STRUCT field"))?;
+                let ty=crate::nested::catalog_type(child).map_err(|_|error("unsupported STRUCT field type"))?;
+                return Ok(Bound{ty,kind:Kind::StructExtract(Box::new(input),name.clone())});
+            }
+            if matches!(f,Function::MapEntries|Function::MapFromEntries){
+                let input=bind(&args[0],types,resolve)?;
+                let schema=crate::nested::catalog_schema(input.ty).map_err(|_|error("MAP entries schema required"))?;
+                let result=if *f==Function::MapEntries{
+                    schema.map_entries_type().map_err(|_|error("MAP_ENTRIES requires MAP"))?
+                }else{
+                    use crate::nested::NestedType as T;
+                    let T::List(row)=schema else{return Err(error("MAP_FROM_ENTRIES requires STRUCT list"));};
+                    let T::Struct(fields)=*row else{return Err(error("MAP_FROM_ENTRIES requires STRUCT list"));};
+                    if fields.len()!=2{return Err(error("MAP_FROM_ENTRIES requires two fields"));}
+                    T::Map(Box::new(fields[0].ty.clone()),Box::new(fields[1].ty.clone()))
+                };
+                let ty=crate::nested::catalog_type(&result).map_err(|_|error("unsupported MAP entries result"))?;
+                return Ok(Bound{ty,kind:Kind::MapEntries(Box::new(input),*f==Function::MapFromEntries)});
             }
             if *f==Function::Subscript{
                 let base=bind(&args[0],types,resolve)?;
@@ -931,6 +972,12 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 if b.ty.is_text_sequence(){return Ok(Bound{ty:*target,kind:Kind::ArrayCast(Box::new(b),*try_cast)});}
                 return Err(error("VARCHAR LIST/ARRAY requires a matching element type"));
             }
+            if target.is_nested(){
+                if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
+                let b=bind(input,types,resolve)?;
+                if b.ty==*target{return Ok(b);}
+                return Err(error("nested CAST requires identical schema"));
+            }
             if target.is_ubigint_sequence(){
                 if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
                 let spelling=match input.as_ref(){Scalar::TextLiteral(s)=>Some(s),Scalar::Cast(inner,t,false) if t.is_sequence()=>match inner.as_ref(){Scalar::TextLiteral(s)=>Some(s),_=>None},_=>None};
@@ -1139,7 +1186,7 @@ pub(super) fn output_type(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)
 }
 
 fn aggregate_input(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
-    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
+    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
         let (expr,ty)=super::scalar::bind_scalar(e,types,resolve)?;
         let program=crate::expression::ExpressionProgram::compile(types.len(),&[expr]).map_err(QueryError::from)?;
         Ok(Bound{ty,kind:Kind::IntegerExpression(program)})
@@ -2049,6 +2096,65 @@ impl Bound{
                 }
                 values.into_iter().map(crate::representation::choose).collect()
             }
+            Kind::StructPack(args)=>{
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let schema=crate::nested::catalog_schema(self.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,i64>::new();let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let key=inputs.iter().flat_map(|lanes|lanes.iter().map(|c|c.get(i))).collect::<Vec<_>>();
+                    let id=if let Some(v)=cache.get(&key){*v}else{
+                        let children=args.iter().zip(&inputs).map(|(arg,lanes)|nested_from_coordinates(arg.ty,lanes,i,dictionary,work)).collect::<Result<Vec<_>,_>>()?;
+                        let bytes=schema.encode_value(&crate::nested::NestedValue::Struct(children)).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=intern_map_result(Some(bytes),work,dictionary)?.ok_or(QueryError::InvalidBindings)?;
+                        cache.insert(key,v);v
+                    };
+                    out.push(Some(id));
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::StructExtract(input,name)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let schema=crate::nested::catalog_schema(input.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let v=if let Some(v)=cache.get(&id){v.clone()}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                        charge(work,bytes.len(),4)?;
+                        let value=schema.extract_field(bytes,name).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=nested_to_coordinates(self.ty,value,dictionary,work)?;
+                        if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(id,v.clone());v
+                    };
+                    for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::MapEntries(input,reverse)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let src=crate::nested::catalog_schema(input.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let dst=crate::nested::catalog_schema(self.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<i64,i64>::new();let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{out.push(None);continue;};
+                    let v=if let Some(v)=cache.get(&id){*v}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                        charge(work,bytes.len(),8)?;
+                        let value=if *reverse{
+                            let entries=src.decode_value(bytes).map_err(|_|QueryError::InvalidBindings)?;
+                            // Entry field names are not significant in the
+                            // inverse conversion; their two child types are.
+                            dst.map_from_entries(&entries)
+                        }else{src.map_entries(bytes)}.map_err(|_|QueryError::InvalidBindings)?;
+                        let b=dst.encode_value(&value).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=intern_map_result(Some(b),work,dictionary)?.ok_or(QueryError::InvalidBindings)?;
+                        cache.insert(id,v);v
+                    };
+                    out.push(Some(v));
+                }
+                vec![crate::representation::choose(out)]
+            }
             Kind::MapAccess(f,args)=>{
                 use crate::list::Function as F;
                 use crate::nested::NestedValue as V;
@@ -2776,14 +2882,14 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
         Agg::Avg=>match ty{
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("AVG requires supported numeric input")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("AVG requires supported numeric input")),
             _=>LogicalType::Double,
         },
         Agg::Min|Agg::Max=>ty,
         Agg::Sum=>match ty{
             LogicalType::Decimal(t)=>LogicalType::Decimal(decimal_type(38,t.scale())?),
             t if t.is_float()=>LogicalType::Double,
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("SUM not supported for this type")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("SUM not supported for this type")),
             _=>LogicalType::HugeInt,
         },
     })
@@ -4122,5 +4228,72 @@ mod map_entry_sql_tests{
         db.execute("INSERT INTO t VALUES ([0.01],[999999999999999999999999999999999999.99])").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT map_contains_entry(map(k,v),0.01,999999999999999999999999999999999999.99),map_contains_value(map(k,v),999999999999999999999999999999999999.98),map_contains_entry(list_histogram(k),0.01,1) FROM t").unwrap()else{panic!("rows")};
         assert_eq!(rows[0],vec![Value::Boolean(true),Value::Boolean(false),Value::Boolean(true)]);
+    }
+}
+
+
+fn nested_from_coordinates(t:LogicalType,lanes:&[Column],i:usize,dictionary:&Dictionary,work:&mut usize)->Result<crate::nested::NestedValue,QueryError>{
+    use crate::nested::NestedValue as V;
+    let Some(h)=lanes.first().ok_or(QueryError::InvalidBindings)?.get(i)else{return Ok(V::Null);};
+    if t.is_nested()||t.is_map()||t.is_sequence()||t==LogicalType::Blob{
+        let b=dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?;
+        charge(work,b.len(),4)?;
+        if t==LogicalType::Blob{return Ok(V::Blob(b.to_vec()));}
+        if t.is_sequence(){return crate::list::nested_sequence_value(t,b).map_err(|_|QueryError::InvalidBindings);}
+        return crate::nested::catalog_schema(t).and_then(|s|s.decode_value(b)).map_err(|_|QueryError::InvalidBindings);
+    }
+    if t.signed()||t.unsigned(){return Ok(V::Integer(t.decode(h)));}
+    if t==LogicalType::Varchar{charge(work,dictionary.get(h).ok_or(QueryError::InvalidBindings)?.len(),1)?;}
+    map_scalar_from_coordinates(t,lanes,i,dictionary)
+}
+fn nested_to_coordinates(t:LogicalType,v:crate::nested::NestedValue,dictionary:&mut Dictionary,work:&mut usize)->Result<Vec<Option<i64>>,QueryError>{
+    use crate::nested::NestedValue as V;
+    if v==V::Null{return Ok(vec![None;wide::width(&[t])]);}
+    if t.is_nested()||t.is_map(){
+        let bytes=crate::nested::catalog_schema(t).and_then(|s|s.encode_value(&v)).map_err(|_|QueryError::InvalidBindings)?;
+        return Ok(vec![intern_map_result(Some(bytes),work,dictionary)?]);
+    }
+    if t.is_sequence(){
+        let V::Sequence(seq)=v else{return Err(QueryError::InvalidBindings);};
+        let child=crate::list::sequence_element(t).ok_or(QueryError::InvalidBindings)?;
+        let b=crate::list::map_child_list(child,&seq).map_err(|_|QueryError::InvalidBindings)?;
+        if !crate::list::valid_binary_for(t,&b){return Err(QueryError::InvalidBindings);}
+        return Ok(vec![intern_map_result(Some(b),work,dictionary)?]);
+    }
+    if t==LogicalType::Blob{
+        let V::Blob(b)=v else{return Err(QueryError::InvalidBindings);};
+        return Ok(vec![intern_map_result(Some(b),work,dictionary)?]);
+    }
+    if t.signed()||t.unsigned(){
+        let V::Integer(x)=v else{return Err(QueryError::InvalidBindings);};
+        return Ok(vec![t.convert(Some(x)).ok_or(QueryError::Overflow)?]);
+    }
+    map_scalar_to_coordinates(t,v,dictionary)
+}
+#[cfg(test)]
+mod native_struct_sql_tests{
+    use super::*;
+    #[test]
+    fn struct_pack_extract_and_map_entry_roundtrip(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, name VARCHAR,k BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'a',[1,1,2]),(2,NULL,[])").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(struct_pack(id:=id,name:=name),'ID'),struct_extract(struct_pack(id:=id,name:=name),'name'),map_extract_value(map_from_entries(map_entries(list_histogram(k))),1) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(1),Value::Text("a".into()),Value::Unsigned(2)]);
+        assert_eq!(rows[1],vec![Value::Integer(2),Value::Null,Value::Null]);
+        db.execute("CREATE TABLE out AS SELECT struct_pack(id:=id,name:=name) AS s,map_entries(list_histogram(k)) AS e FROM t").unwrap();
+        let types=db.column_types("out").unwrap();
+        assert!(types.iter().all(|t|t.is_nested()));
+        assert!(db.execute("SELECT struct_pack(a:=id,a:=name) FROM t").is_err());
+    }
+    #[test]
+    fn nested_struct_extract_and_declared_schema(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE out(s STRUCT(id BIGINT,child STRUCT(name VARCHAR)))").unwrap();
+        db.execute("CREATE TABLE t(id BIGINT,n VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (7,'x')").unwrap();
+        db.execute("INSERT INTO out SELECT struct_pack(id:=id,child:=struct_pack(name:=n)) FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(struct_extract(s,'child'),'name') FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text("x".into())]]);
     }
 }

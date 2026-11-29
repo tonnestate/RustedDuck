@@ -120,7 +120,9 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
             // CTAS deliberately copies only names and types.
             if default.is_some()||*required{return Err(std::fmt::Error);}
             if i!=0{out.write_char(',')?;}
-            if let super::LogicalType::Decimal(d)=ty{
+            if ty.is_nested()||ty.is_map(){
+                write!(&mut out,"{name} {}",crate::nested::catalog_sql_type(*ty).map_err(|_|std::fmt::Error)?)?;
+            }else if let super::LogicalType::Decimal(d)=ty{
                 write!(&mut out,"{name} DECIMAL({},{})",d.width(),d.scale())?;
             }else if let crate::types::LogicalType::DecimalList(d)=ty{write!(&mut out,"{name} DECIMAL({},{})[]",d.width(),d.scale())?;
             }else if let crate::types::LogicalType::DecimalArray(d,n)=ty{write!(&mut out,"{name} DECIMAL({},{})[{n}]",d.width(),d.scale())?;

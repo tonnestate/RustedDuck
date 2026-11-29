@@ -92,7 +92,7 @@ fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
     if a==Interval||b==Interval{return None;}
     if a==b{return Some(a);}
-    if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||matches!(a,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..))||matches!(b,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..))||a.is_sequence()||b.is_sequence(){return None;}
+    if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||matches!(a,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||matches!(b,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||a.is_sequence()||b.is_sequence(){return None;}
     if a.is_decimal()||b.is_decimal(){
         let (Decimal(a),Decimal(b))=(a,b)else{return None;};
         let scale=a.scale().max(b.scale());
@@ -134,6 +134,7 @@ fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::TimeTz=>if matches!(&value,Value::TimeTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Uuid=>if matches!(&value,Value::Uuid(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Blob=>if matches!(&value,Value::Blob(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Nested(schema)=>if matches!(&value,Value::Nested(s,_) if *s==schema){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Map(k,v)=>if matches!(&value,Value::Map(a,b,_) if *a==k&&*b==v){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BitString=>if matches!(&value,Value::BitString(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UBigIntList=>if matches!(&value,Value::UBigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},

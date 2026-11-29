@@ -736,3 +736,115 @@ mod native_map_entry_tests{
         assert_eq!(ty.map_from_entries(&NestedValue::Sequence(vec![e.clone(),e])),Err(NestedError::DuplicateKey));
     }
 }
+
+
+// The catalog retains Copy descriptors. Intern only canonical schema
+// bytes, with a process-wide hard bound; no runtime ID is persisted.
+pub(crate) const MAX_CATALOG_SCHEMAS:usize=4096;
+pub(crate) const MAX_CATALOG_SCHEMA_BYTES:usize=16*1024*1024;
+#[derive(Default)]
+struct SchemaPool{bytes:usize,schemas:BTreeSet<&'static [u8]>}
+static CATALOG_SCHEMAS:std::sync::OnceLock<std::sync::Mutex<SchemaPool>>=std::sync::OnceLock::new();
+pub(crate) fn intern_catalog_schema(schema:&NestedType)->Result<LogicalType,NestedError>{
+    if matches!(schema,NestedType::Scalar(_)){return Err(NestedError::InvalidSchema);}
+    let bytes=schema.encode_schema()?;
+    let mut pool=CATALOG_SCHEMAS.get_or_init(||std::sync::Mutex::new(SchemaPool::default())).lock().map_err(|_|NestedError::Limit)?;
+    if let Some(&known)=pool.schemas.get(bytes.as_slice()){return Ok(LogicalType::Nested(known));}
+    if pool.schemas.len()>=MAX_CATALOG_SCHEMAS||bytes.len()>MAX_CATALOG_SCHEMA_BYTES.saturating_sub(pool.bytes){return Err(NestedError::Limit);}
+    pool.bytes+=bytes.len();
+    let stable:&'static [u8]=Box::leak(bytes.into_boxed_slice());
+    pool.schemas.insert(stable);
+    Ok(LogicalType::Nested(stable))
+}
+pub(crate) fn catalog_schema(t:LogicalType)->Result<NestedType,NestedError>{
+    if let LogicalType::Nested(bytes)=t{return NestedType::decode_schema(bytes);}
+    if t.is_map(){return catalog_map_schema(t).ok_or(NestedError::InvalidSchema);}
+    if let Some(child)=crate::list::sequence_element(t){
+        let child=Box::new(NestedType::Scalar(child));
+        return Ok(if let Some(n)=t.array_length(){NestedType::Array(child,n)}else{NestedType::List(child)});
+    }
+    // UHUGEINT and HUGEINT are not yet wired to nested SQL lanes.
+    if t==LogicalType::UHugeInt||t==LogicalType::HugeInt{return Err(NestedError::InvalidSchema);}
+    let result=NestedType::Scalar(t);
+    result.validate()?;
+    Ok(result)
+}
+pub(crate) fn catalog_type(schema:&NestedType)->Result<LogicalType,NestedError>{
+    match schema{
+        NestedType::Scalar(t)=>{catalog_schema(*t)?;Ok(*t)}
+        NestedType::Map(k,v)=>{
+            if let (NestedType::Scalar(k),NestedType::Scalar(v))=(&**k,&**v){
+                if let Some(t)=LogicalType::map_type(*k,*v){return Ok(t);}
+            }
+            intern_catalog_schema(schema)
+        }
+        NestedType::List(t)|NestedType::Array(t,_)=>{
+            if let NestedType::Scalar(child)=&**t{
+                let n=if let NestedType::Array(_,n)=schema{Some(*n)}else{None};
+                if let Some(ty)=crate::list::sequence_construct_type(*child,n){
+                    // Do not widen INTEGER[] implicitly during schema decoding.
+                    if crate::list::sequence_element(ty)==Some(*child){return Ok(ty);}
+                }
+            }
+            intern_catalog_schema(schema)
+        }
+        _=>intern_catalog_schema(schema),
+    }
+}
+pub(crate) fn valid_catalog_nested(t:LogicalType,b:&[u8])->bool{
+    t.is_nested()&&catalog_schema(t).is_ok_and(|s|s.decode_value(b).is_ok_and(|v|v!=NestedValue::Null))
+}
+/// SQL spelling for materialized CREATE journal records. Current lexer
+/// accepts unquoted ASCII identifiers only, so reject unsupported names.
+pub(crate) fn catalog_sql_type(t:LogicalType)->Result<String,NestedError>{
+    fn spelling(s:&NestedType)->Result<String,NestedError>{
+        Ok(match s{
+            NestedType::Scalar(t)=>match t{
+                LogicalType::Decimal(d)=>format!("DECIMAL({},{})",d.width(),d.scale()),
+                LogicalType::Varchar=>"VARCHAR".into(),LogicalType::Boolean=>"BOOLEAN".into(),
+                LogicalType::BigInt=>"BIGINT".into(),LogicalType::UBigInt=>"UBIGINT".into(),
+                LogicalType::TinyInt=>"TINYINT".into(),LogicalType::SmallInt=>"SMALLINT".into(),LogicalType::Integer=>"INTEGER".into(),
+                LogicalType::UTinyInt=>"UTINYINT".into(),LogicalType::USmallInt=>"USMALLINT".into(),LogicalType::UInteger=>"UINTEGER".into(),
+                LogicalType::Float=>"FLOAT".into(),LogicalType::Double=>"DOUBLE".into(),LogicalType::Blob=>"BLOB".into(),
+                _=>return Err(NestedError::InvalidSchema),
+            },
+            NestedType::Struct(fields)=>{
+                let mut out=Vec::new();
+                for f in fields{
+                    if !f.name.bytes().enumerate().all(|(i,b)|b==b'_'||b.is_ascii_lowercase()||(i>0&&b.is_ascii_digit())){return Err(NestedError::InvalidSchema);}
+                    out.push(format!("{} {}",f.name,spelling(&f.ty)?));
+                }
+                format!("STRUCT({})",out.join(","))
+            }
+            NestedType::List(t)=>format!("{}[]",spelling(t)?),
+            NestedType::Array(t,n)=>format!("{}[{n}]",spelling(t)?),
+            NestedType::Map(k,v)=>format!("MAP({},{})",spelling(k)?,spelling(v)?),
+        })
+    }
+    spelling(&catalog_schema(t)?)
+}
+pub fn format_catalog_nested(schema_bytes:&[u8],bytes:&[u8])->Result<String,NestedError>{
+    let schema=NestedType::decode_schema(schema_bytes)?;
+    fn render(s:&NestedType,v:&NestedValue)->Result<String,NestedError>{
+        if *v==NestedValue::Null{return Ok("NULL".into());}
+        Ok(match (s,v){
+            (_,NestedValue::Integer(v))=>v.to_string(),
+            (_,NestedValue::Boolean(v))=>v.to_string(),
+            (_,NestedValue::Text(v))=>format!("'{}'",v.replace('\'',"''")),
+            (_,NestedValue::Blob(v))=>crate::blob::format(v),
+            (NestedType::Scalar(t),NestedValue::FloatKey(k))=>if *t==LogicalType::Float{numeric::float_from_key(*k).to_string()}else{numeric::double_from_key(*k).to_string()},
+            (NestedType::Scalar(LogicalType::Decimal(d)),NestedValue::Decimal(v))=>Decimal::from_scaled(*d,*v).map_err(|_|NestedError::TypeMismatch)?.to_string(),
+            (NestedType::Struct(fields),NestedValue::Struct(values))=>{
+                let mut out=Vec::new();for (f,v) in fields.iter().zip(values){out.push(format!("{}: {}",f.name,render(&f.ty,v)?));}
+                format!("{{{}}}",out.join(", "))
+            }
+            (NestedType::List(t)|NestedType::Array(t,_),NestedValue::Sequence(values))=>format!("[{}]",values.iter().map(|v|render(t,v)).collect::<Result<Vec<_>,_>>()?.join(", ")),
+            (NestedType::Map(k,v),NestedValue::Map(entries))=>{
+                let mut out=Vec::new();for (a,b) in entries{out.push(format!("{}={}",render(k,a)?,render(v,b)?));}
+                format!("{{{}}}",out.join(", "))
+            }
+            _=>return Err(NestedError::TypeMismatch),
+        })
+    }
+    render(&schema,&schema.decode_value(bytes)?)
+}

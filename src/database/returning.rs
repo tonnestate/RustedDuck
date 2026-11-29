@@ -66,6 +66,10 @@ impl Output{
                 Some(h) if f.ty.is_text_sequence()=>Value::TextList(crate::list::text_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty.is_ubigint_sequence()=>Value::UBigIntList(crate::list::unsigned_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty.is_bigint_sequence()=>Value::BigIntList(crate::list::decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
+                Some(h) if f.ty.is_nested()=>{
+                    let LogicalType::Nested(schema)=f.ty else{return Err(QueryError::InvalidBindings.into());};
+                    Value::Nested(schema,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone())
+                },
                 Some(h) if f.ty.is_map()=>{
                     let LogicalType::Map(k,v)=f.ty else{return Err(QueryError::InvalidBindings.into());};
                     Value::Map(k,v,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone())

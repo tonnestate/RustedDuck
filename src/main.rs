@@ -51,6 +51,7 @@ fn main()->io::Result<()>{
                         Value::TimeTz(t)=>rustedduck::temporal::format_time_tz(t),
                         Value::Uuid(v)=>rustedduck::uuid::format(v),
                         Value::Blob(v)=>rustedduck::blob::format(&v),
+                        Value::Nested(schema,b)=>rustedduck::nested::format_catalog_nested(schema,&b).expect("validated nested value"),
                         Value::Map(k,v,b)=>rustedduck::nested::format_catalog_map(k,v,&b).expect("validated MAP"),
                         Value::BitString(v)=>rustedduck::bitstring::format_encoded(&v).expect("validated BITSTRING"),
                         Value::BigIntList(v)=>rustedduck::list::format(&v),
