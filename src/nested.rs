@@ -22,6 +22,7 @@ pub enum NestedType{
     Struct(Vec<Field>),
     Union(Vec<Field>),
     Enum(Vec<String>),
+    Json,
     /// Unnamed ordered product; unlike STRUCT, field names do not exist.
     Tuple(Vec<NestedType>),
     List(Box<NestedType>),
@@ -43,6 +44,7 @@ pub enum NestedValue{
     Struct(Vec<NestedValue>),
     Union(u8,Box<NestedValue>),
     Enum(u16),
+    Json(String),
     Sequence(Vec<NestedValue>),
     Map(Vec<(NestedValue,NestedValue)>),
 }
@@ -89,6 +91,7 @@ impl NestedType{
                     f.ty.validate_at(depth+1,nodes)?;
                 }
             }
+            Self::Json=>{},
             Self::Enum(labels)=>{
                 if labels.is_empty(){return Err(NestedError::InvalidSchema);}
                 if labels.len()>MAX_ELEMENTS{return Err(NestedError::Limit);}
@@ -140,6 +143,7 @@ impl NestedType{
                     f.ty.write_schema(out)?;
                 }
             }
+            Self::Json=>byte(out,8)?,
             Self::Enum(labels)=>{
                 byte(out,7)?;append(out,&(labels.len() as u32).to_be_bytes())?;
                 for label in labels{
@@ -191,6 +195,7 @@ impl NestedType{
                 }
                 if tag==6{Self::Union(fields)}else{Self::Struct(fields)}
             }
+            8=>Self::Json,
             7=>{
                 let n=u32::from_be_bytes(r.fixed()?) as usize;
                 if n==0{return Err(NestedError::InvalidSchema);}
@@ -267,6 +272,10 @@ impl NestedType{
                 }
                 byte(out,0)?;
             }
+            (Self::Json,NestedValue::Json(v))=>{
+                crate::json::parse(v).map_err(|_|NestedError::InvalidEncoding)?;
+                escape_bytes(out,v.as_bytes())?;
+            }
             (Self::Enum(labels),NestedValue::Enum(index))=>{
                 if (*index as usize)>=labels.len(){return Err(NestedError::TypeMismatch);}
                 if labels.len()<=256{byte(out,*index as u8)?;}
@@ -330,6 +339,11 @@ impl NestedType{
                     else{(u128::from_be_bytes(r.fixed()?)^(1u128<<127))as i128};
                 Decimal::from_scaled(*d,v).map_err(|_|NestedError::InvalidEncoding)?;
                 NestedValue::Decimal(v)
+            }
+            Self::Json=>{
+                let v=String::from_utf8(r.escaped()?).map_err(|_|NestedError::InvalidEncoding)?;
+                crate::json::parse(&v).map_err(|_|NestedError::InvalidEncoding)?;
+                NestedValue::Json(v)
             }
             Self::Enum(labels)=>{
                 let index=if labels.len()<=256{u16::from(r.byte()?)}else{u16::from_be_bytes(r.fixed()?)};
@@ -886,6 +900,7 @@ pub(crate) fn catalog_sql_type(t:LogicalType)->Result<String,NestedError>{
                 }
                 format!("{}({})",if matches!(s,NestedType::Union(_)){"UNION"}else{"STRUCT"},out.join(","))
             }
+            NestedType::Json=>"JSON".into(),
             NestedType::Enum(labels)=>{
                 format!("ENUM({})",labels.iter().map(|label|format!("'{}'",label.replace('\'',"''"))).collect::<Vec<_>>().join(","))
             }
@@ -915,6 +930,7 @@ pub fn format_catalog_nested(schema_bytes:&[u8],bytes:&[u8])->Result<String,Nest
                 let mut out=Vec::new();for (f,v) in fields.iter().zip(values){out.push(format!("{}: {}",f.name,render(&f.ty,v)?));}
                 format!("{{{}}}",out.join(", "))
             }
+            (NestedType::Json,NestedValue::Json(v))=>v.clone(),
             (NestedType::Enum(labels),NestedValue::Enum(index))=>{
                 let label=labels.get(*index as usize).ok_or(NestedError::TypeMismatch)?;
                 format!("'{}'",label.replace('\'',"''"))

@@ -16,6 +16,7 @@ pub mod blob;
 pub mod bitstring;
 pub mod list;
 pub mod nested;
+pub(crate) mod json;
 mod text;
 #[cfg(feature = "explicit-simd")]
 mod simd;

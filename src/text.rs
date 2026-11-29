@@ -98,6 +98,10 @@ impl Dictionary{
         if t.is_nested(){return match v{
             None=>Ok(vec![None]),
             Some(crate::sql::Input::Text(s))=>{
+                if matches!(crate::nested::catalog_schema(t),Ok(crate::nested::NestedType::Json)){
+                    let bytes=crate::nested::NestedType::Json.encode_value(&crate::nested::NestedValue::Json(s)).map_err(|_|"invalid JSON")?;
+                    return self.intern_blob(&bytes).map(|id|vec![Some(id)]);
+                }
                 if let Some(bytes)=crate::nested::enum_input(t,&s).map_err(|e|format!("ENUM input: {e:?}"))?{
                     return self.intern_blob(&bytes).map(|id|vec![Some(id)]);
                 }

@@ -98,6 +98,8 @@ enum Kind{
     UnionProject(Box<Bound>,Option<usize>),
     UnionCast(Box<Bound>,Vec<u8>,bool),
     EnumCast(Box<Bound>,bool),
+    JsonCast(Box<Bound>,bool),
+    JsonQuery(crate::list::Function,Vec<Bound>),
     EnumQuery(crate::list::Function,Vec<Bound>,crate::nested::NestedType),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
@@ -390,6 +392,22 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Some((lo,hi))
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
+            }
+            if matches!(f,Function::JsonParse|Function::JsonValid|Function::JsonExtract|Function::JsonExtractString|Function::JsonExists|Function::JsonValue|Function::JsonType|Function::JsonArrayLength|Function::JsonKeys){
+                let mut inputs=Vec::new();
+                for e in args{
+                    inputs.push(if matches!(e,Scalar::Literal(None)){Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(None)}}else{bind(e,types,resolve)?});
+                }
+                if inputs[0].ty!=LogicalType::Varchar&&!is_json_type(inputs[0].ty){return Err(error("JSON function requires JSON or VARCHAR input"));}
+                if inputs.get(1).is_some_and(|b|b.ty!=LogicalType::Varchar){return Err(error("JSON path must be VARCHAR"));}
+                let ty=match f{
+                    Function::JsonValid|Function::JsonExists=>LogicalType::Boolean,
+                    Function::JsonExtractString|Function::JsonType=>LogicalType::Varchar,
+                    Function::JsonArrayLength=>LogicalType::UBigInt,
+                    Function::JsonKeys=>LogicalType::TextList,
+                    _=>crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|error("invalid JSON type"))?,
+                };
+                return Ok(Bound{ty,kind:Kind::JsonQuery(*f,inputs)});
             }
             if matches!(f,Function::EnumCode|Function::EnumFirst|Function::EnumLast|Function::EnumRange|Function::EnumRangeBoundary){
                 use crate::nested as ns;
@@ -1263,6 +1281,10 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 if b.ty==*target{return Ok(b);}
                 let src=crate::nested::catalog_schema(b.ty).map_err(|_|error("nested CAST source schema"))?;
                 let dst=crate::nested::catalog_schema(*target).map_err(|_|error("nested CAST target schema"))?;
+                if matches!(&dst,crate::nested::NestedType::Json){
+                    if b.ty!=LogicalType::Varchar{return Err(error("JSON cast currently requires VARCHAR"));}
+                    return Ok(Bound{ty:*target,kind:Kind::JsonCast(Box::new(b),*try_cast)});
+                }
                 if matches!(&dst,crate::nested::NestedType::Enum(_)){
                     if b.ty!=LogicalType::Varchar&&!matches!(&src,crate::nested::NestedType::Enum(_)){return Err(error("ENUM cast requires VARCHAR or ENUM source"));}
                     return Ok(Bound{ty:*target,kind:Kind::EnumCast(Box::new(b),*try_cast)});
@@ -1363,6 +1385,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             if *target==LogicalType::Varchar{
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
+                if is_json_type(b.ty){return Ok(Bound{ty:*target,kind:Kind::JsonCast(Box::new(b),*try_cast)});}
                 if b.ty.is_nested()&&matches!(crate::nested::catalog_schema(b.ty),Ok(crate::nested::NestedType::Enum(_))){
                     return Ok(Bound{ty:*target,kind:Kind::EnumCast(Box::new(b),*try_cast)});
                 }
@@ -2609,6 +2632,75 @@ impl Bound{
                     }
                     vec![crate::representation::choose(out)]
                 }
+            }
+            Kind::JsonCast(input,try_cast)=>{
+                use crate::nested::NestedValue as V;
+                let lanes=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=lanes[0].get(i)else{out.push(None);continue;};
+                    if let Some(v)=cache.get(&id){out.push(*v);continue;}
+                    let value=nested_from_coordinates(input.ty,&lanes,i,dictionary,work)?;
+                    let value=match value{
+                        V::Json(text)=>V::Text(text),
+                        V::Text(text)=>{
+                            match crate::json::parse(&text){
+                                Ok(_)=>V::Json(text),
+                                Err(crate::json::Error::Syntax) if *try_cast=>V::Null,
+                                Err(_)=>return Err(QueryError::InvalidBindings),
+                            }
+                        }
+                        _=>return Err(QueryError::InvalidBindings),
+                    };
+                    let v=nested_to_coordinates(self.ty,value,dictionary,work)?[0];
+                    cache.insert(id,v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::JsonQuery(f,args)=>{
+                use crate::list::Function as F;
+                use crate::nested::NestedValue as V;
+                use crate::json::Kind as J;
+                let lanes=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<(i64,Option<i64>),Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=lanes[0][0].get(i)else{out.push(None);continue;};
+                    let path=lanes.get(1).and_then(|v|v[0].get(i));
+                    if args.len()==2&&path.is_none(){out.push(None);continue;}
+                    let key=(id,path);
+                    if let Some(v)=cache.get(&key){out.push(*v);continue;}
+                    let text=match nested_from_coordinates(args[0].ty,&lanes[0],i,dictionary,work)?{
+                        V::Json(s)|V::Text(s)=>s,_=>return Err(QueryError::InvalidBindings),
+                    };
+                    let parsed=crate::json::parse(&text);
+                    let value=if *f==F::JsonValid{
+                        match parsed{Ok(_)=>V::Boolean(true),Err(crate::json::Error::Syntax)=>V::Boolean(false),Err(_)=>return Err(QueryError::JoinOutputLimit)}
+                    }else{
+                        let root=parsed.map_err(|_|QueryError::InvalidBindings)?;
+                        let found=if let Some(path)=path{
+                            let path=dictionary.get(path).ok_or(QueryError::InvalidBindings)?;
+                            charge(work,path.len(),1)?;
+                            crate::json::locate(&root,path).map_err(|_|QueryError::InvalidBindings)?
+                        }else{Some(&root)};
+                        if *f==F::JsonExists{V::Boolean(found.is_some())}
+                        else if let Some(node)=found{
+                            match f{
+                                F::JsonParse|F::JsonExtract=>V::Json(node.compact(&text)),
+                                F::JsonValue=>if matches!(&node.kind,J::Array(_)|J::Object(_)){V::Null}else{V::Json(node.compact(&text))},
+                                F::JsonExtractString=>node.string_value(&text).map(V::Text).unwrap_or(V::Null),
+                                F::JsonType=>V::Text(node.type_name(&text).to_owned()),
+                                F::JsonArrayLength=>V::Integer(match &node.kind{J::Array(v)=>v.len() as i128,_=>0}),
+                                F::JsonKeys=>V::Sequence(match &node.kind{J::Object(v)=>v.iter().map(|(k,_)|V::Text(k.clone())).collect(),_=>Vec::new()}),
+                                _=>return Err(QueryError::InvalidBindings),
+                            }
+                        }else{V::Null}
+                    };
+                    let v=nested_to_coordinates(self.ty,value,dictionary,work)?[0];
+                    cache.insert(key,v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
             }
             Kind::EnumCast(input,try_cast)=>{
                 use crate::nested::{self as ns,NestedValue as V};
@@ -5313,5 +5405,26 @@ mod enum_query_sql_tests{
         assert_eq!(rows,vec![vec![Value::Integer(1)]]);
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t WHERE e = 'missing'").unwrap()else{panic!("rows")};
         assert!(rows.is_empty());
+    }
+}
+
+
+fn is_json_type(t:LogicalType)->bool{
+    t.is_nested()&&matches!(crate::nested::catalog_schema(t),Ok(crate::nested::NestedType::Json))
+}
+#[cfg(test)]
+mod json_sql_tests{
+    use super::*;
+    #[test]
+    fn json_cast_paths_and_persistence(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,j JSON)").unwrap();
+        db.execute(r#"INSERT INTO t VALUES (1,'{ "a": [1,null,"x"], "n":123456789012345678901234567890 }'),(2,NULL)"#).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT json_valid(j),json_extract_string(j,'$.a[2]'),json_exists(j,'/a/1'),json_exists(j,'/absent'),json_type(j,'/a/1'),json_array_length(j,'/a'),CAST(json_extract(j,'/n') AS VARCHAR),json_extract_string(j,'/a/1'),json_valid('bad'),CAST(TRY_CAST('bad' AS JSON) AS VARCHAR) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Boolean(true),Value::Text("x".into()),Value::Boolean(true),Value::Boolean(false),Value::Text("NULL".into()),Value::Unsigned(3),Value::Text("123456789012345678901234567890".into()),Value::Null,Value::Boolean(false),Value::Null]);
+        assert_eq!(rows[1],vec![Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Boolean(false),Value::Null]);
+        db.execute("CREATE TABLE copied AS SELECT j FROM t").unwrap();
+        assert!(is_json_type(db.column_types("copied").unwrap()[0]));
+        assert!(db.execute("INSERT INTO t VALUES (3,'bad')").is_err());
     }
 }

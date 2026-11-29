@@ -570,7 +570,10 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::Nested(schema,v)=>{
             use crate::nested::{NestedType as T,NestedValue as V};
             let ty=T::decode_schema(schema).map_err(|_|error("invalid nested INSERT schema"))?;
-            if matches!(&ty,T::Enum(_)){
+            if matches!(&ty,T::Json){
+                let V::Json(text)=ty.decode_value(&v).map_err(|_|error("invalid JSON INSERT value"))? else{return Err(error("invalid JSON INSERT value"));};
+                Some(Input::Text(text))
+            }else if matches!(&ty,T::Enum(_)){
                 let V::Enum(index)=ty.decode_value(&v).map_err(|_|error("invalid ENUM INSERT value"))? else{return Err(error("invalid ENUM INSERT value"));};
                 Some(Input::Text(crate::nested::enum_label(&ty,index).map_err(|_|error("invalid ENUM label"))?.to_owned()))
             }else{Some(Input::Text(crate::blob::format(&v)))}
@@ -1905,7 +1908,7 @@ mod native_map_sql_tests{
 
 fn valid_type_alias_name(name:&str)->bool{
     !name.is_empty()&&name.len()<=255&&name.bytes().enumerate().all(|(i,b)|b==b'_'||b.is_ascii_lowercase()||(i>0&&b.is_ascii_digit()))&&
-        LogicalType::parse(name).is_none()&&!matches!(name,"tuple"|"struct"|"union"|"enum"|"map"|"decimal"|"numeric"|"time"|"timestamp"|"double")
+        LogicalType::parse(name).is_none()&&!matches!(name,"tuple"|"struct"|"union"|"enum"|"map"|"decimal"|"numeric"|"time"|"timestamp"|"double"|"json")
 }
 
 #[cfg(test)]

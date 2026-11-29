@@ -495,6 +495,10 @@ impl Parser<'_> {
     fn logical_type_at(&mut self,depth:usize)->Result<LogicalType,String>{
         if depth>crate::nested::MAX_DEPTH{return Err("nested type depth limit".into());}
         let name=self.ident()?;
+        if name=="json"{
+            let ty=crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|"invalid JSON type")?;
+            return self.sequence_type_suffix(ty);
+        }
         if name=="enum"{
             self.expect(Token::L)?;
             let mut labels=Vec::new();
