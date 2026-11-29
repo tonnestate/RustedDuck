@@ -13,7 +13,7 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),TemporalDiff(String,Box<Scalar>,Box<Scalar>,bool),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
+    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),TemporalDiff(String,Box<Scalar>,Box<Scalar>,bool),TemporalCall(crate::temporal::CalendarCall,Vec<Scalar>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
     Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
@@ -28,6 +28,7 @@ impl Scalar {
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
             Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
+            Self::TemporalCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::Boolean(v)=>v.to_string(),
             Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
             Self::Not(a)=>format!("(NOT {})",a.label()),
@@ -462,6 +463,23 @@ impl Parser {
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;
             return Ok(Scalar::TemporalPart(part,Box::new(e),false));
         }
+        if self.tokens.get(self.at+1)==Some(&Token::L){
+            let function=match self.peek(){Some(Token::Word(w))=>crate::temporal::CalendarCall::parse(w),_=>None};
+            if let Some(function)=function{
+                self.next();self.expect(Token::L)?;
+                let mut args=Vec::new();
+                if !self.take(Token::R){
+                    loop{
+                        if args.len()>=6{return Err("temporal argument limit".into());}
+                        args.push(self.scalar(depth+1)?);
+                        if self.take(Token::R){break;}
+                        self.expect(Token::Comma)?;
+                    }
+                }
+                if !function.accepts_arity(args.len()){return Err("invalid temporal function arity".into());}
+                return Ok(Scalar::TemporalCall(function,args));
+            }
+        }
         let complete=self.eat("date_sub")||self.eat("datesub");
         if complete||self.eat("date_diff")||self.eat("datediff"){
             self.expect(Token::L)?;let part=self.text_literal()?;self.expect(Token::Comma)?;
@@ -567,7 +585,7 @@ impl Parser {
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub")) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,

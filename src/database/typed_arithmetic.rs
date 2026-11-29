@@ -18,7 +18,7 @@ fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,Logica
 pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal())}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
-        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)=>true,
+        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)=>true,
         Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval)||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
@@ -61,6 +61,7 @@ enum Kind{
     TimestampDifference(Box<Bound>,Box<Bound>),
     TemporalPart(crate::temporal::Part,Box<Bound>,bool),
     TemporalDiff(crate::temporal::Part,Box<Bound>,Box<Bound>,bool),
+    TemporalCall(crate::temporal::CalendarCall,Vec<Bound>),
     TextCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -109,6 +110,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         Scalar::Column(n)=>{
             let c=resolve(n)?.column;
             Bound{ty:types[c],kind:Kind::Input(wide::start(types,c))}
+        }
+        Scalar::TemporalCall(f,args)=>{
+            let args=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
+            if !f.accepts_arity(args.len()){return Err(error("invalid temporal function arity"));}
+            let ty=f.result_type();
+            if f.is_constructor(){
+                if args.iter().any(|b|!integer_type(b.ty)&&!numeric_type(b.ty)){return Err(error("temporal constructor requires numeric arguments"));}
+            }else if !matches!(args[0].ty,LogicalType::Date|LogicalType::Timestamp){
+                return Err(error("temporal function requires DATE or TIMESTAMP"));
+            }
+            Bound{ty,kind:Kind::TemporalCall(*f,args)}
         }
         Scalar::TemporalDiff(part,a,b,complete)=>{
             let mut a=bind(a,types,resolve)?;let mut b=bind(b,types,resolve)?;
@@ -585,6 +597,43 @@ impl Bound{
                     }
                 }
                 out.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::TemporalCall(f,args)=>{
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let calculate=|i:usize|->Result<Option<i64>,QueryError>{
+                    if inputs.iter().any(|lanes|lanes.first().and_then(|c|c.get(i)).is_none()){return Ok(None);}
+                    if !f.is_constructor(){
+                        let v=inputs[0][0].get(i).ok_or(QueryError::InvalidBindings)?;
+                        return f.unary(args[0].ty,v).map_err(|_|QueryError::Overflow);
+                    }
+                    let mut ints=Vec::with_capacity(args.len());
+                    let seconds=f.has_seconds(args.len());
+                    for (j,a) in args.iter().enumerate(){
+                        if seconds&&j+1==args.len(){break;}
+                        let value=rounded_integer_at(a.ty,&inputs[j],i)?.and_then(|v|v.as_i128()).ok_or(QueryError::Overflow)?;
+                        ints.push(i64::try_from(value).map_err(|_|QueryError::Overflow)?);
+                    }
+                    let secs=if seconds{
+                        let j=args.len()-1;let a=&args[j];
+                        let h=inputs[j][0].get(i).ok_or(QueryError::InvalidBindings)?;
+                        Some(match a.ty{
+                            LogicalType::Float=>f64::from(numeric::float_from_key(h)),
+                            LogicalType::Double=>numeric::double_from_key(h),
+                            LogicalType::Decimal(d)=>{
+                                let l=inputs[j].get(1).and_then(|c|c.get(i));
+                                numeric::decode_decimal(d,h,l).ok_or(QueryError::InvalidBindings)?.to_string().parse::<f64>().map_err(|_|QueryError::Overflow)?
+                            }
+                            _=>rounded_integer_at(a.ty,&inputs[j],i)?.ok_or(QueryError::InvalidBindings)?.to_string().parse::<f64>().map_err(|_|QueryError::Overflow)?,
+                        })
+                    }else{None};
+                    f.construct(&ints,secs).map(Some).map_err(|_|QueryError::Overflow)
+                };
+                if n>0&&inputs.iter().flatten().all(|c|c.validity_words().is_none()&&c.range().is_some_and(|(lo,hi)|lo==hi)){
+                    vec![Column::constant(calculate(0)?,n)]
+                }else{
+                    let values=(0..n).map(calculate).collect::<Result<Vec<_>,_>>()?;
+                    vec![crate::representation::choose(values)]
+                }
             }
             Kind::TemporalDiff(part,a,b,complete)=>{
                 let left=a.eval(block,selected,n,work,dictionary)?;
@@ -1361,5 +1410,23 @@ mod temporal_difference_sql_tests{
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(1),Value::Integer(53),Value::Integer(2020)],vec![Value::Integer(1),Value::Integer(0),Value::Integer(5),Value::Integer(2024)],vec![Value::Null;4]]);
         db.execute("CREATE TABLE out AS SELECT DATE_DIFF('day',a,b) AS n FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
+    }
+}
+
+#[cfg(test)]
+mod calendar_constructor_sql_tests{
+    use super::*;
+    #[test]
+    fn calendar_functions_projection_and_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,y INTEGER,m INTEGER,d INTEGER,ts TIMESTAMP)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,2024,2,29,'1970-01-01 00:00:00.500001'),(2,NULL,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT MAKE_DATE(y,m,d),MAKE_TIME(12,34,56.125),MAKE_TIMESTAMP(y,m,d,0,0,0),LAST_DAY(MAKE_DATE(y,m,1)),EPOCH(ts),EPOCH_MS(ts),EPOCH_US(ts),EPOCH_NS(ts) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let day=crate::temporal::parse_date("2024-02-29").unwrap();
+        assert_eq!(rows,vec![vec![Value::Date(day),Value::Time(45_296_125_000),Value::Timestamp(crate::temporal::date_to_timestamp(day).unwrap()),
+            Value::Date(day),Value::float(0.500001),Value::Integer(500),Value::Integer(500001),Value::Integer(500001000)],
+            vec![Value::Null,Value::Time(45_296_125_000),Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Null]]);
+        db.execute("CREATE TABLE out AS SELECT MAKE_DATE(y,m,d) AS d,EPOCH(ts) AS e FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Date,LogicalType::Double][..]));
     }
 }
