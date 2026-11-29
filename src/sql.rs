@@ -10,7 +10,12 @@ enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, C
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
-pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>,pub unnest_source:Option<UnnestSource>}
+pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>,pub unnest_source:Option<UnnestSource>,pub ppr_source:Option<PprSource>}
+#[derive(Clone)]
+pub(crate) struct PprSource{
+    pub nodes:String,pub node_id:String,pub edges:String,pub source:String,pub target:String,pub edge_weight:Option<String>,
+    pub seeds:String,pub seed_id:String,pub seed_weight:Option<String>,pub top_k:usize,pub options:crate::graph::PprOptions,
+}
 #[derive(Clone)]
 pub(crate) struct UnnestSource{pub input:Scalar,pub ordinality:bool,pub columns:Option<Vec<String>>}
 #[derive(Clone)]
@@ -930,8 +935,52 @@ impl Parser<'_> {
         if n==i64::MIN||n==i64::MAX{return Err("series bounds must be finite".into());}
         Ok(Some(n))
     }
+    fn ppr_name(&mut self)->Result<String,String>{
+        let name=self.text_literal()?;
+        let mut bytes=name.bytes();
+        if !bytes.next().is_some_and(|b|b.is_ascii_alphabetic()||b==b'_')||
+            !bytes.all(|b|b.is_ascii_alphanumeric()||b==b'_'){return Err("PPR requires an ordinary table or column identifier".into());}
+        Ok(name.to_ascii_lowercase())
+    }
+    fn ppr_weight_name(&mut self)->Result<Option<String>,String>{
+        if self.eat("null"){Ok(None)}else{self.ppr_name().map(Some)}
+    }
+    fn ppr_size(&mut self)->Result<usize,String>{
+        match self.next(){Some(Token::Int(n))=>usize::try_from(n).map_err(|_|"PPR integer argument overflow".into()),_=>Err("PPR requires a nonnegative integer literal".into())}
+    }
+    fn ppr_real(&mut self)->Result<f64,String>{
+        match self.next(){
+            Some(Token::Int(n))=>Ok(n as f64),
+            Some(Token::Real(s))=>s.parse().map_err(|_|"invalid PPR numeric argument".into()),
+            _=>Err("PPR requires a nonnegative numeric literal".into()),
+        }
+    }
     fn relation(&mut self)->Result<Relation,String>{
         let first=self.ident()?;
+        if first=="personalized_pagerank"&&self.take(Token::L){
+            let nodes=self.ppr_name()?;self.expect(Token::Comma)?;
+            let node_id=self.ppr_name()?;self.expect(Token::Comma)?;
+            let edges=self.ppr_name()?;self.expect(Token::Comma)?;
+            let source=self.ppr_name()?;self.expect(Token::Comma)?;
+            let target=self.ppr_name()?;self.expect(Token::Comma)?;
+            let edge_weight=self.ppr_weight_name()?;self.expect(Token::Comma)?;
+            let seeds=self.ppr_name()?;self.expect(Token::Comma)?;
+            let seed_id=self.ppr_name()?;self.expect(Token::Comma)?;
+            let seed_weight=self.ppr_weight_name()?;self.expect(Token::Comma)?;
+            let top_k=self.ppr_size()?;
+            let mut options=crate::graph::PprOptions::default();
+            if self.take(Token::Comma){
+                options.damping=self.ppr_real()?;
+                if self.take(Token::Comma){
+                    options.tolerance=self.ppr_real()?;
+                    if self.take(Token::Comma){options.max_iterations=self.ppr_size()?;}
+                }
+            }
+            self.expect(Token::R)?;
+            let alias=if self.eat("as"){self.ident()?}else{first.clone()};
+            let ppr_source=Some(PprSource{nodes,node_id,edges,source,target,edge_weight,seeds,seed_id,seed_weight,top_k,options});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:None,ppr_source});
+        }
         if first=="unnest"&&self.take(Token::L){
             let input=self.scalar(0)?;
             self.expect(Token::R)?;
@@ -945,7 +994,7 @@ impl Parser<'_> {
                 }
                 self.expect(Token::R)?;Some(names)
             }else{None};
-            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:Some(UnnestSource{input,ordinality,columns})});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:Some(UnnestSource{input,ordinality,columns}),ppr_source:None});
         }
         if matches!(first.as_str(),"range"|"generate_series")&&self.take(Token::L){
             let mut args=Vec::new();
@@ -984,7 +1033,7 @@ impl Parser<'_> {
                 Some(names)
             }else{None};
             let inclusive=first=="generate_series";
-            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,input_columns,temporal,inclusive,ordinality,columns}),unnest_source:None});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,input_columns,temporal,inclusive,ordinality,columns}),unnest_source:None,ppr_source:None});
         }
         if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
             let document=self.json_argument()?;
@@ -992,14 +1041,14 @@ impl Parser<'_> {
             self.expect(Token::R)?;
             let alias=if self.eat("as"){self.ident()?}else{first.clone()};
             let tree=first=="json_tree";
-            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None,unnest_source:None});
+            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None,unnest_source:None,ppr_source:None});
         }
         let (table,default_alias)=if self.take(Token::Dot){
             if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
             let name=self.ident()?;(format!("recurring.{name}"),name)
         }else{(first.clone(),first)};
         let alias=if self.eat("as"){self.ident()?}else{default_alias};
-        Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None})
+        Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None})
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
@@ -1239,7 +1288,7 @@ impl Parser<'_> {
         }
         let first=if self.eat("from"){self.relation()?}
         else if items.iter().any(|i|matches!(i,Item::Expression(Scalar::ListCall(crate::list::Function::Unnest,_)))){
-            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None,unnest_source:None}
+            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None}
         }else{return Err("expected from".into());};
         let mut relations=vec![first];let mut equalities=Vec::new();let mut joins=Vec::new();
         loop{

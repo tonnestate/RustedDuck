@@ -17,7 +17,9 @@ const MAX_ROUNDS:usize=1024;
 const MAX_RECURSIVE_CANDIDATE_CELLS:usize=8_388_608;
 const MAX_RECURRING_RECODE_CELLS:usize=64*1024*1024;
 fn references(s:&Select,name:&str)->usize{
-    s.relations.iter().filter(|r|r.table==name).count()+s.set_ops.iter().map(|(_,rhs)|references(rhs,name)).sum::<usize>()
+    s.relations.iter().map(|r|{
+        usize::from(r.table==name)+r.ppr_source.as_ref().map_or(0,|p|[&p.nodes,&p.edges,&p.seeds].iter().filter(|n|n.as_str()==name).count())
+    }).sum::<usize>()+s.set_ops.iter().map(|(_,rhs)|references(rhs,name)).sum::<usize>()
 }
 
 type Row=Vec<Value>;
@@ -198,7 +200,7 @@ fn sync_recurring(entry:&mut Entry,state:&RecursionState,work:&mut usize)->Resul
 }
 
 fn identity(s:&Select)->bool{
-    !has_json_sources(s)&&!has_unnest_sources(s)&&!has_series_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
+    !has_json_sources(s)&&!has_unnest_sources(s)&&!has_series_sources(s)&&!has_ppr_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
         &&s.joins.is_empty()&&s.equalities.is_empty()
         &&s.items.len()==1&&matches!(&s.items[0],Item::Star)
         &&s.aliases.iter().all(Option::is_none)
@@ -251,6 +253,8 @@ impl Database{
                 let old=self.catalog.insert(name.clone(),entry);
                 backups.push((name,old));
             }
+            let mut graph_work=200_000_000usize;
+            self.materialize_ppr_sources(&mut s,&mut cells,&mut backups,&mut graph_work)?;
             self.materialize_series_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
@@ -462,6 +466,7 @@ impl Database{
         }
         let (op,term)=source.set_ops.pop().expect("checked recursive shape");
         let use_recurring=references(&term,&recurring);
+        if has_ppr_sources(&term){return Err(error("PPR in a recursive CTE term is not supported"));}
         if op.kind!=SetKind::Union||op.by_name||references(&source,&name)!=0||
             references(&source,&recurring)!=0||references(&term,&name)!=1||use_recurring>1||
             !term.set_ops.is_empty()||!term.ctes.is_empty(){
@@ -897,7 +902,7 @@ impl Database{
         let entry=self.build_cte(names.clone(),output_types,output)?;
         let name=temporary_relation_name(&self.catalog,backups.len(),"unnest")?;
         self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
-        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None,unnest_source:None}];
+        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None}];
         s.items=names.into_iter().map(|column|Item::Column(Name{qualifier:None,column})).collect();
         s.aliases=output_names.into_iter().map(Some).collect();s.distinct_args=vec![false;s.items.len()];s.filter=None;
         Ok(())
@@ -1256,7 +1261,7 @@ impl Database{
         let name=temporary_relation_name(&self.catalog,backups.len(),"from_unnest_unit")?;
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
-            items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None}],
+            items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None}],
             equalities:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
@@ -1532,7 +1537,7 @@ impl Database{
         if source.temporal.is_some(){return Ok(None);}
         let left=if correlated{
             let relation=&s.relations[0];
-            if relation.series_source.is_some()||relation.json_source.is_some()||relation.unnest_source.is_some()||relation.alias==right.alias{return Ok(None);}
+            if relation.series_source.is_some()||relation.json_source.is_some()||relation.unnest_source.is_some()||relation.ppr_source.is_some()||relation.alias==right.alias{return Ok(None);}
             let Some(entry)=self.catalog.get(&relation.table)else{return Ok(None);};
             // Existing join executor rejects various wide/nested domains.
             // Admit only ordinary signed BIGINT-family columns here.
@@ -1710,5 +1715,93 @@ mod closed_series_statistical_tests{
         db.execute("INSERT INTO t VALUES (4),(4),(0),(NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT count(*),regr_count(r.x,r.n),var_pop(r.x) FROM t LEFT JOIN LATERAL range(t.n) WITH ORDINALITY AS r(x,n) ON TRUE").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Count(10),Value::Count(8),Value::float(1.25)]]);
+    }
+}
+
+
+pub(super) fn has_ppr_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.ppr_source.is_some())||s.set_ops.iter().any(|(_,rhs)|has_ppr_sources(rhs))
+}
+impl Database{
+    fn materialize_ppr_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>,work:&mut usize)->Result<(),DatabaseError>{
+        for relation in &mut s.relations{
+            let Some(source)=relation.ppr_source.take()else{continue;};
+            let entry=self.ppr_relation(source,cells,work)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"ppr")?;
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_ppr_sources(rhs,cells,backups,work)?;}
+        Ok(())
+    }
+    fn ppr_relation(&self,source:sql::PprSource,cells:&mut usize,work:&mut usize)->Result<Entry,DatabaseError>{
+        let g=self.load_weighted_graph(&source.nodes,&source.node_id,&source.edges,&source.source,&source.target,source.edge_weight.as_deref())?;
+        let seeds=self.load_pagerank_seeds(&source.seeds,&source.seed_id,source.seed_weight.as_deref())?;
+        // Reserve the graph setup and seed visits in the statement-local
+        // work allowance before running the native iteration.
+        let setup=g.node_count().checked_add(g.edge_count()).and_then(|n|n.checked_add(seeds.len())).ok_or(QueryError::Overflow)?;
+        *work=work.checked_sub(setup).ok_or(QueryError::InputFactorLimit)?;
+        let mut options=source.options;
+        options.max_work=options.max_work.min(*work);
+        if options.max_work==0{return Err(QueryError::InputFactorLimit.into());}
+        let result=g.personalized_pagerank(&seeds,options).map_err(|e|error(format!("PPR: {e:?}")))?;
+        let per_step=g.node_count().checked_mul(4).and_then(|n|n.checked_add(g.edge_count())).ok_or(QueryError::Overflow)?;
+        let used=per_step.checked_mul(result.iterations).ok_or(QueryError::Overflow)?;
+        *work=work.checked_sub(used).ok_or(QueryError::InputFactorLimit)?;
+        let n=source.top_k.min(g.node_count());
+        if n>self.limits.max_table_rows{return Err(QueryError::JoinOutputLimit.into());}
+        charge(cells,n.max(1),8)?;
+        let rows=result.ranked(n).into_iter().enumerate().map(|(i,r)|vec![
+            Value::Integer(r.node as i128),Value::float(r.score),Value::Integer(i as i128+1),
+            Value::Boolean(result.converged),Value::Integer(result.iterations as i128),
+            Value::float(result.l1_step),Value::float(result.estimated_l1_error),Value::float(result.probability_mass),
+        ]).collect();
+        let names=["node_id","score","rank","converged","iterations","l1_step","estimated_l1_error","probability_mass"].into_iter().map(str::to_owned).collect();
+        let types=vec![LogicalType::BigInt,LogicalType::Double,LogicalType::BigInt,LogicalType::Boolean,
+            LogicalType::BigInt,LogicalType::Double,LogicalType::Double,LogicalType::Double];
+        self.build_cte(names,types,rows)
+    }
+}
+#[cfg(test)]
+mod ppr_sql_tests{
+    use super::*;
+    const SOURCE:&str="personalized_pagerank('nodes','id','edges','src','dst',NULL,'seeds','id','w',2)";
+    fn setup()->Database{
+        let mut db=Database::default();
+        for sql in [
+            "CREATE TABLE nodes(id BIGINT)",
+            "CREATE TABLE edges(src BIGINT,dst BIGINT)",
+            "CREATE TABLE seeds(id BIGINT,w DOUBLE)",
+            "INSERT INTO nodes VALUES (1),(2),(3)",
+            "INSERT INTO edges VALUES (1,2),(2,1)",
+            "INSERT INTO seeds VALUES (1,1.0)",
+        ]{db.execute(sql).unwrap();}
+        db
+    }
+    #[test]
+    fn ranking_filter_and_ctas(){
+        let mut db=setup();
+        let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT node_id,score,rank,converged FROM {SOURCE} ORDER BY rank")).unwrap()else{panic!("rows")};
+        assert_eq!(rows.len(),2);assert_eq!(rows[0][0],Value::Integer(1));
+        assert_eq!(rows[0][2],Value::Integer(1));assert_eq!(rows[0][3],Value::Boolean(true));
+        assert!((rows[0][1].as_float().unwrap()-1.0/1.85).abs()<1e-9);
+        db.execute(&format!("CREATE TABLE ranks AS SELECT node_id,score FROM {SOURCE} WHERE rank=1")).unwrap();
+        assert_eq!(db.column_types("ranks"),Some(&[LogicalType::BigInt,LogicalType::Double][..]));
+        assert_eq!(db.catalog.len(),4);
+    }
+    #[test]
+    fn iteration_status_and_error_cleanup(){
+        let mut db=setup();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT converged,iterations FROM personalized_pagerank('nodes','id','edges','src','dst',NULL,'seeds','id','w',1,0.85,1e-10,1)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Boolean(false),Value::Integer(1)]]);
+        assert!(db.execute("SELECT * FROM personalized_pagerank('nodes','id','edges','src','dst',NULL,'seeds','id','w',1,1.0)").is_err());
+        assert!(db.execute(&format!("SELECT missing_column FROM {SOURCE}")).is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn statement_cte_seed_scope(){
+        let mut db=setup();
+        let ResultSet::Rows{rows,..}=db.execute("WITH local_seeds AS (SELECT id FROM nodes WHERE id=3) SELECT node_id,score FROM personalized_pagerank('nodes','id','edges','src','dst',NULL,'local_seeds','id',NULL,1)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::float(1.0)]]);
+        assert_eq!(db.catalog.len(),3);
     }
 }
