@@ -600,6 +600,19 @@ mod tests {
         assert_eq!(rows,vec![row("12.35"),row("12.35"),row("-10.00")]);
     }
     #[test]
+    fn time_timestamp_checkpoint_and_wal_roundtrip(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t(a TIME,b TIMESTAMP)").unwrap();
+        db.execute("INSERT INTO t VALUES ('00:00:00','1969-12-31 23:59:59.999999')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE out AS SELECT a,b FROM t").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a,b FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Time(0),Value::Timestamp(-1)]]);
+    }
+    #[test]
     fn date_catalog_and_wal_roundtrip(){
         let temp=Temp::new();let path=temp.path();
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();

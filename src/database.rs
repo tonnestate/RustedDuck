@@ -34,7 +34,7 @@ impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
-pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Float(i64),Decimal(crate::numeric::Decimal),Date(i32),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
+pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Float(i64),Decimal(crate::numeric::Decimal),Date(i32),Time(i64),Timestamp(i64),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
 impl Value{
     /// Canonical floating equality/order key, never an integer value.
     pub fn float(v:f64)->Self{Self::Float(crate::numeric::double_key(v))}
@@ -75,6 +75,7 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
                 (Value::Float(a),Value::Float(b))=>a.cmp(b),
                 (Value::Decimal(a),Value::Decimal(b))=>crate::numeric::compare_decimal(*a,*b),
                 (Value::Date(a),Value::Date(b))=>a.cmp(b),
+                (Value::Time(a),Value::Time(b))|(Value::Timestamp(a),Value::Timestamp(b))=>a.cmp(b),
                 (Value::Text(a),Value::Text(b))=>a.cmp(b),
                 (Value::TextList(a),Value::TextList(b))=>{
                     let mut cmp=Ordering::Equal;
@@ -545,6 +546,8 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         }
         Value::Decimal(d)=>Some(Input::Real(d.to_string())),
         Value::Date(d)=>Some(Input::Text(crate::temporal::format_date(d))),
+        Value::Time(t)=>Some(Input::Text(crate::temporal::format_time(t))),
+        Value::Timestamp(t)=>Some(Input::Text(crate::temporal::format_timestamp(t))),
         Value::Text(s)=>Some(Input::Text(s.to_string())),
         Value::TextList(_)=>return Err(error("INSERT SELECT list values are not supported")),
     }))
@@ -733,7 +736,7 @@ impl Database{
         let index=entry.names.iter().position(|c|c==name).ok_or_else(||error("unknown column"))?;
         let source=entry.types[index];
         if source==target{return Ok(ResultSet::Affected(0));}
-        if source==LogicalType::Date||target==LogicalType::Date{return Err(error("ALTER TYPE involving DATE not yet supported"));}
+        if source.is_temporal()||target.is_temporal(){return Err(error("ALTER TYPE involving temporal types not yet supported"));}
         if source.is_float()||target.is_float()||source.is_decimal()||target.is_decimal(){return Err(error("ALTER TYPE involving FLOAT, DOUBLE or DECIMAL not yet supported"));}
         if entry.keys.iter().any(|k|k.columns.contains(&index)){return Err(error("ALTER TYPE of key column not supported"));}
         if check_references(&entry.checks,name)?{return Err(error("ALTER TYPE of CHECK-dependent column not supported"));}
@@ -1151,9 +1154,9 @@ impl Database{
         if avg&&s.distinct_args.iter().any(|&v|v){
             return Err(error("AVG with DISTINCT aggregates not yet supported"));
         }
-        let calendar=domains.iter().any(|d|d.contains(&LogicalType::Date));
+        let calendar=domains.iter().any(|d|d.iter().any(|t|t.is_temporal()));
         if calendar&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
-            return Err(error("DATE joins and DISTINCT aggregates not yet supported"));
+            return Err(error("temporal joins and DISTINCT aggregates not yet supported"));
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
         if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
@@ -1177,8 +1180,8 @@ impl Database{
                     let ty=domains[r.relation][r.column];
                     (r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?)}
                 Condition::TextCompare(n,op,value)=>{let r=bind(n)?;
-                    if domains[r.relation][r.column]==LogicalType::Date{
-                        return Ok((r.relation,crate::temporal::date_predicate(wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?));
+                    if domains[r.relation][r.column].is_temporal(){
+                        return Ok((r.relation,crate::temporal::temporal_predicate(domains[r.relation][r.column],wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?));
                     }
                     if domains[r.relation][r.column].is_float()||domains[r.relation][r.column].is_decimal(){
                         return Ok((r.relation,crate::numeric::predicate(domains[r.relation][r.column],wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?));
@@ -1198,10 +1201,10 @@ impl Database{
                             return Ok((r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,&v.to_string()).map_err(DatabaseError::Sql)?));
                         }
                     }
-                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
+                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,*op,*value))}
                 Condition::Truth(n)=>{let r=bind(n)?;
-                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
+                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0))))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
                     (r.relation,wide::is_null(&domains[r.relation],r.column))}
@@ -1313,7 +1316,7 @@ impl Database{
         if typed_arithmetic::query_typed(&s,&types){
             return self.select_typed_arithmetic(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
-        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::Varchar|LogicalType::Date))||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
+        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp))||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
@@ -1533,5 +1536,35 @@ mod date_sql_tests{
         db.execute("CREATE TABLE d AS SELECT CAST(s AS DATE) AS v FROM t WHERE id=1").unwrap();
         assert_eq!(rows(db.execute("SELECT CAST(v AS VARCHAR) FROM d").unwrap()),vec![vec![Value::Text("2000-02-29".into())]]);
         assert_eq!(rows(db.execute("SELECT v FROM d UNION SELECT v FROM d").unwrap()),vec![vec![Value::Date(11016)]]);
+    }
+}
+
+#[cfg(test)]
+mod time_timestamp_sql_tests{
+    use super::*;
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{let ResultSet::Rows{rows,..}=r else{panic!("rows")};rows}
+    #[test]
+    fn temporal_catalog_filter_cast_and_group(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, a TIME, b TIMESTAMP)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'23:59:59.999999','1969-12-31 23:59:59.999999'),(2,'00:00:00','1970-01-01'),(3,NULL,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT a,b FROM t WHERE b < '1970-01-01'").unwrap()),vec![vec![Value::Time(86_399_999_999),Value::Timestamp(-1)]]);
+        assert_eq!(rows(db.execute("SELECT CAST(b AS DATE),CAST(b AS TIME) FROM t ORDER BY id").unwrap()),vec![
+            vec![Value::Date(-1),Value::Time(86_399_999_999)],vec![Value::Date(0),Value::Time(0)],vec![Value::Null,Value::Null]]);
+        assert_eq!(rows(db.execute("SELECT MIN(a),MAX(b),COUNT(b) FROM t").unwrap()),vec![vec![Value::Time(0),Value::Timestamp(0),Value::Count(2)]]);
+        assert!(db.execute("INSERT INTO t VALUES (4,'25:00:00','1970-01-01')").is_err());
+        assert!(db.execute("SELECT SUM(a) FROM t").is_err());
+        db.execute("CREATE TABLE out AS SELECT a,b FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Time,LogicalType::Timestamp][..]));
+    }
+    #[test]
+    fn temporal_text_and_set_operations(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'12:00:00.001'),(2,'bad'),(3,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT TRY_CAST(s AS TIME) FROM t ORDER BY id").unwrap()),vec![vec![Value::Time(43_200_001_000)],vec![Value::Null],vec![Value::Null]]);
+        db.execute("CREATE TABLE d AS SELECT CAST(s AS TIME) AS v FROM t WHERE id=1").unwrap();
+        assert_eq!(rows(db.execute("SELECT CAST(v AS VARCHAR) FROM d").unwrap()),vec![vec![Value::Text("12:00:00.001".into())]]);
+        assert_eq!(rows(db.execute("SELECT v FROM d UNION SELECT v FROM d").unwrap()),vec![vec![Value::Time(43_200_001_000)]]);
     }
 }

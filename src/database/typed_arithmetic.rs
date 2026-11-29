@@ -15,11 +15,11 @@ const MAX_GROUP_CELLS:usize=8_388_608;
 
 fn numeric_type(t:LogicalType)->bool{t.is_float()||t.is_decimal()}
 fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)}
-pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t==LogicalType::Date)}
+pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal())}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date)||requires_typed(e),
+        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp)||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
@@ -54,6 +54,7 @@ enum Kind{
     IntegerCast(Box<Bound>,bool),
     RoundedIntegerCast(Box<Bound>,bool),
     RealNumericCast(Box<Bound>,bool),
+    TemporalCast(Box<Bound>,bool),
     TextCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -104,16 +105,20 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             Bound{ty:types[c],kind:Kind::Input(wide::start(types,c))}
         }
         Scalar::Cast(input,target,try_cast)=>{
-            if *target==LogicalType::Date{
+            if target.is_temporal(){
+                if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::Constant(vec![None])});}
                 let b=bind(input,types,resolve)?;
-                if b.ty==LogicalType::Date{return Ok(b);}
+                if b.ty==*target{return Ok(b);}
                 if b.ty==LogicalType::Varchar{return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});}
-                return Err(error("DATE CAST requires VARCHAR or DATE"));
+                if matches!((b.ty,*target),(LogicalType::Date,LogicalType::Timestamp)|(LogicalType::Timestamp,LogicalType::Date|LogicalType::Time)){
+                    return Ok(Bound{ty:*target,kind:Kind::TemporalCast(Box::new(b),*try_cast)});
+                }
+                return Err(error("unsupported temporal CAST"));
             }
             if *target==LogicalType::Varchar{
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
-                if numeric_type(b.ty)||integer_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Date){
+                if numeric_type(b.ty)||integer_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp){
                     return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});
                 }
                 return Err(error("unsupported VARCHAR CAST source"));
@@ -201,7 +206,7 @@ pub(super) fn output_type(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)
 }
 
 fn aggregate_input(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
-    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Date)){
+    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp)){
         let (expr,ty)=super::scalar::bind_scalar(e,types,resolve)?;
         let program=crate::expression::ExpressionProgram::compile(types.len(),&[expr]).map_err(QueryError::from)?;
         Ok(Bound{ty,kind:Kind::IntegerExpression(program)})
@@ -379,7 +384,7 @@ fn text_integer(text:&str)->Option<wide::Integer>{
 }
 fn parse_text_numeric(text:&str,target:LogicalType)->Result<Vec<Option<i64>>,QueryError>{
     match target{
-        LogicalType::Date=>crate::temporal::parse_date(text).map(|d|vec![Some(i64::from(d))]).map_err(|_|QueryError::Overflow),
+        t if t.is_temporal()=>crate::temporal::parse_coordinate(t,text).map(|d|vec![Some(d)]).map_err(|_|QueryError::Overflow),
         LogicalType::Decimal(t)=>numeric::encode_decimal(t,text.trim()).map_err(|_|QueryError::Overflow),
         LogicalType::Float|LogicalType::Double=>numeric::literal_key(target,text).map(|k|vec![Some(k)]).map_err(|_|QueryError::Overflow),
         _ if integer_type(target)=>wide::encode_value(target,Some(text_integer(text).ok_or(QueryError::Overflow)?)).ok_or(QueryError::Overflow),
@@ -397,6 +402,8 @@ fn numeric_text_at(source:LogicalType,lanes:&[Column],i:usize)->Result<Option<St
         LogicalType::Double=>{let v=numeric::double_from_key(h);if v.is_finite()&&v.fract()==0.0{format!("{v:.1}")}else{v.to_string().to_ascii_lowercase()}},
         LogicalType::Boolean=>(h!=0).to_string(),
         LogicalType::Date=>crate::temporal::format_date(i32::try_from(h).map_err(|_|QueryError::InvalidBindings)?),
+        LogicalType::Time=>crate::temporal::format_time(h),
+        LogicalType::Timestamp=>crate::temporal::format_timestamp(h),
         LogicalType::HugeInt|LogicalType::UHugeInt=>{
             let l=lanes.get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?;
             wide::combine(source,h,l).ok_or(QueryError::InvalidBindings)?.to_string()
@@ -489,6 +496,17 @@ impl Bound{
                     }
                 }
                 out.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::TemporalCast(b,try_cast)=>{
+                let input=b.eval(block,selected,n,work,dictionary)?;
+                let c=input.first().ok_or(QueryError::InvalidBindings)?;
+                let values=(0..n).map(|i|match c.get(i){
+                    None=>Ok(None),
+                    Some(v)=>match crate::temporal::cast_coordinate(b.ty,self.ty,v){
+                        Ok(v)=>Ok(Some(v)),Err(_) if *try_cast=>Ok(None),Err(_)=>Err(QueryError::Overflow),
+                    }
+                }).collect::<Result<Vec<_>,_>>()?;
+                vec![crate::representation::choose(values)]
             }
             Kind::TextCast(b,try_cast)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
@@ -623,14 +641,14 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
         Agg::Avg=>match ty{
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date=>return Err(error("AVG requires supported numeric input")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp=>return Err(error("AVG requires supported numeric input")),
             _=>LogicalType::Double,
         },
         Agg::Min|Agg::Max=>ty,
         Agg::Sum=>match ty{
             LogicalType::Decimal(t)=>LogicalType::Decimal(decimal_type(38,t.scale())?),
             t if t.is_float()=>LogicalType::Double,
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date=>return Err(error("SUM not supported for this type")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp=>return Err(error("SUM not supported for this type")),
             _=>LogicalType::HugeInt,
         },
     })
@@ -668,7 +686,7 @@ impl AggregateBound{
         let Some(input)=&self.input else{return Ok(false);};
         let decimal=match input.ty{LogicalType::Decimal(t)=>Some(t),_=>None};
         let p=if decimal.is_some(){input.polynomial(block,work)?}
-            else if self.kind==Agg::Avg&&!input.ty.is_wide()&&!input.ty.is_float()&&input.ty!=LogicalType::Varchar&&input.ty!=LogicalType::Boolean&&input.ty!=LogicalType::Date{
+            else if self.kind==Agg::Avg&&!input.ty.is_wide()&&!input.ty.is_float()&&input.ty!=LogicalType::Varchar&&input.ty!=LogicalType::Boolean&&!input.ty.is_temporal(){
                 // Integer input coordinates are exact; UBIGINT carries
                 // a fixed bias which must be added to the constant term.
                 if let Kind::Input(start)=&input.kind{

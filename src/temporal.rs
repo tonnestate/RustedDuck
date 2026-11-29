@@ -45,8 +45,98 @@ pub fn format_date(days:i32)->String{
     if y<=0{format!("{:04}-{m:02}-{d:02} (BC)",1-y)}
     else{format!("{y:04}-{m:02}-{d:02}")}
 }
-pub(crate) fn date_predicate(column:usize,op:Compare,text:&str)->Result<Predicate,String>{
-    Ok(Predicate::Atom(Atom::Compare{column,op,value:Some(i64::from(parse_date(text)?))}))
+pub const MICROS_PER_DAY:i64=86_400_000_000;
+const MICROS_PER_SECOND:i64=1_000_000;
+/// A civil time, with microsecond precision and the valid 24:00 endpoint.
+/// Additional fractional digits are truncated, never parsed as floats.
+pub fn parse_time(text:&str)->Result<i64,String>{
+    let s=text.trim();
+    let mut parts=s.split(':');
+    let field=|s:Option<&str>|->Option<i64>{
+        let s=s?;
+        if s.is_empty()||s.len()>2||!s.bytes().all(|b|b.is_ascii_digit()){return None;}
+        s.parse().ok()
+    };
+    let h=field(parts.next()).ok_or("invalid TIME hour")?;
+    let m=field(parts.next()).ok_or("invalid TIME minute")?;
+    let tail=parts.next().unwrap_or("0");
+    if parts.next().is_some(){return Err("invalid TIME".into());}
+    let (seconds,fraction)=tail.split_once('.').unwrap_or((tail,""));
+    let sec=field(Some(seconds)).ok_or("invalid TIME second")?;
+    if fraction.len()>256||!fraction.bytes().all(|b|b.is_ascii_digit())||tail.ends_with('.'){
+        return Err("invalid TIME fraction".into());
+    }
+    let mut micros=0i64;
+    for b in fraction.bytes().take(6){micros=micros*10+i64::from(b-b'0');}
+    for _ in fraction.len().min(6)..6{micros*=10;}
+    if h>24||m>=60||sec>60||(h==24&&(m!=0||sec!=0||fraction.bytes().any(|b|b!=b'0'))){
+        return Err("TIME out of range".into());
+    }
+    let value=((h*60+m)*60+sec)*MICROS_PER_SECOND+micros;
+    if value>MICROS_PER_DAY{return Err("TIME out of range".into());}
+    Ok(value)
+}
+pub fn format_time(micros:i64)->String{
+    let seconds=micros/MICROS_PER_SECOND;
+    let fraction=micros%MICROS_PER_SECOND;
+    let mut text=format!("{:02}:{:02}:{:02}",seconds/3600,(seconds/60)%60,seconds%60);
+    if fraction!=0{
+        let f=format!("{fraction:06}");
+        text.push('.');text.push_str(f.trim_end_matches('0'));
+    }
+    text
+}
+pub fn date_to_timestamp(day:i32)->Result<i64,String>{
+    if day==i32::MIN{return Ok(i64::MIN);}
+    if day==i32::MAX{return Ok(i64::MAX);}
+    let n=i64::from(day).checked_mul(MICROS_PER_DAY).ok_or("TIMESTAMP out of range")?;
+    if n==i64::MIN||n==i64::MAX{return Err("TIMESTAMP out of range".into());}
+    Ok(n)
+}
+pub fn parse_timestamp(text:&str)->Result<i64,String>{
+    let s=text.trim();
+    if let Ok(date)=parse_date(s){return date_to_timestamp(date);}
+    let (s,bc)=if let Some(s)=s.strip_suffix(" (BC)"){(s,true)}else{(s,false)};
+    let split=s.find(|c|c==' '||c=='T').ok_or("invalid TIMESTAMP")?;
+    let date=if bc{format!("{} (BC)",&s[..split])}else{s[..split].to_owned()};
+    let day=parse_date(&date)?;
+    if day==i32::MIN||day==i32::MAX{return Err("invalid TIMESTAMP date".into());}
+    let time=parse_time(s[split+1..].trim())?;
+    // Use i128 for the intermediate to admit all representable instants
+    // even when the midnight of the earliest day lies outside i64.
+    let n=i64::try_from(i128::from(day)*i128::from(MICROS_PER_DAY)+i128::from(time))
+        .map_err(|_|"TIMESTAMP out of range")?;
+    if n==i64::MIN||n==i64::MAX{return Err("TIMESTAMP out of range".into());}
+    Ok(n)
+}
+pub fn timestamp_to_date(n:i64)->i32{
+    if n==i64::MIN{return i32::MIN;}
+    if n==i64::MAX{return i32::MAX;}
+    n.div_euclid(MICROS_PER_DAY) as i32
+}
+pub fn format_timestamp(n:i64)->String{
+    if n==i64::MIN{return "-infinity".into();}
+    if n==i64::MAX{return "infinity".into();}
+    let date=format_date(timestamp_to_date(n));
+    let time=format_time(n.rem_euclid(MICROS_PER_DAY));
+    if let Some(date)=date.strip_suffix(" (BC)"){format!("{date} {time} (BC)")}
+    else{format!("{date} {time}")}
+}
+pub(crate) fn parse_coordinate(t:crate::types::LogicalType,text:&str)->Result<i64,String>{
+    use crate::types::LogicalType::*;
+    match t{Date=>parse_date(text).map(i64::from),Time=>parse_time(text),Timestamp=>parse_timestamp(text),_=>Err("not a temporal type".into())}
+}
+pub(crate) fn temporal_predicate(t:crate::types::LogicalType,column:usize,op:Compare,text:&str)->Result<Predicate,String>{
+    Ok(Predicate::Atom(Atom::Compare{column,op,value:Some(parse_coordinate(t,text)?)}))
+}
+pub(crate) fn cast_coordinate(source:crate::types::LogicalType,target:crate::types::LogicalType,n:i64)->Result<i64,String>{
+    use crate::types::LogicalType::*;
+    match (source,target){
+        (Date,Timestamp)=>date_to_timestamp(i32::try_from(n).map_err(|_|"invalid DATE coordinate")?),
+        (Timestamp,Date)=>Ok(i64::from(timestamp_to_date(n))),
+        (Timestamp,Time) if n!=i64::MIN&&n!=i64::MAX=>Ok(n.rem_euclid(MICROS_PER_DAY)),
+        _=>Err("unsupported temporal CAST".into()),
+    }
 }
 #[cfg(test)]
 mod tests{
@@ -61,6 +151,24 @@ mod tests{
         assert!(parse_date("0000-01-01").is_err());
         for day in [i32::MIN,i32::MIN+1,-719528,-719162,-1,0,1,11016,2932896,i32::MAX-1,i32::MAX]{
             assert_eq!(parse_date(&format_date(day)),Ok(day));
+        }
+    }
+}
+
+#[cfg(test)]
+mod time_timestamp_tests{
+    use super::*;
+    #[test]
+    fn exact_microseconds_and_day_boundaries(){
+        assert_eq!(parse_time("12:34:56.123456789"),Ok(45_296_123_456));
+        assert_eq!(parse_time("24:00:00"),Ok(MICROS_PER_DAY));
+        assert!(parse_time("24:00:01").is_err());
+        assert!(parse_time("12:60:00").is_err());
+        assert_eq!(parse_timestamp("1969-12-31 23:59:59.999999"),Ok(-1));
+        assert_eq!(parse_timestamp("1970-01-01 24:00:00"),Ok(MICROS_PER_DAY));
+        assert_eq!(timestamp_to_date(-1),-1);
+        for n in [i64::MIN,i64::MIN+1,-MICROS_PER_DAY,-1,0,1,MICROS_PER_DAY,i64::MAX-1,i64::MAX]{
+            assert_eq!(parse_timestamp(&format_timestamp(n)),Ok(n));
         }
     }
 }

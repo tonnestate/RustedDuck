@@ -7,7 +7,7 @@ pub(crate) const UNSIGNED_BIAS:i128=1i128<<63;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 #[repr(u8)]
 pub enum LogicalType{BigInt=0,TinyInt=1,SmallInt=2,Integer=3,
-    UTinyInt=4,USmallInt=5,UInteger=6,Boolean=7,UBigInt=8,HugeInt=9,UHugeInt=10,Varchar=11,Float=12,Double=13,Decimal(crate::numeric::DecimalType)=14,Date=15}
+    UTinyInt=4,USmallInt=5,UInteger=6,Boolean=7,UBigInt=8,HugeInt=9,UHugeInt=10,Varchar=11,Float=12,Double=13,Decimal(crate::numeric::DecimalType)=14,Date=15,Time=16,Timestamp=17}
 impl LogicalType{
     pub(crate) fn parse(s:&str)->Option<Self>{
         Some(match s{
@@ -20,7 +20,7 @@ impl LogicalType{
             "ubigint"|"uint64"|"u64"=>Self::UBigInt,
             "hugeint"|"int128"=>Self::HugeInt,"uhugeint"|"uint128"=>Self::UHugeInt,
             "varchar"|"text"|"string"=>Self::Varchar,
-            "date"=>Self::Date,
+            "date"=>Self::Date,"time"=>Self::Time,"timestamp"|"datetime"=>Self::Timestamp,
             "boolean"|"bool"|"logical"=>Self::Boolean,
             "float"|"float4"|"real"=>Self::Float,"double"|"float8"=>Self::Double,_=>return None,
         })
@@ -29,11 +29,11 @@ impl LogicalType{
         Self::BigInt=>0,Self::TinyInt=>1,Self::SmallInt=>2,Self::Integer=>3,
         Self::UTinyInt=>4,Self::USmallInt=>5,Self::UInteger=>6,Self::Boolean=>7,
         Self::UBigInt=>8,Self::HugeInt=>9,Self::UHugeInt=>10,Self::Varchar=>11,
-        Self::Float=>12,Self::Double=>13,Self::Decimal(_)=>14,Self::Date=>15,
+        Self::Float=>12,Self::Double=>13,Self::Decimal(_)=>14,Self::Date=>15,Self::Time=>16,Self::Timestamp=>17,
     }}
     pub(crate) fn from_tag(tag:u8)->Option<Self>{Some(match tag{
         0=>Self::BigInt,1=>Self::TinyInt,2=>Self::SmallInt,3=>Self::Integer,
-        4=>Self::UTinyInt,5=>Self::USmallInt,6=>Self::UInteger,7=>Self::Boolean,8=>Self::UBigInt,9=>Self::HugeInt,10=>Self::UHugeInt,11=>Self::Varchar,12=>Self::Float,13=>Self::Double,15=>Self::Date,
+        4=>Self::UTinyInt,5=>Self::USmallInt,6=>Self::UInteger,7=>Self::Boolean,8=>Self::UBigInt,9=>Self::HugeInt,10=>Self::UHugeInt,11=>Self::Varchar,12=>Self::Float,13=>Self::Double,15=>Self::Date,16=>Self::Time,17=>Self::Timestamp,
         _=>return None,
     })}
     /// Bounds of the physical signed coordinate, not the logical SQL domain.
@@ -43,16 +43,18 @@ impl LogicalType{
         Self::UTinyInt=>(0,255),Self::USmallInt=>(0,65535),
         Self::UInteger=>(0,u32::MAX as i64),Self::Boolean=>(0,1),
         Self::Varchar=>(0,crate::text::MAX_ENTRIES as i64-1),
+        Self::Time=>(0,crate::temporal::MICROS_PER_DAY),Self::Timestamp=>(i64::MIN,i64::MAX),
         Self::Float=>(crate::numeric::float_key(f32::NEG_INFINITY),crate::numeric::float_key(f32::NAN)),
         Self::Double=>(crate::numeric::double_key(f64::NEG_INFINITY),crate::numeric::double_key(f64::NAN)),
         Self::Decimal(t)=>if t.physical_lanes()==2{(i64::MIN,i64::MAX)}else{let n=10i64.pow(u32::from(t.width()))-1;(-n,n)},
     }}
+    pub fn is_temporal(self)->bool{matches!(self,Self::Date|Self::Time|Self::Timestamp)}
     pub fn is_float(self)->bool{matches!(self,Self::Float|Self::Double)}
     pub fn is_decimal(self)->bool{matches!(self,Self::Decimal(_))}
     pub fn is_wide(self)->bool{matches!(self,Self::HugeInt|Self::UHugeInt)||matches!(self,Self::Decimal(t) if t.physical_lanes()==2)}
     pub fn logical_bounds(self)->Option<(i128,i128)>{
         match self {
-            Self::UHugeInt|Self::Varchar|Self::Float|Self::Double|Self::Decimal(_)|Self::Date=>None,
+            Self::UHugeInt|Self::Varchar|Self::Float|Self::Double|Self::Decimal(_)|Self::Date|Self::Time|Self::Timestamp=>None,
             Self::HugeInt=>Some((i128::MIN,i128::MAX)),
             Self::UBigInt=>Some((0,u64::MAX as i128)),
             _=>{let (lo,hi)=self.bounds();Some((lo as i128,hi as i128))}
@@ -62,7 +64,7 @@ impl LogicalType{
         if self==Self::UBigInt{v as i128+UNSIGNED_BIAS}else{v as i128}
     }
     pub(crate) fn accepts_literal(self,v:Option<i128>)->bool{
-        if self.is_float()||self.is_decimal()||self==Self::Date{return v.is_none();}
+        if self.is_float()||self.is_decimal()||self.is_temporal(){return v.is_none();}
         v.map_or(true,|v|self.logical_bounds().map_or(v>=0,|(lo,hi)|lo<=v && v<=hi))
     }
     pub(crate) fn accepts(self,range:Option<(i64,i64)>)->bool{
@@ -71,7 +73,7 @@ impl LogicalType{
     }
     // Outer None denotes a failed conversion; inner None denotes NULL.
     pub(crate) fn convert(self,v:Option<i128>)->Option<Option<i64>>{
-        if self.is_wide()||self.is_float()||self.is_decimal()||matches!(self,Self::Varchar|Self::Date){return None;}
+        if self.is_wide()||self.is_float()||self.is_decimal()||matches!(self,Self::Varchar|Self::Date|Self::Time|Self::Timestamp){return None;}
         let Some(v)=v else{return Some(None);};
         if self==Self::Boolean{return Some(Some(if v==0{0}else{1}));}
         if !self.accepts_literal(Some(v)){return None;}
@@ -98,7 +100,7 @@ impl LogicalType{
         Atom::Compare{column,op,value:Some(if self==Self::UBigInt{(v-UNSIGNED_BIAS) as i64}else{v as i64})}
     }
     pub(crate) fn cast(self,c:&Column,try_cast:bool)->Result<Column,PredicateError>{
-        if self.is_wide()||self.is_float()||self.is_decimal()||matches!(self,Self::Varchar|Self::Date){return Err(PredicateError::SchemaWidth);}
+        if self.is_wide()||self.is_float()||self.is_decimal()||matches!(self,Self::Varchar|Self::Date|Self::Time|Self::Timestamp){return Err(PredicateError::SchemaWidth);}
         if self==Self::UBigInt{return self.cast_from(c,Self::BigInt,try_cast);}
         // Certified range proves that all values already fit. Retain
         // the original immutable mathematical representation.
@@ -108,7 +110,7 @@ impl LogicalType{
         Ok(crate::representation::choose(values))
     }
     pub(crate) fn cast_from(self,c:&Column,source:Self,try_cast:bool)->Result<Column,PredicateError>{
-        if self.is_wide()||source.is_wide()||self.is_float()||source.is_float()||self.is_decimal()||source.is_decimal()||matches!(self,Self::Varchar|Self::Date)||matches!(source,Self::Varchar|Self::Date){return Err(PredicateError::SchemaWidth);}
+        if self.is_wide()||source.is_wide()||self.is_float()||source.is_float()||self.is_decimal()||source.is_decimal()||matches!(self,Self::Varchar|Self::Date|Self::Time|Self::Timestamp)||matches!(source,Self::Varchar|Self::Date|Self::Time|Self::Timestamp){return Err(PredicateError::SchemaWidth);}
         if self==source{return Ok(c.clone());}
         if source!=Self::UBigInt && self!=Self::UBigInt{return self.cast(c,try_cast);}
         if let Some((lo,hi))=c.range(){
@@ -149,7 +151,7 @@ impl LogicalType{
     pub(crate) fn signed(self)->bool{matches!(self,Self::TinyInt|Self::SmallInt|Self::Integer|Self::BigInt)}
     pub(crate) fn unsigned(self)->bool{matches!(self,Self::UTinyInt|Self::USmallInt|Self::UInteger|Self::UBigInt)}
     pub(crate) fn common(self,other:Self)->Option<Self>{
-        if self.is_wide()||other.is_wide()||self.is_float()||other.is_float()||self.is_decimal()||other.is_decimal()||matches!(self,Self::Varchar|Self::Date)||matches!(other,Self::Varchar|Self::Date)||self==Self::Boolean || other==Self::Boolean{return None;}
+        if self.is_wide()||other.is_wide()||self.is_float()||other.is_float()||self.is_decimal()||other.is_decimal()||matches!(self,Self::Varchar|Self::Date|Self::Time|Self::Timestamp)||matches!(other,Self::Varchar|Self::Date|Self::Time|Self::Timestamp)||self==Self::Boolean || other==Self::Boolean{return None;}
         if self==other{return Some(self);}
         if (self.signed()&&other.signed())||(self.unsigned()&&other.unsigned()){
             let (a,b)=self.logical_bounds()?;let(c,d)=other.logical_bounds()?;
