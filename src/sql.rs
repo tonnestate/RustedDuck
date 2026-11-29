@@ -28,6 +28,15 @@ impl Scalar {
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
             Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
+            Self::ListCall(crate::list::Function::Reduce,args) if (5..=6).contains(&args.len())=>{
+                let params=match (&args[1],&args[2],&args[3]){
+                    (Self::TextLiteral(a),Self::TextLiteral(x),Self::TextLiteral(i)) if i.is_empty()=>format!("{a}, {x}"),
+                    (Self::TextLiteral(a),Self::TextLiteral(x),Self::TextLiteral(i))=>format!("{a}, {x}, {i}"),
+                    _=>String::new(),
+                };
+                let initial=args.get(5).map(|v|format!(", {}",v.label())).unwrap_or_default();
+                format!("list_reduce({}, lambda {}: {}{})",args[0].label(),params,args[4].label(),initial)
+            }
             Self::ListCall(f @ (crate::list::Function::Transform|crate::list::Function::Filter),args) if args.len()==4=>{
                 let params=match (&args[1],&args[2]){
                     (Self::TextLiteral(p),Self::TextLiteral(i)) if i.is_empty()=>p.clone(),
@@ -532,6 +541,20 @@ impl Parser {
             if let Some(function)=list{
                 let push_front=matches!(self.peek(),Some(Token::Word(w)) if w=="array_push_front");
                 self.next();self.expect(Token::L)?;
+                if function==crate::list::Function::Reduce{
+                    let list=self.scalar(depth+1)?;
+                    self.expect(Token::Comma)?;self.word("lambda")?;
+                    let acc=self.ident()?;self.expect(Token::Comma)?;
+                    let elem=self.ident()?;
+                    let index=if self.take(Token::Comma){self.ident()?}else{String::new()};
+                    if acc==elem||acc==index||elem==index{return Err("duplicate lambda parameter".into());}
+                    self.expect(Token::Colon)?;
+                    let body=self.scalar(depth+1)?;
+                    let mut args=vec![list,Scalar::TextLiteral(acc),Scalar::TextLiteral(elem),Scalar::TextLiteral(index),body];
+                    if self.take(Token::Comma){args.push(self.scalar(depth+1)?);}
+                    self.expect(Token::R)?;
+                    return Ok(Scalar::ListCall(function,args));
+                }
                 if matches!(function,crate::list::Function::Transform|crate::list::Function::Filter){
                     let list=self.scalar(depth+1)?;
                     self.expect(Token::Comma)?;self.word("lambda")?;

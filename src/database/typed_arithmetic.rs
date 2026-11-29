@@ -78,6 +78,7 @@ enum Kind{
     SequenceResize(Box<Bound>,Box<Bound>,Box<Bound>),
     SequenceSelect(Box<Bound>,Box<Bound>,bool),
     LambdaTransform(Box<Bound>,Box<Bound>,bool,bool),
+    LambdaReduce(Box<Bound>,Box<Bound>,Option<Box<Bound>>,bool),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
     BooleanNot(Box<Bound>),
@@ -164,6 +165,40 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let local=|n:&Name|resolve(n);
                 let a=aggregate_input(&args[0],types,&local)?;
                 return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::IsNull(Box::new(a),*not)});
+            }
+            if *f==Function::Reduce{
+                let (Scalar::TextLiteral(acc),Scalar::TextLiteral(elem),Scalar::TextLiteral(index))=(&args[1],&args[2],&args[3])else{return Err(error("invalid reduce lambda parameters"));};
+                let list=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                let child=crate::list::sequence_element(list.ty).ok_or_else(||error("LIST_REDUCE requires sequence input"))?;
+                let outer=|n:&Name|resolve(n);
+                let initial=if let Some(e)=args.get(5){
+                    Some(if matches!(e,Scalar::Literal(None)){
+                        Bound{ty:child,kind:Kind::Constant(vec![None;wide::width(&[child])])}
+                    }else{aggregate_input(e,types,&outer)?})
+                }else{None};
+                let local=|name:&Name|->Result<ColumnRef,DatabaseError>{
+                    if name.qualifier.is_none(){
+                        if &name.column==acc{return Ok(ColumnRef{relation:0,column:0});}
+                        if &name.column==elem{return Ok(ColumnRef{relation:0,column:1});}
+                        if !index.is_empty()&& &name.column==index{return Ok(ColumnRef{relation:0,column:2});}
+                    }
+                    Err(error("unknown reduce lambda parameter"))
+                };
+                let accumulator=initial.as_ref().map_or(child,|v|v.ty);
+                if crate::list::lambda_output_domain(accumulator).is_none(){
+                    return Err(error("unsupported LIST_REDUCE accumulator type"));
+                }
+                let mut local_types=vec![accumulator,child];
+                if !index.is_empty(){local_types.push(LogicalType::BigInt);}
+                let body=if matches!(&args[4],Scalar::Literal(None)){
+                    Bound{ty:accumulator,kind:Kind::Constant(vec![None;wide::width(&[accumulator])])}
+                }else{aggregate_input(&args[4],&local_types,&local)?};
+                // This first implementation requires a stable accumulator
+                // domain. Explicit casts avoid silent narrowing or rounding.
+                if body.ty!=accumulator{return Err(error("LIST_REDUCE lambda must return accumulator type; use explicit CAST"));}
+                return Ok(Bound{ty:accumulator,kind:Kind::LambdaReduce(Box::new(list),Box::new(body),initial.map(Box::new),!index.is_empty())});
             }
             if matches!(f,Function::Transform|Function::Filter){
                 let (Scalar::TextLiteral(param),Scalar::TextLiteral(index))=(&args[1],&args[2])else{return Err(error("invalid lambda parameters"));};
@@ -1407,6 +1442,44 @@ impl Bound{
                     _=>None,
                 }).collect();
                 vec![crate::representation::choose(v)]
+            }
+            Kind::LambdaReduce(list,body,initial,index)=>{
+                let lists=list.eval(block,selected,n,work,dictionary)?;
+                let initial=initial.as_ref().map(|b|b.eval(block,selected,n,work,dictionary)).transpose()?;
+                let mut cache=BTreeMap::<(i64,Vec<Option<i64>>),Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=lists[0].get(i)else{
+                        for lane in &mut values{lane.push(None);}
+                        continue;
+                    };
+                    let start=initial.as_ref().map(|lanes|lanes.iter().map(|c|c.get(i)).collect::<Vec<_>>());
+                    let key=(id,start.clone().unwrap_or_default());
+                    let result=if let Some(v)=cache.get(&key){v.clone()}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?.clone();
+                        charge(work,bytes.len(),1)?;
+                        let child=crate::list::lambda_input(list.ty,&bytes,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                        let count=child.first().ok_or(QueryError::InvalidBindings)?.len();
+                        let (mut acc,offset)=if let Some(v)=start{(v,0)}else{
+                            if count==0{return Err(QueryError::InvalidBindings);}
+                            (child.iter().map(|c|c.get(0)).collect(),1)
+                        };
+                        if acc.len()!=width{return Err(QueryError::InvalidBindings);}
+                        for j in offset..count{
+                            let mut lanes=acc.iter().map(|&v|Column::constant(v,1)).collect::<Vec<_>>();
+                            lanes.extend(child.iter().map(|c|Column::constant(c.get(j),1)));
+                            if *index{lanes.push(Column::constant(Some(j as i64+1),1));}
+                            charge(work,1,lanes.len())?;
+                            let row=PredicateBlock::from_columns(1,lanes,cache_limit()).map_err(QueryError::from)?;
+                            let out=body.eval(&row,None,1,work,dictionary)?;
+                            if out.len()!=width{return Err(QueryError::InvalidBindings);}
+                            acc=out.iter().map(|c|c.get(0)).collect();
+                        }
+                        cache.insert(key,acc.clone());acc
+                    };
+                    for (lane,v) in values.iter_mut().zip(result){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::LambdaTransform(list,body,index,filter)=>{
                 let lists=list.eval(block,selected,n,work,dictionary)?;
@@ -2749,5 +2822,32 @@ mod lambda_filter_sql_tests{
         db.execute("CREATE TABLE out AS SELECT list_filter(l,lambda x: x IS NOT NULL) AS l FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntList][..]));
         assert!(db.execute("SELECT list_filter(l,lambda x: x) FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod lambda_reduce_sql_tests{
+    use super::*;
+    #[test]
+    fn ordered_reduce_seed_index_and_empty(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],seed BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[2,3,4],10),(2,[7],20),(3,NULL,30)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_reduce(l,lambda a,x: a-x),list_reduce(l,lambda a,x: a+x,seed),list_reduce(l,lambda a,x,i: a+x*i,seed) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(-5),Value::Integer(19),Value::Integer(30)]);
+        assert_eq!(rows[1],vec![Value::Integer(7),Value::Integer(27),Value::Integer(27)]);
+        assert_eq!(rows[2],vec![Value::Null;3]);
+        db.execute("INSERT INTO t VALUES (4,[],40)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_reduce(l,lambda a,x: a+x,seed) FROM t WHERE id=4").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(40)]);
+        assert!(db.execute("SELECT list_reduce(l,lambda a,x: a+x) FROM t").is_err());
+    }
+    #[test]
+    fn reduce_typed_identity_and_null(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(b BOOLEAN[],s VARCHAR[],f DOUBLE[],d DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES ([true,NULL,false],['a','b'],[1.25,2.5],[1.01,2.02])").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_reduce(b,lambda a,x: a OR x),list_reduce(s,lambda a,x: x),list_reduce(f,lambda a,x: a+x),list_reduce(d,lambda a,x: x) FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Boolean(true),Value::Text("b".into()),Value::float(3.75),Value::Decimal(Decimal::from_scaled(DecimalType::new(38,2).unwrap(),202).unwrap())]);
     }
 }
