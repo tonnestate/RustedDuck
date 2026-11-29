@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,ReverseSort,GradeUp,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -100,7 +100,9 @@ impl Function{
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
         "list_slice"|"array_slice"=>Self::Slice,
         "list_sum"=>Self::Sum,"list_avg"=>Self::Avg,"list_min"=>Self::Min,"list_max"=>Self::Max,
-        "list_sort"|"array_sort"=>Self::Sort,"list_distinct"|"array_distinct"=>Self::Distinct,
+        "list_sort"|"array_sort"=>Self::Sort,
+        "list_reverse_sort"|"array_reverse_sort"=>Self::ReverseSort,
+        "list_grade_up"|"array_grade_up"=>Self::GradeUp,"list_distinct"|"array_distinct"=>Self::Distinct,
         "list_reverse"|"array_reverse"=>Self::Reverse,_=>return None,
     })}
     pub(crate) fn name(self)->&'static str{match self{
@@ -117,10 +119,10 @@ impl Function{
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
-        Self::Sort=>"list_sort",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
+        Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Reverse=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1686,5 +1688,61 @@ mod sequence_construct_tests{
             assert_eq!(list_domain(array),Some(t));
         }
         assert!(sequence_construct_type(LogicalType::BigInt,Some(0)).is_none());
+    }
+}
+
+
+// Sorting is a permutation of canonical keys, not a conversion to
+// floating coordinates. Ties in grading preserve the original index.
+pub(crate) fn sequence_order(t:LogicalType,b:&[u8],descending:bool,null_first:bool,grade:bool)->Result<Vec<u8>,String>{
+    use std::cmp::Ordering;
+    let keys=sequence_keys(t,b)?;
+    let mut order=(0..keys.len()).collect::<Vec<_>>();
+    order.sort_unstable_by(|&a,&b|{
+        let cmp=match(keys[a],keys[b]){
+            (None,None)=>Ordering::Equal,
+            (None,Some(_))=>if null_first{Ordering::Less}else{Ordering::Greater},
+            (Some(_),None)=>if null_first{Ordering::Greater}else{Ordering::Less},
+            (Some(x),Some(y))=>if descending{y.cmp(x)}else{x.cmp(y)},
+        };
+        cmp.then_with(||a.cmp(&b))
+    });
+    if grade{
+        return Ok(encode(&order.into_iter().map(|i|Some(i as i64+1)).collect::<Vec<_>>()));
+    }
+    gather_keys(t,order.into_iter().map(|i|keys[i]))
+}
+
+#[cfg(test)]
+mod sequence_order_tests{
+    use super::*;
+    #[test]
+    fn stable_grade_and_sort_all_domains(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,a,expected) in [
+            (LogicalType::BigIntList,encode(&[Some(2),None,Some(1),Some(2)]),encode(&[Some(1),Some(2),Some(2),None])),
+            (LogicalType::BoolList,bool_encode(&[Some(true),None,Some(false),Some(true)]),bool_encode(&[Some(false),Some(true),Some(true),None])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['ü',NULL,'a','ü']").unwrap(),text_encode_for(LogicalType::TextList,"['a','ü','ü',NULL]").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[2.5,NULL,-1.25,2.5]").unwrap(),float_encode_for(LogicalType::FloatList,"[-1.25,2.5,2.5,NULL]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[2.5,NULL,-1.25,2.5]").unwrap(),float_encode_for(LogicalType::DoubleList,"[-1.25,2.5,2.5,NULL]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,NULL,0.01,999999999999999999999999999999999999.99]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[0.01,999999999999999999999999999999999999.99,999999999999999999999999999999999999.99,NULL]").unwrap()),
+        ]{
+            assert_eq!(sequence_order(t,&a,false,false,false),Ok(expected));
+            for (descending,null_first,positions) in [
+                (false,false,vec![3,1,4,2]),(false,true,vec![2,3,1,4]),
+                (true,false,vec![1,4,3,2]),(true,true,vec![2,1,4,3]),
+            ]{
+                let grade=sequence_order(t,&a,descending,null_first,true).unwrap();
+                assert_eq!(decode(&grade),Some(positions.into_iter().map(Some).collect()));
+                assert_eq!(sequence_order(t,&a,descending,null_first,false),sequence_select(t,&a,&grade));
+            }
+        }
+    }
+    #[test]
+    fn grading_empty_and_duplicate_nulls(){
+        let t=LogicalType::BigIntList;
+        assert_eq!(sequence_order(t,&[],false,false,true),Ok(vec![]));
+        let b=encode(&[None,Some(1),None,Some(1)]);
+        assert_eq!(decode(&sequence_order(t,&b,true,true,true).unwrap()),Some(vec![Some(1),Some(3),Some(2),Some(4)]));
     }
 }

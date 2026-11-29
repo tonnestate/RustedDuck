@@ -81,6 +81,7 @@ enum Kind{
     LambdaReduce(Box<Bound>,Box<Bound>,Option<Box<Bound>>,bool),
     IntegerRange(Vec<Bound>,bool),
     SequenceConstruct(Vec<Bound>),
+    SequenceOrder(Box<Bound>,bool,bool,bool),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
     BooleanNot(Box<Bound>),
@@ -138,6 +139,35 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if matches!(f,Function::Sort|Function::ReverseSort|Function::GradeUp){
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                let domain=list_domain(input.ty).ok_or_else(||error("LIST sort requires sequence input"))?;
+                let option=|i:usize|->Result<Option<String>,DatabaseError>{
+                    match args.get(i){
+                        None=>Ok(None),
+                        Some(Scalar::TextLiteral(v))=>Ok(Some(v.trim().to_ascii_uppercase())),
+                        _=>Err(error("LIST sort options must be constant strings")),
+                    }
+                };
+                let reverse=*f==Function::ReverseSort;
+                let descending=if reverse{true}else{
+                    match option(1)?.as_deref(){
+                        None|Some("ASC"|"ASCENDING"|"ORDER_DEFAULT")=>false,
+                        Some("DESC"|"DESCENDING")=>true,
+                        _=>return Err(error("invalid LIST sort direction")),
+                    }
+                };
+                let null_first=match option(if reverse{1}else{2})?.as_deref(){
+                    None|Some("NULLS LAST"|"NULLS_LAST"|"ORDER_DEFAULT")=>false,
+                    Some("NULLS FIRST"|"NULLS_FIRST")=>true,
+                    _=>return Err(error("invalid LIST NULL ordering")),
+                };
+                let grade=*f==Function::GradeUp;
+                let ty=if grade{LogicalType::BigIntList}else{domain};
+                return Ok(Bound{ty,kind:Kind::SequenceOrder(Box::new(input),descending,null_first,grade)});
+            }
             if matches!(f,Function::ListValue|Function::ArrayValue){
                 let outer=|n:&Name|resolve(n);
                 let mut bound=Vec::with_capacity(args.len());
@@ -1511,6 +1541,25 @@ impl Bound{
                     _=>None,
                 }).collect();
                 vec![crate::representation::choose(v)]
+            }
+            Kind::SequenceOrder(input,descending,null_first,grade)=>{
+                let values=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,i64>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=values[0].get(i)else{out.push(None);continue;};
+                    if let Some(v)=cache.get(&id){out.push(Some(*v));continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    // Charge by encoded length and a conservative logarithmic
+                    // comparison factor before allocating the permutation.
+                    let factor=(usize::BITS-bytes.len().max(1).leading_zeros())as usize;
+                    charge(work,bytes.len(),factor.max(1))?;
+                    let result=crate::list::sequence_order(input.ty,bytes,*descending,*null_first,*grade).map_err(|_|QueryError::InvalidBindings)?;
+                    charge(work,result.len(),1)?;
+                    let v=dictionary.intern_blob(&result).map_err(|_|QueryError::JoinOutputLimit)?;
+                    cache.insert(id,v);out.push(Some(v));
+                }
+                vec![crate::representation::choose(out)]
             }
             Kind::SequenceConstruct(args)=>{
                 let inputs=args.iter().map(|b|b.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
@@ -3006,5 +3055,25 @@ mod sequence_constructor_sql_tests{
         let ResultSet::Rows{rows,..}=db.execute("SELECT d,s FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows[0][0],Value::DecimalList(vec![Some(Decimal::from_scaled(d,10100).unwrap()),Some(Decimal::from_scaled(d,20202).unwrap()),None].into()));
         assert_eq!(rows[0][1],Value::TextList(vec![Some("ü".into()),Some("x".into()),None].into()));
+    }
+}
+
+#[cfg(test)]
+mod sequence_order_sql_tests{
+    use super::*;
+    #[test]
+    fn grade_sort_options_and_persistent_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],s VARCHAR[3])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[2,NULL,1,2],['z',NULL,'a']),(2,[],NULL),(3,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_sort(l),list_sort(l,'DESC','NULLS FIRST'),list_reverse_sort(l),list_grade_up(l,'ASC','NULLS FIRST'),list_sort(s,'DESC','NULLS LAST') FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let list=|v:Vec<Option<i64>>|Value::BigIntList(v.into());
+        assert_eq!(rows[0],vec![list(vec![Some(1),Some(2),Some(2),None]),list(vec![None,Some(2),Some(2),Some(1)]),list(vec![Some(2),Some(2),Some(1),None]),list(vec![Some(2),Some(3),Some(1),Some(4)]),Value::TextList(vec![Some("z".into()),Some("a".into()),None].into())]);
+        assert_eq!(rows[1],vec![list(vec![]),list(vec![]),list(vec![]),list(vec![]),Value::Null]);
+        assert_eq!(rows[2],vec![Value::Null;5]);
+        db.execute("CREATE TABLE out AS SELECT list_grade_up(s) AS g,list_reverse_sort(s,'NULLS FIRST') AS s FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntList,LogicalType::TextList][..]));
+        assert!(db.execute("SELECT list_sort(l,'invalid') FROM t").is_err());
+        assert!(db.execute("SELECT list_reverse_sort(l,'DESC') FROM t").is_err());
     }
 }
