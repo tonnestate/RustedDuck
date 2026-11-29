@@ -760,6 +760,12 @@ impl WeightPolynomial{
         let v=self.a+self.b*i+self.c*(i*(i-1)/2);
         if self.natural{ChannelValue::Natural(v as u128)}else{ChannelValue::Signed(v)}
     }
+    fn restrict(&self,start:usize,len:usize)->Option<Self>{
+        if start.checked_add(len)?>self.len||len<8{return None;}
+        let a=Self::integer(self.get(start),self.natural)?;
+        let b=self.b.checked_add(self.c.checked_mul(start as i128)?)?;
+        Self::new(len,self.natural,a,b,self.c)
+    }
     fn degree(&self)->usize{if self.c!=0{2}else if self.b!=0{1}else{0}}
     fn scaled(&self,s:u128)->Option<Self>{
         let scale=|v:i128|signed_magnitude(v.unsigned_abs().checked_mul(s)?,v<0);
@@ -784,8 +790,83 @@ impl WeightPolynomial{
         upper.min(lower)
     }
 }
+// Flat, nonrecursive segment directory. Each end is exclusive and
+// strictly increasing. A local polynomial has its own origin.
 #[derive(Clone,Debug)]
-enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>)}
+enum WeightPiece{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>)}
+#[derive(Clone,Debug)]
+struct WeightSegment{end:usize,piece:WeightPiece}
+#[derive(Clone,Debug)]
+struct PiecewiseWeights{segments:Vec<WeightSegment>,len:usize}
+impl PiecewiseWeights{
+    const MAX_SEGMENTS:usize=256;
+    fn get(&self,i:usize)->ChannelValue{
+        let j=self.segments.partition_point(|p|p.end<=i);
+        let start=if j==0{0}else{self.segments[j-1].end};
+        match &self.segments[j].piece{
+            WeightPiece::Dense(v)=>v[i-start],
+            WeightPiece::Polynomial(p)=>p.get(i-start),
+        }
+    }
+    fn bytes(&self)->usize{
+        self.segments.len().saturating_mul(std::mem::size_of::<WeightSegment>())
+            .saturating_add(self.segments.iter().fold(0usize,|n,s|n.saturating_add(match &s.piece{
+                WeightPiece::Dense(v)=>v.len().saturating_mul(std::mem::size_of::<ChannelValue>()),
+                WeightPiece::Polynomial(_)=>std::mem::size_of::<WeightPolynomial>(),
+            })))
+    }
+    fn worthwhile(&self)->bool{
+        // Include directory and polynomial metadata. Allocator overhead
+        // is not included; require at least 25% estimated payload saving.
+        self.bytes().saturating_add(std::mem::size_of::<Self>()).saturating_mul(4)
+            <=self.len.saturating_mul(std::mem::size_of::<ChannelValue>()).saturating_mul(3)
+    }
+    fn push_dense(&mut self,values:Vec<ChannelValue>){
+        if values.is_empty(){return;}
+        self.len+=values.len();
+        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Dense(values.into_boxed_slice())});
+    }
+    fn push_poly(&mut self,p:WeightPolynomial){
+        self.len+=p.len;
+        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Polynomial(Box::new(p))});
+    }
+    fn detect(v:&[ChannelValue],work:&mut usize)->Option<Self>{
+        if v.len()<16{return None;}
+        let mut out=Self{segments:Vec::new(),len:0};
+        let mut i=0;let mut dense_start=0;
+        while i+8<=v.len(){
+            *work=work.checked_sub(1)?;
+            let Some(mut p)=WeightPolynomial::detect(&v[i..i+8],work)else{i+=1;continue;};
+            // Extend by the same coefficients, with a checked
+            // certificate for the enlarged interval before evaluating.
+            let mut end=i+8;
+            while end<v.len(){
+                *work=work.checked_sub(1)?;
+                let Some(next)=WeightPolynomial::new(end-i+1,p.natural,p.a,p.b,p.c)else{break;};
+                if next.get(end-i)!=v[end]{break;}
+                p=next;end+=1;
+            }
+            if out.segments.len().saturating_add(2)>Self::MAX_SEGMENTS{return None;}
+            *work=work.checked_sub(i-dense_start)?;
+            out.push_dense(v[dense_start..i].to_vec());
+            out.push_poly(p);
+            i=end;dense_start=end;
+        }
+        *work=work.checked_sub(v.len()-dense_start)?;
+        out.push_dense(v[dense_start..].to_vec());
+        if out.segments.len()>Self::MAX_SEGMENTS||out.len!=v.len()||!out.worthwhile(){return None;}
+        Some(out)
+    }
+    fn boundary(&self,i:usize)->(usize,Option<WeightPolynomial>){
+        let j=self.segments.partition_point(|p|p.end<=i);
+        let start=if j==0{0}else{self.segments[j-1].end};
+        let s=&self.segments[j];
+        let p=match &s.piece{WeightPiece::Polynomial(p)=>p.restrict(i-start,s.end-i),_=>None};
+        (s.end,p)
+    }
+}
+#[derive(Clone,Debug)]
+enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>),Piecewise(Box<PiecewiseWeights>)}
 #[derive(Clone,Debug)]
 struct WeightPayload{
     lanes:WeightLanes,
@@ -794,10 +875,18 @@ struct WeightPayload{
 impl WeightPayload{
     fn new(v:Vec<ChannelValue>)->Self{Self{lanes:WeightLanes::Dense(v.into_boxed_slice()),max_scale:std::sync::OnceLock::new()}}
     fn polynomial(p:WeightPolynomial)->Self{Self{lanes:WeightLanes::Polynomial(Box::new(p)),max_scale:std::sync::OnceLock::new()}}
-    fn len(&self)->usize{match &self.lanes{WeightLanes::Dense(v)=>v.len(),WeightLanes::Polynomial(p)=>p.len}}
-    fn get(&self,i:usize)->ChannelValue{match &self.lanes{WeightLanes::Dense(v)=>v[i],WeightLanes::Polynomial(p)=>p.get(i)}}
+    fn piecewise(p:PiecewiseWeights)->Self{Self{lanes:WeightLanes::Piecewise(Box::new(p)),max_scale:std::sync::OnceLock::new()}}
+    fn len(&self)->usize{match &self.lanes{WeightLanes::Dense(v)=>v.len(),WeightLanes::Polynomial(p)=>p.len,WeightLanes::Piecewise(p)=>p.len}}
+    fn get(&self,i:usize)->ChannelValue{match &self.lanes{WeightLanes::Dense(v)=>v[i],WeightLanes::Polynomial(p)=>p.get(i),WeightLanes::Piecewise(p)=>p.get(i)}}
     fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_ {(0..self.len()).map(move |i|self.get(i))}
     fn poly(&self)->Option<WeightPolynomial>{match &self.lanes{WeightLanes::Polynomial(p)=>Some(**p),_=>None}}
+    fn boundary(&self,i:usize)->(usize,Option<WeightPolynomial>){
+        match &self.lanes{
+            WeightLanes::Piecewise(p)=>p.boundary(i),
+            WeightLanes::Polynomial(p)=>(p.len,p.restrict(i,p.len-i)),
+            WeightLanes::Dense(v)=>(v.len(),None),
+        }
+    }
     fn limit(&self)->u128{
         *self.max_scale.get_or_init(||{
             if let Some(p)=self.poly(){return p.limit();}
@@ -848,7 +937,48 @@ impl Weight{
     fn from_poly(p:WeightPolynomial)->Self{
         Self(Some(std::sync::Arc::new(WeightPayload::polynomial(p))),1)
     }
-    fn base_iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{
+    fn from_pieces(p:PiecewiseWeights)->Self{
+        Self(Some(std::sync::Arc::new(WeightPayload::piecewise(p))),1)
+    }
+    fn is_piecewise(&self)->bool{self.0.as_ref().is_some_and(|p|matches!(&p.lanes,WeightLanes::Piecewise(_)))}
+    fn compress_piecewise(&self,work:&mut usize)->Option<Self>{
+        let p=self.0.as_ref()?;
+        let WeightLanes::Dense(v)=&p.lanes else{return None;};
+        Self::from_pieces(PiecewiseWeights::detect(v,work)?).at_scale(self.1)
+    }
+    // Merge the two segment directories, restricting certified
+    // polynomials to the common local origin. Failed certificates
+    // evaluate just the affected interval, not either whole input.
+    fn piecewise_binary(&self,rhs:&Self,multiply:bool,logical:bool)->Result<Option<Self>,QueryError>{
+        if self.len()!=rhs.len(){return Err(QueryError::InvalidBindings);}
+        if !self.is_piecewise()&&!rhs.is_piecewise(){return Ok(None);}
+        let (Some(a),Some(b))=(&self.0,&rhs.0)else{return Ok(None);};
+        let (sa,sb)=if logical{(self.1,rhs.1)}else{(1,1)};
+        let mut out=PiecewiseWeights{segments:Vec::new(),len:0};
+        let mut i=0;let mut dense=Vec::new();
+        while i<self.len(){
+            let (ae,ap)=a.boundary(i);let (be,bp)=b.boundary(i);
+            let end=ae.min(be);let n=end-i;
+            let p=ap.and_then(|p|p.restrict(0,n)).and_then(|p|p.scaled(sa))
+                .zip(bp.and_then(|p|p.restrict(0,n)).and_then(|p|p.scaled(sb)))
+                .and_then(|(p,q)|if multiply{p.product(q)}else{p.add(q)});
+            if let Some(p)=p{
+                out.push_dense(std::mem::take(&mut dense));out.push_poly(p);
+            }else{
+                for j in i..end{
+                    let av=scale_value(a.get(j),sa).expect("certified weight scale");
+                    let bv=scale_value(b.get(j),sb).expect("certified weight scale");
+                    dense.push(channel_combine(av,bv,multiply)?);
+                }
+            }
+            if out.segments.len()>PiecewiseWeights::MAX_SEGMENTS{return Ok(None);}
+            i=end;
+        }
+        out.push_dense(dense);
+        if out.segments.len()>PiecewiseWeights::MAX_SEGMENTS||!out.worthwhile(){return Ok(None);}
+        Ok(Some(Self::from_pieces(out)))
+    }
+    fn base_iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{"
         (0..self.len()).map(move |i|self.0.as_ref().expect("nonempty weight").get(i))
     }
     fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{
@@ -925,6 +1055,7 @@ impl Weight{
                 *self=Self::from_poly(p);return Ok(());
             }
         }
+        if let Some(v)=self.piecewise_binary(rhs,false,true)?{*self=v;return Ok(());}
         if self.1==1&&self.0.as_ref().is_some_and(|p|matches!(&p.lanes,WeightLanes::Dense(_))){
             if let Some(a)=&mut self.0{
                 let p=std::sync::Arc::make_mut(a);
@@ -953,6 +1084,7 @@ fn base_product(a:&Weight,b:&Weight)->Result<Weight,QueryError>{
     if let (Some(a),Some(b))=(a.poly(),b.poly()){
         if let Some(p)=a.product(b){return Ok(Weight::from_poly(p));}
     }
+    if let Some(v)=a.piecewise_binary(b,true,false)?{return Ok(v);}
     Ok(Weight::from(a.base_iter().zip(b.base_iter())
         .map(|(a,b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?))
 }
@@ -996,9 +1128,9 @@ impl WeightPool{
         let width=value.len();
         // Polynomial discovery is separate from dictionary hit rate:
         // unique vectors can still have a three-coefficient encoding.
-        let value=if width>=8&&value.poly().is_none(){
+        let value=if width>=8&&value.poly().is_none()&&!value.is_piecewise(){
             let mut trial=(*work/8).min(16_384);let before=trial;
-            let compressed=value.compress(&mut trial);
+            let compressed=value.compress(&mut trial).or_else(||value.compress_piecewise(&mut trial));
             *work-=before-trial;
             compressed.unwrap_or(value)
         }else{value};
@@ -1015,7 +1147,7 @@ impl WeightPool{
         let mut trial=(*work/8).min(16_384);let before=trial;
         let normalized=value.primitive(&mut trial).map(|w|{
             // Preserve polynomial encoding after proportional division.
-            let compressed=w.compress(&mut trial);compressed.unwrap_or(w)
+            let compressed=w.compress(&mut trial).or_else(||w.compress_piecewise(&mut trial));compressed.unwrap_or(w)
         });
         *work-=before-trial;
         // Exact base equality is sufficient even with different
