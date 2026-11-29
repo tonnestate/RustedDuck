@@ -41,6 +41,7 @@ enum Kind{
     DecimalCast(Box<Bound>,bool),
     IntegerCast(Box<Bound>,bool),
     RoundedIntegerCast(Box<Bound>,bool),
+    RealNumericCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
 fn decimal_type(w:u8,s:u8)->Result<DecimalType,DatabaseError>{
@@ -112,12 +113,20 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
                 return Err(error("unsupported integer CAST source"));
             }
             if !numeric_type(*target){return Err(error("unsupported typed CAST target"));}
-            if let Some(text)=literal_text(input){return constant(*target,text.as_deref(),*try_cast);}
+            if let Some(text)=literal_text(input){
+                // Scientific notation is a DOUBLE expression, not a
+                // fixed-point literal, when explicitly cast to DECIMAL.
+                if !(target.is_decimal()&&text.as_deref().is_some_and(|s|s.contains('e')||s.contains('E'))){
+                    return constant(*target,text.as_deref(),*try_cast);
+                }
+            }
             let b=bind(input,types,resolve)?;
             if b.ty==*target{return Ok(b);}
             if b.ty==LogicalType::Float&&*target==LogicalType::Double{return Ok(widen(b));}
             if b.ty.is_decimal()&&target.is_decimal(){
                 Bound{ty:*target,kind:Kind::DecimalCast(Box::new(b),*try_cast)}
+            }else if numeric_type(b.ty){
+                Bound{ty:*target,kind:Kind::RealNumericCast(Box::new(b),*try_cast)}
             }else if b.ty.signed()||b.ty.unsigned()||matches!(b.ty,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean){
                 Bound{ty:*target,kind:Kind::IntegerCast(Box::new(b),*try_cast)}
             }else{return Err(error("unsupported numeric CAST; use an admitted numeric source"));}
@@ -254,6 +263,54 @@ fn rounded_integer_at(ty:LogicalType,lanes:&[Column],i:usize)->Result<Option<wid
     };
     Ok(Some(value))
 }
+// Floating-to-decimal uses binary64 scaling and half-away rounding,
+// as in DuckDB's fixed-width numeric conversion. Check the actual
+// integer coefficient as well as the floating width boundary.
+fn float_to_decimal(value:f64,t:DecimalType)->Result<Vec<Option<i64>>,QueryError>{
+    let scale=10i128.pow(u32::from(t.scale())) as f64;
+    let limit=10i128.pow(u32::from(t.width())) as f64;
+    let coefficient=(value*scale).round();
+    if !coefficient.is_finite()||coefficient<=-limit||coefficient>=limit{
+        return Err(QueryError::Overflow);
+    }
+    let d=Decimal::from_scaled(t,coefficient as i128).map_err(|_|QueryError::Overflow)?;
+    if t.physical_lanes()==1{
+        Ok(vec![Some(i64::try_from(d.coefficient()).map_err(|_|QueryError::Overflow)?)])
+    }else{
+        let (h,l)=wide::split(LogicalType::HugeInt,wide::Integer::Signed(d.coefficient()))
+            .ok_or(QueryError::Overflow)?;
+        Ok(vec![Some(h),Some(l)])
+    }
+}
+fn real_numeric_at(source:LogicalType,target:LogicalType,lanes:&[Column],i:usize)->Result<Vec<Option<i64>>,QueryError>{
+    let Some(h)=lanes.first().ok_or(QueryError::InvalidBindings)?.get(i) else{
+        return Ok(vec![None;wide::width(&[target])]);
+    };
+    if let LogicalType::Decimal(t)=source{
+        let low=if source.is_wide(){lanes.get(1).ok_or(QueryError::InvalidBindings)?.get(i)}else{None};
+        let decimal=numeric::decode_decimal(t,h,low).ok_or(QueryError::InvalidBindings)?;
+        if !target.is_float(){return Err(QueryError::InvalidBindings);}
+        // Parse the exact fixed-point spelling directly in the target
+        // precision, avoiding separate rounding of coefficient and scale.
+        return numeric::literal_key(target,&decimal.to_string()).map(|k|vec![Some(k)])
+            .map_err(|_|QueryError::Overflow);
+    }
+    let value=match source{
+        LogicalType::Float=>f64::from(numeric::float_from_key(h)),
+        LogicalType::Double=>numeric::double_from_key(h),
+        _=>return Err(QueryError::InvalidBindings),
+    };
+    match target{
+        LogicalType::Decimal(t)=>float_to_decimal(value,t),
+        LogicalType::Float=>{
+            let f=value as f32;
+            if value.is_finite()&&!f.is_finite(){return Err(QueryError::Overflow);}
+            Ok(vec![Some(numeric::float_key(f))])
+        }
+        LogicalType::Double=>Ok(vec![Some(numeric::double_key(value))]),
+        _=>Err(QueryError::InvalidBindings),
+    }
+}
 impl Bound{
     fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize)->Result<Vec<Column>,QueryError>{
         let width=wide::width(&[self.ty]);
@@ -313,6 +370,21 @@ impl Bound{
                     let encoded=rounded_integer_at(b.ty,&input,i)
                         .and_then(|v|wide::encode_value(self.ty,v).ok_or(QueryError::Overflow));
                     match encoded{
+                        Ok(lanes)=>{
+                            if lanes.len()!=width{return Err(QueryError::InvalidBindings);}
+                            for (col,lane) in out.iter_mut().zip(lanes){col.push(lane);}
+                        }
+                        Err(QueryError::Overflow) if *try_cast=>for col in &mut out{col.push(None);},
+                        Err(e)=>return Err(e),
+                    }
+                }
+                out.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::RealNumericCast(b,try_cast)=>{
+                let input=b.eval(block,selected,n,work)?;
+                let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    match real_numeric_at(b.ty,self.ty,&input,i){
                         Ok(lanes)=>{
                             if lanes.len()!=width{return Err(QueryError::InvalidBindings);}
                             for (col,lane) in out.iter_mut().zip(lanes){col.push(lane);}
@@ -796,5 +868,52 @@ mod rounded_integer_cast_tests{
         assert_eq!(decimal_rounded_integer(-25,1).unwrap(),wide::Integer::Signed(-3));
         assert_eq!(decimal_rounded_integer(25,1).unwrap(),wide::Integer::Signed(3));
         assert_eq!(decimal_rounded_integer(25,0).unwrap(),wide::Integer::Signed(25));
+    }
+}
+
+#[cfg(test)]
+mod real_numeric_cast_tests{
+    use super::*;
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    fn dec(w:u8,s:u8,text:&str)->Value{
+        Value::Decimal(Decimal::parse_exact(DecimalType::new(w,s).unwrap(),text).unwrap())
+    }
+    #[test]
+    fn decimal_to_target_float_and_double(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, a DECIMAL(38,2))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,16777217.00),(2,0.10),(3,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT CAST(a AS FLOAT),CAST(a AS DOUBLE) FROM t ORDER BY id").unwrap()),
+            vec![vec![Value::float(16777216.0),Value::float(16777217.0)],
+            vec![Value::float(f64::from(0.1f32)),Value::float(0.1)],
+            vec![Value::Null,Value::Null]]);
+        db.execute("CREATE TABLE out AS SELECT CAST(a AS FLOAT) AS f FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Float][..]));
+    }
+    #[test]
+    fn floating_decimal_rounding_and_try_cast(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, f FLOAT, d DOUBLE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1.25,1.25),(2,-1.25,-1.25),(3,100,100),(4,NULL,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT TRY_CAST(f AS DECIMAL(3,1)),TRY_CAST(d AS DECIMAL(3,1)) FROM t ORDER BY id").unwrap()),
+            vec![vec![dec(3,1,"1.3"),dec(3,1,"1.3")],vec![dec(3,1,"-1.3"),dec(3,1,"-1.3")],
+            vec![Value::Null,Value::Null],vec![Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT CAST(d AS DECIMAL(3,1)) FROM t").is_err());
+        assert_eq!(rows(db.execute("SELECT CAST(1.25e0 AS DECIMAL(3,1)) FROM t WHERE id=1").unwrap()),vec![vec![dec(3,1,"1.3")]]);
+    }
+    #[test]
+    fn narrowing_float_overflow_and_special_values(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, d DOUBLE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,16777217),(2,1e100),(3,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT TRY_CAST(d AS FLOAT) FROM t ORDER BY id").unwrap()),
+            vec![vec![Value::float(16777216.0)],vec![Value::Null],vec![Value::Null]]);
+        assert!(db.execute("SELECT CAST(d AS FLOAT) FROM t").is_err());
+        let t=DecimalType::new(38,5).unwrap();
+        assert!(float_to_decimal(f64::NAN,t).is_err());
+        assert!(float_to_decimal(f64::INFINITY,t).is_err());
+        assert!(float_to_decimal(1e100,t).is_err());
     }
 }
