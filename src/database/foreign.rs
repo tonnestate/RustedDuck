@@ -94,7 +94,7 @@ fn check(child:&Entry,parent:&Entry,fk:&ForeignSpec,first:usize,trust:bool,work:
     let mut child_lanes=Vec::new();let mut parent_lanes=Vec::new();let mut text_positions=BTreeSet::new();
     for (&a,&b) in left.iter().zip(&right){
         let x=crate::wide::start(&child.types,a);let y=crate::wide::start(&parent.types,b);
-        if child.types[a]==LogicalType::Varchar{text_positions.insert(child_lanes.len());}
+        if matches!(child.types[a],LogicalType::Varchar|LogicalType::Blob){text_positions.insert(child_lanes.len());}
         child_lanes.push(x);parent_lanes.push(y);
         if child.types[a].is_wide(){child_lanes.push(x+1);parent_lanes.push(y+1);}
     }

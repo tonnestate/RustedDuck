@@ -9,6 +9,7 @@ fn read_value(block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,
 // Used by both the typed scan and the physical relational join.
 pub(super) fn read_value_at(block:&PredicateBlock,t:LogicalType,dictionary:&Dictionary,lane:usize,row:usize)->Value{
     let Some(h)=block.column(lane).and_then(|c|c.get(row))else{return Value::Null;};
+    if t==LogicalType::Blob{return Value::Blob(crate::blob::decode(dictionary.get(h).expect("validated BLOB ID")).expect("validated BLOB key").into());}
     if t==LogicalType::Varchar{return Value::Text(dictionary.get(h).expect("validated dictionary ID").clone());}
     if t==LogicalType::Boolean{return Value::Boolean(h!=0);}
     if t==LogicalType::Date{return Value::Date(i32::try_from(h).expect("validated DATE coordinate"));}
@@ -145,7 +146,7 @@ impl Database{
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|r|r.column)).transpose()?;
                     if c.is_none()&&*a!=Agg::Count{return Err(error("missing aggregate column"));}
-                    if *a==Agg::Sum && c.is_some_and(|c|matches!(types[c],LogicalType::UHugeInt|LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid)){return Err(error("SUM not supported for this type"));}
+                    if *a==Agg::Sum && c.is_some_and(|c|matches!(types[c],LogicalType::UHugeInt|LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob)){return Err(error("SUM not supported for this type"));}
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
                     output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c});

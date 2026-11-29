@@ -23,6 +23,7 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        if t==LogicalType::Blob{return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let key=crate::blob::key(&crate::blob::parse(&s)?);self.intern(&key).map(|id|vec![Some(id)])},_=>Err("BLOB requires a byte literal".into())};}
         if t==LogicalType::Uuid{return match v{None=>Ok(vec![None,None]),Some(crate::sql::Input::Text(s))=>crate::uuid::encode(&s),_=>Err("UUID requires a hexadecimal literal".into())};}
         if t==LogicalType::Interval{return match v{
             None=>Ok(vec![None,None]),
@@ -346,5 +347,5 @@ impl JoinDictionary{
     }
 }
 pub(crate) fn valid_range(t:LogicalType,range:Option<(i64,i64)>,count:usize)->bool{
-    t.accepts(range) && (t!=LogicalType::Varchar||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
+    t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob)||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
 }

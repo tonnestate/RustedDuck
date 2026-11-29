@@ -12,6 +12,7 @@ pub mod wide;
 pub mod numeric;
 pub mod temporal;
 pub mod uuid;
+pub mod blob;
 mod text;
 #[cfg(feature = "explicit-simd")]
 mod simd;

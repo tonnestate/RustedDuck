@@ -244,7 +244,7 @@ fn summarize(block:&PredicateBlock)->Option<Arc<[ColumnSummary]>> {
 }
 struct Directory {
     file:Arc<Mutex<File>>,pages:Vec<Page>,ranges:Vec<Option<(i64,i64)>>,rows:usize,
-    store:Option<([u8;16],u8)>,types:Arc<[LogicalType]>,text_count:usize,
+    store:Option<([u8;16],u8)>,types:Arc<[LogicalType]>,text_count:usize,dictionary:Dictionary,
 }
 /// Share a validated directory and pin the immutable snapshot inode.
 #[derive(Clone)]
@@ -266,7 +266,7 @@ impl DiskBlocks {
             rows=rows.checked_add(page.rows).ok_or(QueryError::Overflow)?;
             pages.push(page);
         }
-        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store,types:self.0.types.clone(),text_count:self.0.text_count})))
+        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store,types:self.0.types.clone(),text_count:self.0.text_count,dictionary:self.0.dictionary.clone()})))
     }
     pub(crate) fn summary(&self,id:usize)->Option<&[ColumnSummary]> {
         self.0.pages.get(id)?.summary.as_deref()
@@ -299,7 +299,7 @@ impl DiskBlocks {
             return Err(invalid("snapshot page checksum mismatch").into());
         }
         let lane_types=crate::wide::lane_types(&self.0.types);
-        if !crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!crate::text::valid_range(*t,c.range(),self.0.text_count)){
+        if !validate_blob_keys(&self.0.types,&columns,&self.0.dictionary)||!crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!crate::text::valid_range(*t,c.range(),self.0.text_count)){
             return Err(invalid("page value outside logical type").into());
         }
         if let Some(summary)=&page.summary{
@@ -354,11 +354,25 @@ fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<D
 }
 // Defaults are native physical coordinates with the same dictionary
 // and logical type certificate as data pages. No page codec changes.
+fn validate_blob_keys(types:&[LogicalType],columns:&[crate::predicate::Column],dictionary:&Dictionary)->bool{
+    for (i,t) in types.iter().enumerate(){
+        if *t!=LogicalType::Blob{continue;}
+        let Some(c)=columns.get(crate::wide::start(types,i))else{return false;};
+        let mut checked=std::collections::BTreeSet::new();
+        for row in 0..c.len(){
+            if let Some(id)=c.get(row){
+                if checked.insert(id)&&!dictionary.get(id).is_some_and(|s|crate::blob::valid_key(s)){return false;}
+            }
+        }
+    }
+    true
+}
 fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Option<i64>])->io::Result<()>{
     let lanes=crate::wide::lane_types(types);
     if lanes.len()!=defaults.len()||lanes.iter().zip(defaults).any(|(&t,&v)|
         !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.len())||
-        (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))){
+        (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))||
+        (t==LogicalType::Blob&&v.is_some_and(|x|!dictionary.get(x).is_some_and(|s|crate::blob::valid_key(s))))){
         return Err(invalid("default outside logical domain"));
     }
     let mut start=0;
@@ -573,7 +587,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
                 }
                 columns.push(c);
             }
-            if !crate::wide::validate_pairs(&types,&columns){return Err(invalid("invalid wide NULL mask or floating coordinate").into());}
+            if !validate_blob_keys(&types,&columns,&dictionary)||!crate::wide::validate_pairs(&types,&columns){return Err(invalid("invalid wide NULL mask or floating coordinate").into());}
             if required.iter().any(|&i|!super::all_valid(&columns[i])){return Err(invalid("snapshot NOT NULL violation").into());}
             if !programs.is_empty(){
                 let mut block=PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?;
@@ -583,7 +597,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),text_count:dictionary.len(),
+            file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),text_count:dictionary.len(),dictionary:dictionary.clone(),
         })));
         super::validate_keys(&table,&[],&types,&keys,None)?;
         catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults,not_null,checks,keys,foreign});

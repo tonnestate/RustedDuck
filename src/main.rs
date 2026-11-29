@@ -50,6 +50,7 @@ fn main()->io::Result<()>{
                         Value::TimestampTz(t)=>rustedduck::temporal::format_timestamp_tz(t),
                         Value::TimeTz(t)=>rustedduck::temporal::format_time_tz(t),
                         Value::Uuid(v)=>rustedduck::uuid::format(v),
+                        Value::Blob(v)=>rustedduck::blob::format(&v),
                         Value::Interval(v)=>v.format(),
                         Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|format!("{:?}",s))).collect::<Vec<_>>().join(", ")),
                     }).collect();
