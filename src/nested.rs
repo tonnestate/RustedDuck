@@ -20,6 +20,7 @@ pub struct Field{pub name:String,pub ty:NestedType}
 pub enum NestedType{
     Scalar(LogicalType),
     Struct(Vec<Field>),
+    Union(Vec<Field>),
     /// Unnamed ordered product; unlike STRUCT, field names do not exist.
     Tuple(Vec<NestedType>),
     List(Box<NestedType>),
@@ -39,6 +40,7 @@ pub enum NestedValue{
     /// Exact coefficient at the declared DECIMAL scale.
     Decimal(i128),
     Struct(Vec<NestedValue>),
+    Union(u8,Box<NestedValue>),
     Sequence(Vec<NestedValue>),
     Map(Vec<(NestedValue,NestedValue)>),
 }
@@ -73,7 +75,8 @@ impl NestedType{
         tick(nodes,MAX_SCHEMA_NODES)?;
         match self{
             Self::Scalar(t)=>if !supported(*t){return Err(NestedError::InvalidSchema);},
-            Self::Struct(fields)=>{
+            Self::Struct(fields)|Self::Union(fields)=>{
+                if matches!(self,Self::Union(_))&&fields.len()>255{return Err(NestedError::Limit);}
                 if fields.is_empty(){return Err(NestedError::InvalidSchema);}
                 if fields.len()>MAX_FIELDS{return Err(NestedError::Limit);}
                 let mut names=BTreeSet::new();
@@ -117,8 +120,8 @@ impl NestedType{
                 byte(out,0)?;byte(out,t.tag())?;
                 if let LogicalType::Decimal(d)=t{append(out,&[d.width(),d.scale()])?;}
             }
-            Self::Struct(fields)=>{
-                byte(out,1)?;append(out,&(fields.len() as u16).to_be_bytes())?;
+            Self::Struct(fields)|Self::Union(fields)=>{
+                byte(out,if matches!(self,Self::Union(_)){6}else{1})?;append(out,&(fields.len() as u16).to_be_bytes())?;
                 for f in fields{
                     byte(out,f.name.len() as u8)?;append(out,f.name.as_bytes())?;
                     f.ty.write_schema(out)?;
@@ -143,7 +146,8 @@ impl NestedType{
     fn read_schema(r:&mut Reader<'_>,depth:usize,nodes:&mut usize)->Result<Self,NestedError>{
         if depth>MAX_DEPTH{return Err(NestedError::Limit);}
         tick(nodes,MAX_SCHEMA_NODES)?;
-        Ok(match r.byte()?{
+        let tag=r.byte()?;
+        Ok(match tag{
             0=>{
                 let tag=r.byte()?;
                 let t=if tag==14{
@@ -153,8 +157,9 @@ impl NestedType{
                 if !supported(t){return Err(NestedError::InvalidSchema);}
                 Self::Scalar(t)
             }
-            1=>{
+            1|6=>{
                 let n=u16::from_be_bytes(r.fixed()?) as usize;
+                if tag==6&&n>255{return Err(NestedError::Limit);}
                 if n==0{return Err(NestedError::InvalidSchema);}
                 if n>MAX_FIELDS{return Err(NestedError::Limit);}
                 let mut fields=Vec::with_capacity(n);
@@ -164,7 +169,7 @@ impl NestedType{
                     let ty=Self::read_schema(r,depth+1,nodes)?;
                     fields.push(Field{name,ty});
                 }
-                Self::Struct(fields)
+                if tag==6{Self::Union(fields)}else{Self::Struct(fields)}
             }
             5=>{
                 let n=u16::from_be_bytes(r.fixed()?) as usize;
@@ -231,6 +236,11 @@ impl NestedType{
                 }
                 byte(out,0)?;
             }
+            (Self::Union(fields),NestedValue::Union(tag,value))=>{
+                let field=fields.get(*tag as usize).ok_or(NestedError::TypeMismatch)?;
+                byte(out,*tag)?;
+                field.ty.write_value(value,out,nodes)?;
+            }
             (Self::Tuple(children),NestedValue::Struct(values))=>{
                 if children.len()!=values.len(){return Err(NestedError::DimensionMismatch);}
                 for (child,v) in children.iter().zip(values){child.write_value(v,out,nodes)?;}
@@ -284,6 +294,11 @@ impl NestedType{
                     else{(u128::from_be_bytes(r.fixed()?)^(1u128<<127))as i128};
                 Decimal::from_scaled(*d,v).map_err(|_|NestedError::InvalidEncoding)?;
                 NestedValue::Decimal(v)
+            }
+            Self::Union(fields)=>{
+                let tag=r.byte()?;
+                let field=fields.get(tag as usize).ok_or(NestedError::InvalidEncoding)?;
+                NestedValue::Union(tag,Box::new(field.ty.read_value(r,nodes)?))
             }
             Self::Struct(fields)=>{
                 let mut v=Vec::with_capacity(fields.len());
@@ -822,13 +837,13 @@ pub(crate) fn catalog_sql_type(t:LogicalType)->Result<String,NestedError>{
                 LogicalType::Float=>"FLOAT".into(),LogicalType::Double=>"DOUBLE".into(),LogicalType::Blob=>"BLOB".into(),
                 _=>return Err(NestedError::InvalidSchema),
             },
-            NestedType::Struct(fields)=>{
+            NestedType::Struct(fields)|NestedType::Union(fields)=>{
                 let mut out=Vec::new();
                 for f in fields{
                     if !f.name.bytes().enumerate().all(|(i,b)|b==b'_'||b.is_ascii_lowercase()||(i>0&&b.is_ascii_digit())){return Err(NestedError::InvalidSchema);}
                     out.push(format!("{} {}",f.name,spelling(&f.ty)?));
                 }
-                format!("STRUCT({})",out.join(","))
+                format!("{}({})",if matches!(s,NestedType::Union(_)){"UNION"}else{"STRUCT"},out.join(","))
             }
             NestedType::Tuple(children)=>{
                 if children.is_empty(){"TUPLE".into()}
@@ -855,6 +870,10 @@ pub fn format_catalog_nested(schema_bytes:&[u8],bytes:&[u8])->Result<String,Nest
             (NestedType::Struct(fields),NestedValue::Struct(values))=>{
                 let mut out=Vec::new();for (f,v) in fields.iter().zip(values){out.push(format!("{}: {}",f.name,render(&f.ty,v)?));}
                 format!("{{{}}}",out.join(", "))
+            }
+            (NestedType::Union(fields),NestedValue::Union(tag,value))=>{
+                let f=fields.get(*tag as usize).ok_or(NestedError::TypeMismatch)?;
+                render(&f.ty,value)?
             }
             (NestedType::Tuple(children),NestedValue::Struct(values))=>{
                 let out=children.iter().zip(values).map(|(t,v)|render(t,v)).collect::<Result<Vec<_>,_>>()?;
@@ -1656,5 +1675,51 @@ mod recursive_map_span_tests{
         assert_eq!(schema.map_values(&bytes),Ok(V::Sequence(vec![V::Null,c])));
         let mut malformed=bytes;malformed.push(0);
         assert!(schema.map_lookup(&malformed,&a).is_err());
+    }
+}
+
+
+pub(crate) fn union_member(schema:&NestedType,name:&str)->Result<(usize,&NestedType),NestedError>{
+    let NestedType::Union(fields)=schema else{return Err(NestedError::TypeMismatch);};
+    fields.iter().enumerate().find(|(_,f)|f.name.eq_ignore_ascii_case(name))
+        .map(|(i,f)|(i,&f.ty)).ok_or(NestedError::UnknownField)
+}
+/// Exact-schema cast planning; never guess between compatible alternatives.
+pub(crate) fn union_cast_plan(src:&NestedType,dst:&NestedType)->Result<Vec<u8>,NestedError>{
+    let NestedType::Union(fields)=dst else{return Err(NestedError::TypeMismatch);};
+    if let NestedType::Union(source)=src{
+        source.iter().map(|f|{
+            let (i,t)=union_member(dst,&f.name)?;
+            if t!=&f.ty{return Err(NestedError::TypeMismatch);}
+            u8::try_from(i).map_err(|_|NestedError::Limit)
+        }).collect()
+    }else{
+        let mut candidates=fields.iter().enumerate().filter(|(_,f)|&f.ty==src);
+        let (i,_)=candidates.next().ok_or(NestedError::TypeMismatch)?;
+        if candidates.next().is_some(){return Err(NestedError::TypeMismatch);}
+        Ok(vec![u8::try_from(i).map_err(|_|NestedError::Limit)?])
+    }
+}
+#[cfg(test)]
+mod union_codec_tests{
+    use super::*;
+    use NestedValue as V;
+    #[test]
+    fn union_schema_and_tagged_null_roundtrip(){
+        let a=Field{name:"num".into(),ty:NestedType::Scalar(LogicalType::BigInt)};
+        let b=Field{name:"txt".into(),ty:NestedType::Scalar(LogicalType::Varchar)};
+        let t=NestedType::Union(vec![a.clone(),b.clone()]);
+        let bytes=t.encode_schema().unwrap();
+        assert_eq!(NestedType::decode_schema(&bytes),Ok(t.clone()));
+        let null=V::Union(1,Box::new(V::Null));
+        let v=t.encode_value(&null).unwrap();
+        assert_eq!(t.decode_value(&v),Ok(null));
+        assert_ne!(v,t.encode_value(&V::Null).unwrap());
+        assert!(t.decode_value(&[1,2,2]).is_err());
+        assert!(t.encode_value(&V::Union(0,Box::new(V::Text("x".into())))).is_err());
+        assert_eq!(union_cast_plan(&t,&NestedType::Union(vec![b,a.clone()])),Ok(vec![1,0]));
+        assert!(union_cast_plan(&a.ty,&NestedType::Union(vec![a.clone(),Field{name:"other".into(),ty:a.ty.clone()}])).is_err());
+        assert!(NestedType::Union(vec![]).validate().is_err());
+        assert!(NestedType::Union(vec![a.clone(),a]).validate().is_err());
     }
 }

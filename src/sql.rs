@@ -517,7 +517,7 @@ impl Parser {
             }
             return crate::nested::intern_catalog_schema(&schema).map_err(|e|format!("TUPLE schema: {e:?}"));
         }
-        if name=="struct"{
+        if name=="struct"||name=="union"{
             self.expect(Token::L)?;
             let mut fields=Vec::new();
             loop{
@@ -528,7 +528,7 @@ impl Parser {
                 if !self.take(Token::Comma){break;}
             }
             self.expect(Token::R)?;
-            let mut schema=crate::nested::NestedType::Struct(fields);
+            let mut schema=if name=="union"{crate::nested::NestedType::Union(fields)}else{crate::nested::NestedType::Struct(fields)};
             while self.take(Token::LB){
                 if self.take(Token::RB){schema=crate::nested::NestedType::List(Box::new(schema));}
                 else{
@@ -652,9 +652,9 @@ impl Parser {
             if let Some(function)=list{
                 let push_front=matches!(self.peek(),Some(Token::Word(w)) if w=="array_push_front");
                 self.next();self.expect(Token::L)?;
-                if matches!(function,crate::list::Function::StructPack|crate::list::Function::StructInsert|crate::list::Function::StructUpdate){
+                if matches!(function,crate::list::Function::UnionValue|crate::list::Function::StructPack|crate::list::Function::StructInsert|crate::list::Function::StructUpdate){
                     let mut args=Vec::new();
-                    if function!=crate::list::Function::StructPack{
+                    if !matches!(function,crate::list::Function::StructPack|crate::list::Function::UnionValue){
                         args.push(self.scalar(depth+1)?);
                         self.expect(Token::Comma)?;
                     }
@@ -667,6 +667,7 @@ impl Parser {
                         if !self.take(Token::Comma){break;}
                     }
                     self.expect(Token::R)?;
+                    if !function.accepts_arity(args.len()){return Err("invalid named function arity".into());}
                     return Ok(Scalar::ListCall(function,args));
                 }
                 if function==crate::list::Function::Reduce{

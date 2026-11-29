@@ -94,6 +94,9 @@ enum Kind{
     RecursiveSetOp(crate::list::Function,Box<Bound>,Box<Bound>),
     RecursiveSelection(crate::list::Function,Vec<Bound>),
     RecursiveArrayCast(Box<Bound>,bool),
+    UnionConstruct(Box<Bound>),
+    UnionProject(Box<Bound>,Option<usize>),
+    UnionCast(Box<Bound>,Vec<u8>,bool),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
     MapEntries(Box<Bound>,bool),
@@ -385,6 +388,31 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Some((lo,hi))
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
+            }
+            if *f==Function::UnionValue{
+                use crate::nested as ns;
+                let [Scalar::TextLiteral(name),expr]=args.as_slice()else{return Err(error("UNION_VALUE requires one named argument"));};
+                let child=if matches!(expr,Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigInt,kind:Kind::Constant(vec![None])}
+                }else{bind(expr,types,resolve)?};
+                let schema=ns::NestedType::Union(vec![ns::Field{name:name.clone(),ty:ns::catalog_schema(child.ty).map_err(|_|error("unsupported UNION member"))?}]);
+                let ty=ns::catalog_type(&schema).map_err(|_|error("invalid UNION schema"))?;
+                return Ok(Bound{ty,kind:Kind::UnionConstruct(Box::new(child))});
+            }
+            if matches!(f,Function::UnionExtract|Function::UnionTag){
+                use crate::nested as ns;
+                let input=bind(&args[0],types,resolve)?;
+                let schema=ns::catalog_schema(input.ty).map_err(|_|error("UNION input required"))?;
+                if !matches!(&schema,ns::NestedType::Union(_)){return Err(error("UNION input required"));}
+                let (ty,index)=if *f==Function::UnionTag{
+                    // ENUM catalog support is a separate porting task.
+                    (LogicalType::Varchar,None)
+                }else{
+                    let Scalar::TextLiteral(name)=&args[1]else{return Err(error("UNION_EXTRACT requires a constant tag"));};
+                    let (i,child)=ns::union_member(&schema,name).map_err(|_|error("unknown UNION tag"))?;
+                    (ns::catalog_type(child).map_err(|_|error("unsupported UNION member"))?,Some(i))
+                };
+                return Ok(Bound{ty,kind:Kind::UnionProject(Box::new(input),index)});
             }
             if *f==Function::Row{
                 let mut children=Vec::new();let mut bound=Vec::new();
@@ -1203,6 +1231,10 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 if b.ty==*target{return Ok(b);}
                 let src=crate::nested::catalog_schema(b.ty).map_err(|_|error("nested CAST source schema"))?;
                 let dst=crate::nested::catalog_schema(*target).map_err(|_|error("nested CAST target schema"))?;
+                if matches!(&dst,crate::nested::NestedType::Union(_)){
+                    let plan=crate::nested::union_cast_plan(&src,&dst).map_err(|_|error("UNION cast requires unambiguous exact member schemas"))?;
+                    return Ok(Bound{ty:*target,kind:Kind::UnionCast(Box::new(b),plan,matches!(&src,crate::nested::NestedType::Union(_)))});
+                }
                 if let (Some(a),Some(z))=(crate::nested::sequence_child(&src),crate::nested::sequence_child(&dst)){
                     if a==z{return Ok(Bound{ty:*target,kind:Kind::RecursiveArrayCast(Box::new(b),*try_cast)});}
                 }
@@ -2494,6 +2526,60 @@ impl Bound{
                         let v=nested_to_coordinates(self.ty,value,dictionary,work)?;
                         if v.len()!=width{return Err(QueryError::InvalidBindings);}
                         cache.insert(key,v.clone());v
+                    };
+                    for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::UnionConstruct(input)|Kind::UnionCast(input,_,_)=>{
+                use crate::nested::NestedValue as V;
+                let lanes=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let key=lanes.iter().map(|c|c.get(i)).collect::<Vec<_>>();
+                    if let Some(v)=cache.get(&key){out.push(*v);continue;}
+                    let value=nested_from_coordinates(input.ty,&lanes,i,dictionary,work)?;
+                    let value=match &self.kind{
+                        Kind::UnionConstruct(_)=>V::Union(0,Box::new(value)),
+                        Kind::UnionCast(_,plan,source_union)=>{
+                            match value{
+                                V::Null=>V::Null,
+                                V::Union(tag,v) if *source_union=>V::Union(*plan.get(tag as usize).ok_or(QueryError::InvalidBindings)?,v),
+                                v if !*source_union=>V::Union(*plan.first().ok_or(QueryError::InvalidBindings)?,Box::new(v)),
+                                _=>return Err(QueryError::InvalidBindings),
+                            }
+                        }
+                        _=>return Err(QueryError::InvalidBindings),
+                    };
+                    let v=nested_to_coordinates(self.ty,value,dictionary,work)?[0];
+                    cache.insert(key,v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::UnionProject(input,index)=>{
+                use crate::nested::{self as ns,NestedValue as V};
+                let lanes=input.eval(block,selected,n,work,dictionary)?;
+                let schema=ns::catalog_schema(input.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let ns::NestedType::Union(fields)=schema else{return Err(QueryError::InvalidBindings);};
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=lanes[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let v=if let Some(v)=cache.get(&id){v.clone()}else{
+                        let value=nested_from_coordinates(input.ty,&lanes,i,dictionary,work)?;
+                        let value=match value{
+                            V::Union(tag,v)=>match index{
+                                Some(j) if *j==tag as usize=>*v,
+                                Some(_)=>V::Null,
+                                None=>V::Text(fields.get(tag as usize).ok_or(QueryError::InvalidBindings)?.name.clone()),
+                            },
+                            V::Null=>V::Null,
+                            _=>return Err(QueryError::InvalidBindings),
+                        };
+                        let v=nested_to_coordinates(self.ty,value,dictionary,work)?;
+                        if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(id,v.clone());v
                     };
                     for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
                 }
@@ -5036,5 +5122,22 @@ mod recursive_map_sql_tests{
         assert!(db.execute("SELECT map([[1],[1]],[[2],[3]]) FROM t").is_err());
         assert!(db.execute("SELECT map([[1],NULL],[[2],[3]]) FROM t").is_err());
         assert!(db.execute("SELECT map([[1],[2]],[[3]]) FROM t").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod union_sql_tests{
+    use super::*;
+    #[test]
+    fn union_projection_cast_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT CAST(union_value(num := id) AS UNION(txt VARCHAR,num BIGINT)) AS u FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT union_extract(u,'num'),union_extract(u,'txt'),union_tag(u),union_tag(union_value(x := CAST(NULL AS BIGINT))) FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Null,Value::Text("num".into()),Value::Text("x".into())]]);
+        assert!(db.execute("SELECT CAST(id AS UNION(a BIGINT,b BIGINT)) FROM t").is_err());
+        assert!(db.execute("SELECT union_extract(union_value(x := id),'y') FROM t").is_err());
     }
 }
