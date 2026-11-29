@@ -322,6 +322,7 @@ pub(crate) fn text_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
 }
 pub(crate) fn valid_binary_for(ty:LogicalType,bytes:&[u8])->bool{
     if ty.is_bigint_sequence(){valid_for(ty,bytes)}
+    else if ty.float_element().is_some(){float_decode(ty,bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.is_bool_sequence(){bool_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.is_text_sequence(){text_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else{ty==LogicalType::Blob}
@@ -427,5 +428,125 @@ mod bool_sequence_tests{
         assert_eq!(bool_encode(&vec![Some(true);65536]).len(),16385);
         for bad in [&[][..],&[0,0],&[0x01],&[0xff]]{assert!(bool_decode(bad).is_none());}
         assert!(bool_encode_for(LogicalType::BoolArray(2),"[true]").is_err());
+    }
+}
+
+ // Native signed coordinate -> ordered big-endian bytes. The leading
+ // marker separates NULL from every finite or special floating value.
+fn float_stride(element:LogicalType)->usize{if element==LogicalType::Float{5}else{9}}
+fn float_encode(element:LogicalType,values:&[Option<i64>])->Vec<u8>{
+    let stride=float_stride(element);let mut out=Vec::with_capacity(values.len()*stride);
+    for &v in values{
+        match v{
+            None=>{out.push(1);out.resize(out.len()+stride-1,0);}
+            Some(k)=>{
+                out.push(0);
+                if element==LogicalType::Float{out.extend_from_slice(&((k as i32 as u32)^(1u32<<31)).to_be_bytes());}
+                else{out.extend_from_slice(&((k as u64)^(1u64<<63)).to_be_bytes());}
+            }
+        }
+    }
+    out
+}
+fn float_decode(ty:LogicalType,bytes:&[u8])->Option<Vec<Option<i64>>>{
+    let element=ty.float_element()?;let stride=float_stride(element);
+    if bytes.len()%stride!=0||bytes.len()/stride>MAX_ELEMENTS{return None;}
+    bytes.chunks_exact(stride).map(|p|{
+        if p[0]==1{return p[1..].iter().all(|&b|b==0).then_some(None);}
+        if p[0]!=0{return None;}
+        let key=if stride==5{(u32::from_be_bytes(p[1..].try_into().ok()?)^(1u32<<31))as i32 as i64}
+            else{(u64::from_be_bytes(p[1..].try_into().ok()?)^(1u64<<63))as i64};
+        crate::numeric::canonical_key(element,key).then_some(Some(key))
+    }).collect()
+}
+pub(crate) fn float_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
+    let element=ty.float_element().ok_or("invalid floating LIST type")?;
+    let inner=s.trim().strip_prefix('[').and_then(|s|s.strip_suffix(']')).ok_or("invalid floating LIST literal")?.trim();
+    let mut keys=Vec::new();
+    if !inner.is_empty(){
+        for field in inner.split(','){
+            if keys.len()>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+            let x=field.trim();
+            keys.push(if x.eq_ignore_ascii_case("null"){None}else{
+                let spelling=x.strip_prefix('\'').and_then(|s|s.strip_suffix('\'')).unwrap_or(x);
+                Some(crate::numeric::literal_key(element,spelling)?)
+            });
+        }
+    }
+    if ty.array_length().is_some_and(|n|n as usize!=keys.len()){return Err("ARRAY dimension mismatch".into());}
+    Ok(float_encode(element,&keys))
+}
+pub(crate) fn float_value_keys(ty:LogicalType,bytes:&[u8])->Option<Vec<Option<i64>>>{
+    let element=ty.float_element()?;
+    Some(float_decode(ty,bytes)?.into_iter().map(|k|k.map(|k|{
+        if element==LogicalType::Float{crate::numeric::double_key(f64::from(crate::numeric::float_from_key(k)))}else{k}
+    })).collect())
+}
+pub fn float_format(values:&[Option<i64>])->String{
+    format!("[{}]",values.iter().map(|v|v.map_or_else(||"NULL".into(),|k|crate::numeric::double_from_key(k).to_string())).collect::<Vec<_>>().join(", "))
+}
+pub(crate) fn float_convert(source:LogicalType,target:LogicalType,bytes:&[u8])->Option<Vec<u8>>{
+    let target_element=target.float_element()?;
+    let values=float_value_keys(source,bytes)?;
+    if target.array_length().is_some_and(|n|n as usize!=values.len()){return None;}
+    let converted=values.into_iter().map(|k|{
+        let Some(k)=k else{return Some(None);};
+        if target_element==LogicalType::Float{
+            let d=crate::numeric::double_from_key(k);let f=d as f32;
+            if d.is_finite()&&!f.is_finite(){return None;}
+            Some(Some(crate::numeric::float_key(f)))
+        }else{Some(Some(k))}
+    }).collect::<Option<Vec<_>>>()?;
+    Some(float_encode(target_element,&converted))
+}
+pub(crate) fn float_apply(f:Function,ty:LogicalType,bytes:&[u8],arg:Option<i64>)->Option<Output>{
+    let element=ty.float_element()?;let stride=float_stride(element);
+    if bytes.len()%stride!=0{return None;}
+    let n=bytes.len()/stride;
+    match f{
+        Function::Length=>Some(Output::Scalar(Some(n as i64))),
+        Function::Extract=>{
+            let Some(i)=arg.and_then(|i|index(i,n))else{return Some(Output::Scalar(None));};
+            Some(Output::Scalar(float_decode(ty,&bytes[i*stride..(i+1)*stride])?[0]))
+        }
+        Function::Min|Function::Max=>{
+            let keys=float_decode(ty,bytes)?;
+            let v=if f==Function::Min{keys.into_iter().flatten().min()}else{keys.into_iter().flatten().max()};
+            Some(Output::Scalar(v))
+        }
+        Function::Sort|Function::Distinct|Function::Reverse=>{
+            let mut chunks=bytes.chunks_exact(stride).collect::<Vec<_>>();
+            match f{
+                Function::Sort=>chunks.sort_unstable(),
+                Function::Distinct=>{chunks.retain(|p|p[0]==0);chunks.sort_unstable();chunks.dedup();}
+                Function::Reverse=>chunks.reverse(),
+                _=>unreachable!(),
+            }
+            let mut out=Vec::with_capacity(chunks.len()*stride);
+            for p in chunks{out.extend_from_slice(p);}
+            Some(Output::List(Some(out)))
+        }
+        _=>None,
+    }
+}
+#[cfg(test)]
+mod floating_sequence_tests{
+    use super::*;
+    #[test]
+    fn canonical_special_values_and_order(){
+        for ty in [LogicalType::FloatList,LogicalType::DoubleList]{
+            let b=float_encode_for(ty,"[-inf,-1,-0,0,1,inf,NaN,NULL]").unwrap();
+            let keys=float_decode(ty,&b).unwrap();
+            assert_eq!(keys[2],keys[3]);
+            let stride=float_stride(ty.float_element().unwrap());
+            assert!(b.chunks_exact(stride).collect::<Vec<_>>().windows(2).all(|p|p[0]<=p[1]));
+            assert_eq!(b.len(),8*stride);
+            assert!(matches!(float_apply(Function::Length,ty,&b,None),Some(Output::Scalar(Some(8)))));
+            assert!(matches!(float_apply(Function::Extract,ty,&b,Some(-2)),Some(Output::Scalar(v)) if v==keys[6]));
+            assert_eq!(float_encode_for(ty,&float_format(&float_value_keys(ty,&b).unwrap())),Ok(b));
+        }
+        let b=float_encode_for(LogicalType::DoubleList,"[1e300]").unwrap();
+        assert!(float_convert(LogicalType::DoubleList,LogicalType::FloatList,&b).is_none());
+        assert!(float_encode_for(LogicalType::FloatArray(2),"[1]").is_err());
     }
 }

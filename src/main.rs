@@ -53,6 +53,7 @@ fn main()->io::Result<()>{
                         Value::Blob(v)=>rustedduck::blob::format(&v),
                         Value::BigIntList(v)=>rustedduck::list::format(&v),
                         Value::Interval(v)=>v.format(),
+                        Value::FloatList(items)=>rustedduck::list::float_format(&items),
                         Value::BoolList(items)=>rustedduck::list::bool_format(&items),
                         Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|format!("{:?}",s))).collect::<Vec<_>>().join(", ")),
                     }).collect();

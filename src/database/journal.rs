@@ -122,10 +122,12 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
             if i!=0{out.write_char(',')?;}
             if let super::LogicalType::Decimal(d)=ty{
                 write!(&mut out,"{name} DECIMAL({},{})",d.width(),d.scale())?;
+            }else if let crate::types::LogicalType::FloatArray(n)=ty{write!(&mut out,"{name} FLOAT[{n}]")?;
+            }else if let crate::types::LogicalType::DoubleArray(n)=ty{write!(&mut out,"{name} DOUBLE[{n}]")?;
             }else if let crate::types::LogicalType::BoolArray(n)=ty{write!(&mut out,"{name} BOOLEAN[{n}]")?;
             }else if let crate::types::LogicalType::TextArray(n)=ty{write!(&mut out,"{name} VARCHAR[{n}]")?;
             }else if let crate::types::LogicalType::BigIntArray(n)=ty{write!(&mut out,"{name} BIGINT[{n}]")?;
-            }else if let Some(spelling)=match ty{crate::types::LogicalType::TimestampS=>Some("TIMESTAMP_S"),crate::types::LogicalType::TimestampMs=>Some("TIMESTAMP_MS"),crate::types::LogicalType::TimestampNs=>Some("TIMESTAMP_NS"),crate::types::LogicalType::TimestampTz=>Some("TIMESTAMPTZ"),crate::types::LogicalType::TimeTz=>Some("TIMETZ"),crate::types::LogicalType::BigIntList=>Some("BIGINT[]"),crate::types::LogicalType::TextList=>Some("VARCHAR[]"),crate::types::LogicalType::BoolList=>Some("BOOLEAN[]"),_=>None}{write!(&mut out,"{name} {spelling}")?;}else{write!(&mut out,"{name} {ty:?}")?;}
+            }else if let Some(spelling)=match ty{crate::types::LogicalType::TimestampS=>Some("TIMESTAMP_S"),crate::types::LogicalType::TimestampMs=>Some("TIMESTAMP_MS"),crate::types::LogicalType::TimestampNs=>Some("TIMESTAMP_NS"),crate::types::LogicalType::TimestampTz=>Some("TIMESTAMPTZ"),crate::types::LogicalType::TimeTz=>Some("TIMETZ"),crate::types::LogicalType::BigIntList=>Some("BIGINT[]"),crate::types::LogicalType::TextList=>Some("VARCHAR[]"),crate::types::LogicalType::BoolList=>Some("BOOLEAN[]"),crate::types::LogicalType::FloatList=>Some("FLOAT[]"),crate::types::LogicalType::DoubleList=>Some("DOUBLE[]"),_=>None}{write!(&mut out,"{name} {spelling}")?;}else{write!(&mut out,"{name} {ty:?}")?;}
         }
         out.write_char(')')
     })();
