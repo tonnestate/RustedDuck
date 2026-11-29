@@ -1250,8 +1250,15 @@ impl Database{
             return Err(error("temporal joins and DISTINCT aggregates not yet supported"));
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
-        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
-            return Err(error("FLOAT/DOUBLE/DECIMAL joins and DISTINCT aggregates not yet supported"));
+        // Floating-point payloads in a plain two-input projection do
+        // not enter the key algebra. Preserve their original physical
+        // coordinates and decode them only when emitting the result.
+        let float_payload_join=s.relations.len()==2&&s.groups.is_empty()&&distinct.is_none()&&
+            !s.distinct_args.iter().any(|&v|v)&&
+            s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)))&&
+            !domains.iter().flatten().any(|t|t.is_decimal());
+        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v))&&!float_payload_join{
+            return Err(error("FLOAT/DOUBLE/DECIMAL aggregate joins and DISTINCT aggregates not yet supported"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
@@ -1367,6 +1374,9 @@ impl Database{
             let mut text_keys=BTreeSet::new();let mut cross_text=false;
             for (a,b) in equalities{
                 let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
+                if ta.is_float()||tb.is_float()||ta.is_decimal()||tb.is_decimal(){
+                    return Err(error("floating/decimal JOIN keys not yet supported"));
+                }
                 if ta==LogicalType::Varchar||tb==LogicalType::Varchar{
                     if ta!=tb{return Err(error("mixed text/numeric join requires an explicit common logical type"));}
                     cross_text|=s.relations[a.relation].table!=s.relations[b.relation].table;

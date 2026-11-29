@@ -1798,6 +1798,19 @@ mod ppr_sql_tests{
         assert_eq!(db.catalog.len(),3);
     }
     #[test]
+    fn rank_document_join_preserves_score(){
+        let mut db=setup();
+        db.execute("CREATE TABLE documents(id BIGINT,body VARCHAR)").unwrap();
+        db.execute("INSERT INTO documents VALUES (1,'first'),(2,'second'),(3,'isolated')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT d.body,p.score,p.rank FROM {SOURCE} AS p JOIN documents AS d ON p.node_id=d.id ORDER BY p.rank")).unwrap()else{panic!("rows")};
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0][0],Value::Text("first".into()));assert_eq!(rows[0][2],Value::Integer(1));
+        assert_eq!(rows[1][0],Value::Text("second".into()));
+        assert!((rows[0][1].as_float().unwrap()-1.0/1.85).abs()<1e-9);
+        assert_eq!(db.catalog.len(),4);
+        assert!(db.execute(&format!("SELECT p.node_id FROM {SOURCE} AS p JOIN seeds AS s ON p.score=s.w")).is_err());
+    }
+    #[test]
     fn statement_cte_seed_scope(){
         let mut db=setup();
         let ResultSet::Rows{rows,..}=db.execute("WITH local_seeds AS (SELECT id FROM nodes WHERE id=3) SELECT node_id,score FROM personalized_pagerank('nodes','id','edges','src','dst',NULL,'local_seeds','id',NULL,1)").unwrap()else{panic!("rows")};
