@@ -44,8 +44,7 @@ fn finish_avg(sum:&Value,count:&Value)->Result<Value,QueryError>{
     let Value::Count(n)=count else{return Err(QueryError::InvalidBindings);};
     if *n==0{return Ok(Value::Null);}
     let Value::Integer(s)=sum else{return Err(QueryError::InvalidBindings);};
-    let n=u64::try_from(*n).map_err(|_|QueryError::Overflow)?;
-    crate::numeric::scaled_mean(*s,n,0).map(Value::float).ok_or(QueryError::Overflow)
+    crate::numeric::wide_count_mean(*s,*n).map(Value::float).ok_or(QueryError::Overflow)
 }
 fn add_count(dst:&mut Value,n:u128)->Result<(),QueryError>{
     let Value::Count(old)=dst else{return Err(QueryError::InvalidBindings);};
@@ -407,9 +406,6 @@ impl Database{
         ->Result<ResultSet,DatabaseError>
     {
         if domains.len()>2{
-            if s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_))){
-                return Err(error("factorized AVG currently requires two inputs"));
-            }
             return symbolic::multiway::select(self,s,domains,dictionaries,bind,filters,equalities,recodes);
         }
         if domains.len()!=2{return Err(error("factorized aggregate joins currently require two inputs"));}
