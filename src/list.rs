@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -104,6 +104,7 @@ impl Function{
         "list_reverse_sort"|"array_reverse_sort"=>Self::ReverseSort,
         "list_unique"|"array_unique"=>Self::Unique,
         "list_product"=>Self::Product,"list_median"=>Self::Median,
+        "list_mode"=>Self::Mode,"list_entropy"=>Self::Entropy,
         "list_var_pop"=>Self::VarPop,"list_var_samp"|"list_variance"=>Self::VarSamp,
         "list_stddev_pop"=>Self::StddevPop,"list_stddev_samp"|"list_stddev"=>Self::StddevSamp,
         "list_count"=>Self::Count,
@@ -126,12 +127,13 @@ impl Function{
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
         Self::Product=>"list_product",Self::Median=>"list_median",
+        Self::Mode=>"list_mode",Self::Entropy=>"list_entropy",
         Self::VarPop=>"list_var_pop",Self::VarSamp=>"list_var_samp",
         Self::StddevPop=>"list_stddev_pop",Self::StddevSamp=>"list_stddev_samp",
         Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1932,6 +1934,92 @@ mod sequence_statistic_tests{
             let med=(sorted[(n-1)/2]+sorted[n/2])as f64/2.0;
             assert!(matches!(sequence_statistic(Function::Median,LogicalType::BigIntList,&bytes),Ok(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k)==med));
             assert!(matches!(sequence_statistic(Function::VarPop,LogicalType::BigIntList,&bytes),Ok(Output::Scalar(Some(k))) if (crate::numeric::double_from_key(k)-var).abs()<1e-12));
+        }
+    }
+}
+
+
+// Shared frequency table: borrowed canonical keys, no scalar copies,
+// stable iteration order for reproducible entropy accumulation.
+fn sequence_frequencies<'a>(t:LogicalType,b:&'a[u8])->Result<(usize,std::collections::BTreeMap<&'a[u8],(usize,usize)>),String>{
+    let keys=sequence_keys(t,b)?;
+    let mut frequencies=std::collections::BTreeMap::<&[u8],(usize,usize)>::new();
+    let mut count=0usize;
+    for (i,key) in keys.into_iter().enumerate(){
+        if let Some(key)=key{
+            let state=frequencies.entry(key).or_insert((0,i));
+            state.0+=1;count+=1;
+        }
+    }
+    Ok((count,frequencies))
+}
+pub(crate) fn sequence_mode(t:LogicalType,b:&[u8])->Result<Option<Vec<u8>>,String>{
+    let (_,frequencies)=sequence_frequencies(t,b)?;
+    let mut best:Option<(&[u8],usize,usize)>=None;
+    for (key,(count,first)) in frequencies{
+        if best.is_none_or(|(_,n,i)|count>n||(count==n&&first<i)){
+            best=Some((key,count,first));
+        }
+    }
+    best.map(|(key,_,_)|gather_keys(t,std::iter::once(Some(key)))).transpose()
+}
+pub(crate) fn sequence_entropy(t:LogicalType,b:&[u8])->Result<f64,String>{
+    let (n,frequencies)=sequence_frequencies(t,b)?;
+    if n==0||frequencies.len()==1{return Ok(0.0);}
+    // Each term is nonnegative. Compensated summation limits error
+    // without converting or approximating the distinct element keys.
+    let mut sum=0.0f64;let mut error=0.0f64;
+    for (count,_) in frequencies.into_values(){
+        let p=count as f64/n as f64;
+        let y= -p*p.log2()-error;
+        let next=sum+y;
+        error=(next-sum)-y;
+        sum=next;
+    }
+    Ok(sum)
+}
+
+#[cfg(test)]
+mod sequence_frequency_tests{
+    use super::*;
+    #[test]
+    fn exact_mode_and_entropy_across_domains(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,b,first) in [
+            (LogicalType::BigIntList,encode(&[Some(9),Some(1),None,Some(1),Some(9)]),encode(&[Some(9)])),
+            (LogicalType::BoolList,bool_encode(&[Some(true),Some(false),None,Some(false),Some(true)]),bool_encode(&[Some(true)])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['ü','a',NULL,'a','ü']").unwrap(),text_encode_for(LogicalType::TextList,"['ü']").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[9,1,NULL,1,9]").unwrap(),float_encode_for(LogicalType::FloatList,"[9]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[9,1,NULL,1,9]").unwrap(),float_encode_for(LogicalType::DoubleList,"[9]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,0.01,NULL,0.01,999999999999999999999999999999999999.99]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99]").unwrap()),
+        ]{
+            assert_eq!(sequence_mode(t,&b),Ok(Some(first)));
+            assert_eq!(sequence_entropy(t,&b),Ok(1.0));
+            let empty=gather_keys(t,std::iter::empty::<Option<&[u8]>>()).unwrap();
+            let nulls=gather_keys(t,[None,None]).unwrap();
+            for bytes in [&empty,&nulls]{
+                assert_eq!(sequence_mode(t,bytes),Ok(None));
+                assert_eq!(sequence_entropy(t,bytes),Ok(0.0));
+            }
+        }
+    }
+    #[test]
+    fn frequency_ties_and_reference_entropy(){
+        let t=LogicalType::BigIntList;
+        for mask in 0u32..256{
+            let mut list=Vec::new();
+            for i in 0..4{list.push(match (mask>>(i*2))&3{0=>None,1=>Some(5),2=>Some(-1),_=>Some(2)});}
+            let b=encode(&list);
+            let mut distinct=Vec::<(i64,usize)>::new();
+            for &v in list.iter().flatten(){
+                if let Some((_,n))=distinct.iter_mut().find(|(x,_)|*x==v){*n+=1;}
+                else{distinct.push((v,1));}
+            }
+            let expected=distinct.iter().fold(None,|best:Option<(i64,usize)>,&(v,n)|if best.is_none_or(|(_,m)|n>m){Some((v,n))}else{best});
+            assert_eq!(sequence_mode(t,&b),Ok(expected.map(|(v,_)|encode(&[Some(v)]))));
+            let n=distinct.iter().map(|(_,n)|*n).sum::<usize>();
+            let h=distinct.iter().map(|(_,k)|{let p=*k as f64/n as f64;-p*p.log2()}).sum::<f64>();
+            assert!((sequence_entropy(t,&b).unwrap()-h).abs()<1e-14);
         }
     }
 }

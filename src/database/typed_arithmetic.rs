@@ -84,6 +84,7 @@ enum Kind{
     SequenceOrder(Box<Bound>,bool,bool,bool),
     SequenceCount(Box<Bound>,bool),
     SequenceStatistic(crate::list::Function,Box<Bound>),
+    SequenceFrequency(Box<Bound>,bool),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
     BooleanNot(Box<Bound>),
@@ -147,11 +148,20 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     "count"=>Function::Count,"sum"=>Function::Sum,"avg"|"mean"=>Function::Avg,
                     "min"=>Function::Min,"max"=>Function::Max,
                     "product"=>Function::Product,"median"=>Function::Median,
+                    "mode"=>Function::Mode,"entropy"=>Function::Entropy,
                     "var_pop"=>Function::VarPop,"var_samp"|"variance"=>Function::VarSamp,
                     "stddev_pop"=>Function::StddevPop,"stddev_samp"|"stddev"=>Function::StddevSamp,
                     _=>return Err(error("LIST_AGGREGATE function not yet supported")),
                 };
                 return bind(&Scalar::ListCall(op,vec![input.clone()]),types,resolve);
+            }
+            if matches!(f,Function::Mode|Function::Entropy){
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                let child=crate::list::sequence_element(input.ty).ok_or_else(||error("LIST frequency aggregate requires supported sequence input"))?;
+                let mode=*f==Function::Mode;
+                return Ok(Bound{ty:if mode{child}else{LogicalType::Double},kind:Kind::SequenceFrequency(Box::new(input),mode)});
             }
             if f.is_statistic(){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
@@ -1570,6 +1580,37 @@ impl Bound{
                     _=>None,
                 }).collect();
                 vec![crate::representation::choose(v)]
+            }
+            Kind::SequenceFrequency(input,mode)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let result=if let Some(v)=cache.get(&id){v.clone()}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?.clone();
+                        // Account for ordered-key comparisons and packed
+                        // BOOLEAN elements before building the frequency map.
+                        let factor=(usize::BITS-bytes.len().max(1).leading_zeros())as usize;
+                        charge(work,bytes.len(),factor.max(4))?;
+                        let result=if *mode{
+                            match crate::list::sequence_mode(input.ty,&bytes).map_err(|_|QueryError::InvalidBindings)?{
+                                None=>vec![None;width],
+                                Some(single)=>{
+                                    let lanes=crate::list::lambda_input(input.ty,&single,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                                    if lanes.len()!=width||lanes.iter().any(|c|c.len()!=1){return Err(QueryError::InvalidBindings);}
+                                    lanes.iter().map(|c|c.get(0)).collect()
+                                }
+                            }
+                        }else{
+                            let h=crate::list::sequence_entropy(input.ty,&bytes).map_err(|_|QueryError::InvalidBindings)?;
+                            vec![Some(numeric::double_key(h))]
+                        };
+                        cache.insert(id,result.clone());result
+                    };
+                    for (lane,v) in values.iter_mut().zip(result){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::SequenceStatistic(f,input)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
@@ -3188,5 +3229,24 @@ mod sequence_statistics_sql_tests{
         assert_eq!(rows[1],vec![Value::Null;7]);assert_eq!(rows[2],vec![Value::Null;7]);
         db.execute("CREATE TABLE out AS SELECT list_median(f) AS f,list_median(d) AS d,list_var_samp(l) AS v FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Float,LogicalType::Decimal(d),LogicalType::Double][..]));
+    }
+}
+
+#[cfg(test)]
+mod frequency_aggregate_sql_tests{
+    use super::*;
+    #[test]
+    fn mode_entropy_and_materialized_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],s VARCHAR[5],d DECIMAL(38,2)[],b BOOLEAN[],f FLOAT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[9,1,NULL,1,9],['ü','a',NULL,'a','ü'],[1.01,2.02,2.02],[true,false,true],[1.25,2.5,2.5]),(2,[],NULL,[],[],[]),(3,[NULL],NULL,[NULL],[NULL],[NULL]),(4,NULL,NULL,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_mode(l),list_entropy(l),list_mode(s),list_mode(d),list_mode(b),list_mode(f),list_aggregate(l,'entropy'),list_aggregate(l,'mode') FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let d=DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![Value::Integer(9),Value::float(1.0),Value::Text("ü".into()),Value::Decimal(Decimal::from_scaled(d,202).unwrap()),Value::Boolean(true),Value::float(2.5),Value::float(1.0),Value::Integer(9)]);
+        let empty=vec![Value::Null,Value::float(0.0),Value::Null,Value::Null,Value::Null,Value::Null,Value::float(0.0),Value::Null];
+        assert_eq!(rows[1],empty);assert_eq!(rows[2],empty);
+        assert_eq!(rows[3],vec![Value::Null;8]);
+        db.execute("CREATE TABLE out AS SELECT list_mode(s) AS s,list_mode(d) AS d,list_mode(f) AS f,list_entropy(b) AS h FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Varchar,LogicalType::Decimal(d),LogicalType::Float,LogicalType::Double][..]));
     }
 }
