@@ -533,3 +533,17 @@ mod scaled_mean_tests{
         assert_eq!(scaled_mean(1,u64::MAX,38).unwrap().to_bits(),(5.421010862427522e-58f64).to_bits());
     }
 }
+
+
+#[cfg(test)]
+mod wide_join_mean_tests{
+    use super::*;
+    #[test]
+    fn u128_join_counts_are_not_narrowed(){
+        assert_eq!(wide_count_mean(1,0),None);
+        assert_eq!(wide_count_mean(1i128<<100,1u128<<99),Some(2.0));
+        assert_eq!(wide_count_mean(-1,1u128<<80),Some(-2.0f64.powi(-80)));
+        assert_eq!(wide_count_mean(i128::MIN,u128::MAX),Some(-0.5));
+        assert_eq!(wide_count_mean(0,u128::MAX),Some(0.0));
+    }
+}
