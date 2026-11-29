@@ -13,7 +13,7 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),WideLiteral(Integer),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
+    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
     Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
@@ -24,6 +24,7 @@ impl Scalar {
             Self::Literal(Some(v))=>v.to_string(),
             Self::Literal(None)=>"NULL".into(),
             Self::WideLiteral(v)=>v.to_string(),
+            Self::RealLiteral(v)=>v.clone(),
             Self::Boolean(v)=>v.to_string(),
             Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
             Self::Not(a)=>format!("(NOT {})",a.label()),
@@ -443,6 +444,7 @@ impl Parser {
         if self.take(Token::L){
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;return Ok(e);
         }
+        if let Some(v)=self.real_literal(){return Ok(Scalar::RealLiteral(v));}
         // Fold a signed numeric literal before range checking, admitting
         // i64::MIN without first trying to represent its positive magnitude.
         if matches!(self.peek(),Some(Token::Int(_))) ||
@@ -2069,7 +2071,7 @@ mod floating_sql_tests{
         db.execute("CREATE TABLE s AS SELECT SUM(f) AS v FROM c").unwrap();
         assert_eq!(db.column_types("s"),Some([LogicalType::Double].as_slice()));
         assert_eq!(rows(db.execute("SELECT v FROM s").unwrap()),vec![vec![Value::float(1.75)]]);
-        assert!(db.execute("SELECT f+1 FROM a").is_err());
+        assert_eq!(rows(db.execute("SELECT f+1 FROM a ORDER BY f").unwrap()),vec![vec![Value::float(1.25)],vec![Value::float(2.5)],vec![Value::Null]]);
         assert!(db.execute("SELECT CAST(f AS BIGINT) FROM a").is_err());
         assert!(db.execute("SELECT COUNT(DISTINCT f) FROM a").is_err());
         assert!(db.execute("SELECT a.f FROM a JOIN b ON a.f=b.f").is_err());
@@ -2138,7 +2140,7 @@ mod decimal_sql_tests{
         db.execute("CREATE TABLE w (v DECIMAL(38,0))").unwrap();
         db.execute("INSERT INTO w VALUES (99999999999999999999999999999999999999),(1)").unwrap();
         assert!(db.execute("SELECT SUM(v) FROM w").is_err());
-        assert!(db.execute("SELECT v+1 FROM t").is_err());
+        assert!(rows(db.execute("SELECT v+1 FROM t").unwrap()).is_empty());
         assert!(db.execute("SELECT CAST(v AS BIGINT) FROM t").is_err());
         assert!(db.execute("SELECT COUNT(DISTINCT v) FROM t").is_err());
         assert!(db.execute("SELECT a.v FROM t AS a JOIN t AS b ON a.v=b.v").is_err());
