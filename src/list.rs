@@ -67,8 +67,8 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice}
-pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse}
+pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
         "length"|"len"|"array_length"|"list_length"=>Self::Length,
@@ -77,22 +77,28 @@ impl Function{
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
-        "list_slice"|"array_slice"=>Self::Slice,_=>return None,
+        "list_slice"|"array_slice"=>Self::Slice,
+        "list_sum"=>Self::Sum,"list_avg"=>Self::Avg,"list_min"=>Self::Min,"list_max"=>Self::Max,
+        "list_sort"|"array_sort"=>Self::Sort,"list_distinct"|"array_distinct"=>Self::Distinct,
+        "list_reverse"|"array_reverse"=>Self::Reverse,_=>return None,
     })}
     pub(crate) fn name(self)->&'static str{match self{
         Self::Length=>"length",Self::Extract=>"list_extract",Self::Contains=>"list_contains",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
+        Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
+        Self::Sort=>"list_sort",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length=>n==1,Self::Slice=>n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
         else{LogicalType::BigInt}
     }
     pub(crate) fn result_type(self)->LogicalType{match self{
-        Self::Length|Self::Extract=>LogicalType::BigInt,Self::Contains=>LogicalType::Boolean,_=>LogicalType::BigIntList,
+        Self::Length|Self::Extract|Self::Min|Self::Max=>LogicalType::BigInt,
+        Self::Sum=>LogicalType::HugeInt,Self::Avg=>LogicalType::Double,Self::Contains=>LogicalType::Boolean,_=>LogicalType::BigIntList,
     }}
     pub(crate) fn apply(self,lists:&[Option<&[u8]>],args:&[Option<i64>])->Result<Output,String>{
         if self==Self::Concat||self==Self::StrictConcat{
@@ -112,10 +118,43 @@ impl Function{
             if self==Self::Prepend{let mut head=element;head.extend_from_slice(&out);out=head;}else{out.extend_from_slice(&element);}
             return Ok(Output::List(Some(out)));
         }
-        let Some(bytes)=list else{return Ok(if self==Self::Slice{Output::List(None)}else{Output::Scalar(None)});};
+        let Some(bytes)=list else{return Ok(match self.result_type(){
+            LogicalType::BigIntList=>Output::List(None),LogicalType::HugeInt=>Output::Wide(None),_=>Output::Scalar(None),
+        });};
         let n=(bytes.len()/9)as i64;
         match self{
             Self::Length=>Ok(Output::Scalar(Some(n))),
+            Self::Sum|Self::Avg|Self::Min|Self::Max=>{
+                // Each element is at most 64 bits and there are at most
+                // 65536 elements: the entire exact sum fits in i128.
+                let mut count=0u64;let mut sum=0i128;
+                let mut min=None::<i64>;let mut max=None::<i64>;
+                for p in bytes.chunks_exact(9){
+                    if p[0]==1{continue;}
+                    let v=(u64::from_be_bytes(p[1..].try_into().expect("8 byte element"))^(1u64<<63))as i64;
+                    count+=1;sum+=i128::from(v);
+                    min=Some(min.map_or(v,|x|x.min(v)));max=Some(max.map_or(v,|x|x.max(v)));
+                }
+                Ok(match self{
+                    Self::Sum=>Output::Wide((count!=0).then_some(sum)),
+                    Self::Avg=>Output::Scalar(crate::numeric::scaled_mean(sum,count,0).map(crate::numeric::double_key)),
+                    Self::Min=>Output::Scalar(min),Self::Max=>Output::Scalar(max),_=>unreachable!(),
+                })
+            }
+            Self::Sort|Self::Distinct|Self::Reverse=>{
+                // Compare native ordered nine-byte elements, not materialized
+                // SQL values. DISTINCT drops NULL; its order is unspecified.
+                let mut elements=bytes.chunks_exact(9).collect::<Vec<_>>();
+                match self{
+                    Self::Sort=>elements.sort_unstable(),
+                    Self::Distinct=>{elements.retain(|p|p[0]==0);elements.sort_unstable();elements.dedup();}
+                    Self::Reverse=>elements.reverse(),
+                    _=>unreachable!(),
+                }
+                let mut out=Vec::with_capacity(elements.len()*9);
+                for p in elements{out.extend_from_slice(p);}
+                Ok(Output::List(Some(out)))
+            }
             Self::Extract=>{
                 let Some(index)=args[1]else{return Ok(Output::Scalar(None));};
                 let index=if index<0{n+i128::from(index).max(i128::from(-n-1))as i64+1}else{index};
@@ -124,8 +163,8 @@ impl Function{
                 Ok(Output::Scalar(decode(&bytes[at..at+9]).ok_or("invalid LIST element")?[0]))
             }
             Self::Contains=>{
-                if n==0{return Ok(Output::Scalar(Some(0)));}
                 let Some(v)=args[1]else{return Ok(Output::Scalar(None));};
+                if n==0{return Ok(Output::Scalar(Some(0)));}
                 let key=encode(&[Some(v)]);
                 Ok(Output::Scalar(Some(i64::from(bytes.chunks_exact(9).any(|p|p==key.as_slice())))))
             }
@@ -156,5 +195,28 @@ mod function_tests{
         assert!(matches!(Function::Append.apply(&l,&[Some(0),None]),Ok(Output::List(Some(v))) if decode(&v)==Some(vec![Some(-2),None,Some(8),None])));
         assert!(matches!(Function::Concat.apply(&[None,Some(&bytes)],&[None,Some(0)]),Ok(Output::List(Some(v))) if v==bytes));
         assert!(matches!(Function::StrictConcat.apply(&[None,Some(&bytes)],&[None,Some(0)]),Ok(Output::List(None))));
+    }
+}
+
+#[cfg(test)]
+mod aggregate_function_tests{
+    use super::*;
+    #[test]
+    fn exact_list_aggregates_and_order(){
+        let bytes=encode(&[Some(i64::MAX),None,Some(i64::MAX),Some(-2)]);
+        let l=[Some(bytes.as_slice())];
+        assert!(matches!(Function::Sum.apply(&l,&[Some(0)]),Ok(Output::Wide(Some(n))) if n==2*i128::from(i64::MAX)-2));
+        assert!(matches!(Function::Min.apply(&l,&[Some(0)]),Ok(Output::Scalar(Some(-2)))));
+        assert!(matches!(Function::Max.apply(&l,&[Some(0)]),Ok(Output::Scalar(Some(i64::MAX)))));
+        assert!(matches!(Function::Sort.apply(&l,&[Some(0)]),Ok(Output::List(Some(v))) if decode(&v)==Some(vec![Some(-2),Some(i64::MAX),Some(i64::MAX),None])));
+        assert!(matches!(Function::Distinct.apply(&l,&[Some(0)]),Ok(Output::List(Some(v))) if decode(&v)==Some(vec![Some(-2),Some(i64::MAX)])));
+        assert!(matches!(Function::Reverse.apply(&l,&[Some(0)]),Ok(Output::List(Some(v))) if decode(&v)==Some(vec![Some(-2),Some(i64::MAX),None,Some(i64::MAX)])));
+        for b in [vec![],encode(&[None,None])]{
+            assert!(matches!(Function::Sum.apply(&[Some(&b)],&[Some(0)]),Ok(Output::Wide(None))));
+            assert!(matches!(Function::Avg.apply(&[Some(&b)],&[Some(0)]),Ok(Output::Scalar(None))));
+        }
+        let b=encode(&[Some(1),None,Some(2)]);
+        assert!(matches!(Function::Avg.apply(&[Some(&b)],&[Some(0)]),Ok(Output::Scalar(Some(v))) if v==crate::numeric::double_key(1.5)));
+        assert!(matches!(Function::Sum.apply(&[None],&[None]),Ok(Output::Wide(None))));
     }
 }

@@ -809,26 +809,41 @@ impl Bound{
             }
             Kind::ListCall(f,args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
-                let mut cache=BTreeMap::<Vec<Option<i64>>,Option<i64>>::new();
-                let mut values=Vec::with_capacity(n);
+                let mut cache=BTreeMap::<Vec<Option<i64>>,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
                 for i in 0..n{
                     let key=inputs.iter().map(|lanes|lanes[0].get(i)).collect::<Vec<_>>();
-                    if let Some(v)=cache.get(&key){values.push(*v);continue;}
-                    let mut list_bytes=Vec::new();
-                    for (j,id) in key.iter().enumerate(){
-                        if f.input_type(j)==LogicalType::BigIntList{
-                            list_bytes.push(id.map(|id|dictionary.get_blob(id).map(|s|s.as_ref()).ok_or(QueryError::InvalidBindings)).transpose()?);
+                    let lanes=if let Some(v)=cache.get(&key){v.clone()}else{
+                        let mut list_bytes=Vec::new();
+                        for (j,id) in key.iter().enumerate(){
+                            if f.input_type(j)==LogicalType::BigIntList{
+                                list_bytes.push(id.map(|id|dictionary.get_blob(id).map(|s|s.as_ref()).ok_or(QueryError::InvalidBindings)).transpose()?);
+                            }
                         }
-                    }
-                    let result=f.apply(&list_bytes,&key).map_err(|_|QueryError::InvalidBindings)?;
-                    let value=match result{
-                        crate::list::Output::Scalar(v)=>v,
-                        crate::list::Output::List(None)=>None,
-                        crate::list::Output::List(Some(bytes))=>Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?),
+                        // Charge actual element work for distinct inputs,
+                        // including the comparison cost of sorting.
+                        if !matches!(f,crate::list::Function::Length|crate::list::Function::Extract){
+                            for bytes in list_bytes.iter().flatten(){
+                                let elements=bytes.len()/9;
+                                let factor=if matches!(f,crate::list::Function::Sort|crate::list::Function::Distinct){
+                                    (usize::BITS-elements.max(1).leading_zeros())as usize
+                                }else{1};
+                                charge(work,elements,factor)?;
+                            }
+                        }
+                        let result=f.apply(&list_bytes,&key).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=match result{
+                            crate::list::Output::Scalar(v)=>vec![v],
+                            crate::list::Output::Wide(v)=>wide::encode_value(LogicalType::HugeInt,v.map(wide::Integer::Signed)).ok_or(QueryError::Overflow)?,
+                            crate::list::Output::List(None)=>vec![None],
+                            crate::list::Output::List(Some(bytes))=>vec![Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?)],
+                        };
+                        if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(key,v.clone());v
                     };
-                    cache.insert(key,value);values.push(value);
+                    for (out,v) in values.iter_mut().zip(lanes){out.push(v);}
                 }
-                vec![crate::representation::choose(values)]
+                values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::BinaryCall(f,args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
@@ -1656,5 +1671,25 @@ mod list_function_sql_tests{
         assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(6),Value::Integer(4),Value::Boolean(true),l(vec![None,Some(6)]),l(vec![Some(4),None,Some(6),Some(9)]),l(vec![Some(4),None,Some(6),Some(9)])],
             vec![Value::Integer(0),Value::Null,Value::Null,Value::Boolean(false),l(vec![]),l(vec![Some(9)]),l(vec![Some(9)])],
             vec![Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,l(vec![Some(9)]),Value::Null]]);
+    }
+}
+
+#[cfg(test)]
+mod list_aggregate_sql_tests{
+    use super::*;
+    #[test]
+    fn wide_sum_mean_and_list_ordering(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[9223372036854775807,9223372036854775807,NULL]),(2,[]),(3,NULL),(4,[2,1,2,NULL])").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_sum(l),list_avg(l),list_min(l),list_max(l),list_sort(l),list_distinct(l),list_reverse(l) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0][0],Value::Integer(2*i128::from(i64::MAX)));
+        assert_eq!(rows[1][0],Value::Null);
+        assert_eq!(rows[2],vec![Value::Null;7]);
+        assert_eq!(rows[3],vec![Value::Integer(5),Value::float(5.0/3.0),Value::Integer(1),Value::Integer(2),
+            Value::BigIntList(vec![Some(1),Some(2),Some(2),None].into()),
+            Value::BigIntList(vec![Some(1),Some(2)].into()),Value::BigIntList(vec![None,Some(2),Some(1),Some(2)].into())]);
+        db.execute("CREATE TABLE out AS SELECT list_sum(l) AS s,list_avg(l) AS a FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::HugeInt,LogicalType::Double][..]));
     }
 }
