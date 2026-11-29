@@ -90,6 +90,7 @@ enum Kind{
     RecursiveConstruct(Vec<Bound>),
     RecursiveSequence(crate::list::Function,Vec<Bound>),
     RecursiveKeyOp(Box<Bound>,crate::list::Function,bool,bool),
+    RecursiveSetOp(crate::list::Function,Box<Bound>,Box<Bound>),
     RecursiveArrayCast(Box<Bound>,bool),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
@@ -791,6 +792,21 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             if matches!(f,Function::HasAny|Function::HasAll|Function::Intersect){
                 let a=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
                 let b=if matches!(&args[1],Scalar::Literal(None)){None}else{Some(bind(&args[1],types,resolve)?)};
+                if a.iter().chain(b.iter()).any(|x|x.ty.is_nested()){
+                    use crate::nested as ns;
+                    let schema=ns::catalog_schema(a.as_ref().filter(|x|x.ty.is_nested()).or(b.as_ref()).ok_or_else(||error("missing recursive operand"))?.ty)
+                        .map_err(|_|error("invalid recursive schema"))?;
+                    let child=ns::sequence_child(&schema).ok_or_else(||error("LIST set operation requires sequence operands"))?;
+                    for operand in a.iter().chain(b.iter()){
+                        let other=ns::catalog_schema(operand.ty).map_err(|_|error("invalid sequence schema"))?;
+                        if ns::sequence_child(&other)!=Some(child){return Err(error("LIST element schemas must match; use explicit CAST"));}
+                    }
+                    let domain=ns::catalog_type(&ns::NestedType::List(Box::new(child.clone()))).map_err(|_|error("recursive LIST result type"))?;
+                    let a=a.unwrap_or(Bound{ty:domain,kind:Kind::Constant(vec![None])});
+                    let b=b.unwrap_or(Bound{ty:domain,kind:Kind::Constant(vec![None])});
+                    let ty=if *f==Function::Intersect{domain}else{LogicalType::Boolean};
+                    return Ok(Bound{ty,kind:Kind::RecursiveSetOp(*f,Box::new(a),Box::new(b))});
+                }
                 let domain=a.as_ref().or(b.as_ref()).map(|b|list_domain(b.ty).ok_or_else(||error("LIST set operation requires sequence operands"))).transpose()?.unwrap_or(LogicalType::BigIntList);
                 if a.iter().chain(b.iter()).any(|b|list_domain(b.ty)!=Some(domain)){return Err(error("LIST element types must match; use explicit CAST"));}
                 let a=a.unwrap_or(Bound{ty:domain,kind:Kind::Constant(vec![None])});
@@ -2276,6 +2292,51 @@ impl Bound{
                         }
                     };
                     cache.insert(id,v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::RecursiveSetOp(f,a,b)=>{
+                use crate::nested::{self as ns,RecursiveKeyOutput as O};
+                let left=a.eval(block,selected,n,work,dictionary)?;
+                let right=b.eval(block,selected,n,work,dictionary)?;
+                let ls=ns::catalog_schema(a.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let rs=ns::catalog_schema(b.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<(i64,i64),Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let (Some(l),Some(r))=(left[0].get(i),right[0].get(i))else{out.push(None);continue;};
+                    if let Some(v)=cache.get(&(l,r)){out.push(*v);continue;}
+                    // Specialized scalar sequences have a different codec.
+                    // Normalize only these operands; nested values remain borrowed.
+                    let result={
+                        let lb=dictionary.get_blob(l).ok_or(QueryError::InvalidBindings)?;
+                        let rb=dictionary.get_blob(r).ok_or(QueryError::InvalidBindings)?;
+                        charge(work,lb.len(),4)?;charge(work,rb.len(),4)?;
+                        let canonical=|t:LogicalType,schema:&ns::NestedType,bytes:&[u8]|->Result<Vec<u8>,QueryError>{
+                            let v=crate::list::nested_sequence_value(t,bytes).map_err(|_|QueryError::InvalidBindings)?;
+                            schema.encode_value(&v).map_err(|_|QueryError::InvalidBindings)
+                        };
+                        let lc=if a.ty.is_nested(){None}else{Some(canonical(a.ty,&ls,lb)?)};
+                        let rc=if b.ty.is_nested(){None}else{Some(canonical(b.ty,&rs,rb)?)};
+                        let lb=lc.as_deref().unwrap_or(lb);
+                        let rb=rc.as_deref().unwrap_or(rb);
+                        let total=lb.len().checked_add(rb.len()).ok_or(QueryError::Overflow)?;
+                        let factor=(usize::BITS-total.max(1).leading_zeros())as usize;
+                        charge(work,total,factor.max(1))?;
+                        ns::recursive_set_op(&ls,lb,&rs,rb,*f).map_err(|_|QueryError::InvalidBindings)?
+                    };
+                    let v=match result{
+                        O::Null=>None,
+                        O::Count(b)=>Some(i64::try_from(b).map_err(|_|QueryError::Overflow)?),
+                        O::List(bytes) if self.ty.is_nested()=>intern_map_result(Some(bytes),work,dictionary)?,
+                        O::List(bytes)=>{
+                            let child=ns::sequence_child(&ls).ok_or(QueryError::InvalidBindings)?;
+                            let v=ns::NestedType::List(Box::new(child.clone())).decode_value(&bytes).map_err(|_|QueryError::InvalidBindings)?;
+                            nested_to_coordinates(self.ty,v,dictionary,work)?[0]
+                        }
+                        O::Grade(_)=>return Err(QueryError::InvalidBindings),
+                    };
+                    cache.insert((l,r),v);out.push(v);
                 }
                 vec![crate::representation::choose(out)]
             }
@@ -4661,5 +4722,24 @@ mod recursive_key_sql_tests{
         db.execute("CREATE TABLE out AS SELECT list_sort([row(id),row(id),NULL]) AS r FROM t").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT r[1][1],list_unique(r),list_sort(r,'ASC','NULLS FIRST')[1] FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(7),Value::Unsigned(1),Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_set_sql_tests{
+    use super::*;
+    #[test]
+    fn recursive_list_set_operations(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7),(8)").unwrap();
+        let sql="SELECT list_has_any([[1],[2],NULL],[[2],[3]]),list_has_all([[1],[2],NULL],[[2],[2],NULL]),list_has_all([[1]],[[2]]),length(list_intersect([[2],[1],[2],NULL],[[1],[2],NULL])),list_intersect([[2],[1],[2]],[[1],[2]])[1][1],list_has_any([[1]],NULL),list_has_all(NULL,[[1]]) FROM t";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        let expected=vec![Value::Boolean(true),Value::Boolean(true),Value::Boolean(false),Value::Integer(2),Value::Integer(2),Value::Null,Value::Null];
+        assert_eq!(rows,vec![expected.clone(),expected]);
+        db.execute("CREATE TABLE out AS SELECT list_intersect([row(id),row(id),NULL],[row(id)]) AS r FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT length(r),r[1][1] FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(1),Value::Integer(8)]]);
     }
 }

@@ -1254,3 +1254,65 @@ mod recursive_key_tests{
         assert!(matches!(recursive_key_op(&schema,&[2],F::Distinct,false,false),Ok(RecursiveKeyOutput::Null)));
     }
 }
+
+
+/// Exact set operations over validated borrowed recursive element spans.
+/// NULL elements are ignored; NULL sequence values propagate separately.
+/// Intersection preserves first occurrence in the left input.
+pub(crate) fn recursive_set_op(
+    left_schema:&NestedType,left:&[u8],right_schema:&NestedType,right:&[u8],
+    f:crate::list::Function,
+)->Result<RecursiveKeyOutput,NestedError>{
+    use crate::list::Function as F;
+    let child=sequence_child(left_schema).ok_or(NestedError::TypeMismatch)?;
+    if sequence_child(right_schema)!=Some(child){return Err(NestedError::TypeMismatch);}
+    let a=recursive_cells(left_schema,left)?;
+    let b=recursive_cells(right_schema,right)?;
+    let (Some(a),Some(b))=(a,b)else{return Ok(RecursiveKeyOutput::Null);};
+    let nonnull=|cell:&&[u8]|cell.first()==Some(&1);
+    Ok(match f{
+        F::HasAny|F::HasAll=>{
+            let set=a.into_iter().filter(nonnull).collect::<BTreeSet<_>>();
+            let mut rhs=b.into_iter().filter(nonnull);
+            let result=if f==F::HasAny{rhs.any(|v|set.contains(v))}
+                else{rhs.all(|v|set.contains(v))};
+            RecursiveKeyOutput::Count(usize::from(result))
+        }
+        F::Intersect=>{
+            let mut set=b.into_iter().filter(nonnull).collect::<BTreeSet<_>>();
+            RecursiveKeyOutput::List(recursive_gather(a.into_iter().filter(nonnull).filter(|v|set.remove(*v)))?)
+        }
+        _=>return Err(NestedError::TypeMismatch),
+    })
+}
+
+#[cfg(test)]
+mod recursive_set_tests{
+    use super::*;
+    use crate::list::Function as F;
+    use NestedValue as V;
+    #[test]
+    fn exact_recursive_sets_and_nulls(){
+        let child=NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)));
+        let list=NestedType::List(Box::new(child.clone()));
+        let array=NestedType::Array(Box::new(child),4);
+        let x=V::Sequence(vec![V::Integer(1),V::Null]);
+        let y=V::Sequence(vec![V::Integer(1)]);
+        let z=V::Sequence(vec![]);
+        let a=list.encode_value(&V::Sequence(vec![x.clone(),y.clone(),x.clone(),V::Null,z.clone()])).unwrap();
+        let b=array.encode_value(&V::Sequence(vec![z.clone(),x.clone(),V::Null,x.clone()])).unwrap();
+        let run=|f|recursive_set_op(&list,&a,&array,&b,f).unwrap();
+        assert!(matches!(run(F::HasAny),RecursiveKeyOutput::Count(1)));
+        assert!(matches!(run(F::HasAll),RecursiveKeyOutput::Count(1)));
+        let RecursiveKeyOutput::List(out)=run(F::Intersect)else{panic!("list")};
+        assert_eq!(list.decode_value(&out),Ok(V::Sequence(vec![x,z])));
+        assert!(matches!(recursive_set_op(&array,&b,&list,&a,F::HasAll),Ok(RecursiveKeyOutput::Count(0))));
+        let empty=list.encode_value(&V::Sequence(vec![V::Null])).unwrap();
+        assert!(matches!(recursive_set_op(&list,&a,&list,&empty,F::HasAll),Ok(RecursiveKeyOutput::Count(1))));
+        assert!(matches!(recursive_set_op(&list,&a,&list,&empty,F::HasAny),Ok(RecursiveKeyOutput::Count(0))));
+        assert!(matches!(recursive_set_op(&list,&[2],&array,&b,F::Intersect),Ok(RecursiveKeyOutput::Null)));
+        for i in 0..b.len(){assert!(recursive_set_op(&list,&a,&array,&b[..i],F::HasAny).is_err());}
+        let other=NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)));
+        assert!(recursive_set_op(&list,&a,&other,&[1,0],F::Intersect).is_err());
+    }
+}
