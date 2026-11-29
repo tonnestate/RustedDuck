@@ -26,6 +26,7 @@ pub(super) fn requires_typed(e:&Scalar)->bool{
 pub(super) fn query_typed(s:&Select,types:&[LogicalType])->bool{
     s.items.iter().any(|i|match i{
         Item::Expression(e)|Item::AggregateExpression(_,e)=>schema_typed(types)||requires_typed(e),
+        Item::Aggregate(Agg::Sum,Some(_))=>types.iter().any(|t|t.is_decimal()),
         _=>false,
     })
 }
@@ -365,7 +366,9 @@ impl Database{
                     };
                     let lanes=input.eval(block,selected,n,&mut work)?;
                     if op.kind==Agg::Count{
-                        let valid=lanes[0].validity_words().map_or(n,|w|w.iter().map(|x|x.count_ones() as usize).sum());
+                        let valid=if lanes[0].range().is_none(){0}else{
+                            lanes[0].validity_words().map_or(n,|w|w.iter().map(|x|x.count_ones() as usize).sum())
+                        };
                         AggregateBound::add_count(state,valid)?;continue;
                     }
                     let computed=PredicateBlock::from_columns(n,lanes,cache_limit())?;
@@ -465,6 +468,32 @@ impl Database{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn polynomial_product_negative_scale_and_moments(){
+        let a=Polynomial{a:100,b:10,c:0,bound:1370};
+        let b=Polynomial{a:200,b:20,c:0,bound:2740};
+        let p=a.multiply(b).unwrap();
+        assert_eq!((p.a,p.b,p.c),(20000,4200,400));
+        let p=p.scale(-3).unwrap();
+        assert!(p.bound>=0);
+        let ix=[0i128,2,7,127];
+        let m=(ix.len() as i128,ix.iter().sum(),ix.iter().map(|i|i*(i-1)/2).sum());
+        assert_eq!(p.sum(m),Some(ix.iter().map(|i|-3*(100+10*i)*(200+20*i)).sum()));
+    }
+    #[test]
+    fn bound_polynomial_certifies_original_coordinates_without_evaluation(){
+        let t=LogicalType::Decimal(DecimalType::new(6,2).unwrap());
+        let target=LogicalType::Decimal(DecimalType::new(12,4).unwrap());
+        let b=Bound{ty:target,kind:Kind::Binary(Arithmetic::Multiply,
+            Box::new(Bound{ty:t,kind:Kind::Input(0)}),Box::new(Bound{ty:t,kind:Kind::Input(1)}))};
+        let block=PredicateBlock::from_columns(128,vec![Column::affine(100,10,128).unwrap(),
+            Column::affine(200,20,128).unwrap()],cache_limit()).unwrap();
+        let mut work=0;
+        let p=b.polynomial(&block,&mut work).unwrap().unwrap();
+        assert_eq!(work,3);
+        assert_eq!(p.sum((128,128*127/2,128*127*126/6)),
+            Some((0i128..128).map(|i|(100+10*i)*(200+20*i)).sum()));
+    }
     #[test]
     fn decimal_affine_product_keeps_quadratic_codec(){
         let t=DecimalType::new(6,2).unwrap();
