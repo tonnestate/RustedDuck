@@ -125,3 +125,52 @@ pub(crate) fn try_count(matrix:&[u128],d:usize,left:&[u128],right:&[u128],
     }
     None
 }
+
+/// Return a complete vector at a specified discrete time via a checked
+/// exact Krylov relation. Rational overflow declines the path.
+pub(crate) fn try_vector(matrix:&[Q],d:usize,start:&[Q],steps:u64,allowance:usize)
+    ->Option<(Vec<Q>,usize,usize)>
+{
+    if d==0||matrix.len()!=d.checked_mul(d)?||start.len()!=d{return None;}
+    let cap=MAX_RANK.min(d);
+    let initial=allowance.min(MAX_WORK);
+    let mut work=Work(initial);
+    work.charge(matrix.len().saturating_add(d))?;
+    let mut current=start.to_vec();
+    let mut basis=Vec::<Vector>::new();
+    let mut sequence=Vec::<Vec<Q>>::new();
+    for t in 0..=cap{
+        work.charge(d+cap+1)?;
+        let mut residual=current.clone();
+        let mut combination=vec![Q::ZERO;cap+1];combination[t]=Q::ONE;
+        for b in &basis{
+            let coefficient=residual[b.pivot];
+            subtract_scaled(&mut residual,&b.entries,coefficient,&mut work)?;
+            subtract_scaled(&mut combination,&b.combination,coefficient,&mut work)?;
+        }
+        let pivot=residual.iter().position(|q|!q.is_zero());
+        if pivot.is_none(){
+            if t==0{return Some((vec![Q::ZERO;d],0,initial-work.0));}
+            if combination[t]!=Q::ONE{return None;}
+            let coefficients=combination[..t].iter().map(|q|q.neg()).collect::<Option<Vec<_>>>()?;
+            let power=polynomial_power(steps,&coefficients,&mut work)?;
+            work.charge(2*d*t)?;
+            let mut out=vec![Q::ZERO;d];
+            for (v,&c) in sequence.iter().zip(&power){
+                if c.is_zero(){continue;}
+                for (x,&y) in out.iter_mut().zip(v){*x=x.add(y.mul(c)?)?;}
+            }
+            return Some((out,t,initial-work.0));
+        }
+        if t==cap{return None;}
+        let pivot=pivot?;
+        work.charge(d+cap+2)?;
+        let inverse=Q::ONE.div(residual[pivot])?;
+        for q in &mut residual{*q=q.mul(inverse)?;}
+        for q in &mut combination{*q=q.mul(inverse)?;}
+        basis.push(Vector{pivot,entries:residual,combination});
+        sequence.push(current.clone());
+        current=matrix.chunks_exact(d).map(|row|dot(row,&current,&mut work)).collect::<Option<_>>()?;
+    }
+    None
+}

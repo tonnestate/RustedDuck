@@ -9,6 +9,8 @@ mod dynamic;
 mod persistent_index;
 mod dynamic_quotient;
 mod dynamic_basis;
+mod krylov;
+pub use krylov::PprState;
 pub use dynamic::{DynamicGraph,GraphEdit,GraphUpdateStats};
 
 const MAX_NODES:usize=1_000_000;
