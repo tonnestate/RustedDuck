@@ -82,7 +82,7 @@ fn aggregate(a:Agg,c:Option<usize>)->Result<Aggregate,DatabaseError>{
     })
 }
 fn agg_label(a:Agg,arg:&str)->String{
-    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
     format!("{name}({arg})")
 }
 fn column(expressions:&mut Vec<Expression>,slots:&mut BTreeMap<usize,usize>,c:usize)->usize{
