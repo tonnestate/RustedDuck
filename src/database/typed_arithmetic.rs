@@ -8,6 +8,7 @@ use crate::query::{QueryError,Selection};
 use crate::sql::{Agg,Item,Name,Scalar,Select};
 use std::collections::BTreeMap;
 use crate::wide;
+use crate::text::Dictionary;
 
 const MAX_EVAL_CELLS:usize=8_388_608;
 const MAX_GROUP_CELLS:usize=8_388_608;
@@ -18,16 +19,27 @@ pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||requires_typed(e),
+        Scalar::Cast(e,t,_)=>numeric_type(*t)||*t==LogicalType::Varchar||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
     }
 }
+pub(super) fn expression_typed(e:&Scalar,types:&[LogicalType])->bool{
+    fn contains_cast(e:&Scalar)->bool{
+        match e{
+            Scalar::Cast(..)=>true,
+            Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>contains_cast(a)||contains_cast(b),
+            Scalar::Not(a)=>contains_cast(a),
+            _=>false,
+        }
+    }
+    schema_typed(types)||requires_typed(e)||(types.contains(&LogicalType::Varchar)&&contains_cast(e))
+}
 pub(super) fn query_typed(s:&Select,types:&[LogicalType])->bool{
     s.items.iter().any(|i|match i{
         Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_)=>true,
-        Item::Expression(e)|Item::AggregateExpression(_,e)=>schema_typed(types)||requires_typed(e),
+        Item::Expression(e)|Item::AggregateExpression(_,e)=>expression_typed(e,types),
         Item::Aggregate(Agg::Sum,Some(_))=>types.iter().any(|t|t.is_decimal()),
         _=>false,
     })
@@ -42,6 +54,7 @@ enum Kind{
     IntegerCast(Box<Bound>,bool),
     RoundedIntegerCast(Box<Bound>,bool),
     RealNumericCast(Box<Bound>,bool),
+    TextCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
 fn decimal_type(w:u8,s:u8)->Result<DecimalType,DatabaseError>{
@@ -85,11 +98,20 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         return constant(ty,text.as_deref(),false);
     }
     Ok(match e{
+        Scalar::Boolean(v)=>Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![Some(if *v{1}else{0})])},
         Scalar::Column(n)=>{
             let c=resolve(n)?.column;
             Bound{ty:types[c],kind:Kind::Input(wide::start(types,c))}
         }
         Scalar::Cast(input,target,try_cast)=>{
+            if *target==LogicalType::Varchar{
+                let b=bind(input,types,resolve)?;
+                if b.ty==*target{return Ok(b);}
+                if numeric_type(b.ty)||integer_type(b.ty)||b.ty==LogicalType::Boolean{
+                    return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});
+                }
+                return Err(error("unsupported VARCHAR CAST source"));
+            }
             if integer_type(*target){
                 // Preserve exact integer literal domains even when another
                 // expression or column activates the typed execution path.
@@ -107,6 +129,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
                 }
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
+                if b.ty==LogicalType::Varchar{
+                    return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});
+                }
                 if numeric_type(b.ty)||integer_type(b.ty)||b.ty==LogicalType::Boolean{
                     return Ok(Bound{ty:*target,kind:Kind::RoundedIntegerCast(Box::new(b),*try_cast)});
                 }
@@ -125,6 +150,8 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             if b.ty==LogicalType::Float&&*target==LogicalType::Double{return Ok(widen(b));}
             if b.ty.is_decimal()&&target.is_decimal(){
                 Bound{ty:*target,kind:Kind::DecimalCast(Box::new(b),*try_cast)}
+            }else if b.ty==LogicalType::Varchar{
+                Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)}
             }else if numeric_type(b.ty){
                 Bound{ty:*target,kind:Kind::RealNumericCast(Box::new(b),*try_cast)}
             }else if b.ty.signed()||b.ty.unsigned()||matches!(b.ty,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean){
@@ -311,8 +338,68 @@ fn real_numeric_at(source:LogicalType,target:LogicalType,lanes:&[Column],i:usize
         _=>Err(QueryError::InvalidBindings),
     }
 }
+// Parse a decimal/exponent spelling into an integer magnitude without
+// converting through binary floating point. Round discarded digits away
+// from zero at a half tie. Bound input length and exponent before work.
+fn text_integer(text:&str)->Option<wide::Integer>{
+    let text=text.trim();
+    if text.is_empty()||text.len()>256{return None;}
+    let (neg,s)=if let Some(s)=text.strip_prefix('-'){(true,s)}
+        else if let Some(s)=text.strip_prefix('+'){(false,s)}else{(false,text)};
+    let (mantissa,exponent)=match s.find(|c|c=='e'||c=='E'){
+        Some(i)=>(&s[..i],s[i+1..].parse::<i32>().ok()?),
+        None=>(s,0),
+    };
+    let mut digits=Vec::new();let mut point=None;
+    for b in mantissa.bytes(){
+        if b==b'.'&&point.is_none(){point=Some(digits.len());}
+        else if b.is_ascii_digit(){digits.push(b-b'0');}
+        else{return None;}
+    }
+    if digits.is_empty(){return None;}
+    let split=point.unwrap_or(digits.len()) as i64+i64::from(exponent);
+    if digits.iter().all(|&d|d==0)||split<0{return Some(wide::Integer::Signed(0));}
+    let first=digits.iter().position(|&d|d!=0)? as i64;
+    if split-first>39{return None;}
+    let mut magnitude=0u128;
+    for i in first..split{
+        magnitude=magnitude.checked_mul(10)?.checked_add(u128::from(*digits.get(i as usize).unwrap_or(&0)))?;
+    }
+    if digits.get(split as usize).is_some_and(|&d|d>=5){magnitude=magnitude.checked_add(1)?;}
+    if neg{
+        if magnitude==1u128<<127{Some(wide::Integer::Signed(i128::MIN))}
+        else{Some(wide::Integer::Signed(-i128::try_from(magnitude).ok()?))}
+    }else{Some(wide::Integer::Unsigned(magnitude))}
+}
+fn parse_text_numeric(text:&str,target:LogicalType)->Result<Vec<Option<i64>>,QueryError>{
+    match target{
+        LogicalType::Decimal(t)=>numeric::encode_decimal(t,text.trim()).map_err(|_|QueryError::Overflow),
+        LogicalType::Float|LogicalType::Double=>numeric::literal_key(target,text).map(|k|vec![Some(k)]).map_err(|_|QueryError::Overflow),
+        _ if integer_type(target)=>wide::encode_value(target,Some(text_integer(text).ok_or(QueryError::Overflow)?)).ok_or(QueryError::Overflow),
+        _=>Err(QueryError::InvalidBindings),
+    }
+}
+fn numeric_text_at(source:LogicalType,lanes:&[Column],i:usize)->Result<Option<String>,QueryError>{
+    let Some(h)=lanes.first().ok_or(QueryError::InvalidBindings)?.get(i)else{return Ok(None);};
+    let text=match source{
+        LogicalType::Decimal(t)=>{
+            let l=if source.is_wide(){lanes.get(1).ok_or(QueryError::InvalidBindings)?.get(i)}else{None};
+            numeric::decode_decimal(t,h,l).ok_or(QueryError::InvalidBindings)?.to_string()
+        }
+        LogicalType::Float=>{let v=numeric::float_from_key(h);if v.is_finite()&&v.fract()==0.0{format!("{v:.1}")}else{v.to_string().to_ascii_lowercase()}},
+        LogicalType::Double=>{let v=numeric::double_from_key(h);if v.is_finite()&&v.fract()==0.0{format!("{v:.1}")}else{v.to_string().to_ascii_lowercase()}},
+        LogicalType::Boolean=>(h!=0).to_string(),
+        LogicalType::HugeInt|LogicalType::UHugeInt=>{
+            let l=lanes.get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?;
+            wide::combine(source,h,l).ok_or(QueryError::InvalidBindings)?.to_string()
+        }
+        _ if integer_type(source)=>source.decode(h).to_string(),
+        _=>return Err(QueryError::InvalidBindings),
+    };
+    Ok(Some(text))
+}
 impl Bound{
-    fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize)->Result<Vec<Column>,QueryError>{
+    fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
         let width=wide::width(&[self.ty]);
         charge(work,n,width)?;
         Ok(match &self.kind{
@@ -332,12 +419,12 @@ impl Bound{
                 p.execute(block,selected)?
             },
             Kind::WidenFloat(b)=>{
-                let mut lanes=b.eval(block,selected,n,work)?;
+                let mut lanes=b.eval(block,selected,n,work,dictionary)?;
                 let c=lanes.pop().ok_or(QueryError::InvalidBindings)?;
                 vec![crate::representation::choose((0..n).map(|i|c.get(i).map(|k|numeric::logical_key(b.ty,k))).collect())]
             }
             Kind::IntegerCast(b,try_cast)=>{
-                let input=b.eval(block,selected,n,work)?;
+                let input=b.eval(block,selected,n,work,dictionary)?;
                 let width=wide::width(&[self.ty]);
                 let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
                 for i in 0..n{
@@ -364,7 +451,7 @@ impl Bound{
                 out.into_iter().map(crate::representation::choose).collect()
             }
             Kind::RoundedIntegerCast(b,try_cast)=>{
-                let input=b.eval(block,selected,n,work)?;
+                let input=b.eval(block,selected,n,work,dictionary)?;
                 let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
                 for i in 0..n{
                     let encoded=rounded_integer_at(b.ty,&input,i)
@@ -381,7 +468,7 @@ impl Bound{
                 out.into_iter().map(crate::representation::choose).collect()
             }
             Kind::RealNumericCast(b,try_cast)=>{
-                let input=b.eval(block,selected,n,work)?;
+                let input=b.eval(block,selected,n,work,dictionary)?;
                 let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
                 for i in 0..n{
                     match real_numeric_at(b.ty,self.ty,&input,i){
@@ -395,8 +482,41 @@ impl Bound{
                 }
                 out.into_iter().map(crate::representation::choose).collect()
             }
+            Kind::TextCast(b,try_cast)=>{
+                let input=b.eval(block,selected,n,work,dictionary)?;
+                let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                // Only selected dictionary IDs are parsed, at most once
+                // per expression/block; unused invalid values cannot fail CAST.
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                for i in 0..n{
+                    let lanes=if b.ty==LogicalType::Varchar{
+                        match input[0].get(i){
+                            None=>vec![None;width],
+                            Some(id)=>{
+                                if let Some(v)=cache.get(&id){v.clone()}else{
+                                    let text=dictionary.get(id).ok_or(QueryError::InvalidBindings)?;
+                                    let v=match parse_text_numeric(text,self.ty){
+                                        Ok(v)=>v,
+                                        Err(QueryError::Overflow) if *try_cast=>vec![None;width],
+                                        Err(e)=>return Err(e),
+                                    };
+                                    cache.insert(id,v.clone());v
+                                }
+                            }
+                        }
+                    }else{
+                        let text=numeric_text_at(b.ty,&input,i)?;
+                        // Query-local dictionary shares source IDs; never
+                        // mutate the persisted table dictionary during SELECT.
+                        vec![text.as_deref().map(|t|dictionary.intern(t).map_err(|_|QueryError::JoinOutputLimit)).transpose()?]
+                    };
+                    if lanes.len()!=width{return Err(QueryError::InvalidBindings);}
+                    for (col,lane) in out.iter_mut().zip(lanes){col.push(lane);}
+                }
+                out.into_iter().map(crate::representation::choose).collect()
+            }
             Kind::DecimalCast(b,try_cast)=>{
-                let c=decimal_column(b.ty,b.eval(block,selected,n,work)?)?;
+                let c=decimal_column(b.ty,b.eval(block,selected,n,work,dictionary)?)?;
                 let LogicalType::Decimal(t)=self.ty else{return Err(QueryError::InvalidBindings);};
                 let values=(0..n).map(|i|{
                     let Some(v)=c.get(i)else{return Ok(None);};
@@ -407,7 +527,7 @@ impl Bound{
                 DecimalColumn::from_scaled(t,&values).map_err(|_|QueryError::Overflow)?.lanes().to_vec()
             }
             Kind::Binary(op,a,b)=>{
-                let left=a.eval(block,selected,n,work)?;let right=b.eval(block,selected,n,work)?;
+                let left=a.eval(block,selected,n,work,dictionary)?;let right=b.eval(block,selected,n,work,dictionary)?;
                 if let LogicalType::Decimal(t)=self.ty{
                     let a=decimal_column(a.ty,left)?;let b=decimal_column(b.ty,right)?;
                     a.arithmetic(&b,*op,t).map_err(|_|QueryError::Overflow)?.lanes().to_vec()
@@ -620,7 +740,7 @@ impl Database{
         let cap=self.limits.max_groups.min(MAX_GROUP_CELLS/state_width);
         let max=self.limits.max_result_rows;
         let entry=self.catalog.get_mut(&s.relations[0].table).ok_or_else(||error("unknown typed input"))?;
-        let dictionary=&entry.dictionary;
+        let mut dictionary=entry.dictionary.clone();
         let program=filter.map(|p|FilterProgram::compile(entry.table.column_count(),p)).transpose().map_err(QueryError::from)?;
         let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<AggregateState>)>::new();
         if group.is_empty(){
@@ -640,7 +760,7 @@ impl Database{
                     let selected=if n==block.row_count(){None}else{
                         Some(gathered.get_or_insert_with(||selection.rows().collect::<Vec<_>>()).as_slice())
                     };
-                    let lanes=input.eval(block,selected,n,&mut work)?;
+                    let lanes=input.eval(block,selected,n,&mut work,&mut dictionary)?;
                     if op.kind==Agg::Count{
                         let valid=if lanes[0].range().is_none(){0}else{
                             lanes[0].validity_words().map_or(n,|w|w.iter().map(|x|x.count_ones() as usize).sum())
@@ -649,7 +769,7 @@ impl Database{
                     }
                     let computed=PredicateBlock::from_columns(n,lanes,cache_limit())?;
                     for i in 0..n{
-                        let v=super::wide_select::read_value_at(&computed,input.ty,dictionary,0,i);
+                        let v=super::wide_select::read_value_at(&computed,input.ty,&dictionary,0,i);
                         op.fold(state,v)?;
                     }
                 }
@@ -659,7 +779,7 @@ impl Database{
             let mut computed=Vec::new();
             for op in &ops{
                 computed.push(op.input.as_ref().map(|input|{
-                    let lanes=input.eval(block,selected.as_deref(),n,&mut work)?;
+                    let lanes=input.eval(block,selected.as_deref(),n,&mut work,&mut dictionary)?;
                     Ok::<_,QueryError>(PredicateBlock::from_columns(n,lanes,cache_limit())?)
                 }).transpose()?);
             }
@@ -667,13 +787,13 @@ impl Database{
                 let key=group_lanes.iter().map(|&c|block.column(c).expect("bound group lane").get(row)).collect::<Vec<_>>();
                 if !groups.contains_key(&key){
                     if groups.len()>=cap{return Err(QueryError::GroupLimit);}
-                    let values=group.iter().map(|&c|super::wide_select::read_value_at(block,types[c],dictionary,wide::start(types,c),row)).collect();
+                    let values=group.iter().map(|&c|super::wide_select::read_value_at(block,types[c],&dictionary,wide::start(types,c),row)).collect();
                     groups.insert(key.clone(),(values,ops.iter().map(AggregateBound::initial).collect()));
                 }
                 let (_,state)=groups.get_mut(&key).expect("bound group");
                 for ((op,computed),dst) in ops.iter().zip(&computed).zip(state){
                     let v=match (&op.input,computed){
-                        (Some(input),Some(block))=>super::wide_select::read_value_at(block,input.ty,dictionary,0,i),
+                        (Some(input),Some(block))=>super::wide_select::read_value_at(block,input.ty,&dictionary,0,i),
                         (None,None)=>Value::Integer(1),
                         _=>return Err(QueryError::InvalidBindings),
                     };
@@ -715,7 +835,7 @@ impl Database{
         let output_types:Vec<_>=outputs.iter().map(|b|b.ty).collect();
         if wide::width(&output_types)>256{return Err(error("typed arithmetic physical width limit"));}
         let entry=self.catalog.get_mut(&s.relations[0].table).ok_or_else(||error("unknown typed input"))?;
-        let dictionary=&entry.dictionary;
+        let mut dictionary=entry.dictionary.clone();
         let program=filter.map(|p|FilterProgram::compile(entry.table.column_count(),p)).transpose().map_err(QueryError::from)?;
         let mut rows=Vec::new();let mut work=0;
         let max=self.limits.max_result_rows;let bound=self.limits.max_table_rows;
@@ -726,7 +846,7 @@ impl Database{
             if n==0|| (order.is_empty()&&rows.len()>=limit){return Ok(());}
             let selected=(n!=block.row_count()).then(||selection.rows().collect::<Vec<_>>());
             let mut lanes=Vec::new();
-            for out in &outputs{lanes.extend(out.eval(block,selected.as_deref(),n,&mut work)?);}
+            for out in &outputs{lanes.extend(out.eval(block,selected.as_deref(),n,&mut work,&mut dictionary)?);}
             let computed=PredicateBlock::from_columns(n,lanes,cache_limit())?;
             for i in 0..n{
                 if order.is_empty(){
@@ -735,7 +855,7 @@ impl Database{
                     if rows.len()>=max{return Err(QueryError::JoinOutputLimit);}
                 }else if rows.len()>=bound{return Err(QueryError::JoinOutputLimit);}
                 rows.push(output_types.iter().enumerate().map(|(c,&ty)|
-                    super::wide_select::read_value_at(&computed,ty,dictionary,wide::start(&output_types,c),i)).collect());
+                    super::wide_select::read_value_at(&computed,ty,&dictionary,wide::start(&output_types,c),i)).collect());
             }
             Ok(())
         })?;
@@ -915,5 +1035,46 @@ mod real_numeric_cast_tests{
         assert!(float_to_decimal(f64::NAN,t).is_err());
         assert!(float_to_decimal(f64::INFINITY,t).is_err());
         assert!(float_to_decimal(1e100,t).is_err());
+    }
+}
+
+#[cfg(test)]
+mod text_numeric_cast_tests{
+    use super::*;
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    #[test]
+    fn text_integer_exact_rounding_and_boundaries(){
+        assert_eq!(text_integer(" -2.5 "),Some(wide::Integer::Signed(-3)));
+        assert_eq!(text_integer("1.25e2"),Some(wide::Integer::Unsigned(125)));
+        assert_eq!(text_integer("0.5"),Some(wide::Integer::Unsigned(1)));
+        assert_eq!(text_integer("-0.05"),Some(wide::Integer::Signed(0)));
+        assert_eq!(text_integer("340282366920938463463374607431768211455"),Some(wide::Integer::Unsigned(u128::MAX)));
+        assert_eq!(text_integer("-170141183460469231731687303715884105728"),Some(wide::Integer::Signed(i128::MIN)));
+        assert!(text_integer("340282366920938463463374607431768211456").is_none());
+        assert!(text_integer("1e2147483647").is_none());
+        assert!(text_integer("1.2.3").is_none());
+    }
+    #[test]
+    fn selected_text_dictionary_values_and_try_cast(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'2.5'),(2,'bad'),(3,'2.5'),(4,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT TRY_CAST(s AS BIGINT) FROM t ORDER BY id").unwrap()),
+            vec![vec![Value::Integer(3)],vec![Value::Null],vec![Value::Integer(3)],vec![Value::Null]]);
+        assert!(db.execute("SELECT CAST(s AS BIGINT) FROM t").is_err());
+        assert_eq!(rows(db.execute("SELECT CAST(s AS DOUBLE) FROM t WHERE id=1").unwrap()),vec![vec![Value::float(2.5)]]);
+        assert_eq!(rows(db.execute("SELECT CAST(CAST(s AS BIGINT) AS VARCHAR) FROM t WHERE id=1").unwrap()),vec![vec![Value::Text("3".into())]]);
+    }
+    #[test]
+    fn numeric_string_projection_does_not_change_source_dictionary(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, a DECIMAL(20,2), s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,12.30,'keep'),(2,NULL,'12.30')").unwrap();
+        assert_eq!(rows(db.execute("SELECT CAST(a AS VARCHAR),s FROM t ORDER BY id").unwrap()),
+            vec![vec![Value::Text("12.30".into()),Value::Text("keep".into())],vec![Value::Null,Value::Text("12.30".into())]]);
+        db.execute("CREATE TABLE out AS SELECT CAST(a AS VARCHAR) AS s FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Varchar][..]));
     }
 }
