@@ -924,6 +924,62 @@ impl SegmentNode{
         })
     }
 }
+// A single arithmetic attempt owns this memo. Its keys name live,
+// immutable input nodes, and the operation and scales are fixed for
+// the entire attempt. Only exact, certified polynomial results enter
+// the memo. Unaligned or unsupported subtrees decline optimization.
+struct DagArithmetic{
+    memo:BTreeMap<(usize,usize),(SegmentRef,usize)>,
+    multiply:bool,sa:u128,sb:u128,visits:usize,hits:usize,
+    retained_bytes:usize,
+}
+impl DagArithmetic{
+    fn new(multiply:bool,sa:u128,sb:u128)->Self{
+        Self{memo:BTreeMap::new(),multiply,sa,sb,visits:0,hits:0,retained_bytes:0}
+    }
+    fn combine(&mut self,a:&SegmentRef,b:&SegmentRef)->Option<(SegmentRef,usize)>{
+        self.visits=self.visits.checked_add(1)?;
+        if self.visits>1024||a.len!=b.len{return None;}
+        let key=(std::sync::Arc::as_ptr(a) as usize,std::sync::Arc::as_ptr(b) as usize);
+        if let Some(result)=self.memo.get(&key){
+            self.hits+=1;return Some(result.clone());
+        }
+        let (kind,leaves,extra)=match (&a.kind,&b.kind){
+            (SegmentKind::Leaf(WeightPiece::Polynomial(p)),SegmentKind::Leaf(WeightPiece::Polynomial(q)))=>{
+                let x=p.scaled(self.sa)?;let y=q.scaled(self.sb)?;
+                let result=if self.multiply{x.product(y)?}else{x.add(y)?};
+                let shared=if result==**p{p.clone()}else if result==**q{q.clone()}
+                    else{std::sync::Arc::new(result)};
+                (SegmentKind::Leaf(WeightPiece::Polynomial(shared)),1usize,std::mem::size_of::<WeightPolynomial>())
+            }
+            (SegmentKind::Pair(al,ar),SegmentKind::Pair(bl,br)) if al.len==bl.len&&ar.len==br.len=>{
+                let (l,n)=self.combine(al,bl)?;
+                let (r,m)=self.combine(ar,br)?;
+                (SegmentKind::Pair(l,r),n.checked_add(m)?,0usize)
+            }
+            _=>return None,
+        };
+        if leaves>PiecewiseWeights::MAX_SEGMENTS||self.memo.len()>=511{return None;}
+        // Conservative retained allocation estimate; a shared result
+        // certificate is counted even when it already existed.
+        self.retained_bytes=self.retained_bytes.checked_add(std::mem::size_of::<SegmentNode>())?
+            .checked_add(2*std::mem::size_of::<usize>())?.checked_add(extra)?;
+        if self.retained_bytes>MAX_DAG_BYTES{return None;}
+        let result=std::sync::Arc::new(SegmentNode{len:a.len,kind,limit:std::sync::OnceLock::new()});
+        self.memo.insert(key,(result.clone(),leaves));Some((result,leaves))
+    }
+}
+fn dag_binary(a:&Weight,b:&Weight,multiply:bool,logical:bool)->Option<Weight>{
+    let (WeightLanes::Dag(x),WeightLanes::Dag(y))=(&a.0.as_ref()?.lanes,&b.0.as_ref()?.lanes)else{return None;};
+    let (sa,sb)=if logical{(a.1,b.1)}else{(1,1)};
+    let mut trial=DagArithmetic::new(multiply,sa,sb);
+    let (root,leaves)=trial.combine(x,y)?;
+    let flat=leaves.saturating_mul(std::mem::size_of::<WeightSegment>()).saturating_add(std::mem::size_of::<PiecewiseWeights>());
+    if trial.hits==0||trial.retained_bytes.saturating_add(std::mem::size_of::<SegmentRef>()).saturating_mul(4)>flat.saturating_mul(3){
+        return None;
+    }
+    Some(Weight(Some(std::sync::Arc::new(WeightPayload::dag(root))),1))
+}
 fn lane_scale_limit(v:ChannelValue)->u128{
     let cap=match v{
         ChannelValue::Natural(_)=>u128::MAX,
@@ -1159,6 +1215,7 @@ impl Weight{
                 *self=Self::from_poly(p);return Ok(());
             }
         }
+        if let Some(v)=dag_binary(self,rhs,false,true){*self=v;return Ok(());}
         if let Some(v)=self.piecewise_binary(rhs,false,true)?{*self=v;return Ok(());}
         if self.1==1&&self.0.as_ref().is_some_and(|p|matches!(&p.lanes,WeightLanes::Dense(_))){
             if let Some(a)=&mut self.0{
@@ -1188,6 +1245,7 @@ fn base_product(a:&Weight,b:&Weight)->Result<Weight,QueryError>{
     if let (Some(a),Some(b))=(a.poly(),b.poly()){
         if let Some(p)=a.product(b){return Ok(Weight::from_poly(p));}
     }
+    if let Some(v)=dag_binary(a,b,true,false){return Ok(v);}
     if let Some(v)=a.piecewise_binary(b,true,false)?{return Ok(v);}
     Ok(Weight::from(a.base_iter().zip(b.base_iter())
         .map(|(a,b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?))
@@ -3616,5 +3674,61 @@ mod hierarchical_segment_dag_tests{
         assert!(std::sync::Arc::ptr_eq(root(&x),root(&y)));
         assert_eq!(x.to_vec(),a.to_vec());
         assert_eq!(root(&x).boundary(x.len()-1).0,x.len());
+    }
+}
+
+
+#[cfg(test)]
+mod memoized_dag_arithmetic_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn dag(n:usize,len:usize,a:i128,b:i128,natural:bool)->Weight{
+        let mut p=PiecewiseWeights{segments:Vec::new(),len:0};
+        for i in 0..n{
+            p.push_poly(WeightPolynomial::new(len,natural,a+(i%2) as i128,b,0).unwrap());
+        }
+        let source=Weight::from_pieces(p);
+        let mut pool=SegmentPool::default();let mut work=MAX_GRAPH_WORK;
+        Weight(Some(pool.share_payload(source.0.as_ref().unwrap(),&mut work).unwrap()),1)
+    }
+    fn root(w:&Weight)->&SegmentRef{
+        let WeightLanes::Dag(p)=&w.0.as_ref().unwrap().lanes else{panic!("expected DAG")};p
+    }
+    #[test]
+    fn repeated_subtree_products_and_scaled_additions_stay_recursive(){
+        let a=dag(128,64,-5,2,false);let b=dag(128,64,7,3,false);
+        let mut memo=DagArithmetic::new(true,1,1);
+        let (_,leaves)=memo.combine(root(&a),root(&b)).unwrap();
+        assert_eq!(leaves,128);assert_eq!(memo.memo.len(),9);assert!(memo.hits>0);
+        let p=base_product(&a,&b).unwrap();
+        assert!(matches!(&p.0.as_ref().unwrap().lanes,WeightLanes::Dag(_)));
+        assert_eq!(p.to_vec(),a.iter().zip(b.iter()).map(|(x,y)|channel_combine(x,y,true).unwrap()).collect::<Vec<_>>());
+        let a=a.at_scale(3).unwrap();let b=b.at_scale(5).unwrap();
+        let mut s=a.clone();s.add(&b).unwrap();
+        assert!(matches!(&s.0.as_ref().unwrap().lanes,WeightLanes::Dag(_)));
+        assert_eq!(s.to_vec(),a.iter().zip(b.iter()).map(|(x,y)|channel_combine(x,y,false).unwrap()).collect::<Vec<_>>());
+    }
+    #[test]
+    fn unaligned_or_different_types_decline_without_approximation(){
+        let a=dag(128,64,5,2,false);let b=dag(64,128,7,3,false);
+        assert!(dag_binary(&a,&b,true,false).is_none());
+        let p=base_product(&a,&b).unwrap();
+        assert_eq!(p.to_vec(),a.iter().zip(b.iter()).map(|(x,y)|channel_combine(x,y,true).unwrap()).collect::<Vec<_>>());
+        let c=dag(128,64,7,3,true);
+        assert!(dag_binary(&a,&c,true,false).is_none());
+        assert!(matches!(base_product(&a,&c),Err(QueryError::InvalidBindings)));
+    }
+    #[test]
+    fn checked_arithmetic_failure_uses_original_error_semantics(){
+        let a=dag(128,64,i128::MAX-1,0,false);let b=dag(128,64,2,0,false);
+        assert!(dag_binary(&a,&b,true,false).is_none());
+        assert!(matches!(base_product(&a,&b),Err(QueryError::UncertifiedExpression)));
+        let n=dag(128,64,i128::MAX-1,0,true);
+        let m=dag(128,64,2,0,true);
+        assert!(dag_binary(&n,&m,true,false).is_none());
+        let expected=n.iter().zip(m.iter()).map(|(x,y)|channel_combine(x,y,true)).collect::<Result<Vec<_>,_>>();
+        assert!(matches!(expected,Err(QueryError::Overflow)));
+        assert!(matches!(base_product(&n,&m),Err(QueryError::Overflow)));
     }
 }
