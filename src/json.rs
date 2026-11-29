@@ -141,8 +141,8 @@ impl Node{
         }
     }
 }
-#[derive(Debug)]
-enum Step{Key(String),Index(usize),Back(usize),Pointer(String)}
+#[derive(Debug,Clone,PartialEq,Eq,PartialOrd,Ord)]
+enum Step{Key(String),Index(usize),Back(usize),Pointer(String),ArrayWildcard,ObjectWildcard}
 fn steps(path:&str)->Result<Vec<Step>,Error>{
     if path.len()>crate::text::MAX_BYTES{return Err(Error::Limit);}
     if path.is_empty(){return Ok(vec![]);}
@@ -160,6 +160,7 @@ fn steps(path:&str)->Result<Vec<Step>,Error>{
     while p.peek().is_some(){
         if out.len()>=MAX_DEPTH{return Err(Error::Limit);}
         if p.eat(b'.'){
+            if p.eat(b'*'){out.push(Step::ObjectWildcard);continue;}
             let key=if p.peek()==Some(b'"'){p.string()?}else{
                 let start=p.at;
                 while let Some(c)=p.s[p.at..].chars().next(){
@@ -169,6 +170,7 @@ fn steps(path:&str)->Result<Vec<Step>,Error>{
             };
             out.push(Step::Key(key));
         }else if p.eat(b'['){
+            if p.eat(b'*'){p.expect(b']')?;out.push(Step::ArrayWildcard);continue;}
             let back=if p.eat(b'#'){p.expect(b'-')?;true}else{false};
             let start=p.at;p.digits()?;
             let i=p.s[start..p.at].parse::<usize>().map_err(|_|Error::Path)?;
@@ -178,17 +180,92 @@ fn steps(path:&str)->Result<Vec<Step>,Error>{
     }
     Ok(out)
 }
+
+fn wildcard(step:&Step)->bool{matches!(step,Step::ArrayWildcard|Step::ObjectWildcard)}
+fn advance<'a>(node:&'a Node,step:&Step,work:&mut usize)->Result<Option<&'a Node>,Error>{
+    spend(work)?;
+    Ok(match (&node.kind,step){
+        (Kind::Object(entries),Step::Key(k)|Step::Pointer(k))=>{
+            let mut found=None;
+            for (key,v) in entries{spend(work)?;if key==k{found=Some(v);break;}}
+            found
+        }
+        (Kind::Array(a),Step::Index(i))=>a.get(*i),
+        (Kind::Array(a),Step::Back(i))=>a.len().checked_sub(*i).and_then(|i|a.get(i)),
+        (Kind::Array(a),Step::Pointer(i)) if !i.is_empty()&&i.bytes().all(|b|b.is_ascii_digit())&&(i=="0"||!i.starts_with('0'))=>i.parse::<usize>().ok().and_then(|i|a.get(i)),
+        _=>None,
+    })
+}
+pub(crate) fn path_has_wildcard(path:&str)->Result<bool,Error>{Ok(steps(path)?.iter().any(wildcard))}
 pub(crate) fn locate<'a>(root:&'a Node,path:&str)->Result<Option<&'a Node>,Error>{
-    let mut node=Some(root);
-    for step in steps(path)?{
-        node=node.and_then(|n|match (&n.kind,step){
-            (Kind::Object(entries),Step::Key(k)|Step::Pointer(k))=>entries.iter().find(|(key,_)|key==&k).map(|(_,v)|v),
-            (Kind::Array(a),Step::Index(i))=>a.get(i),
-            (Kind::Array(a),Step::Back(i))=>a.len().checked_sub(i).and_then(|i|a.get(i)),
-            (Kind::Array(a),Step::Pointer(i)) if i=="0"||!i.starts_with('0')=>i.parse::<usize>().ok().and_then(|i|a.get(i)),
-            _=>None,
-        });
-    }Ok(node)
+    let plan=steps(path)?;
+    if plan.iter().any(wildcard){return Err(Error::Path);}
+    let mut node=Some(root);let mut work=0;
+    for step in &plan{
+        if let Some(n)=node{node=advance(n,step,&mut work)?;}else{break;}
+    }
+    Ok(node)
+}
+/// Wildcard results retain document order; bound both intermediate
+/// frontiers and the sum of all visited nodes.
+pub(crate) fn locate_wildcard<'a>(root:&'a Node,path:&str)->Result<Vec<&'a Node>,Error>{
+    let plan=steps(path)?;
+    if !plan.iter().any(wildcard){return Err(Error::Path);}
+    let mut frontier=vec![root];let mut work=0;
+    for step in &plan{
+        let mut next=Vec::new();
+        for n in frontier{
+            match (&n.kind,step){
+                (Kind::Array(v),Step::ArrayWildcard)=>{
+                    for child in v{spend(&mut work)?;if next.len()>=crate::nested::MAX_ELEMENTS{return Err(Error::Limit);}next.push(child);}
+                }
+                (Kind::Object(v),Step::ObjectWildcard)=>{
+                    for (_,child) in v{spend(&mut work)?;if next.len()>=crate::nested::MAX_ELEMENTS{return Err(Error::Limit);}next.push(child);}
+                }
+                (_,s) if !wildcard(s)=>{
+                    if let Some(child)=advance(n,s,&mut work)?{if next.len()>=crate::nested::MAX_ELEMENTS{return Err(Error::Limit);}next.push(child);}
+                }
+                _=>{}
+            }
+        }
+        frontier=next;
+    }
+    Ok(frontier)
+}
+#[derive(Default)]
+struct PathTrie{outputs:Vec<usize>,edges:std::collections::BTreeMap<Step,PathTrie>}
+impl PathTrie{
+    fn add(&mut self,steps:&[Step],index:usize,count:&mut usize)->Result<(),Error>{
+        if let Some((head,tail))=steps.split_first(){
+            if !self.edges.contains_key(head){spend(count)?;}
+            self.edges.entry(head.clone()).or_default().add(tail,index,count)
+        }else{self.outputs.push(index);Ok(())}
+    }
+    fn visit<'a>(&self,node:Option<&'a Node>,out:&mut [Option<&'a Node>],work:&mut usize)->Result<(),Error>{
+        spend(work)?;
+        for &i in &self.outputs{spend(work)?;out[i]=node;}
+        if let Some(n)=node{
+            for (step,child) in &self.edges{child.visit(advance(n,step,work)?,out,work)?;}
+        }
+        // Descendants of a missing prefix are already initialized NULL.
+        Ok(())
+    }
+}
+/// Compile paths into a shared-prefix trie. Duplicate paths retain
+/// their original result positions without duplicate traversal.
+pub(crate) fn locate_paths<'a>(root:&'a Node,paths:&[Option<&str>])->Result<Vec<Option<&'a Node>>,Error>{
+    if paths.len()>crate::nested::MAX_ELEMENTS{return Err(Error::Limit);}
+    let mut trie=PathTrie::default();let mut count=0usize;let mut total_bytes=0usize;
+    for (i,p) in paths.iter().enumerate(){
+        let Some(p)=p else{continue;};
+        total_bytes=total_bytes.checked_add(p.len()).ok_or(Error::Limit)?;
+        if total_bytes>crate::text::MAX_BYTES{return Err(Error::Limit);}
+        let plan=steps(p)?;
+        if plan.iter().any(wildcard){return Err(Error::Path);}
+        trie.add(&plan,i,&mut count)?;
+    }
+    let mut out=vec![None;paths.len()];trie.visit(Some(root),&mut out,&mut 0)?;
+    Ok(out)
 }
 #[cfg(test)]
 mod tests{
@@ -637,5 +714,24 @@ mod transform_tests{
         assert_eq!(transform(r#"{"id":null,"items":[],"price":null}"#,&t,true),Ok(V::Struct(vec![V::Null,V::Sequence(vec![]),V::Null,V::Null])));
         assert!(transform_schema(r#"["BIGINT","VARCHAR"]"#).is_err());
         assert!(transform_schema(r#"{"a":"BIGINT","A":"VARCHAR"}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shared_path_tests{
+    use super::*;
+    #[test]
+    fn shared_prefix_duplicate_missing_and_wildcard_order(){
+        let text=r#"{"a":[{"x":1},{"x":null},{"x":3}],"b":true}"#;
+        let root=parse(text).unwrap();
+        let paths=[Some("$.a[0].x"),Some("$.a[1].x"),Some("$.a[0].x"),Some("$.a[3].x"),None,Some("/b")];
+        let got=locate_paths(&root,&paths).unwrap().into_iter().map(|n|n.map(|v|v.raw(text))).collect::<Vec<_>>();
+        assert_eq!(got,vec![Some("1"),Some("null"),Some("1"),None,None,Some("true")]);
+        let got=locate_wildcard(&root,"$.a[*].x").unwrap().into_iter().map(|v|v.raw(text)).collect::<Vec<_>>();
+        assert_eq!(got,vec!["1","null","3"]);
+        assert!(locate_wildcard(&root,"$.missing[*]").unwrap().is_empty());
+        assert_eq!(locate_wildcard(&root,"$.a[*].*").unwrap().len(),3);
+        assert!(locate_paths(&root,&[Some("$.a[*]")]).is_err());
+        assert!(!path_has_wildcard(r#"$."*""#).unwrap());
     }
 }

@@ -6,7 +6,7 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Semi, Colon, Op(Compare) }
+enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, JsonArrow(bool), BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Semi, Colon, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
@@ -209,6 +209,9 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
                 }
                 Token::Real(sql[start..i].to_owned())
             }
+            b'-' if b.get(i)==Some(&b'>')=>{
+                i+=1;let text=b.get(i)==Some(&b'>');if text{i+=1;}Token::JsonArrow(text)
+            }
             b'+'=>Token::Plus,b'-'=>Token::Minus,
             b'|' if b.get(i)==Some(&b'|')=>{i+=1;Token::Concat},
             b'&'=>Token::BitOp(crate::list::Function::BitwiseAnd),
@@ -239,7 +242,7 @@ fn render_tokens(tokens:&[Token])->String{
     tokens.iter().map(|t|match t{
         Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
-        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::BitOp(f)=>f.name().into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
+        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::JsonArrow(text)=>if *text{"->>".into()}else{"->".into()},Token::BitOp(f)=>f.name().into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
         Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),Token::Colon=>":".into(),
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
             Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
@@ -864,10 +867,20 @@ impl Parser<'_> {
         }
         Ok(e)
     }
-    fn scalar_and(&mut self,depth:usize)->Result<Scalar,String>{
+    fn scalar_json_arrow(&mut self,depth:usize)->Result<Scalar,String>{
         let mut e=self.scalar_not(depth)?;
+        while let Some(Token::JsonArrow(text))=self.peek().cloned(){
+            self.next();self.scalar_node()?;
+            let path=self.scalar_not(depth)?;
+            let f=if text{crate::list::Function::JsonArrowText}else{crate::list::Function::JsonArrow};
+            e=Scalar::ListCall(f,vec![e,path]);
+        }
+        Ok(e)
+    }
+    fn scalar_and(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.scalar_json_arrow(depth)?;
         while self.eat("and"){
-            self.scalar_node()?;e=Scalar::Logic(true,Box::new(e),Box::new(self.scalar_not(depth)?));
+            self.scalar_node()?;e=Scalar::Logic(true,Box::new(e),Box::new(self.scalar_json_arrow(depth)?));
         }
         Ok(e)
     }

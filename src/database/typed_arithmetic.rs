@@ -100,6 +100,7 @@ enum Kind{
     EnumCast(Box<Bound>,bool),
     JsonCast(Box<Bound>,bool),
     JsonQuery(crate::list::Function,Vec<Bound>),
+    JsonMultiPath(crate::list::Function,Box<Bound>,Box<Bound>,bool),
     JsonStructural(crate::list::Function,Vec<Bound>),
     JsonTransform(Box<Bound>,crate::nested::NestedType,bool),
     EnumQuery(crate::list::Function,Vec<Bound>,crate::nested::NestedType),
@@ -418,6 +419,28 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }
                 let ty=if *f==Function::JsonContains{LogicalType::Boolean}else{crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|error("invalid JSON type"))?};
                 return Ok(Bound{ty,kind:Kind::JsonStructural(*f,inputs)});
+            }
+            if matches!(f,Function::JsonExtract|Function::JsonExtractString|Function::JsonArrow|Function::JsonArrowText){
+                use crate::nested as ns;
+                let input=if matches!(&args[0],Scalar::Literal(None)){Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(None)}}else{bind(&args[0],types,resolve)?};
+                if matches!(f,Function::JsonArrow|Function::JsonArrowText)&&!is_json_type(input.ty){return Err(error("JSON arrow requires JSON input"));}
+                if input.ty!=LogicalType::Varchar&&!is_json_type(input.ty){return Err(error("JSON extraction requires JSON or VARCHAR"));}
+                let path=match &args[1]{
+                    Scalar::Literal(None)=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(None)},
+                    Scalar::Literal(Some(i)) if *i>=0=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(format!("$[{i}]")))},
+                    e=>bind(e,types,resolve)?,
+                };
+                let f=if matches!(f,Function::JsonExtractString|Function::JsonArrowText){Function::JsonExtractString}else{Function::JsonExtract};
+                let child=if f==Function::JsonExtractString{ns::NestedType::Scalar(LogicalType::Varchar)}else{ns::NestedType::Json};
+                let is_list=path.ty.is_text_sequence();
+                let wildcard=if let Kind::StringLiteral(Some(p))=&path.kind{crate::json::path_has_wildcard(p).map_err(|_|error("invalid JSON path"))?}else{false};
+                if is_list||wildcard{
+                    let ty=ns::catalog_type(&ns::NestedType::List(Box::new(child))).map_err(|_|error("JSON extraction result schema"))?;
+                    return Ok(Bound{ty,kind:Kind::JsonMultiPath(f,Box::new(input),Box::new(path),wildcard)});
+                }
+                if path.ty!=LogicalType::Varchar{return Err(error("JSON path must be VARCHAR, a nonnegative literal index, or VARCHAR[]"));}
+                let ty=ns::catalog_type(&child).map_err(|_|error("JSON extraction result schema"))?;
+                return Ok(Bound{ty,kind:Kind::JsonQuery(f,vec![input,path])});
             }
             if matches!(f,Function::JsonParse|Function::JsonValid|Function::JsonExtract|Function::JsonExtractString|Function::JsonExists|Function::JsonValue|Function::JsonType|Function::JsonArrayLength|Function::JsonKeys){
                 let mut inputs=Vec::new();
@@ -2745,6 +2768,52 @@ impl Bound{
                     };
                     let v=nested_to_coordinates(self.ty,result,dictionary,work)?[0];
                     cache.insert(key,v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::JsonMultiPath(f,input,path,wildcard)=>{
+                use crate::nested::{self as ns,NestedValue as V};
+                let docs=input.eval(block,selected,n,work,dictionary)?;
+                let paths=path.eval(block,selected,n,work,dictionary)?;
+                let schema=ns::catalog_schema(self.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let child=ns::sequence_child(&schema).ok_or(QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<(i64,i64),Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                let json_error=|e|if e==crate::json::Error::Limit{QueryError::JoinOutputLimit}else{QueryError::InvalidBindings};
+                for i in 0..n{
+                    let (Some(d),Some(p))=(docs[0].get(i),paths[0].get(i))else{out.push(None);continue;};
+                    if let Some(v)=cache.get(&(d,p)){out.push(*v);continue;}
+                    let text=match nested_from_coordinates(input.ty,&docs,i,dictionary,work)?{V::Json(t)|V::Text(t)=>t,_=>return Err(QueryError::InvalidBindings)};
+                    let root=crate::json::parse(&text).map_err(json_error)?;
+                    charge(work,text.len(),4)?;
+                    let path_values=nested_from_coordinates(path.ty,&paths,i,dictionary,work)?;
+                    let nodes=if *wildcard{
+                        let V::Text(p)=&path_values else{return Err(QueryError::InvalidBindings);};
+                        charge(work,p.len(),1)?;
+                        crate::json::locate_wildcard(&root,p).map_err(json_error)?.into_iter().map(Some).collect::<Vec<_>>()
+                    }else{
+                        let V::Sequence(v)=&path_values else{return Err(QueryError::InvalidBindings);};
+                        let paths=v.iter().map(|p|match p{V::Text(t)=>Ok(Some(t.as_str())),V::Null=>Ok(None),_=>Err(QueryError::InvalidBindings)}).collect::<Result<Vec<_>,_>>()?;
+                        charge(work,paths.len(),1)?;
+                        crate::json::locate_paths(&root,&paths).map_err(json_error)?
+                    };
+                    let mut values=Vec::with_capacity(nodes.len());
+                    let mut bytes=0usize;
+                    for node in nodes{
+                        let value=if let Some(node)=node{
+                            charge(work,node.raw(&text).len(),1)?;
+                            if *f==crate::list::Function::JsonExtractString{node.string_value(&text).map(V::Text).unwrap_or(V::Null)}
+                            else{V::Json(node.compact(&text))}
+                        }else{V::Null};
+                        // Enforce cumulative encoded bounds before holding
+                        // all repeated extracted fragments in memory.
+                        let encoded=child.encode_value(&value).map_err(|_|QueryError::InvalidBindings)?;
+                        bytes=bytes.checked_add(encoded.len()).ok_or(QueryError::Overflow)?;
+                        if bytes>crate::text::MAX_BYTES{return Err(QueryError::JoinOutputLimit);}
+                        values.push(value);
+                    }
+                    let v=nested_to_coordinates(self.ty,V::Sequence(values),dictionary,work)?[0];
+                    cache.insert((d,p),v);out.push(v);
                 }
                 vec![crate::representation::choose(out)]
             }
@@ -5549,5 +5618,22 @@ mod json_transform_sql_tests{
         assert_eq!(rows[1],vec![Value::Null;4]);
         assert!(db.execute(r#"SELECT from_json_strict(j,'{"b":["BIGINT"]}') FROM t"#).is_err());
         assert!(db.execute("SELECT json_transform(j,j) FROM t").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod json_multi_path_sql_tests{
+    use super::*;
+    #[test]
+    fn path_lists_wildcards_and_arrows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,j JSON,p VARCHAR[])").unwrap();
+        db.execute(r#"INSERT INTO t VALUES (1,'{"a":["x",null,"y"],"b":7}',['$.a[2]','$.a[0]','$.a[2]','$.missing',NULL]),(2,NULL,[])"#).unwrap();
+        let sql="SELECT json_extract_string(j,p),json_extract_string(j,'$.a[*]'),(j->'a')->>2,CAST(json_extract(j,['/b','/a/0'])[1] AS VARCHAR),CAST(json_extract(j,'$.a[*]')[2] AS VARCHAR) FROM t ORDER BY id";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        let texts=|v:Vec<Option<&str>>|Value::TextList(v.into_iter().map(|v|v.map(Into::into)).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![texts(vec![Some("y"),Some("x"),Some("y"),None,None]),texts(vec![Some("x"),None,Some("y")]),Value::Text("y".into()),Value::Text("7".into()),Value::Text("null".into())]);
+        assert_eq!(rows[1],vec![Value::Null;5]);
     }
 }
