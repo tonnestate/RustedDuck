@@ -8,6 +8,7 @@ use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
 use super::persistent_index::Index;
 use super::dynamic_quotient::QuotientIndex;
+use super::dynamic_basis::Certificate;
 
 const MAX_EDIT_WORK:usize=64_000_000;
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -33,6 +34,10 @@ pub struct GraphUpdateStats{
     pub logical_edges:usize,
     pub profile_classes:usize,
     pub updated_quotient_rows:usize,
+    pub basis_reused:bool,
+    pub basis_new_certificates:usize,
+    pub basis_updated_coordinates:usize,
+    pub basis_rank:Option<usize>,
     /// Bounded edit work proxy; excludes derived CSR planning.
     pub edit_work:usize,
 }
@@ -67,6 +72,7 @@ pub struct DynamicGraph{
     raw_edges:usize,
     logical_edges:usize,
     profiles:QuotientIndex,
+    basis:Option<Certificate>,
     cache:FactorCache,
 }
 fn valid_weight(w:f64)->Result<(),GraphError>{
@@ -115,12 +121,15 @@ impl DynamicGraph{
             *w=w.checked_add(n).ok_or(GraphError::WorkLimit)?;Ok(())
         };
         profiles.update(rows.iter().map(|(id,row)|(id,Some(row.normalized.as_slice()))),&mut work,&initial_charge)?;
-        Ok(Self{rows,incoming:Index::from_sorted(&incoming),raw_edges,logical_edges,profiles,cache:FactorCache::default()})
+        let basis=if rows.len()<=4096{Certificate::build(rows.iter().map(|(id,_)|id).collect(),&profiles)}else{None};
+        Ok(Self{rows,incoming:Index::from_sorted(&incoming),raw_edges,logical_edges,profiles,basis,cache:FactorCache::default()})
     }
     pub fn node_count(&self)->usize{self.rows.len()}
     pub fn raw_edge_count(&self)->usize{self.raw_edges}
     pub fn logical_edge_count(&self)->usize{self.logical_edges}
     pub fn profile_class_count(&self)->usize{self.profiles.count()}
+    /// Rank of the maintained exact spanning certificate (not necessarily minimal after deletions).
+    pub fn certified_basis_rank(&self)->Option<usize>{self.basis.as_ref().map(Certificate::rank)}
     pub fn profile_class(&self,node:i64)->Option<i64>{self.profiles.membership(node)}
     /// Unique source IDs with positive raw edge weight to target.
     pub fn incoming_sources(&self,target:i64)->Result<Vec<i64>,GraphError>{
@@ -235,6 +244,21 @@ impl DynamicGraph{
         next.logical_edges=logical;stats.logical_edges=logical;
         stats.updated_quotient_rows=next.profiles.update(touched.iter().map(|&id|(id,next.rows.get(id).map(|row|row.normalized.as_slice()))),&mut work,&charge)?;
         stats.profile_classes=next.profiles.count();
+        // Optional certificate maintenance has its own bounded rational
+        // work allowance. Failure never invalidates a correct graph edit.
+        let reuse=if stats.added_nodes==0&&stats.removed_nodes==0{
+            self.basis.as_ref().and_then(|b|b.updated(&self.profiles,&next.profiles,&touched))
+        }else{None};
+        if let Some((basis,delta))=reuse{
+            next.basis=Some(basis);stats.basis_reused=true;
+            stats.basis_new_certificates=delta.new_certificates;
+            stats.basis_updated_coordinates=delta.updated_coordinates;
+        }else{
+            next.basis=if next.rows.len()<=4096{
+                Certificate::build(next.rows.iter().map(|(id,_)|id).collect(),&next.profiles)
+            }else{None};
+        }
+        stats.basis_rank=next.certified_basis_rank();
         stats.edit_work=work;
         Ok((next,stats))
     }
@@ -257,7 +281,8 @@ impl DynamicGraph{
     }
     /// Compile the maintained profile index into dense execution
     /// coordinates. No global profile matching or quotient summation.
-    /// The dense directory and optional algebraic basis are still built.
+    /// Dense execution coordinates are still built; a maintained exact
+    /// basis certificate is preferred to fresh rational discovery.
     pub fn snapshot(&self)->WeightedGraph{
         let nodes=self.rows.iter().map(|(id,_)|id).collect::<Vec<_>>();
         let index=nodes.iter().enumerate().map(|(i,&id)|(id,i)).collect::<BTreeMap<_,_>>();
@@ -299,7 +324,8 @@ impl DynamicGraph{
         };
         let mut graph=WeightedGraph{nodes,offsets,targets,probabilities,profile_of,logical_edges:logical,
             quotient,linear_basis:None,resolvent_cache:self.cache.clone()};
-        graph.linear_basis=super::linear_basis::LinearBasis::discover(&graph);
+        graph.linear_basis=self.basis.as_ref().and_then(|b|b.plan(&graph,&self.profiles))
+            .or_else(||super::linear_basis::LinearBasis::discover(&graph));
         graph
     }
 }

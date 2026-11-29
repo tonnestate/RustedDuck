@@ -44,6 +44,7 @@ impl QuotientIndex{
     pub(super) fn stored_edges(&self)->usize{self.stored_edges}
     pub(super) fn quotient_edges(&self)->usize{self.quotient_edges}
     pub(super) fn membership(&self,id:i64)->Option<i64>{self.membership.get(id).copied()}
+    pub(super) fn row(&self,id:i64)->Option<&[(i64,f64)]>{self.classes.get(id).map(|c|c.row.as_slice())}
     pub(super) fn rows(&self)->impl Iterator<Item=(i64,&[(i64,f64)],&[(i64,f64)])>{
         self.classes.iter().map(|(id,c)|(id,c.row.as_slice(),c.quotient.as_slice()))
     }

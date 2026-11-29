@@ -37,6 +37,20 @@ fn finite(q:Q)->Option<f64>{
 }
 impl LinearBasis{
     pub(super) fn rank(&self)->usize{self.v.len()}
+    /// Materialize a previously certified factorization in the current
+    /// execution coordinates. The caller has proved row equality and
+    /// maintained M and h in checked rational arithmetic.
+    pub(super) fn from_certificate(g:&WeightedGraph,u:&[Vec<Q>],v:&[Vec<Q>],m:&[Vec<Q>],h:&[Q])->Option<Self>{
+        let r=v.len();let rows=g.transition_profile_count();let n=g.node_count();
+        if r==0||r>=rows||r>MAX_RANK||u.len()!=rows||m.len()!=r||h.len()!=r||
+            u.iter().any(|a|a.len()!=r)||m.iter().any(|a|a.len()!=r)||v.iter().any(|a|a.len()!=n){return None;}
+        let convert=|rows:&[Vec<Q>]|->Option<Vec<Vec<f64>>>{
+            rows.iter().map(|row|row.iter().copied().map(finite).collect()).collect()
+        };
+        let plan=Self{u:convert(u)?,v:convert(v)?,m:convert(m)?,h:h.iter().copied().map(finite).collect::<Option<_>>()?};
+        let baseline=g.quotient.as_ref().map_or(g.iteration_work_units()?,|q|5*rows+q.targets.len());
+        (plan.step_cost()<baseline).then_some(plan)
+    }
     pub(super) fn discover(g:&WeightedGraph)->Option<Self>{
         let n=g.node_count();let rows=g.transition_profile_count();
         if n>MAX_VERTICES||rows<3||rows.checked_mul(n)?>MAX_CELLS{return None;}
