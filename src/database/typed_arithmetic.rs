@@ -85,7 +85,7 @@ enum Kind{
     SequenceCount(Box<Bound>,bool),
     SequenceStatistic(crate::list::Function,Box<Bound>),
     SequenceFrequency(Box<Bound>,bool),
-    SequenceEndpoint(Box<Bound>,bool),
+    SequenceEndpoint(Box<Bound>,bool,bool),
     SequenceStringAgg(Box<Bound>,Option<String>),
     SequenceBitFold(crate::list::Function,Box<Bound>),
     SequenceQuantile(Box<Bound>,crate::list::QuantileProbability,bool),
@@ -210,6 +210,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     "product"=>Function::Product,"median"=>Function::Median,
                     "mode"=>Function::Mode,"entropy"=>Function::Entropy,
                     "first"|"arbitrary"=>Function::First,"last"=>Function::Last,
+                    "any_value"=>Function::AnyValue,"fsum"|"kahan_sum"|"sumkahan"=>Function::FSum,"favg"=>Function::FAvg,
                     "sem"=>Function::Sem,"string_agg"|"group_concat"=>Function::StringAgg,
                     "bool_and"=>Function::BoolAnd,"bool_or"=>Function::BoolOr,
                     "bit_and"=>Function::BitAnd,"bit_or"=>Function::BitOr,"bit_xor"=>Function::BitXor,
@@ -221,7 +222,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 };
                 return bind(&Scalar::ListCall(op,vec![input.clone()]),types,resolve);
             }
-            if matches!(f,Function::First|Function::Last|Function::StringAgg){
+            if matches!(f,Function::First|Function::Last|Function::AnyValue|Function::StringAgg){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:if *f==Function::StringAgg{LogicalType::TextList}else{LogicalType::BigIntList},kind:Kind::Constant(vec![None])}
                 }else{bind(&args[0],types,resolve)?};
@@ -235,7 +236,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     };
                     return Ok(Bound{ty:LogicalType::Varchar,kind:Kind::SequenceStringAgg(Box::new(input),separator)});
                 }
-                return Ok(Bound{ty:child,kind:Kind::SequenceEndpoint(Box::new(input),*f==Function::Last)});
+                return Ok(Bound{ty:child,kind:Kind::SequenceEndpoint(Box::new(input),*f==Function::Last,*f==Function::AnyValue)});
             }
             if matches!(f,Function::BoolAnd|Function::BoolOr|Function::BitAnd|Function::BitOr|Function::BitXor){
                 let default=if matches!(f,Function::BoolAnd|Function::BoolOr){LogicalType::BoolList}else{LogicalType::BigIntList};
@@ -1735,7 +1736,7 @@ impl Bound{
                 }
                 vec![crate::representation::choose(values)]
             }
-            Kind::SequenceEndpoint(input,last)=>{
+            Kind::SequenceEndpoint(input,last,skip_null)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
                 let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
                 let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
@@ -1744,7 +1745,10 @@ impl Bound{
                     let result=if let Some(v)=cache.get(&id){v.clone()}else{
                         let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
                         charge(work,bytes.len(),if input.ty.is_bool_sequence(){4}else{1})?;
-                        let single=crate::list::sequence_endpoint(input.ty,bytes,*last).map_err(|_|QueryError::InvalidBindings)?;
+                        let single=if *skip_null{
+                            crate::list::sequence_any_value(input.ty,bytes)
+                        }else{crate::list::sequence_endpoint(input.ty,bytes,*last)}
+                        .map_err(|_|QueryError::InvalidBindings)?;
                         let v=if let Some(single)=single{
                             let domain=crate::list::list_domain(input.ty).ok_or(QueryError::InvalidBindings)?;
                             let lanes=crate::list::lambda_input(domain,&single,dictionary).map_err(|_|QueryError::InvalidBindings)?;
@@ -3557,5 +3561,22 @@ mod endpoint_sem_string_sql_tests{
         assert_eq!(rows[1][0],Value::float(0.0));assert_eq!(rows[2][0],Value::Null);assert_eq!(rows[3][0],Value::Null);
         db.execute("CREATE TABLE out AS SELECT list_last(d) AS d,list_sem(l) AS e,list_string_agg(s) AS s FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Decimal(d),LogicalType::Double,LogicalType::Varchar][..]));
+    }
+}
+
+#[cfg(test)]
+mod compensated_any_value_sql_tests{
+    use super::*;
+    #[test]
+    fn compensated_aggregates_and_any_value_projection(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l DOUBLE[],s VARCHAR[3],d DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[10000000000000000,1,NULL,-10000000000000000],[NULL,'','x'],[NULL,1.23]),(2,[],NULL,[]),(3,[NULL],[NULL,NULL,NULL],[NULL]),(4,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_fsum(l),list_favg(l),list_aggregate(l,'fsum'),list_any_value(s),list_first(s),list_aggregate(d,'any_value') FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let d=DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![Value::float(1.0),Value::float(1.0/3.0),Value::float(1.0),Value::Text("".into()),Value::Null,Value::Decimal(Decimal::from_scaled(d,123).unwrap())]);
+        for row in &rows[1..]{assert_eq!(*row,vec![Value::Null;6]);}
+        db.execute("CREATE TABLE out AS SELECT list_fsum(l) AS f,list_favg(l) AS a,list_any_value(d) AS d FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Double,LogicalType::Double,LogicalType::Decimal(d)][..]));
     }
 }
