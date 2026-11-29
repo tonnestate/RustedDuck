@@ -16,7 +16,7 @@ type GroupKey=Vec<Option<i64>>;
 #[derive(Clone,Copy)]
 struct LocalOp{output:Option<usize>,kind:Agg,column:usize}
 #[derive(Clone,Copy)]
-enum Output{Group(usize),Agg(usize)}
+enum Output{Group(usize),Agg(usize),Avg{sum:usize,count:usize}}
 struct Profile{n:u128,groups:Vec<Value>,stats:Vec<Value>,moments:Vec<MomentState>}
 type Bucket=BTreeMap<GroupKey,Profile>;
 type Profiles=BTreeMap<JoinKey,Bucket>;
@@ -38,6 +38,15 @@ impl Side{
 fn checked_add(a:u128,b:u128)->Result<u128,QueryError>{a.checked_add(b).ok_or(QueryError::Overflow)}
 fn product(a:u128,b:u128)->Result<u128,QueryError>{a.checked_mul(b).ok_or(QueryError::Overflow)}
 fn initial(kind:Agg)->Value{if kind==Agg::Count{Value::Count(0)}else{Value::Null}}
+// Finalize only after every matching profile pair has contributed.
+// Never average profile averages: weights and NULL counts differ.
+fn finish_avg(sum:&Value,count:&Value)->Result<Value,QueryError>{
+    let Value::Count(n)=count else{return Err(QueryError::InvalidBindings);};
+    if *n==0{return Ok(Value::Null);}
+    let Value::Integer(s)=sum else{return Err(QueryError::InvalidBindings);};
+    let n=u64::try_from(*n).map_err(|_|QueryError::Overflow)?;
+    crate::numeric::scaled_mean(*s,n,0).map(Value::float).ok_or(QueryError::Overflow)
+}
 fn add_count(dst:&mut Value,n:u128)->Result<(),QueryError>{
     let Value::Count(old)=dst else{return Err(QueryError::InvalidBindings);};
     *old=checked_add(*old,n)?;Ok(())
@@ -398,6 +407,9 @@ impl Database{
         ->Result<ResultSet,DatabaseError>
     {
         if domains.len()>2{
+            if s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_))){
+                return Err(error("factorized AVG currently requires two inputs"));
+            }
             return symbolic::multiway::select(self,s,domains,dictionaries,bind,filters,equalities,recodes);
         }
         if domains.len()!=2{return Err(error("factorized aggregate joins currently require two inputs"));}
@@ -427,6 +439,35 @@ impl Database{
                 Item::Column(n)=>{
                     output.push(Output::Group(group_pos(bind(n)?)?));
                     headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
+                }
+                Item::Aggregate(Agg::Avg,Some(n))=>{
+                    let c=bind(n)?;let ty=domains[c.relation][c.column];
+                    if ty.is_wide()||ty.is_float()||ty.is_decimal()||matches!(ty,LogicalType::Varchar|LogicalType::Boolean){
+                        return Err(error("factorized AVG requires a non-wide integer measure"));
+                    }
+                    let sum=kinds.len();kinds.push(Agg::Sum);
+                    let count=kinds.len();kinds.push(Agg::Count);
+                    ops[c.relation].push(LocalOp{output:Some(sum),kind:Agg::Sum,column:c.column});
+                    ops[c.relation].push(LocalOp{output:Some(count),kind:Agg::Count,column:c.column});
+                    output.push(Output::Avg{sum,count});
+                    headings.push(alias.clone().unwrap_or_else(||format!("avg({})",n.column)));
+                }
+                Item::Aggregate(Agg::Avg,None)=>return Err(error("AVG requires an argument")),
+                Item::AggregateExpression(Agg::Avg,e)=>{
+                    if kind.existence(){return Err(error("cross-input expressions are not exposed by SEMI/ANTI JOIN"));}
+                    let sum=kinds.len();kinds.push(Agg::Sum);
+                    let count=kinds.len();kinds.push(Agg::Count);
+                    // Reuse existing scalar range certificates, local
+                    // sufficient statistics and strict NULL support.
+                    for (index,a) in [(sum,Agg::Sum),(count,Agg::Count)]{
+                        if matches!(e,Scalar::Binary(_,x,y) if matches!(x.as_ref(),Scalar::Column(_))&&matches!(y.as_ref(),Scalar::Column(_))){
+                            cross.push(CrossOp::bind(index,a,e,domains,bind,&mut ops)?);
+                        }else{
+                            symbolic.push(SymbolicOp::bind(index,a,e,domains,bind,&mut ops,&mut moments)?);
+                        }
+                    }
+                    output.push(Output::Avg{sum,count});
+                    headings.push(alias.clone().unwrap_or_else(||format!("avg({})",e.label())));
                 }
                 Item::Aggregate(a,n)=>{
                     let index=kinds.len();kinds.push(*a);output.push(Output::Agg(index));
@@ -502,8 +543,9 @@ impl Database{
             }
         }
         let rows=contraction.result.into_values().map(|g|output.iter().map(|o|match o{
-            Output::Group(i)=>g.keys[*i].clone(),Output::Agg(i)=>g.stats[*i].clone(),
-        }).collect()).collect();
+            Output::Group(i)=>Ok(g.keys[*i].clone()),Output::Agg(i)=>Ok(g.stats[*i].clone()),
+            Output::Avg{sum,count}=>finish_avg(&g.stats[*sum],&g.stats[*count]),
+        }).collect::<Result<Vec<_>,QueryError>>()).collect::<Result<Vec<_>,QueryError>>()?;
         finish_rows(rows,headings,&order,s.offset,s.limit,self.limits.max_result_rows)
     }
 }
