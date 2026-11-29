@@ -847,6 +847,171 @@ fn natural(v:&[ChannelValue],i:usize)->Result<u128,QueryError>{
 fn signed(v:&[ChannelValue],i:usize)->Result<i128,QueryError>{
     match v.get(i){Some(ChannelValue::Signed(n))=>Ok(*n),_=>Err(QueryError::InvalidBindings)}
 }
+// Exact local integer rank quotient. Rows are signed observation
+// channels, columns are ALL profiles on one axis. Elementary row
+// operations are compensated by inverse column operations on U:
+// original = U * basis. No sampled or floating rank is admitted.
+fn observation_basis(matrix:Vec<Vec<i128>>,work:&mut usize)->Result<Option<(Vec<Vec<i128>>,Vec<Vec<i128>>)>,QueryError>{
+    let m=matrix.len();let n=matrix.first().map_or(0,Vec::len);
+    if !(2..=crate::tensor::MAX_DIM).contains(&m)||n==0||matrix.iter().any(|r|r.len()!=n){return Ok(None);}
+    graph_charge(work,m.saturating_mul(n).saturating_add(m.saturating_mul(m)))?;
+    let mut v=matrix.clone();
+    let mut u=vec![vec![0i128;m];m];
+    for i in 0..m{u[i][i]=1;}
+    let mut rank=0;
+    for col in 0..n{
+        if rank==m{return Ok(None);}
+        graph_charge(work,m-rank)?;
+        let Some(p)=(rank..m).find(|&i|v[i][col]!=0)else{continue;};
+        graph_charge(work,m.saturating_add(1))?;
+        v.swap(rank,p);for row in &mut u{row.swap(rank,p);}
+        for i in rank+1..m{
+            while v[i][col]!=0{
+                graph_charge(work,m.saturating_add(n).saturating_add(m).saturating_add(1))?;
+                let q=v[i][col].checked_div(v[rank][col]).ok_or(QueryError::UncertifiedExpression)?;
+                for j in 0..n{
+                    let delta=q.checked_mul(v[rank][j]).ok_or(QueryError::UncertifiedExpression)?;
+                    v[i][j]=v[i][j].checked_sub(delta).ok_or(QueryError::UncertifiedExpression)?;
+                }
+                for row in &mut u{
+                    let delta=q.checked_mul(row[i]).ok_or(QueryError::UncertifiedExpression)?;
+                    row[rank]=row[rank].checked_add(delta).ok_or(QueryError::UncertifiedExpression)?;
+                }
+                if v[i][col]!=0{v.swap(rank,i);for row in &mut u{row.swap(rank,i);}}
+            }
+        }
+        rank+=1;
+    }
+    if rank==m{return Ok(None);}
+    graph_charge(work,m.saturating_mul(n).saturating_mul(rank.saturating_add(2)))?;
+    if v[rank..].iter().any(|r|r.iter().any(|&x|x!=0)){return Err(QueryError::UncertifiedExpression);}
+    v.truncate(rank);for row in &mut u{row.truncate(rank);}
+    // Independent checked reconstruction across the complete snapshot,
+    // including zero rows and all local grouping partitions.
+    for i in 0..m{for j in 0..n{
+        let mut sum=0i128;
+        for k in 0..rank{
+            sum=sum.checked_add(u[i][k].checked_mul(v[k][j]).ok_or(QueryError::UncertifiedExpression)?)
+                .ok_or(QueryError::UncertifiedExpression)?;
+        }
+        if sum!=matrix[i][j]{return Err(QueryError::UncertifiedExpression);}
+    }}
+    Ok(Some((u,v)))
+}
+fn observe_channel(c:Observation,p:&Profile)->Result<ChannelValue,QueryError>{
+    Ok(match c{
+        Observation::Rows=>ChannelValue::Natural(p.n),
+        Observation::Valid(s)=>ChannelValue::Natural(p.moments[s].n),
+        Observation::Moment(s,i)=>{
+            let m=&p.moments[s];
+            ChannelValue::Signed(if m.n==0{0}else{m.sums[i].ok_or(QueryError::UncertifiedExpression)?})
+        }
+    })
+}
+struct RankChannel{source:usize,basis:Option<Vec<i128>>}
+struct RankedObservations{axis:usize,channels:Vec<RankChannel>,requests:Vec<ProjectedOutput>}
+fn direct_channel(source:usize,channels:&mut Vec<RankChannel>,map:&mut [Vec<(i128,usize)>]){
+    let i=channels.len();channels.push(RankChannel{source,basis:None});map[source].push((1,i));
+}
+fn rewrite_observations(requests:&[ProjectedOutput],map:&[Vec<(i128,usize)>],work:&mut usize)
+    ->Result<Vec<ProjectedOutput>,QueryError>{
+    let direct=|i:usize|match map[i].as_slice(){[(1,id)]=>Ok(*id),_=>Err(QueryError::InvalidBindings)};
+    requests.iter().map(|r|Ok(match r{
+        ProjectedOutput::Star(i)=>ProjectedOutput::Star(direct(*i)?),
+        ProjectedOutput::Expression{kind,valid,terms}=>{
+            let mut out=BTreeMap::<usize,i128>::new();
+            for &(c,i) in terms{
+                graph_charge(work,map[i].len().saturating_add(1))?;
+                for &(a,j) in &map[i]{
+                    let delta=c.checked_mul(a).ok_or(QueryError::UncertifiedExpression)?;
+                    let sum=out.get(&j).copied().unwrap_or(0).checked_add(delta).ok_or(QueryError::UncertifiedExpression)?;
+                    if sum==0{out.remove(&j);}else{out.insert(j,sum);}
+                }
+            }
+            ProjectedOutput::Expression{kind:*kind,valid:direct(*valid)?,terms:out.into_iter().map(|(i,c)|(c,i)).collect()}
+        }
+    })).collect()
+}
+fn rank_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observation>],
+    requests:&[ProjectedOutput],max_groups:usize,work:&mut usize)->Result<Option<RankedObservations>,QueryError>{
+    if observations.len()<2||axes.is_empty(){return Ok(None);}
+    let before=*work;
+    let mut best:Option<(usize,usize,Vec<Vec<usize>>)>=None;
+    // A linear combination is valid globally when every other local
+    // multiplier is identical. Never mix natural/count channels with
+    // signed moment channels, even if their observed values coincide.
+    for axis in 0..axes.len(){
+        let mut buckets=BTreeMap::<Vec<Observation>,Vec<usize>>::new();
+        graph_charge(work,observations.len().saturating_mul(axes.len().saturating_add(1)))?;
+        for (i,c) in observations.iter().enumerate(){
+            if !c.iter().all(|v|matches!(v,Observation::Moment(..))){continue;}
+            let key=c.iter().enumerate().filter_map(|(j,&v)|(j!=axis).then_some(v)).collect();
+            buckets.entry(key).or_default().push(i);
+        }
+        let groups=buckets.into_values().filter(|v|v.len()>1).collect::<Vec<_>>();
+        let score=groups.iter().map(|v|v.len()-1).sum::<usize>();
+        if score>0&&best.as_ref().map_or(true,|(old,_,_)|score>*old){best=Some((score,axis,groups));}
+    }
+    let Some((_,axis,groups))=best else{return Ok(None);};
+    let n=axes[axis].iter().map(|a|a.rows.len()).sum::<usize>();
+    let mut channels=Vec::new();let mut map=vec![Vec::new();observations.len()];
+    let mut handled=vec![false;observations.len()];
+    for group in groups{
+        for block in group.chunks(crate::tensor::MAX_DIM){
+            if block.len()<2{continue;}
+            graph_charge(work,block.len().saturating_mul(n))?;
+            let matrix=block.iter().map(|&i|axes[axis].iter().flat_map(|a|a.rows.iter()).map(|(_,p)|
+                match observe_channel(observations[i][axis],p)?{
+                    ChannelValue::Signed(v)=>Ok(v),_=>Err(QueryError::InvalidBindings)
+                }).collect::<Result<Vec<_>,QueryError>>()).collect::<Result<Vec<_>,QueryError>>()?;
+            if let Some((u,basis))=observation_basis(matrix,work)?{
+                let start=channels.len();
+                for row in basis{channels.push(RankChannel{source:block[0],basis:Some(row)});}
+                for (j,&i) in block.iter().enumerate(){
+                    handled[i]=true;
+                    map[i]=u[j].iter().enumerate().filter_map(|(k,&c)|(c!=0).then_some((c,start+k))).collect();
+                }
+            }
+        }
+    }
+    for i in 0..observations.len(){if !handled[i]{direct_channel(i,&mut channels,&mut map);}}
+    if channels.len()>=observations.len(){return Ok(None);}
+    let rewritten=rewrite_observations(requests,&map,work)?;
+    // Admission estimate only, not a runtime guarantee. Include full
+    // certificate work, input lanes and output reconstruction terms.
+    let input=axes.iter().flat_map(|a|a.iter()).map(|a|a.rows.len()).sum::<usize>();
+    let groups=axes.iter().fold(1usize,|n,a|n.saturating_mul(a.len())).min(max_groups);
+    let term_count=|r:&[ProjectedOutput]|r.iter().map(|v|match v{
+        ProjectedOutput::Star(_)=>1,ProjectedOutput::Expression{terms,..}=>terms.len().saturating_add(1)
+    }).sum::<usize>();
+    let savings=(observations.len()-channels.len()).saturating_mul(input.saturating_add(groups));
+    let old=term_count(requests);let new=term_count(&rewritten);
+    let gain=savings.saturating_add(old.saturating_sub(new).saturating_mul(groups));
+    let cost=(before-*work).saturating_add(new.saturating_sub(old).saturating_mul(groups));
+    if gain<=cost{return Ok(None);}
+    Ok(Some(RankedObservations{axis,channels,requests:rewritten}))
+}
+fn contract_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observation>],
+    ranked:Option<&RankedObservations>,max_groups:usize,work:&mut usize)
+    ->Result<Vec<(Vec<usize>,Vec<ChannelValue>)>,QueryError>{
+    if let Some(plan)=ranked{
+        let mut ordinal=vec![0usize;axes.len()];
+        projected_groups(axes,max_groups,work,plan.channels.len(),|axis,p|{
+            let row=ordinal[axis];ordinal[axis]+=1;
+            plan.channels.iter().map(|c|{
+                if axis==plan.axis{
+                    if let Some(values)=&c.basis{
+                        return values.get(row).copied().map(ChannelValue::Signed).ok_or(QueryError::InvalidBindings);
+                    }
+                }
+                observe_channel(observations[c.source][axis],p)
+            }).collect()
+        })
+    }else{
+        projected_groups(axes,max_groups,work,observations.len(),|axis,p|
+            observations.iter().map(|c|observe_channel(c[axis],p)).collect())
+    }
+}
 fn unified_grouped(axes:&[Vec<GraphInput<'_>>],plans:&[MultiOp],kinds:&[Agg],outputs:&[GroupOutput],
     ops:&[Vec<LocalOp>],max_groups:usize,limit:usize,work:&mut usize)->Result<Vec<Vec<Value>>,QueryError>{
     if axes.iter().any(Vec::is_empty){return Ok(Vec::new());}
@@ -881,16 +1046,30 @@ fn unified_grouped(axes:&[Vec<GraphInput<'_>>],plans:&[MultiOp],kinds:&[Agg],out
             }
         });
     }
-    let result=projected_groups(axes,max_groups,work,channels.len(),|axis,p|{
-        channels.iter().map(|c|Ok(match c[axis]{
-            Observation::Rows=>ChannelValue::Natural(p.n),
-            Observation::Valid(s)=>ChannelValue::Natural(p.moments[s].n),
-            Observation::Moment(s,i)=>{
-                let m=&p.moments[s];
-                ChannelValue::Signed(if m.n==0{0}else{m.sums[i].ok_or(QueryError::UncertifiedExpression)?})
-            }
-        })).collect()
-    })?;
+    // Discovery is optional and charged, including unsuccessful
+    // attempts. Reserve the majority of the weighted path's budget.
+    let mut trial=(*work/4).min(1_048_576);let before=trial;
+    let ranked=match rank_observations(axes,&channels,&requests,max_groups,&mut trial){
+        Ok(v)=>v,
+        Err(QueryError::InputFactorLimit|QueryError::UncertifiedExpression|QueryError::Overflow)=>None,
+        Err(e)=>return Err(e),
+    };
+    *work-=before-trial;
+    // A failed rank contraction must not publish partial results.
+    // Retry the original observations within the remaining allowance.
+    let mut active=None;
+    let result=if let Some(plan)=ranked.as_ref(){
+        let mut trial=*work/2;let before=trial;
+        let result=contract_observations(axes,&channels,Some(plan),max_groups,&mut trial);
+        *work-=before-trial;
+        match result{
+            Ok(rows)=>{active=Some(plan);rows},
+            Err(QueryError::InputFactorLimit|QueryError::UncertifiedExpression|QueryError::Overflow)=>
+                contract_observations(axes,&channels,None,max_groups,work)?,
+            Err(e)=>return Err(e),
+        }
+    }else{contract_observations(axes,&channels,None,max_groups,work)?};
+    let requests=active.map_or(requests.as_slice(),|p|p.requests.as_slice());
     if result.len()>limit{return Err(QueryError::InputFactorLimit);}
     let mut rows=Vec::with_capacity(result.len());
     for (ix,values) in result{
@@ -899,7 +1078,7 @@ fn unified_grouped(axes:&[Vec<GraphInput<'_>>],plans:&[MultiOp],kinds:&[Agg],out
         }).sum::<usize>()).max(1))?;
         let keys=ix.iter().enumerate().flat_map(|(s,&i)|axes[s][i].rows[0].1.groups.iter().cloned()).collect::<Vec<_>>();
         let mut states=fresh_states(kinds);
-        for (state,request) in states.iter_mut().zip(&requests){
+        for (state,request) in states.iter_mut().zip(requests){
             match request{
                 ProjectedOutput::Star(i)=>state.value=Value::Count(natural(&values,*i)?),
                 ProjectedOutput::Expression{kind,valid,terms}=>{
