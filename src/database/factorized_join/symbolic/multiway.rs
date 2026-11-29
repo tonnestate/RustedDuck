@@ -1353,38 +1353,44 @@ enum SegmentNodeKey{Dense(usize),Polynomial(usize),Pair(usize,usize)}
 const MAX_DAG_NODES:usize=4096;
 const MAX_DAG_BYTES:usize=2*1024*1024;
 #[derive(Default)]
-struct SegmentDagPool{nodes:BTreeMap<SegmentNodeKey,SegmentRef>}
+struct SegmentDagPool{nodes:BTreeMap<SegmentNodeKey,SegmentRef>,bytes:usize}
 impl SegmentDagPool{
     fn node_bytes()->usize{
         std::mem::size_of::<SegmentNode>().saturating_add(std::mem::size_of::<SegmentNodeKey>())
             .saturating_add(std::mem::size_of::<SegmentRef>()).saturating_add(5*std::mem::size_of::<usize>())
     }
-    fn intern(&self,stage:&mut BTreeMap<SegmentNodeKey,SegmentRef>,key:SegmentNodeKey,len:usize,
-        kind:impl FnOnce()->SegmentKind,work:&mut usize)->Option<SegmentRef>{
+    fn intern(&self,stage:&mut BTreeMap<SegmentNodeKey,SegmentRef>,stage_bytes:&mut usize,key:SegmentNodeKey,len:usize,
+        retained_leaf_bytes:usize,kind:impl FnOnce()->SegmentKind,work:&mut usize)->Option<SegmentRef>{
         *work=work.checked_sub(lookup_units(self.nodes.len()).saturating_add(lookup_units(stage.len())).saturating_add(3))?;
         if let Some(node)=self.nodes.get(&key).or_else(||stage.get(&key)){
             return (node.len==len).then(||node.clone());
         }
         let next=self.nodes.len().checked_add(stage.len())?.checked_add(1)?;
-        if next>MAX_DAG_NODES||next.checked_mul(Self::node_bytes())? > MAX_DAG_BYTES{return None;}
+        let added=Self::node_bytes().checked_add(retained_leaf_bytes)?;
+        let bytes=stage_bytes.checked_add(added)?;
+        if next>MAX_DAG_NODES||self.bytes.checked_add(bytes)? > MAX_DAG_BYTES{return None;}
         let node=std::sync::Arc::new(SegmentNode{len,kind:kind(),limit:std::sync::OnceLock::new()});
-        stage.insert(key,node.clone());Some(node)
+        *stage_bytes=bytes;stage.insert(key,node.clone());Some(node)
     }
     fn build(&mut self,source:&PiecewiseWeights,work:&mut usize)->Option<SegmentRef>{
         if source.segments.len()<8||source.segments.len()>PiecewiseWeights::MAX_SEGMENTS{return None;}
         *work=work.checked_sub(source.segments.len())?;
         // Stage new nodes transactionally. Rejected layouts cannot fill
         // the persistent query-local dictionary with unprofitable nodes.
-        let mut stage=BTreeMap::new();let mut level=Vec::with_capacity(source.segments.len());
+        let mut stage=BTreeMap::new();let mut stage_bytes=0usize;let mut level=Vec::with_capacity(source.segments.len());
         let mut previous=0;
         for segment in &source.segments{
             let len=segment.end.checked_sub(previous)?;
-            let (key,actual)=match &segment.piece{
-                WeightPiece::Dense(v)=>(SegmentNodeKey::Dense(std::sync::Arc::as_ptr(v) as *const ChannelValue as usize),v.len()),
-                WeightPiece::Polynomial(p)=>(SegmentNodeKey::Polynomial(std::sync::Arc::as_ptr(p) as usize),p.len),
+            // Conservatively count all retained leaf bytes even if
+            // the segment dictionary also owns the same allocation.
+            let (key,actual,leaf_bytes)=match &segment.piece{
+                WeightPiece::Dense(v)=>(SegmentNodeKey::Dense(std::sync::Arc::as_ptr(v) as *const ChannelValue as usize),
+                    v.len(),v.len().checked_mul(std::mem::size_of::<ChannelValue>())?),
+                WeightPiece::Polynomial(p)=>(SegmentNodeKey::Polynomial(std::sync::Arc::as_ptr(p) as usize),
+                    p.len,std::mem::size_of::<WeightPolynomial>()),
             };
             if len==0||actual!=len{return None;}
-            level.push(self.intern(&mut stage,key,len,||SegmentKind::Leaf(segment.piece.clone()),work)?);
+            level.push(self.intern(&mut stage,&mut stage_bytes,key,len,leaf_bytes,||SegmentKind::Leaf(segment.piece.clone()),work)?);
             previous=segment.end;
         }
         if previous!=source.len{return None;}
@@ -1397,7 +1403,7 @@ impl SegmentDagPool{
                 let (a,b)=(&pair[0],&pair[1]);
                 let key=SegmentNodeKey::Pair(std::sync::Arc::as_ptr(a) as usize,std::sync::Arc::as_ptr(b) as usize);
                 let len=a.len.checked_add(b.len)?;
-                next.push(self.intern(&mut stage,key,len,||SegmentKind::Pair(a.clone(),b.clone()),work)?);
+                next.push(self.intern(&mut stage,&mut stage_bytes,key,len,0,||SegmentKind::Pair(a.clone(),b.clone()),work)?);
             }
             level=next;
         }
@@ -1409,7 +1415,7 @@ impl SegmentDagPool{
             .saturating_add(std::mem::size_of::<PiecewiseWeights>());
         let added=stage.len().saturating_mul(Self::node_bytes()).saturating_add(std::mem::size_of::<SegmentRef>());
         if added.saturating_mul(4)>flat.saturating_mul(3){return None;}
-        self.nodes.append(&mut stage);Some(root)
+        self.bytes+=stage_bytes;self.nodes.append(&mut stage);Some(root)
     }
 }
 const MAX_SHARED_SEGMENTS:usize=4096;
@@ -3592,9 +3598,14 @@ mod hierarchical_segment_dag_tests{
         let mut p=PiecewiseWeights{segments:Vec::new(),len:0};
         for i in 0..128{p.push_poly(WeightPolynomial::new(64,false,i,1,0).unwrap());}
         let mut dag=SegmentDagPool::default();let mut work=MAX_GRAPH_WORK;
-        assert!(dag.build(&p,&mut work).is_none());assert!(dag.nodes.is_empty());
+        assert!(dag.build(&p,&mut work).is_none());assert!(dag.nodes.is_empty());assert_eq!(dag.bytes,0);
         let mut work=1;
-        assert!(dag.build(&p,&mut work).is_none());assert!(dag.nodes.is_empty());
+        assert!(dag.build(&p,&mut work).is_none());assert!(dag.nodes.is_empty());assert_eq!(dag.bytes,0);
+        let a=repeated(128);
+        let WeightLanes::Piecewise(v)=&a.0.as_ref().unwrap().lanes else{panic!()};
+        dag.bytes=MAX_DAG_BYTES;
+        let mut work=MAX_GRAPH_WORK;
+        assert!(dag.build(v,&mut work).is_none());assert!(dag.nodes.is_empty());assert_eq!(dag.bytes,MAX_DAG_BYTES);
     }
     #[test]
     fn odd_leaf_count_and_cross_factor_root_reuse(){
