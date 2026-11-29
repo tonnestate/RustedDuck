@@ -83,6 +83,7 @@ enum Kind{
     SequenceConstruct(Vec<Bound>),
     SequenceOrder(Box<Bound>,bool,bool,bool),
     SequenceCount(Box<Bound>,bool),
+    SequenceStatistic(crate::list::Function,Box<Bound>),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
     BooleanNot(Box<Bound>),
@@ -145,9 +146,19 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let op=match name.to_ascii_lowercase().as_str(){
                     "count"=>Function::Count,"sum"=>Function::Sum,"avg"|"mean"=>Function::Avg,
                     "min"=>Function::Min,"max"=>Function::Max,
+                    "product"=>Function::Product,"median"=>Function::Median,
+                    "var_pop"=>Function::VarPop,"var_samp"|"variance"=>Function::VarSamp,
+                    "stddev_pop"=>Function::StddevPop,"stddev_samp"|"stddev"=>Function::StddevSamp,
                     _=>return Err(error("LIST_AGGREGATE function not yet supported")),
                 };
                 return bind(&Scalar::ListCall(op,vec![input.clone()]),types,resolve);
+            }
+            if f.is_statistic(){
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                let ty=crate::list::statistic_type(*f,input.ty).ok_or_else(||error("LIST statistic requires supported numeric input"))?;
+                return Ok(Bound{ty,kind:Kind::SequenceStatistic(*f,Box::new(input))});
             }
             if matches!(f,Function::Count|Function::Unique){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
@@ -1559,6 +1570,30 @@ impl Bound{
                     _=>None,
                 }).collect();
                 vec![crate::representation::choose(v)]
+            }
+            Kind::SequenceStatistic(f,input)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let v=if let Some(v)=cache.get(&id){v.clone()}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                        charge(work,bytes.len(),if *f==crate::list::Function::Median{4}else{1})?;
+                        let v=match crate::list::sequence_statistic(*f,input.ty,bytes).map_err(|_|QueryError::InvalidBindings)?{
+                            crate::list::Output::Scalar(v)=>vec![v],
+                            crate::list::Output::Wide(v)=>{
+                                if width==1{vec![v.map(i64::try_from).transpose().map_err(|_|QueryError::Overflow)?]}
+                                else{wide::encode_value(LogicalType::HugeInt,v.map(wide::Integer::Signed)).ok_or(QueryError::Overflow)?}
+                            }
+                            _=>return Err(QueryError::InvalidBindings),
+                        };
+                        if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(id,v.clone());v
+                    };
+                    for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::SequenceCount(input,unique)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
@@ -3132,5 +3167,26 @@ mod stride_aggregate_sql_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::UBigInt,LogicalType::BigInt][..]));
         assert!(db.execute("SELECT list_slice(l,1,2,0) FROM t").is_err());
         assert!(db.execute("SELECT list_aggregate(l,'unsupported') FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sequence_statistics_sql_tests{
+    use super::*;
+    #[test]
+    fn numeric_statistics_and_result_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],f FLOAT[],d DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,2,NULL,3,4],[1.25,2.25],[1.01,2.03]),(2,[],[],[]),(3,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_product(l),list_median(l),list_var_pop(l),list_stddev_pop(l),list_aggregate(l,'variance'),list_median(f),list_median(d) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let d=DecimalType::new(38,2).unwrap();
+        assert_eq!(&rows[0][..3],&[Value::float(24.0),Value::float(2.5),Value::float(1.25)]);
+        assert!((rows[0][3].as_float().unwrap()-1.25f64.sqrt()).abs()<1e-12);
+        assert!((rows[0][4].as_float().unwrap()-5.0/3.0).abs()<1e-12);
+        assert_eq!(rows[0][5],Value::float(1.75));
+        assert_eq!(rows[0][6],Value::Decimal(Decimal::from_scaled(d,152).unwrap()));
+        assert_eq!(rows[1],vec![Value::Null;7]);assert_eq!(rows[2],vec![Value::Null;7]);
+        db.execute("CREATE TABLE out AS SELECT list_median(f) AS f,list_median(d) AS d,list_var_samp(l) AS v FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Float,LogicalType::Decimal(d),LogicalType::Double][..]));
     }
 }

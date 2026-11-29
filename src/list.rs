@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -103,6 +103,9 @@ impl Function{
         "list_sort"|"array_sort"=>Self::Sort,
         "list_reverse_sort"|"array_reverse_sort"=>Self::ReverseSort,
         "list_unique"|"array_unique"=>Self::Unique,
+        "list_product"=>Self::Product,"list_median"=>Self::Median,
+        "list_var_pop"=>Self::VarPop,"list_var_samp"|"list_variance"=>Self::VarSamp,
+        "list_stddev_pop"=>Self::StddevPop,"list_stddev_samp"|"list_stddev"=>Self::StddevSamp,
         "list_count"=>Self::Count,
         "list_aggregate"|"list_aggr"|"aggregate"|"array_aggregate"|"array_aggr"=>Self::Aggregate,
         "list_grade_up"|"array_grade_up"=>Self::GradeUp,"list_distinct"|"array_distinct"=>Self::Distinct,
@@ -122,10 +125,13 @@ impl Function{
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
+        Self::Product=>"list_product",Self::Median=>"list_median",
+        Self::VarPop=>"list_var_pop",Self::VarSamp=>"list_var_samp",
+        Self::StddevPop=>"list_stddev_pop",Self::StddevSamp=>"list_stddev_samp",
         Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1795,6 +1801,137 @@ mod sequence_stride_count_tests{
             assert!(sequence_slice_step(t,Some(&b),Some(1),Some(5),Some(0)).is_err());
             assert_eq!(sequence_count(t,&b,true),Ok(2));
             assert_eq!(sequence_count(t,&b,false),Ok(4));
+        }
+    }
+}
+
+
+impl Function{
+    pub(crate) fn is_statistic(self)->bool{
+        matches!(self,Self::Product|Self::Median|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp)
+    }
+}
+// Exact signed midpoint, including coefficients whose sum would overflow.
+fn decimal_midpoint(a:i128,b:i128)->i128{
+    match a.checked_add(b){
+        Some(sum)=>sum/2,
+        None=>a/2+b/2+(a%2+b%2)/2,
+    }
+}
+pub(crate) fn statistic_type(f:Function,t:LogicalType)->Option<LogicalType>{
+    if !vector_numeric(t){return None;}
+    if f==Function::Median{
+        if let Some(d)=t.decimal_element(){return Some(LogicalType::Decimal(d));}
+        if t.float_element()==Some(LogicalType::Float){return Some(LogicalType::Float);}
+    }
+    Some(LogicalType::Double)
+}
+pub(crate) fn sequence_statistic(f:Function,t:LogicalType,bytes:&[u8])->Result<Output,String>{
+    let result=statistic_type(f,t).ok_or("statistic requires a numeric sequence")?;
+    let n=vector_len(t,bytes)?;
+    let stride=fixed_stride(t).ok_or("invalid statistic input")?;
+    if f==Function::Median{
+        let mut keys=sequence_keys(t,bytes)?.into_iter().flatten().collect::<Vec<_>>();
+        let count=keys.len();
+        if count==0{return Ok(if result.is_decimal(){Output::Wide(None)}else{Output::Scalar(None)});}
+        // Selection needs only the middle order statistic, not a full sort.
+        let (left,mid,_)=keys.select_nth_unstable(count/2);
+        let hi=*mid;
+        let lo=if count%2==0{*left.iter().max().ok_or("missing median predecessor")?}else{hi};
+        if let Some(d)=t.decimal_element(){
+            let coeff=|p:&[u8]|->Result<i128,String>{
+                Ok(decimal_decode_element(d,p).flatten().ok_or("invalid DECIMAL median")?.coefficient())
+            };
+            return Ok(Output::Wide(Some(decimal_midpoint(coeff(lo)?,coeff(hi)?))));
+        }
+        let value=if t.is_bigint_sequence(){
+            let int=|p:&[u8]|->Result<i128,String>{
+                let raw=u64::from_be_bytes(p[1..].try_into().map_err(|_|"invalid BIGINT median")?);
+                Ok(i128::from((raw^(1u64<<63))as i64))
+            };
+            crate::numeric::scaled_mean(int(lo)?+int(hi)?,2,0).ok_or("invalid integer median")?
+        }else{
+            let a=vector_value(t,lo)?;let b=vector_value(t,hi)?;
+            if lo==hi{a}else if a.is_finite()&&b.is_finite(){
+                // Avoid overflow in a+b or b-a.
+                if (a+b).is_finite(){(a+b)*0.5}else{a*0.5+b*0.5}
+            }else{(a+b)*0.5}
+        };
+        return Ok(Output::Scalar(Some(if result==LogicalType::Float{
+            crate::numeric::float_key(value as f32)
+        }else{crate::numeric::double_key(value)})));
+    }
+    // Same DOUBLE input contract as DuckDB product and variance. Welford
+    // updates the central moment in a single pass with constant state.
+    let mut count=0usize;
+    let mut product=1.0f64;
+    let mut mean=0.0f64;
+    let mut m2=0.0f64;
+    for p in bytes.chunks_exact(stride).take(n){
+        if p[0]==1{
+            if p[1..].iter().any(|&v|v!=0){return Err("invalid NULL cell".into());}
+            continue;
+        }
+        let x=vector_value(t,p)?;
+        count+=1;
+        if f==Function::Product{product*=x;}
+        else{
+            let delta=x-mean;
+            mean+=delta/count as f64;
+            m2+=delta*(x-mean);
+        }
+    }
+    if count==0{return Ok(Output::Scalar(None));}
+    let sample=matches!(f,Function::VarSamp|Function::StddevSamp);
+    if sample&&count<2{return Ok(Output::Scalar(None));}
+    let value=match f{
+        Function::Product=>product,
+        Function::VarPop|Function::VarSamp|Function::StddevPop|Function::StddevSamp=>{
+            let variance=if count==1{0.0}else{m2/(count-usize::from(sample))as f64};
+            if matches!(f,Function::StddevPop|Function::StddevSamp){variance.sqrt()}else{variance}
+        }
+        _=>return Err("invalid statistic".into()),
+    };
+    Ok(Output::Scalar(Some(crate::numeric::double_key(value))))
+}
+#[cfg(test)]
+mod sequence_statistic_tests{
+    use super::*;
+    #[test]
+    fn exact_median_and_streamed_statistics(){
+        let t=LogicalType::BigIntList;
+        let b=encode(&[Some(4),None,Some(1),Some(3),Some(2)]);
+        let run=|f,b:&[u8]|match sequence_statistic(f,t,b).unwrap(){
+            Output::Scalar(v)=>v.map(crate::numeric::double_from_key),_=>panic!("scalar result"),
+        };
+        assert_eq!(run(Function::Product,&b),Some(24.0));
+        assert_eq!(run(Function::Median,&b),Some(2.5));
+        assert_eq!(run(Function::VarPop,&b),Some(1.25));
+        assert!((run(Function::VarSamp,&b).unwrap()-5.0/3.0).abs()<1e-14);
+        assert!((run(Function::StddevPop,&b).unwrap()-1.25f64.sqrt()).abs()<1e-14);
+        assert_eq!(run(Function::VarSamp,&encode(&[Some(1),None])),None);
+        assert_eq!(run(Function::VarPop,&encode(&[Some(1),None])),Some(0.0));
+        assert_eq!(run(Function::Product,&[]),None);
+        assert_eq!(run(Function::Median,&encode(&[Some(i64::MAX),Some(i64::MIN)])),Some(-0.5));
+        let d=DecimalType::new(38,2).unwrap();
+        let t=LogicalType::DecimalList(d);
+        let max=10i128.pow(38)-1;
+        for (a,b,expected) in [(max,max-2,max-1),(-max,-max+2,-max+1),(-2,1,0),(1,2,1)]{
+            let bytes=decimal_encode(d,&[Some(Decimal::from_scaled(d,a).unwrap()),Some(Decimal::from_scaled(d,b).unwrap())]);
+            assert!(matches!(sequence_statistic(Function::Median,t,&bytes),Ok(Output::Wide(Some(v))) if v==expected));
+        }
+    }
+    #[test]
+    fn variance_and_median_reference_small_vectors(){
+        for n in 2..=12{
+            let values=(0..n).map(|i|Some((i*7%11)as i64-5)).collect::<Vec<_>>();
+            let bytes=encode(&values);
+            let mut sorted=values.iter().flatten().copied().collect::<Vec<_>>();sorted.sort();
+            let mean=sorted.iter().sum::<i64>()as f64/n as f64;
+            let var=sorted.iter().map(|&x|(x as f64-mean).powi(2)).sum::<f64>()/n as f64;
+            let med=(sorted[(n-1)/2]+sorted[n/2])as f64/2.0;
+            assert!(matches!(sequence_statistic(Function::Median,LogicalType::BigIntList,&bytes),Ok(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k)==med));
+            assert!(matches!(sequence_statistic(Function::VarPop,LogicalType::BigIntList,&bytes),Ok(Output::Scalar(Some(k))) if (crate::numeric::double_from_key(k)-var).abs()<1e-12));
         }
     }
 }
