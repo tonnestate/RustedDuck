@@ -47,12 +47,15 @@ struct Operation{kind:Agg,column:Option<usize>}
 fn initial(op:Operation)->Value{if op.kind==Agg::Count{Value::Count(0)}else{Value::Null}}
 fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,row:usize)->Result<(),QueryError>{
     let value=op.column.map_or(Value::Integer(1),|c|read_value(block,types,dictionary,c,row));
+    accumulate_value(dst,op.kind,value)
+}
+pub(super) fn accumulate_value(dst:&mut Value,kind:Agg,value:Value)->Result<(),QueryError>{
     if value==Value::Null{return Ok(());}
-    if op.kind==Agg::Count{
+    if kind==Agg::Count{
         let Value::Count(n)=dst else{return Err(QueryError::InvalidBindings);};
         *n=n.checked_add(1).ok_or(QueryError::Overflow)?;return Ok(());
     }
-    if op.kind==Agg::Sum{
+    if kind==Agg::Sum{
         if let Value::Decimal(v)=&value{
             let target=crate::numeric::DecimalType::new(38,v.ty().scale()).expect("valid scale");
             let prior=match dst{
@@ -72,7 +75,7 @@ fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalT
         let prior=match dst{Value::Null=>0,Value::Integer(v)=>*v,_=>return Err(QueryError::InvalidBindings)};
         *dst=Value::Integer(prior.checked_add(v).ok_or(QueryError::Overflow)?);return Ok(());
     }
-    if *dst==Value::Null || compare_values(&value,dst,op.kind==Agg::Max,false)==Ordering::Less{*dst=value;}
+    if *dst==Value::Null || compare_values(&value,dst,kind==Agg::Max,false)==Ordering::Less{*dst=value;}
     Ok(())
 }
 impl Database{
