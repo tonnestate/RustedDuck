@@ -1,5 +1,9 @@
 # RustedDuck
 
+> “If it looks like a duck, waddles like a duck, and quacks like a duck, then it probably is a duck.”
+>
+> — The Duck Test
+
 **From P vs NP research to a new database engine.**
 
 RustedDuck is a research-driven database engine written in Rust, born out of PNP-001 — our investigation into one of the deepest open problems in theoretical computer science.
