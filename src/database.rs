@@ -657,9 +657,9 @@ impl Database{
                 Item::Aggregate(Agg::Avg,None)=>return Err(error("AVG requires an argument")),
                 Item::AggregateExpression(Agg::Avg,e) if entries.len()==1=>
                     typed_arithmetic::aggregate_expression_type(Agg::Avg,e,&entries[0].types,&bind)?,
-                // The two-input executor validates expression types
+                // The factorized executor validates expression types
                 // and range certificates before producing CTAS rows.
-                Item::AggregateExpression(Agg::Avg,_) if entries.len()==2=>LogicalType::Double,
+                Item::AggregateExpression(Agg::Avg,_) if (2..=8).contains(&entries.len())=>LogicalType::Double,
                 Item::Aggregate(Agg::Count,_)|Item::AggregateExpression(Agg::Count,_)=>LogicalType::BigInt,
                 Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_float()=>LogicalType::Double,
                 Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_decimal()=>{
@@ -1128,8 +1128,8 @@ impl Database{
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
         let avg=s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_)));
-        if avg&&(s.relations.len()>2||s.distinct_args.iter().any(|&v|v)){
-            return Err(error("AVG with multiway joins or DISTINCT aggregates not yet supported"));
+        if avg&&s.distinct_args.iter().any(|&v|v){
+            return Err(error("AVG with DISTINCT aggregates not yet supported"));
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
         if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
