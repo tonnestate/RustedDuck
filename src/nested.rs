@@ -1316,3 +1316,94 @@ mod recursive_set_tests{
         assert!(recursive_set_op(&list,&a,&other,&[1,0],F::Intersect).is_err());
     }
 }
+
+
+/// Selection arguments carry logical positions, not dictionary coordinates.
+pub(crate) enum RecursiveSelection<'a>{
+    Slice(Option<i64>,Option<i64>,Option<i64>),
+    Select(&'a [Option<i64>]),
+    Where(&'a [Option<bool>]),
+    Resize(Option<i64>,&'a [u8]),
+}
+
+/// Gather validated canonical spans without materializing the full sequence.
+/// Revalidate the output because repeating a valid child can exceed the
+/// cumulative nested value-node limit even when each child is individually valid.
+pub(crate) fn recursive_selection(
+    schema:&NestedType,bytes:&[u8],op:RecursiveSelection<'_>,
+)->Result<Option<Vec<u8>>,NestedError>{
+    let child=sequence_child(schema).ok_or(NestedError::TypeMismatch)?;
+    let Some(cells)=recursive_cells(schema,bytes)? else{return Ok(None);};
+    let null=&[2u8][..];
+    let out=match op{
+        RecursiveSelection::Slice(begin,end,step)=>{
+            let (Some(begin),Some(end),Some(step))=(begin,end,step)else{return Ok(None);};
+            if step==0{return Err(NestedError::TypeMismatch);}
+            let bounds=if step<0{crate::list::slice_bounds(cells.len(),end,begin)}
+                else{crate::list::slice_bounds(cells.len(),begin,end)};
+            let stride=i128::from(step).abs();
+            let count=if bounds.is_empty(){0}else{(bounds.len() as i128-1)/stride+1};
+            let first=if step<0{bounds.end as i128-1}else{bounds.start as i128};
+            recursive_gather((0..count).map(|i|cells[(first+i*i128::from(step)) as usize]))?
+        }
+        RecursiveSelection::Select(indices)=>{
+            if indices.len()>MAX_ELEMENTS{return Err(NestedError::Limit);}
+            if indices.iter().any(Option::is_none){return Err(NestedError::TypeMismatch);}
+            recursive_gather(indices.iter().map(|idx|idx.and_then(|i|i.checked_sub(1))
+                .and_then(|i|usize::try_from(i).ok()).and_then(|i|cells.get(i).copied()).unwrap_or(null)))?
+        }
+        RecursiveSelection::Where(mask)=>{
+            if mask.len()>MAX_ELEMENTS{return Err(NestedError::Limit);}
+            if mask.iter().any(Option::is_none){return Err(NestedError::TypeMismatch);}
+            recursive_gather(mask.iter().enumerate().filter_map(|(i,m)|
+                if *m==Some(true){Some(cells.get(i).copied().unwrap_or(null))}else{None}))?
+        }
+        RecursiveSelection::Resize(size,fill)=>{
+            let size=usize::try_from(size.unwrap_or(0)).map_err(|_|NestedError::TypeMismatch)?;
+            if size>MAX_ELEMENTS{return Err(NestedError::Limit);}
+            child.decode_value(fill)?;
+            let keep=size.min(cells.len());
+            recursive_gather(cells[..keep].iter().copied().chain(std::iter::repeat(fill).take(size-keep)))?
+        }
+    };
+    let output=NestedType::List(Box::new(child.clone()));
+    recursive_cells(&output,&out)?;
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod recursive_selection_tests{
+    use super::*;
+    use NestedValue as V;
+    use RecursiveSelection as S;
+    #[test]
+    fn exact_recursive_selection_and_array_conversion(){
+        let child=NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)));
+        let input=NestedType::Array(Box::new(child.clone()),4);
+        let output=NestedType::List(Box::new(child.clone()));
+        let a=V::Sequence(vec![V::Integer(1)]);
+        let b=V::Sequence(vec![V::Integer(2),V::Null]);
+        let c=V::Sequence(vec![]);
+        let bytes=input.encode_value(&V::Sequence(vec![a.clone(),V::Null,b.clone(),c.clone()])).unwrap();
+        let run=|op|output.decode_value(&recursive_selection(&input,&bytes,op).unwrap().unwrap()).unwrap();
+        assert_eq!(run(S::Slice(Some(-1),Some(1),Some(-2))),V::Sequence(vec![c.clone(),V::Null]));
+        assert_eq!(run(S::Slice(Some(1),Some(4),Some(2))),V::Sequence(vec![a.clone(),b.clone()]));
+        assert_eq!(run(S::Slice(Some(4),Some(1),Some(i64::MIN))),V::Sequence(vec![c.clone()]));
+        assert_eq!(run(S::Select(&[Some(3),Some(1),Some(3),Some(0),Some(-1),Some(i64::MIN)])),
+            V::Sequence(vec![b.clone(),a.clone(),b.clone(),V::Null,V::Null,V::Null]));
+        assert_eq!(run(S::Where(&[Some(true),Some(false),Some(true),Some(false),Some(true)])),
+            V::Sequence(vec![a.clone(),b.clone(),V::Null]));
+        let fill=child.encode_value(&a).unwrap();
+        assert_eq!(run(S::Resize(Some(5),&fill)),V::Sequence(vec![a.clone(),V::Null,b,c,a]));
+        assert_eq!(run(S::Resize(None,&[2])),V::Sequence(vec![]));
+        assert_eq!(recursive_selection(&input,&bytes,S::Slice(None,Some(1),Some(1))),Ok(None));
+        assert_eq!(recursive_selection(&input,&[2],S::Select(&[Some(1)])),Ok(None));
+        assert!(recursive_selection(&input,&bytes,S::Slice(Some(1),Some(4),Some(0))).is_err());
+        assert!(recursive_selection(&input,&bytes,S::Select(&[None])).is_err());
+        assert!(recursive_selection(&input,&bytes,S::Where(&[None])).is_err());
+        assert!(recursive_selection(&input,&bytes,S::Resize(Some(-1),&[2])).is_err());
+        assert!(recursive_selection(&input,&bytes,S::Resize(Some(MAX_ELEMENTS as i64+1),&[2])).is_err());
+        assert!(recursive_selection(&input,&bytes,S::Resize(Some(5),&[1])).is_err());
+        for i in 0..bytes.len(){assert!(recursive_selection(&input,&bytes[..i],S::Select(&[])).is_err());}
+    }
+}

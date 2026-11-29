@@ -91,6 +91,7 @@ enum Kind{
     RecursiveSequence(crate::list::Function,Vec<Bound>),
     RecursiveKeyOp(Box<Bound>,crate::list::Function,bool,bool),
     RecursiveSetOp(crate::list::Function,Box<Bound>,Box<Bound>),
+    RecursiveSelection(crate::list::Function,Vec<Bound>),
     RecursiveArrayCast(Box<Bound>,bool),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
@@ -727,7 +728,15 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             }
             if matches!(f,Function::Resize|Function::Select|Function::Where){
                 let list=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
-                let ty=list.as_ref().map(|b|list_domain(b.ty).ok_or_else(||error("LIST operation requires sequence input"))).transpose()?.unwrap_or(LogicalType::BigIntList);
+                let recursive=list.as_ref().map(|b|b.ty.is_nested()).unwrap_or(false);
+                let child=if recursive{
+                    let schema=crate::nested::catalog_schema(list.as_ref().expect("checked input").ty).map_err(|_|error("invalid recursive schema"))?;
+                    Some(crate::nested::sequence_child(&schema).ok_or_else(||error("LIST operation requires sequence input"))?.clone())
+                }else{None};
+                let ty=if let Some(c)=&child{
+                    crate::nested::catalog_type(&crate::nested::NestedType::List(Box::new(c.clone()))).map_err(|_|error("recursive LIST result type"))?
+                }else{list.as_ref().map(|b|list_domain(b.ty).ok_or_else(||error("LIST operation requires sequence input"))).transpose()?.unwrap_or(LogicalType::BigIntList)};
+
                 let list=list.unwrap_or(Bound{ty,kind:Kind::Constant(vec![None])});
                 if matches!(f,Function::Select|Function::Where){
                     let mask=*f==Function::Where;
@@ -741,9 +750,22 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     }else{bind(&args[1],types,resolve)?};
                     if mask&&!indices.ty.is_bool_sequence(){return Err(error("LIST_WHERE requires BOOLEAN mask"));}
                     if !mask&&!indices.ty.is_bigint_sequence(){return Err(error("LIST_SELECT requires BIGINT indices"));}
+                    if recursive{return Ok(Bound{ty,kind:Kind::RecursiveSelection(*f,vec![list,indices])});}
                     return Ok(Bound{ty,kind:Kind::SequenceSelect(Box::new(list),Box::new(indices),mask)});
                 }
                 let size=bind(&Scalar::Cast(Box::new(args[1].clone()),LogicalType::BigInt,false),types,resolve)?;
+                if let Some(child)=child{
+                    use crate::nested as ns;
+                    let element=ns::catalog_type(&child).map_err(|_|error("unsupported recursive child"))?;
+                    let fill=if args.len()==2||matches!(&args[2],Scalar::Literal(None)){
+                        Bound{ty:element,kind:Kind::Constant(vec![None;wide::width(&[element])])}
+                    }else{
+                        let b=bind(&args[2],types,resolve)?;
+                        if ns::catalog_schema(b.ty).ok().as_ref()!=Some(&child){return Err(error("recursive LIST_RESIZE fill schema mismatch; use explicit CAST"));}
+                        b
+                    };
+                    return Ok(Bound{ty,kind:Kind::RecursiveSelection(*f,vec![list,size,fill])});
+                }
                 let element=crate::list::sequence_element(ty).ok_or_else(||error("invalid LIST element type"))?;
                 let fill=if args.len()==2||matches!(&args[2],Scalar::Literal(None)){
                     Bound{ty:element,kind:Kind::Constant(vec![None;wide::width(&[element])])}
@@ -885,6 +907,18 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     }else{return Err(error("LIST element type mismatch; use explicit CAST"));}
                 };
                 return Ok(Bound{ty,kind:Kind::SequencePush(Box::new(list),Box::new(value),prepend)});
+            }
+            if *f==Function::Slice&&!matches!(&args[0],Scalar::Literal(None)){
+                let base=bind(&args[0],types,resolve)?;
+                if base.ty.is_nested(){
+                    use crate::nested as ns;
+                    let schema=ns::catalog_schema(base.ty).map_err(|_|error("invalid recursive schema"))?;
+                    let child=ns::sequence_child(&schema).ok_or_else(||error("LIST_SLICE requires a sequence"))?;
+                    let ty=ns::catalog_type(&ns::NestedType::List(Box::new(child.clone()))).map_err(|_|error("recursive LIST result type"))?;
+                    let mut inputs=vec![base];
+                    for e in &args[1..]{inputs.push(bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::BigInt,false),types,resolve)?);}
+                    return Ok(Bound{ty,kind:Kind::RecursiveSelection(*f,inputs)});
+                }
             }
             if matches!(f,Function::Concat|Function::StrictConcat|Function::Slice){
                 let count=if *f==Function::Slice{1}else{args.len()};
@@ -2337,6 +2371,61 @@ impl Bound{
                         O::Grade(_)=>return Err(QueryError::InvalidBindings),
                     };
                     cache.insert((l,r),v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::RecursiveSelection(f,args)=>{
+                use crate::nested::{self as ns,RecursiveSelection as S};
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let schema=ns::catalog_schema(args[0].ty).map_err(|_|QueryError::InvalidBindings)?;
+                let child=ns::sequence_child(&schema).ok_or(QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=inputs[0][0].get(i)else{out.push(None);continue;};
+                    let key=inputs.iter().flat_map(|lanes|lanes.iter().map(|c|c.get(i))).collect::<Vec<_>>();
+                    if let Some(v)=cache.get(&key){out.push(*v);continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,bytes.len(),4)?;
+                    let result=match f{
+                        Function::Slice=>{
+                            let step=if args.len()==4{inputs[3][0].get(i)}else{Some(1)};
+                            ns::recursive_selection(&schema,bytes,S::Slice(inputs[1][0].get(i),inputs[2][0].get(i),step))
+                        }
+                        Function::Select|Function::Where=>{
+                            let Some(idx)=inputs[1][0].get(i)else{out.push(None);continue;};
+                            let indices=dictionary.get_blob(idx).ok_or(QueryError::InvalidBindings)?;
+                            charge(work,indices.len(),1)?;
+                            if *f==Function::Select{
+                                let v=crate::list::decode(indices).ok_or(QueryError::InvalidBindings)?;
+                                charge(work,v.len(),1)?;
+                                ns::recursive_selection(&schema,bytes,S::Select(&v))
+                            }else{
+                                let v=crate::list::bool_decode(indices).ok_or(QueryError::InvalidBindings)?;
+                                charge(work,v.len(),1)?;
+                                ns::recursive_selection(&schema,bytes,S::Where(&v))
+                            }
+                        }
+                        Function::Resize=>{
+                            let size=inputs[1][0].get(i);
+                            let count=usize::try_from(size.unwrap_or(0)).map_err(|_|QueryError::InvalidBindings)?;
+                            if count>ns::MAX_ELEMENTS{return Err(QueryError::JoinOutputLimit);}
+                            charge(work,count,1)?;
+                            let v=nested_from_coordinates(args[2].ty,&inputs[2],i,dictionary,work)?;
+                            let fill=child.encode_value(&v).map_err(|_|QueryError::InvalidBindings)?;
+                            ns::recursive_selection(&schema,bytes,S::Resize(size,&fill))
+                        }
+                        _=>return Err(QueryError::InvalidBindings),
+                    }.map_err(|_|QueryError::InvalidBindings)?;
+                    let v=match result{
+                        None=>None,
+                        Some(bytes) if self.ty.is_nested()=>intern_map_result(Some(bytes),work,dictionary)?,
+                        Some(bytes)=>{
+                            let v=ns::NestedType::List(Box::new(child.clone())).decode_value(&bytes).map_err(|_|QueryError::InvalidBindings)?;
+                            nested_to_coordinates(self.ty,v,dictionary,work)?[0]
+                        }
+                    };
+                    cache.insert(key,v);out.push(v);
                 }
                 vec![crate::representation::choose(out)]
             }
@@ -4741,5 +4830,27 @@ mod recursive_set_sql_tests{
         db.execute("CREATE TABLE out AS SELECT list_intersect([row(id),row(id),NULL],[row(id)]) AS r FROM t").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT length(r),r[1][1] FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(1),Value::Integer(8)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_selection_sql_tests{
+    use super::*;
+    #[test]
+    fn nested_selection_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7),(8)").unwrap();
+        let sql="SELECT list_slice([[1],[2],[3]],3,1,-2)[1][1],list_select([[1],[2]],[2,1,0,-1])[1][1],list_select([[1],[2]],[0])[1],list_where([[1],[2]],[false,true,true])[1][1],list_resize([[1]],3,[9])[3][1],length(list_resize([[1]],NULL)),list_slice([[1]],NULL,1) FROM t";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        let expected=vec![Value::Integer(3),Value::Integer(2),Value::Null,Value::Integer(2),Value::Integer(9),Value::Integer(0),Value::Null];
+        assert_eq!(rows,vec![expected.clone(),expected]);
+        assert!(db.execute("SELECT list_select([[1]],[NULL]) FROM t").is_err());
+        assert!(db.execute("SELECT list_where([[1]],[NULL]) FROM t").is_err());
+        assert!(db.execute("SELECT list_slice([[1]],1,1,0) FROM t").is_err());
+        db.execute("CREATE TABLE out AS SELECT list_resize([row(id)],2,row(id)) AS r FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT r[2][1],length(r) FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(2)],vec![Value::Integer(8),Value::Integer(2)]]);
     }
 }

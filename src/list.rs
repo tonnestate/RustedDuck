@@ -937,7 +937,7 @@ fn fixed_stride(t:LogicalType)->Option<usize>{
     else if let Some(e)=t.float_element(){Some(float_stride(e))}
     else{t.decimal_element().map(decimal_stride)}
 }
-fn slice_bounds(n:usize,begin:i64,end:i64)->std::ops::Range<usize>{
+pub(crate) fn slice_bounds(n:usize,begin:i64,end:i64)->std::ops::Range<usize>{
     let n=n as i128;
     let norm=|i:i64|if i<0{n+i128::from(i)+1}else{i128::from(i)};
     let start=(norm(begin)-1).clamp(0,n) as usize;
