@@ -2816,3 +2816,13 @@ mod conditional_ddl_tests{
         db.execute("DROP TABLE IF EXISTS p").unwrap();
     }
 }
+
+
+/// Parse one built-in logical type without admitting statement syntax.
+pub(crate) fn parse_type_expression(text:&str)->Result<LogicalType,String>{
+    let aliases=std::collections::BTreeMap::new();
+    let mut p=Parser{tokens:lex(text)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases:&aliases};
+    let ty=p.logical_type()?;
+    if p.peek().is_some(){return Err("unexpected type expression token".into());}
+    Ok(ty)
+}

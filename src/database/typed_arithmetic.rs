@@ -101,6 +101,7 @@ enum Kind{
     JsonCast(Box<Bound>,bool),
     JsonQuery(crate::list::Function,Vec<Bound>),
     JsonStructural(crate::list::Function,Vec<Bound>),
+    JsonTransform(Box<Bound>,crate::nested::NestedType,bool),
     EnumQuery(crate::list::Function,Vec<Bound>,crate::nested::NestedType),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
@@ -393,6 +394,18 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Some((lo,hi))
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
+            }
+            if matches!(f,Function::JsonTransform|Function::JsonTransformStrict){
+                let spec=match &args[1]{
+                    Scalar::TextLiteral(s)=>s.as_str(),
+                    Scalar::Cast(inner,t,false) if is_json_type(*t)=>match inner.as_ref(){Scalar::TextLiteral(s)=>s.as_str(),_=>return Err(error("JSON transform requires constant structure"))},
+                    _=>return Err(error("JSON transform requires constant structure")),
+                };
+                let schema=crate::json::transform_schema(spec).map_err(|_|error("invalid or unsupported JSON transform structure"))?;
+                let ty=crate::nested::catalog_type(&schema).map_err(|_|error("JSON transform result schema limit"))?;
+                let input=if matches!(&args[0],Scalar::Literal(None)){Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(None)}}else{bind(&args[0],types,resolve)?};
+                if input.ty!=LogicalType::Varchar&&!is_json_type(input.ty){return Err(error("JSON transform requires JSON or VARCHAR"));}
+                return Ok(Bound{ty,kind:Kind::JsonTransform(Box::new(input),schema,*f==Function::JsonTransformStrict)});
             }
             if matches!(f,Function::JsonStructure|Function::JsonContains|Function::JsonMergePatch|Function::JsonObject|Function::JsonArray|Function::ToJson){
                 let mut inputs=Vec::new();
@@ -2670,6 +2683,28 @@ impl Bound{
                     cache.insert(id,v);out.push(v);
                 }
                 vec![crate::representation::choose(out)]
+            }
+            Kind::JsonTransform(input,schema,strict)=>{
+                use crate::nested::NestedValue as V;
+                let lanes=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=lanes[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let v=if let Some(v)=cache.get(&id){v.clone()}else{
+                        let text=match nested_from_coordinates(input.ty,&lanes,i,dictionary,work)?{
+                            V::Text(s)|V::Json(s)=>s,
+                            _=>return Err(QueryError::InvalidBindings),
+                        };
+                        charge(work,text.len(),4)?;
+                        let value=crate::json::transform(&text,schema,*strict).map_err(|e|if e==crate::json::Error::Limit{QueryError::JoinOutputLimit}else{QueryError::InvalidBindings})?;
+                        let v=nested_to_coordinates(self.ty,value,dictionary,work)?;
+                        if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(id,v.clone());v
+                    };
+                    for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::JsonStructural(f,args)=>{
                 use crate::list::Function as F;
@@ -5496,5 +5531,23 @@ mod json_structural_sql_tests{
         let sql=r#"SELECT CAST(to_json(struct_pack(id:=id,items:=[1,2])) AS VARCHAR),CAST(json_array(id,'x',NULL) AS VARCHAR),CAST(json_object('id',id,'null',NULL) AS VARCHAR),CAST(json_structure('[1,2]') AS VARCHAR),json_contains('[1,2,3]','2'),CAST(json_merge_patch('{"a":1,"b":2}','{"a":null,"c":3}') AS VARCHAR) FROM t"#;
         let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Text(r#"{"id":7,"items":[1,2]}"#.into()),Value::Text(r#"[7,"x",null]"#.into()),Value::Text(r#"{"id":7,"null":null}"#.into()),Value::Text(r#"["UBIGINT"]"#.into()),Value::Boolean(true),Value::Text(r#"{"b":2,"c":3}"#.into())]]);
+    }
+}
+
+
+#[cfg(test)]
+mod json_transform_sql_tests{
+    use super::*;
+    #[test]
+    fn transform_schema_binding_and_local_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,j JSON)").unwrap();
+        db.execute(r#"INSERT INTO t VALUES (1,'{"a":7,"b":[1,"bad",3],"p":1.005}'),(2,NULL)"#).unwrap();
+        db.execute(r#"CREATE TABLE out AS SELECT id,from_json(j,'{"a":"BIGINT","b":["BIGINT"],"p":"DECIMAL(18,2)"}') AS v FROM t"#).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(v,'a'),struct_extract(v,'b')[2],struct_extract(v,'b')[3],CAST(struct_extract(v,'p') AS VARCHAR) FROM out ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(7),Value::Null,Value::Integer(3),Value::Text("1.01".into())]);
+        assert_eq!(rows[1],vec![Value::Null;4]);
+        assert!(db.execute(r#"SELECT from_json_strict(j,'{"b":["BIGINT"]}') FROM t"#).is_err());
+        assert!(db.execute("SELECT json_transform(j,j) FROM t").is_err());
     }
 }

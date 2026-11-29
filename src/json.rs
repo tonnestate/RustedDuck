@@ -462,3 +462,180 @@ mod structure_tests{
         assert!(contains("-0.00","0").unwrap());
     }
 }
+
+
+/// Bind JSON structure notation into an exact native SQL type. JSON
+/// object order becomes STRUCT field order; array notation has one child.
+pub(crate) fn transform_schema(spec:&str)->Result<crate::nested::NestedType,Error>{
+    use crate::nested::{NestedType as T,Field};
+    fn bind(n:&Node,depth:usize,count:&mut usize)->Result<T,Error>{
+        if depth>crate::nested::MAX_DEPTH||*count>=crate::nested::MAX_SCHEMA_NODES{return Err(Error::Limit);}
+        *count+=1;
+        Ok(match &n.kind{
+            Kind::String(name)=>{
+                // JSON_STRUCTURE uses "NULL" when no non-null type was observed.
+                if name.eq_ignore_ascii_case("NULL"){T::Json}
+                else{
+                    let t=crate::sql::parse_type_expression(name).map_err(|_|Error::Syntax)?;
+                    let schema=crate::nested::catalog_schema(t).map_err(|_|Error::Syntax)?;
+                    if !transform_supported(&schema){return Err(Error::Syntax);}
+                    schema
+                }
+            }
+            Kind::Array(v) if v.len()==1=>T::List(Box::new(bind(&v[0],depth+1,count)?)),
+            Kind::Object(v)=>{
+                if v.is_empty()||v.len()>crate::nested::MAX_FIELDS{return Err(Error::Syntax);}
+                let mut fields=Vec::new();
+                for (name,node) in v{fields.push(Field{name:name.clone(),ty:bind(node,depth+1,count)?});}
+                T::Struct(fields)
+            }
+            _=>return Err(Error::Syntax),
+        })
+    }
+    let schema=bind(&parse(spec)?,1,&mut 0)?;
+    schema.validate().map_err(|_|Error::Syntax)?;
+    Ok(schema)
+}
+fn transform_supported(t:&crate::nested::NestedType)->bool{
+    use crate::nested::NestedType as T;
+    use crate::types::LogicalType as L;
+    match t{
+        T::Json|T::Enum(_)=>true,
+        T::Scalar(t)=>t.signed()||t.unsigned()||t.is_float()||t.is_decimal()||matches!(t,L::Varchar|L::Boolean),
+        T::List(c)|T::Array(c,_)=>transform_supported(c),
+        T::Struct(f)=>f.iter().all(|f|transform_supported(&f.ty)),
+        _=>false,
+    }
+}
+/// Round a base-10 JSON number at an explicit decimal scale without
+/// passing through a binary float. Ties are rounded away from zero.
+/// Bound digit accumulation before multiplying; do not expand exponents.
+fn scaled_number(s:&str,scale:u8)->Option<i128>{
+    let (neg,digits,exp)=number_key(s)?;
+    if digits=="0"{return Some(0);}
+    let shift=exp.checked_add(i64::from(scale))?;
+    let len=i64::try_from(digits.len()).ok()?;
+    let kept=len.checked_add(shift)?;
+    if kept<0{return Some(0);}
+    if kept>39{return None;}
+    let take=usize::try_from(kept.min(len)).ok()?;
+    let mut value=0u128;
+    for b in digits.bytes().take(take){value=value.checked_mul(10)?.checked_add(u128::from(b-b'0'))?;}
+    if shift>=0{
+        value=value.checked_mul(10u128.checked_pow(u32::try_from(shift).ok()?)?)?;
+    }else if digits.as_bytes().get(take).is_some_and(|b|*b>=b'5'){
+        value=value.checked_add(1)?;
+    }
+    if neg{
+        if value==(1u128<<127){Some(i128::MIN)}
+        else{i128::try_from(value).ok()?.checked_neg()}
+    }else{i128::try_from(value).ok()}
+}
+/// A conversion failure is local to its target node in permissive mode.
+/// Missing fields and JSON null are ordinary SQL NULL in both modes.
+fn convert_node(node:Option<&Node>,src:&str,t:&crate::nested::NestedType,strict:bool,work:&mut usize)->Result<crate::nested::NestedValue,Error>{
+    use crate::nested::{NestedType as T,NestedValue as V};
+    use crate::types::LogicalType as L;
+    spend(work)?;
+    let Some(node)=node else{return Ok(V::Null);};
+    if matches!(&node.kind,Kind::Null){return Ok(V::Null);}
+    let fail=||if strict{Err(Error::Syntax)}else{Ok(V::Null)};
+    let scalar_text=||match &node.kind{
+        Kind::String(s)=>Some(s.as_str()),
+        Kind::Number|Kind::Bool=>Some(node.raw(src)),
+        _=>None,
+    };
+    Ok(match t{
+        T::Json=>V::Json(node.compact(src)),
+        T::Enum(_)=>{
+            let Some(label)=scalar_text()else{return fail();};
+            match crate::nested::enum_index(t,label){Ok(i)=>V::Enum(i),Err(_)=>return fail()}
+        }
+        T::Scalar(L::Varchar)=>V::Text(node.string_value(src).ok_or(Error::Syntax)?),
+        T::Scalar(L::Boolean)=>{
+            let Some(s)=scalar_text()else{return fail();};
+            if s.eq_ignore_ascii_case("true")||s=="1"{V::Boolean(true)}
+            else if s.eq_ignore_ascii_case("false")||s=="0"{V::Boolean(false)}
+            else{return fail();}
+        }
+        T::Scalar(ty) if ty.signed()||ty.unsigned()||ty.is_decimal()||ty.is_float()=>{
+            let Some(text)=scalar_text()else{return fail();};
+            let text=text.trim();
+            if ty.is_float(){
+                let k=if *ty==L::Float{
+                    let Ok(f)=text.parse::<f32>()else{return fail();};
+                    if !f.is_finite(){return fail();}
+                    crate::numeric::float_key(f)
+                }else{
+                    let Ok(f)=text.parse::<f64>()else{return fail();};
+                    if !f.is_finite(){return fail();}
+                    crate::numeric::double_key(f)
+                };
+                V::FloatKey(k)
+            }else{
+                // Require a valid JSON numeric token before normalizing.
+                // This guards number_key from non-digit string inputs.
+                let Ok(parsed)=parse(text)else{return fail();};
+                if !matches!(&parsed.kind,Kind::Number){return fail();}
+                if let L::Decimal(d)=ty{
+                    let Some(v)=scaled_number(text,d.scale())else{return fail();};
+                    if crate::numeric::Decimal::from_scaled(*d,v).is_err(){return fail();}
+                    V::Decimal(v)
+                }else{
+                    let Some(v)=scaled_number(text,0)else{return fail();};
+                    let Some((lo,hi))=ty.logical_bounds()else{return fail();};
+                    if v<lo||v>hi{return fail();}
+                    V::Integer(v)
+                }
+            }
+        }
+        T::List(child)|T::Array(child,_)=>{
+            let Kind::Array(v)=&node.kind else{return fail();};
+            if let T::Array(_,n)=t{if v.len()!=*n as usize{return fail();}}
+            let mut out=Vec::with_capacity(v.len());
+            for n in v{out.push(convert_node(Some(n),src,child,strict,work)?);}
+            V::Sequence(out)
+        }
+        T::Struct(fields)=>{
+            let Kind::Object(entries)=&node.kind else{return fail();};
+            // First matching key preserves the existing JSON path lookup
+            // convention. Unknown input keys do not alter the target schema.
+            let mut index=std::collections::BTreeMap::<&str,&Node>::new();
+            for (k,v) in entries{spend(work)?;index.entry(k).or_insert(v);}
+            let mut values=Vec::with_capacity(fields.len());
+            for f in fields{values.push(convert_node(index.get(f.name.as_str()).copied(),src,&f.ty,strict,work)?);}
+            V::Struct(values)
+        }
+        _=>return Err(Error::Syntax),
+    })
+}
+pub(crate) fn transform(src:&str,schema:&crate::nested::NestedType,strict:bool)->Result<crate::nested::NestedValue,Error>{
+    let root=parse(src)?;
+    let value=convert_node(Some(&root),src,schema,strict,&mut 0)?;
+    schema.encode_value(&value).map_err(|e|if e==crate::nested::NestedError::Limit{Error::Limit}else{Error::Syntax})?;
+    Ok(value)
+}
+#[cfg(test)]
+mod transform_tests{
+    use super::*;
+    use crate::nested::NestedValue as V;
+    #[test]
+    fn exact_decimal_rounding_and_overflow(){
+        for (s,scale,want) in [("1.005",2,101),("-1.005",2,-101),("9.995",2,1000),("0.004",2,0),("5e-3",2,1),("1e3",0,1000),("123456789012345678901234567890",0,123456789012345678901234567890)]{
+            assert_eq!(scaled_number(s,scale),Some(want),"{s}");
+        }
+        assert_eq!(scaled_number("1e1000",2),None);
+        assert_eq!(scaled_number("1e-1000",2),Some(0));
+    }
+    #[test]
+    fn recursive_transform_and_local_failures(){
+        let t=transform_schema(r#"{"id":"BIGINT","items":["INTEGER"],"price":"DECIMAL(18,2)","missing":"BOOLEAN"}"#).unwrap();
+        let text=r#"{"id":7,"items":[1,"bad",3],"price":1.005,"extra":true}"#;
+        let expected=V::Struct(vec![V::Integer(7),V::Sequence(vec![V::Integer(1),V::Null,V::Integer(3)]),V::Decimal(101),V::Null]);
+        assert_eq!(transform(text,&t,false),Ok(expected));
+        assert!(transform(text,&t,true).is_err());
+        assert_eq!(transform(r#"{"id":null,"items":[],"price":null}"#,&t,true),Ok(V::Struct(vec![V::Null,V::Sequence(vec![]),V::Null,V::Null])));
+        assert!(transform_schema(r#"["BIGINT","VARCHAR"]"#).is_err());
+        assert!(transform_schema(r#"{"a":"BIGINT","A":"VARCHAR"}"#).is_err());
+    }
+}
