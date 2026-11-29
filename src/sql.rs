@@ -562,15 +562,6 @@ impl Parser {
             }
             return crate::nested::catalog_type(&schema).map_err(|e|format!("MAP schema: {e:?}"));
         }
-        if self.take(Token::LB){
-            let element=LogicalType::parse(&name).ok_or("unsupported LIST element type")?;
-            if !matches!(element,LogicalType::BigInt|LogicalType::UBigInt|LogicalType::Varchar|LogicalType::Boolean|LogicalType::Float|LogicalType::Double){return Err("unsupported LIST element type".into());}
-            if self.take(Token::RB){return Ok(match element{LogicalType::Varchar=>LogicalType::TextList,LogicalType::Boolean=>LogicalType::BoolList,LogicalType::Float=>LogicalType::FloatList,LogicalType::Double=>LogicalType::DoubleList,LogicalType::UBigInt=>LogicalType::UBigIntList,_=>LogicalType::BigIntList});}
-            let n=self.nonnegative()?;
-            if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension must be between 1 and 65536".into());}
-            self.expect(Token::RB)?;
-            return Ok(match element{LogicalType::Varchar=>LogicalType::TextArray(n as u32),LogicalType::Boolean=>LogicalType::BoolArray(n as u32),LogicalType::Float=>LogicalType::FloatArray(n as u32),LogicalType::Double=>LogicalType::DoubleArray(n as u32),LogicalType::UBigInt=>LogicalType::UBigIntArray(n as u32),_=>LogicalType::BigIntArray(n as u32)});
-        }
         if name=="decimal"||name=="numeric"{
             let t=if self.take(Token::L){
                 let w=self.nonnegative()?;
@@ -580,20 +571,29 @@ impl Parser {
                 let s=u8::try_from(s).map_err(|_|"DECIMAL scale out of range")?;
                 crate::numeric::DecimalType::new(w,s).map_err(|_|"invalid DECIMAL precision or scale")?
             }else{crate::numeric::DecimalType::default()};
-            if self.take(Token::LB){
-                if self.take(Token::RB){return Ok(LogicalType::DecimalList(t));}
-                let n=self.nonnegative()?;
-                if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension must be between 1 and 65536".into());}
-                self.expect(Token::RB)?;return Ok(LogicalType::DecimalArray(t,n as u32));
-            }
-            return Ok(LogicalType::Decimal(t));
+            return self.sequence_type_suffix(LogicalType::Decimal(t));
         }
         if name=="time"&&self.eat("with"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::TimeTz);}
         if name=="time"&&self.eat("without"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::Time);}
         if name=="timestamp"&&self.eat("with"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::TimestampTz);}
         if name=="timestamp"&&self.eat("without"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::Timestamp);}
         if name=="double"{self.eat("precision");}
-        LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))
+        let t=LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))?;
+        self.sequence_type_suffix(t)
+    }
+    fn sequence_type_suffix(&mut self,mut t:LogicalType)->Result<LogicalType,String>{
+        while self.take(Token::LB){
+            let dim=if self.take(Token::RB){None}else{
+                let n=self.nonnegative()?;
+                if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension limit".into());}
+                self.expect(Token::RB)?;
+                Some(n as u32)
+            };
+            let child=crate::nested::catalog_schema(t).map_err(|e|format!("sequence child: {e:?}"))?;
+            let schema=if let Some(n)=dim{crate::nested::NestedType::Array(Box::new(child),n)}else{crate::nested::NestedType::List(Box::new(child))};
+            t=crate::nested::catalog_type(&schema).map_err(|e|format!("sequence schema: {e:?}"))?;
+        }
+        Ok(t)
     }
     fn scalar_node(&mut self)->Result<(),String>{
         self.scalar_nodes+=1;
@@ -602,7 +602,25 @@ impl Parser {
     fn primary(&mut self,depth:usize)->Result<Scalar,String>{
         if depth>64{return Err("scalar nesting too deep".into());}
         self.scalar_node()?;
-        if self.peek()==Some(&Token::LB){let (text,ty)=self.sequence_literal()?;return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(text)),ty,false));}
+        if self.peek()==Some(&Token::LB){
+            // Preserve the existing fast literal codec, including its large
+            // flat-list limit. Fall back to the expression grammar for nested
+            // lists or computed elements.
+            let start=self.at;
+            if let Ok((text,ty))=self.sequence_literal(){return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(text)),ty,false));}
+            self.at=start;
+            self.expect(Token::LB)?;
+            let mut args=Vec::new();
+            if !self.take(Token::RB){
+                loop{
+                    if args.len()>=64{return Err("recursive LIST constructor argument limit".into());}
+                    args.push(self.scalar(depth+1)?);
+                    if self.take(Token::RB){break;}
+                    self.expect(Token::Comma)?;
+                }
+            }
+            return Ok(Scalar::ListCall(crate::list::Function::ListValue,args));
+        }
         if self.take(Token::L){
             if self.take(Token::R){return Ok(Scalar::ListCall(crate::list::Function::Row,Vec::new()));}
             let e=self.scalar(depth+1)?;

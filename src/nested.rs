@@ -1054,3 +1054,87 @@ mod native_tuple_tests{
         assert_eq!(ty.decode_value(&ty.encode_value(&value).unwrap()),Ok(value));
     }
 }
+
+
+/// Return the element schema of a LIST or fixed ARRAY, including
+/// nested catalog types. The dimension is a separate constraint.
+pub(crate) fn sequence_child(t:&NestedType)->Option<&NestedType>{
+    match t{NestedType::List(c)|NestedType::Array(c,_)=>Some(c),_=>None}
+}
+pub(crate) fn recursive_sequence(f:crate::list::Function,args:Vec<NestedValue>)->Result<NestedValue,NestedError>{
+    use crate::list::Function as F;
+    use NestedValue as V;
+    if matches!(f,F::Concat|F::StrictConcat){
+        let mut out=Vec::new();
+        for v in args{
+            match v{
+                V::Null if f==F::StrictConcat=>return Ok(V::Null),
+                V::Null=>{},
+                V::Sequence(v)=>{
+                    if v.len()>MAX_ELEMENTS.saturating_sub(out.len()){return Err(NestedError::Limit);}
+                    out.extend(v);
+                }
+                _=>return Err(NestedError::TypeMismatch),
+            }
+        }
+        return Ok(V::Sequence(out));
+    }
+    let mut args=args.into_iter();
+    let base=args.next().ok_or(NestedError::TypeMismatch)?;
+    let extra=args.next();
+    if f==F::Append||f==F::Prepend{
+        let mut values=match base{V::Null=>Vec::new(),V::Sequence(v)=>v,_=>return Err(NestedError::TypeMismatch)};
+        if values.len()>=MAX_ELEMENTS{return Err(NestedError::Limit);}
+        let v=extra.ok_or(NestedError::TypeMismatch)?;
+        if f==F::Prepend{values.insert(0,v);}else{values.push(v);}
+        return Ok(V::Sequence(values));
+    }
+    if base==V::Null{return Ok(V::Null);}
+    let V::Sequence(mut values)=base else{return Err(NestedError::TypeMismatch);};
+    Ok(match f{
+        F::Length=>V::Integer(values.len() as i128),
+        F::Count=>V::Integer(values.iter().filter(|v|**v!=V::Null).count() as i128),
+        F::Extract=>{
+            match extra{
+                Some(V::Null)=>V::Null,
+                Some(V::Integer(i))=>crate::list::index(i64::try_from(i).map_err(|_|NestedError::TypeMismatch)?,values.len())
+                    .and_then(|i|values.into_iter().nth(i)).unwrap_or(V::Null),
+                _=>return Err(NestedError::TypeMismatch),
+            }
+        }
+        F::First=>values.into_iter().next().unwrap_or(V::Null),
+        F::Last=>values.pop().unwrap_or(V::Null),
+        F::AnyValue=>values.into_iter().find(|v|*v!=V::Null).unwrap_or(V::Null),
+        F::Reverse=>{values.reverse();V::Sequence(values)},
+        F::Contains|F::Position=>{
+            let needle=extra.ok_or(NestedError::TypeMismatch)?;
+            if needle==V::Null{V::Null}else{
+                let i=values.iter().position(|v|v==&needle);
+                if f==F::Contains{V::Boolean(i.is_some())}else{i.map_or(V::Null,|i|V::Integer(i as i128+1))}
+            }
+        }
+        _=>return Err(NestedError::TypeMismatch),
+    })
+}
+#[cfg(test)]
+mod recursive_list_tests{
+    use super::*;
+    use crate::list::Function as F;
+    #[test]
+    fn exact_recursive_search_and_nulls(){
+        let a=NestedValue::Struct(vec![NestedValue::Integer(1),NestedValue::Null]);
+        let b=NestedValue::Struct(vec![NestedValue::Integer(2),NestedValue::Text("x".into())]);
+        let v=NestedValue::Sequence(vec![a.clone(),NestedValue::Null,b.clone(),a.clone()]);
+        let run=|f,extra:Vec<NestedValue>|recursive_sequence(f,std::iter::once(v.clone()).chain(extra).collect()).unwrap();
+        assert_eq!(run(F::Length,vec![]),NestedValue::Integer(4));
+        assert_eq!(run(F::Count,vec![]),NestedValue::Integer(3));
+        assert_eq!(run(F::Extract,vec![NestedValue::Integer(-2)]),b);
+        assert_eq!(run(F::Extract,vec![NestedValue::Integer(i64::MIN as i128)]),NestedValue::Null);
+        assert_eq!(run(F::Position,vec![a.clone()]),NestedValue::Integer(1));
+        assert_eq!(run(F::Contains,vec![NestedValue::Null]),NestedValue::Null);
+        assert_eq!(run(F::Last,vec![]),a);
+        assert_eq!(run(F::Reverse,vec![]),NestedValue::Sequence(vec![a.clone(),b,NestedValue::Null,a]));
+        assert_eq!(recursive_sequence(F::Concat,vec![NestedValue::Null,v.clone()]),Ok(v.clone()));
+        assert_eq!(recursive_sequence(F::StrictConcat,vec![NestedValue::Null,v]),Ok(NestedValue::Null));
+    }
+}

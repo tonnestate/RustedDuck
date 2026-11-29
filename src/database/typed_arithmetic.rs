@@ -87,6 +87,9 @@ enum Kind{
     MapOperation(crate::list::Function,Vec<Bound>),
     MapAccess(crate::list::Function,Vec<Bound>),
     StructPack(Vec<Bound>),
+    RecursiveConstruct(Vec<Bound>),
+    RecursiveSequence(crate::list::Function,Vec<Bound>),
+    RecursiveArrayCast(Box<Bound>,bool),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
     MapEntries(Box<Bound>,bool),
@@ -207,6 +210,54 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }
                 let ty=match f{Function::BitCount|Function::BitLength=>LogicalType::BigInt,Function::BitGet|Function::BitPosition=>LogicalType::Integer,_=>LogicalType::BitString};
                 return Ok(Bound{ty,kind:Kind::BitScalar(*f,bound)});
+            }
+            if matches!(f,Function::Length|Function::Count|Function::Extract|Function::First|Function::Last|Function::AnyValue|Function::Reverse|Function::Contains|Function::Position|Function::Append|Function::Prepend|Function::Concat|Function::StrictConcat){
+                use crate::nested as ns;
+                let concat=matches!(f,Function::Concat|Function::StrictConcat);
+                let base_index=if *f==Function::Prepend{1}else if concat{args.iter().position(|e|!matches!(e,Scalar::Literal(None))).unwrap_or(0)}else{0};
+                // Probe only a well-typed base. The legacy binder handles
+                // NULL and other specialized scalar-list overloads below.
+                if let Ok(base)=bind(&args[base_index],types,resolve){
+                    if base.ty.is_nested(){
+                        let schema=ns::catalog_schema(base.ty).map_err(|_|error("invalid recursive schema"))?;
+                        if let Some(child)=ns::sequence_child(&schema){
+                            let child_ty=ns::catalog_type(child).map_err(|_|error("unsupported recursive child"))?;
+                            let list_ty=ns::catalog_type(&ns::NestedType::List(Box::new(child.clone()))).map_err(|_|error("recursive LIST type"))?;
+                            let ty=match f{
+                                Function::Length|Function::Count|Function::Position=>LogicalType::BigInt,
+                                Function::Contains=>LogicalType::Boolean,
+                                Function::Extract|Function::First|Function::Last|Function::AnyValue=>child_ty,
+                                _=>list_ty,
+                            };
+                            let mut inputs=Vec::new();
+                            if concat{
+                                for e in args{
+                                    if matches!(e,Scalar::Literal(None)){inputs.push(Bound{ty:list_ty,kind:Kind::Constant(vec![None])});continue;}
+                                    let b=bind(e,types,resolve)?;
+                                    let s=ns::catalog_schema(b.ty).map_err(|_|error("recursive LIST_CONCAT requires sequences"))?;
+                                    if ns::sequence_child(&s)!=Some(child){return Err(error("recursive LIST_CONCAT requires identical element schemas"));}
+                                    inputs.push(b);
+                                }
+                            }else{
+                                inputs.push(base);
+                                if args.len()==2{
+                                    let e=&args[1-base_index];
+                                    let b=if *f==Function::Extract{
+                                        bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::BigInt,false),types,resolve)?
+                                    }else if matches!(e,Scalar::Literal(None)){
+                                        Bound{ty:child_ty,kind:Kind::Constant(vec![None;wide::width(&[child_ty])])}
+                                    }else{
+                                        let b=bind(e,types,resolve)?;
+                                        if ns::catalog_schema(b.ty).ok().as_ref()!=Some(child){return Err(error("recursive LIST element schema mismatch"));}
+                                        b
+                                    };
+                                    inputs.push(b);
+                                }
+                            }
+                            return Ok(Bound{ty,kind:Kind::RecursiveSequence(*f,inputs)});
+                        }
+                    }
+                }
             }
             if *f==Function::Length{
                 let b=bind(&args[0],types,resolve)?;
@@ -528,7 +579,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                         bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::BigInt,false),types,resolve)?
                     }else{aggregate_input(e,types,&outer)?};
                     let t=if b.ty.signed(){LogicalType::BigInt}else{b.ty};
-                    if crate::list::lambda_output_domain(t).is_none(){return Err(error("unsupported sequence element domain"));}
+                    if crate::list::lambda_output_domain(t).is_none(){
+                        crate::nested::catalog_schema(t).map_err(|_|error("unsupported sequence element domain"))?;
+                    }
                     element=Some(if let Some(prev)=element{construct_common(prev,t)?}else{t});
                     bound.push(Some(b));
                 }
@@ -541,8 +594,13 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     });
                 }
                 let dim=(*f==Function::ArrayValue).then_some(args.len() as u32);
-                let ty=crate::list::sequence_construct_type(element,dim).ok_or_else(||error("unsupported sequence constructor type"))?;
-                return Ok(Bound{ty,kind:Kind::SequenceConstruct(inputs)});
+                if let Some(ty)=crate::list::sequence_construct_type(element,dim){
+                    return Ok(Bound{ty,kind:Kind::SequenceConstruct(inputs)});
+                }
+                let child=crate::nested::catalog_schema(element).map_err(|_|error("unsupported recursive sequence element"))?;
+                let schema=if let Some(n)=dim{crate::nested::NestedType::Array(Box::new(child),n)}else{crate::nested::NestedType::List(Box::new(child))};
+                let ty=crate::nested::intern_catalog_schema(&schema).map_err(|e|error(format!("recursive sequence: {e:?}")))?;
+                return Ok(Bound{ty,kind:Kind::RecursiveConstruct(inputs)});
             }
             if matches!(f,Function::Range|Function::GenerateSeries){
                 let mut bound=Vec::with_capacity(3);
@@ -1040,7 +1098,18 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
-                return Err(error("nested CAST requires identical schema"));
+                let src=crate::nested::catalog_schema(b.ty).map_err(|_|error("nested CAST source schema"))?;
+                let dst=crate::nested::catalog_schema(*target).map_err(|_|error("nested CAST target schema"))?;
+                if let (Some(a),Some(z))=(crate::nested::sequence_child(&src),crate::nested::sequence_child(&dst)){
+                    if a==z{return Ok(Bound{ty:*target,kind:Kind::RecursiveArrayCast(Box::new(b),*try_cast)});}
+                }
+                if let Scalar::Cast(inner,_,false)=input.as_ref(){
+                    if matches!(inner.as_ref(),Scalar::TextLiteral(s) if s=="[]")&&matches!(&dst,crate::nested::NestedType::List(_)){
+                        let bytes=dst.encode_value(&crate::nested::NestedValue::Sequence(Vec::new())).map_err(|_|error("empty recursive LIST"))?;
+                        return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(Some(bytes))});
+                    }
+                }
+                return Err(error("nested CAST requires identical element schema"));
             }
             if target.is_ubigint_sequence(){
                 if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
@@ -2160,7 +2229,43 @@ impl Bound{
                 }
                 values.into_iter().map(crate::representation::choose).collect()
             }
-            Kind::StructPack(args)=>{
+            Kind::RecursiveSequence(f,args)=>{
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let key=inputs.iter().flat_map(|lanes|lanes.iter().map(|c|c.get(i))).collect::<Vec<_>>();
+                    let v=if let Some(v)=cache.get(&key){v.clone()}else{
+                        let children=args.iter().zip(&inputs).map(|(arg,lanes)|nested_from_coordinates(arg.ty,lanes,i,dictionary,work)).collect::<Result<Vec<_>,_>>()?;
+                        let value=crate::nested::recursive_sequence(*f,children).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=nested_to_coordinates(self.ty,value,dictionary,work)?;
+                        if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(key,v.clone());v
+                    };
+                    for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::RecursiveArrayCast(input,try_cast)=>{
+                let lanes=input.eval(block,selected,n,work,dictionary)?;
+                let schema=crate::nested::catalog_schema(self.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<i64,Option<i64>>::new();let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=lanes[0].get(i)else{out.push(None);continue;};
+                    let value=if let Some(v)=cache.get(&id){*v}else{
+                        let v=nested_from_coordinates(input.ty,&lanes,i,dictionary,work)?;
+                        let result=match schema.encode_value(&v){
+                            Ok(b)=>intern_map_result(Some(b),work,dictionary)?,
+                            Err(crate::nested::NestedError::DimensionMismatch) if *try_cast=>None,
+                            Err(_)=>return Err(QueryError::InvalidBindings),
+                        };
+                        cache.insert(id,result);result
+                    };
+                    out.push(value);
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::StructPack(args)|Kind::RecursiveConstruct(args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
                 let schema=crate::nested::catalog_schema(self.ty).map_err(|_|QueryError::InvalidBindings)?;
                 let mut cache=BTreeMap::<Vec<Option<i64>>,i64>::new();let mut out=Vec::with_capacity(n);
@@ -2168,7 +2273,8 @@ impl Bound{
                     let key=inputs.iter().flat_map(|lanes|lanes.iter().map(|c|c.get(i))).collect::<Vec<_>>();
                     let id=if let Some(v)=cache.get(&key){*v}else{
                         let children=args.iter().zip(&inputs).map(|(arg,lanes)|nested_from_coordinates(arg.ty,lanes,i,dictionary,work)).collect::<Result<Vec<_>,_>>()?;
-                        let bytes=schema.encode_value(&crate::nested::NestedValue::Struct(children)).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=if matches!(&self.kind,Kind::RecursiveConstruct(_)){crate::nested::NestedValue::Sequence(children)}else{crate::nested::NestedValue::Struct(children)};
+                        let bytes=schema.encode_value(&v).map_err(|_|QueryError::InvalidBindings)?;
                         let v=intern_map_result(Some(bytes),work,dictionary)?.ok_or(QueryError::InvalidBindings)?;
                         cache.insert(key,v);v
                     };
@@ -4459,5 +4565,33 @@ mod native_tuple_sql_tests{
         let ResultSet::Rows{rows:b,..}=restored.execute(sql).unwrap()else{panic!("rows")};
         assert_eq!(a,b);
         assert_eq!(b[2],vec![Value::Null;3]);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_list_sql_tests{
+    use super::*;
+    #[test]
+    fn nested_literals_and_map_entry_lists(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,k BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (7,[1,1,2]),(8,[])").unwrap();
+        let sql="SELECT [[1,2],[3,4]][2][1],list_count([row(id),NULL]),list_extract(list_reverse([row(id),row(10)]),1)[1],struct_extract(map_entries(list_histogram(k))[1],'value') FROM t ORDER BY id";
+        // Explicit BIGINT for the second ROW keeps both element schemas equal.
+        let sql=sql.replace("row(10)","row(CAST(10 AS BIGINT))");
+        let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(1),Value::Integer(10),Value::Unsigned(2)],vec![Value::Integer(3),Value::Integer(1),Value::Integer(10),Value::Null]]);
+    }
+    #[test]
+    fn recursive_array_cast_and_schema(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT CAST([row(id),row(id)] AS TUPLE(BIGINT)[2]) AS a,[[1],[2,3]] AS b FROM t").unwrap();
+        let types=db.column_types("out").unwrap();
+        assert!(types.iter().all(|t|t.is_nested()));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a[2][1],length(b),list_position(b,[2,3]),TRY_CAST(b AS BIGINT[][3]) FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(2),Value::Integer(2),Value::Null]]);
     }
 }
