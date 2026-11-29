@@ -122,7 +122,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
             if i!=0{out.write_char(',')?;}
             if let super::LogicalType::Decimal(d)=ty{
                 write!(&mut out,"{name} DECIMAL({},{})",d.width(),d.scale())?;
-            }else{write!(&mut out,"{name} {ty:?}")?;}
+            }else if let Some(spelling)=match ty{crate::types::LogicalType::TimestampS=>Some("TIMESTAMP_S"),crate::types::LogicalType::TimestampMs=>Some("TIMESTAMP_MS"),crate::types::LogicalType::TimestampNs=>Some("TIMESTAMP_NS"),_=>None}{write!(&mut out,"{name} {spelling}")?;}else{write!(&mut out,"{name} {ty:?}")?;}
         }
         out.write_char(')')
     })();

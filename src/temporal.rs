@@ -128,13 +128,16 @@ pub fn format_timestamp(n:i64)->String{
 }
 pub(crate) fn parse_coordinate(t:crate::types::LogicalType,text:&str)->Result<i64,String>{
     use crate::types::LogicalType::*;
-    match t{Date=>parse_date(text).map(i64::from),Time=>parse_time(text),Timestamp=>parse_timestamp(text),_=>Err("not a temporal type".into())}
+    match t{Date=>parse_date(text).map(i64::from),Time=>parse_time(text),Timestamp=>parse_timestamp(text),TimestampS|TimestampMs|TimestampNs=>parse_precise_timestamp(t,text),_=>Err("not a temporal type".into())}
 }
 pub(crate) fn temporal_predicate(t:crate::types::LogicalType,column:usize,op:Compare,text:&str)->Result<Predicate,String>{
     Ok(Predicate::Atom(Atom::Compare{column,op,value:Some(parse_coordinate(t,text)?)}))
 }
 pub(crate) fn cast_coordinate(source:crate::types::LogicalType,target:crate::types::LogicalType,n:i64)->Result<i64,String>{
     use crate::types::LogicalType::*;
+    if source.timestamp_units().is_some()&&target.timestamp_units().is_some(){return rescale_timestamp(source,target,n);}
+    if source==Date&&target.timestamp_units().is_some(){return rescale_timestamp(Timestamp,target,date_to_timestamp(i32::try_from(n).map_err(|_|"invalid DATE")?)?);}
+    if source.timestamp_units().is_some()&&matches!(target,Date|Time)&&source!=Timestamp{return cast_coordinate(Timestamp,target,rescale_timestamp(source,Timestamp,n)?);}
     match (source,target){
         (Date,Timestamp)=>date_to_timestamp(i32::try_from(n).map_err(|_|"invalid DATE coordinate")?),
         (Timestamp,Date)=>Ok(i64::from(timestamp_to_date(n))),
@@ -681,4 +684,82 @@ mod calendar_constructor_tests{
         assert!(CalendarCall::EpochNs.unary(LogicalType::Timestamp,i64::MAX-1).is_err());
         assert_eq!(CalendarCall::Epoch.unary(LogicalType::Timestamp,500_000),Ok(Some(crate::numeric::double_key(0.5))));
     }
+}
+
+/** Native timestamp precision scaling. Reducing precision rounds half
+ * away from the epoch, using signed integer arithmetic. */
+pub(crate) fn rescale_timestamp(source:LogicalType,target:LogicalType,value:i64)->Result<i64,String>{
+    let s=i128::from(source.timestamp_units().ok_or("not a timestamp")?);
+    let t=i128::from(target.timestamp_units().ok_or("not a timestamp")?);
+    if value==i64::MIN||value==i64::MAX||s==t{return Ok(value);}
+    let numerator=i128::from(value)*t;
+    let q=numerator/s;
+    let r=numerator%s;
+    let rounded=q+if r.abs()*2>=s{r.signum()}else{0};
+    let n=i64::try_from(rounded).map_err(|_|"TIMESTAMP precision overflow")?;
+    if n==i64::MIN||n==i64::MAX{return Err("TIMESTAMP precision overflow".into());}
+    if t<1_000_000 {
+        let us=i128::from(n)*(1_000_000/t);
+        if us<=i128::from(i64::MIN)||us>=i128::from(i64::MAX){return Err("TIMESTAMP precision overflow".into());}
+    }
+    Ok(n)
+}
+fn parse_precise_timestamp(ty:LogicalType,text:&str)->Result<i64,String>{
+    let us=parse_timestamp(text)?;
+    if ty!=LogicalType::TimestampNs||us==i64::MIN||us==i64::MAX{
+        return rescale_timestamp(LogicalType::Timestamp,ty,us);
+    }
+    // The microsecond parser validates the calendar and clock. Recover
+    // the remaining three fractional digits without a floating conversion.
+    let fraction=text.trim().split_once('.').map(|(_,tail)|tail.split_whitespace().next().unwrap_or(""));
+    let mut extra=0i64;
+    if let Some(f)=fraction{
+        for i in 6..9{extra=extra*10+i64::from(f.as_bytes().get(i).map_or(0,|b|b-b'0'));}
+    }
+    let n=i64::try_from(i128::from(us)*1000+i128::from(extra)).map_err(|_|"TIMESTAMP_NS overflow")?;
+    if n==i64::MIN||n==i64::MAX{return Err("TIMESTAMP_NS overflow".into());}
+    Ok(n)
+}
+pub fn format_precise_timestamp(ty:LogicalType,value:i64)->String{
+    if value==i64::MIN{return "-infinity".into();}
+    if value==i64::MAX{return "infinity".into();}
+    let units=ty.timestamp_units().expect("timestamp precision");
+    let day_units=86_400*units;
+    let day=value.div_euclid(day_units);
+    let time=value.rem_euclid(day_units);
+    let sec=time/units;
+    let nanos=(time%units)*(1_000_000_000/units);
+    let mut clock=format!("{:02}:{:02}:{:02}",sec/3600,(sec/60)%60,sec%60);
+    if nanos!=0{
+        let f=format!("{nanos:09}");
+        clock.push('.');clock.push_str(f.trim_end_matches('0'));
+    }
+    // The finite i64 second range can exceed DATE's day domain if
+    // a corrupted storage coordinate was supplied. Fail closed.
+    let Ok(day)=i32::try_from(day)else{return "out of range".into();};
+    let date=format_date(day);
+    if let Some(date)=date.strip_suffix(" (BC)"){format!("{date} {clock} (BC)")}
+    else{format!("{date} {clock}")}
+}
+#[cfg(test)]
+mod timestamp_precision_tests{
+    use super::*;
+    #[test]
+    fn nanoseconds_roundtrip_and_precision_cast(){
+        use LogicalType::*;
+        let n=parse_coordinate(TimestampNs,"1970-01-01 00:00:00.123456789").unwrap();
+        assert_eq!(n,123456789);
+        assert_eq!(format_precise_timestamp(TimestampNs,n),"1970-01-01 00:00:00.123456789");
+        assert_eq!(parse_coordinate(TimestampNs,"1969-12-31 23:59:59.999999999"),Ok(-1));
+        assert_eq!(rescale_timestamp(TimestampNs,Timestamp,123456789),Ok(123457));
+        assert_eq!(rescale_timestamp(TimestampNs,Timestamp,-1500),Ok(-2));
+        assert_eq!(rescale_timestamp(TimestampNs,Timestamp,-499),Ok(0));
+        assert_eq!(rescale_timestamp(TimestampMs,TimestampNs,1),Ok(1_000_000));
+        assert_eq!(rescale_timestamp(TimestampS,TimestampNs,i64::MAX),Ok(i64::MAX));
+        assert!(rescale_timestamp(Timestamp,i64_type(),i64::MAX-1).is_err());
+        for v in [i64::MIN+1,-1,0,1,i64::MAX-1]{
+            assert_eq!(parse_coordinate(TimestampNs,&format_precise_timestamp(TimestampNs,v)),Ok(v));
+        }
+    }
+    fn i64_type()->LogicalType{LogicalType::TimestampNs}
 }
