@@ -122,6 +122,8 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
             if i!=0{out.write_char(',')?;}
             if let super::LogicalType::Decimal(d)=ty{
                 write!(&mut out,"{name} DECIMAL({},{})",d.width(),d.scale())?;
+            }else if let crate::types::LogicalType::DecimalList(d)=ty{write!(&mut out,"{name} DECIMAL({},{})[]",d.width(),d.scale())?;
+            }else if let crate::types::LogicalType::DecimalArray(d,n)=ty{write!(&mut out,"{name} DECIMAL({},{})[{n}]",d.width(),d.scale())?;
             }else if let crate::types::LogicalType::FloatArray(n)=ty{write!(&mut out,"{name} FLOAT[{n}]")?;
             }else if let crate::types::LogicalType::DoubleArray(n)=ty{write!(&mut out,"{name} DOUBLE[{n}]")?;
             }else if let crate::types::LogicalType::BoolArray(n)=ty{write!(&mut out,"{name} BOOLEAN[{n}]")?;

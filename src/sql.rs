@@ -295,7 +295,7 @@ impl Parser {
                 else{
                     if matches!(self.peek(),Some(Token::Word(_))){return Err("unsupported LIST element literal".into());}
                     has_int=true;
-                    self.literal()?.and_then(|v|v.as_i128()).and_then(|v|i64::try_from(v).ok()).ok_or("BIGINT LIST element out of range")?.to_string()
+                    self.literal()?.ok_or("expected numeric LIST element")?.to_string()
                 };
                 if u8::from(has_int||has_real)+u8::from(has_text)+u8::from(has_bool)>1{
                     return Err("mixed LIST literal types not yet supported".into());
@@ -477,6 +477,12 @@ impl Parser {
                 let s=u8::try_from(s).map_err(|_|"DECIMAL scale out of range")?;
                 crate::numeric::DecimalType::new(w,s).map_err(|_|"invalid DECIMAL precision or scale")?
             }else{crate::numeric::DecimalType::default()};
+            if self.take(Token::LB){
+                if self.take(Token::RB){return Ok(LogicalType::DecimalList(t));}
+                let n=self.nonnegative()?;
+                if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension must be between 1 and 65536".into());}
+                self.expect(Token::RB)?;return Ok(LogicalType::DecimalArray(t,n as u32));
+            }
             return Ok(LogicalType::Decimal(t));
         }
         if name=="time"&&self.eat("with"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::TimeTz);}

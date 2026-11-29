@@ -28,7 +28,7 @@ impl Dictionary{
         Ok(id)
     }
     pub(crate) fn count_for(&self,ty:LogicalType)->usize{
-        if matches!(ty,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)){self.blob_len()}else{self.len()}
+        if matches!(ty,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){self.blob_len()}else{self.len()}
     }
     pub(crate) fn compare_blob(&self,column:usize,op:Compare,value:&[u8])->Predicate{
         if matches!(op,Compare::Eq|Compare::Ne){
@@ -52,6 +52,7 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        if t.decimal_element().is_some(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::decimal_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("DECIMAL LIST requires a list literal".into())};}
         if t.float_element().is_some(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::float_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("floating LIST requires a list literal".into())};}
         if t.is_bool_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::bool_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BOOLEAN LIST requires a list literal".into())};}
         if t.is_text_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::text_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("VARCHAR LIST requires a list literal".into())};}
@@ -380,7 +381,7 @@ impl JoinDictionary{
     }
 }
 pub(crate) fn valid_range(t:LogicalType,range:Option<(i64,i64)>,count:usize)->bool{
-    t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_))||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
+    t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
 }
 
 #[cfg(test)]

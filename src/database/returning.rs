@@ -60,6 +60,7 @@ impl Output{
         for f in &self.fields{
             let value=match get(f.lane){
                 None=>Value::Null,
+                Some(h) if f.ty.decimal_element().is_some()=>Value::DecimalList(crate::list::decimal_decode(f.ty,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty.float_element().is_some()=>Value::FloatList(crate::list::float_value_keys(f.ty,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty.is_bool_sequence()=>Value::BoolList(crate::list::bool_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty.is_text_sequence()=>Value::TextList(crate::list::text_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),

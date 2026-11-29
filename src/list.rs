@@ -322,6 +322,7 @@ pub(crate) fn text_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
 }
 pub(crate) fn valid_binary_for(ty:LogicalType,bytes:&[u8])->bool{
     if ty.is_bigint_sequence(){valid_for(ty,bytes)}
+    else if ty.decimal_element().is_some(){decimal_decode(ty,bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.float_element().is_some(){float_decode(ty,bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.is_bool_sequence(){bool_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.is_text_sequence(){text_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
@@ -548,5 +549,121 @@ mod floating_sequence_tests{
         let b=float_encode_for(LogicalType::DoubleList,"[1e300]").unwrap();
         assert!(float_convert(LogicalType::DoubleList,LogicalType::FloatList,&b).is_none());
         assert!(float_encode_for(LogicalType::FloatArray(2),"[1]").is_err());
+    }
+}
+
+use crate::numeric::{Decimal,DecimalType};
+// DECIMAL uses exact signed coefficients, not binary floating point.
+// The sign-bit transform preserves ordering at the declared scale.
+fn decimal_stride(d:DecimalType)->usize{if d.physical_lanes()==1{9}else{17}}
+fn decimal_encode(d:DecimalType,values:&[Option<Decimal>])->Vec<u8>{
+    let stride=decimal_stride(d);let mut out=Vec::with_capacity(values.len()*stride);
+    for v in values{
+        match v{
+            None=>{out.push(1);out.resize(out.len()+stride-1,0);}
+            Some(v)=>{
+                out.push(0);let n=v.coefficient();
+                if stride==9{out.extend_from_slice(&((n as i64 as u64)^(1u64<<63)).to_be_bytes());}
+                else{out.extend_from_slice(&((n as u128)^(1u128<<127)).to_be_bytes());}
+            }
+        }
+    }
+    out
+}
+pub(crate) fn decimal_decode(ty:LogicalType,bytes:&[u8])->Option<Vec<Option<Decimal>>>{
+    let d=ty.decimal_element()?;let stride=decimal_stride(d);
+    if bytes.len()%stride!=0||bytes.len()/stride>MAX_ELEMENTS{return None;}
+    bytes.chunks_exact(stride).map(|p|{
+        if p[0]==1{return p[1..].iter().all(|&b|b==0).then_some(None);}
+        if p[0]!=0{return None;}
+        let n=if stride==9{((u64::from_be_bytes(p[1..].try_into().ok()?)^(1u64<<63))as i64)as i128}
+            else{(u128::from_be_bytes(p[1..].try_into().ok()?)^(1u128<<127))as i128};
+        Some(Some(Decimal::from_scaled(d,n).ok()?))
+    }).collect()
+}
+pub(crate) fn decimal_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
+    let d=ty.decimal_element().ok_or("invalid DECIMAL LIST type")?;
+    let inner=s.trim().strip_prefix('[').and_then(|s|s.strip_suffix(']')).ok_or("invalid DECIMAL LIST literal")?.trim();
+    let mut values=Vec::new();
+    if !inner.is_empty(){
+        for field in inner.split(','){
+            if values.len()>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+            let x=field.trim();
+            values.push(if x.eq_ignore_ascii_case("null"){None}else{
+                let spelling=x.strip_prefix('\'').and_then(|s|s.strip_suffix('\'')).unwrap_or(x);
+                Some(Decimal::parse_rounded(d,spelling).map_err(|e|format!("invalid DECIMAL LIST element: {e:?}"))?)
+            });
+        }
+    }
+    if ty.array_length().is_some_and(|n|n as usize!=values.len()){return Err("ARRAY dimension mismatch".into());}
+    Ok(decimal_encode(d,&values))
+}
+pub fn decimal_format(v:&[Option<Decimal>])->String{
+    format!("[{}]",v.iter().map(|v|v.map_or_else(||"NULL".into(),|d|d.to_string())).collect::<Vec<_>>().join(", "))
+}
+pub(crate) fn decimal_compare(a:&[Option<Decimal>],b:&[Option<Decimal>])->std::cmp::Ordering{
+    use std::cmp::Ordering;
+    for (a,b) in a.iter().zip(b){
+        let cmp=match(a,b){(Some(a),Some(b))=>crate::numeric::compare_decimal(*a,*b),(Some(_),None)=>Ordering::Less,(None,Some(_))=>Ordering::Greater,(None,None)=>Ordering::Equal};
+        if cmp!=Ordering::Equal{return cmp;}
+    }
+    a.len().cmp(&b.len())
+}
+pub(crate) fn decimal_convert(source:LogicalType,target:LogicalType,bytes:&[u8])->Option<Vec<u8>>{
+    let d=target.decimal_element()?;let values=decimal_decode(source,bytes)?;
+    if target.array_length().is_some_and(|n|n as usize!=values.len()){return None;}
+    let v=values.into_iter().map(|v|match v{
+        None=>Some(None),Some(v)=>Decimal::parse_rounded(d,&v.to_string()).ok().map(Some),
+    }).collect::<Option<Vec<_>>>()?;
+    Some(decimal_encode(d,&v))
+}
+pub(crate) fn decimal_apply(f:Function,ty:LogicalType,bytes:&[u8],arg:Option<i64>)->Option<Output>{
+    let d=ty.decimal_element()?;let stride=decimal_stride(d);
+    if bytes.len()%stride!=0{return None;}
+    let n=bytes.len()/stride;
+    match f{
+        Function::Length=>Some(Output::Scalar(Some(n as i64))),
+        Function::Extract=>{
+            let Some(i)=arg.and_then(|i|index(i,n))else{return Some(Output::Wide(None));};
+            Some(Output::Wide(decimal_decode(ty,&bytes[i*stride..(i+1)*stride])?[0].map(Decimal::coefficient)))
+        }
+        Function::Min|Function::Max=>{
+            let keys=decimal_decode(ty,bytes)?.into_iter().flatten().map(Decimal::coefficient);
+            Some(Output::Wide(if f==Function::Min{keys.min()}else{keys.max()}))
+        }
+        Function::Sort|Function::Distinct|Function::Reverse=>{
+            let mut chunks=bytes.chunks_exact(stride).collect::<Vec<_>>();
+            match f{
+                Function::Sort=>chunks.sort_unstable(),
+                Function::Distinct=>{chunks.retain(|p|p[0]==0);chunks.sort_unstable();chunks.dedup();}
+                Function::Reverse=>chunks.reverse(),
+                _=>unreachable!(),
+            }
+            let mut out=Vec::with_capacity(chunks.len()*stride);
+            for p in chunks{out.extend_from_slice(p);}
+            Some(Output::List(Some(out)))
+        }
+        _=>None,
+    }
+}
+#[cfg(test)]
+mod decimal_sequence_tests{
+    use super::*;
+    #[test]
+    fn exact_coefficients_order_and_rescale(){
+        let d=DecimalType::new(38,2).unwrap();let ty=LogicalType::DecimalList(d);
+        let b=decimal_encode_for(ty,"[-999999999999999999999999999999999999.99, -0.01, 0, 0.01, 999999999999999999999999999999999999.99, NULL]").unwrap();
+        let v=decimal_decode(ty,&b).unwrap();
+        assert_eq!(v[0].unwrap().coefficient(),-(10i128.pow(38)-1));
+        assert_eq!(v[4].unwrap().coefficient(),10i128.pow(38)-1);
+        assert!(b.chunks_exact(17).collect::<Vec<_>>().windows(2).all(|p|p[0]<p[1]));
+        assert_eq!(decimal_encode_for(ty,&decimal_format(&v)),Ok(b));
+        let narrow=LogicalType::DecimalList(DecimalType::new(8,2).unwrap());
+        assert_eq!(decimal_encode_for(narrow,"[1.235,-1.235,NULL]").unwrap().len(),27);
+        let a=decimal_encode_for(narrow,"[1.235,-1.235,NULL]").unwrap();
+        assert_eq!(decimal_format(&decimal_decode(narrow,&a).unwrap()),"[1.24, -1.24, NULL]");
+        let wide=decimal_convert(narrow,ty,&a).unwrap();
+        assert_eq!(decimal_format(&decimal_decode(ty,&wide).unwrap()),"[1.24, -1.24, NULL]");
+        assert!(decimal_encode_for(LogicalType::DecimalArray(d,2),"[1]").is_err());
     }
 }

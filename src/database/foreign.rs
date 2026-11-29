@@ -95,7 +95,7 @@ fn check(child:&Entry,parent:&Entry,fk:&ForeignSpec,first:usize,trust:bool,work:
     for (&a,&b) in left.iter().zip(&right){
         let x=crate::wide::start(&child.types,a);let y=crate::wide::start(&parent.types,b);
         if child.types[a]==LogicalType::Varchar{text_positions.insert(child_lanes.len());}
-        if matches!(child.types[a],LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)){blob_positions.insert(child_lanes.len());}
+        if matches!(child.types[a],LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){blob_positions.insert(child_lanes.len());}
         child_lanes.push(x);parent_lanes.push(y);
         if child.types[a].is_wide(){child_lanes.push(x+1);parent_lanes.push(y+1);}
     }

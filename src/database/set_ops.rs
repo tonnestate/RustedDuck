@@ -135,6 +135,8 @@ fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::Uuid=>if matches!(&value,Value::Uuid(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Blob=>if matches!(&value,Value::Blob(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BigIntList=>if matches!(&value,Value::BigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::DecimalList(d)=>if matches!(&value,Value::DecimalList(v) if v.iter().flatten().all(|x|x.ty()==d)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::DecimalArray(d,n)=>if matches!(&value,Value::DecimalList(v) if v.len()==n as usize&&v.iter().flatten().all(|x|x.ty()==d)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::FloatList|LogicalType::DoubleList=>if matches!(&value,Value::FloatList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::FloatArray(n)|LogicalType::DoubleArray(n)=>if matches!(&value,Value::FloatList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BoolList=>if matches!(&value,Value::BoolList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
