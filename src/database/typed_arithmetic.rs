@@ -4058,3 +4058,23 @@ mod unsigned_list_sql_tests{
         assert!(db.execute("INSERT INTO t VALUES ([-1],[0,1],[1])").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod unsigned_list_persistence_tests{
+    use super::*;
+    #[test]
+    fn snapshot_and_unsigned_sum_roundtrip(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(u UBIGINT[],a UBIGINT[2])").unwrap();
+        db.execute("INSERT INTO t VALUES ([18446744073709551615,18446744073709551615],[0,NULL]),([],NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_sum(u) FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(2*i128::from(u64::MAX))],vec![Value::Null]]);
+        let path=std::env::temp_dir().join(format!("rustedduck-unsigned-list-{}-{:?}.db",std::process::id(),std::thread::current().id()));
+        db.checkpoint(&path).unwrap();
+        let mut restored=Database::open(&path,crate::query::Limits::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(restored.column_types("t"),Some(&[LogicalType::UBigIntList,LogicalType::UBigIntArray(2)][..]));
+        assert_eq!(restored.execute("SELECT u,a FROM t").unwrap(),db.execute("SELECT u,a FROM t").unwrap());
+    }
+}
