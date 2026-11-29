@@ -614,3 +614,72 @@ mod decimal_list_accumulator_tests{
         assert_eq!(a.sum(),Ok(Some(-1)));assert_eq!(a.mean(2),Some(-0.0025));
     }
 }
+
+
+// Exact ceil(n * numerator / denominator) for a bounded list and
+// fixed-point probability. The intermediate can exceed 128 bits.
+pub(crate) fn quantile_decimal_rank(n:usize,numerator:u128,denominator:u128)->Option<usize>{
+    if n==0||n>crate::list::MAX_ELEMENTS||denominator==0||numerator>denominator{return None;}
+    let product=RatioWord::from_u128(numerator).mul_small(n as u64);
+    let mut lo=0usize;let mut hi=n;
+    while lo<hi{
+        let mid=lo+(hi-lo)/2;
+        let bound=RatioWord::from_u128(denominator).mul_small(mid as u64);
+        if bound.cmp(&product).is_lt(){lo=mid+1;}else{hi=mid;}
+    }
+    Some(lo.saturating_sub(1))
+}
+
+// Interpolate exact coefficients with the binary64 fractional rank.
+// The product is at most 181 bits; quotient/remainder separation
+// rounds the final signed value toward zero, without a float cast.
+pub(crate) fn quantile_interpolate_coeff(a:i128,b:i128,fraction:f64)->Option<i128>{
+    if !fraction.is_finite()||!(0.0..=1.0).contains(&fraction){return None;}
+    if a==b||fraction==0.0{return Some(a);}
+    if fraction==1.0{return Some(b);}
+    let bits=fraction.to_bits();
+    let exp=((bits>>52)&0x7ff) as usize;
+    let mantissa=(bits&0x000f_ffff_ffff_ffff)|if exp==0{0}else{1u64<<52};
+    let shift=if exp==0{1074}else{1075-exp};
+    let product=RatioWord::from_u128(a.abs_diff(b)).mul_small(mantissa);
+    let mut quotient=0u128;let mut remainder=false;
+    for bit in 0..256{
+        if product.0[bit/64]&(1u64<<(bit%64))==0{continue;}
+        if bit<shift{remainder=true;}
+        else{
+            if bit-shift>=128{return None;}
+            quotient|=1u128<<(bit-shift);
+        }
+    }
+    // Modular intermediate is safe: the mathematical interpolant
+    // stays between two admitted signed endpoints.
+    let mut v=if a<b{(a as u128).wrapping_add(quotient) as i128}
+        else{(a as u128).wrapping_sub(quotient) as i128};
+    if remainder{
+        if a<b&&v<0{v=v.checked_add(1)?;}
+        if a>b&&v>0{v=v.checked_sub(1)?;}
+    }
+    Some(v)
+}
+#[cfg(test)]
+mod quantile_numeric_tests{
+    use super::*;
+    #[test]
+    fn exact_probability_and_interpolation(){
+        assert_eq!(quantile_decimal_rank(10,3,10),Some(2));
+        assert_eq!(quantile_decimal_rank(10,3*10u128.pow(36),10u128.pow(37)),Some(2));
+        assert_eq!(quantile_decimal_rank(65536,10u128.pow(38)-1,10u128.pow(38)),Some(65535));
+        let m=10i128.pow(38)-1;
+        assert_eq!(quantile_interpolate_coeff(-m,m,0.5),Some(0));
+        assert_eq!(quantile_interpolate_coeff(m,-m,0.5),Some(0));
+        for a in -16i128..=16{
+            for b in -16i128..=16{
+                for q in 0..=16{
+                    assert_eq!(quantile_interpolate_coeff(a,b,q as f64/16.0),Some((a*(16-q)+b*q)/16));
+                }
+            }
+        }
+        assert_eq!(quantile_interpolate_coeff(-1,1,f64::from_bits(1)),Some(0));
+        assert_eq!(quantile_interpolate_coeff(1,-1,f64::from_bits(1)),Some(0));
+    }
+}

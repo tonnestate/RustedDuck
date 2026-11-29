@@ -85,6 +85,7 @@ enum Kind{
     SequenceCount(Box<Bound>,bool),
     SequenceStatistic(crate::list::Function,Box<Bound>),
     SequenceFrequency(Box<Bound>,bool),
+    SequenceQuantile(Box<Bound>,crate::list::QuantileProbability,bool),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
     BooleanNot(Box<Bound>),
@@ -143,6 +144,31 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
             if *f==Function::Aggregate{
+                if let [input,Scalar::TextLiteral(name),prob]=args.as_slice(){
+                    let continuous=match name.to_ascii_lowercase().as_str(){
+                        "quantile_cont"=>true,
+                        "quantile_disc"|"quantile"=>false,
+                        _=>return Err(error("LIST_AGGREGATE parameterized function not yet supported")),
+                    };
+                    let literal=literal_text(prob).flatten().ok_or_else(||error("quantile requires a constant numeric probability"))?;
+                    let fraction=literal.parse::<f64>().map_err(|_|error("invalid quantile probability"))?;
+                    if !fraction.is_finite()||fraction.abs()>1.0{return Err(error("quantile probability must be between -1 and 1"));}
+                    let exact=match literal_type(&literal)?{
+                        LogicalType::Decimal(d)=>{
+                            let v=Decimal::parse_exact(d,&literal).map_err(|_|error("invalid exact quantile probability"))?;
+                            let numerator=v.coefficient().unsigned_abs();let denominator=10u128.pow(u32::from(d.scale()));
+                            if numerator>denominator{return Err(error("quantile probability must be between -1 and 1"));}
+                            Some((numerator,denominator))
+                        }
+                        _=>None,
+                    };
+                    let q=crate::list::QuantileProbability{fraction,exact};
+                    let input=if matches!(input,Scalar::Literal(None)){
+                        Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                    }else{bind(input,types,resolve)?};
+                    let ty=crate::list::quantile_type(input.ty,continuous).ok_or_else(||error("unsupported quantile input type"))?;
+                    return Ok(Bound{ty,kind:Kind::SequenceQuantile(Box::new(input),q,continuous)});
+                }
                 let [input,Scalar::TextLiteral(name)]=args.as_slice()else{return Err(error("LIST_AGGREGATE requires a supported constant aggregate name and no extra arguments"));};
                 let op=match name.to_ascii_lowercase().as_str(){
                     "count"=>Function::Count,"sum"=>Function::Sum,"avg"|"mean"=>Function::Avg,
@@ -1582,6 +1608,36 @@ impl Bound{
                     _=>None,
                 }).collect();
                 vec![crate::representation::choose(v)]
+            }
+            Kind::SequenceQuantile(input,q,continuous)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
+                let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{for lane in &mut values{lane.push(None);}continue;};
+                    let v=if let Some(v)=cache.get(&id){v.clone()}else{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?.clone();
+                        charge(work,bytes.len(),4)?;
+                        let result=crate::list::sequence_quantile(input.ty,&bytes,*q,*continuous).map_err(|_|QueryError::InvalidBindings)?;
+                        let v=match result{
+                            crate::list::Output::Scalar(v)=>vec![v],
+                            crate::list::Output::Wide(v)=>{
+                                if width==1{vec![v.map(i64::try_from).transpose().map_err(|_|QueryError::Overflow)?]}
+                                else{wide::encode_value(LogicalType::HugeInt,v.map(wide::Integer::Signed)).ok_or(QueryError::Overflow)?}
+                            }
+                            crate::list::Output::List(None)=>vec![None;width],
+                            crate::list::Output::List(Some(single))=>{
+                                let lanes=crate::list::lambda_input(input.ty,&single,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                                if lanes.len()!=width||lanes.iter().any(|c|c.len()!=1){return Err(QueryError::InvalidBindings);}
+                                lanes.iter().map(|c|c.get(0)).collect()
+                            }
+                        };
+                        if v.len()!=width{return Err(QueryError::InvalidBindings);}
+                        cache.insert(id,v.clone());v
+                    };
+                    for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
+                }
+                values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::SequenceFrequency(input,mode)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
@@ -3272,5 +3328,24 @@ mod higher_statistic_sql_tests{
         assert_eq!(rows[2],vec![Value::Null;6]);
         db.execute("CREATE TABLE out AS SELECT list_mad(f) AS f,list_mad(d) AS d,list_kurtosis(l) AS k FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Float,LogicalType::Decimal(d),LogicalType::Double][..]));
+    }
+}
+
+#[cfg(test)]
+mod quantile_aggregate_sql_tests{
+    use super::*;
+    #[test]
+    fn named_quantile_scalar_parameters(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],s VARCHAR[],d DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[10,20,NULL,30,40],['z','a','b'],[1.00,2.00]),(2,[],[],[]),(3,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_aggregate(l,'quantile_cont',0.25),list_aggregate(l,'quantile_disc',0.5),list_aggregate(l,'quantile_disc',-0.25),list_aggregate(s,'quantile_disc',0.5),list_aggregate(d,'quantile_cont',0.25) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let d=DecimalType::new(38,2).unwrap();
+        assert_eq!(rows[0],vec![Value::float(17.5),Value::Integer(20),Value::Integer(40),Value::Text("b".into()),Value::Decimal(Decimal::from_scaled(d,125).unwrap())]);
+        assert_eq!(rows[1],vec![Value::Null;5]);assert_eq!(rows[2],vec![Value::Null;5]);
+        db.execute("CREATE TABLE out AS SELECT list_aggregate(l,'quantile_disc',0.5) AS i,list_aggregate(s,'quantile_disc',0.5) AS s,list_aggregate(d,'quantile_cont',0.5) AS d FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::Varchar,LogicalType::Decimal(d)][..]));
+        assert!(db.execute("SELECT list_aggregate(l,'quantile_cont',1.1) FROM t").is_err());
+        assert!(db.execute("SELECT list_aggregate(l,'quantile_disc',NULL) FROM t").is_err());
     }
 }

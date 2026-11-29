@@ -137,7 +137,7 @@ impl Function{
         Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1369,7 +1369,7 @@ fn gather_keys<'a>(t:LogicalType,keys:impl IntoIterator<Item=Option<&'a[u8]>>)->
     let mut out=Vec::new();
     for (i,key) in keys.into_iter().enumerate(){
         if i>=MAX_ELEMENTS{return Err("LIST element limit".into());}
-        let p=key.unwrap_or(null);
+        let p=match key{Some(p)=>p,None=>null};
         if p.len()>crate::text::MAX_BYTES.saturating_sub(out.len()){return Err("LIST byte limit".into());}
         out.extend_from_slice(p);
     }
@@ -2167,5 +2167,88 @@ mod higher_statistic_tests{
         let t=LogicalType::FloatList;
         let b=float_encode_for(t,"[1,2,3,4,NULL]").unwrap();
         assert!(matches!(sequence_statistic(Function::Mad,t,&b),Ok(Output::Scalar(Some(v))) if crate::numeric::float_from_key(v)==1.0));
+    }
+}
+
+
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct QuantileProbability{
+    pub(crate) fraction:f64,
+    pub(crate) exact:Option<(u128,u128)>,
+}
+pub(crate) fn quantile_type(t:LogicalType,continuous:bool)->Option<LogicalType>{
+    if continuous{statistic_type(Function::Median,t)}else{sequence_element(t)}
+}
+pub(crate) fn sequence_quantile(t:LogicalType,b:&[u8],q:QuantileProbability,continuous:bool)->Result<Output,String>{
+    let result=quantile_type(t,continuous).ok_or("unsupported quantile type")?;
+    if !q.fraction.is_finite()||q.fraction.abs()>1.0{return Err("quantile must be between -1 and 1".into());}
+    let mut keys=sequence_keys(t,b)?.into_iter().flatten().collect::<Vec<_>>();
+    let n=keys.len();
+    if n==0{return Ok(if continuous{
+        if result.is_decimal(){Output::Wide(None)}else{Output::Scalar(None)}
+    }else{Output::List(None)});}
+    let p=q.fraction.abs();
+    let descending=q.fraction.is_sign_negative();
+    let rank=|i:usize|if descending{n-1-i}else{i};
+    if !continuous{
+        let i=if let Some((num,den))=q.exact{
+            crate::numeric::quantile_decimal_rank(n,num,den).ok_or("invalid exact quantile")?
+        }else{((n as f64*p).ceil() as usize).saturating_sub(1).min(n-1)};
+        let key=*keys.select_nth_unstable(rank(i)).1;
+        return gather_keys(t,[Some(key)]).map(|b|Output::List(Some(b)));
+    }
+    let position=(n-1)as f64*p;
+    let low=position.floor() as usize;
+    let high=position.ceil() as usize;
+    let fraction=position-low as f64;
+    let (a,b)=if low==high{
+        let key=*keys.select_nth_unstable(rank(low)).1;(key,key)
+    }else{
+        let x=rank(low);let y=rank(high);
+        let (left,upper,_)=keys.select_nth_unstable(x.max(y));
+        let upper=*upper;let lower=*left.iter().max().ok_or("invalid quantile rank")?;
+        if descending{(upper,lower)}else{(lower,upper)}
+    };
+    if let Some(d)=t.decimal_element(){
+        let coeff=|key:&[u8]|decimal_decode_element(d,key).flatten().map(|v|v.coefficient()).ok_or("invalid DECIMAL quantile");
+        let v=crate::numeric::quantile_interpolate_coeff(coeff(a)?,coeff(b)?,fraction).ok_or("invalid decimal interpolation")?;
+        return Ok(Output::Wide(Some(v)));
+    }
+    let x=vector_value(t,a)?;let y=vector_value(t,b)?;
+    let v=if a==b||fraction==0.0{x}
+        else if fraction==1.0{y}
+        else if t.is_bigint_sequence()&&fraction==0.5{
+            let int=|p:&[u8]|->Result<i128,String>{
+                Ok(i128::from((u64::from_be_bytes(p[1..].try_into().map_err(|_|"invalid BIGINT quantile")?)^(1u64<<63))as i64))
+            };
+            crate::numeric::scaled_mean(int(a)?+int(b)?,2,0).ok_or("invalid integer quantile")?
+        }else{x*(1.0-fraction)+y*fraction};
+    Ok(Output::Scalar(Some(if result==LogicalType::Float{crate::numeric::float_key(v as f32)}else{crate::numeric::double_key(v)})))
+}
+
+#[cfg(test)]
+mod sequence_quantile_tests{
+    use super::*;
+    #[test]
+    fn quantile_order_statistics_and_continuous_types(){
+        let q=|fraction|QuantileProbability{fraction,exact:None};
+        let t=LogicalType::BigIntList;
+        let b=encode(&[Some(40),Some(10),None,Some(30),Some(20)]);
+        for (p,expected) in [(0.0,10),(0.25,10),(0.5,20),(0.75,30),(1.0,40),(-0.25,40),(-1.0,10)]{
+            assert!(matches!(sequence_quantile(t,&b,q(p),false),Ok(Output::List(Some(v))) if decode(&v)==Some(vec![Some(expected)])));
+        }
+        assert!(matches!(sequence_quantile(t,&b,q(0.25),true),Ok(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k)==17.5));
+        assert!(matches!(sequence_quantile(t,&b,q(-0.25),true),Ok(Output::Scalar(Some(k))) if crate::numeric::double_from_key(k)==32.5));
+        assert!(matches!(sequence_quantile(t,&[],q(0.5),false),Ok(Output::List(None))));
+        assert!(sequence_quantile(t,&b,q(1.1),true).is_err());
+        let d=DecimalType::new(38,2).unwrap();
+        let m=10i128.pow(38)-1;
+        let t=LogicalType::DecimalList(d);
+        let b=decimal_encode(d,&[Some(Decimal::from_scaled(d,-m).unwrap()),Some(Decimal::from_scaled(d,m).unwrap())]);
+        assert!(matches!(sequence_quantile(t,&b,q(0.5),true),Ok(Output::Wide(Some(0)))));
+        let t=LogicalType::TextList;
+        let b=text_encode_for(t,"['z','a',NULL,'b']").unwrap();
+        assert!(matches!(sequence_quantile(t,&b,q(0.5),false),Ok(Output::List(Some(v))) if v==text_encode_for(t,"['b']").unwrap()));
+        assert!(sequence_quantile(t,&b,q(0.5),true).is_err());
     }
 }
