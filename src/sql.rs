@@ -2147,3 +2147,60 @@ mod decimal_sql_tests{
         assert!(db.execute("ALTER TABLE t ALTER COLUMN v TYPE BIGINT").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod typed_arithmetic_sql_tests{
+    use crate::database::{Database,LogicalType,ResultSet,Value};
+    use crate::numeric::{Decimal,DecimalType};
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    fn dec(w:u8,s:u8,text:&str)->Value{
+        Value::Decimal(Decimal::parse_exact(DecimalType::new(w,s).unwrap(),text).unwrap())
+    }
+    #[test]
+    fn decimal_projection_exact_scale_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT, a DECIMAL(8,2),b DECIMAL(4,1))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1.25,2.0),(2,-3.50,1.5),(3,NULL,2.0)").unwrap();
+        let q="CREATE TABLE c AS SELECT id,a*b AS product,a+0.25 AS total FROM t";
+        db.execute(q).unwrap();
+        assert_eq!(db.column_types("c"),Some([LogicalType::BigInt,
+            LogicalType::Decimal(DecimalType::new(12,3).unwrap()),
+            LogicalType::Decimal(DecimalType::new(9,2).unwrap())].as_slice()));
+        assert_eq!(rows(db.execute("SELECT product,total FROM c ORDER BY id").unwrap()),vec![
+            vec![dec(12,3,"2.500"),dec(9,2,"1.50")],
+            vec![dec(12,3,"-5.250"),dec(9,2,"-3.25")],
+            vec![Value::Null,Value::Null]]);
+    }
+    #[test]
+    fn float_precision_and_double_promotion(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT,f FLOAT,d DOUBLE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,16777216,1.0),(2,NULL,2.0)").unwrap();
+        let q="SELECT f+1 AS narrow,f+d AS wide,CAST(f AS DOUBLE)+1 AS promoted FROM t ORDER BY id";
+        assert_eq!(rows(db.execute(q).unwrap()),vec![
+            vec![Value::float(16777216.0),Value::float(16777217.0),Value::float(16777217.0)],
+            vec![Value::Null,Value::Null,Value::Null]]);
+    }
+    #[test]
+    fn filtered_decimal_cast_never_evaluates_excluded_rows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT,a DECIMAL(8,3))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1.235),(2,99999.999),(3,NULL)").unwrap();
+        assert_eq!(rows(db.execute("SELECT CAST(a AS DECIMAL(4,2)) AS x FROM t WHERE id=1").unwrap()),vec![vec![dec(4,2,"1.24")]]);
+        assert!(db.execute("SELECT CAST(a AS DECIMAL(4,2)) FROM t").is_err());
+        assert_eq!(rows(db.execute("SELECT TRY_CAST(a AS DECIMAL(4,2)) AS x FROM t ORDER BY id").unwrap()),vec![
+            vec![dec(4,2,"1.24")],vec![Value::Null],vec![Value::Null]]);
+    }
+    #[test]
+    fn typed_literal_binding_on_integer_schema_and_precision_limit(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert_eq!(rows(db.execute("SELECT CAST(1.5 AS FLOAT)*2 FROM t").unwrap()),vec![vec![Value::float(3.0)]]);
+        assert!(db.execute("SELECT CAST(1 AS DECIMAL(38,0))+1 FROM t").is_err());
+        assert!(db.execute("SELECT id+0.25 FROM t").is_err());
+    }
+}
