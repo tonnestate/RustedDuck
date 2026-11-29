@@ -651,7 +651,7 @@ mod integer_numeric_cast_tests{
             vec![vec![Value::float(16777216.0),Value::float(16777217.0),dec(20,0,"18446744073709551615"),dec(30,2,"-100000000000000000000.00")],
                 vec![Value::Null,Value::Null,Value::Null,Value::Null]]);
         db.execute("CREATE TABLE out AS SELECT CAST(a AS DOUBLE) AS x FROM t").unwrap();
-        assert_eq!(db.column_types("out").unwrap().as_ref(), &[LogicalType::Double]);
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Double][..]));
     }
     #[test]
     fn integer_to_decimal_overflow_is_row_local_only_for_try_cast(){
