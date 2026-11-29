@@ -509,3 +509,18 @@ mod tests{
         assert_eq!(c.add(Some(1)),Err(NumericError::Overflow));assert_eq!(c,before);
     }
 }
+
+
+#[cfg(test)]
+mod scaled_mean_tests{
+    use super::*;
+    #[test]
+    fn rational_average_rounds_once(){
+        assert_eq!(scaled_mean(0,0,38),None);
+        assert_eq!(scaled_mean(15,2,1),Some(0.75));
+        assert_eq!(scaled_mean(-15,2,1),Some(-0.75));
+        assert_eq!(scaled_mean((1i128<<53)+1,1,0),Some((1u64<<53) as f64));
+        assert_eq!(scaled_mean(1,1,38).unwrap().to_bits(),1e-38f64.to_bits());
+        assert_eq!(scaled_mean(1,u64::MAX,38).unwrap().to_bits(),(5.421010862427522e-58f64).to_bits());
+    }
+}
