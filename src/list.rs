@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -105,6 +105,8 @@ impl Function{
         "list_unique"|"array_unique"=>Self::Unique,
         "list_product"=>Self::Product,"list_median"=>Self::Median,
         "list_mode"=>Self::Mode,"list_entropy"=>Self::Entropy,
+        "list_bool_and"=>Self::BoolAnd,"list_bool_or"=>Self::BoolOr,
+        "list_bit_and"=>Self::BitAnd,"list_bit_or"=>Self::BitOr,"list_bit_xor"=>Self::BitXor,
         "list_skewness"=>Self::Skewness,"list_kurtosis"=>Self::Kurtosis,
         "list_kurtosis_pop"=>Self::KurtosisPop,"list_mad"=>Self::Mad,
         "list_var_pop"=>Self::VarPop,"list_var_samp"|"list_variance"=>Self::VarSamp,
@@ -130,6 +132,8 @@ impl Function{
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
         Self::Product=>"list_product",Self::Median=>"list_median",
         Self::Mode=>"list_mode",Self::Entropy=>"list_entropy",
+        Self::BoolAnd=>"list_bool_and",Self::BoolOr=>"list_bool_or",
+        Self::BitAnd=>"list_bit_and",Self::BitOr=>"list_bit_or",Self::BitXor=>"list_bit_xor",
         Self::Skewness=>"list_skewness",Self::Kurtosis=>"list_kurtosis",
         Self::KurtosisPop=>"list_kurtosis_pop",Self::Mad=>"list_mad",
         Self::VarPop=>"list_var_pop",Self::VarSamp=>"list_var_samp",
@@ -137,7 +141,7 @@ impl Function{
         Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -2250,5 +2254,114 @@ mod sequence_quantile_tests{
         let b=text_encode_for(t,"['z','a',NULL,'b']").unwrap();
         assert!(matches!(sequence_quantile(t,&b,q(0.5),false),Ok(Output::List(Some(v))) if v==text_encode_for(t,"['b']").unwrap()));
         assert!(sequence_quantile(t,&b,q(0.5),true).is_err());
+    }
+}
+
+
+// Native aggregate folds over the existing BOOLEAN and BIGINT codecs.
+// Unlike scalar three-valued AND/OR, aggregate BOOL_AND/OR skip NULL.
+pub(crate) fn bit_fold_type(f:Function,t:LogicalType)->Option<LogicalType>{
+    match f{
+        Function::BoolAnd|Function::BoolOr if t.is_bool_sequence()=>Some(LogicalType::Boolean),
+        Function::BitAnd|Function::BitOr|Function::BitXor if t.is_bigint_sequence()=>Some(LogicalType::BigInt),
+        _=>None,
+    }
+}
+pub(crate) fn sequence_bit_fold(f:Function,t:LogicalType,b:&[u8])->Result<Option<i64>,String>{
+    let ty=bit_fold_type(f,t).ok_or("unsupported bit aggregate input type")?;
+    if ty==LogicalType::Boolean{
+        // A two-bit symbol is 00=end, 01=false, 10=true, 11=NULL.
+        // Consume and validate the terminator even after the aggregate
+        // is logically determined. No decoded vector is allocated.
+        if b.is_empty()||b.len()>MAX_ELEMENTS/4+1{return Err("invalid BOOLEAN LIST".into());}
+        let (mut seen_false,mut seen_true,mut count)=(false,false,0usize);
+        for (i,&byte) in b.iter().enumerate(){
+            for j in 0..4{
+                let shift=6-2*j;
+                let symbol=(byte>>shift)&3;
+                if symbol==0{
+                    if i+1!=b.len()||byte&((1u8<<shift)-1)!=0||
+                        t.array_length().is_some_and(|n|n as usize!=count){
+                        return Err("invalid BOOLEAN LIST terminator or dimension".into());
+                    }
+                    return Ok((seen_false||seen_true).then_some(i64::from(
+                        if f==Function::BoolAnd{!seen_false}else{seen_true}
+                    )));
+                }
+                if count>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+                count+=1;
+                match symbol{1=>seen_false=true,2=>seen_true=true,3=>{},_=>unreachable!()}
+            }
+        }
+        return Err("missing BOOLEAN LIST terminator".into());
+    }
+    if b.len()%9!=0||b.len()/9>MAX_ELEMENTS||
+        t.array_length().is_some_and(|n|n as usize!=b.len()/9){
+        return Err("invalid BIGINT LIST length".into());
+    }
+    let mut acc=None::<i64>;
+    for p in b.chunks_exact(9){
+        match p[0]{
+            1 if p[1..].iter().all(|&x|x==0)=>continue,
+            0=>{},
+            _=>return Err("invalid BIGINT LIST cell".into()),
+        }
+        // Undo the order-preserving sign-bit transform before combining
+        // actual two's-complement integer bits.
+        let v=(u64::from_be_bytes(p[1..].try_into().map_err(|_|"invalid BIGINT cell")?)^(1u64<<63))as i64;
+        acc=Some(match (acc,f){
+            (None,_)=>v,
+            (Some(a),Function::BitAnd)=>a&v,
+            (Some(a),Function::BitOr)=>a|v,
+            (Some(a),Function::BitXor)=>a^v,
+            _=>return Err("invalid bit aggregate".into()),
+        });
+    }
+    Ok(acc)
+}
+
+#[cfg(test)]
+mod sequence_bit_fold_tests{
+    use super::*;
+    #[test]
+    fn exhaustive_boolean_folds(){
+        let t=LogicalType::BoolList;
+        for len in 0..=5u32{
+            for mut code in 0..3u32.pow(len){
+                let mut v=Vec::new();
+                for _ in 0..len{
+                    v.push(match code%3{0=>None,1=>Some(false),_=>Some(true)});
+                    code/=3;
+                }
+                let b=bool_encode(&v);
+                let present=v.iter().flatten().copied().collect::<Vec<_>>();
+                let and=(!present.is_empty()).then_some(i64::from(present.iter().all(|&x|x)));
+                let or=(!present.is_empty()).then_some(i64::from(present.iter().any(|&x|x)));
+                assert_eq!(sequence_bit_fold(Function::BoolAnd,t,&b),Ok(and));
+                assert_eq!(sequence_bit_fold(Function::BoolOr,t,&b),Ok(or));
+            }
+        }
+        assert!(sequence_bit_fold(Function::BoolAnd,t,&[0x01]).is_err());
+        assert!(sequence_bit_fold(Function::BoolOr,t,&[0xff]).is_err());
+        assert!(sequence_bit_fold(Function::BoolOr,LogicalType::BoolArray(2),&bool_encode(&[Some(true)])).is_err());
+    }
+    #[test]
+    fn exhaustive_signed_bit_folds(){
+        let t=LogicalType::BigIntList;
+        let alphabet=[None,Some(0),Some(-1),Some(i64::MIN),Some(i64::MAX),Some(9),Some(3)];
+        for mut code in 0..7u32.pow(4){
+            let mut v=Vec::new();
+            for _ in 0..4{v.push(alphabet[(code%7)as usize]);code/=7;}
+            let b=encode(&v);
+            assert_eq!(sequence_bit_fold(Function::BitAnd,t,&b),Ok(v.iter().flatten().copied().reduce(|a,b|a&b)));
+            assert_eq!(sequence_bit_fold(Function::BitOr,t,&b),Ok(v.iter().flatten().copied().reduce(|a,b|a|b)));
+            assert_eq!(sequence_bit_fold(Function::BitXor,t,&b),Ok(v.iter().flatten().copied().reduce(|a,b|a^b)));
+        }
+        for f in [Function::BitAnd,Function::BitOr,Function::BitXor]{
+            assert_eq!(sequence_bit_fold(f,t,&[]),Ok(None));
+            assert!(sequence_bit_fold(f,t,&[2;9]).is_err());
+            assert!(sequence_bit_fold(f,t,&[1;9]).is_err());
+            assert!(sequence_bit_fold(f,LogicalType::BigIntArray(2),&encode(&[Some(1)])).is_err());
+        }
     }
 }

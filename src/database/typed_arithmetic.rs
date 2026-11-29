@@ -85,6 +85,7 @@ enum Kind{
     SequenceCount(Box<Bound>,bool),
     SequenceStatistic(crate::list::Function,Box<Bound>),
     SequenceFrequency(Box<Bound>,bool),
+    SequenceBitFold(crate::list::Function,Box<Bound>),
     SequenceQuantile(Box<Bound>,crate::list::QuantileProbability,bool),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
@@ -175,6 +176,8 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     "min"=>Function::Min,"max"=>Function::Max,
                     "product"=>Function::Product,"median"=>Function::Median,
                     "mode"=>Function::Mode,"entropy"=>Function::Entropy,
+                    "bool_and"=>Function::BoolAnd,"bool_or"=>Function::BoolOr,
+                    "bit_and"=>Function::BitAnd,"bit_or"=>Function::BitOr,"bit_xor"=>Function::BitXor,
                     "skewness"=>Function::Skewness,"kurtosis"=>Function::Kurtosis,
                     "kurtosis_pop"=>Function::KurtosisPop,"mad"=>Function::Mad,
                     "var_pop"=>Function::VarPop,"var_samp"|"variance"=>Function::VarSamp,
@@ -182,6 +185,14 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     _=>return Err(error("LIST_AGGREGATE function not yet supported")),
                 };
                 return bind(&Scalar::ListCall(op,vec![input.clone()]),types,resolve);
+            }
+            if matches!(f,Function::BoolAnd|Function::BoolOr|Function::BitAnd|Function::BitOr|Function::BitXor){
+                let default=if matches!(f,Function::BoolAnd|Function::BoolOr){LogicalType::BoolList}else{LogicalType::BigIntList};
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:default,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                let ty=crate::list::bit_fold_type(*f,input.ty).ok_or_else(||error("LIST bit aggregate requires BOOLEAN or BIGINT elements matching its operation"))?;
+                return Ok(Bound{ty,kind:Kind::SequenceBitFold(*f,Box::new(input))});
             }
             if matches!(f,Function::Mode|Function::Entropy){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
@@ -1638,6 +1649,20 @@ impl Bound{
                     for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
                 }
                 values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::SequenceBitFold(f,input)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{values.push(None);continue;};
+                    if let Some(v)=cache.get(&id){values.push(*v);continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,bytes.len(),if input.ty.is_bool_sequence(){4}else{1})?;
+                    let v=crate::list::sequence_bit_fold(*f,input.ty,bytes).map_err(|_|QueryError::InvalidBindings)?;
+                    cache.insert(id,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
             }
             Kind::SequenceFrequency(input,mode)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
@@ -3347,5 +3372,23 @@ mod quantile_aggregate_sql_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::Varchar,LogicalType::Decimal(d)][..]));
         assert!(db.execute("SELECT list_aggregate(l,'quantile_cont',1.1) FROM t").is_err());
         assert!(db.execute("SELECT list_aggregate(l,'quantile_disc',NULL) FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sequence_bit_fold_sql_tests{
+    use super::*;
+    #[test]
+    fn bit_and_boolean_aggregates_and_result_types(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],b BOOLEAN[],a BIGINT[3],m BOOLEAN[2])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[3,3,9,NULL],[true,NULL,false],[3,3,9],[true,NULL]),(2,[],[],NULL,NULL),(3,[NULL],[NULL],NULL,NULL),(4,NULL,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_bit_and(l),list_bit_or(l),list_bit_xor(l),list_bool_and(b),list_bool_or(b),list_aggregate(a,'bit_xor'),list_aggregate(m,'bool_and') FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(1),Value::Integer(11),Value::Integer(9),Value::Boolean(false),Value::Boolean(true),Value::Integer(9),Value::Boolean(true)]);
+        for row in &rows[1..]{assert_eq!(*row,vec![Value::Null;7]);}
+        db.execute("CREATE TABLE out AS SELECT list_bit_and(a) AS x,list_bool_or(m) AS b FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::Boolean][..]));
+        assert!(db.execute("SELECT list_bit_and(b) FROM t").is_err());
+        assert!(db.execute("SELECT list_bool_and(l) FROM t").is_err());
     }
 }
