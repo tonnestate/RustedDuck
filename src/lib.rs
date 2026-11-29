@@ -13,6 +13,7 @@ pub mod numeric;
 pub mod temporal;
 pub mod uuid;
 pub mod blob;
+pub mod bitstring;
 pub mod list;
 pub mod nested;
 mod text;
