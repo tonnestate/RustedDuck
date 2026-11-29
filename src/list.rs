@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -90,6 +90,7 @@ impl Function{
         "list_resize"|"array_resize"=>Self::Resize,
         "list_select"|"array_select"=>Self::Select,
         "list_where"|"array_where"=>Self::Where,
+        "list_transform"|"list_apply"|"array_transform"|"array_apply"|"apply"=>Self::Transform,
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
@@ -104,14 +105,14 @@ impl Function{
         Self::InnerProduct=>"list_inner_product",Self::NegativeInnerProduct=>"list_negative_inner_product",
         Self::Distance=>"list_distance",Self::CosineSimilarity=>"list_cosine_similarity",Self::CosineDistance=>"list_cosine_distance",
         Self::CrossProduct=>"array_cross_product",
-        Self::Resize=>"list_resize",Self::Select=>"list_select",Self::Where=>"list_where",
+        Self::Resize=>"list_resize",Self::Select=>"list_select",Self::Where=>"list_where",Self::Transform=>"list_transform",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
         Self::Sort=>"list_sort",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Sort|Self::Distinct|Self::Reverse=>n==1,Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Transform=>n==4,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1456,4 +1457,84 @@ mod sequence_mask_tests{
         assert_eq!(result.len(),MAX_ELEMENTS*9);
         assert!(decode(&result).unwrap().iter().all(Option::is_none));
     }
+}
+
+// Adapt existing homogeneous child encodings to the scalar executor.
+pub(crate) fn lambda_input(t:LogicalType,b:&[u8],dictionary:&mut crate::text::Dictionary)->Result<Vec<crate::predicate::Column>,String>{
+    let lanes=if t.is_bigint_sequence(){
+        vec![decode(b).ok_or("invalid BIGINT LIST")?]
+    }else if t.is_bool_sequence(){
+        vec![bool_decode(b).ok_or("invalid BOOLEAN LIST")?.into_iter().map(|v|v.map(i64::from)).collect()]
+    }else if t.is_text_sequence(){
+        let mut v=Vec::new();
+        for x in text_decode(b).ok_or("invalid VARCHAR LIST")?{
+            v.push(x.as_deref().map(|s|dictionary.intern(s)).transpose()?);
+        }
+        vec![v]
+    }else if t.float_element().is_some(){
+        vec![float_decode(t,b).ok_or("invalid floating LIST")?]
+    }else if let Some(d)=t.decimal_element(){
+        let mut out:Vec<Vec<Option<i64>>>=(0..d.physical_lanes()).map(|_|Vec::new()).collect();
+        for x in decimal_decode(t,b).ok_or("invalid DECIMAL LIST")?{
+            match x{
+                None=>for lane in &mut out{lane.push(None);},
+                Some(v) if out.len()==1=>out[0].push(Some(v.coefficient() as i64)),
+                Some(v)=>{
+                    let (h,l)=crate::wide::split(LogicalType::HugeInt,crate::wide::Integer::Signed(v.coefficient())).ok_or("invalid DECIMAL coefficient")?;
+                    out[0].push(Some(h));out[1].push(Some(l));
+                }
+            }
+        }
+        out
+    }else{return Err("unsupported lambda input type".into());};
+    Ok(lanes.into_iter().map(crate::representation::choose).collect())
+}
+pub(crate) fn lambda_output_domain(t:LogicalType)->Option<LogicalType>{
+    Some(match t{
+        t if t.signed()=>LogicalType::BigIntList,
+        LogicalType::Boolean=>LogicalType::BoolList,
+        LogicalType::Varchar=>LogicalType::TextList,
+        LogicalType::Float=>LogicalType::FloatList,
+        LogicalType::Double=>LogicalType::DoubleList,
+        LogicalType::Decimal(d)=>LogicalType::DecimalList(d),
+        _=>return None,
+    })
+}
+pub(crate) fn lambda_output(t:LogicalType,lanes:&[crate::predicate::Column],n:usize,dictionary:&crate::text::Dictionary)->Result<Vec<u8>,String>{
+    if n>MAX_ELEMENTS||lanes.len()!=crate::wide::width(&[sequence_element(t).ok_or("invalid lambda type")?])||lanes.iter().any(|c|c.len()!=n){return Err("invalid lambda output shape".into());}
+    let h=&lanes[0];
+    if t.is_bigint_sequence(){return Ok(encode(&(0..n).map(|i|h.get(i)).collect::<Vec<_>>()));}
+    if t.is_bool_sequence(){
+        let mut v=Vec::with_capacity(n);
+        for i in 0..n{v.push(match h.get(i){None=>None,Some(0)=>Some(false),Some(1)=>Some(true),_=>return Err("invalid BOOLEAN lambda result".into())});}
+        return Ok(bool_encode(&v));
+    }
+    if t.is_text_sequence(){
+        let mut out=Vec::new();
+        for i in 0..n{
+            let value=h.get(i).map(|id|dictionary.get(id).map(|s|s.as_ref()).ok_or("invalid text lambda ID")).transpose()?;
+            let size=match value{None=>1,Some(s)=>s.len().checked_add(s.bytes().filter(|&b|b==0).count()).and_then(|v|v.checked_add(3)).ok_or("LIST byte limit")?};
+            if size>crate::text::MAX_BYTES.saturating_sub(out.len()){return Err("LIST byte limit".into());}
+            let b=sequence_singleton(t,h.get(i),None,value)?;
+            out.extend_from_slice(&b);
+        }
+        return Ok(out);
+    }
+    if let Some(e)=t.float_element(){
+        let v=(0..n).map(|i|h.get(i)).collect::<Vec<_>>();
+        if v.iter().flatten().any(|&k|!crate::numeric::canonical_key(e,k)){return Err("invalid floating lambda result".into());}
+        return Ok(float_encode(e,&v));
+    }
+    if let Some(d)=t.decimal_element(){
+        let mut v=Vec::with_capacity(n);
+        for i in 0..n{
+            let lo=lanes.get(1).and_then(|c|c.get(i));
+            v.push(match h.get(i){
+                None=>{if lo.is_some(){return Err("invalid DECIMAL NULL lanes".into());}None},
+                Some(h)=>Some(crate::numeric::decode_decimal(d,h,lo).ok_or("invalid DECIMAL lambda result")?),
+            });
+        }
+        return Ok(decimal_encode(d,&v));
+    }
+    Err("unsupported lambda output type".into())
 }

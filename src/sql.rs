@@ -6,7 +6,7 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, L, R, LB, RB, Comma, Dot, Star, Semi, Op(Compare) }
+enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, L, R, LB, RB, Comma, Dot, Star, Semi, Colon, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
@@ -28,6 +28,14 @@ impl Scalar {
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
             Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
+            Self::ListCall(crate::list::Function::Transform,args) if args.len()==4=>{
+                let params=match (&args[1],&args[2]){
+                    (Self::TextLiteral(p),Self::TextLiteral(i)) if i.is_empty()=>p.clone(),
+                    (Self::TextLiteral(p),Self::TextLiteral(i))=>format!("{p}, {i}"),
+                    _=>String::new(),
+                };
+                format!("list_transform({}, lambda {}: {})",args[0].label(),params,args[3].label())
+            }
             Self::ListCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::BinaryCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::TemporalCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
@@ -186,7 +194,7 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
             b'+'=>Token::Plus,b'-'=>Token::Minus,
             b'|' if b.get(i)==Some(&b'|')=>{i+=1;Token::Concat},
             b'('=>Token::L,b')'=>Token::R,b'['=>Token::LB,b']'=>Token::RB,b','=>Token::Comma,b'.'=>Token::Dot,
-            b'*'=>Token::Star,b';'=>Token::Semi,b'='=>Token::Op(Compare::Eq),
+            b'*'=>Token::Star,b';'=>Token::Semi,b':'=>Token::Colon,b'='=>Token::Op(Compare::Eq),
             b'<'|b'>'|b'!'=>Token::Op(match(c,b.get(i).copied()){
                 (b'<',Some(b'='))=>{i+=1;Compare::Le}
                 (b'>',Some(b'='))=>{i+=1;Compare::Ge}
@@ -209,7 +217,7 @@ fn render_tokens(tokens:&[Token])->String{
         Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
         Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
-        Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),
+        Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),Token::Colon=>":".into(),
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
             Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
     }).collect::<Vec<_>>().join(" ")
@@ -522,6 +530,17 @@ impl Parser {
             if let Some(function)=list{
                 let push_front=matches!(self.peek(),Some(Token::Word(w)) if w=="array_push_front");
                 self.next();self.expect(Token::L)?;
+                if function==crate::list::Function::Transform{
+                    let list=self.scalar(depth+1)?;
+                    self.expect(Token::Comma)?;self.word("lambda")?;
+                    let param=self.ident()?;
+                    let index=if self.take(Token::Comma){self.ident()?}else{String::new()};
+                    if param==index{return Err("duplicate lambda parameter".into());}
+                    self.expect(Token::Colon)?;
+                    let body=self.scalar(depth+1)?;
+                    self.expect(Token::R)?;
+                    return Ok(Scalar::ListCall(function,vec![list,Scalar::TextLiteral(param),Scalar::TextLiteral(index),body]));
+                }
                 let mut args=vec![self.scalar(depth+1)?];
                 while self.take(Token::Comma){
                     if args.len()>=64{return Err("LIST function argument limit".into());}

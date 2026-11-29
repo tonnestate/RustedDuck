@@ -77,6 +77,7 @@ enum Kind{
     VectorCross(Box<Bound>,Box<Bound>),
     SequenceResize(Box<Bound>,Box<Bound>,Box<Bound>),
     SequenceSelect(Box<Bound>,Box<Bound>,bool),
+    LambdaTransform(Box<Bound>,Box<Bound>,bool),
     BoolSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCast(Box<Bound>,bool),
@@ -120,7 +121,7 @@ fn literal_type(text:&str)->Result<LogicalType,DatabaseError>{
 fn widen(b:Bound)->Bound{
     if b.ty==LogicalType::Double{b}else{Bound{ty:LogicalType::Double,kind:Kind::WidenFloat(Box::new(b))}}
 }
-fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
     if let Some(text)=literal_text(e){
         let ty=text.as_deref().map(literal_type).transpose()?.unwrap_or(LogicalType::Decimal(decimal_type(1,0)?));
         return constant(ty,text.as_deref(),false);
@@ -130,6 +131,25 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if *f==Function::Transform{
+                let (Scalar::TextLiteral(param),Scalar::TextLiteral(index))=(&args[1],&args[2])else{return Err(error("invalid lambda parameters"));};
+                let list=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                let child=crate::list::sequence_element(list.ty).ok_or_else(||error("LIST_TRANSFORM requires sequence input"))?;
+                let mut local_types=vec![child];
+                if !index.is_empty(){local_types.push(LogicalType::BigInt);}
+                let local=|name:&Name|->Result<ColumnRef,DatabaseError>{
+                    if name.qualifier.is_none(){
+                        if &name.column==param{return Ok(ColumnRef{relation:0,column:0});}
+                        if !index.is_empty()&& &name.column==index{return Ok(ColumnRef{relation:0,column:1});}
+                    }
+                    Err(error("unknown lambda parameter; outer references not yet supported"))
+                };
+                let body=aggregate_input(&args[3],&local_types,&local)?;
+                let ty=crate::list::lambda_output_domain(body.ty).ok_or_else(||error("lambda result requires a supported homogeneous element type"))?;
+                return Ok(Bound{ty,kind:Kind::LambdaTransform(Box::new(list),Box::new(body),!index.is_empty())});
+            }
             if matches!(f,Function::Resize|Function::Select|Function::Where){
                 let list=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
                 let ty=list.as_ref().map(|b|list_domain(b.ty).ok_or_else(||error("LIST operation requires sequence input"))).transpose()?.unwrap_or(LogicalType::BigIntList);
@@ -1280,6 +1300,31 @@ impl Bound{
                     let output=crate::list::sequence_search(*f,*domain,bytes,&one).map_err(|_|QueryError::InvalidBindings)?;
                     let crate::list::Output::Scalar(v)=output else{return Err(QueryError::InvalidBindings);};
                     cache.insert(key,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::LambdaTransform(list,body,index)=>{
+                let lists=list.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=lists[0].get(i)else{values.push(None);continue;};
+                    if let Some(v)=cache.get(&id){values.push(Some(*v));continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?.clone();
+                    charge(work,bytes.len(),1)?;
+                    let mut lanes=crate::list::lambda_input(list.ty,&bytes,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                    let count=lanes.first().ok_or(QueryError::InvalidBindings)?.len();
+                    if *index{lanes.push(crate::representation::choose((1..=count).map(|i|Some(i as i64)).collect()));}
+                    let output=if count==0{
+                        (0..wide::width(&[body.ty])).map(|_|Column::constant(None,0)).collect::<Vec<_>>()
+                    }else{
+                        let children=PredicateBlock::from_columns(count,lanes,cache_limit()).map_err(QueryError::from)?;
+                        body.eval(&children,None,count,work,dictionary)?
+                    };
+                    let out=crate::list::lambda_output(self.ty,&output,count,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                    charge(work,out.len(),1)?;
+                    let v=dictionary.intern_blob(&out).map_err(|_|QueryError::JoinOutputLimit)?;
+                    cache.insert(id,v);values.push(Some(v));
                 }
                 vec![crate::representation::choose(values)]
             }
@@ -2546,5 +2591,34 @@ mod sequence_mask_sql_tests{
         assert!(db.execute("SELECT list_where(l,[1]) FROM t").is_err());
         db.execute("CREATE TABLE out AS SELECT list_where(l,m) AS l,list_where(d,m) AS d FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::TextList,LogicalType::DecimalList(d)][..]));
+    }
+}
+
+#[cfg(test)]
+mod lambda_transform_sql_tests{
+    use super::*;
+    #[test]
+    fn scoped_lambda_transform_and_index(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],b BOOLEAN[],s VARCHAR[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,NULL,3],[true,false,NULL],['a',NULL]),(2,[],[],[]),(3,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_transform(l,lambda x: x*x),list_transform(l,lambda x,i: x+i),list_apply(b,lambda x: NOT x),list_transform(s,lambda x: x) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let ints=|v:Vec<Option<i64>>|Value::BigIntList(v.into());
+        let texts=|v:Vec<Option<&str>>|Value::TextList(v.into_iter().map(|x|x.map(std::sync::Arc::<str>::from)).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![ints(vec![Some(1),None,Some(9)]),ints(vec![Some(2),None,Some(6)]),Value::BoolList(vec![Some(false),Some(true),None].into()),texts(vec![Some("a"),None])]);
+        assert_eq!(rows[1],vec![ints(vec![]),ints(vec![]),Value::BoolList(vec![].into()),texts(vec![])]);
+        assert_eq!(rows[2],vec![Value::Null;4]);
+        assert!(db.execute("SELECT list_transform(l,lambda x: id) FROM t").is_err());
+        assert!(db.execute("SELECT list_transform(l,lambda x,x: x) FROM t").is_err());
+        db.execute("CREATE TABLE out AS SELECT list_transform(l,lambda x: x+1) AS l FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntList][..]));
+    }
+    #[test]
+    fn floating_and_decimal_lambda_identity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(f FLOAT[],d DECIMAL(38,2)[])").unwrap();
+        db.execute("INSERT INTO t VALUES ([1.25,NULL],[999999999999999999999999999999999999.99,NULL])").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT f,d,list_transform(f,lambda x: x),list_transform(d,lambda x: x) FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0][0],rows[0][2]);assert_eq!(rows[0][1],rows[0][3]);
     }
 }
