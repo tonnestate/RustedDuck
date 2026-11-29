@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -89,6 +89,7 @@ impl Function{
         "array_cross_product"=>Self::CrossProduct,
         "list_resize"|"array_resize"=>Self::Resize,
         "list_select"|"array_select"=>Self::Select,
+        "list_where"|"array_where"=>Self::Where,
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
@@ -103,7 +104,7 @@ impl Function{
         Self::InnerProduct=>"list_inner_product",Self::NegativeInnerProduct=>"list_negative_inner_product",
         Self::Distance=>"list_distance",Self::CosineSimilarity=>"list_cosine_similarity",Self::CosineDistance=>"list_cosine_distance",
         Self::CrossProduct=>"array_cross_product",
-        Self::Resize=>"list_resize",Self::Select=>"list_select",
+        Self::Resize=>"list_resize",Self::Select=>"list_select",Self::Where=>"list_where",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
@@ -1405,5 +1406,54 @@ mod sequence_gather_tests{
         assert!(sequence_resize(LogicalType::TextList,&b,Some(MAX_ELEMENTS as i64),&b).is_err());
         let idx=encode(&vec![Some(1);MAX_ELEMENTS]);
         assert!(sequence_select(LogicalType::TextList,&b,&idx).is_err());
+    }
+}
+
+// Mask selection preserves input order and NULL payloads, and admits
+// out-of-range true positions as NULL. NULL mask elements are invalid.
+// Use the shared canonical-key gather path; no numerical recoding.
+pub(crate) fn sequence_where(t:LogicalType,bytes:&[u8],mask:&[u8])->Result<Vec<u8>,String>{
+    let values=sequence_keys(t,bytes)?;
+    let mask=bool_decode(mask).ok_or("invalid BOOLEAN mask")?;
+    if mask.iter().any(Option::is_none){return Err("NULL mask element in LIST_WHERE".into());}
+    gather_keys(t,mask.into_iter().enumerate().filter_map(|(i,m)|{
+        if m==Some(true){Some(values.get(i).copied().flatten())}else{None}
+    }))
+}
+
+#[cfg(test)]
+mod sequence_mask_tests{
+    use super::*;
+    #[test]
+    fn mask_selection_preserves_all_domains(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,a,expected) in [
+            (LogicalType::BigIntList,encode(&[Some(7),Some(8),None]),encode(&[Some(7),None,None])),
+            (LogicalType::BoolList,bool_encode(&[Some(true),Some(false),None]),bool_encode(&[Some(true),None,None])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['ü','x',NULL]").unwrap(),text_encode_for(LogicalType::TextList,"['ü',NULL,NULL]").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[1.25,2.5,NULL]").unwrap(),float_encode_for(LogicalType::FloatList,"[1.25,NULL,NULL]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[1.25,2.5,NULL]").unwrap(),float_encode_for(LogicalType::DoubleList,"[1.25,NULL,NULL]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,0.01,NULL]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,NULL,NULL]").unwrap()),
+        ]{
+            let mask=bool_encode(&[Some(true),Some(false),Some(true),Some(true)]);
+            let out=sequence_where(t,&a,&mask).unwrap();
+            assert_eq!(out,expected);
+            assert!(valid_binary_for(t,&out));
+            let empty=sequence_slice(t,Some(&a),Some(2),Some(1)).unwrap().unwrap();
+            assert_eq!(sequence_where(t,&a,&bool_encode(&[])),Ok(empty.clone()));
+            assert_eq!(sequence_where(t,&a,&bool_encode(&[Some(false)])),Ok(empty));
+            assert_eq!(sequence_where(t,&a,&bool_encode(&[Some(true)])),sequence_slice(t,Some(&a),Some(1),Some(1)).map(|v|v.unwrap()));
+            assert!(sequence_where(t,&a,&bool_encode(&[None])).is_err());
+            assert!(sequence_where(t,&a,&[]).is_err());
+        }
+    }
+    #[test]
+    fn empty_values_and_boundary_masks(){
+        let t=LogicalType::BigIntList;
+        assert_eq!(sequence_where(t,&[],&bool_encode(&[Some(true),Some(false),Some(true)])),Ok(encode(&[None,None])));
+        let mask=bool_encode(&vec![Some(true);MAX_ELEMENTS]);
+        let result=sequence_where(t,&[],&mask).unwrap();
+        assert_eq!(result.len(),MAX_ELEMENTS*9);
+        assert!(decode(&result).unwrap().iter().all(Option::is_none));
     }
 }
