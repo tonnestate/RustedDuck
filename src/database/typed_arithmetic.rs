@@ -57,6 +57,8 @@ enum Kind{
     TemporalCast(Box<Bound>,bool),
     TemporalBinary(Arithmetic,Box<Bound>,Box<Bound>),
     IntervalBinary(Arithmetic,Box<Bound>,Box<Bound>),
+    CalendarInterval(Arithmetic,Box<Bound>,Box<Bound>),
+    TimestampDifference(Box<Bound>,Box<Bound>),
     TextCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -177,7 +179,15 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
                 if l.ty==LogicalType::Interval&&r.ty==LogicalType::Interval&&matches!(op,Arithmetic::Add|Arithmetic::Subtract){
                     return Ok(Bound{ty:LogicalType::Interval,kind:Kind::IntervalBinary(*op,Box::new(l),Box::new(r))});
                 }
+                let calendar=|ty|matches!(ty,LogicalType::Date|LogicalType::Timestamp);
+                if (calendar(l.ty)&&r.ty==LogicalType::Interval&&matches!(op,Arithmetic::Add|Arithmetic::Subtract))||
+                    (l.ty==LogicalType::Interval&&calendar(r.ty)&&*op==Arithmetic::Add){
+                    return Ok(Bound{ty:LogicalType::Timestamp,kind:Kind::CalendarInterval(*op,Box::new(l),Box::new(r))});
+                }
                 return Err(error("unsupported INTERVAL arithmetic"));
+            }
+            if l.ty==LogicalType::Timestamp&&r.ty==LogicalType::Timestamp&&*op==Arithmetic::Subtract{
+                return Ok(Bound{ty:LogicalType::Interval,kind:Kind::TimestampDifference(Box::new(l),Box::new(r))});
             }
             if l.ty.is_temporal()||r.ty.is_temporal(){
                 // SQL integer literals normally bind to INTEGER when they fit.
@@ -549,6 +559,38 @@ impl Bound{
                     }
                 }
                 out.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::CalendarInterval(op,a,b)=>{
+                let (calendar,delta)=if a.ty==LogicalType::Interval{(b,a)}else{(a,b)};
+                let source=calendar.eval(block,selected,n,work,dictionary)?;
+                let interval=delta.eval(block,selected,n,work,dictionary)?;
+                let v=source.first().ok_or(QueryError::InvalidBindings)?;
+                let h=interval.first().ok_or(QueryError::InvalidBindings)?;
+                let l=interval.get(1).ok_or(QueryError::InvalidBindings)?;
+                let values=(0..n).map(|i|{
+                    match (v.get(i),h.get(i),l.get(i)){
+                        (Some(v),Some(h),Some(l))=>crate::temporal::apply_interval(calendar.ty,v,crate::temporal::Interval::from_lanes(h,l),*op==Arithmetic::Subtract)
+                            .map(Some).map_err(|_|QueryError::Overflow),
+                        (_,None,None)|(None,Some(_),Some(_))=>Ok(None),
+                        _=>Err(QueryError::InvalidBindings),
+                    }
+                }).collect::<Result<Vec<_>,_>>()?;
+                vec![crate::representation::choose(values)]
+            }
+            Kind::TimestampDifference(a,b)=>{
+                let left=a.eval(block,selected,n,work,dictionary)?;
+                let right=b.eval(block,selected,n,work,dictionary)?;
+                let a=left.first().ok_or(QueryError::InvalidBindings)?;
+                let b=right.first().ok_or(QueryError::InvalidBindings)?;
+                let mut high=Vec::with_capacity(n);let mut low=Vec::with_capacity(n);
+                for i in 0..n{
+                    let value=match(a.get(i),b.get(i)){
+                        (Some(a),Some(b))=>Some(crate::temporal::timestamp_difference(a,b).map_err(|_|QueryError::Overflow)?.lanes()),
+                        _=>None,
+                    };
+                    high.push(value.map(|v|v.0));low.push(value.map(|v|v.1));
+                }
+                vec![crate::representation::choose(high),crate::representation::choose(low)]
             }
             Kind::IntervalBinary(op,a,b)=>{
                 let left=a.eval(block,selected,n,work,dictionary)?;
@@ -1206,5 +1248,32 @@ mod temporal_binary_tests{
         assert_eq!(c.affine_parameters(),Some((2,1)));
         let c=temporal_binary_columns(Arithmetic::Subtract,LogicalType::Date,LogicalType::Date,&l,&l,128).unwrap();
         assert_eq!(c.range(),Some((0,0)));
+    }
+}
+
+#[cfg(test)]
+mod calendar_interval_sql_tests{
+    use super::*;
+    use crate::temporal::{Interval,parse_timestamp};
+    #[test]
+    fn calendar_interval_columns_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, a DATE, b TIMESTAMP, i INTERVAL)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'2000-01-31','2000-03-31 12:30:00','1 month'),(2,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a+i,i+a,b-i,b+i FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let stamp=|s|Value::Timestamp(parse_timestamp(s).unwrap());
+        assert_eq!(rows,vec![vec![stamp("2000-02-29"),stamp("2000-02-29"),stamp("2000-02-29 12:30:00"),stamp("2000-04-30 12:30:00")],vec![Value::Null;4]]);
+        db.execute("CREATE TABLE out AS SELECT b-i AS x FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Timestamp][..]));
+    }
+    #[test]
+    fn difference_preserves_signed_components(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(a TIMESTAMP,b TIMESTAMP)").unwrap();
+        db.execute("INSERT INTO t VALUES ('1969-12-31 23:59:59.999999','1970-01-02'),(NULL,'1970-01-01')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a-b FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Interval(Interval{months:0,days:-1,micros:-1})],vec![Value::Null]]);
+        db.execute("CREATE TABLE out AS SELECT a-b AS i FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Interval][..]));
     }
 }

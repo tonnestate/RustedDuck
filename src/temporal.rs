@@ -33,15 +33,19 @@ pub fn parse_date(text:&str)->Result<i32,String>{
     if n==i32::MIN||n==i32::MAX{return Err("DATE out of range".into());}
     Ok(n)
 }
-pub fn format_date(days:i32)->String{
-    if days==i32::MAX{return "infinity".into();}
-    if days==i32::MIN{return "-infinity".into();}
+fn civil_parts(days:i32)->(i64,i64,i64){
     let z=i64::from(days)+EPOCH;
     let era=z.div_euclid(146097);let doe=z.rem_euclid(146097);
     let yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
     let y=yoe+era*400;let doy=doe-(365*yoe+yoe/4-yoe/100);
     let mp=(5*doy+2)/153;let d=doy-(153*mp+2)/5+1;
     let m=mp+if mp<10{3}else{-9};let y=y+i64::from(m<=2);
+    (y,m,d)
+}
+pub fn format_date(days:i32)->String{
+    if days==i32::MAX{return "infinity".into();}
+    if days==i32::MIN{return "-infinity".into();}
+    let (y,m,d)=civil_parts(days);
     if y<=0{format!("{:04}-{m:02}-{d:02} (BC)",1-y)}
     else{format!("{y:04}-{m:02}-{d:02}")}
 }
@@ -306,5 +310,87 @@ mod interval_tests{
         assert!(Interval::parse("2147483648 months").is_err());
         assert!(Interval::parse("9223372036854775808 microseconds").is_err());
         assert!(Interval::parse("1 nonsense").is_err());
+    }
+}
+
+// Calendar arithmetic deliberately applies months before days and micros.
+// Month transport uses astronomical years and Euclidean division.
+fn shift_months(day:i32,months:i32)->Result<i32,String>{
+    if months==0{return Ok(day);}
+    let(y,m,d)=civil_parts(day);
+    let absolute=y*12+(m-1)+i64::from(months);
+    let year=absolute.div_euclid(12);let month=absolute.rem_euclid(12)+1;
+    let result=i32::try_from(coordinate(year,month,d.min(month_days(year,month))))
+        .map_err(|_|"calendar month overflow")?;
+    if result==i32::MIN||result==i32::MAX{return Err("calendar month overflow".into());}
+    Ok(result)
+}
+impl Interval{
+    pub fn checked_neg(self)->Option<Self>{
+        Some(Self{months:self.months.checked_neg()?,days:self.days.checked_neg()?,micros:self.micros.checked_neg()?})
+    }
+}
+/// DATE +/- INTERVAL produces TIMESTAMP. TIMESTAMP +/- INTERVAL
+/// preserves local civil time, applying the Gregorian month clamp first.
+pub(crate) fn apply_interval(ty:LogicalType,value:i64,interval:Interval,subtract:bool)->Result<i64,String>{
+    let delta=if subtract{interval.checked_neg().ok_or("INTERVAL negation overflow")?}else{interval};
+    let (day,time)=match ty{
+        LogicalType::Date=>{
+            let day=i32::try_from(value).map_err(|_|"invalid DATE")?;
+            if day==i32::MIN{return Ok(i64::MIN);}
+            if day==i32::MAX{return Ok(i64::MAX);}
+            (day,0)
+        }
+        LogicalType::Timestamp=>{
+            if value==i64::MIN||value==i64::MAX{return Ok(value);}
+            (timestamp_to_date(value),value.rem_euclid(MICROS_PER_DAY))
+        }
+        _=>return Err("unsupported calendar INTERVAL operand".into()),
+    };
+    let shifted=shift_months(day,delta.months)?;
+    let shifted=shifted.checked_add(delta.days).ok_or("calendar day overflow")?;
+    let whole_days=i32::try_from(delta.micros/MICROS_PER_DAY).map_err(|_|"calendar microsecond overflow")?;
+    let shifted=shifted.checked_add(whole_days).ok_or("calendar day overflow")?;
+    if shifted==i32::MIN||shifted==i32::MAX{return Err("calendar day overflow".into());}
+    let result=i128::from(shifted)*i128::from(MICROS_PER_DAY)+i128::from(time)+i128::from(delta.micros%MICROS_PER_DAY);
+    let result=i64::try_from(result).map_err(|_|"TIMESTAMP overflow")?;
+    if result==i64::MIN||result==i64::MAX{return Err("TIMESTAMP overflow".into());}
+    Ok(result)
+}
+pub(crate) fn timestamp_difference(left:i64,right:i64)->Result<Interval,String>{
+    if [left,right].iter().any(|&v|v==i64::MIN||v==i64::MAX){return Err("cannot subtract infinite timestamps".into());}
+    let delta=i128::from(left)-i128::from(right);
+    Ok(Interval{months:0,days:i32::try_from(delta/i128::from(MICROS_PER_DAY)).map_err(|_|"TIMESTAMP difference overflow")?,
+        micros:(delta%i128::from(MICROS_PER_DAY)) as i64})
+}
+#[cfg(test)]
+mod calendar_interval_tests{
+    use super::*;
+    fn interval(months:i32,days:i32,micros:i64)->Interval{Interval{months,days,micros}}
+    #[test]
+    fn month_clamps_and_negative_time(){
+        let cases=[
+            ("2000-01-31 12:00:00",interval(1,0,0),false,"2000-02-29 12:00:00"),
+            ("1900-01-31 12:00:00",interval(1,0,0),false,"1900-02-28 12:00:00"),
+            ("2000-03-31 00:00:00",interval(1,0,0),true,"2000-02-29 00:00:00"),
+            ("2000-01-31 00:00:00",interval(1,1,-1),false,"2000-02-29 23:59:59.999999"),
+            ("1970-01-01 00:00:00",interval(0,0,-1),false,"1969-12-31 23:59:59.999999"),
+            ("0001-01-31 00:00:00",interval(-1,0,0),false,"0001-12-31 00:00:00 (BC)"),
+        ];
+        for (src,i,sub,expected) in cases{
+            let v=apply_interval(LogicalType::Timestamp,parse_timestamp(src).unwrap(),i,sub).unwrap();
+            assert_eq!(v,parse_timestamp(expected).unwrap());
+        }
+        assert_eq!(apply_interval(LogicalType::Date,i64::from(i32::MAX),interval(1,0,0),false),Ok(i64::MAX));
+        assert!(apply_interval(LogicalType::Timestamp,i64::MAX-1,interval(0,0,1),false).is_err());
+        assert!(apply_interval(LogicalType::Timestamp,0,interval(i32::MIN,0,0),true).is_err());
+    }
+    #[test]
+    fn exact_timestamp_difference(){
+        assert_eq!(timestamp_difference(-1,MICROS_PER_DAY),Ok(interval(0,-1,-1)));
+        assert_eq!(timestamp_difference(MICROS_PER_DAY,-1),Ok(interval(0,1,1)));
+        let v=timestamp_difference(i64::MAX-1,i64::MIN+1).unwrap();
+        assert_eq!(i128::from(v.days)*i128::from(MICROS_PER_DAY)+i128::from(v.micros),i128::from(i64::MAX-1)-i128::from(i64::MIN+1));
+        assert!(timestamp_difference(i64::MAX,0).is_err());
     }
 }
