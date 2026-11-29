@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap,HashMap};
 use std::hash::{Hash,Hasher,DefaultHasher};
 mod linear_basis;
+mod resolvent;
 
 const MAX_NODES:usize=1_000_000;
 const MAX_EDGES:usize=8_000_000;
@@ -45,6 +46,9 @@ pub struct PprResult{
     pub state_dimension:usize,
     pub used_profile_quotient:bool,
     pub used_linear_basis:bool,
+    /// A direct stationary solve has zero power iterations. In this
+    /// case l1_step is the full-space fixed-point residual.
+    pub used_resolvent:bool,
 }
 impl PprResult{
     pub fn ranked(&self,limit:usize)->Vec<Rank>{
@@ -295,7 +299,7 @@ impl WeightedGraph{
         let probability_mass=score.iter().sum();
         Ok(Some(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations:steps+1,converged:estimate<=o.tolerance,l1_step:step,estimated_l1_error:estimate,
-            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true,used_linear_basis:false}))
+            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true,used_linear_basis:false,used_resolvent:false}))
     }
     fn transition_step(&self,score:&[f64],p:&[f64],damping:f64,next:&mut [f64],mass:&mut [f64]){
         let dangling=if let Some(mapping)=&self.profile_of{
@@ -346,9 +350,27 @@ impl WeightedGraph{
         let p=self.restart(seeds)?;
         let mut o=o;
         let original_budget=o.max_work;
+        // A direct stationary solve is optional; failed attempts are
+        // charged before the established iterative fallbacks.
+        if o.damping>0.0&&o.max_iterations>=32{
+            if let Some(basis)=&self.linear_basis{
+                let (result,spent)=basis.try_resolvent(self,&p,o);
+                if let Some(result)=result{return Ok(result);}
+                o.max_work=o.max_work.checked_sub(spent).ok_or(GraphError::WorkLimit)?;
+            }
+            let (result,spent)=resolvent::try_profile(self,&p,o);
+            if let Some(mut result)=result{
+                result.work_units=result.work_units.checked_add(original_budget-o.max_work).ok_or(GraphError::WorkLimit)?;
+                return Ok(result);
+            }
+            o.max_work=o.max_work.checked_sub(spent).ok_or(GraphError::WorkLimit)?;
+        }
         if let Some(basis)=&self.linear_basis{
             let (result,spent)=basis.try_solve(self,&p,o)?;
-            if let Some(result)=result{return Ok(result);}
+            if let Some(mut result)=result{
+                result.work_units=result.work_units.checked_add(original_budget-o.max_work).ok_or(GraphError::WorkLimit)?;
+                return Ok(result);
+            }
             o.max_work=o.max_work.checked_sub(spent).ok_or(GraphError::WorkLimit)?;
         }
         if let Some(mut result)=self.try_profile_solver(&p,o)?{
@@ -379,7 +401,7 @@ impl WeightedGraph{
         let probability_mass=score.iter().sum();
         Ok(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations,converged,l1_step:step,estimated_l1_error:estimate,probability_mass,
-            work_units:original_budget-remaining,state_dimension:self.node_count(),used_profile_quotient:false,used_linear_basis:false})
+            work_units:original_budget-remaining,state_dimension:self.node_count(),used_profile_quotient:false,used_linear_basis:false,used_resolvent:false})
     }
 }
 #[cfg(test)]
