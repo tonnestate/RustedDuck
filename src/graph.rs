@@ -51,6 +51,8 @@ pub struct PprResult{
     pub used_resolvent:bool,
     /// The immutable reduced system reused an existing LU factorization.
     pub reused_resolvent_factorization:bool,
+    /// Rank of the Woodbury correction used by the direct solver, zero otherwise.
+    pub resolvent_update_rank:usize,
 }
 impl PprResult{
     pub fn ranked(&self,limit:usize)->Vec<Rank>{
@@ -126,6 +128,15 @@ impl WeightedGraph{
         graph.build_profile_quotient();
         graph.linear_basis=linear_basis::LinearBasis::discover(&graph);
         Ok(graph)
+    }
+    /// Admit a new immutable graph from a complete replacement snapshot.
+    /// The bounded matrix cache is shared, but every transition profile
+    /// and basis is rebuilt. Exact matrix keys or checked low-rank
+    /// corrections are the only permitted reuse across snapshots.
+    pub fn updated_snapshot(&self,nodes:&[i64],edges:&[Edge])->Result<Self,GraphError>{
+        let mut next=Self::new(nodes,edges)?;
+        next.resolvent_cache=self.resolvent_cache.clone();
+        Ok(next)
     }
     pub fn node_count(&self)->usize{self.nodes.len()}
     /// Number of distinct positive source-target pairs before sharing.
@@ -304,7 +315,7 @@ impl WeightedGraph{
         let probability_mass=score.iter().sum();
         Ok(Some(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations:steps+1,converged:estimate<=o.tolerance,l1_step:step,estimated_l1_error:estimate,
-            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true,used_linear_basis:false,used_resolvent:false,reused_resolvent_factorization:false}))
+            probability_mass,work_units:used,state_dimension:g,used_profile_quotient:true,used_linear_basis:false,used_resolvent:false,reused_resolvent_factorization:false,resolvent_update_rank:0}))
     }
     fn transition_step(&self,score:&[f64],p:&[f64],damping:f64,next:&mut [f64],mass:&mut [f64]){
         let dangling=if let Some(mapping)=&self.profile_of{
@@ -406,7 +417,7 @@ impl WeightedGraph{
         let probability_mass=score.iter().sum();
         Ok(PprResult{scores:self.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations,converged,l1_step:step,estimated_l1_error:estimate,probability_mass,
-            work_units:original_budget-remaining,state_dimension:self.node_count(),used_profile_quotient:false,used_linear_basis:false,used_resolvent:false,reused_resolvent_factorization:false})
+            work_units:original_budget-remaining,state_dimension:self.node_count(),used_profile_quotient:false,used_linear_basis:false,used_resolvent:false,reused_resolvent_factorization:false,resolvent_update_rank:0})
     }
 }
 #[cfg(test)]

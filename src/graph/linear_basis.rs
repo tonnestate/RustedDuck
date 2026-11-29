@@ -113,14 +113,15 @@ impl LinearBasis{
                 a[i][i]=1.0;
                 for j in 0..r{a[j][i]-=o.damping*self.m[i][j];}
             }
-            let (z,reused)=g.resolvent_cache.solve(a,rhs);
-            spent=super::resolvent::reused_cost(cost,r,reused);
+            let base=super::resolvent::nonfactor_cost(cost,r);
+            let (z,usage)=g.resolvent_cache.solve_ranked(a,rhs,(o.max_work/2).saturating_sub(base));
+            spent=base.saturating_add(usage.work);
             let z=z?;
             let mut score=p.to_vec();
             for (row,&v) in self.v.iter().zip(&z){
                 for (s,&b) in score.iter_mut().zip(row){*s+=(o.damping*v)*b;}
             }
-            super::resolvent::finalize(g,p,o,score,spent,r,true,false,reused)
+            super::resolvent::finalize(g,p,o,score,spent,r,true,false,usage.reused,usage.rank)
         })();
         (result,spent)
     }
@@ -201,7 +202,7 @@ impl LinearBasis{
         }
         Ok((Some(PprResult{scores:g.nodes.iter().zip(score).map(|(&node,score)|Rank{node,score}).collect(),
             iterations:steps+1,converged:true,l1_step:step,estimated_l1_error:estimate,probability_mass,
-            work_units:spent,state_dimension:r+1,used_profile_quotient:false,used_linear_basis:true,used_resolvent:false,reused_resolvent_factorization:false}),spent))
+            work_units:spent,state_dimension:r+1,used_profile_quotient:false,used_linear_basis:true,used_resolvent:false,reused_resolvent_factorization:false,resolvent_update_rank:0}),spent))
     }
 }
 #[cfg(test)]
