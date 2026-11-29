@@ -1230,6 +1230,12 @@ impl Database{
                     let ty=domains[r.relation][r.column];
                     (r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?)}
                 Condition::TextCompare(n,op,value)=>{let r=bind(n)?;
+                    let ty=domains[r.relation][r.column];
+                    if ty.is_nested(){
+                        if let Ok(schema @ crate::nested::NestedType::Enum(_))=crate::nested::catalog_schema(ty){
+                            return Ok((r.relation,dictionaries[r.relation].compare_enum_text(wide::start(&domains[r.relation],r.column),*op,&schema,value).map_err(DatabaseError::Sql)?));
+                        }
+                    }
                     if domains[r.relation][r.column].decimal_element().is_some(){let bytes=crate::list::decimal_encode_for(domains[r.relation][r.column],value).map_err(DatabaseError::Sql)?;return Ok((r.relation,dictionaries[r.relation].compare_blob(wide::start(&domains[r.relation],r.column),*op,&bytes)));}
                     if domains[r.relation][r.column].float_element().is_some(){let bytes=crate::list::float_encode_for(domains[r.relation][r.column],value).map_err(DatabaseError::Sql)?;return Ok((r.relation,dictionaries[r.relation].compare_blob(wide::start(&domains[r.relation],r.column),*op,&bytes)));}
                     if domains[r.relation][r.column].is_bool_sequence(){let bytes=crate::list::bool_encode_for(domains[r.relation][r.column],value).map_err(DatabaseError::Sql)?;return Ok((r.relation,dictionaries[r.relation].compare_blob(wide::start(&domains[r.relation],r.column),*op,&bytes)));}

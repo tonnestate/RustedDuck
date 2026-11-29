@@ -51,6 +51,24 @@ impl Dictionary{
         }).collect::<Vec<_>>();
         Predicate::Membership{column,values:ids.into()}
     }
+    pub(crate) fn compare_enum_text(&self,column:usize,op:Compare,schema:&crate::nested::NestedType,value:&str)->Result<Predicate,String>{
+        let crate::nested::NestedType::Enum(labels)=schema else{return Err("ENUM predicate type mismatch".into());};
+        // Resolve logical label comparisons to a set of existing physical
+        // IDs. Avoid decoding unrelated entries in the shared dictionary.
+        let mut ids=Vec::new();
+        for (index,label) in labels.iter().enumerate(){
+            let cmp=label.as_str().cmp(value);
+            let yes=match op{Compare::Eq=>cmp.is_eq(),Compare::Ne=>!cmp.is_eq(),Compare::Lt=>cmp.is_lt(),Compare::Le=>!cmp.is_gt(),Compare::Gt=>cmp.is_gt(),Compare::Ge=>!cmp.is_lt()};
+            if yes{
+                let bytes=if labels.len()<=256{vec![1,index as u8]}else{
+                    let [hi,lo]=(index as u16).to_be_bytes();vec![1,hi,lo]
+                };
+                if let Some(id)=self.blob_id(&bytes){ids.push(id);}
+            }
+        }
+        ids.sort_unstable();ids.dedup();
+        Ok(Predicate::Membership{column,values:ids.into()})
+    }
     pub(crate) fn compare_bitstring(&self,column:usize,op:Compare,value:&[u8])->Predicate{
         if matches!(op,Compare::Eq|Compare::Ne){return self.compare_blob(column,op,value);}
         let ids=self.1.values.iter().enumerate().filter_map(|(i,s)|{

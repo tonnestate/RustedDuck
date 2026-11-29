@@ -98,6 +98,7 @@ enum Kind{
     UnionProject(Box<Bound>,Option<usize>),
     UnionCast(Box<Bound>,Vec<u8>,bool),
     EnumCast(Box<Bound>,bool),
+    EnumQuery(crate::list::Function,Vec<Bound>,crate::nested::NestedType),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
     MapEntries(Box<Bound>,bool),
@@ -389,6 +390,24 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Some((lo,hi))
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
+            }
+            if matches!(f,Function::EnumCode|Function::EnumFirst|Function::EnumLast|Function::EnumRange|Function::EnumRangeBoundary){
+                use crate::nested as ns;
+                let mut inputs=Vec::new();
+                for e in args{
+                    if matches!(e,Scalar::Literal(None)){inputs.push(None);}else{inputs.push(Some(bind(e,types,resolve)?));}
+                }
+                let ty=inputs.iter().flatten().next().ok_or_else(||error("ENUM query requires a typed ENUM argument"))?.ty;
+                let schema=ns::catalog_schema(ty).map_err(|_|error("ENUM query requires ENUM input"))?;
+                let ns::NestedType::Enum(labels)=&schema else{return Err(error("ENUM query requires ENUM input"));};
+                if inputs.iter().flatten().any(|b|b.ty!=ty){return Err(error("ENUM boundary types must match"));}
+                let inputs=inputs.into_iter().map(|b|b.unwrap_or(Bound{ty,kind:Kind::Constant(vec![None])})).collect();
+                let result=match f{
+                    Function::EnumCode=>if labels.len()<=256{LogicalType::UTinyInt}else{LogicalType::USmallInt},
+                    Function::EnumFirst|Function::EnumLast=>LogicalType::Varchar,
+                    _=>LogicalType::TextList,
+                };
+                return Ok(Bound{ty:result,kind:Kind::EnumQuery(*f,inputs,schema)});
             }
             if *f==Function::UnionValue{
                 use crate::nested as ns;
@@ -702,6 +721,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }
                 if matches!(&args[1],Scalar::Literal(None)){
                     b=Bound{ty:a.ty,kind:Kind::Constant(vec![None;wide::width(&[a.ty])])};
+                }
+                let ae=is_enum_type(a.ty);let be=is_enum_type(b.ty);
+                if ae||be{
+                    if a.ty==b.ty&&ae{
+                        return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::Comparison(*op,Box::new(a),Box::new(b))});
+                    }
+                    if !(ae||a.ty==LogicalType::Varchar)||!(be||b.ty==LogicalType::Varchar){
+                        return Err(error("ENUM comparison requires ENUM or VARCHAR"));
+                    }
+                    if ae{a=Bound{ty:LogicalType::Varchar,kind:Kind::EnumCast(Box::new(a),false)};}
+                    if be{b=Bound{ty:LogicalType::Varchar,kind:Kind::EnumCast(Box::new(b),false)};}
                 }
                 // Compare exact signed integers and DECIMAL using the
                 // rational comparison below. No rounding to a narrow type.
@@ -1524,7 +1554,9 @@ fn compare_coordinates(at:LogicalType,a:&[Column],bt:LogicalType,b:&[Column],i:u
             Decimal::from_scaled(DecimalType::new(19,0).map_err(|_|QueryError::InvalidBindings)?,i128::from(h)).map_err(|_|QueryError::InvalidBindings)
         }else{Err(QueryError::InvalidBindings)}
     };
-    Ok(Some(if at.is_float()&&bt.is_float(){
+    Ok(Some(if at==bt&&is_enum_type(at){
+        dictionary.get_blob(x).ok_or(QueryError::InvalidBindings)?.cmp(dictionary.get_blob(y).ok_or(QueryError::InvalidBindings)?)
+    }else if at.is_float()&&bt.is_float(){
         numeric::logical_key(at,x).cmp(&numeric::logical_key(bt,y))
     }else if at==LogicalType::BitString&&bt==LogicalType::BitString{
         crate::bitstring::compare_encoded(dictionary.get_blob(x).ok_or(QueryError::InvalidBindings)?,dictionary.get_blob(y).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?
@@ -2539,6 +2571,44 @@ impl Bound{
                     for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
                 }
                 values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::EnumQuery(f,args,schema)=>{
+                use crate::list::Function as F;
+                use crate::nested::{self as ns,NestedValue as V};
+                let ns::NestedType::Enum(labels)=schema else{return Err(QueryError::InvalidBindings);};
+                if matches!(f,F::EnumFirst|F::EnumLast|F::EnumRange){
+                    let v=if *f==F::EnumRange{
+                        enum_range_coordinates(schema,None,None,dictionary,work)?
+                    }else{
+                        let label=if *f==F::EnumFirst{labels.first()}else{labels.last()}.ok_or(QueryError::InvalidBindings)?;
+                        charge(work,label.len(),1)?;
+                        Some(dictionary.intern(label).map_err(|_|QueryError::JoinOutputLimit)?)
+                    };
+                    vec![Column::constant(v,n)]
+                }else{
+                    let lanes=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                    let mut cache=BTreeMap::<(Option<i64>,Option<i64>),Option<i64>>::new();
+                    let mut out=Vec::with_capacity(n);
+                    for i in 0..n{
+                        let key=(lanes[0][0].get(i),lanes.get(1).and_then(|v|v[0].get(i)));
+                        if let Some(v)=cache.get(&key){out.push(*v);continue;}
+                        let ordinal=|id:Option<i64>|->Result<Option<u16>,QueryError>{
+                            id.map(|id|{
+                                let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                                let V::Enum(v)=schema.decode_value(bytes).map_err(|_|QueryError::InvalidBindings)? else{return Err(QueryError::InvalidBindings);};
+                                Ok(v)
+                            }).transpose()
+                        };
+                        let lo=ordinal(key.0)?;
+                        let v=if *f==F::EnumCode{lo.map(i64::from)}
+                        else{
+                            let hi=ordinal(key.1)?;
+                            enum_range_coordinates(schema,lo,hi,dictionary,work)?
+                        };
+                        cache.insert(key,v);out.push(v);
+                    }
+                    vec![crate::representation::choose(out)]
+                }
             }
             Kind::EnumCast(input,try_cast)=>{
                 use crate::nested::{self as ns,NestedValue as V};
@@ -5206,5 +5276,42 @@ mod enum_sql_tests{
         assert_eq!(crate::nested::catalog_schema(types[1]),Ok(crate::nested::NestedType::Enum(vec!["txt".into(),"num".into()])));
         let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(tag AS VARCHAR) FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Text("num".into())];4]);
+    }
+}
+
+
+fn is_enum_type(t:LogicalType)->bool{
+    t.is_nested()&&matches!(crate::nested::catalog_schema(t),Ok(crate::nested::NestedType::Enum(_)))
+}
+fn enum_range_coordinates(schema:&crate::nested::NestedType,lo:Option<u16>,hi:Option<u16>,dictionary:&mut Dictionary,work:&mut usize)->Result<Option<i64>,QueryError>{
+    let labels=crate::nested::enum_range_labels(schema,lo,hi).map_err(|_|QueryError::InvalidBindings)?;
+    charge(work,labels.len(),1)?;
+    let mut bytes=Vec::new();
+    for label in labels{
+        charge(work,label.len(),1)?;
+        let id=dictionary.intern(label).map_err(|_|QueryError::JoinOutputLimit)?;
+        let cell=crate::list::sequence_singleton(LogicalType::TextList,Some(id),None,Some(label)).map_err(|_|QueryError::InvalidBindings)?;
+        if cell.len()>crate::text::MAX_BYTES.saturating_sub(bytes.len()){return Err(QueryError::JoinOutputLimit);}
+        bytes.extend(cell);
+    }
+    intern_map_result(Some(bytes),work,dictionary)
+}
+#[cfg(test)]
+mod enum_query_sql_tests{
+    use super::*;
+    #[test]
+    fn introspection_and_ordinal_vs_lexical_comparison(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,e ENUM('z','a','m'))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'z'),(2,'a'),(3,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT enum_code(e),enum_first(e),enum_last(e),enum_range(e),enum_range_boundary(NULL,e),e < CAST('a' AS ENUM('z','a','m')),e < 'a' FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let texts=|v:&[&str]|Value::TextList(v.iter().map(|s|Some(std::sync::Arc::<str>::from(*s))).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![Value::Unsigned(0),Value::Text("z".into()),Value::Text("m".into()),texts(&["z","a","m"]),texts(&["z"]),Value::Boolean(true),Value::Boolean(false)]);
+        assert_eq!(rows[1],vec![Value::Unsigned(1),Value::Text("z".into()),Value::Text("m".into()),texts(&["z","a","m"]),texts(&["z","a"]),Value::Boolean(false),Value::Boolean(false)]);
+        assert_eq!(rows[2],vec![Value::Null,Value::Text("z".into()),Value::Text("m".into()),texts(&["z","a","m"]),texts(&["z","a","m"]),Value::Null,Value::Null]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t WHERE e > 'a'").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t WHERE e = 'missing'").unwrap()else{panic!("rows")};
+        assert!(rows.is_empty());
     }
 }

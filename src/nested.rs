@@ -1820,3 +1820,27 @@ mod enum_codec_tests{
         assert!(NestedType::Enum(vec![]).validate().is_err());
     }
 }
+
+
+pub(crate) fn enum_range_labels(schema:&NestedType,lo:Option<u16>,hi:Option<u16>)->Result<&[String],NestedError>{
+    let NestedType::Enum(labels)=schema else{return Err(NestedError::TypeMismatch);};
+    let lo=lo.map_or(0,usize::from);
+    let hi=hi.map_or(labels.len().checked_sub(1).ok_or(NestedError::InvalidSchema)?,usize::from);
+    if lo>=labels.len()||hi>=labels.len(){return Err(NestedError::TypeMismatch);}
+    if lo>hi{return Ok(&labels[0..0]);}
+    Ok(&labels[lo..=hi])
+}
+#[cfg(test)]
+mod enum_range_tests{
+    use super::*;
+    #[test]
+    fn inclusive_bounds_and_empty_ranges(){
+        let t=NestedType::Enum(vec!["z".into(),"a".into(),"m".into()]);
+        assert_eq!(enum_range_labels(&t,None,None).unwrap(),&["z","a","m"]);
+        assert_eq!(enum_range_labels(&t,None,Some(1)).unwrap(),&["z","a"]);
+        assert_eq!(enum_range_labels(&t,Some(1),None).unwrap(),&["a","m"]);
+        assert_eq!(enum_range_labels(&t,Some(2),Some(2)).unwrap(),&["m"]);
+        assert!(enum_range_labels(&t,Some(2),Some(0)).unwrap().is_empty());
+        assert!(enum_range_labels(&t,Some(3),None).is_err());
+    }
+}
