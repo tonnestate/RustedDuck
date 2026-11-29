@@ -950,7 +950,10 @@ fn rank_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observation>
         }
         let groups=buckets.into_values().filter(|v|v.len()>1).collect::<Vec<_>>();
         let score=groups.iter().map(|v|v.len()-1).sum::<usize>();
-        if score>0&&best.as_ref().map_or(true,|(old,_,_)|score>*old){best=Some((score,axis,groups));}
+        let size=|axis:usize|axes[axis].iter().map(|a|a.rows.len()).sum::<usize>();
+        if score>0&&best.as_ref().map_or(true,|(old,previous,_)|score>*old||score==*old&&size(axis)<size(*previous)){
+            best=Some((score,axis,groups));
+        }
     }
     let Some((_,axis,groups))=best else{return Ok(None);};
     let n=axes[axis].iter().map(|a|a.rows.len()).sum::<usize>();
@@ -1824,5 +1827,74 @@ mod unified_observation_tests{
             vec![Value::Integer(1),Value::Integer(24),Value::float(8.0),Value::Count(3),Value::Count(3)],
             vec![Value::Integer(2),Value::Null,Value::Null,Value::Count(0),Value::Count(1)],
         ]);
+    }
+}
+
+
+#[cfg(test)]
+mod observational_rank_quotient_tests{
+    use super::*;
+    #[test]
+    fn exact_rank_two_and_zero_over_all_profile_columns(){
+        let matrix=vec![
+            (0i128..75).map(|i|i-37).collect::<Vec<_>>(),
+            (0i128..75).map(|i|i%7-3).collect(),
+            (0i128..75).map(|i|2*(i-37)-3*(i%7-3)).collect(),
+            vec![0;75],
+        ];
+        let mut work=MAX_GRAPH_WORK;
+        let (u,v)=observation_basis(matrix.clone(),&mut work).unwrap().unwrap();
+        assert_eq!(v.len(),2);
+        for i in 0..matrix.len(){for j in 0..75{
+            assert_eq!((0..v.len()).map(|k|u[i][k]*v[k][j]).sum::<i128>(),matrix[i][j]);
+        }}
+        let mut work=MAX_GRAPH_WORK;
+        assert!(observation_basis(vec![vec![0;75];3],&mut work).unwrap().unwrap().1.is_empty());
+        assert!(observation_basis(vec![vec![1,0],vec![0,1]],&mut work).unwrap().is_none());
+    }
+    #[test]
+    fn rank_arithmetic_and_work_fail_closed(){
+        let mut work=MAX_GRAPH_WORK;
+        assert!(matches!(observation_basis(vec![vec![-1],vec![i128::MIN]],&mut work),Err(QueryError::UncertifiedExpression)));
+        let mut work=1;
+        assert!(matches!(observation_basis(vec![vec![1,2],vec![2,4]],&mut work),Err(QueryError::InputFactorLimit)));
+    }
+    #[test]
+    fn ranked_projection_reduces_signed_lanes_but_not_validity(){
+        let local:Vec<_>=(1i128..=3).map(|v|Profile{
+            n:1,groups:Vec::new(),stats:Vec::new(),
+            moments:vec![MomentState{n:1,sums:(1i128..=4).map(|k|Some(k*v)).collect()}],
+        }).collect();
+        let other=Profile{n:1,groups:Vec::new(),stats:Vec::new(),
+            moments:vec![MomentState{n:1,sums:vec![Some(2)]}]};
+        let axes=vec![
+            vec![GraphInput{scope:vec![0],rows:local.iter().enumerate().map(|(i,p)|(vec![i as Key],p)).collect()}],
+            vec![GraphInput{scope:vec![0,1],rows:(0..512).map(|i|(vec![i,i],&other)).collect()}],
+            vec![GraphInput{scope:vec![1],rows:(0..512).map(|i|(vec![i],&other)).collect()}],
+        ];
+        let mut observations=vec![vec![Observation::Rows;3],vec![Observation::Valid(0);3]];
+        observations.extend((0..4).map(|i|vec![Observation::Moment(0,i),Observation::Moment(0,0),Observation::Moment(0,0)]));
+        let mut requests=vec![ProjectedOutput::Star(0)];
+        requests.extend((2..6).map(|i|ProjectedOutput::Expression{kind:Agg::Sum,valid:1,terms:vec![(1,i)]}));
+        requests.push(ProjectedOutput::Expression{kind:Agg::Sum,valid:1,terms:vec![(2,2),(-1,3)]});
+        let mut work=MAX_GRAPH_WORK;
+        let plan=rank_observations(&axes,&observations,&requests,1,&mut work).unwrap().unwrap();
+        assert_eq!(plan.axis,0);
+        assert_eq!(plan.channels.len(),3);
+        assert_eq!(plan.channels.iter().filter(|c|c.basis.is_some()).count(),1);
+        let before=contract_observations(&axes,&observations,None,1,&mut work).unwrap();
+        let after=contract_observations(&axes,&observations,Some(&plan),1,&mut work).unwrap();
+        assert_eq!(before.len(),1);assert_eq!(after.len(),1);
+        assert_eq!(before[0].0,after[0].0);
+        let evaluate=|r:&ProjectedOutput,v:&[ChannelValue]|match r{
+            ProjectedOutput::Star(i)=>natural(v,*i).unwrap() as i128,
+            ProjectedOutput::Expression{valid,terms,..}=>{
+                assert_eq!(natural(v,*valid).unwrap(),3);
+                terms.iter().map(|&(c,i)|c*signed(v,i).unwrap()).sum()
+            }
+        };
+        let original=requests.iter().map(|r|evaluate(r,&before[0].1)).collect::<Vec<_>>();
+        let reduced=plan.requests.iter().map(|r|evaluate(r,&after[0].1)).collect::<Vec<_>>();
+        assert_eq!(original,vec![3,24,48,72,96,0]);assert_eq!(original,reduced);
     }
 }
