@@ -6,7 +6,7 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, L, R, LB, RB, Comma, Dot, Star, Semi, Colon, Op(Compare) }
+enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Semi, Colon, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
@@ -204,6 +204,11 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
             }
             b'+'=>Token::Plus,b'-'=>Token::Minus,
             b'|' if b.get(i)==Some(&b'|')=>{i+=1;Token::Concat},
+            b'&'=>Token::BitOp(crate::list::Function::BitwiseAnd),
+            b'|'=>Token::BitOp(crate::list::Function::BitwiseOr),
+            b'~'=>Token::BitOp(crate::list::Function::BitwiseNot),
+            b'<' if b.get(i)==Some(&b'<')=>{i+=1;Token::BitOp(crate::list::Function::BitShiftLeft)},
+            b'>' if b.get(i)==Some(&b'>')=>{i+=1;Token::BitOp(crate::list::Function::BitShiftRight)},
             b'('=>Token::L,b')'=>Token::R,b'['=>Token::LB,b']'=>Token::RB,b','=>Token::Comma,b'.'=>Token::Dot,
             b'*'=>Token::Star,b';'=>Token::Semi,b':'=>Token::Colon,b'='=>Token::Op(Compare::Eq),
             b'<'|b'>'|b'!'=>Token::Op(match(c,b.get(i).copied()){
@@ -227,7 +232,7 @@ fn render_tokens(tokens:&[Token])->String{
     tokens.iter().map(|t|match t{
         Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
-        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
+        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::BitOp(f)=>f.name().into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
         Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),Token::Colon=>":".into(),
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
             Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
@@ -644,6 +649,10 @@ impl Parser {
             let ty=self.logical_type()?;self.expect(Token::R)?;
             return Ok(Scalar::Cast(Box::new(e),ty,try_cast));
         }
+        if self.take(Token::BitOp(crate::list::Function::BitwiseNot)){
+            self.scalar_node()?;
+            return Ok(Scalar::ListCall(crate::list::Function::BitwiseNot,vec![self.primary(depth+1)?]));
+        }
         if self.take(Token::Plus){return self.primary(depth+1);}
         if self.take(Token::Minus){
             return Ok(Scalar::Binary(Arithmetic::Subtract,Box::new(Scalar::Literal(Some(0))),
@@ -695,9 +704,15 @@ impl Parser {
     }
     fn scalar_concat(&mut self,depth:usize)->Result<Scalar,String>{
         let mut e=self.sum(depth)?;
-        while self.take(Token::Concat){
-            self.scalar_node()?;
-            e=Scalar::BinaryCall(crate::blob::Function::Concat,vec![e,self.sum(depth)?]);
+        loop{
+            if self.take(Token::Concat){
+                self.scalar_node()?;
+                e=Scalar::BinaryCall(crate::blob::Function::Concat,vec![e,self.sum(depth)?]);
+            }else if let Some(Token::BitOp(op))=self.peek().cloned(){
+                if op==crate::list::Function::BitwiseNot{break;}
+                self.next();self.scalar_node()?;
+                e=Scalar::ListCall(op,vec![e,self.sum(depth)?]);
+            }else{break;}
         }
         Ok(e)
     }

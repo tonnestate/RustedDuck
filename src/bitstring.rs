@@ -225,3 +225,154 @@ pub fn format_encoded(bytes:&[u8])->Result<String,String>{
     let n=validated_len(bytes)?;
     Ok((0..n).map(|i|if bytes[HEADER+i/8]&(0x80>>(i%8))!=0{'1'}else{'0'}).collect())
 }
+
+
+use crate::list::Function as F;
+pub(crate) enum ScalarOutput{Number(i64),Bits(BitString)}
+pub(crate) fn scalar_function(f:F)->bool{
+    matches!(f,F::BitCount|F::BitLength|F::BitGet|F::BitSet|F::BitPosition|F::BitPad|F::BitwiseAnd|F::BitwiseOr|F::BitwiseXor|F::BitwiseNot|F::BitShiftLeft|F::BitShiftRight)
+}
+pub(crate) fn numeric_arg(f:F,i:usize)->bool{
+    i>0&&matches!(f,F::BitGet|F::BitSet|F::BitPad|F::BitShiftLeft|F::BitShiftRight)
+}
+fn bit_at(b:&[u8],i:usize)->bool{b[HEADER+i/8]&(0x80>>(i%8))!=0}
+fn clear_padding(b:&mut BitString){
+    let n=b.len();
+    if n%8!=0{let last=b.bytes.len()-1;b.bytes[last]&=0xffu8<<(8-n%8);}
+}
+fn shifted(a:&[u8],n:usize,shift:i64,left:bool)->Result<BitString,String>{
+    if shift<0&&left{return Err("negative left shift".into());}
+    let mut out=BitString::zeroed(n)?;
+    if shift<0||shift as u64>=n as u64{return Ok(out);}
+    let shift=shift as usize;
+    let whole=shift/8;let rem=shift%8;
+    let src=&a[HEADER..];let dst=&mut out.bytes[HEADER..];
+    for (i,d) in dst.iter_mut().enumerate(){
+        if left{
+            let j=i+whole;
+            *d=src.get(j).copied().unwrap_or(0)<<rem;
+            if rem!=0{*d|=src.get(j+1).copied().unwrap_or(0)>>(8-rem);}
+        }else if let Some(j)=i.checked_sub(whole){
+            *d=src.get(j).copied().unwrap_or(0)>>rem;
+            if rem!=0&&j>0{*d|=src[j-1]<<(8-rem);}
+        }
+    }
+    clear_padding(&mut out);Ok(out)
+}
+fn position(needle:&[u8],hay:&[u8])->Result<i64,String>{
+    let m=validated_len(needle)?;let n=validated_len(hay)?;
+    if m>n{return Ok(0);}
+    // Small patterns use a rolling machine-word window, no prefix allocation.
+    if m<=64{
+        let mask=if m==64{u64::MAX}else{(1u64<<m)-1};
+        let mut target=0u64;for i in 0..m{target=(target<<1)|u64::from(bit_at(needle,i));}
+        let mut window=0u64;
+        for i in 0..n{
+            window=((window<<1)|u64::from(bit_at(hay,i)))&mask;
+            if i+1>=m&&window==target{return Ok((i+2-m)as i64);}
+        }
+        return Ok(0);
+    }
+    // KMP for long patterns; bound auxiliary allocation by the native
+    // dictionary byte budget rather than silently falling back to O(n*m).
+    if m>crate::text::MAX_BYTES/4{return Err("BIT_POSITION prefix table limit".into());}
+    let mut prefix=vec![0u32;m];let mut k=0usize;
+    for i in 1..m{
+        let x=bit_at(needle,i);
+        while k>0&&bit_at(needle,k)!=x{k=prefix[k-1]as usize;}
+        if bit_at(needle,k)==x{k+=1;}
+        prefix[i]=k as u32;
+    }
+    k=0;
+    for i in 0..n{
+        let x=bit_at(hay,i);
+        while k>0&&bit_at(needle,k)!=x{k=prefix[k-1]as usize;}
+        if bit_at(needle,k)==x{k+=1;}
+        if k==m{return Ok((i+2-m)as i64);}
+    }
+    Ok(0)
+}
+pub(crate) fn scalar_apply(f:F,a:&[u8],b:Option<&[u8]>,x:Option<i64>,y:Option<i64>)->Result<ScalarOutput,String>{
+    let n=validated_len(a)?;
+    let number=|v:usize|Ok(ScalarOutput::Number(v as i64));
+    let index=||->Result<usize,String>{
+        let i=usize::try_from(x.ok_or("missing bit index")?).map_err(|_|"invalid bit index")?;
+        if i>=n{return Err("bit index out of range".into());}
+        Ok(i)
+    };
+    match f{
+        F::BitCount=>number(a[HEADER..].iter().map(|b|b.count_ones()as usize).sum()),
+        F::BitLength|F::Length=>number(n),
+        F::BitOctetLength=>number(payload_len(n)),
+        F::BitGet=>number(usize::from(bit_at(a,index()?))),
+        F::BitSet=>{
+            let value=match y{Some(0)=>false,Some(1)=>true,_=>return Err("bit must be 0 or 1".into())};
+            let mut out=BitString::from_bytes(a)?;
+            out.set(index()?,value)?;Ok(ScalarOutput::Bits(out))
+        }
+        F::BitPosition=>Ok(ScalarOutput::Number(position(a,b.ok_or("missing bitstring")?)?)),
+        F::BitPad=>{
+            let len=usize::try_from(x.ok_or("missing bit length")?).map_err(|_|"invalid bit length")?;
+            if len<n{return Err("BITSTRING length must not shrink".into());}
+            let mut out=BitString::zeroed(len)?;
+            let shift=len-n;
+            for i in 0..n{if bit_at(a,i){out.set(i+shift,true)?;}}
+            Ok(ScalarOutput::Bits(out))
+        }
+        F::BitwiseAnd|F::BitwiseOr|F::BitwiseXor=>{
+            let b=b.ok_or("missing bitstring")?;
+            if validated_len(b)?!=n{return Err("BITSTRING length mismatch".into());}
+            let mut out=BitString::from_bytes(a)?;
+            for (v,w) in out.bytes[HEADER..].iter_mut().zip(&b[HEADER..]){
+                *v=match f{F::BitwiseAnd=>*v&*w,F::BitwiseOr=>*v|*w,_=>*v^*w};
+            }
+            Ok(ScalarOutput::Bits(out))
+        }
+        F::BitwiseNot=>{
+            let mut out=BitString::from_bytes(a)?;
+            for v in &mut out.bytes[HEADER..]{*v=!*v;}
+            clear_padding(&mut out);Ok(ScalarOutput::Bits(out))
+        }
+        F::BitShiftLeft|F::BitShiftRight=>Ok(ScalarOutput::Bits(shifted(a,n,x.ok_or("missing shift")?,f==F::BitShiftLeft)?)),
+        _=>Err("invalid BITSTRING function".into()),
+    }
+}
+#[cfg(test)]
+mod scalar_bit_tests{
+    use super::*;
+    #[test]
+    fn exhaustive_short_shifts_and_complement(){
+        for n in 1..=8usize{
+            for x in 0..1u64<<n{
+                let b=BitString::parse(&format!("{x:0n$b}")).unwrap();
+                let mask=(1u64<<n)-1;
+                for shift in 0..=n+1{
+                    for f in [F::BitShiftLeft,F::BitShiftRight]{
+                        let ScalarOutput::Bits(v)=scalar_apply(f,b.as_bytes(),None,Some(shift as i64),None).unwrap()else{panic!("bits")};
+                        let expected=if f==F::BitShiftLeft{(x<<shift)&mask}else{x>>shift};
+                        assert_eq!(v.to_text(),format!("{expected:0n$b}"));
+                        assert!(valid(v.as_bytes()));
+                    }
+                }
+                let ScalarOutput::Bits(v)=scalar_apply(F::BitwiseNot,b.as_bytes(),None,None,None).unwrap()else{panic!("bits")};
+                assert_eq!(v.to_text(),format!("{:0n$b}",mask^x));
+            }
+        }
+    }
+    #[test]
+    fn search_across_byte_boundaries_and_long_patterns(){
+        for n in 1..=8usize{
+            for x in 0..1usize<<n{
+                let hay=format!("{x:0n$b}");let h=BitString::parse(&hay).unwrap();
+                for m in 1..=4usize{
+                    for y in 0..1usize<<m{
+                        let needle=format!("{y:0m$b}");let b=BitString::parse(&needle).unwrap();
+                        assert_eq!(position(b.as_bytes(),h.as_bytes()).unwrap(),hay.find(&needle).map_or(0,|i|i as i64+1));
+                    }
+                }
+            }
+        }
+        let needle=format!("{}1","0".repeat(90));let hay=format!("11{needle}00");
+        assert_eq!(position(BitString::parse(&needle).unwrap().as_bytes(),BitString::parse(&hay).unwrap().as_bytes()),Ok(3));
+    }
+}

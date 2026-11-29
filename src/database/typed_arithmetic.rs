@@ -86,6 +86,7 @@ enum Kind{
     SequenceApproxCountDistinct(Box<Bound>),
     SequenceBitStringAgg(Box<Bound>,Option<(i64,i64)>),
     BitStringCast(Box<Bound>,bool),
+    BitScalar(crate::list::Function,Vec<Bound>),
     SequenceStatistic(crate::list::Function,Box<Bound>),
     SequenceFrequency(Box<Bound>,bool),
     SequenceEndpoint(Box<Bound>,bool,bool),
@@ -181,6 +182,29 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if crate::bitstring::scalar_function(*f){
+                let mut bound=Vec::new();
+                for (i,e) in args.iter().enumerate(){
+                    let target=if crate::bitstring::numeric_arg(*f,i){LogicalType::Integer}else{LogicalType::BitString};
+                    let b=if matches!(e,Scalar::Literal(None)){
+                        Bound{ty:target,kind:Kind::Constant(vec![None])}
+                    }else if target==LogicalType::Integer{
+                        let b=bind(e,types,resolve)?;
+                        if !integer_type(b.ty)&&!numeric_type(b.ty){return Err(error("bit index requires numeric input"));}
+                        bind(&Scalar::Cast(Box::new(e.clone()),target,false),types,resolve)?
+                    }else if *f==Function::BitPad&&i==0&&matches!(e,Scalar::TextLiteral(_)){
+                        bind(&Scalar::Cast(Box::new(e.clone()),target,false),types,resolve)?
+                    }else{bind(e,types,resolve)?};
+                    if b.ty!=target{return Err(error("BITSTRING operation requires BITSTRING input"));}
+                    bound.push(b);
+                }
+                let ty=match f{Function::BitCount|Function::BitLength=>LogicalType::BigInt,Function::BitGet|Function::BitPosition=>LogicalType::Integer,_=>LogicalType::BitString};
+                return Ok(Bound{ty,kind:Kind::BitScalar(*f,bound)});
+            }
+            if *f==Function::Length{
+                let b=bind(&args[0],types,resolve)?;
+                if b.ty==LogicalType::BitString{return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::BitScalar(Function::BitLength,vec![b])});}
+            }
             if *f==Function::Aggregate{
                 if let [input,Scalar::TextLiteral(name),lo,hi]=args.as_slice(){
                     if name.eq_ignore_ascii_case("bitstring_agg"){
@@ -715,6 +739,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             }
             if *f==crate::blob::Function::Concat&&bound.iter().any(|b|b.ty.is_sequence()){
                 return bind(&Scalar::ListCall(crate::list::Function::StrictConcat,args.clone()),types,resolve);
+            }
+            if *f==crate::blob::Function::OctetLength&&bound[0].ty==LogicalType::BitString{
+                return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::BitScalar(crate::list::Function::BitOctetLength, bound)});
             }
             let ty=f.result_type(&bound.iter().map(|b|b.ty).collect::<Vec<_>>()).ok_or_else(||error("unsupported binary function argument types"))?;
             Bound{ty,kind:Kind::BinaryCall(*f,bound)}
@@ -2340,6 +2367,37 @@ impl Bound{
             Kind::BlobLiteral(key)=>{
                 vec![Column::constant(key.as_deref().map(|k|dictionary.intern_blob(k).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
             }
+            Kind::BitScalar(f,args)=>{
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<Vec<i64>,i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(key)=inputs.iter().map(|c|c[0].get(i)).collect::<Option<Vec<_>>>()else{values.push(None);continue;};
+                    if let Some(v)=cache.get(&key){values.push(Some(*v));continue;}
+                    let a=dictionary.get_blob(key[0]).ok_or(QueryError::InvalidBindings)?;
+                    let (b,x,y)=if crate::bitstring::numeric_arg(*f,1){
+                        (None,key.get(1).copied(),key.get(2).copied())
+                    }else{
+                        (key.get(1).map(|id|dictionary.get_blob(*id).map(|v|v.as_ref()).ok_or(QueryError::InvalidBindings)).transpose()?,None,None)
+                    };
+                    charge(work,a.len(),if *f==crate::list::Function::BitPosition{8}else{1})?;
+                    if let Some(b)=b{charge(work,b.len(),8)?;}
+                    if *f==crate::list::Function::BitPad{
+                        let bits=usize::try_from(x.ok_or(QueryError::InvalidBindings)?).map_err(|_|QueryError::Overflow)?;
+                        charge(work,bits,1)?;
+                    }
+                    let out=crate::bitstring::scalar_apply(*f,a,b,x,y).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=match out{
+                        crate::bitstring::ScalarOutput::Number(v)=>v,
+                        crate::bitstring::ScalarOutput::Bits(v)=>{
+                            charge(work,v.as_bytes().len(),1)?;
+                            dictionary.intern_blob(v.as_bytes()).map_err(|_|QueryError::JoinOutputLimit)?
+                        }
+                    };
+                    cache.insert(key,v);values.push(Some(v));
+                }
+                vec![crate::representation::choose(values)]
+            }
             Kind::BitStringCast(b,try_cast)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
                 let mut cache=BTreeMap::<i64,Option<i64>>::new();
@@ -3700,5 +3758,26 @@ mod approximate_cardinality_sql_tests{
         assert_eq!(rows[3],vec![Value::Null;3]);
         db.execute("CREATE TABLE out AS SELECT list_approx_count_distinct(s) AS c FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
+    }
+}
+
+
+#[cfg(test)]
+mod bitstring_scalar_sql_tests{
+    use super::*;
+    #[test]
+    fn projection_operators_and_index_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(b BIT,c BIT,i INTEGER)").unwrap();
+        db.execute("INSERT INTO t VALUES ('10101','10001',2),(NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT bit_count(b),bit_length(b),length(b),octet_length(b),get_bit(b,i),bit_position(CAST('01' AS BIT),b),CAST(set_bit(b,i,0) AS VARCHAR),CAST(b & c AS VARCHAR),CAST(b | c AS VARCHAR),CAST(xor(b,c) AS VARCHAR),CAST(~b AS VARCHAR),CAST(b << 2 AS VARCHAR),CAST(b >> 2 AS VARCHAR),CAST(bitstring(b,7) AS VARCHAR) FROM t").unwrap()else{panic!("rows")};
+        let t=|s:&str|Value::Text(s.into());
+        assert_eq!(rows[0],vec![Value::Integer(3),Value::Integer(5),Value::Integer(5),Value::Integer(1),Value::Integer(1),Value::Integer(2),t("10001"),t("10001"),t("10101"),t("00100"),t("01010"),t("10100"),t("00101"),t("0010101")]);
+        assert_eq!(rows[1],vec![Value::Null;14]);
+        assert!(db.execute("SELECT get_bit(b,5) FROM t").is_err());
+        assert!(db.execute("SELECT set_bit(b,0,2) FROM t").is_err());
+        assert!(db.execute("SELECT b & CAST('1' AS BIT) FROM t").is_err());
+        db.execute("CREATE TABLE out AS SELECT set_bit(b,0,0) AS b,get_bit(b,0) AS i FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BitString,LogicalType::Integer][..]));
     }
 }
