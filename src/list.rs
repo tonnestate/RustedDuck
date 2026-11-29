@@ -2815,3 +2815,79 @@ mod native_cardinality_tests{
         assert!(sequence_approx_count_distinct(LogicalType::BigIntArray(2),&encode(&[Some(1)])).is_err());
     }
 }
+
+
+/// Native LIST histogram producing the recursive MAP representation.
+/// NULL input is handled by the caller; an empty/all-NULL sequence
+/// returns a NULL map. Decode only distinct keys after counting.
+pub fn sequence_histogram(t:LogicalType,b:&[u8])->Result<(crate::nested::NestedType,crate::nested::NestedValue),String>{
+    use crate::nested::{NestedType as T,NestedValue as V};
+    let element=sequence_element(t).ok_or("unsupported histogram domain")?;
+    let schema=T::Map(Box::new(T::Scalar(element)),Box::new(T::Scalar(LogicalType::UBigInt)));
+    let mut frequencies=std::collections::BTreeMap::<&[u8],u64>::new();
+    let count=visit_sequence_keys(t,b,|key|{
+        if let Some(key)=key{*frequencies.entry(key).or_default()+=1;}
+    })?;
+    if t.array_length().is_some_and(|n|n as usize!=count){return Err("invalid histogram sequence dimension".into());}
+    if frequencies.is_empty(){return Ok((schema,V::Null));}
+    let mut entries=Vec::with_capacity(frequencies.len());
+    for (key,n) in frequencies{
+        let value=match element{
+            LogicalType::BigInt=>{
+                let raw=u64::from_be_bytes(key[1..].try_into().map_err(|_|"invalid BIGINT histogram key")?);
+                V::Integer(i128::from((raw^(1u64<<63))as i64))
+            }
+            LogicalType::Boolean=>V::Boolean(key==[2]),
+            LogicalType::Varchar=>{
+                let decoded=text_decode(key).and_then(|mut v|v.pop().flatten()).ok_or("invalid text histogram key")?;
+                V::Text(decoded.to_string())
+            }
+            LogicalType::Float|LogicalType::Double=>V::FloatKey(float_decode_element(element,key).flatten().ok_or("invalid floating histogram key")?),
+            LogicalType::Decimal(d)=>V::Decimal(decimal_decode_element(d,key).flatten().ok_or("invalid DECIMAL histogram key")?.coefficient()),
+            _=>return Err("unsupported histogram element".into()),
+        };
+        entries.push((value,V::Integer(i128::from(n))));
+    }
+    let value=V::Map(entries);
+    // Enforce recursive payload and node limits before returning.
+    schema.encode_value(&value).map_err(|e|format!("histogram encoding: {e:?}"))?;
+    Ok((schema,value))
+}
+#[cfg(test)]
+mod histogram_kernel_tests{
+    use super::*;
+    use crate::nested::{NestedType as T,NestedValue as V};
+    #[test]
+    fn integer_histogram_matches_reference(){
+        let t=LogicalType::BigIntList;
+        for mut code in 0..5u32.pow(5){
+            let mut list=Vec::new();
+            for _ in 0..5{list.push(match code%5{0=>None,1=>Some(-2),2=>Some(0),3=>Some(7),_=>Some(i64::MAX)});code/=5;}
+            let mut expected=std::collections::BTreeMap::<i64,i128>::new();
+            for &v in list.iter().flatten(){*expected.entry(v).or_default()+=1;}
+            let (schema,value)=sequence_histogram(t,&encode(&list)).unwrap();
+            assert_eq!(schema,T::Map(Box::new(T::Scalar(LogicalType::BigInt)),Box::new(T::Scalar(LogicalType::UBigInt))));
+            let expected=if expected.is_empty(){V::Null}else{V::Map(expected.into_iter().map(|(k,v)|(V::Integer(i128::from(k)),V::Integer(v))).collect())};
+            assert_eq!(value,expected);
+            assert_eq!(schema.decode_value(&schema.encode_value(&value).unwrap()),Ok(value));
+        }
+    }
+    #[test]
+    fn text_decimal_boolean_and_float_histograms(){
+        let d=DecimalType::new(38,2).unwrap();
+        let max=10i128.pow(38)-1;
+        let cases=[
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['z',NULL,'a','z']").unwrap(),V::Map(vec![(V::Text("a".into()),V::Integer(1)),(V::Text("z".into()),V::Integer(2))])),
+            (LogicalType::BoolList,bool_encode(&[Some(true),None,Some(false),Some(true)]),V::Map(vec![(V::Boolean(false),V::Integer(1)),(V::Boolean(true),V::Integer(2))])),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,0.01,NULL,999999999999999999999999999999999999.99]").unwrap(),V::Map(vec![(V::Decimal(1),V::Integer(1)),(V::Decimal(max),V::Integer(2))])),
+            (LogicalType::FloatList,float_encode(LogicalType::Float,&[Some(crate::numeric::float_key(1.0)),Some(crate::numeric::float_key(1.0)),None]),V::Map(vec![(V::FloatKey(crate::numeric::float_key(1.0)),V::Integer(2))])),
+            (LogicalType::DoubleList,float_encode(LogicalType::Double,&[Some(crate::numeric::double_key(1.0)),Some(crate::numeric::double_key(f64::NAN)),Some(crate::numeric::double_key(f64::NAN))]),V::Map(vec![(V::FloatKey(crate::numeric::double_key(1.0)),V::Integer(1)),(V::FloatKey(crate::numeric::double_key(f64::NAN)),V::Integer(2))])),
+        ];
+        for (t,b,expected) in cases{
+            let (schema,value)=sequence_histogram(t,&b).unwrap();
+            assert_eq!(value,expected);
+            assert_eq!(schema.decode_value(&schema.encode_value(&value).unwrap()),Ok(value));
+        }
+        assert!(sequence_histogram(LogicalType::BigIntArray(2),&encode(&[Some(1)])).is_err());
+    }
+}

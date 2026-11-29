@@ -22,6 +22,7 @@ pub enum NestedType{
     Struct(Vec<Field>),
     List(Box<NestedType>),
     Array(Box<NestedType>,u32),
+    Map(Box<NestedType>,Box<NestedType>),
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -37,12 +38,13 @@ pub enum NestedValue{
     Decimal(i128),
     Struct(Vec<NestedValue>),
     Sequence(Vec<NestedValue>),
+    Map(Vec<(NestedValue,NestedValue)>),
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum NestedError{
     InvalidSchema,DuplicateField,UnknownField,TypeMismatch,
-    DimensionMismatch,InvalidEncoding,Limit,
+    DimensionMismatch,InvalidEncoding,Limit,NullKey,DuplicateKey,
 }
 
 fn integer(t:LogicalType)->bool{
@@ -81,6 +83,7 @@ impl NestedType{
                 }
             }
             Self::List(t)=>t.validate_at(depth+1,nodes)?,
+            Self::Map(k,v)=>{k.validate_at(depth+1,nodes)?;v.validate_at(depth+1,nodes)?;}
             Self::Array(t,n)=>{
                 if *n==0{return Err(NestedError::InvalidSchema);}
                 if *n as usize>MAX_ELEMENTS{return Err(NestedError::Limit);}
@@ -117,6 +120,7 @@ impl NestedType{
             }
             Self::List(t)=>{byte(out,2)?;t.write_schema(out)?;}
             Self::Array(t,n)=>{byte(out,3)?;append(out,&n.to_be_bytes())?;t.write_schema(out)?;}
+            Self::Map(k,v)=>{byte(out,4)?;k.write_schema(out)?;v.write_schema(out)?;}
         }
         Ok(())
     }
@@ -153,6 +157,7 @@ impl NestedType{
                 Self::Struct(fields)
             }
             2=>Self::List(Box::new(Self::read_schema(r,depth+1,nodes)?)),
+            4=>Self::Map(Box::new(Self::read_schema(r,depth+1,nodes)?),Box::new(Self::read_schema(r,depth+1,nodes)?)),
             3=>{
                 let n=u32::from_be_bytes(r.fixed()?);
                 if n==0{return Err(NestedError::InvalidSchema);}
@@ -194,6 +199,20 @@ impl NestedType{
                 Decimal::from_scaled(*d,*v).map_err(|_|NestedError::TypeMismatch)?;
                 if d.physical_lanes()==1{append(out,&((*v as i64 as u64)^(1u64<<63)).to_be_bytes())?;}
                 else{append(out,&((*v as u128)^(1u128<<127)).to_be_bytes())?;}
+            }
+            (Self::Map(key,value),NestedValue::Map(entries))=>{
+                if entries.len()>MAX_ELEMENTS{return Err(NestedError::Limit);}
+                // Preserve insertion order, but check equality on canonical
+                // typed key bytes rather than presentation strings.
+                let mut seen=BTreeSet::<Vec<u8>>::new();
+                for (k,v) in entries{
+                    if *k==NestedValue::Null{return Err(NestedError::NullKey);}
+                    let start=out.len();
+                    key.write_value(k,out,nodes)?;
+                    if !seen.insert(out[start..].to_vec()){return Err(NestedError::DuplicateKey);}
+                    value.write_value(v,out,nodes)?;
+                }
+                byte(out,0)?;
             }
             (Self::Struct(fields),NestedValue::Struct(values))=>{
                 if fields.len()!=values.len(){return Err(NestedError::DimensionMismatch);}
@@ -250,6 +269,21 @@ impl NestedType{
                 for f in fields{v.push(f.ty.read_value(r,nodes)?);}
                 NestedValue::Struct(v)
             }
+            Self::Map(key,value)=>{
+                let mut entries=Vec::new();
+                let mut seen=BTreeSet::<&[u8]>::new();
+                loop{
+                    if r.peek()?==0{r.byte()?;break;}
+                    if entries.len()>=MAX_ELEMENTS{return Err(NestedError::Limit);}
+                    let start=r.at;
+                    let k=key.read_value(r,nodes)?;
+                    if k==NestedValue::Null{return Err(NestedError::NullKey);}
+                    if !seen.insert(&r.bytes[start..r.at]){return Err(NestedError::DuplicateKey);}
+                    let v=value.read_value(r,nodes)?;
+                    entries.push((k,v));
+                }
+                NestedValue::Map(entries)
+            }
             Self::List(t)|Self::Array(t,_)=>{
                 let mut v=Vec::new();
                 loop{
@@ -267,6 +301,54 @@ impl NestedType{
             }
             _=>return Err(NestedError::InvalidSchema),
         })
+    }
+    /// MAP construction from parallel sequences, preserving entry order.
+    /// The caller can distinguish NULL maps from empty maps.
+    pub fn map_from_sequences(&self,keys:&NestedValue,values:&NestedValue)->Result<NestedValue,NestedError>{
+        if !matches!(self,Self::Map(..)){return Err(NestedError::TypeMismatch);}
+        self.validate()?;
+        if *keys==NestedValue::Null||*values==NestedValue::Null{return Ok(NestedValue::Null);}
+        let (NestedValue::Sequence(keys),NestedValue::Sequence(values))=(keys,values)else{return Err(NestedError::TypeMismatch);};
+        if keys.len()!=values.len(){return Err(NestedError::DimensionMismatch);}
+        if keys.len()>MAX_ELEMENTS{return Err(NestedError::Limit);}
+        let map=NestedValue::Map(keys.iter().cloned().zip(values.iter().cloned()).collect());
+        self.encode_value(&map)?;
+        Ok(map)
+    }
+    /// Missing key => None; present key with a NULL value => Some(Null).
+    /// A NULL map or lookup key also yields None. Validate the entire
+    /// value, including any entries following a successful lookup.
+    pub fn map_lookup(&self,bytes:&[u8],needle:&NestedValue)->Result<Option<NestedValue>,NestedError>{
+        let Self::Map(key,_)=self else{return Err(NestedError::TypeMismatch);};
+        let map=self.decode_value(bytes)?;
+        if *needle==NestedValue::Null{return Ok(None);}
+        let target=key.encode_value(needle)?;
+        match map{
+            NestedValue::Null=>Ok(None),
+            NestedValue::Map(entries)=>{
+                for (k,v) in entries{
+                    if key.encode_value(&k)?==target{return Ok(Some(v));}
+                }
+                Ok(None)
+            }
+            _=>Err(NestedError::TypeMismatch),
+        }
+    }
+    pub fn map_keys(&self,bytes:&[u8])->Result<NestedValue,NestedError>{
+        if !matches!(self,Self::Map(..)){return Err(NestedError::TypeMismatch);}
+        match self.decode_value(bytes)?{
+            NestedValue::Null=>Ok(NestedValue::Null),
+            NestedValue::Map(entries)=>Ok(NestedValue::Sequence(entries.into_iter().map(|(k,_)|k).collect())),
+            _=>Err(NestedError::TypeMismatch),
+        }
+    }
+    pub fn map_values(&self,bytes:&[u8])->Result<NestedValue,NestedError>{
+        if !matches!(self,Self::Map(..)){return Err(NestedError::TypeMismatch);}
+        match self.decode_value(bytes)?{
+            NestedValue::Null=>Ok(NestedValue::Null),
+            NestedValue::Map(entries)=>Ok(NestedValue::Sequence(entries.into_iter().map(|(_,v)|v).collect())),
+            _=>Err(NestedError::TypeMismatch),
+        }
     }
     /// Typed field extraction. A NULL struct produces a NULL field.
     /// Full validation is intentional; a later SQL integration can add
@@ -389,5 +471,59 @@ mod tests{
         assert_eq!(dictionary.blob_len(),1);
         assert_eq!(dictionary.get_nested(&t,id),Ok(v));
         assert!(dictionary.get_nested(&t,-1).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod map_tests{
+    use super::*;
+    fn scalar(t:LogicalType)->Box<NestedType>{Box::new(NestedType::Scalar(t))}
+    #[test]
+    fn recursive_map_roundtrip_and_lookup(){
+        let d=DecimalType::new(38,2).unwrap();
+        let ty=NestedType::Map(scalar(LogicalType::Varchar),Box::new(NestedType::List(scalar(LogicalType::Decimal(d)))));
+        let a=NestedValue::Text("z\0".into());
+        let b=NestedValue::Text("a".into());
+        let value=NestedValue::Map(vec![(a.clone(),NestedValue::Null),(b.clone(),NestedValue::Sequence(vec![NestedValue::Decimal(10i128.pow(38)-1)]))]);
+        let schema=ty.encode_schema().unwrap();
+        assert_eq!(NestedType::decode_schema(&schema),Ok(ty.clone()));
+        let bytes=ty.encode_value(&value).unwrap();
+        assert_eq!(ty.decode_value(&bytes),Ok(value));
+        assert_eq!(ty.map_lookup(&bytes,&a),Ok(Some(NestedValue::Null)));
+        assert_eq!(ty.map_lookup(&bytes,&NestedValue::Text("absent".into())),Ok(None));
+        assert_eq!(ty.map_keys(&bytes),Ok(NestedValue::Sequence(vec![a,b])));
+        for n in 0..bytes.len(){assert!(ty.decode_value(&bytes[..n]).is_err());}
+        let mut bad=bytes;bad.push(0);assert!(ty.decode_value(&bad).is_err());
+    }
+    #[test]
+    fn map_constraints_and_null_identity(){
+        let ty=NestedType::Map(scalar(LogicalType::BigInt),scalar(LogicalType::Varchar));
+        let k=NestedValue::Integer(7);let v=NestedValue::Text("x".into());
+        let entry=(k.clone(),v.clone());
+        assert_eq!(ty.encode_value(&NestedValue::Map(vec![entry.clone(),entry.clone()])),Err(NestedError::DuplicateKey));
+        assert_eq!(ty.encode_value(&NestedValue::Map(vec![(NestedValue::Null,v.clone())])),Err(NestedError::NullKey));
+        assert_eq!(ty.map_from_sequences(&NestedValue::Sequence(vec![k.clone()]),&NestedValue::Sequence(vec![])),Err(NestedError::DimensionMismatch));
+        assert_eq!(ty.map_from_sequences(&NestedValue::Null,&NestedValue::Sequence(vec![])),Ok(NestedValue::Null));
+        let empty=ty.encode_value(&NestedValue::Map(vec![])).unwrap();
+        let null=ty.encode_value(&NestedValue::Null).unwrap();
+        assert_ne!(empty,null);
+        assert_eq!(ty.map_values(&empty),Ok(NestedValue::Sequence(vec![])));
+        assert_eq!(ty.map_values(&null),Ok(NestedValue::Null));
+        // Handcrafted invalid encoded map: duplicate key must be
+        // rejected by the decoder, not just by the constructor.
+        let one=ty.encode_value(&NestedValue::Map(vec![entry])).unwrap();
+        let mut duplicate=vec![1];duplicate.extend_from_slice(&one[1..one.len()-1]);duplicate.extend_from_slice(&one[1..one.len()-1]);duplicate.push(0);
+        assert_eq!(ty.decode_value(&duplicate),Err(NestedError::DuplicateKey));
+        assert_eq!(ty.decode_value(&[1,2,2,0]),Err(NestedError::NullKey));
+    }
+    #[test]
+    fn map_dictionary_roundtrip(){
+        let ty=NestedType::Map(scalar(LogicalType::BigInt),scalar(LogicalType::UBigInt));
+        let value=NestedValue::Map(vec![(NestedValue::Integer(-1),NestedValue::Integer(u64::MAX as i128))]);
+        let mut d=crate::text::Dictionary::default();
+        let id=d.intern_nested(&ty,&value).unwrap();
+        assert_eq!(d.intern_nested(&ty,&value),Ok(id));
+        assert_eq!(d.get_nested(&ty,id),Ok(value));
     }
 }
