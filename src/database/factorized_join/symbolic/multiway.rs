@@ -428,25 +428,29 @@ struct GraphInput<'a>{
     scope:Vec<Var>,
     rows:Vec<(Vec<Key>,&'a Profile)>,
 }
+fn project_graph_key(key:&[i64],classes:&[Var],width:usize)->Result<Option<Vec<Key>>,QueryError>{
+    if key.len()!=classes.len(){return Err(QueryError::InvalidBindings);}
+    let mut projected=Vec::with_capacity(width);
+    let mut last=None;
+    for (&var,&value) in classes.iter().zip(key){
+        if let Some((previous,old))=last{
+            if previous==var{
+                if old!=value{return Ok(None);}
+                continue;
+            }
+        }
+        last=Some((var,value));projected.push(crate::query::encode_i64(value));
+    }
+    Ok(Some(projected))
+}
 fn graph_inputs<'a>(sides:&'a [Side],layout:&GraphLayout)->Result<Vec<GraphInput<'a>>,QueryError>{
     let empty=GroupKey::new();
     sides.iter().zip(&layout.classes).map(|(side,classes)|{
         let scope:Vec<_>=classes.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
         let mut rows=Vec::new();
-        'profile: for (key,bucket) in &side.profiles{
+        for (key,bucket) in &side.profiles{
             let Some(key)=key else{continue;};
-            if key.len()!=classes.len(){return Err(QueryError::InvalidBindings);}
-            let mut projected=Vec::with_capacity(scope.len());
-            let mut last=None;
-            for (&var,&value) in classes.iter().zip(key){
-                if let Some((previous,old))=last{
-                    if previous==var{
-                        if old!=value{continue 'profile;}
-                        continue;
-                    }
-                }
-                last=Some((var,value));projected.push(crate::query::encode_i64(value));
-            }
+            let Some(projected)=project_graph_key(key,classes,scope.len())?else{continue;};
             rows.push((projected,bucket.get(&empty).ok_or(QueryError::InvalidBindings)?));
         }
         Ok(GraphInput{scope,rows})
@@ -485,7 +489,7 @@ const MAX_GRAPH_WORK:usize=8_388_608;
 fn graph_charge(work:&mut usize,cost:usize)->Result<(),QueryError>{
     *work=work.checked_sub(cost).ok_or(QueryError::InputFactorLimit)?;Ok(())
 }
-fn graph_contract<S:GraphWeight>(inputs:&[GraphInput<'_>],limit:usize,work:&mut usize,
+fn graph_contract<S:GraphWeight>(inputs:&[&GraphInput<'_>],limit:usize,work:&mut usize,
     mut weight:impl FnMut(usize,&Profile)->Result<S,QueryError>)->Result<S,QueryError>
 {
     let mut factors=Vec::with_capacity(inputs.len());
@@ -540,7 +544,7 @@ fn graph_contract<S:GraphWeight>(inputs:&[GraphInput<'_>],limit:usize,work:&mut 
 // include locally eligible but globally unmatched profiles; rejection
 // is possible even for a query whose true joined values would fit.
 // A successful certificate covers every actual joined tuple.
-fn graph_ranges(inputs:&[GraphInput<'_>],ops:&[Vec<LocalOp>])->Result<Vec<Profile>,QueryError>{
+fn graph_ranges(inputs:&[&GraphInput<'_>],ops:&[Vec<LocalOp>])->Result<Vec<Profile>,QueryError>{
     inputs.iter().zip(ops).map(|(input,ops)|{
         let mut stats=ops.iter().map(|op|initial(op.kind)).collect::<Vec<_>>();
         for (_,profile) in &input.rows{
@@ -551,12 +555,11 @@ fn graph_ranges(inputs:&[GraphInput<'_>],ops:&[Vec<LocalOp>])->Result<Vec<Profil
         Ok(Profile{n:0,groups:Vec::new(),stats,moments:Vec::new()})
     }).collect()
 }
-fn graph_aggregate(plans:&[MultiOp],values:&mut [MultiState],inputs:&[GraphInput<'_>],
-    ops:&[Vec<LocalOp>],limit:usize)->Result<(),QueryError>
+fn graph_aggregate(plans:&[MultiOp],values:&mut [MultiState],inputs:&[&GraphInput<'_>],
+    ops:&[Vec<LocalOp>],limit:usize,work:&mut usize)->Result<bool,QueryError>
 {
-    let mut work=MAX_GRAPH_WORK;
-    let count=graph_contract(inputs,limit,&mut work,|_,p|Ok(p.n))?;
-    if count==0{return Ok(());}
+    let count=graph_contract(inputs,limit,work,|_,p|Ok(p.n))?;
+    if count==0{return Ok(false);}
     let bounds=graph_ranges(inputs,ops)?;
     let refs:Vec<_>=bounds.iter().collect();
     for (plan,dst) in plans.iter().zip(values){
@@ -566,12 +569,12 @@ fn graph_aggregate(plans:&[MultiOp],values:&mut [MultiState],inputs:&[GraphInput
                 range(guard,&refs)?;
                 // The count channel is independent of signed sums:
                 // zero from cancellation is not SQL NULL.
-                let valid=graph_contract(inputs,limit,&mut work,|s,p|Ok(p.moments[slots[s]].n))?;
+                let valid=graph_contract(inputs,limit,work,|s,p|Ok(p.moments[slots[s]].n))?;
                 if *kind==Agg::Count{dst.value=Value::Count(valid);continue;}
                 if valid==0{continue;}
                 let mut total=0i128;
                 for term in terms{
-                    let value=graph_contract(inputs,limit,&mut work,|s,p|{
+                    let value=graph_contract(inputs,limit,work,|s,p|{
                         let m=&p.moments[slots[s]];
                         let v=m.sums[term.indices[s]].ok_or(QueryError::UncertifiedExpression)?;
                         Ok(SignedWeight(v))
@@ -584,7 +587,113 @@ fn graph_aggregate(plans:&[MultiOp],values:&mut [MultiState],inputs:&[GraphInput
             }
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+// GROUP BY observes only the chosen local group coordinates. Each
+// partition retains the original strict masks, guards and moments.
+#[derive(Clone,Copy)]
+enum GroupOutput{Key(usize),Agg(usize)}
+fn output_row(keys:&[Value],states:Vec<MultiState>,plans:&[MultiOp],outputs:&[GroupOutput])->Result<Vec<Value>,QueryError>{
+    let values=states.into_iter().zip(plans).map(|(v,p)|v.finish(p)).collect::<Result<Vec<_>,_>>()?;
+    Ok(outputs.iter().map(|o|match o{GroupOutput::Key(i)=>keys[*i].clone(),GroupOutput::Agg(i)=>values[*i].clone()}).collect())
+}
+fn fresh_states(kinds:&[Agg])->Vec<MultiState>{kinds.iter().copied().map(MultiState::new).collect()}
+
+// Enumerate local profile choices, never the rows represented by
+// their multiplicities. Empty axes yield no combinations.
+fn choices<T>(axes:&[Vec<T>],limit:&mut usize,mut emit:impl FnMut(&[usize])->Result<(),QueryError>)->Result<(),QueryError>{
+    if axes.is_empty()||axes.iter().any(Vec::is_empty){return Ok(());}
+    let mut ix=vec![0;axes.len()];
+    loop{
+        *limit=limit.checked_sub(1).ok_or(QueryError::InputFactorLimit)?;
+        emit(&ix)?;
+        let mut carry=true;
+        for i in (0..ix.len()).rev(){
+            ix[i]+=1;
+            if ix[i]<axes[i].len(){carry=false;break;}
+            ix[i]=0;
+        }
+        if carry{return Ok(());}
+    }
+}
+
+// Shared keys: admit only matching profile tuples, batch within the
+// output group so reachable-coordinate certificates remain available.
+fn grouped_common(sides:&[Side],plans:&[MultiOp],kinds:&[Agg],outputs:&[GroupOutput],
+    max_groups:usize,limit:usize)->Result<Vec<Vec<Value>>,QueryError>
+{
+    let anchor=(0..sides.len()).min_by_key(|&i|sides[i].profiles.len()).ok_or(QueryError::InvalidBindings)?;
+    let mut groups=BTreeMap::<Vec<GroupKey>,Vec<Vec<&Profile>>>::new();
+    let mut remaining=limit;let mut work=MAX_GRAPH_WORK;
+    for k in sides[anchor].profiles.keys(){
+        if k.is_none(){continue;}
+        let axes:Option<Vec<Vec<(&GroupKey,&Profile)>>>=sides.iter().map(|side|
+            side.profiles.get(k).map(|b|b.iter().collect())).collect();
+        let Some(axes)=axes else{continue;};
+        choices(&axes,&mut remaining,|ix|{
+            // Charge retained profile pointers, keys and output-plan
+            // slots, not the logical joined tuple multiplicity.
+            let cells=ix.iter().enumerate().fold(plans.len().saturating_add(ix.len()),|n,(s,&i)|
+                n.saturating_add(axes[s][i].0.len()));
+            graph_charge(&mut work,cells.max(1))?;
+            let key=ix.iter().enumerate().map(|(s,&i)|(*axes[s][i].0).clone()).collect::<Vec<_>>();
+            if !groups.contains_key(&key)&&groups.len()>=max_groups{return Err(QueryError::GroupLimit);}
+            groups.entry(key).or_default().push(ix.iter().enumerate().map(|(s,&i)|axes[s][i].1).collect());
+            Ok(())
+        })?;
+    }
+    let mut rows=Vec::with_capacity(groups.len());
+    for (_,batch) in groups{
+        let keys=batch[0].iter().flat_map(|p|p.groups.iter().cloned()).collect::<Vec<_>>();
+        let mut states=fresh_states(kinds);
+        for chunk in batch.chunks(REACHABLE_BATCH){
+            for (p,v) in plans.iter().zip(&mut states){p.merge_batch(v,chunk)?;}
+        }
+        rows.push(output_row(&keys,states,plans,outputs)?);
+    }
+    Ok(rows)
+}
+
+fn grouped_graph_inputs<'a>(sides:&'a [Side],layout:&GraphLayout,work:&mut usize)->Result<Vec<Vec<GraphInput<'a>>>,QueryError>{
+    sides.iter().zip(&layout.classes).map(|(side,classes)|{
+        let scope:Vec<_>=classes.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+        let mut partitions=BTreeMap::<&GroupKey,Vec<(Vec<Key>,&Profile)>>::new();
+        for (key,bucket) in &side.profiles{
+            let Some(key)=key else{continue;};
+            let Some(projected)=project_graph_key(key,classes,scope.len())?else{continue;};
+            for (group,profile) in bucket{
+                graph_charge(work,scope.len().saturating_add(group.len()).saturating_add(1))?;
+                partitions.entry(group).or_default().push((projected.clone(),profile));
+            }
+        }
+        Ok(partitions.into_values().map(|rows|GraphInput{scope:scope.clone(),rows}).collect())
+    }).collect()
+}
+
+// General equality graph: restrict each local factor to its selected
+// group partition, then run the ordinary forest/separator/network
+// contraction. A group exists iff its independent row-count channel
+// is nonzero, even when every measure is NULL or cancels to zero.
+fn grouped_graph(sides:&[Side],layout:&GraphLayout,plans:&[MultiOp],kinds:&[Agg],outputs:&[GroupOutput],
+    ops:&[Vec<LocalOp>],max_groups:usize,limit:usize)->Result<Vec<Vec<Value>>,QueryError>
+{
+    let mut work=MAX_GRAPH_WORK;
+    let axes=grouped_graph_inputs(sides,layout,&mut work)?;
+    let mut remaining=limit;let mut rows=Vec::new();
+    choices(&axes,&mut remaining,|ix|{
+        let inputs=ix.iter().enumerate().map(|(s,&i)|&axes[s][i]).collect::<Vec<_>>();
+        graph_charge(&mut work,inputs.iter().zip(ops).fold(1usize,|n,(input,ops)|
+            n.saturating_add(input.rows.len().saturating_mul(ops.len().saturating_add(1)))))?;
+        let mut states=fresh_states(kinds);
+        if graph_aggregate(plans,&mut states,&inputs,ops,limit,&mut work)?{
+            if rows.len()>=max_groups{return Err(QueryError::GroupLimit);}
+            let keys=inputs.iter().flat_map(|input|input.rows[0].1.groups.iter().cloned()).collect::<Vec<_>>();
+            rows.push(output_row(&keys,states,plans,outputs)?);
+        }
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 pub(in crate::database::factorized_join) fn select(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
@@ -612,15 +721,31 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
     eliminate:bool,applied:&mut bool)->Result<ResultSet,DatabaseError>
 {
     let n=domains.len();
-    if !(3..=MAX_AXES).contains(&n)||!s.groups.is_empty()||s.joins.iter().any(|j|*j!=JoinType::Inner){
-        return Err(error("multiway tensor aggregation requires 3–8 inner inputs and no GROUP BY"));
+    if !(3..=MAX_AXES).contains(&n)||s.joins.iter().any(|j|*j!=JoinType::Inner){
+        return Err(error("multiway tensor aggregation requires 3–8 inner inputs"));
     }
+    let mut groups=vec![Vec::<usize>::new();n];
+    for name in &s.groups{
+        let c=bind(name)?;
+        if !groups[c.relation].contains(&c.column){groups[c.relation].push(c.column);}
+    }
+    let grouped=groups.iter().any(|g|!g.is_empty());
+    let group_pos=|c:ColumnRef|->Result<usize,DatabaseError>{
+        groups[c.relation].iter().position(|&i|i==c.column)
+            .map(|i|i+groups[..c.relation].iter().map(Vec::len).sum::<usize>())
+            .ok_or_else(||error("column must appear in GROUP BY"))
+    };
     let common=common_keys(n,equalities,recodes).ok();
     let layout=if common.is_none(){Some(graph_layout(n,equalities,recodes)?)}else{None};
     let keys=if let Some(keys)=&common{keys}else{&layout.as_ref().expect("graph layout").keys};
     let mut ops=vec![Vec::new();n];let mut specs=vec![Vec::new();n];
-    let mut plans=Vec::new();let mut headings=Vec::new();let mut values=Vec::new();
+    let mut plans=Vec::new();let mut headings=Vec::new();let mut kinds=Vec::new();let mut outputs=Vec::new();
     for (item,alias) in s.items.iter().zip(&s.aliases){
+        if let Item::Column(name)=item{
+            outputs.push(GroupOutput::Key(group_pos(bind(name)?)?));
+            headings.push(alias.clone().unwrap_or_else(||name.column.clone()));
+            continue;
+        }
         let (kind,plan,label)=match item{
             Item::Aggregate(Agg::Count,None)=>(Agg::Count,MultiOp::Star,"count(*)".to_string()),
             Item::Aggregate(a,Some(name))=>{
@@ -636,24 +761,44 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
             }
             _=>return Err(error("multiway algebraic join requires scalar SUM, COUNT or AVG outputs")),
         };
-        plans.push(plan);headings.push(alias.clone().unwrap_or(label));values.push(MultiState::new(kind));
+        outputs.push(GroupOutput::Agg(plans.len()));
+        plans.push(plan);headings.push(alias.clone().unwrap_or(label));kinds.push(kind);
     }
-    let order=bind_order(&s.order,&headings,|_|Err(error("ORDER BY must reference the aggregate output")))?;
-    if db.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
+    let order=bind_order(&s.order,&headings,|name|{
+        let k=group_pos(bind(name)?)?;
+        if let Some(i)=outputs.iter().position(|o|matches!(o,GroupOutput::Key(i) if *i==k)){return Ok(i);}
+        let i=outputs.len();outputs.push(GroupOutput::Key(k));Ok(i)
+    })?;
+    // Bound result-state accounting including hidden ORDER BY columns.
+    let width=outputs.len().saturating_add(plans.len().saturating_mul(3)).max(1);
+    let max_groups=db.limits.max_groups.min(MAX_GRAPH_WORK/width);
+    if !grouped&&max_groups==0{return Err(QueryError::GroupLimit.into());}
     let mut sides=Vec::with_capacity(n);
     let mut remaining=db.limits.max_factor_rows;
     for i in 0..n{
         let mut table=db.catalog[&s.relations[i].table].table.query_view(cache_limit())?;
         let side=collect(&mut table,&domains[i],&dictionaries[i],filters[i].as_ref(),&keys[i],
-            &[],&ops[i],&specs[i],false,remaining)?;
-        remaining=remaining.checked_sub(side.profiles.len()).ok_or(QueryError::InputFactorLimit)?;
+            &groups[i],&ops[i],&specs[i],false,remaining)?;
+        let profiles=side.profiles.values().try_fold(0usize,|n,b|n.checked_add(b.len())).ok_or(QueryError::Overflow)?;
+        remaining=remaining.checked_sub(profiles).ok_or(QueryError::InputFactorLimit)?;
         sides.push(side);
     }
+    if grouped{
+        let rows=if let Some(layout)=&layout{
+            grouped_graph(&sides,layout,&plans,&kinds,&outputs,&ops,max_groups,db.limits.max_factor_rows)?
+        }else{
+            grouped_common(&sides,&plans,&kinds,&outputs,max_groups,db.limits.max_factor_rows)?
+        };
+        return finish_rows(rows,headings,&order,s.offset,s.limit,db.limits.max_result_rows);
+    }
+    let mut values=fresh_states(&kinds);
     if let Some(layout)=layout{
         let inputs=graph_inputs(&sides,&layout)?;
-        graph_aggregate(&plans,&mut values,&inputs,&ops,db.limits.max_factor_rows)?;
-        let values=values.into_iter().zip(&plans).map(|(v,p)|v.finish(p)).collect::<Result<Vec<_>,_>>()?;
-        return finish_rows(vec![values],headings,&order,s.offset,s.limit,db.limits.max_result_rows);
+        let refs=inputs.iter().collect::<Vec<_>>();
+        let mut work=MAX_GRAPH_WORK;
+        graph_aggregate(&plans,&mut values,&refs,&ops,db.limits.max_factor_rows,&mut work)?;
+        let row=output_row(&[],values,&plans,&outputs)?;
+        return finish_rows(vec![row],headings,&order,s.offset,s.limit,db.limits.max_result_rows);
     }
     let anchor=(0..n).min_by_key(|&i|sides[i].profiles.len()).expect("multiway inputs");
     let empty:GroupKey=Vec::new();
@@ -675,8 +820,8 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
     if !batch.is_empty(){
         for (p,v) in plans.iter().zip(&mut values){p.merge_batch(v,&batch)?;}
     }
-    let values=values.into_iter().zip(&plans).map(|(v,p)|v.finish(p)).collect::<Result<Vec<_>,_>>()?;
-    finish_rows(vec![values],headings,&order,s.offset,s.limit,db.limits.max_result_rows)
+    let row=output_row(&[],values,&plans,&outputs)?;
+    finish_rows(vec![row],headings,&order,s.offset,s.limit,db.limits.max_result_rows)
 }
 
 #[cfg(test)]
