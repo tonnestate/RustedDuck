@@ -823,6 +823,45 @@ pub(crate) fn list_domain(t:LogicalType)->Option<LogicalType>{
         _=>return None,
     })
 }
+pub(crate) fn sequence_element(t:LogicalType)->Option<LogicalType>{
+    Some(match list_domain(t)?{
+        LogicalType::BigIntList=>LogicalType::BigInt,
+        LogicalType::TextList=>LogicalType::Varchar,
+        LogicalType::BoolList=>LogicalType::Boolean,
+        LogicalType::FloatList=>LogicalType::Float,
+        LogicalType::DoubleList=>LogicalType::Double,
+        LogicalType::DecimalList(d)=>LogicalType::Decimal(d),
+        _=>return None,
+    })
+}
+// Encode a single element from validated physical coordinates. In
+// particular DECIMAL never passes through a binary floating value.
+pub(crate) fn sequence_singleton(t:LogicalType,h:Option<i64>,lo:Option<i64>,text:Option<&str>)->Result<Vec<u8>,String>{
+    let element=sequence_element(t).ok_or("invalid sequence type")?;
+    match element{
+        LogicalType::BigInt=>Ok(encode(&[h])),
+        LogicalType::Boolean=>{
+            let v=match h{None=>None,Some(0)=>Some(false),Some(1)=>Some(true),_=>return Err("invalid BOOLEAN coordinate".into())};
+            Ok(bool_encode(&[v]))
+        }
+        LogicalType::Varchar=>{
+            let v=match (h,text){(None,None)=>None,(Some(_),Some(s))=>Some(Arc::<str>::from(s)),_=>return Err("invalid VARCHAR coordinate".into())};
+            text_encode(&[v])
+        }
+        LogicalType::Float|LogicalType::Double=>{
+            if h.is_some_and(|k|!crate::numeric::canonical_key(element,k)){return Err("invalid floating coordinate".into());}
+            Ok(float_encode(element,&[h]))
+        }
+        LogicalType::Decimal(d)=>{
+            let v=match h{
+                None=>{if lo.is_some(){return Err("invalid DECIMAL NULL lanes".into());}None},
+                Some(h)=>Some(crate::numeric::decode_decimal(d,h,lo).ok_or("invalid DECIMAL coordinate")?),
+            };
+            Ok(decimal_encode(d,&[v]))
+        }
+        _=>Err("invalid sequence element type".into()),
+    }
+}
 fn fixed_stride(t:LogicalType)->Option<usize>{
     if t.is_bigint_sequence(){Some(9)}
     else if let Some(e)=t.float_element(){Some(float_stride(e))}
@@ -909,5 +948,33 @@ mod sequence_edit_tests{
         let max=bool_encode(&vec![Some(true);MAX_ELEMENTS]);
         let one=bool_encode(&[Some(false)]);
         assert!(sequence_concat(LogicalType::BoolList,&[Some(&max),Some(&one)],false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sequence_singleton_tests{
+    use super::*;
+    #[test]
+    fn typed_singletons_and_nulls(){
+        let d=DecimalType::new(38,2).unwrap();
+        let m=10i128.pow(38)-1;
+        let (h,lo)=crate::wide::split(LogicalType::HugeInt,crate::wide::Integer::Signed(m)).unwrap();
+        for (t,h,lo,text,expected) in [
+            (LogicalType::BigIntList,Some(-7),None,None,encode(&[Some(-7)])),
+            (LogicalType::BoolList,Some(1),None,None,bool_encode(&[Some(true)])),
+            (LogicalType::TextList,Some(0),None,Some("a\0ü"),text_encode_for(LogicalType::TextList,"['a\0ü']").unwrap()),
+            (LogicalType::FloatList,Some(crate::numeric::float_key(1.25)),None,None,float_encode_for(LogicalType::FloatList,"[1.25]").unwrap()),
+            (LogicalType::DoubleList,Some(crate::numeric::double_key(f64::INFINITY)),None,None,float_encode_for(LogicalType::DoubleList,"[inf]").unwrap()),
+            (LogicalType::DecimalList(d),Some(h),Some(lo),None,decimal_encode(d,&[Some(Decimal::from_scaled(d,m).unwrap())])),
+        ]{
+            let one=sequence_singleton(t,h,lo,text).unwrap();
+            assert_eq!(one,expected);
+            let null=sequence_singleton(t,None,None,None).unwrap();
+            let joined=sequence_concat(t,&[Some(&one),Some(&null)],false).unwrap().unwrap();
+            assert!(valid_binary_for(t,&joined));
+            assert_eq!(sequence_slice(t,Some(&joined),Some(-1),Some(-1)).unwrap(),Some(null));
+        }
+        assert!(sequence_singleton(LogicalType::BoolList,Some(2),None,None).is_err());
+        assert!(sequence_singleton(LogicalType::DecimalList(d),None,Some(1),None).is_err());
     }
 }

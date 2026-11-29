@@ -520,6 +520,7 @@ impl Parser {
         if self.tokens.get(self.at+1)==Some(&Token::L){
             let list=match self.peek(){Some(Token::Word(w))=>crate::list::Function::parse(w),_=>None};
             if let Some(function)=list{
+                let push_front=matches!(self.peek(),Some(Token::Word(w)) if w=="array_push_front");
                 self.next();self.expect(Token::L)?;
                 let mut args=vec![self.scalar(depth+1)?];
                 while self.take(Token::Comma){
@@ -528,6 +529,7 @@ impl Parser {
                 }
                 self.expect(Token::R)?;
                 if !function.accepts_arity(args.len()){return Err("invalid LIST function arity".into());}
+                if push_front{args.swap(0,1);}
                 return Ok(Scalar::ListCall(function,args));
             }
             let binary=match self.peek(){Some(Token::Word(w))=>crate::blob::Function::parse(w),_=>None};
