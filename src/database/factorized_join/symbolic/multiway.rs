@@ -761,7 +761,7 @@ impl WeightPolynomial{
         if self.natural{ChannelValue::Natural(v as u128)}else{ChannelValue::Signed(v)}
     }
     fn restrict(&self,start:usize,len:usize)->Option<Self>{
-        if start.checked_add(len)?>self.len||len<8{return None;}
+        if start.checked_add(len)? > self.len||len<8{return None;}
         let a=Self::integer(self.get(start),self.natural)?;
         let b=self.b.checked_add(self.c.checked_mul(start as i128)?)?;
         Self::new(len,self.natural,a,b,self.c)
@@ -809,7 +809,7 @@ impl PiecewiseWeights{
         }
     }
     fn bytes(&self)->usize{
-        self.segments.len().saturating_mul(std::mem::size_of::<WeightSegment>())
+        self.segments.capacity().saturating_mul(std::mem::size_of::<WeightSegment>())
             .saturating_add(self.segments.iter().fold(0usize,|n,s|n.saturating_add(match &s.piece{
                 WeightPiece::Dense(v)=>v.len().saturating_mul(std::mem::size_of::<ChannelValue>()),
                 WeightPiece::Polynomial(_)=>std::mem::size_of::<WeightPolynomial>(),
@@ -852,8 +852,10 @@ impl PiecewiseWeights{
             out.push_poly(p);
             i=end;dense_start=end;
         }
+        if out.segments.is_empty(){return None;}
         *work=work.checked_sub(v.len()-dense_start)?;
         out.push_dense(v[dense_start..].to_vec());
+        out.segments.shrink_to_fit();
         if out.segments.len()>Self::MAX_SEGMENTS||out.len!=v.len()||!out.worthwhile(){return None;}
         Some(out)
     }
@@ -889,15 +891,22 @@ impl WeightPayload{
     }
     fn limit(&self)->u128{
         *self.max_scale.get_or_init(||{
-            if let Some(p)=self.poly(){return p.limit();}
-            self.iter().map(|v|{
+            fn lane_limit(v:ChannelValue)->u128{
                 let cap=match v{
                     ChannelValue::Natural(_)=>u128::MAX,
                     ChannelValue::Signed(n) if n<0=>1u128<<127,
                     ChannelValue::Signed(_)=>i128::MAX as u128,
                 };
                 let n=magnitude(v);if n==0{u128::MAX}else{cap/n}
-            }).min().unwrap_or(u128::MAX)
+            }
+            match &self.lanes{
+                WeightLanes::Polynomial(p)=>p.limit(),
+                WeightLanes::Dense(v)=>v.iter().copied().map(lane_limit).min().unwrap_or(u128::MAX),
+                WeightLanes::Piecewise(p)=>p.segments.iter().map(|s|match &s.piece{
+                    WeightPiece::Polynomial(p)=>p.limit(),
+                    WeightPiece::Dense(v)=>v.iter().copied().map(lane_limit).min().unwrap_or(u128::MAX),
+                }).min().unwrap_or(u128::MAX),
+            }
         })
     }
 }
@@ -975,7 +984,12 @@ impl Weight{
             i=end;
         }
         out.push_dense(dense);
-        if out.segments.len()>PiecewiseWeights::MAX_SEGMENTS||!out.worthwhile(){return Ok(None);}
+        out.segments.shrink_to_fit();
+        if out.segments.len()>PiecewiseWeights::MAX_SEGMENTS||!out.worthwhile(){
+            // The interval arithmetic has already succeeded. Return
+            // its exact result densely rather than recomputing it.
+            return Ok(Some(Self::from((0..out.len).map(|i|out.get(i)).collect::<Vec<_>>())));
+        }
         Ok(Some(Self::from_pieces(out)))
     }
     fn base_iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{"
@@ -3118,5 +3132,71 @@ mod polynomial_weight_compression_tests{
         let one=encoded(16,-1,0,0);
         assert!(matches!(base_product(&s,&one),Err(QueryError::UncertifiedExpression)));
         assert!(WeightPolynomial::new(16,true,1,-1,0).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod piecewise_weight_compression_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn vector(split:usize,n:usize)->Vec<ChannelValue>{
+        (0..n).map(|i|if i<split{Signed(2*i as i128-7)}
+            else{Signed(100+3*(i-split) as i128)}).collect()
+    }
+    fn encoded(v:Vec<ChannelValue>)->Weight{
+        let mut work=MAX_GRAPH_WORK;
+        let dense=Weight::from(v);
+        dense.compress_piecewise(&mut work).expect("profitable piecewise representation")
+    }
+    #[test]
+    fn mixed_types_and_irregular_residuals_are_lossless(){
+        let mut v=(0..128).map(|i|Signed(3*i-7)).collect::<Vec<_>>();
+        v.extend([Natural(u128::MAX),Signed(i128::MIN),Natural(17)]);
+        v.extend((0..128).map(|i|Natural(4*i+1)));
+        let p=encoded(v.clone());
+        assert_eq!(p.to_vec(),v);
+        assert!(p.is_piecewise());
+        assert_eq!(p,Weight::from(v.clone()));
+        let mut pool=WeightPool::default();let mut work=MAX_GRAPH_WORK;
+        let a=pool.intern(Weight::from(v.clone()),&mut work);
+        let b=pool.intern(Weight::from(v),&mut work);
+        assert!(std::sync::Arc::ptr_eq(a.0.as_ref().unwrap(),b.0.as_ref().unwrap()));
+        assert!(a.at_scale(2).is_none());
+    }
+    #[test]
+    fn mismatched_segment_boundaries_contract_directly(){
+        let a=encoded(vector(128,384));let b=encoded(vector(192,384));
+        let product=base_product(&a,&b).unwrap();
+        assert!(product.is_piecewise());
+        assert_eq!(product.to_vec(),a.iter().zip(b.iter())
+            .map(|(x,y)|channel_combine(x,y,true).unwrap()).collect::<Vec<_>>());
+        let mut sum=a.clone();sum.add(&b).unwrap();
+        assert!(sum.is_piecewise());
+        assert_eq!(sum.to_vec(),a.iter().zip(b.iter())
+            .map(|(x,y)|channel_combine(x,y,false).unwrap()).collect::<Vec<_>>());
+        let scaled=a.at_scale(3).unwrap();
+        let mut added=scaled.clone();added.add(&b).unwrap();
+        assert_eq!(added.to_vec(),scaled.iter().zip(b.iter())
+            .map(|(x,y)|channel_combine(x,y,false).unwrap()).collect::<Vec<_>>());
+    }
+    #[test]
+    fn residual_overflow_and_type_mismatch_are_not_hidden(){
+        let mut x=vector(64,128);x.push(Natural(u128::MAX));
+        let mut y=vector(64,128);y.push(Natural(2));
+        let a=encoded(x);let b=encoded(y);
+        assert!(matches!(base_product(&a,&b),Err(QueryError::Overflow)));
+        let mut z=vector(64,128);z.push(Signed(2));
+        let c=encoded(z);
+        assert!(matches!(base_product(&a,&c),Err(QueryError::InvalidBindings)));
+    }
+    #[test]
+    fn optional_discovery_rejects_dense_or_budget_limited_inputs(){
+        let v=vector(64,128);let mut work=1;
+        assert!(Weight::from(v).compress_piecewise(&mut work).is_none());
+        let v=(0..512).map(|i|if i%2==0{Natural(i)}else{Signed(i as i128)}).collect::<Vec<_>>();
+        let mut work=MAX_GRAPH_WORK;
+        assert!(Weight::from(v).compress_piecewise(&mut work).is_none());
     }
 }
