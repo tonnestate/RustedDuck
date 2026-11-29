@@ -721,7 +721,7 @@ fn divide_value(v:ChannelValue,d:u128)->ChannelValue{
 // Exact Newton basis a+b*i+c*C(i,2). The interval certificate
 // bounds products and prefix sums for every index, not just endpoints.
 // Unsupported mixed types and uncertain bounds keep the dense path.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct WeightPolynomial{len:usize,natural:bool,a:i128,b:i128,c:i128,lo:i128,hi:i128}
 impl WeightPolynomial{
     fn new(len:usize,natural:bool,a:i128,b:i128,c:i128)->Option<Self>{
@@ -793,7 +793,7 @@ impl WeightPolynomial{
 // Flat, nonrecursive segment directory. Each end is exclusive and
 // strictly increasing. A local polynomial has its own origin.
 #[derive(Clone,Debug)]
-enum WeightPiece{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>)}
+enum WeightPiece{Dense(std::sync::Arc<[ChannelValue]>),Polynomial(std::sync::Arc<WeightPolynomial>)}
 #[derive(Clone,Debug)]
 struct WeightSegment{end:usize,piece:WeightPiece}
 #[derive(Clone,Debug)]
@@ -824,11 +824,11 @@ impl PiecewiseWeights{
     fn push_dense(&mut self,values:Vec<ChannelValue>){
         if values.is_empty(){return;}
         self.len+=values.len();
-        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Dense(values.into_boxed_slice())});
+        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Dense(std::sync::Arc::from(values))});
     }
     fn push_poly(&mut self,p:WeightPolynomial){
         self.len+=p.len;
-        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Polynomial(Box::new(p))});
+        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Polynomial(std::sync::Arc::new(p))});
     }
     fn detect(v:&[ChannelValue],work:&mut usize)->Option<Self>{
         if v.len()<16{return None;}
@@ -868,7 +868,7 @@ impl PiecewiseWeights{
     }
 }
 #[derive(Clone,Debug)]
-enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>),Piecewise(Box<PiecewiseWeights>)}
+enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(std::sync::Arc<WeightPolynomial>),Piecewise(Box<PiecewiseWeights>)}
 #[derive(Clone,Debug)]
 struct WeightPayload{
     lanes:WeightLanes,
@@ -876,7 +876,7 @@ struct WeightPayload{
 }
 impl WeightPayload{
     fn new(v:Vec<ChannelValue>)->Self{Self{lanes:WeightLanes::Dense(v.into_boxed_slice()),max_scale:std::sync::OnceLock::new()}}
-    fn polynomial(p:WeightPolynomial)->Self{Self{lanes:WeightLanes::Polynomial(Box::new(p)),max_scale:std::sync::OnceLock::new()}}
+    fn polynomial(p:WeightPolynomial)->Self{Self{lanes:WeightLanes::Polynomial(std::sync::Arc::new(p)),max_scale:std::sync::OnceLock::new()}}
     fn piecewise(p:PiecewiseWeights)->Self{Self{lanes:WeightLanes::Piecewise(Box::new(p)),max_scale:std::sync::OnceLock::new()}}
     fn len(&self)->usize{match &self.lanes{WeightLanes::Dense(v)=>v.len(),WeightLanes::Polynomial(p)=>p.len,WeightLanes::Piecewise(p)=>p.len}}
     fn get(&self,i:usize)->ChannelValue{match &self.lanes{WeightLanes::Dense(v)=>v[i],WeightLanes::Polynomial(p)=>p.get(i),WeightLanes::Piecewise(p)=>p.get(i)}}
@@ -1249,6 +1249,112 @@ fn finish_weights(rows:&mut WeightRows,pool:&mut WeightPool,work:&mut usize){
     }
 }
 struct Support{scope:Vec<Var>,rows:WeightRows}
+
+// A dictionary belongs to one projected_groups invocation. It shares
+// immutable leaf payloads across all input and intermediate factors.
+// Whole-vector scales remain on Weight, never on a segment key.
+// The dictionary has strong references but bounded retained payload;
+// no query-global or database-global state and no fingerprint admission.
+type PolyArc=std::sync::Arc<WeightPolynomial>;
+type DenseSegmentArc=std::sync::Arc<[ChannelValue]>;
+#[derive(Default)]
+struct SegmentLibrary{
+    polys:BTreeSet<PolyArc>,
+    dense:BTreeSet<DenseSegmentArc>,
+    bytes:usize,
+}
+impl SegmentLibrary{
+    const MAX_ENTRIES:usize=4096;
+    const MAX_BYTES:usize=1_048_576;
+    const MAX_PASS_WORK:usize=65_536;
+    const MAX_PARENT_MEMO:usize=4096;
+    fn can_insert(&self,bytes:usize)->bool{
+        self.polys.len().saturating_add(self.dense.len())<Self::MAX_ENTRIES
+            &&self.bytes.saturating_add(bytes)<=Self::MAX_BYTES
+    }
+    fn poly(&mut self,p:&PolyArc,work:&mut usize)->Option<PolyArc>{
+        // All coefficients, type, length and certificate bounds agree.
+        // Equal local polynomial payloads may sit at any global offset.
+        let cost=lookup_units(self.polys.len()).saturating_mul(7);
+        *work=work.checked_sub(cost)?;
+        if let Some(old)=self.polys.get(p){
+            return (!std::sync::Arc::ptr_eq(old,p)).then(||old.clone());
+        }
+        let bytes=std::mem::size_of::<WeightPolynomial>().saturating_add(2*std::mem::size_of::<usize>());
+        if self.can_insert(bytes){self.bytes+=bytes;self.polys.insert(p.clone());}
+        None
+    }
+    fn dense(&mut self,p:&DenseSegmentArc,work:&mut usize)->Option<DenseSegmentArc>{
+        // Tiny residuals cannot amortize a dictionary entry.
+        if p.len()<8{return None;}
+        let cost=lookup_units(self.dense.len()).saturating_mul(p.len());
+        *work=work.checked_sub(cost)?;
+        if let Some(old)=self.dense.get::<[ChannelValue]>(p.as_ref()){
+            return (!std::sync::Arc::ptr_eq(old,p)).then(||old.clone());
+        }
+        let bytes=p.len().saturating_mul(std::mem::size_of::<ChannelValue>())
+            .saturating_add(2*std::mem::size_of::<usize>());
+        if self.can_insert(bytes){self.bytes+=bytes;self.dense.insert(p.clone());}
+        None
+    }
+    fn payload(&mut self,p:&WeightArc,work:&mut usize)->Option<WeightArc>{
+        match &p.lanes{
+            WeightLanes::Dense(_)=>None,
+            WeightLanes::Polynomial(poly)=>{
+                let shared=self.poly(poly,work)?;
+                Some(std::sync::Arc::new(WeightPayload{
+                    lanes:WeightLanes::Polynomial(shared),max_scale:p.max_scale.clone(),
+                }))
+            }
+            WeightLanes::Piecewise(pieces)=>{
+                // Charge directory traversal and the possible copy.
+                // Clone only the directory of references, not the leaves.
+                *work=work.checked_sub(pieces.segments.len().saturating_mul(2))?;
+                let mut replacement:Option<PiecewiseWeights>=None;
+                for (i,s) in pieces.segments.iter().enumerate(){
+                    if *work==0{break;}
+                    let shared=match &s.piece{
+                        WeightPiece::Polynomial(poly)=>self.poly(poly,work).map(WeightPiece::Polynomial),
+                        WeightPiece::Dense(dense)=>self.dense(dense,work).map(WeightPiece::Dense),
+                    };
+                    if let Some(shared)=shared{
+                        let out=replacement.get_or_insert_with(||(**pieces).clone());
+                        out.segments[i].piece=shared;
+                    }
+                }
+                replacement.map(|out|std::sync::Arc::new(WeightPayload{
+                    lanes:WeightLanes::Piecewise(Box::new(out)),max_scale:p.max_scale.clone(),
+                }))
+            }
+        }
+    }
+    fn share_factor(&mut self,factor:&mut Support,work:&mut usize){
+        let mut trial=(*work/8).min(Self::MAX_PASS_WORK);let before=trial;
+        // Hold both old and new parents until the pass ends. Pointer
+        // identities cannot be recycled during a memoized lookup.
+        // Keep one replacement per shared parent, preserving existing
+        // whole-vector deduplication even when scalar values differ.
+        let mut memo=BTreeMap::<usize,(WeightArc,WeightArc)>::new();
+        for w in factor.rows.values_mut(){
+            if trial==0{break;}
+            trial-=1;
+            let Some(p)=w.0.as_ref()else{continue;};
+            if matches!(&p.lanes,WeightLanes::Dense(_)){continue;}
+            let cost=lookup_units(memo.len());
+            if cost>trial{break;}
+            trial-=cost;
+            let id=std::sync::Arc::as_ptr(p) as usize;
+            if let Some((_,shared))=memo.get(&id){
+                w.0=Some(shared.clone());continue;
+            }
+            if memo.len()>=Self::MAX_PARENT_MEMO{break;}
+            let shared=self.payload(p,&mut trial).unwrap_or_else(||p.clone());
+            memo.insert(id,(p.clone(),shared.clone()));
+            w.0=Some(shared);
+        }
+        *work-=before-trial;
+    }
+}
 type SupportIndex<'a>=BTreeMap<Vec<Key>,Vec<(&'a Vec<Key>,&'a Weight)>>;
 
 // Exact observational quotient of the eliminated interface.
@@ -1395,7 +1501,7 @@ impl Support{
         Ok(Self{scope,rows})
     }
 }
-fn support_join_order(bucket:&mut Vec<Support>,omit:&[Var],work:&mut usize)->Result<Support,QueryError>{
+fn support_join_order(bucket:&mut Vec<Support>,omit:&[Var],library:&mut SegmentLibrary,work:&mut usize)->Result<Support,QueryError>{
     // Prefer a small connected pair. Scope-only planning is bounded
     // because the number of input factors never exceeds MAX_AXES.
     while bucket.len()>1{
@@ -1409,7 +1515,9 @@ fn support_join_order(bucket:&mut Vec<Support>,omit:&[Var],work:&mut usize)->Res
         let (_,_,i,j)=best.ok_or(QueryError::InvalidBindings)?;
         let b=bucket.remove(j);let a=bucket.remove(i);
         let drop=if bucket.is_empty(){omit}else{&[]};
-        bucket.push(a.join(b,drop,work)?);
+        let mut joined=a.join(b,drop,work)?;
+        library.share_factor(&mut joined,work);
+        bucket.push(joined);
     }
     bucket.pop().ok_or(QueryError::InvalidBindings)
 }
@@ -1434,6 +1542,7 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
     if axes.is_empty()||axes.iter().any(Vec::is_empty){return Ok(Vec::new());}
     let first=axes.iter().flat_map(|a|a[0].scope.iter().copied()).max().map_or(Ok(0),|v|v.checked_add(1).ok_or(QueryError::Overflow))?;
     let mut group_vars=Vec::new();let mut factors=Vec::new();
+    let mut library=SegmentLibrary::default();
     for (i,axis) in axes.iter().enumerate(){
         let var=first.checked_add(u32::try_from(i).map_err(|_|QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
         let retain=axis.len()>1;
@@ -1452,7 +1561,9 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
             }
         }
         finish_weights(&mut rows,&mut pool,work);
-        factors.push(Support{scope,rows});
+        let mut factor=Support{scope,rows};
+        library.share_factor(&mut factor,work);
+        factors.push(factor);
     }
     // Eliminate hidden variables with identical current factor
     // incidence together. No other factor can observe any coordinate
@@ -1471,12 +1582,14 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
             if incidence.binary_search(&i).is_ok(){bucket.push(f);}else{rest.push(f);}
         }
         factors=rest;
-        let reduced=if bucket.len()==1{bucket.pop().expect("nonempty bucket").project(&omit,work)?}
-            else{support_join_order(&mut bucket,&omit,work)?};
+        let reduced=if bucket.len()==1{
+            let mut factor=bucket.pop().expect("nonempty bucket").project(&omit,work)?;
+            library.share_factor(&mut factor,work);factor
+        }else{support_join_order(&mut bucket,&omit,&mut library,work)?};
         if reduced.rows.is_empty(){return Ok(Vec::new());}
         factors.push(reduced);
     }
-    let final_support=support_join_order(&mut factors,&[],work)?;
+    let final_support=support_join_order(&mut factors,&[],&mut library,work)?;
     if final_support.scope!=group_vars{return Err(QueryError::InvalidBindings);}
     if final_support.rows.len()>max_groups{return Err(QueryError::GroupLimit);}
     graph_charge(work,final_support.rows.len().saturating_mul(axes.len().saturating_add(1).saturating_add(channel_width)))?;
@@ -3198,5 +3311,82 @@ mod piecewise_weight_compression_tests{
         let v=(0..512).map(|i|if i%2==0{Natural(i)}else{Signed(i as i128)}).collect::<Vec<_>>();
         let mut work=MAX_GRAPH_WORK;
         assert!(Weight::from(v).compress_piecewise(&mut work).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod shared_segment_library_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn factor(tail:i128,scale:u128)->Support{
+        let mut pieces=PiecewiseWeights{segments:Vec::new(),len:0};
+        pieces.push_poly(WeightPolynomial::new(128,false,2,3,0).unwrap());
+        pieces.push_dense((0..16).map(|i|if i%2==0{Natural(i)}else{Signed(i as i128)}).collect());
+        pieces.push_poly(WeightPolynomial::new(128,false,tail,1,0).unwrap());
+        let w=Weight::from_pieces(pieces).at_scale(scale).unwrap();
+        Support{scope:vec![0],rows:[(vec![0],w.clone()),(vec![1],w)].into_iter().collect()}
+    }
+    fn pieces(w:&Weight)->&PiecewiseWeights{
+        match &w.0.as_ref().unwrap().lanes{WeightLanes::Piecewise(p)=>p,_=>panic!("expected piecewise")}
+    }
+    #[test]
+    fn exact_cross_factor_leaf_sharing_preserves_scales_and_parents(){
+        let mut a=factor(100,2);let mut b=factor(200,3);
+        let before=b.rows[&vec![0]].to_vec();
+        let mut lib=SegmentLibrary::default();let mut work=MAX_GRAPH_WORK;
+        lib.share_factor(&mut a,&mut work);lib.share_factor(&mut b,&mut work);
+        let x=&a.rows[&vec![0]];let y=&b.rows[&vec![0]];
+        let z=&b.rows[&vec![1]];
+        assert_eq!(y.to_vec(),before);assert_eq!((x.1,y.1),(2,3));
+        assert!(std::sync::Arc::ptr_eq(y.0.as_ref().unwrap(),z.0.as_ref().unwrap()));
+        let ap=pieces(x);let bp=pieces(y);
+        match (&ap.segments[0].piece,&bp.segments[0].piece){
+            (WeightPiece::Polynomial(a),WeightPiece::Polynomial(b))=>assert!(std::sync::Arc::ptr_eq(a,b)),
+            _=>panic!("expected polynomial"),
+        }
+        match (&ap.segments[1].piece,&bp.segments[1].piece){
+            (WeightPiece::Dense(a),WeightPiece::Dense(b))=>assert!(std::sync::Arc::ptr_eq(a,b)),
+            _=>panic!("expected residual"),
+        }
+        assert_eq!(lib.polys.len(),3);assert_eq!(lib.dense.len(),1);
+    }
+    #[test]
+    fn arithmetic_after_sharing_is_exact_and_isolated(){
+        let mut a=factor(100,1);let mut b=factor(200,1);
+        let mut lib=SegmentLibrary::default();let mut work=MAX_GRAPH_WORK;
+        lib.share_factor(&mut a,&mut work);lib.share_factor(&mut b,&mut work);
+        let x=&a.rows[&vec![0]];let y=&b.rows[&vec![0]];
+        let before=x.to_vec();
+        let product=base_product(x,y).unwrap();
+        assert_eq!(product.to_vec(),x.iter().zip(y.iter())
+            .map(|(a,b)|channel_combine(a,b,true).unwrap()).collect::<Vec<_>>());
+        let mut sum=x.clone();sum.add(y).unwrap();
+        assert_eq!(sum.to_vec(),x.iter().zip(y.iter())
+            .map(|(a,b)|channel_combine(a,b,false).unwrap()).collect::<Vec<_>>());
+        assert_eq!(x.to_vec(),before);
+        // New factors can be interned using the same leaf library.
+        let mut output=Support{scope:vec![0],rows:[(vec![0],product)].into_iter().collect()};
+        let expected=output.rows[&vec![0]].to_vec();
+        lib.share_factor(&mut output,&mut work);
+        assert_eq!(output.rows[&vec![0]].to_vec(),expected);
+    }
+    #[test]
+    fn query_local_budget_and_typed_leaf_equality(){
+        let mut lib=SegmentLibrary::default();let mut work=MAX_GRAPH_WORK;
+        let a=std::sync::Arc::new(WeightPolynomial::new(32,true,1,1,0).unwrap());
+        let b=std::sync::Arc::new(WeightPolynomial::new(32,false,1,1,0).unwrap());
+        assert!(lib.poly(&a,&mut work).is_none());
+        assert!(lib.poly(&b,&mut work).is_none());
+        assert_eq!(lib.polys.len(),2);
+        let mut factor=factor(100,1);let before=factor.rows[&vec![0]].to_vec();
+        let mut work=1;lib.share_factor(&mut factor,&mut work);
+        assert_eq!(work,1);assert_eq!(factor.rows[&vec![0]].to_vec(),before);
+        assert_eq!(lib.polys.len(),2);
+        lib.bytes=SegmentLibrary::MAX_BYTES;
+        let c=std::sync::Arc::new(WeightPolynomial::new(32,false,2,1,0).unwrap());
+        let mut work=MAX_GRAPH_WORK;
+        assert!(lib.poly(&c,&mut work).is_none());assert_eq!(lib.polys.len(),2);
     }
 }
