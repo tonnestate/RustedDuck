@@ -34,7 +34,7 @@ impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self
 impl From<QueryError> for DatabaseError{fn from(e:QueryError)->Self{Self::Query(e)}}
 fn error(s:impl Into<String>)->DatabaseError{DatabaseError::Sql(s.into())}
 #[derive(Clone,Debug,PartialEq,Eq,Hash)]
-pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Float(i64),Decimal(crate::numeric::Decimal),Date(i32),Time(i64),Timestamp(i64),TimestampS(i64),TimestampMs(i64),TimestampNs(i64),TimestampTz(i64),TimeTz(i64),Uuid(u128),Blob(std::sync::Arc<[u8]>),BitString(std::sync::Arc<[u8]>),BigIntList(std::sync::Arc<[Option<i64>]>),BoolList(std::sync::Arc<[Option<bool>]>),FloatList(std::sync::Arc<[Option<i64>]>),DecimalList(std::sync::Arc<[Option<crate::numeric::Decimal>]>),Interval(crate::temporal::Interval),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
+pub enum Value {Null,Integer(i128),Count(u128),Boolean(bool),Unsigned(u128),Float(i64),Decimal(crate::numeric::Decimal),Date(i32),Time(i64),Timestamp(i64),TimestampS(i64),TimestampMs(i64),TimestampNs(i64),TimestampTz(i64),TimeTz(i64),Uuid(u128),Blob(std::sync::Arc<[u8]>),BitString(std::sync::Arc<[u8]>),Map(u16,u16,std::sync::Arc<[u8]>),BigIntList(std::sync::Arc<[Option<i64>]>),BoolList(std::sync::Arc<[Option<bool>]>),FloatList(std::sync::Arc<[Option<i64>]>),DecimalList(std::sync::Arc<[Option<crate::numeric::Decimal>]>),Interval(crate::temporal::Interval),Text(std::sync::Arc<str>),TextList(std::sync::Arc<[Option<std::sync::Arc<str>>]>)}
 impl Value{
     /// Canonical floating equality/order key, never an integer value.
     pub fn float(v:f64)->Self{Self::Float(crate::numeric::double_key(v))}
@@ -77,6 +77,7 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
                 (Value::Date(a),Value::Date(b))=>a.cmp(b),
                 (Value::Uuid(a),Value::Uuid(b))=>a.cmp(b),
                 (Value::Blob(a),Value::Blob(b))=>a.cmp(b),
+                (Value::Map(ak,av,a),Value::Map(bk,bv,b))=>(ak,av,a).cmp(&(bk,bv,b)),
                 (Value::BitString(a),Value::BitString(b))=>crate::bitstring::compare_encoded(a,b).unwrap_or_else(||a.cmp(b)),
                 (Value::BigIntList(a),Value::BigIntList(b))=>crate::list::compare(a,b),
                 (Value::BoolList(a),Value::BoolList(b))=>crate::list::bool_compare(a,b),
@@ -564,6 +565,7 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::TimeTz(t)=>Some(Input::Text(crate::temporal::format_time_tz(t))),
         Value::Uuid(v)=>Some(Input::Text(crate::uuid::format(v))),
         Value::Blob(v)=>Some(Input::Text(crate::blob::format(&v))),
+        Value::Map(_,_,v)=>Some(Input::Text(crate::blob::format(&v))),
         Value::BitString(v)=>Some(Input::Text(crate::bitstring::format_encoded(&v).map_err(DatabaseError::Sql)?)),
         Value::BigIntList(v)=>Some(Input::Text(crate::list::format(&v))),
         Value::TimestampMs(t)=>Some(Input::Text(crate::temporal::format_precise_timestamp(LogicalType::TimestampMs,t))),
@@ -761,7 +763,7 @@ impl Database{
         let source=entry.types[index];
         if source==target{return Ok(ResultSet::Affected(0));}
         if source.is_sequence()||target.is_sequence(){return Err(error("ALTER TYPE involving LIST not yet supported"));}
-        if matches!(source,LogicalType::Blob|LogicalType::BitString)||matches!(target,LogicalType::Blob|LogicalType::BitString){return Err(error("ALTER TYPE involving BLOB or BITSTRING not yet supported"));}
+        if matches!(source,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..))||matches!(target,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)){return Err(error("ALTER TYPE involving BLOB or BITSTRING not yet supported"));}
         if source==LogicalType::Uuid||target==LogicalType::Uuid{return Err(error("ALTER TYPE involving UUID not yet supported"));}
         if source.is_temporal()||target.is_temporal(){return Err(error("ALTER TYPE involving temporal types not yet supported"));}
         if source.is_float()||target.is_float()||source.is_decimal()||target.is_decimal(){return Err(error("ALTER TYPE involving FLOAT, DOUBLE or DECIMAL not yet supported"));}
@@ -976,7 +978,7 @@ impl Database{
         let mut defaults=entry.defaults.clone();
         if let Some(range)=drop_lanes{defaults.drain(range);}
         defaults.extend(add_defaults);
-        if !types.iter().any(|t|matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){dictionary=Dictionary::default();}
+        if !types.iter().any(|t|matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){dictionary=Dictionary::default();}
         entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;entry.not_null=not_null;entry.keys=keys;
         Ok(ResultSet::Affected(0))
     }
@@ -1187,7 +1189,7 @@ impl Database{
         if intervals&&(distinct.is_some()||!s.groups.is_empty()||s.distinct_args.iter().any(|&v|v)){
             return Err(error("INTERVAL grouping and DISTINCT normalization not yet supported"));
         }
-        let blobs=domains.iter().any(|d|d.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))));
+        let blobs=domains.iter().any(|d|d.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))));
         if blobs&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){return Err(error("BLOB joins and DISTINCT aggregates not yet supported"));}
         let uuid=domains.iter().any(|d|d.contains(&LogicalType::Uuid));
         if uuid&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){return Err(error("UUID joins and DISTINCT aggregates not yet validated"));}
@@ -1247,10 +1249,10 @@ impl Database{
                             return Ok((r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,&v.to_string()).map_err(DatabaseError::Sql)?));
                         }
                     }
-                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
+                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,*op,*value))}
                 Condition::Truth(n)=>{let r=bind(n)?;
-                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
+                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0))))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
                     (r.relation,wide::is_null(&domains[r.relation],r.column))}
@@ -1362,7 +1364,7 @@ impl Database{
         if typed_arithmetic::query_typed(&s,&types){
             return self.select_typed_arithmetic(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
-        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)))||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
+        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)))||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
@@ -1807,5 +1809,52 @@ mod native_bitstring_sql_tests{
         std::fs::remove_file(&path).unwrap();
         assert_eq!(restored.column_types("bits"),Some(&[LogicalType::BitString][..]));
         assert_eq!(restored.execute("SELECT CAST(b AS VARCHAR) FROM bits ORDER BY b").unwrap(),db.execute("SELECT CAST(b AS VARCHAR) FROM bits ORDER BY b").unwrap());
+    }
+}
+
+
+#[cfg(test)]
+mod native_map_sql_tests{
+    use super::*;
+    #[test]
+    fn histogram_projection_and_checkpoint(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],s VARCHAR[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[3,1,3,NULL],['z','a','z']),(2,[],[]),(3,[NULL],[NULL]),(4,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_histogram(l),cardinality(list_histogram(l)),list_aggregate(s,'histogram') FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let ty=LogicalType::map_type(LogicalType::BigInt,LogicalType::UBigInt).unwrap();
+        let LogicalType::Map(k,v)=ty else{panic!("map type")};
+        let Value::Map(a,b,bytes)=&rows[0][0]else{panic!("map value")};
+        assert_eq!((*a,*b),(k,v));
+        assert_eq!(crate::nested::format_catalog_map(*a,*b,bytes).unwrap(),"{1=1, 3=2}");
+        assert_eq!(rows[0][1],Value::Unsigned(2));
+        for row in &rows[1..]{assert_eq!(*row,vec![Value::Null;3]);}
+        db.execute("CREATE TABLE h AS SELECT list_histogram(l) AS h FROM t").unwrap();
+        assert_eq!(db.column_types("h"),Some(&[ty][..]));
+        let path=std::env::temp_dir().join(format!("rustedduck-map-{}-{:?}.db",std::process::id(),std::thread::current().id()));
+        db.checkpoint(&path).unwrap();
+        let mut restored=Database::open(&path,Limits::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(restored.column_types("h"),Some(&[ty][..]));
+        let ResultSet::Rows{rows:after,..}=restored.execute("SELECT h FROM h").unwrap()else{panic!("rows")};
+        let ResultSet::Rows{rows:before,..}=db.execute("SELECT h FROM h").unwrap()else{panic!("rows")};
+        assert_eq!(after,before);
+    }
+    #[test]
+    fn map_constructor_preserves_order_and_checks_keys(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE m(id INTEGER,k BIGINT[],v VARCHAR[])").unwrap();
+        db.execute("INSERT INTO m VALUES (1,[3,1],['z',NULL]),(2,[],[]),(3,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT map(k,v) FROM m ORDER BY id").unwrap()else{panic!("rows")};
+        let Value::Map(k,v,b)=&rows[0][0]else{panic!("map")};
+        assert_eq!(crate::nested::format_catalog_map(*k,*v,b).unwrap(),"{3=z, 1=NULL}");
+        let Value::Map(k,v,b)=&rows[1][0]else{panic!("map")};
+        assert_eq!(crate::nested::format_catalog_map(*k,*v,b).unwrap(),"{}");
+        assert_eq!(rows[2][0],Value::Null);
+        db.execute("CREATE TABLE out(h MAP(BIGINT,VARCHAR))").unwrap();
+        db.execute("INSERT INTO out SELECT map(k,v) FROM m").unwrap();
+        assert!(db.execute("SELECT map([1,1],['a','b']) FROM m").is_err());
+        assert!(db.execute("SELECT map([NULL],['a']) FROM m").is_err());
+        assert!(db.execute("SELECT map([1,2],['a']) FROM m").is_err());
     }
 }

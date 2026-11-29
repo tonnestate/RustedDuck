@@ -483,6 +483,16 @@ impl Parser {
     }
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
+        if name=="map"{
+            self.expect(Token::L)?;
+            if matches!(self.peek(),Some(Token::Word(w)) if w=="map"){return Err("nested MAP catalog types not yet supported".into());}
+            let key=self.logical_type()?;
+            self.expect(Token::Comma)?;
+            if matches!(self.peek(),Some(Token::Word(w)) if w=="map"){return Err("nested MAP catalog types not yet supported".into());}
+            let value=self.logical_type()?;
+            self.expect(Token::R)?;
+            return LogicalType::map_type(key,value).ok_or("unsupported MAP child type".into());
+        }
         if self.take(Token::LB){
             let element=LogicalType::parse(&name).ok_or("unsupported LIST element type")?;
             if !matches!(element,LogicalType::BigInt|LogicalType::Varchar|LogicalType::Boolean|LogicalType::Float|LogicalType::Double){return Err("unsupported LIST element type".into());}

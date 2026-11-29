@@ -316,6 +316,12 @@ fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<
     (0..width).map(|_|{
         let tag=d.u8()?;
         if tag==25{return Err(invalid("legacy hexadecimal BLOB snapshot requires logical export and reimport"));}
+        if tag==40{
+            let k=u16::from_be_bytes([d.u8()?,d.u8()?]);let v=u16::from_be_bytes([d.u8()?,d.u8()?]);
+            let t=LogicalType::Map(k,v);
+            if t.map_children().is_none(){return Err(invalid("invalid MAP child type"));}
+            return Ok(t);
+        }
         if tag==37||tag==38{
             let width=d.u8()?;let scale=d.u8()?;
             let ty=crate::numeric::DecimalType::new(width,scale).map_err(|_|invalid("invalid DECIMAL sequence parameters"))?;
@@ -339,6 +345,11 @@ fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<
 }
 fn write_type<W:Write>(e:&mut Encoder<W>,ty:LogicalType)->io::Result<()>{
     e.u8(ty.tag())?;
+    if let LogicalType::Map(k,v)=ty{
+        if ty.map_children().is_none(){return Err(invalid("invalid MAP child type"));}
+        for b in k.to_be_bytes().into_iter().chain(v.to_be_bytes()){e.u8(b)?;}
+        return Ok(());
+    }
     if let Some(d)=match ty{LogicalType::Decimal(d)=>Some(d),_=>ty.decimal_element()}{e.u8(d.width())?;e.u8(d.scale())?;}
     if let Some(n)=ty.array_length(){if n==0||n as usize>crate::list::MAX_ELEMENTS{return Err(invalid("invalid ARRAY dimension"));}e.u64(u64::from(n))?;}
     Ok(())
@@ -348,7 +359,7 @@ fn write_dictionary<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
         e.count(entry.dictionary.len())?;
         for s in entry.dictionary.values(){e.count(s.len())?;e.put(s.as_bytes())?;}
     }
-    if entry.types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){write_binary_dictionary(e,&entry.dictionary)?;}
+    if entry.types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){write_binary_dictionary(e,&entry.dictionary)?;}
     Ok(())
 }
 fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<Dictionary>{
@@ -366,7 +377,7 @@ fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<D
             }
         }
     }
-    if types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){read_binary_dictionary(d,&mut dictionary)?;}
+    if types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){read_binary_dictionary(d,&mut dictionary)?;}
     Ok(dictionary)
 }
 // Front-code consecutive binary dictionary entries only when the
@@ -414,7 +425,7 @@ fn read_binary_dictionary<R:Read>(d:&mut Decoder<R>,dictionary:&mut Dictionary)-
 // and logical type certificate as data pages. No page codec changes.
 fn validate_blob_keys(types:&[LogicalType],columns:&[crate::predicate::Column],dictionary:&Dictionary)->bool{
     for (i,t) in types.iter().enumerate(){
-        if !matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){continue;}
+        if !matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){continue;}
         let Some(c)=columns.get(crate::wide::start(types,i))else{return false;};
         let mut checked=std::collections::BTreeSet::new();
         for row in 0..c.len(){
@@ -430,7 +441,7 @@ fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Opti
     if lanes.len()!=defaults.len()||lanes.iter().zip(defaults).any(|(&t,&v)|
         !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.count_for(t))||
         (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))||
-        (matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))&&v.is_some_and(|x|!dictionary.get_blob(x).is_some_and(|b|crate::list::valid_binary_for(t,b))))){
+        (matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))&&v.is_some_and(|x|!dictionary.get_blob(x).is_some_and(|b|crate::list::valid_binary_for(t,b))))){
         return Err(invalid("default outside logical domain"));
     }
     let mut start=0;

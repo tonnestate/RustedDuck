@@ -38,7 +38,7 @@ impl Dictionary{
         ty.decode_value(bytes)
     }
     pub(crate) fn count_for(&self,ty:LogicalType)->usize{
-        if matches!(ty,LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){self.blob_len()}else{self.len()}
+        if matches!(ty,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){self.blob_len()}else{self.len()}
     }
     pub(crate) fn compare_blob(&self,column:usize,op:Compare,value:&[u8])->Predicate{
         if matches!(op,Compare::Eq|Compare::Ne){
@@ -76,6 +76,16 @@ impl Dictionary{
         if t.is_bool_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::bool_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BOOLEAN LIST requires a list literal".into())};}
         if t.is_text_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::text_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("VARCHAR LIST requires a list literal".into())};}
         if t.is_bigint_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let v=crate::list::parse(&s)?;if t.array_length().is_some_and(|n|n as usize!=v.len()){return Err("ARRAY dimension mismatch".into());}let bytes=crate::list::encode(&v);self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BIGINT LIST requires a list literal".into())};}
+        if t.is_map(){return match v{
+            None=>Ok(vec![None]),
+            Some(crate::sql::Input::Text(s))=>{
+                // Internal lossless row transport (CTAS / INSERT SELECT).
+                let bytes=crate::blob::parse(&s)?;
+                if !crate::nested::valid_catalog_map(t,&bytes){return Err("invalid typed MAP payload".into());}
+                self.intern_blob(&bytes).map(|id|vec![Some(id)])
+            }
+            _=>Err("MAP requires typed input".into()),
+        };}
         if t==LogicalType::BitString{return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let b=crate::bitstring::BitString::parse(&s)?;self.intern_blob(b.as_bytes()).map(|id|vec![Some(id)])},_=>Err("BITSTRING requires a bit literal".into())};}
         if t==LogicalType::Blob{return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::blob::parse(&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BLOB requires a byte literal".into())};}
         if t==LogicalType::Uuid{return match v{None=>Ok(vec![None,None]),Some(crate::sql::Input::Text(s))=>crate::uuid::encode(&s),_=>Err("UUID requires a hexadecimal literal".into())};}
@@ -401,7 +411,7 @@ impl JoinDictionary{
     }
 }
 pub(crate) fn valid_range(t:LogicalType,range:Option<(i64,i64)>,count:usize)->bool{
-    t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
+    t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
 }
 
 #[cfg(test)]

@@ -65,6 +65,10 @@ impl Output{
                 Some(h) if f.ty.is_bool_sequence()=>Value::BoolList(crate::list::bool_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty.is_text_sequence()=>Value::TextList(crate::list::text_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty.is_bigint_sequence()=>Value::BigIntList(crate::list::decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
+                Some(h) if f.ty.is_map()=>{
+                    let LogicalType::Map(k,v)=f.ty else{return Err(QueryError::InvalidBindings.into());};
+                    Value::Map(k,v,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone())
+                },
                 Some(h) if f.ty==LogicalType::BitString=>Value::BitString(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone()),
                 Some(h) if f.ty==LogicalType::Blob=>Value::Blob(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone()),
                 Some(h) if f.ty==LogicalType::Varchar=>{

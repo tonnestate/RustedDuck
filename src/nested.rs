@@ -527,3 +527,48 @@ mod map_tests{
         assert_eq!(d.get_nested(&ty,id),Ok(value));
     }
 }
+
+
+/// Bridge between flat SQL catalog descriptors and the recursive codec.
+pub(crate) fn catalog_map_schema(t:LogicalType)->Option<NestedType>{
+    let (k,v)=t.map_children()?;
+    Some(NestedType::Map(Box::new(NestedType::Scalar(k)),Box::new(NestedType::Scalar(v))))
+}
+pub(crate) fn valid_catalog_map(t:LogicalType,b:&[u8])->bool{
+    catalog_map_schema(t).is_some_and(|s|matches!(s.decode_value(b),Ok(NestedValue::Map(_))))
+}
+pub(crate) fn catalog_map_cardinality(t:LogicalType,b:&[u8])->Result<usize,NestedError>{
+    let schema=catalog_map_schema(t).ok_or(NestedError::InvalidSchema)?;
+    match schema.decode_value(b)?{
+        NestedValue::Map(entries)=>Ok(entries.len()),
+        _=>Err(NestedError::TypeMismatch),
+    }
+}
+/// Human-readable flat MAP formatting; not used as the persisted codec.
+pub fn format_catalog_map(key:u16,value:u16,b:&[u8])->Result<String,NestedError>{
+    let t=LogicalType::Map(key,value);
+    let (k,v)=t.map_children().ok_or(NestedError::InvalidSchema)?;
+    let schema=catalog_map_schema(t).ok_or(NestedError::InvalidSchema)?;
+    fn scalar(t:LogicalType,v:NestedValue)->Result<String,NestedError>{
+        Ok(match v{
+            NestedValue::Null=>"NULL".into(),
+            NestedValue::Integer(v)=>v.to_string(),
+            NestedValue::Boolean(v)=>v.to_string(),
+            NestedValue::Text(v)=>v,
+            NestedValue::FloatKey(v)=>if t==LogicalType::Float{numeric::float_from_key(v).to_string()}else{numeric::double_from_key(v).to_string()},
+            NestedValue::Decimal(v)=>{
+                let LogicalType::Decimal(d)=t else{return Err(NestedError::TypeMismatch);};
+                Decimal::from_scaled(d,v).map_err(|_|NestedError::TypeMismatch)?.to_string()
+            }
+            _=>return Err(NestedError::TypeMismatch),
+        })
+    }
+    let NestedValue::Map(entries)=schema.decode_value(b)?else{return Err(NestedError::TypeMismatch);};
+    let mut out=String::from("{");
+    for (i,(a,z)) in entries.into_iter().enumerate(){
+        if i>0{out.push_str(", ");}
+        out.push_str(&scalar(k,a)?);out.push('=');out.push_str(&scalar(v,z)?);
+        if out.len()>MAX_ENCODED_BYTES{return Err(NestedError::Limit);}
+    }
+    out.push('}');Ok(out)
+}
