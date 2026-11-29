@@ -236,3 +236,110 @@ mod array_domain_tests{
         assert!(!valid_for(LogicalType::BigIntArray(3),&[1;27]));
     }
 }
+
+use std::sync::Arc;
+pub(crate) fn index(i:i64,n:usize)->Option<usize>{
+    let n=n as i128;let i=i128::from(i);
+    let at=if i<0{n+i}else{i-1};
+    if at>=0&&at<n{Some(at as usize)}else{None}
+}
+pub(crate) fn text_format(values:&[Option<Arc<str>>])->String{
+    let mut out=String::from("[");
+    for (i,v) in values.iter().enumerate(){
+        if i!=0{out.push_str(", ");}
+        if let Some(v)=v{out.push('\'');out.push_str(&v.replace('\'',"''"));out.push('\'');}
+        else{out.push_str("NULL");}
+    }
+    out.push(']');out
+}
+fn text_parse(text:&str)->Result<Vec<Option<Arc<str>>>,String>{
+    let s=text.trim().strip_prefix('[').and_then(|s|s.strip_suffix(']')).ok_or("invalid VARCHAR LIST literal")?;
+    let mut chars=s.chars().peekable();let mut out=Vec::new();
+    while chars.peek().is_some_and(|c|c.is_whitespace()){chars.next();}
+    if chars.peek().is_none(){return Ok(out);}
+    loop{
+        if out.len()>=MAX_ELEMENTS{return Err("LIST element limit".into());}
+        while chars.peek().is_some_and(|c|c.is_whitespace()){chars.next();}
+        let v=if chars.peek()==Some(&'\''){
+            chars.next();let mut s=String::new();
+            loop{match chars.next(){
+                Some('\'') if chars.peek()==Some(&'\'')=>{chars.next();s.push('\'');}
+                Some('\'')=>break,
+                Some(c)=>s.push(c),
+                None=>return Err("unterminated LIST string".into()),
+            }}
+            Some(Arc::<str>::from(s))
+        }else{
+            for c in "NULL".chars(){if !chars.next().is_some_and(|x|x.eq_ignore_ascii_case(&c)){return Err("VARCHAR LIST requires quoted strings or NULL".into());}}
+            None
+        };
+        out.push(v);
+        while chars.peek().is_some_and(|c|c.is_whitespace()){chars.next();}
+        match chars.next(){None=>return Ok(out),Some(',')=>{},_=>return Err("invalid VARCHAR LIST separator".into())}
+    }
+}
+fn text_encode(v:&[Option<Arc<str>>])->Result<Vec<u8>,String>{
+    let mut out=Vec::new();
+    for x in v{
+        match x{
+            None=>out.push(1),
+            Some(s)=>{
+                out.push(0);
+                for b in s.bytes(){out.push(b);if b==0{out.push(1);}}
+                out.extend_from_slice(&[0,0]);
+            }
+        }
+        if out.len()>crate::text::MAX_BYTES{return Err("LIST byte limit".into());}
+    }
+    Ok(out)
+}
+pub(crate) fn text_decode(bytes:&[u8])->Option<Vec<Option<Arc<str>>>>{
+    let mut i=0;let mut out=Vec::new();
+    while i<bytes.len(){
+        if out.len()>=MAX_ELEMENTS{return None;}
+        match bytes[i]{
+            1=>{i+=1;out.push(None);}
+            0=>{
+                i+=1;let mut s=Vec::new();
+                loop{
+                    let b=*bytes.get(i)?;i+=1;
+                    if b==0{
+                        let escape=*bytes.get(i)?;i+=1;
+                        match escape{0=>break,1=>s.push(0),_=>return None}
+                    }else{s.push(b);}
+                }
+                out.push(Some(Arc::<str>::from(String::from_utf8(s).ok()?)));
+            }
+            _=>return None,
+        }
+    }
+    Some(out)
+}
+pub(crate) fn text_encode_for(ty:LogicalType,s:&str)->Result<Vec<u8>,String>{
+    let values=text_parse(s)?;
+    if ty.array_length().is_some_and(|n|n as usize!=values.len()){return Err("ARRAY dimension mismatch".into());}
+    text_encode(&values)
+}
+pub(crate) fn valid_binary_for(ty:LogicalType,bytes:&[u8])->bool{
+    if ty.is_bigint_sequence(){valid_for(ty,bytes)}
+    else if ty.is_text_sequence(){text_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
+    else{ty==LogicalType::Blob}
+}
+#[cfg(test)]
+mod text_sequence_tests{
+    use super::*;
+    #[test]
+    fn exact_text_order_and_escape_roundtrip(){
+        let values=vec![None,Some(Arc::<str>::from("")),Some(Arc::<str>::from("a\0b")),Some(Arc::<str>::from("O'Brien, []")),Some(Arc::<str>::from("ü"))];
+        let bytes=text_encode(&values).unwrap();
+        assert_eq!(text_decode(&bytes),Some(values.clone()));
+        assert_eq!(text_parse(&text_format(&values)),Ok(values));
+        assert!(text_encode_for(LogicalType::TextArray(2),"['a']").is_err());
+        assert!(text_decode(&[0,0,2]).is_none());
+        let seq=|s:&str|text_encode_for(LogicalType::TextList,s).unwrap();
+        assert!(seq("[]")<seq("['']"));
+        assert!(seq("['']")<seq("['a']"));
+        assert!(seq("['a']")<seq("['aa']"));
+        assert!(seq("['aa']")<seq("[NULL]"));
+    }
+}

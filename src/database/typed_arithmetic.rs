@@ -15,11 +15,11 @@ const MAX_GROUP_CELLS:usize=8_388_608;
 
 fn numeric_type(t:LogicalType)->bool{t.is_float()||t.is_decimal()}
 fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)}
-pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)))}
+pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)))}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)|Scalar::ListCall(..)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_))||requires_typed(e),
+        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_))||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
@@ -68,6 +68,7 @@ enum Kind{
     BinaryCall(crate::blob::Function,Vec<Bound>),
     ListCall(crate::list::Function,Vec<Bound>),
     ArrayCast(Box<Bound>,bool),
+    TextSequenceCall(crate::list::Function,Vec<Bound>),
     BlobCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -115,6 +116,18 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         Scalar::TextLiteral(s)=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(s.clone()))},
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
+            let first=if matches!(args.first(),Some(Scalar::Literal(None))){None}else{Some(bind(&args[0],types,resolve)?)};
+            if let Some(first)=first.filter(|b|b.ty.is_text_sequence()){
+                use crate::list::Function;
+                let ty=match f{Function::Length=>LogicalType::BigInt,Function::Extract=>LogicalType::Varchar,
+                    _=>return Err(error("VARCHAR LIST function overload not yet supported"))};
+                let mut bound=vec![first];
+                if *f==Function::Extract{
+                    let b=bind(&Scalar::Cast(Box::new(args[1].clone()),LogicalType::BigInt,false),types,resolve)?;
+                    bound.push(b);
+                }
+                return Ok(Bound{ty,kind:Kind::TextSequenceCall(*f,bound)});
+            }
             let mut bound=Vec::new();
             for (i,e) in args.iter().enumerate(){
                 let target=f.input_type(i);
@@ -174,6 +187,24 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             Bound{ty,kind:Kind::TemporalPart(part,Box::new(b),*truncate)}
         }
         Scalar::Cast(input,target,try_cast)=>{
+            if target.is_text_sequence(){
+                if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
+                // A bracket literal with only NULL elements is initially
+                // inferred as BIGINT[]. Its literal spelling is still available.
+                let spelling=match input.as_ref(){
+                    Scalar::TextLiteral(text)=>Some(text),
+                    Scalar::Cast(inner,t,false) if t.is_sequence()=>match inner.as_ref(){Scalar::TextLiteral(text)=>Some(text),_=>None},
+                    _=>None,
+                };
+                if let Some(text)=spelling{
+                    let bytes=match crate::list::text_encode_for(*target,text){Ok(v)=>Some(v),Err(_) if *try_cast=>None,Err(e)=>return Err(error(e))};
+                    return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(bytes)});
+                }
+                let b=bind(input,types,resolve)?;
+                if b.ty==*target{return Ok(b);}
+                if b.ty.is_text_sequence(){return Ok(Bound{ty:*target,kind:Kind::ArrayCast(Box::new(b),*try_cast)});}
+                return Err(error("VARCHAR LIST/ARRAY requires a matching element type"));
+            }
             if target.is_bigint_sequence(){
                 if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
                 if let Scalar::TextLiteral(text)=input.as_ref(){
@@ -356,7 +387,7 @@ pub(super) fn output_type(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)
 }
 
 fn aggregate_input(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
-    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
+    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
         let (expr,ty)=super::scalar::bind_scalar(e,types,resolve)?;
         let program=crate::expression::ExpressionProgram::compile(types.len(),&[expr]).map_err(QueryError::from)?;
         Ok(Bound{ty,kind:Kind::IntegerExpression(program)})
@@ -812,17 +843,37 @@ impl Bound{
             Kind::StringLiteral(s)=>{
                 vec![Column::constant(s.as_deref().map(|s|dictionary.intern(s).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
             }
+            Kind::TextSequenceCall(f,args)=>{
+                let input=args.iter().map(|b|b.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<(i64,Option<i64>),Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=input[0][0].get(i)else{values.push(None);continue;};
+                    let index=input.get(1).and_then(|lanes|lanes[0].get(i));
+                    let key=(id,index);
+                    if let Some(v)=cache.get(&key){values.push(*v);continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,bytes.len(),1)?;
+                    let elements=crate::list::text_decode(bytes).ok_or(QueryError::InvalidBindings)?;
+                    let v=if *f==crate::list::Function::Length{Some(elements.len() as i64)}else{
+                        index.and_then(|i|crate::list::index(i,elements.len())).and_then(|i|elements[i].as_deref())
+                            .map(|s|dictionary.intern(s).map_err(|_|QueryError::JoinOutputLimit)).transpose()?
+                    };
+                    cache.insert(key,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
             Kind::ArrayCast(b,try_cast)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
                 let c=input.first().ok_or(QueryError::InvalidBindings)?;
-                if self.ty==LogicalType::BigIntList{vec![c.clone()]}else{
+                if self.ty.array_length().is_none(){vec![c.clone()]}else{
                     let mut cache=BTreeMap::<i64,Option<i64>>::new();
                     let mut values=Vec::with_capacity(n);
                     for i in 0..n{
                         let Some(id)=c.get(i)else{values.push(None);continue;};
                         if let Some(v)=cache.get(&id){values.push(*v);continue;}
                         let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
-                        let v=if self.ty.array_length().is_some_and(|d|d as usize==bytes.len()/9){Some(id)}
+                        let v=if crate::list::valid_binary_for(self.ty,bytes){Some(id)}
                             else if *try_cast{None}else{return Err(QueryError::InvalidBindings);};
                         cache.insert(id,v);values.push(v);
                     }
@@ -1049,14 +1100,14 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
         Agg::Avg=>match ty{
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)=>return Err(error("AVG requires supported numeric input")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)=>return Err(error("AVG requires supported numeric input")),
             _=>LogicalType::Double,
         },
         Agg::Min|Agg::Max=>ty,
         Agg::Sum=>match ty{
             LogicalType::Decimal(t)=>LogicalType::Decimal(decimal_type(38,t.scale())?),
             t if t.is_float()=>LogicalType::Double,
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)=>return Err(error("SUM not supported for this type")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)=>return Err(error("SUM not supported for this type")),
             _=>LogicalType::HugeInt,
         },
     })

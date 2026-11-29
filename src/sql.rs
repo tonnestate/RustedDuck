@@ -279,23 +279,31 @@ impl Parser {
             self.at+=1;Some(n)
         }else{self.at=saved;None}
     }
-    fn bigint_list_literal(&mut self)->Result<String,String>{
+    fn sequence_literal(&mut self)->Result<(String,LogicalType),String>{
         self.expect(Token::LB)?;
-        let mut values=Vec::new();
+        let mut ints=Vec::new();let mut strings=Vec::new();
+        let mut has_int=false;let mut has_text=false;
         if !self.take(Token::RB){
             loop{
-                if values.len()>=crate::list::MAX_ELEMENTS{return Err("LIST element limit".into());}
-                if matches!(self.peek(),Some(Token::Word(w)) if w!="null"){return Err("BIGINT LIST requires integers or NULL".into());}
-                let value=self.literal()?.map(|n|n.as_i128().and_then(|v|i64::try_from(v).ok()).ok_or("BIGINT LIST element out of range")).transpose()?;
-                values.push(value);
+                if ints.len()>=crate::list::MAX_ELEMENTS{return Err("LIST element limit".into());}
+                if self.eat("null"){ints.push(None);strings.push(None);}
+                else if matches!(self.peek(),Some(Token::Text(_))){
+                    has_text=true;strings.push(Some(std::sync::Arc::<str>::from(self.text_literal()?)));ints.push(None);
+                }else{
+                    if matches!(self.peek(),Some(Token::Word(_))){return Err("LIST requires integers, strings or NULL".into());}
+                    has_int=true;
+                    let value=self.literal()?.and_then(|n|n.as_i128()).and_then(|n|i64::try_from(n).ok()).ok_or("BIGINT LIST element out of range")?;
+                    ints.push(Some(value));strings.push(None);
+                }
+                if has_int&&has_text{return Err("mixed LIST literal types not yet supported".into());}
                 if self.take(Token::RB){break;}
                 self.expect(Token::Comma)?;
             }
         }
-        Ok(crate::list::format(&values))
+        Ok(if has_text{(crate::list::text_format(&strings),LogicalType::TextList)}else{(crate::list::format(&ints),LogicalType::BigIntList)})
     }
     fn input(&mut self)->Result<Option<Input>,String>{
-        if self.peek()==Some(&Token::LB){return Ok(Some(Input::Text(self.bigint_list_literal()?)));}
+        if self.peek()==Some(&Token::LB){return Ok(Some(Input::Text(self.sequence_literal()?.0)));}
         if let Some(n)=self.real_literal(){return Ok(Some(Input::Real(n)));}
         if matches!(self.peek(),Some(Token::Text(_))){
             let Some(Token::Text(s))=self.next()else{unreachable!()};
@@ -445,12 +453,12 @@ impl Parser {
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
         if self.take(Token::LB){
-            if LogicalType::parse(&name)!=Some(LogicalType::BigInt){return Err("only BIGINT[] LIST is currently supported".into());}
-            if self.take(Token::RB){return Ok(LogicalType::BigIntList);}
+            let text=match LogicalType::parse(&name){Some(LogicalType::BigInt)=>false,Some(LogicalType::Varchar)=>true,_=>return Err("only BIGINT and VARCHAR sequences supported".into())};
+            if self.take(Token::RB){return Ok(if text{LogicalType::TextList}else{LogicalType::BigIntList});}
             let n=self.nonnegative()?;
             if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension must be between 1 and 65536".into());}
             self.expect(Token::RB)?;
-            return Ok(LogicalType::BigIntArray(n as u32));
+            return Ok(if text{LogicalType::TextArray(n as u32)}else{LogicalType::BigIntArray(n as u32)});
         }
         if name=="decimal"||name=="numeric"{
             let t=if self.take(Token::L){
@@ -477,7 +485,7 @@ impl Parser {
     fn primary(&mut self,depth:usize)->Result<Scalar,String>{
         if depth>64{return Err("scalar nesting too deep".into());}
         self.scalar_node()?;
-        if self.peek()==Some(&Token::LB){return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(self.bigint_list_literal()?)),LogicalType::BigIntList,false));}
+        if self.peek()==Some(&Token::LB){let (text,ty)=self.sequence_literal()?;return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(text)),ty,false));}
         if self.take(Token::L){
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;return Ok(e);
         }
@@ -727,7 +735,7 @@ impl Parser {
         self.comparison_literal(n,op)
     }
     fn comparison_literal(&mut self,n:Name,op:Compare)->Result<Condition,String>{
-        if self.peek()==Some(&Token::LB){return Ok(Condition::TextCompare(n,op,self.bigint_list_literal()?));}
+        if self.peek()==Some(&Token::LB){return Ok(Condition::TextCompare(n,op,self.sequence_literal()?.0));}
         if matches!(self.peek(),Some(Token::Text(_))){
             return Ok(Condition::TextCompare(n,op,self.text_literal()?));
         }

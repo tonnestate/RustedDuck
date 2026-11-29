@@ -28,7 +28,7 @@ impl Dictionary{
         Ok(id)
     }
     pub(crate) fn count_for(&self,ty:LogicalType)->usize{
-        if matches!(ty,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)){self.blob_len()}else{self.len()}
+        if matches!(ty,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)){self.blob_len()}else{self.len()}
     }
     pub(crate) fn compare_blob(&self,column:usize,op:Compare,value:&[u8])->Predicate{
         if matches!(op,Compare::Eq|Compare::Ne){
@@ -52,6 +52,7 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        if t.is_text_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::text_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("VARCHAR LIST requires a list literal".into())};}
         if t.is_bigint_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let v=crate::list::parse(&s)?;if t.array_length().is_some_and(|n|n as usize!=v.len()){return Err("ARRAY dimension mismatch".into());}let bytes=crate::list::encode(&v);self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BIGINT LIST requires a list literal".into())};}
         if t==LogicalType::Blob{return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::blob::parse(&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BLOB requires a byte literal".into())};}
         if t==LogicalType::Uuid{return match v{None=>Ok(vec![None,None]),Some(crate::sql::Input::Text(s))=>crate::uuid::encode(&s),_=>Err("UUID requires a hexadecimal literal".into())};}
@@ -377,7 +378,7 @@ impl JoinDictionary{
     }
 }
 pub(crate) fn valid_range(t:LogicalType,range:Option<(i64,i64)>,count:usize)->bool{
-    t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_))||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
+    t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_))||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
 }
 
 #[cfg(test)]

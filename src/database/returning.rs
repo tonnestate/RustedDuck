@@ -60,6 +60,7 @@ impl Output{
         for f in &self.fields{
             let value=match get(f.lane){
                 None=>Value::Null,
+                Some(h) if f.ty.is_text_sequence()=>Value::TextList(crate::list::text_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty.is_bigint_sequence()=>Value::BigIntList(crate::list::decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
                 Some(h) if f.ty==LogicalType::Blob=>Value::Blob(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone()),
                 Some(h) if f.ty==LogicalType::Varchar=>{

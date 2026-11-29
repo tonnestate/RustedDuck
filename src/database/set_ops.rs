@@ -92,7 +92,7 @@ fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
     if a==Interval||b==Interval{return None;}
     if a==b{return Some(a);}
-    if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||a==LogicalType::Blob||b==LogicalType::Blob||a.is_bigint_sequence()||b.is_bigint_sequence(){return None;}
+    if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||a==LogicalType::Blob||b==LogicalType::Blob||a.is_sequence()||b.is_sequence(){return None;}
     if a.is_decimal()||b.is_decimal(){
         let (Decimal(a),Decimal(b))=(a,b)else{return None;};
         let scale=a.scale().max(b.scale());
@@ -135,6 +135,8 @@ fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::Uuid=>if matches!(&value,Value::Uuid(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Blob=>if matches!(&value,Value::Blob(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BigIntList=>if matches!(&value,Value::BigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TextList=>if matches!(&value,Value::TextList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TextArray(n)=>if matches!(&value,Value::TextList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BigIntArray(n)=>if matches!(&value,Value::BigIntList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Boolean=>if matches!(&value,Value::Boolean(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UHugeInt=>{
