@@ -121,6 +121,7 @@ impl ConflictAction{
 }
 pub(crate) enum ReturnItem{Star,Column(Name,Option<String>)}
 pub(crate) enum Statement {
+    ConditionalDdl(Box<Statement>),
     Returning(Box<Statement>,Vec<ReturnItem>),
     Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>,ConflictAction),
     InsertSelect(String,Option<Vec<String>>,bool,Select,ConflictAction),CreateAs(String,Select),Drop(String),Select(Select),
@@ -836,12 +837,15 @@ impl Parser {
         }else if self.eat("rollback"){
             self.eat("work");Ok(Statement::Rollback)
         }else if self.eat("create"){
-            self.word("table")?;let name=self.ident()?;
+            self.word("table")?;
+            let conditional=if self.eat("if"){self.word("not")?;self.word("exists")?;true}else{false};
+            let name=self.ident()?;
             if self.eat("as"){
                 let wrapped=self.take(Token::L);
                 let source=self.query()?;
                 if wrapped{self.expect(Token::R)?;}
-                return Ok(Statement::CreateAs(name,source));
+                let stmt=Statement::CreateAs(name,source);
+                return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
             }
             self.expect(Token::L)?;
             let mut columns=Vec::new();let mut checks=Vec::new();let mut keys=Vec::new();let mut foreign=Vec::new();
@@ -893,7 +897,8 @@ impl Parser {
                 if !self.take(Token::Comma){break;}
             }self.expect(Token::R)?;
             if columns.is_empty(){return Err("empty schema".into());}
-            Ok(Statement::Create(name,columns,checks,keys,foreign))
+            let stmt=Statement::Create(name,columns,checks,keys,foreign);
+            Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt})
         }else if self.eat("insert"){
             let prefix=if self.eat("or"){
                 if self.eat("ignore"){ConflictAction::Ignore(None)}
@@ -992,7 +997,10 @@ impl Parser {
             }else{return Err("unsupported ALTER TABLE action".into());};
             Ok(Statement::Alter(table,action))
         }else if self.eat("drop"){
-            self.word("table")?;Ok(Statement::Drop(self.ident()?))
+            self.word("table")?;
+            let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
+            let stmt=Statement::Drop(self.ident()?);
+            Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt})
         }else if self.eat("select"){Ok(Statement::Select(self.select()?))}
         else if self.eat("with"){Ok(Statement::Select(self.with_select()?))}
         else{Err("unsupported SQL statement".into())}
@@ -2391,5 +2399,42 @@ mod truncate_tests{
         db.execute("TRUNCATE p").unwrap();
         count(&mut db,"p",0);
         count(&mut db,"c",0);
+    }
+}
+
+#[cfg(test)]
+mod conditional_ddl_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn guarded_ddl_preserves_existing_data_and_transaction_catalog(){
+        let mut db=Database::default();
+        db.execute("DROP TABLE IF EXISTS t").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (x BIGINT PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (other VARCHAR)").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t AS SELECT x FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        db.execute("BEGIN").unwrap();
+        db.execute("DROP TABLE IF EXISTS t").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (y BIGINT)").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        db.execute("CREATE TABLE IF NOT EXISTS copied AS SELECT x FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM copied").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        assert!(db.execute("CREATE TABLE t (x BIGINT)").is_err());
+        assert!(db.execute("DROP TABLE missing").is_err());
+    }
+    #[test]
+    fn guarded_drop_keeps_foreign_key_checks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE p (id BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE c (id BIGINT REFERENCES p(id))").unwrap();
+        assert!(db.execute("DROP TABLE IF EXISTS p").is_err());
+        db.execute("DROP TABLE IF EXISTS c").unwrap();
+        db.execute("DROP TABLE IF EXISTS p").unwrap();
+        db.execute("DROP TABLE IF EXISTS p").unwrap();
     }
 }

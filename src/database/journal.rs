@@ -131,7 +131,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
 }
 fn mutation(s:&Statement)->bool {
     match s{
-        Statement::Returning(inner,_)=>mutation(inner),
+        Statement::Returning(inner,_)|Statement::ConditionalDdl(inner)=>mutation(inner),
         _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
     }
 }
@@ -313,6 +313,7 @@ impl DurableDatabase {
     pub fn execute(&mut self,sql_text:&str)->Result<ResultSet,DatabaseError> {
         self.healthy()?;
         let stmt=sql::parse(sql_text).map_err(DatabaseError::Sql)?;
+        let Some(stmt)=self.db.resolve_conditional_ddl(stmt)? else{return Ok(ResultSet::Affected(0));};
         let stmt=match stmt{
             Statement::CreateAs(name,source)=>return self.execute_ctas(name,source),
             other=>other,
@@ -511,6 +512,30 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+    #[test]
+    fn conditional_ddl_recovery_and_noop_journal(){
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        let before=fs::metadata(&wal).unwrap().len();
+        db.execute("CREATE TABLE IF NOT EXISTS t (other VARCHAR)").unwrap();
+        db.execute("DROP TABLE IF EXISTS missing").unwrap();
+        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
+        db.execute("CREATE TABLE IF NOT EXISTS copied AS SELECT x FROM t").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("DROP TABLE IF EXISTS t").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS gone (x BIGINT)").unwrap();
+        db.execute("DROP TABLE IF EXISTS gone").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        for table in ["t","copied"]{
+            let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT x FROM {table}")).unwrap()else{panic!("rows")};
+            assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        }
+        assert!(db.execute("SELECT x FROM gone").is_err());
     }
     #[test]
     fn keys_survive_recovery_checkpoint_and_compaction(){

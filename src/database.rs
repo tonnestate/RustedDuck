@@ -946,7 +946,23 @@ impl Database{
         entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;entry.not_null=not_null;entry.keys=keys;
         Ok(ResultSet::Affected(0))
     }
+    // Resolve catalog guards against the current transaction's catalog.
+    // A skipped DDL statement never reaches mutation or CTAS materialization.
+    fn resolve_conditional_ddl(&self,statement:Statement)->Result<Option<Statement>,DatabaseError>{
+        match statement{
+            Statement::ConditionalDdl(inner)=>{
+                let skip=match inner.as_ref(){
+                    Statement::Create(name,..)|Statement::CreateAs(name,_)=>self.catalog.contains_key(name),
+                    Statement::Drop(name)=>!self.catalog.contains_key(name),
+                    _=>return Err(error("invalid conditional DDL")),
+                };
+                Ok(if skip{None}else{Some(*inner)})
+            }
+            other=>Ok(Some(other)),
+        }
+    }
     fn execute_statement(&mut self,statement:Statement)->Result<ResultSet,DatabaseError>{
+        let Some(statement)=self.resolve_conditional_ddl(statement)? else{return Ok(ResultSet::Affected(0));};
         match statement{
             Statement::Returning(stmt,items)=>self.execute_with_returning(*stmt,Some(items)),
             stmt=>self.execute_with_returning(stmt,None),
@@ -980,6 +996,7 @@ impl Database{
     fn execute_statement_inner(&mut self,statement:Statement,returning:Option<Vec<sql::ReturnItem>>)->Result<ResultSet,DatabaseError>{
         match statement {
             Statement::Returning(..)=>Err(error("nested RETURNING")),
+            Statement::ConditionalDdl(..)=>Err(error("unresolved conditional DDL")),
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
             Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
             Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
