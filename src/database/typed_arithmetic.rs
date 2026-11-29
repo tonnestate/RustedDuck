@@ -25,6 +25,7 @@ pub(super) fn requires_typed(e:&Scalar)->bool{
 }
 pub(super) fn query_typed(s:&Select,types:&[LogicalType])->bool{
     s.items.iter().any(|i|match i{
+        Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_)=>true,
         Item::Expression(e)|Item::AggregateExpression(_,e)=>schema_typed(types)||requires_typed(e),
         Item::Aggregate(Agg::Sum,Some(_))=>types.iter().any(|t|t.is_decimal()),
         _=>false,
@@ -37,6 +38,7 @@ enum Kind{
     Binary(Arithmetic,Box<Bound>,Box<Bound>),
     WidenFloat(Box<Bound>),
     DecimalCast(Box<Bound>,bool),
+    IntegerExpression(crate::expression::ExpressionProgram),
 }
 fn decimal_type(w:u8,s:u8)->Result<DecimalType,DatabaseError>{
     DecimalType::new(w,s).map_err(|_|error("DECIMAL arithmetic result exceeds precision 38"))
@@ -129,6 +131,16 @@ pub(super) fn output_type(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)
     Ok(bind(e,types,resolve)?.ty)
 }
 
+fn aggregate_input(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&*t!=LogicalType::Varchar){
+        let (expr,ty)=super::scalar::bind_scalar(e,types,resolve)?;
+        let program=crate::expression::ExpressionProgram::compile(types.len(),&[expr]).map_err(QueryError::from)?;
+        Ok(Bound{ty,kind:Kind::IntegerExpression(program)})
+    }else{bind(e,types,resolve)}
+}
+pub(super) fn aggregate_expression_type(a:Agg,e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<LogicalType,DatabaseError>{
+    aggregate_type(a,aggregate_input(e,types,resolve)?.ty)
+}
 fn float_column(ty:LogicalType,c:Column)->FloatColumn{
     FloatColumn::from_coordinate( if ty==LogicalType::Float{FloatPrecision::Float}else{FloatPrecision::Double},c)
 }
@@ -157,6 +169,10 @@ impl Bound{
                 }).collect::<Result<Vec<_>,QueryError>>()?
             }
             Kind::Constant(values)=>values.iter().map(|&v|Column::constant(v,n)).collect(),
+            Kind::IntegerExpression(p)=>{
+                charge(work,n,p.instruction_count())?;
+                p.execute(block,selected)?
+            },
             Kind::WidenFloat(b)=>{
                 let mut lanes=b.eval(block,selected,n,work)?;
                 let c=lanes.pop().ok_or(QueryError::InvalidBindings)?;
@@ -261,6 +277,10 @@ impl Bound{
 pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseError>{
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
+        Agg::Avg=>match ty{
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean=>return Err(error("AVG requires supported numeric input")),
+            _=>LogicalType::Double,
+        },
         Agg::Min|Agg::Max=>ty,
         Agg::Sum=>match ty{
             LogicalType::Decimal(t)=>LogicalType::Decimal(decimal_type(38,t.scale())?),
@@ -271,28 +291,66 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
     })
 }
 struct AggregateBound{kind:Agg,input:Option<Bound>}
+struct AggregateState{value:Value,count:u64}
 impl AggregateBound{
-    fn initial(&self)->Value{if self.kind==Agg::Count{Value::Count(0)}else{Value::Null}}
+    fn initial(&self)->AggregateState{AggregateState{value:if self.kind==Agg::Count{Value::Count(0)}else{Value::Null},count:0}}
+    fn fold(&self,state:&mut AggregateState,value:Value)->Result<(),QueryError>{
+        if self.kind==Agg::Avg{
+            if value==Value::Null{return Ok(());}
+            let n=state.count.checked_add(1).ok_or(QueryError::Overflow)?;
+            super::wide_select::accumulate_value(&mut state.value,Agg::Sum,value)?;
+            state.count=n;Ok(())
+        }else{super::wide_select::accumulate_value(&mut state.value,self.kind,value)}
+    }
+    fn finish(&self,state:AggregateState)->Result<Value,QueryError>{
+        if self.kind!=Agg::Avg{return Ok(state.value);}
+        if state.count==0{return Ok(Value::Null);}
+        let result=match state.value{
+            Value::Integer(n)=>numeric::scaled_mean(n,state.count,0),
+            Value::Decimal(d)=>numeric::scaled_mean(d.coefficient(),state.count,d.ty().scale()),
+            Value::Float(k)=>Some(numeric::double_from_key(k)/state.count as f64),
+            _=>return Err(QueryError::InvalidBindings),
+        }.ok_or(QueryError::Overflow)?;
+        Ok(Value::float(result))
+    }
     fn add_count(state:&mut Value,n:usize)->Result<(),QueryError>{
         let Value::Count(c)=state else{return Err(QueryError::InvalidBindings);};
         *c=c.checked_add(n as u128).ok_or(QueryError::Overflow)?;Ok(())
     }
-    fn polynomial_sum(&self,state:&mut Value,block:&PredicateBlock,selection:Selection<'_>,
+    fn polynomial_sum(&self,state:&mut AggregateState,block:&PredicateBlock,selection:Selection<'_>,
         moments:&mut Option<(i128,i128,i128)>,work:&mut usize)->Result<bool,QueryError>{
-        if self.kind!=Agg::Sum{return Ok(false);}
+        if !matches!(self.kind,Agg::Sum|Agg::Avg){return Ok(false);}
         let Some(input)=&self.input else{return Ok(false);};
-        let LogicalType::Decimal(t)=input.ty else{return Ok(false);};
-        let Some(p)=input.polynomial(block,work)?else{return Ok(false);};
+        let decimal=match input.ty{LogicalType::Decimal(t)=>Some(t),_=>None};
+        let p=if decimal.is_some(){input.polynomial(block,work)?}
+            else if self.kind==Agg::Avg&&!input.ty.is_wide()&&!input.ty.is_float()&&input.ty!=LogicalType::Varchar&&input.ty!=LogicalType::Boolean{
+                // Integer input coordinates are exact; UBIGINT carries
+                // a fixed bias which must be added to the constant term.
+                if let Kind::Input(start)=&input.kind{
+                    charge(work,1,1)?;
+                    let c=block.column(*start).ok_or(QueryError::InvalidBindings)?;
+                    if c.validity_words().is_some(){None}else if let Some((lo,hi))=c.range(){
+                        let bound=input.ty.decode(lo).abs().max(input.ty.decode(hi).abs());
+                        let p=if lo==hi{Some((lo,0,0))}else{c.quadratic_parameters().or_else(||c.affine_parameters().map(|(a,b)|(a,b,0)))};
+                        p.map(|(a,b,c)|Polynomial{a:input.ty.decode(a),b:b as i128,c:c as i128,bound})
+                    }else{None}
+                }else{None}
+            }else{None};
+        let Some(p)=p else{return Ok(false);};
         let n=selection.selected_count() as i128;
         if n==0{return Ok(true);}
-        let target=DecimalType::new(38,t.scale()).expect("validated scale");
-        let prior=match state{Value::Null=>0,Value::Decimal(d) if d.ty()==target=>d.coefficient(),
-            _=>return Err(QueryError::InvalidBindings)};
-        let limit=10i128.pow(38)-1;
+        let target=decimal.map(|t|DecimalType::new(38,t.scale()).expect("validated scale"));
+        let prior=match &state.value{
+            Value::Null=>0,
+            Value::Decimal(d) if Some(d.ty())==target=>d.coefficient(),
+            Value::Integer(v) if target.is_none()=>*v,
+            _=>return Err(QueryError::InvalidBindings)
+        };
+        let limit=if target.is_some(){10i128.pow(38)-1}else{i128::MAX};
         // Bound every intermediate prefix, not merely the final sum.
         // Fall back on an inconclusive guard so checked SUM behavior
         // (including overflow before subsequent cancellation) survives.
-        let safe=p.bound.checked_mul(n).and_then(|v|prior.abs().checked_add(v)).is_some_and(|v|v<=limit);
+        let safe=p.bound.checked_mul(n).and_then(|v|prior.checked_abs()?.checked_add(v)).is_some_and(|v|v<=limit);
         if !safe{return Ok(false);}
         let m=if let Some(m)=*moments{m}else{
             charge(work,(block.row_count()+63)/64,1)?;
@@ -300,8 +358,9 @@ impl AggregateBound{
         };
         let Some(delta)=p.sum(m)else{return Ok(false);};
         let Some(total)=prior.checked_add(delta)else{return Ok(false);};
-        *state=Value::Decimal(Decimal::from_scaled(target,total).map_err(|_|QueryError::Overflow)?);
-        Ok(true)
+        let count=if self.kind==Agg::Avg{state.count.checked_add(n as u64).ok_or(QueryError::Overflow)?}else{state.count};
+        state.value=if let Some(target)=target{Value::Decimal(Decimal::from_scaled(target,total).map_err(|_|QueryError::Overflow)?)}else{Value::Integer(total)};
+        state.count=count;Ok(true)
     }
 }
 #[derive(Clone,Copy)]
@@ -323,11 +382,11 @@ impl Database{
                 }
                 Item::Aggregate(a,n)=>(*a,n.as_ref().map(|n|resolve(n).map(|c|col(c.column))).transpose()?,
                     n.as_ref().map_or_else(||"*".into(),|n|n.column.clone())),
-                Item::AggregateExpression(a,e)=>(*a,Some(bind(e,types,resolve)?),e.label()),
+                Item::AggregateExpression(a,e)=>(*a,Some(aggregate_input(e,types,resolve)?),e.label()),
                 _=>return Err(error("typed aggregate projection requires grouping columns or aggregates")),
             };
             if let Some(b)=&input{aggregate_type(kind,b.ty)?;}else if kind!=Agg::Count{return Err(error("missing aggregate argument"));}
-            let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+            let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
             headings.push(alias.clone().unwrap_or_else(||format!("{label}({arg})")));
             outputs.push(AggregateOutput::Agg(ops.len()));ops.push(AggregateBound{kind,input});
         }
@@ -339,14 +398,14 @@ impl Database{
         })?;
         let mut group_lanes=Vec::new();
         for &c in &group{let start=wide::start(types,c);group_lanes.extend(start..start+wide::width(&[types[c]]));}
-        let state_width=group_lanes.len().checked_add(ops.len().checked_mul(2).ok_or(QueryError::Overflow)?)
+        let state_width=group_lanes.len().checked_add(ops.len().checked_mul(3).ok_or(QueryError::Overflow)?)
             .ok_or(QueryError::Overflow)?.max(1);
         let cap=self.limits.max_groups.min(MAX_GROUP_CELLS/state_width);
         let max=self.limits.max_result_rows;
         let entry=self.catalog.get_mut(&s.relations[0].table).ok_or_else(||error("unknown typed input"))?;
         let dictionary=&entry.dictionary;
         let program=filter.map(|p|FilterProgram::compile(entry.table.column_count(),p)).transpose().map_err(QueryError::from)?;
-        let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<Value>)>::new();
+        let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<AggregateState>)>::new();
         if group.is_empty(){
             if cap==0{return Err(QueryError::GroupLimit.into());}
             groups.insert(Vec::new(),(Vec::new(),ops.iter().map(AggregateBound::initial).collect()));
@@ -359,7 +418,7 @@ impl Database{
                 let mut moments=None;
                 let mut gathered=None;
                 for (op,state) in ops.iter().zip(state.iter_mut()){
-                    let Some(input)=&op.input else{AggregateBound::add_count(state,n)?;continue;};
+                    let Some(input)=&op.input else{AggregateBound::add_count(&mut state.value,n)?;continue;};
                     if op.polynomial_sum(state,block,selection,&mut moments,&mut work)?{continue;}
                     let selected=if n==block.row_count(){None}else{
                         Some(gathered.get_or_insert_with(||selection.rows().collect::<Vec<_>>()).as_slice())
@@ -369,12 +428,12 @@ impl Database{
                         let valid=if lanes[0].range().is_none(){0}else{
                             lanes[0].validity_words().map_or(n,|w|w.iter().map(|x|x.count_ones() as usize).sum())
                         };
-                        AggregateBound::add_count(state,valid)?;continue;
+                        AggregateBound::add_count(&mut state.value,valid)?;continue;
                     }
                     let computed=PredicateBlock::from_columns(n,lanes,cache_limit())?;
                     for i in 0..n{
                         let v=super::wide_select::read_value_at(&computed,input.ty,dictionary,0,i);
-                        super::wide_select::accumulate_value(state,op.kind,v)?;
+                        op.fold(state,v)?;
                     }
                 }
                 return Ok(());
@@ -401,14 +460,18 @@ impl Database{
                         (None,None)=>Value::Integer(1),
                         _=>return Err(QueryError::InvalidBindings),
                     };
-                    super::wide_select::accumulate_value(dst,op.kind,v)?;
+                    op.fold(dst,v)?;
                 }
             }
             Ok(())
         })?;
-        let rows=groups.into_values().map(|(keys,values)|outputs.iter().map(|o|match o{
-            AggregateOutput::Key(i)=>keys[*i].clone(),AggregateOutput::Agg(i)=>values[*i].clone()
-        }).collect()).collect();
+        let mut rows=Vec::with_capacity(groups.len());
+        for (keys,states) in groups.into_values(){
+            let values=ops.iter().zip(states).map(|(op,state)|op.finish(state)).collect::<Result<Vec<_>,_>>()?;
+            rows.push(outputs.iter().map(|o|match o{
+                AggregateOutput::Key(i)=>keys[*i].clone(),AggregateOutput::Agg(i)=>values[*i].clone()
+            }).collect());
+        }
         finish_rows(rows,headings,&order,s.offset,s.limit,max)
     }
 
