@@ -206,3 +206,22 @@ mod tests{
         }
     }
 }
+
+
+/// Compare canonical encoded values without allocating a decoded copy.
+pub(crate) fn compare_encoded(a:&[u8],b:&[u8])->Option<Ordering>{
+    let na=validated_len(a).ok()?;let nb=validated_len(b).ok()?;
+    let n=na.min(nb);let full=n/8;
+    let cmp=a[HEADER..HEADER+full].cmp(&b[HEADER..HEADER+full]);
+    if cmp!=Ordering::Equal{return Some(cmp);}
+    if n%8!=0{
+        let mask=0xffu8<<(8-n%8);
+        let cmp=(a[HEADER+full]&mask).cmp(&(b[HEADER+full]&mask));
+        if cmp!=Ordering::Equal{return Some(cmp);}
+    }
+    Some(na.cmp(&nb))
+}
+pub fn format_encoded(bytes:&[u8])->Result<String,String>{
+    let n=validated_len(bytes)?;
+    Ok((0..n).map(|i|if bytes[HEADER+i/8]&(0x80>>(i%8))!=0{'1'}else{'0'}).collect())
+}

@@ -51,6 +51,7 @@ fn main()->io::Result<()>{
                         Value::TimeTz(t)=>rustedduck::temporal::format_time_tz(t),
                         Value::Uuid(v)=>rustedduck::uuid::format(v),
                         Value::Blob(v)=>rustedduck::blob::format(&v),
+                        Value::BitString(v)=>rustedduck::bitstring::format_encoded(&v).expect("validated BITSTRING"),
                         Value::BigIntList(v)=>rustedduck::list::format(&v),
                         Value::Interval(v)=>v.format(),
                         Value::DecimalList(items)=>rustedduck::list::decimal_format(&items),

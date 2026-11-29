@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,First,Last,AnyValue,FSum,FAvg,Sem,StringAgg,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,ApproxCountDistinct,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Product,Median,Mode,Entropy,First,Last,AnyValue,FSum,FAvg,Sem,StringAgg,BoolAnd,BoolOr,BitAnd,BitOr,BitXor,BitStringAgg,Skewness,Kurtosis,KurtosisPop,Mad,VarPop,VarSamp,StddevPop,StddevSamp,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,ApproxCountDistinct,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -111,6 +111,7 @@ impl Function{
         "list_sem"=>Self::Sem,"list_string_agg"=>Self::StringAgg,
         "list_bool_and"=>Self::BoolAnd,"list_bool_or"=>Self::BoolOr,
         "list_bit_and"=>Self::BitAnd,"list_bit_or"=>Self::BitOr,"list_bit_xor"=>Self::BitXor,
+        "list_bitstring_agg"=>Self::BitStringAgg,
         "list_skewness"=>Self::Skewness,"list_kurtosis"=>Self::Kurtosis,
         "list_kurtosis_pop"=>Self::KurtosisPop,"list_mad"=>Self::Mad,
         "list_var_pop"=>Self::VarPop,"list_var_samp"|"list_variance"=>Self::VarSamp,
@@ -139,7 +140,7 @@ impl Function{
         Self::First=>"list_first",Self::Last=>"list_last",
         Self::AnyValue=>"list_any_value",Self::FSum=>"list_fsum",Self::FAvg=>"list_favg",Self::Sem=>"list_sem",Self::StringAgg=>"list_string_agg",
         Self::BoolAnd=>"list_bool_and",Self::BoolOr=>"list_bool_or",
-        Self::BitAnd=>"list_bit_and",Self::BitOr=>"list_bit_or",Self::BitXor=>"list_bit_xor",
+        Self::BitAnd=>"list_bit_and",Self::BitOr=>"list_bit_or",Self::BitXor=>"list_bit_xor",Self::BitStringAgg=>"list_bitstring_agg",
         Self::Skewness=>"list_skewness",Self::Kurtosis=>"list_kurtosis",
         Self::KurtosisPop=>"list_kurtosis_pop",Self::Mad=>"list_mad",
         Self::VarPop=>"list_var_pop",Self::VarSamp=>"list_var_samp",
@@ -147,7 +148,7 @@ impl Function{
         Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::ApproxCountDistinct=>"list_approx_count_distinct",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::ApproxCountDistinct|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::First|Self::Last|Self::AnyValue|Self::FSum|Self::FAvg|Self::Sem|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::StringAgg=>n==1||n==2,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>n==2||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::ApproxCountDistinct|Self::Reverse|Self::Product|Self::Median|Self::Mode|Self::Entropy|Self::First|Self::Last|Self::AnyValue|Self::FSum|Self::FAvg|Self::Sem|Self::BoolAnd|Self::BoolOr|Self::BitAnd|Self::BitOr|Self::BitXor|Self::Skewness|Self::Kurtosis|Self::KurtosisPop|Self::Mad|Self::VarPop|Self::VarSamp|Self::StddevPop|Self::StddevSamp=>n==1,Self::StringAgg=>n==1||n==2,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Aggregate=>(2..=4).contains(&n),Self::BitStringAgg=>n==1||n==3,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -411,6 +412,7 @@ pub(crate) fn valid_binary_for(ty:LogicalType,bytes:&[u8])->bool{
     else if ty.float_element().is_some(){float_decode(ty,bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.is_bool_sequence(){bool_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
     else if ty.is_text_sequence(){text_decode(bytes).is_some_and(|v|ty.array_length().map_or(true,|n|n as usize==v.len()))}
+    else if ty==LogicalType::BitString{crate::bitstring::valid(bytes)}
     else{ty==LogicalType::Blob}
 }
 #[cfg(test)]

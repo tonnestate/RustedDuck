@@ -15,11 +15,11 @@ const MAX_GROUP_CELLS:usize=8_388_608;
 
 fn numeric_type(t:LogicalType)->bool{t.is_float()||t.is_decimal()}
 fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)}
-pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)))}
+pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)))}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)|Scalar::ListCall(..)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||requires_typed(e),
+        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
@@ -84,6 +84,8 @@ enum Kind{
     SequenceOrder(Box<Bound>,bool,bool,bool),
     SequenceCount(Box<Bound>,bool),
     SequenceApproxCountDistinct(Box<Bound>),
+    SequenceBitStringAgg(Box<Bound>,Option<(i64,i64)>),
+    BitStringCast(Box<Bound>,bool),
     SequenceStatistic(crate::list::Function,Box<Bound>),
     SequenceFrequency(Box<Bound>,bool),
     SequenceEndpoint(Box<Bound>,bool,bool),
@@ -180,6 +182,12 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
             if *f==Function::Aggregate{
+                if let [input,Scalar::TextLiteral(name),lo,hi]=args.as_slice(){
+                    if name.eq_ignore_ascii_case("bitstring_agg"){
+                        return bind(&Scalar::ListCall(Function::BitStringAgg,vec![input.clone(),lo.clone(),hi.clone()]),types,resolve);
+                    }
+                    return Err(error("unsupported four-argument LIST_AGGREGATE"));
+                }
                 if let [input,Scalar::TextLiteral(name),prob]=args.as_slice(){
                     if matches!(name.to_ascii_lowercase().as_str(),"string_agg"|"group_concat"){
                         return bind(&Scalar::ListCall(Function::StringAgg,vec![input.clone(),prob.clone()]),types,resolve);
@@ -214,7 +222,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     "any_value"=>Function::AnyValue,"fsum"|"kahan_sum"|"sumkahan"=>Function::FSum,"favg"=>Function::FAvg,
                     "sem"=>Function::Sem,"string_agg"|"group_concat"=>Function::StringAgg,
                     "bool_and"=>Function::BoolAnd,"bool_or"=>Function::BoolOr,
-                    "bit_and"=>Function::BitAnd,"bit_or"=>Function::BitOr,"bit_xor"=>Function::BitXor,
+                    "bit_and"=>Function::BitAnd,"bit_or"=>Function::BitOr,"bit_xor"=>Function::BitXor,"bitstring_agg"=>Function::BitStringAgg,
                     "skewness"=>Function::Skewness,"kurtosis"=>Function::Kurtosis,
                     "kurtosis_pop"=>Function::KurtosisPop,"mad"=>Function::Mad,
                     "var_pop"=>Function::VarPop,"var_samp"|"variance"=>Function::VarSamp,
@@ -261,6 +269,21 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }else{bind(&args[0],types,resolve)?};
                 let ty=crate::list::statistic_type(*f,input.ty).ok_or_else(||error("LIST statistic requires supported numeric input"))?;
                 return Ok(Bound{ty,kind:Kind::SequenceStatistic(*f,Box::new(input))});
+            }
+            if *f==Function::BitStringAgg{
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                if !input.ty.is_bigint_sequence(){return Err(error("LIST_BITSTRING_AGG requires a BIGINT sequence"));}
+                let bounds=if args.len()==3{
+                    let bound=|e:&Scalar|->Result<i64,DatabaseError>{
+                        literal_text(e).flatten().and_then(|v|v.parse::<i64>().ok()).ok_or_else(||error("BITSTRING bounds must be constant BIGINT values"))
+                    };
+                    let lo=bound(&args[1])?;let hi=bound(&args[2])?;
+                    crate::bitstring::RangeBitmap::new(lo,hi).map_err(DatabaseError::Sql)?;
+                    Some((lo,hi))
+                }else{None};
+                return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
             }
             if *f==Function::ApproxCountDistinct{
                 let input=if matches!(&args[0],Scalar::Literal(None)){
@@ -363,7 +386,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     if let Some(text)=literal_text(&args[0]){a=constant(b.ty,text.as_deref(),false)?;}
                 }
                 if !((exact(a.ty)&&exact(b.ty))||(a.ty.is_float()&&b.ty.is_float())||
-                    (a.ty==b.ty&&matches!(a.ty,LogicalType::Varchar|LogicalType::Boolean))){
+                    (a.ty==b.ty&&matches!(a.ty,LogicalType::Varchar|LogicalType::Boolean|LogicalType::BitString))){
                     return Err(error("unsupported scalar comparison; use explicit CAST"));
                 }
                 return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::Comparison(*op,Box::new(a),Box::new(b))});
@@ -824,6 +847,19 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 if b.ty.is_bigint_sequence(){return Ok(Bound{ty:*target,kind:Kind::ArrayCast(Box::new(b),*try_cast)});}
                 return Err(error("only BIGINT LIST/ARRAY or literal casts supported"));
             }
+            if *target==LogicalType::BitString{
+                if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
+                if let Scalar::TextLiteral(text)=input.as_ref(){
+                    let value=match crate::bitstring::BitString::parse(text){
+                        Ok(v)=>Some(v.into_bytes()),Err(_) if *try_cast=>None,Err(e)=>return Err(error(e))
+                    };
+                    return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(value)});
+                }
+                let b=bind(input,types,resolve)?;
+                if b.ty==*target{return Ok(b);}
+                if b.ty==LogicalType::Varchar{return Ok(Bound{ty:*target,kind:Kind::BitStringCast(Box::new(b),*try_cast)});}
+                return Err(error("BITSTRING cast requires BITSTRING or VARCHAR"));
+            }
             if *target==LogicalType::Blob{
                 if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
                 if let Scalar::TextLiteral(text)=input.as_ref(){
@@ -866,6 +902,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             if *target==LogicalType::Varchar{
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
+                if b.ty==LogicalType::BitString{return Ok(Bound{ty:*target,kind:Kind::BitStringCast(Box::new(b),*try_cast)});}
                 if b.ty==LogicalType::Blob{return Ok(Bound{ty:*target,kind:Kind::BlobCast(Box::new(b),*try_cast)});}
                 if numeric_type(b.ty)||integer_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid){
                     return Ok(Bound{ty:*target,kind:Kind::TextCast(Box::new(b),*try_cast)});
@@ -992,7 +1029,7 @@ pub(super) fn output_type(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)
 }
 
 fn aggregate_input(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
-    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
+    if !requires_typed(e)&&types.iter().all(|t|!t.is_wide()&&!t.is_float()&&!t.is_decimal()&&!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)){
         let (expr,ty)=super::scalar::bind_scalar(e,types,resolve)?;
         let program=crate::expression::ExpressionProgram::compile(types.len(),&[expr]).map_err(QueryError::from)?;
         Ok(Bound{ty,kind:Kind::IntegerExpression(program)})
@@ -1055,6 +1092,8 @@ fn compare_coordinates(at:LogicalType,a:&[Column],bt:LogicalType,b:&[Column],i:u
     };
     Ok(Some(if at.is_float()&&bt.is_float(){
         numeric::logical_key(at,x).cmp(&numeric::logical_key(bt,y))
+    }else if at==LogicalType::BitString&&bt==LogicalType::BitString{
+        crate::bitstring::compare_encoded(dictionary.get_blob(x).ok_or(QueryError::InvalidBindings)?,dictionary.get_blob(y).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?
     }else if at==LogicalType::Varchar&&bt==LogicalType::Varchar{
         dictionary.get(x).ok_or(QueryError::InvalidBindings)?.cmp(dictionary.get(y).ok_or(QueryError::InvalidBindings)?)
     }else if at==LogicalType::Boolean&&bt==LogicalType::Boolean{x.cmp(&y)}
@@ -1858,6 +1897,24 @@ impl Bound{
                 }
                 values.into_iter().map(crate::representation::choose).collect()
             }
+            Kind::SequenceBitStringAgg(input,bounds)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{values.push(None);continue;};
+                    if let Some(v)=cache.get(&id){values.push(*v);continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,bytes.len(),if bounds.is_some(){2}else{4})?;
+                    let result=crate::bitstring::aggregate_bigint(input.ty,bytes,*bounds).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=if let Some(bits)=result{
+                        charge(work,bits.as_bytes().len(),1)?;
+                        Some(dictionary.intern_blob(bits.as_bytes()).map_err(|_|QueryError::JoinOutputLimit)?)
+                    }else{None};
+                    cache.insert(id,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
             Kind::SequenceApproxCountDistinct(input)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
                 let mut cache=BTreeMap::<i64,i64>::new();
@@ -2283,6 +2340,30 @@ impl Bound{
             Kind::BlobLiteral(key)=>{
                 vec![Column::constant(key.as_deref().map(|k|dictionary.intern_blob(k).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
             }
+            Kind::BitStringCast(b,try_cast)=>{
+                let input=b.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,Option<i64>>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=input[0].get(i)else{values.push(None);continue;};
+                    if let Some(v)=cache.get(&id){values.push(*v);continue;}
+                    let v=if b.ty==LogicalType::BitString{
+                        let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                        charge(work,bytes.len(),8)?;
+                        let text=crate::bitstring::format_encoded(bytes).map_err(|_|QueryError::InvalidBindings)?;
+                        Some(dictionary.intern(&text).map_err(|_|QueryError::JoinOutputLimit)?)
+                    }else{
+                        let text=dictionary.get(id).ok_or(QueryError::InvalidBindings)?;
+                        charge(work,text.len(),1)?;
+                        match crate::bitstring::BitString::parse(text){
+                            Ok(bits)=>Some(dictionary.intern_blob(bits.as_bytes()).map_err(|_|QueryError::JoinOutputLimit)?),
+                            Err(_) if *try_cast=>None,Err(_)=>return Err(QueryError::Overflow),
+                        }
+                    };
+                    cache.insert(id,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
             Kind::BlobCast(b,try_cast)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
                 let c=input.first().ok_or(QueryError::InvalidBindings)?;
@@ -2437,14 +2518,14 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
     Ok(match a{
         Agg::Count=>LogicalType::BigInt,
         Agg::Avg=>match ty{
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("AVG requires supported numeric input")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("AVG requires supported numeric input")),
             _=>LogicalType::Double,
         },
         Agg::Min|Agg::Max=>ty,
         Agg::Sum=>match ty{
             LogicalType::Decimal(t)=>LogicalType::Decimal(decimal_type(38,t.scale())?),
             t if t.is_float()=>LogicalType::Double,
-            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("SUM not supported for this type")),
+            LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>return Err(error("SUM not supported for this type")),
             _=>LogicalType::HugeInt,
         },
     })

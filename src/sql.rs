@@ -525,7 +525,7 @@ impl Parser {
         if let Some(v)=self.real_literal(){return Ok(Scalar::RealLiteral(v));}
         if matches!(self.peek(),Some(Token::Text(_))){return Ok(Scalar::TextLiteral(self.text_literal()?));}
         if matches!(self.tokens.get(self.at+1),Some(Token::Text(_))){
-            let ty=match self.peek(){Some(Token::Word(w))=>LogicalType::parse(w).filter(|t|t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob)),_=>None};
+            let ty=match self.peek(){Some(Token::Word(w))=>LogicalType::parse(w).filter(|t|t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString)),_=>None};
             if let Some(ty)=ty{
                 self.next();
                 return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(self.text_literal()?)),ty,false));
