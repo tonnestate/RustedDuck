@@ -10,7 +10,9 @@ enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, C
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
-pub(crate) struct Relation {pub table:String,pub alias:String}
+pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>}
+#[derive(Clone)]
+pub(crate) struct JsonSource{pub document:Option<String>,pub path:Option<String>,pub tree:bool}
 #[derive(Clone)]
 pub(crate) enum Scalar {
     Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),TemporalDiff(String,Box<Scalar>,Box<Scalar>,bool),TemporalCall(crate::temporal::CalendarCall,Vec<Scalar>),BinaryCall(crate::blob::Function,Vec<Scalar>),ListCall(crate::list::Function,Vec<Scalar>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
@@ -893,12 +895,22 @@ impl Parser<'_> {
     }
     fn relation(&mut self)->Result<Relation,String>{
         let first=self.ident()?;
+        if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
+            let document=if self.eat("null"){None}else{Some(self.text_literal()?)};
+            let path=if self.take(Token::Comma){
+                if self.eat("null"){None}else{Some(self.text_literal()?)}
+            }else{Some("$".into())};
+            self.expect(Token::R)?;
+            let alias=if self.eat("as"){self.ident()?}else{first.clone()};
+            let tree=first=="json_tree";
+            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree})});
+        }
         let (table,default_alias)=if self.take(Token::Dot){
             if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
             let name=self.ident()?;(format!("recurring.{name}"),name)
         }else{(first.clone(),first)};
         let alias=if self.eat("as"){self.ident()?}else{default_alias};
-        Ok(Relation{table,alias})
+        Ok(Relation{table,alias,json_source:None})
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}

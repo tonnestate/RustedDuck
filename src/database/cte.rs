@@ -198,7 +198,7 @@ fn sync_recurring(entry:&mut Entry,state:&RecursionState,work:&mut usize)->Resul
 }
 
 fn identity(s:&Select)->bool{
-    s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
+    !has_json_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
         &&s.joins.is_empty()&&s.equalities.is_empty()
         &&s.items.len()==1&&matches!(&s.items[0],Item::Star)
         &&s.aliases.iter().all(Option::is_none)
@@ -251,6 +251,7 @@ impl Database{
                 let old=self.catalog.insert(name.clone(),entry);
                 backups.push((name,old));
             }
+            self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             run(self,s)
         })();
         // Includes definition errors, invalid body bindings, output
@@ -260,6 +261,49 @@ impl Database{
             if let Some(entry)=old{self.catalog.insert(name,entry);}
         }
         result
+    }
+    fn materialize_json_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        for relation in &mut s.relations{
+            let Some(source)=relation.json_source.take()else{continue;};
+            let entry=self.json_relation(source,cells)?;
+            // The dot is not an admitted table identifier. Reserve a
+            // fresh name, so no user table or nested scope is shadowed.
+            let mut i=backups.len();
+            let name=loop{
+                let name=format!(".json_source_{i}");
+                if !self.catalog.contains_key(&name){break name;}
+                i=i.checked_add(1).ok_or_else(||error("JSON relation name overflow"))?;
+            };
+            self.catalog.insert(name.clone(),entry);
+            relation.table=name.clone();
+            backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_json_sources(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn json_relation(&self,source:sql::JsonSource,cells:&mut usize)->Result<Entry,DatabaseError>{
+        use crate::nested::{NestedType as T,NestedValue as V};
+        let json=crate::nested::catalog_type(&T::Json).map_err(|_|error("invalid JSON result type"))?;
+        let LogicalType::Nested(schema)=json else{return Err(error("invalid JSON result type"));};
+        let names=["key","value","type","atom","id","parent","fullkey","path","rowid"].into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let types=vec![LogicalType::Varchar,json,LogicalType::Varchar,json,LogicalType::UBigInt,LogicalType::UBigInt,LogicalType::Varchar,LogicalType::Varchar,LogicalType::BigInt];
+        let rows=match (&source.document,&source.path){
+            (Some(doc),Some(path))=>crate::json::expand(doc,path,source.tree,self.limits.max_table_rows.min(MAX_CTE_CELLS/9)).map_err(|e|error(format!("JSON expansion: {e:?}")))?,
+            _=>Vec::new(),
+        };
+        charge(cells,rows.len().max(1),wide::width(&types))?;
+        let json_value=|s:String|->Result<Value,DatabaseError>{
+            let encoded=T::Json.encode_value(&V::Json(s)).map_err(|_|error("invalid expanded JSON value"))?;
+            Ok(Value::Nested(schema,encoded.into()))
+        };
+        let text=|s:Option<String>|s.map(|s|Value::Text(s.into())).unwrap_or(Value::Null);
+        let rows=rows.into_iter().map(|r|Ok(vec![
+            text(r.key),json_value(r.value)?,Value::Text(r.type_name.into()),
+            r.atom.map(json_value).transpose()?.unwrap_or(Value::Null),
+            Value::Unsigned(r.id.into()),r.parent.map(|p|Value::Unsigned(p.into())).unwrap_or(Value::Null),
+            Value::Text(r.fullkey.into()),Value::Text(r.path.into()),Value::Integer(r.rowid.into()),
+        ])).collect::<Result<Vec<_>,DatabaseError>>()?;
+        self.build_cte(names,types,rows)
     }
     fn cte_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
         if cte.recursive&&(cte.key.is_some()||references(&cte.source,&cte.name)!=0||references(&cte.source,&format!("recurring.{}",cte.name))!=0){return self.recursive_entry(cte,cells);}
@@ -551,5 +595,30 @@ mod keyed_state_tests{
         assert_eq!(s.admit(candidates.clone(),&types).unwrap(),candidates);
         assert_eq!(s.rows,vec![row(1,3)]);
         assert_eq!(s.admit(vec![row(1,3)],&types).unwrap(),vec![row(1,3)]);
+    }
+}
+
+
+pub(super) fn has_json_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.json_source.is_some())||s.set_ops.iter().any(|(_,rhs)|has_json_sources(rhs))
+}
+#[cfg(test)]
+mod json_relation_sql_tests{
+    use super::*;
+    #[test]
+    fn table_functions_ctas_scope_and_empty_schema(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute(r#"SELECT key,id,parent,CAST(value AS VARCHAR),fullkey FROM json_tree('{"a":[1,2]}') ORDER BY id"#).unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Null,Value::Unsigned(0),Value::Null,Value::Text(r#"{"a":[1,2]}"#.into()),Value::Text("$".into())]);
+        assert_eq!(rows[2],vec![Value::Text("0".into()),Value::Unsigned(3),Value::Unsigned(2),Value::Text("1".into()),Value::Text("$.a[0]".into())]);
+        db.execute(r#"CREATE TABLE out AS SELECT * FROM json_each('{"a":1,"b":2}')"#).unwrap();
+        assert_eq!(db.column_types("out").unwrap().len(),9);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM out ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Unsigned(2)],vec![Value::Unsigned(4)]]);
+        db.execute("CREATE TABLE empty_result AS SELECT * FROM json_tree(NULL)").unwrap();
+        assert_eq!(db.column_types("empty_result").unwrap().len(),9);
+        assert_eq!(db.catalog.len(),2);
+        assert!(db.execute("SELECT * FROM json_each('invalid')").is_err());
+        assert_eq!(db.catalog.len(),2);
     }
 }

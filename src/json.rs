@@ -735,3 +735,110 @@ mod shared_path_tests{
         assert!(!path_has_wildcard(r#"$."*""#).unwrap());
     }
 }
+
+
+#[derive(Debug)]
+pub(crate) struct TreeRow{
+    pub key:Option<String>,pub value:String,pub type_name:&'static str,pub atom:Option<String>,
+    pub id:u64,pub parent:Option<u64>,pub fullkey:String,pub path:String,pub rowid:i64,
+}
+fn object_path(base:&str,key:&str)->Result<String,Error>{
+    let mut w=Writer::new();w.put(base)?;w.put(".")?;
+    if !key.is_empty()&&key.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){w.put(key)?;}
+    else{w.quoted(key)?;}
+    Ok(w.out)
+}
+struct Expansion<'a>{
+    source:&'a str,selected:usize,tree:bool,next_id:u64,rows:Vec<TreeRow>,max_rows:usize,bytes:usize,work:usize,
+}
+impl Expansion<'_>{
+    fn charge_bytes(&mut self,n:usize)->Result<(),Error>{
+        self.bytes=self.bytes.checked_add(n).ok_or(Error::Limit)?;
+        if self.bytes>crate::text::MAX_BYTES{return Err(Error::Limit);}Ok(())
+    }
+    fn emit(&mut self,n:&Node,id:u64,parent:Option<u64>,key:Option<&str>,fullkey:&str,path:&str)->Result<(),Error>{
+        if self.rows.len()>=self.max_rows{return Err(Error::Limit);}
+        let scalar=!matches!(&n.kind,Kind::Object(_)|Kind::Array(_));
+        self.charge_bytes(n.raw(self.source).len())?;
+        if scalar{self.charge_bytes(n.raw(self.source).len())?;}
+        self.charge_bytes(fullkey.len())?;self.charge_bytes(path.len())?;
+        self.charge_bytes(key.map_or(0,str::len))?;
+        let value=n.compact(self.source);
+        let atom=if scalar{Some(value.clone())}else{None};
+        let rowid=self.rows.len() as i64;
+        self.rows.push(TreeRow{key:key.map(str::to_owned),value,type_name:n.type_name(self.source),atom,id,parent,fullkey:fullkey.to_owned(),path:path.to_owned(),rowid});
+        Ok(())
+    }
+    fn visit(&mut self,n:&Node,key:Option<&str>,parent:Option<u64>,fullkey:&str,path:&str,level:Option<usize>)->Result<(),Error>{
+        spend(&mut self.work)?;
+        let id=self.next_id;self.next_id=self.next_id.checked_add(1).ok_or(Error::Limit)?;
+        let level=if n.start==self.selected{Some(0)}else{level};
+        let scalar=!matches!(&n.kind,Kind::Object(_)|Kind::Array(_));
+        if let Some(depth)=level{
+            let emit=self.tree||depth==1||(depth==0&&scalar);
+            if emit{
+                let parent=if self.tree&&depth>0{parent}else{None};
+                self.emit(n,id,parent,key,fullkey,path)?;
+            }
+        }
+        let child_level=level.map(|v|v+1);
+        match &n.kind{
+            Kind::Object(entries)=>{
+                for (k,v) in entries{
+                    // Object keys occupy parse positions but do not
+                    // produce independent rows in the relational view.
+                    self.next_id=self.next_id.checked_add(1).ok_or(Error::Limit)?;
+                    let next=object_path(fullkey,k)?;
+                    self.visit(v,Some(k),Some(id),&next,fullkey,child_level)?;
+                }
+            }
+            Kind::Array(children)=>{
+                for (i,v) in children.iter().enumerate(){
+                    let k=i.to_string();
+                    let next=format!("{fullkey}[{i}]");
+                    if next.len()>crate::text::MAX_BYTES{return Err(Error::Limit);}
+                    self.visit(v,Some(&k),Some(id),&next,fullkey,child_level)?;
+                }
+            }
+            _=>{}
+        }Ok(())
+    }
+}
+/// Parse-order identifiers count object keys, matching the documented
+/// JSON table example. Expansion preserves document order. Only emitted
+/// rows materialize JSON fragments; the cumulative byte budget is shared.
+pub(crate) fn expand(document:&str,path:&str,tree:bool,max_rows:usize)->Result<Vec<TreeRow>,Error>{
+    let root=parse(document)?;
+    let Some(selected)=locate(&root,path)? else{return Ok(Vec::new());};
+    let mut e=Expansion{source:document,selected:selected.start,tree,next_id:0,rows:Vec::new(),max_rows,bytes:0,work:0};
+    e.visit(&root,None,None,"$","$",None)?;
+    Ok(e.rows)
+}
+#[cfg(test)]
+mod relational_tests{
+    use super::*;
+    #[test]
+    fn parse_order_and_parent_links(){
+        let text=r#"{"family":"anatidae","species":["duck","goose"],"coolness":42.42}"#;
+        let each=expand(text,"$",false,16).unwrap();
+        assert_eq!(each.iter().map(|r|r.id).collect::<Vec<_>>(),vec![2,4,8]);
+        assert!(each.iter().all(|r|r.parent.is_none()));
+        let tree=expand(text,"$",true,16).unwrap();
+        assert_eq!(tree.iter().map(|r|(r.id,r.parent)).collect::<Vec<_>>(),vec![(0,None),(2,Some(0)),(4,Some(0)),(5,Some(4)),(6,Some(4)),(8,Some(0))]);
+        assert_eq!(tree[4].fullkey,"$.species[1]");
+        assert_eq!(tree[2].atom,None);
+        assert!(expand(text,"$",true,2).is_err());
+        assert!(expand(text,"$.absent",false,16).unwrap().is_empty());
+    }
+    #[test]
+    fn selected_subtree_escaped_key_and_json_null(){
+        let text=r#"{"a.b":[null,{"x":true}]}"#;
+        let rows=expand(text,r#"$."a.b""#,true,16).unwrap();
+        assert_eq!(rows[0].id,2);
+        assert_eq!(rows[0].parent,None);
+        assert_eq!(rows[1].value,"null");
+        assert_eq!(rows[1].atom,Some("null".into()));
+        assert_eq!(rows[2].fullkey,r#"$."a.b"[1]"#);
+        assert_eq!(rows[3].parent,Some(rows[2].id));
+    }
+}
