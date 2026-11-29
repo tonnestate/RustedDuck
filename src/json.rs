@@ -212,3 +212,253 @@ mod tests{
         assert!(parse(&format!("{}0{}","[".repeat(129),"]".repeat(129))).is_err());
     }
 }
+
+
+/// Bounded streaming serializer; do not expand complete intermediate
+/// documents for every ancestor.
+struct Writer{out:String}
+impl Writer{
+    fn new()->Self{Self{out:String::new()}}
+    fn put(&mut self,s:&str)->Result<(),Error>{
+        if s.len()>crate::text::MAX_BYTES.saturating_sub(self.out.len()){return Err(Error::Limit);}
+        self.out.push_str(s);Ok(())
+    }
+    fn quoted(&mut self,s:&str)->Result<(),Error>{
+        self.put("\"")?;
+        for c in s.chars(){
+            match c{
+                '"'=>self.put("\\\"")?,'\\'=>self.put("\\\\")?,
+                '\n'=>self.put("\\n")?,'\r'=>self.put("\\r")?,'\t'=>self.put("\\t")?,
+                c if c<'\u{20}'=>self.put(&format!("\\u{:04x}",c as u32))?,
+                c=>self.put(c.encode_utf8(&mut [0u8;4]))?,
+            }
+        }
+        self.put("\"")
+    }
+    fn finish(self)->Result<String,Error>{parse(&self.out)?;Ok(self.out)}
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum Shape{Scalar(&'static str),Array(Box<Shape>),Object(Vec<(String,Shape)>)}
+fn merge_shape(a:Shape,b:Shape)->Shape{
+    use Shape::*;
+    match(a,b){
+        (Scalar("NULL"),b)=>b,(a,Scalar("NULL"))=>a,
+        (Scalar(a),Scalar(b)) if a==b=>Scalar(a),
+        (Scalar("BIGINT"),Scalar("UBIGINT"))|(Scalar("UBIGINT"),Scalar("BIGINT"))=>Scalar("BIGINT"),
+        (Scalar("DOUBLE"),Scalar("BIGINT"|"UBIGINT"))|(Scalar("BIGINT"|"UBIGINT"),Scalar("DOUBLE"))=>Scalar("DOUBLE"),
+        (Array(a),Array(b))=>Array(Box::new(merge_shape(*a,*b))),
+        (Object(mut a),Object(b))=>{
+            let mut index:std::collections::BTreeMap<String,usize>=a.iter().enumerate().map(|(i,(k,_))|(k.clone(),i)).collect();
+            for (k,v) in b{
+                if let Some(&i)=index.get(&k){let old=std::mem::replace(&mut a[i].1,Scalar("NULL"));a[i].1=merge_shape(old,v);}
+                else{index.insert(k.clone(),a.len());a.push((k,v));}
+            }
+            Object(a)
+        }
+        _=>Scalar("JSON"),
+    }
+}
+fn shape(n:&Node,s:&str,work:&mut usize)->Result<Shape,Error>{
+    *work=work.checked_add(1).ok_or(Error::Limit)?;
+    if *work>MAX_NODES{return Err(Error::Limit);}
+    Ok(match &n.kind{
+        Kind::Array(v)=>{
+            let mut child=Shape::Scalar("NULL");
+            for x in v{child=merge_shape(child,shape(x,s,work)?);}
+            Shape::Array(Box::new(child))
+        }
+        Kind::Object(v)=>{
+            let mut seen=std::collections::BTreeSet::new();
+            let mut out=Vec::new();
+            for (k,x) in v{if !seen.insert(k){return Err(Error::Syntax);}out.push((k.clone(),shape(x,s,work)?));}
+            Shape::Object(out)
+        }
+        _=>Shape::Scalar(n.type_name(s)),
+    })
+}
+fn write_shape(w:&mut Writer,s:&Shape)->Result<(),Error>{
+    match s{
+        Shape::Scalar(v)=>w.quoted(v),
+        Shape::Array(v)=>{w.put("[")?;write_shape(w,v)?;w.put("]")}
+        Shape::Object(v)=>{
+            w.put("{")?;
+            for (i,(k,x)) in v.iter().enumerate(){if i>0{w.put(",")?;}w.quoted(k)?;w.put(":")?;write_shape(w,x)?;}
+            w.put("}")
+        }
+    }
+}
+pub(crate) fn structure(s:&str)->Result<String,Error>{
+    let n=parse(s)?;
+    let shape=shape(&n,s,&mut 0)?;
+    let mut w=Writer::new();write_shape(&mut w,&shape)?;w.finish()
+}
+/// RFC 7396: an object patch merges by key, null removes an object
+/// member, and any non-object patch replaces its target completely.
+fn patch(w:&mut Writer,target:Option<(&Node,&str)>,p:&Node,ps:&str,depth:usize)->Result<(),Error>{
+    if depth>MAX_DEPTH{return Err(Error::Limit);}
+    let Kind::Object(pairs)=&p.kind else{return w.put(&p.compact(ps));};
+    let mut updates=std::collections::BTreeMap::<&str,&Node>::new();
+    for (k,v) in pairs{updates.insert(k,v);}
+    let mut emitted=std::collections::BTreeSet::<&str>::new();
+    let mut first=true;
+    w.put("{")?;
+    if let Some((Node{kind:Kind::Object(old),..},ts))=target{
+        for (k,v) in old{
+            if !emitted.insert(k){continue;}
+            if let Some(pv)=updates.get(k.as_str()){
+                if matches!(&pv.kind,Kind::Null){continue;}
+                if !first{w.put(",")?;}first=false;w.quoted(k)?;w.put(":")?;
+                patch(w,Some((v,ts)),pv,ps,depth+1)?;
+            }else{
+                if !first{w.put(",")?;}first=false;w.quoted(k)?;w.put(":")?;w.put(&v.compact(ts))?;
+            }
+        }
+    }
+    for (k,_) in pairs{
+        if !emitted.insert(k){continue;}
+        let v=updates[k.as_str()];
+        if matches!(&v.kind,Kind::Null){continue;}
+        if !first{w.put(",")?;}first=false;w.quoted(k)?;w.put(":")?;
+        patch(w,None,v,ps,depth+1)?;
+    }
+    w.put("}")
+}
+pub(crate) fn merge_patch(target:&str,patch_text:&str)->Result<String,Error>{
+    let a=parse(target)?;let b=parse(patch_text)?;
+    let mut w=Writer::new();patch(&mut w,Some((&a,target)),&b,patch_text,1)?;w.finish()
+}
+/// Normalize a JSON number into sign, nonzero coefficient digits and
+/// a base-10 exponent. No binary floating conversion occurs.
+fn number_key(s:&str)->Option<(bool,String,i64)>{
+    let (neg,s)=if let Some(v)=s.strip_prefix('-'){(true,v)}else{(false,s)};
+    let (mant,exp)=match s.find(|c|c=='e'||c=='E'){Some(i)=>(&s[..i],s[i+1..].parse::<i64>().ok()?),None=>(s,0)};
+    let frac=mant.split_once('.').map_or(0,|(_,v)|v.len());
+    let digits=mant.replace('.',"");
+    let digits=digits.trim_start_matches('0');
+    if digits.is_empty(){return Some((false,"0".into(),0));}
+    let core=digits.trim_end_matches('0');
+    let exponent=exp.checked_sub(i64::try_from(frac).ok()?)?.checked_add(i64::try_from(digits.len()-core.len()).ok()?)?;
+    Some((neg,core.to_owned(),exponent))
+}
+fn spend(work:&mut usize)->Result<(),Error>{
+    *work=work.checked_add(1).ok_or(Error::Limit)?;
+    if *work>MAX_NODES{Err(Error::Limit)}else{Ok(())}
+}
+fn covers(a:&Node,at:&str,b:&Node,bt:&str,work:&mut usize)->Result<bool,Error>{
+    spend(work)?;
+    Ok(match (&a.kind,&b.kind){
+        (Kind::Null,Kind::Null)=>true,
+        (Kind::Bool,Kind::Bool)=>a.raw(at)==b.raw(bt),
+        (Kind::String(a),Kind::String(b))=>a==b,
+        (Kind::Number,Kind::Number)=>{
+            let a=a.raw(at);let b=b.raw(bt);
+            if a==b{true}else{match(number_key(a),number_key(b)){(Some(a),Some(b))=>a==b,_=>false}}
+        }
+        (Kind::Object(a),Kind::Object(b))=>{
+            let mut matched=true;
+            for (k,v) in b{
+                let mut found=false;
+                for (ak,av) in a{spend(work)?;if ak==k&&covers(av,at,v,bt,work)?{found=true;break;}}
+                if !found{matched=false;break;}
+            }matched
+        }
+        (Kind::Array(a),Kind::Array(b))=>{
+            let mut matched=true;
+            for v in b{
+                let mut found=false;for av in a{if covers(av,at,v,bt,work)?{found=true;break;}}
+                if !found{matched=false;break;}
+            }matched
+        }
+        _=>false,
+    })
+}
+fn contains_node(a:&Node,at:&str,b:&Node,bt:&str,work:&mut usize)->Result<bool,Error>{
+    if covers(a,at,b,bt,work)?{return Ok(true);}
+    match &a.kind{
+        Kind::Array(v)=>for n in v{if contains_node(n,at,b,bt,work)?{return Ok(true);}},
+        Kind::Object(v)=>for (_,n) in v{if contains_node(n,at,b,bt,work)?{return Ok(true);}},
+        _=>{}
+    }
+    Ok(false)
+}
+pub(crate) fn contains(haystack:&str,needle:&str)->Result<bool,Error>{
+    let a=parse(haystack)?;let b=parse(needle)?;contains_node(&a,haystack,&b,needle,&mut 0)
+}
+fn write_typed(w:&mut Writer,t:&crate::nested::NestedType,v:&crate::nested::NestedValue)->Result<(),Error>{
+    use crate::nested::{NestedType as T,NestedValue as V};
+    use crate::types::LogicalType as L;
+    match(t,v){
+        (_,V::Null)=>w.put("null"),
+        (T::Json,V::Json(s))=>w.put(&parse(s)?.compact(s)),
+        (_,V::Integer(n))=>w.put(&n.to_string()),
+        (_,V::Boolean(b))=>w.put(if *b{"true"}else{"false"}),
+        (_,V::Text(s))=>w.quoted(s),
+        (T::Enum(labels),V::Enum(i))=>w.quoted(labels.get(*i as usize).ok_or(Error::Syntax)?),
+        (T::Scalar(L::Decimal(d)),V::Decimal(n))=>w.put(&crate::numeric::Decimal::from_scaled(*d,*n).map_err(|_|Error::Syntax)?.to_string()),
+        (T::Scalar(t),V::FloatKey(k))=>{
+            let v=if *t==L::Float{crate::numeric::float_from_key(*k) as f64}else{crate::numeric::double_from_key(*k)};
+            if v.is_finite(){w.put(&v.to_string())}else{w.quoted(&v.to_string())}
+        }
+        (T::List(c)|T::Array(c,_),V::Sequence(v))=>{
+            w.put("[")?;for (i,x) in v.iter().enumerate(){if i>0{w.put(",")?;}write_typed(w,c,x)?;}w.put("]")
+        }
+        (T::Struct(f),V::Struct(v))=>{
+            if f.len()!=v.len(){return Err(Error::Syntax);}
+            w.put("{")?;for (i,(f,x)) in f.iter().zip(v).enumerate(){if i>0{w.put(",")?;}w.quoted(&f.name)?;w.put(":")?;write_typed(w,&f.ty,x)?;}w.put("}")
+        }
+        (T::Tuple(f),V::Struct(v))=>{
+            if f.len()!=v.len(){return Err(Error::Syntax);}
+            w.put("[")?;for (i,(f,x)) in f.iter().zip(v).enumerate(){if i>0{w.put(",")?;}write_typed(w,f,x)?;}w.put("]")
+        }
+        (T::Map(k,t),V::Map(v))=>{
+            w.put("{")?;for (i,(key,x)) in v.iter().enumerate(){
+                if i>0{w.put(",")?;}
+                match key{
+                    V::Text(s)=>w.quoted(s)?,
+                    V::Enum(i)=>w.quoted(crate::nested::enum_label(k,*i).map_err(|_|Error::Syntax)?)?,
+                    _=>{let mut key_writer=Writer::new();write_typed(&mut key_writer,k,key)?;w.quoted(&key_writer.out)?;}
+                }
+                w.put(":")?;write_typed(w,t,x)?;
+            }w.put("}")
+        }
+        (T::Union(f),V::Union(i,x))=>write_typed(w,&f.get(*i as usize).ok_or(Error::Syntax)?.ty,x),
+        _=>Err(Error::Syntax),
+    }
+}
+pub(crate) fn to_json(t:&crate::nested::NestedType,v:&crate::nested::NestedValue)->Result<String,Error>{
+    let mut w=Writer::new();write_typed(&mut w,t,v)?;w.finish()
+}
+pub(crate) fn construct(values:&[(crate::nested::NestedType,crate::nested::NestedValue)],object:bool)->Result<String,Error>{
+    use crate::nested::NestedValue as V;
+    let mut w=Writer::new();
+    if object{
+        w.put("{")?;let mut first=true;
+        for pair in values.chunks_exact(2){
+            let V::Text(k)=&pair[0].1 else{if pair[0].1==V::Null{continue;}return Err(Error::Syntax);};
+            if !first{w.put(",")?;}first=false;w.quoted(k)?;w.put(":")?;write_typed(&mut w,&pair[1].0,&pair[1].1)?;
+        }
+        w.put("}")?;
+    }else{
+        w.put("[")?;for (i,(t,v)) in values.iter().enumerate(){if i>0{w.put(",")?;}write_typed(&mut w,t,v)?;}w.put("]")?;
+    }
+    w.finish()
+}
+#[cfg(test)]
+mod structure_tests{
+    use super::*;
+    #[test]
+    fn structure_and_merge(){
+        assert_eq!(structure(r#"{"a":[1,2],"b":[1,"x"],"c":null}"#).unwrap(),r#"{"a":["UBIGINT"],"b":["JSON"],"c":"NULL"}"#);
+        assert_eq!(merge_patch(r#"{"a":{"x":1,"y":2},"b":3}"#,r#"{"a":{"x":null,"z":4},"b":null,"c":[1]}"#).unwrap(),r#"{"a":{"y":2,"z":4},"c":[1]}"#);
+        assert_eq!(merge_patch("1",r#"{"a":null,"b":2}"#).unwrap(),r#"{"b":2}"#);
+        assert_eq!(merge_patch(r#"{"a":1}"#,"null").unwrap(),"null");
+    }
+    #[test]
+    fn exact_number_containment(){
+        assert!(contains(r#"{"a":[1,{"b":100000000000000000000}]}"#,"1e20").unwrap());
+        assert!(!contains("100000000000000000001","1e20").unwrap());
+        assert!(contains("[1,2,3]","[3,1]").unwrap());
+        assert!(contains(r#"{"a":1,"b":2}"#,r#"{"b":2}"#).unwrap());
+        assert!(contains("-0.00","0").unwrap());
+    }
+}

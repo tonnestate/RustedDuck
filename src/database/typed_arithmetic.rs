@@ -100,6 +100,7 @@ enum Kind{
     EnumCast(Box<Bound>,bool),
     JsonCast(Box<Bound>,bool),
     JsonQuery(crate::list::Function,Vec<Bound>),
+    JsonStructural(crate::list::Function,Vec<Bound>),
     EnumQuery(crate::list::Function,Vec<Bound>,crate::nested::NestedType),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
@@ -392,6 +393,18 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Some((lo,hi))
                 }else{None};
                 return Ok(Bound{ty:LogicalType::BitString,kind:Kind::SequenceBitStringAgg(Box::new(input),bounds)});
+            }
+            if matches!(f,Function::JsonStructure|Function::JsonContains|Function::JsonMergePatch|Function::JsonObject|Function::JsonArray|Function::ToJson){
+                let mut inputs=Vec::new();
+                for (i,e) in args.iter().enumerate(){
+                    let b=if matches!(e,Scalar::Literal(None)){Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(None)}}else{bind(e,types,resolve)?};
+                    if matches!(f,Function::JsonStructure|Function::JsonContains|Function::JsonMergePatch)&&b.ty!=LogicalType::Varchar&&!is_json_type(b.ty){return Err(error("JSON document argument requires JSON or VARCHAR"));}
+                    if *f==Function::JsonObject&&i%2==0&&b.ty!=LogicalType::Varchar{return Err(error("JSON_OBJECT key requires VARCHAR"));}
+                    crate::nested::catalog_schema(b.ty).map_err(|_|error("unsupported JSON serialization type"))?;
+                    inputs.push(b);
+                }
+                let ty=if *f==Function::JsonContains{LogicalType::Boolean}else{crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|error("invalid JSON type"))?};
+                return Ok(Bound{ty,kind:Kind::JsonStructural(*f,inputs)});
             }
             if matches!(f,Function::JsonParse|Function::JsonValid|Function::JsonExtract|Function::JsonExtractString|Function::JsonExists|Function::JsonValue|Function::JsonType|Function::JsonArrayLength|Function::JsonKeys){
                 let mut inputs=Vec::new();
@@ -2655,6 +2668,48 @@ impl Bound{
                     };
                     let v=nested_to_coordinates(self.ty,value,dictionary,work)?[0];
                     cache.insert(id,v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
+            }
+            Kind::JsonStructural(f,args)=>{
+                use crate::list::Function as F;
+                use crate::nested::NestedValue as V;
+                let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                let schemas=args.iter().map(|a|crate::nested::catalog_schema(a.ty).map_err(|_|QueryError::InvalidBindings)).collect::<Result<Vec<_>,_>>()?;
+                let mut cache=BTreeMap::<Vec<Option<i64>>,Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let key=inputs.iter().flat_map(|lanes|lanes.iter().map(|c|c.get(i))).collect::<Vec<_>>();
+                    if let Some(v)=cache.get(&key){out.push(*v);continue;}
+                    let values=args.iter().zip(&inputs).map(|(a,lanes)|nested_from_coordinates(a.ty,lanes,i,dictionary,work)).collect::<Result<Vec<_>,_>>()?;
+                    let json_error=|e|match e{crate::json::Error::Limit=>QueryError::JoinOutputLimit,_=>QueryError::InvalidBindings};
+                    let result=if matches!(f,F::JsonObject|F::JsonArray){
+                        let pairs=schemas.iter().cloned().zip(values).collect::<Vec<_>>();
+                        V::Json(crate::json::construct(&pairs,*f==F::JsonObject).map_err(json_error)?)
+                    }else if values.iter().any(|v|*v==V::Null){V::Null}
+                    else if *f==F::ToJson{
+                        V::Json(crate::json::to_json(&schemas[0],&values[0]).map_err(json_error)?)
+                    }else{
+                        let texts=values.iter().map(|v|match v{V::Json(t)|V::Text(t)=>Ok(t.as_str()),_=>Err(QueryError::InvalidBindings)}).collect::<Result<Vec<_>,_>>()?;
+                        match f{
+                            F::JsonStructure=>V::Json(crate::json::structure(texts[0]).map_err(json_error)?),
+                            F::JsonContains=>{
+                                charge(work,texts[0].len(),texts[1].len().max(1))?;
+                                V::Boolean(crate::json::contains(texts[0],texts[1]).map_err(json_error)?)
+                            }
+                            F::JsonMergePatch=>{
+                                let mut current=texts[0].to_owned();
+                                for text in &texts[1..]{
+                                    charge(work,current.len(),1)?;charge(work,text.len(),1)?;
+                                    current=crate::json::merge_patch(&current,text).map_err(json_error)?;
+                                }
+                                V::Json(current)
+                            }
+                            _=>return Err(QueryError::InvalidBindings),
+                        }
+                    };
+                    let v=nested_to_coordinates(self.ty,result,dictionary,work)?[0];
+                    cache.insert(key,v);out.push(v);
                 }
                 vec![crate::representation::choose(out)]
             }
@@ -5426,5 +5481,20 @@ mod json_sql_tests{
         db.execute("CREATE TABLE copied AS SELECT j FROM t").unwrap();
         assert!(is_json_type(db.column_types("copied").unwrap()[0]));
         assert!(db.execute("INSERT INTO t VALUES (3,'bad')").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod json_structural_sql_tests{
+    use super::*;
+    #[test]
+    fn typed_creation_structure_and_patch(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        let sql=r#"SELECT CAST(to_json(struct_pack(id:=id,items:=[1,2])) AS VARCHAR),CAST(json_array(id,'x',NULL) AS VARCHAR),CAST(json_object('id',id,'null',NULL) AS VARCHAR),CAST(json_structure('[1,2]') AS VARCHAR),json_contains('[1,2,3]','2'),CAST(json_merge_patch('{"a":1,"b":2}','{"a":null,"c":3}') AS VARCHAR) FROM t"#;
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text(r#"{"id":7,"items":[1,2]}"#.into()),Value::Text(r#"[7,"x",null]"#.into()),Value::Text(r#"{"id":7,"null":null}"#.into()),Value::Text(r#"["UBIGINT"]"#.into()),Value::Boolean(true),Value::Text(r#"{"b":2,"c":3}"#.into())]]);
     }
 }
