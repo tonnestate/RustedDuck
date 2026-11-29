@@ -2292,7 +2292,7 @@ mod native_avg_tests{
         let mut db=Database::default();
         db.execute("CREATE TABLE t (k BIGINT,v VARCHAR)").unwrap();
         for q in ["SELECT AVG(v) FROM t","SELECT AVG(DISTINCT k) FROM t",
-            "SELECT AVG(a.k) FROM t AS a JOIN t AS b ON a.k=b.k JOIN t AS c ON b.k=c.k GROUP BY a.k","SELECT AVG(*) FROM t"]{
+            "SELECT AVG(a.k) FROM t AS a LEFT JOIN t AS b ON a.k=b.k LEFT JOIN t AS c ON b.k=c.k GROUP BY a.k","SELECT AVG(*) FROM t"]{
             assert!(db.execute(q).is_err(),"{q}");
         }
     }
