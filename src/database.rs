@@ -20,6 +20,7 @@ mod distinct_aggregate;
 mod set_ops;
 mod cte;
 mod scalar;
+mod typed_arithmetic;
 mod wide_select;
 mod relational;
 mod factorized_join;
@@ -660,6 +661,9 @@ impl Database{
                 },
                 Item::Aggregate(Agg::Sum,_)|Item::AggregateExpression(Agg::Sum,_)=>LogicalType::HugeInt,
                 Item::Aggregate(_,Some(n))=>ty(n)?,
+                Item::Expression(e) if entries.len()==1&&
+                    (typed_arithmetic::schema_typed(&entries[0].types)||typed_arithmetic::requires_typed(e))=>
+                    typed_arithmetic::output_type(e,&entries[0].types,&bind)?,
                 Item::Expression(e)|Item::AggregateExpression(_,e) if entries.len()==1=>
                     scalar::bind_scalar(e,&entries[0].types,&bind)?.1,
                 _=>return Err(error("CTAS source output type is not supported")),
@@ -1265,6 +1269,9 @@ impl Database{
             return finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows);
         }
         let types=self.catalog[&s.relations[0].table].types.clone();
+        if typed_arithmetic::query_typed(&s,&types){
+            return self.select_typed_arithmetic(&s,&schemas[0],&types,&bind,filters[0].as_ref());
+        }
         if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||*t==LogicalType::Varchar)||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
