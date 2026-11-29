@@ -6,7 +6,7 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, L, R, Comma, Dot, Star, Semi, Op(Compare) }
+enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, L, R, LB, RB, Comma, Dot, Star, Semi, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
@@ -184,7 +184,7 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
             }
             b'+'=>Token::Plus,b'-'=>Token::Minus,
             b'|' if b.get(i)==Some(&b'|')=>{i+=1;Token::Concat},
-            b'('=>Token::L,b')'=>Token::R,b','=>Token::Comma,b'.'=>Token::Dot,
+            b'('=>Token::L,b')'=>Token::R,b'['=>Token::LB,b']'=>Token::RB,b','=>Token::Comma,b'.'=>Token::Dot,
             b'*'=>Token::Star,b';'=>Token::Semi,b'='=>Token::Op(Compare::Eq),
             b'<'|b'>'|b'!'=>Token::Op(match(c,b.get(i).copied()){
                 (b'<',Some(b'='))=>{i+=1;Compare::Le}
@@ -207,7 +207,7 @@ fn render_tokens(tokens:&[Token])->String{
     tokens.iter().map(|t|match t{
         Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
-        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::L=>"(".into(),Token::R=>")".into(),
+        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
         Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
             Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
@@ -278,7 +278,23 @@ impl Parser {
             self.at+=1;Some(n)
         }else{self.at=saved;None}
     }
+    fn bigint_list_literal(&mut self)->Result<String,String>{
+        self.expect(Token::LB)?;
+        let mut values=Vec::new();
+        if !self.take(Token::RB){
+            loop{
+                if values.len()>=crate::list::MAX_ELEMENTS{return Err("LIST element limit".into());}
+                if matches!(self.peek(),Some(Token::Word(w)) if w!="null"){return Err("BIGINT LIST requires integers or NULL".into());}
+                let value=self.literal()?.map(|n|n.as_i128().and_then(|v|i64::try_from(v).ok()).ok_or("BIGINT LIST element out of range")).transpose()?;
+                values.push(value);
+                if self.take(Token::RB){break;}
+                self.expect(Token::Comma)?;
+            }
+        }
+        Ok(crate::list::format(&values))
+    }
     fn input(&mut self)->Result<Option<Input>,String>{
+        if self.peek()==Some(&Token::LB){return Ok(Some(Input::Text(self.bigint_list_literal()?)));}
         if let Some(n)=self.real_literal(){return Ok(Some(Input::Real(n)));}
         if matches!(self.peek(),Some(Token::Text(_))){
             let Some(Token::Text(s))=self.next()else{unreachable!()};
@@ -427,6 +443,10 @@ impl Parser {
     }
     fn logical_type(&mut self)->Result<LogicalType,String>{
         let name=self.ident()?;
+        if self.take(Token::LB){
+            if LogicalType::parse(&name)!=Some(LogicalType::BigInt){return Err("only BIGINT[] LIST is currently supported".into());}
+            self.expect(Token::RB)?;return Ok(LogicalType::BigIntList);
+        }
         if name=="decimal"||name=="numeric"{
             let t=if self.take(Token::L){
                 let w=self.nonnegative()?;
@@ -452,6 +472,7 @@ impl Parser {
     fn primary(&mut self,depth:usize)->Result<Scalar,String>{
         if depth>64{return Err("scalar nesting too deep".into());}
         self.scalar_node()?;
+        if self.peek()==Some(&Token::LB){return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(self.bigint_list_literal()?)),LogicalType::BigIntList,false));}
         if self.take(Token::L){
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;return Ok(e);
         }
@@ -680,6 +701,7 @@ impl Parser {
         self.comparison_literal(n,op)
     }
     fn comparison_literal(&mut self,n:Name,op:Compare)->Result<Condition,String>{
+        if self.peek()==Some(&Token::LB){return Ok(Condition::TextCompare(n,op,self.bigint_list_literal()?));}
         if matches!(self.peek(),Some(Token::Text(_))){
             return Ok(Condition::TextCompare(n,op,self.text_literal()?));
         }

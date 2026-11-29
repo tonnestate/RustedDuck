@@ -334,7 +334,7 @@ fn write_dictionary<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
         e.count(entry.dictionary.len())?;
         for s in entry.dictionary.values(){e.count(s.len())?;e.put(s.as_bytes())?;}
     }
-    if entry.types.contains(&LogicalType::Blob){write_binary_dictionary(e,&entry.dictionary)?;}
+    if entry.types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BigIntList)){write_binary_dictionary(e,&entry.dictionary)?;}
     Ok(())
 }
 fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<Dictionary>{
@@ -352,7 +352,7 @@ fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<D
             }
         }
     }
-    if types.contains(&LogicalType::Blob){read_binary_dictionary(d,&mut dictionary)?;}
+    if types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BigIntList)){read_binary_dictionary(d,&mut dictionary)?;}
     Ok(dictionary)
 }
 // Front-code consecutive binary dictionary entries only when the
@@ -400,12 +400,12 @@ fn read_binary_dictionary<R:Read>(d:&mut Decoder<R>,dictionary:&mut Dictionary)-
 // and logical type certificate as data pages. No page codec changes.
 fn validate_blob_keys(types:&[LogicalType],columns:&[crate::predicate::Column],dictionary:&Dictionary)->bool{
     for (i,t) in types.iter().enumerate(){
-        if *t!=LogicalType::Blob{continue;}
+        if !matches!(t,LogicalType::Blob|LogicalType::BigIntList){continue;}
         let Some(c)=columns.get(crate::wide::start(types,i))else{return false;};
         let mut checked=std::collections::BTreeSet::new();
         for row in 0..c.len(){
             if let Some(id)=c.get(row){
-                if checked.insert(id)&&dictionary.get_blob(id).is_none(){return false;}
+                if checked.insert(id)&&!dictionary.get_blob(id).is_some_and(|b|*t!=LogicalType::BigIntList||crate::list::valid(b)){return false;}
             }
         }
     }
@@ -416,7 +416,7 @@ fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Opti
     if lanes.len()!=defaults.len()||lanes.iter().zip(defaults).any(|(&t,&v)|
         !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.count_for(t))||
         (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))||
-        (t==LogicalType::Blob&&v.is_some_and(|x|dictionary.get_blob(x).is_none()))){
+        (matches!(t,LogicalType::Blob|LogicalType::BigIntList)&&v.is_some_and(|x|!dictionary.get_blob(x).is_some_and(|b|t!=LogicalType::BigIntList||crate::list::valid(b))))){
         return Err(invalid("default outside logical domain"));
     }
     let mut start=0;

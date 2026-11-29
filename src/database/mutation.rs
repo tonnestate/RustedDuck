@@ -21,6 +21,7 @@ pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super:
         Condition::RealCompare(n,op,value)=>{let col=bind(n,table,columns)?;
             crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql)?},
         Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
+            if types[col]==super::LogicalType::BigIntList{let bytes=crate::list::encode(&crate::list::parse(value).map_err(DatabaseError::Sql)?);return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
             if types[col]==super::LogicalType::Blob{let bytes=crate::blob::parse(value).map_err(DatabaseError::Sql)?;return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
             if types[col]==super::LogicalType::Uuid{return crate::uuid::predicate(types,col,*op,value).map_err(DatabaseError::Sql);}
             if types[col]==super::LogicalType::Interval{return Err(error("INTERVAL comparison normalization not yet supported"));}
@@ -39,11 +40,11 @@ pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super:
             if let Some(v)=value{
                 if types[col].is_decimal(){return crate::numeric::predicate(types[col],wide::start(types,col),*op,&v.to_string()).map_err(DatabaseError::Sql);}
             }
-            if matches!(types[col],super::LogicalType::Varchar|super::LogicalType::Date|super::LogicalType::Time|super::LogicalType::Timestamp|super::LogicalType::Interval|super::LogicalType::TimestampS|super::LogicalType::TimestampMs|super::LogicalType::TimestampNs|super::LogicalType::TimestampTz|super::LogicalType::TimeTz|super::LogicalType::Uuid|super::LogicalType::Blob) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
+            if matches!(types[col],super::LogicalType::Varchar|super::LogicalType::Date|super::LogicalType::Time|super::LogicalType::Timestamp|super::LogicalType::Interval|super::LogicalType::TimestampS|super::LogicalType::TimestampMs|super::LogicalType::TimestampNs|super::LogicalType::TimestampTz|super::LogicalType::TimeTz|super::LogicalType::Uuid|super::LogicalType::Blob|super::LogicalType::BigIntList) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
             wide::comparison(types,col,*op,*value)
         },
         Condition::Truth(n)=>{let col=bind(n,table,columns)?;
-            if matches!(types[col],super::LogicalType::Varchar|super::LogicalType::Date|super::LogicalType::Time|super::LogicalType::Timestamp|super::LogicalType::Interval|super::LogicalType::TimestampS|super::LogicalType::TimestampMs|super::LogicalType::TimestampNs|super::LogicalType::TimestampTz|super::LogicalType::TimeTz|super::LogicalType::Uuid|super::LogicalType::Blob){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
+            if matches!(types[col],super::LogicalType::Varchar|super::LogicalType::Date|super::LogicalType::Time|super::LogicalType::Timestamp|super::LogicalType::Interval|super::LogicalType::TimestampS|super::LogicalType::TimestampMs|super::LogicalType::TimestampNs|super::LogicalType::TimestampTz|super::LogicalType::TimeTz|super::LogicalType::Uuid|super::LogicalType::Blob|super::LogicalType::BigIntList){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
             wide::comparison(types,col,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0)))},
         Condition::IsNull(n)=>wide::is_null(types,bind(n,table,columns)?),
         Condition::Not(a)=>Predicate::Not(Box::new(predicate(a,table,columns,types,dictionary)?)),
