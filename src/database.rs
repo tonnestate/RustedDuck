@@ -653,6 +653,10 @@ impl Database{
                     sql::TextOp::Extract(_)|sql::TextOp::Replace(_)=>LogicalType::Varchar,
                     _=>return Err(error("CTAS LIST columns are not supported")),
                 },
+                Item::Aggregate(Agg::Avg,Some(n))=>typed_arithmetic::aggregate_type(Agg::Avg,ty(n)?)?,
+                Item::Aggregate(Agg::Avg,None)=>return Err(error("AVG requires an argument")),
+                Item::AggregateExpression(Agg::Avg,e) if entries.len()==1=>
+                    typed_arithmetic::aggregate_expression_type(Agg::Avg,e,&entries[0].types,&bind)?,
                 Item::Aggregate(Agg::Count,_)|Item::AggregateExpression(Agg::Count,_)=>LogicalType::BigInt,
                 Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_float()=>LogicalType::Double,
                 Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_decimal()=>{
@@ -1120,6 +1124,10 @@ impl Database{
             domains.push(self.catalog[&r.table].types.clone());
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
+        let avg=s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_)));
+        if avg&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
+            return Err(error("AVG with joins or DISTINCT aggregates not yet supported"));
+        }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
         if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
             return Err(error("FLOAT/DOUBLE/DECIMAL joins and DISTINCT aggregates not yet supported"));
@@ -1310,7 +1318,7 @@ impl Database{
                         (Agg::Sum,Some(c))=>Aggregate::Sum(c),(Agg::Min,Some(c))=>Aggregate::Min(c),
                         (Agg::Max,Some(c))=>Aggregate::Max(c),_=>return Err(error("missing aggregate column")),
                     };
-                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
                     let slot=operations.len();output.push((false,slot));operations.push(op);
                     if *a==Agg::Sum && c.is_some_and(|c|types[c]==LogicalType::UBigInt){
