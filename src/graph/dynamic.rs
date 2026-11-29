@@ -38,6 +38,9 @@ pub struct GraphUpdateStats{
     pub basis_new_certificates:usize,
     pub basis_updated_coordinates:usize,
     pub basis_rank:Option<usize>,
+    pub basis_added_directions:usize,
+    pub basis_removed_directions:usize,
+    pub basis_domain_remapped:bool,
     /// Bounded edit work proxy; excludes derived CSR planning.
     pub edit_work:usize,
 }
@@ -249,10 +252,17 @@ impl DynamicGraph{
         let reuse=if stats.added_nodes==0&&stats.removed_nodes==0{
             self.basis.as_ref().and_then(|b|b.updated(&self.profiles,&next.profiles,&touched))
         }else{None};
+        let reuse=reuse.or_else(||{
+            if next.rows.len()>4096{return None;}
+            self.basis.as_ref().and_then(|b|b.evolve(next.rows.iter().map(|(id,_)|id).collect(),&next.profiles))
+        });
         if let Some((basis,delta))=reuse{
             next.basis=Some(basis);stats.basis_reused=true;
             stats.basis_new_certificates=delta.new_certificates;
             stats.basis_updated_coordinates=delta.updated_coordinates;
+            stats.basis_added_directions=delta.added_directions;
+            stats.basis_removed_directions=delta.removed_directions;
+            stats.basis_domain_remapped=delta.domain_remapped;
         }else{
             next.basis=if next.rows.len()<=4096{
                 Certificate::build(next.rows.iter().map(|(id,_)|id).collect(),&next.profiles)
