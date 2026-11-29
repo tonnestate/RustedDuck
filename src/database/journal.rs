@@ -525,6 +525,48 @@ mod tests {
         }
     }
     #[test]
+    fn named_types_survive_wal_checkpoint_and_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TYPE mood AS ENUM('z','a')").unwrap();
+        db.execute("CREATE TABLE t(id BIGINT,m mood)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'a')").unwrap();
+        db.execute("COMMIT").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE copied AS SELECT CAST('z' AS mood) AS m FROM t").unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE another(m mood)").unwrap();
+        db.compact().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(m AS VARCHAR) FROM copied").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text("z".into())]]);
+        assert!(db.execute("DROP TYPE mood").is_err());
+        for table in ["t","copied","another"]{db.execute(&format!("DROP TABLE {table}")).unwrap();}
+        db.execute("DROP TYPE mood").unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("CREATE TABLE t(m mood)").is_err());
+    }
+    #[test]
+    fn named_type_standalone_snapshot(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=Database::default();
+        db.execute("CREATE TYPE mood AS ENUM('z','a')").unwrap();
+        db.checkpoint(&path).unwrap();
+        drop(db);
+        let mut db=Database::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t(m mood)").unwrap();
+        db.execute("INSERT INTO t VALUES ('a')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(m AS VARCHAR) FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text("a".into())]]);
+    }
+    #[test]
     fn conditional_ddl_recovery_and_noop_journal(){
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
