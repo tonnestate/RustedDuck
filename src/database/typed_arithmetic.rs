@@ -89,6 +89,7 @@ enum Kind{
     StructPack(Vec<Bound>),
     RecursiveConstruct(Vec<Bound>),
     RecursiveSequence(crate::list::Function,Vec<Bound>),
+    RecursiveKeyOp(Box<Bound>,crate::list::Function,bool,bool),
     RecursiveArrayCast(Box<Bound>,bool),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
@@ -531,6 +532,19 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 if list_domain(input.ty).is_none(){return Err(error("approximate distinct count requires sequence input"));}
                 return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::SequenceApproxCountDistinct(Box::new(input))});
             }
+            if matches!(f,Function::Distinct|Function::Unique){
+                if let Ok(input)=bind(&args[0],types,resolve){
+                    if input.ty.is_nested(){
+                        use crate::nested as ns;
+                        let schema=ns::catalog_schema(input.ty).map_err(|_|error("invalid recursive schema"))?;
+                        let child=ns::sequence_child(&schema).ok_or_else(||error("LIST function requires a sequence"))?;
+                        let ty=if *f==Function::Unique{LogicalType::UBigInt}else{
+                            ns::catalog_type(&ns::NestedType::List(Box::new(child.clone()))).map_err(|_|error("recursive LIST result type"))?
+                        };
+                        return Ok(Bound{ty,kind:Kind::RecursiveKeyOp(Box::new(input),*f,false,false)});
+                    }
+                }
+            }
             if matches!(f,Function::Count|Function::Unique){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
@@ -543,7 +557,12 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let input=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
                 }else{bind(&args[0],types,resolve)?};
-                let domain=list_domain(input.ty).ok_or_else(||error("LIST sort requires sequence input"))?;
+                let domain=if input.ty.is_nested(){
+                    use crate::nested as ns;
+                    let schema=ns::catalog_schema(input.ty).map_err(|_|error("invalid recursive schema"))?;
+                    let child=ns::sequence_child(&schema).ok_or_else(||error("LIST sort requires sequence input"))?;
+                    ns::catalog_type(&ns::NestedType::List(Box::new(child.clone()))).map_err(|_|error("recursive LIST result type"))?
+                }else{list_domain(input.ty).ok_or_else(||error("LIST sort requires sequence input"))?};
                 let option=|i:usize|->Result<Option<String>,DatabaseError>{
                     match args.get(i){
                         None=>Ok(None),
@@ -566,6 +585,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 };
                 let grade=*f==Function::GradeUp;
                 let ty=if grade{LogicalType::BigIntList}else{domain};
+                if input.ty.is_nested(){
+                    return Ok(Bound{ty,kind:Kind::RecursiveKeyOp(Box::new(input),*f,descending,null_first)});
+                }
                 return Ok(Bound{ty,kind:Kind::SequenceOrder(Box::new(input),descending,null_first,grade)});
             }
             if matches!(f,Function::ListValue|Function::ArrayValue){
@@ -2228,6 +2250,34 @@ impl Bound{
                     for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
                 }
                 values.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::RecursiveKeyOp(input,f,descending,null_first)=>{
+                use crate::nested::{self as ns,RecursiveKeyOutput as O};
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let schema=ns::catalog_schema(input.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<i64,Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{out.push(None);continue;};
+                    if let Some(v)=cache.get(&id){out.push(*v);continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    let factor=(usize::BITS-bytes.len().max(1).leading_zeros())as usize;
+                    charge(work,bytes.len(),factor.max(1))?;
+                    let result=ns::recursive_key_op(&schema,bytes,*f,*descending,*null_first).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=match result{
+                        O::Null=>None,
+                        O::Count(count)=>wide::encode_value(LogicalType::UBigInt,Some(wide::Integer::Unsigned(count as u128))).ok_or(QueryError::Overflow)?[0],
+                        O::Grade(b)=>intern_map_result(Some(b),work,dictionary)?,
+                        O::List(b) if self.ty.is_nested()=>intern_map_result(Some(b),work,dictionary)?,
+                        O::List(b)=>{
+                            let child=ns::sequence_child(&schema).ok_or(QueryError::InvalidBindings)?;
+                            let v=ns::NestedType::List(Box::new(child.clone())).decode_value(&b).map_err(|_|QueryError::InvalidBindings)?;
+                            nested_to_coordinates(self.ty,v,dictionary,work)?[0]
+                        }
+                    };
+                    cache.insert(id,v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
             }
             Kind::RecursiveSequence(f,args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
@@ -4593,5 +4643,23 @@ mod recursive_list_sql_tests{
         assert!(types.iter().all(|t|t.is_nested()));
         let ResultSet::Rows{rows,..}=db.execute("SELECT a[2][1],length(b),list_position(b,[2,3]),TRY_CAST(b AS BIGINT[][3]) FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(2),Value::Integer(2),Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_key_sql_tests{
+    use super::*;
+    #[test]
+    fn sort_grade_distinct_and_unique_nested_sql(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        let sql="SELECT list_sort([[3],[1],[2],[1],NULL])[1][1],list_reverse_sort([[3],[1],[2]])[1][1],list_grade_up([[3],[1],[2],[1],NULL]),list_unique([[3],[1],[2],[1],NULL]),length(list_distinct([[3],[1],[2],[1],NULL])) FROM t";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(3),Value::BigIntList(vec![Some(2),Some(4),Some(3),Some(1),Some(5)].into()),Value::Unsigned(3),Value::Integer(3)]]);
+        db.execute("CREATE TABLE out AS SELECT list_sort([row(id),row(id),NULL]) AS r FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT r[1][1],list_unique(r),list_sort(r,'ASC','NULLS FIRST')[1] FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Unsigned(1),Value::Null]]);
     }
 }

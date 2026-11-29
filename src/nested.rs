@@ -1138,3 +1138,119 @@ mod recursive_list_tests{
         assert_eq!(recursive_sequence(F::StrictConcat,vec![NestedValue::Null,v]),Ok(NestedValue::Null));
     }
 }
+
+
+/// Validate the whole recursive sequence while retaining borrowed canonical
+/// element spans. Only one decoded child is live during validation.
+fn recursive_cells<'a>(schema:&NestedType,bytes:&'a[u8])->Result<Option<Vec<&'a[u8]>>,NestedError>{
+    schema.validate()?;
+    let child=sequence_child(schema).ok_or(NestedError::TypeMismatch)?;
+    let mut r=Reader::new(bytes)?;
+    match r.byte()?{
+        2=>{r.finish()?;return Ok(None);}
+        1=>{},
+        _=>return Err(NestedError::InvalidEncoding),
+    }
+    let mut nodes=1usize;
+    let mut cells=Vec::new();
+    while r.peek()?!=0{
+        if cells.len()>=MAX_ELEMENTS{return Err(NestedError::Limit);}
+        let start=r.at;
+        // The existing decoder checks bounds, canonical scalar encodings,
+        // nested map constraints, UTF-8 and the cumulative node limit.
+        child.read_value(&mut r,&mut nodes)?;
+        cells.push(&bytes[start..r.at]);
+    }
+    r.byte()?;r.finish()?;
+    if let NestedType::Array(_,n)=schema{
+        if cells.len()!=*n as usize{return Err(NestedError::DimensionMismatch);}
+    }
+    Ok(Some(cells))
+}
+fn recursive_gather<'a>(cells:impl IntoIterator<Item=&'a[u8]>)->Result<Vec<u8>,NestedError>{
+    let mut out=vec![1];
+    for cell in cells{append(&mut out,cell)?;}
+    byte(&mut out,0)?;
+    Ok(out)
+}
+pub(crate) enum RecursiveKeyOutput{
+    Null, Count(usize), Grade(Vec<u8>), List(Vec<u8>),
+}
+/// Operations on canonical element spans. Top-level NULL ordering is
+/// independent of direction; nested NULL fields keep the native order.
+/// DISTINCT returns canonical ascending order (DuckDB leaves it unspecified).
+pub(crate) fn recursive_key_op(schema:&NestedType,bytes:&[u8],f:crate::list::Function,descending:bool,null_first:bool)->Result<RecursiveKeyOutput,NestedError>{
+    use crate::list::Function as F;
+    use std::cmp::Ordering;
+    let Some(cells)=recursive_cells(schema,bytes)? else{return Ok(RecursiveKeyOutput::Null);};
+    let nonnull=|cell:&[u8]|cell.first()==Some(&1);
+    Ok(match f{
+        F::Unique|F::Distinct=>{
+            let keys=cells.iter().filter(|cell|nonnull(cell)).copied().collect::<BTreeSet<_>>();
+            if f==F::Unique{RecursiveKeyOutput::Count(keys.len())}
+            else{RecursiveKeyOutput::List(recursive_gather(keys.into_iter())?)}
+        }
+        F::Sort|F::ReverseSort|F::GradeUp=>{
+            let mut order=(0..cells.len()).collect::<Vec<_>>();
+            order.sort_unstable_by(|&a,&b|{
+                let x=cells[a];let y=cells[b];
+                let cmp=match(x[0]==2,y[0]==2){
+                    (true,true)=>Ordering::Equal,
+                    (true,false)=>if null_first{Ordering::Less}else{Ordering::Greater},
+                    (false,true)=>if null_first{Ordering::Greater}else{Ordering::Less},
+                    (false,false)=>if descending{y.cmp(x)}else{x.cmp(y)},
+                };
+                cmp.then_with(||a.cmp(&b))
+            });
+            if f==F::GradeUp{
+                RecursiveKeyOutput::Grade(crate::list::encode(&order.into_iter().map(|i|Some(i as i64+1)).collect::<Vec<_>>()))
+            }else{
+                RecursiveKeyOutput::List(recursive_gather(order.into_iter().map(|i|cells[i]))?)
+            }
+        }
+        _=>return Err(NestedError::TypeMismatch),
+    })
+}
+#[cfg(test)]
+mod recursive_key_tests{
+    use super::*;
+    use crate::list::Function as F;
+    use NestedValue as V;
+    #[test]
+    fn canonical_nested_sort_grade_distinct_and_validation(){
+        let child=NestedType::Tuple(vec![NestedType::Scalar(LogicalType::BigInt),NestedType::Scalar(LogicalType::Varchar)]);
+        let schema=NestedType::List(Box::new(child));
+        let a=V::Struct(vec![V::Integer(-1),V::Text("a\0".into())]);
+        let b=V::Struct(vec![V::Integer(3),V::Null]);
+        let c=V::Struct(vec![V::Integer(3),V::Text("b".into())]);
+        let values=V::Sequence(vec![b.clone(),V::Null,a.clone(),b.clone(),c.clone()]);
+        let bytes=schema.encode_value(&values).unwrap();
+        let run=|f,d,n|recursive_key_op(&schema,&bytes,f,d,n).unwrap();
+        let RecursiveKeyOutput::List(sorted)=run(F::Sort,false,false)else{panic!("list")};
+        assert_eq!(schema.decode_value(&sorted),Ok(V::Sequence(vec![a.clone(),c.clone(),b.clone(),b.clone(),V::Null])));
+        let RecursiveKeyOutput::List(sorted)=run(F::ReverseSort,true,true)else{panic!("list")};
+        assert_eq!(schema.decode_value(&sorted),Ok(V::Sequence(vec![V::Null,b.clone(),b.clone(),c.clone(),a.clone()])));
+        let RecursiveKeyOutput::Grade(grade)=run(F::GradeUp,false,false)else{panic!("grade")};
+        assert_eq!(crate::list::decode(&grade),Some(vec![Some(3),Some(5),Some(1),Some(4),Some(2)]));
+        let RecursiveKeyOutput::List(distinct)=run(F::Distinct,false,false)else{panic!("list")};
+        assert_eq!(schema.decode_value(&distinct),Ok(V::Sequence(vec![a,c,b])));
+        assert!(matches!(run(F::Unique,false,false),RecursiveKeyOutput::Count(3)));
+        for i in 0..bytes.len(){assert!(recursive_key_op(&schema,&bytes[..i],F::Unique,false,false).is_err());}
+        let mut malformed=bytes;malformed.push(0);
+        assert!(recursive_key_op(&schema,&malformed,F::Sort,false,false).is_err());
+    }
+    #[test]
+    fn nested_list_prefix_order_and_array_dimension(){
+        let child=NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)));
+        let schema=NestedType::Array(Box::new(child.clone()),4);
+        let empty=V::Sequence(vec![]);
+        let a=V::Sequence(vec![V::Integer(1)]);
+        let b=V::Sequence(vec![V::Integer(1),V::Integer(-1)]);
+        let bytes=schema.encode_value(&V::Sequence(vec![b.clone(),a.clone(),empty.clone(),V::Null])).unwrap();
+        let RecursiveKeyOutput::List(sorted)=recursive_key_op(&schema,&bytes,F::Sort,false,false).unwrap()else{panic!("list")};
+        assert_eq!(NestedType::List(Box::new(child)).decode_value(&sorted),Ok(V::Sequence(vec![empty,a,b,V::Null])));
+        let invalid=NestedType::Array(Box::new(NestedType::Scalar(LogicalType::BigInt)),2);
+        assert!(recursive_key_op(&invalid,&[1,0],F::Unique,false,false).is_err());
+        assert!(matches!(recursive_key_op(&schema,&[2],F::Distinct,false,false),Ok(RecursiveKeyOutput::Null)));
+    }
+}
