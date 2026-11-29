@@ -345,36 +345,23 @@ impl NestedType{
     /// A NULL map or lookup key also yields None. Validate the entire
     /// value, including any entries following a successful lookup.
     pub fn map_lookup(&self,bytes:&[u8],needle:&NestedValue)->Result<Option<NestedValue>,NestedError>{
-        let Self::Map(key,_)=self else{return Err(NestedError::TypeMismatch);};
-        let map=self.decode_value(bytes)?;
+        let Self::Map(key,value)=self else{return Err(NestedError::TypeMismatch);};
+        let cells=map_cells(self,bytes)?;
         if *needle==NestedValue::Null{return Ok(None);}
         let target=key.encode_value(needle)?;
-        match map{
-            NestedValue::Null=>Ok(None),
-            NestedValue::Map(entries)=>{
-                for (k,v) in entries{
-                    if key.encode_value(&k)?==target{return Ok(Some(v));}
-                }
-                Ok(None)
-            }
-            _=>Err(NestedError::TypeMismatch),
-        }
+        let Some(cells)=cells else{return Ok(None);};
+        cells.into_iter().find(|(k,_)|*k==target.as_slice())
+            .map(|(_,v)|value.decode_value(v)).transpose()
     }
     pub fn map_keys(&self,bytes:&[u8])->Result<NestedValue,NestedError>{
-        if !matches!(self,Self::Map(..)){return Err(NestedError::TypeMismatch);}
-        match self.decode_value(bytes)?{
-            NestedValue::Null=>Ok(NestedValue::Null),
-            NestedValue::Map(entries)=>Ok(NestedValue::Sequence(entries.into_iter().map(|(k,_)|k).collect())),
-            _=>Err(NestedError::TypeMismatch),
-        }
+        let Self::Map(key,_)=self else{return Err(NestedError::TypeMismatch);};
+        let Some(cells)=map_cells(self,bytes)? else{return Ok(NestedValue::Null);};
+        cells.into_iter().map(|(k,_)|key.decode_value(k)).collect::<Result<Vec<_>,_>>().map(NestedValue::Sequence)
     }
     pub fn map_values(&self,bytes:&[u8])->Result<NestedValue,NestedError>{
-        if !matches!(self,Self::Map(..)){return Err(NestedError::TypeMismatch);}
-        match self.decode_value(bytes)?{
-            NestedValue::Null=>Ok(NestedValue::Null),
-            NestedValue::Map(entries)=>Ok(NestedValue::Sequence(entries.into_iter().map(|(_,v)|v).collect())),
-            _=>Err(NestedError::TypeMismatch),
-        }
+        let Self::Map(_,value)=self else{return Err(NestedError::TypeMismatch);};
+        let Some(cells)=map_cells(self,bytes)? else{return Ok(NestedValue::Null);};
+        cells.into_iter().map(|(_,v)|value.decode_value(v)).collect::<Result<Vec<_>,_>>().map(NestedValue::Sequence)
     }
     /// Typed field extraction. A NULL struct produces a NULL field.
     /// Full validation is intentional; a later SQL integration can add
@@ -661,31 +648,20 @@ impl NestedType{
     /// matching equality of STRUCT values. An absent key is never a match.
     pub fn map_contains_entry(&self,bytes:&[u8],needle_key:&NestedValue,needle_value:&NestedValue)->Result<Option<bool>,NestedError>{
         let Self::Map(k,v)=self else{return Err(NestedError::TypeMismatch);};
-        // Check the typed search operands even if the map is empty.
-        k.encode_value(needle_key)?;
-        v.encode_value(needle_value)?;
-        match self.decode_value(bytes)?{
-            NestedValue::Null=>Ok(None),
-            NestedValue::Map(entries)=>Ok(Some(entries.iter().any(|(key,value)|key==needle_key&&value==needle_value))),
-            _=>Err(NestedError::TypeMismatch),
-        }
+        let key=k.encode_value(needle_key)?;
+        let value=v.encode_value(needle_value)?;
+        Ok(map_cells(self,bytes)?.map(|cells|cells.into_iter().any(|(k,v)|k==key.as_slice()&&v==value.as_slice())))
     }
-    /// Scalar membership follows DuckDB's list_contains semantics:
-    /// an empty collection never contains anything; a NULL needle on a
-    /// nonempty collection yields NULL; stored NULL values do not match.
+    /// Empty collections return false. A NULL needle on a nonempty
+    /// collection returns NULL; stored NULL values do not match.
     pub fn map_contains_child(&self,bytes:&[u8],needle:&NestedValue,values:bool)->Result<Option<bool>,NestedError>{
         let Self::Map(k,v)=self else{return Err(NestedError::TypeMismatch);};
         let child=if values{v}else{k};
-        child.encode_value(needle)?;
-        match self.decode_value(bytes)?{
-            NestedValue::Null=>Ok(None),
-            NestedValue::Map(entries)=>{
-                if entries.is_empty(){return Ok(Some(false));}
-                if *needle==NestedValue::Null{return Ok(None);}
-                Ok(Some(entries.iter().any(|(k,v)|if values{v==needle}else{k==needle})))
-            }
-            _=>Err(NestedError::TypeMismatch),
-        }
+        let target=child.encode_value(needle)?;
+        let Some(cells)=map_cells(self,bytes)? else{return Ok(None);};
+        if cells.is_empty(){return Ok(Some(false));}
+        if *needle==NestedValue::Null{return Ok(None);}
+        Ok(Some(cells.into_iter().any(|(k,v)|if values{v==target.as_slice()}else{k==target.as_slice()})))
     }
     /// MAP_ENTRIES has the logical result LIST<STRUCT<key: K,value: V>>.
     pub fn map_entries_type(&self)->Result<NestedType,NestedError>{
@@ -1655,5 +1631,30 @@ mod recursive_map_execution_tests{
         assert_eq!(catalog_map_concat(ty,&[None,None]),Ok(None));
         for i in 0..x.len(){assert!(catalog_map_concat(ty,&[Some(&x[..i]),Some(&y)]).is_err());}
         assert!(catalog_map_cardinality(ty,&[2]).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_map_span_tests{
+    use super::*;
+    use NestedValue as V;
+    #[test]
+    fn exact_lookup_distinguishes_null_value_and_missing_key(){
+        let child=NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)));
+        let schema=NestedType::Map(Box::new(child.clone()),Box::new(child));
+        let a=V::Sequence(vec![V::Integer(1)]);
+        let b=V::Sequence(vec![V::Integer(1),V::Null]);
+        let c=V::Sequence(vec![]);
+        let bytes=schema.encode_value(&V::Map(vec![(a.clone(),V::Null),(b.clone(),c.clone())])).unwrap();
+        assert_eq!(schema.map_lookup(&bytes,&a),Ok(Some(V::Null)));
+        assert_eq!(schema.map_lookup(&bytes,&b),Ok(Some(c.clone())));
+        assert_eq!(schema.map_lookup(&bytes,&c),Ok(None));
+        assert_eq!(schema.map_contains_entry(&bytes,&a,&V::Null),Ok(Some(true)));
+        assert_eq!(schema.map_contains_child(&bytes,&V::Null,true),Ok(None));
+        assert_eq!(schema.map_keys(&bytes),Ok(V::Sequence(vec![a.clone(),b])));
+        assert_eq!(schema.map_values(&bytes),Ok(V::Sequence(vec![V::Null,c])));
+        let mut malformed=bytes;malformed.push(0);
+        assert!(schema.map_lookup(&malformed,&a).is_err());
     }
 }

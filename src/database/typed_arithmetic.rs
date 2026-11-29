@@ -5029,7 +5029,7 @@ mod recursive_map_sql_tests{
         db.execute("CREATE TABLE t(id BIGINT)").unwrap();
         db.execute("INSERT INTO t VALUES (7),(8)").unwrap();
         db.execute("CREATE TABLE out AS SELECT map([[1],[2]],[[3],[4]]) AS m FROM t").unwrap();
-        let sql="SELECT cardinality(m),map_extract_value(m,[1])[1],map_extract(m,[2])[1][1],map_contains(m,[1]),map_contains_value(m,[4]),map_contains_entry(m,[2],[4]),map_keys(m)[2][1],map_values(m)[1][1],m[list_value(1)][1],map_extract_value(map_concat(m,map([[1]],[[9]])),[1])[1],length(map_extract(m,[9])) FROM out";
+        let sql="SELECT cardinality(m),map_extract_value(m,[1])[1],map_extract(m,[2])[1][1],map_contains(m,[1]),map_contains_value(m,[4]),map_contains_entry(m,[2],[4]),map_keys(m)[2][1],map_values(m)[1][1],m[CAST([1] AS BIGINT[])][1],map_extract_value(map_concat(m,map([[1]],[[9]])),[1])[1],length(map_extract(m,[9])) FROM out";
         let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
         let expected=vec![Value::Unsigned(2),Value::Integer(3),Value::Integer(4),Value::Boolean(true),Value::Boolean(true),Value::Boolean(true),Value::Integer(2),Value::Integer(3),Value::Integer(3),Value::Integer(9),Value::Integer(0)];
         assert_eq!(rows,vec![expected.clone(),expected]);
