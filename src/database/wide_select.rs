@@ -50,6 +50,7 @@ fn accumulate(dst:&mut Value,op:Operation,block:&PredicateBlock,types:&[LogicalT
     accumulate_value(dst,op.kind,value)
 }
 pub(super) fn accumulate_value(dst:&mut Value,kind:Agg,value:Value)->Result<(),QueryError>{
+    if kind==Agg::Avg{return Err(QueryError::InvalidBindings);}
     if value==Value::Null{return Ok(());}
     if kind==Agg::Count{
         let Value::Count(n)=dst else{return Err(QueryError::InvalidBindings);};
@@ -135,7 +136,7 @@ impl Database{
                     let c=n.as_ref().map(|n|bind(n).map(|r|r.column)).transpose()?;
                     if c.is_none()&&*a!=Agg::Count{return Err(error("missing aggregate column"));}
                     if *a==Agg::Sum && c.is_some_and(|c|matches!(types[c],LogicalType::UHugeInt|LogicalType::Varchar)){return Err(error("SUM not supported for this type"));}
-                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
                     output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c});
                 }
