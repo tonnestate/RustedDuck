@@ -711,12 +711,20 @@ type SupportIndex<'a>=BTreeMap<Vec<Key>,Vec<(&'a Vec<Key>,&'a Vec<ChannelValue>)
 // Exact observational quotient of the eliminated interface.
 // A right fiber is the complete residual support AND every weight
 // vector, not a histogram, rank estimate or unverified fingerprint.
-// Only the coordinate being eliminated may be removed from its key.
+// Only coordinates in the eliminated interface may be removed.
 fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
-    projection:&[(bool,usize)],omit:Var,index:&SupportIndex<'_>,work:&mut usize)
+    projection:&[(bool,usize)],omit:&[Var],index:&SupportIndex<'_>,work:&mut usize)
     ->Result<Option<BTreeMap<Vec<Key>,Vec<ChannelValue>>>,QueryError>{
-    let (Ok(ai),Ok(bi))=(a.scope.binary_search(&omit),b.scope.binary_search(&omit))else{return Ok(None);};
-    if index.len()<2||!shared.contains(&(ai,bi)){return Ok(None);}
+    if omit.is_empty()||index.len()<2{return Ok(None);}
+    if omit.iter().any(|v|match (a.scope.binary_search(v),b.scope.binary_search(v)){
+        (Ok(i),Ok(j))=>!shared.contains(&(i,j)),_=>true
+    }){return Ok(None);}
+    let keep_a=a.scope.iter().enumerate().filter_map(|(i,v)|omit.binary_search(v).is_err().then_some(i)).collect::<Vec<_>>();
+    let keep_b=b.scope.iter().enumerate().filter_map(|(i,v)|omit.binary_search(v).is_err().then_some(i)).collect::<Vec<_>>();
+    let residual_projection=projection.iter().map(|&(left,i)|{
+        let keep=if left{&keep_a}else{&keep_b};
+        keep.binary_search(&i).map(|p|(left,p)).map_err(|_|QueryError::InvalidBindings)
+    }).collect::<Result<Vec<_>,_>>()?;
     let before=*work;
     let width=a.rows.values().next().map_or(0,Vec::len);
     // Exact ordered signatures: residual keys and borrowed weight
@@ -727,7 +735,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
     for (key,fiber) in index{
         graph_charge(work,fiber.len().saturating_mul(b.scope.len().saturating_add(width).saturating_add(1)))?;
         let signature=fiber.iter().map(|(row,value)|{
-            let mut residual=(**row).clone();residual.remove(bi);
+            let residual=keep_b.iter().map(|&i|row[i]).collect();
             (residual,value.as_slice())
         }).collect::<Vec<_>>();
         let next=classes.len();
@@ -748,7 +756,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
         let fiber=fibers[class].ok_or(QueryError::InvalidBindings)?;
         original_pairs=original_pairs.saturating_add(fiber.len());
         graph_charge(work,a.scope.len().saturating_add(width).saturating_add(1))?;
-        let mut residual=row.clone();residual.remove(ai);
+        let residual=keep_a.iter().map(|&i|row[i]).collect();
         use std::collections::btree_map::Entry;
         match left.entry((class,residual)){
             Entry::Vacant(e)=>{e.insert(value.clone());}
@@ -774,30 +782,40 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
         for (r,rv) in fiber{
             if lv.len()!=rv.len(){return Err(QueryError::InvalidBindings);}
             let values=lv.iter().zip(*rv).map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?;
-            let key=projection.iter().map(|&(is_left,i)|{
-                if is_left{l[i-if i>ai{1}else{0}]}else{r[i-if i>bi{1}else{0}]}
-            }).collect();
+            let key=residual_projection.iter().map(|&(is_left,i)|if is_left{l[i]}else{r[i]}).collect();
             accumulate_channels(&mut rows,key,values)?;
         }
     }
     Ok(Some(rows))
 }
 impl Support{
-    fn project(self,var:Var,work:&mut usize)->Result<Self,QueryError>{
-        let pos=self.scope.binary_search(&var).map_err(|_|QueryError::InvalidBindings)?;
+    // The omitted coordinates are a sorted, unique subset of scope.
+    // Eliminate them in a single pass rather than allocating a factor
+    // for every prefix of the projected interface.
+    fn project(self,omit:&[Var],work:&mut usize)->Result<Self,QueryError>{
+        if omit.windows(2).any(|p|p[0]>=p[1])||omit.iter().any(|v|self.scope.binary_search(v).is_err()){
+            return Err(QueryError::InvalidBindings);
+        }
+        if omit.is_empty(){return Ok(self);}
         graph_charge(work,self.rows.len().saturating_mul(self.scope.len().saturating_add(1)))?;
-        let mut scope=self.scope;scope.remove(pos);
+        let keep=self.scope.iter().enumerate().filter_map(|(i,v)|omit.binary_search(v).is_err().then_some(i)).collect::<Vec<_>>();
+        let scope=keep.iter().map(|&i|self.scope[i]).collect();
         let mut rows=BTreeMap::new();
-        for (mut key,values) in self.rows{
+        for (key,values) in self.rows{
             graph_charge(work,values.len())?;
-            key.remove(pos);accumulate_channels(&mut rows,key,values)?;
+            let residual=keep.iter().map(|&i|key[i]).collect();
+            accumulate_channels(&mut rows,residual,values)?;
         }
         Ok(Self{scope,rows})
     }
-    fn join(self,rhs:Self,omit:Option<Var>,work:&mut usize)->Result<Self,QueryError>{
+    fn join(self,rhs:Self,omit:&[Var],work:&mut usize)->Result<Self,QueryError>{
+        if omit.windows(2).any(|p|p[0]>=p[1])||omit.iter().any(|v|
+            self.scope.binary_search(v).is_err()||rhs.scope.binary_search(v).is_err()){
+            return Err(QueryError::InvalidBindings);
+        }
         let (a,b)=if self.rows.len()>=rhs.rows.len(){(self,rhs)}else{(rhs,self)};
         let shared=a.scope.iter().enumerate().filter_map(|(i,v)|b.scope.binary_search(v).ok().map(|j|(i,j))).collect::<Vec<_>>();
-        let scope=a.scope.iter().chain(&b.scope).copied().filter(|v|Some(*v)!=omit)
+        let scope=a.scope.iter().chain(&b.scope).copied().filter(|v|omit.binary_search(v).is_err())
             .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
         let projection=scope.iter().map(|v|match a.scope.binary_search(v){
             Ok(i)=>(true,i),Err(_)=>(false,b.scope.binary_search(v).expect("union scope"))
@@ -809,9 +827,9 @@ impl Support{
         }
         // Only a fused elimination can identify different shared
         // keys. The ordinary sparse join remains the exact fallback.
-        if let Some(var)=omit{
+        if !omit.is_empty(){
             let mut trial=*work/2;let before=trial;
-            let attempt=fiber_quotient(&a,&b,&shared,&scope,&projection,var,&index,&mut trial);
+            let attempt=fiber_quotient(&a,&b,&shared,&scope,&projection,omit,&index,&mut trial);
             *work-=before-trial;
             match attempt{
                 Ok(Some(rows))=>return Ok(Self{scope,rows}),
@@ -835,7 +853,7 @@ impl Support{
         Ok(Self{scope,rows})
     }
 }
-fn support_join_order(bucket:&mut Vec<Support>,omit:Option<Var>,work:&mut usize)->Result<Support,QueryError>{
+fn support_join_order(bucket:&mut Vec<Support>,omit:&[Var],work:&mut usize)->Result<Support,QueryError>{
     // Prefer a small connected pair. Scope-only planning is bounded
     // because the number of input factors never exceeds MAX_AXES.
     while bucket.len()>1{
@@ -848,10 +866,25 @@ fn support_join_order(bucket:&mut Vec<Support>,omit:Option<Var>,work:&mut usize)
         }}
         let (_,_,i,j)=best.ok_or(QueryError::InvalidBindings)?;
         let b=bucket.remove(j);let a=bucket.remove(i);
-        let drop=if bucket.is_empty(){omit}else{None};
+        let drop=if bucket.is_empty(){omit}else{&[]};
         bucket.push(a.join(b,drop,work)?);
     }
     bucket.pop().ok_or(QueryError::InvalidBindings)
+}
+// Group variables by their exact incidence in the current factor
+// hypergraph. Classes are recomputed after each elimination; this
+// allows newly identical interfaces to coalesce without a guess.
+fn hidden_interfaces(factors:&[Support],first:Var,work:&mut usize)
+    ->Result<BTreeMap<Vec<usize>,Vec<Var>>,QueryError>{
+    let hidden=factors.iter().flat_map(|f|f.scope.iter().copied()).filter(|v|*v<first)
+        .collect::<BTreeSet<_>>();
+    graph_charge(work,hidden.len().saturating_mul(factors.len().saturating_add(1)))?;
+    let mut classes=BTreeMap::<Vec<usize>,Vec<Var>>::new();
+    for var in hidden{
+        let ids=factors.iter().enumerate().filter_map(|(i,f)|f.scope.binary_search(&var).is_ok().then_some(i)).collect();
+        classes.entry(ids).or_default().push(var);
+    }
+    Ok(classes)
 }
 fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize,
     channel_width:usize,mut observe:impl FnMut(usize,&Profile)->Result<Vec<ChannelValue>,QueryError>)
@@ -878,27 +911,29 @@ fn projected_groups(axes:&[Vec<GraphInput<'_>>],max_groups:usize,work:&mut usize
         }
         factors.push(Support{scope,rows});
     }
-    // Eliminate every hidden equality variable. Score candidates by a
-    // conservative bucket cardinality product and scope width.
+    // Eliminate hidden variables with identical current factor
+    // incidence together. No other factor can observe any coordinate
+    // in the class, so their joint sum/projection is distributive.
+    // Retained group coordinates are never candidates.
     loop{
-        let hidden=factors.iter().flat_map(|f|f.scope.iter().copied()).filter(|v|*v<first)
-            .collect::<BTreeSet<_>>();
-        if hidden.is_empty(){break;}
-        graph_charge(work,hidden.len().saturating_mul(factors.len()))?;
-        let var=hidden.into_iter().min_by_key(|v|{
-            let bucket=factors.iter().filter(|f|f.scope.binary_search(v).is_ok());
-            let (size,width)=bucket.fold((1usize,0usize),|(n,w),f|
-                (n.saturating_mul(f.rows.len()),w.saturating_add(f.scope.len())));
-            (size,width,*v)
+        let classes=hidden_interfaces(&factors,first,work)?;
+        if classes.is_empty(){break;}
+        let (incidence,omit)=classes.into_iter().min_by_key(|(ids,vars)|{
+            let (size,width)=ids.iter().fold((1usize,0usize),|(n,w),&i|
+                (n.saturating_mul(factors[i].rows.len()),w.saturating_add(factors[i].scope.len())));
+            (size,width,std::cmp::Reverse(vars.len()),vars[0])
         }).ok_or(QueryError::InvalidBindings)?;
-        let (mut bucket,rest):(Vec<_>,Vec<_>)=factors.into_iter().partition(|f|f.scope.binary_search(&var).is_ok());
+        let mut bucket=Vec::new();let mut rest=Vec::new();
+        for (i,f) in factors.into_iter().enumerate(){
+            if incidence.binary_search(&i).is_ok(){bucket.push(f);}else{rest.push(f);}
+        }
         factors=rest;
-        let reduced=if bucket.len()==1{bucket.pop().expect("nonempty bucket").project(var,work)?}
-            else{support_join_order(&mut bucket,Some(var),work)?};
+        let reduced=if bucket.len()==1{bucket.pop().expect("nonempty bucket").project(&omit,work)?}
+            else{support_join_order(&mut bucket,&omit,work)?};
         if reduced.rows.is_empty(){return Ok(Vec::new());}
         factors.push(reduced);
     }
-    let final_support=support_join_order(&mut factors,None,work)?;
+    let final_support=support_join_order(&mut factors,&[],work)?;
     if final_support.scope!=group_vars{return Err(QueryError::InvalidBindings);}
     if final_support.rows.len()>max_groups{return Err(QueryError::GroupLimit);}
     graph_charge(work,final_support.rows.len().saturating_mul(axes.len().saturating_add(1).saturating_add(channel_width)))?;
@@ -2160,7 +2195,7 @@ mod observational_fiber_compression_tests{
         let mut index=SupportIndex::new();
         for (row,v) in &b.rows{index.entry(vec![row[0]]).or_default().push((row,v));}
         let mut work=MAX_GRAPH_WORK;
-        let result=fiber_quotient(&a,&b,&[(1,0)],&[0,2],&[(true,0),(false,1)],1,&index,&mut work)
+        let result=fiber_quotient(&a,&b,&[(1,0)],&[0,2],&[(true,0),(false,1)],&[1],&index,&mut work)
             .unwrap().expect("profitable repeated residual quotient");
         assert_eq!(result.len(),256);
         for x in 0..16{for y in 0..16{
@@ -2170,11 +2205,11 @@ mod observational_fiber_compression_tests{
         }}
         let mut ordinary_work=MAX_GRAPH_WORK;
         let (c,d)=repeated();
-        let ordinary=c.join(d,None,&mut ordinary_work).unwrap().project(1,&mut ordinary_work).unwrap();
+        let ordinary=c.join(d,&[],&mut ordinary_work).unwrap().project(&[1],&mut ordinary_work).unwrap();
         assert_eq!(ordinary.scope,vec![0,2]);assert_eq!(ordinary.rows,result);
         drop(index);
         let mut actual_work=MAX_GRAPH_WORK;
-        let actual=a.join(b,Some(1),&mut actual_work).unwrap();
+        let actual=a.join(b,&[1],&mut actual_work).unwrap();
         assert_eq!(actual.rows,result);
         assert!(actual_work>ordinary_work);
     }
@@ -2191,9 +2226,9 @@ mod observational_fiber_compression_tests{
         let mut index=SupportIndex::new();
         for (row,v) in &b.rows{index.entry(row.clone()).or_default().push((row,v));}
         let mut work=MAX_GRAPH_WORK;
-        assert!(matches!(fiber_quotient(&a,&b,&[(0,0)],&[],&[],0,&index,&mut work),Err(QueryError::Overflow)));
+        assert!(matches!(fiber_quotient(&a,&b,&[(0,0)],&[],&[],&[0],&index,&mut work),Err(QueryError::Overflow)));
         drop(index);
-        let result=a.join(b,Some(0),&mut work).unwrap();
+        let result=a.join(b,&[0],&mut work).unwrap();
         assert_eq!(result.rows.len(),1);
         assert_eq!(result.rows[&Vec::new()],vec![Natural(0),Signed(0)]);
     }
@@ -2208,9 +2243,78 @@ mod observational_fiber_compression_tests{
             (vec![1,0],vec![Signed(5)]),(vec![1,1],vec![Signed(5)]),
         ].into_iter().collect()};
         let mut work=MAX_GRAPH_WORK;
-        let result=a.join(b,Some(1),&mut work).unwrap();
+        let result=a.join(b,&[1],&mut work).unwrap();
         assert_eq!(result.scope,vec![0]);
         assert_eq!(result.rows[&vec![0]],vec![Signed(25)]);
         assert_eq!(result.rows[&vec![1]],vec![Signed(90)]);
+    }
+}
+
+
+#[cfg(test)]
+mod joint_interface_compression_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn dense()->(Support,Support){
+        // Two hidden variables, 64 shared coordinate tuples, and 16
+        // retained rows per fiber. Each complete right fiber is equal.
+        let a=Support{scope:vec![0,1,2],rows:(0..16).flat_map(|x|
+            (0..8).flat_map(move |k|(0..8).map(move |j|
+                (vec![x,k,j],vec![Natural(1),Signed(x as i128-8),Signed(0)])))
+        ).collect()};
+        let b=Support{scope:vec![1,2,3],rows:(0..8).flat_map(|k|
+            (0..8).flat_map(move |j|(0..16).map(move |y|
+                (vec![k,j,y],vec![Natural(1),Signed(y as i128-8),Signed(0)])))
+        ).collect()};
+        (a,b)
+    }
+    #[test]
+    fn fused_composite_interface_equals_ordinary_join_and_projection(){
+        let (a,b)=dense();
+        let mut work=MAX_GRAPH_WORK;
+        let mut index=SupportIndex::new();
+        for (k,v) in &b.rows{index.entry(vec![k[0],k[1]]).or_default().push((k,v));}
+        let compressed=fiber_quotient(&a,&b,&[(1,0),(2,1)],&[0,3],&[(true,0),(false,2)],&[1,2],&index,&mut work)
+            .unwrap().expect("profitable composite interface");
+        assert_eq!(compressed.len(),256);
+        for x in 0..16{for y in 0..16{
+            assert_eq!(compressed[&vec![x,y]],vec![Natural(64),Signed(64*(x as i128-8)*(y as i128-8)),Signed(0)]);
+        }}
+        drop(index);
+        let actual=a.join(b,&[1,2],&mut work).unwrap();
+        let (a,b)=dense();
+        let ordinary=a.join(b,&[],&mut work).unwrap().project(&[1,2],&mut work).unwrap();
+        assert_eq!(actual.scope,vec![0,3]);assert_eq!(actual.rows,compressed);
+        assert_eq!(actual.rows,ordinary.rows);
+    }
+    #[test]
+    fn incidence_classes_exclude_retained_and_external_coordinates(){
+        let factors=vec![
+            Support{scope:vec![0,1,2,5],rows:BTreeMap::new()},
+            Support{scope:vec![1,2,3,6],rows:BTreeMap::new()},
+            Support{scope:vec![3,4],rows:BTreeMap::new()},
+        ];
+        let mut work=MAX_GRAPH_WORK;
+        let c=hidden_interfaces(&factors,5,&mut work).unwrap();
+        assert_eq!(c[&vec![0]],vec![0]);assert_eq!(c[&vec![0,1]],vec![1,2]);
+        assert_eq!(c[&vec![1,2]],vec![3]);assert_eq!(c[&vec![2]],vec![4]);
+        assert_eq!(c.len(),4);
+    }
+    #[test]
+    fn composite_projection_retains_shared_boundary_and_zero_support(){
+        let a=Support{scope:vec![0,1,2],rows:[
+            (vec![0,0,0],vec![Signed(3)]),(vec![0,1,1],vec![Signed(-3)]),
+            (vec![1,0,0],vec![Signed(7)]),
+        ].into_iter().collect()};
+        let b=Support{scope:vec![0,1,2],rows:[
+            (vec![0,0,0],vec![Signed(2)]),(vec![0,1,1],vec![Signed(2)]),
+            (vec![1,0,0],vec![Signed(5)]),
+        ].into_iter().collect()};
+        let mut work=MAX_GRAPH_WORK;
+        let result=a.join(b,&[1,2],&mut work).unwrap();
+        assert_eq!(result.scope,vec![0]);assert_eq!(result.rows.len(),2);
+        assert_eq!(result.rows[&vec![0]],vec![Signed(0)]);
+        assert_eq!(result.rows[&vec![1]],vec![Signed(35)]);
     }
 }
