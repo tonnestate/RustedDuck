@@ -94,10 +94,10 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
             let mut l=bind(a,types,resolve)?;let mut r=bind(b,types,resolve)?;
             // Literal adoption is performed in the floating operand's
             // precision, not by operating on a bit key or decimal coefficient.
-            if l.ty.is_float(){
+            if l.ty.is_float()&&!r.ty.is_float(){
                 if let Some(text)=literal_text(b){r=constant(l.ty,text.as_deref(),false)?;}
             }
-            if r.ty.is_float(){
+            if r.ty.is_float()&&!l.ty.is_float(){
                 if let Some(text)=literal_text(a){l=constant(r.ty,text.as_deref(),false)?;}
             }
             let target=match (l.ty,r.ty){
@@ -232,5 +232,28 @@ impl Database{
         })?;
         if order.is_empty(){return Ok(ResultSet::Rows{columns:headings,rows});}
         finish_rows(rows,headings,&order,s.offset,s.limit,max)
+    }
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn decimal_affine_product_keeps_quadratic_codec(){
+        let t=DecimalType::new(6,2).unwrap();
+        let a=DecimalColumn::from_bound_lanes(t,vec![Column::affine(100,10,128).unwrap()]).unwrap();
+        let b=DecimalColumn::from_bound_lanes(t,vec![Column::affine(200,20,128).unwrap()]).unwrap();
+        let c=a.arithmetic(&b,Arithmetic::Multiply,DecimalType::new(12,4).unwrap()).unwrap();
+        assert_eq!(c.lanes()[0].quadratic_parameters(),Some((20000,4200,400)));
+        assert_eq!(c.get(2).unwrap().coefficient(),28800);
+    }
+    #[test]
+    fn floating_uniform_block_evaluates_to_constant(){
+        let a=float_column(LogicalType::Double,Column::constant(Some(numeric::double_key(1.25)),128));
+        let b=float_column(LogicalType::Double,Column::constant(Some(numeric::double_key(2.0)),128));
+        let c=a.arithmetic(&b,Arithmetic::Multiply).unwrap();
+        assert_eq!(c.get(127),Some(2.5));
+        assert_eq!(c.coordinates().encoding(),crate::predicate::Encoding::Constant);
     }
 }
