@@ -446,7 +446,11 @@ impl Parser {
         let name=self.ident()?;
         if self.take(Token::LB){
             if LogicalType::parse(&name)!=Some(LogicalType::BigInt){return Err("only BIGINT[] LIST is currently supported".into());}
-            self.expect(Token::RB)?;return Ok(LogicalType::BigIntList);
+            if self.take(Token::RB){return Ok(LogicalType::BigIntList);}
+            let n=self.nonnegative()?;
+            if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension must be between 1 and 65536".into());}
+            self.expect(Token::RB)?;
+            return Ok(LogicalType::BigIntArray(n as u32));
         }
         if name=="decimal"||name=="numeric"{
             let t=if self.take(Token::L){

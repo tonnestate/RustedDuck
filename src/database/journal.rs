@@ -122,6 +122,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
             if i!=0{out.write_char(',')?;}
             if let super::LogicalType::Decimal(d)=ty{
                 write!(&mut out,"{name} DECIMAL({},{})",d.width(),d.scale())?;
+            }else if let crate::types::LogicalType::BigIntArray(n)=ty{write!(&mut out,"{name} BIGINT[{n}]")?;
             }else if let Some(spelling)=match ty{crate::types::LogicalType::TimestampS=>Some("TIMESTAMP_S"),crate::types::LogicalType::TimestampMs=>Some("TIMESTAMP_MS"),crate::types::LogicalType::TimestampNs=>Some("TIMESTAMP_NS"),crate::types::LogicalType::TimestampTz=>Some("TIMESTAMPTZ"),crate::types::LogicalType::TimeTz=>Some("TIMETZ"),crate::types::LogicalType::BigIntList=>Some("BIGINT[]"),_=>None}{write!(&mut out,"{name} {spelling}")?;}else{write!(&mut out,"{name} {ty:?}")?;}
         }
         out.write_char(')')
@@ -1994,6 +1995,31 @@ mod list_recovery_tests{
             let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
             let ResultSet::Rows{rows,..}=db.execute("SELECT l FROM out ORDER BY l NULLS LAST").unwrap()else{panic!("rows")};
             assert_eq!(rows,vec![vec![super::super::Value::BigIntList(Vec::<Option<i64>>::new().into())],vec![super::super::Value::BigIntList(vec![Some(1),None].into())],vec![super::super::Value::Null]]);
+        }
+        let _=std::fs::remove_file(&path);
+        for suffix in [".wal",".pages",".pages.alt",".lock"]{let _=std::fs::remove_file(format!("{}{suffix}",path.display()));}
+    }
+}
+
+#[cfg(all(test,unix))]
+mod fixed_array_recovery_tests{
+    use super::*;
+    #[test]
+    fn dimension_persists_through_checkpoint_and_ctas(){
+        let path=std::env::temp_dir().join(format!("rustedduck-array-{}-{}.db",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(a BIGINT[2])").unwrap();
+            db.execute("INSERT INTO t VALUES ([1,NULL]),(NULL)").unwrap();
+            db.checkpoint().unwrap();
+            db.execute("CREATE TABLE out AS SELECT a FROM t").unwrap();
+        }
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntArray(2)][..]));
+            assert!(db.execute("INSERT INTO out VALUES ([1])").is_err());
+            db.compact().unwrap();
         }
         let _=std::fs::remove_file(&path);
         for suffix in [".wal",".pages",".pages.alt",".lock"]{let _=std::fs::remove_file(format!("{}{suffix}",path.display()));}

@@ -752,7 +752,7 @@ impl Database{
         let index=entry.names.iter().position(|c|c==name).ok_or_else(||error("unknown column"))?;
         let source=entry.types[index];
         if source==target{return Ok(ResultSet::Affected(0));}
-        if source==LogicalType::BigIntList||target==LogicalType::BigIntList{return Err(error("ALTER TYPE involving LIST not yet supported"));}
+        if source.is_bigint_sequence()||target.is_bigint_sequence(){return Err(error("ALTER TYPE involving LIST not yet supported"));}
         if source==LogicalType::Blob||target==LogicalType::Blob{return Err(error("ALTER TYPE involving BLOB not yet supported"));}
         if source==LogicalType::Uuid||target==LogicalType::Uuid{return Err(error("ALTER TYPE involving UUID not yet supported"));}
         if source.is_temporal()||target.is_temporal(){return Err(error("ALTER TYPE involving temporal types not yet supported"));}
@@ -968,7 +968,7 @@ impl Database{
         let mut defaults=entry.defaults.clone();
         if let Some(range)=drop_lanes{defaults.drain(range);}
         defaults.extend(add_defaults);
-        if !types.iter().any(|t|matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList)){dictionary=Dictionary::default();}
+        if !types.iter().any(|t|matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_))){dictionary=Dictionary::default();}
         entry.names=names;entry.types=types;entry.table=table;entry.defaults=defaults;entry.dictionary=dictionary;entry.not_null=not_null;entry.keys=keys;
         Ok(ResultSet::Affected(0))
     }
@@ -1179,7 +1179,7 @@ impl Database{
         if intervals&&(distinct.is_some()||!s.groups.is_empty()||s.distinct_args.iter().any(|&v|v)){
             return Err(error("INTERVAL grouping and DISTINCT normalization not yet supported"));
         }
-        let blobs=domains.iter().any(|d|d.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BigIntList)));
+        let blobs=domains.iter().any(|d|d.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_))));
         if blobs&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){return Err(error("BLOB joins and DISTINCT aggregates not yet supported"));}
         let uuid=domains.iter().any(|d|d.contains(&LogicalType::Uuid));
         if uuid&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){return Err(error("UUID joins and DISTINCT aggregates not yet validated"));}
@@ -1209,7 +1209,7 @@ impl Database{
                     let ty=domains[r.relation][r.column];
                     (r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?)}
                 Condition::TextCompare(n,op,value)=>{let r=bind(n)?;
-                    if domains[r.relation][r.column]==LogicalType::BigIntList{let bytes=crate::list::encode(&crate::list::parse(value).map_err(DatabaseError::Sql)?);return Ok((r.relation,dictionaries[r.relation].compare_blob(wide::start(&domains[r.relation],r.column),*op,&bytes)));}
+                    if domains[r.relation][r.column].is_bigint_sequence(){let bytes=crate::list::encode(&crate::list::parse(value).map_err(DatabaseError::Sql)?);return Ok((r.relation,dictionaries[r.relation].compare_blob(wide::start(&domains[r.relation],r.column),*op,&bytes)));}
                     if domains[r.relation][r.column]==LogicalType::Blob{let bytes=crate::blob::parse(value).map_err(DatabaseError::Sql)?;return Ok((r.relation,dictionaries[r.relation].compare_blob(wide::start(&domains[r.relation],r.column),*op,&bytes)));}
                     if domains[r.relation][r.column]==LogicalType::Uuid{return Ok((r.relation,crate::uuid::predicate(&domains[r.relation],r.column,*op,value).map_err(DatabaseError::Sql)?));}
                     if domains[r.relation][r.column]==LogicalType::Interval{return Err(error("INTERVAL comparison normalization not yet supported"));}
@@ -1234,10 +1234,10 @@ impl Database{
                             return Ok((r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,&v.to_string()).map_err(DatabaseError::Sql)?));
                         }
                     }
-                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
+                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,*op,*value))}
                 Condition::Truth(n)=>{let r=bind(n)?;
-                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
+                    if matches!(domains[r.relation][r.column],LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
                     (r.relation,wide::comparison(&domains[r.relation],r.column,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0))))}
                 Condition::IsNull(n)=>{let r=bind(n)?;
                     (r.relation,wide::is_null(&domains[r.relation],r.column))}
@@ -1349,7 +1349,7 @@ impl Database{
         if typed_arithmetic::query_typed(&s,&types){
             return self.select_typed_arithmetic(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
-        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList))||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
+        if types.iter().any(|t|t.is_wide()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BigIntList|LogicalType::BigIntArray(_)))||s.items.iter().any(|i|matches!(i,Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_))){
             return self.select_wide(&s,&schemas[0],&types,&bind,filters[0].as_ref());
         }
         if s.items.iter().any(|i|matches!(i,Item::Expression(_)|Item::AggregateExpression(..))){
@@ -1671,5 +1671,24 @@ mod bigint_list_sql_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntList][..]));
         assert!(db.execute("INSERT INTO t VALUES (6,[9223372036854775808])").is_err());
         assert!(db.execute("SELECT SUM(l) FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod array_sql_tests{
+    use super::*;
+    #[test]
+    fn fixed_dimension_insert_cast_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,a BIGINT[3])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,NULL,3]),(2,NULL)").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (3,[1,2])").is_err());
+        assert!(db.execute("UPDATE t SET a=[1] WHERE id=1").is_err());
+        assert!(db.execute("CREATE TABLE invalid(a BIGINT[0])").is_err());
+        assert!(db.execute("CREATE TABLE invalid(a BIGINT[65537])").is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a[3],list_sum(a),TRY_CAST(a AS BIGINT[2]),CAST(a AS BIGINT[]) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(4),Value::Null,Value::BigIntList(vec![Some(1),None,Some(3)].into())],vec![Value::Null;4]]);
+        db.execute("CREATE TABLE out AS SELECT a,CAST(a AS BIGINT[]) AS l FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntArray(3),LogicalType::BigIntList][..]));
     }
 }

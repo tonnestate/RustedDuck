@@ -36,6 +36,9 @@ pub(crate) fn encode(v:&[Option<i64>])->Vec<u8>{
 pub(crate) fn valid(bytes:&[u8])->bool{
     bytes.len()%9==0&&bytes.len()/9<=MAX_ELEMENTS&&bytes.chunks_exact(9).all(|p|p[0]==0||(p[0]==1&&p[1..].iter().all(|&b|b==0)))
 }
+pub(crate) fn valid_for(ty:crate::types::LogicalType,bytes:&[u8])->bool{
+    valid(bytes)&&ty.array_length().map_or(true,|n|n as usize==bytes.len()/9)
+}
 pub(crate) fn decode(bytes:&[u8])->Option<Vec<Option<i64>>>{
     if !valid(bytes){return None;}
     Some(bytes.chunks_exact(9).map(|p|if p[0]==1{None}else{
@@ -218,5 +221,18 @@ mod aggregate_function_tests{
         let b=encode(&[Some(1),None,Some(2)]);
         assert!(matches!(Function::Avg.apply(&[Some(&b)],&[Some(0)]),Ok(Output::Scalar(Some(v))) if v==crate::numeric::double_key(1.5)));
         assert!(matches!(Function::Sum.apply(&[None],&[None]),Ok(Output::Wide(None))));
+    }
+}
+
+#[cfg(test)]
+mod array_domain_tests{
+    use super::*;
+    #[test]
+    fn exact_dimension_certificate(){
+        let bytes=encode(&[Some(1),None,Some(i64::MIN)]);
+        assert!(valid_for(LogicalType::BigIntArray(3),&bytes));
+        assert!(valid_for(LogicalType::BigIntList,&bytes));
+        assert!(!valid_for(LogicalType::BigIntArray(2),&bytes));
+        assert!(!valid_for(LogicalType::BigIntArray(3),&[1;27]));
     }
 }
