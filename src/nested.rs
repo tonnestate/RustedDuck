@@ -575,11 +575,8 @@ pub(crate) fn valid_catalog_map(t:LogicalType,b:&[u8])->bool{
     catalog_map_schema(t).is_some_and(|s|matches!(s.decode_value(b),Ok(NestedValue::Map(_))))
 }
 pub(crate) fn catalog_map_cardinality(t:LogicalType,b:&[u8])->Result<usize,NestedError>{
-    let schema=catalog_map_schema(t).ok_or(NestedError::InvalidSchema)?;
-    match schema.decode_value(b)?{
-        NestedValue::Map(entries)=>Ok(entries.len()),
-        _=>Err(NestedError::TypeMismatch),
-    }
+    let schema=catalog_schema(t)?;
+    map_cells(&schema,b)?.map(|v|v.len()).ok_or(NestedError::TypeMismatch)
 }
 /// Human-readable flat MAP formatting; not used as the persisted codec.
 pub fn format_catalog_map(key:u16,value:u16,b:&[u8])->Result<String,NestedError>{
@@ -614,26 +611,30 @@ pub fn format_catalog_map(key:u16,value:u16,b:&[u8])->Result<String,NestedError>
 // Merge maps in argument order, preserving the original position of
 // each key. The last occurrence replaces only the associated value.
 pub(crate) fn catalog_map_concat(t:LogicalType,inputs:&[Option<&[u8]>])->Result<Option<Vec<u8>>,NestedError>{
-    let schema=catalog_map_schema(t).ok_or(NestedError::InvalidSchema)?;
-    let NestedType::Map(key,_)=&schema else{return Err(NestedError::InvalidSchema);};
-    let mut positions=std::collections::BTreeMap::<Vec<u8>,usize>::new();
-    let mut entries:Vec<(NestedValue,NestedValue)>=Vec::new();
+    let schema=catalog_schema(t)?;
+    let mut positions=std::collections::BTreeMap::<&[u8],usize>::new();
+    let mut entries:Vec<(&[u8],&[u8])>=Vec::new();
     let mut seen=false;
     for bytes in inputs.iter().flatten(){
-        let NestedValue::Map(map)=schema.decode_value(bytes)? else{return Err(NestedError::TypeMismatch);};
+        let map=map_cells(&schema,bytes)?.ok_or(NestedError::TypeMismatch)?;
         seen=true;
         for (k,v) in map{
-            let encoded=key.encode_value(&k)?;
-            if let Some(&i)=positions.get(&encoded){entries[i].1=v;}
+            if let Some(&i)=positions.get(k){entries[i].1=v;}
             else{
                 if entries.len()>=MAX_ELEMENTS{return Err(NestedError::Limit);}
-                positions.insert(encoded,entries.len());
+                positions.insert(k,entries.len());
                 entries.push((k,v));
             }
         }
     }
     if !seen{return Ok(None);}
-    schema.encode_value(&NestedValue::Map(entries)).map(Some)
+    let mut out=vec![1];
+    for (k,v) in entries{append(&mut out,k)?;append(&mut out,v)?;}
+    byte(&mut out,0)?;
+    // Combining independently valid maps can exceed the cumulative node
+    // budget. Validate the result before exposing it.
+    map_cells(&schema,&out)?.ok_or(NestedError::TypeMismatch)?;
+    Ok(Some(out))
 }
 #[cfg(test)]
 mod catalog_map_concat_tests{
@@ -1602,5 +1603,57 @@ mod recursive_aggregate_tests{
             assert_eq!(recursive_aggregate(&schema,&[2],f),Ok(V::Null));
             assert!(recursive_aggregate(&schema,&[1],f).is_err());
         }
+    }
+}
+
+
+/// Validate a complete MAP while retaining only borrowed key/value spans.
+/// The decoder verifies canonical children and cumulative node limits.
+fn map_cells<'a>(schema:&NestedType,bytes:&'a[u8])->Result<Option<Vec<(&'a[u8],&'a[u8])>>,NestedError>{
+    schema.validate()?;
+    let NestedType::Map(key,value)=schema else{return Err(NestedError::TypeMismatch);};
+    let mut r=Reader::new(bytes)?;
+    match r.byte()?{
+        2=>{r.finish()?;return Ok(None);}
+        1=>{},
+        _=>return Err(NestedError::InvalidEncoding),
+    }
+    let mut nodes=1usize;
+    let mut seen=BTreeSet::<&[u8]>::new();
+    let mut cells=Vec::new();
+    while r.peek()?!=0{
+        if cells.len()>=MAX_ELEMENTS{return Err(NestedError::Limit);}
+        let start=r.at;
+        if key.read_value(&mut r,&mut nodes)?==NestedValue::Null{return Err(NestedError::NullKey);}
+        let k=&bytes[start..r.at];
+        if !seen.insert(k){return Err(NestedError::DuplicateKey);}
+        let start=r.at;
+        value.read_value(&mut r,&mut nodes)?;
+        cells.push((k,&bytes[start..r.at]));
+    }
+    r.byte()?;r.finish()?;
+    Ok(Some(cells))
+}
+
+#[cfg(test)]
+mod recursive_map_execution_tests{
+    use super::*;
+    use NestedValue as V;
+    #[test]
+    fn recursive_concat_overwrites_without_reordering(){
+        let child=NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)));
+        let schema=NestedType::Map(Box::new(child.clone()),Box::new(child));
+        let ty=catalog_type(&schema).unwrap();
+        let a=V::Sequence(vec![V::Integer(1)]);
+        let b=V::Sequence(vec![V::Integer(2)]);
+        let c=V::Sequence(vec![V::Integer(3)]);
+        let x=schema.encode_value(&V::Map(vec![(a.clone(),b.clone()),(b.clone(),V::Null)])).unwrap();
+        let y=schema.encode_value(&V::Map(vec![(a.clone(),V::Null),(c.clone(),a.clone())])).unwrap();
+        let out=catalog_map_concat(ty,&[Some(&x),None,Some(&y)]).unwrap().unwrap();
+        assert_eq!(schema.decode_value(&out),Ok(V::Map(vec![(a.clone(),V::Null),(b,V::Null),(c,a)])));
+        assert_eq!(catalog_map_cardinality(ty,&out),Ok(3));
+        assert_eq!(catalog_map_concat(ty,&[None,None]),Ok(None));
+        for i in 0..x.len(){assert!(catalog_map_concat(ty,&[Some(&x[..i]),Some(&y)]).is_err());}
+        assert!(catalog_map_cardinality(ty,&[2]).is_err());
     }
 }

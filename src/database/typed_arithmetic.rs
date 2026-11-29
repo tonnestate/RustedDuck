@@ -487,7 +487,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             }
             if *f==Function::Subscript{
                 let base=bind(&args[0],types,resolve)?;
-                let operation=if base.ty.is_map(){Function::MapExtractValue}
+                let operation=if base.ty.is_map()||base.ty.is_nested()&&matches!(crate::nested::catalog_schema(base.ty),Ok(crate::nested::NestedType::Map(..))){Function::MapExtractValue}
                     else if base.ty.is_nested()&&matches!(crate::nested::catalog_schema(base.ty),Ok(crate::nested::NestedType::Struct(_)|crate::nested::NestedType::Tuple(_))){Function::StructExtract}
                     else{Function::Extract};
                 return bind(&Scalar::ListCall(operation,args.clone()),types,resolve);
@@ -499,7 +499,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     for e in args{
                         if matches!(e,Scalar::Literal(None)){inputs.push(None);continue;}
                         let b=bind(e,types,resolve)?;
-                        if !b.ty.is_map(){return Err(error("MAP_CONCAT requires MAP inputs"));}
+                        if !matches!(crate::nested::catalog_schema(b.ty),Ok(crate::nested::NestedType::Map(..))){return Err(error("MAP_CONCAT requires MAP inputs"));}
                         if ty.is_some_and(|t|t!=b.ty){return Err(error("MAP_CONCAT requires identical MAP child types"));}
                         ty=Some(b.ty);inputs.push(Some(b));
                     }
@@ -508,7 +508,11 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     return Ok(Bound{ty,kind:Kind::MapAccess(*f,inputs)});
                 }
                 let map=if matches!(&args[0],Scalar::Literal(None)){Bound{ty:default,kind:Kind::Constant(vec![None])}}else{bind(&args[0],types,resolve)?};
-                let (key,value)=map.ty.map_children().ok_or_else(||error("MAP function requires MAP input"))?;
+                use crate::nested as ns;
+                let schema=ns::catalog_schema(map.ty).map_err(|_|error("MAP function requires MAP input"))?;
+                let ns::NestedType::Map(key_schema,value_schema)=schema else{return Err(error("MAP function requires MAP input"));};
+                let key=ns::catalog_type(&key_schema).map_err(|_|error("unsupported MAP key type"))?;
+                let value=ns::catalog_type(&value_schema).map_err(|_|error("unsupported MAP value type"))?;
                 let mut inputs=vec![map];
                 if matches!(f,Function::MapExtract|Function::MapExtractValue|Function::MapContains|Function::MapContainsEntry){
                     inputs.push(bind_map_child(&args[1],key,types,resolve)?);
@@ -521,8 +525,8 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let ty=match f{
                     Function::MapContains|Function::MapContainsEntry|Function::MapContainsValue=>LogicalType::Boolean,
                     Function::MapExtractValue=>value,
-                    Function::MapKeys=>crate::list::sequence_construct_type(key,None).ok_or_else(||error("MAP key LIST domain not implemented"))?,
-                    _=>crate::list::sequence_construct_type(value,None).ok_or_else(||error("MAP value LIST domain not implemented"))?,
+                    Function::MapKeys=>ns::catalog_type(&ns::NestedType::List(key_schema)).map_err(|_|error("MAP key LIST domain not implemented"))?,
+                    _=>ns::catalog_type(&ns::NestedType::List(value_schema)).map_err(|_|error("MAP value LIST domain not implemented"))?,
                 };
                 return Ok(Bound{ty,kind:Kind::MapAccess(*f,inputs)});
             }
@@ -537,8 +541,15 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }
                 let ty=match f{
                     Function::Histogram=>LogicalType::map_type(crate::list::sequence_element(bound[0].ty).ok_or_else(||error("HISTOGRAM requires LIST input"))?,LogicalType::UBigInt).ok_or_else(||error("unsupported histogram type"))?,
-                    Function::MapConstruct=>LogicalType::map_type(crate::list::sequence_element(bound[0].ty).ok_or_else(||error("MAP requires key LIST"))?,crate::list::sequence_element(bound[1].ty).ok_or_else(||error("MAP requires value LIST"))?).ok_or_else(||error("unsupported MAP type"))?,
-                    Function::MapCardinality if bound[0].ty.is_map()=>LogicalType::UBigInt,
+                    Function::MapConstruct=>{
+                        use crate::nested as ns;
+                        let k=ns::catalog_schema(bound[0].ty).map_err(|_|error("MAP requires key LIST"))?;
+                        let v=ns::catalog_schema(bound[1].ty).map_err(|_|error("MAP requires value LIST"))?;
+                        let k=ns::sequence_child(&k).ok_or_else(||error("MAP requires key LIST"))?.clone();
+                        let v=ns::sequence_child(&v).ok_or_else(||error("MAP requires value LIST"))?.clone();
+                        ns::catalog_type(&ns::NestedType::Map(Box::new(k),Box::new(v))).map_err(|_|error("unsupported MAP type"))?
+                    }
+                    Function::MapCardinality if matches!(crate::nested::catalog_schema(bound[0].ty),Ok(crate::nested::NestedType::Map(..)))=>LogicalType::UBigInt,
                     _=>return Err(error("CARDINALITY requires MAP")),
                 };
                 return Ok(Bound{ty,kind:Kind::MapOperation(*f,bound)});
@@ -2605,37 +2616,34 @@ impl Bound{
                             vec![intern_map_result(out,work,dictionary)?]
                         }else if let Some(id)=key[0]{
                             let map_type=args[0].ty;
-                            let (kt,vt)=map_type.map_children().ok_or(QueryError::InvalidBindings)?;
-                            let schema=crate::nested::catalog_map_schema(map_type).ok_or(QueryError::InvalidBindings)?;
+                            use crate::nested as ns;
+                            let schema=ns::catalog_schema(map_type).map_err(|_|QueryError::InvalidBindings)?;
+                            let ns::NestedType::Map(k,v)=&schema else{return Err(QueryError::InvalidBindings);};
+                            let kt=ns::catalog_type(k).map_err(|_|QueryError::InvalidBindings)?;
+                            let vt=ns::catalog_type(v).map_err(|_|QueryError::InvalidBindings)?;
                             let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
                             charge(work,bytes.len(),16)?;
                             match f{
                                 F::MapKeys|F::MapValues=>{
                                     let seq=if *f==F::MapKeys{schema.map_keys(bytes)}else{schema.map_values(bytes)}.map_err(|_|QueryError::InvalidBindings)?;
-                                    let V::Sequence(seq)=seq else{return Err(QueryError::InvalidBindings);};
-                                    let out=crate::list::map_child_list(if *f==F::MapKeys{kt}else{vt},&seq).map_err(|_|QueryError::InvalidBindings)?;
-                                    vec![intern_map_result(Some(out),work,dictionary)?]
+                                    nested_to_coordinates(self.ty,seq,dictionary,work)?
                                 }
                                 F::MapContains|F::MapContainsValue=>{
                                     let values=*f==F::MapContainsValue;
-                                    let needle=map_scalar_from_coordinates(if values{vt}else{kt},&inputs[1],i,dictionary)?;
+                                    let needle=nested_from_coordinates(if values{vt}else{kt},&inputs[1],i,dictionary,work)?;
                                     vec![schema.map_contains_child(bytes,&needle,values).map_err(|_|QueryError::InvalidBindings)?.map(i64::from)]
                                 }
                                 F::MapContainsEntry=>{
-                                    let k=map_scalar_from_coordinates(kt,&inputs[1],i,dictionary)?;
-                                    let v=map_scalar_from_coordinates(vt,&inputs[2],i,dictionary)?;
+                                    let k=nested_from_coordinates(kt,&inputs[1],i,dictionary,work)?;
+                                    let v=nested_from_coordinates(vt,&inputs[2],i,dictionary,work)?;
                                     vec![schema.map_contains_entry(bytes,&k,&v).map_err(|_|QueryError::InvalidBindings)?.map(i64::from)]
                                 }
                                 F::MapExtract|F::MapExtractValue=>{
-                                    let needle=map_scalar_from_coordinates(kt,&inputs[1],i,dictionary)?;
+                                    let needle=nested_from_coordinates(kt,&inputs[1],i,dictionary,work)?;
                                     let found=schema.map_lookup(bytes,&needle).map_err(|_|QueryError::InvalidBindings)?;
                                     match f{
-                                        F::MapExtractValue=>map_scalar_to_coordinates(vt,found.unwrap_or(V::Null),dictionary)?,
-                                        _=>{
-                                            let seq=found.into_iter().collect::<Vec<_>>();
-                                            let out=crate::list::map_child_list(vt,&seq).map_err(|_|QueryError::InvalidBindings)?;
-                                            vec![intern_map_result(Some(out),work,dictionary)?]
-                                        }
+                                        F::MapExtractValue=>nested_to_coordinates(self.ty,found.unwrap_or(V::Null),dictionary,work)?,
+                                        _=>nested_to_coordinates(self.ty,V::Sequence(found.into_iter().collect()),dictionary,work)?
                                     }
                                 }
                                 _=>return Err(QueryError::InvalidBindings),
@@ -2667,7 +2675,13 @@ impl Bound{
                         }else{
                             let other=dictionary.get_blob(key[1]).ok_or(QueryError::InvalidBindings)?;
                             charge(work,other.len(),16)?;
-                            Some(crate::list::map_from_lists(args[0].ty,bytes,args[1].ty,other).map_err(|_|QueryError::InvalidBindings)?)
+                            if args[0].ty.is_nested()||args[1].ty.is_nested()||self.ty.is_nested(){
+                                let schema=crate::nested::catalog_schema(self.ty).map_err(|_|QueryError::InvalidBindings)?;
+                                let keys=nested_from_coordinates(args[0].ty,&inputs[0],i,dictionary,work)?;
+                                let values=nested_from_coordinates(args[1].ty,&inputs[1],i,dictionary,work)?;
+                                let map=schema.map_from_sequences(&keys,&values).map_err(|_|QueryError::InvalidBindings)?;
+                                Some(schema.encode_value(&map).map_err(|_|QueryError::InvalidBindings)?)
+                            }else{Some(crate::list::map_from_lists(args[0].ty,bytes,args[1].ty,other).map_err(|_|QueryError::InvalidBindings)?)}
                         };
                         if let Some(result)=result{
                             charge(work,result.len(),1)?;
@@ -5002,5 +5016,25 @@ mod recursive_aggregate_sql_tests{
         db.execute("CREATE TABLE out AS SELECT list_histogram([row(id),row(id)]) AS h FROM t").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(map_entries(h)[1],'value') FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Unsigned(2)],vec![Value::Unsigned(2)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_map_sql_tests{
+    use super::*;
+    #[test]
+    fn nested_map_construction_projection_and_merge(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7),(8)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT map([[1],[2]],[[3],[4]]) AS m FROM t").unwrap();
+        let sql="SELECT cardinality(m),map_extract_value(m,[1])[1],map_extract(m,[2])[1][1],map_contains(m,[1]),map_contains_value(m,[4]),map_contains_entry(m,[2],[4]),map_keys(m)[2][1],map_values(m)[1][1],m[list_value(1)][1],map_extract_value(map_concat(m,map([[1]],[[9]])),[1])[1],length(map_extract(m,[9])) FROM out";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        let expected=vec![Value::Unsigned(2),Value::Integer(3),Value::Integer(4),Value::Boolean(true),Value::Boolean(true),Value::Boolean(true),Value::Integer(2),Value::Integer(3),Value::Integer(3),Value::Integer(9),Value::Integer(0)];
+        assert_eq!(rows,vec![expected.clone(),expected]);
+        assert!(db.execute("SELECT map([[1],[1]],[[2],[3]]) FROM t").is_err());
+        assert!(db.execute("SELECT map([[1],NULL],[[2],[3]]) FROM t").is_err());
+        assert!(db.execute("SELECT map([[1],[2]],[[3]]) FROM t").is_err());
     }
 }
