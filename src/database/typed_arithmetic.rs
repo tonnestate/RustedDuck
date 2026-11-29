@@ -55,6 +55,7 @@ enum Kind{
     RoundedIntegerCast(Box<Bound>,bool),
     RealNumericCast(Box<Bound>,bool),
     TemporalCast(Box<Bound>,bool),
+    TemporalBinary(Arithmetic,Box<Bound>,Box<Bound>),
     TextCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -171,6 +172,29 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         }
         Scalar::Binary(op,a,b)=>{
             let mut l=bind(a,types,resolve)?;let mut r=bind(b,types,resolve)?;
+            if l.ty.is_temporal()||r.ty.is_temporal(){
+                // SQL integer literals normally bind to INTEGER when they fit.
+                // Keep the existing decimal-literal path for all other arithmetic.
+                let adopt=|expr:&Scalar,bound:Bound|->Result<Bound,DatabaseError>{
+                    if let Scalar::Literal(n)=expr{
+                        let value=n.map(i32::try_from).transpose().map_err(|_|error("DATE offset outside INTEGER range"))?;
+                        return Ok(Bound{ty:LogicalType::Integer,kind:Kind::Constant(vec![value.map(i64::from)])});
+                    }
+                    Ok(bound)
+                };
+                if l.ty==LogicalType::Date{r=adopt(b,r)?;}
+                if r.ty==LogicalType::Date{l=adopt(a,l)?;}
+                let offset=|t|matches!(t,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::UTinyInt|LogicalType::USmallInt);
+                let target=match (*op,l.ty,r.ty){
+                    (Arithmetic::Add,LogicalType::Date,t) if offset(t)=>LogicalType::Date,
+                    (Arithmetic::Add,t,LogicalType::Date) if offset(t)=>LogicalType::Date,
+                    (Arithmetic::Subtract,LogicalType::Date,t) if offset(t)=>LogicalType::Date,
+                    (Arithmetic::Subtract,LogicalType::Date,LogicalType::Date)=>LogicalType::BigInt,
+                    (Arithmetic::Add,LogicalType::Date,LogicalType::Time)|(Arithmetic::Add,LogicalType::Time,LogicalType::Date)=>LogicalType::Timestamp,
+                    _=>return Err(error("unsupported temporal arithmetic")),
+                };
+                return Ok(Bound{ty:target,kind:Kind::TemporalBinary(*op,Box::new(l),Box::new(r))});
+            }
             // Literal adoption is performed in the floating operand's
             // precision, not by operating on a bit key or decimal coefficient.
             if l.ty.is_float()&&!r.ty.is_float(){
@@ -413,6 +437,26 @@ fn numeric_text_at(source:LogicalType,lanes:&[Column],i:usize)->Result<Option<St
     };
     Ok(Some(text))
 }
+// Preserve affine blocks when an interval certificate proves that every
+// coordinate is finite and representable. Otherwise use checked row evaluation.
+fn temporal_binary_columns(op:Arithmetic,a:LogicalType,b:LogicalType,l:&Column,r:&Column,n:usize)->Result<Column,QueryError>{
+    if n==0{return Ok(Column::constant(None,0));}
+    let param=|c:&Column|->Option<(i64,i64)>{
+        if c.validity_words().is_some(){return None;}
+        let (lo,hi)=c.range()?;
+        if lo==hi{Some((lo,0))}else{c.affine_parameters()}
+    };
+    if let (Some((la,lb)),Some((ra,rb)),Some((l0,l1)),Some((r0,r1)))=(param(l),param(r),l.range(),r.range()){
+        if let Some((x,y))=crate::temporal::affine_binary_certificate(op,a,b,(l0,l1),(r0,r1),(la,lb),(ra,rb)){
+            if let Ok(c)=Column::affine(x,y,n){return Ok(c);}
+        }
+    }
+    let values=(0..n).map(|i|match (l.get(i),r.get(i)){
+        (Some(x),Some(y))=>crate::temporal::binary_coordinate(op,a,b,x,y).map(Some).map_err(|_|QueryError::Overflow),
+        _=>Ok(None),
+    }).collect::<Result<Vec<_>,_>>()?;
+    Ok(crate::representation::choose(values))
+}
 impl Bound{
     fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
         let width=wide::width(&[self.ty]);
@@ -496,6 +540,13 @@ impl Bound{
                     }
                 }
                 out.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::TemporalBinary(op,a,b)=>{
+                let left=a.eval(block,selected,n,work,dictionary)?;
+                let right=b.eval(block,selected,n,work,dictionary)?;
+                let l=left.first().ok_or(QueryError::InvalidBindings)?;
+                let r=right.first().ok_or(QueryError::InvalidBindings)?;
+                vec![temporal_binary_columns(*op,a.ty,b.ty,l,r,n)?]
             }
             Kind::TemporalCast(b,try_cast)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
@@ -1102,5 +1153,30 @@ mod text_numeric_cast_tests{
             vec![vec![Value::Text("12.30".into()),Value::Text("keep".into())],vec![Value::Null,Value::Text("12.30".into())]]);
         db.execute("CREATE TABLE out AS SELECT CAST(a AS VARCHAR) AS s FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Varchar][..]));
+    }
+}
+
+#[cfg(test)]
+mod temporal_binary_tests{
+    use super::*;
+    #[test]
+    fn sql_date_arithmetic_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT, a DATE, b DATE, h TIME, d INTEGER)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'2000-02-28','2000-03-01','12:00:00',1),(2,NULL,NULL,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a+1,1+a,b-d,b-a,a+h,h+a FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let stamp=crate::temporal::parse_timestamp("2000-02-28 12:00:00").unwrap();
+        assert_eq!(rows,vec![vec![Value::Date(11016),Value::Date(11016),Value::Date(11016),Value::Integer(2),Value::Timestamp(stamp),Value::Timestamp(stamp)],vec![Value::Null;6]]);
+        db.execute("CREATE TABLE out AS SELECT a+d AS next_day,b-a AS distance,a+h AS moment FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Date,LogicalType::BigInt,LogicalType::Timestamp][..]));
+    }
+    #[test]
+    fn affine_temporal_arithmetic_retains_codec(){
+        let l=Column::affine(0,1,128).unwrap();
+        let r=Column::constant(Some(2),128);
+        let c=temporal_binary_columns(Arithmetic::Add,LogicalType::Date,LogicalType::Integer,&l,&r,128).unwrap();
+        assert_eq!(c.affine_parameters(),Some((2,1)));
+        let c=temporal_binary_columns(Arithmetic::Subtract,LogicalType::Date,LogicalType::Date,&l,&l,128).unwrap();
+        assert_eq!(c.range(),Some((0,0)));
     }
 }

@@ -172,3 +172,69 @@ mod time_timestamp_tests{
         }
     }
 }
+
+use crate::expression::Arithmetic;
+use crate::types::LogicalType;
+pub(crate) fn binary_coordinate(op:Arithmetic,a:LogicalType,b:LogicalType,x:i64,y:i64)->Result<i64,String>{
+    use LogicalType::*;
+    let finite=|n:i64|n>i64::from(i32::MIN)&&n<i64::from(i32::MAX);
+    let offset=|day:i64,delta:i64,subtract:bool|->Result<i64,String>{
+        let delta=i64::from(i32::try_from(delta).map_err(|_|"DATE offset outside INTEGER range")?);
+        if !finite(day){return Ok(day);}
+        let result=if subtract{day-delta}else{day+delta};
+        if !finite(result){return Err("DATE arithmetic out of range".into());}
+        Ok(result)
+    };
+    let combine=|day:i64,time:i64|->Result<i64,String>{
+        if day==i64::from(i32::MIN){return Ok(i64::MIN);}
+        if day==i64::from(i32::MAX){return Ok(i64::MAX);}
+        let result=i64::try_from(i128::from(day)*i128::from(MICROS_PER_DAY)+i128::from(time))
+            .map_err(|_|"TIMESTAMP arithmetic out of range")?;
+        if result==i64::MIN||result==i64::MAX{return Err("TIMESTAMP arithmetic out of range".into());}
+        Ok(result)
+    };
+    match (op,a,b){
+        (Arithmetic::Subtract,Date,Date)=>{
+            if !finite(x)||!finite(y){return Err("DATE difference with infinity is not supported".into());}
+            Ok(x-y)
+        }
+        (Arithmetic::Add,Date,Time)=>combine(x,y),
+        (Arithmetic::Add,Time,Date)=>combine(y,x),
+        (Arithmetic::Add,Date,_)=>offset(x,y,false),
+        (Arithmetic::Add,_,Date)=>offset(y,x,false),
+        (Arithmetic::Subtract,Date,_)=>offset(x,y,true),
+        _=>Err("unsupported temporal operation".into()),
+    }
+}
+/// An affine operation is safe without examining individual rows if all
+/// source intervals are finite and all rectangle extrema fit the output.
+pub(crate) fn affine_binary_certificate(op:Arithmetic,a:LogicalType,b:LogicalType,l:(i64,i64),r:(i64,i64),lp:(i64,i64),rp:(i64,i64))->Option<(i64,i64)>{
+    use LogicalType::*;
+    let finite=|t:LogicalType,(lo,hi):(i64,i64)|t!=Date||(lo>i64::from(i32::MIN)&&hi<i64::from(i32::MAX));
+    if !finite(a,l)||!finite(b,r){return None;}
+    for x in [l.0,l.1]{for y in [r.0,r.1]{binary_coordinate(op,a,b,x,y).ok()?;}}
+    let base=binary_coordinate(op,a,b,lp.0,rp.0).ok()?;
+    let step=match (op,a,b){
+        (Arithmetic::Add,Date,Time)=>i128::from(lp.1)*i128::from(MICROS_PER_DAY)+i128::from(rp.1),
+        (Arithmetic::Add,Time,Date)=>i128::from(lp.1)+i128::from(rp.1)*i128::from(MICROS_PER_DAY),
+        (Arithmetic::Add,_,_)=>i128::from(lp.1)+i128::from(rp.1),
+        (Arithmetic::Subtract,_,_)=>i128::from(lp.1)-i128::from(rp.1),
+        _=>return None,
+    };
+    Some((base,i64::try_from(step).ok()?))
+}
+#[cfg(test)]
+mod temporal_arithmetic_tests{
+    use super::*;
+    #[test]
+    fn date_arithmetic_boundaries(){
+        use LogicalType::*;
+        assert_eq!(binary_coordinate(Arithmetic::Add,Date,Integer,11015,1),Ok(11016));
+        assert_eq!(binary_coordinate(Arithmetic::Subtract,Date,Date,11016,11015),Ok(1));
+        assert_eq!(binary_coordinate(Arithmetic::Add,Date,Time,-1,MICROS_PER_DAY-1),Ok(-1));
+        assert!(binary_coordinate(Arithmetic::Add,Date,Integer,i64::from(i32::MAX)-1,1).is_err());
+        assert_eq!(binary_coordinate(Arithmetic::Add,Date,Integer,i64::from(i32::MAX),1),Ok(i64::from(i32::MAX)));
+        assert_eq!(affine_binary_certificate(Arithmetic::Add,Date,Integer,(0,99),(1,1),(0,1),(1,0)),Some((1,1)));
+        assert_eq!(affine_binary_certificate(Arithmetic::Subtract,Date,Date,(0,99),(1,100),(0,1),(1,1)),Some((-1,0)));
+    }
+}
