@@ -981,6 +981,9 @@ impl Database{
             for (dst,src) in names.iter_mut().zip(aliases){*dst=src.clone();}
         }
         if names.iter().collect::<BTreeSet<_>>().len()!=width{return Err(error("duplicate series column name"));}
+        if let Some(temporal)=source.temporal{
+            return self.temporal_series_relation(names,source.ordinality,source.inclusive,temporal,cells);
+        }
         let parameters=series_parameters(&source)?;
         let rows=if let Some((a,b,step))=parameters{
             let count=series_count(a,b,step,source.inclusive)?;
@@ -1030,7 +1033,7 @@ mod native_series_relation_tests{
     #[test]
     fn physical_affine_series_blocks(){
         let db=Database::default();
-        let entry=db.series_relation(sql::SeriesSource{args:vec![Some(-2),Some(100_000),Some(2)],inclusive:false,ordinality:true,columns:None},&mut 0).unwrap();
+        let entry=db.series_relation(sql::SeriesSource{args:vec![Some(-2),Some(100_000),Some(2)],temporal:None,inclusive:false,ordinality:true,columns:None},&mut 0).unwrap();
         assert_eq!(entry.rows,50_001);
         for b in 0..entry.table.block_count(){
             let block=entry.table.block_at(b).unwrap();
@@ -1054,5 +1057,129 @@ mod native_series_relation_tests{
         assert_eq!(rows,vec![vec![Value::Integer(4)],vec![Value::Integer(6)],vec![Value::Integer(8)]]);
         assert!(db.execute("SELECT * FROM range(0,10,0)").is_err());
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+/// A same-sign calendar interval is monotone. Reject ambiguous mixed
+/// signs rather than infer a direction from a nominal month duration.
+fn calendar_direction(step:crate::temporal::Interval)->Result<bool,DatabaseError>{
+    let positive=step.months>0||step.days>0||step.micros>0;
+    let negative=step.months<0||step.days<0||step.micros<0;
+    if positive&&negative{return Err(error("mixed-sign calendar interval is not supported"));}
+    if !positive&&!negative{return Err(error("series step cannot be zero"));}
+    Ok(positive)
+}
+fn temporal_within(value:i64,stop:i64,ascending:bool,inclusive:bool)->bool{
+    if ascending{value<stop||(inclusive&&value==stop)}else{value>stop||(inclusive&&value==stop)}
+}
+impl Database{
+    fn temporal_series_relation(&self,names:Vec<String>,ordinality:bool,inclusive:bool,source:sql::TemporalSeries,cells:&mut usize)->Result<Entry,DatabaseError>{
+        use crate::predicate::Column;
+        use crate::temporal::{self, MICROS_PER_DAY};
+        let width=names.len();
+        let mut types=vec![LogicalType::Timestamp];if ordinality{types.push(LogicalType::BigInt);}
+        let mut blocks=Vec::new();let mut rows=0usize;
+        if let (Some(start),Some(stop),Some(step))=(source.start,source.stop,source.step){
+            if [start,stop].iter().any(|&v|v==i64::MIN||v==i64::MAX){return Err(error("series bounds must be finite"));}
+            let delta=i128::from(step.days)*i128::from(MICROS_PER_DAY)+i128::from(step.micros);
+            if step.months==0{
+                // In the timezone-free TIMESTAMP domain, day and
+                // microsecond intervals are exactly additive.
+                if delta==0{return Err(error("series step cannot be zero"));}
+                let distance=i128::from(stop)-i128::from(start);
+                let count=if (delta>0&&distance<0)||(delta<0&&distance>0){0}else{
+                    let n=distance.unsigned_abs();let d=delta.unsigned_abs();
+                    if inclusive{n/d+1}else{n/d+u128::from(n%d!=0)}
+                };
+                if count>self.limits.max_table_rows as u128{return Err(error("temporal series row limit"));}
+                rows=usize::try_from(count).map_err(|_|error("temporal series count overflow"))?;
+                let count=rows/BLOCK_ROWS+usize::from(rows%BLOCK_ROWS!=0);
+                charge(cells,count.max(1),width)?;
+                blocks.reserve(count);
+                let mut offset=0usize;
+                while offset<rows{
+                    let len=(rows-offset).min(BLOCK_ROWS);
+                    let base=i64::try_from(i128::from(start)+delta*(offset as i128)).map_err(|_|error("timestamp series overflow"))?;
+                    let first=if len==1{Column::constant(Some(base),1)}
+                    else if let Ok(stride)=i64::try_from(delta){
+                        Column::affine(base,stride,len).map_err(QueryError::from)?
+                    }else{
+                        // A stride wider than i64 can span at most two
+                        // representable points; retain exact coordinates.
+                        let values=(0..len).map(|i|i64::try_from(i128::from(base)+delta*(i as i128)).map(Some).map_err(|_|error("timestamp series overflow"))).collect::<Result<Vec<_>,_>>()?;
+                        crate::representation::choose(values)
+                    };
+                    let mut cols=vec![first];
+                    if ordinality{
+                        let ordinal=i64::try_from(offset+1).map_err(|_|error("ordinality overflow"))?;
+                        cols.push(Column::affine(ordinal,1,len).map_err(QueryError::from)?);
+                    }
+                    blocks.push(PredicateBlock::from_columns(len,cols,cache_limit()).map_err(QueryError::from)?);
+                    offset+=len;
+                }
+            }else{
+                let ascending=calendar_direction(step)?;
+                let mut current=start;
+                let mut values=Vec::with_capacity(BLOCK_ROWS);
+                while temporal_within(current,stop,ascending,inclusive){
+                    if rows>=self.limits.max_table_rows{return Err(error("temporal series row limit"));}
+                    charge(cells,1,width)?;
+                    values.push(Some(current));rows+=1;
+                    if values.len()==BLOCK_ROWS{
+                        push_calendar_block(&mut blocks,&mut values,rows,ordinality)?;
+                    }
+                    if current==stop{break;}
+                    // Repeated calendar addition is intentional: e.g.
+                    // Jan 31 -> Feb 28 -> Mar 28, not Mar 31.
+                    let next=temporal::apply_interval(LogicalType::Timestamp,current,step,false).map_err(DatabaseError::Sql)?;
+                    if (ascending&&next<=current)||(!ascending&&next>=current){return Err(error("calendar series did not advance"));}
+                    current=next;
+                }
+                if !values.is_empty(){push_calendar_block(&mut blocks,&mut values,rows,ordinality)?;}
+            }
+        }
+        Ok(Entry{names,types,table:crate::query::Table::new(width,blocks)?,rows,dictionary:super::Dictionary::default(),
+            defaults:vec![None;width],not_null:vec![true;width],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()})
+    }
+}
+fn push_calendar_block(blocks:&mut Vec<PredicateBlock>,values:&mut Vec<Option<i64>>,rows:usize,ordinality:bool)->Result<(),DatabaseError>{
+    let len=values.len();
+    let mut cols=vec![crate::representation::choose(std::mem::take(values))];
+    if ordinality{
+        let first=i64::try_from(rows-len+1).map_err(|_|error("ordinality overflow"))?;
+        cols.push(crate::predicate::Column::affine(first,1,len).map_err(QueryError::from)?);
+    }
+    blocks.push(PredicateBlock::from_columns(len,cols,cache_limit()).map_err(QueryError::from)?);
+    Ok(())
+}
+#[cfg(test)]
+mod temporal_series_tests{
+    use super::*;
+    #[test]
+    fn affine_and_calendar_series(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(x AS VARCHAR),n FROM generate_series(DATE '2024-01-31',DATE '2024-04-30',INTERVAL '1 month') WITH ORDINALITY AS s(x,n) ORDER BY n").unwrap()else{panic!("rows")};
+        let dates=["2024-01-31","2024-02-29","2024-03-29","2024-04-29"];
+        assert_eq!(rows,dates.iter().enumerate().map(|(i,date)|vec![Value::Text(crate::temporal::format_timestamp(crate::temporal::parse_timestamp(date).unwrap()).into()),Value::Integer(i as i128+1)]).collect::<Vec<_>>());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM range(TIMESTAMP '2024-01-01 00:00:00',TIMESTAMP '2024-01-02 00:00:00',INTERVAL '1 hour')").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(24)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM generate_series(DATE '2024-01-03',DATE '2024-01-01',INTERVAL '-1 day')").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(3)]]);
+        db.execute("CREATE TABLE out AS SELECT range AS ts FROM range(DATE '2024-01-01',DATE '2024-01-03',INTERVAL '1 day')").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Timestamp][..]));
+        assert!(db.execute("SELECT * FROM range(DATE '2024-01-01',DATE '2024-01-03',INTERVAL '0 days')").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn temporal_fixed_stride_remains_affine(){
+        let db=Database::default();
+        let entry=db.temporal_series_relation(vec!["range".into(),"ordinality".into()],true,false,sql::TemporalSeries{
+            start:Some(0),stop:Some(100_000),step:Some(crate::temporal::Interval{months:0,days:0,micros:1})
+        },&mut 0).unwrap();
+        assert_eq!(entry.rows,100_000);
+        let b=entry.table.block_at(0).unwrap();
+        assert_eq!(b.column(0).unwrap().affine_parameters(),Some((0,1)));
+        assert_eq!(b.column(1).unwrap().affine_parameters(),Some((1,1)));
     }
 }

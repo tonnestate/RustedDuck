@@ -12,7 +12,9 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
 pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>}
 #[derive(Clone)]
-pub(crate) struct SeriesSource{pub args:Vec<Option<i64>>,pub inclusive:bool,pub ordinality:bool,pub columns:Option<Vec<String>>}
+pub(crate) struct SeriesSource{pub args:Vec<Option<i64>>,pub temporal:Option<TemporalSeries>,pub inclusive:bool,pub ordinality:bool,pub columns:Option<Vec<String>>}
+#[derive(Clone,Copy)]
+pub(crate) struct TemporalSeries{pub start:Option<i64>,pub stop:Option<i64>,pub step:Option<crate::temporal::Interval>}
 #[derive(Clone)]
 pub(crate) struct JsonSource{pub document:JsonArgument,pub path:JsonArgument,pub tree:bool}
 #[derive(Clone)]
@@ -918,10 +920,25 @@ impl Parser<'_> {
         if matches!(self.peek(),Some(Token::Text(_))){return Ok(JsonArgument::Literal(Some(self.text_literal()?)));}
         Ok(JsonArgument::Column(self.name()?))
     }
+    fn series_timestamp(&mut self)->Result<Option<i64>,String>{
+        if self.eat("null"){return Ok(None);}
+        let date=if self.eat("date"){true}else{self.word("timestamp")?;false};
+        let s=self.text_literal()?;
+        let n=if date{crate::temporal::date_to_timestamp(crate::temporal::parse_date(&s)?)?}else{crate::temporal::parse_timestamp(&s)?};
+        if n==i64::MIN||n==i64::MAX{return Err("series bounds must be finite".into());}
+        Ok(Some(n))
+    }
     fn relation(&mut self)->Result<Relation,String>{
         let first=self.ident()?;
         if matches!(first.as_str(),"range"|"generate_series")&&self.take(Token::L){
             let mut args=Vec::new();
+            let temporal=if matches!(self.peek(),Some(Token::Word(w)) if w=="date"||w=="timestamp")||
+                (matches!(self.peek(),Some(Token::Word(w)) if w=="null")&&self.tokens.get(self.at+1)==Some(&Token::Comma)&&matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="date"||w=="timestamp")){
+                let start=self.series_timestamp()?;self.expect(Token::Comma)?;
+                let stop=self.series_timestamp()?;self.expect(Token::Comma)?;
+                let step=if self.eat("null"){None}else{self.word("interval")?;Some(crate::temporal::Interval::parse(&self.text_literal()?)?)};
+                Some(TemporalSeries{start,stop,step})
+            }else{
             loop{
                 if args.len()>=3{return Err("series accepts at most three arguments".into());}
                 let value=self.literal()?.map(|n|match n{
@@ -931,6 +948,7 @@ impl Parser<'_> {
                 args.push(value);
                 if !self.take(Token::Comma){break;}
             }
+            None};
             self.expect(Token::R)?;
             let ordinality=if self.eat("with"){self.word("ordinality")?;true}else{false};
             let alias=if self.eat("as"){self.ident()?}else{first.clone()};
@@ -944,7 +962,7 @@ impl Parser<'_> {
                 Some(names)
             }else{None};
             let inclusive=first=="generate_series";
-            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,inclusive,ordinality,columns})});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,temporal,inclusive,ordinality,columns})});
         }
         if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
             let document=self.json_argument()?;
