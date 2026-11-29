@@ -959,6 +959,7 @@ fn series_count(start:i64,stop:i64,step:i64,inclusive:bool)->Result<u128,Databas
     Ok(if inclusive{distance/stride+1}else{distance/stride+u128::from(distance%stride!=0)})
 }
 fn series_parameters(source:&sql::SeriesSource)->Result<Option<(i64,i64,i64)>,DatabaseError>{
+    if source.input_columns.iter().any(Option::is_some){return Err(error("series column argument requires a preceding relation"));}
     if source.args.iter().any(Option::is_none){return Ok(None);}
     Ok(Some(match source.args.as_slice(){
         [Some(stop)] => (0,*stop,1),
@@ -969,6 +970,16 @@ fn series_parameters(source:&sql::SeriesSource)->Result<Option<(i64,i64,i64)>,Da
 }
 impl Database{
     fn materialize_series_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        // First resolve a standalone preceding series, if present.
+        // The second relation may then reference its generated columns.
+        if s.relations.len()==2&&s.relations[1].series_source.is_some()&&s.equalities.is_empty()&&s.joins.len()==1{
+            if let Some(source)=s.relations[0].series_source.take(){
+                let entry=self.series_relation(source,cells)?;
+                let name=temporary_relation_name(&self.catalog,backups.len(),"series")?;
+                self.catalog.insert(name.clone(),entry);s.relations[0].table=name.clone();backups.push((name,None));
+            }
+            self.correlated_series(s,cells,backups)?;
+        }
         for relation in &mut s.relations{
             let Some(source)=relation.series_source.take()else{continue;};
             let entry=self.series_relation(source,cells)?;
@@ -1039,7 +1050,7 @@ mod native_series_relation_tests{
     #[test]
     fn physical_affine_series_blocks(){
         let db=Database::default();
-        let entry=db.series_relation(sql::SeriesSource{args:vec![Some(-2),Some(100_000),Some(2)],temporal:None,inclusive:false,ordinality:true,columns:None},&mut 0).unwrap();
+        let entry=db.series_relation(sql::SeriesSource{args:vec![Some(-2),Some(100_000),Some(2)],input_columns:vec![None;3],temporal:None,inclusive:false,ordinality:true,columns:None},&mut 0).unwrap();
         assert_eq!(entry.rows,50_001);
         for b in 0..entry.table.block_count(){
             let block=entry.table.block_at(b).unwrap();
@@ -1333,5 +1344,124 @@ mod from_unnest_tests{
         let ResultSet::Rows{columns,..}=db.execute("SELECT * FROM t,unnest(t.a) AS u(x)").unwrap()else{panic!("rows")};
         assert_eq!(columns,vec!["id","a","x"]);
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+/// Build a quotient relation of numeric sequences. Each distinct
+/// (start, stop, step) is represented by affine blocks with a constant
+/// correlation lane. No dense right-hand sequence vector is allocated.
+impl Database{
+    fn correlated_series(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        use crate::predicate::Column;
+        if !matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left){return Err(error("unsupported correlated series join"));}
+        let source=s.relations[1].series_source.take().ok_or_else(||error("missing correlated series"))?;
+        if source.temporal.is_some(){return Err(error("correlated temporal series is not supported"));}
+        let alias=s.relations[0].alias.clone();
+        if alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
+        let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown preceding series relation"))?;
+        let left_width=left.table.column_count();
+        if left_width>=256{return Err(error("series correlation width limit"));}
+        if source.args.len()!=source.input_columns.len()||!(1..=3).contains(&source.args.len()){return Err(error("invalid series arguments"));}
+        let bindings=source.input_columns.iter().map(|name|{
+            let Some(name)=name else{return Ok(None);};
+            if name.qualifier.as_ref().is_some_and(|q|q!=&alias){return Err(error("invalid series correlation qualifier"));}
+            let col=left.names.iter().position(|n|n==&name.column).ok_or_else(||error("unknown series argument column"))?;
+            let ty=left.types[col];
+            if !matches!(ty,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::BigInt|LogicalType::UTinyInt|LogicalType::USmallInt|LogicalType::UInteger|LogicalType::UBigInt){return Err(error("series argument requires integer type"));}
+            Ok(Some((wide::start(&left.types,col),ty)))
+        }).collect::<Result<Vec<_>,DatabaseError>>()?;
+        let mut right_names=vec![if source.inclusive{"generate_series".to_owned()}else{"range".to_owned()}];
+        if source.ordinality{right_names.push("ordinality".into());}
+        if let Some(names)=&source.columns{
+            if names.len()>right_names.len(){return Err(error("series alias width mismatch"));}
+            for (dst,name) in right_names.iter_mut().zip(names){*dst=name.clone();}
+        }
+        if right_names.iter().collect::<BTreeSet<_>>().len()!=right_names.len(){return Err(error("duplicate series column name"));}
+        let right_width=right_names.len()+1;
+        let mut keys=BTreeMap::<(i64,i64,i64),i64>::new();
+        let mut left_blocks=Vec::new();let mut right_blocks=Vec::new();let mut right_rows=0usize;
+        charge(cells,left.rows.max(1),left_width+1)?;
+        for b in 0..left.table.block_count(){
+            let block=left.table.block_at(b)?;
+            let mut correlation=Vec::with_capacity(block.row_count());
+            for row in 0..block.row_count(){
+                let mut values=[Some(0),None,Some(1)];
+                let offset=if source.args.len()==1{1}else{0};
+                for (i,(constant,binding)) in source.args.iter().zip(&bindings).enumerate(){
+                    values[i+offset]=if let Some((lane,ty))=binding{
+                        block.column(*lane).and_then(|c|c.get(row)).map(|v|i64::try_from(ty.decode(v)).map_err(|_|error("series argument BIGINT overflow"))).transpose()?
+                    }else{*constant};
+                }
+                let [Some(a),Some(z),Some(step)]=values else{correlation.push(None);continue;};
+                let key=(a,z,step);
+                if let Some(&id)=keys.get(&key){correlation.push(Some(id));continue;}
+                if keys.len()>=crate::text::MAX_ENTRIES{return Err(error("series distinct argument limit"));}
+                let count=series_count(a,z,step,source.inclusive)?;
+                if count>self.limits.max_table_rows.saturating_sub(right_rows) as u128{return Err(error("correlated series row limit"));}
+                let count=usize::try_from(count).map_err(|_|error("series cardinality overflow"))?;
+                let id=i64::try_from(keys.len()).map_err(|_|error("series correlation overflow"))?;
+                let mut pos=0usize;
+                while pos<count{
+                    let len=(count-pos).min(BLOCK_ROWS);
+                    let base=i64::try_from(i128::from(a)+i128::from(step)*(pos as i128)).map_err(|_|error("series endpoint overflow"))?;
+                    let mut columns=vec![Column::affine(base,step,len).map_err(QueryError::from)?];
+                    if source.ordinality{
+                        let ordinal=i64::try_from(pos+1).map_err(|_|error("series ordinality overflow"))?;
+                        columns.push(Column::affine(ordinal,1,len).map_err(QueryError::from)?);
+                    }
+                    columns.push(Column::constant(Some(id),len));
+                    charge(cells,1,right_width)?;
+                    right_blocks.push(PredicateBlock::from_columns(len,columns,cache_limit()).map_err(QueryError::from)?);
+                    pos+=len;
+                }
+                right_rows+=count;keys.insert(key,id);correlation.push(Some(id));
+            }
+            let mut columns=(0..left_width).map(|i|block.column(i).expect("bound column").clone()).collect::<Vec<_>>();
+            columns.push(crate::representation::choose(correlation));
+            left_blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let visible_left=left.names.clone();
+        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut types=left.types.clone();types.push(LogicalType::BigInt);
+        let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,left_blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
+            defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        let mut names=right_names.clone();names.push(".json_correlation".into());
+        let right_entry=Entry{names,types:vec![LogicalType::BigInt;right_width],table:crate::query::Table::new(right_width,right_blocks)?,rows:right_rows,
+            dictionary:super::Dictionary::default(),defaults:vec![None;right_width],not_null:vec![true;right_width],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
+    }
+}
+#[cfg(test)]
+mod correlated_series_tests{
+    use super::*;
+    #[test]
+    fn correlated_series_duplicates_direction_and_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,a BIGINT,z BIGINT,d BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,0,5,2),(2,0,5,2),(3,5,0,-2),(4,5,0,1),(5,NULL,5,1)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,r.x,r.n FROM t LEFT JOIN LATERAL range(t.a,t.z,t.d) WITH ORDINALITY AS r(x,n) ON TRUE ORDER BY t.id,r.n").unwrap()else{panic!("rows")};
+        let row=|id,x,n|vec![Value::Integer(id),Value::Integer(x),Value::Integer(n)];
+        assert_eq!(rows,vec![row(1,0,1),row(1,2,2),row(1,4,3),row(2,0,1),row(2,2,2),row(2,4,3),row(3,5,1),row(3,3,2),row(3,1,3),vec![Value::Integer(4),Value::Null,Value::Null],vec![Value::Integer(5),Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT * FROM t,range(0,t.z,0) AS r").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn series_quotient_keeps_native_affine_blocks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(n BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (100000),(100000),(100000),(0),(NULL)").unwrap();
+        let s=match crate::sql::parse("SELECT COUNT(*) FROM t,range(t.n) AS r").unwrap(){Statement::Select(s)=>s,_=>panic!("SELECT")};
+        db.with_ctes(s,|db,s|{
+            let right=&db.catalog[&s.relations[1].table];
+            assert_eq!(right.rows,100000);
+            let block=right.table.block_at(0).unwrap();
+            assert_eq!(block.column(0).unwrap().affine_parameters(),Some((0,1)));
+            assert_eq!(block.column(1).unwrap().get(0),Some(0));
+            Ok(())
+        }).unwrap();
+        assert_eq!(db.catalog.len(),1);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM t,range(t.n) AS r").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(300000)]]);
     }
 }

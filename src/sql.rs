@@ -14,7 +14,7 @@ pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Op
 #[derive(Clone)]
 pub(crate) struct UnnestSource{pub input:Scalar,pub ordinality:bool,pub columns:Option<Vec<String>>}
 #[derive(Clone)]
-pub(crate) struct SeriesSource{pub args:Vec<Option<i64>>,pub temporal:Option<TemporalSeries>,pub inclusive:bool,pub ordinality:bool,pub columns:Option<Vec<String>>}
+pub(crate) struct SeriesSource{pub args:Vec<Option<i64>>,pub input_columns:Vec<Option<Name>>,pub temporal:Option<TemporalSeries>,pub inclusive:bool,pub ordinality:bool,pub columns:Option<Vec<String>>}
 #[derive(Clone,Copy)]
 pub(crate) struct TemporalSeries{pub start:Option<i64>,pub stop:Option<i64>,pub step:Option<crate::temporal::Interval>}
 #[derive(Clone)]
@@ -949,6 +949,7 @@ impl Parser<'_> {
         }
         if matches!(first.as_str(),"range"|"generate_series")&&self.take(Token::L){
             let mut args=Vec::new();
+            let mut input_columns=Vec::new();
             let temporal=if matches!(self.peek(),Some(Token::Word(w)) if w=="date"||w=="timestamp")||
                 (matches!(self.peek(),Some(Token::Word(w)) if w=="null")&&self.tokens.get(self.at+1)==Some(&Token::Comma)&&matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="date"||w=="timestamp")){
                 let start=self.series_timestamp()?;self.expect(Token::Comma)?;
@@ -958,11 +959,15 @@ impl Parser<'_> {
             }else{
             loop{
                 if args.len()>=3{return Err("series accepts at most three arguments".into());}
-                let value=self.literal()?.map(|n|match n{
-                    Integer::Signed(v)=>i64::try_from(v).map_err(|_|"series BIGINT argument overflow"),
-                    Integer::Unsigned(v)=>i64::try_from(v).map_err(|_|"series BIGINT argument overflow"),
-                }).transpose()?;
-                args.push(value);
+                if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"null"|"true"|"false")){
+                    input_columns.push(Some(self.name()?));args.push(None);
+                }else{
+                    let value=self.literal()?.map(|n|match n{
+                        Integer::Signed(v)=>i64::try_from(v).map_err(|_|"series BIGINT argument overflow"),
+                        Integer::Unsigned(v)=>i64::try_from(v).map_err(|_|"series BIGINT argument overflow"),
+                    }).transpose()?;
+                    args.push(value);input_columns.push(None);
+                }
                 if !self.take(Token::Comma){break;}
             }
             None};
@@ -979,7 +984,7 @@ impl Parser<'_> {
                 Some(names)
             }else{None};
             let inclusive=first=="generate_series";
-            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,temporal,inclusive,ordinality,columns}),unnest_source:None});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,input_columns,temporal,inclusive,ordinality,columns}),unnest_source:None});
         }
         if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
             let document=self.json_argument()?;
@@ -1238,7 +1243,7 @@ impl Parser<'_> {
                 self.eat("lateral");
                 if relations.len()!=1{return Err("JSON lateral expansion currently requires one preceding table".into());}
                 let relation=self.relation()?;
-                if relation.json_source.is_none()&&relation.unnest_source.is_none(){return Err("CROSS JOIN currently requires JSON or UNNEST table function".into());}
+                if relation.json_source.is_none()&&relation.unnest_source.is_none()&&relation.series_source.is_none(){return Err("CROSS JOIN currently requires a supported table function".into());}
                 relations.push(relation);joins.push(JoinType::Inner);break;
             }
             let explicit=if self.eat("inner"){Some(JoinType::Inner)}
@@ -1259,7 +1264,7 @@ impl Parser<'_> {
             if relations.len()>16{return Err("too many relations".into());}
             self.word("on")?;
             if lateral{
-                if relations.len()!=2||(relations[1].json_source.is_none()&&relations[1].unnest_source.is_none())||!matches!(joins[0],JoinType::Inner|JoinType::Left){
+                if relations.len()!=2||(relations[1].json_source.is_none()&&relations[1].unnest_source.is_none()&&relations[1].series_source.is_none())||!matches!(joins[0],JoinType::Inner|JoinType::Left){
                     return Err("unsupported LATERAL join shape".into());
                 }
                 self.word("true")?;break;
