@@ -764,7 +764,7 @@ impl Ord for Weight{
     }
 }
 impl Weight{
-    fn base(&self)->&[ChannelValue]{self.0.as_ref().map_or(&[],|p|p.lanes.as_ref())}
+    fn base(&self)->&[ChannelValue]{self.0.as_ref().map_or(&[] as &[ChannelValue],|p|p.lanes.as_ref())}
     fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_{
         self.base().iter().map(move |&v|scale_value(v,self.1).expect("certified weight scale"))
     }
@@ -817,7 +817,8 @@ impl Weight{
         }else{
             // Different bases: stream the lanes, never allocate a
             // decompressed copy of either input.
-            *self=Self::from(self.iter().zip(rhs.iter()).map(|(a,b)|channel_combine(a,b,false)).collect::<Result<Vec<_>,_>>()?);
+            let lanes=self.iter().zip(rhs.iter()).map(|(a,b)|channel_combine(a,b,false)).collect::<Result<Vec<_>,_>>()?;
+            *self=Self::from(lanes);
         }
         Ok(())
     }
@@ -831,11 +832,18 @@ fn base_product(a:&Weight,b:&Weight)->Result<Weight,QueryError>{
     Ok(Weight::from(a.base().iter().zip(b.base())
         .map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?))
 }
-fn scaled_product(base:&Weight,a:&Weight,b:&Weight)->Result<Weight,QueryError>{
-    if let Some(v)=a.1.checked_mul(b.1).and_then(|s|base.at_scale(s)){return Ok(v);}
+fn scaled_product(base:&Weight,a:&Weight,b:&Weight,work:&mut usize)->Result<Weight,QueryError>{
+    if let Some(s)=a.1.checked_mul(b.1){
+        // Cache the admissible scale once for this immutable base.
+        if s!=1&&base.0.as_ref().is_some_and(|p|p.max_scale.get().is_none()){
+            graph_charge(work,base.len())?;
+        }
+        if let Some(v)=base.at_scale(s){return Ok(v);}
+    }
     // E.g. an overflowing scale product multiplying an all-zero
     // base is still a valid logical zero vector. Preserve the actual
     // per-channel error semantics by evaluating the logical lanes.
+    graph_charge(work,a.len())?;
     Ok(Weight::from(a.iter().zip(b.iter()).map(|(a,b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?))
 }
 type WeightRows=BTreeMap<Vec<Key>,Weight>;
@@ -878,11 +886,18 @@ impl WeightPool{
         // Exact base equality is sufficient even with different
         // scales. A normalization that exhausts its allowance leaves
         // the original representation untouched.
-        let candidate=normalized.unwrap_or_else(||value.clone());
+        let candidate=if let Some(normalized)=normalized{
+            if cost<=*work/8{
+                *work-=cost;
+                if let Some(a)=normalized.0.as_ref(){
+                    if let Some(old)=self.values.get(a){
+                        self.hits+=1;return Weight(Some(old.clone()),normalized.1);
+                    }
+                }
+                normalized
+            }else{value.clone()}
+        }else{value.clone()};
         let Some(a)=candidate.0.as_ref()else{return value;};
-        if let Some(old)=self.values.get(a){
-            self.hits+=1;return Weight(Some(old.clone()),candidate.1);
-        }
         if self.probes>=128&&self.hits.saturating_mul(16)<self.probes{
             self.values.clear();self.cells=0;self.disabled=true;return value;
         }
@@ -914,12 +929,12 @@ impl<'a> ProductCache<'a>{
             if let Some((_,_,v))=self.values.get(&k){
                 // Base identity excludes the scale deliberately.
                 // Bounds are checked for THIS pair of scalars.
-                return scaled_product(v,a,b);
+                return scaled_product(v,a,b,work);
             }
         }
         graph_charge(work,width)?;
         let base=base_product(a,b)?;
-        let value=scaled_product(&base,a,b)?;
+        let value=scaled_product(&base,a,b,work)?;
         if let Some(k)=key{
             if self.values.len()<MAX_WEIGHT_POOL_ENTRIES&&self.cells.saturating_add(width)<=MAX_WEIGHT_POOL_CELLS{
                 self.cells+=width;self.values.insert(k,(a,b,base));
@@ -1025,7 +1040,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
         graph_charge(work,fiber.len().saturating_mul(pair_cost))?;
         for (r,rv) in fiber{
             if lv.len()!=rv.len(){return Err(QueryError::InvalidBindings);}
-            let values=scaled_product(&base_product(&lv,rv)?,&lv,rv)?;
+            let values=scaled_product(&base_product(&lv,rv)?,&lv,rv,work)?;
             let key=residual_projection.iter().map(|&(is_left,i)|if is_left{l[i]}else{r[i]}).collect();
             accumulate_channels(&mut rows,key,values,&mut pool,work)?;
         }
@@ -2665,5 +2680,99 @@ mod shared_weight_compression_tests{
         let v=pool.intern(vector(1),&mut work);
         assert_eq!(v.to_vec(),vector(1).to_vec());assert_eq!(work,1);
         assert!(pool.values.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod proportional_weight_compression_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn base_a()->Vec<ChannelValue>{
+        vec![Natural(1),Signed(-2),Signed(3),Natural(4),Signed(0),Signed(5),Natural(6),Signed(-7)]
+    }
+    fn base_b()->Vec<ChannelValue>{
+        vec![Natural(2),Signed(1),Signed(-1),Natural(3),Signed(0),Signed(4),Natural(5),Signed(2)]
+    }
+    fn dense(v:&[ChannelValue],s:u128)->Weight{
+        Weight::from(v.iter().map(|&v|scale_value(v,s).unwrap()).collect::<Vec<_>>())
+    }
+    fn shares(a:&Weight,b:&Weight)->bool{
+        match (&a.0,&b.0){
+            (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),
+            (None,None)=>true,_=>false,
+        }
+    }
+    #[test]
+    fn proportional_dictionary_shares_distinct_vectors_and_adds_scalars(){
+        let mut work=MAX_GRAPH_WORK;let mut pool=WeightPool::default();
+        let a=pool.intern(dense(&base_a(),2),&mut work);
+        let b=pool.intern(dense(&base_a(),5),&mut work);
+        assert!(shares(&a,&b));assert_eq!((a.1,b.1),(2,5));assert_ne!(a,b);
+        assert_eq!(a,dense(&base_a(),2));assert_eq!(b,dense(&base_a(),5));
+        assert_eq!(pool.values.len(),1);
+        let mut sum=a.clone();sum.add(&b).unwrap();
+        assert!(shares(&sum,&a));assert_eq!(sum.1,7);assert_eq!(sum,dense(&base_a(),7));
+        assert_eq!(a.1,2);assert_eq!(b.1,5);
+        let mut distinct=BTreeSet::new();distinct.insert(a.clone());distinct.insert(dense(&base_a(),2));
+        distinct.insert(b.clone());assert_eq!(distinct.len(),2);
+    }
+    #[test]
+    fn product_cache_reuses_base_across_distinct_scalars(){
+        let mut work=MAX_GRAPH_WORK;let mut pool=WeightPool::default();
+        let a=pool.intern(dense(&base_a(),2),&mut work);
+        let aa=pool.intern(dense(&base_a(),5),&mut work);
+        let b=pool.intern(dense(&base_b(),3),&mut work);
+        let bb=pool.intern(dense(&base_b(),7),&mut work);
+        let mut cache=ProductCache::default();
+        let p=cache.multiply(&a,&b,&mut work).unwrap();
+        let before=work;let q=cache.multiply(&aa,&bb,&mut work).unwrap();
+        assert!(shares(&p,&q));assert_eq!((p.1,q.1),(6,35));
+        assert_eq!(cache.values.len(),1);assert!(before-work<a.len());
+        let expected=|x:&Weight,y:&Weight|x.iter().zip(y.iter())
+            .map(|(a,b)|channel_combine(a,b,true).unwrap()).collect::<Vec<_>>();
+        assert_eq!(p.to_vec(),expected(&a,&b));assert_eq!(q.to_vec(),expected(&aa,&bb));
+        let mut sum=p.clone();sum.add(&q).unwrap();assert_eq!(sum.1,41);
+        assert!(shares(&p,&sum));
+    }
+    #[test]
+    fn signed_minimum_and_overflowing_zero_product_are_exact(){
+        let mut work=MAX_GRAPH_WORK;let mut pool=WeightPool::default();
+        let extreme=Weight::from(vec![Signed(i128::MIN),Signed(0),Signed(0),Signed(0)]);
+        let normalized=pool.intern(extreme.clone(),&mut work);
+        assert_eq!(normalized.1,1u128<<127);assert_eq!(normalized.base()[0],Signed(-1));
+        assert_eq!(normalized,extreme);
+        let mut sum=normalized.clone();
+        assert!(matches!(sum.add(&normalized),Err(QueryError::UncertifiedExpression)));
+        let a=pool.intern(Weight::from(vec![Natural(u128::MAX),Natural(0),Natural(0),Natural(0)]),&mut work);
+        let b=pool.intern(Weight::from(vec![Natural(0),Natural(u128::MAX),Natural(0),Natural(0)]),&mut work);
+        let mut cache=ProductCache::default();
+        let zero=cache.multiply(&a,&b,&mut work).unwrap();
+        assert_eq!(zero.to_vec(),vec![Natural(0);4]);
+        assert!(matches!(cache.multiply(&a,&a,&mut work),Err(QueryError::Overflow)));
+        assert!(matches!(cache.multiply(&normalized,&normalized,&mut work),Err(QueryError::UncertifiedExpression)));
+    }
+    #[test]
+    fn fused_join_preserves_scale_and_projected_zero_support(){
+        let mut work=MAX_GRAPH_WORK;let mut pool=WeightPool::default();
+        let a=(1..=16).map(|s|pool.intern(dense(&base_a(),s),&mut work)).collect::<Vec<_>>();
+        let b=(1..=16).map(|s|pool.intern(dense(&base_b(),s),&mut work)).collect::<Vec<_>>();
+        let left=Support{scope:vec![0,1],rows:a.iter().enumerate().map(|(i,w)|(vec![i as Key,0],w.clone())).collect()};
+        let right=Support{scope:vec![1,2],rows:b.iter().enumerate().map(|(i,w)|(vec![0,i as Key],w.clone())).collect()};
+        let result=left.join(right,&[1],&mut work).unwrap();
+        assert_eq!(result.rows.len(),256);
+        let first=result.rows.values().next().unwrap();
+        assert!(result.rows.values().all(|w|shares(w,first)));
+        for (key,w) in &result.rows{
+            assert_eq!(w.1,(key[0] as u128+1)*(key[1] as u128+1));
+            assert_eq!(w.to_vec()[4],Signed(0));
+        }
+        let projected=result.project(&[0],&mut work).unwrap();
+        assert_eq!(projected.rows.len(),16);
+        for (key,w) in &projected.rows{
+            let s=136*(key[0] as u128+1);
+            assert_eq!(w.to_vec()[0],Natural(2*s));assert_eq!(w.to_vec()[4],Signed(0));
+        }
     }
 }
