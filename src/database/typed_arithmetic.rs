@@ -2376,6 +2376,7 @@ impl Bound{
             }
             Kind::RecursiveSelection(f,args)=>{
                 use crate::nested::{self as ns,RecursiveSelection as S};
+                use crate::list::Function;
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
                 let schema=ns::catalog_schema(args[0].ty).map_err(|_|QueryError::InvalidBindings)?;
                 let child=ns::sequence_child(&schema).ok_or(QueryError::InvalidBindings)?;

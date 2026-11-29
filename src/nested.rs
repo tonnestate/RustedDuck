@@ -1276,7 +1276,7 @@ pub(crate) fn recursive_set_op(
             let mut rhs=b.into_iter().filter(nonnull);
             let result=if f==F::HasAny{rhs.any(|v|set.contains(v))}
                 else{rhs.all(|v|set.contains(v))};
-            RecursiveKeyOutput::Count(usize::from(result))
+            RecursiveKeyOutput::Count(if result{1}else{0})
         }
         F::Intersect=>{
             let mut set=b.into_iter().filter(nonnull).collect::<BTreeSet<_>>();
