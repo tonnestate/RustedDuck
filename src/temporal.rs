@@ -396,12 +396,13 @@ mod calendar_interval_tests{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Part{Year,Quarter,Month,Day,DayOfYear,DayOfWeek,IsoDayOfWeek,Hour,Minute,Second,Millisecond,Microsecond}
+pub(crate) enum Part{Year,IsoYear,Quarter,Month,Week,YearWeek,Day,DayOfYear,DayOfWeek,IsoDayOfWeek,Hour,Minute,Second,Millisecond,Microsecond}
 impl Part{
     pub(crate) fn parse(text:&str)->Option<Self>{
         use Part::*;
         Some(match text.to_ascii_lowercase().as_str(){
             "year"|"years"|"y"=>Year,"quarter"|"quarters"=>Quarter,"month"|"months"=>Month,
+            "week"|"weeks"=>Week,"isoyear"=>IsoYear,"yearweek"=>YearWeek,
             "day"|"days"|"dayofmonth"=>Day,"doy"|"dayofyear"=>DayOfYear,
             "dow"|"dayofweek"=>DayOfWeek,"isodow"=>IsoDayOfWeek,
             "hour"|"hours"=>Hour,"minute"|"minutes"=>Minute,"second"|"seconds"=>Second,
@@ -413,7 +414,7 @@ impl Part{
         use Part::*;
         let clock=matches!(self,Hour|Minute|Second|Millisecond|Microsecond);
         if truncate{
-            if !matches!(ty,LogicalType::Date|LogicalType::Timestamp)||matches!(self,DayOfYear|DayOfWeek|IsoDayOfWeek){return None;}
+            if !matches!(ty,LogicalType::Date|LogicalType::Timestamp)||matches!(self,DayOfYear|DayOfWeek|IsoDayOfWeek|YearWeek){return None;}
             return Some(LogicalType::Timestamp);
         }
         if !(matches!(ty,LogicalType::Date|LogicalType::Timestamp)||(ty==LogicalType::Time&&clock)){return None;}
@@ -437,6 +438,8 @@ impl Part{
         if truncate{
             let (new_day,new_time)=match self{
                 Year=>(coordinate(y,1,1),0),
+                IsoYear=>(iso_week_start(iso_week(day).0),0),
+                Week=>(i64::from(day)-(i64::from(day)+3).rem_euclid(7),0),
                 Quarter=>(coordinate(y,((m-1)/3)*3+1,1),0),
                 Month=>(coordinate(y,m,1),0),
                 Day=>(i64::from(day),0),
@@ -451,7 +454,7 @@ impl Part{
             return Ok(Some(n));
         }
         Ok(Some(match self{
-            Year=>y,Quarter=>(m-1)/3+1,Month=>m,Day=>d,
+            Year=>y,IsoYear=>iso_week(day).0,Week=>iso_week(day).1,YearWeek=>{let(y,w)=iso_week(day);y*100+w},Quarter=>(m-1)/3+1,Month=>m,Day=>d,
             DayOfYear=>i64::from(day)-coordinate(y,1,1)+1,
             DayOfWeek=>(i64::from(day)+4).rem_euclid(7),
             IsoDayOfWeek=>(i64::from(day)+3).rem_euclid(7)+1,
@@ -473,5 +476,100 @@ mod part_tests{
         assert_eq!(Part::Month.evaluate(LogicalType::Timestamp,t,true),Ok(Some(parse_timestamp("2000-02-01").unwrap())));
         assert_eq!(Part::Hour.evaluate(LogicalType::Timestamp,-1,true),Ok(Some(-3_600_000_000)));
         assert_eq!(Part::Year.evaluate(LogicalType::Date,i64::from(i32::MAX),false),Ok(None));
+    }
+}
+
+// ISO week 1 contains January 4. Use signed day coordinates throughout;
+// the boundary of an ISO year may lie in the preceding Gregorian year.
+fn iso_week_start(year:i64)->i64{
+    let jan4=coordinate(year,1,4);
+    jan4-(jan4+3).rem_euclid(7)
+}
+fn iso_week(day:i32)->(i64,i64){
+    let (year,_,_)=civil_parts(day);
+    let day=i64::from(day);
+    let year=if day<iso_week_start(year){year-1}else if day>=iso_week_start(year+1){year+1}else{year};
+    (year,(day-iso_week_start(year))/7+1)
+}
+impl Part{
+    fn clock_unit(self)->Option<i128>{
+        use Part::*;
+        Some(match self{Hour=>3_600_000_000,Minute=>60_000_000,Second=>1_000_000,Millisecond=>1000,Microsecond=>1,_=>return None})
+    }
+    pub(crate) fn supports_difference(self,ty:LogicalType,complete:bool)->bool{
+        if ty==LogicalType::Time{return self.clock_unit().is_some();}
+        matches!(ty,LogicalType::Date|LogicalType::Timestamp)&&!(complete&&self==Part::IsoYear)
+    }
+    /// Difference of calendar coordinates vs complete elapsed units.
+    /// i128 intermediates cover the full admitted DATE domain.
+    pub(crate) fn difference(self,ty:LogicalType,start:i64,end:i64,complete:bool)->Result<Option<i64>,String>{
+        use Part::*;
+        if !self.supports_difference(ty,complete){return Err("unsupported temporal difference".into());}
+        let infinity=|v:i64|match ty{
+            LogicalType::Date=>v==i64::from(i32::MIN)||v==i64::from(i32::MAX),
+            LogicalType::Timestamp=>v==i64::MIN||v==i64::MAX,
+            _=>false,
+        };
+        if infinity(start)||infinity(end){return Ok(None);}
+        let as_micros=|v:i64|if ty==LogicalType::Date{i128::from(v)*i128::from(MICROS_PER_DAY)}else{i128::from(v)};
+        let (a,b)=(as_micros(start),as_micros(end));
+        if let Some(unit)=self.clock_unit(){
+            let result=if complete{(b-a)/unit}else{b.div_euclid(unit)-a.div_euclid(unit)};
+            return i64::try_from(result).map(Some).map_err(|_|"temporal difference overflow".into());
+        }
+        let day=|v:i128|->Result<i32,String>{i32::try_from(v.div_euclid(i128::from(MICROS_PER_DAY))).map_err(|_|"invalid day coordinate".into())};
+        let (ad,bd)=(day(a)?,day(b)?);
+        let (ay,am,aa)=civil_parts(ad);
+        let (by,bm,bb)=civil_parts(bd);
+        let months=(by-ay)*12+bm-am;
+        let result=if complete{
+            match self{
+                Year|Quarter|Month=>{
+                    // Compute positive complete months, then restore sign.
+                    if a>b{return self.difference(ty,end,start,true).map(|n|n.map(|v|-v));}
+                    let last=month_days(by,bm);
+                    let start_day=if bb==last{aa.min(last)}else{aa};
+                    let start_time=a.rem_euclid(i128::from(MICROS_PER_DAY));
+                    let end_time=b.rem_euclid(i128::from(MICROS_PER_DAY));
+                    let count=months-i64::from((bb,end_time)<(start_day,start_time));
+                    i128::from(count/if self==Year{12}else if self==Quarter{3}else{1})
+                }
+                Week|YearWeek=>(b-a)/(7*i128::from(MICROS_PER_DAY)),
+                Day|DayOfYear|DayOfWeek|IsoDayOfWeek=>(b-a)/i128::from(MICROS_PER_DAY),
+                _=>return Err("unsupported complete calendar unit".into()),
+            }
+        }else{
+            i128::from(match self{
+                Year=>by-ay,Quarter=>(by*12+bm-1)/3-(ay*12+am-1)/3,Month=>months,
+                IsoYear=>iso_week(bd).0-iso_week(ad).0,
+                Week|YearWeek=>(i64::from(bd)-i64::from(ad))/7,
+                Day|DayOfYear|DayOfWeek|IsoDayOfWeek=>i64::from(bd)-i64::from(ad),
+                _=>return Err("unsupported calendar unit".into()),
+            })
+        };
+        i64::try_from(result).map(Some).map_err(|_|"temporal difference overflow".into())
+    }
+}
+#[cfg(test)]
+mod difference_tests{
+    use super::*;
+    #[test]
+    fn iso_week_boundaries(){
+        assert_eq!(iso_week(parse_date("2021-01-01").unwrap()),(2020,53));
+        assert_eq!(iso_week(parse_date("2021-01-04").unwrap()),(2021,1));
+        assert_eq!(iso_week(parse_date("2018-12-31").unwrap()),(2019,1));
+    }
+    #[test]
+    fn complete_units_and_boundary_counts(){
+        let a=parse_timestamp("2024-01-31 12:00:00").unwrap();
+        let b=parse_timestamp("2024-02-29 12:00:00").unwrap();
+        let c=parse_timestamp("2024-02-29 11:59:59").unwrap();
+        assert_eq!(Part::Month.difference(LogicalType::Timestamp,a,b,true),Ok(Some(1)));
+        assert_eq!(Part::Month.difference(LogicalType::Timestamp,a,c,true),Ok(Some(0)));
+        assert_eq!(Part::Month.difference(LogicalType::Timestamp,b,a,true),Ok(Some(-1)));
+        assert_eq!(Part::Month.difference(LogicalType::Timestamp,a,c,false),Ok(Some(1)));
+        assert_eq!(Part::Second.difference(LogicalType::Timestamp,-1,0,false),Ok(Some(1)));
+        assert_eq!(Part::Second.difference(LogicalType::Timestamp,-1,0,true),Ok(Some(0)));
+        assert_eq!(Part::Day.difference(LogicalType::Timestamp,i64::MIN,0,false),Ok(None));
     }
 }

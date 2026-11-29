@@ -18,7 +18,7 @@ fn integer_type(t:LogicalType)->bool{t.signed()||t.unsigned()||matches!(t,Logica
 pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any(|t|numeric_type(t)||t.is_temporal())}
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
-        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)=>true,
+        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)=>true,
         Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval)||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
@@ -60,6 +60,7 @@ enum Kind{
     CalendarInterval(Arithmetic,Box<Bound>,Box<Bound>),
     TimestampDifference(Box<Bound>,Box<Bound>),
     TemporalPart(crate::temporal::Part,Box<Bound>,bool),
+    TemporalDiff(crate::temporal::Part,Box<Bound>,Box<Bound>,bool),
     TextCast(Box<Bound>,bool),
     IntegerExpression(crate::expression::ExpressionProgram),
 }
@@ -108,6 +109,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         Scalar::Column(n)=>{
             let c=resolve(n)?.column;
             Bound{ty:types[c],kind:Kind::Input(wide::start(types,c))}
+        }
+        Scalar::TemporalDiff(part,a,b,complete)=>{
+            let mut a=bind(a,types,resolve)?;let mut b=bind(b,types,resolve)?;
+            if a.ty==LogicalType::Date&&b.ty==LogicalType::Timestamp{
+                a=Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(a),false)};
+            }else if a.ty==LogicalType::Timestamp&&b.ty==LogicalType::Date{
+                b=Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(b),false)};
+            }
+            let part=crate::temporal::Part::parse(part).ok_or_else(||error("unsupported difference part"))?;
+            if a.ty!=b.ty||!part.supports_difference(a.ty,*complete){return Err(error("unsupported temporal difference operands"));}
+            Bound{ty:LogicalType::BigInt,kind:Kind::TemporalDiff(part,Box::new(a),Box::new(b),*complete)}
         }
         Scalar::TemporalPart(part,input,truncate)=>{
             let b=bind(input,types,resolve)?;
@@ -573,6 +585,23 @@ impl Bound{
                     }
                 }
                 out.into_iter().map(crate::representation::choose).collect()
+            }
+            Kind::TemporalDiff(part,a,b,complete)=>{
+                let left=a.eval(block,selected,n,work,dictionary)?;
+                let right=b.eval(block,selected,n,work,dictionary)?;
+                let l=left.first().ok_or(QueryError::InvalidBindings)?;
+                let r=right.first().ok_or(QueryError::InvalidBindings)?;
+                let calculate=|x:Option<i64>,y:Option<i64>|match(x,y){
+                    (Some(x),Some(y))=>part.difference(a.ty,x,y,*complete).map_err(|_|QueryError::Overflow),
+                    _=>Ok(None),
+                };
+                if n>0&&l.validity_words().is_none()&&r.validity_words().is_none()&&
+                    l.range().is_some_and(|(lo,hi)|lo==hi)&&r.range().is_some_and(|(lo,hi)|lo==hi){
+                    vec![Column::constant(calculate(l.get(0),r.get(0))?,n)]
+                }else{
+                    let values=(0..n).map(|i|calculate(l.get(i),r.get(i))).collect::<Result<Vec<_>,_>>()?;
+                    vec![crate::representation::choose(values)]
+                }
             }
             Kind::TemporalPart(part,b,truncate)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
@@ -1317,5 +1346,20 @@ mod temporal_part_sql_tests{
         assert_eq!(rows,vec![vec![Value::Integer(2000),Value::Integer(56_123_456),stamp("2000-02-01"),stamp("2001-02-28")],vec![Value::Null;4]]);
         db.execute("CREATE TABLE out AS SELECT DATE '2024-02-29' AS d, TRY_CAST('bad' AS DATE) AS n FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Date,LogicalType::Date][..]));
+    }
+}
+
+#[cfg(test)]
+mod temporal_difference_sql_tests{
+    use super::*;
+    #[test]
+    fn difference_projection_and_iso_functions(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,a DATE,b DATE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'2021-01-01','2021-02-01'),(2,'2024-01-31','2024-02-01'),(3,NULL,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT DATE_DIFF('month',a,b),DATE_SUB('month',a,b),EXTRACT(week FROM a),EXTRACT(isoyear FROM a) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(1),Value::Integer(53),Value::Integer(2020)],vec![Value::Integer(1),Value::Integer(0),Value::Integer(5),Value::Integer(2024)],vec![Value::Null;4]]);
+        db.execute("CREATE TABLE out AS SELECT DATE_DIFF('day',a,b) AS n FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
     }
 }

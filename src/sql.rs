@@ -13,7 +13,7 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 pub(crate) struct Relation {pub table:String,pub alias:String}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
+    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),TemporalDiff(String,Box<Scalar>,Box<Scalar>,bool),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
     Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
@@ -27,6 +27,7 @@ impl Scalar {
             Self::RealLiteral(v)=>v.clone(),
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
+            Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
             Self::Boolean(v)=>v.to_string(),
             Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
             Self::Not(a)=>format!("(NOT {})",a.label()),
@@ -461,6 +462,13 @@ impl Parser {
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;
             return Ok(Scalar::TemporalPart(part,Box::new(e),false));
         }
+        let complete=self.eat("date_sub")||self.eat("datesub");
+        if complete||self.eat("date_diff")||self.eat("datediff"){
+            self.expect(Token::L)?;let part=self.text_literal()?;self.expect(Token::Comma)?;
+            let a=self.scalar(depth+1)?;self.expect(Token::Comma)?;
+            let b=self.scalar(depth+1)?;self.expect(Token::R)?;
+            return Ok(Scalar::TemporalDiff(part,Box::new(a),Box::new(b),complete));
+        }
         let truncate=self.eat("date_trunc")||self.eat("datetrunc");
         if truncate||self.eat("date_part")||self.eat("datepart"){
             self.expect(Token::L)?;let part=self.text_literal()?;self.expect(Token::Comma)?;
@@ -559,7 +567,7 @@ impl Parser {
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc")) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub")) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
