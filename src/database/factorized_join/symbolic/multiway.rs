@@ -723,7 +723,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
     // vectors. Key equality cannot erase zero-valued support.
     type Signature<'a>=Vec<(Vec<Key>,&'a [ChannelValue])>;
     let mut classes=BTreeMap::<Signature<'_>,usize>::new();
-    let mut membership=BTreeMap::<&Vec<Key>,usize>::new();
+    let mut membership=BTreeMap::<&[Key],usize>::new();
     for (key,fiber) in index{
         graph_charge(work,fiber.len().saturating_mul(b.scope.len().saturating_add(width).saturating_add(1)))?;
         let signature=fiber.iter().map(|(row,value)|{
@@ -732,7 +732,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
         }).collect::<Vec<_>>();
         let next=classes.len();
         let id=*classes.entry(signature).or_insert(next);
-        membership.insert(key,id);
+        membership.insert(key.as_slice(),id);
     }
     if classes.len()==index.len(){return Ok(None);}
     let mut fibers=vec![None;classes.len()];
@@ -744,7 +744,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
     for (row,value) in &a.rows{
         graph_charge(work,shared.len().saturating_add(1))?;
         let key=shared.iter().map(|&(i,_)|row[i]).collect::<Vec<_>>();
-        let Some(&class)=membership.get(&&key)else{continue;};
+        let Some(&class)=membership.get(key.as_slice())else{continue;};
         let fiber=fibers[class].ok_or(QueryError::InvalidBindings)?;
         original_pairs=original_pairs.saturating_add(fiber.len());
         graph_charge(work,a.scope.len().saturating_add(width).saturating_add(1))?;
@@ -775,7 +775,7 @@ fn fiber_quotient(a:&Support,b:&Support,shared:&[(usize,usize)],scope:&[Var],
             if lv.len()!=rv.len(){return Err(QueryError::InvalidBindings);}
             let values=lv.iter().zip(*rv).map(|(&a,&b)|channel_combine(a,b,true)).collect::<Result<Vec<_>,_>>()?;
             let key=projection.iter().map(|&(is_left,i)|{
-                if is_left{l[i-usize::from(i>ai)]}else{r[i-usize::from(i>bi)]}
+                if is_left{l[i-if i>ai{1}else{0}]}else{r[i-if i>bi{1}else{0}]}
             }).collect();
             accumulate_channels(&mut rows,key,values)?;
         }
@@ -2136,5 +2136,81 @@ mod recursive_observational_rank_tests{
         let buckets=rank_buckets(&first,1,&mut work).unwrap();
         assert!(matches!(rank_stage(&axes,&first,1,buckets,&mut work),Err(QueryError::UncertifiedExpression)));
         assert_eq!(first.channels.len(),2);assert_eq!(first.reduced_axes,vec![0]);
+    }
+}
+
+
+#[cfg(test)]
+mod observational_fiber_compression_tests{
+    use super::*;
+    use ChannelValue::{Natural,Signed};
+
+    fn repeated()->(Support,Support){
+        let a=Support{scope:vec![0,1],rows:(0..16).flat_map(|x|
+            (0..256).map(move |k|(vec![x,k],vec![Natural(1),Signed(x as i128-8),Signed(0),Signed(2)]))
+        ).collect()};
+        let b=Support{scope:vec![1,2],rows:(0..256).flat_map(|k|
+            (0..16).map(move |y|(vec![k,y],vec![Natural(1),Signed(y as i128-8),Signed(0),Signed(3)]))
+        ).collect()};
+        (a,b)
+    }
+    #[test]
+    fn exact_fiber_quotient_reuses_weighted_residual_support(){
+        let (a,b)=repeated();
+        let mut index=SupportIndex::new();
+        for (row,v) in &b.rows{index.entry(vec![row[0]]).or_default().push((row,v));}
+        let mut work=MAX_GRAPH_WORK;
+        let result=fiber_quotient(&a,&b,&[(1,0)],&[0,2],&[(true,0),(false,1)],1,&index,&mut work)
+            .unwrap().expect("profitable repeated residual quotient");
+        assert_eq!(result.len(),256);
+        for x in 0..16{for y in 0..16{
+            assert_eq!(result[&vec![x,y]],vec![
+                Natural(256),Signed(256*(x as i128-8)*(y as i128-8)),Signed(0),Signed(1536)
+            ]);
+        }}
+        let mut ordinary_work=MAX_GRAPH_WORK;
+        let (c,d)=repeated();
+        let ordinary=c.join(d,None,&mut ordinary_work).unwrap().project(1,&mut ordinary_work).unwrap();
+        assert_eq!(ordinary.scope,vec![0,2]);assert_eq!(ordinary.rows,result);
+        drop(index);
+        let mut actual_work=MAX_GRAPH_WORK;
+        let actual=a.join(b,Some(1),&mut actual_work).unwrap();
+        assert_eq!(actual.rows,result);
+        assert!(actual_work>ordinary_work);
+    }
+    #[test]
+    fn zero_weight_support_and_checked_preaggregation_fallback(){
+        let a=Support{scope:vec![0],rows:[
+            (vec![0],vec![Natural(u128::MAX),Signed(i128::MAX)]),
+            (vec![1],vec![Natural(1),Signed(1)]),
+        ].into_iter().collect()};
+        let b=Support{scope:vec![0],rows:[
+            (vec![0],vec![Natural(0),Signed(0)]),
+            (vec![1],vec![Natural(0),Signed(0)]),
+        ].into_iter().collect()};
+        let mut index=SupportIndex::new();
+        for (row,v) in &b.rows{index.entry(row.clone()).or_default().push((row,v));}
+        let mut work=MAX_GRAPH_WORK;
+        assert!(matches!(fiber_quotient(&a,&b,&[(0,0)],&[],&[],0,&index,&mut work),Err(QueryError::Overflow)));
+        drop(index);
+        let result=a.join(b,Some(0),&mut work).unwrap();
+        assert_eq!(result.rows.len(),1);
+        assert_eq!(result.rows[&Vec::new()],vec![Natural(0),Signed(0)]);
+    }
+    #[test]
+    fn retained_shared_coordinates_are_not_merged(){
+        let a=Support{scope:vec![0,1],rows:[
+            (vec![0,0],vec![Signed(2)]),(vec![0,1],vec![Signed(3)]),
+            (vec![1,0],vec![Signed(7)]),(vec![1,1],vec![Signed(11)]),
+        ].into_iter().collect()};
+        let b=Support{scope:vec![0,1],rows:[
+            (vec![0,0],vec![Signed(5)]),(vec![0,1],vec![Signed(5)]),
+            (vec![1,0],vec![Signed(5)]),(vec![1,1],vec![Signed(5)]),
+        ].into_iter().collect()};
+        let mut work=MAX_GRAPH_WORK;
+        let result=a.join(b,Some(1),&mut work).unwrap();
+        assert_eq!(result.scope,vec![0]);
+        assert_eq!(result.rows[&vec![0]],vec![Signed(25)]);
+        assert_eq!(result.rows[&vec![1]],vec![Signed(90)]);
     }
 }
