@@ -94,7 +94,12 @@ impl WeightedGraph{
         let baseline=usize::try_from(steps).ok().and_then(|s|per.checked_mul(s));
         let mut spent=0usize;
         if steps>=32&&n<=MAX_VERTICES&&self.transition_profile_count()<MAX_DIM{
-            let allowance=(max_work/4).min(MAX_EXACT_WORK).min(baseline.unwrap_or(usize::MAX)/4);
+            let mut allowance=(max_work/4).min(MAX_EXACT_WORK).min(baseline.unwrap_or(usize::MAX)/4);
+            // If ordinary iteration already fits, preserve enough
+            // budget for it even after an unsuccessful exact attempt.
+            if let Some(full)=baseline.filter(|&v|v<=max_work){
+                allowance=allowance.min(max_work-full);
+            }
             let setup=8usize.saturating_mul(n.saturating_add(self.stored_edge_count()).saturating_add((self.transition_profile_count()+1).pow(2)));
             if allowance>setup{
                 if let Some((score,rank,dimension,work))=exact(self,&p,damping,steps,allowance){
@@ -138,6 +143,10 @@ mod tests{
         let c=g.personalized_pagerank_at(&[s(1)],0.5,2,100_000).unwrap();
         assert_eq!(a.scores[0].score,1.0);assert_eq!(b.scores[0].score,0.5);assert_eq!(c.scores[0].score,0.75);
         let x=g.personalized_pagerank_at(&[s(1)],0.5,40,100_000).unwrap();
+        let budget=g.iteration_work_units().unwrap()*100;
+        let tight=g.personalized_pagerank_at(&[s(1)],0.85,100,budget).unwrap();
+        assert_eq!(tight.work_units,budget);
+        assert!(!tight.exact_rational);
         let mut score=vec![1.0,0.0];
         for _ in 0..40{score=vec![0.5+0.5*score[1],0.5*score[0]];}
         assert!((x.scores[0].score-score[0]).abs()<1e-14);
