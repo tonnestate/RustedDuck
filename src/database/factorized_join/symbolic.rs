@@ -54,6 +54,7 @@ pub(super) fn add_selection(specs:&[MomentSpec],states:&mut [MomentState],block:
     selection:Selection<'_>,scratch:&mut Vec<Option<i128>>)->Result<(),QueryError>
 {
     for (spec,state) in specs.iter().zip(states){
+        if spec.try_affine_selection(state,block,selection)?{continue;}
         let once=uniform(block,&spec.lanes);
         for row in selection.rows(){
             spec.add(state,block,row,if once{selection.selected_count() as u128}else{1},scratch)?;
@@ -231,5 +232,148 @@ impl SymbolicOp{
             total=total.checked_add(delta).ok_or(QueryError::UncertifiedExpression)?;
         }
         weighted(dst,Agg::Sum,&Value::Integer(total),1)
+    }
+}
+
+
+/// A certified polynomial in the local block index. The magnitude
+/// certificate bounds every intermediate original DAG operation and
+/// every point in the block, not only the final normalized polynomial.
+#[derive(Clone,Debug)]
+struct AffinePolynomial{coeff:Vec<i128>,bound:u128}
+impl AffinePolynomial{
+    fn literal(v:i128)->Option<Self>{
+        let bound=v.unsigned_abs();
+        (bound<=i128::MAX as u128).then_some(Self{coeff:vec![v],bound})
+    }
+    fn column(block:&PredicateBlock,lane:usize)->Option<Self>{
+        let c=block.column(lane)?;
+        if c.validity_words().is_some(){return None;}
+        let (lo,hi)=c.range()?;
+        let (a,d)=c.affine_parameters().or_else(||c.constant_value().map(|a|(a,0)))?;
+        let bound=i128::from(lo).unsigned_abs().max(i128::from(hi).unsigned_abs());
+        let coeff=if d==0{vec![i128::from(a)]}else{vec![i128::from(a),i128::from(d)]};
+        Some(Self{coeff,bound})
+    }
+    fn combine(&self,op:Arithmetic,rhs:&Self)->Option<Self>{
+        let bound=if op==Arithmetic::Multiply{self.bound.checked_mul(rhs.bound)?}else{self.bound.checked_add(rhs.bound)?};
+        if bound>i128::MAX as u128{return None;}
+        let degree=if op==Arithmetic::Multiply{self.coeff.len().checked_add(rhs.coeff.len())?.checked_sub(2)?}
+            else{self.coeff.len().max(rhs.coeff.len())-1};
+        if degree>MAX_DEGREE{return None;}
+        let mut coeff=vec![0i128;degree+1];
+        if op==Arithmetic::Multiply{
+            for (i,&a) in self.coeff.iter().enumerate(){for (j,&b) in rhs.coeff.iter().enumerate(){
+                coeff[i+j]=coeff[i+j].checked_add(a.checked_mul(b)?)?;
+            }}
+        }else{
+            for (i,&a) in self.coeff.iter().enumerate(){coeff[i]=a;}
+            for (i,&b) in rhs.coeff.iter().enumerate(){
+                coeff[i]=if op==Arithmetic::Subtract{coeff[i].checked_sub(b)?}else{coeff[i].checked_add(b)?};
+            }
+        }
+        while coeff.len()>1&&coeff.last()==Some(&0){coeff.pop();}
+        Some(Self{coeff,bound})
+    }
+    fn at(&self,i:i128)->Option<i128>{
+        self.coeff.iter().rev().try_fold(0i128,|v,&c|v.checked_mul(i)?.checked_add(c))
+    }
+    fn sum(&self,selection:Selection<'_>,rows:usize)->Option<i128>{
+        let count=selection.selected_count();
+        if count==0{return Some(0);}
+        let degree=self.coeff.len()-1;
+        if count==rows&&rows>degree{
+            // Newton's forward basis: sum C(i,k) = C(n,k+1).
+            // Sample only actual admitted block positions. Every
+            // coefficient and contraction uses checked i128 arithmetic.
+            let mut delta=(0..=degree).map(|i|self.at(i as i128)).collect::<Option<Vec<_>>>()?;
+            let mut total=0i128;
+            let mut choose=1i128;
+            for k in 0..=degree{
+                choose=choose.checked_mul((rows-k) as i128)?.checked_div((k+1) as i128)?;
+                total=total.checked_add(delta[0].checked_mul(choose)?)?;
+                for j in 0..delta.len()-1{delta[j]=delta[j+1].checked_sub(delta[j])?;}
+                delta.pop();
+            }
+            return Some(total);
+        }
+        if degree<=2{
+            let (n,i,pairs)=selection.polynomial_moments();
+            let squares=pairs.checked_mul(2)?.checked_add(i)?;
+            return self.coeff.iter().zip([n,i,squares]).try_fold(0i128,|v,(&c,m)|v.checked_add(c.checked_mul(m)?));
+        }
+        None
+    }
+}
+impl MomentSpec{
+    fn try_affine_selection(&self,state:&mut MomentState,block:&PredicateBlock,selection:Selection<'_>)->Result<bool,QueryError>{
+        let n=selection.selected_count();
+        if n==0{return Ok(true);}
+        // Never change NULL propagation, including canceled operands.
+        if self.lanes.iter().any(|&lane|block.column(lane).is_none_or(|c|c.range().is_none()||c.validity_words().is_some())){
+            return Ok(false);
+        }
+        if self.monomials.is_empty()&&self.program.is_none(){
+            state.n=checked_add(state.n,n as u128)?;
+            return Ok(true);
+        }
+        // Avoid planning overhead on tiny selections. Existing uniform
+        // and scalar evaluation paths remain available for all failures.
+        if n<16{return Ok(false);}
+        let polys=if let Some(program)=&self.program{program.affine_polynomials(block)}
+            else{self.monomials.iter().map(|m|{
+                let mut p=AffinePolynomial::literal(1)?;
+                for &lane in m{p=p.combine(Arithmetic::Multiply,&AffinePolynomial::column(block,lane)?)?;}
+                Some(p)
+            }).collect::<Option<Vec<_>>>()};
+        let Some(polys)=polys else{return Ok(false);};
+        if polys.len()!=state.sums.len(){return Err(QueryError::InvalidBindings);}
+        // Prove the old sequential checked accumulator cannot overflow,
+        // even at a partially accumulated prefix or with mixed signs.
+        // Fall back transactionally if any certificate is inconclusive.
+        let mut sums=Vec::with_capacity(polys.len());
+        for (poly,prior) in polys.iter().zip(&state.sums){
+            let Some(prior)=prior else{return Ok(false);};
+            let Some(bound)=poly.bound.checked_mul(n as u128).and_then(|b|b.checked_add(prior.unsigned_abs()))else{return Ok(false);};
+            if bound>i128::MAX as u128{return Ok(false);}
+            let Some(value)=poly.sum(selection,block.row_count()).and_then(|v|prior.checked_add(v))else{return Ok(false);};
+            sums.push(Some(value));
+        }
+        state.n=checked_add(state.n,n as u128)?;
+        state.sums=sums;
+        Ok(true)
+    }
+}
+#[cfg(test)]
+mod affine_moment_tests{
+    use super::*;
+    #[test]
+    fn exact_polynomial_contraction_and_overflow_fallback(){
+        let a=AffinePolynomial{coeff:vec![-3,2],bound:200};
+        let b=AffinePolynomial{coeff:vec![7,-1],bound:200};
+        let p=a.combine(Arithmetic::Multiply,&b).unwrap();
+        assert_eq!(p.coeff,vec![-21,17,-2]);
+        let block=PredicateBlock::from_columns(64,vec![Column::affine(-3,2,64).unwrap(),Column::affine(7,-1,64).unwrap()],cache_limit()).unwrap();
+        let spec=MomentSpec{lanes:vec![0,1],monomials:vec![vec![0,1],vec![0,0,0]],program:None};
+        let mut state=spec.initial();
+        let table=Table::new(2,vec![block]).unwrap();
+        let mut table=table;
+        table.visit_indexed(None,|_,block,selection|{
+            assert!(spec.try_affine_selection(&mut state,block,selection)?);
+            Ok(())
+        }).unwrap();
+        assert_eq!(state.n,64);
+        assert_eq!(state.sums,vec![Some((0i128..64).map(|i|(-3+2*i)*(7-i)).sum()),Some((0i128..64).map(|i|(-3+2*i).pow(3)).sum())]);
+        assert!(AffinePolynomial::literal(i128::MAX).unwrap().combine(Arithmetic::Add,&AffinePolynomial::literal(1).unwrap()).is_none());
+    }
+    #[test]
+    fn correlated_series_aggregate_contraction(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(n BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1000,2),(1000,3),(0,7),(NULL,9)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*),COUNT(r.x),SUM(r.x),MIN(r.x),MAX(r.x),SUM(t.w*r.x*r.x) FROM t LEFT JOIN LATERAL range(t.n) AS r(x) ON TRUE").unwrap()else{panic!("rows")};
+        let sum=(0i128..1000).sum::<i128>();
+        let squares=(0i128..1000).map(|x|x*x).sum::<i128>();
+        assert_eq!(rows,vec![vec![Value::Count(2002),Value::Count(2000),Value::Integer(2*sum),Value::Integer(0),Value::Integer(999),Value::Integer(5*squares)]]);
     }
 }
