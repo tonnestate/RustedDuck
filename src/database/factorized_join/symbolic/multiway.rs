@@ -226,6 +226,17 @@ fn reachable_plan(mut coordinates:Vec<Vec<Vec<i128>>>,original:&[MultiTerm],
         ReachableTerm{coefficient,indices}).collect()})
 }
 
+// A mean observes both channels of a single strict expression.
+// Its moment support is identical for numerator and denominator.
+struct MultiState{value:Value,valid:u128}
+impl MultiState{
+    fn new(kind:Agg)->Self{Self{value:initial(kind),valid:0}}
+    fn finish(self,plan:&MultiOp)->Result<Value,QueryError>{
+        if matches!(plan,MultiOp::Expression{kind:Agg::Avg,..}){
+            finish_avg(&self.value,&Value::Count(self.valid))
+        }else{Ok(self.value)}
+    }
+}
 enum MultiOp{
     Star,
     Expression{kind:Agg,guard:Guard,slots:Vec<usize>,terms:Vec<MultiTerm>,tensor:Option<TensorTrain>},
@@ -234,14 +245,14 @@ impl MultiOp{
     fn bind(kind:Agg,e:&Scalar,types:&[Vec<LogicalType>],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
         ops:&mut [Vec<LocalOp>],specs:&mut [Vec<MomentSpec>],eliminate:bool,applied:&mut bool)->Result<Self,DatabaseError>
     {
-        if !matches!(kind,Agg::Sum|Agg::Count){return Err(error("multiway algebraic joins support SUM and COUNT"));}
+        if !matches!(kind,Agg::Sum|Agg::Count|Agg::Avg){return Err(error("multiway algebraic joins support SUM, COUNT and AVG"));}
         let mut lanes=vec![BTreeSet::new();types.len()];
         let mut work=0usize;
         // First bind the original SQL semantics independently of either
         // representation, so simplification cannot erase strict validity
         // or any scalar overflow guard.
         let bound=bind_multi(e,types,bind,ops,&mut lanes,false,&mut work)?;
-        let structural=if kind==Agg::Sum{
+        let structural=if matches!(kind,Agg::Sum|Agg::Avg){
             let optimized=if eliminate{
                 separated::compile_multi_with_elimination(e,types,bind,true).ok()
             }else{None};
@@ -263,7 +274,7 @@ impl MultiOp{
         }else{
             // The original bounded polynomial path is retained for
             // expressions where structural compilation cannot succeed.
-            let polynomial=if kind==Agg::Sum{
+            let polynomial=if matches!(kind,Agg::Sum|Agg::Avg){
                 bind_multi(e,types,bind,ops,&mut lanes,true,&mut work)?.terms
             }else{MultiTerms::new()};
             let local:Vec<MomentSpec>=(0..types.len()).map(|s|MomentSpec{
@@ -288,8 +299,8 @@ impl MultiOp{
         }
         Ok(Self::Expression{kind,guard:bound.guard,slots,terms,tensor})
     }
-    fn merge_batch(&self,dst:&mut Value,batch:&[Vec<&Profile>])->Result<(),QueryError>{
-        let reduced=if let Self::Expression{kind:Agg::Sum,slots,terms,tensor,..}=self{
+    fn merge_batch(&self,dst:&mut MultiState,batch:&[Vec<&Profile>])->Result<(),QueryError>{
+        let reduced=if let Self::Expression{kind:Agg::Sum|Agg::Avg,slots,terms,tensor,..}=self{
             // Original masks and guards are intentionally not reduced.
             // Any missing (overflowed) moment disables speculation.
             if batch.len()>=4&&terms.len()>=4&&slots.iter().enumerate().all(|(s,&slot)|{
@@ -308,16 +319,19 @@ impl MultiOp{
         }
         Ok(())
     }
-    fn merge(&self,dst:&mut Value,profiles:&[&Profile],reachable:Option<i128>)->Result<(),QueryError>{
+    fn merge(&self,dst:&mut MultiState,profiles:&[&Profile],reachable:Option<i128>)->Result<(),QueryError>{
         match self{
-            Self::Star=>add_count(dst,profiles.iter().try_fold(1u128,|n,p|product(n,p.n))?),
+            Self::Star=>add_count(&mut dst.value,profiles.iter().try_fold(1u128,|n,p|product(n,p.n))?),
             Self::Expression{kind,guard,slots,terms,tensor}=>{
                 range(guard,profiles)?;
                 let moments:Vec<_>=profiles.iter().zip(slots).map(|(p,&s)|&p.moments[s]).collect();
                 if moments.iter().any(|m|m.n==0){return Ok(());}
                 if *kind==Agg::Count{
-                    return add_count(dst,moments.iter().try_fold(1u128,|n,m|product(n,m.n))?);
+                    return add_count(&mut dst.value,moments.iter().try_fold(1u128,|n,m|product(n,m.n))?);
                 }
+                let valid=if *kind==Agg::Avg{
+                    Some(moments.iter().try_fold(1u128,|n,m|product(n,m.n))?)
+                }else{None};
                 // Tensor contraction is optional. On checked arithmetic
                 // failure retry the original exact sparse representation.
                 let compressed=reachable.or_else(||tensor.as_ref().and_then(|train|{
@@ -335,7 +349,9 @@ impl MultiOp{
                     }
                     total
                 };
-                weighted(dst,Agg::Sum,&Value::Integer(total),1)
+                weighted(&mut dst.value,Agg::Sum,&Value::Integer(total),1)?;
+                if let Some(n)=valid{dst.valid=checked_add(dst.valid,n)?;}
+                Ok(())
             }
         }
     }
@@ -535,7 +551,7 @@ fn graph_ranges(inputs:&[GraphInput<'_>],ops:&[Vec<LocalOp>])->Result<Vec<Profil
         Ok(Profile{n:0,groups:Vec::new(),stats,moments:Vec::new()})
     }).collect()
 }
-fn graph_aggregate(plans:&[MultiOp],values:&mut [Value],inputs:&[GraphInput<'_>],
+fn graph_aggregate(plans:&[MultiOp],values:&mut [MultiState],inputs:&[GraphInput<'_>],
     ops:&[Vec<LocalOp>],limit:usize)->Result<(),QueryError>
 {
     let mut work=MAX_GRAPH_WORK;
@@ -545,13 +561,13 @@ fn graph_aggregate(plans:&[MultiOp],values:&mut [Value],inputs:&[GraphInput<'_>]
     let refs:Vec<_>=bounds.iter().collect();
     for (plan,dst) in plans.iter().zip(values){
         match plan{
-            MultiOp::Star=>*dst=Value::Count(count),
+            MultiOp::Star=>dst.value=Value::Count(count),
             MultiOp::Expression{kind,guard,slots,terms,..}=>{
                 range(guard,&refs)?;
                 // The count channel is independent of signed sums:
                 // zero from cancellation is not SQL NULL.
                 let valid=graph_contract(inputs,limit,&mut work,|s,p|Ok(p.moments[slots[s]].n))?;
-                if *kind==Agg::Count{*dst=Value::Count(valid);continue;}
+                if *kind==Agg::Count{dst.value=Value::Count(valid);continue;}
                 if valid==0{continue;}
                 let mut total=0i128;
                 for term in terms{
@@ -563,7 +579,8 @@ fn graph_aggregate(plans:&[MultiOp],values:&mut [Value],inputs:&[GraphInput<'_>]
                     total=total.checked_add(term.coefficient.checked_mul(value.0)
                         .ok_or(QueryError::UncertifiedExpression)?).ok_or(QueryError::UncertifiedExpression)?;
                 }
-                *dst=Value::Integer(total);
+                dst.value=Value::Integer(total);
+                if *kind==Agg::Avg{dst.valid=valid;}
             }
         }
     }
@@ -608,18 +625,18 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
             Item::Aggregate(Agg::Count,None)=>(Agg::Count,MultiOp::Star,"count(*)".to_string()),
             Item::Aggregate(a,Some(name))=>{
                 let e=Scalar::Column(name.clone());
-                let label=if *a==Agg::Count{"count"}else{"sum"};
+                let label=match a{Agg::Count=>"count",Agg::Avg=>"avg",_=>"sum"};
                 (*a,MultiOp::bind(*a,&e,domains,bind,&mut ops,&mut specs,eliminate,applied)?,
                     format!("{label}({})",name.column))
             }
             Item::AggregateExpression(a,e)=>{
-                let label=if *a==Agg::Count{"count"}else{"sum"};
+                let label=match a{Agg::Count=>"count",Agg::Avg=>"avg",_=>"sum"};
                 (*a,MultiOp::bind(*a,e,domains,bind,&mut ops,&mut specs,eliminate,applied)?,
                     format!("{label}({})",e.label()))
             }
-            _=>return Err(error("multiway algebraic join requires scalar SUM or COUNT outputs")),
+            _=>return Err(error("multiway algebraic join requires scalar SUM, COUNT or AVG outputs")),
         };
-        plans.push(plan);headings.push(alias.clone().unwrap_or(label));values.push(initial(kind));
+        plans.push(plan);headings.push(alias.clone().unwrap_or(label));values.push(MultiState::new(kind));
     }
     let order=bind_order(&s.order,&headings,|_|Err(error("ORDER BY must reference the aggregate output")))?;
     if db.limits.max_groups==0{return Err(QueryError::GroupLimit.into());}
@@ -635,6 +652,7 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
     if let Some(layout)=layout{
         let inputs=graph_inputs(&sides,&layout)?;
         graph_aggregate(&plans,&mut values,&inputs,&ops,db.limits.max_factor_rows)?;
+        let values=values.into_iter().zip(&plans).map(|(v,p)|v.finish(p)).collect::<Result<Vec<_>,_>>()?;
         return finish_rows(vec![values],headings,&order,s.offset,s.limit,db.limits.max_result_rows);
     }
     let anchor=(0..n).min_by_key(|&i|sides[i].profiles.len()).expect("multiway inputs");
@@ -657,6 +675,7 @@ fn select_impl(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
     if !batch.is_empty(){
         for (p,v) in plans.iter().zip(&mut values){p.merge_batch(v,&batch)?;}
     }
+    let values=values.into_iter().zip(&plans).map(|(v,p)|v.finish(p)).collect::<Result<Vec<_>,_>>()?;
     finish_rows(vec![values],headings,&order,s.offset,s.limit,db.limits.max_result_rows)
 }
 
