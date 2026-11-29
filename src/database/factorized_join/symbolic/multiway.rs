@@ -844,8 +844,11 @@ impl PiecewiseWeights{
         self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Dense(std::sync::Arc::from(values))});
     }
     fn push_poly(&mut self,p:WeightPolynomial){
+        self.push_shared_poly(std::sync::Arc::new(p));
+    }
+    fn push_shared_poly(&mut self,p:std::sync::Arc<WeightPolynomial>){
         self.len+=p.len;
-        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Polynomial(std::sync::Arc::new(p))});
+        self.segments.push(WeightSegment{end:self.len,piece:WeightPiece::Polynomial(p)});
     }
     fn detect(v:&[ChannelValue],work:&mut usize)->Option<Self>{
         if v.len()<16{return None;}
@@ -899,6 +902,16 @@ impl WeightPayload{
     fn get(&self,i:usize)->ChannelValue{match &self.lanes{WeightLanes::Dense(v)=>v[i],WeightLanes::Polynomial(p)=>p.get(i),WeightLanes::Piecewise(p)=>p.get(i)}}
     fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_ {(0..self.len()).map(move |i|self.get(i))}
     fn poly(&self)->Option<WeightPolynomial>{match &self.lanes{WeightLanes::Polynomial(p)=>Some(**p),_=>None}}
+    fn matching_segment(&self,start:usize,end:usize,p:&WeightPolynomial)
+        ->Option<std::sync::Arc<WeightPolynomial>>{
+        let WeightLanes::Piecewise(v)=&self.lanes else{return None;};
+        let j=v.segments.partition_point(|s|s.end<=start);
+        let s=v.segments.get(j)?;
+        let origin=if j==0{0}else{v.segments[j-1].end};
+        if origin!=start||s.end!=end{return None;}
+        let WeightPiece::Polynomial(old)=&s.piece else{return None;};
+        (old.as_ref()==p).then(||old.clone())
+    }
     fn boundary(&self,i:usize)->(usize,Option<WeightPolynomial>){
         match &self.lanes{
             WeightLanes::Piecewise(p)=>p.boundary(i),
@@ -995,7 +1008,12 @@ impl Weight{
                 .zip(bp.and_then(|p|p.restrict(0,n)).and_then(|p|p.scaled(sb)))
                 .and_then(|(p,q)|if multiply{p.product(q)}else{p.add(q)});
             if let Some(p)=p{
-                out.push_dense(std::mem::take(&mut dense));out.push_poly(p);
+                out.push_dense(std::mem::take(&mut dense));
+                // A coefficient-level equality certificate is enough
+                // to retain an existing immutable whole segment.
+                if let Some(old)=a.matching_segment(i,end,&p).or_else(||b.matching_segment(i,end,&p)){
+                    out.push_shared_poly(old);
+                }else{out.push_poly(p);}
             }else{
                 for j in i..end{
                     let av=scale_value(a.get(j),sa).expect("certified weight scale");
@@ -3373,6 +3391,22 @@ mod structural_segment_sharing_tests{
         assert!(pool.intern(&q,&mut work).is_none());
         assert_eq!(pool.dense.len(),3);
         assert!(x.at_scale(2).unwrap().cmp(x).is_lt());
+    }
+    #[test]
+    fn polynomial_identity_operations_retain_input_segments(){
+        let mut p=PiecewiseWeights{segments:Vec::new(),len:0};
+        p.push_poly(WeightPolynomial::new(64,false,-7,3,2).unwrap());
+        p.push_poly(WeightPolynomial::new(64,false,17,1,0).unwrap());
+        let source=Weight::from_pieces(p);
+        let constant=|v|Weight::from_poly(WeightPolynomial::new(128,false,v,0,0).unwrap());
+        let product=base_product(&source,&constant(1)).unwrap();
+        let mut sum=source.clone();sum.add(&constant(0)).unwrap();
+        assert_eq!(source,product);assert_eq!(source,sum);
+        assert!(source.is_piecewise()&&product.is_piecewise()&&sum.is_piecewise());
+        for i in 0..2{
+            assert!(pieces(&source)[i].piece.same_storage(&pieces(&product)[i].piece));
+            assert!(pieces(&source)[i].piece.same_storage(&pieces(&sum)[i].piece));
+        }
     }
     #[test]
     fn sharing_is_optional_and_bounded(){
