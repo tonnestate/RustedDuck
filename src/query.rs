@@ -881,10 +881,15 @@ impl<'a> Selection<'a> {
         if x.range().is_none()||y.range().is_none(){return (0,0,0);}
         let a=x.validity_words();let b=y.validity_words();
         if a.is_none()&&b.is_none(){return self.polynomial_moments();}
-        let words=(0..(self.count+63)/64).map(|i|{
+        let mut words=(0..(self.count+63)/64).map(|i|{
             self.words.map_or(u64::MAX,|m|m[i]) & a.map_or(u64::MAX,|m|m[i]) & b.map_or(u64::MAX,|m|m[i])
         }).collect::<Vec<_>>();
-        Self::from_mask(self.count,&words).polynomial_moments()
+        if self.count%64!=0{
+            if let Some(last)=words.last_mut(){*last&=(1u64<<(self.count%64))-1;}
+        }
+        // A new local selection borrows the temporary intersection,
+        // not the lifetime of the input selection.
+        Selection{count:self.count,words:Some(&words)}.polynomial_moments()
     }
     pub fn selected_count(self) -> usize {
         match self.words {
