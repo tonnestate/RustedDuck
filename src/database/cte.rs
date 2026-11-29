@@ -35,6 +35,7 @@ fn merge_payload(prior:Option<&Row>,mut candidate:Row,aggregates:&[(usize,Agg)])
         let old=prior.map(|p|&p[i]).unwrap_or(&Value::Null);
         let new=&candidate[i];
         let value=match kind{
+            Agg::Avg=>return Err(error("recursive AVG payload not yet supported")),
             Agg::Min|Agg::Max=>{
                 if *old!=Value::Null&&(*new==Value::Null||
                     super::compare_values(old,new,kind==Agg::Max,false)==Ordering::Less){
@@ -342,6 +343,7 @@ impl Database{
                 return Err(error("recursive aggregate cannot target a key or duplicate payload"));
             }
             result_types[i]=match kind{
+                Agg::Avg=>return Err(error("recursive AVG payload not yet supported")),
                 Agg::Count=>LogicalType::BigInt,
                 Agg::Sum=>{
                     if types[i].is_float()||types[i].is_decimal()||matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt){
