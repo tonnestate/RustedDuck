@@ -7,6 +7,7 @@ mod linear_basis;
 mod resolvent;
 mod dynamic;
 mod persistent_index;
+mod dynamic_quotient;
 pub use dynamic::{DynamicGraph,GraphEdit,GraphUpdateStats};
 
 const MAX_NODES:usize=1_000_000;

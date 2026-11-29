@@ -7,6 +7,7 @@ use super::{Edge,GraphError,WeightedGraph,MAX_NODES,MAX_EDGES,resolvent::FactorC
 use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
 use super::persistent_index::Index;
+use super::dynamic_quotient::QuotientIndex;
 
 const MAX_EDIT_WORK:usize=64_000_000;
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -30,6 +31,8 @@ pub struct GraphUpdateStats{
     pub removed_nodes:usize,
     pub raw_edges:usize,
     pub logical_edges:usize,
+    pub profile_classes:usize,
+    pub updated_quotient_rows:usize,
     /// Bounded edit work proxy; excludes derived CSR planning.
     pub edit_work:usize,
 }
@@ -63,6 +66,7 @@ pub struct DynamicGraph{
     incoming:Index<Index<()>>,
     raw_edges:usize,
     logical_edges:usize,
+    profiles:QuotientIndex,
     cache:FactorCache,
 }
 fn valid_weight(w:f64)->Result<(),GraphError>{
@@ -103,11 +107,21 @@ impl DynamicGraph{
             (target,Index::from_sorted(&sources))
         }).collect::<Vec<_>>();
         let rows=Index::from_sorted(&rows.into_iter().collect::<Vec<_>>());
-        Ok(Self{rows,incoming:Index::from_sorted(&incoming),raw_edges,logical_edges,cache:FactorCache::default()})
+        let mut profiles=QuotientIndex::default();
+        let mut work=0;
+        // Initial construction is already bounded by node/edge limits.
+        // Count work without imposing the smaller per-edit allowance.
+        let initial_charge=|w:&mut usize,n:usize|->Result<(),GraphError>{
+            *w=w.checked_add(n).ok_or(GraphError::WorkLimit)?;Ok(())
+        };
+        profiles.update(rows.iter().map(|(id,row)|(id,Some(row.normalized.as_slice()))),&mut work,&initial_charge)?;
+        Ok(Self{rows,incoming:Index::from_sorted(&incoming),raw_edges,logical_edges,profiles,cache:FactorCache::default()})
     }
     pub fn node_count(&self)->usize{self.rows.len()}
     pub fn raw_edge_count(&self)->usize{self.raw_edges}
     pub fn logical_edge_count(&self)->usize{self.logical_edges}
+    pub fn profile_class_count(&self)->usize{self.profiles.count()}
+    pub fn profile_class(&self,node:i64)->Option<i64>{self.profiles.membership(node)}
     /// Unique source IDs with positive raw edge weight to target.
     pub fn incoming_sources(&self,target:i64)->Result<Vec<i64>,GraphError>{
         if !self.rows.contains(target){return Err(GraphError::UnknownNode);}
@@ -206,7 +220,7 @@ impl DynamicGraph{
         let mut stats=GraphUpdateStats{normalized_rows:dirty.len(),raw_edges:next.raw_edges,
             shared_rows:self.rows.len(),..GraphUpdateStats::default()};
         let mut logical=self.logical_edges;
-        for id in touched{
+        for &id in &touched{
             charge(&mut work,next.index_cost())?;
             let old=self.rows.get(id);let new=next.rows.get(id);
             if let Some(old)=old{logical-=old.normalized.len();}
@@ -218,7 +232,10 @@ impl DynamicGraph{
                 _=>{}
             }
         }
-        next.logical_edges=logical;stats.logical_edges=logical;stats.edit_work=work;
+        next.logical_edges=logical;stats.logical_edges=logical;
+        stats.updated_quotient_rows=next.profiles.update(touched.iter().map(|&id|(id,next.rows.get(id).map(|row|row.normalized.as_slice()))),&mut work,&charge)?;
+        stats.profile_classes=next.profiles.count();
+        stats.edit_work=work;
         Ok((next,stats))
     }
     fn replace_pair(&mut self,source:i64,target:i64,weight:f64,work:&mut usize)->Result<bool,GraphError>{
@@ -238,23 +255,52 @@ impl DynamicGraph{
         self.raw_edges=total;
         Ok(true)
     }
-    /// Compile existing normalized row segments into a queryable CSR
-    /// snapshot. No raw edge sorting or normalization is repeated here.
-    /// Global profile compression and basis discovery still run anew.
+    /// Compile the maintained profile index into dense execution
+    /// coordinates. No global profile matching or quotient summation.
+    /// The dense directory and optional algebraic basis are still built.
     pub fn snapshot(&self)->WeightedGraph{
         let nodes=self.rows.iter().map(|(id,_)|id).collect::<Vec<_>>();
         let index=nodes.iter().enumerate().map(|(i,&id)|(id,i)).collect::<BTreeMap<_,_>>();
-        let mut offsets=Vec::with_capacity(nodes.len()+1);
-        let mut targets=Vec::with_capacity(self.logical_edge_count());
+        let n=nodes.len();let groups=self.profiles.count();let stored=self.profiles.stored_edges();
+        let logical=self.logical_edge_count();
+        let word=std::mem::size_of::<usize>() as u128;
+        let edge=word+std::mem::size_of::<f64>() as u128;
+        let old=(n as u128+1)*word+logical as u128*edge;
+        let shared=(n as u128+groups as u128+1)*word+stored as u128*edge;
+        let full_work=4*n+3*groups+stored;
+        let compress=groups<n&&shared<old&&full_work<5*n+logical;
+        let mut offsets=vec![0];
+        let mut targets=Vec::with_capacity(if compress{stored}else{logical});
         let mut probabilities=Vec::with_capacity(targets.capacity());
-        offsets.push(0);
-        for (_,row) in self.rows.iter(){
-            for &(id,p) in &row.normalized{
-                targets.push(index[&id]);probabilities.push(p);
+        let mut quotient=None;
+        let profile_of=if compress{
+            let classes=self.profiles.rows().enumerate().map(|(i,(id,_,_))|(id,i)).collect::<BTreeMap<_,_>>();
+            let mapping=nodes.iter().map(|&id|classes[&self.profiles.membership(id).expect("profile membership")]).collect::<Vec<_>>();
+            let qe=self.profiles.quotient_edges();
+            let combined=shared+(groups as u128+1)*word+qe as u128*edge;
+            let admit=combined<old&&5*groups+qe<full_work;
+            let mut q=super::ProfileQuotient{offsets:vec![0],targets:Vec::new(),probabilities:Vec::new()};
+            for (_,row,qrow) in self.profiles.rows(){
+                for &(id,p) in row{targets.push(index[&id]);probabilities.push(p);}
+                offsets.push(targets.len());
+                if admit{
+                    for &(id,p) in qrow{q.targets.push(classes[&id]);q.probabilities.push(p);}
+                    q.offsets.push(q.targets.len());
+                }
             }
-            offsets.push(targets.len());
-        }
-        WeightedGraph::from_normalized_csr(nodes,offsets,targets,probabilities,self.cache.clone())
+            if admit{quotient=Some(q);}
+            Some(mapping)
+        }else{
+            for (_,row) in self.rows.iter(){
+                for &(id,p) in &row.normalized{targets.push(index[&id]);probabilities.push(p);}
+                offsets.push(targets.len());
+            }
+            None
+        };
+        let mut graph=WeightedGraph{nodes,offsets,targets,probabilities,profile_of,logical_edges:logical,
+            quotient,linear_basis:None,resolvent_cache:self.cache.clone()};
+        graph.linear_basis=super::linear_basis::LinearBasis::discover(&graph);
+        graph
     }
 }
 #[cfg(test)]
@@ -313,10 +359,39 @@ mod tests{
         assert_eq!(s.shared_rows,99_997);
         assert_eq!(s.added_nodes,0);assert_eq!(s.removed_nodes,0);
         assert_eq!(s.normalized_rows,3);assert_eq!(s.logical_edges,1);
-        assert!(s.edit_work<10_000);
+        assert!(s.edit_work<30_000);
         assert_eq!(next.incoming_sources(2).unwrap(),vec![1]);
         assert_eq!(old.incoming_sources(2).unwrap(),vec![1,3]);
         assert_eq!(old.logical_edge_count(),2);
+    }
+    #[test]
+    fn profile_split_merge_and_independent_snapshot(){
+        let nodes=(0..128).collect::<Vec<i64>>();
+        let edges=(0..96).flat_map(|src|(96..120).map(move |dst|e(src,dst,1.0))).collect::<Vec<_>>();
+        let old=DynamicGraph::new(&nodes,&edges).unwrap();
+        assert_eq!(old.profile_class_count(),2);
+        let class=old.profile_class(0).unwrap();
+        let (next,s)=old.apply(&[GraphEdit::SetEdge(e(0,96,2.0))]).unwrap();
+        assert_eq!(s.profile_classes,3);assert_eq!(next.profile_class(1),Some(class));
+        assert_ne!(next.profile_class(0),Some(class));
+        assert_eq!(s.updated_quotient_rows,1);
+        let (merged,s)=next.apply(&[GraphEdit::SetEdge(e(0,96,1.0))]).unwrap();
+        assert_eq!(s.profile_classes,2);assert_eq!(merged.profile_class(0),Some(class));
+        assert_eq!(old.profile_class(0),Some(class));
+        let a=merged.snapshot();let b=WeightedGraph::new(&nodes,&edges).unwrap();
+        assert!(a.has_profile_quotient());
+        let seeds=[Seed{node:0,weight:1.0},Seed{node:127,weight:2.0}];
+        let a=a.personalized_pagerank(&seeds,PprOptions::default()).unwrap();
+        let b=b.personalized_pagerank(&seeds,PprOptions::default()).unwrap();
+        assert!(a.scores.iter().zip(b.scores).all(|(a,b)|(a.score-b.score).abs()<2e-10));
+    }
+    #[test]
+    fn target_class_change_updates_referencing_profile_once(){
+        let old=DynamicGraph::new(&[1,2,3,4,5],&[e(1,3,1.0),e(2,3,1.0),e(3,5,1.0),e(4,5,1.0)]).unwrap();
+        let (next,s)=old.apply(&[GraphEdit::SetEdge(e(3,4,1.0))]).unwrap();
+        assert_eq!(s.profile_classes,4);
+        assert_eq!(s.updated_quotient_rows,2);
+        compare(&next,&[1,2,3,4,5],&[e(1,3,1.0),e(2,3,1.0),e(3,5,1.0),e(3,4,1.0),e(4,5,1.0)]);
     }
     #[test]
     fn parallel_extreme_weights_and_noop_share_storage(){
