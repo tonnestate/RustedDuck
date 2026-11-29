@@ -82,6 +82,7 @@ enum Kind{
     IntegerRange(Vec<Bound>,bool),
     SequenceConstruct(Vec<Bound>),
     SequenceOrder(Box<Bound>,bool,bool,bool),
+    SequenceCount(Box<Bound>,bool),
     Comparison(crate::predicate::Compare,Box<Bound>,Box<Bound>),
     IsNull(Box<Bound>,bool),
     BooleanNot(Box<Bound>),
@@ -139,6 +140,23 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if *f==Function::Aggregate{
+                let [input,Scalar::TextLiteral(name)]=args.as_slice()else{return Err(error("LIST_AGGREGATE requires a supported constant aggregate name and no extra arguments"));};
+                let op=match name.to_ascii_lowercase().as_str(){
+                    "count"=>Function::Count,"sum"=>Function::Sum,"avg"|"mean"=>Function::Avg,
+                    "min"=>Function::Min,"max"=>Function::Max,
+                    _=>return Err(error("LIST_AGGREGATE function not yet supported")),
+                };
+                return bind(&Scalar::ListCall(op,vec![input.clone()]),types,resolve);
+            }
+            if matches!(f,Function::Count|Function::Unique){
+                let input=if matches!(&args[0],Scalar::Literal(None)){
+                    Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
+                }else{bind(&args[0],types,resolve)?};
+                if list_domain(input.ty).is_none(){return Err(error("LIST count requires sequence input"));}
+                let unique=*f==Function::Unique;
+                return Ok(Bound{ty:if unique{LogicalType::UBigInt}else{LogicalType::BigInt},kind:Kind::SequenceCount(Box::new(input),unique)});
+            }
             if matches!(f,Function::Sort|Function::ReverseSort|Function::GradeUp){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
@@ -1542,6 +1560,23 @@ impl Bound{
                 }).collect();
                 vec![crate::representation::choose(v)]
             }
+            Kind::SequenceCount(input,unique)=>{
+                let ids=input.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<i64,i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=ids[0].get(i)else{values.push(None);continue;};
+                    if let Some(v)=cache.get(&id){values.push(Some(*v));continue;}
+                    let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,bytes.len(),if *unique{4}else{1})?;
+                    let count=crate::list::sequence_count(input.ty,bytes,*unique).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=if *unique{
+                        wide::encode_value(LogicalType::UBigInt,Some(wide::Integer::Unsigned(count as u128))).ok_or(QueryError::Overflow)?[0].ok_or(QueryError::InvalidBindings)?
+                    }else{count as i64};
+                    cache.insert(id,v);values.push(Some(v));
+                }
+                vec![crate::representation::choose(values)]
+            }
             Kind::SequenceOrder(input,descending,null_first,grade)=>{
                 let values=input.eval(block,selected,n,work,dictionary)?;
                 let mut cache=BTreeMap::<i64,i64>::new();
@@ -1815,7 +1850,8 @@ impl Bound{
                         bytes.push(b);
                     }
                     let out=if *f==Function::Slice{
-                        crate::list::sequence_slice(self.ty,bytes[0],key[1],key[2])
+                        if key.len()==4{crate::list::sequence_slice_step(self.ty,bytes[0],key[1],key[2],key[3])}
+                        else{crate::list::sequence_slice(self.ty,bytes[0],key[1],key[2])}
                     }else{crate::list::sequence_concat(self.ty,&bytes,*f==Function::StrictConcat)}
                         .map_err(|_|QueryError::InvalidBindings)?;
                     let v=out.map(|b|dictionary.intern_blob(&b).map_err(|_|QueryError::JoinOutputLimit)).transpose()?;
@@ -3075,5 +3111,26 @@ mod sequence_order_sql_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntList,LogicalType::TextList][..]));
         assert!(db.execute("SELECT list_sort(l,'invalid') FROM t").is_err());
         assert!(db.execute("SELECT list_reverse_sort(l,'DESC') FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod stride_aggregate_sql_tests{
+    use super::*;
+    #[test]
+    fn stride_unique_and_named_aggregates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,l BIGINT[],s BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,NULL,3,1,3],-2),(2,[],1),(3,NULL,1),(4,[1],NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT list_slice(l,-1,1,s),list_unique(l),list_count(l),list_aggregate(l,'sum'),list_aggregate(l,'min'),list_aggregate(l,'max'),list_aggregate(l,'avg'),list_aggregate(l,'count') FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let list=|v:Vec<Option<i64>>|Value::BigIntList(v.into());
+        assert_eq!(rows[0],vec![list(vec![Some(3),Some(3),Some(1)]),Value::Unsigned(2),Value::Integer(4),Value::Integer(8),Value::Integer(1),Value::Integer(3),Value::float(2.0),Value::Integer(4)]);
+        assert_eq!(rows[1],vec![list(vec![]),Value::Unsigned(0),Value::Integer(0),Value::Null,Value::Null,Value::Null,Value::Null,Value::Integer(0)]);
+        assert_eq!(rows[2],vec![Value::Null;8]);
+        assert_eq!(rows[3][0],Value::Null);
+        db.execute("CREATE TABLE out AS SELECT list_unique(l) AS u,list_count(l) AS c FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::UBigInt,LogicalType::BigInt][..]));
+        assert!(db.execute("SELECT list_slice(l,1,2,0) FROM t").is_err());
+        assert!(db.execute("SELECT list_aggregate(l,'unsupported') FROM t").is_err());
     }
 }

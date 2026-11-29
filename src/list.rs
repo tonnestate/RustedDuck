@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,ReverseSort,GradeUp,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,ReverseSort,GradeUp,Distinct,Unique,Count,Aggregate,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct,Resize,Select,Where,Transform,Filter,Reduce,Range,GenerateSeries,ListValue,ArrayValue,Comparison(crate::predicate::Compare),IsNull(bool)}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -102,6 +102,9 @@ impl Function{
         "list_sum"=>Self::Sum,"list_avg"=>Self::Avg,"list_min"=>Self::Min,"list_max"=>Self::Max,
         "list_sort"|"array_sort"=>Self::Sort,
         "list_reverse_sort"|"array_reverse_sort"=>Self::ReverseSort,
+        "list_unique"|"array_unique"=>Self::Unique,
+        "list_count"=>Self::Count,
+        "list_aggregate"|"list_aggr"|"aggregate"|"array_aggregate"|"array_aggr"=>Self::Aggregate,
         "list_grade_up"|"array_grade_up"=>Self::GradeUp,"list_distinct"|"array_distinct"=>Self::Distinct,
         "list_reverse"|"array_reverse"=>Self::Reverse,_=>return None,
     })}
@@ -119,10 +122,10 @@ impl Function{
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
-        Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
+        Self::Sort=>"list_sort",Self::ReverseSort=>"list_reverse_sort",Self::GradeUp=>"list_grade_up",Self::Unique=>"list_unique",Self::Count=>"list_count",Self::Aggregate=>"list_aggregate",Self::Distinct=>"list_distinct",Self::Reverse=>"list_reverse",
     }}
     pub(crate) fn accepts_arity(self,n:usize)->bool{match self{
-        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Reverse=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
+        Self::Length|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Distinct|Self::Unique|Self::Count|Self::Reverse=>n==1,Self::Sort|Self::GradeUp=>(1..=3).contains(&n),Self::ReverseSort=>(1..=2).contains(&n),Self::Slice=>n==3||n==4,Self::Resize=>n==2||n==3,Self::Transform|Self::Filter=>n==4,Self::Reduce=>n==5||n==6,Self::Range|Self::GenerateSeries=>(1..=3).contains(&n),Self::ListValue=>n<=64,Self::ArrayValue=>(1..=64).contains(&n),Self::IsNull(_)=>n==1,Self::Concat=>(1..=64).contains(&n),_=>n==2,
     }}
     pub(crate) fn input_type(self,i:usize)->LogicalType{
         if matches!(self,Self::Concat|Self::StrictConcat|Self::HasAny|Self::HasAll|Self::Intersect)||(self==Self::Prepend&&i==1)||(self!=Self::Prepend&&i==0){LogicalType::BigIntList}
@@ -1744,5 +1747,54 @@ mod sequence_order_tests{
         assert_eq!(sequence_order(t,&[],false,false,true),Ok(vec![]));
         let b=encode(&[None,Some(1),None,Some(1)]);
         assert_eq!(decode(&sequence_order(t,&b,true,true,true).unwrap()),Some(vec![Some(1),Some(3),Some(2),Some(4)]));
+    }
+}
+
+
+// The negative-step interval is clamped after swapping the endpoints,
+// just as the corresponding ascending interval would be. i128 also
+// admits the absolute magnitude of i64::MIN without overflow.
+pub(crate) fn sequence_slice_step(t:LogicalType,bytes:Option<&[u8]>,begin:Option<i64>,end:Option<i64>,step:Option<i64>)->Result<Option<Vec<u8>>,String>{
+    let (Some(b),Some(begin),Some(end),Some(step))=(bytes,begin,end,step)else{return Ok(None);};
+    if step==0{return Err("slice step cannot be zero".into());}
+    if step==1{return sequence_slice(t,Some(b),Some(begin),Some(end));}
+    let keys=sequence_keys(t,b)?;
+    let bounds=if step<0{slice_bounds(keys.len(),end,begin)}else{slice_bounds(keys.len(),begin,end)};
+    let stride=i128::from(step).abs();
+    let count=if bounds.is_empty(){0}else{(bounds.len() as i128-1)/stride+1};
+    let first=if step<0{bounds.end as i128-1}else{bounds.start as i128};
+    let picked=(0..count).map(|i|keys[(first+i*i128::from(step)) as usize]);
+    gather_keys(t,picked).map(Some)
+}
+pub(crate) fn sequence_count(t:LogicalType,b:&[u8],unique:bool)->Result<usize,String>{
+    let keys=sequence_keys(t,b)?;
+    if unique{
+        // Hash borrowed canonical cells, not materialized scalar values.
+        Ok(keys.into_iter().flatten().collect::<std::collections::HashSet<_>>().len())
+    }else{Ok(keys.into_iter().flatten().count())}
+}
+
+#[cfg(test)]
+mod sequence_stride_count_tests{
+    use super::*;
+    #[test]
+    fn step_slice_exact_and_unique_counts(){
+        let d=DecimalType::new(38,2).unwrap();
+        for (t,b,expected) in [
+            (LogicalType::BigIntList,encode(&[Some(1),None,Some(3),Some(1),Some(3)]),encode(&[Some(3),Some(3),Some(1)])),
+            (LogicalType::BoolList,bool_encode(&[Some(false),None,Some(true),Some(false),Some(true)]),bool_encode(&[Some(true),Some(true),Some(false)])),
+            (LogicalType::TextList,text_encode_for(LogicalType::TextList,"['a',NULL,'ü','a','ü']").unwrap(),text_encode_for(LogicalType::TextList,"['ü','ü','a']").unwrap()),
+            (LogicalType::FloatList,float_encode_for(LogicalType::FloatList,"[1,NULL,3,1,3]").unwrap(),float_encode_for(LogicalType::FloatList,"[3,3,1]").unwrap()),
+            (LogicalType::DoubleList,float_encode_for(LogicalType::DoubleList,"[1,NULL,3,1,3]").unwrap(),float_encode_for(LogicalType::DoubleList,"[3,3,1]").unwrap()),
+            (LogicalType::DecimalList(d),decimal_encode_for(LogicalType::DecimalList(d),"[0.01,NULL,999999999999999999999999999999999999.99,0.01,999999999999999999999999999999999999.99]").unwrap(),decimal_encode_for(LogicalType::DecimalList(d),"[999999999999999999999999999999999999.99,999999999999999999999999999999999999.99,0.01]").unwrap()),
+        ]{
+            assert_eq!(sequence_slice_step(t,Some(&b),Some(-1),Some(1),Some(-2)),Ok(Some(expected)));
+            assert_eq!(sequence_slice_step(t,Some(&b),Some(1),Some(5),Some(2)),sequence_select(t,&b,&encode(&[Some(1),Some(3),Some(5)])).map(Some));
+            assert_eq!(sequence_slice_step(t,Some(&b),Some(5),Some(1),Some(i64::MIN)),sequence_select(t,&b,&encode(&[Some(5)])).map(Some));
+            assert_eq!(sequence_slice_step(t,Some(&b),Some(1),Some(5),None),Ok(None));
+            assert!(sequence_slice_step(t,Some(&b),Some(1),Some(5),Some(0)).is_err());
+            assert_eq!(sequence_count(t,&b,true),Ok(2));
+            assert_eq!(sequence_count(t,&b,false),Ok(4));
+        }
     }
 }
