@@ -92,6 +92,9 @@ pub(crate) fn predicate(ty:LogicalType,column:usize,op:Compare,text:&str)->Resul
 #[derive(Clone)]
 pub struct FloatColumn{precision:FloatPrecision,coordinates:Column}
 impl FloatColumn{
+    pub(crate) fn from_coordinate(precision:FloatPrecision,coordinates:Column)->Self{
+        Self{precision,coordinates}
+    }
     pub fn from_f32(values:&[Option<f32>])->Self{
         Self{precision:FloatPrecision::Float,coordinates:crate::representation::choose(
             values.iter().map(|v|v.map(float_key)).collect())}
@@ -120,6 +123,23 @@ impl FloatColumn{
     }
     pub fn arithmetic(&self,rhs:&Self,op:Arithmetic)->Result<Self,NumericError>{
         if self.precision!=rhs.precision||self.len()!=rhs.len(){return Err(NumericError::SchemaMismatch);}
+        // All-NULL inputs and all-valid constant blocks need no
+        // per-row arithmetic. Do not ignore partial validity.
+        let n=self.len();
+        if self.coordinates.range().is_none()||rhs.coordinates.range().is_none(){
+            return Ok(Self::from_coordinate(self.precision,Column::constant(None,n)));
+        }
+        let uniform=|c:&Column|c.validity_words().is_none()&&c.range().is_some_and(|(lo,hi)|lo==hi);
+        if uniform(&self.coordinates)&&uniform(&rhs.coordinates){
+            let a=self.get(0).expect("nonempty constant");let b=rhs.get(0).expect("nonempty constant");
+            let k=match self.precision{
+                FloatPrecision::Float=>{let(a,b)=(a as f32,b as f32);float_key(match op{
+                    Arithmetic::Add=>a+b,Arithmetic::Subtract=>a-b,Arithmetic::Multiply=>a*b})}
+                FloatPrecision::Double=>double_key(match op{
+                    Arithmetic::Add=>a+b,Arithmetic::Subtract=>a-b,Arithmetic::Multiply=>a*b}),
+            };
+            return Ok(Self::from_coordinate(self.precision,Column::constant(Some(k),n)));
+        }
         // Never add/multiply the encoded sort keys. FLOAT operations
         // run in binary32; DOUBLE operations in binary64.
         match self.precision{
@@ -270,6 +290,14 @@ impl fmt::Display for Decimal{
 #[derive(Clone)]
 pub struct DecimalColumn{ty:DecimalType,lanes:Vec<Column>}
 impl DecimalColumn{
+    // Only the typed binder may construct this from already validated
+    // input coordinates. Lanes remain immutable and share storage.
+    pub(crate) fn from_bound_lanes(ty:DecimalType,lanes:Vec<Column>)->Result<Self,NumericError>{
+        if lanes.len()!=ty.physical_lanes()||lanes.iter().any(|c|c.len()!=lanes[0].len()){
+            return Err(NumericError::SchemaMismatch);
+        }
+        Ok(Self{ty,lanes})
+    }
     pub fn from_scaled(ty:DecimalType,values:&[Option<i128>])->Result<Self,NumericError>{
         let mut high=Vec::with_capacity(values.len());let mut low=Vec::new();
         if ty.physical_lanes()==2{low.reserve(values.len());}
