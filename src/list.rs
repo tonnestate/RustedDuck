@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance,CrossProduct}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -86,6 +86,7 @@ impl Function{
         "list_distance"|"array_distance"=>Self::Distance,
         "list_cosine_similarity"|"array_cosine_similarity"=>Self::CosineSimilarity,
         "list_cosine_distance"|"array_cosine_distance"=>Self::CosineDistance,
+        "array_cross_product"=>Self::CrossProduct,
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
@@ -99,6 +100,7 @@ impl Function{
         Self::Position=>"list_position",Self::HasAny=>"list_has_any",Self::HasAll=>"list_has_all",Self::Intersect=>"list_intersect",
         Self::InnerProduct=>"list_inner_product",Self::NegativeInnerProduct=>"list_negative_inner_product",
         Self::Distance=>"list_distance",Self::CosineSimilarity=>"list_cosine_similarity",Self::CosineDistance=>"list_cosine_distance",
+        Self::CrossProduct=>"array_cross_product",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
@@ -1244,5 +1246,77 @@ mod vector_fold_tests{
         let a=encode(&[Some(3),Some(4)]);
         let b=float_encode_for(LogicalType::DoubleList,"[3,4]").unwrap();
         assert_eq!(vector_fold(Function::InnerProduct,LogicalType::BigIntList,&a,LogicalType::DoubleList,&b,LogicalType::Double),Ok(Some(crate::numeric::double_key(25.0))));
+    }
+}
+
+// The cross product is a fixed-dimensional operation. Read exactly
+// three coordinates per operand and emit the existing FLOAT/DOUBLE
+// ARRAY representation; no separate vector storage domain is needed.
+pub(crate) fn vector_cross(at:LogicalType,a:&[u8],bt:LogicalType,b:&[u8],result:LogicalType)->Result<Vec<u8>,String>{
+    let element=match result{
+        LogicalType::FloatArray(3)=>LogicalType::Float,
+        LogicalType::DoubleArray(3)=>LogicalType::Double,
+        _=>return Err("cross product requires a three-dimensional floating ARRAY result".into()),
+    };
+    if vector_len(at,a)?!=3||vector_len(bt,b)?!=3{
+        return Err("cross product requires three-dimensional vectors".into());
+    }
+    fn coordinates(t:LogicalType,b:&[u8])->Result<[f64;3],String>{
+        let stride=fixed_stride(t).ok_or("invalid vector type")?;
+        let mut out=[0.0;3];
+        for (i,p) in b.chunks_exact(stride).enumerate(){
+            out[i]=vector_value(t,p)?;
+        }
+        Ok(out)
+    }
+    let a=coordinates(at,a)?;
+    let b=coordinates(bt,b)?;
+    let keys=if element==LogicalType::Float{
+        let [ax,ay,az]=a.map(|x|x as f32);
+        let [bx,by,bz]=b.map(|x|x as f32);
+        [
+            ay*bz-az*by,
+            az*bx-ax*bz,
+            ax*by-ay*bx,
+        ].map(|x|Some(crate::numeric::float_key(x)))
+    }else{
+        let [ax,ay,az]=a;
+        let [bx,by,bz]=b;
+        [
+            ay*bz-az*by,
+            az*bx-ax*bz,
+            ax*by-ay*bx,
+        ].map(|x|Some(crate::numeric::double_key(x)))
+    };
+    Ok(float_encode(element,&keys))
+}
+
+#[cfg(test)]
+mod cross_product_tests{
+    use super::*;
+    #[test]
+    fn native_cross_product_dimensions_and_orientation(){
+        for t in [LogicalType::FloatArray(3),LogicalType::DoubleArray(3)]{
+            let a=float_encode_for(t,"[1,2,3]").unwrap();
+            let b=float_encode_for(t,"[4,5,6]").unwrap();
+            let c=vector_cross(t,&a,t,&b,t).unwrap();
+            let expected=float_encode_for(t,"[-3,6,-3]").unwrap();
+            assert_eq!(c,expected);
+            assert!(valid_binary_for(t,&c));
+            assert_eq!(vector_cross(t,&b,t,&a,t).unwrap(),float_encode_for(t,"[3,-6,3]").unwrap());
+            assert_eq!(vector_cross(t,&a,t,&a,t).unwrap(),float_encode_for(t,"[0,0,0]").unwrap());
+            let e=t.float_element().unwrap();
+            assert_eq!(vector_fold(Function::InnerProduct,t,&a,t,&c,e),Ok(Some(
+                if e==LogicalType::Float{crate::numeric::float_key(0.0)}else{crate::numeric::double_key(0.0)}
+            )));
+            let null=float_encode_for(t,"[1,NULL,3]").unwrap();
+            assert!(vector_cross(t,&a,t,&null,t).is_err());
+            assert!(vector_cross(t,&a,t,&[],t).is_err());
+            assert!(vector_cross(t,&a,t,&b,LogicalType::DoubleList).is_err());
+        }
+        let a=encode(&[Some(1),Some(0),Some(0)]);
+        let b=float_encode_for(LogicalType::DoubleList,"[0,1,0]").unwrap();
+        assert_eq!(vector_cross(LogicalType::BigIntList,&a,LogicalType::DoubleList,&b,LogicalType::DoubleArray(3)).unwrap(),
+            float_encode_for(LogicalType::DoubleArray(3),"[0,0,1]").unwrap());
     }
 }

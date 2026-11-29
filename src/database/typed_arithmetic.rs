@@ -74,6 +74,7 @@ enum Kind{
     SequenceSearch(crate::list::Function,Box<Bound>,Box<Bound>,LogicalType),
     SequenceSet(crate::list::Function,Box<Bound>,Box<Bound>,LogicalType),
     VectorFold(crate::list::Function,Box<Bound>,Box<Bound>),
+    VectorCross(Box<Bound>,Box<Bound>),
     BoolSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCall(crate::list::Function,Vec<Bound>),
     FloatSequenceCast(Box<Bound>,bool),
@@ -127,6 +128,20 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef
         Scalar::ListCall(f,args)=>{
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
+            if *f==Function::CrossProduct{
+                let a=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
+                let b=if matches!(&args[1],Scalar::Literal(None)){None}else{Some(bind(&args[1],types,resolve)?)};
+                for x in a.iter().chain(b.iter()){
+                    if !crate::list::vector_numeric(x.ty){return Err(error("ARRAY_CROSS_PRODUCT requires numeric operands"));}
+                    if x.ty.array_length().is_some_and(|n|n!=3){return Err(error("ARRAY_CROSS_PRODUCT requires dimension 3"));}
+                }
+                let ty=if a.iter().chain(b.iter()).next().is_some()&&a.iter().chain(b.iter()).all(|x|x.ty.float_element()==Some(LogicalType::Float)){
+                    LogicalType::FloatArray(3)
+                }else{LogicalType::DoubleArray(3)};
+                let a=a.unwrap_or(Bound{ty,kind:Kind::Constant(vec![None])});
+                let b=b.unwrap_or(Bound{ty,kind:Kind::Constant(vec![None])});
+                return Ok(Bound{ty,kind:Kind::VectorCross(Box::new(a),Box::new(b))});
+            }
             if f.is_vector_fold(){
                 let a=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
                 let b=if matches!(&args[1],Scalar::Literal(None)){None}else{Some(bind(&args[1],types,resolve)?)};
@@ -1232,6 +1247,24 @@ impl Bound{
                     let output=crate::list::sequence_search(*f,*domain,bytes,&one).map_err(|_|QueryError::InvalidBindings)?;
                     let crate::list::Output::Scalar(v)=output else{return Err(QueryError::InvalidBindings);};
                     cache.insert(key,v);values.push(v);
+                }
+                vec![crate::representation::choose(values)]
+            }
+            Kind::VectorCross(a,b)=>{
+                let left=a.eval(block,selected,n,work,dictionary)?;
+                let right=b.eval(block,selected,n,work,dictionary)?;
+                let mut cache=BTreeMap::<(i64,i64),i64>::new();
+                let mut values=Vec::with_capacity(n);
+                for i in 0..n{
+                    let (Some(x),Some(y))=(left[0].get(i),right[0].get(i))else{values.push(None);continue;};
+                    let key=(x,y);
+                    if let Some(v)=cache.get(&key){values.push(Some(*v));continue;}
+                    let x=dictionary.get_blob(x).ok_or(QueryError::InvalidBindings)?;
+                    let y=dictionary.get_blob(y).ok_or(QueryError::InvalidBindings)?;
+                    charge(work,x.len(),1)?;charge(work,y.len(),1)?;
+                    let bytes=crate::list::vector_cross(a.ty,x,b.ty,y,self.ty).map_err(|_|QueryError::InvalidBindings)?;
+                    let v=dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?;
+                    cache.insert(key,v);values.push(Some(v));
                 }
                 vec![crate::representation::choose(values)]
             }
@@ -2368,5 +2401,24 @@ mod vector_fold_sql_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Float,LogicalType::Double][..]));
         assert!(db.execute("SELECT list_distance(x,[1]) FROM t").is_err());
         assert!(db.execute("SELECT list_distance(x,[NULL,1]) FROM t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod vector_cross_sql_tests{
+    use super::*;
+    #[test]
+    fn cross_product_fixed_result_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id INTEGER,a FLOAT[3],b FLOAT[3],x DOUBLE[3],y DOUBLE[3])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[1,2,3],[4,5,6],[1,2,3],[4,5,6]),(2,NULL,[4,5,6],NULL,[4,5,6])").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT array_cross_product(a,b),array_cross_product(x,y),array_cross_product(a,y) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        let expected=Value::FloatList([-3.0,6.0,-3.0].iter().map(|&x|Some(numeric::double_key(x))).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![expected;3]);
+        assert_eq!(rows[1],vec![Value::Null;3]);
+        db.execute("CREATE TABLE out AS SELECT array_cross_product(a,b) AS f,array_cross_product(x,y) AS d FROM t").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::FloatArray(3),LogicalType::DoubleArray(3)][..]));
+        assert!(db.execute("SELECT array_cross_product(x,[1,2]) FROM t").is_err());
+        assert!(db.execute("SELECT array_cross_product(x,[1,NULL,3]) FROM t").is_err());
     }
 }
