@@ -97,6 +97,7 @@ enum Kind{
     UnionConstruct(Box<Bound>),
     UnionProject(Box<Bound>,Option<usize>),
     UnionCast(Box<Bound>,Vec<u8>,bool),
+    EnumCast(Box<Bound>,bool),
     StructProject(Vec<Bound>,Vec<crate::nested::StructSource>),
     StructExtract(Box<Bound>,usize),
     MapEntries(Box<Bound>,bool),
@@ -405,8 +406,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let schema=ns::catalog_schema(input.ty).map_err(|_|error("UNION input required"))?;
                 if !matches!(&schema,ns::NestedType::Union(_)){return Err(error("UNION input required"));}
                 let (ty,index)=if *f==Function::UnionTag{
-                    // ENUM catalog support is a separate porting task.
-                    (LogicalType::Varchar,None)
+                    let ns::NestedType::Union(fields)=&schema else{return Err(error("UNION input required"));};
+                    let ty=ns::catalog_type(&ns::NestedType::Enum(fields.iter().map(|f|f.name.clone()).collect())).map_err(|_|error("invalid UNION tag schema"))?;
+                    (ty,None)
                 }else{
                     let Scalar::TextLiteral(name)=&args[1]else{return Err(error("UNION_EXTRACT requires a constant tag"));};
                     let (i,child)=ns::union_member(&schema,name).map_err(|_|error("unknown UNION tag"))?;
@@ -1231,6 +1233,10 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 if b.ty==*target{return Ok(b);}
                 let src=crate::nested::catalog_schema(b.ty).map_err(|_|error("nested CAST source schema"))?;
                 let dst=crate::nested::catalog_schema(*target).map_err(|_|error("nested CAST target schema"))?;
+                if matches!(&dst,crate::nested::NestedType::Enum(_)){
+                    if b.ty!=LogicalType::Varchar&&!matches!(&src,crate::nested::NestedType::Enum(_)){return Err(error("ENUM cast requires VARCHAR or ENUM source"));}
+                    return Ok(Bound{ty:*target,kind:Kind::EnumCast(Box::new(b),*try_cast)});
+                }
                 if matches!(&dst,crate::nested::NestedType::Union(_)){
                     let plan=crate::nested::union_cast_plan(&src,&dst).map_err(|_|error("UNION cast requires unambiguous exact member schemas"))?;
                     return Ok(Bound{ty:*target,kind:Kind::UnionCast(Box::new(b),plan,matches!(&src,crate::nested::NestedType::Union(_)))});
@@ -1327,6 +1333,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             if *target==LogicalType::Varchar{
                 let b=bind(input,types,resolve)?;
                 if b.ty==*target{return Ok(b);}
+                if b.ty.is_nested()&&matches!(crate::nested::catalog_schema(b.ty),Ok(crate::nested::NestedType::Enum(_))){
+                    return Ok(Bound{ty:*target,kind:Kind::EnumCast(Box::new(b),*try_cast)});
+                }
                 if b.ty==LogicalType::BitString{return Ok(Bound{ty:*target,kind:Kind::BitStringCast(Box::new(b),*try_cast)});}
                 if b.ty==LogicalType::Blob{return Ok(Bound{ty:*target,kind:Kind::BlobCast(Box::new(b),*try_cast)});}
                 if numeric_type(b.ty)||integer_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid){
@@ -2531,6 +2540,38 @@ impl Bound{
                 }
                 values.into_iter().map(crate::representation::choose).collect()
             }
+            Kind::EnumCast(input,try_cast)=>{
+                use crate::nested::{self as ns,NestedValue as V};
+                let lanes=input.eval(block,selected,n,work,dictionary)?;
+                let src=ns::catalog_schema(input.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let dst=ns::catalog_schema(self.ty).map_err(|_|QueryError::InvalidBindings)?;
+                let mut cache=BTreeMap::<i64,Option<i64>>::new();
+                let mut out=Vec::with_capacity(n);
+                for i in 0..n{
+                    let Some(id)=lanes[0].get(i)else{out.push(None);continue;};
+                    if let Some(v)=cache.get(&id){out.push(*v);continue;}
+                    let value=nested_from_coordinates(input.ty,&lanes,i,dictionary,work)?;
+                    let label=match &value{
+                        V::Text(s)=>s.as_str(),
+                        V::Enum(index)=>ns::enum_label(&src,*index).map_err(|_|QueryError::InvalidBindings)?,
+                        _=>return Err(QueryError::InvalidBindings),
+                    };
+                    let result=if self.ty==LogicalType::Varchar{
+                        V::Text(label.to_owned())
+                    }else{
+                        let ns::NestedType::Enum(labels)=&dst else{return Err(QueryError::InvalidBindings);};
+                        charge(work,labels.len(),1)?;
+                        match ns::enum_index(&dst,label){
+                            Ok(index)=>V::Enum(index),
+                            Err(ns::NestedError::UnknownField) if *try_cast=>V::Null,
+                            Err(_)=>return Err(QueryError::InvalidBindings),
+                        }
+                    };
+                    let v=nested_to_coordinates(self.ty,result,dictionary,work)?[0];
+                    cache.insert(id,v);out.push(v);
+                }
+                vec![crate::representation::choose(out)]
+            }
             Kind::UnionConstruct(input)|Kind::UnionCast(input,_,_)=>{
                 use crate::nested::NestedValue as V;
                 let lanes=input.eval(block,selected,n,work,dictionary)?;
@@ -2572,7 +2613,10 @@ impl Bound{
                             V::Union(tag,v)=>match index{
                                 Some(j) if *j==tag as usize=>*v,
                                 Some(_)=>V::Null,
-                                None=>V::Text(fields.get(tag as usize).ok_or(QueryError::InvalidBindings)?.name.clone()),
+                                None=>{
+                                    fields.get(tag as usize).ok_or(QueryError::InvalidBindings)?;
+                                    V::Enum(u16::from(tag))
+                                }
                             },
                             V::Null=>V::Null,
                             _=>return Err(QueryError::InvalidBindings),
@@ -5135,9 +5179,32 @@ mod union_sql_tests{
         db.execute("CREATE TABLE t(id BIGINT)").unwrap();
         db.execute("INSERT INTO t VALUES (7)").unwrap();
         db.execute("CREATE TABLE out AS SELECT CAST(union_value(num := id) AS UNION(txt VARCHAR,num BIGINT)) AS u FROM t").unwrap();
-        let ResultSet::Rows{rows,..}=db.execute("SELECT union_extract(u,'num'),union_extract(u,'txt'),union_tag(u),union_tag(union_value(x := CAST(NULL AS BIGINT))) FROM out").unwrap()else{panic!("rows")};
+        let ResultSet::Rows{rows,..}=db.execute("SELECT union_extract(u,'num'),union_extract(u,'txt'),CAST(union_tag(u) AS VARCHAR),CAST(union_tag(union_value(x := CAST(NULL AS BIGINT))) AS VARCHAR) FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(7),Value::Null,Value::Text("num".into()),Value::Text("x".into())]]);
         assert!(db.execute("SELECT CAST(id AS UNION(a BIGINT,b BIGINT)) FROM t").is_err());
         assert!(db.execute("SELECT union_extract(union_value(x := id),'y') FROM t").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod enum_sql_tests{
+    use super::*;
+    #[test]
+    fn enum_insert_cast_order_and_union_tag_identity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,e ENUM('z','a','A','it''s'))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'a'),(2,'z'),(3,NULL),(4,'it''s')").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (5,'missing')").is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(e AS VARCHAR),CAST(CAST(e AS ENUM('a','z','A','it''s')) AS VARCHAR),TRY_CAST('missing' AS ENUM('a','z')) FROM t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Text("a".into()),Value::Text("a".into()),Value::Null]);
+        assert_eq!(rows[1],vec![Value::Text("z".into()),Value::Text("z".into()),Value::Null]);
+        assert_eq!(rows[2],vec![Value::Null;3]);
+        assert_eq!(rows[3],vec![Value::Text("it's".into()),Value::Text("it's".into()),Value::Null]);
+        db.execute("CREATE TABLE out AS SELECT e,union_tag(CAST(union_value(num := id) AS UNION(txt VARCHAR,num BIGINT))) AS tag FROM t").unwrap();
+        let types=db.column_types("out").unwrap();
+        assert_eq!(crate::nested::catalog_schema(types[1]),Ok(crate::nested::NestedType::Enum(vec!["txt".into(),"num".into()])));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(tag AS VARCHAR) FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text("num".into())];4]);
     }
 }

@@ -567,7 +567,15 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::TimeTz(t)=>Some(Input::Text(crate::temporal::format_time_tz(t))),
         Value::Uuid(v)=>Some(Input::Text(crate::uuid::format(v))),
         Value::Blob(v)=>Some(Input::Text(crate::blob::format(&v))),
-        Value::Map(_,_,v)|Value::Nested(_,v)=>Some(Input::Text(crate::blob::format(&v))),
+        Value::Nested(schema,v)=>{
+            use crate::nested::{NestedType as T,NestedValue as V};
+            let ty=T::decode_schema(schema).map_err(|_|error("invalid nested INSERT schema"))?;
+            if matches!(&ty,T::Enum(_)){
+                let V::Enum(index)=ty.decode_value(&v).map_err(|_|error("invalid ENUM INSERT value"))? else{return Err(error("invalid ENUM INSERT value"));};
+                Some(Input::Text(crate::nested::enum_label(&ty,index).map_err(|_|error("invalid ENUM label"))?.to_owned()))
+            }else{Some(Input::Text(crate::blob::format(&v)))}
+        }
+        Value::Map(_,_,v)=>Some(Input::Text(crate::blob::format(&v))),
         Value::BitString(v)=>Some(Input::Text(crate::bitstring::format_encoded(&v).map_err(DatabaseError::Sql)?)),
         Value::BigIntList(v)=>Some(Input::Text(crate::list::format(&v))),
         Value::UBigIntList(v)=>Some(Input::Text(crate::list::unsigned_format(&v))),

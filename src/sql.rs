@@ -493,6 +493,18 @@ impl Parser {
     fn logical_type_at(&mut self,depth:usize)->Result<LogicalType,String>{
         if depth>crate::nested::MAX_DEPTH{return Err("nested type depth limit".into());}
         let name=self.ident()?;
+        if name=="enum"{
+            self.expect(Token::L)?;
+            let mut labels=Vec::new();
+            loop{
+                if labels.len()>=crate::nested::MAX_ELEMENTS{return Err("ENUM label limit".into());}
+                labels.push(self.text_literal()?);
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;
+            let t=crate::nested::catalog_type(&crate::nested::NestedType::Enum(labels)).map_err(|e|format!("ENUM type: {e:?}"))?;
+            return self.sequence_type_suffix(t);
+        }
         if name=="tuple"{
             let mut children=Vec::new();
             if self.take(Token::L)&&!self.take(Token::R){

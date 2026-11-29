@@ -21,6 +21,7 @@ pub enum NestedType{
     Scalar(LogicalType),
     Struct(Vec<Field>),
     Union(Vec<Field>),
+    Enum(Vec<String>),
     /// Unnamed ordered product; unlike STRUCT, field names do not exist.
     Tuple(Vec<NestedType>),
     List(Box<NestedType>),
@@ -41,6 +42,7 @@ pub enum NestedValue{
     Decimal(i128),
     Struct(Vec<NestedValue>),
     Union(u8,Box<NestedValue>),
+    Enum(u16),
     Sequence(Vec<NestedValue>),
     Map(Vec<(NestedValue,NestedValue)>),
 }
@@ -87,6 +89,17 @@ impl NestedType{
                     f.ty.validate_at(depth+1,nodes)?;
                 }
             }
+            Self::Enum(labels)=>{
+                if labels.is_empty(){return Err(NestedError::InvalidSchema);}
+                if labels.len()>MAX_ELEMENTS{return Err(NestedError::Limit);}
+                let mut seen=BTreeSet::new();
+                let mut bytes=0usize;
+                for label in labels{
+                    bytes=bytes.checked_add(label.len()).and_then(|n|n.checked_add(4)).ok_or(NestedError::Limit)?;
+                    if bytes>MAX_ENCODED_BYTES{return Err(NestedError::Limit);}
+                    if !seen.insert(label){return Err(NestedError::DuplicateField);}
+                }
+            }
             Self::Tuple(children)=>{
                 if children.len()>MAX_FIELDS{return Err(NestedError::Limit);}
                 for child in children{child.validate_at(depth+1,nodes)?;}
@@ -125,6 +138,13 @@ impl NestedType{
                 for f in fields{
                     byte(out,f.name.len() as u8)?;append(out,f.name.as_bytes())?;
                     f.ty.write_schema(out)?;
+                }
+            }
+            Self::Enum(labels)=>{
+                byte(out,7)?;append(out,&(labels.len() as u32).to_be_bytes())?;
+                for label in labels{
+                    append(out,&(label.len() as u32).to_be_bytes())?;
+                    append(out,label.as_bytes())?;
                 }
             }
             Self::Tuple(children)=>{
@@ -170,6 +190,17 @@ impl NestedType{
                     fields.push(Field{name,ty});
                 }
                 if tag==6{Self::Union(fields)}else{Self::Struct(fields)}
+            }
+            7=>{
+                let n=u32::from_be_bytes(r.fixed()?) as usize;
+                if n==0{return Err(NestedError::InvalidSchema);}
+                if n>MAX_ELEMENTS{return Err(NestedError::Limit);}
+                let mut labels=Vec::with_capacity(n);
+                for _ in 0..n{
+                    let len=u32::from_be_bytes(r.fixed()?) as usize;
+                    labels.push(std::str::from_utf8(r.take(len)?).map_err(|_|NestedError::InvalidEncoding)?.to_owned());
+                }
+                Self::Enum(labels)
             }
             5=>{
                 let n=u16::from_be_bytes(r.fixed()?) as usize;
@@ -236,6 +267,11 @@ impl NestedType{
                 }
                 byte(out,0)?;
             }
+            (Self::Enum(labels),NestedValue::Enum(index))=>{
+                if (*index as usize)>=labels.len(){return Err(NestedError::TypeMismatch);}
+                if labels.len()<=256{byte(out,*index as u8)?;}
+                else{append(out,&index.to_be_bytes())?;}
+            }
             (Self::Union(fields),NestedValue::Union(tag,value))=>{
                 let field=fields.get(*tag as usize).ok_or(NestedError::TypeMismatch)?;
                 byte(out,*tag)?;
@@ -294,6 +330,11 @@ impl NestedType{
                     else{(u128::from_be_bytes(r.fixed()?)^(1u128<<127))as i128};
                 Decimal::from_scaled(*d,v).map_err(|_|NestedError::InvalidEncoding)?;
                 NestedValue::Decimal(v)
+            }
+            Self::Enum(labels)=>{
+                let index=if labels.len()<=256{u16::from(r.byte()?)}else{u16::from_be_bytes(r.fixed()?)};
+                if index as usize>=labels.len(){return Err(NestedError::InvalidEncoding);}
+                NestedValue::Enum(index)
             }
             Self::Union(fields)=>{
                 let tag=r.byte()?;
@@ -845,6 +886,9 @@ pub(crate) fn catalog_sql_type(t:LogicalType)->Result<String,NestedError>{
                 }
                 format!("{}({})",if matches!(s,NestedType::Union(_)){"UNION"}else{"STRUCT"},out.join(","))
             }
+            NestedType::Enum(labels)=>{
+                format!("ENUM({})",labels.iter().map(|label|format!("'{}'",label.replace('\'',"''"))).collect::<Vec<_>>().join(","))
+            }
             NestedType::Tuple(children)=>{
                 if children.is_empty(){"TUPLE".into()}
                 else{format!("TUPLE({})",children.iter().map(spelling).collect::<Result<Vec<_>,_>>()?.join(","))}
@@ -870,6 +914,10 @@ pub fn format_catalog_nested(schema_bytes:&[u8],bytes:&[u8])->Result<String,Nest
             (NestedType::Struct(fields),NestedValue::Struct(values))=>{
                 let mut out=Vec::new();for (f,v) in fields.iter().zip(values){out.push(format!("{}: {}",f.name,render(&f.ty,v)?));}
                 format!("{{{}}}",out.join(", "))
+            }
+            (NestedType::Enum(labels),NestedValue::Enum(index))=>{
+                let label=labels.get(*index as usize).ok_or(NestedError::TypeMismatch)?;
+                format!("'{}'",label.replace('\'',"''"))
             }
             (NestedType::Union(fields),NestedValue::Union(tag,value))=>{
                 let f=fields.get(*tag as usize).ok_or(NestedError::TypeMismatch)?;
@@ -1721,5 +1769,54 @@ mod union_codec_tests{
         assert!(union_cast_plan(&a.ty,&NestedType::Union(vec![a.clone(),Field{name:"other".into(),ty:a.ty.clone()}])).is_err());
         assert!(NestedType::Union(vec![]).validate().is_err());
         assert!(NestedType::Union(vec![a.clone(),a]).validate().is_err());
+    }
+}
+
+
+/// Labels are schema data, not per-row payload. Their declaration order
+/// is the exact ordinal coordinate; label matching is case sensitive.
+pub(crate) fn enum_index(schema:&NestedType,label:&str)->Result<u16,NestedError>{
+    let NestedType::Enum(labels)=schema else{return Err(NestedError::TypeMismatch);};
+    let i=labels.iter().position(|v|v==label).ok_or(NestedError::UnknownField)?;
+    u16::try_from(i).map_err(|_|NestedError::Limit)
+}
+pub(crate) fn enum_label(schema:&NestedType,index:u16)->Result<&str,NestedError>{
+    let NestedType::Enum(labels)=schema else{return Err(NestedError::TypeMismatch);};
+    labels.get(index as usize).map(String::as_str).ok_or(NestedError::TypeMismatch)
+}
+pub(crate) fn enum_input(t:LogicalType,label:&str)->Result<Option<Vec<u8>>,NestedError>{
+    if !t.is_nested(){return Ok(None);}
+    let schema=catalog_schema(t)?;
+    if !matches!(&schema,NestedType::Enum(_)){return Ok(None);}
+    let index=enum_index(&schema,label)?;
+    schema.encode_value(&NestedValue::Enum(index)).map(Some)
+}
+#[cfg(test)]
+mod enum_codec_tests{
+    use super::*;
+    use NestedValue as V;
+    #[test]
+    fn ordinal_encoding_boundaries_and_labels(){
+        for n in [1usize,255,256,257,65536]{
+            let schema=NestedType::Enum((0..n).map(|i|format!("label_{i}")).collect());
+            let bytes=schema.encode_schema().unwrap();
+            assert_eq!(NestedType::decode_schema(&bytes),Ok(schema.clone()));
+            let index=(n-1) as u16;
+            let value=schema.encode_value(&V::Enum(index)).unwrap();
+            assert_eq!(value.len(),if n<=256{2}else{3});
+            assert_eq!(schema.decode_value(&value),Ok(V::Enum(index)));
+            assert_eq!(enum_index(&schema,&format!("label_{}",n-1)),Ok(index));
+            assert_eq!(enum_label(&schema,index).unwrap(),format!("label_{}",n-1));
+            if n>1{assert!(schema.encode_value(&V::Enum(0)).unwrap()<value);}
+            if n<65536{assert!(schema.encode_value(&V::Enum(n as u16)).is_err());}
+        }
+        let schema=NestedType::Enum(vec!["z".into(),"a".into(),"A".into(),"it's".into(),"".into()]);
+        let ty=catalog_type(&schema).unwrap();
+        assert_eq!(catalog_sql_type(ty).unwrap(),"ENUM('z','a','A','it''s','')");
+        assert_eq!(enum_index(&schema,"a"),Ok(1));
+        assert_eq!(enum_index(&schema,"A"),Ok(2));
+        assert!(enum_index(&schema,"missing").is_err());
+        assert!(NestedType::Enum(vec!["a".into(),"a".into()]).validate().is_err());
+        assert!(NestedType::Enum(vec![]).validate().is_err());
     }
 }

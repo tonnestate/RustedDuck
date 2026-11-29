@@ -80,6 +80,9 @@ impl Dictionary{
         if t.is_nested(){return match v{
             None=>Ok(vec![None]),
             Some(crate::sql::Input::Text(s))=>{
+                if let Some(bytes)=crate::nested::enum_input(t,&s).map_err(|e|format!("ENUM input: {e:?}"))?{
+                    return self.intern_blob(&bytes).map(|id|vec![Some(id)]);
+                }
                 let bytes=crate::blob::parse(&s)?;
                 if !crate::nested::valid_catalog_nested(t,&bytes){return Err("invalid nested payload".into());}
                 self.intern_blob(&bytes).map(|id|vec![Some(id)])
