@@ -70,7 +70,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect}
+pub(crate) enum Function{Length,Extract,Contains,Append,Prepend,Concat,StrictConcat,Slice,Sum,Avg,Min,Max,Sort,Distinct,Reverse,Position,HasAny,HasAll,Intersect,InnerProduct,NegativeInnerProduct,Distance,CosineSimilarity,CosineDistance}
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
@@ -81,6 +81,11 @@ impl Function{
         "list_has_any"|"array_has_any"=>Self::HasAny,
         "list_has_all"|"array_has_all"=>Self::HasAll,
         "list_intersect"|"array_intersect"=>Self::Intersect,
+        "list_inner_product"|"list_dot_product"|"array_inner_product"|"array_dot_product"=>Self::InnerProduct,
+        "list_negative_inner_product"|"list_negative_dot_product"|"array_negative_inner_product"|"array_negative_dot_product"=>Self::NegativeInnerProduct,
+        "list_distance"|"array_distance"=>Self::Distance,
+        "list_cosine_similarity"|"array_cosine_similarity"=>Self::CosineSimilarity,
+        "list_cosine_distance"|"array_cosine_distance"=>Self::CosineDistance,
         "list_append"|"array_append"|"array_push_back"=>Self::Append,
         "list_prepend"|"array_prepend"|"array_push_front"=>Self::Prepend,
         "list_concat"|"list_cat"|"array_concat"|"array_cat"=>Self::Concat,
@@ -92,6 +97,8 @@ impl Function{
     pub(crate) fn name(self)->&'static str{match self{
         Self::Length=>"length",Self::Extract=>"list_extract",Self::Contains=>"list_contains",
         Self::Position=>"list_position",Self::HasAny=>"list_has_any",Self::HasAll=>"list_has_all",Self::Intersect=>"list_intersect",
+        Self::InnerProduct=>"list_inner_product",Self::NegativeInnerProduct=>"list_negative_inner_product",
+        Self::Distance=>"list_distance",Self::CosineSimilarity=>"list_cosine_similarity",Self::CosineDistance=>"list_cosine_distance",
         Self::Append=>"list_append",Self::Prepend=>"list_prepend",Self::Concat=>"list_concat",
         Self::StrictConcat=>"list_concat_strict",Self::Slice=>"list_slice",
         Self::Sum=>"list_sum",Self::Avg=>"list_avg",Self::Min=>"list_min",Self::Max=>"list_max",
@@ -1098,5 +1105,144 @@ mod sequence_set_tests{
             assert!(matches!(sequence_set(Function::HasAll,t,&a,&null),Ok(Output::Scalar(Some(1)))));
             assert!(matches!(sequence_set(Function::HasAny,t,&a,&null),Ok(Output::Scalar(Some(0)))));
         }
+    }
+}
+
+// Numerical folds consume canonical element coordinates directly. SQL
+// FLOAT arithmetic stays f32 throughout the fold, DOUBLE stays f64.
+// Only cosine requires a possible second pass over scaled coordinates.
+impl Function{
+    pub(crate) fn is_vector_fold(self)->bool{
+        matches!(self,Self::InnerProduct|Self::NegativeInnerProduct|Self::Distance|Self::CosineSimilarity|Self::CosineDistance)
+    }
+}
+pub(crate) fn vector_numeric(t:LogicalType)->bool{
+    t.is_bigint_sequence()||t.float_element().is_some()||t.decimal_element().is_some()
+}
+fn vector_len(t:LogicalType,bytes:&[u8])->Result<usize,String>{
+    if !vector_numeric(t){return Err("vector requires numeric elements".into());}
+    let stride=fixed_stride(t).ok_or("invalid vector type")?;
+    if bytes.len()%stride!=0{return Err("invalid vector length".into());}
+    let n=bytes.len()/stride;
+    if n>MAX_ELEMENTS||t.array_length().is_some_and(|d|d as usize!=n){return Err("invalid vector dimension".into());}
+    Ok(n)
+}
+fn vector_value(t:LogicalType,p:&[u8])->Result<f64,String>{
+    if let Some(e)=t.float_element(){
+        let k=float_decode_element(e,p).ok_or("invalid float element")?.ok_or("vector contains NULL element")?;
+        return Ok(if e==LogicalType::Float{f64::from(crate::numeric::float_from_key(k))}else{crate::numeric::double_from_key(k)});
+    }
+    if let Some(d)=t.decimal_element(){
+        let v=decimal_decode_element(d,p).ok_or("invalid decimal element")?.ok_or("vector contains NULL element")?;
+        // Match the explicit DECIMAL -> DOUBLE conversion, using the
+        // existing exact-rational rounding path rather than two casts.
+        return crate::numeric::scaled_mean(v.coefficient(),1,d.scale()).ok_or_else(||"invalid decimal conversion".into());
+    }
+    if t.is_bigint_sequence()&&p.len()==9{
+        if p[0]!=0{return Err("vector contains NULL or invalid element".into());}
+        let k=(u64::from_be_bytes(p[1..].try_into().map_err(|_|"invalid integer element")?)^(1u64<<63))as i64;
+        return Ok(k as f64);
+    }
+    Err("invalid vector element".into())
+}
+macro_rules! vector_fold_impl{
+    ($name:ident,$f:ty,$key:path)=>{
+        fn $name(f:Function,at:LogicalType,a:&[u8],bt:LogicalType,b:&[u8])->Result<Option<i64>,String>{
+            let n=vector_len(at,a)?;
+            if n!=vector_len(bt,b)?{return Err("vector dimensions must be equal".into());}
+            let cosine=matches!(f,Function::CosineSimilarity|Function::CosineDistance);
+            if n==0&&cosine{return Ok(None);}
+            let sa=fixed_stride(at).ok_or("invalid vector type")?;
+            let sb=fixed_stride(bt).ok_or("invalid vector type")?;
+            let pairs=||a.chunks_exact(sa).zip(b.chunks_exact(sb)).map(|(x,y)|{
+                Ok::<($f,$f),String>((vector_value(at,x)? as $f,vector_value(bt,y)? as $f))
+            });
+            let mut sum:$f=0.0;
+            let mut norm_a:$f=0.0;let mut norm_b:$f=0.0;
+            let mut max_a:$f=0.0;let mut max_b:$f=0.0;
+            for pair in pairs(){
+                let(x,y)=pair?;
+                if f==Function::Distance{let d=x-y;sum+=d*d;}
+                else{
+                    sum+=x*y;
+                    if cosine{
+                        norm_a+=x*x;norm_b+=y*y;
+                        max_a=max_a.max(x.abs());max_b=max_b.max(y.abs());
+                    }
+                }
+            }
+            let out=match f{
+                Function::InnerProduct=>sum,
+                Function::NegativeInnerProduct=>-sum,
+                Function::Distance=>sum.sqrt(),
+                Function::CosineSimilarity|Function::CosineDistance=>{
+                    let product=norm_a*norm_b;
+                    let similarity=if sum.is_finite()&&product.is_finite()&&product>=<$f>::MIN_POSITIVE{
+                        sum/product.sqrt()
+                    }else if max_a==0.0||max_b==0.0||!max_a.is_finite()||!max_b.is_finite(){
+                        <$f>::NAN
+                    }else{
+                        let(mut dot,mut aa,mut bb)=(0.0 as $f,0.0 as $f,0.0 as $f);
+                        for pair in pairs(){
+                            let(x,y)=pair?;let x=x/max_a;let y=y/max_b;
+                            dot+=x*y;aa+=x*x;bb+=y*y;
+                        }
+                        dot/(aa*bb).sqrt()
+                    };
+                    let similarity=if similarity.is_nan(){similarity}else{similarity.clamp(-1.0,1.0)};
+                    if f==Function::CosineDistance{1.0-similarity}else{similarity}
+                }
+                _=>return Err("invalid vector fold".into()),
+            };
+            Ok(Some($key(out)))
+        }
+    };
+}
+vector_fold_impl!(vector_fold_f32,f32,crate::numeric::float_key);
+vector_fold_impl!(vector_fold_f64,f64,crate::numeric::double_key);
+
+pub(crate) fn vector_fold(f:Function,at:LogicalType,a:&[u8],bt:LogicalType,b:&[u8],result:LogicalType)->Result<Option<i64>,String>{
+    match result{
+        LogicalType::Float=>vector_fold_f32(f,at,a,bt,b),
+        LogicalType::Double=>vector_fold_f64(f,at,a,bt,b),
+        _=>Err("invalid vector result type".into()),
+    }
+}
+
+#[cfg(test)]
+mod vector_fold_tests{
+    use super::*;
+    #[test]
+    fn native_vector_math_and_edge_cases(){
+        for (t,result) in [(LogicalType::FloatList,LogicalType::Float),(LogicalType::DoubleList,LogicalType::Double)]{
+            let a=float_encode_for(t,"[3,4]").unwrap();
+            let b=float_encode_for(t,"[0,4]").unwrap();
+            let run=|f,a:&[u8],b:&[u8]|vector_fold(f,t,a,t,b,result).unwrap().map(|k|
+                if result==LogicalType::Float{f64::from(crate::numeric::float_from_key(k))}else{crate::numeric::double_from_key(k)});
+            assert_eq!(run(Function::InnerProduct,&a,&b),Some(16.0));
+            assert_eq!(run(Function::NegativeInnerProduct,&a,&b),Some(-16.0));
+            assert_eq!(run(Function::Distance,&a,&b),Some(3.0));
+            assert!((run(Function::CosineSimilarity,&a,&b).unwrap()-0.8).abs()<1e-6);
+            assert!((run(Function::CosineDistance,&a,&b).unwrap()-0.2).abs()<1e-6);
+            let z=float_encode_for(t,"[0,0]").unwrap();
+            assert!(run(Function::CosineSimilarity,&z,&a).unwrap().is_nan());
+            assert_eq!(run(Function::InnerProduct,&[],&[]),Some(0.0));
+            assert_eq!(run(Function::Distance,&[],&[]),Some(0.0));
+            assert_eq!(run(Function::CosineDistance,&[],&[]),None);
+            assert!(vector_fold(Function::Distance,t,&a,t,&[],result).is_err());
+            let null=float_encode_for(t,"[NULL,4]").unwrap();
+            assert!(vector_fold(Function::InnerProduct,t,&a,t,&null,result).is_err());
+            let inf=float_encode_for(t,"[inf,4]").unwrap();
+            assert!(run(Function::CosineSimilarity,&inf,&a).unwrap().is_nan());
+            let huge=if result==LogicalType::Float{"[1e30,1e30]"}else{"[1e300,1e300]"};
+            let tiny=if result==LogicalType::Float{"[1e-30,1e-30]"}else{"[1e-300,1e-300]"};
+            for literal in [huge,tiny]{
+                let x=float_encode_for(t,literal).unwrap();
+                assert!((run(Function::CosineSimilarity,&x,&x).unwrap()-1.0).abs()<1e-6);
+            }
+        }
+        let a=encode(&[Some(3),Some(4)]);
+        let b=float_encode_for(LogicalType::DoubleList,"[3,4]").unwrap();
+        assert_eq!(vector_fold(Function::InnerProduct,LogicalType::BigIntList,&a,LogicalType::DoubleList,&b,LogicalType::Double),Ok(Some(crate::numeric::double_key(25.0))));
     }
 }
