@@ -695,6 +695,22 @@ impl Parser<'_> {
                     if !function.accepts_arity(args.len()){return Err("invalid named function arity".into());}
                     return Ok(Scalar::ListCall(function,args));
                 }
+                if function==crate::list::Function::Unnest{
+                    let expr=self.scalar(depth+1)?;
+                    let mut args=vec![expr];
+                    if self.take(Token::Comma){
+                        let name=self.ident()?;
+                        self.expect(Token::Colon)?;self.expect(Token::Op(Compare::Eq))?;
+                        let depth=match name.as_str(){
+                            "recursive"=>if self.eat("true"){crate::nested::MAX_DEPTH as i64}else if self.eat("false"){1}else{return Err("UNNEST recursive requires boolean constant".into());},
+                            "max_depth"=>match self.next(){Some(Token::Int(n)) if n>0&&n<=crate::nested::MAX_DEPTH as u128=>n as i64,_=>return Err("UNNEST max_depth out of range".into())},
+                            _=>return Err("unsupported UNNEST option".into()),
+                        };
+                        args.push(Scalar::Literal(Some(depth)));
+                    }
+                    self.expect(Token::R)?;
+                    return Ok(Scalar::ListCall(function,args));
+                }
                 if function==crate::list::Function::Reduce{
                     let list=self.scalar(depth+1)?;
                     self.expect(Token::Comma)?;self.word("lambda")?;
@@ -1147,8 +1163,11 @@ impl Parser<'_> {
             items.push(item);aliases.push(alias);distinct_args.push(distinct_arg);
             if !self.take(Token::Comma){break;}
         }
-        self.word("from")?;
-        let mut relations=vec![self.relation()?];let mut equalities=Vec::new();let mut joins=Vec::new();
+        let first=if self.eat("from"){self.relation()?}
+        else if items.iter().any(|i|matches!(i,Item::Expression(Scalar::ListCall(crate::list::Function::Unnest,_)))){
+            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None}
+        }else{return Err("expected from".into());};
+        let mut relations=vec![first];let mut equalities=Vec::new();let mut joins=Vec::new();
         loop{
             let comma=self.take(Token::Comma);
             let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};

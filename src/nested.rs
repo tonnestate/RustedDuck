@@ -1872,3 +1872,94 @@ pub(crate) fn schema_contains(schema:&NestedType,needle:&NestedType)->bool{
         _=>false,
     }
 }
+
+
+/// A list layer contributes rows; a STRUCT layer contributes fields.
+/// Recursion through a STRUCT never expands lists inside that STRUCT.
+#[derive(Clone,Debug)]
+pub(crate) struct UnnestPlan{
+    pub fields:Vec<(Option<String>,NestedType)>,
+    pub expands_rows:bool,
+    lists:usize,struct_depth:usize,
+}
+impl UnnestPlan{
+    pub(crate) fn new(schema:&NestedType,depth:usize)->Result<Self,NestedError>{
+        if depth==0||depth>MAX_DEPTH{return Err(NestedError::Limit);}
+        schema.validate()?;
+        let mut child=schema;
+        let mut remaining=depth;
+        let mut lists=0;
+        while remaining>0{
+            if let Some(next)=sequence_child(child){child=next;lists+=1;remaining-=1;}else{break;}
+        }
+        let expands_rows=lists>0;
+        if !expands_rows&&!matches!(child,NestedType::Struct(_)){return Err(NestedError::TypeMismatch);}
+        let mut fields=Vec::new();
+        fn field_plan(t:&NestedType,name:Option<String>,depth:usize,out:&mut Vec<(Option<String>,NestedType)>)->Result<(),NestedError>{
+            if depth>0{
+                if let NestedType::Struct(fields)=t{
+                    for f in fields{field_plan(&f.ty,Some(f.name.clone()),depth-1,out)?;}
+                    return Ok(());
+                }
+            }
+            if out.len()>=MAX_FIELDS{return Err(NestedError::Limit);}
+            out.push((name,t.clone()));Ok(())
+        }
+        field_plan(child,None,remaining,&mut fields)?;
+        Ok(Self{fields,expands_rows,lists,struct_depth:remaining})
+    }
+    pub(crate) fn expand(&self,schema:&NestedType,value:NestedValue)->Result<Vec<Vec<NestedValue>>,NestedError>{
+        fn fields(t:&NestedType,v:NestedValue,depth:usize,out:&mut Vec<NestedValue>)->Result<(),NestedError>{
+            if depth>0{
+                if let NestedType::Struct(f)=t{
+                    match v{
+                        NestedValue::Null=>for field in f{fields(&field.ty,NestedValue::Null,depth-1,out)?;},
+                        NestedValue::Struct(v) if v.len()==f.len()=>for (field,val) in f.iter().zip(v){fields(&field.ty,val,depth-1,out)?;},
+                        _=>return Err(NestedError::TypeMismatch),
+                    }
+                    return Ok(());
+                }
+            }
+            out.push(v);Ok(())
+        }
+        fn visit(t:&NestedType,v:NestedValue,lists:usize,depth:usize,out:&mut Vec<Vec<NestedValue>>,work:&mut usize)->Result<(),NestedError>{
+            tick(work,MAX_VALUE_NODES)?;
+            if lists>0{
+                let c=sequence_child(t).ok_or(NestedError::TypeMismatch)?;
+                match v{
+                    NestedValue::Null=>{},
+                    NestedValue::Sequence(values)=>for v in values{visit(c,v,lists-1,depth,out,work)?;},
+                    _=>return Err(NestedError::TypeMismatch),
+                }
+            }else{
+                if out.len()>=MAX_ELEMENTS{return Err(NestedError::Limit);}
+                let mut row=Vec::new();fields(t,v,depth,&mut row)?;
+                out.push(row);
+            }
+            Ok(())
+        }
+        let mut out=Vec::new();
+        visit(schema,value,self.lists,self.struct_depth,&mut out,&mut 0)?;
+        Ok(out)
+    }
+}
+#[cfg(test)]
+mod unnest_plan_tests{
+    use super::*;
+    use NestedValue as V;
+    #[test]
+    fn recursion_depth_and_struct_fields(){
+        let t=NestedType::List(Box::new(NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)))));
+        let v=V::Sequence(vec![V::Sequence(vec![V::Integer(1),V::Integer(2)]),V::Null,V::Sequence(vec![V::Integer(3)])]);
+        let shallow=UnnestPlan::new(&t,1).unwrap();
+        assert_eq!(shallow.expand(&t,v.clone()).unwrap().len(),3);
+        let deep=UnnestPlan::new(&t,2).unwrap();
+        assert_eq!(deep.expand(&t,v).unwrap(),vec![vec![V::Integer(1)],vec![V::Integer(2)],vec![V::Integer(3)]]);
+        assert!(deep.expand(&t,V::Null).unwrap().is_empty());
+        let s=NestedType::Struct(vec![Field{name:"x".into(),ty:t.clone()},Field{name:"y".into(),ty:NestedType::Struct(vec![Field{name:"z".into(),ty:NestedType::Scalar(LogicalType::BigInt)}])}]);
+        let plan=UnnestPlan::new(&s,MAX_DEPTH).unwrap();
+        assert_eq!(plan.fields.len(),2);
+        assert_eq!(plan.fields[0].1,t);
+        assert_eq!(plan.expand(&s,V::Null).unwrap(),vec![vec![V::Null,V::Null]]);
+    }
+}

@@ -5637,3 +5637,33 @@ mod json_multi_path_sql_tests{
         assert_eq!(rows[1],vec![Value::Null;5]);
     }
 }
+
+
+/// Decode a materialized sequence or STRUCT using its admitted logical
+/// type. For flat lists retain the original native numeric domain.
+pub(super) fn unnest_input_value(t:LogicalType,v:&Value)->Result<crate::nested::NestedValue,DatabaseError>{
+    use crate::nested::NestedValue as V;
+    Ok(match v{
+        Value::Null=>V::Null,
+        Value::Nested(schema,bytes)=>{
+            if !matches!(t,LogicalType::Nested(expected) if expected==*schema){return Err(error("UNNEST schema mismatch"));}
+            crate::nested::NestedType::decode_schema(schema).and_then(|s|s.decode_value(bytes)).map_err(|_|error("invalid UNNEST payload"))?
+        }
+        Value::BigIntList(v)=>V::Sequence(v.iter().map(|x|x.map_or(V::Null,|x|V::Integer(i128::from(x)))).collect()),
+        Value::UBigIntList(v)=>V::Sequence(v.iter().map(|x|x.map_or(V::Null,|x|V::Integer(i128::from(x)))).collect()),
+        Value::BoolList(v)=>V::Sequence(v.iter().map(|x|x.map_or(V::Null,V::Boolean)).collect()),
+        Value::TextList(v)=>V::Sequence(v.iter().map(|x|x.as_ref().map_or(V::Null,|x|V::Text(x.to_string()))).collect()),
+        Value::DecimalList(v)=>V::Sequence(v.iter().map(|x|x.map_or(V::Null,|x|V::Decimal(x.coefficient()))).collect()),
+        Value::FloatList(v)=>{
+            let child=crate::list::sequence_element(t).ok_or_else(||error("UNNEST float element type"))?;
+            V::Sequence(v.iter().map(|x|x.map_or(V::Null,|k|V::FloatKey(if child==LogicalType::Float{numeric::float_key(numeric::double_from_key(k) as f32)}else{k}))).collect())
+        }
+        _=>return Err(error("UNNEST requires LIST, ARRAY or STRUCT")),
+    })
+}
+pub(super) fn unnest_output_value(t:LogicalType,v:crate::nested::NestedValue,dictionary:&mut Dictionary,work:&mut usize)->Result<Value,DatabaseError>{
+    let lanes=nested_to_coordinates(t,v,dictionary,work)?;
+    let columns=lanes.into_iter().map(|v|crate::representation::choose(vec![v])).collect();
+    let block=PredicateBlock::from_columns(1,columns,cache_limit()).map_err(QueryError::from)?;
+    Ok(super::wide_select::read_value_at(&block,t,dictionary,0,0))
+}

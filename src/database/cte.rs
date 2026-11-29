@@ -198,7 +198,7 @@ fn sync_recurring(entry:&mut Entry,state:&RecursionState,work:&mut usize)->Resul
 }
 
 fn identity(s:&Select)->bool{
-    !has_json_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
+    !has_json_sources(s)&&!has_unnest_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
         &&s.joins.is_empty()&&s.equalities.is_empty()
         &&s.items.len()==1&&matches!(&s.items[0],Item::Star)
         &&s.aliases.iter().all(Option::is_none)
@@ -252,6 +252,7 @@ impl Database{
                 backups.push((name,old));
             }
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
+            self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
             run(self,s)
         })();
         // Includes definition errors, invalid body bindings, output
@@ -755,5 +756,183 @@ mod json_lateral_tests{
         assert_eq!(columns.len(),12);assert!(!columns.iter().any(|c|c.contains("correlation")));
         assert!(db.execute("SELECT * FROM t, json_each(other.j) AS e").is_err());
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+pub(super) fn has_unnest_sources(s:&Select)->bool{
+    s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::ListCall(crate::list::Function::Unnest,_))))||
+        s.set_ops.iter().any(|(_,rhs)|has_unnest_sources(rhs))
+}
+struct UnnestProjection{
+    plan:Option<crate::nested::UnnestPlan>,
+    schema:Option<crate::nested::NestedType>,
+    input_type:LogicalType,types:Vec<LogicalType>,
+    cache:HashMap<Value,std::sync::Arc<Vec<Vec<Value>>>>,
+}
+impl Database{
+    fn materialize_unnest_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::ListCall(crate::list::Function::Unnest,_)))){
+            self.materialize_unnest(s,cells,backups)?;
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_unnest_sources(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn materialize_unnest(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        use crate::nested::{self as ns,NestedType as T,UnnestPlan};
+        use crate::list::Function;
+        use sql::{Scalar,Name,OrderKey};
+        if s.relations.len()!=1||!s.groups.is_empty()||!s.joins.is_empty()||
+            s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)))||
+            s.distinct.as_ref().is_some_and(|v|!v.is_empty()){
+            return Err(error("UNNEST currently requires a single input and nonaggregate projection"));
+        }
+        if s.relations[0].table==".unnest_unit"{
+            let entry=self.build_cte(vec!["_unit".into()],vec![LogicalType::BigInt],vec![vec![Value::Integer(1)]])?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"unnest_unit")?;
+            self.catalog.insert(name.clone(),entry);s.relations[0].table=name.clone();backups.push((name,None));
+        }
+        let input=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown UNNEST source"))?;
+        let alias=s.relations[0].alias.clone();
+        let mut items=Vec::new();let mut headings=Vec::new();let mut depths=Vec::new();let mut nulls=Vec::new();
+        for (item,heading) in s.items.iter().zip(&s.aliases){
+            if matches!(item,Item::Star){
+                for n in &input.names{
+                    items.push(Item::Column(Name{qualifier:Some(alias.clone()),column:n.clone()}));
+                    headings.push(n.clone());depths.push(0);nulls.push(false);
+                }
+            }else if let Item::Expression(Scalar::ListCall(Function::Unnest,args))=item{
+                let expr=args.first().ok_or_else(||error("UNNEST argument required"))?;
+                let depth=match args.get(1){None=>1,Some(Scalar::Literal(Some(n))) if *n>0=>*n as usize,_=>return Err(error("invalid UNNEST depth"))};
+                items.push(Item::Expression(expr.clone()));
+                headings.push(heading.clone().unwrap_or_else(||item_label(item)));
+                depths.push(depth);nulls.push(matches!(expr,Scalar::Literal(None)));
+            }else{
+                items.push(item.clone());headings.push(heading.clone().unwrap_or_else(||item_label(item)));
+                depths.push(0);nulls.push(false);
+            }
+        }
+        let mut source=s.clone();
+        source.items=items;source.aliases=(0..depths.len()).map(|i|Some(format!("_un_input_{i}"))).collect();
+        source.distinct_args=vec![false;depths.len()];
+        source.set_ops.clear();source.ctes.clear();source.order.clear();source.limit=None;source.offset=0;source.distinct=None;
+        let (input_types,result)=self.select_typed(source)?;
+        let ResultSet::Rows{rows,..}=result else{return Err(error("UNNEST source requires rows"));};
+        let mut projections=Vec::new();let mut output_names=Vec::new();let mut output_types=Vec::new();
+        for (i,&ty) in input_types.iter().enumerate(){
+            let (schema,plan,types)=if depths[i]==0{(None,None,vec![ty])}
+            else{
+                let schema=if nulls[i]{T::List(Box::new(T::Scalar(LogicalType::BigInt)))}
+                else{ns::catalog_schema(ty).map_err(|_|error("unsupported UNNEST input type"))?};
+                let plan=UnnestPlan::new(&schema,depths[i]).map_err(|_|error("invalid UNNEST schema or depth"))?;
+                let types=plan.fields.iter().map(|(_,t)|ns::catalog_type(t).map_err(|_|error("unsupported UNNEST output type"))).collect::<Result<Vec<_>,_>>()?;
+                (Some(schema),Some(plan),types)
+            };
+            if let Some(plan)=&plan{
+                for (field,_) in &plan.fields{
+                    output_names.push(field.clone().unwrap_or_else(||headings[i].clone()));
+                }
+            }else{output_names.push(headings[i].clone());}
+            output_types.extend(types.iter().copied());
+            projections.push(UnnestProjection{plan,schema,input_type:ty,types,cache:HashMap::new()});
+        }
+        let width=wide::width(&output_types);
+        if width==0||width>256{return Err(error("UNNEST output width limit"));}
+        let mut output=Vec::new();let mut dictionary=super::Dictionary::default();let mut work=0usize;
+        let mut cache_cells=0usize;let mut output_bytes=0usize;
+        for row in rows{
+            if row.len()!=projections.len(){return Err(error("UNNEST input width mismatch"));}
+            let mut chunks=Vec::new();let mut row_count=0;let mut any_list=false;
+            for (p,value) in projections.iter_mut().zip(row){
+                if let (Some(plan),Some(schema))=(&p.plan,&p.schema){
+                    let chunk=if let Some(v)=p.cache.get(&value){v.clone()}else{
+                        let nested=super::typed_arithmetic::unnest_input_value(p.input_type,&value)?;
+                        let rows=plan.expand(schema,nested).map_err(|_|error("UNNEST expansion limit or value mismatch"))?;
+                        charge(&mut cache_cells,rows.len().max(1),p.types.len())?;
+                        let rows=rows.into_iter().map(|row|{
+                            if row.len()!=p.types.len(){return Err(error("UNNEST plan width mismatch"));}
+                            row.into_iter().zip(&p.types).map(|(v,t)|super::typed_arithmetic::unnest_output_value(*t,v,&mut dictionary,&mut work)).collect::<Result<Vec<_>,_>>()
+                        }).collect::<Result<Vec<_>,DatabaseError>>()?;
+                        let rows=std::sync::Arc::new(rows);
+                        if p.cache.len()>=crate::text::MAX_ENTRIES{return Err(error("UNNEST distinct input limit"));}
+                        p.cache.insert(value,rows.clone());rows
+                    };
+                    if plan.expands_rows{any_list=true;row_count=row_count.max(chunk.len());}
+                    chunks.push((plan.expands_rows,p.types.len(),chunk));
+                }else{chunks.push((false,1,std::sync::Arc::new(vec![vec![value]])));}
+            }
+            if !any_list{row_count=1;}
+            if row_count>self.limits.max_table_rows.saturating_sub(output.len()){return Err(error("UNNEST output row limit"));}
+            charge(cells,row_count,width)?;
+            for i in 0..row_count{
+                let mut values=Vec::with_capacity(output_types.len());
+                for (expand,w,chunk) in &chunks{
+                    let index=if *expand{i}else{0};
+                    if let Some(v)=chunk.get(index){values.extend(v.iter().cloned());}
+                    else{values.extend(std::iter::repeat(Value::Null).take(*w));}
+                }
+                for v in &values{
+                    let bytes=unnest_value_bytes(v);
+                    output_bytes=output_bytes.checked_add(bytes).ok_or_else(||error("UNNEST payload overflow"))?;
+                    if output_bytes>crate::text::MAX_BYTES{return Err(error("UNNEST payload limit"));}
+                }
+                output.push(values);
+            }
+        }
+        let keys=super::bind_order(&s.order,&output_names,|n|{
+            if n.qualifier.as_ref().is_some_and(|q|q!=&alias){return Err(error("unknown UNNEST ORDER BY qualifier"));}
+            let mut found=output_names.iter().enumerate().filter(|(_,name)|*name==&n.column).map(|(i,_)|i);
+            let i=found.next().ok_or_else(||error("UNNEST ORDER BY requires projected column"))?;
+            if found.next().is_some(){return Err(error("ambiguous UNNEST ORDER BY column"));}Ok(i)
+        })?;
+        s.order=keys.into_iter().map(|(i,descending,nulls_first)|sql::Order{key:OrderKey::Position(i),descending,nulls_first}).collect();
+        let names=(0..output_names.len()).map(|i|format!("_un_output_{i}")).collect::<Vec<_>>();
+        let entry=self.build_cte(names.clone(),output_types,output)?;
+        let name=temporary_relation_name(&self.catalog,backups.len(),"unnest")?;
+        self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
+        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None}];
+        s.items=names.into_iter().map(|column|Item::Column(Name{qualifier:None,column})).collect();
+        s.aliases=output_names.into_iter().map(Some).collect();s.distinct_args=vec![false;s.items.len()];s.filter=None;
+        Ok(())
+    }
+}
+fn temporary_relation_name(catalog:&BTreeMap<String,Entry>,mut i:usize,kind:&str)->Result<String,DatabaseError>{
+    loop{
+        let name=format!(".{kind}_{i}");
+        if !catalog.contains_key(&name){return Ok(name);}
+        i=i.checked_add(1).ok_or_else(||error("temporary relation name overflow"))?;
+    }
+}
+fn item_label(item:&Item)->String{
+    match item{Item::Column(n)=>n.column.clone(),Item::Expression(e)=>e.label(),_=>"_expression".into()}
+}
+fn unnest_value_bytes(v:&Value)->usize{
+    match v{
+        Value::Text(s)=>s.len(),Value::Nested(_,s)|Value::Blob(s)|Value::BitString(s)|Value::Map(_,_,s)=>s.len(),
+        Value::TextList(v)=>v.iter().map(|s|s.as_ref().map_or(1,|s|s.len().saturating_add(1))).fold(0usize,usize::saturating_add),
+        Value::BigIntList(v)=>v.len().saturating_mul(9),Value::UBigIntList(v)=>v.len().saturating_mul(9),
+        Value::BoolList(v)=>v.len(),Value::FloatList(v)=>v.len().saturating_mul(9),Value::DecimalList(v)=>v.len().saturating_mul(17),
+        _=>0,
+    }
+}
+#[cfg(test)]
+mod unnest_sql_tests{
+    use super::*;
+    #[test]
+    fn zip_padding_recursion_structs_and_scope(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT unnest([1,2,3]) AS a,unnest([10,20]) AS b").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(20)],vec![Value::Integer(3),Value::Null]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT unnest([[1,2],[3]],recursive := true) AS x").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Integer(3)]]);
+        let ResultSet::Rows{columns,rows}=db.execute("SELECT unnest(struct_pack(a:=1,b:=struct_pack(c:=2)),max_depth := 2)").unwrap()else{panic!("rows")};
+        assert_eq!(columns,vec!["a","c"]);assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT unnest(NULL)").unwrap()else{panic!("rows")};assert!(rows.is_empty());
+        db.execute("CREATE TABLE t(id BIGINT, a BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[5,6]),(2,[5,6]),(3,[]),(4,NULL)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT id,unnest(a) AS x FROM t WHERE id > 1").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,x FROM out ORDER BY id,x").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(5)],vec![Value::Integer(2),Value::Integer(6)]]);
+        assert_eq!(db.catalog.len(),2);
     }
 }
