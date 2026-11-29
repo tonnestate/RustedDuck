@@ -1142,7 +1142,7 @@ mod recursive_list_tests{
 
 /// Validate the whole recursive sequence while retaining borrowed canonical
 /// element spans. Only one decoded child is live during validation.
-fn recursive_cells<'a>(schema:&NestedType,bytes:&'a[u8])->Result<Option<Vec<&'a[u8]>>,NestedError>{
+pub(crate) fn recursive_cells<'a>(schema:&NestedType,bytes:&'a[u8])->Result<Option<Vec<&'a[u8]>>,NestedError>{
     schema.validate()?;
     let child=sequence_child(schema).ok_or(NestedError::TypeMismatch)?;
     let mut r=Reader::new(bytes)?;
@@ -1405,5 +1405,91 @@ mod recursive_selection_tests{
         assert!(recursive_selection(&input,&bytes,S::Resize(Some(MAX_ELEMENTS as i64+1),&[2])).is_err());
         assert!(recursive_selection(&input,&bytes,S::Resize(Some(5),&[1])).is_err());
         for i in 0..bytes.len(){assert!(recursive_selection(&input,&bytes[..i],S::Select(&[])).is_err());}
+    }
+}
+
+
+/// Incremental canonical LIST encoding for lambda results. Every child
+/// shares the same total byte, element and value-node budgets.
+pub(crate) struct RecursiveListWriter<'a>{
+    child:&'a NestedType,
+    bytes:Vec<u8>,
+    nodes:usize,
+    count:usize,
+}
+impl<'a> RecursiveListWriter<'a>{
+    pub(crate) fn new(schema:&'a NestedType)->Result<Self,NestedError>{
+        schema.validate()?;
+        let NestedType::List(child)=schema else{return Err(NestedError::TypeMismatch);};
+        Ok(Self{child,bytes:vec![1],nodes:1,count:0})
+    }
+    pub(crate) fn push(&mut self,value:&NestedValue)->Result<(),NestedError>{
+        if self.count>=MAX_ELEMENTS{return Err(NestedError::Limit);}
+        let start=self.bytes.len();
+        let nodes=self.nodes;
+        if let Err(e)=self.child.write_value(value,&mut self.bytes,&mut self.nodes){
+            self.bytes.truncate(start);
+            self.nodes=nodes;
+            return Err(e);
+        }
+        self.count+=1;
+        Ok(())
+    }
+    pub(crate) fn finish(mut self)->Result<Vec<u8>,NestedError>{
+        byte(&mut self.bytes,0)?;
+        Ok(self.bytes)
+    }
+}
+
+/// SQL FILTER keeps only true predicates. Unlike LIST_WHERE, NULL
+/// predicates reject the element instead of rejecting the whole operation.
+pub(crate) fn recursive_lambda_filter(schema:&NestedType,bytes:&[u8],mask:&crate::predicate::Column)->Result<Vec<u8>,NestedError>{
+    let cells=recursive_cells(schema,bytes)?.ok_or(NestedError::TypeMismatch)?;
+    if mask.len()!=cells.len(){return Err(NestedError::DimensionMismatch);}
+    let mut kept=Vec::new();
+    for (i,cell) in cells.into_iter().enumerate(){
+        match mask.get(i){
+            Some(1)=>kept.push(cell),
+            Some(0)|None=>{},
+            _=>return Err(NestedError::TypeMismatch),
+        }
+    }
+    // A subsequence of a validated input cannot grow the node count.
+    recursive_gather(kept)
+}
+#[cfg(test)]
+mod recursive_lambda_codec_tests{
+    use super::*;
+    use NestedValue as V;
+    #[test]
+    fn streaming_results_and_filter_unknown(){
+        let child=NestedType::Tuple(vec![NestedType::Scalar(LogicalType::BigInt)]);
+        let schema=NestedType::List(Box::new(child.clone()));
+        let a=V::Struct(vec![V::Integer(7)]);
+        let b=V::Struct(vec![V::Null]);
+        let values=vec![a.clone(),V::Null,b.clone(),a.clone()];
+        let mut writer=RecursiveListWriter::new(&schema).unwrap();
+        writer.push(&a).unwrap();
+        assert!(writer.push(&V::Integer(5)).is_err());
+        for v in &values[1..]{writer.push(v).unwrap();}
+        let bytes=writer.finish().unwrap();
+        assert_eq!(schema.decode_value(&bytes),Ok(V::Sequence(values)));
+        let mask=crate::representation::choose(vec![Some(1),None,Some(0),Some(1)]);
+        let out=recursive_lambda_filter(&schema,&bytes,&mask).unwrap();
+        assert_eq!(schema.decode_value(&out),Ok(V::Sequence(vec![a.clone(),a])));
+        assert!(recursive_lambda_filter(&schema,&bytes,&crate::representation::choose(vec![Some(1)])).is_err());
+        assert!(recursive_lambda_filter(&schema,&bytes,&crate::representation::choose(vec![Some(2),None,None,None])).is_err());
+        let array=NestedType::Array(Box::new(child),4);
+        assert!(RecursiveListWriter::new(&array).is_err());
+        assert_eq!(recursive_lambda_filter(&array,&bytes,&mask),Ok(out));
+    }
+    #[test]
+    fn streaming_writer_enforces_element_limit(){
+        let schema=NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)));
+        let mut writer=RecursiveListWriter::new(&schema).unwrap();
+        for _ in 0..MAX_ELEMENTS{writer.push(&V::Null).unwrap();}
+        assert_eq!(writer.push(&V::Null),Err(NestedError::Limit));
+        let out=writer.finish().unwrap();
+        assert_eq!(recursive_cells(&schema,&out).unwrap().unwrap().len(),MAX_ELEMENTS);
     }
 }

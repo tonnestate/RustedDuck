@@ -671,7 +671,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let list=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
                 }else{bind(&args[0],types,resolve)?};
-                let child=crate::list::sequence_element(list.ty).ok_or_else(||error("LIST_REDUCE requires sequence input"))?;
+                let child=lambda_child_type(list.ty).ok_or_else(||error("LIST_REDUCE requires sequence input"))?;
                 let outer=|n:&Name|resolve(n);
                 let initial=if let Some(e)=args.get(5){
                     Some(if matches!(e,Scalar::Literal(None)){
@@ -687,7 +687,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Err(error("unknown reduce lambda parameter"))
                 };
                 let accumulator=initial.as_ref().map_or(child,|v|v.ty);
-                if crate::list::lambda_output_domain(accumulator).is_none(){
+                if lambda_result_list(accumulator).is_none(){
                     return Err(error("unsupported LIST_REDUCE accumulator type"));
                 }
                 let mut local_types=vec![accumulator,child];
@@ -705,7 +705,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let list=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
                 }else{bind(&args[0],types,resolve)?};
-                let child=crate::list::sequence_element(list.ty).ok_or_else(||error("LIST_TRANSFORM requires sequence input"))?;
+                let child=lambda_child_type(list.ty).ok_or_else(||error("LIST_TRANSFORM requires sequence input"))?;
                 let mut local_types=vec![child];
                 if !index.is_empty(){local_types.push(LogicalType::BigInt);}
                 let local=|name:&Name|->Result<ColumnRef,DatabaseError>{
@@ -722,8 +722,12 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }else{body};
                 let ty=if filter{
                     if body.ty!=LogicalType::Boolean{return Err(error("LIST_FILTER requires BOOLEAN predicate"));}
-                    list_domain(list.ty).ok_or_else(||error("invalid LIST type"))?
-                }else{crate::list::lambda_output_domain(body.ty).ok_or_else(||error("lambda result requires a supported homogeneous element type"))?};
+                    if list.ty.is_nested(){
+                        let schema=crate::nested::catalog_schema(list.ty).map_err(|_|error("invalid recursive schema"))?;
+                        let child=crate::nested::sequence_child(&schema).ok_or_else(||error("invalid recursive LIST type"))?;
+                        crate::nested::catalog_type(&crate::nested::NestedType::List(Box::new(child.clone()))).map_err(|_|error("invalid recursive LIST result"))?
+                    }else{list_domain(list.ty).ok_or_else(||error("invalid LIST type"))?}
+                }else{lambda_result_list(body.ty).ok_or_else(||error("lambda result requires a supported homogeneous element type"))?};
                 return Ok(Bound{ty,kind:Kind::LambdaTransform(Box::new(list),Box::new(body),!index.is_empty(),filter)});
             }
             if matches!(f,Function::Resize|Function::Select|Function::Where){
@@ -2741,7 +2745,7 @@ impl Bound{
                     let result=if let Some(v)=cache.get(&key){v.clone()}else{
                         let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?.clone();
                         charge(work,bytes.len(),1)?;
-                        let child=crate::list::lambda_input(list.ty,&bytes,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                        let child=lambda_input_native(list.ty,&bytes,dictionary,work)?;
                         let count=child.first().ok_or(QueryError::InvalidBindings)?.len();
                         let (mut acc,offset)=if let Some(v)=start{(v,0)}else{
                             if count==0{return Err(QueryError::InvalidBindings);}
@@ -2773,7 +2777,7 @@ impl Bound{
                     if let Some(v)=cache.get(&id){values.push(Some(*v));continue;}
                     let bytes=dictionary.get_blob(id).ok_or(QueryError::InvalidBindings)?.clone();
                     charge(work,bytes.len(),1)?;
-                    let mut lanes=crate::list::lambda_input(list.ty,&bytes,dictionary).map_err(|_|QueryError::InvalidBindings)?;
+                    let mut lanes=lambda_input_native(list.ty,&bytes,dictionary,work)?;
                     let count=lanes.first().ok_or(QueryError::InvalidBindings)?.len();
                     if *index{lanes.push(crate::representation::choose((1..=count).map(|i|Some(i as i64)).collect()));}
                     let output=if count==0{
@@ -2782,12 +2786,22 @@ impl Bound{
                         let children=PredicateBlock::from_columns(count,lanes,cache_limit()).map_err(QueryError::from)?;
                         body.eval(&children,None,count,work,dictionary)?
                     };
-                    let out=if *filter{
-                        crate::list::lambda_filter(self.ty,&bytes,output.first().ok_or(QueryError::InvalidBindings)?)
-                    }else{crate::list::lambda_output(self.ty,&output,count,dictionary)}
-                        .map_err(|_|QueryError::InvalidBindings)?;
-                    charge(work,out.len(),1)?;
-                    let v=dictionary.intern_blob(&out).map_err(|_|QueryError::JoinOutputLimit)?;
+                    let v=if *filter&&list.ty.is_nested(){
+                        let schema=crate::nested::catalog_schema(list.ty).map_err(|_|QueryError::InvalidBindings)?;
+                        let out=crate::nested::recursive_lambda_filter(&schema,&bytes,output.first().ok_or(QueryError::InvalidBindings)?)
+                            .map_err(|_|QueryError::InvalidBindings)?;
+                        if self.ty.is_nested(){intern_map_result(Some(out),work,dictionary)?}
+                        else{
+                            let child=crate::nested::sequence_child(&schema).ok_or(QueryError::InvalidBindings)?;
+                            let v=crate::nested::NestedType::List(Box::new(child.clone())).decode_value(&out).map_err(|_|QueryError::InvalidBindings)?;
+                            nested_to_coordinates(self.ty,v,dictionary,work)?[0]
+                        }
+                    }else{
+                        let out=if *filter{
+                            crate::list::lambda_filter(self.ty,&bytes,output.first().ok_or(QueryError::InvalidBindings)?).map_err(|_|QueryError::InvalidBindings)?
+                        }else{lambda_output_native(self.ty,body.ty,&output,count,dictionary,work)?};
+                        intern_map_result(Some(out),work,dictionary)?
+                    }.ok_or(QueryError::InvalidBindings)?;
                     cache.insert(id,v);values.push(Some(v));
                 }
                 vec![crate::representation::choose(values)]
@@ -4853,5 +4867,84 @@ mod recursive_selection_sql_tests{
         db.execute("CREATE TABLE out AS SELECT list_resize([row(id)],2,row(id)) AS r FROM t").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT r[2][1],length(r) FROM out").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(2)],vec![Value::Integer(8),Value::Integer(2)]]);
+    }
+}
+
+
+/// Reuse the scalar expression binder for children of recursively typed
+/// sequences. Flat list codecs retain their existing specialized route.
+fn lambda_child_type(t:LogicalType)->Option<LogicalType>{
+    if let Some(t)=crate::list::sequence_element(t){return Some(t);}
+    let schema=crate::nested::catalog_schema(t).ok()?;
+    crate::nested::catalog_type(crate::nested::sequence_child(&schema)?).ok()
+}
+fn lambda_result_list(t:LogicalType)->Option<LogicalType>{
+    if let Some(t)=crate::list::lambda_output_domain(t){return Some(t);}
+    let child=crate::nested::catalog_schema(t).ok()?;
+    crate::nested::catalog_type(&crate::nested::NestedType::List(Box::new(child))).ok()
+}
+fn lambda_input_native(t:LogicalType,bytes:&[u8],dictionary:&mut Dictionary,work:&mut usize)->Result<Vec<Column>,QueryError>{
+    if !t.is_nested(){return crate::list::lambda_input(t,bytes,dictionary).map_err(|_|QueryError::InvalidBindings);}
+    use crate::nested as ns;
+    let schema=ns::catalog_schema(t).map_err(|_|QueryError::InvalidBindings)?;
+    let child=ns::sequence_child(&schema).ok_or(QueryError::InvalidBindings)?;
+    let ty=ns::catalog_type(child).map_err(|_|QueryError::InvalidBindings)?;
+    let factor=(usize::BITS-bytes.len().max(1).leading_zeros())as usize;
+    charge(work,bytes.len(),factor.max(1))?;
+    let cells=ns::recursive_cells(&schema,bytes).map_err(|_|QueryError::InvalidBindings)?.ok_or(QueryError::InvalidBindings)?;
+    let width=wide::width(&[ty]);
+    charge(work,cells.len(),width)?;
+    let mut values:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(cells.len())).collect();
+    let mut cache=BTreeMap::<&[u8],Vec<Option<i64>>>::new();
+    for cell in cells{
+        let coordinates=if let Some(v)=cache.get(cell){v.clone()}else{
+            let v=child.decode_value(cell).map_err(|_|QueryError::InvalidBindings)?;
+            let v=nested_to_coordinates(ty,v,dictionary,work)?;
+            if v.len()!=width{return Err(QueryError::InvalidBindings);}
+            cache.insert(cell,v.clone());v
+        };
+        for (lane,v) in values.iter_mut().zip(coordinates){lane.push(v);}
+    }
+    Ok(values.into_iter().map(crate::representation::choose).collect())
+}
+fn lambda_output_native(t:LogicalType,element:LogicalType,lanes:&[Column],count:usize,dictionary:&Dictionary,work:&mut usize)->Result<Vec<u8>,QueryError>{
+    if !t.is_nested(){return crate::list::lambda_output(t,lanes,count,dictionary).map_err(|_|QueryError::InvalidBindings);}
+    use crate::nested as ns;
+    let schema=ns::catalog_schema(t).map_err(|_|QueryError::InvalidBindings)?;
+    let child=ns::catalog_schema(element).map_err(|_|QueryError::InvalidBindings)?;
+    if ns::sequence_child(&schema)!=Some(&child)||count>ns::MAX_ELEMENTS||
+        lanes.len()!=wide::width(&[element])||lanes.iter().any(|c|c.len()!=count){return Err(QueryError::InvalidBindings);}
+    charge(work,count,lanes.len())?;
+    let mut writer=ns::RecursiveListWriter::new(&schema).map_err(|_|QueryError::InvalidBindings)?;
+    for i in 0..count{
+        let value=nested_from_coordinates(element,lanes,i,dictionary,work)?;
+        writer.push(&value).map_err(|_|QueryError::InvalidBindings)?;
+    }
+    writer.finish().map_err(|_|QueryError::InvalidBindings)
+}
+
+#[cfg(test)]
+mod recursive_lambda_sql_tests{
+    use super::*;
+    #[test]
+    fn nested_transform_filter_and_reduce(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7),(8)").unwrap();
+        let sql="SELECT list_transform([[1],[2,3]],lambda x: length(x)),list_transform([[1],[2]],lambda x,i: list_append(x,i))[2][2],list_filter([[1],[2,3],NULL],lambda x: length(x)>1)[1][2],list_reduce([[1],[2,3]],lambda a,x: list_concat(a,x))[3],list_reduce([[1],[2]],lambda a,x: a+length(x),CAST(0 AS BIGINT)),list_transform([1,2],lambda x: row(x))[2][1] FROM t";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
+        let expected=vec![Value::BigIntList(vec![Some(1),Some(2)].into()),Value::Integer(2),Value::Integer(3),Value::Integer(3),Value::Integer(2),Value::Integer(2)];
+        assert_eq!(rows,vec![expected.clone(),expected]);
+        db.execute("CREATE TABLE out AS SELECT list_transform([row(id),row(id)],lambda x: x) AS r FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT r[2][1],length(list_filter(r,lambda x: NULL)) FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(0)],vec![Value::Integer(8),Value::Integer(0)]]);
+    }
+    #[test]
+    fn recursive_lambda_rejects_mismatched_accumulator(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        assert!(db.execute("SELECT list_reduce([[1],[2]],lambda a,x: length(x)) FROM t").is_err());
+        assert!(db.execute("SELECT list_filter([[1]],lambda x: x) FROM t").is_err());
     }
 }
