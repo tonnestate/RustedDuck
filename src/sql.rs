@@ -2088,7 +2088,7 @@ mod floating_sql_tests{
         assert_eq!(db.column_types("s"),Some([LogicalType::Double].as_slice()));
         assert_eq!(rows(db.execute("SELECT v FROM s").unwrap()),vec![vec![Value::float(1.75)]]);
         assert_eq!(rows(db.execute("SELECT f+1 FROM a ORDER BY f").unwrap()),vec![vec![Value::float(1.25)],vec![Value::float(2.5)],vec![Value::Null]]);
-        assert!(db.execute("SELECT CAST(f AS BIGINT) FROM a").is_err());
+        assert_eq!(rows(db.execute("SELECT CAST(f AS BIGINT) FROM a ORDER BY f").unwrap()),vec![vec![Value::Integer(0)],vec![Value::Integer(2)],vec![Value::Null]]);
         assert!(db.execute("SELECT COUNT(DISTINCT f) FROM a").is_err());
         assert!(db.execute("SELECT a.f FROM a JOIN b ON a.f=b.f").is_err());
     }
@@ -2157,7 +2157,7 @@ mod decimal_sql_tests{
         db.execute("INSERT INTO w VALUES (99999999999999999999999999999999999999),(1)").unwrap();
         assert!(db.execute("SELECT SUM(v) FROM w").is_err());
         assert!(rows(db.execute("SELECT v+1 FROM t").unwrap()).is_empty());
-        assert!(db.execute("SELECT CAST(v AS BIGINT) FROM t").is_err());
+        assert!(rows(db.execute("SELECT CAST(v AS BIGINT) FROM t").unwrap()).is_empty());
         assert!(db.execute("SELECT COUNT(DISTINCT v) FROM t").is_err());
         assert!(db.execute("SELECT a.v FROM t AS a JOIN t AS b ON a.v=b.v").is_err());
         assert!(db.execute("ALTER TABLE t ALTER COLUMN v TYPE BIGINT").is_err());
