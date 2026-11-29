@@ -887,8 +887,53 @@ impl PiecewiseWeights{
         (s.end,p)
     }
 }
+// Immutable, balanced concatenation DAG. Each leaf is one certified
+// polynomial or dense residual. No expanded segment directory is
+// retained by a DAG payload. Every child has positive logical length.
+type SegmentRef=std::sync::Arc<SegmentNode>;
 #[derive(Clone,Debug)]
-enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>),Piecewise(Box<PiecewiseWeights>)}
+enum SegmentKind{Leaf(WeightPiece),Pair(SegmentRef,SegmentRef)}
+#[derive(Debug)]
+struct SegmentNode{len:usize,kind:SegmentKind,limit:std::sync::OnceLock<u128>}
+impl SegmentNode{
+    fn leaf_at(&self,i:usize)->(usize,&WeightPiece){
+        match &self.kind{
+            SegmentKind::Leaf(p)=>(0,p),
+            SegmentKind::Pair(a,b)=>{
+                if i<a.len{a.leaf_at(i)}
+                else{let (offset,p)=b.leaf_at(i-a.len);(a.len+offset,p)}
+            }
+        }
+    }
+    fn get(&self,i:usize)->ChannelValue{
+        let (start,p)=self.leaf_at(i);
+        match p{WeightPiece::Dense(v)=>v[i-start],WeightPiece::Polynomial(p)=>p.get(i-start)}
+    }
+    fn boundary(&self,i:usize)->(usize,Option<WeightPolynomial>){
+        let (start,p)=self.leaf_at(i);
+        match p{
+            WeightPiece::Dense(v)=>(start+v.len(),None),
+            WeightPiece::Polynomial(p)=>(start+p.len,p.restrict(i-start,p.len-(i-start))),
+        }
+    }
+    fn limit(&self)->u128{
+        *self.limit.get_or_init(||match &self.kind{
+            SegmentKind::Leaf(WeightPiece::Dense(v))=>v.iter().copied().map(lane_scale_limit).min().unwrap_or(u128::MAX),
+            SegmentKind::Leaf(WeightPiece::Polynomial(p))=>p.limit(),
+            SegmentKind::Pair(a,b)=>a.limit().min(b.limit()),
+        })
+    }
+}
+fn lane_scale_limit(v:ChannelValue)->u128{
+    let cap=match v{
+        ChannelValue::Natural(_)=>u128::MAX,
+        ChannelValue::Signed(n) if n<0=>1u128<<127,
+        ChannelValue::Signed(_)=>i128::MAX as u128,
+    };
+    let n=magnitude(v);if n==0{u128::MAX}else{cap/n}
+}
+#[derive(Clone,Debug)]
+enum WeightLanes{Dense(Box<[ChannelValue]>),Polynomial(Box<WeightPolynomial>),Piecewise(Box<PiecewiseWeights>),Dag(SegmentRef)}
 #[derive(Clone,Debug)]
 struct WeightPayload{
     lanes:WeightLanes,
@@ -898,12 +943,19 @@ impl WeightPayload{
     fn new(v:Vec<ChannelValue>)->Self{Self{lanes:WeightLanes::Dense(v.into_boxed_slice()),max_scale:std::sync::OnceLock::new()}}
     fn polynomial(p:WeightPolynomial)->Self{Self{lanes:WeightLanes::Polynomial(Box::new(p)),max_scale:std::sync::OnceLock::new()}}
     fn piecewise(p:PiecewiseWeights)->Self{Self{lanes:WeightLanes::Piecewise(Box::new(p)),max_scale:std::sync::OnceLock::new()}}
-    fn len(&self)->usize{match &self.lanes{WeightLanes::Dense(v)=>v.len(),WeightLanes::Polynomial(p)=>p.len,WeightLanes::Piecewise(p)=>p.len}}
-    fn get(&self,i:usize)->ChannelValue{match &self.lanes{WeightLanes::Dense(v)=>v[i],WeightLanes::Polynomial(p)=>p.get(i),WeightLanes::Piecewise(p)=>p.get(i)}}
+    fn dag(p:SegmentRef)->Self{Self{lanes:WeightLanes::Dag(p),max_scale:std::sync::OnceLock::new()}}
+    fn len(&self)->usize{match &self.lanes{WeightLanes::Dense(v)=>v.len(),WeightLanes::Polynomial(p)=>p.len,WeightLanes::Piecewise(p)=>p.len,WeightLanes::Dag(p)=>p.len}}
+    fn get(&self,i:usize)->ChannelValue{match &self.lanes{WeightLanes::Dense(v)=>v[i],WeightLanes::Polynomial(p)=>p.get(i),WeightLanes::Piecewise(p)=>p.get(i),WeightLanes::Dag(p)=>p.get(i)}}
     fn iter(&self)->impl ExactSizeIterator<Item=ChannelValue>+'_ {(0..self.len()).map(move |i|self.get(i))}
     fn poly(&self)->Option<WeightPolynomial>{match &self.lanes{WeightLanes::Polynomial(p)=>Some(**p),_=>None}}
     fn matching_segment(&self,start:usize,end:usize,p:&WeightPolynomial)
         ->Option<std::sync::Arc<WeightPolynomial>>{
+        if let WeightLanes::Dag(v)=&self.lanes{
+            if start>=v.len{return None;}
+            let (origin,piece)=v.leaf_at(start);
+            let WeightPiece::Polynomial(old)=piece else{return None;};
+            return (origin==start&&origin.checked_add(old.len)==Some(end)&&old.as_ref()==p).then(||old.clone());
+        }
         let WeightLanes::Piecewise(v)=&self.lanes else{return None;};
         let j=v.segments.partition_point(|s|s.end<=start);
         let s=v.segments.get(j)?;
@@ -915,26 +967,20 @@ impl WeightPayload{
     fn boundary(&self,i:usize)->(usize,Option<WeightPolynomial>){
         match &self.lanes{
             WeightLanes::Piecewise(p)=>p.boundary(i),
+            WeightLanes::Dag(p)=>p.boundary(i),
             WeightLanes::Polynomial(p)=>(p.len,p.restrict(i,p.len-i)),
             WeightLanes::Dense(v)=>(v.len(),None),
         }
     }
     fn limit(&self)->u128{
         *self.max_scale.get_or_init(||{
-            fn lane_limit(v:ChannelValue)->u128{
-                let cap=match v{
-                    ChannelValue::Natural(_)=>u128::MAX,
-                    ChannelValue::Signed(n) if n<0=>1u128<<127,
-                    ChannelValue::Signed(_)=>i128::MAX as u128,
-                };
-                let n=magnitude(v);if n==0{u128::MAX}else{cap/n}
-            }
             match &self.lanes{
                 WeightLanes::Polynomial(p)=>p.limit(),
-                WeightLanes::Dense(v)=>v.iter().copied().map(lane_limit).min().unwrap_or(u128::MAX),
+                WeightLanes::Dag(p)=>p.limit(),
+                WeightLanes::Dense(v)=>v.iter().copied().map(lane_scale_limit).min().unwrap_or(u128::MAX),
                 WeightLanes::Piecewise(p)=>p.segments.iter().map(|s|match &s.piece{
                     WeightPiece::Polynomial(p)=>p.limit(),
-                    WeightPiece::Dense(v)=>v.iter().copied().map(lane_limit).min().unwrap_or(u128::MAX),
+                    WeightPiece::Dense(v)=>v.iter().copied().map(lane_scale_limit).min().unwrap_or(u128::MAX),
                 }).min().unwrap_or(u128::MAX),
             }
         })
@@ -948,6 +994,9 @@ impl Ord for WeightPayload{
         if let (Some(a),Some(b))=(self.poly(),b.poly()){if a==b{return std::cmp::Ordering::Equal;}}
         if let (WeightLanes::Piecewise(a),WeightLanes::Piecewise(b))=(&self.lanes,&b.lanes){
             if a.same_storage(b){return std::cmp::Ordering::Equal;}
+        }
+        if let (WeightLanes::Dag(a),WeightLanes::Dag(b))=(&self.lanes,&b.lanes){
+            if std::sync::Arc::ptr_eq(a,b){return std::cmp::Ordering::Equal;}
         }
         self.iter().cmp(b.iter())
     }
@@ -985,7 +1034,7 @@ impl Weight{
     fn from_pieces(p:PiecewiseWeights)->Self{
         Self(Some(std::sync::Arc::new(WeightPayload::piecewise(p))),1)
     }
-    fn is_piecewise(&self)->bool{self.0.as_ref().is_some_and(|p|matches!(&p.lanes,WeightLanes::Piecewise(_)))}
+    fn is_piecewise(&self)->bool{self.0.as_ref().is_some_and(|p|matches!(&p.lanes,WeightLanes::Piecewise(_)|WeightLanes::Dag(_)))}
     fn compress_piecewise(&self,work:&mut usize)->Option<Self>{
         let p=self.0.as_ref()?;
         let WeightLanes::Dense(v)=&p.lanes else{return None;};
@@ -1296,6 +1345,73 @@ type SupportIndex<'a>=BTreeMap<Vec<Key>,Vec<(&'a Vec<Key>,&'a Weight)>>;
 // Intern payloads rather than absolute offsets, so the same exact
 // local polynomial or dense residual can occur anywhere in a factor.
 // No digest or sampled certificate establishes equality.
+// Exact structural keys, with distinct leaf types. The dictionary
+// owns every referenced child and leaf for the entire lookup lifetime;
+// raw pointer identities cannot be recycled while a key is live.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+enum SegmentNodeKey{Dense(usize),Polynomial(usize),Pair(usize,usize)}
+const MAX_DAG_NODES:usize=4096;
+const MAX_DAG_BYTES:usize=2*1024*1024;
+#[derive(Default)]
+struct SegmentDagPool{nodes:BTreeMap<SegmentNodeKey,SegmentRef>}
+impl SegmentDagPool{
+    fn node_bytes()->usize{
+        std::mem::size_of::<SegmentNode>().saturating_add(std::mem::size_of::<SegmentNodeKey>())
+            .saturating_add(std::mem::size_of::<SegmentRef>()).saturating_add(5*std::mem::size_of::<usize>())
+    }
+    fn intern(&self,stage:&mut BTreeMap<SegmentNodeKey,SegmentRef>,key:SegmentNodeKey,len:usize,
+        kind:impl FnOnce()->SegmentKind,work:&mut usize)->Option<SegmentRef>{
+        *work=work.checked_sub(lookup_units(self.nodes.len()).saturating_add(lookup_units(stage.len())).saturating_add(3))?;
+        if let Some(node)=self.nodes.get(&key).or_else(||stage.get(&key)){
+            return (node.len==len).then(||node.clone());
+        }
+        let next=self.nodes.len().checked_add(stage.len())?.checked_add(1)?;
+        if next>MAX_DAG_NODES||next.checked_mul(Self::node_bytes())? > MAX_DAG_BYTES{return None;}
+        let node=std::sync::Arc::new(SegmentNode{len,kind:kind(),limit:std::sync::OnceLock::new()});
+        stage.insert(key,node.clone());Some(node)
+    }
+    fn build(&mut self,source:&PiecewiseWeights,work:&mut usize)->Option<SegmentRef>{
+        if source.segments.len()<8||source.segments.len()>PiecewiseWeights::MAX_SEGMENTS{return None;}
+        *work=work.checked_sub(source.segments.len())?;
+        // Stage new nodes transactionally. Rejected layouts cannot fill
+        // the persistent query-local dictionary with unprofitable nodes.
+        let mut stage=BTreeMap::new();let mut level=Vec::with_capacity(source.segments.len());
+        let mut previous=0;
+        for segment in &source.segments{
+            let len=segment.end.checked_sub(previous)?;
+            let (key,actual)=match &segment.piece{
+                WeightPiece::Dense(v)=>(SegmentNodeKey::Dense(std::sync::Arc::as_ptr(v) as *const ChannelValue as usize),v.len()),
+                WeightPiece::Polynomial(p)=>(SegmentNodeKey::Polynomial(std::sync::Arc::as_ptr(p) as usize),p.len),
+            };
+            if len==0||actual!=len{return None;}
+            level.push(self.intern(&mut stage,key,len,||SegmentKind::Leaf(segment.piece.clone()),work)?);
+            previous=segment.end;
+        }
+        if previous!=source.len{return None;}
+        // Pair adjacent blocks at each level, preserving order.
+        // At most eight internal levels for the admitted 256 leaves.
+        while level.len()>1{
+            let mut next=Vec::with_capacity((level.len()+1)/2);
+            for pair in level.chunks(2){
+                if pair.len()==1{next.push(pair[0].clone());continue;}
+                let (a,b)=(&pair[0],&pair[1]);
+                let key=SegmentNodeKey::Pair(std::sync::Arc::as_ptr(a) as usize,std::sync::Arc::as_ptr(b) as usize);
+                let len=a.len.checked_add(b.len)?;
+                next.push(self.intern(&mut stage,key,len,||SegmentKind::Pair(a.clone(),b.clone()),work)?);
+            }
+            level=next;
+        }
+        let root=level.pop()?;
+        // Include estimated node/map metadata; the shared leaf payloads
+        // are unchanged. Require 25% directory-byte savings. This is
+        // an incremental cost estimate, not peak allocator accounting.
+        let flat=source.segments.capacity().saturating_mul(std::mem::size_of::<WeightSegment>())
+            .saturating_add(std::mem::size_of::<PiecewiseWeights>());
+        let added=stage.len().saturating_mul(Self::node_bytes()).saturating_add(std::mem::size_of::<SegmentRef>());
+        if added.saturating_mul(4)>flat.saturating_mul(3){return None;}
+        self.nodes.append(&mut stage);Some(root)
+    }
+}
 const MAX_SHARED_SEGMENTS:usize=4096;
 const MAX_SHARED_SEGMENT_BYTES:usize=2*1024*1024;
 #[derive(Default)]
@@ -1303,6 +1419,7 @@ struct SegmentPool{
     dense:BTreeSet<std::sync::Arc<[ChannelValue]>>,
     polynomial:BTreeSet<std::sync::Arc<WeightPolynomial>>,
     bytes:usize,
+    dag:SegmentDagPool,
 }
 impl SegmentPool{
     fn can_insert(&self,bytes:usize)->bool{
@@ -1347,6 +1464,10 @@ impl SegmentPool{
                 replacement.get_or_insert_with(||p.as_ref().clone()).segments[i].piece=piece;
             }
         }
+        let canonical=replacement.as_ref().unwrap_or(p.as_ref());
+        if let Some(root)=self.dag.build(canonical,work){
+            return Some(std::sync::Arc::new(WeightPayload::dag(root)));
+        }
         replacement.map(|p|std::sync::Arc::new(WeightPayload::piecewise(p)))
     }
 }
@@ -1359,8 +1480,8 @@ fn share_factor_segments(factor:&mut Support,pool:&mut SegmentPool,work:&mut usi
     for weight in factor.rows.values_mut(){
         if trial==0{break;}
         trial-=1;
-        if !weight.is_piecewise(){continue;}
         let Some(source)=weight.0.as_ref()else{continue;};
+        if !matches!(&source.lanes,WeightLanes::Piecewise(_)){continue;}
         let cost=lookup_units(rewritten.len());
         let Some(remaining)=trial.checked_sub(cost)else{break;};
         trial=remaining;
@@ -3421,5 +3542,68 @@ mod structural_segment_sharing_tests{
         share_factor_segments(&mut factor,&mut pool,&mut work);
         assert_eq!(factor.rows[&vec![0]].to_vec(),before);
         assert!(pool.dense.is_empty()&&pool.polynomial.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod hierarchical_segment_dag_tests{
+    use super::*;
+    use ChannelValue::Signed;
+    fn repeated(n:usize)->Weight{
+        let mut p=PiecewiseWeights{segments:Vec::new(),len:0};
+        for i in 0..n{
+            p.push_poly(WeightPolynomial::new(64,false,if i%2==0{-7}else{19},3,2).unwrap());
+        }
+        Weight::from_pieces(p)
+    }
+    fn root(w:&Weight)->&SegmentRef{
+        let WeightLanes::Dag(p)=&w.0.as_ref().unwrap().lanes else{panic!("expected DAG")};p
+    }
+    #[test]
+    fn exact_recursive_sharing_and_reconstruction(){
+        let a=repeated(128);let b=repeated(128);
+        let mut factor=Support{scope:vec![0],rows:[(vec![0],a.clone()),(vec![1],b)].into_iter().collect()};
+        let mut pool=SegmentPool::default();let mut work=MAX_GRAPH_WORK;
+        share_factor_segments(&mut factor,&mut pool,&mut work);
+        let x=&factor.rows[&vec![0]];let y=&factor.rows[&vec![1]];
+        assert!(std::sync::Arc::ptr_eq(root(x),root(y)));
+        assert_eq!(pool.dag.nodes.len(),9);
+        assert_eq!(x.to_vec(),a.to_vec());assert_eq!(x,&a);
+        assert_eq!(x.at_scale(3).unwrap().to_vec(),a.iter().map(|v|scale_value(v,3).unwrap()).collect::<Vec<_>>());
+        for i in [0,63,64,127,128,8191]{
+            assert_eq!(root(x).get(i),a.to_vec()[i]);
+        }
+    }
+    #[test]
+    fn dag_boundary_arithmetic_keeps_exact_values(){
+        let a=repeated(128);
+        let mut pool=SegmentPool::default();let mut work=MAX_GRAPH_WORK;
+        let x=Weight(Some(pool.share_payload(a.0.as_ref().unwrap(),&mut work).unwrap()),1);
+        assert!(matches!(&x.0.as_ref().unwrap().lanes,WeightLanes::Dag(_)));
+        let unit=Weight::from_poly(WeightPolynomial::new(x.len(),false,1,0,0).unwrap());
+        let p=base_product(&x,&unit).unwrap();assert_eq!(p,x);
+        let mut sum=x.clone();sum.add(&x.at_scale(2).unwrap()).unwrap();
+        assert_eq!(sum.to_vec(),x.iter().map(|v|scale_value(v,3).unwrap()).collect::<Vec<_>>());
+        assert_eq!(root(&x).boundary(64).0,128);
+    }
+    #[test]
+    fn unique_sequences_and_insufficient_budget_leave_no_staged_nodes(){
+        let mut p=PiecewiseWeights{segments:Vec::new(),len:0};
+        for i in 0..128{p.push_poly(WeightPolynomial::new(64,false,i,1,0).unwrap());}
+        let mut dag=SegmentDagPool::default();let mut work=MAX_GRAPH_WORK;
+        assert!(dag.build(&p,&mut work).is_none());assert!(dag.nodes.is_empty());
+        let mut work=1;
+        assert!(dag.build(&p,&mut work).is_none());assert!(dag.nodes.is_empty());
+    }
+    #[test]
+    fn odd_leaf_count_and_cross_factor_root_reuse(){
+        let mut pool=SegmentPool::default();let mut work=MAX_GRAPH_WORK;
+        let a=repeated(127);let b=repeated(127);
+        let x=Weight(Some(pool.share_payload(a.0.as_ref().unwrap(),&mut work).unwrap()),1);
+        let y=Weight(Some(pool.share_payload(b.0.as_ref().unwrap(),&mut work).unwrap()),1);
+        assert!(std::sync::Arc::ptr_eq(root(&x),root(&y)));
+        assert_eq!(x.to_vec(),a.to_vec());
+        assert_eq!(root(&x).boundary(x.len()-1).0,x.len());
     }
 }
