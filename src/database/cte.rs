@@ -198,7 +198,7 @@ fn sync_recurring(entry:&mut Entry,state:&RecursionState,work:&mut usize)->Resul
 }
 
 fn identity(s:&Select)->bool{
-    !has_json_sources(s)&&!has_unnest_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
+    !has_json_sources(s)&&!has_unnest_sources(s)&&!has_series_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
         &&s.joins.is_empty()&&s.equalities.is_empty()
         &&s.items.len()==1&&matches!(&s.items[0],Item::Star)
         &&s.aliases.iter().all(Option::is_none)
@@ -251,6 +251,7 @@ impl Database{
                 let old=self.catalog.insert(name.clone(),entry);
                 backups.push((name,old));
             }
+            self.materialize_series_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
             run(self,s)
@@ -890,7 +891,7 @@ impl Database{
         let entry=self.build_cte(names.clone(),output_types,output)?;
         let name=temporary_relation_name(&self.catalog,backups.len(),"unnest")?;
         self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
-        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None}];
+        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None}];
         s.items=names.into_iter().map(|column|Item::Column(Name{qualifier:None,column})).collect();
         s.aliases=output_names.into_iter().map(Some).collect();s.distinct_args=vec![false;s.items.len()];s.filter=None;
         Ok(())
@@ -934,5 +935,124 @@ mod unnest_sql_tests{
         let ResultSet::Rows{rows,..}=db.execute("SELECT id,x FROM out ORDER BY id,x").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(5)],vec![Value::Integer(2),Value::Integer(6)]]);
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+pub(super) fn has_series_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.series_source.is_some())||s.set_ops.iter().any(|(_,rhs)|has_series_sources(rhs))
+}
+/// Exact cardinality in a widened domain, independent of the scalar LIST
+/// element cap. Every emitted point is admitted by the two endpoints.
+fn series_count(start:i64,stop:i64,step:i64,inclusive:bool)->Result<u128,DatabaseError>{
+    if step==0{return Err(error("series step cannot be zero"));}
+    let delta=i128::from(stop)-i128::from(start);
+    if (step>0&&delta<0)||(step<0&&delta>0){return Ok(0);}
+    let distance=delta.unsigned_abs();
+    let stride=i128::from(step).unsigned_abs();
+    Ok(if inclusive{distance/stride+1}else{distance/stride+u128::from(distance%stride!=0)})
+}
+fn series_parameters(source:&sql::SeriesSource)->Result<Option<(i64,i64,i64)>,DatabaseError>{
+    if source.args.iter().any(Option::is_none){return Ok(None);}
+    Ok(Some(match source.args.as_slice(){
+        [Some(stop)] => (0,*stop,1),
+        [Some(start),Some(stop)] => (*start,*stop,1),
+        [Some(start),Some(stop),Some(step)] => (*start,*stop,*step),
+        _=>return Err(error("invalid series arity")),
+    }))
+}
+impl Database{
+    fn materialize_series_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        for relation in &mut s.relations{
+            let Some(source)=relation.series_source.take()else{continue;};
+            let entry=self.series_relation(source,cells)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"series")?;
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_series_sources(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn series_relation(&self,source:sql::SeriesSource,cells:&mut usize)->Result<Entry,DatabaseError>{
+        let mut names=vec![if source.inclusive{"generate_series".into()}else{"range".into()}];
+        if source.ordinality{names.push("ordinality".into());}
+        let width=names.len();
+        if let Some(aliases)=source.columns.as_ref(){
+            if aliases.len()>width{return Err(error("series column alias width"));}
+            for (dst,src) in names.iter_mut().zip(aliases){*dst=src.clone();}
+        }
+        if names.iter().collect::<BTreeSet<_>>().len()!=width{return Err(error("duplicate series column name"));}
+        let parameters=series_parameters(&source)?;
+        let rows=if let Some((a,b,step))=parameters{
+            let count=series_count(a,b,step,source.inclusive)?;
+            if count>self.limits.max_table_rows as u128{return Err(error("series row limit"));}
+            usize::try_from(count).map_err(|_|error("series cardinality overflow"))?
+        }else{0};
+        let block_count=rows/BLOCK_ROWS+usize::from(rows%BLOCK_ROWS!=0);
+        // Charge physical descriptors rather than nonexistent dense
+        // scalar payloads. Normal query/result limits still apply.
+        charge(cells,block_count.max(1),width)?;
+        let mut blocks=Vec::with_capacity(block_count);
+        if let Some((start,_,step))=parameters{
+            let mut offset=0usize;
+            while offset<rows{
+                let len=(rows-offset).min(BLOCK_ROWS);
+                let base=i64::try_from(i128::from(start)+i128::from(step)*(offset as i128)).map_err(|_|error("series endpoint overflow"))?;
+                let mut cols=vec![crate::predicate::Column::affine(base,step,len).map_err(QueryError::from)?];
+                if source.ordinality{
+                    let ordinal=i64::try_from(offset.checked_add(1).ok_or_else(||error("ordinality overflow"))?).map_err(|_|error("ordinality overflow"))?;
+                    cols.push(crate::predicate::Column::affine(ordinal,1,len).map_err(QueryError::from)?);
+                }
+                blocks.push(PredicateBlock::from_columns(len,cols,cache_limit()).map_err(QueryError::from)?);
+                offset+=len;
+            }
+        }
+        Ok(Entry{names,types:vec![LogicalType::BigInt;width],
+            table:crate::query::Table::new(width,blocks)?,rows,dictionary:super::Dictionary::default(),
+            defaults:vec![None;width],not_null:vec![true;width],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()})
+    }
+}
+#[cfg(test)]
+mod native_series_relation_tests{
+    use super::*;
+    #[test]
+    fn exact_cardinality_and_endpoint_edges(){
+        assert_eq!(series_count(0,10,3,false).unwrap(),4);
+        assert_eq!(series_count(0,9,3,false).unwrap(),3);
+        assert_eq!(series_count(0,9,3,true).unwrap(),4);
+        assert_eq!(series_count(9,0,-3,true).unwrap(),4);
+        assert_eq!(series_count(9,0,-3,false).unwrap(),3);
+        assert_eq!(series_count(5,5,1,false).unwrap(),0);
+        assert_eq!(series_count(5,5,-1,true).unwrap(),1);
+        assert_eq!(series_count(i64::MIN,i64::MAX,1,true).unwrap(),1u128<<64);
+        assert_eq!(series_count(i64::MAX,i64::MIN,i64::MIN,true).unwrap(),2);
+        assert!(series_count(1,2,0,false).is_err());
+    }
+    #[test]
+    fn physical_affine_series_blocks(){
+        let db=Database::default();
+        let entry=db.series_relation(sql::SeriesSource{args:vec![Some(-2),Some(100_000),Some(2)],inclusive:false,ordinality:true,columns:None},&mut 0).unwrap();
+        assert_eq!(entry.rows,50_001);
+        for b in 0..entry.table.block_count(){
+            let block=entry.table.block_at(b).unwrap();
+            let offset=b*BLOCK_ROWS;
+            assert_eq!(block.column(0).unwrap().get(0),Some(-2+2*offset as i64));
+            assert_eq!(block.column(1).unwrap().get(0),Some(1+offset as i64));
+            if block.row_count()>1{
+                assert_eq!(block.column(0).unwrap().affine_parameters(),Some((-2+2*offset as i64,2)));
+            }
+        }
+    }
+    #[test]
+    fn series_sql_count_filter_ordinal_and_scope(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM range(1000000)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(1000000)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x,n FROM generate_series(9,0,-3) WITH ORDINALITY AS r(x,n) ORDER BY n").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(9),Value::Integer(1)],vec![Value::Integer(6),Value::Integer(2)],vec![Value::Integer(3),Value::Integer(3)],vec![Value::Integer(0),Value::Integer(4)]]);
+        db.execute("CREATE TABLE out AS SELECT range AS x FROM range(0,10,2) WHERE range >= 4").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM out ORDER BY x").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(4)],vec![Value::Integer(6)],vec![Value::Integer(8)]]);
+        assert!(db.execute("SELECT * FROM range(0,10,0)").is_err());
+        assert_eq!(db.catalog.len(),1);
     }
 }

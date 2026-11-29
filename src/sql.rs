@@ -10,7 +10,9 @@ enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, C
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
-pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>}
+pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>}
+#[derive(Clone)]
+pub(crate) struct SeriesSource{pub args:Vec<Option<i64>>,pub inclusive:bool,pub ordinality:bool,pub columns:Option<Vec<String>>}
 #[derive(Clone)]
 pub(crate) struct JsonSource{pub document:JsonArgument,pub path:JsonArgument,pub tree:bool}
 #[derive(Clone)]
@@ -918,20 +920,46 @@ impl Parser<'_> {
     }
     fn relation(&mut self)->Result<Relation,String>{
         let first=self.ident()?;
+        if matches!(first.as_str(),"range"|"generate_series")&&self.take(Token::L){
+            let mut args=Vec::new();
+            loop{
+                if args.len()>=3{return Err("series accepts at most three arguments".into());}
+                let value=self.literal()?.map(|n|match n{
+                    Integer::Signed(v)=>i64::try_from(v).map_err(|_|"series BIGINT argument overflow"),
+                    Integer::Unsigned(v)=>i64::try_from(v).map_err(|_|"series BIGINT argument overflow"),
+                }).transpose()?;
+                args.push(value);
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;
+            let ordinality=if self.eat("with"){self.word("ordinality")?;true}else{false};
+            let alias=if self.eat("as"){self.ident()?}else{first.clone()};
+            let columns=if self.take(Token::L){
+                let mut names=vec![self.ident()?];
+                while self.take(Token::Comma){
+                    if names.len()>=2{return Err("series column alias width".into());}
+                    names.push(self.ident()?);
+                }
+                self.expect(Token::R)?;
+                Some(names)
+            }else{None};
+            let inclusive=first=="generate_series";
+            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,inclusive,ordinality,columns})});
+        }
         if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
             let document=self.json_argument()?;
             let path=if self.take(Token::Comma){self.json_argument()?}else{JsonArgument::Literal(Some("$".into()))};
             self.expect(Token::R)?;
             let alias=if self.eat("as"){self.ident()?}else{first.clone()};
             let tree=first=="json_tree";
-            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree})});
+            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None});
         }
         let (table,default_alias)=if self.take(Token::Dot){
             if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
             let name=self.ident()?;(format!("recurring.{name}"),name)
         }else{(first.clone(),first)};
         let alias=if self.eat("as"){self.ident()?}else{default_alias};
-        Ok(Relation{table,alias,json_source:None})
+        Ok(Relation{table,alias,json_source:None,series_source:None})
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
@@ -1165,7 +1193,7 @@ impl Parser<'_> {
         }
         let first=if self.eat("from"){self.relation()?}
         else if items.iter().any(|i|matches!(i,Item::Expression(Scalar::ListCall(crate::list::Function::Unnest,_)))){
-            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None}
+            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None}
         }else{return Err("expected from".into());};
         let mut relations=vec![first];let mut equalities=Vec::new();let mut joins=Vec::new();
         loop{

@@ -1197,7 +1197,7 @@ impl Database{
         }
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
-        if !s.ctes.is_empty()||cte::has_json_sources(&s)||cte::has_unnest_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
+        if !s.ctes.is_empty()||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
         let distinct=s.distinct.take();
         // Non-column projections and joins retain the existing binder
