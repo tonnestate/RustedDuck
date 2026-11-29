@@ -1348,7 +1348,7 @@ impl Database{
         if statistics{
             if s.distinct_args.iter().any(|&v|v){return Err(error("DISTINCT statistical arguments are not yet supported"));}
             if s.relations.len()==1{return self.select_statistics(&s,&domains[0],&dictionaries[0],&bind,filters[0].as_ref());}
-            if s.relations.len()!=2{return Err(error("statistical joins currently require two inputs"));}
+            if !(2..=8).contains(&s.relations.len()){return Err(error("statistical joins currently require two to eight inputs"));}
         }
         if let Some(on)=distinct.as_ref(){
             return self.select_distinct(&s,on,&schemas[0],&domains[0],&bind,filters[0].as_ref());

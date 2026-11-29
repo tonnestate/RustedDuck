@@ -75,6 +75,22 @@ impl PairMoments{
        if !xx.is_finite()||!yy.is_finite(){return None;}
        Some(Self{count,ox:x.ox,oy:y.oy,mx:x.mx,my:y.my,xx,yy,xy:0.0})
    }
+   /// Finalize exact shifted raw observations only after contraction.
+   /// All cancellation in the central numerator occurs in checked
+   /// integer arithmetic, before conversion to the DOUBLE domain.
+   pub(crate) fn from_shifted_raw(count:u128,ox:i64,oy:i64,sx:i128,sy:i128,sxx:i128,syy:i128,sxy:i128)->Option<Self>{
+       if count==0{return Some(Self::default());}
+       let n=i128::try_from(count).ok()?;
+       let centered=|square:i128,a:i128,b:i128|->Option<i128>{
+           n.checked_mul(square)?.checked_sub(a.checked_mul(b)?)
+       };
+       let xx=centered(sxx,sx,sx)?;
+       let yy=centered(syy,sy,sy)?;
+       let xy=centered(sxy,sx,sy)?;
+       if xx<0||yy<0{return None;}
+       let nf=count as f64;
+       Some(Self{count,ox,oy,mx:sx as f64/nf,my:sy as f64/nf,xx:xx as f64/nf,yy:yy as f64/nf,xy:xy as f64/nf})
+   }
    pub(crate) fn merge(&mut self,b:Self)->Option<()>{
        if b.count==0{return Some(());}
        if self.count==0{*self=b;return Some(());}

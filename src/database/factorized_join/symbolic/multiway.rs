@@ -2231,6 +2231,9 @@ pub(in crate::database::factorized_join) fn select(db:&Database,s:&Select,domain
     filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
     ->Result<ResultSet,DatabaseError>
 {
+    if crate::database::statistical_aggregate::has_statistics(s){
+        return select_statistical_graph(db,s,domains,dictionaries,bind,filters,equalities,recodes);
+    }
     let mut applied=false;
     match select_impl(db,s,domains,dictionaries,bind,filters,equalities,recodes,true,&mut applied){
         Err(DatabaseError::Query(QueryError::UncertifiedExpression|QueryError::Overflow|QueryError::InputFactorLimit)) if applied=>{
@@ -3730,5 +3733,236 @@ mod memoized_dag_arithmetic_tests{
         let expected=n.iter().zip(m.iter()).map(|(x,y)|channel_combine(x,y,true)).collect::<Result<Vec<_>,_>>();
         assert!(matches!(expected,Err(QueryError::Overflow)));
         assert!(matches!(base_product(&n,&m),Err(QueryError::Overflow)));
+    }
+}
+
+
+// Six separable observations for each paired statistic: validity count,
+// shifted x/y sums, shifted x²/y² sums and shifted xy sum. The exact
+// weighted graph executor contracts these channels together; group
+// support remains independent from the numerical channels.
+#[derive(Clone,Copy)]
+enum StatisticalGraphOutput{Key(usize),Basic(usize),Stat(Statistic,usize)}
+struct StatisticalGraphPlan{origin_x:i64,origin_y:i64,channels:Vec<usize>}
+fn statistic_origin(db:&Database,s:&Select,side:usize,lane:usize)->Result<i64,DatabaseError>{
+    let table=&db.catalog[&s.relations[side].table].table;
+    for b in 0..table.block_count(){
+        let block=table.block_at(b)?;
+        if let Some((lo,_))=block.column(lane).ok_or(QueryError::InvalidBindings)?.range(){return Ok(lo);}
+    }
+    Ok(0)
+}
+fn bind_statistical_graph_plan(
+    db:&Database,s:&Select,x:ColumnRef,y:ColumnRef,count_only:bool,
+    origins:&mut BTreeMap<ColumnRef,i64>,specs:&mut [Vec<MomentSpec>],
+    channels:&mut Vec<Vec<Observation>>,ids:&mut BTreeMap<Vec<Observation>,usize>,work:&mut usize,
+)->Result<StatisticalGraphPlan,DatabaseError>{
+    if !count_only{
+        for c in [x,y]{
+            if !origins.contains_key(&c){origins.insert(c,statistic_origin(db,s,c.relation,c.column)?);}
+        }
+    }
+    let ox=origins.get(&x).copied().unwrap_or(0);let oy=origins.get(&y).copied().unwrap_or(0);
+    // Roots are aligned with the channel's requested local monomial.
+    // The pair is jointly valid when both arguments occur on one axis.
+    let requests=[(0usize,0usize),(1,0),(0,1),(2,0),(0,2),(1,1)];
+    let requests=&requests[..if count_only{1}else{6}];
+    let axes=specs.len();
+    let mut observations=vec![vec![Observation::Rows;axes];requests.len()];
+    for side in 0..axes{
+        let mut local=BTreeMap::new();
+        if x.relation==side{local.insert(x.column,ox);}
+        if y.relation==side{local.insert(y.column,oy);}
+        if local.is_empty(){continue;}
+        let mut monomials=Vec::new();
+        let mut roots=Vec::new();
+        for &(xp,yp) in requests{
+            let mut term=Vec::new();
+            if x.relation==side{term.extend(std::iter::repeat(x.column).take(xp));}
+            if y.relation==side{term.extend(std::iter::repeat(y.column).take(yp));}
+            term.sort_unstable();
+            if term.is_empty(){roots.push(None);continue;}
+            let i=if let Some(i)=monomials.iter().position(|v|v==&term){i}else{let i=monomials.len();monomials.push(term);i};
+            roots.push(Some(i));
+        }
+        let program=if monomials.is_empty(){None}else{Some(separated::Program::shifted_moments(side,&local,&monomials)?)};
+        let spec=MomentSpec{lanes:local.keys().copied().collect(),monomials:Vec::new(),program};
+        let slot=if let Some(i)=specs[side].iter().position(|v|v==&spec){i}else{
+            let i=specs[side].len();specs[side].push(spec);i
+        };
+        validate_slots(&specs[side],1)?;
+        for (request,root) in observations.iter_mut().zip(roots){
+            request[side]=root.map_or(Observation::Valid(slot),|r|Observation::Moment(slot,r));
+        }
+    }
+    let channels=observations.into_iter().map(|request|intern_observation(channels,ids,request,work)).collect::<Result<Vec<_>,_>>()?;
+    Ok(StatisticalGraphPlan{origin_x:ox,origin_y:oy,channels})
+}
+impl StatisticalGraphPlan{
+    fn moments(&self,values:&[ChannelValue])->Result<PairMoments,QueryError>{
+        let count=natural(values,self.channels[0])?;
+        if count==0{return Ok(PairMoments::default());}
+        // Count-only requests do not compute any squared values.
+        if self.channels.len()==1{
+            let mut state=PairMoments::default();state.count=count;return Ok(state);
+        }
+        let v=|i:usize|->Result<i128,QueryError>{
+            match values.get(self.channels[i]){
+                Some(ChannelValue::Signed(v))=>Ok(*v),
+                Some(ChannelValue::Natural(v))=>i128::try_from(*v).map_err(|_|QueryError::Overflow),
+                None=>Err(QueryError::InvalidBindings),
+            }
+        };
+        PairMoments::from_shifted_raw(count,self.origin_x,self.origin_y,v(1)?,v(2)?,v(3)?,v(4)?,v(5)?)
+            .ok_or(QueryError::Overflow)
+    }
+}
+fn select_statistical_graph(db:&Database,s:&Select,domains:&[Vec<LogicalType>],
+    dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
+    filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
+    ->Result<ResultSet,DatabaseError>
+{
+    let n=domains.len();
+    if !(3..=MAX_AXES).contains(&n)||s.joins.iter().any(|j|*j!=JoinType::Inner){
+        return Err(error("multiway statistical joins require three to eight inner inputs"));
+    }
+    let layout=graph_layout(n,equalities,recodes)?;
+    let mut groups=vec![Vec::<usize>::new();n];
+    for name in &s.groups{
+        let c=bind(name)?;
+        if !groups[c.relation].contains(&c.column){groups[c.relation].push(c.column);}
+    }
+    let grouped=groups.iter().any(|g|!g.is_empty());
+    let group_pos=|c:ColumnRef|->Result<usize,DatabaseError>{
+        groups[c.relation].iter().position(|&i|i==c.column)
+            .map(|i|i+groups[..c.relation].iter().map(Vec::len).sum::<usize>())
+            .ok_or_else(||error("column must appear in GROUP BY"))
+    };
+    let mut work=MAX_GRAPH_WORK;
+    let mut ops=vec![Vec::new();n];let mut specs=vec![Vec::new();n];
+    let mut plans=Vec::new();let mut kinds=Vec::new();
+    let mut origins=BTreeMap::new();let mut stat_plans=Vec::new();let mut stat_ids=BTreeMap::new();
+    let mut channels=Vec::new();let mut ids=BTreeMap::new();
+    let mut output=Vec::new();let mut headings=Vec::new();
+    let mut ignored=false;
+    for (item,alias) in s.items.iter().zip(&s.aliases){
+        let (out,label)=match item{
+            Item::Column(name)=>(StatisticalGraphOutput::Key(group_pos(bind(name)?)?),name.column.clone()),
+            Item::Expression(Scalar::ListCall(crate::list::Function::Statistical(stat),args))=>{
+                if args.len()!=stat.arity(){return Err(error("invalid statistical arity"));}
+                let measure=|e:&Scalar|->Result<ColumnRef,DatabaseError>{
+                    let Scalar::Column(name)=e else{return Err(error("statistics requires named columns"));};
+                    let c=bind(name)?;
+                    if !crate::database::statistical_aggregate::measure(domains[c.relation][c.column]){
+                        return Err(error("statistics requires signed integer columns"));
+                    }
+                    Ok(ColumnRef{relation:c.relation,column:wide::start(&domains[c.relation],c.column)})
+                };
+                let y=measure(&args[0])?;
+                let x=if args.len()==2{measure(&args[1])?}else{y};
+                let key=(x,y,*stat==Statistic::Count);
+                let slot=if let Some(&i)=stat_ids.get(&key){i}else{
+                    let i=stat_plans.len();
+                    stat_plans.push(bind_statistical_graph_plan(db,s,x,y,key.2,&mut origins,&mut specs,&mut channels,&mut ids,&mut work)?);
+                    stat_ids.insert(key,i);i
+                };
+                (StatisticalGraphOutput::Stat(*stat,slot),format!("{}({})",stat.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")))
+            }
+            Item::Aggregate(a,name)=>{
+                let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",_=>return Err(error("multiway statistical joins support COUNT, SUM and AVG as ordinary aggregates"))};
+                let plan=if let Some(name)=name{
+                    MultiOp::bind(*a,&Scalar::Column(name.clone()),domains,bind,&mut ops,&mut specs,false,&mut ignored)?
+                }else if *a==Agg::Count{MultiOp::Star}else{return Err(error("missing aggregate argument"));};
+                let i=plans.len();plans.push(plan);kinds.push(*a);
+                (StatisticalGraphOutput::Basic(i),format!("{label}({})",name.as_ref().map_or("*",|n|n.column.as_str())))
+            }
+            Item::AggregateExpression(a,e)=>{
+                let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",_=>return Err(error("multiway statistical joins support COUNT, SUM and AVG as ordinary aggregates"))};
+                let plan=MultiOp::bind(*a,e,domains,bind,&mut ops,&mut specs,false,&mut ignored)?;
+                let i=plans.len();plans.push(plan);kinds.push(*a);
+                (StatisticalGraphOutput::Basic(i),format!("{label}({})",e.label()))
+            }
+            _=>return Err(error("unsupported multiway statistical projection")),
+        };
+        output.push(out);headings.push(alias.clone().unwrap_or(label));
+    }
+    let order=bind_order(&s.order,&headings,|name|{
+        let k=group_pos(bind(name)?)?;
+        if let Some(i)=output.iter().position(|o|matches!(o,StatisticalGraphOutput::Key(i) if *i==k)){return Ok(i);}
+        let i=output.len();output.push(StatisticalGraphOutput::Key(k));Ok(i)
+    })?;
+    let width=output.len().saturating_add(channels.len()).saturating_add(stat_plans.len().saturating_mul(8)).max(1);
+    let max_groups=db.limits.max_groups.min(MAX_GRAPH_WORK/width);
+    if !grouped&&max_groups==0{return Err(QueryError::GroupLimit.into());}
+    let mut sides=Vec::new();
+    let mut remaining=db.limits.max_factor_rows;
+    for i in 0..n{
+        let mut table=db.catalog[&s.relations[i].table].table.query_view(cache_limit())?;
+        let side=collect(&mut table,&domains[i],&dictionaries[i],filters[i].as_ref(),&layout.keys[i],&groups[i],&ops[i],&specs[i],false,remaining,&[])?;
+        let profiles=side.profiles.values().try_fold(0usize,|n,b|n.checked_add(b.len())).ok_or(QueryError::Overflow)?;
+        remaining=remaining.checked_sub(profiles).ok_or(QueryError::InputFactorLimit)?;
+        sides.push(side);
+    }
+    let axes=grouped_graph_inputs(&sides,&layout,&mut work)?;
+    let result=contract_observations(&axes,&channels,None,max_groups,&mut work)?;
+    if result.len()>db.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
+    let mut rows=Vec::new();
+    for (ix,values) in result{
+        let inputs=ix.iter().enumerate().map(|(i,&j)|&axes[i][j]).collect::<Vec<_>>();
+        let keys=inputs.iter().flat_map(|input|input.rows[0].1.groups.iter().cloned()).collect::<Vec<_>>();
+        let mut states=fresh_states(&kinds);
+        if !plans.is_empty(){
+            graph_aggregate(&plans,&mut states,&inputs,&ops,db.limits.max_factor_rows,&mut work,true)?;
+        }
+        let basic=states.into_iter().zip(&plans).map(|(v,p)|v.finish(p)).collect::<Result<Vec<_>,_>>()?;
+        let moments=stat_plans.iter().map(|p|p.moments(&values)).collect::<Result<Vec<_>,_>>()?;
+        rows.push(output.iter().map(|o|match *o{
+            StatisticalGraphOutput::Key(i)=>keys[i].clone(),
+            StatisticalGraphOutput::Basic(i)=>basic[i].clone(),
+            StatisticalGraphOutput::Stat(kind,i)=>{
+                let p=&moments[i];
+                if kind==Statistic::Count{Value::Count(p.count)}else{p.value(kind).map_or(Value::Null,Value::float)}
+            }
+        }).collect());
+    }
+    if rows.is_empty()&&!grouped{
+        rows.push(output.iter().map(|o|match *o{
+            StatisticalGraphOutput::Basic(i)=>initial(kinds[i]),
+            StatisticalGraphOutput::Stat(Statistic::Count,_)=>Value::Count(0),
+            _=>Value::Null,
+        }).collect());
+    }
+    finish_rows(rows,headings,&order,s.offset,s.limit,db.limits.max_result_rows)
+}
+
+#[cfg(test)]
+mod statistical_graph_tests{
+    use super::*;
+    #[test]
+    fn chain_groups_and_pair_validity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,j BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(j BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(1,3),(2,9),(1,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(2,8)").unwrap();
+        db.execute("INSERT INTO c VALUES (7,2),(7,4),(7,NULL),(8,18)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a.k,count(*),regr_count(c.y,a.x),var_pop(a.x),covar_pop(c.y,a.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j GROUP BY a.k ORDER BY a.k").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Count(18),Value::Count(8),Value::float(1.0),Value::float(0.0)],vec![Value::Integer(2),Value::Count(1),Value::Count(1),Value::float(0.0),Value::float(0.0)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT regr_count(c.y,a.x),var_pop(a.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j WHERE a.k>9").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(0),Value::Null]]);
+    }
+    #[test]
+    fn shifted_bigint_moments_across_three_relations(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,9223372036854775804),(1,9223372036854775805),(1,9223372036854775806),(1,9223372036854775807)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(1)").unwrap();
+        db.execute("INSERT INTO c VALUES (1),(1),(1)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT count(*),var_pop(a.x),var_samp(a.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0][0],Value::Count(24));assert_eq!(rows[0][1],Value::float(1.25));
+        assert!((rows[0][2].as_float().unwrap()-30.0/23.0).abs()<1e-12);
     }
 }
