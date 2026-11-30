@@ -2567,3 +2567,62 @@ mod relational_subquery_sql_tests{
         assert!(db.execute("SELECT o.id FROM outer_t AS o WHERE EXISTS(SELECT COUNT(*) FROM inner_t AS i WHERE i.x=o.x)").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod grouping_extensions_sql_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    fn setup()->Database{
+        let mut db=Database::default();
+        db.execute("CREATE TABLE sales(region INTEGER,product INTEGER,amount BIGINT)").unwrap();
+        db.execute("INSERT INTO sales VALUES (1,10,5),(1,10,7),(1,20,3),(2,10,4),(NULL,10,2)").unwrap();
+        db
+    }
+    #[test]
+    fn group_by_all_and_projected_having_aliases(){
+        let mut db=setup();
+        let a=rows(&mut db,"SELECT region,product,SUM(amount) AS total FROM sales GROUP BY ALL ORDER BY region,product");
+        let b=rows(&mut db,"SELECT region,product,SUM(amount) AS total FROM sales GROUP BY region,product ORDER BY region,product");
+        assert_eq!(a,b);
+        let a=rows(&mut db,"SELECT region,SUM(amount) AS total FROM sales GROUP BY ALL HAVING total>5 ORDER BY region");
+        assert_eq!(a,vec![vec![Value::Integer(1),Value::Integer(15)]]);
+        assert_eq!(rows(&mut db,"SELECT region FROM sales GROUP BY region HAVING COUNT(*)>1 ORDER BY region"),
+            vec![vec![Value::Integer(1)]]);
+        assert_eq!(rows(&mut db,"SELECT region,COUNT(*) AS n FROM sales GROUP BY region HAVING COUNT(*)>1 ORDER BY n LIMIT 1"),
+            vec![vec![Value::Integer(1),Value::Count(3)]]);
+    }
+    #[test]
+    fn rollup_cube_and_grouping_sets_are_bags(){
+        let mut db=setup();
+        let explicit=rows(&mut db,"SELECT region,product,COUNT(*) AS n FROM sales GROUP BY GROUPING SETS ((region,product),(region),()) ORDER BY ALL");
+        let rollup=rows(&mut db,"SELECT region,product,COUNT(*) AS n FROM sales GROUP BY ROLLUP(region,product) ORDER BY ALL");
+        assert_eq!(explicit,rollup);
+        assert_eq!(rollup.len(),8);
+        assert!(rollup.contains(&vec![Value::Null,Value::Null,Value::Count(1)]));
+        assert!(rollup.contains(&vec![Value::Null,Value::Null,Value::Count(5)]));
+        let cube=rows(&mut db,"SELECT region,product,COUNT(*) AS n FROM sales GROUP BY CUBE(region,product) ORDER BY ALL");
+        assert_eq!(cube.len(),10);
+        let duplicates=rows(&mut db,"SELECT COUNT(*) AS n FROM sales GROUP BY GROUPING SETS ((),())");
+        assert_eq!(duplicates,vec![vec![Value::Count(5)],vec![Value::Count(5)]]);
+    }
+    #[test]
+    fn empty_inputs_and_having_before_limit(){
+        let mut db=setup();
+        db.execute("CREATE TABLE empty_sales(region INTEGER,amount BIGINT)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT region,COUNT(*) AS n,SUM(amount) AS total FROM empty_sales GROUP BY ROLLUP(region)"),
+            vec![vec![Value::Null,Value::Count(0),Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) AS n FROM empty_sales HAVING COUNT(*)=0"),
+            vec![vec![Value::Count(0)]]);
+        let before=db.catalog.len();
+        assert_eq!(rows(&mut db,"SELECT region,SUM(amount) AS total FROM sales GROUP BY ROLLUP(region) HAVING total>10 ORDER BY total DESC LIMIT 1"),
+            vec![vec![Value::Null,Value::Integer(21)]]);
+        assert_eq!(db.catalog.len(),before);
+        assert!(db.execute("SELECT region,COUNT(*) FROM sales GROUP BY region HAVING missing>0").is_err());
+        assert_eq!(db.catalog.len(),before);
+        db.execute("CREATE TABLE rollup_out AS SELECT region,COUNT(*) AS n FROM sales GROUP BY ROLLUP(region) HAVING COUNT(*)>0").unwrap();
+        assert_eq!(db.column_types("rollup_out"),Some(&[LogicalType::Integer,LogicalType::BigInt][..]));
+    }
+}
