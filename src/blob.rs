@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool)}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType)}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -118,13 +118,13 @@ impl Function{
         Self::LikeMatch(false,false)=>"like",Self::LikeMatch(true,false)=>"ilike",
         Self::LikeMatch(false,true)=>"not like",Self::LikeMatch(true,true)=>"not ilike",
         Self::SubqueryScalar=>"scalar subquery",Self::SubqueryExists=>"exists",
-        Self::SubqueryQuantified(_,false)|Self::Quantified(_,false)=>"any",Self::SubqueryQuantified(_,true)|Self::Quantified(_,true)=>"all",
+        Self::SubqueryQuantified(_,false)|Self::Quantified(_,false,_)=>"any",Self::SubqueryQuantified(_,true)|Self::Quantified(_,true,_)=>"all",Self::PreparedScalar(_)=>"subquery value",
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         match self{
             Self::Math(f)=>f.accepts_arity(n),
-            Self::SubqueryScalar|Self::SubqueryExists=>n==1,Self::SubqueryQuantified(..)=>n==2,Self::Quantified(..)=>(1..=258).contains(&n),
+            Self::SubqueryScalar|Self::SubqueryExists=>n==1,Self::SubqueryQuantified(..)=>n==2,Self::Quantified(..)=>(2..=258).contains(&n),Self::PreparedScalar(_)=>n==1,
             Self::DistinctFrom(_)=>n==2,Self::Between(_)=>n==3,Self::TupleIn(_)=>(2..=65).contains(&n),Self::LikeMatch(..)=>(2..=3).contains(&n),
             Self::Random|Self::RandomUuid=>n==0,Self::Setseed|Self::Try|Self::SqlError=>n==1,
             Self::CaseWhen=>(3..=63).contains(&n)&&n%2==1,
