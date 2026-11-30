@@ -6,7 +6,7 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, JsonArrow(bool), BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Semi, Colon, Op(Compare) }
+enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, JsonArrow(bool), BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Slash, IntSlash, Percent, Power, Semi, Colon, Op(Compare) }
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
@@ -235,6 +235,9 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
             b'<' if b.get(i)==Some(&b'<')=>{i+=1;Token::BitOp(crate::list::Function::BitShiftLeft)},
             b'>' if b.get(i)==Some(&b'>')=>{i+=1;Token::BitOp(crate::list::Function::BitShiftRight)},
             b'('=>Token::L,b')'=>Token::R,b'['=>Token::LB,b']'=>Token::RB,b','=>Token::Comma,b'.'=>Token::Dot,
+            b'*' if b.get(i)==Some(&b'*')=>{i+=1;Token::Power},
+            b'/' if b.get(i)==Some(&b'/')=>{i+=1;Token::IntSlash},
+            b'/'=>Token::Slash,b'%'=>Token::Percent,b'^'=>Token::Power,
             b'*'=>Token::Star,b';'=>Token::Semi,b':'=>Token::Colon,b'='=>Token::Op(Compare::Eq),
             b'<'|b'>'|b'!'=>Token::Op(match(c,b.get(i).copied()){
                 (b'<',Some(b'='))=>{i+=1;Compare::Le}
@@ -258,7 +261,7 @@ fn render_tokens(tokens:&[Token])->String{
         Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
         Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::JsonArrow(text)=>if *text{"->>".into()}else{"->".into()},Token::BitOp(f)=>f.name().into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
-        Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),Token::Colon=>":".into(),
+        Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Slash=>"/".into(),Token::IntSlash=>"//".into(),Token::Percent=>"%".into(),Token::Power=>"^".into(),Token::Semi=>";".into(),Token::Colon=>":".into(),
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
             Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
     }).collect::<Vec<_>>().join(" ")
@@ -764,12 +767,15 @@ impl Parser<'_> {
             let binary=match self.peek(){Some(Token::Word(w))=>crate::blob::Function::parse(w),_=>None};
             if let Some(function)=binary{
                 self.next();self.expect(Token::L)?;
-                let mut args=vec![self.scalar(depth+1)?];
-                while self.take(Token::Comma){
-                    if args.len()>=32{return Err("binary function argument limit".into());}
-                    args.push(self.scalar(depth+1)?);
+                let mut args=Vec::new();
+                if !self.take(Token::R){
+                    loop{
+                        if args.len()>=32{return Err("binary function argument limit".into());}
+                        args.push(self.scalar(depth+1)?);
+                        if self.take(Token::R){break;}
+                        self.expect(Token::Comma)?;
+                    }
                 }
-                self.expect(Token::R)?;
                 if !function.accepts_arity(args.len()){return Err("invalid binary function arity".into());}
                 return Ok(Scalar::BinaryCall(function,args));
             }
@@ -851,11 +857,30 @@ impl Parser<'_> {
         }
         Ok(e)
     }
-    fn product(&mut self,depth:usize)->Result<Scalar,String>{
+    fn power(&mut self,depth:usize)->Result<Scalar,String>{
         let mut e=self.indexed_primary(depth)?;
-        while self.take(Token::Star){
+        while self.take(Token::Power){
             self.scalar_node()?;
-            e=Scalar::Binary(Arithmetic::Multiply,Box::new(e),Box::new(self.indexed_primary(depth)?));
+            e=Scalar::BinaryCall(crate::blob::Function::Math(crate::numeric::MathFunction::Pow),
+                vec![e,self.indexed_primary(depth)?]);
+        }
+        Ok(e)
+    }
+    fn product(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.power(depth)?;
+        loop{
+            if self.take(Token::Star){
+                self.scalar_node()?;
+                e=Scalar::Binary(Arithmetic::Multiply,Box::new(e),Box::new(self.power(depth)?));
+                continue;
+            }
+            use crate::numeric::MathFunction as M;
+            let f=if self.take(Token::Slash){M::Divide}
+                else if self.take(Token::IntSlash){M::IntDivide}
+                else if self.take(Token::Percent){M::Mod}
+                else{break;};
+            self.scalar_node()?;
+            e=Scalar::BinaryCall(crate::blob::Function::Math(f),vec![e,self.power(depth)?]);
         }
         Ok(e)
     }
