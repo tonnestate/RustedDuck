@@ -2502,3 +2502,65 @@ mod uncorrelated_subquery_sql_tests{
         assert!(db.execute("SELECT IF(FALSE,(SELECT sqrt(-1)),0)").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod relational_subquery_sql_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    fn setup()->Database{
+        let mut db=Database::default();
+        db.execute("CREATE TABLE outer_t(id INTEGER,x BIGINT)").unwrap();
+        db.execute("INSERT INTO outer_t VALUES (1,1),(2,2),(3,3),(4,NULL),(5,2)").unwrap();
+        db.execute("CREATE TABLE inner_t(x BIGINT)").unwrap();
+        db.execute("INSERT INTO inner_t VALUES (2),(2),(3),(NULL)").unwrap();
+        db
+    }
+    #[test]
+    fn derived_aliases_schema_and_cleanup(){
+        let mut db=setup();
+        let before=db.catalog.len();
+        assert_eq!(rows(&mut db,"SELECT d.id,d.x FROM (SELECT * FROM outer_t) AS d WHERE d.id>3 ORDER BY d.id"),
+            vec![vec![Value::Integer(4),Value::Null],vec![Value::Integer(5),Value::Integer(2)]]);
+        assert_eq!(rows(&mut db,"SELECT t.n FROM (SELECT x FROM inner_t WHERE x=3) t(n)"),
+            vec![vec![Value::Integer(3)]]);
+        assert_eq!(rows(&mut db,"SELECT d.x FROM (SELECT x FROM inner_t WHERE x=99) AS d"),Vec::<Vec<Value>>::new());
+        assert_eq!(rows(&mut db,"WITH a AS (SELECT x FROM inner_t) SELECT d.x FROM (SELECT x FROM a WHERE x=2) AS d"),
+            vec![vec![Value::Integer(2)],vec![Value::Integer(2)]]);
+        assert_eq!(db.catalog.len(),before);
+        assert!(db.execute("SELECT z FROM (SELECT x FROM inner_t) AS d").is_err());
+        assert!(db.execute("SELECT * FROM (SELECT x FROM inner_t) AS d(a,b)").is_err());
+        assert_eq!(db.catalog.len(),before);
+        db.execute("CREATE TABLE derived_empty AS SELECT d.x FROM (SELECT x FROM inner_t WHERE x=99) AS d").unwrap();
+        assert_eq!(db.column_types("derived_empty"),Some(&[LogicalType::BigInt][..]));
+    }
+    #[test]
+    fn uncorrelated_where_quantifiers_preserve_unknown(){
+        let mut db=setup();
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE x IN (SELECT x FROM inner_t) ORDER BY id"),ids(&[2,3,5]));
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE x NOT IN (SELECT x FROM inner_t) ORDER BY id"),ids(&[]));
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE x NOT IN (SELECT x FROM inner_t WHERE x IS NOT NULL) ORDER BY id"),ids(&[1]));
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE x > ANY(SELECT x FROM inner_t) ORDER BY id"),ids(&[3]));
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE x < ALL(SELECT x FROM inner_t) ORDER BY id"),ids(&[]));
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE x = ALL(SELECT x FROM inner_t WHERE x=99) ORDER BY id"),ids(&[1,2,3,4,5]));
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE x = SOME(SELECT x FROM inner_t WHERE x=99)"),ids(&[]));
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE NOT EXISTS(SELECT x FROM inner_t WHERE x=99) AND id>3 ORDER BY id"),ids(&[4,5]));
+        assert_eq!(rows(&mut db,"SELECT id FROM outer_t WHERE EXISTS(SELECT x FROM inner_t WHERE x IS NULL) OR id=99 ORDER BY id"),ids(&[1,2,3,4,5]));
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM outer_t WHERE EXISTS(SELECT x FROM inner_t LIMIT 0)"),vec![vec![Value::Count(0)]]);
+    }
+    #[test]
+    fn equality_exists_uses_native_semi_anti_join(){
+        let mut db=setup();
+        let semi=rows(&mut db,"SELECT o.id FROM outer_t AS o WHERE EXISTS(SELECT 1 FROM inner_t AS i WHERE i.x=o.x) ORDER BY o.id");
+        let explicit=rows(&mut db,"SELECT o.id FROM outer_t AS o SEMI JOIN inner_t AS i ON o.x=i.x ORDER BY o.id");
+        assert_eq!(semi,explicit);
+        assert_eq!(semi,vec![vec![Value::Integer(2)],vec![Value::Integer(3)],vec![Value::Integer(5)]]);
+        let anti=rows(&mut db,"SELECT o.id FROM outer_t AS o WHERE NOT EXISTS(SELECT 1 FROM inner_t AS i WHERE o.x=i.x) ORDER BY o.id");
+        assert_eq!(anti,vec![vec![Value::Integer(1)],vec![Value::Integer(4)]]);
+        assert!(db.execute("SELECT o.id FROM outer_t AS o WHERE EXISTS(SELECT 1 FROM inner_t AS i WHERE i.x>o.x)").is_err());
+        assert!(db.execute("SELECT o.id FROM outer_t AS o WHERE EXISTS(SELECT COUNT(*) FROM inner_t AS i WHERE i.x=o.x)").is_err());
+    }
+}
