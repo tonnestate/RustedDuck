@@ -930,8 +930,40 @@ impl Parser<'_> {
             self.next();self.scalar_node()?;
             e=Scalar::ListCall(crate::list::Function::Comparison(op),vec![e,self.scalar_concat(depth)?]);
         }else if self.eat("is"){
-            let not=self.eat("not");self.word("null")?;self.scalar_node()?;
-            e=Scalar::ListCall(crate::list::Function::IsNull(not),vec![e]);
+            let not=self.eat("not");self.scalar_node()?;
+            if self.eat("distinct"){
+                self.word("from")?;
+                e=Scalar::BinaryCall(crate::blob::Function::DistinctFrom(not),vec![e,self.scalar_concat(depth)?]);
+            }else{
+                self.word("null")?;
+                e=Scalar::ListCall(crate::list::Function::IsNull(not),vec![e]);
+            }
+        }else{
+            let saved=self.at;let neg=self.eat("not");
+            use crate::blob::Function as F;
+            if self.eat("between"){
+                self.scalar_node()?;
+                let lo=self.scalar_concat(depth)?;self.word("and")?;
+                let hi=self.scalar_concat(depth)?;
+                e=Scalar::BinaryCall(F::Between(neg),vec![e,lo,hi]);
+            }else if self.eat("in"){
+                self.scalar_node()?;self.expect(Token::L)?;
+                let mut args=vec![e];
+                loop{
+                    if args.len()>=65{return Err("IN tuple limit".into());}
+                    args.push(self.scalar(depth+1)?);
+                    if !self.take(Token::Comma){break;}
+                }
+                self.expect(Token::R)?;e=Scalar::BinaryCall(F::TupleIn(neg),args);
+            }else{
+                let insensitive=self.eat("ilike");
+                if insensitive||self.eat("like"){
+                    self.scalar_node()?;
+                    let mut args=vec![e,self.scalar_concat(depth)?];
+                    if self.eat("escape"){args.push(self.scalar_concat(depth)?);}
+                    e=Scalar::BinaryCall(F::LikeMatch(insensitive,neg),args);
+                }else{self.at=saved;}
+            }
         }
         Ok(e)
     }
@@ -1111,7 +1143,13 @@ impl Parser<'_> {
         let saved=self.at;
         if matches!(self.peek(),Some(Token::Word(_))){
             if let Ok(name)=self.name(){
-                if let Some(spec)=self.pattern_after(name)?{return Ok(Item::Pattern(spec));}
+                if let Ok(Some(spec))=self.pattern_after(name){
+                    // Preserve the dictionary fast path for a standalone
+                    // literal pattern; otherwise use the scalar grammar.
+                    if !matches!(self.peek(),Some(Token::Word(w)) if w=="and"||w=="or"||w=="is"){
+                        return Ok(Item::Pattern(spec));
+                    }
+                }
             }
         }
         self.at=saved;
@@ -1159,7 +1197,22 @@ impl Parser<'_> {
         let n=self.name()?;
         if let Some(spec)=self.pattern_after(n.clone())?{return Ok(Condition::Pattern(spec));}
         if self.eat("is"){
-            let not=self.eat("not");self.word("null")?;
+            let not=self.eat("not");
+            if self.eat("distinct"){
+                self.word("from")?;
+                // Lower to a two-valued expression using existing
+                // exact literal comparison and null-mask operators.
+                // For a non-NULL RHS: NOT NULL AND equality.
+                let eq=self.comparison_literal(n.clone(),Compare::Eq)?;
+                let same=if matches!(&eq,Condition::Compare(_,_,None)){
+                    Condition::IsNull(n)
+                }else{
+                    self.node()?;self.node()?;self.node()?;
+                    Condition::And(Box::new(Condition::Not(Box::new(Condition::IsNull(n)))),Box::new(eq))
+                };
+                return Ok(if not{same}else{self.node()?;Condition::Not(Box::new(same))});
+            }
+            self.word("null")?;
             let c=Condition::IsNull(n);
             return Ok(if not{Condition::Not(Box::new(c))}else{c});
         }
