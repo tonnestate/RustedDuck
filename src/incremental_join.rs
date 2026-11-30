@@ -93,6 +93,13 @@ impl Input{
             Err(_)=>Some((false,self.right.scope.binary_search(v).ok()?)),
         }).collect()
     }
+    // Serialized coordinate/weight scan proxy; unlike resident
+    // storage this does not charge allocation headers as comparisons.
+    fn scan_words(&self)->usize{
+        [&self.left,&self.right].iter().map(|s|{
+            s.profiles.values().map(|p|p.len().saturating_mul(s.scope.len()+3)).sum::<usize>()
+        }).sum()
+    }
     fn weight(&self)->usize{
         let mut w=256+8*(self.left.scope.len()+self.right.scope.len());
         for s in [&self.left,&self.right]{
@@ -185,8 +192,8 @@ impl Probe{
         if total>MAX_DELTA_PRODUCTS{return None;}
         // Conservative proxy includes old/new scans, cloning and
         // reconstructing output. No wall-clock speed claim.
-        let work=(self.scan as u128)*(CAP as u128+3)
-            +old.weight() as u128/8
+        let work=(self.scan as u128)*(CAP as u128+2)
+            +old.scan_words() as u128
             +3*artifact.rows.len() as u128
             +2*total as u128;
         if work>=self.baseline{return None;}
@@ -210,7 +217,7 @@ mod tests{
     use super::*;
     fn factor(left:bool,change:bool)->Factor<u128>{
         let scope=if left{vec![1,2]}else{vec![2,3]};
-        let rows=(0u64..24).flat_map(|k|(0u64..48).filter_map(move|x|{
+        let rows=(0u64..46).flat_map(|k|(0u64..88).filter_map(move|x|{
             if change&&left&&k==0{return None;}
             if change&&!left&&k==1&&x==0{return None;}
             let row=if left{vec![x,k]}else{vec![k,x]};
