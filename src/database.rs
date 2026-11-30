@@ -2308,3 +2308,75 @@ fn session_uuid()->Result<u128,QueryError>{
     bytes[8]=(bytes[8]&0x3f)|0x80;
     Ok(u128::from_be_bytes(bytes))
 }
+
+
+#[cfg(test)]
+mod volatile_expression_sql_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    #[test]
+    fn seeded_sequences_are_reproducible_and_session_local(){
+        let mut a=Database::default();
+        let mut b=Database::default();
+        rows(&mut a,"SELECT setseed(0.5)");
+        rows(&mut b,"SELECT setseed(0.5)");
+        let first=rows(&mut a,"SELECT random(),random(),random()");
+        let second=rows(&mut a,"SELECT random(),random(),random()");
+        assert_eq!(first,rows(&mut b,"SELECT random(),random(),random()"));
+        assert_eq!(second,rows(&mut b,"SELECT random(),random(),random()"));
+        for v in first[0].iter().chain(&second[0]){
+            assert!((0.0..1.0).contains(&v.as_float().unwrap()));
+        }
+        assert_ne!(first[0][0],first[0][1]);
+        rows(&mut a,"SELECT setseed(0.5)");
+        assert_eq!(first,rows(&mut a,"SELECT random(),random(),random()"));
+        assert!(a.execute("SELECT setseed(2)").is_err());
+    }
+    #[test]
+    fn volatile_values_are_not_reused_for_equal_input_rows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE rng(id INTEGER,x INTEGER)").unwrap();
+        db.execute("INSERT INTO rng VALUES (1,1),(2,1),(3,1),(4,1)").unwrap();
+        rows(&mut db,"SELECT setseed(0.25)");
+        let a=rows(&mut db,"SELECT id,random() FROM rng ORDER BY id");
+        let unique=a.iter().map(|r|r[1].clone()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(),4);
+        rows(&mut db,"SELECT setseed(0.25)");
+        let b=rows(&mut db,"SELECT id,random() FROM rng ORDER BY id");
+        assert_eq!(a,b);
+        rows(&mut db,"SELECT setseed(0.25)");
+        let _=rows(&mut db,"SELECT IF(FALSE,random(),CAST(0 AS DOUBLE)) FROM rng");
+        assert_eq!(rows(&mut db,"SELECT random()")[0][0],a[0][1]);
+    }
+    #[test]
+    fn uuid_v4_native_lanes_and_materialized_type(){
+        let mut db=Database::default();
+        let values=rows(&mut db,"SELECT uuid(),gen_random_uuid(),uuidv4()");
+        for v in &values[0]{
+            let Value::Uuid(bits)=v else{panic!("UUID");};
+            assert_eq!((*bits>>76)&15,4);
+            assert_eq!((*bits>>62)&3,2);
+        }
+        db.execute("CREATE TABLE uuid_generated AS SELECT uuid() AS id").unwrap();
+        assert_eq!(db.column_types("uuid_generated"),Some(&[LogicalType::Uuid][..]));
+        assert!(matches!(rows(&mut db,"SELECT id FROM uuid_generated")[0][0],Value::Uuid(_)));
+    }
+    #[test]
+    fn try_catches_only_row_local_data_errors(){
+        let mut db=Database::default();
+        let a=rows(&mut db,"SELECT TRY(sqrt(-1)),TRY(sqrt(4)),TRY(error('bad value')),TRY(factorial(34))");
+        assert_eq!(a[0],vec![Value::Null,Value::float(2.0),Value::Null,Value::Null]);
+        assert!(matches!(db.execute("SELECT error('explicit failure')"),
+            Err(DatabaseError::Query(QueryError::ScalarData(s))) if s=="explicit failure"));
+        assert!(db.execute("SELECT TRY(random())").is_err());
+        assert!(db.execute("SELECT TRY(IF(FALSE,random(),0.0))").is_err());
+        assert!(db.execute("SELECT TRY(unknown_column)").is_err());
+        db.execute("CREATE TABLE bad_values(id INTEGER,x DOUBLE,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO bad_values VALUES (1,4,'123'),(2,-1,'bad'),(3,NULL,NULL),(4,9,'456')").unwrap();
+        let a=rows(&mut db,"SELECT id,TRY(sqrt(x)),TRY(CAST(s AS BIGINT)) FROM bad_values WHERE id>1 ORDER BY id");
+        assert_eq!(a,vec![vec![Value::Integer(2),Value::Null,Value::Null],
+            vec![Value::Integer(3),Value::Null,Value::Null],vec![Value::Integer(4),Value::float(3.0),Value::Integer(456)]]);
+    }
+}
