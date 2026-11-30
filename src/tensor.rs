@@ -365,7 +365,7 @@ const MAX_AXES:usize=8;
 const MAX_CELLS:usize=32_768;
 const MAX_CERT_WORK:usize=2_000_000;
 
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 struct Core{
     left:usize,
     axis:usize,
@@ -379,7 +379,7 @@ impl Core{
     }
 }
 
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub struct TensorTrain{
     shape:Vec<usize>,
     cores:Vec<Core>,
@@ -2634,6 +2634,17 @@ impl TensorTrain{
         Some(Self{shape,cores})
     }
 
+    /// Replace the coefficients of one core without changing its
+    /// physical or bond dimensions. The result defines a new exact
+    /// tensor, not a certificate for any external dense array.
+    pub fn with_core_values(&self,axis:usize,values:Vec<i128>,work:&mut usize)->Option<Self>{
+        if values.len()!=self.cores.get(axis)?.values.len(){return None;}
+        kernel_charge(work,self.coefficient_count()+self.shape.len())?;
+        let mut next=self.clone();
+        next.cores[axis].values=values;
+        Some(next)
+    }
+
     /// Exact inner product on a product-weighted Cartesian grid.
     /// Sum_i W(i)*T(i)*S(i), W(i)=prod_j weights[j][i_j].
     /// Only paired bond states are retained between consecutive modes.
@@ -2892,6 +2903,14 @@ impl GridPairCertificate{
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct TensorGridUpdateStats{
     pub changed_axes:usize,
+    pub changed_features:usize,
+    pub changed_targets:usize,
+    pub reused_pairs:usize,
+    pub changed_gram_entries:usize,
+    pub changed_rhs_entries:usize,
+    pub reused_gram_basis:bool,
+    pub solved_targets:usize,
+    pub reused_targets:usize,
     pub reused_transfers:usize,
     pub computed_transfers:usize,
     pub reused_prefixes:usize,
@@ -2900,23 +2919,102 @@ pub struct TensorGridUpdateStats{
     pub work_units:usize,
 }
 
-/// Immutable snapshot of a fixed set of feature and target trains.
-/// Only product-axis observation weights change through this API.
+/// Immutable snapshot of a fixed-shape set of feature and target trains.
+/// Individual trains and product-axis weights can be replaced atomically.
 /// All edits are validated before constructing a new snapshot.
 /// Unchanged transfer matrices and prefixes are Arc-shared, not
 /// mutated. No logical Cartesian training rows are retained.
 #[derive(Clone,Debug)]
 pub struct ExactTensorGridLearning{
-    features:GridArc<Vec<TensorTrain>>,
-    targets:GridArc<Vec<TensorTrain>>,
+    features:GridArc<Vec<GridArc<TensorTrain>>>,
+    targets:GridArc<Vec<GridArc<TensorTrain>>>,
     weights:GridArc<Vec<Vec<u64>>>,
     pairs:Vec<GridArc<GridPairCertificate>>,
     statistics:GridArc<ExactMultiTargetRegression>,
     model:Option<GridArc<ExactMultiTargetModel>>,
     version:u64,
 }
+// Compare exact core dependencies, including bond dimensions.
+// No hash or approximate equality authorizes certificate reuse.
+fn grid_train_dirty(old:&TensorTrain,new:&TensorTrain,work:&mut usize)->Option<Vec<bool>>{
+    if old.shape()!=new.shape(){return None;}
+    kernel_charge(work,old.coefficient_count().checked_add(new.coefficient_count())?
+        .checked_add(old.shape.len())?)?;
+    Some(old.cores.iter().zip(&new.cores).map(|(a,b)|a!=b).collect())
+}
+fn grid_edit_trains(old:&GridArc<Vec<GridArc<TensorTrain>>>,edits:&[(usize,TensorTrain)],
+    axes:usize,work:&mut usize)->Option<(GridArc<Vec<GridArc<TensorTrain>>>,Vec<Vec<bool>>,usize)>{
+    if edits.len()>old.len(){return None;}
+    kernel_charge(work,old.len()*(axes+2)+edits.len())?;
+    let mut dirty=vec![vec![false;axes];old.len()];
+    let mut seen=vec![false;old.len()];
+    let mut next=old.as_ref().clone();
+    let mut changed=0;
+    for (i,t) in edits{
+        if *i>=old.len()||seen[*i]{return None;}
+        seen[*i]=true;
+        dirty[*i]=grid_train_dirty(&old[*i],t,work)?;
+        if dirty[*i].iter().any(|&v|v){
+            kernel_charge(work,t.coefficient_count()+axes)?;
+            next[*i]=GridArc::new(t.clone());
+            changed+=1;
+        }
+    }
+    Some((if changed==0{old.clone()}else{GridArc::new(next)},dirty,changed))
+}
+
+// Same Gram => same deterministic independent feature basis. Refit
+// only changed RHS columns, verify every original normal equation
+// for those columns, and merge exact normalized denominators.
+fn grid_refit_targets(stats:&ExactMultiTargetRegression,old_stats:&ExactMultiTargetRegression,
+    old:&ExactMultiTargetModel,work:&mut usize)->Option<(ExactMultiTargetModel,usize)>{
+    let n=stats.feature_count();let p=stats.target_count();
+    if stats.gram!=old_stats.gram||stats.weight==0||old.features!=n||old.targets!=p{return None;}
+    kernel_charge(work,n*n+n*p)?;
+    let changed=(0..p).filter(|&j|(0..n).any(|i|stats.rhs[i][j]!=old_stats.rhs[i][j]))
+        .collect::<Vec<_>>();
+    let r=old.rank();
+    let k=changed.len();
+    if k==0{return Some((old.clone(),0));}
+    kernel_charge(work,r*(r+k)+n*k*(2*r+2)+r*p+p)?;
+    let (fresh,den)=if r==0{(Vec::new(),1)}else{
+        let a=old.basis.iter().map(|&i|old.basis.iter().map(|&j|stats.gram[i][j]).collect()).collect::<Matrix>();
+        let b=old.basis.iter().map(|&i|changed.iter().map(|&j|stats.rhs[i][j]).collect()).collect::<Matrix>();
+        solve_multiple_exact(&a,&b,work)?
+    };
+    for i in 0..n{for (j,&target) in changed.iter().enumerate(){
+        let z=old.basis.iter().enumerate().try_fold(0i128,|s,(l,&b)|{
+            s.checked_add(stats.gram[i][b].checked_mul(fresh[l][j])?)
+        })?;
+        if z!=stats.rhs[i][target].checked_mul(den)?{return None;}
+    }}
+    let mut columns=Vec::with_capacity(p);
+    let mut denominator=1i128;
+    for j in 0..p{
+        let (mut column,d)=if let Ok(k)=changed.binary_search(&j){
+            (fresh.iter().map(|row|row[k]).collect::<Vec<_>>(),den)
+        }else{
+            (old.numerators.iter().map(|row|row[j]).collect::<Vec<_>>(),old.denominator)
+        };
+        let gcd=common_gcd(column.iter(),d,work)?;
+        let d=kernel_div_exact(d,gcd)?;
+        for v in &mut column{*v=kernel_div_exact(*v,gcd)?;}
+        let gcd=i128::try_from(kernel_gcd(denominator as u128,d as u128,work)?).ok()?;
+        denominator=kernel_div_exact(denominator,gcd)?.checked_mul(d)?;
+        columns.push((column,d));
+    }
+    let mut numerators=vec![vec![0i128;p];r];
+    for (j,(column,d)) in columns.into_iter().enumerate(){
+        let scale=kernel_div_exact(denominator,d)?;
+        for (i,v) in column.into_iter().enumerate(){
+            numerators[i][j]=v.checked_mul(scale)?;
+        }
+    }
+    Some((ExactMultiTargetModel{features:n,targets:p,basis:old.basis.clone(),numerators,denominator},k))
+}
+
 impl ExactTensorGridLearning{
-    fn validate(features:&[TensorTrain],targets:&[TensorTrain],weights:&[Vec<u64>],
+    fn validate(features:&[GridArc<TensorTrain>],targets:&[GridArc<TensorTrain>],weights:&[Vec<u64>],
         work:&mut usize)->Option<()>{
         if features.is_empty()||features.len()>MAX_DIM||targets.is_empty()||targets.len()>MAX_MULTI_TARGETS{return None;}
         let shape=features.first()?.shape();
@@ -2933,8 +3031,24 @@ impl ExactTensorGridLearning{
         }
         Some(())
     }
-    fn compute(features:&[TensorTrain],targets:&[TensorTrain],weights:&[Vec<u64>],
-        prior:&[GridArc<GridPairCertificate>],dirty:&[bool],report:&mut TensorGridUpdateStats,
+    fn pair(a:&TensorTrain,b:&TensorTrain,weights:&[Vec<u64>],
+        prior:Option<&GridArc<GridPairCertificate>>,weight_dirty:&[bool],
+        a_dirty:&[bool],b_dirty:&[bool],report:&mut TensorGridUpdateStats,
+        work:&mut usize)->Option<GridArc<GridPairCertificate>>{
+        let axes=weights.len();
+        kernel_charge(work,axes*2)?;
+        let dirty=(0..axes).map(|j|weight_dirty[j]||a_dirty[j]||b_dirty[j]).collect::<Vec<_>>();
+        if let Some(old)=prior{
+            if !dirty.iter().any(|&v|v){
+                report.reused_pairs+=1;report.reused_transfers+=axes;report.reused_prefixes+=axes;
+                return Some(old.clone());
+            }
+        }
+        Some(GridArc::new(GridPairCertificate::evolve(a,b,weights,prior.map(|p|p.as_ref()),&dirty,report,work)?))
+    }
+    fn compute(features:&[GridArc<TensorTrain>],targets:&[GridArc<TensorTrain>],weights:&[Vec<u64>],
+        prior:&[GridArc<GridPairCertificate>],weight_dirty:&[bool],
+        feature_dirty:&[Vec<bool>],target_dirty:&[Vec<bool>],report:&mut TensorGridUpdateStats,
         work:&mut usize)->Option<(ExactMultiTargetRegression,Vec<GridArc<GridPairCertificate>>)>{
         let n=features.len();let p=targets.len();
         let mut result=ExactMultiTargetRegression::new(n,p)?;
@@ -2942,24 +3056,22 @@ impl ExactTensorGridLearning{
         let totals=weights.iter().map(|w|{
             w.iter().try_fold(0i128,|s,&v|s.checked_add(i128::from(v)))
         }).collect::<Option<Vec<_>>>()?;
-        // An empty grid contributes exactly zero. Do not evaluate
-        // irrelevant nonzero cores, which might otherwise overflow.
         if totals.contains(&0){return Some((result,Vec::new()));}
         result.weight=totals.iter().try_fold(1i128,|s,&v|s.checked_mul(v))?;
         let mut pairs=Vec::with_capacity(n*(n+1)/2+n*p);
         for i in 0..n{
             for j in i..n{
-                let old=prior.get(pairs.len()).map(|v|v.as_ref());
-                let pair=GridPairCertificate::evolve(&features[i],&features[j],weights,old,dirty,report,work)?;
+                let pair=Self::pair(&features[i],&features[j],weights,prior.get(pairs.len()),
+                    weight_dirty,&feature_dirty[i],&feature_dirty[j],report,work)?;
                 let v=pair.value()?;
                 result.gram[i][j]=v;result.gram[j][i]=v;
-                pairs.push(GridArc::new(pair));
+                pairs.push(pair);
             }
             for j in 0..p{
-                let old=prior.get(pairs.len()).map(|v|v.as_ref());
-                let pair=GridPairCertificate::evolve(&features[i],&targets[j],weights,old,dirty,report,work)?;
+                let pair=Self::pair(&features[i],&targets[j],weights,prior.get(pairs.len()),
+                    weight_dirty,&feature_dirty[i],&target_dirty[j],report,work)?;
                 result.rhs[i][j]=pair.value()?;
-                pairs.push(GridArc::new(pair));
+                pairs.push(pair);
             }
         }
         result.valid(work)?;
@@ -2967,9 +3079,13 @@ impl ExactTensorGridLearning{
     }
     pub fn new(features:Vec<TensorTrain>,targets:Vec<TensorTrain>,weights:Vec<Vec<u64>>,
         work:&mut usize)->Option<Self>{
+        let features=features.into_iter().map(GridArc::new).collect::<Vec<_>>();
+        let targets=targets.into_iter().map(GridArc::new).collect::<Vec<_>>();
         Self::validate(&features,&targets,&weights,work)?;
         let dirty=vec![true;weights.len()];
-        let (statistics,pairs)=Self::compute(&features,&targets,&weights,&[],&dirty,
+        let fdirty=vec![dirty.clone();features.len()];
+        let tdirty=vec![dirty.clone();targets.len()];
+        let (statistics,pairs)=Self::compute(&features,&targets,&weights,&[],&dirty,&fdirty,&tdirty,
             &mut TensorGridUpdateStats::default(),work)?;
         let model=if statistics.weight==0{None}else{Some(GridArc::new(statistics.fit(work)?))};
         Some(Self{features:GridArc::new(features),targets:GridArc::new(targets),
@@ -2979,49 +3095,81 @@ impl ExactTensorGridLearning{
     pub fn weights(&self)->&[Vec<u64>]{self.weights.as_slice()}
     pub fn statistics(&self)->&ExactMultiTargetRegression{&self.statistics}
     pub fn shared_model(&self)->Option<GridArc<ExactMultiTargetModel>>{self.model.clone()}
-    /// Atomic replacement of selected weight vectors. Duplicate edits
-    /// and malformed shapes decline. Exact arithmetic/solver failure
-    /// leaves the original snapshot intact; caller can choose the
-    /// existing non-cached from_tensor_grid path instead.
+    pub fn shared_feature(&self,i:usize)->Option<GridArc<TensorTrain>>{self.features.get(i).cloned()}
+    pub fn shared_target(&self,i:usize)->Option<GridArc<TensorTrain>>{self.targets.get(i).cloned()}
     pub fn update_weights(&self,edits:&[(usize,Vec<u64>)],work:&mut usize)
         ->Option<(Self,TensorGridUpdateStats)>{
+        self.update_structure(edits,&[],&[],work)
+    }
+    /// Atomic mixed update of axis weights, features and targets.
+    /// Train shape must remain fixed; bond dimensions may change.
+    /// Each pair depends only on its two trains and the shared weights.
+    /// Old snapshots and untouched trains/pairs remain Arc-shared.
+    pub fn update_structure(&self,weight_edits:&[(usize,Vec<u64>)],
+        feature_edits:&[(usize,TensorTrain)],target_edits:&[(usize,TensorTrain)],
+        work:&mut usize)->Option<(Self,TensorGridUpdateStats)>{
         let start=*work;
         let axes=self.weights.len();
-        if edits.len()>axes{return None;}
-        kernel_charge(work,axes+edits.len())?;
+        if weight_edits.len()>axes{return None;}
+        kernel_charge(work,axes+weight_edits.len())?;
         let mut seen=vec![false;axes];let mut dirty=vec![false;axes];
         let mut report=TensorGridUpdateStats::default();
-        for (j,w) in edits{
+        for (j,w) in weight_edits{
             if *j>=axes||seen[*j]||w.len()!=self.weights[*j].len(){return None;}
             seen[*j]=true;
             kernel_charge(work,w.len())?;
             if w!=&self.weights[*j]{dirty[*j]=true;report.changed_axes+=1;}
         }
-        if report.changed_axes==0{
+        let (features,fdirty,fcount)=grid_edit_trains(&self.features,feature_edits,axes,work)?;
+        let (targets,tdirty,tcount)=grid_edit_trains(&self.targets,target_edits,axes,work)?;
+        report.changed_features=fcount;report.changed_targets=tcount;
+        if report.changed_axes+fcount+tcount==0{
             kernel_charge(work,self.pairs.len()+axes)?;
             report.reused_model=self.model.is_some();
+            report.reused_targets=if report.reused_model{self.targets.len()}else{0};
             report.work_units=start-*work;
             return Some((self.clone(),report));
         }
-        kernel_charge(work,self.weights.iter().map(Vec::len).sum::<usize>()+axes)?;
-        let mut weights=self.weights.as_ref().clone();
-        for (j,w) in edits{
-            if dirty[*j]{kernel_charge(work,w.len())?;weights[*j]=w.clone();}
-        }
-        let (statistics,pairs)=Self::compute(&self.features,&self.targets,&weights,
-            &self.pairs,&dirty,&mut report,work)?;
-        kernel_charge(work,statistics.feature_count()*(statistics.feature_count()+statistics.target_count())+1)?;
-        let (statistics,model)=if &statistics==self.statistics.as_ref(){
-            report.reused_model=self.model.is_some();
-            (self.statistics.clone(),self.model.clone())
+        let weights=if report.changed_axes==0{self.weights.clone()}else{
+            kernel_charge(work,self.weights.iter().map(Vec::len).sum::<usize>()+axes)?;
+            let mut weights=self.weights.as_ref().clone();
+            for (j,w) in weight_edits{
+                if dirty[*j]{kernel_charge(work,w.len())?;weights[*j]=w.clone();}
+            }
+            GridArc::new(weights)
+        };
+        // Rank changes alter the paired bond dimensions and storage
+        // footprint. Revalidate the shared transfer cap before allocating.
+        if fcount+tcount>0{Self::validate(&features,&targets,&weights,work)?;}
+        let (statistics,pairs)=Self::compute(&features,&targets,&weights,
+            &self.pairs,&dirty,&fdirty,&tdirty,&mut report,work)?;
+        let n=statistics.feature_count();let p=statistics.target_count();
+        kernel_charge(work,2*(n*n+n*p)+1)?;
+        report.changed_gram_entries=statistics.gram.iter().zip(&self.statistics.gram)
+            .map(|(a,b)|a.iter().zip(b).filter(|(x,y)|x!=y).count()).sum();
+        report.changed_rhs_entries=statistics.rhs.iter().zip(&self.statistics.rhs)
+            .map(|(a,b)|a.iter().zip(b).filter(|(x,y)|x!=y).count()).sum();
+        let statistics=if &statistics==self.statistics.as_ref(){self.statistics.clone()}
+            else{GridArc::new(statistics)};
+        let model=if statistics.weight==0{None}
+        else if report.changed_gram_entries==0&&report.changed_rhs_entries==0&&self.model.is_some(){
+            report.reused_model=true;report.reused_targets=p;self.model.clone()
         }else{
-            let model=if statistics.weight==0{None}else{Some(GridArc::new(statistics.fit(work)?))};
-            (GridArc::new(statistics),model)
+            let mut trial=*work/2;let budget=trial;
+            let candidate=if report.changed_gram_entries==0{
+                self.model.as_ref().and_then(|old|grid_refit_targets(&statistics,&self.statistics,old,&mut trial))
+            }else{None};
+            *work-=budget-trial;
+            if let Some((model,k))=candidate{
+                report.reused_gram_basis=true;report.solved_targets=k;report.reused_targets=p-k;
+                Some(GridArc::new(model))
+            }else{
+                report.solved_targets=p;Some(GridArc::new(statistics.fit(work)?))
+            }
         };
         let version=self.version.checked_add(1)?;
         report.work_units=start-*work;
-        Some((Self{features:self.features.clone(),targets:self.targets.clone(),
-            weights:GridArc::new(weights),pairs,statistics,model,version},report))
+        Some((Self{features,targets,weights,pairs,statistics,model,version},report))
     }
 }
 
@@ -3086,5 +3234,83 @@ mod tensor_grid_delta_tests{
         assert!(grid.update_weights(&[(0,vec![3,4])],&mut 0).is_none());
         assert_eq!(grid.version(),0);
         assert!(GridArc::ptr_eq(&old,&grid.shared_model().unwrap()));
+    }
+}
+
+
+#[cfg(test)]
+mod tensor_structural_mutation_tests{
+    use super::*;
+    fn t(a:i128,b:i128,work:&mut usize)->TensorTrain{
+        TensorTrain::from_separable_sum(&[1],&[vec![vec![1,2],vec![a,b],vec![1,1]]],work).unwrap()
+    }
+    fn check(grid:&ExactTensorGridLearning,work:&mut usize){
+        let features=grid.features.iter().map(|v|v.as_ref().clone()).collect::<Vec<_>>();
+        let targets=grid.targets.iter().map(|v|v.as_ref().clone()).collect::<Vec<_>>();
+        let fresh=ExactMultiTargetRegression::from_tensor_grid(&features,&targets,grid.weights(),work).unwrap();
+        assert_eq!(grid.statistics(),&fresh);
+        assert_eq!(grid.shared_model().as_deref(),fresh.fit(work).as_ref());
+    }
+    #[test]
+    fn target_mutation_shares_gram_pairs_and_refits_one_target(){
+        let mut work=2_000_000;
+        let x=t(1,2,&mut work);let z=t(3,1,&mut work);
+        let y=t(2,5,&mut work);let q=t(4,3,&mut work);
+        let grid=ExactTensorGridLearning::new(vec![x,z],vec![y,q],vec![vec![1,1];3],&mut work).unwrap();
+        let changed=grid.shared_target(0).unwrap().with_core_values(1,vec![4,7],&mut work).unwrap();
+        let (next,s)=grid.update_structure(&[],&[],&[(0,changed)],&mut work).unwrap();
+        assert_eq!((s.changed_features,s.changed_targets,s.changed_gram_entries),(0,1,0));
+        // 3 Gram + 2 untouched feature-target pairs. Two changed
+        // pairs each have just one dirty transfer out of three.
+        assert_eq!(s.reused_pairs,5);assert_eq!(s.computed_transfers,2);
+        assert_eq!(s.reused_transfers,19);
+        assert!(s.reused_gram_basis);assert_eq!((s.solved_targets,s.reused_targets),(1,1));
+        assert!(GridArc::ptr_eq(&grid.pairs[0],&next.pairs[0]));
+        assert!(GridArc::ptr_eq(&grid.shared_target(1).unwrap(),&next.shared_target(1).unwrap()));
+        assert!(GridArc::ptr_eq(&grid.shared_feature(0).unwrap(),&next.shared_feature(0).unwrap()));
+        assert_eq!(grid.shared_model().unwrap().target_model(1,&mut work),
+            next.shared_model().unwrap().target_model(1,&mut work));
+        check(&next,&mut work);
+        assert_eq!((grid.version(),next.version()),(0,1));
+    }
+    #[test]
+    fn mixed_mutation_rank_changes_and_invalid_updates_are_atomic(){
+        let mut work=2_000_000;
+        let x=t(1,2,&mut work);let z=t(3,1,&mut work);let y=t(2,5,&mut work);
+        let grid=ExactTensorGridLearning::new(vec![x,z],vec![y],vec![vec![1,1];3],&mut work).unwrap();
+        // Replacement has a different bond dimension and is defined
+        // by a sum of two separable terms.
+        let changed=TensorTrain::from_separable_sum(&[1,2],&[
+            vec![vec![1,2],vec![1,2],vec![1,1]],
+            vec![vec![1,0],vec![2,1],vec![0,1]]],&mut work).unwrap();
+        let (next,s)=grid.update_structure(&[(2,vec![2,1])],&[(0,changed.clone())],&[],&mut work).unwrap();
+        assert_eq!((s.changed_axes,s.changed_features,s.changed_targets),(1,1,0));
+        assert!(!s.reused_gram_basis);check(&next,&mut work);
+        let old=next.shared_model().unwrap();
+        assert!(next.update_structure(&[],&[(0,changed.clone()),(0,changed.clone())],&[],&mut work).is_none());
+        let wrong=TensorTrain::from_separable_sum(&[1],&[vec![vec![1],vec![1,2],vec![1,1]]],&mut work).unwrap();
+        assert!(next.update_structure(&[],&[],&[(0,wrong)],&mut work).is_none());
+        assert!(next.update_structure(&[],&[(0,changed)],&[],&mut 0).is_none());
+        assert!(GridArc::ptr_eq(&old,&next.shared_model().unwrap()));
+    }
+    #[test]
+    fn deterministic_mixed_edits_match_complete_rebuilds(){
+        let mut work=10_000_000;
+        let a=t(1,2,&mut work);let b=t(3,1,&mut work);
+        let mut grid=ExactTensorGridLearning::new(vec![a.clone(),b.clone()],vec![a,b],vec![vec![1,1];3],&mut work).unwrap();
+        let mut seed=91u64;
+        for step in 0..48{
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let v=((seed>>32)%7) as i128-3;
+            let u=((seed>>40)%7) as i128-3;
+            let train=t(v,u,&mut work);
+            let (next,_)=match step%3{
+                0=>grid.update_structure(&[],&[(step%2,train)],&[],&mut work),
+                1=>grid.update_structure(&[],&[],&[(step%2,train)],&mut work),
+                _=>grid.update_weights(&[(step%2,vec![(seed%3) as u64,1])],&mut work),
+            }.unwrap();
+            check(&next,&mut work);
+            grid=next;
+        }
     }
 }
