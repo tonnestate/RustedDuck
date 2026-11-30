@@ -2110,7 +2110,7 @@ impl Database{
         };
         let mut q=parse_subquery(self,source)?;
         if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||!q.joins.is_empty()
-            ||!q.equalities.is_empty()||!q.groups.is_empty()||q.distinct.is_some()||q.offset!=0
+            ||!q.equalities.is_empty()||!q.groups.is_empty()||q.distinct.is_some()||q.offset!=0||q.grouping_sets.is_some()||q.having.is_some()
             ||q.limit.is_some()||!q.order.is_empty()||q.distinct_args.iter().any(|&v|v){
             return Ok(());
         }
@@ -2289,9 +2289,9 @@ impl Database{
             let mut names=(0..types.len()).map(|i|format!("_group_value_{i}")).collect::<Vec<_>>();
             names.push("_group_row".into());
             let mut domains=types.clone();domains.push(LogicalType::BigInt);
+            if all.len()>MAX_GROUPING_RESULT_CELLS/wide::width(&domains).max(1){return Err(QueryError::JoinOutputLimit.into());}
             let mut materialized=all.clone();
             for (i,r) in materialized.iter_mut().enumerate(){r.push(Value::Integer(i as i128));}
-            if materialized.len()>MAX_GROUPING_RESULT_CELLS/wide::width(&domains).max(1){return Err(QueryError::JoinOutputLimit.into());}
             let entry=self.build_cte(names,domains,materialized)?;
             let name=temporary_relation_name(&self.catalog,0,"having")?;
             self.catalog.insert(name.clone(),entry);
