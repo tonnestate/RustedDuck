@@ -465,3 +465,105 @@ mod tensor_tests{
         assert_eq!(t.contract(&[&big,&[1;3],&[1;3]]),None);
     }
 }
+
+
+// Shared exact algebraic kernel. No SQL or JOIN state is required.
+fn kernel_charge(work:&mut usize,n:usize)->Option<()>{
+    *work=work.checked_sub(n)?;Some(())
+}
+fn kernel_div_exact(a:i128,b:i128)->Option<i128>{
+    if b==0||a.checked_rem(b)?!=0{return None;}
+    a.checked_div(b)
+}
+
+/// Exact Euclidean inner product of implicit separable coefficient tensors.
+/// The empty tensor is a scalar unit. Equal axis shapes are required.
+/// Cost is linear in the sum of axis widths, not their product.
+pub(crate) fn separable_coefficient_inner<const W:usize>(
+    a:&[[i128;W]],b:&[[i128;W]],work:&mut usize
+)->Option<i128>{
+    if a.len()!=b.len()||W==0{return None;}
+    kernel_charge(work,a.len().checked_mul(W.checked_mul(2)?.checked_add(2)?)?.checked_add(2)?)?;
+    a.iter().zip(b).try_fold(1i128,|s,(x,y)|{
+        let d=x.iter().zip(y).try_fold(0i128,|v,(&p,&q)|v.checked_add(p.checked_mul(q)?))?;
+        s.checked_mul(d)
+    })
+}
+
+/// Classification relative to independent real Gram pivots.
+/// Only exact integer coordinates are returned for reconstruction.
+/// The caller must supply a genuine Euclidean Gram matrix, with
+/// independent leading vectors and the candidate vector last.
+pub(crate) enum SubspaceRelation{
+    Independent,
+    NonIntegral,
+    Exact(Vec<i128>),
+}
+// Fraction-free elimination of the augmented Gram matrix. Its upper
+// left block is positive definite by the independent-pivot invariant.
+// A zero final Schur numerator is equivalent to zero tensor residual.
+pub(crate) fn subspace_relation(mut g:Vec<Vec<i128>>,work:&mut usize)->Option<SubspaceRelation>{
+    let n=g.len().checked_sub(1)?;
+    if n>=MAX_DIM||g.iter().any(|r|r.len()!=n+1){return None;}
+    for i in 0..=n{for j in 0..i{kernel_charge(work,1)?;if g[i][j]!=g[j][i]{return None;}}}
+    let mut previous=1i128;
+    for k in 0..n{
+        let pivot=g[k][k];
+        if pivot<=0{return None;}
+        for i in k+1..=n{
+            for j in k+1..=n{
+                kernel_charge(work,6)?;
+                let v=g[i][j].checked_mul(pivot)?.checked_sub(g[i][k].checked_mul(g[k][j])?)?;
+                g[i][j]=kernel_div_exact(v,previous)?;
+            }
+            g[i][k]=0;
+        }
+        previous=pivot;
+    }
+    if g[n][n]>0{return Some(SubspaceRelation::Independent);}
+    if g[n][n]!=0{return None;}
+    let mut x=vec![0i128;n];
+    for i in (0..n).rev(){
+        let mut v=g[i][n];
+        for j in i+1..n{
+            kernel_charge(work,3)?;
+            v=v.checked_sub(g[i][j].checked_mul(x[j])?)?;
+        }
+        kernel_charge(work,2)?;
+        let Some(z)=kernel_div_exact(v,g[i][i])else{return Some(SubspaceRelation::NonIntegral);};
+        x[i]=z;
+    }
+    Some(SubspaceRelation::Exact(x))
+}
+
+#[cfg(test)]
+mod shared_algebra_tests{
+    use super::*;
+    #[test]
+    fn implicit_tensor_inner_matches_dense_reference(){
+        let a=[[1i128,2],[3,-1],[0,2],[2,1]];
+        let b=[[2i128,0],[-2,1],[1,3],[4,-1]];
+        let mut expected=0i128;
+        for mask in 0..16usize{
+            let mut x=1i128;let mut y=1i128;
+            for k in 0..4{x*=a[k][(mask>>k)&1];y*=b[k][(mask>>k)&1];}
+            expected+=x*y;
+        }
+        let mut work=1000;
+        assert_eq!(separable_coefficient_inner(&a,&b,&mut work),Some(expected));
+        assert_eq!(separable_coefficient_inner(&a,&b[..3],&mut work),None);
+        assert_eq!(separable_coefficient_inner(&a,&b,&mut 0),None);
+        assert_eq!(separable_coefficient_inner(&[[i128::MAX,0]],&[[2,0]],&mut work),None);
+    }
+    #[test]
+    fn shared_gram_relation_exact_independent_and_fractional(){
+        let mut work=1000;
+        // v=2e1-3e2, both pivots orthonormal.
+        assert!(matches!(subspace_relation(vec![vec![1,0,2],vec![0,1,-3],vec![2,-3,13]],&mut work),
+            Some(SubspaceRelation::Exact(x)) if x==vec![2,-3]));
+        assert!(matches!(subspace_relation(vec![vec![1,0],vec![0,1]],&mut work),Some(SubspaceRelation::Independent)));
+        assert!(matches!(subspace_relation(vec![vec![2,0,1],vec![0,2,1],vec![1,1,1]],&mut work),Some(SubspaceRelation::NonIntegral)));
+        assert!(subspace_relation(vec![vec![1,2],vec![3,4]],&mut work).is_none());
+        assert!(subspace_relation(vec![vec![1,0],vec![0,1]],&mut 0).is_none());
+    }
+}
