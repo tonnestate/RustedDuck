@@ -5,47 +5,37 @@
 //! Fallback executes exactly the requested number of binary64 steps.
 use super::{GraphError,Rank,Seed,WeightedGraph};
 use crate::{basis::Rational as Q,observable::KrylovCertificate};
-use std::sync::{Arc,Mutex};
+use std::sync::Arc;
+use crate::execution_cache::{ExecutionCache,ExecutionCacheStats};
 
 const MAX_DIM:usize=32;
 const MAX_VERTICES:usize=4096;
 const MAX_EXACT_WORK:usize=65_536;
 const MAX_CERTIFICATES:usize=4;
-#[derive(Clone,Debug)]
-struct Entry{
-    matrix:Vec<Q>,
-    start:Vec<Q>,
-    certificate:Arc<KrylovCertificate>,
-}
+const MAX_CERTIFICATE_WEIGHT:usize=256*1024;
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct OrbitKey{matrix:Vec<Q>,start:Vec<Q>}
 #[derive(Clone,Debug,Default)]
 pub(super) struct CertificateCache{
-    entries:Arc<Mutex<Vec<Arc<Entry>>>>,
+    entries:ExecutionCache<OrbitKey,KrylovCertificate,MAX_CERTIFICATES,MAX_CERTIFICATE_WEIGHT>,
 }
 #[derive(Clone,Copy,Debug,Default)]
 struct Reuse{hit:bool,revalidated:bool}
 impl CertificateCache{
-    pub(super) fn len(&self)->usize{self.entries.lock().map_or(0,|v|v.len())}
-    fn insert(&self,matrix:&[Q],start:&[Q],certificate:Arc<KrylovCertificate>){
-        if let Ok(mut entries)=self.entries.lock(){
-            if let Some(i)=entries.iter().position(|e|e.matrix==matrix&&e.start==start){entries.remove(i);}
-            if entries.len()>=MAX_CERTIFICATES{entries.remove(0);}
-            entries.push(Arc::new(Entry{matrix:matrix.to_vec(),start:start.to_vec(),certificate}));
-        }
-    }
+    pub(super) fn len(&self)->usize{self.entries.len()}
+    pub(super) fn stats(&self)->ExecutionCacheStats{self.entries.stats()}
     fn evaluate(&self,matrix:&[Q],start:&[Q],steps:u64,allowance:usize)->Option<(Vec<Q>,usize,usize,Reuse)>{
         let d=start.len();
         // Account for bounded exact key comparisons, copies and lookup.
         let overhead=(matrix.len()+d).checked_mul(2*MAX_CERTIFICATES+2)?;
         let mut left=allowance.checked_sub(overhead)?;
-        let (hit,candidate)=if let Ok(mut entries)=self.entries.lock(){
-            if let Some(i)=entries.iter().position(|e|e.matrix==matrix&&e.start==start){
-                let e=entries.remove(i);let hit=e.certificate.clone();entries.push(e);
-                (Some(hit),None)
-            }else{
-                let c=entries.iter().rev().find(|e|e.start==start&&e.matrix.len()==matrix.len()).map(|e|e.certificate.clone());
-                (None,c)
-            }
-        }else{(None,None)};
+        let key=OrbitKey{matrix:matrix.to_vec(),start:start.to_vec()};
+        let hit=self.entries.get(&key);
+        let candidate=if hit.is_none(){
+            self.entries.candidates().into_iter().rev()
+                .find(|(k,_)|k.start==start&&k.matrix.len()==matrix.len())
+                .map(|(_,c)|c)
+        }else{None};
         let mut reuse=Reuse::default();
         let certificate=if let Some(c)=hit{
             reuse.hit=true;c
@@ -66,7 +56,8 @@ impl CertificateCache{
             };
             // The certificate is valid independently of whether a
             // particular large exponent fits bounded arithmetic.
-            self.insert(matrix,start,c.clone());
+            let weight=256+std::mem::size_of::<Q>()*(matrix.len()+d+c.rank()*(d+1))+64*(c.rank()+1);
+            self.entries.insert(key,c.as_ref().clone(),weight);
             c
         };
         let (out,used)=certificate.evaluate(steps,left)?;

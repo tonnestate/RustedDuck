@@ -4,6 +4,7 @@
 //! to query-specific dangling redistribution in exact arithmetic.
 //! This is a bounded numerical solve, not exact rational inversion.
 use super::{PprOptions,PprResult,Rank,WeightedGraph};
+use crate::execution_cache::{ExecutionCache,ExecutionCacheStats};
 
 const MAX_DIRECT_DIM:usize=32;
 pub(super) fn cost(dim:usize,n:usize,full:usize,extra:usize)->usize{
@@ -15,6 +16,7 @@ pub(super) fn cost(dim:usize,n:usize,full:usize,extra:usize)->usize{
 // seed cache: the right-hand side and dangling normalization are new
 // for every request. Exact matrix bit keys prevent stale reuse.
 const MAX_CACHED_FACTORS:usize=4;
+const MAX_FACTOR_WEIGHT:usize=256*1024;
 #[derive(Clone,Debug)]
 struct Lu{
     matrix:Vec<Vec<f64>>,
@@ -119,6 +121,11 @@ impl CachedFactor{
         match self{Self::Direct(f)=>f.solve(b),Self::Updated(f)=>f.solve(b)}
     }
     fn rank(&self)->usize{match self{Self::Direct(_)=>0,Self::Updated(f)=>f.columns.len()}}
+    // Charge shared bases again rather than undercount a retained LU.
+    fn weight(&self,n:usize)->usize{
+        let k=self.rank();
+        256+8*(2*n*n+n*k+k*k)+64*(n+k+1)
+    }
 }
 #[derive(Clone,Copy,Debug,Default)]
 pub(super) struct FactorUse{
@@ -144,10 +151,11 @@ fn update_cost(n:usize,k:usize)->usize{4*n*n*(k+1)+4*k*k*k+4*n*k}
 fn hit_cost(n:usize,k:usize)->usize{4*n*n+4*n*k+4*k*k}
 #[derive(Clone,Debug,Default)]
 pub(super) struct FactorCache{
-    entries:std::sync::Arc<std::sync::Mutex<Vec<(MatrixKey,CachedFactor)>>>,
+    entries:ExecutionCache<MatrixKey,CachedFactor,MAX_CACHED_FACTORS,MAX_FACTOR_WEIGHT>,
 }
 impl FactorCache{
-    pub(super) fn len(&self)->usize{self.entries.lock().map_or(0,|v|v.len())}
+    pub(super) fn len(&self)->usize{self.entries.len()}
+    pub(super) fn stats(&self)->ExecutionCacheStats{self.entries.stats()}
     #[cfg(test)]
     pub(super) fn solve(&self,a:Vec<Vec<f64>>,b:Vec<f64>)->(Option<Vec<f64>>,bool){
         let (x,u)=self.solve_ranked(a,b,usize::MAX);(x,u.reused)
@@ -155,31 +163,26 @@ impl FactorCache{
     pub(super) fn solve_ranked(&self,a:Vec<Vec<f64>>,b:Vec<f64>,budget:usize)->(Option<Vec<f64>>,FactorUse){
         let Some(key)=MatrixKey::new(&a)else{return (None,FactorUse::default());};
         let n=key.dim;let full=full_factor_cost(n);
-        let Ok(mut entries)=self.entries.lock()else{
-            if full>budget{return (None,FactorUse::default());}
-            return (solve(a,b),FactorUse{work:full,..FactorUse::default()});
-        };
-        if let Some(i)=entries.iter().position(|(k,_)|k==&key){
-            let rank=entries[i].1.rank();let work=hit_cost(n,rank);
+        if let Some(factor)=self.entries.get(&key){
+            let rank=factor.rank();let work=hit_cost(n,rank);
             if work>budget{return (None,FactorUse::default());}
-            let entry=entries.remove(i);let factor=entry.1.clone();
-            entries.push(entry);drop(entries);
             return (factor.solve(b),FactorUse{reused:true,rank,work});
         }
+        let entries=self.entries.candidates();
         let mut spent=0usize;
         let mut best=None;
         // Search only uncorrected LU bases; reserve enough work to
         // refactor on failure whenever the allowance permits.
         if n>=MIN_UPDATE_DIM{
             for (old,factor) in entries.iter().rev(){
-                let CachedFactor::Direct(base)=factor else{continue;};
+                let CachedFactor::Direct(base)=factor.as_ref() else{continue;};
                 if old.dim!=n{continue;}
                 let scan=n*n;
                 if spent.saturating_add(scan)>budget{break;}
                 spent+=scan;
                 if let Some(columns)=changed_columns(old,&key){
                     if best.as_ref().is_none_or(|(_,_,c):&(MatrixKey,std::sync::Arc<Lu>,Vec<usize>)|columns.len()<c.len()){
-                        best=Some((old.clone(),base.clone(),columns));
+                        best=Some((old.as_ref().clone(),base.clone(),columns));
                     }
                 }
             }
@@ -191,8 +194,8 @@ impl FactorCache{
                 if let Some(update)=Woodbury::build(base,&old,&key,columns){
                     if let Some(x)=update.solve(b.clone()){
                         let factor=CachedFactor::Updated(std::sync::Arc::new(update));
-                        if entries.len()>=MAX_CACHED_FACTORS{entries.remove(0);}
-                        entries.push((key,factor));
+                        let weight=factor.weight(n);
+                        self.entries.insert(key,factor,weight);
                         return (Some(x),FactorUse{reused:true,rank,work:spent});
                     }
                 }
@@ -204,9 +207,9 @@ impl FactorCache{
         spent+=full;
         let Some(factor)=Lu::factor(a)else{return (None,FactorUse{work:spent,..FactorUse::default()});};
         let factor=CachedFactor::Direct(std::sync::Arc::new(factor));
-        if entries.len()>=MAX_CACHED_FACTORS{entries.remove(0);}
         let result=factor.solve(b);
-        entries.push((key,factor));
+        let weight=factor.weight(n);
+        self.entries.insert(key,factor,weight);
         (result,FactorUse{work:spent,..FactorUse::default()})
     }
 }

@@ -265,6 +265,8 @@ impl WeightedGraph{
     /// Number of reusable reduced system factorizations in this snapshot.
     pub fn cached_resolvent_count(&self)->usize{self.resolvent_cache.len()}
     pub fn cached_krylov_count(&self)->usize{self.krylov_cache.len()}
+    pub fn resolvent_cache_stats(&self)->crate::ExecutionCacheStats{self.resolvent_cache.stats()}
+    pub fn krylov_cache_stats(&self)->crate::ExecutionCacheStats{self.krylov_cache.stats()}
     pub fn linear_basis_rank(&self)->Option<usize>{self.linear_basis.as_ref().map(linear_basis::LinearBasis::rank)}
     pub fn has_profile_quotient(&self)->bool{self.profile_of.is_some()&&self.quotient.is_some()}
     pub fn quotient_edge_count(&self)->Option<usize>{self.quotient.as_ref().filter(|_|self.profile_of.is_some()).map(|q|q.targets.len())}

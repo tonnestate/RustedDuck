@@ -40,6 +40,8 @@ mod semantic;
 mod memo;
 pub mod composition;
 mod observable;
+mod execution_cache;
+pub use execution_cache::ExecutionCacheStats;
 mod reduce;
 mod quotient;
 mod substitution;
