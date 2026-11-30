@@ -582,3 +582,83 @@ mod advanced_frame_tests{
         assert!(db.execute("SELECT SUM(x) OVER (ORDER BY id,x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM f").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod range_exclusion_qualify_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    #[test]
+    fn disjoint_intervals_match_reference_membership(){
+        let edges=[0,2,5,6];
+        let peer=[0,0,1,1,1,2];
+        for a in 0..=6{for b in a..=6{for k in 0..6{
+            let g=peer[k];let p=edges[g];let q=edges[g+1];
+            for mode in [FrameExclude::None,FrameExclude::Current,FrameExclude::Group,FrameExclude::Ties]{
+                let actual=included(a,b,k,p,q,mode).into_iter().flat_map(|(l,r)|l..r).collect::<Vec<_>>();
+                let expected=(a..b).filter(|&j|match mode{
+                    FrameExclude::None=>true,FrameExclude::Current=>j!=k,
+                    FrameExclude::Group=>j<p||j>=q,
+                    FrameExclude::Ties=>j==k||j<p||j>=q,
+                }).collect::<Vec<_>>();
+                assert_eq!(actual,expected,"{a} {b} {k} {mode:?}");
+            }
+        }}}
+    }
+    #[test]
+    fn integer_range_offsets_ascending_descending_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE r(id INTEGER,k BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO r VALUES (1,1,10),(2,3,20),(3,3,30),(4,6,40),(5,NULL,50),(6,NULL,60)").unwrap();
+        let r=rows(&mut db,"SELECT id,SUM(x) OVER (ORDER BY k RANGE BETWEEN 2 PRECEDING AND CURRENT ROW),SUM(x) OVER (ORDER BY k DESC NULLS FIRST RANGE BETWEEN 2 PRECEDING AND CURRENT ROW),COUNT(*) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING),MIN(x) OVER (ORDER BY k RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM r ORDER BY id");
+        let i=Value::Integer;
+        assert_eq!(r,vec![vec![i(1),i(10),i(60),i(2),i(10)],vec![i(2),i(60),i(50),i(0),i(10)],
+            vec![i(3),i(60),i(50),i(0),i(10)],vec![i(4),i(40),i(40),i(0),i(40)],
+            vec![i(5),i(110),i(110),i(2),i(50)],vec![i(6),i(110),i(110),i(2),i(50)]]);
+    }
+    #[test]
+    fn exclude_aggregates_and_values_with_peers(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE r(id INTEGER,k BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO r VALUES (1,1,10),(2,2,20),(3,2,NULL),(4,2,40),(5,3,50)").unwrap();
+        let r=rows(&mut db,"SELECT id,SUM(x) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW),COUNT(*) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),MIN(x) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES),NTH_VALUE(x,2 IGNORE NULLS) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM r ORDER BY id");
+        let i=Value::Integer;
+        assert_eq!(r,vec![vec![i(1),i(110),i(4),i(10),i(40)],vec![i(2),i(100),i(2),i(10),i(50)],
+            vec![i(3),i(120),i(2),i(10),i(50)],vec![i(4),i(80),i(2),i(10),i(50)],
+            vec![i(5),i(70),i(4),i(10),i(20)]]);
+        let r=rows(&mut db,"SELECT COUNT(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW),SUM(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW) FROM r");
+        assert!(r.iter().all(|v|v==&vec![i(0),Value::Null]));
+    }
+    #[test]
+    fn extrema_tree_matches_direct_interval_scan(){
+        let values=[Value::Integer(3),Value::Null,Value::Integer(-4),Value::Integer(8),Value::Integer(8),Value::Integer(0)];
+        let at=|k|values[k].clone();
+        for min in [false,true]{
+            let tree=ExtremaTree::new(1,6,&at,min);
+            for a in 1..=6{for b in a..=6{
+                let actual=tree.query(a,b,&at).map(at);
+                let mut expected=None;
+                for k in a..b{if at(k)!=Value::Null{expected=pick_extreme(expected,Some(k),&at,min);}}
+                assert_eq!(actual,expected.map(at));
+            }}
+        }
+    }
+    #[test]
+    fn qualify_alias_filter_before_order_and_limit(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE r(id INTEGER,g INTEGER,x BIGINT)").unwrap();
+        db.execute("INSERT INTO r VALUES (1,1,10),(2,1,20),(3,1,30),(4,2,40),(5,2,50)").unwrap();
+        let before=db.catalog.len();let i=Value::Integer;
+        let r=rows(&mut db,"SELECT id,ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC) AS rn FROM r WHERE id<>3 QUALIFY rn=1 ORDER BY x DESC LIMIT 1");
+        assert_eq!(r,vec![vec![i(5),i(1)]]);
+        let r=rows(&mut db,"SELECT id,RANK() OVER (PARTITION BY g ORDER BY x DESC) AS rk FROM r QUALIFY rk<=2 AND id>1 ORDER BY id");
+        assert_eq!(r,vec![vec![i(2),i(2)],vec![i(3),i(1)],vec![i(4),i(2)],vec![i(5),i(1)]]);
+        assert!(db.execute("SELECT ROW_NUMBER() OVER () AS rn FROM r QUALIFY missing=1").is_err());
+        assert_eq!(db.catalog.len(),before);
+        db.execute("CREATE TABLE top_r AS SELECT id,ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC) AS rn FROM r QUALIFY rn=1").unwrap();
+        assert_eq!(db.column_types("top_r"),Some(&[LogicalType::Integer,LogicalType::BigInt][..]));
+        assert_eq!(rows(&mut db,"SELECT id FROM top_r ORDER BY id"),vec![vec![i(3)],vec![i(5)]]);
+    }
+}
