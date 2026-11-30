@@ -2387,3 +2387,209 @@ mod multi_target_learning_tests{
         assert_eq!(m.rank(),0);assert_eq!(m.predict(&[4,5],&mut work),Some((vec![0,0],1)));
     }
 }
+
+
+// Both input dictionaries are immutable and can be shared by
+// training partitions and fitted models. No logical design matrix
+// or logical target matrix is retained by the training engine.
+const MAX_FACTORIZED_TARGETS:usize=4096;
+
+/// Exact weighted least squares on X=U*F and Y=Z*T.
+/// F and T are full-row-rank integer dictionaries; U and Z are
+/// supplied as latent observations. This is a declared representation,
+/// not an assumption about unrelated external rows.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactBilateralRegression{
+    features:std::sync::Arc<Matrix>,
+    targets:std::sync::Arc<Matrix>,
+    feature_basis:Vec<usize>,
+    latent:ExactMultiTargetRegression,
+}
+fn certify_factor_row(u:&[i128],f:&Matrix,x:&[i128],work:&mut usize)->Option<()>{
+    let n=f.first()?.len();
+    if u.len()!=f.len()||x.len()!=n{return None;}
+    kernel_charge(work,n.checked_mul(2*f.len()+1)?)?;
+    for (j,&expected) in x.iter().enumerate(){
+        let actual=u.iter().zip(f).try_fold(0i128,|s,(&a,b)|s.checked_add(a.checked_mul(b[j])?))?;
+        if actual!=expected{return None;}
+    }
+    Some(())
+}
+impl ExactBilateralRegression{
+    pub fn new(features:Matrix,targets:Matrix,work:&mut usize)->Option<Self>{
+        if targets.len()>MAX_MULTI_TARGETS||targets.first()?.len()>MAX_FACTORIZED_TARGETS{return None;}
+        let feature_basis=factor_basis_columns(&features,work)?;
+        // Certify that neither dictionary contains redundant latent
+        // coordinates. Rank-deficient observed U is handled at fit.
+        factor_basis_columns(&targets,work)?;
+        let latent=ExactMultiTargetRegression::new(features.len(),targets.len())?;
+        Some(Self{features:std::sync::Arc::new(features),targets:std::sync::Arc::new(targets),
+            feature_basis,latent})
+    }
+    pub fn feature_count(&self)->usize{self.features[0].len()}
+    pub fn target_count(&self)->usize{self.targets[0].len()}
+    pub fn feature_dimension(&self)->usize{self.features.len()}
+    pub fn target_dimension(&self)->usize{self.targets.len()}
+    pub fn total_weight(&self)->i128{self.latent.total_weight()}
+    /// Direct latent training: O(r^2+r*s) arithmetic per row.
+    pub fn observe(&mut self,u:&[i128],z:&[i128],weight:u64,work:&mut usize)->Option<()>{
+        self.latent.observe(u,z,weight,work)
+    }
+    /// Validate both logical rows against the declared dictionaries
+    /// before touching any accumulated statistic.
+    pub fn observe_certified(&mut self,u:&[i128],z:&[i128],x:&[i128],y:&[i128],
+        weight:u64,work:&mut usize)->Option<()>{
+        certify_factor_row(u,&self.features,x,work)?;
+        certify_factor_row(z,&self.targets,y,work)?;
+        self.observe(u,z,weight,work)
+    }
+    /// Membership of a retracted observation is the caller's duty.
+    pub fn retract_known(&mut self,u:&[i128],z:&[i128],weight:u64,work:&mut usize)->Option<()>{
+        self.latent.retract_known(u,z,weight,work)
+    }
+    pub fn replace_known(&mut self,old_u:&[i128],old_z:&[i128],old_weight:u64,
+        new_u:&[i128],new_z:&[i128],new_weight:u64,work:&mut usize)->Option<()>{
+        self.latent.replace_known(old_u,old_z,old_weight,new_u,new_z,new_weight,work)
+    }
+    pub fn merge(&mut self,other:&Self,work:&mut usize)->Option<()>{
+        if self.feature_dimension()!=other.feature_dimension()||self.target_dimension()!=other.target_dimension()||
+            self.feature_count()!=other.feature_count()||self.target_count()!=other.target_count(){return None;}
+        kernel_charge(work,self.feature_dimension().checked_mul(self.feature_count())?
+            .checked_add(self.target_dimension().checked_mul(self.target_count())?)?)?;
+        if self.features!=other.features||self.targets!=other.targets{return None;}
+        self.latent.merge(&other.latent,work)
+    }
+    /// Because F has full row rank, col(X)=col(U). The weighted
+    /// projection of Y=Z*T is the weighted projection of Z times T.
+    /// Solve on latent coordinates, then map only the s latent target
+    /// models to independent original feature columns. Never build
+    /// the d-by-p coefficient matrix.
+    pub fn fit(&self,work:&mut usize)->Option<ExactBilateralModel>{
+        let latent=self.latent.fit(work)?;
+        let r=self.feature_dimension();let s=self.target_dimension();
+        kernel_charge(work,r*(r+s)+r*s)?;
+        let mut gamma=vec![vec![0i128;s];r];
+        for (&i,row) in latent.basis_features().iter().zip(latent.coefficient_numerators()){
+            gamma[i].copy_from_slice(row);
+        }
+        let a=self.features.iter().map(|row|{
+            self.feature_basis.iter().map(|&i|row[i]).collect::<Vec<_>>()
+        }).collect::<Matrix>();
+        // F_selected * original = gamma / latent.denominator.
+        // The multi-RHS solver certifies the numerator equations.
+        let (mut original,mut denominator)=solve_multiple_exact(&a,&gamma,work)?;
+        let divisor=common_gcd(original.iter().flatten(),latent.denominator(),work)?;
+        for v in original.iter_mut().flatten(){*v=kernel_div_exact(*v,divisor)?;}
+        denominator=denominator.checked_mul(kernel_div_exact(latent.denominator(),divisor)?)?;
+        let original=ExactMultiTargetModel{features:self.feature_count(),targets:s,
+            basis:self.feature_basis.clone(),numerators:original,denominator};
+        Some(ExactBilateralModel{latent,original,targets:self.targets.clone()})
+    }
+}
+
+/// A factored prediction map. The original feature representation
+/// and the latent representation agree whenever x=u*F. For arbitrary
+/// out-of-subspace x the original model is one basic solution, not
+/// a minimum-norm solution.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactBilateralModel{
+    latent:ExactMultiTargetModel,
+    original:ExactMultiTargetModel,
+    targets:std::sync::Arc<Matrix>,
+}
+impl ExactBilateralModel{
+    pub fn latent_model(&self)->&ExactMultiTargetModel{&self.latent}
+    pub fn original_feature_model(&self)->&ExactMultiTargetModel{&self.original}
+    pub fn target_count(&self)->usize{self.targets[0].len()}
+    pub fn target_dimension(&self)->usize{self.targets.len()}
+    /// Return all latent target predictions without expanding Y.
+    pub fn predict_compressed(&self,u:&[i128],work:&mut usize)->Option<(Vec<i128>,i128)>{
+        self.latent.predict(u,work)
+    }
+    fn expand(&self,z:&[i128],denominator:i128,work:&mut usize)->Option<(Vec<i128>,i128)>{
+        if z.len()!=self.target_dimension(){return None;}
+        kernel_charge(work,self.target_count().checked_mul(2*z.len()+1)?)?;
+        let mut y=vec![0i128;self.target_count()];
+        for (&v,row) in z.iter().zip(self.targets.iter()){
+            for (s,&b) in y.iter_mut().zip(row){*s=s.checked_add(v.checked_mul(b)?)?;}
+        }
+        Some((y,denominator))
+    }
+    pub fn predict_latent(&self,u:&[i128],work:&mut usize)->Option<(Vec<i128>,i128)>{
+        let (z,d)=self.predict_compressed(u,work)?;
+        self.expand(&z,d,work)
+    }
+    pub fn predict(&self,x:&[i128],work:&mut usize)->Option<(Vec<i128>,i128)>{
+        let (z,d)=self.original.predict(x,work)?;
+        self.expand(&z,d,work)
+    }
+    /// Evaluate only one logical target; avoid all p target outputs.
+    pub fn predict_target_latent(&self,u:&[i128],target:usize,work:&mut usize)->Option<(i128,i128)>{
+        if target>=self.target_count(){return None;}
+        let (z,d)=self.predict_compressed(u,work)?;
+        kernel_charge(work,2*z.len())?;
+        let y=z.iter().zip(self.targets.iter()).try_fold(0i128,|s,(&v,row)|{
+            s.checked_add(v.checked_mul(row[target])?)
+        })?;
+        Some((y,d))
+    }
+}
+
+#[cfg(test)]
+mod bilateral_learning_tests{
+    use super::*;
+    #[test]
+    fn both_spaces_compressed_predictions_match_dense_reference(){
+        let mut work=2_000_000;
+        let f=vec![vec![2,0,1,2],vec![0,3,1,3]];
+        let t=vec![vec![2,0,1,1,0],vec![0,3,1,-1,0]];
+        let mut model=ExactBilateralRegression::new(f,t,&mut work).unwrap();
+        let mut dense=ExactMultiTargetRegression::new(4,5).unwrap();
+        for x in -2i128..=2{
+            let u=[1,x];let z=[2+3*x,x*x];
+            let logical_x=[2,3*x,1+x,2+3*x];
+            let logical_y=[2*z[0],3*z[1],z[0]+z[1],z[0]-z[1],0];
+            model.observe_certified(&u,&z,&logical_x,&logical_y,2,&mut work).unwrap();
+            dense.observe(&logical_x,&logical_y,2,&mut work).unwrap();
+        }
+        let compressed=model.fit(&mut work).unwrap();
+        let reference=dense.fit(&mut work).unwrap();
+        for x in -3i128..=3{
+            let row=[2,3*x,1+x,2+3*x];
+            let (a,d)=compressed.predict_latent(&[1,x],&mut work).unwrap();
+            let (b,e)=compressed.predict(&row,&mut work).unwrap();
+            let (c,f)=reference.predict(&row,&mut work).unwrap();
+            for j in 0..a.len(){
+                assert_eq!(a[j]*e,b[j]*d);assert_eq!(a[j]*f,c[j]*d);
+                assert_eq!(compressed.predict_target_latent(&[1,x],j,&mut work),Some((a[j],d)));
+            }
+        }
+        let saved=model.clone();
+        assert!(model.observe_certified(&[1,0],&[2,0],&[2,0,1,2],&[5,0,2,2,0],1,&mut work).is_none());
+        assert_eq!(model,saved);
+        assert!(model.observe(&[1,1],&[1,2],1,&mut 0).is_none());
+        assert_eq!(model,saved);
+    }
+    #[test]
+    fn wide_dictionaries_and_latent_rank_loss(){
+        let mut work=2_000_000;
+        let f=vec![vec![1;128],(0..128).map(|j|j as i128).collect()];
+        let t=vec![vec![1;256],(0..256).map(|j|j as i128).collect()];
+        let mut a=ExactBilateralRegression::new(f.clone(),t.clone(),&mut work).unwrap();
+        let mut b=ExactBilateralRegression::new(f,t,&mut work).unwrap();
+        a.observe(&[1,2],&[3,4],1,&mut work).unwrap();
+        b.observe(&[2,4],&[6,8],2,&mut work).unwrap();
+        a.merge(&b,&mut work).unwrap();
+        assert_eq!((a.feature_count(),a.target_count()),(128,256));
+        let m=a.fit(&mut work).unwrap();
+        assert_eq!(m.latent_model().rank(),1);
+        let (y,d)=m.predict_latent(&[3,6],&mut work).unwrap();
+        assert_eq!(y[255],(9+12*255)*d);
+        a.replace_known(&[2,4],&[6,8],2,&[2,4],&[8,10],2,&mut work).unwrap();
+        a.retract_known(&[1,2],&[3,4],1,&mut work).unwrap();
+        let m=a.fit(&mut work).unwrap();
+        let (y,d)=m.predict_latent(&[2,4],&mut work).unwrap();
+        assert_eq!(y[255],(8+10*255)*d);
+        assert!(ExactBilateralRegression::new(vec![vec![1]],vec![vec![1,2],vec![2,4]],&mut work).is_none());
+    }
+}
