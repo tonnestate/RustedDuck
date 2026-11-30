@@ -16,7 +16,8 @@ use std::path::{Path,PathBuf};
 
 const MAX_NODES:usize=256;
 const MAX_DAG_BYTES:usize=4*1024*1024;
-const MAGIC:&[u8;8]=b"RDTDAG01";
+const LEGACY_MAGIC:&[u8;8]=b"RDTDAG01";
+const MAGIC:&[u8;8]=b"RDTDAG02";
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub struct TensorNodeId(usize);
 impl TensorNodeId{pub fn index(self)->usize{self.0}}
@@ -116,6 +117,8 @@ impl TensorDependencyBuilder{
 impl TensorDependencyGraph{
     pub fn version(&self)->u64{self.version}
     pub fn node_count(&self)->usize{self.values.len()}
+    /// Number of derived nodes with an available predecessor core.
+    pub fn cached_core_count(&self)->usize{self.cores.iter().filter(|h|h.is_some()).count()}
     pub fn node_id(&self,i:usize)->Option<TensorNodeId>{(i<self.node_count()).then_some(TensorNodeId(i))}
     pub fn value(&self,id:TensorNodeId)->Result<&AlgebraicTensor>{get(&self.values,id)}
     pub fn shared_value(&self,id:TensorNodeId)->Result<Arc<AlgebraicTensor>>{
@@ -179,17 +182,20 @@ fn path(root:&Path,name:&str)->Result<PathBuf>{
     if !name_ok(name){return Err(DependencyError::InvalidTensorName);}
     Ok(root.join(format!("{name}.rdtdag")))
 }
-fn decode(bytes:&[u8])->Result<(u64,Vec<(Op,Manifest)>)>{
+type Entry=(Op,Manifest,Option<TensorCore>);
+fn decode(bytes:&[u8])->Result<(u64,Vec<Entry>)>{
     if bytes.len()<24||bytes.len()>MAX_DAG_BYTES{return Err(bad());}
     let mut r=Reader{bytes,pos:0};
-    if r.take(8)?!=MAGIC{return Err(bad());}
+    let magic=r.take(8)?;
+    if magic!=MAGIC&&magic!=LEGACY_MAGIC{return Err(bad());}
+    let with_cores=magic==MAGIC;
     let len=usize::try_from(r.u64()?).map_err(|_|bad())?;let hash=r.u64()?;
     if len!=bytes.len()-24{return Err(bad());}
     let payload=r.take(len)?;
     if checksum(payload)!=hash{return Err(bad());}
     let mut r=Reader{bytes:payload,pos:0};
     let version=r.u64()?;let n=r.count(MAX_NODES)?;
-    let mut entries:Vec<(Op,Manifest)>=Vec::with_capacity(n);
+    let mut entries:Vec<Entry>=Vec::with_capacity(n);
     let mut unique=BTreeSet::new();let mut resident=0usize;
     for i in 0..n{
         let op=match r.take(1)?[0]{
@@ -212,13 +218,30 @@ fn decode(bytes:&[u8])->Result<(u64,Vec<(Op,Manifest)>)>{
             let u=x[1-ia];let v=y[1-ib];
             if u==v||m.scope!=[u.min(v),u.max(v)]{return Err(bad());}
         }
-        entries.push((op,m));
+        let cached=if with_cores{
+            match r.take(1)?[0]{
+                0=>None,
+                1=>{
+                    let Op::Compose(a,b,_)=op else{return Err(bad());};
+                    let ra=r.count(3)?;let rb=r.count(3)?;
+                    if ra==0||rb==0||ra!=entries[a.0].1.rank||rb!=entries[b.0].1.rank||
+                        m.rank!=ra.min(rb){return Err(bad());}
+                    let mut values=Vec::with_capacity(ra*rb);
+                    for _ in 0..ra*rb{
+                        values.push(i128::from_le_bytes(r.take(16)?.try_into().map_err(|_|bad())?));
+                    }
+                    Some(TensorCore::from_coefficients(ra,rb,values)?)
+                },
+                _=>return Err(bad()),
+            }
+        }else{None};
+        entries.push((op,m,cached));
     }
     if r.pos!=payload.len(){return Err(bad());}
     Ok((version,entries))
 }
 pub(super) fn manifest_roots(path:&Path)->Result<Vec<Manifest>>{
-    Ok(decode(&read_bounded(path,MAX_DAG_BYTES)?)?.1.into_iter().map(|(_,m)|m).collect())
+    Ok(decode(&read_bounded(path,MAX_DAG_BYTES)?)?.1.into_iter().map(|(_,m,_)|m).collect())
 }
 pub(in crate::dependency) fn save(root:&Path,name:&str,g:&TensorDependencyGraph)->Result<TensorObjectStats>{
     if !name_ok(name){return Err(DependencyError::InvalidTensorName);}
@@ -231,7 +254,7 @@ pub(in crate::dependency) fn save(root:&Path,name:&str,g:&TensorDependencyGraph)
     }
     let mut payload=Vec::new();put64(&mut payload,g.version);put32(&mut payload,g.node_count())?;
     let mut stats=ObjectStorageStats::default();let mut logical=0usize;let mut coeff=0usize;
-    for (&op,t) in g.plan.ops.iter().zip(&g.values){
+    for (i,(&op,t)) in g.plan.ops.iter().zip(&g.values).enumerate(){
         match op{
             Op::Source=>payload.push(0),
             Op::Compose(a,b,k)=>{payload.push(1);put32(&mut payload,a.0)?;put32(&mut payload,b.0)?;payload.extend_from_slice(&k.to_le_bytes());},
@@ -240,12 +263,23 @@ pub(in crate::dependency) fn save(root:&Path,name:&str,g:&TensorDependencyGraph)
                   store_axis(&dir,&t.keys[1],&t.right,t.rank,&mut stats)?];
         let bytes=encode_manifest(&Manifest{scope:t.scope,rank:t.rank,axes})?;
         put32(&mut payload,bytes.len())?;payload.extend_from_slice(&bytes);
+        if let Some(h)=g.cores[i].as_deref(){
+            let Op::Compose(a,b,k)=op else{return Err(bad());};
+            if !h.matches_result(g.value(a)?,g.value(b)?,k,t)?{return Err(bad());}
+            let (ra,rb)=h.widths();
+            payload.push(1);put32(&mut payload,ra)?;put32(&mut payload,rb)?;
+            for v in h.coefficients(){payload.extend_from_slice(&v.to_le_bytes());}
+        }else{payload.push(0);}
         if payload.len()+24>MAX_DAG_BYTES{return Err(DependencyError::SizeLimit);}
         logical=logical.checked_add(t.logical_cells()).ok_or(DependencyError::SizeLimit)?;
         coeff=coeff.checked_add(t.coefficient_cells()).ok_or(DependencyError::SizeLimit)?;
     }
     let mut bytes=Vec::new();bytes.extend_from_slice(MAGIC);put64(&mut bytes,payload.len() as u64);
     put64(&mut bytes,checksum(&payload));bytes.extend_from_slice(&payload);
+    // Make reused block directory entries durable before publishing
+    // the new graph root (including retry after a prior sync failure).
+    sync_dir(&dir.join(crate::dependency::objects::DIRECTORY))?;
+    sync_dir(root)?;
     write_atomic(&target,&bytes)?;
     Ok(TensorObjectStats{created:stats.created,reused:stats.reused,object_bytes_written:stats.object_bytes_written,
         manifest_bytes:bytes.len(),logical_cells:logical,coefficient_cells:coeff})
@@ -256,24 +290,36 @@ pub(in crate::dependency) fn load(root:&Path,name:&str,work:Option<usize>)->Resu
     let (version,entries)=decode(&read_bounded(&path(&dir,name)?,MAX_DAG_BYTES)?)?;
     let mut plan=Plan{ops:Vec::new(),dependents:Vec::new()};let mut values=Vec::new();let mut cores=Vec::new();let mut resident=0usize;
     let mut work=work;
-    for (op,m) in entries{
+    for (op,m,stored_core) in entries{
         let t=restore(&dir,&m)?;
         let n=cells(&t)?;
         resident=resident.checked_add(n).ok_or(DependencyError::SizeLimit)?;
         if resident>MAX_CELLS{return Err(DependencyError::SizeLimit);}
-        let mut cached=None;
-        if let Some(left)=work.as_mut(){
-            charge(left,n)?;
-            if op==Op::Source{verify_budget(&t,left)?;}
-            else{
-                let (computed,h,_)=evaluate(op,&values,None,left)?;
-                if computed!=t{return Err(bad());}
-                cached=Some(Arc::new(h));
+        if let Op::Compose(a,b,k)=op{
+            let x=get(&values,a)?;let y=get(&values,b)?;
+            if output_scope(x,y,k)?!=*t.scope(){return Err(bad());}
+            if let Some(h)=stored_core.as_ref(){
+                if let Some(left)=work.as_mut(){
+                    // Charge the coefficient fold as well as independent
+                    // recomputation below.
+                    charge(left,(x.coefficient_cells()+y.coefficient_cells()+n)*8)?;
+                }
+                if !h.matches_result(x,y,k,&t)?{return Err(bad());}
             }
         }
-        if let Op::Compose(a,b,k)=op{
-            if output_scope(get(&values,a)?,get(&values,b)?,k)?!=*t.scope(){return Err(bad());}
-        }
+        let cached=if let Some(left)=work.as_mut(){
+            charge(left,n)?;
+            if op==Op::Source{verify_budget(&t,left)?;None}
+            else{
+                let (computed,h,_)=evaluate(op,&values,None,left)?;
+                if computed!=t||stored_core.as_ref().is_some_and(|s|s!=&h){return Err(bad());}
+                Some(Arc::new(h))
+            }
+        }else{
+            // Trusted local checkpoint: manifest integrity and the
+            // structural fold are checked, not the inner sum itself.
+            stored_core.map(Arc::new)
+        };
         append(&mut plan,op);values.push(Arc::new(t));cores.push(cached);
     }
     Ok(TensorDependencyGraph{plan:Arc::new(plan),values,cores,version,resident})
@@ -339,6 +385,46 @@ mod tests{
         let (k,s)=j.apply(vec![(x,edit)],1_000_000).unwrap();
         assert_eq!(s.incremental_cores,1);assert_eq!(k.value(z).unwrap().weight(0,0).unwrap(),108);
         assert_eq!(g.value(z).unwrap().weight(0,0).unwrap(),96);
+    }
+    #[test]
+    fn persisted_core_restart_and_legacy_codec(){
+        let mut b=TensorDependencyBuilder::new(1_000_000);
+        let x=b.source(t(1,2,2)).unwrap();let y=b.source(t(2,3,3)).unwrap();
+        let z=b.compose(x,y,2).unwrap();let g=b.finish();
+        let root=std::env::temp_dir().join(format!("rd-tensor-core-{}-{:?}",std::process::id(),std::thread::current().id()));
+        fs::create_dir(&root).unwrap();
+        save(&root,"warm",&g).unwrap();
+        let restored=load(&root,"warm",None).unwrap();
+        assert_eq!(restored.cached_core_count(),1);
+        let mut edit=t(1,2,2);edit.right[3][0]=2;
+        let (next,s)=restored.apply(vec![(x,edit.clone())],1_000_000).unwrap();
+        assert_eq!(s.incremental_cores,1);assert_eq!(s.core_products,2);
+        assert_eq!(next.value(z).unwrap().weight(0,0).unwrap(),102);
+        assert_eq!(load(&root,"warm",Some(1_000_000)).unwrap().cached_core_count(),1);
+        // Produce an actual old-format manifest with no core fields.
+        let dir=namespace(&root,false).unwrap().unwrap();
+        let bytes=fs::read(path(&dir,"warm").unwrap()).unwrap();
+        let (version,entries)=decode(&bytes).unwrap();
+        let mut payload=Vec::new();put64(&mut payload,version).unwrap();put32(&mut payload,entries.len()).unwrap();
+        for (op,m,_) in entries{
+            match op{
+                Op::Source=>payload.push(0),
+                Op::Compose(a,b,k)=>{payload.push(1);put32(&mut payload,a.0).unwrap();put32(&mut payload,b.0).unwrap();payload.extend_from_slice(&k.to_le_bytes());},
+            }
+            let m=encode_manifest(&m).unwrap();put32(&mut payload,m.len()).unwrap();payload.extend_from_slice(&m);
+        }
+        let mut legacy=LEGACY_MAGIC.to_vec();put64(&mut legacy,payload.len() as u64);
+        put64(&mut legacy,checksum(&payload));legacy.extend_from_slice(&payload);
+        fs::write(path(&dir,"legacy").unwrap(),legacy).unwrap();
+        assert_eq!(load(&root,"legacy",None).unwrap().cached_core_count(),0);
+        assert_eq!(load(&root,"legacy",Some(1_000_000)).unwrap().cached_core_count(),1);
+        // Rechecksummed core tampering must fail the structural fold.
+        let mut forged=bytes;let last=forged.len()-16;forged[last]^=1;
+        let hash=checksum(&forged[24..]);forged[16..24].copy_from_slice(&hash.to_le_bytes());
+        fs::write(path(&dir,"forged").unwrap(),forged).unwrap();
+        assert!(load(&root,"forged",None).is_err());
+        assert!(load(&root,"forged",Some(1_000_000)).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn zero_change_and_compression_failure_are_atomic(){

@@ -159,12 +159,33 @@ impl AlgebraicTensor{
     }
 }
 /// A core belongs to the exact predecessor inputs of one DAG node.
-/// No public constructor or deserialization: trusted graph restores
-/// start without cores; verified restores rebuild them.
-#[derive(Clone,Debug)]
+/// The internal checkpoint codec binds this value to the same graph
+/// manifest as both input representations. Verified restore recomputes.
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub(in crate::dependency) struct TensorCore{
     h:Vec<Vec<i128>>,
     widths:(usize,usize),
+}
+impl TensorCore{
+    pub(in crate::dependency) fn widths(&self)->(usize,usize){self.widths}
+    pub(in crate::dependency) fn coefficients(&self)->impl Iterator<Item=i128>+'_{
+        self.h.iter().flatten().copied()
+    }
+    pub(in crate::dependency) fn from_coefficients(a:usize,b:usize,values:Vec<i128>)->Result<Self>{
+        if !(1..=3).contains(&a)||!(1..=3).contains(&b)||values.len()!=a*b{
+            return Err(DependencyError::InvalidObject);
+        }
+        Ok(Self{h:values.chunks_exact(b).map(|r|r.to_vec()).collect(),widths:(a,b)})
+    }
+    /// Structural binding check, not an independent proof of H=V^T U.
+    /// No scan of the shared inner domain or Cartesian output.
+    pub(in crate::dependency) fn matches_result(&self,a:&AlgebraicTensor,b:&AlgebraicTensor,var:Var,t:&AlgebraicTensor)->Result<bool>{
+        let a=Side::new(a,var)?;let b=Side::new(b,var)?;
+        if a.outer_var==b.outer_var||self.widths!=(a.rank,b.rank){return Ok(false);}
+        let rank=a.rank.min(b.rank);
+        if (a.outer_keys.len()+b.outer_keys.len())*rank>=a.outer_keys.len()*b.outer_keys.len(){return Ok(false);}
+        Ok(compressed(&a,&b,&self.h).as_ref()==Some(t))
+    }
 }
 #[derive(Default)]
 pub(in crate::dependency) struct CoreEvolution{
