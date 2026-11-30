@@ -1884,6 +1884,7 @@ impl Database{
         self.resolve_subquery_select(s,&mut count)
     }
     fn resolve_subquery_select(&mut self,s:&mut Select,count:&mut usize)->Result<(),DatabaseError>{
+        self.try_decorrelate_exists(s)?;
         if let Some(filter)=s.filter.take(){s.filter=Some(self.resolve_subquery_filter(filter,&s.relations,count)?);}
         for (i,item) in s.items.iter_mut().enumerate(){
             match item{
@@ -2089,5 +2090,52 @@ impl Database{
             Not(a)=>match self.resolve_subquery_filter(*a,relations,count)?{Constant(v)=>Constant(!v),a=>Not(Box::new(a))},
             other=>other,
         })
+    }
+}
+
+
+impl Database{
+    // Exact decorrelation for a single qualified equality and a
+    // top-level EXISTS/NOT EXISTS. No implicit outer lookup and no
+    // arbitrary first-row selection. Unsupported shapes stay on the
+    // ordinary path, which rejects unresolved correlation edges.
+    fn try_decorrelate_exists(&self,s:&mut Select)->Result<(),DatabaseError>{
+        use sql::{Condition as C,JoinType,Scalar};
+        use crate::predicate::Compare;
+        if s.relations.len()!=1||!s.joins.is_empty()||!s.equalities.is_empty(){return Ok(());}
+        let (source,anti)=match s.filter.as_ref(){
+            Some(C::SubqueryExists(source))=>(source,false),
+            Some(C::Not(inner))=>match inner.as_ref(){C::SubqueryExists(source)=>(source,true),_=>return Ok(())},
+            _=>return Ok(()),
+        };
+        let mut q=parse_subquery(self,source)?;
+        if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||!q.joins.is_empty()
+            ||!q.equalities.is_empty()||!q.groups.is_empty()||q.distinct.is_some()||q.offset!=0
+            ||q.limit.is_some()||!q.order.is_empty()||q.distinct_args.iter().any(|&v|v){
+            return Ok(());
+        }
+        let inner=&q.relations[0];
+        if inner.derived.is_some()||inner.json_source.is_some()||inner.unnest_source.is_some()
+            ||inner.series_source.is_some()||inner.ppr_source.is_some(){return Ok(());}
+        if !q.items.iter().all(|i|matches!(i,Item::Star|Item::Expression(Scalar::Literal(Some(_)))|Item::Expression(Scalar::Boolean(_)))){
+            return Ok(());
+        }
+        let Some(C::ColumnCompare(a,Compare::Eq,b))=q.filter.take()else{return Ok(());};
+        let outer=&s.relations[0];
+        if outer.alias==inner.alias{return Ok(());}
+        let (left,right)=if a.qualifier.as_ref()==Some(&outer.alias)&&b.qualifier.as_ref()==Some(&inner.alias){(a,b)}
+        else if b.qualifier.as_ref()==Some(&outer.alias)&&a.qualifier.as_ref()==Some(&inner.alias){(b,a)}
+        else{return Ok(());};
+        let lt=self.subquery_filter_type(&left,&s.relations)?;
+        let rt=self.subquery_filter_type(&right,&q.relations)?;
+        // Restrict to proven equality domains with identical physical
+        // representations (VARCHAR recodes via the existing JOIN path).
+        if lt!=rt||!(lt.signed()||lt.unsigned()||matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Varchar|LogicalType::Uuid|LogicalType::Boolean))
+            ||lt.is_temporal()||lt.is_decimal()||lt.is_float(){return Ok(());}
+        s.relations.push(q.relations.pop().expect("single inner relation"));
+        s.equalities.push((left,right));
+        s.joins.push(if anti{JoinType::Anti}else{JoinType::Semi});
+        s.filter=None;
+        Ok(())
     }
 }
