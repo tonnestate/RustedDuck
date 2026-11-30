@@ -1197,6 +1197,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty:f.result_type(),kind:Kind::ListCall(*f,bound)}
         }
         Scalar::BinaryCall(f,args)=>{
+            if conditional_function(*f){
+                return bind_conditional(*f,args,types,resolve);
+            }
             if let crate::blob::Function::Math(math)=f{
                 return bind_math(*math,args,types,resolve);
             }
@@ -3577,6 +3580,9 @@ impl Bound{
                 values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::BinaryCall(f,args)=>{
+                if conditional_function(*f){
+                    return eval_conditional(*f,self.ty,args,block,selected,n,work,dictionary);
+                }
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
                 if let crate::blob::Function::Math(math)=f{
                     let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
@@ -5990,4 +5996,171 @@ fn math_common_domain(types:&[LogicalType])->Result<LogicalType,DatabaseError>{
         (Some(s),Some(u)) if u<4=>Ok(signed[s.max(u+1)]),
         _=>Err(error("mixed signed and unsigned 128-bit domain requires explicit cast")),
     }
+}
+
+
+// Conditional SQL expressions are intentionally outside the eager
+// scalar memoization path. Row subsets preserve original coordinates,
+// including when a parent expression already filtered the block.
+fn conditional_function(f:crate::blob::Function)->bool{
+    use crate::blob::Function::*;
+    matches!(f,CaseWhen|If|Coalesce|IfNull|NullIf|TypeOf)
+}
+fn conditional_value(e:&Scalar,types:&[LogicalType],
+    resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    match e{
+        Scalar::Literal(Some(v))=>{
+            let ty=if i32::try_from(*v).is_ok(){LogicalType::Integer}else{LogicalType::BigInt};
+            Ok(Bound{ty,kind:Kind::Constant(wide::encode_value(ty,Some(wide::Integer::Signed(i128::from(*v)))).ok_or_else(||error("literal overflow"))?)})
+        }
+        Scalar::WideLiteral(v)=>{
+            let ty=if v.as_i128().is_some(){LogicalType::HugeInt}else{LogicalType::UHugeInt};
+            Ok(Bound{ty,kind:Kind::Constant(wide::encode_value(ty,Some(*v)).ok_or_else(||error("literal overflow"))?)})
+        }
+        _=>bind(e,types,resolve),
+    }
+}
+fn conditional_null(ty:LogicalType)->Bound{
+    Bound{ty,kind:Kind::Constant(vec![None;wide::width(&[ty])])}
+}
+fn conditional_domain(domains:&[LogicalType])->Result<LogicalType,DatabaseError>{
+    let Some(&first)=domains.first()else{return Ok(LogicalType::Integer);};
+    if domains.iter().all(|&t|t==first){return Ok(first);}
+    if domains.iter().all(|&t|integer_type(t)||numeric_type(t)){return math_common_domain(domains);}
+    Err(error("conditional branches require a common type or explicit cast"))
+}
+fn conditional_cast(b:Bound,e:&Scalar,target:LogicalType,types:&[LogicalType],
+    resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    if matches!(e,Scalar::Literal(None)){return Ok(conditional_null(target));}
+    if b.ty==target{return Ok(b);}
+    bind(&Scalar::Cast(Box::new(e.clone()),target,false),types,resolve)
+}
+fn bind_conditional(f:crate::blob::Function,args:&[Scalar],types:&[LogicalType],
+    resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    use crate::blob::Function::*;
+    if !f.accepts_arity(args.len()){return Err(error("invalid conditional argument count"));}
+    if f==TypeOf{
+        let name=if matches!(args[0],Scalar::Literal(None)){"\"NULL\"".to_owned()}
+        else{
+            let ty=conditional_value(&args[0],types,resolve)?.ty;
+            conditional_type_name(ty).ok_or_else(||error("TYPEOF unsupported nested descriptor"))?
+        };
+        return Ok(Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(name))});
+    }
+    let case=matches!(f,CaseWhen|If);
+    let is_condition=|i:usize|case&&i+1<args.len()&&i%2==0;
+    let mut bound=Vec::with_capacity(args.len());
+    let mut domains=Vec::new();
+    for (i,e) in args.iter().enumerate(){
+        let b=if is_condition(i){bind_boolean(e,types,resolve)?}
+        else{conditional_value(e,types,resolve)?};
+        if !is_condition(i)&&!matches!(e,Scalar::Literal(None)){domains.push(b.ty);}
+        bound.push(b);
+    }
+    let ty=conditional_domain(&domains)?;
+    if f==NullIf{
+        // NULLIF must retain its first operand's type. When a
+        // comparison would require widening that operand, decline
+        // rather than silently change its output type or round RHS.
+        let left=if matches!(args[0],Scalar::Literal(None)){ty}else{bound[0].ty};
+        if left!=ty{return Err(error("NULLIF comparison requires an explicit common cast"));}
+        if !(integer_type(ty)||numeric_type(ty)||matches!(ty,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Blob|LogicalType::Uuid)){
+            return Err(error("NULLIF equality unsupported for this domain"));
+        }
+    }
+    let mut cast=Vec::with_capacity(args.len());
+    for (i,b) in bound.into_iter().enumerate(){
+        cast.push(if is_condition(i){b}else{conditional_cast(b,&args[i],ty,types,resolve)?});
+    }
+    Ok(Bound{ty,kind:Kind::BinaryCall(f,cast)})
+}
+fn conditional_type_name(ty:LogicalType)->Option<String>{
+    use LogicalType::*;
+    let decimal=|d:DecimalType|format!("DECIMAL({},{})",d.width(),d.scale());
+    Some(match ty{
+        BigInt=>"BIGINT".into(),TinyInt=>"TINYINT".into(),SmallInt=>"SMALLINT".into(),Integer=>"INTEGER".into(),
+        UTinyInt=>"UTINYINT".into(),USmallInt=>"USMALLINT".into(),UInteger=>"UINTEGER".into(),UBigInt=>"UBIGINT".into(),
+        HugeInt=>"HUGEINT".into(),UHugeInt=>"UHUGEINT".into(),Boolean=>"BOOLEAN".into(),Varchar=>"VARCHAR".into(),
+        Float=>"FLOAT".into(),Double=>"DOUBLE".into(),Decimal(d)=>decimal(d),Date=>"DATE".into(),Time=>"TIME".into(),
+        Timestamp=>"TIMESTAMP".into(),TimestampS=>"TIMESTAMP_S".into(),TimestampMs=>"TIMESTAMP_MS".into(),
+        TimestampNs=>"TIMESTAMP_NS".into(),TimestampTz=>"TIMESTAMP WITH TIME ZONE".into(),TimeTz=>"TIME WITH TIME ZONE".into(),
+        Interval=>"INTERVAL".into(),Uuid=>"UUID".into(),Blob=>"BLOB".into(),BitString=>"BIT".into(),
+        BigIntList=>"BIGINT[]".into(),UBigIntList=>"UBIGINT[]".into(),TextList=>"VARCHAR[]".into(),BoolList=>"BOOLEAN[]".into(),
+        FloatList=>"FLOAT[]".into(),DoubleList=>"DOUBLE[]".into(),DecimalList(d)=>format!("{}[]",decimal(d)),
+        BigIntArray(n)=>format!("BIGINT[{n}]"),UBigIntArray(n)=>format!("UBIGINT[{n}]"),TextArray(n)=>format!("VARCHAR[{n}]"),
+        BoolArray(n)=>format!("BOOLEAN[{n}]"),FloatArray(n)=>format!("FLOAT[{n}]"),DoubleArray(n)=>format!("DOUBLE[{n}]"),
+        DecimalArray(d,n)=>format!("{}[{n}]",decimal(d)),
+        Map(k,v)=>format!("MAP({}, {})",conditional_type_name(LogicalType::map_child_from_code(k)?)?,
+            conditional_type_name(LogicalType::map_child_from_code(v)?)?),
+        Nested(_)=>return None,
+    })
+}
+fn conditional_rows(selected:Option<&[usize]>,positions:&[usize])->Vec<usize>{
+    positions.iter().map(|&i|selected.map_or(i,|rows|rows[i])).collect()
+}
+fn eval_conditional_subset(b:&Bound,block:&PredicateBlock,selected:Option<&[usize]>,positions:&[usize],
+    work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+    charge(work,positions.len(),1)?;
+    let rows=conditional_rows(selected,positions);
+    b.eval(block,Some(&rows),rows.len(),work,dictionary)
+}
+fn conditional_scatter(out:&mut [Vec<Option<i64>>],lanes:&[Column],positions:&[usize])->Result<(),QueryError>{
+    if out.len()!=lanes.len(){return Err(QueryError::InvalidBindings);}
+    for (dst,src) in out.iter_mut().zip(lanes){
+        for (j,&i) in positions.iter().enumerate(){dst[i]=src.get(j);}
+    }
+    Ok(())
+}
+fn eval_conditional(f:crate::blob::Function,ty:LogicalType,args:&[Bound],block:&PredicateBlock,
+    selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+    use crate::blob::Function::*;
+    let width=wide::width(&[ty]);
+    let mut out=vec![vec![None;n];width];
+    if n==0{return Ok(out.into_iter().map(crate::representation::choose).collect());}
+    let mut remaining=(0..n).collect::<Vec<_>>();
+    match f{
+        CaseWhen|If=>{
+            for pair in args[..args.len()-1].chunks_exact(2){
+                if remaining.is_empty(){break;}
+                let test=eval_conditional_subset(&pair[0],block,selected,&remaining,work,dictionary)?;
+                let mut yes=Vec::new();let mut no=Vec::new();
+                for (j,&i) in remaining.iter().enumerate(){
+                    if test[0].get(j)==Some(1){yes.push(i);}else{no.push(i);}
+                }
+                if !yes.is_empty(){
+                    let values=eval_conditional_subset(&pair[1],block,selected,&yes,work,dictionary)?;
+                    conditional_scatter(&mut out,&values,&yes)?;
+                }
+                remaining=no;
+            }
+            if !remaining.is_empty(){
+                let values=eval_conditional_subset(args.last().ok_or(QueryError::InvalidBindings)?,
+                    block,selected,&remaining,work,dictionary)?;
+                conditional_scatter(&mut out,&values,&remaining)?;
+            }
+        }
+        Coalesce|IfNull=>{
+            for arg in args{
+                if remaining.is_empty(){break;}
+                let values=eval_conditional_subset(arg,block,selected,&remaining,work,dictionary)?;
+                conditional_scatter(&mut out,&values,&remaining)?;
+                remaining=remaining.into_iter().enumerate().filter_map(|(j,i)|values[0].get(j).is_none().then_some(i)).collect();
+            }
+        }
+        NullIf=>{
+            let left=args[0].eval(block,selected,n,work,dictionary)?;
+            conditional_scatter(&mut out,&left,&remaining)?;
+            remaining.retain(|&i|left[0].get(i).is_some());
+            if !remaining.is_empty(){
+                let right=eval_conditional_subset(&args[1],block,selected,&remaining,work,dictionary)?;
+                for (j,&i) in remaining.iter().enumerate(){
+                    if right[0].get(j).is_some()&&left.iter().zip(&right).all(|(a,b)|a.get(i)==b.get(j)){
+                        for col in &mut out{col[i]=None;}
+                    }
+                }
+            }
+        }
+        _=>return Err(QueryError::InvalidBindings),
+    }
+    Ok(out.into_iter().map(crate::representation::choose).collect())
 }
