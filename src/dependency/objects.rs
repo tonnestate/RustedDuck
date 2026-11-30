@@ -2,7 +2,7 @@
 //! checkpoint generations. Fingerprints select a bounded collision
 //! bucket; exact canonical byte comparison authorizes deduplication.
 //! The store's existing exclusive-writer contract applies to GC too.
-use super::{DependencyError,DependencyGraph,Result,MAX_NODES};
+use super::{DependencyError,DependencyGraph,Result,Value,MAX_NODES};
 use super::checkpoint::{self,checksum,encode_factor,encode_operator,put32,put64,Reader,write_atomic};
 use std::collections::{BTreeMap,BTreeSet};
 use std::fs::{self,File};
@@ -18,6 +18,13 @@ const MAX_MANIFEST:usize=1024*1024;
 const MAX_SLOTS:u32=16;
 const MAX_GC_ENTRIES:usize=65536;
 const MAX_GENERATIONS:usize=4096;
+const LEAF:&[u8;8]=b"RDSEGL01";
+const BRANCH:&[u8;8]=b"RDSEGB01";
+const MIN_ROWS:usize=64;
+const MAX_SEGMENT_ROWS:usize=256;
+const FANOUT:usize=16;
+const MAX_DEPTH:usize=4;
+const MAX_MARK_BYTES:usize=512*1024*1024;
 fn bad()->DependencyError{DependencyError::InvalidObject}
 fn io(e:std::io::Error)->DependencyError{DependencyError::Io(e.kind())}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -40,6 +47,9 @@ pub struct ObjectStorageStats{
     pub reused:usize,
     pub object_bytes_written:usize,
     pub reference_bytes:usize,
+    pub segmented_factors:usize,
+    pub leaf_references:usize,
+    pub branch_references:usize,
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ObjectGcReport{
@@ -101,6 +111,156 @@ fn intern(root:&Path,bytes:&[u8],stats:&mut ObjectStorageStats)->Result<ObjectId
     stats.created+=1;stats.object_bytes_written+=bytes.len();
     Ok(id)
 }
+fn put_id(out:&mut Vec<u8>,id:ObjectId)->Result<()>{
+    put64(out,id.hash);put32(out,id.slot as usize)?;put32(out,id.len as usize)
+}
+fn read_id(r:&mut Reader<'_>)->Result<ObjectId>{
+    let hash=r.u64()?;
+    let slot=r.count((MAX_SLOTS-1) as usize)? as u32;
+    let len=r.count(checkpoint::MAX_PAYLOAD)? as u32;
+    if len<8{return Err(bad());}
+    Ok(ObjectId{hash,slot,len})
+}
+#[derive(Clone,Copy)]
+struct Segment{id:ObjectId,expanded:usize,depth:usize}
+enum SegmentKind{Raw,Leaf,Branch{depth:usize,expanded:usize,children:Vec<Segment>}}
+fn inspect(bytes:&[u8])->Result<SegmentKind>{
+    if bytes.starts_with(LEAF){
+        if bytes.len()<=8{return Err(bad());}
+        return Ok(SegmentKind::Leaf);
+    }
+    if !bytes.starts_with(BRANCH){
+        // Legacy factor encoding begins with arity <=32, so neither
+        // typed segment magic can overlap a canonical legacy factor.
+        return Ok(SegmentKind::Raw);
+    }
+    let mut r=Reader{bytes,pos:8};
+    let depth=r.count(MAX_DEPTH)?;
+    if depth==0{return Err(bad());}
+    let expanded=r.count(checkpoint::MAX_PAYLOAD)?;
+    let n=r.count(FANOUT)?;
+    if n==0||expanded==0{return Err(bad());}
+    let mut children=Vec::with_capacity(n);
+    let mut sum=0usize;
+    for _ in 0..n{
+        let id=read_id(&mut r)?;
+        let size=r.count(checkpoint::MAX_PAYLOAD)?;
+        if size==0{return Err(bad());}
+        sum=sum.checked_add(size).ok_or_else(bad)?;
+        children.push(Segment{id,expanded:size,depth:depth-1});
+    }
+    if sum!=expanded||r.pos!=bytes.len(){return Err(bad());}
+    Ok(SegmentKind::Branch{depth,expanded,children})
+}
+fn store_leaf(root:&Path,bytes:&[u8],stats:&mut ObjectStorageStats)->Result<Segment>{
+    let mut leaf=Vec::with_capacity(8+bytes.len());
+    leaf.extend_from_slice(LEAF);leaf.extend_from_slice(bytes);
+    let id=intern(root,&leaf,stats)?;
+    stats.leaf_references+=1;
+    Ok(Segment{id,expanded:bytes.len(),depth:0})
+}
+fn store_branch(root:&Path,children:&[Segment],stats:&mut ObjectStorageStats)->Result<Segment>{
+    let depth=children.first().ok_or_else(bad)?.depth+1;
+    if depth>MAX_DEPTH||children.len()>FANOUT||children.iter().any(|s|s.depth+1!=depth){return Err(bad());}
+    let expanded=children.iter().try_fold(0usize,|n,s|n.checked_add(s.expanded)).ok_or_else(bad)?;
+    if expanded>checkpoint::MAX_PAYLOAD{return Err(DependencyError::SizeLimit);}
+    let mut bytes=Vec::new();bytes.extend_from_slice(BRANCH);
+    put32(&mut bytes,depth)?;put32(&mut bytes,expanded)?;put32(&mut bytes,children.len())?;
+    for child in children{put_id(&mut bytes,child.id)?;put32(&mut bytes,child.expanded)?;}
+    let id=intern(root,&bytes,stats)?;
+    stats.branch_references+=1;
+    Ok(Segment{id,expanded,depth})
+}
+/// Row-aligned content-defined boundaries based on the canonical tuple
+/// key, not weight. A weight-only edit cannot move boundaries. Insertions
+/// and deletions can shift them until a subsequent anchor or forced cut.
+/// A header belongs only to the first leaf. No dense tensor expansion.
+fn store_factor(root:&Path,value:&Value,stats:&mut ObjectStorageStats)->Result<ObjectId>{
+    let mut factor=Vec::new();encode_factor(&mut factor,value)?;
+    if value.rows().len()<=MAX_SEGMENT_ROWS||factor.len()<=4096{return intern(root,&factor,stats);}
+    let header=8+4*value.scope().len();
+    let stride=16+8*value.scope().len();
+    let mut start=0usize;let mut count=0usize;let mut level=Vec::new();
+    for i in 0..value.rows().len(){
+        let offset=header+i*stride;count+=1;
+        let anchor=checksum(&factor[offset..offset+stride-16])&127==0;
+        if count==MAX_SEGMENT_ROWS||(count>=MIN_ROWS&&anchor)||i+1==value.rows().len(){
+            let end=offset+stride;
+            level.push(store_leaf(root,&factor[start..end],stats)?);
+            start=end;count=0;
+        }
+    }
+    while level.len()>1{
+        level=level.chunks(FANOUT).map(|c|store_branch(root,c,stats)).collect::<Result<Vec<_>>>()?;
+    }
+    let result=level.first().ok_or_else(bad)?;
+    if result.depth==0||result.expanded!=factor.len(){return Err(bad());}
+    stats.segmented_factors+=1;
+    Ok(result.id)
+}
+/// Read a typed tree under decreasing depth, explicit expansion bounds
+/// and the existing checkpoint cap. Leaves are never treated as roots.
+/// Repeated child references preserve multiplicity and order.
+fn expand_segment(root:&Path,s:Segment,out:&mut Vec<u8>,limit:usize)->Result<()>{
+    let start=out.len();
+    if start.checked_add(s.expanded).ok_or_else(bad)?>limit{return Err(DependencyError::SizeLimit);}
+    let bytes=read_object(root,s.id)?;
+    match inspect(&bytes)?{
+        SegmentKind::Leaf if s.depth==0=>{
+            if bytes.len()-8!=s.expanded{return Err(bad());}
+            out.extend_from_slice(&bytes[8..]);
+        },
+        SegmentKind::Branch{depth,expanded,children} if depth==s.depth&&expanded==s.expanded=>{
+            for child in children{expand_segment(root,child,out,limit)?;}
+        },
+        _=>return Err(bad()),
+    }
+    if out.len()-start!=s.expanded{return Err(bad());}
+    Ok(())
+}
+fn expand_factor(root:&Path,id:ObjectId,limit:usize)->Result<Vec<u8>>{
+    let bytes=read_object(root,id)?;
+    match inspect(&bytes)?{
+        SegmentKind::Raw=>{
+            if bytes.len()>limit{return Err(DependencyError::SizeLimit);}
+            Ok(bytes)
+        },
+        SegmentKind::Leaf=>Err(bad()),
+        SegmentKind::Branch{expanded,children,..}=>{
+            if expanded>limit{return Err(DependencyError::SizeLimit);}
+            let mut out=Vec::with_capacity(expanded);
+            for child in children{expand_segment(root,child,&mut out,expanded)?;}
+            if out.len()!=expanded{return Err(bad());}
+            Ok(out)
+        },
+    }
+}
+/// Validate the full transitive reference graph before sweeping.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Mark{Raw,Typed{depth:usize,expanded:usize}}
+fn mark(root:&Path,id:ObjectId,expected:Option<(usize,usize)>,marked:&mut BTreeMap<ObjectId,Mark>,remaining:&mut usize)->Result<()>{
+    if let Some(&known)=marked.get(&id){
+        return match (expected,known){
+            (None,Mark::Raw)=>Ok(()),
+            (None,Mark::Typed{depth,..}) if depth>0=>Ok(()),
+            (Some((d,e)),Mark::Typed{depth,expanded}) if d==depth&&e==expanded=>Ok(()),
+            _=>Err(bad()),
+        };
+    }
+    if marked.len()>=MAX_GC_ENTRIES{return Err(DependencyError::SizeLimit);}
+    *remaining=remaining.checked_sub(id.len as usize).ok_or(DependencyError::SizeLimit)?;
+    let bytes=read_object(root,id)?;
+    let (meta,children)=match inspect(&bytes)?{
+        SegmentKind::Raw if expected.is_none()=>(Mark::Raw,Vec::new()),
+        SegmentKind::Leaf if expected==Some((0,bytes.len()-8))=>(Mark::Typed{depth:0,expanded:bytes.len()-8},Vec::new()),
+        SegmentKind::Branch{depth,expanded,children} if expected.is_none()||expected==Some((depth,expanded))=>
+            (Mark::Typed{depth,expanded},children),
+        _=>return Err(bad()),
+    };
+    marked.insert(id,meta);
+    for child in children{mark(root,child.id,Some((child.depth,child.expanded)),marked,remaining)?;}
+    Ok(())
+}
 struct References{version:u64,entries:Vec<(Vec<u8>,ObjectId)>}
 fn decode(bytes:&[u8])->Result<References>{
     if bytes.len()<24||bytes.len()>MAX_MANIFEST{return Err(bad());}
@@ -117,11 +277,7 @@ fn decode(bytes:&[u8])->Result<References>{
     for i in 0..n{
         let start=r.pos;r.operator(i)?;
         let op=payload[start..r.pos].to_vec();
-        let hash=r.u64()?;
-        let slot=r.count((MAX_SLOTS-1) as usize)? as u32;
-        let len=r.count(checkpoint::MAX_PAYLOAD)? as u32;
-        if len<8{return Err(bad());}
-        entries.push((op,ObjectId{hash,slot,len}));
+        entries.push((op,read_id(&mut r)?));
     }
     if r.pos!=payload.len(){return Err(bad());}
     Ok(References{version,entries})
@@ -141,9 +297,8 @@ pub(super) fn save(root:&Path,dir:&Path,graph:&DependencyGraph)->Result<ObjectSt
     put64(&mut payload,graph.version());put32(&mut payload,graph.node_count())?;
     for (op,value) in graph.plan.operators.iter().zip(&graph.values){
         encode_operator(&mut payload,op)?;
-        let mut factor=Vec::new();encode_factor(&mut factor,value)?;
-        let id=intern(root,&factor,&mut stats)?;
-        put64(&mut payload,id.hash);put32(&mut payload,id.slot as usize)?;put32(&mut payload,id.len as usize)?;
+        let id=store_factor(root,value,&mut stats)?;
+        put_id(&mut payload,id)?;
         if payload.len()+24>MAX_MANIFEST{return Err(DependencyError::SizeLimit);}
     }
     let mut bytes=Vec::new();bytes.extend_from_slice(MAGIC);
@@ -162,9 +317,9 @@ pub(super) fn load(root:&Path,dir:&Path)->Result<DependencyGraph>{
     let mut payload=Vec::new();put64(&mut payload,refs.version);put32(&mut payload,refs.entries.len())?;
     let mut objects=BTreeMap::<ObjectId,Vec<u8>>::new();
     for (op,id) in &refs.entries{
-        let size=payload.len().checked_add(op.len()).and_then(|n|n.checked_add(id.len as usize)).ok_or_else(bad)?;
-        if size>checkpoint::MAX_PAYLOAD{return Err(DependencyError::SizeLimit);}
-        if !objects.contains_key(id){objects.insert(*id,read_object(root,*id)?);}
+        let limit=checkpoint::MAX_PAYLOAD.checked_sub(payload.len()).and_then(|n|n.checked_sub(op.len())).ok_or(DependencyError::SizeLimit)?;
+        if !objects.contains_key(id){objects.insert(*id,expand_factor(root,*id,limit)?);}
+        if objects[id].len()>limit{return Err(DependencyError::SizeLimit);}
         payload.extend_from_slice(op);payload.extend_from_slice(&objects[id]);
     }
     let mut bytes=Vec::new();bytes.extend_from_slice(checkpoint::MAGIC);
@@ -187,7 +342,7 @@ pub(super) fn collect(root:&Path,active:u64)->Result<ObjectGcReport>{
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(ObjectGcReport::default()),
         Err(e)=>return Err(io(e)),
     }
-    let mut marked=BTreeSet::new();
+    let mut roots=BTreeSet::new();
     let mut generations=0usize;let mut seen_active=false;
     for entry in fs::read_dir(root).map_err(io)?{
         let entry=entry.map_err(io)?;
@@ -206,18 +361,16 @@ pub(super) fn collect(root:&Path,active:u64)->Result<ObjectGcReport>{
         // A staged generation with no published refs has no roots.
         if let Some(r)=r{
             for (_,id) in r.entries{
-                marked.insert(id);
-                if marked.len()>MAX_GC_ENTRIES{return Err(DependencyError::SizeLimit);}
+                roots.insert(id);
+                if roots.len()>MAX_GC_ENTRIES{return Err(DependencyError::SizeLimit);}
             }
         }
     }
     if !seen_active{return Err(bad());}
     // Complete the mark phase before deleting anything. A missing
     // referenced object aborts rather than guessing recovery intent.
-    for id in &marked{
-        let m=fs::symlink_metadata(id.path(root)).map_err(io)?;
-        if !m.file_type().is_file()||m.len()!=u64::from(id.len){return Err(bad());}
-    }
+    let mut marked=BTreeMap::new();let mut remaining=MAX_MARK_BYTES;
+    for id in roots{mark(root,id,None,&mut marked,&mut remaining)?;}
     let mut sweep=Vec::new();let mut scanned=0usize;
     for entry in fs::read_dir(&dir).map_err(io)?{
         let entry=entry.map_err(io)?;scanned+=1;
@@ -225,7 +378,7 @@ pub(super) fn collect(root:&Path,active:u64)->Result<ObjectGcReport>{
         let name=entry.file_name();
         let Some(id)=name.to_str().and_then(ObjectId::parse)else{continue;};
         if !entry.file_type().map_err(io)?.is_file(){return Err(bad());}
-        if !marked.contains(&id){sweep.push((entry.path(),entry.metadata().map_err(io)?.len()));}
+        if !marked.contains_key(&id){sweep.push((entry.path(),entry.metadata().map_err(io)?.len()));}
     }
     let mut report=ObjectGcReport{reachable:marked.len(),..ObjectGcReport::default()};
     for (path,len) in sweep{
@@ -259,6 +412,43 @@ mod tests{
         let (store,_)=MathematicalStore::open(&root,4096).unwrap();
         assert_eq!(store.snapshot().value(j).unwrap(),&Value::scalar(6));
         drop(store);fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn hierarchical_segments_reuse_weight_edits_and_transitive_gc(){
+        let root=std::env::temp_dir().join(format!("rd-segments-{}-{:?}",std::process::id(),std::thread::current().id()));
+        fs::create_dir(&root).unwrap();
+        let factor=|edit:bool|Value::new(vec![1],(0u64..8192).map(|i|
+            (vec![i],if edit&&i==4096{u128::MAX}else{u128::from(i)+1}))).unwrap();
+        let mut b=DependencyBuilder::new(1_000_000);
+        let a=b.source(factor(false)).unwrap();
+        let mut store=MathematicalStore::create(&root,b.finish(),4096).unwrap();
+        let pinned=store.snapshot();
+        store.apply(0,vec![(a,factor(true))],1_000_000).unwrap();
+        let report=store.compact().unwrap().object_storage;
+        assert_eq!(report.segmented_factors,1);
+        assert!(report.leaf_references>16);
+        assert!(report.created<=3);
+        assert!(report.reused>16);
+        assert_eq!(store.collect_objects().unwrap().removed,0);
+        store.prune_retired().unwrap();
+        assert_eq!(store.collect_objects().unwrap().removed,report.created);
+        assert_eq!(pinned.value(a).unwrap(),&factor(false));
+        drop(store);
+        let (store,_)=MathematicalStore::open(&root,4096).unwrap();
+        assert_eq!(store.snapshot().value(a).unwrap(),&factor(true));
+        // Damage a reachable leaf; even with unused files present GC
+        // must fail during marking before it removes anything.
+        let dir=root.join(format!("rdmath-gen-{:016x}",store.generation()));
+        let id=refs(&dir).unwrap().unwrap().entries[0].1;
+        let bytes=read_object(&root,id).unwrap();
+        let SegmentKind::Branch{children,..}=inspect(&bytes).unwrap()else{panic!("expected branch");};
+        let path=children[0].id.path(&root);
+        let mut bytes=fs::read(&path).unwrap();bytes[0]^=1;fs::write(path,bytes).unwrap();
+        let n=fs::read_dir(root.join(DIRECTORY)).unwrap().count();
+        assert!(store.collect_objects().is_err());
+        assert_eq!(fs::read_dir(root.join(DIRECTORY)).unwrap().count(),n);
+        drop(store);assert!(MathematicalStore::open(&root,4096).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn duplicate_factors_restore_shared_and_legacy_loads(){
