@@ -351,7 +351,7 @@ fn text_parse(text:&str)->Result<Vec<Option<Arc<str>>>,String>{
         match chars.next(){None=>return Ok(out),Some(',')=>{},_=>return Err("invalid VARCHAR LIST separator".into())}
     }
 }
-fn text_encode(v:&[Option<Arc<str>>])->Result<Vec<u8>,String>{
+pub(crate) fn text_encode(v:&[Option<Arc<str>>])->Result<Vec<u8>,String>{
     let mut out=Vec::new();
     for x in v{
         match x{
