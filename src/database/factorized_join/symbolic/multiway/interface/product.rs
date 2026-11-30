@@ -7,6 +7,7 @@ use super::{Support,WeightRows,Weight,ChannelValue,WeightPool,charge,MAX_CHANNEL
 use crate::{Key,Var};
 use std::collections::BTreeMap;
 mod train;
+mod direct;
 
 const MAX_DOMAIN:usize=32768;
 type Domain=Vec<(Key,Key)>;
@@ -160,6 +161,15 @@ pub(in crate::database::factorized_join::symbolic::multiway) fn contract(a:&Supp
     }).collect::<Option<Vec<_>>>()?;
     let width=a.rows.values().next()?.len();
     if width>MAX_CHANNELS||b.rows.values().next()?.len()!=width{return None;}
+    // Try direct rank-one construction before allocating any dense
+    // coefficient tensor. Discovery and execution share a bounded
+    // trial; a declined candidate leaves the old representation path.
+    if width>0&&d==3{
+        let mut trial=*work/2;let budget=trial;
+        let result=direct::contract(a,b,&ia,&ib,&residual,scope.len(),width,&mut trial);
+        *work-=budget-trial;
+        if let Some(rows)=result{return Some(rows);}
+    }
     let a=collect(a,&ia,width,work)?;let b=collect(b,&ib,width,work)?;
     if a.natural!=b.natural{return None;}
     let mut n=1usize;let mut h=Vec::new();
