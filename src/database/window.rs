@@ -391,3 +391,83 @@ mod tests{
         assert!(db.execute("SELECT ntile(0) OVER () FROM w").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod advanced_frame_tests{
+    use super::*;
+    use WindowKind::*;
+    use FrameBound::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    #[test]
+    fn frame_coordinates_match_direct_membership(){
+        let edges=[10,12,15,16];
+        let peer=[0,0,1,1,1,2];
+        let bounds=[UnboundedPreceding,Preceding(4),Preceding(1),Current,Following(1),Following(4),UnboundedFollowing];
+        let coordinate=|b:FrameBound|match b{
+            UnboundedPreceding=>i128::MIN,UnboundedFollowing=>i128::MAX,
+            Preceding(n)=>-(n as i128),Current=>0,Following(n)=>n as i128,
+        };
+        for unit in [FrameUnit::Rows,FrameUnit::Groups]{
+            for &a in &bounds{for &b in &bounds{
+                if a==UnboundedFollowing||b==UnboundedPreceding||coordinate(a)>coordinate(b){continue;}
+                let f=Some(WindowFrame{unit,start:a,end:b});
+                for k in 0..6{
+                    let (lo,hi)=frame_at(f,k,peer[k],&edges);
+                    let actual=(lo..hi).collect::<Vec<_>>();
+                    let expected=(0..6).filter(|&j|{
+                        let delta=if unit==FrameUnit::Rows{j as i128-k as i128}
+                            else{peer[j] as i128-peer[k] as i128};
+                        coordinate(a)<=delta&&delta<=coordinate(b)
+                    }).map(|j|j+10).collect::<Vec<_>>();
+                    assert_eq!(actual,expected,"{unit:?} {a:?} {b:?} at {k}");
+                }
+            }}
+        }
+    }
+    #[test]
+    fn moving_aggregates_and_empty_frames(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE f(id INTEGER,g INTEGER,x BIGINT)").unwrap();
+        db.execute("INSERT INTO f VALUES (1,1,10),(2,1,NULL),(3,1,30),(4,1,5),(5,2,7)").unwrap();
+        let r=rows(&mut db,"SELECT id,SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),AVG(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),COUNT(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),COUNT(*) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),MIN(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),MAX(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM f ORDER BY id");
+        let i=Value::Integer;let f=Value::float;
+        assert_eq!(r,vec![vec![i(1),i(10),f(10.0),i(1),i(1),i(10),i(10)],
+            vec![i(2),i(10),f(10.0),i(1),i(2),i(10),i(10)],
+            vec![i(3),i(30),f(30.0),i(1),i(2),i(30),i(30)],
+            vec![i(4),i(35),f(17.5),i(2),i(2),i(5),i(30)],
+            vec![i(5),i(7),f(7.0),i(1),i(1),i(7),i(7)]]);
+        let r=rows(&mut db,"SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING),COUNT(*) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING),MIN(x) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) FROM f ORDER BY id");
+        assert_eq!(r[0],vec![i(35),i(2),i(5)]);
+        assert_eq!(r[4],vec![Value::Null,i(0),Value::Null]);
+    }
+    #[test]
+    fn range_peers_groups_and_ignore_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE f(id INTEGER,k INTEGER,x BIGINT)").unwrap();
+        db.execute("INSERT INTO f VALUES (1,1,10),(2,1,NULL),(3,2,30),(4,3,NULL),(5,3,50)").unwrap();
+        let r=rows(&mut db,"SELECT id,COUNT(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW),SUM(x) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW),COUNT(*) OVER (ORDER BY k),COUNT(*) OVER () FROM f ORDER BY id");
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(r,vec![vec![i(1),i(2),i(10),i(2),i(5)],vec![i(2),i(2),i(10),i(2),i(5)],
+            vec![i(3),i(1),i(40),i(3),i(5)],vec![i(4),i(2),i(80),i(5),i(5)],vec![i(5),i(2),i(80),i(5),i(5)]]);
+        let r=rows(&mut db,"SELECT lag(x IGNORE NULLS) OVER (ORDER BY id),lead(x IGNORE NULLS) OVER (ORDER BY id),nth_value(x,2 IGNORE NULLS) OVER (ORDER BY id),last_value(x IGNORE NULLS) OVER (ORDER BY id) FROM f ORDER BY id");
+        assert_eq!(r,vec![vec![z.clone(),i(30),z.clone(),i(10)],vec![i(10),i(30),z.clone(),i(10)],
+            vec![i(10),i(50),i(30),i(30)],vec![i(30),i(50),i(30),i(30)],vec![i(30),z,i(30),i(50)]]);
+    }
+    #[test]
+    fn exact_decimal_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE f(id INTEGER,x DECIMAL(12,2))").unwrap();
+        db.execute("INSERT INTO f VALUES (1,0.10),(2,0.20),(3,NULL),(4,-0.05)").unwrap();
+        db.execute("CREATE TABLE f_out AS SELECT id,SUM(x) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS total,AVG(x) OVER () AS av,COUNT(x) OVER () AS n FROM f").unwrap();
+        assert_eq!(db.column_types("f_out"),Some(&[LogicalType::Integer,LogicalType::Decimal(crate::numeric::DecimalType::new(38,2).unwrap()),LogicalType::Double,LogicalType::BigInt][..]));
+        let r=rows(&mut db,"SELECT total FROM f_out ORDER BY id");
+        for (row,want) in r.iter().zip([10,30,30,25]){
+            assert!(matches!(row[0],Value::Decimal(v) if v.coefficient()==want));
+        }
+        assert!(db.execute("SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM f").is_err());
+        assert!(db.execute("SELECT SUM(x) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM f").is_err());
+    }
+}
