@@ -693,6 +693,7 @@ pub(crate) enum MathFunction{
     Pow,Sqrt,Cbrt,Exp,Ln,Log2,Log10,Sin,Cos,Tan,Asin,Acos,Atan,Atan2,
     Sinh,Cosh,Tanh,Asinh,Acosh,Atanh,Cot,Degrees,Radians,Even,
     IsFinite,IsInf,IsNan,Signbit,
+    Divide,IntDivide,Fdiv,Fmod,NextAfter,Pi,Gamma,Lgamma,Greatest,Least,
 }
 impl MathFunction{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -708,6 +709,8 @@ impl MathFunction{
             "sinh"=>Sinh,"cosh"=>Cosh,"tanh"=>Tanh,"asinh"=>Asinh,"acosh"=>Acosh,"atanh"=>Atanh,
             "cot"=>Cot,"degrees"=>Degrees,"radians"=>Radians,"even"=>Even,
             "isfinite"=>IsFinite,"isinf"=>IsInf,"isnan"=>IsNan,"signbit"=>Signbit,
+            "divide"=>IntDivide,"fdiv"=>Fdiv,"fmod"=>Fmod,"nextafter"=>NextAfter,
+            "pi"=>Pi,"gamma"=>Gamma,"lgamma"=>Lgamma,"greatest"=>Greatest,"least"=>Least,
             _=>return None,
         })
     }
@@ -721,12 +724,15 @@ impl MathFunction{
             Sinh=>"sinh",Cosh=>"cosh",Tanh=>"tanh",Asinh=>"asinh",Acosh=>"acosh",Atanh=>"atanh",
             Cot=>"cot",Degrees=>"degrees",Radians=>"radians",Even=>"even",
             IsFinite=>"isfinite",IsInf=>"isinf",IsNan=>"isnan",Signbit=>"signbit",
+            Divide=>"/",IntDivide=>"divide",Fdiv=>"fdiv",Fmod=>"fmod",NextAfter=>"nextafter",
+            Pi=>"pi",Gamma=>"gamma",Lgamma=>"lgamma",Greatest=>"greatest",Least=>"least",
         }
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use MathFunction::*;
         match self{
-            Gcd|Lcm|Mod|Pow|Atan2|RoundEven=>n==2,
+            Gcd|Lcm|Mod|Pow|Atan2|RoundEven|Divide|IntDivide|Fdiv|Fmod|NextAfter=>n==2,
+            Pi=>n==0,Greatest|Least=>(1..=32).contains(&n),
             Round=>(1..=2).contains(&n),_=>n==1,
         }
     }
@@ -742,6 +748,12 @@ impl MathFunction{
             Ceil=>x.ceil(),Floor=>x.floor(),Trunc=>x.trunc(),
             Round|RoundEven=>round_float(x,places,self==RoundEven),
             Pow=>x.powf(y),Sqrt=>x.sqrt(),Cbrt=>x.cbrt(),Exp=>x.exp(),
+            Divide|IntDivide=>return Ok(x/y),
+            Fdiv=>return Ok((x/y).trunc()),
+            Fmod|Mod=>return Ok(x%y),
+            NextAfter=>return Ok(libm::nextafter(x,y)),
+            Gamma=>return Ok(libm::tgamma(x)),Lgamma=>return Ok(libm::lgamma(x)),
+            Pi=>std::f64::consts::PI,
             Ln=>x.ln(),Log2=>x.log2(),Log10=>x.log10(),
             Sin=>x.sin(),Cos=>x.cos(),Tan=>x.tan(),Asin=>x.asin(),Acos=>x.acos(),
             Atan=>x.atan(),Atan2=>x.atan2(y),Sinh=>x.sinh(),Cosh=>x.cosh(),Tanh=>x.tanh(),
@@ -806,6 +818,7 @@ pub(crate) fn exact_math(f:MathFunction,a:i128,b:i128)->Option<i128>{
             i128::try_from((a/gcd_magnitude(a,b)).checked_mul(b)?).ok()
         }
         Mod=>if b==0{None}else if b== -1{Some(0)}else{a.checked_rem(b)},
+        IntDivide=>a.checked_div(b),
         Factorial=>{
             if !(0..=33).contains(&a){return None;}
             (1..=a).try_fold(1i128,|acc,i|acc.checked_mul(i))
@@ -843,5 +856,30 @@ mod native_numeric_scalar_tests{
         assert_eq!(Round.float_value(-2.5,0.0,0),Ok(-3.0));
         assert_eq!(IsNan.float_value(f64::NAN,0.0,0),Ok(1.0));
         assert_eq!(IsFinite.float_value(f64::INFINITY,0.0,0),Ok(0.0));
+    }
+}
+
+
+#[cfg(test)]
+mod extended_numeric_tests{
+    use super::*;
+    use MathFunction::*;
+    #[test]
+    fn exact_division_and_ieee_domains(){
+        assert_eq!(exact_math(IntDivide,-7,3),Some(-2));
+        assert_eq!(exact_math(IntDivide,i128::MIN,-1),None);
+        assert_eq!(exact_math(IntDivide,1,0),None);
+        assert_eq!(Divide.float_value(5.0,2.0,0),Ok(2.5));
+        assert_eq!(Divide.float_value(1.0,0.0,0),Ok(f64::INFINITY));
+        assert!(Divide.float_value(0.0,0.0,0).unwrap().is_nan());
+        assert_eq!(Fdiv.float_value(-7.0,3.0,0),Ok(-2.0));
+        assert_eq!(Fmod.float_value(-7.0,3.0,0),Ok(-1.0));
+    }
+    #[test]
+    fn gamma_and_next_representable_values(){
+        assert!((Gamma.float_value(5.5,0.0,0).unwrap()-52.34277778455352).abs()<1e-12);
+        assert_eq!(Lgamma.float_value(2.0,0.0,0),Ok(0.0));
+        assert_eq!(NextAfter.float_value(1.0,2.0,0).unwrap().to_bits(),1.0f64.to_bits()+1);
+        assert_eq!(libm::nextafterf(1.0,2.0).to_bits(),1.0f32.to_bits()+1);
     }
 }
