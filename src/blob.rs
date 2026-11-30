@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -88,6 +88,7 @@ impl Function{
             "left_grapheme"=>Self::LeftGrapheme,"right_grapheme"=>Self::RightGrapheme,
             "regexp_escape"=>Self::RegexpEscape,
             "if"=>Self::If,"coalesce"=>Self::Coalesce,"ifnull"=>Self::IfNull,"nullif"=>Self::NullIf,"typeof"=>Self::TypeOf,
+            "random"=>Self::Random,"setseed"=>Self::Setseed,"uuid"|"gen_random_uuid"|"uuidv4"=>Self::RandomUuid,"try"=>Self::Try,"error"=>Self::SqlError,
             _=>return crate::numeric::MathFunction::parse(s).map(Self::Math),
         })
     }
@@ -110,11 +111,13 @@ impl Function{
         Self::LeftGrapheme=>"left_grapheme",Self::RightGrapheme=>"right_grapheme",
         Self::RegexpEscape=>"regexp_escape",Self::Math(f)=>f.name(),
         Self::CaseWhen|Self::CaseValue=>"case",Self::If=>"if",Self::Coalesce=>"coalesce",Self::IfNull=>"ifnull",Self::NullIf=>"nullif",Self::TypeOf=>"typeof",
+        Self::Random=>"random",Self::Setseed=>"setseed",Self::RandomUuid=>"uuid",Self::Try=>"try",Self::SqlError=>"error",
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         match self{
             Self::Math(f)=>f.accepts_arity(n),
+            Self::Random|Self::RandomUuid=>n==0,Self::Setseed|Self::Try|Self::SqlError=>n==1,
             Self::CaseWhen=>(3..=63).contains(&n)&&n%2==1,
             Self::CaseValue=>(4..=64).contains(&n)&&n%2==0,
             Self::If=>n==3,Self::Coalesce=>(1..=32).contains(&n),Self::IfNull|Self::NullIf=>n==2,Self::TypeOf=>n==1,
