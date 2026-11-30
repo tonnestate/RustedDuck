@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -69,6 +69,7 @@ impl Function{
             "md5"=>Self::Md5,"sha1"=>Self::Sha1,"sha256"=>Self::Sha256,
             "strlen"=>Self::Strlen,"unicode"|"ord"=>Self::Unicode,"ascii"=>Self::Ascii,
             "bin"|"to_binary"=>Self::Bin,"unbin"|"from_binary"=>Self::Unbin,
+            "trim"=>Self::Trim,"ltrim"=>Self::LTrim,"rtrim"=>Self::RTrim,
             _=>return None,
         })
     }
@@ -77,8 +78,12 @@ impl Function{
         Self::OctetLength=>"octet_length",Self::Encode=>"encode",Self::Decode=>"decode",Self::Concat=>"concat",
         Self::Md5=>"md5",Self::Sha1=>"sha1",Self::Sha256=>"sha256",Self::Strlen=>"strlen",
         Self::Unicode=>"unicode",Self::Ascii=>"ascii",Self::Bin=>"bin",Self::Unbin=>"unbin",
+        Self::Trim=>"trim",Self::LTrim=>"ltrim",Self::RTrim=>"rtrim",Self::TextConcat=>"concat",
     }}
-    pub(crate) fn arity(self)->usize{if self==Self::Concat{2}else{1}}
+    pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
+    pub(crate) fn accepts_arity(self,n:usize)->bool{
+        if matches!(self,Self::Trim|Self::LTrim|Self::RTrim){(1..=2).contains(&n)}else{n==self.arity()}
+    }
     pub(crate) fn null_input(self)->LogicalType{
         match self{Self::ToBase64|Self::OctetLength|Self::Decode|Self::Concat=>LogicalType::Blob,_=>LogicalType::Varchar}
     }
@@ -92,6 +97,8 @@ impl Function{
             (Self::Unicode|Self::Ascii,[Varchar])=>Some(Integer),
             (Self::OctetLength,[Blob])=>Some(BigInt),
             (Self::Concat,[Blob,Blob])=>Some(Blob),
+            (Self::TextConcat,[Varchar,Varchar])=>Some(Varchar),
+            (Self::Trim|Self::LTrim|Self::RTrim,[Varchar]|[Varchar,Varchar])=>Some(Varchar),
             _=>None,
         }
     }
@@ -126,6 +133,28 @@ impl Function{
             Self::OctetLength=>Ok(Output::Length(i64::try_from(left.len()).map_err(|_|"binary length overflow")?)),
             Self::Encode=>Ok(Output::Bytes(left.to_vec())),
             Self::Decode=>Ok(Output::Text(String::from_utf8(left.to_vec()).map_err(|_|"invalid UTF-8 binary input")?)),
+            Self::Trim|Self::LTrim|Self::RTrim=>{
+                let text=std::str::from_utf8(left).map_err(|_|"invalid UTF-8 input")?;
+                let chars=right.map(std::str::from_utf8).transpose().map_err(|_|"invalid UTF-8 trim set")?;
+                // DuckDB default trims Unicode category Zs, not ASCII
+                // control whitespace. An explicit set uses code points.
+                let matches=|c:char|chars.map_or_else(||matches!(c,' '|'\u{00a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{202f}'|'\u{205f}'|'\u{3000}'),|s|s.contains(c));
+                let out=match self{
+                    Self::Trim=>text.trim_matches(matches),
+                    Self::LTrim=>text.trim_start_matches(matches),
+                    _=>text.trim_end_matches(matches),
+                };
+                Ok(Output::Text(out.to_owned()))
+            }
+            Self::TextConcat=>{
+                let right=right.ok_or("missing concatenation operand")?;
+                let len=left.len().checked_add(right.len()).ok_or("text concatenation overflow")?;
+                if len>max{return Err("text output limit".into());}
+                let a=std::str::from_utf8(left).map_err(|_|"invalid UTF-8 input")?;
+                let b=std::str::from_utf8(right).map_err(|_|"invalid UTF-8 input")?;
+                let mut out=String::with_capacity(len);out.push_str(a);out.push_str(b);
+                Ok(Output::Text(out))
+            }
             Self::Concat=>{
                 let right=right.ok_or("missing concatenation operand")?;
                 let len=left.len().checked_add(right.len()).ok_or("binary concatenation overflow")?;
@@ -341,5 +370,23 @@ mod hash_binary_port_tests{
         assert!(matches!(Function::Unicode.apply("â".as_bytes(),None),Ok(Output::Length(226))));
         assert!(matches!(Function::Unicode.apply(b"",None),Ok(Output::Length(-1))));
         assert!(matches!(Function::Ascii.apply("Ω".as_bytes(),None),Ok(Output::Length(937))));
+    }
+}
+
+
+#[cfg(test)]
+mod trim_concat_tests{
+    use super::*;
+    fn text(f:Function,a:&str,b:Option<&str>)->String{
+        let Output::Text(s)=f.apply(a.as_bytes(),b.map(str::as_bytes)).unwrap()else{panic!("text")};s
+    }
+    #[test]
+    fn unicode_space_sets_and_strict_concat(){
+        assert_eq!(text(Function::Trim," \u{00a0}abc\u{3000} ",None),"abc");
+        assert_eq!(text(Function::Trim,"\tabc\n",None),"\tabc\n");
+        assert_eq!(text(Function::Trim,"ääabcöö",Some("äö")),"abc");
+        assert_eq!(text(Function::LTrim,"ääabcöö",Some("äö")),"abcöö");
+        assert_eq!(text(Function::RTrim,"ääabcöö",Some("äö")),"ääabc");
+        assert_eq!(text(Function::TextConcat,"Rusted","Duck".into()),"RustedDuck");
     }
 }
