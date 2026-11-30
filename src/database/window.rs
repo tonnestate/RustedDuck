@@ -803,3 +803,88 @@ mod range_exclusion_qualify_tests{
         assert_eq!(rows(&mut db,"SELECT id FROM top_r ORDER BY id"),vec![vec![i(3)],vec![i(5)]]);
     }
 }
+
+
+#[cfg(test)]
+mod statistical_window_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    fn near(v:&Value,want:f64){
+        let got=v.as_float().unwrap();
+        assert!((got-want).abs()<=1e-12*want.abs().max(1.0),"{got} vs {want}");
+    }
+    #[test]
+    fn exact_two_limb_prefix_cancellation(){
+        let x=WideSum::from_i128(i128::MAX);
+        let y=WideSum::from_i128(i128::MIN);
+        assert_eq!(x.add(x).i128(),None);
+        assert_eq!(y.add(y).i128(),None);
+        assert_eq!(x.add(x).sub(x).i128(),Some(i128::MAX));
+        assert_eq!(y.add(y).sub(y).i128(),Some(i128::MIN));
+        assert_eq!(x.add(y).i128(),Some(-1));
+        assert_eq!(x.add(x).add(y).add(y).i128(),Some(-2));
+        assert_eq!(y.add(y).f64(),-(2f64.powi(128)));
+    }
+    #[test]
+    fn centered_window_tree_retains_integer_spacing(){
+        let data=[i64::MAX-4,i64::MAX-3,i64::MAX-2,i64::MAX-1,i64::MAX];
+        let tree=SummaryTree::new(0,data.len(),|i|{
+            let mut p=PairMoments::default();
+            p.add_affine(data[i],0,data[i],0,1,1).unwrap();
+            Ok(p)
+        },merge_moments).unwrap();
+        for a in 0..data.len(){for b in a+1..=data.len(){
+            let p=tree.query(a,b,merge_moments).unwrap();
+            let n=(b-a) as f64;
+            assert!((p.value(Statistic::VarPop).unwrap()-(n*n-1.0)/12.0).abs()<1e-12);
+        }}
+        let p=tree.intervals(&[(0,2),(3,5),(5,5)],merge_moments).unwrap();
+        assert_eq!(p.count,4);
+        assert!((p.value(Statistic::VarPop).unwrap()-2.5).abs()<1e-12);
+    }
+    #[test]
+    fn floating_intervals_isolate_nonfinite_values(){
+        let values=[Value::float(1e16),Value::float(1.0),Value::float(-1e16),
+            Value::float(f64::INFINITY),Value::float(f64::NEG_INFINITY),Value::Null];
+        let tree=SummaryTree::new(0,values.len(),|i|FloatSum::from_value(&values[i]),merge_float).unwrap();
+        let finite=tree.query(0,3,merge_float).unwrap().value(1);
+        assert!((finite-1.0).abs()<1e-12);
+        assert_eq!(tree.query(3,4,merge_float).unwrap().value(1),f64::INFINITY);
+        assert!(tree.query(3,5,merge_float).unwrap().value(1).is_nan());
+        assert_eq!(tree.intervals(&[(1,2),(5,6),(6,6)],merge_float).unwrap().value(1),1.0);
+    }
+    #[test]
+    fn moving_statistics_share_pair_validity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE statw(id INTEGER,x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO statw VALUES (1,1,3),(2,2,5),(3,3,NULL),(4,4,9)").unwrap();
+        let r=rows(&mut db,"SELECT id,VAR_POP(x) OVER (ORDER BY id),STDDEV_SAMP(x) OVER (ORDER BY id),REGR_COUNT(y,x) OVER (ORDER BY id),REGR_SLOPE(y,x) OVER (ORDER BY id),REGR_INTERCEPT(y,x) OVER (ORDER BY id),COVAR_POP(y,x) OVER (ORDER BY id),CORR(y,x) OVER (ORDER BY id) FROM statw ORDER BY id");
+        assert_eq!(r[0][2],Value::Null);assert_eq!(r[0][4],Value::Null);
+        near(&r[1][1],0.25);near(&r[1][2],0.5f64.sqrt());
+        assert_eq!(r[2][3],Value::Integer(2));
+        assert_eq!(r[3][3],Value::Integer(3));
+        near(&r[3][1],1.25);near(&r[3][4],2.0);near(&r[3][5],1.0);
+        near(&r[3][6],28.0/9.0);near(&r[3][7],1.0);
+        let r=rows(&mut db,"SELECT REGR_COUNT(y,x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW),VAR_POP(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW) FROM statw");
+        assert!(r.iter().all(|v|v==&vec![Value::Integer(0),Value::Null]));
+        db.execute("CREATE TABLE statout AS SELECT VAR_POP(x) OVER () AS v,REGR_COUNT(y,x) OVER () AS n FROM statw").unwrap();
+        assert_eq!(db.column_types("statout"),Some(&[LogicalType::Double,LogicalType::BigInt][..]));
+    }
+    #[test]
+    fn wide_decimal_and_float_sql_frames(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE widew(id INTEGER,x DECIMAL(38,0),f DOUBLE)").unwrap();
+        let big="99999999999999999999999999999999999999";
+        db.execute(&format!("INSERT INTO widew VALUES (1,{big},10000000000000000),(2,{big},1),(3,-{big},-10000000000000000),(4,NULL,NULL)")).unwrap();
+        let r=rows(&mut db,"SELECT id,SUM(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW),SUM(f) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),AVG(f) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM widew ORDER BY id");
+        let v=big.parse::<i128>().unwrap();
+        for (row,want) in r[..3].iter().zip([v,v,-v]){
+            assert!(matches!(row[1],Value::Decimal(d) if d.coefficient()==want));
+        }
+        near(&r[2][2],1.0);near(&r[2][3],1.0/3.0);
+        assert_eq!(r[3][1],Value::Null);
+        assert!(db.execute("SELECT SUM(x) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM widew").is_err());
+    }
+}
