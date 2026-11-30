@@ -226,6 +226,84 @@ fn mixed_inner(a:&Mixed,b:&Mixed)->Option<i128>{
     for x in a{for y in b{sum=sum.checked_add(inner(x,y)?)?;}}
     Some(sum)
 }
+// Query-local shared primitive basis. The coefficient scale remains
+// attached to the original group/lane; support is never deduplicated.
+const MAX_SHARED_BASIS:usize=64;
+type TermRef=(usize,i128);
+type IndexedGroups=Vec<Vec<Vec<TermRef>>>;
+struct SharedBasis{
+    shapes:Vec<RankOne>,
+    groups:IndexedGroups,
+}
+impl SharedBasis{
+    fn build(c:&Certified,work:&mut usize)->Option<Self>{
+        let mut ids=BTreeMap::<RankOne,usize>::new();
+        let mut shapes=Vec::new();
+        let mut groups=Vec::new();
+        for g in c.groups.values(){
+            charge(work,1+g.len())?;
+            let mut lanes=Vec::with_capacity(g.len());
+            for lane in g{
+                let mut terms=Vec::with_capacity(lane.len());
+                for term in lane{
+                    charge(work,18)?;
+                    let first=*term.first()?;
+                    let p=normalize(first,work)?;
+                    let i=p.iter().position(|&x|x!=0)?;
+                    let scale=div_exact(first[i],p[i])?;
+                    let mut shape=term.clone();
+                    shape[0]=p;
+                    // Full structural key, not an unchecked hash.
+                    let id=if let Some(&id)=ids.get(&shape){id}else{
+                        if shapes.len()>=MAX_SHARED_BASIS{return None;}
+                        let id=shapes.len();
+                        ids.insert(shape.clone(),id);
+                        shapes.push(shape);
+                        id
+                    };
+                    terms.push((id,scale));
+                }
+                lanes.push(terms);
+            }
+            groups.push(lanes);
+        }
+        Some(Self{shapes,groups})
+    }
+}
+struct SharedPlan{
+    left:SharedBasis,
+    right:SharedBasis,
+    kernel:Vec<Vec<i128>>,
+}
+impl SharedPlan{
+    fn prepare(a:&Certified,b:&Certified,h:&[super::super::Gram],pairs:usize,
+        baseline:usize,work:&mut usize)->Option<Self>{
+        let before=*work;
+        let left=SharedBasis::build(a,work)?;
+        let right=SharedBasis::build(b,work)?;
+        let kernels=left.shapes.len().checked_mul(right.shapes.len())?;
+        let prep=left.shapes.len().checked_mul(18*D)?
+            .checked_add(kernels.checked_mul(8*D+2)?)?;
+        let execute=pairs.checked_mul(6)?;
+        if (before-*work).checked_add(prep)?.checked_add(execute)? >=baseline{return None;}
+        charge(work,prep)?;
+        let folded=left.shapes.iter().map(|t|transform(t,h)).collect::<Option<Vec<_>>>()?;
+        let kernel=folded.iter().map(|t|{
+            right.shapes.iter().map(|u|inner(t,u)).collect::<Option<Vec<_>>>()
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Self{left,right,kernel})
+    }
+    fn value(&self,x:usize,y:usize,lane:usize)->Option<i128>{
+        let mut z=0i128;
+        for &(i,a) in self.left.groups.get(x)?.get(lane)?{
+            for &(j,b) in self.right.groups.get(y)?.get(lane)?{
+                let v=self.kernel.get(i)?.get(j)?.checked_mul(a)?.checked_mul(b)?;
+                z=z.checked_add(v)?;
+            }
+        }
+        Some(z)
+    }
+}
 pub(in crate::database::factorized_join::symbolic::multiway::interface::product) fn contract(
     a:&Support,b:&Support,ia:&[usize],ib:&[usize],residual:&[(bool,usize)],scope_width:usize,width:usize,work:&mut usize
 )->Option<WeightRows>{
@@ -252,15 +330,29 @@ pub(in crate::database::factorized_join::symbolic::multiway::interface::product)
     let pairs=left_terms.iter().zip(&right_terms).try_fold(0usize,|s,(&a,&b)|s.checked_add(a.checked_mul(b)?))?;
     let output=cells.checked_mul(scope_width.checked_add(8+2*width)?)?;
     let fold_cost=left_terms.iter().sum::<usize>().checked_mul(18*D)?;
-    let cost=output.checked_add(fold_cost)?.checked_add(pairs.checked_mul(8*D+2)?)?;
+    let baseline=fold_cost.checked_add(pairs.checked_mul(8*D+2)?)?;
+    // A failed bounded shared-basis trial leaves the certified ordinary
+    // mixed-rank path available. All trial work remains charged.
+    let mut trial=(*work/8).min(baseline/4);
+    let allowance=trial;
+    let shared=if allowance>0{
+        SharedPlan::prepare(&a,&b,&h,pairs,baseline,&mut trial)
+    }else{None};
+    *work-=allowance-trial;
+    let execution=if shared.is_some(){pairs.checked_mul(6)?}else{baseline};
+    let cost=output.checked_add(execution)?;
     if (before-*work).checked_add(cost)? >=ordinary-ordinary/4{return None;}
     charge(work,cost)?;
     let mut out=WeightRows::new();
-    for (x,g) in &a.groups{
-        let folded=g.iter().map(|lane|lane.iter().map(|c|transform(c,&h)).collect::<Option<Mixed>>()).collect::<Option<Vec<_>>>()?;
-        for (y,r) in &b.groups{
-            let values=folded.iter().zip(r).zip(&a.natural).map(|((l,r),&t)|{
-                let z=mixed_inner(l,r)?;
+    for (xi,(x,g)) in a.groups.iter().enumerate(){
+        let folded=if shared.is_none(){
+            Some(g.iter().map(|lane|lane.iter().map(|c|transform(c,&h)).collect::<Option<Mixed>>()).collect::<Option<Vec<_>>>()?)
+        }else{None};
+        for (yi,(y,r)) in b.groups.iter().enumerate(){
+            let values=a.natural.iter().enumerate().map(|(lane,&t)|{
+                let z=if let Some(plan)=&shared{
+                    plan.value(xi,yi,lane)?
+                }else{mixed_inner(folded.as_ref()?.get(lane)?,r.get(lane)?)?};
                 if t{Some(ChannelValue::Natural(u128::try_from(z).ok()?))}
                 else{Some(ChannelValue::Signed(z))}
             }).collect::<Option<Vec<_>>>()?;
@@ -329,6 +421,32 @@ mod tests{
             let Natural(x)=w.to_vec()[0]else{panic!("natural");};x*x
         }).sum::<u128>();
         assert_eq!(got[&vec![0,0]].to_vec(),vec![Natural(expected)]);
+    }
+    #[test]
+    fn shared_primitive_basis_preserves_shifted_signed_contractions(){
+        let (mut a,mut b)=(factor(0,0,64,5),factor(1,1,64,5));
+        for w in a.rows.values_mut().chain(b.rows.values_mut()){
+            let Natural(v)=w.to_vec()[0]else{panic!("natural");};
+            *w=Weight::from(vec![Natural(v),Signed(-(v as i128))]);
+        }
+        let mut work=8_388_608;
+        let a=collect(&a,&[1,2,3],2,&mut work).unwrap();
+        let b=collect(&b,&[1,2,3],2,&mut work).unwrap();
+        let h=a.domain.iter().zip(&b.domain).map(|(&x,&y)|
+            crate::dependency::observation_gram(x,y).unwrap().1).collect::<Vec<_>>();
+        let mut trial=200_000;
+        let p=SharedPlan::prepare(&a,&b,&h,32768,900_000,&mut trial).unwrap();
+        assert!(p.left.shapes.len()<=4);
+        assert!(p.right.shapes.len()<=4);
+        for (xi,g) in a.groups.values().enumerate(){
+            for (yi,r) in b.groups.values().enumerate(){
+                for lane in 0..2{
+                    let folded=g[lane].iter().map(|t|transform(t,&h)).collect::<Option<Mixed>>().unwrap();
+                    assert_eq!(p.value(xi,yi,lane),mixed_inner(&folded,&r[lane]));
+                }
+            }
+        }
+        assert!(SharedPlan::prepare(&a,&b,&h,32768,1,&mut trial).is_none());
     }
     #[test]
     fn basis_rejects_fractional_and_third_independent_column(){
