@@ -146,6 +146,39 @@ pub(super) fn weight_lane(bytes:&[u8])->Option<(usize,usize,usize,&[u8],WeightLa
     }
     None
 }
+/// Certify a unary coordinate lane as consecutive ascending keys.
+/// None inside the result means valid framing but an unsupported key
+/// pattern; the caller can use the general exact in-memory merge.
+pub(super) fn unary_run(bytes:&[u8])->Option<(Option<u64>,usize,usize,&[u8],WeightLane<'_>)>{
+    let (arity,n,size,header,weights)=weight_lane(bytes)?;
+    if arity!=1{return None;}
+    let mut r=Reader{bytes,pos:13+header.len()};
+    let first=match r.byte()?{
+        RAW=>{
+            let first=u64::try_from(r.value(8)?).ok()?;
+            let mut consecutive=true;
+            for i in 1..n{
+                let key=u64::try_from(r.value(8)?).ok()?;
+                if first.checked_add(i as u64)!=Some(key){consecutive=false;}
+            }
+            if consecutive{Some(first)}else{None}
+        },
+        CONSTANT=>{
+            let first=u64::try_from(r.value(8)?).ok()?;
+            (n==1).then_some(first)
+        },
+        AFFINE=>{
+            let first=u64::try_from(r.value(8)?).ok()?;let d=r.signed()?;
+            (d==1&&first.checked_add((n-1) as u64).is_some()).then_some(first)
+        },
+        QUADRATIC=>{
+            let first=u64::try_from(r.value(8)?).ok()?;let d=r.signed()?;let dd=r.signed()?;
+            (d==1&&dd==0&&first.checked_add((n-1) as u64).is_some()).then_some(first)
+        },
+        _=>return None,
+    };
+    Some((first,n,size,header,weights))
+}
 pub(super) enum WeightLane<'a>{Raw(&'a [u8]),Polynomial(u128,i128,i128)}
 #[cfg(test)]
 mod tests{

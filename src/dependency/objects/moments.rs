@@ -38,7 +38,7 @@ impl CheckpointWeightMoments{
         self.scanned_weights+=n;self.add(n,sum,squares)
     }
 }
-fn choose(n:usize,k:usize)->Option<i128>{
+pub(super) fn choose(n:usize,k:usize)->Option<i128>{
     if k>n{return Some(0);}
     let mut c=1i128;
     for i in 0..k{c=c.checked_mul((n-i) as i128)?.checked_div((i+1) as i128)?;}
@@ -47,14 +47,14 @@ fn choose(n:usize,k:usize)->Option<i128>{
 fn step(a:u128,d:i128)->Option<u128>{
     if d>=0{a.checked_add(d as u128)}else{a.checked_sub(d.unsigned_abs())}
 }
-fn term(a:u128,d:i128,dd:i128,i:usize)->Option<u128>{
+pub(super) fn term(a:u128,d:i128,dd:i128,i:usize)->Option<u128>{
     let offset=d.checked_mul(i as i128)?.checked_add(dd.checked_mul(choose(i,2)?)?)?;
     step(a,offset)
 }
 /// The discrete derivative d+i*dd is monotonic. Its sign can change
 /// only once. Validate endpoint and turning-point values in logarithmic
 /// work; checked failure is handled by the sequential fallback.
-fn valid_polynomial(a:u128,d:i128,dd:i128,n:usize)->Option<()>{
+pub(super) fn valid_polynomial(a:u128,d:i128,dd:i128,n:usize)->Option<()>{
     if n==0||a==0{return None;}
     if n==1{return Some(());}
     let last=d.checked_add(dd.checked_mul((n-2) as i128)?)?;
@@ -117,7 +117,7 @@ fn polynomial(out:&mut CheckpointWeightMoments,a:u128,d:i128,dd:i128,n:usize)->R
     }
     out.scanned_weights+=n;out.add(n,sum,sq)
 }
-fn check_header(bytes:&[u8],value:&Value)->Result<usize>{
+pub(super) fn check_header(bytes:&[u8],value:&Value)->Result<usize>{
     let size=8+4*value.scope().len();
     if bytes.len()<size{return Err(bad());}
     let arity=u32::from_le_bytes(bytes[..4].try_into().map_err(|_|bad())?) as usize;

@@ -158,6 +158,13 @@ impl MathematicalStore{
     pub fn checkpoint_version(&self)->u64{self.base.version()}
     pub fn log_bytes(&self)->usize{self.wal.log_bytes()}
     /// Execute against the persisted base checkpoint, not uncheckpointed WAL changes.
+    /// Scalar natural JOIN contraction of two unary factors on the
+    /// same variable in the persisted base checkpoint (not current WAL).
+    pub fn checkpoint_join_contraction(&self,left:NodeId,right:NodeId)->Result<super::CheckpointJoinContraction>{
+        self.ready()?;
+        objects::join_contraction(&self.root,&generation(&self.root,self.generation),
+            self.base.version(),left,right,self.base.value(left)?,self.base.value(right)?)
+    }
     pub fn checkpoint_weight_moments(&self,id:NodeId)->Result<super::CheckpointWeightMoments>{
         self.ready()?;
         let value=self.base.value(id)?;

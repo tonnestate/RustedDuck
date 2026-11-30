@@ -12,6 +12,9 @@ use std::sync::Arc;
 mod algebraic;
 mod moments;
 pub use moments::CheckpointWeightMoments;
+mod contraction;
+pub use contraction::CheckpointJoinContraction;
+pub(super) use contraction::join_contraction;
 
 pub(super) const REFERENCES:&str="graph.rdrefs";
 const LEGACY:&str="graph.rdmath";
