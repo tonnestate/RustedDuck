@@ -238,9 +238,9 @@ fn like_tokens(pattern:&str,escape:Option<char>)->Result<Vec<LikeToken>,String>{
     if !literal.is_empty(){tokens.push(LikeToken::Literal(literal));}
     Ok(tokens)
 }
-enum PatternPlan{Equal(String),Prefix(String),Suffix(String),Contains(String),Any,Regex(regex::Regex)}
+pub(crate) enum PatternPlan{Equal(String),Prefix(String),Suffix(String),Contains(String),Any,Regex(regex::Regex)}
 impl PatternPlan{
-    fn compile(kind:crate::sql::PatternKind,pattern:&str,escape:Option<char>)->Result<Self,String>{
+    pub(crate) fn compile(kind:crate::sql::PatternKind,pattern:&str,escape:Option<char>)->Result<Self,String>{
         use crate::sql::PatternKind::*;
         if pattern.len()>4096{return Err("pattern size limit".into());}
         match kind{
@@ -283,7 +283,7 @@ impl PatternPlan{
             .map_err(|e|format!("invalid LIKE pattern: {e}"))?;
         Ok(Self::Regex(compiled))
     }
-    fn matches(&self,value:&str)->bool{
+    pub(crate) fn matches(&self,value:&str)->bool{
         match self{
             Self::Equal(s)=>value==s.as_str(),Self::Prefix(s)=>value.starts_with(s.as_str()),
             Self::Suffix(s)=>value.ends_with(s.as_str()),Self::Contains(s)=>value.contains(s.as_str()),
