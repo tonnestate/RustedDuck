@@ -13,7 +13,8 @@ use std::sync::Arc;
 pub(super) const REFERENCES:&str="graph.rdrefs";
 const LEGACY:&str="graph.rdmath";
 const DIRECTORY:&str="objects";
-const MAGIC:&[u8;8]=b"RDCAS001";
+const LEGACY_MAGIC:&[u8;8]=b"RDCAS001";
+const MAGIC:&[u8;8]=b"RDCAS002";
 const MAX_MANIFEST:usize=1024*1024;
 const MAX_SLOTS:u32=16;
 const MAX_GC_ENTRIES:usize=65536;
@@ -265,7 +266,8 @@ struct References{version:u64,entries:Vec<(Vec<u8>,ObjectId)>}
 fn decode(bytes:&[u8])->Result<References>{
     if bytes.len()<24||bytes.len()>MAX_MANIFEST{return Err(bad());}
     let mut r=Reader{bytes,pos:0};
-    if r.take(8)?!=MAGIC{return Err(bad());}
+    let magic=r.take(8)?;
+    if magic!=MAGIC&&magic!=LEGACY_MAGIC{return Err(bad());}
     let len=usize::try_from(r.u64()?).map_err(|_|bad())?;
     let hash=r.u64()?;
     if len!=bytes.len()-24{return Err(bad());}
@@ -436,7 +438,7 @@ mod tests{
         drop(store);
         let (store,_)=MathematicalStore::open(&root,4096).unwrap();
         assert_eq!(store.snapshot().value(a).unwrap(),&factor(true));
-        // Damage a reachable leaf; even with unused files present GC
+        // Damage a reachable descendant; even with unused files present GC
         // must fail during marking before it removes anything.
         let dir=root.join(format!("rdmath-gen-{:016x}",store.generation()));
         let id=refs(&dir).unwrap().unwrap().entries[0].1;
@@ -460,6 +462,9 @@ mod tests{
         let g=b.finish();g.save_checkpoint(dir.join(LEGACY)).unwrap();
         assert_eq!(load(&root,&dir).unwrap().checkpoint_bytes().unwrap(),g.checkpoint_bytes().unwrap());
         let s=save(&root,&dir,&g).unwrap();assert_eq!((s.created,s.reused),(1,1));
+        // Old reference manifests with raw factor roots remain readable.
+        let path=dir.join(REFERENCES);let mut legacy=fs::read(&path).unwrap();
+        legacy[..8].copy_from_slice(LEGACY_MAGIC);fs::write(&path,legacy).unwrap();
         let r=load(&root,&dir).unwrap();
         assert_eq!(r.checkpoint_bytes().unwrap(),g.checkpoint_bytes().unwrap());
         assert!(Arc::ptr_eq(&r.shared_value(a).unwrap(),&r.shared_value(c).unwrap()));
