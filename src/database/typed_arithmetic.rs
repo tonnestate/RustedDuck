@@ -1200,8 +1200,10 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             let mut bound=Vec::new();
             for (i,e) in args.iter().enumerate(){
                 let b=if matches!(e,Scalar::Literal(None)){
-                    let ty=if f.numeric_arg(i){LogicalType::BigInt}else{f.null_input()};
+                    let ty=if f.score_arg(i){LogicalType::Double}else if f.numeric_arg(i){LogicalType::BigInt}else{f.null_input()};
                     Bound{ty,kind:Kind::Constant(vec![None])}
+                }else if f.score_arg(i){
+                    bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::Double,false),types,resolve)?
                 }else{bind(e,types,resolve)?};
                 bound.push(b);
             }
@@ -3579,6 +3581,7 @@ impl Bound{
                             let arguments=key.iter().enumerate().map(|(j,&v)|{
                                 match v{
                                     None=>Ok(StringArg::Null),
+                                    Some(v) if f.score_arg(j)=>Ok(StringArg::Score(crate::numeric::double_from_key(v))),
                                     Some(v) if f.numeric_arg(j)=>Ok(StringArg::Int(v)),
                                     Some(v)=>dictionary.get(v).map(|s|StringArg::Text(s.as_ref())).ok_or(QueryError::InvalidBindings),
                                 }
