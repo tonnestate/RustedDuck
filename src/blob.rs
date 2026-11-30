@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -66,12 +66,17 @@ impl Function{
             "hex"|"to_hex"=>Self::Hex,"unhex"|"from_hex"=>Self::Unhex,
             "base64"|"to_base64"=>Self::ToBase64,"from_base64"=>Self::FromBase64,
             "octet_length"=>Self::OctetLength,"encode"=>Self::Encode,"decode"=>Self::Decode,
+            "md5"=>Self::Md5,"sha1"=>Self::Sha1,"sha256"=>Self::Sha256,
+            "strlen"=>Self::Strlen,"unicode"|"ord"=>Self::Unicode,"ascii"=>Self::Ascii,
+            "bin"|"to_binary"=>Self::Bin,"unbin"|"from_binary"=>Self::Unbin,
             _=>return None,
         })
     }
     pub(crate) fn name(self)->&'static str{match self{
         Self::Hex=>"hex",Self::Unhex=>"unhex",Self::ToBase64=>"to_base64",Self::FromBase64=>"from_base64",
         Self::OctetLength=>"octet_length",Self::Encode=>"encode",Self::Decode=>"decode",Self::Concat=>"concat",
+        Self::Md5=>"md5",Self::Sha1=>"sha1",Self::Sha256=>"sha256",Self::Strlen=>"strlen",
+        Self::Unicode=>"unicode",Self::Ascii=>"ascii",Self::Bin=>"bin",Self::Unbin=>"unbin",
     }}
     pub(crate) fn arity(self)->usize{if self==Self::Concat{2}else{1}}
     pub(crate) fn null_input(self)->LogicalType{
@@ -81,7 +86,10 @@ impl Function{
         use LogicalType::*;
         match (self,types){
             (Self::Hex,[Blob|Varchar])|(Self::ToBase64,[Blob])|(Self::Decode,[Blob])=>Some(Varchar),
-            (Self::Unhex|Self::FromBase64|Self::Encode,[Varchar])=>Some(Blob),
+            (Self::Unhex|Self::FromBase64|Self::Encode|Self::Unbin,[Varchar])=>Some(Blob),
+            (Self::Md5|Self::Sha1|Self::Sha256|Self::Bin,[Blob|Varchar])=>Some(Varchar),
+            (Self::Strlen,[Varchar])=>Some(BigInt),
+            (Self::Unicode|Self::Ascii,[Varchar])=>Some(Integer),
             (Self::OctetLength,[Blob])=>Some(BigInt),
             (Self::Concat,[Blob,Blob])=>Some(Blob),
             _=>None,
@@ -90,6 +98,21 @@ impl Function{
     pub(crate) fn apply(self,left:&[u8],right:Option<&[u8]>)->Result<Output,String>{
         let max=crate::text::MAX_BYTES;
         match self{
+            Self::Md5=>Ok(Output::Text(key(&md5(left)))),
+            Self::Sha1=>Ok(Output::Text(key(&sha1(left)))),
+            Self::Sha256=>Ok(Output::Text(key(&sha256(left)))),
+            Self::Strlen=>Ok(Output::Length(i64::try_from(left.len()).map_err(|_|"text length overflow")?)),
+            Self::Unicode|Self::Ascii=>{
+                let text=std::str::from_utf8(left).map_err(|_|"invalid UTF-8 input")?;
+                Ok(Output::Length(text.chars().next().map_or(-1,|c|i64::from(u32::from(c)))))
+            }
+            Self::Bin=>{
+                if left.len()>max/8{return Err("binary text output limit".into());}
+                let mut out=String::with_capacity(left.len()*8);
+                for &v in left{for i in (0..8).rev(){out.push(if v&(1<<i)==0{'0'}else{'1'});}}
+                Ok(Output::Text(out))
+            }
+            Self::Unbin=>Ok(Output::Bytes(unbin(left)?)),
             Self::Hex=>{
                 if left.len()>max/2{return Err("hex output limit".into());}
                 Ok(Output::Text(key(left).to_ascii_uppercase()))
@@ -167,5 +190,156 @@ mod binary_function_tests{
         assert!(from_base64(b"AA=A").is_err());
         assert!(unhex(b"GG").is_err());
         assert!(Function::Decode.apply(&[255],None).is_err());
+    }
+}
+
+
+// Standard hash padding: process complete blocks in place and at most
+// two stack-resident final blocks. No input-sized padded copy.
+fn hash_blocks(bytes:&[u8],little:bool,mut process:impl FnMut(&[u8])){
+    let mut blocks=bytes.chunks_exact(64);
+    for block in &mut blocks{process(block);}
+    let rem=blocks.remainder();
+    let mut tail=[0u8;128];
+    tail[..rem.len()].copy_from_slice(rem);tail[rem.len()]=0x80;
+    let end=if rem.len()<56{64}else{128};
+    let bits=(bytes.len() as u64).wrapping_mul(8);
+    let len=if little{bits.to_le_bytes()}else{bits.to_be_bytes()};
+    tail[end-8..end].copy_from_slice(&len);
+    for block in tail[..end].chunks_exact(64){process(block);}
+}
+fn md5(bytes:&[u8])->[u8;16]{
+    const K:[u32;64]=[
+        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+        0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+        0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+        0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+        0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+        0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391];
+    const S:[[u32;4];4]=[[7,12,17,22],[5,9,14,20],[4,11,16,23],[6,10,15,21]];
+    let mut h=[0x67452301u32,0xefcdab89,0x98badcfe,0x10325476];
+    hash_blocks(bytes,true,|block|{
+        let mut m=[0u32;16];
+        for (v,p) in m.iter_mut().zip(block.chunks_exact(4)){*v=u32::from_le_bytes(p.try_into().expect("word"));}
+        let [mut a,mut b,mut c,mut d]=h;
+        for i in 0..64{
+            let (f,g)=match i/16{
+                0=>((b&c)|(!b&d),i),
+                1=>((d&b)|(!d&c),(5*i+1)%16),
+                2=>(b^c^d,(3*i+5)%16),
+                _=>(c^(b|!d),(7*i)%16),
+            };
+            let next=b.wrapping_add(a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]).rotate_left(S[i/16][i%4]));
+            a=d;d=c;c=b;b=next;
+        }
+        for (v,x) in h.iter_mut().zip([a,b,c,d]){*v=v.wrapping_add(x);}
+    });
+    let mut out=[0u8;16];
+    for (p,v) in out.chunks_exact_mut(4).zip(h){p.copy_from_slice(&v.to_le_bytes());}
+    out
+}
+fn sha1(bytes:&[u8])->[u8;20]{
+    let mut h=[0x67452301u32,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0];
+    hash_blocks(bytes,false,|block|{
+        let mut w=[0u32;80];
+        for (v,p) in w.iter_mut().take(16).zip(block.chunks_exact(4)){*v=u32::from_be_bytes(p.try_into().expect("word"));}
+        for i in 16..80{w[i]=(w[i-3]^w[i-8]^w[i-14]^w[i-16]).rotate_left(1);}
+        let [mut a,mut b,mut c,mut d,mut e]=h;
+        for (i,&word) in w.iter().enumerate(){
+            let (f,k)=match i/20{
+                0=>((b&c)|(!b&d),0x5a827999),
+                1=>(b^c^d,0x6ed9eba1),
+                2=>((b&c)|(b&d)|(c&d),0x8f1bbcdc),
+                _=>(b^c^d,0xca62c1d6),
+            };
+            let t=a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(word);
+            e=d;d=c;c=b.rotate_left(30);b=a;a=t;
+        }
+        for (v,x) in h.iter_mut().zip([a,b,c,d,e]){*v=v.wrapping_add(x);}
+    });
+    let mut out=[0u8;20];
+    for (p,v) in out.chunks_exact_mut(4).zip(h){p.copy_from_slice(&v.to_be_bytes());}
+    out
+}
+fn sha256(bytes:&[u8])->[u8;32]{
+    const K:[u32;64]=[
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    let mut h=[0x6a09e667u32,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    hash_blocks(bytes,false,|block|{
+        let mut w=[0u32;64];
+        for (v,p) in w.iter_mut().take(16).zip(block.chunks_exact(4)){*v=u32::from_be_bytes(p.try_into().expect("word"));}
+        for i in 16..64{
+            let x=w[i-15];let y=w[i-2];
+            let s0=x.rotate_right(7)^x.rotate_right(18)^(x>>3);
+            let s1=y.rotate_right(17)^y.rotate_right(19)^(y>>10);
+            w[i]=w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut z]=h;
+        for i in 0..64{
+            let s1=e.rotate_right(6)^e.rotate_right(11)^e.rotate_right(25);
+            let ch=(e&f)^(!e&g);
+            let t1=z.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0=a.rotate_right(2)^a.rotate_right(13)^a.rotate_right(22);
+            let maj=(a&b)^(a&c)^(b&c);
+            let t2=s0.wrapping_add(maj);
+            z=g;g=f;f=e;e=d.wrapping_add(t1);d=c;c=b;b=a;a=t1.wrapping_add(t2);
+        }
+        for (v,x) in h.iter_mut().zip([a,b,c,d,e,f,g,z]){*v=v.wrapping_add(x);}
+    });
+    let mut out=[0u8;32];
+    for (p,v) in out.chunks_exact_mut(4).zip(h){p.copy_from_slice(&v.to_be_bytes());}
+    out
+}
+fn unbin(bytes:&[u8])->Result<Vec<u8>,String>{
+    let mut out=Vec::with_capacity((bytes.len()+7)/8);
+    let first=bytes.len()%8;
+    let mut v=0u8;
+    let mut count=if first==0{0}else{8-first};
+    for &b in bytes{
+        v=(v<<1)|match b{b'0'=>0,b'1'=>1,_=>return Err("invalid binary digit".into())};
+        count+=1;
+        if count==8{out.push(v);count=0;v=0;}
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod hash_binary_port_tests{
+    use super::*;
+    #[test]
+    fn published_hash_vectors_and_padding(){
+        assert_eq!(key(&md5(b"")),"d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(key(&md5(b"abc")),"900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(key(&sha1(b"abc")),"a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(key(&sha256(b"abc")),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let text=b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(key(&sha1(text)),"84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+        assert_eq!(key(&sha256(text)),"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        let million=vec![b'a';1_000_000];
+        assert_eq!(key(&md5(&million)),"7707d6ae4e027c70eea2a935c2296f21");
+        assert_eq!(key(&sha1(&million)),"34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+        assert_eq!(key(&sha256(&million)),"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+    #[test]
+    fn byte_encoding_and_unicode_codepoints(){
+        let bytes=(0..=255).collect::<Vec<u8>>();
+        let Output::Text(encoded)=Function::Bin.apply(&bytes,None).unwrap()else{panic!("bin")};
+        assert_eq!(unbin(encoded.as_bytes()),Ok(bytes));
+        assert_eq!(unbin(b"101"),Ok(vec![5]));
+        assert_eq!(unbin(b""),Ok(vec![]));
+        assert!(unbin(b"102").is_err());
+        assert!(matches!(Function::Strlen.apply("🦆".as_bytes(),None),Ok(Output::Length(4))));
+        assert!(matches!(Function::Unicode.apply("â".as_bytes(),None),Ok(Output::Length(226))));
+        assert!(matches!(Function::Unicode.apply(b"",None),Ok(Output::Length(-1))));
+        assert!(matches!(Function::Ascii.apply("Ω".as_bytes(),None),Ok(Output::Length(937))));
     }
 }
