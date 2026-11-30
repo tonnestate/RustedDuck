@@ -13,6 +13,8 @@ use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
 use std::fs;
 use std::path::{Path,PathBuf};
+mod wal;
+pub use wal::TensorWal;
 
 const MAX_NODES:usize=256;
 const MAX_DAG_BYTES:usize=4*1024*1024;

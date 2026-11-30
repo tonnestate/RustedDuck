@@ -10,6 +10,7 @@ mod mvcc;
 mod objects;
 pub use objects::{ObjectStorageStats,ObjectGcReport,CheckpointWeightMoments,CheckpointJoinContraction,CheckpointMultiwayContraction,CheckpointTensorContraction,AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition,TensorObjectStats,TensorDependencyBuilder,TensorDependencyGraph,TensorNodeId,TensorDependencyStats};
 pub use mvcc::{MathematicalStore,MathematicalReader,CompactionReport};
+pub use objects::tensor_objects::dag::TensorWal;
 use crate::{Error,Factor,Var};
 use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
