@@ -45,6 +45,7 @@ impl Scalar {
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
             Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
+            Self::BinaryCall(crate::blob::Function::Window(spec),args)=>spec.label(args),
             Self::BinaryCall(f @ (crate::blob::Function::CaseWhen|crate::blob::Function::CaseValue),args)=>{
                 let mut out=String::from("CASE");
                 let start=if *f==crate::blob::Function::CaseValue{
@@ -126,6 +127,53 @@ impl PatternSpec{
 #[derive(Clone)]
 pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSpec),Pattern(PatternSpec), Aggregate(Agg,Option<Name>),
     Expression(Scalar),AggregateExpression(Agg,Scalar) }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum WindowKind{
+    RowNumber,Rank,DenseRank,PercentRank,CumeDist,Ntile(usize),
+    Lag(usize),Lead(usize),FirstValue,LastValue,
+}
+impl WindowKind{
+    pub(crate) fn name(self)->&'static str{
+        match self{
+            Self::RowNumber=>"row_number",Self::Rank=>"rank",Self::DenseRank=>"dense_rank",
+            Self::PercentRank=>"percent_rank",Self::CumeDist=>"cume_dist",Self::Ntile(_)=>"ntile",
+            Self::Lag(_)=>"lag",Self::Lead(_)=>"lead",Self::FirstValue=>"first_value",Self::LastValue=>"last_value",
+        }
+    }
+    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue)}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct WindowSpec{
+    pub kind:WindowKind,pub partitions:u8,pub descending:u32,pub nulls_first:u32,
+}
+impl WindowSpec{
+    pub(crate) fn label(self,args:&[Scalar])->String{
+        let start=usize::from(self.kind.has_value());
+        let split=start+usize::from(self.partitions);
+        let mut call=match self.kind{
+            WindowKind::Ntile(n)=>format!("ntile({n})"),
+            WindowKind::Lag(n)|WindowKind::Lead(n)=>format!("{}({}, {n})",self.kind.name(),args[0].label()),
+            WindowKind::FirstValue|WindowKind::LastValue=>format!("{}({})",self.kind.name(),args[0].label()),
+            _=>format!("{}()",self.kind.name()),
+        };
+        call.push_str(" OVER (");
+        if split>start{
+            call.push_str("PARTITION BY ");
+            call.push_str(&args[start..split].iter().map(Scalar::label).collect::<Vec<_>>().join(", "));
+        }
+        if split<args.len(){
+            if split>start{call.push(' ');}
+            call.push_str("ORDER BY ");
+            for (i,e) in args[split..].iter().enumerate(){
+                if i>0{call.push_str(", ");}
+                call.push_str(&e.label());
+                call.push_str(if self.descending&(1u32<<i)!=0{" DESC"}else{" ASC"});
+                call.push_str(if self.nulls_first&(1u32<<i)!=0{" NULLS FIRST"}else{" NULLS LAST"});
+            }
+        }
+        call.push(')');call
+    }
+}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max,Avg}
 #[derive(Clone)]
@@ -1198,7 +1246,59 @@ impl Parser<'_> {
         let alias=if self.eat("as"){self.ident()?}else{default_alias};
         Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None})
     }
+    fn window_item(&mut self)->Result<Option<Item>,String>{
+        use WindowKind::*;
+        let kind=match self.peek(){
+            Some(Token::Word(w))=>match w.as_str(){
+                "row_number"=>RowNumber,"rank"=>Rank,"dense_rank"=>DenseRank,
+                "percent_rank"=>PercentRank,"cume_dist"=>CumeDist,"ntile"=>Ntile(0),
+                "lag"=>Lag(1),"lead"=>Lead(1),"first_value"=>FirstValue,"last_value"=>LastValue,
+                _=>return Ok(None),
+            },
+            _=>return Ok(None),
+        };
+        if self.tokens.get(self.at+1)!=Some(&Token::L){return Ok(None);}
+        self.ident()?;self.expect(Token::L)?;
+        let mut args=Vec::new();
+        let kind=match kind{
+            Ntile(_)=>{let n=self.nonnegative()?;if n==0{return Err("NTILE requires a positive bucket count".into());}Ntile(n)},
+            Lag(_)|Lead(_)=>{
+                args.push(Scalar::Column(self.name()?));
+                let n=if self.take(Token::Comma){self.nonnegative()?}else{1};
+                if kind==Lag(1){Lag(n)}else{Lead(n)}
+            }
+            FirstValue|LastValue=>{args.push(Scalar::Column(self.name()?));kind}
+            _=>kind,
+        };
+        self.expect(Token::R)?;self.word("over")?;self.expect(Token::L)?;
+        let mut partitions=0u8;let mut descending=0u32;let mut nulls_first=0u32;
+        if self.eat("partition"){
+            self.word("by")?;
+            loop{
+                if partitions>=32{return Err("window partition key limit".into());}
+                args.push(Scalar::Column(self.name()?));partitions+=1;
+                if !self.take(Token::Comma){break;}
+            }
+        }
+        if self.eat("order"){
+            self.word("by")?;let mut n=0u32;
+            loop{
+                if n>=32{return Err("window ordering key limit".into());}
+                args.push(Scalar::Column(self.name()?));
+                if self.eat("desc"){descending|=1u32<<n;}else{self.eat("asc");}
+                if self.eat("nulls"){
+                    if self.eat("first"){nulls_first|=1u32<<n;}else{self.word("last")?;}
+                }
+                n+=1;if !self.take(Token::Comma){break;}
+            }
+        }
+        // Only the SQL default frame is admitted at this stage.
+        self.expect(Token::R)?;
+        Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(
+            WindowSpec{kind,partitions,descending,nulls_first}),args))))
+    }
     fn item(&mut self)->Result<Item,String>{
+        if let Some(window)=self.window_item()?{return Ok(window);}
         if self.take(Token::Star){return Ok(Item::Star);}
         if let Some(spec)=self.regex_function()?{return Ok(Item::Regex(spec));}
         if let Some(spec)=self.text_transform()?{return Ok(Item::TextTransform(spec));}

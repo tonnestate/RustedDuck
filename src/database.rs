@@ -25,6 +25,7 @@ mod wide_select;
 mod relational;
 mod factorized_join;
 mod statistical_aggregate;
+mod window;
 mod graph;
 use crate::wide;
 use crate::text::Dictionary;
@@ -728,6 +729,13 @@ impl Database{
                     }
                     if *stat==crate::statistics::Statistic::Count{LogicalType::BigInt}else{LogicalType::Double}
                 }
+                Item::Expression(sql::Scalar::BinaryCall(crate::blob::Function::Window(spec),args))=>{
+                    if spec.kind.has_value(){
+                        let Some(sql::Scalar::Column(n))=args.first()else{return Err(error("window value must be a named column"));};
+                        ty(n)?
+                    }else if matches!(spec.kind,sql::WindowKind::PercentRank|sql::WindowKind::CumeDist){LogicalType::Double}
+                    else{LogicalType::BigInt}
+                }
                 Item::Expression(e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
                     typed_arithmetic::output_type(e,&entries[0].types,&bind)?,
@@ -1208,13 +1216,14 @@ impl Database{
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
         let _random_scope=RandomScope::enter(self.random_state.clone());
-        if s.grouping_sets.is_none()&&s.having.is_none(){
+        if !window::has_window(&s)&&s.grouping_sets.is_none()&&s.having.is_none(){
             if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
         }
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
         if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.set_ops.is_empty(){return self.select_set(s);}
+        if window::has_window(&s){return self.select_window(s);}
         if s.grouping_sets.is_some()||s.having.is_some(){return self.select_grouping_extensions(s);}
         let distinct=s.distinct.take();
         // Non-column projections and joins retain the existing binder
