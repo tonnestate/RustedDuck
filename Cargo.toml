@@ -13,3 +13,5 @@ explicit-simd = []
 
 [dependencies]
 regex = "1"
+unicode-normalization = "=0.1.25"
+unicode-segmentation = "=1.12.0"
