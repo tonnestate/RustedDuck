@@ -138,6 +138,7 @@ impl AlgebraicTensor{
             let estimate=products.checked_mul(2)
                 .and_then(|n|n.checked_add(outer.checked_mul(cells.checked_mul(4)?.checked_add(rank*4+4)?)?))
                 .and_then(|n|n.checked_add(cells*4)).ok_or(DependencyError::WorkLimit)?;
+            if !allow_sparse&&estimate>left{return Err(DependencyError::WorkLimit);}
             if estimate<=left{
                 charge(&mut left,estimate)?;
                 report.core_cells=cells;
