@@ -1743,7 +1743,7 @@ mod recursive_map_span_tests{
 }
 
 
-pub(crate) fn union_member(schema:&NestedType,name:&str)->Result<(usize,&NestedType),NestedError>{
+pub(crate) fn union_member<'a>(schema:&'a NestedType,name:&str)->Result<(usize,&'a NestedType),NestedError>{
     let NestedType::Union(fields)=schema else{return Err(NestedError::TypeMismatch);};
     fields.iter().enumerate().find(|(_,f)|f.name.eq_ignore_ascii_case(name))
         .map(|(i,f)|(i,&f.ty)).ok_or(NestedError::UnknownField)

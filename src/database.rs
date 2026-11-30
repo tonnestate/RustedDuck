@@ -52,7 +52,7 @@ impl From<AggregateValue> for Value{
         AggregateValue::Integer(n)=>n.map_or(Self::Null,Self::Integer),
     }}
 }
-#[derive(Debug)]
+#[derive(Debug,PartialEq,Eq)]
 pub enum ResultSet {Affected(usize),Rows{columns:Vec<String>,rows:Vec<Vec<Value>>}}
 #[derive(Clone,Copy)]
 pub struct Limits {
@@ -1902,7 +1902,7 @@ mod native_bitstring_sql_tests{
         db.execute("INSERT INTO bits VALUES ('001'),(NULL),('1')").unwrap();
         let path=std::env::temp_dir().join(format!("rustedduck-bitstring-{}-{:?}.db",std::process::id(),std::thread::current().id()));
         db.checkpoint(&path).unwrap();
-        let mut restored=Database::open(&path,crate::query::Limits::default()).unwrap();
+        let mut restored=Database::open(&path,crate::database::Limits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(restored.column_types("bits"),Some(&[LogicalType::BitString][..]));
         assert_eq!(restored.execute("SELECT CAST(b AS VARCHAR) FROM bits ORDER BY b").unwrap(),db.execute("SELECT CAST(b AS VARCHAR) FROM bits ORDER BY b").unwrap());

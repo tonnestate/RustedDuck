@@ -738,7 +738,7 @@ mod json_relation_sql_tests{
 
 fn json_rows(schema:&'static [u8],rows:Vec<crate::json::TreeRow>)->Result<Vec<Vec<Value>>,DatabaseError>{
         let json_value=|s:String|->Result<Value,DatabaseError>{
-            let encoded=T::Json.encode_value(&V::Json(s)).map_err(|_|error("invalid expanded JSON value"))?;
+            let encoded=crate::nested::NestedType::Json.encode_value(&crate::nested::NestedValue::Json(s)).map_err(|_|error("invalid expanded JSON value"))?;
             Ok(Value::Nested(schema,encoded.into()))
         };
         let text=|s:Option<String>|s.map(|s|Value::Text(s.into())).unwrap_or(Value::Null);

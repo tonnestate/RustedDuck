@@ -409,7 +409,7 @@ mod tests{
         let dir=namespace(&root,false).unwrap().unwrap();
         let bytes=fs::read(path(&dir,"warm").unwrap()).unwrap();
         let (version,entries)=decode(&bytes).unwrap();
-        let mut payload=Vec::new();put64(&mut payload,version).unwrap();put32(&mut payload,entries.len()).unwrap();
+        let mut payload=Vec::new();put64(&mut payload,version);put32(&mut payload,entries.len()).unwrap();
         for (op,m,_) in entries{
             match op{
                 Op::Source=>payload.push(0),

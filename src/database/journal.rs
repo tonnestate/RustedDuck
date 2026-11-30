@@ -687,7 +687,7 @@ mod tests {
         db.execute("CREATE TABLE out AS SELECT d FROM t").unwrap();
         drop(db);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-        assert_eq!(db.column_types("out"),Some(&[LogicalType::Date][..]));
+        assert_eq!(db.column_types("out"),Some(&[crate::types::LogicalType::Date][..]));
         let ResultSet::Rows{rows,..}=db.execute("SELECT d FROM out ORDER BY d").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Date(11016)],vec![Value::Null]]);
     }
@@ -2069,7 +2069,7 @@ mod fixed_array_recovery_tests{
         }
         {
             let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
-            assert_eq!(db.column_types("out"),Some(&[LogicalType::BigIntArray(2)][..]));
+            assert_eq!(db.column_types("out"),Some(&[crate::types::LogicalType::BigIntArray(2)][..]));
             assert!(db.execute("INSERT INTO out VALUES ([1])").is_err());
             db.compact().unwrap();
         }

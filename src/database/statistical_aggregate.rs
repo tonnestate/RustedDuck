@@ -128,7 +128,7 @@ impl Database{
         })?;
         let width=wide::width(types);
         let native=PreparedAggregate::compile(width,None,&ops)?;
-        let program=filter.map(|p|FilterProgram::compile(width,p)).transpose()?;
+        let program=filter.map(|p|FilterProgram::compile(width,p)).transpose().map_err(QueryError::from)?;
         // Bound group-state cells as well as the number of groups.
         let cells=group.len().saturating_add(ops.len()).saturating_add(pairs.len().saturating_mul(8)).max(1);
         let cap=self.limits.max_groups.min(8_388_608/cells);

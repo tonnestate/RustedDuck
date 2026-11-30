@@ -894,7 +894,7 @@ mod range_exclusion_qualify_tests{
     #[test]
     fn extrema_tree_matches_direct_interval_scan(){
         let values=[Value::Integer(3),Value::Null,Value::Integer(-4),Value::Integer(8),Value::Integer(8),Value::Integer(0)];
-        let at=|k|values[k].clone();
+        let at=|k:usize|values[k].clone();
         for min in [false,true]{
             let tree=ExtremaTree::new(1,6,&at,min);
             for a in 1..=6{for b in a..=6{

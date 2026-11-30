@@ -5207,7 +5207,7 @@ mod unsigned_list_persistence_tests{
         assert_eq!(rows,vec![vec![Value::Integer(2*i128::from(u64::MAX))],vec![Value::Null]]);
         let path=std::env::temp_dir().join(format!("rustedduck-unsigned-list-{}-{:?}.db",std::process::id(),std::thread::current().id()));
         db.checkpoint(&path).unwrap();
-        let mut restored=Database::open(&path,crate::query::Limits::default()).unwrap();
+        let mut restored=Database::open(&path,crate::database::Limits::default()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(restored.column_types("t"),Some(&[LogicalType::UBigIntList,LogicalType::UBigIntArray(2)][..]));
         assert_eq!(restored.execute("SELECT u,a FROM t").unwrap(),db.execute("SELECT u,a FROM t").unwrap());
@@ -6424,7 +6424,7 @@ fn eval_advanced_predicate(f:crate::blob::Function,args:&[Bound],inputs:&[Vec<Co
     let mut patterns=BTreeMap::<(i64,Option<i64>),crate::text::PatternPlan>::new();
     let mut matches=BTreeMap::<(i64,i64,Option<i64>),bool>::new();
     for i in 0..n{
-        let cmp=|j|advanced_compare(ty,&inputs[0],&inputs[j],i,dictionary);
+        let cmp=|j:usize|advanced_compare(ty,inputs[0].as_slice(),inputs[j].as_slice(),i,dictionary);
         let value=match f{
             DistinctFrom(not)=>{
                 let a=inputs[0][0].get(i);let b=inputs[1][0].get(i);
