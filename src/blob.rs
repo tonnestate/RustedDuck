@@ -75,7 +75,7 @@ impl Function{
             "substring"|"substr"=>Self::Substring,"left"=>Self::Left,"right"=>Self::Right,
             "lpad"=>Self::Lpad,"rpad"=>Self::Rpad,"repeat"=>Self::Repeat,"reverse"=>Self::Reverse,
             "concat"=>Self::ConcatMany,"concat_ws"=>Self::ConcatWs,
-            "instr"|"strpos"|"position"=>Self::Instr,
+            "instr"|"strpos"=>Self::Instr,
             "string_split"|"str_split"|"split"|"string_to_array"=>Self::Split,
             "split_part"=>Self::SplitPart,"chr"=>Self::Chr,
             _=>return None,
@@ -144,7 +144,6 @@ impl Function{
     pub(crate) fn apply(self,left:&[u8],right:Option<&[u8]>)->Result<Output,String>{
         let max=crate::text::MAX_BYTES;
         match self{
-            f if f.string_kernel()=>Err("typed string arguments required".into()),
             Self::Md5=>Ok(Output::Text(key(&md5(left)))),
             Self::Sha1=>Ok(Output::Text(key(&sha1(left)))),
             Self::Sha256=>Ok(Output::Text(key(&sha256(left)))),
@@ -463,7 +462,7 @@ fn split_values<'a>(s:&'a str,sep:&str)->Box<dyn Iterator<Item=&'a str>+'a>{
         let mut rest=Some(s);
         Box::new(std::iter::from_fn(move ||{
             let value=rest.take()?;
-            if let Some(i)=value.find(&sep){
+            if let Some(i)=value.find(sep.as_str()){
                 rest=Some(&value[i+sep.len()..]);Some(&value[..i])
             }else{Some(value)}
         }))
@@ -539,7 +538,7 @@ impl Function{
             }
             Self::Left|Self::Right=>{
                 let n=s.chars().count() as i128;let count=i128::from(int(1)?);
-                let take=if count<0{n+count}else{count}.clamp(0,n) as usize;
+                let take=(if count<0{n+count}else{count}).clamp(0,n) as usize;
                 let n=n as usize;
                 let (lo,hi)=if self==Self::Left{(0,take)}else{(n-take,n)};
                 push_text(&mut out,char_slice(s,lo,hi))?;
