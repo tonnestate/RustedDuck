@@ -649,6 +649,33 @@ impl Parser<'_> {
         self.scalar_nodes+=1;
         if self.scalar_nodes>256{Err("scalar expression too large".into())}else{Ok(())}
     }
+    // Capture one parenthesized SELECT as canonical admitted tokens.
+    // Reparse in the current catalog/type scope during statement
+    // preparation. Round-trip equality prevents token reinterpretation.
+    fn subquery_start(&self)->bool{
+        matches!(self.peek(),Some(Token::Word(w)) if w=="select"||w=="with")
+    }
+    fn subquery_source(&mut self)->Result<Scalar,String>{
+        if !self.subquery_start(){return Err("expected SELECT subquery".into());}
+        let start=self.at;let mut nesting=0usize;
+        while let Some(t)=self.peek(){
+            match t{
+                Token::L=>{nesting+=1;if nesting>64{return Err("subquery nesting limit".into());}},
+                Token::R if nesting==0=>{
+                    let tokens=&self.tokens[start..self.at];
+                    let source=render_tokens(tokens);
+                    if lex(&source)?.as_slice()!=tokens{return Err("subquery token round trip unsupported".into());}
+                    self.at+=1;
+                    return Ok(Scalar::TextLiteral(source));
+                }
+                Token::R=>nesting-=1,
+                Token::Semi=>return Err("statement separator inside subquery".into()),
+                _=>{},
+            }
+            self.at+=1;
+        }
+        Err("unterminated subquery".into())
+    }
     fn primary(&mut self,depth:usize)->Result<Scalar,String>{
         if depth>64{return Err("scalar nesting too deep".into());}
         self.scalar_node()?;
@@ -671,7 +698,14 @@ impl Parser<'_> {
             }
             return Ok(Scalar::ListCall(crate::list::Function::ListValue,args));
         }
+        if self.eat("exists"){
+            self.expect(Token::L)?;
+            return Ok(Scalar::BinaryCall(crate::blob::Function::SubqueryExists,vec![self.subquery_source()?]));
+        }
         if self.take(Token::L){
+            if self.subquery_start(){
+                return Ok(Scalar::BinaryCall(crate::blob::Function::SubqueryScalar,vec![self.subquery_source()?]));
+            }
             if self.take(Token::R){return Ok(Scalar::ListCall(crate::list::Function::Row,Vec::new()));}
             let e=self.scalar(depth+1)?;
             if !self.take(Token::Comma){self.expect(Token::R)?;return Ok(e);}
@@ -928,7 +962,13 @@ impl Parser<'_> {
         let mut e=self.scalar_concat(depth)?;
         if let Some(Token::Op(op))=self.peek().cloned(){
             self.next();self.scalar_node()?;
-            e=Scalar::ListCall(crate::list::Function::Comparison(op),vec![e,self.scalar_concat(depth)?]);
+            let all=self.eat("all");
+            if all||self.eat("any")||self.eat("some"){
+                self.expect(Token::L)?;
+                e=Scalar::BinaryCall(crate::blob::Function::SubqueryQuantified(op,all),vec![e,self.subquery_source()?]);
+            }else{
+                e=Scalar::ListCall(crate::list::Function::Comparison(op),vec![e,self.scalar_concat(depth)?]);
+            }
         }else if self.eat("is"){
             let not=self.eat("not");self.scalar_node()?;
             if self.eat("distinct"){
@@ -948,6 +988,9 @@ impl Parser<'_> {
                 e=Scalar::BinaryCall(F::Between(neg),vec![e,lo,hi]);
             }else if self.eat("in"){
                 self.scalar_node()?;self.expect(Token::L)?;
+                if self.subquery_start(){
+                    return Ok(Scalar::BinaryCall(F::SubqueryQuantified(if neg{Compare::Ne}else{Compare::Eq},neg),vec![e,self.subquery_source()?]));
+                }
                 let mut args=vec![e];
                 loop{
                     if args.len()>=65{return Err("IN tuple limit".into());}
@@ -1153,7 +1196,7 @@ impl Parser<'_> {
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             if let Some(stat)=crate::statistics::Statistic::parse(&word){
