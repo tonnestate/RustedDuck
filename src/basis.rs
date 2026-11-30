@@ -261,7 +261,7 @@ impl LeftBasis{
         Some(basis)
     }
 }
-fn cached_basis<S:Semiring>(pair:&Pair<'_,S>,work:&mut Work)->Option<Vec<BasisVector>>{
+fn cached_certificate<S:Semiring>(pair:&Pair<'_,S>,work:&mut Work)->Option<Arc<LeftBasis>>{
     let key=left_key(pair.left,pair.lp,work)?;
     let hit=LEFT_BASES.try_with(|c|c.get(&key)).ok().flatten();
     let certificate=if let Some(c)=hit{c}else{
@@ -272,7 +272,7 @@ fn cached_basis<S:Semiring>(pair:&Pair<'_,S>,work:&mut Work)->Option<Vec<BasisVe
         let _=LEFT_BASES.try_with(|cache|cache.insert(key,c.clone(),weight));
         Arc::new(c)
     };
-    certificate.bind(pair,work)
+    Some(certificate)
 }
 
 /// Original matched-key-only streaming path, retained for inputs where
@@ -324,13 +324,20 @@ pub(super) fn try_contract<S: Semiring>(
     // cost more than native integer products; leave a conservative margin.
     let mut work = Work { remaining: (baseline / 2).min(MAX_WORK) };
     work.charge(input)?;
-    // Reserve at least half the remaining allowance for the original
-    // path. Failed cache admission cannot consume the entire budget.
+    // Limit certificate lookup and discovery, not execution of an
+    // admitted certificate. Binding and output share the remaining
+    // allowance. On checked failure, ordinary planner fallback remains
+    // authoritative; no partially computed factor is returned.
     let cap=work.remaining/2;
     let mut attempt=Work{remaining:cap};
-    let cached=cached_basis(pair,&mut attempt);
+    let cached=cached_certificate(pair,&mut attempt);
     work.charge(cap-attempt.remaining)?;
-    let basis=match cached{Some(b)=>b,None=>online_basis(pair,&mut work)?};
+    let basis=if let Some(c)=cached{
+        match c.bind(pair,&mut work){
+            Some(b)=>b,
+            None=>online_basis(pair,&mut work)?,
+        }
+    }else{online_basis(pair,&mut work)?};
     if basis.len() >= matched { return None; }
 
     let mut left_scope = left.scope.clone();
@@ -391,7 +398,7 @@ mod certificate_tests{
         // Rank two, with nonproportional left profiles and actual
         // join-key subsets changing between successive requests.
         let left=Factor::new(vec![1,2],(0u64..24).flat_map(|k|
-            (0u64..16).map(move|x|(vec![x,k],(1+x+k*(1+x%3)) as u128)))).unwrap();
+            (0u64..48).map(move|x|(vec![x,k],(1+x+k*(1+x%3)) as u128)))).unwrap();
         let right=|first:u64,last:u64,mul:u128|Factor::new(vec![2,3],(first..last).flat_map(|k|
             (0u64..256).map(move|y|(vec![k,y],mul*(1+(k+y)%7) as u128)))).unwrap();
         let a=right(0,24,1);let b=right(6,24,3);
@@ -414,11 +421,11 @@ mod certificate_tests{
     }
     #[test]
     fn full_rank_outside_matched_support_does_not_change_results(){
-        let left=Factor::new(vec![1,2],(0u64..24).flat_map(|k|(0u64..16).filter_map(move|x|{
-            let w=if k<12{1+x+k*(1+x%3)}else{u64::from(x==k-12)};
+        let left=Factor::new(vec![1,2],(0u64..48).flat_map(|k|(0u64..48).filter_map(move|x|{
+            let w=if k<24{1+x+k*(1+x%3)}else{u64::from(x==k-24)};
             (w>0).then_some((vec![x,k],w as u128))
         }))).unwrap();
-        let right=Factor::new(vec![2,3],(0u64..12).flat_map(|k|
+        let right=Factor::new(vec![2,3],(0u64..24).flat_map(|k|
             (0u64..256).map(move|y|(vec![k,y],(1+(k+y)%5) as u128)))).unwrap();
         let p=pair(&left,&right);
         let before=join_basis_cache_stats();
