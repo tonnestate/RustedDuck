@@ -259,6 +259,7 @@ impl Database{
             self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
+            self.resolve_subqueries(&mut s)?;
             run(self,s)
         })();
         // Includes definition errors, invalid body bindings, output
@@ -1815,5 +1816,148 @@ mod ppr_sql_tests{
         let ResultSet::Rows{rows,..}=db.execute("WITH local_seeds AS (SELECT id FROM nodes WHERE id=3) SELECT node_id,score FROM personalized_pagerank('nodes','id','edges','src','dst',NULL,'local_seeds','id',NULL,1)").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(3),Value::float(1.0)]]);
         assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+// Subquery resolution is statement-local and never writes catalog
+// values. Each admitted syntactic occurrence is evaluated once, before
+// binding the outer expression. Correlation is deliberately rejected
+// by the independent inner query binder, not approximated.
+const MAX_SUBQUERY_DEPTH:usize=8;
+const MAX_SUBQUERIES:usize=32;
+const MAX_QUANTIFIED_DISTINCT:usize=256;
+thread_local!{
+    static SUBQUERY_DEPTH:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+struct SubqueryDepth;
+impl SubqueryDepth{
+    fn enter()->Result<Self,DatabaseError>{
+        SUBQUERY_DEPTH.with(|depth|{
+            if depth.get()>=MAX_SUBQUERY_DEPTH{return Err(error("subquery nesting limit"));}
+            depth.set(depth.get()+1);Ok(Self)
+        })
+    }
+}
+impl Drop for SubqueryDepth{
+    fn drop(&mut self){SUBQUERY_DEPTH.with(|depth|depth.set(depth.get()-1));}
+}
+fn contains_subquery(e:&sql::Scalar)->bool{
+    use sql::Scalar::*;
+    use crate::blob::Function as F;
+    match e{
+        BinaryCall(f,args)=>matches!(f,F::SubqueryScalar|F::SubqueryExists|F::SubqueryQuantified(..))||args.iter().any(contains_subquery),
+        ListCall(_,args)|TemporalCall(_,args)=>args.iter().any(contains_subquery),
+        Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>contains_subquery(a),
+        Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>contains_subquery(a)||contains_subquery(b),
+        _=>false,
+    }
+}
+fn prepared_subquery_value(ty:LogicalType,value:Value)->Result<sql::Scalar,DatabaseError>{
+    use sql::{Scalar as S,Input,InsertCell};
+    use crate::blob::Function::PreparedScalar;
+    // Keep the source type even for empty/all-NULL relations.
+    // Reuse the same logical-value transport as CTAS.
+    if !(ty.signed()||ty.unsigned()||ty.is_wide()||ty.is_float()||ty.is_decimal()||
+        matches!(ty,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Blob|LogicalType::Uuid)||
+        ty.is_temporal())||ty==LogicalType::Interval{
+        return Err(error("subquery scalar type not yet supported"));
+    }
+    let payload=match value{
+        Value::Boolean(v)=>S::Boolean(v),
+        other=>{
+            let InsertCell::Value(input)=insert_input_from_value(other)?else{return Err(error("invalid subquery value"));};
+            match input{
+                None=>S::Literal(None),
+                Some(Input::Number(n))=>S::WideLiteral(n),
+                Some(Input::Real(s))=>S::RealLiteral(s),
+                Some(Input::Text(s))=>S::TextLiteral(s),
+            }
+        }
+    };
+    Ok(S::BinaryCall(PreparedScalar(ty),vec![payload]))
+}
+impl Database{
+    pub(super) fn resolve_subqueries(&mut self,s:&mut Select)->Result<(),DatabaseError>{
+        let mut count=0usize;
+        self.resolve_subquery_select(s,&mut count)
+    }
+    fn resolve_subquery_select(&mut self,s:&mut Select,count:&mut usize)->Result<(),DatabaseError>{
+        for (i,item) in s.items.iter_mut().enumerate(){
+            match item{
+                Item::Expression(e)|Item::AggregateExpression(_,e) if contains_subquery(e)=>{
+                    // Preserve the projection label before lowering.
+                    if s.aliases[i].is_none(){s.aliases[i]=Some(e.label());}
+                    self.resolve_subquery_expression(e,count)?;
+                }
+                _=>{},
+            }
+        }
+        for (_,rhs) in &mut s.set_ops{self.resolve_subquery_select(rhs,count)?;}
+        Ok(())
+    }
+    fn resolve_subquery_expression(&mut self,e:&mut sql::Scalar,count:&mut usize)->Result<(),DatabaseError>{
+        use sql::Scalar::*;
+        use crate::blob::Function as F;
+        match e{
+            BinaryCall(f,args) if matches!(f,F::SubqueryScalar|F::SubqueryExists|F::SubqueryQuantified(..))=>{
+                *count=count.checked_add(1).ok_or_else(||error("subquery count overflow"))?;
+                if *count>MAX_SUBQUERIES{return Err(error("subquery count limit"));}
+                let _depth=SubqueryDepth::enter()?;
+                let kind=*f;
+                let Some(TextLiteral(source))=args.pop()else{return Err(error("invalid subquery source"));};
+                let Statement::Select(mut query)=sql::parse_with_types(&source,&self.type_aliases).map_err(DatabaseError::Sql)?
+                    else{return Err(error("subquery must be SELECT"));};
+                if kind==F::SubqueryExists{
+                    query.limit=Some(query.limit.unwrap_or(1).min(1));
+                    let ResultSet::Rows{rows,..}=self.select(query)?else{return Err(error("EXISTS requires rows"));};
+                    *e=Boolean(!rows.is_empty());
+                    return Ok(());
+                }
+                if kind==F::SubqueryScalar{
+                    // Two rows suffice to distinguish scalar cardinality.
+                    query.limit=Some(query.limit.unwrap_or(2).min(2));
+                }
+                let (types,result)=self.select_typed(query)?;
+                let ResultSet::Rows{rows,..}=result else{return Err(error("subquery requires rows"));};
+                if types.len()!=1||rows.iter().any(|r|r.len()!=1){return Err(error("subquery requires exactly one output column"));}
+                let ty=types[0];
+                if kind==F::SubqueryScalar{
+                    if rows.len()>1{return Err(error("scalar subquery returned more than one row"));}
+                    let value=rows.into_iter().next().and_then(|mut r|r.pop()).unwrap_or(Value::Null);
+                    *e=prepared_subquery_value(ty,value)?;
+                }else if let F::SubqueryQuantified(op,all)=kind{
+                    let [lhs]=args.as_mut_slice()else{return Err(error("invalid quantified subquery"));};
+                    self.resolve_subquery_expression(lhs,count)?;
+                    let empty=rows.is_empty();
+                    let mut distinct=HashSet::new();
+                    for mut row in rows{
+                        let value=row.pop().ok_or_else(||error("invalid subquery row"))?;
+                        if distinct.insert(value.clone()){
+                            if distinct.len()>MAX_QUANTIFIED_DISTINCT{return Err(error("quantified subquery distinct value limit"));}
+                            args.push(prepared_subquery_value(ty,value)?);
+                        }
+                    }
+                    if empty{args.push(prepared_subquery_value(ty,Value::Null)?);}
+                    *f=F::Quantified(op,all,empty);
+                }
+            }
+            BinaryCall(f,args)=>{
+                // This initial materializer is eager. Do not silently
+                // violate lazy CASE/TRY/TYPEOF semantics.
+                if matches!(f,F::CaseWhen|F::CaseValue|F::If|F::Coalesce|F::IfNull|F::NullIf|F::Try|F::TypeOf)
+                    &&args.iter().any(contains_subquery){
+                    return Err(error("subquery in lazy expression not yet supported"));
+                }
+                for arg in args{self.resolve_subquery_expression(arg,count)?;}
+            }
+            ListCall(_,args)|TemporalCall(_,args)=>for arg in args{self.resolve_subquery_expression(arg,count)?;},
+            Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>self.resolve_subquery_expression(a,count)?,
+            Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>{
+                self.resolve_subquery_expression(a,count)?;self.resolve_subquery_expression(b,count)?;
+            }
+            _=>{},
+        }
+        Ok(())
     }
 }
