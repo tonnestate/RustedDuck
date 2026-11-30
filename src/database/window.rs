@@ -2,7 +2,7 @@
 //! A shared permutation per identical window definition is sufficient;
 //! no Cartesian expansion of the input or separate database is needed.
 use super::*;
-use crate::sql::{Scalar,WindowKind,WindowSpec,WindowFrame,FrameUnit,FrameBound};
+use crate::sql::{Scalar,WindowKind,WindowSpec,WindowFrame,FrameUnit,FrameBound,FrameExclude};
 use std::collections::VecDeque;
 use crate::blob::Function;
 
@@ -19,7 +19,7 @@ pub(super) fn has_window(s:&Select)->bool{s.items.iter().any(|i|window(i).is_som
 #[derive(Clone,Copy)]
 enum Projection{Input(usize),Window}
 #[derive(Clone,Copy)]
-struct Call{output:usize,kind:WindowKind,value:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType}
+struct Call{output:usize,kind:WindowKind,value:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType,exclude:FrameExclude}
 type Groups=BTreeMap<(usize,Vec<SortKey>),Vec<Call>>;
 
 fn key_type(t:LogicalType)->bool{
@@ -86,9 +86,14 @@ impl Database{
                     if !key_type(types[c]){return Err(error("unsupported window order type"));}
                     keys.push((slot,spec.descending&(1u32<<i)!=0,spec.nulls_first&(1u32<<i)!=0));
                 }
+                if spec.frame.is_some_and(offset_range){
+                    if slots.len()-split!=1||!range_key_type(types[slots[split].1]){
+                        return Err(error("RANGE offsets currently require a <=64-bit integral ORDER BY column"));
+                    }
+                }
                 let output=projection.len();
                 let ty=result_type(spec.kind,if payload==1{Some(types[slots[0].1])}else{None})?;
-                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty});
+                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty,exclude:spec.exclude});
                 projection.push(Projection::Window);
                 headings.push(output_alias.clone().unwrap_or_else(||spec.label(args)));
                 continue;
@@ -132,7 +137,7 @@ impl Database{
             if names.is_empty(){return Err(error("window source has no columns"));}
             columns.push(0);
         }
-        let per=columns.len().checked_add(projection.len()).and_then(|v|v.checked_add(16)).ok_or(QueryError::Overflow)?;
+        let per=columns.len().checked_add(projection.len()).and_then(|v|v.checked_add(32)).ok_or(QueryError::Overflow)?;
         let cap=(MAX_WINDOW_CELLS/per).min(self.limits.max_result_rows);
         let mut base=s.clone();
         base.items=columns.iter().map(|&i|Item::Column(Name{qualifier:Some(alias.clone()),column:names[i].clone()})).collect();
@@ -145,7 +150,7 @@ impl Database{
         let n=source.len();if n>cap{return Err(QueryError::JoinOutputLimit.into());}
         let mut work=0usize;
         for ((_,keys),calls) in &groups{
-            window_work(&mut work,n,keys.len(),calls.len().checked_mul(12).ok_or(QueryError::Overflow)?)?;
+            window_work(&mut work,n,keys.len(),calls.len().checked_mul(12+4*(usize::BITS as usize-n.max(1).leading_zeros() as usize)).ok_or(QueryError::Overflow)?)?;
         }
         let mut output=source.iter().map(|r|projection.iter().map(|p|match p{
             Projection::Input(i)=>r[*i].clone(),Projection::Window=>Value::Null,
@@ -189,7 +194,7 @@ impl Database{
                     }
                     peer=next;
                 }
-                evaluate_frames(&source,&permutation,&calls,&boundaries,&peer_index,&mut output)?;
+                evaluate_frames(&source,&permutation,&calls,&boundaries,&peer_index,&keys[part..],&mut output)?;
                 start=end;
             }
         }
@@ -245,6 +250,85 @@ fn frame_at(frame:Option<WindowFrame>,pos:usize,group:usize,edges:&[usize])->(us
     };
     (a,b.max(a))
 }
+fn offset_range(f:WindowFrame)->bool{
+    f.unit==FrameUnit::Range&&[f.start,f.end].iter().any(|b|matches!(b,FrameBound::Preceding(_)|FrameBound::Following(_)))
+}
+fn range_key_type(t:LogicalType)->bool{
+    matches!(t,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::BigInt|
+        LogicalType::UTinyInt|LogicalType::USmallInt|LogicalType::UInteger|LogicalType::UBigInt)
+}
+// Transform DESC to an ascending exact i128 coordinate. NULL keys
+// form a separate contiguous peer group and are never numeric deltas.
+struct RangeCoordinates{start:usize,values:Vec<i128>}
+impl RangeCoordinates{
+    fn new(source:&[Vec<Value>],permutation:&[usize],start:usize,end:usize,key:SortKey)->Result<Self,DatabaseError>{
+        let (slot,desc,_)=key;
+        let mut first=start;let mut values=Vec::new();
+        for k in start..end{
+            let v=&source[permutation[k]][slot];
+            if *v==Value::Null{if values.is_empty(){first=k+1;}continue;}
+            let x=coefficient(v)?;
+            values.push(if desc{x.checked_neg().ok_or(QueryError::Overflow)?}else{x});
+        }
+        Ok(Self{start:first,values})
+    }
+    fn boundary(&self,k:usize,peer:usize,edges:&[usize],bound:FrameBound,upper:bool)->usize{
+        use FrameBound::*;
+        match bound{
+            UnboundedPreceding=>edges[0],
+            UnboundedFollowing=>edges[edges.len()-1],
+            Current=>edges[peer+usize::from(upper)],
+            Preceding(n)|Following(n)=>{
+                let Some(x)=k.checked_sub(self.start).and_then(|i|self.values.get(i)).copied()
+                    else{return edges[peer+usize::from(upper)];};
+                let target=if matches!(bound,Preceding(_)){x.saturating_sub(n as i128)}else{x.saturating_add(n as i128)};
+                self.start+self.values.partition_point(|&v|if upper{v<=target}else{v<target})
+            }
+        }
+    }
+}
+// At most three disjoint, ordered intervals. Clipping is essential:
+// the current row and its peers may lie outside the original frame.
+fn included(a:usize,b:usize,k:usize,peer:usize,next:usize,exclude:FrameExclude)->[(usize,usize);3]{
+    let clip=|v:usize|v.clamp(a,b);
+    let p=clip(peer);let q=clip(next);let c=clip(k);let d=clip(k+1);
+    match exclude{
+        FrameExclude::None=>[(a,b),(b,b),(b,b)],
+        FrameExclude::Current=>[(a,c),(d,b),(b,b)],
+        FrameExclude::Group=>[(a,p),(q,b),(b,b)],
+        FrameExclude::Ties=>[(a,p),(c,d),(q,b)],
+    }
+}
+fn pick_extreme(a:Option<usize>,b:Option<usize>,at:&impl Fn(usize)->Value,min:bool)->Option<usize>{
+    match (a,b){
+        (Some(a),Some(b))=>{
+            let cmp=compare_values(&at(a),&at(b),false,false);
+            Some(if (min&&cmp!=Ordering::Greater)||(!min&&cmp!=Ordering::Less){a}else{b})
+        }
+        (a,b)=>a.or(b),
+    }
+}
+// Segment summary tree for discontinuous frames. Store positions only;
+// logical payloads remain in the shared source. No value duplication.
+struct ExtremaTree{start:usize,size:usize,nodes:Vec<Option<usize>>,min:bool}
+impl ExtremaTree{
+    fn new(start:usize,end:usize,at:&impl Fn(usize)->Value,min:bool)->Self{
+        let size=(end-start).next_power_of_two();
+        let mut nodes=vec![None;2*size];
+        for k in start..end{if at(k)!=Value::Null{nodes[size+k-start]=Some(k);}}
+        for i in (1..size).rev(){nodes[i]=pick_extreme(nodes[i*2],nodes[i*2+1],at,min);}
+        Self{start,size,nodes,min}
+    }
+    fn query(&self,a:usize,b:usize,at:&impl Fn(usize)->Value)->Option<usize>{
+        let mut l=self.size+a-self.start;let mut r=self.size+b-self.start;let mut best=None;
+        while l<r{
+            if l%2==1{best=pick_extreme(best,self.nodes[l],at,self.min);l+=1;}
+            if r%2==1{r-=1;best=pick_extreme(best,self.nodes[r],at,self.min);}
+            l/=2;r/=2;
+        }
+        best
+    }
+}
 fn coefficient(v:&Value)->Result<i128,DatabaseError>{
     match v{
         Value::Integer(v)=>Ok(*v),Value::Unsigned(v)|Value::Count(v)=>i128::try_from(*v).map_err(|_|QueryError::Overflow.into()),
@@ -256,9 +340,12 @@ fn coefficient(v:&Value)->Result<i128,DatabaseError>{
 // one monotone extrema deque are live at a time. SUM, AVG and COUNT
 // with different frames reuse the same prefix; no n-by-frame expansion.
 fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges:&[usize],
-    peer_index:&[usize],output:&mut [Vec<Value>])->Result<(),DatabaseError>{
+    peer_index:&[usize],order:&[SortKey],output:&mut [Vec<Value>])->Result<(),DatabaseError>{
     use WindowKind::*;
     let start=edges[0];let end=edges[edges.len()-1];let size=end-start;
+    let range=if calls.iter().any(|c|c.frame.is_some_and(offset_range)){
+        Some(RangeCoordinates::new(source,permutation,start,end,*order.first().ok_or_else(||error("RANGE requires ORDER BY"))?)?)
+    }else{None};
     let mut by_value=BTreeMap::<Option<usize>,Vec<&Call>>::new();
     for c in calls{if c.kind.framed()||c.ignore_nulls{by_value.entry(c.value).or_default().push(c);}}
     for (slot,group) in by_value{
@@ -277,22 +364,42 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
                 sum.push(sum.last().copied().unwrap().checked_add(coefficient(at(k))?).ok_or(QueryError::Overflow)?);
             }
         }
+        let owned=|k|at(k).clone();
+        let min_tree=group.iter().any(|c|c.kind==Min&&(c.exclude!=FrameExclude::None||c.frame.is_some_and(offset_range)))
+            .then(||ExtremaTree::new(start,end,&owned,true));
+        let max_tree=group.iter().any(|c|c.kind==Max&&(c.exclude!=FrameExclude::None||c.frame.is_some_and(offset_range)))
+            .then(||ExtremaTree::new(start,end,&owned,false));
         for c in group{
             let mut deque=VecDeque::<usize>::new();let mut added=start;
             for k in start..end{
-                let (a,b)=frame_at(c.frame,k-start,peer_index[k-start],edges);
-                let lo=count[a-start];let hi=count[b-start];let cnt=hi-lo;
+                let peer=peer_index[k-start];
+                let (a,b)=if let Some(f)=c.frame.filter(|f|offset_range(*f)){
+                    let r=range.as_ref().ok_or_else(||error("missing RANGE coordinates"))?;
+                    let a=r.boundary(k,peer,edges,f.start,false);let b=r.boundary(k,peer,edges,f.end,true);
+                    (a,b.max(a))
+                }else{frame_at(c.frame,k-start,peer,edges)};
+                let intervals=included(a,b,k,edges[peer],edges[peer+1],c.exclude);
+                let cnt:usize=intervals.iter().map(|&(l,r)|count[r-start]-count[l-start]).sum();
                 let v=match c.kind{
                     Count|CountStar=>Value::Integer(cnt as i128),
                     Sum|Avg=>{
                         if cnt==0{Value::Null}else{
-                            let delta=sum[b-start].checked_sub(sum[a-start]).ok_or(QueryError::Overflow)?;
+                            let delta=intervals.iter().try_fold(0i128,|acc,&(l,r)|{
+                                let d=sum[r-start].checked_sub(sum[l-start]).ok_or(QueryError::Overflow)?;
+                                acc.checked_add(d).ok_or(QueryError::Overflow)
+                            })?;
                             match c.ty{
                                 LogicalType::Decimal(d)=>Value::Decimal(crate::numeric::Decimal::from_scaled(d,delta).map_err(|_|QueryError::Overflow)?),
                                 LogicalType::Double=>Value::float(delta as f64/(10f64.powi(i32::from(scale))*cnt as f64)),
                                 _=>Value::Integer(delta),
                             }
                         }
+                    }
+                    Min|Max if c.exclude!=FrameExclude::None||c.frame.is_some_and(offset_range)=>{
+                        let tree=if c.kind==Min{min_tree.as_ref()}else{max_tree.as_ref()}.ok_or_else(||error("missing extrema tree"))?;
+                        let best=intervals.iter().fold(None,|best,&(l,r)|
+                            pick_extreme(best,tree.query(l,r,&owned),&owned,c.kind==Min));
+                        best.map_or(Value::Null,|j|at(j).clone())
                     }
                     Min|Max=>{
                         // All admitted frame boundaries are monotone.
@@ -313,19 +420,16 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
                         if a==b{Value::Null}else{deque.front().map_or(Value::Null,|&j|at(j).clone())}
                     }
                     FirstValue|LastValue|NthValue(_)=>{
-                        let pos=if c.ignore_nulls{
-                            match c.kind{
-                                FirstValue=>nonnull.get(lo).copied().filter(|_|lo<hi),
-                                LastValue=>hi.checked_sub(1).filter(|&j|j>=lo).and_then(|j|nonnull.get(j).copied()),
-                                NthValue(n)=>lo.checked_add(n-1).filter(|&j|j<hi).and_then(|j|nonnull.get(j).copied()),
-                                _=>None,
+                        let lengths=intervals.map(|(l,r)|if c.ignore_nulls{count[r-start]-count[l-start]}else{r-l});
+                        let total:usize=lengths.iter().sum();
+                        let target=match c.kind{FirstValue=>Some(0),LastValue=>total.checked_sub(1),NthValue(n)=>Some(n-1),_=>None};
+                        let pos=target.and_then(|mut j|{
+                            for ((l,_),len) in intervals.into_iter().zip(lengths){
+                                if j<len{return if c.ignore_nulls{nonnull.get(count[l-start]+j).copied()}else{Some(l+j)};}
+                                j-=len;
                             }
-                        }else{
-                            match c.kind{
-                                FirstValue=>(a<b).then_some(a),LastValue=>b.checked_sub(1).filter(|&j|j>=a),
-                                NthValue(n)=>a.checked_add(n-1).filter(|&j|j<b),_=>None,
-                            }
-                        };
+                            None
+                        });
                         pos.map_or(Value::Null,|j|at(j).clone())
                     }
                     Lag(n)|Lead(n)=>{
@@ -468,6 +572,6 @@ mod advanced_frame_tests{
             assert!(matches!(row[0],Value::Decimal(v) if v.coefficient()==want));
         }
         assert!(db.execute("SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM f").is_err());
-        assert!(db.execute("SELECT SUM(x) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM f").is_err());
+        assert!(db.execute("SELECT SUM(x) OVER (ORDER BY id,x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM f").is_err());
     }
 }

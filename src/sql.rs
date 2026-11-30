@@ -165,9 +165,11 @@ impl FrameBound{
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub(crate) struct WindowFrame{pub unit:FrameUnit,pub start:FrameBound,pub end:FrameBound}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum FrameExclude{None,Current,Group,Ties}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct WindowSpec{
     pub kind:WindowKind,pub partitions:u8,pub descending:u32,pub nulls_first:u32,
-    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,
+    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,pub exclude:FrameExclude,
 }
 impl WindowSpec{
     pub(crate) fn label(self,args:&[Scalar])->String{
@@ -201,6 +203,12 @@ impl WindowSpec{
             if args.len()>start{call.push(' ');}
             call.push_str(match f.unit{FrameUnit::Rows=>"ROWS",FrameUnit::Groups=>"GROUPS",FrameUnit::Range=>"RANGE"});
             call.push_str(&format!(" BETWEEN {} AND {}",f.start.label(),f.end.label()));
+        }
+        match self.exclude{
+            FrameExclude::None=>{},
+            FrameExclude::Current=>call.push_str(" EXCLUDE CURRENT ROW"),
+            FrameExclude::Group=>call.push_str(" EXCLUDE GROUP"),
+            FrameExclude::Ties=>call.push_str(" EXCLUDE TIES"),
         }
         call.push(')');call
     }
@@ -1371,7 +1379,9 @@ impl Parser<'_> {
                 return Err("invalid window frame bounds".into());
             }
             if unit==FrameUnit::Range&&[start,end].iter().any(|b|matches!(b,Preceding(_)|Following(_))){
-                return Err("RANGE value offsets not yet supported".into());
+                if args.len()!=usize::from(kind.has_value())+usize::from(partitions)+1{
+                    return Err("RANGE offset requires exactly one ORDER BY column".into());
+                }
             }
             if unit==FrameUnit::Groups&&args.len()==usize::from(kind.has_value())+usize::from(partitions){
                 return Err("GROUPS requires ORDER BY".into());
@@ -1379,9 +1389,16 @@ impl Parser<'_> {
             if matches!(kind,Lag(_)|Lead(_)){return Err("explicit frames for LAG/LEAD not yet supported".into());}
             Some(WindowFrame{unit,start,end})
         }else{None};
+        let exclude=if self.eat("exclude"){
+            if frame.is_none()||!kind.framed(){return Err("EXCLUDE requires an explicit frame on a frame-sensitive function".into());}
+            if self.eat("current"){self.word("row")?;FrameExclude::Current}
+            else if self.eat("group"){FrameExclude::Group}
+            else if self.eat("ties"){FrameExclude::Ties}
+            else{self.word("no")?;self.word("others")?;FrameExclude::None}
+        }else{FrameExclude::None};
         self.expect(Token::R)?;
         Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(
-            WindowSpec{kind,partitions,descending,nulls_first,frame,ignore_nulls}),args))))
+            WindowSpec{kind,partitions,descending,nulls_first,frame,ignore_nulls,exclude}),args))))
     }
     fn item(&mut self)->Result<Item,String>{
         if let Some(window)=self.window_item()?{return Ok(window);}
