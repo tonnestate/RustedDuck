@@ -11,6 +11,9 @@ use crate::dependency::{charge,DependencyError,NodeId,Result,Value,MAX_ROWS};
 use crate::{Error,Var};
 use std::collections::BTreeMap;
 use std::path::Path;
+mod basis;
+pub use basis::{AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction};
+pub(in crate::dependency) use basis::algebraic_tensor_contraction;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CheckpointTensorContraction{
@@ -163,26 +166,33 @@ fn load(root:&Path,id:Option<ObjectId>,value:&Value,k:usize,left:&mut usize)->Re
     }
     Ok((resident(value,k,left)?,true))
 }
-pub(in crate::dependency) fn tensor_contraction(root:&Path,dir:&Path,version:u64,left_id:NodeId,right_id:NodeId,a:&Value,b:&Value,var:Var,max_work:usize)->Result<CheckpointTensorContraction>{
+fn load_pair(root:&Path,dir:&Path,version:u64,left_id:NodeId,right_id:NodeId,a:&Value,b:&Value,var:Var,remaining:&mut usize)->Result<(Profiles,Profiles,Var,Var,bool)>{
     if a.scope().len()!=2||b.scope().len()!=2{return Err(DependencyError::InvalidScope);}
     let ka=a.scope().binary_search(&var).map_err(|_|DependencyError::InvalidScope)?;
     let kb=b.scope().binary_search(&var).map_err(|_|DependencyError::InvalidScope)?;
     let x=a.scope()[1-ka];let y=b.scope()[1-kb];
     if x==y{return Err(DependencyError::InvalidScope);}
-    let mut remaining=max_work;
     let (mut ia,mut ib)=(None,None);
     if let Some(r)=refs(dir)?{
         if r.version!=version{return Err(bad());}
         ia=Some(r.entries.get(left_id.index()).ok_or_else(bad)?.1);
         ib=Some(r.entries.get(right_id.index()).ok_or_else(bad)?.1);
     }
-    let (a,fa)=load(root,ia,a,ka,&mut remaining)?;
-    let (b,fb)=load(root,ib,b,kb,&mut remaining)?;
+    let (a,fa)=load(root,ia,a,ka,remaining)?;
+    let (b,fb)=load(root,ib,b,kb,remaining)?;
+    Ok((a,b,x,y,fa||fb))
+}
+pub(in crate::dependency) fn tensor_contraction(root:&Path,dir:&Path,version:u64,left_id:NodeId,right_id:NodeId,a:&Value,b:&Value,var:Var,max_work:usize)->Result<CheckpointTensorContraction>{
+    let mut remaining=max_work;
+    let (a,b,x,y,fallback)=load_pair(root,dir,version,left_id,right_id,a,b,var,&mut remaining)?;
+    contract_profiles(&a,&b,x,y,version,fallback,max_work,remaining)
+}
+fn contract_profiles(a:&Profiles,b:&Profiles,x:Var,y:Var,version:u64,fallback:bool,max_work:usize,mut remaining:usize)->Result<CheckpointTensorContraction>{
     let mut rows=Vec::new();
     let mut report=CheckpointTensorContraction{version,result:Value::scalar(0),
         polynomial_keys:0,polynomial_samples:0,scanned_pairs:0,profile_pairs:0,
         parsed_runs:a.groups.values().chain(b.groups.values()).map(Runs::run_count).sum(),
-        used_resident_fallback:fa||fb,work_units:0};
+        used_resident_fallback:fallback,work_units:0};
     // Bound every attempted pair including disjoint supports. A
     // conservative work proxy covers cursor traversal and fallback
     // weight scans. It is not a measured runtime speedup.

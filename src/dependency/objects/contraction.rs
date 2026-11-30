@@ -59,6 +59,35 @@ pub(super) struct Runs{runs:Vec<Run>,rows:usize,first:bool}
 impl Runs{
     pub(super) fn row_count(&self)->usize{self.rows}
     pub(super) fn run_count(&self)->usize{self.runs.len()}
+    /// Certify one global quadratic polynomial over a contiguous
+    /// profile. Three points suffice per polynomial subrun, whereas
+    /// raw subruns require every weight to be compared.
+    pub(super) fn global_polynomial(&self,left:&mut usize)->Result<Option<(u64,u64,[i128;3])>>{
+        let Some(first)=self.runs.first().map(|r|r.first)else{return Ok(None);};
+        let last=self.runs.last().map(|r|r.last).ok_or_else(bad)?;
+        if last.checked_sub(first).and_then(|n|n.checked_add(1))!=Some(self.rows as u64){return Ok(None);}
+        let mut sample=[0i128;3];let mut filled=0;
+        for r in &self.runs{
+            for i in 0..r.n.min(3-filled){
+                let Some(v)=r.weights.at(i).and_then(|v|i128::try_from(v).ok())else{return Ok(None);};
+                sample[filled]=v;filled+=1;
+            }
+            if filled==3{break;}
+        }
+        let a=sample[0];
+        let Some(d)=(if filled>=2{sample[1].checked_sub(a)}else{Some(0)})else{return Ok(None);};
+        let Some(dd)=(if filled>=3{sample[2].checked_sub(sample[1]).and_then(|v|v.checked_sub(d))}else{Some(0)})else{return Ok(None);};
+        for r in &self.runs{
+            let n=match &r.weights{Weights::Raw(_)=>r.n,Weights::Polynomial(..)=>r.n.min(3)};
+            crate::dependency::charge(left,8+8*n)?;
+            let offset=usize::try_from(r.first-first).map_err(|_|bad())?;
+            for i in 0..n{
+                let Some(v)=term(a as u128,d,dd,offset+i)else{return Ok(None);};
+                if r.weights.at(i)!=Some(v){return Ok(None);}
+            }
+        }
+        Ok(Some((first,last,[a,d,dd])))
+    }
     pub(super) fn new()->Self{Self{runs:Vec::new(),rows:0,first:true}}
     pub(super) fn push(&mut self,first:u64,n:usize,weights:Weights)->Result<()>{
         if n==0{return Err(bad());}

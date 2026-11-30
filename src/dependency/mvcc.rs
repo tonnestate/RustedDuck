@@ -183,6 +183,14 @@ impl MathematicalStore{
         objects::tensor_contraction(&self.root,&generation(&self.root,self.generation),
             self.base.version(),left,right,self.base.value(left)?,self.base.value(right)?,var,max_work)
     }
+    /// Adaptive rank-two contraction retaining an exact compact result
+    /// when a common polynomial basis and safe arithmetic are certified.
+    /// Uses the persisted base checkpoint, not uncheckpointed WAL.
+    pub fn checkpoint_algebraic_tensor_contraction(&self,left:NodeId,right:NodeId,var:crate::Var,max_work:usize)->Result<super::CheckpointAlgebraicTensorContraction>{
+        self.ready()?;
+        objects::algebraic_tensor_contraction(&self.root,&generation(&self.root,self.generation),
+            self.base.version(),left,right,self.base.value(left)?,self.base.value(right)?,var,max_work)
+    }
     pub fn checkpoint_weight_moments(&self,id:NodeId)->Result<super::CheckpointWeightMoments>{
         self.ready()?;
         let value=self.base.value(id)?;
