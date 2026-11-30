@@ -5749,6 +5749,7 @@ fn bind_math(f:numeric::MathFunction,args:&[Scalar],types:&[LogicalType],
     use numeric::MathFunction::*;
     use LogicalType::*;
     if !f.accepts_arity(args.len()){return Err(error("invalid numeric function arity"));}
+    if f==Pi{return Ok(Bound{ty:Double,kind:Kind::Constant(vec![Some(numeric::double_key(std::f64::consts::PI))])});}
     let mut bound=Vec::with_capacity(args.len());
     for (i,e) in args.iter().enumerate(){
         let b=match e{
@@ -5767,6 +5768,24 @@ fn bind_math(f:numeric::MathFunction,args:&[Scalar],types:&[LogicalType],
         bound.push(b);
     }
     let is_null=|i:usize|matches!(args.get(i),Some(Scalar::Literal(None)));
+    if matches!(f,Divide|IntDivide|Mod|Fdiv|Fmod|NextAfter|Greatest|Least){
+        let domains=bound.iter().enumerate().filter(|(i,_)|!is_null(*i)).map(|(_,b)|b.ty).collect::<Vec<_>>();
+        let common=math_common_domain(&domains)?;
+        let target=match f{
+            Fdiv|Fmod=>Double,
+            Divide=>if common==Float{Float}else{Double},
+            NextAfter=>if common==Float{Float}else{Double},
+            IntDivide if common.is_decimal()=>Double,
+            _=>common,
+        };
+        for (i,b) in bound.iter_mut().enumerate(){
+            if is_null(i){*b=Bound{ty:target,kind:Kind::Constant(vec![None;wide::width(&[target])])};}
+            else if b.ty!=target{
+                *b=bind(&Scalar::Cast(Box::new(args[i].clone()),target,false),types,resolve)?;
+            }
+        }
+        return Ok(Bound{ty:target,kind:Kind::BinaryCall(crate::blob::Function::Math(f),bound)});
+    }
     if f.integer_only(){
         let target=if f==Factorial||bound.iter().any(|b|matches!(b.ty,HugeInt|UBigInt|UHugeInt)){HugeInt}else{BigInt};
         for (i,b) in bound.iter_mut().enumerate(){
@@ -5845,6 +5864,21 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
     use numeric::MathFunction::*;
     use LogicalType::*;
     let null=||vec![None;wide::width(&[target])];
+    if matches!(f,Greatest|Least){
+        // All operands share a logical type. Its physical coordinates
+        // are ordered, including the low biased lane of wide values.
+        // NULL operands are ignored; all-NULL returns NULL.
+        let mut best:Option<Vec<Option<i64>>>=None;
+        for lanes in inputs{
+            if lanes[0].get(i).is_none(){continue;}
+            let key=lanes.iter().map(|c|c.get(i)).collect::<Vec<_>>();
+            if key.iter().any(Option::is_none){return Err(QueryError::InvalidBindings);}
+            if best.as_ref().map_or(true,|old|if f==Greatest{&key>old}else{&key<old}){
+                best=Some(key);
+            }
+        }
+        return Ok(best.unwrap_or_else(null));
+    }
     if inputs.iter().any(|lanes|lanes.first().and_then(|c|c.get(i)).is_none()){return Ok(null());}
     let encode=|v:wide::Integer|wide::encode_value(target,Some(v)).ok_or(QueryError::Overflow);
     let signed=|v:i128|encode(wide::Integer::Signed(v));
@@ -5860,6 +5894,12 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
         if f==Sign{return signed(x.signum());}
         if f.classification(){return signed(if f==IsFinite||(f==Signbit&&x<0){1}else{0});}
         let Decimal(out)=target else{return Err(QueryError::InvalidBindings);};
+        if f==Mod{
+            let other=numeric::decode_decimal(d,inputs[1][0].get(i).ok_or(QueryError::InvalidBindings)?,
+                inputs[1].get(1).and_then(|c|c.get(i))).ok_or(QueryError::InvalidBindings)?.coefficient();
+            if other==0{return Ok(null());}
+            return math_decimal(out,x.checked_rem(other).ok_or(QueryError::Overflow)?);
+        }
         let result=if f==Abs{x.checked_abs().ok_or(QueryError::Overflow)?}
         else{
             let drop=(i128::from(d.scale())-i128::from(places)).max(0).min(39) as u32;
@@ -5875,6 +5915,12 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
         if f==Sign{return signed(match value{wide::Integer::Signed(v)=>v.signum(),wide::Integer::Unsigned(v)=>i128::from(v!=0)});}
         if matches!(f,Ceil|Floor|Trunc)||matches!(f,Round|RoundEven)&&places>=0{return encode(value);}
         if f==Abs&&matches!(value,wide::Integer::Unsigned(_)){return encode(value);}
+        if matches!(f,IntDivide|Mod)&&matches!(value,wide::Integer::Unsigned(_)){
+            let a=value.as_u128().ok_or(QueryError::Overflow)?;
+            let b=math_integer(args[1].ty,&inputs[1],i)?.as_u128().ok_or(QueryError::Overflow)?;
+            if b==0{return Ok(null());}
+            return encode(wide::Integer::Unsigned(if f==IntDivide{a/b}else{a%b}));
+        }
         let a=value.as_i128().ok_or(QueryError::Overflow)?;
         if matches!(f,Round|RoundEven){
             let drop=places.unsigned_abs().min(39) as u32;
@@ -5883,18 +5929,65 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
         }
         let b=if args.len()==2{math_integer(args[1].ty,&inputs[1],i)?.as_i128().ok_or(QueryError::Overflow)?}else{0};
         // Legacy DuckDB 1.x integral modulo by zero returns NULL.
-        if f==Mod&&b==0{return Ok(null());}
+        if matches!(f,Mod|IntDivide)&&b==0{return Ok(null());}
         return signed(numeric::exact_math(f,a,b).ok_or(QueryError::Overflow)?);
     }
     let x=match source{Float=>f64::from(numeric::float_from_key(h)),Double=>numeric::double_from_key(h),_=>return Err(QueryError::InvalidBindings)};
-    let y=if matches!(f,Pow|Atan2){
-        numeric::double_from_key(inputs[1][0].get(i).ok_or(QueryError::InvalidBindings)?)
+    let y=if matches!(f,Pow|Atan2|Divide|IntDivide|Mod|Fdiv|Fmod|NextAfter){
+        let k=inputs[1][0].get(i).ok_or(QueryError::InvalidBindings)?;
+        if args[1].ty==Float{f64::from(numeric::float_from_key(k))}else{numeric::double_from_key(k)}
     }else{0.0};
-    let v=f.float_value(x,y,places).map_err(|_|QueryError::InvalidBindings)?;
+    let v=if target==Float&&f==NextAfter{f64::from(libm::nextafterf(x as f32,y as f32))}
+    else if target==Float&&matches!(f,Divide|IntDivide){f64::from((x as f32)/(y as f32))}
+    else if target==Float&&f==Mod{f64::from((x as f32)%(y as f32))}
+    else{f.float_value(x,y,places).map_err(|_|QueryError::InvalidBindings)?};
     match target{
         Float=>Ok(vec![Some(numeric::float_key(v as f32))]),
         Double=>Ok(vec![Some(numeric::double_key(v))]),
         TinyInt|Boolean=>signed(v as i128),
         _=>Err(QueryError::InvalidBindings),
+    }
+}
+
+
+// Conservative numeric common domain. Do not silently route exact
+// mixed integer/decimal extrema or remainders through binary64.
+fn math_common_domain(types:&[LogicalType])->Result<LogicalType,DatabaseError>{
+    use LogicalType::*;
+    let Some(&first)=types.first()else{return Ok(Double);};
+    if types.iter().all(|&t|t==first){return Ok(first);}
+    if types.contains(&Double){return Ok(Double);}
+    if types.contains(&Float){return Ok(Float);}
+    let digits=|t:LogicalType|->Option<(u8,u8)>{
+        Some(match t{
+            TinyInt|UTinyInt=>(3,0),SmallInt|USmallInt=>(5,0),
+            Integer|UInteger=>(10,0),BigInt=>(19,0),UBigInt=>(20,0),
+            Decimal(d)=>(d.width()-d.scale(),d.scale()),
+            _=>return None,
+        })
+    };
+    if types.iter().any(|t|t.is_decimal()){
+        let mut whole=0;let mut scale=0;
+        for &t in types{
+            let (w,s)=digits(t).ok_or_else(||error("exact common numeric type unavailable"))?;
+            whole=whole.max(w);scale=scale.max(s);
+        }
+        return Ok(Decimal(decimal_type(whole+scale,scale)?));
+    }
+    let signed_rank=|t|match t{TinyInt=>Some(0),SmallInt=>Some(1),Integer=>Some(2),BigInt=>Some(3),HugeInt=>Some(4),_=>None};
+    let unsigned_rank=|t|match t{UTinyInt=>Some(0),USmallInt=>Some(1),UInteger=>Some(2),UBigInt=>Some(3),UHugeInt=>Some(4),_=>None};
+    let mut sr:Option<usize>=None;let mut ur:Option<usize>=None;
+    for &t in types{
+        if let Some(r)=signed_rank(t){sr=Some(sr.map_or(r,|v|v.max(r)));}
+        else if let Some(r)=unsigned_rank(t){ur=Some(ur.map_or(r,|v|v.max(r)));}
+        else{return Err(error("numeric domain required"));}
+    }
+    let signed=[TinyInt,SmallInt,Integer,BigInt,HugeInt];
+    let unsigned=[UTinyInt,USmallInt,UInteger,UBigInt,UHugeInt];
+    match (sr,ur){
+        (Some(s),None)=>Ok(signed[s]),
+        (None,Some(u))=>Ok(unsigned[u]),
+        (Some(s),Some(u)) if u<4=>Ok(signed[s.max(u+1)]),
+        _=>Err(error("mixed signed and unsigned 128-bit domain requires explicit cast")),
     }
 }
