@@ -1658,10 +1658,10 @@ fn reduced_delta_core(dirs:&[(&[i128],i128)],n:usize,work:&mut usize)
 }
 
 // Multi-RHS Bareiss solve with a shared denominator and a complete
-// integer certificate. Used only on the bounded Woodbury subspace.
+// integer certificate. Shared by bounded Woodbury and multi-target fits.
 fn solve_multiple_exact(a:&[Vec<i128>],b:&[Vec<i128>],work:&mut usize)->Option<(Vec<Vec<i128>>,i128)>{
     let n=a.len();let p=b.first()?.len();
-    if n==0||n>8||p==0||p>8||b.len()!=n||
+    if n==0||n>MAX_DIM||p==0||p>MAX_MULTI_TARGETS||b.len()!=n||
         a.iter().any(|r|r.len()!=n)||b.iter().any(|r|r.len()!=p){return None;}
     kernel_charge(work,n*(n+p))?;
     let mut g=a.iter().zip(b).map(|(a,b)|{
@@ -2140,5 +2140,250 @@ mod certificate_evolution_tests{
         let before=matrix_certificate_cache_stats();
         assert_eq!(factor_metered_cached(&next,&mut work),Some((u,v)));
         assert_eq!(matrix_certificate_cache_stats().hits,before.hits+1);
+    }
+}
+
+
+// One common feature design, one set of nonnegative observation
+// weights, and multiple integer targets. All targets must be present
+// for every observation; target-specific missingness is not imputed.
+const MAX_MULTI_TARGETS:usize=32;
+
+/// Shared sufficient statistics for multi-target weighted least squares.
+/// H=X^T W Y is feature-major. G=X^T W X is accumulated only once.
+/// No training rows are retained; updates are atomic on failure.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactMultiTargetRegression{
+    gram:Matrix,
+    rhs:Matrix,
+    weight:i128,
+}
+impl ExactMultiTargetRegression{
+    pub fn new(features:usize,targets:usize)->Option<Self>{
+        if features==0||features>MAX_DIM||targets==0||targets>MAX_MULTI_TARGETS{return None;}
+        Some(Self{gram:vec![vec![0;features];features],
+            rhs:vec![vec![0;targets];features],weight:0})
+    }
+    pub fn feature_count(&self)->usize{self.gram.len()}
+    pub fn target_count(&self)->usize{self.rhs[0].len()}
+    pub fn total_weight(&self)->i128{self.weight}
+    fn delta(&mut self,x:&[i128],y:&[i128],w:i128,work:&mut usize)->Option<()>{
+        let n=self.feature_count();let p=self.target_count();
+        if x.len()!=n||y.len()!=p{return None;}
+        if w==0{return Some(());}
+        kernel_charge(work,4*n*n+3*n*p+5*n+1)?;
+        self.weight=self.weight.checked_add(w)?;
+        if self.weight<0{return None;}
+        for i in 0..n{
+            let wx=w.checked_mul(x[i])?;
+            for j in i..n{
+                let z=self.gram[i][j].checked_add(wx.checked_mul(x[j])?)?;
+                self.gram[i][j]=z;self.gram[j][i]=z;
+            }
+            for j in 0..p{
+                self.rhs[i][j]=self.rhs[i][j].checked_add(wx.checked_mul(y[j])?)?;
+            }
+        }
+        Some(())
+    }
+    fn valid(&self,work:&mut usize)->Option<()>{
+        let n=self.feature_count();
+        kernel_charge(work,n)?;
+        if self.weight<0||(0..n).any(|i|self.gram[i][i]<0){return None;}
+        if self.weight==0{
+            kernel_charge(work,n*n+n*self.target_count())?;
+            if self.gram.iter().chain(&self.rhs).flatten().any(|&v|v!=0){return None;}
+        }
+        Some(())
+    }
+    pub fn observe(&mut self,x:&[i128],y:&[i128],weight:u64,work:&mut usize)->Option<()>{
+        if x.len()!=self.feature_count()||y.len()!=self.target_count(){return None;}
+        if weight==0{return Some(());}
+        let mut next=self.clone();next.delta(x,y,i128::from(weight),work)?;
+        *self=next;Some(())
+    }
+    /// Retract a known row and multiplicity. Membership must be
+    /// established by the caller's data snapshot, not by statistics.
+    pub fn retract_known(&mut self,x:&[i128],y:&[i128],weight:u64,work:&mut usize)->Option<()>{
+        if x.len()!=self.feature_count()||y.len()!=self.target_count(){return None;}
+        if weight==0{return Some(());}
+        let mut next=self.clone();next.delta(x,y,-i128::from(weight),work)?;
+        next.valid(work)?;*self=next;Some(())
+    }
+    /// Replace a known row, keeping the Gram and all target channels
+    /// in a single atomic state.
+    pub fn replace_known(&mut self,old_x:&[i128],old_y:&[i128],old_weight:u64,
+        new_x:&[i128],new_y:&[i128],new_weight:u64,work:&mut usize)->Option<()>{
+        let n=self.feature_count();let p=self.target_count();
+        if old_x.len()!=n||new_x.len()!=n||old_y.len()!=p||new_y.len()!=p{return None;}
+        if old_x==new_x&&old_weight==new_weight{
+            return self.replace_targets_known(old_x,old_y,new_y,old_weight,work);
+        }
+        let mut next=self.clone();
+        next.delta(old_x,old_y,-i128::from(old_weight),work)?;next.valid(work)?;
+        next.delta(new_x,new_y,i128::from(new_weight),work)?;next.valid(work)?;
+        *self=next;Some(())
+    }
+    /// When X and W are unchanged, update H only, in O(n*p)
+    /// arithmetic operations and without cloning or touching G.
+    pub fn replace_targets_known(&mut self,x:&[i128],old:&[i128],new:&[i128],
+        weight:u64,work:&mut usize)->Option<()>{
+        let n=self.feature_count();let p=self.target_count();
+        if x.len()!=n||old.len()!=p||new.len()!=p||i128::from(weight)>self.weight{return None;}
+        if weight==0||old==new{return Some(());}
+        kernel_charge(work,4*n*p+3*n+2*p)?;
+        let dy=old.iter().zip(new).map(|(&a,&b)|b.checked_sub(a)).collect::<Option<Vec<_>>>()?;
+        let mut rhs=self.rhs.clone();
+        for i in 0..n{
+            let wx=i128::from(weight).checked_mul(x[i])?;
+            for j in 0..p{rhs[i][j]=rhs[i][j].checked_add(wx.checked_mul(dy[j])?)?;}
+        }
+        self.rhs=rhs;Some(())
+    }
+    /// Combine disjoint partitions without replaying observations.
+    pub fn merge(&mut self,other:&Self,work:&mut usize)->Option<()>{
+        let n=self.feature_count();let p=self.target_count();
+        if n!=other.feature_count()||p!=other.target_count(){return None;}
+        kernel_charge(work,2*n*n+2*n*p+1)?;
+        let mut next=self.clone();
+        next.weight=next.weight.checked_add(other.weight)?;
+        for i in 0..n{
+            for j in 0..n{next.gram[i][j]=next.gram[i][j].checked_add(other.gram[i][j])?;}
+            for j in 0..p{next.rhs[i][j]=next.rhs[i][j].checked_add(other.rhs[i][j])?;}
+        }
+        *self=next;Some(())
+    }
+    /// One deterministic independent feature basis, one shared
+    /// fraction-free elimination for all targets. Every original
+    /// normal equation is certified, including omitted features.
+    pub fn fit(&self,work:&mut usize)->Option<ExactMultiTargetModel>{
+        if self.weight==0{return None;}
+        let n=self.feature_count();let p=self.target_count();
+        let basis=gram_feature_basis(&self.gram,work)?;
+        let r=basis.len();
+        kernel_charge(work,r*(r+p)+n*p*(2*r+2))?;
+        let (numerators,denominator)=if r==0{(Vec::new(),1)}else{
+            let a=basis.iter().map(|&i|basis.iter().map(|&j|self.gram[i][j]).collect()).collect::<Matrix>();
+            let b=basis.iter().map(|&i|self.rhs[i].clone()).collect::<Matrix>();
+            solve_multiple_exact(&a,&b,work)?
+        };
+        for i in 0..n{for j in 0..p{
+            let z=basis.iter().enumerate().try_fold(0i128,|s,(k,&l)|{
+                s.checked_add(self.gram[i][l].checked_mul(numerators[k][j])?)
+            })?;
+            if z!=self.rhs[i][j].checked_mul(denominator)?{return None;}
+        }}
+        Some(ExactMultiTargetModel{features:n,targets:p,basis,numerators,denominator})
+    }
+}
+
+/// A basic solution on a common independent feature basis, not a
+/// minimum-norm pseudoinverse. Coefficients are basis-major and share
+/// a positive denominator; each single-target view is normalized.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactMultiTargetModel{
+    features:usize,
+    targets:usize,
+    basis:Vec<usize>,
+    numerators:Matrix,
+    denominator:i128,
+}
+impl ExactMultiTargetModel{
+    pub fn feature_count(&self)->usize{self.features}
+    pub fn target_count(&self)->usize{self.targets}
+    pub fn rank(&self)->usize{self.basis.len()}
+    pub fn basis_features(&self)->&[usize]{&self.basis}
+    pub fn denominator(&self)->i128{self.denominator}
+    pub fn coefficient_numerators(&self)->&[Vec<i128>]{&self.numerators}
+    pub fn target_model(&self,target:usize,work:&mut usize)->Option<ExactReducedRegression>{
+        if target>=self.targets{return None;}
+        kernel_charge(work,2*self.rank()+1)?;
+        let mut numerators=self.numerators.iter().map(|row|row[target]).collect::<Vec<_>>();
+        let gcd=common_gcd(numerators.iter(),self.denominator,work)?;
+        let denominator=kernel_div_exact(self.denominator,gcd)?;
+        for v in &mut numerators{*v=kernel_div_exact(*v,gcd)?;}
+        Some(ExactReducedRegression{feature_count:self.features,basis:self.basis.clone(),
+            solution:ExactLinearSolution{numerators,denominator}})
+    }
+    /// Evaluate all targets from the common reduced feature vector.
+    pub fn predict_basis(&self,x:&[i128],work:&mut usize)->Option<(Vec<i128>,i128)>{
+        if x.len()!=self.rank(){return None;}
+        kernel_charge(work,self.targets*(2*self.rank()+1))?;
+        let mut out=vec![0i128;self.targets];
+        for (&v,row) in x.iter().zip(&self.numerators){
+            for (s,&b) in out.iter_mut().zip(row){*s=s.checked_add(v.checked_mul(b)?)?;}
+        }
+        Some((out,self.denominator))
+    }
+    pub fn predict(&self,x:&[i128],work:&mut usize)->Option<(Vec<i128>,i128)>{
+        if x.len()!=self.features{return None;}
+        kernel_charge(work,self.rank())?;
+        let basis=self.basis.iter().map(|&i|x[i]).collect::<Vec<_>>();
+        self.predict_basis(&basis,work)
+    }
+}
+
+#[cfg(test)]
+mod multi_target_learning_tests{
+    use super::*;
+    #[test]
+    fn shared_fit_matches_independent_rank_reduced_regressions(){
+        let mut work=1_000_000;
+        let mut multi=ExactMultiTargetRegression::new(4,3).unwrap();
+        let mut single=(0..3).map(|_|ExactRegression::new(4).unwrap()).collect::<Vec<_>>();
+        for x in -2i128..=2{
+            let features=[0,1,2*x,x];
+            let y=[2+3*x,x*x,7-x];
+            multi.observe(&features,&y,2,&mut work).unwrap();
+            for (s,&y) in single.iter_mut().zip(&y){s.observe(&features,y,2,&mut work).unwrap();}
+        }
+        let m=multi.fit(&mut work).unwrap();
+        assert_eq!(m.basis_features(),&[1,2]);assert_eq!(m.rank(),2);
+        for (i,s) in single.iter().enumerate(){
+            assert_eq!(m.target_model(i,&mut work),s.fit_rank_reduced(&mut work));
+        }
+        let (y,d)=m.predict(&[0,1,8,4],&mut work).unwrap();
+        assert_eq!(y,vec![14*d,2*d,3*d]);
+    }
+    #[test]
+    fn target_only_delta_preserves_gram_and_matches_rebuild(){
+        let mut work=100_000;
+        let mut a=ExactMultiTargetRegression::new(2,2).unwrap();
+        a.observe(&[1,0],&[2,3],2,&mut work).unwrap();
+        a.observe(&[1,1],&[5,7],1,&mut work).unwrap();
+        let gram=a.gram.clone();
+        a.replace_known(&[1,1],&[5,7],1,&[1,1],&[8,9],1,&mut work).unwrap();
+        assert_eq!(a.gram,gram);
+        let mut part=ExactMultiTargetRegression::new(2,2).unwrap();
+        part.observe(&[1,1],&[8,9],1,&mut work).unwrap();
+        let mut fresh=ExactMultiTargetRegression::new(2,2).unwrap();
+        fresh.observe(&[1,0],&[2,3],2,&mut work).unwrap();
+        fresh.merge(&part,&mut work).unwrap();
+        assert_eq!(a,fresh);assert_eq!(a.fit(&mut work),fresh.fit(&mut work));
+        a.retract_known(&[1,1],&[8,9],1,&mut work).unwrap();
+        assert_eq!(a.fit(&mut work).unwrap().rank(),1);
+        let saved=a.clone();
+        assert!(a.replace_targets_known(&[1,0],&[2,3],&[i128::MAX,9],2,&mut work).is_none());
+        assert_eq!(a,saved);
+        assert!(a.observe(&[1,1],&[1,2],1,&mut 0).is_none());
+        assert_eq!(a,saved);
+    }
+    #[test]
+    fn shared_solver_supports_more_than_eight_features_and_targets(){
+        let mut work=2_000_000;
+        let mut a=ExactMultiTargetRegression::new(10,12).unwrap();
+        for i in 0..10{
+            let mut x=[0i128;10];x[i]=1;
+            let y=(0..12).map(|j|(i+j) as i128).collect::<Vec<_>>();
+            a.observe(&x,&y,1,&mut work).unwrap();
+        }
+        let m=a.fit(&mut work).unwrap();
+        assert_eq!(m.rank(),10);
+        assert_eq!(m.predict(&[1;10],&mut work),Some(((0..12).map(|j|45+10*j).collect(),1)));
+        let mut z=ExactMultiTargetRegression::new(2,2).unwrap();
+        assert!(z.fit(&mut work).is_none());
+        z.observe(&[0,0],&[1,2],1,&mut work).unwrap();
+        let m=z.fit(&mut work).unwrap();
+        assert_eq!(m.rank(),0);assert_eq!(m.predict(&[4,5],&mut work),Some((vec![0,0],1)));
     }
 }
