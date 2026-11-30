@@ -691,7 +691,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
     }
     d.finish()?;
     super::foreign::validate_catalog(&catalog)?;
-    Ok((Database{catalog,type_aliases,limits,transaction:None},meta))
+    Ok((Database{catalog,type_aliases,limits,transaction:None,random_state:super::RandomState::default()},meta))
 }
 
 struct Temporary{path:PathBuf,armed:bool}
