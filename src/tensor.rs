@@ -2895,13 +2895,21 @@ struct GridProductKey{
     a:GridArc<GridTransfer>,
     b:GridArc<GridTransfer>,
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct GridPrefixKey{
+    prefix:GridArc<Vec<i128>>,
+    transfer:GridArc<GridTransfer>,
+}
 #[derive(Default)]
 struct GridExpressionMemo{
     local:ExecutionCache<GridLocalKey,GridTransfer,GRID_MEMO_ENTRIES,GRID_MEMO_WEIGHT>,
     products:ExecutionCache<GridProductKey,GridTransfer,GRID_MEMO_ENTRIES,GRID_MEMO_WEIGHT>,
+    prefixes:ExecutionCache<GridPrefixKey,Vec<i128>,GRID_MEMO_ENTRIES,GRID_MEMO_WEIGHT>,
     local_hits:usize,
     product_hits:usize,
+    prefix_hits:usize,
     executed_products:usize,
+    executed_prefixes:usize,
 }
 impl GridExpressionMemo{
     // Account for full comparisons and copies conservatively. Decline
@@ -2932,6 +2940,30 @@ impl GridExpressionMemo{
             }
         }
         GridArc::new(value)
+    }
+    fn prefix(&mut self,a:&GridArc<Vec<i128>>,b:&GridArc<GridTransfer>,
+        work:&mut usize)->Option<GridArc<Vec<i128>>>{
+        let cells=a.len().checked_add(b.values.len())?.checked_add(2)?;
+        let key=if Self::optional_charge(work,cells.checked_mul(self.prefixes.len()+2)?){
+            Some(GridPrefixKey{prefix:a.clone(),transfer:b.clone()})
+        }else{None};
+        if let Some(key)=&key{
+            if let Some(hit)=self.prefixes.get(key){
+                self.prefix_hits+=1;return Some(hit);
+            }
+        }
+        let value=b.contract(a.as_slice(),work)?;
+        self.executed_prefixes+=1;
+        if let Some(key)=key{
+            let cost=cells.saturating_mul(self.prefixes.len()+2).saturating_add(value.len());
+            let weight=256usize.saturating_add(16usize.saturating_mul(cells.saturating_add(value.len())));
+            if weight<=GRID_MEMO_WEIGHT&&Self::optional_charge(work,cost){
+                if self.prefixes.insert(key.clone(),value.clone(),weight){
+                    if let Some(v)=self.prefixes.get(&key){return Some(v);}
+                }
+            }
+        }
+        Some(GridArc::new(value))
     }
     fn compose(&mut self,a:&GridArc<GridTransfer>,b:&GridArc<GridTransfer>,
         work:&mut usize)->Option<GridArc<GridTransfer>>{
@@ -3182,9 +3214,27 @@ impl GridPairCertificate{
             prefixes.extend(old.prefixes[..=first].iter().cloned());
             stats.reused_prefixes+=first;
         }else{prefixes.push(GridArc::new(vec![1]));}
-        for transfer in &transfers[first..]{
-            let p=transfer.contract(prefixes.last()?.as_slice(),work)?;
-            prefixes.push(GridArc::new(p));stats.computed_prefixes+=1;
+        for j in first..axes{
+            let previous=prefixes.last()?;
+            if let Some(old)=old_prefix{
+                // Exact identity of both operands authorizes skipping
+                // the operation, including after an equal-prefix cutoff.
+                if !dirty[j]&&GridArc::ptr_eq(previous,&old.prefixes[j]){
+                    prefixes.push(old.prefixes[j+1].clone());
+                    stats.reused_prefixes+=1;stats.cutoff_prefixes+=1;
+                    continue;
+                }
+            }
+            let mut p=memo.prefix(previous,&transfers[j],work)?;
+            stats.computed_prefixes+=1;
+            if let Some(old)=old_prefix{
+                kernel_charge(work,p.len()+1)?;
+                if p.as_ref()==old.prefixes[j+1].as_ref(){
+                    p=old.prefixes[j+1].clone();
+                    stats.equal_prefixes+=1;
+                }
+            }
+            prefixes.push(p);
         }
         Some(Self{transfers,prefixes,tree:None})
     }
@@ -3227,8 +3277,50 @@ pub struct TensorGridUpdateStats{
     pub shared_transfer_hits:usize,
     pub shared_product_hits:usize,
     pub executed_tree_products:usize,
+    pub shared_prefix_hits:usize,
+    pub executed_prefix_products:usize,
+    pub cutoff_prefixes:usize,
+    pub equal_prefixes:usize,
     pub reused_model:bool,
     pub work_units:usize,
+}
+
+/// Physical coefficient payload counts within one immutable grid
+/// snapshot, excluding allocator headers, train inputs, model and
+/// temporary caches. Pointer identity is used ONLY to measure shared
+/// allocation handles; it does not certify mathematical equality.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct TensorGridStorageStats{
+    pub transfer_references:usize,
+    pub unique_transfer_payloads:usize,
+    pub logical_transfer_cells:usize,
+    pub unique_transfer_cells:usize,
+    pub prefix_references:usize,
+    pub unique_prefix_payloads:usize,
+    pub logical_prefix_cells:usize,
+    pub unique_prefix_cells:usize,
+}
+impl TensorGridStorageStats{
+    fn transfer(&mut self,t:&GridArc<GridTransfer>,seen:&mut std::collections::BTreeSet<usize>,
+        work:&mut usize)->Option<()>{
+        kernel_charge(work,1+seen.len().min(64))?;
+        self.transfer_references+=1;
+        self.logical_transfer_cells=self.logical_transfer_cells.checked_add(t.values.len())?;
+        if seen.insert(GridArc::as_ptr(t) as usize){
+            self.unique_transfer_payloads+=1;
+            self.unique_transfer_cells=self.unique_transfer_cells.checked_add(t.values.len())?;
+        }
+        Some(())
+    }
+    fn tree(&mut self,node:&GridContractionNode,seen:&mut std::collections::BTreeSet<usize>,
+        work:&mut usize)->Option<()>{
+        if let Some((a,b))=&node.children{
+            // Leaf values are already counted in the transfer list.
+            self.transfer(&node.product,seen,work)?;
+            self.tree(a,seen,work)?;self.tree(b,seen,work)?;
+        }
+        Some(())
+    }
 }
 
 /// Immutable snapshot of a fixed-shape set of feature and target trains.
@@ -3398,6 +3490,8 @@ impl ExactTensorGridLearning{
         report.shared_transfer_hits=memo.local_hits;
         report.shared_product_hits=memo.product_hits;
         report.executed_tree_products=memo.executed_products;
+        report.shared_prefix_hits=memo.prefix_hits;
+        report.executed_prefix_products=memo.executed_prefixes;
         Some((result,pairs))
     }
     pub fn new(features:Vec<TensorTrain>,targets:Vec<TensorTrain>,weights:Vec<Vec<u64>>,
@@ -3419,6 +3513,26 @@ impl ExactTensorGridLearning{
     pub fn weights(&self)->&[Vec<u64>]{self.weights.as_slice()}
     pub fn statistics(&self)->&ExactMultiTargetRegression{&self.statistics}
     pub fn shared_model(&self)->Option<GridArc<ExactMultiTargetModel>>{self.model.clone()}
+    pub fn storage_stats(&self,work:&mut usize)->Option<TensorGridStorageStats>{
+        let mut stats=TensorGridStorageStats::default();
+        let mut transfers=std::collections::BTreeSet::new();
+        let mut prefixes=std::collections::BTreeSet::new();
+        for pair in &self.pairs{
+            kernel_charge(work,1)?;
+            for t in &pair.transfers{stats.transfer(t,&mut transfers,work)?;}
+            if let Some(tree)=&pair.tree{stats.tree(tree,&mut transfers,work)?;}
+            for p in &pair.prefixes{
+                kernel_charge(work,1+prefixes.len().min(64))?;
+                stats.prefix_references+=1;
+                stats.logical_prefix_cells=stats.logical_prefix_cells.checked_add(p.len())?;
+                if prefixes.insert(GridArc::as_ptr(p) as usize){
+                    stats.unique_prefix_payloads+=1;
+                    stats.unique_prefix_cells=stats.unique_prefix_cells.checked_add(p.len())?;
+                }
+            }
+        }
+        Some(stats)
+    }
     pub fn shared_feature(&self,i:usize)->Option<GridArc<TensorTrain>>{self.features.get(i).cloned()}
     pub fn shared_target(&self,i:usize)->Option<GridArc<TensorTrain>>{self.targets.get(i).cloned()}
     pub fn update_weights(&self,edits:&[(usize,Vec<u64>)],work:&mut usize)
@@ -3537,7 +3651,7 @@ mod tensor_grid_delta_tests{
         assert_eq!(previous.predict(&[1,4],&mut work),Some((vec![14],1)));
         let (again,s)=next.update_weights(&[(0,vec![0,3]),(2,vec![2,3])],&mut work).unwrap();
         assert_eq!((s.computed_transfers,s.reused_transfers),(10,5));
-        assert_eq!((s.computed_prefixes,s.reused_prefixes),(15,0));
+        assert_eq!(s.computed_prefixes+s.reused_prefixes,15);
         let fresh=ExactMultiTargetRegression::from_tensor_grid(&features,&targets,again.weights(),&mut work).unwrap();
         assert_eq!(again.statistics(),&fresh);
         assert_eq!(again.shared_model().as_deref(),fresh.fit(&mut work).as_ref());
@@ -3847,5 +3961,46 @@ mod shared_grid_expression_tests{
         assert_eq!(next.statistics(),&fresh);
         assert_eq!(next.shared_model().as_deref(),fresh.fit(&mut work).as_ref());
         assert_eq!(grid.version(),0);
+    }
+}
+
+
+#[cfg(test)]
+mod shared_grid_prefix_tests{
+    use super::*;
+    fn constant(scale:i128,axes:usize,work:&mut usize)->TensorTrain{
+        TensorTrain::from_separable_sum(&[scale],&[vec![vec![1,1];axes]],work).unwrap()
+    }
+    #[test]
+    fn exact_prefix_cutoff_reuses_suffix_and_shared_payloads(){
+        let mut work=2_000_000;
+        let x=constant(1,4,&mut work);let y=constant(2,4,&mut work);
+        let grid=ExactTensorGridLearning::new(vec![x.clone(),x.clone()],vec![y.clone()],
+            vec![vec![1,2];4],&mut work).unwrap();
+        assert!(grid.pairs.iter().all(|p|p.tree.is_none()));
+        let before=grid.storage_stats(&mut work).unwrap();
+        assert!(before.unique_transfer_cells<before.logical_transfer_cells);
+        assert!(before.unique_prefix_cells<before.logical_prefix_cells);
+        let (next,s)=grid.update_weights(&[(0,vec![2,1])],&mut work).unwrap();
+        assert_eq!(s.equal_prefixes,5);assert_eq!(s.cutoff_prefixes,15);
+        assert!(s.shared_prefix_hits>0);assert!(s.reused_model);
+        assert_eq!(s.computed_prefixes,5);
+        assert!(GridArc::ptr_eq(&grid.pairs[0].prefixes[4],&next.pairs[0].prefixes[4]));
+        let (next,_)=next.update_weights(&[(0,vec![4,1])],&mut work).unwrap();
+        let fresh=ExactMultiTargetRegression::from_tensor_grid(&[x.clone(),x],&[y],next.weights(),&mut work).unwrap();
+        assert_eq!(next.statistics(),&fresh);
+        assert_eq!(next.shared_model().as_deref(),fresh.fit(&mut work).as_ref());
+        assert!(next.storage_stats(&mut 0).is_none());
+    }
+    #[test]
+    fn tree_storage_counts_internal_products_once_per_unique_payload(){
+        let mut work=2_000_000;
+        let x=constant(1,8,&mut work);let y=constant(2,8,&mut work);
+        let grid=ExactTensorGridLearning::new(vec![x.clone(),x],vec![y],vec![vec![1,1];8],&mut work).unwrap();
+        let s=grid.storage_stats(&mut work).unwrap();
+        assert_eq!(s.transfer_references,5*(8+7));
+        assert_eq!(s.prefix_references,0);
+        assert!(s.unique_transfer_payloads<s.transfer_references);
+        assert!(s.unique_transfer_cells<s.logical_transfer_cells);
     }
 }
