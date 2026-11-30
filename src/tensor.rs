@@ -667,22 +667,83 @@ impl ExactRegression{
     }
     pub fn total_weight(&self)->i128{self.weight}
     pub fn feature_count(&self)->usize{self.rhs.len()}
-    pub fn observe(&mut self,x:&[i128],y:i128,weight:u64,work:&mut usize)->Option<()>{
+    // The caller owns membership validation for negative deltas.
+    // These are sufficient statistics, not a row-membership index.
+    fn apply_observation_delta(&mut self,x:&[i128],y:i128,w:i128,work:&mut usize)->Option<()>{
         let n=self.feature_count();
         if x.len()!=n{return None;}
-        if weight==0{return Some(());}
+        if w==0{return Some(());}
         kernel_charge(work,4*n*n+5*n+1)?;
-        let w=i128::from(weight);
-        let mut next=self.clone();
-        next.weight=next.weight.checked_add(w)?;
+        let weight=self.weight.checked_add(w)?;
+        if weight<0{return None;}
+        self.weight=weight;
         for i in 0..n{
             let wx=w.checked_mul(x[i])?;
-            next.rhs[i]=next.rhs[i].checked_add(wx.checked_mul(y)?)?;
+            self.rhs[i]=self.rhs[i].checked_add(wx.checked_mul(y)?)?;
             for j in i..n{
-                let v=next.gram[i][j].checked_add(wx.checked_mul(x[j])?)?;
-                next.gram[i][j]=v;next.gram[j][i]=v;
+                let v=self.gram[i][j].checked_add(wx.checked_mul(x[j])?)?;
+                self.gram[i][j]=v;self.gram[j][i]=v;
             }
         }
+        Some(())
+    }
+    fn valid_delta_state(&self,work:&mut usize)->Option<()>{
+        let n=self.feature_count();
+        kernel_charge(work,n)?;
+        if self.weight<0||(0..n).any(|i|self.gram[i][i]<0){return None;}
+        if self.weight==0{
+            kernel_charge(work,n*n+n)?;
+            if self.rhs.iter().chain(self.gram.iter().flatten()).any(|&v|v!=0){return None;}
+        }
+        Some(())
+    }
+    pub fn observe(&mut self,x:&[i128],y:i128,weight:u64,work:&mut usize)->Option<()>{
+        if x.len()!=self.feature_count(){return None;}
+        if weight==0{return Some(());}
+        let mut next=self.clone();
+        next.apply_observation_delta(x,y,i128::from(weight),work)?;
+        *self=next;Some(())
+    }
+    /// Retract a known existing observation. The caller must guarantee
+    /// that this row and weight belong to the current training relation.
+    /// No row history is retained; aggregate checks cannot prove membership.
+    /// On any arithmetic, dimension or budget failure, state is unchanged.
+    pub fn retract_known(&mut self,x:&[i128],y:i128,weight:u64,work:&mut usize)->Option<()>{
+        if x.len()!=self.feature_count(){return None;}
+        if weight==0{return Some(());}
+        let mut next=self.clone();
+        next.apply_observation_delta(x,y,-i128::from(weight),work)?;
+        next.valid_delta_state(work)?;
+        *self=next;Some(())
+    }
+    /// Atomically replace a known observation with a new one, including
+    /// a possible change in weight. The old row must be supplied by a
+    /// trusted snapshot or transaction; this does not validate membership.
+    pub fn replace_known(&mut self,old_x:&[i128],old_y:i128,old_weight:u64,
+        new_x:&[i128],new_y:i128,new_weight:u64,work:&mut usize)->Option<()>{
+        let n=self.feature_count();
+        if old_x.len()!=n||new_x.len()!=n{return None;}
+        if old_weight==0&&new_weight==0{return Some(());}
+        let mut next=self.clone();
+        next.apply_observation_delta(old_x,old_y,-i128::from(old_weight),work)?;
+        next.valid_delta_state(work)?;
+        next.apply_observation_delta(new_x,new_y,i128::from(new_weight),work)?;
+        next.valid_delta_state(work)?;
+        *self=next;Some(())
+    }
+    /// Retract a known disjoint subset represented by sufficient
+    /// statistics. Subset membership is the caller's responsibility.
+    pub fn subtract_known_partition(&mut self,other:&Self,work:&mut usize)->Option<()>{
+        let n=self.feature_count();
+        if n!=other.feature_count(){return None;}
+        kernel_charge(work,2*n*n+2*n+1)?;
+        let mut next=self.clone();
+        next.weight=next.weight.checked_sub(other.weight)?;
+        for i in 0..n{
+            next.rhs[i]=next.rhs[i].checked_sub(other.rhs[i])?;
+            for j in 0..n{next.gram[i][j]=next.gram[i][j].checked_sub(other.gram[i][j])?;}
+        }
+        next.valid_delta_state(work)?;
         *self=next;Some(())
     }
     /// Combine disjoint partitions using sufficient statistics only.
@@ -995,6 +1056,23 @@ impl ExactFactorizedRegression{
         if self.factors!=other.factors{return None;}
         self.latent.merge(&other.latent,work)
     }
+    /// Retract a known latent row, with the same membership contract
+    /// as ExactRegression::retract_known. B is unchanged.
+    pub fn retract_known(&mut self,u:&[i128],y:i128,weight:u64,work:&mut usize)->Option<()>{
+        self.latent.retract_known(u,y,weight,work)
+    }
+    /// Replace a known latent observation without reconstructing X.
+    pub fn replace_known(&mut self,old_u:&[i128],old_y:i128,old_weight:u64,
+        new_u:&[i128],new_y:i128,new_weight:u64,work:&mut usize)->Option<()>{
+        self.latent.replace_known(old_u,old_y,old_weight,new_u,new_y,new_weight,work)
+    }
+    /// Retract a known partition with exactly the same factor basis.
+    pub fn subtract_known_partition(&mut self,other:&Self,work:&mut usize)->Option<()>{
+        if self.latent_dimension()!=other.latent_dimension()||self.feature_count()!=other.feature_count(){return None;}
+        kernel_charge(work,self.latent_dimension().checked_mul(self.feature_count())?)?;
+        if self.factors!=other.factors{return None;}
+        self.latent.subtract_known_partition(&other.latent,work)
+    }
     /// Since B has full row rank, col(U*B)=col(U). Fit the latent
     /// problem and map its basic solution back through independent
     /// columns of B. The returned original-space model is a basic
@@ -1095,5 +1173,68 @@ mod factorized_learning_tests{
         assert_eq!(p,15*q);
         assert!(ExactFactorizedRegression::new(vec![vec![1,2],vec![2,4]],&mut work).is_none());
         assert!(ExactFactorizedRegression::new(vec![vec![1,2]],&mut 0).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod incremental_regression_tests{
+    use super::*;
+    #[test]
+    fn delta_updates_equal_complete_rebuild_and_change_rank(){
+        let mut work=100_000;
+        let mut a=ExactRegression::new(3).unwrap();
+        for (x,y,w) in [([1,0,0],2,2),([1,1,0],5,1),([1,0,1],9,1)]{
+            a.observe(&x,y,w,&mut work).unwrap();
+        }
+        assert_eq!(a.fit_rank_reduced(&mut work).unwrap().rank(),3);
+        a.retract_known(&[1,0,1],9,1,&mut work).unwrap();
+        a.replace_known(&[1,1,0],5,1,&[1,2,0],8,3,&mut work).unwrap();
+        let mut fresh=ExactRegression::new(3).unwrap();
+        fresh.observe(&[1,0,0],2,2,&mut work).unwrap();
+        fresh.observe(&[1,2,0],8,3,&mut work).unwrap();
+        assert_eq!(a,fresh);
+        let model=a.fit_rank_reduced(&mut work).unwrap();
+        assert_eq!(model.rank(),2);
+        assert_eq!(model.predict(&[1,3,0],&mut work),Some((11,1)));
+        assert_eq!(model,fresh.fit_rank_reduced(&mut work).unwrap());
+    }
+    #[test]
+    fn delta_failure_is_atomic_and_empty_partition_resets(){
+        let mut work=100_000;
+        let mut a=ExactRegression::new(2).unwrap();
+        a.observe(&[1,2],7,2,&mut work).unwrap();
+        let original=a.clone();
+        assert!(a.retract_known(&[1,2],7,3,&mut work).is_none());
+        assert_eq!(a,original);
+        assert!(a.retract_known(&[1,3],7,2,&mut work).is_none());
+        assert_eq!(a,original);
+        assert!(a.replace_known(&[1,2],7,2,&[1,i128::MAX],7,1,&mut work).is_none());
+        assert_eq!(a,original);
+        assert!(a.replace_known(&[1,2],7,2,&[1,3],9,1,&mut 40).is_none());
+        assert_eq!(a,original);
+        a.subtract_known_partition(&original,&mut work).unwrap();
+        assert_eq!(a,ExactRegression::new(2).unwrap());
+        assert!(a.fit_rank_reduced(&mut work).is_none());
+    }
+    #[test]
+    fn factorized_delta_and_partition_match_rebuild(){
+        let mut work=100_000;
+        let b=vec![vec![2,0,1,2],vec![0,1,3,1]];
+        let mut a=ExactFactorizedRegression::new(b.clone(),&mut work).unwrap();
+        let mut part=ExactFactorizedRegression::new(b.clone(),&mut work).unwrap();
+        part.observe(&[2,1],10,3,&mut work).unwrap();
+        a.observe(&[0,1],4,1,&mut work).unwrap();
+        a.observe(&[1,1],7,2,&mut work).unwrap();
+        a.merge(&part,&mut work).unwrap();
+        a.replace_known(&[1,1],7,2,&[3,1],13,4,&mut work).unwrap();
+        a.subtract_known_partition(&part,&mut work).unwrap();
+        let mut fresh=ExactFactorizedRegression::new(b,&mut work).unwrap();
+        fresh.observe(&[0,1],4,1,&mut work).unwrap();
+        fresh.observe(&[3,1],13,4,&mut work).unwrap();
+        assert_eq!(a,fresh);
+        assert_eq!(a.fit(&mut work),fresh.fit(&mut work));
+        a.retract_known(&[3,1],13,4,&mut work).unwrap();
+        assert_eq!(a.fit(&mut work).unwrap().latent_model().rank(),1);
     }
 }
