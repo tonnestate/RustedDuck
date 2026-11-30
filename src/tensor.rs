@@ -909,3 +909,191 @@ mod reduced_regression_tests{
         assert!(corrupt.fit_rank_reduced(&mut work).is_none());
     }
 }
+
+
+// Bound the factor dictionary independently of the latent dimension.
+// The existing exact solver remains limited to MAX_DIM.
+const MAX_FACTORIZED_FEATURES:usize=4096;
+
+/// Select independent columns of a full-row-rank rectangular matrix.
+/// Fraction-free elimination skips dependent columns without building
+/// B^T B. The selected square submatrix is later checked by the solver.
+fn factor_basis_columns(b:&[Vec<i128>],work:&mut usize)->Option<Vec<usize>>{
+    let r=b.len();
+    let d=b.first()?.len();
+    if r==0||r>MAX_DIM||d<r||d>MAX_FACTORIZED_FEATURES||
+        b.iter().any(|row|row.len()!=d){return None;}
+    kernel_charge(work,r.checked_mul(d)?)?;
+    let mut m=b.to_vec();
+    let mut basis=Vec::with_capacity(r);
+    let mut previous=1i128;
+    for col in 0..d{
+        let k=basis.len();
+        if k==r{break;}
+        kernel_charge(work,r-k)?;
+        let Some(p)=(k..r).find(|&i|m[i][col]!=0)else{continue;};
+        m.swap(k,p);
+        let pivot=m[k][col];
+        for i in k+1..r{
+            for j in col+1..d{
+                kernel_charge(work,6)?;
+                let v=m[i][j].checked_mul(pivot)?.checked_sub(m[i][col].checked_mul(m[k][j])?)?;
+                m[i][j]=kernel_div_exact(v,previous)?;
+            }
+            m[i][col]=0;
+        }
+        basis.push(col);
+        previous=pivot;
+    }
+    if basis.len()!=r{return None;}
+    Some(basis)
+}
+
+/// Fit X=U*B without materializing X or its d-by-d Gram matrix.
+/// B is immutable, integer, and full row rank. The caller supplies
+/// rows of U; observe_certified optionally checks a separate X row.
+/// No claim is made about an external X that has not been checked.
+/// A common B is required across merged partitions.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactFactorizedRegression{
+    factors:Vec<Vec<i128>>,
+    basis:Vec<usize>,
+    latent:ExactRegression,
+}
+impl ExactFactorizedRegression{
+    pub fn new(factors:Vec<Vec<i128>>,work:&mut usize)->Option<Self>{
+        let basis=factor_basis_columns(&factors,work)?;
+        let latent=ExactRegression::new(factors.len())?;
+        Some(Self{factors,basis,latent})
+    }
+    pub fn feature_count(&self)->usize{self.factors[0].len()}
+    pub fn latent_dimension(&self)->usize{self.factors.len()}
+    pub fn total_weight(&self)->i128{self.latent.total_weight()}
+    /// The logical feature row is defined as u*B.
+    pub fn observe(&mut self,u:&[i128],y:i128,weight:u64,work:&mut usize)->Option<()>{
+        self.latent.observe(u,y,weight,work)
+    }
+    /// Independently certify a supplied original feature row before
+    /// adding the latent observation. Failure leaves statistics intact.
+    pub fn observe_certified(&mut self,u:&[i128],x:&[i128],y:i128,weight:u64,
+        work:&mut usize)->Option<()>{
+        let r=self.latent_dimension();
+        let d=self.feature_count();
+        if u.len()!=r||x.len()!=d{return None;}
+        kernel_charge(work,d.checked_mul(r.checked_mul(2)?.checked_add(1)?)?)?;
+        for (j,&expected) in x.iter().enumerate(){
+            let v=self.factors.iter().zip(u).try_fold(0i128,|s,(b,&a)|{
+                s.checked_add(b[j].checked_mul(a)?)
+            })?;
+            if v!=expected{return None;}
+        }
+        self.observe(u,y,weight,work)
+    }
+    pub fn merge(&mut self,other:&Self,work:&mut usize)->Option<()>{
+        if self.latent_dimension()!=other.latent_dimension()||self.feature_count()!=other.feature_count(){return None;}
+        kernel_charge(work,self.latent_dimension().checked_mul(self.feature_count())?)?;
+        if self.factors!=other.factors{return None;}
+        self.latent.merge(&other.latent,work)
+    }
+    /// Since B has full row rank, col(U*B)=col(U). Fit the latent
+    /// problem and map its basic solution back through independent
+    /// columns of B. The returned original-space model is a basic
+    /// least-squares solution, not the minimum-norm solution.
+    pub fn fit(&self,work:&mut usize)->Option<ExactFactorizedModel>{
+        let latent=self.latent.fit_rank_reduced(work)?;
+        let r=self.latent_dimension();
+        kernel_charge(work,r.checked_mul(r+3)?)?;
+        let mut gamma=vec![0i128;r];
+        for (&i,&v) in latent.basis_features().iter().zip(latent.solution().numerators()){
+            gamma[i]=v;
+        }
+        let a=self.factors.iter().map(|row|{
+            self.basis.iter().map(|&i|row[i]).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        let mut original=solve_exact_linear(&a,&gamma,work)?;
+        // Cancel before multiplying denominators to reduce overflow.
+        let mut common=latent.solution().denominator() as u128;
+        for &v in &original.numerators{common=kernel_gcd(common,v.unsigned_abs(),work)?;}
+        let common=i128::try_from(common).ok()?;
+        for v in &mut original.numerators{*v=kernel_div_exact(*v,common)?;}
+        original.denominator=original.denominator.checked_mul(
+            kernel_div_exact(latent.solution().denominator(),common)?)?;
+        Some(ExactFactorizedModel{latent,original:ExactReducedRegression{
+            feature_count:self.feature_count(),basis:self.basis.clone(),solution:original,
+        }})
+    }
+}
+
+/// Both representations give identical predictions on x=u*B.
+/// The original-space coefficients need not be unique. For unrelated
+/// feature inputs, no equivalence to the latent representation is claimed.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactFactorizedModel{
+    latent:ExactReducedRegression,
+    original:ExactReducedRegression,
+}
+impl ExactFactorizedModel{
+    pub fn latent_model(&self)->&ExactReducedRegression{&self.latent}
+    pub fn original_model(&self)->&ExactReducedRegression{&self.original}
+    pub fn predict_latent(&self,u:&[i128],work:&mut usize)->Option<(i128,i128)>{
+        self.latent.predict(u,work)
+    }
+    pub fn predict(&self,x:&[i128],work:&mut usize)->Option<(i128,i128)>{
+        self.original.predict(x,work)
+    }
+}
+
+#[cfg(test)]
+mod factorized_learning_tests{
+    use super::*;
+    #[test]
+    fn exact_factorized_training_matches_dense_and_certified_merge(){
+        let b=vec![vec![2,0,1,2],vec![0,1,3,1]];
+        let mut work=100_000;
+        let mut a=ExactFactorizedRegression::new(b.clone(),&mut work).unwrap();
+        let mut part=ExactFactorizedRegression::new(b.clone(),&mut work).unwrap();
+        let mut dense=ExactRegression::new(4).unwrap();
+        for x in -2i128..=2{
+            let u=[x,1];let row=[2*x,1,x+3,2*x+1];let y=3*x+4;
+            if x<0{a.observe_certified(&u,&row,y,2,&mut work).unwrap();}
+            else{part.observe(&u,y,2,&mut work).unwrap();}
+            dense.observe(&row,y,2,&mut work).unwrap();
+        }
+        a.merge(&part,&mut work).unwrap();
+        assert_eq!(a.total_weight(),10);
+        let model=a.fit(&mut work).unwrap();
+        let reference=dense.fit_rank_reduced(&mut work).unwrap();
+        assert_eq!(model.original_model(),&reference);
+        assert_eq!(model.original_model().solution().numerators(),&[3,8]);
+        assert_eq!(model.original_model().solution().denominator(),2);
+        for x in -3i128..=3{
+            let (n,d)=model.predict_latent(&[x,1],&mut work).unwrap();
+            let (p,q)=model.predict(&[2*x,1,x+3,2*x+1],&mut work).unwrap();
+            assert_eq!(n*q,p*d);
+        }
+        let saved=a.clone();
+        assert!(a.observe_certified(&[1,1],&[2,1,5,3],0,1,&mut work).is_none());
+        assert_eq!(a,saved);
+        let other=ExactFactorizedRegression::new(vec![vec![1,0,1,2],vec![0,1,3,1]],&mut work).unwrap();
+        assert!(a.merge(&other,&mut work).is_none());
+        assert_eq!(a,saved);
+    }
+    #[test]
+    fn factorized_wide_features_and_rank_deficient_latent_data(){
+        let mut work=1_000_000;
+        let b=vec![(0..128).map(|j|if j==0{0}else{j as i128}).collect(),
+            (0..128).map(|j|if j==0{0}else{1}).collect()];
+        let mut stats=ExactFactorizedRegression::new(b,&mut work).unwrap();
+        assert_eq!(stats.feature_count(),128);
+        assert_eq!(stats.latent_dimension(),2);
+        for x in 1i128..=3{stats.observe(&[x,2*x],5*x,1,&mut work).unwrap();}
+        let m=stats.fit(&mut work).unwrap();
+        assert_eq!(m.latent_model().rank(),1);
+        assert_eq!(m.original_model().basis_features(),&[1,2]);
+        let row=(0..128).map(|j|if j==0{0}else{3*j as i128+6}).collect::<Vec<_>>();
+        let (p,q)=m.predict(&row,&mut work).unwrap();
+        assert_eq!(p,15*q);
+        assert!(ExactFactorizedRegression::new(vec![vec![1,2],vec![2,4]],&mut work).is_none());
+        assert!(ExactFactorizedRegression::new(vec![vec![1,2]],&mut 0).is_none());
+    }
+}
