@@ -1328,6 +1328,51 @@ impl ExactGramInverse{
         for v in numerator.iter_mut().flatten(){*v=kernel_div_exact(*v,divisor)?;}
         Some(Self{numerator,denominator})
     }
+    // G'=G+U*C*U^T, G^-1=N/D. With V=N*U and
+    // M=D*I+C*U^T*V, solve M*S=C once on the small subspace.
+    // The new inverse is (N-V*S*V^T)/D. No intermediate
+    // downdate needs to be invertible; only the final Gram does.
+    fn update_batch(&self,dirs:&[(&[i128],i128)],work:&mut usize)->Option<Self>{
+        let n=self.numerator.len();let k=dirs.len();
+        if k==0{return Some(self.clone());}
+        if k==1{return self.update(dirs[0].0,dirs[0].1,work);}
+        if k>8||k>n/2||dirs.iter().any(|(x,w)|x.len()!=n||*w==0){return None;}
+        kernel_charge(work,n*n*k*4+n*k*k*4+k*k*n*2+k*k*4)?;
+        let mut v=vec![vec![0i128;k];n];
+        for i in 0..n{for j in 0..k{
+            v[i][j]=self.numerator[i].iter().zip(dirs[j].0)
+                .try_fold(0i128,|s,(&a,&b)|s.checked_add(a.checked_mul(b)?))?;
+        }}
+        let mut m=vec![vec![0i128;k];k];
+        let mut rhs=vec![vec![0i128;k];k];
+        for i in 0..k{
+            rhs[i][i]=dirs[i].1;
+            for j in 0..k{
+                let h=dirs[i].0.iter().enumerate().try_fold(0i128,|s,(l,&x)|{
+                    s.checked_add(x.checked_mul(v[l][j])?)
+                })?;
+                let z=dirs[i].1.checked_mul(h)?;
+                m[i][j]=if i==j{z.checked_add(self.denominator)?}else{z};
+            }
+        }
+        let (s,den)=solve_multiple_exact(&m,&rhs,work)?;
+        let mut vs=vec![vec![0i128;k];n];
+        for i in 0..n{for j in 0..k{
+            vs[i][j]=(0..k).try_fold(0i128,|z,l|z.checked_add(v[i][l].checked_mul(s[l][j])?))?;
+        }}
+        let mut numerator=vec![vec![0i128;n];n];
+        for i in 0..n{for j in i..n{
+            let z=vs[i].iter().zip(&v[j]).try_fold(0i128,|a,(&b,&c)|a.checked_add(b.checked_mul(c)?))?;
+            let a=self.numerator[i][j].checked_mul(den)?.checked_sub(z)?;
+            if i==j&&a<=0{return None;}
+            numerator[i][j]=a;numerator[j][i]=a;
+        }}
+        let mut denominator=self.denominator.checked_mul(den)?;
+        let gcd=common_gcd(numerator.iter().flatten(),denominator,work)?;
+        denominator=kernel_div_exact(denominator,gcd)?;
+        for v in numerator.iter_mut().flatten(){*v=kernel_div_exact(*v,gcd)?;}
+        Some(Self{numerator,denominator})
+    }
     fn model(&self,stats:&ExactRegression,work:&mut usize)->Option<ExactReducedRegression>{
         let n=stats.feature_count();
         if self.numerator.len()!=n||stats.weight==0{return None;}
@@ -1348,10 +1393,105 @@ impl ExactGramInverse{
     }
 }
 
+// Multi-RHS Bareiss solve with a shared denominator and a complete
+// integer certificate. Used only on the bounded Woodbury subspace.
+fn solve_multiple_exact(a:&[Vec<i128>],b:&[Vec<i128>],work:&mut usize)->Option<(Vec<Vec<i128>>,i128)>{
+    let n=a.len();let p=b.first()?.len();
+    if n==0||n>8||p==0||p>8||b.len()!=n||
+        a.iter().any(|r|r.len()!=n)||b.iter().any(|r|r.len()!=p){return None;}
+    kernel_charge(work,n*(n+p))?;
+    let mut g=a.iter().zip(b).map(|(a,b)|{
+        let mut row=a.clone();row.extend_from_slice(b);row
+    }).collect::<Vec<_>>();
+    let mut previous=1i128;
+    for k in 0..n-1{
+        kernel_charge(work,n-k)?;
+        let i=(k..n).find(|&i|g[i][k]!=0)?;
+        g.swap(k,i);
+        let pivot=g[k][k];bareiss_step(&mut g,k,previous,work)?;previous=pivot;
+    }
+    let mut denominator=g[n-1][n-1];
+    if denominator==0{return None;}
+    let mut x=vec![vec![0i128;p];n];
+    for i in (0..n).rev(){for j in 0..p{
+        kernel_charge(work,4)?;
+        let mut v=g[i][n+j].checked_mul(denominator)?;
+        for k in i+1..n{
+            kernel_charge(work,3)?;
+            v=v.checked_sub(g[i][k].checked_mul(x[k][j])?)?;
+        }
+        x[i][j]=kernel_div_exact(v,g[i][i])?;
+    }}
+    if denominator<0{
+        denominator=denominator.checked_neg()?;
+        for v in x.iter_mut().flatten(){*v=v.checked_neg()?;}
+    }
+    let gcd=common_gcd(x.iter().flatten(),denominator,work)?;
+    denominator=kernel_div_exact(denominator,gcd)?;
+    for v in x.iter_mut().flatten(){*v=kernel_div_exact(*v,gcd)?;}
+    for i in 0..n{for j in 0..p{
+        kernel_charge(work,2*n+2)?;
+        let z=(0..n).try_fold(0i128,|s,k|s.checked_add(a[i][k].checked_mul(x[k][j])?))?;
+        if z!=b[i][j].checked_mul(denominator)?{return None;}
+    }}
+    Some((x,denominator))
+}
+
+// Structural delta quotient: x=s*p, with canonical primitive p.
+// Sum w*s^2 for the Gram update and w*s*y for the target update.
+// The two channels stay independent even if the Gram delta cancels.
+type DeltaDirections=std::collections::BTreeMap<Vec<i128>,(i128,i128)>;
+fn compressed_deltas(deltas:&[(&[i128],i128,i128)],n:usize,work:&mut usize)
+    ->Option<(i128,DeltaDirections)>{
+    let mut weight=0i128;
+    let mut directions=DeltaDirections::new();
+    for &(x,y,w) in deltas{
+        kernel_charge(work,4*n+8)?;
+        if x.len()!=n{return None;}
+        if w==0{continue;}
+        weight=weight.checked_add(w)?;
+        let mut gcd=0u128;
+        for &v in x{gcd=kernel_gcd(gcd,v.unsigned_abs(),work)?;}
+        if gcd==0{continue;}
+        let mut scale=i128::try_from(gcd).ok()?;
+        if *x.iter().find(|&&v|v!=0)?<0{scale=scale.checked_neg()?;}
+        let p=x.iter().map(|&v|kernel_div_exact(v,scale)).collect::<Option<Vec<_>>>()?;
+        let ws=w.checked_mul(scale)?;
+        let gram=ws.checked_mul(scale)?;
+        let target=ws.checked_mul(y)?;
+        if !directions.contains_key(&p)&&directions.len()>=256{return None;}
+        let pair=directions.entry(p).or_default();
+        pair.0=pair.0.checked_add(gram)?;
+        pair.1=pair.1.checked_add(target)?;
+    }
+    directions.retain(|_,v|*v!=(0,0));
+    Some((weight,directions))
+}
+fn apply_compressed_stats(stats:&ExactRegression,weight:i128,dirs:&DeltaDirections,work:&mut usize)
+    ->Option<ExactRegression>{
+    let n=stats.feature_count();
+    kernel_charge(work,n*n+n+1)?;
+    let mut next=stats.clone();
+    next.weight=next.weight.checked_add(weight)?;
+    if next.weight<0{return None;}
+    for (p,&(w,y)) in dirs{
+        kernel_charge(work,4*n*n+4*n)?;
+        for i in 0..n{
+            next.rhs[i]=next.rhs[i].checked_add(p[i].checked_mul(y)?)?;
+            let wx=w.checked_mul(p[i])?;
+            for j in i..n{
+                let z=next.gram[i][j].checked_add(wx.checked_mul(p[j])?)?;
+                next.gram[i][j]=z;next.gram[j][i]=z;
+            }
+        }
+    }
+    next.valid_delta_state(work)?;
+    Some(next)
+}
 /// Indicates whether the cached full-rank inverse was updated or
 /// a fresh rank-reduced model was computed.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ExactModelUpdate{Unchanged,RankOne,Rebuilt}
+pub enum ExactModelUpdate{Unchanged,RankOne,Rebuilt,Batch}
 
 /// Owns the statistics and their matching model, so callers cannot
 /// accidentally pair a cached inverse with unrelated observations.
@@ -1400,6 +1540,46 @@ impl ExactIncrementalRegression{
                 if let Some((inverse,model))=candidate{
                     *self=Self{stats,model:Some(model),inverse:Some(inverse)};
                     return Some(ExactModelUpdate::RankOne);
+                }
+            }
+        }
+        let next=Self::from_statistics(stats,work)?;
+        *self=next;Some(ExactModelUpdate::Rebuilt)
+    }
+    /// Atomic batch of known signed observation deltas. Negative
+    /// weights must refer to existing multiplicities; the caller owns
+    /// transaction/membership validation. All weights have u64 magnitude.
+    /// Exact structural compression precedes a bounded Woodbury trial.
+    pub fn apply_batch_known(&mut self,deltas:&[(&[i128],i128,i128)],work:&mut usize)
+        ->Option<ExactModelUpdate>{
+        let n=self.stats.feature_count();
+        kernel_charge(work,deltas.len())?;
+        if deltas.iter().any(|(x,_,w)|x.len()!=n||w.unsigned_abs()>u64::MAX as u128){return None;}
+        if deltas.iter().all(|(_,_,w)|*w==0){return Some(ExactModelUpdate::Unchanged);}
+        if deltas.len()<2{return self.apply(deltas,work);}
+        let mut trial=*work/2;let budget=trial;
+        let grouped=compressed_deltas(deltas,n,&mut trial)
+            .and_then(|(w,d)|{
+                let stats=apply_compressed_stats(&self.stats,w,&d,&mut trial)?;
+                Some((stats,d))
+            });
+        *work-=budget-trial;
+        let Some((stats,dirs))=grouped else{return self.apply(deltas,work);};
+        if stats==self.stats{return Some(ExactModelUpdate::Unchanged);}
+        if stats.weight!=0{
+            if let Some(old)=&self.inverse{
+                let active=dirs.iter().filter(|(_,v)|v.0!=0)
+                    .map(|(p,v)|(p.as_slice(),v.0)).collect::<Vec<_>>();
+                let mut trial=*work/2;let budget=trial;
+                let candidate=(||{
+                    let inverse=old.update_batch(&active,&mut trial)?;
+                    let model=inverse.model(&stats,&mut trial)?;
+                    Some((inverse,model))
+                })();
+                *work-=budget-trial;
+                if let Some((inverse,model))=candidate{
+                    *self=Self{stats,model:Some(model),inverse:Some(inverse)};
+                    return Some(ExactModelUpdate::Batch);
                 }
             }
         }
@@ -1458,6 +1638,68 @@ mod incremental_solution_tests{
         m.retract_known(&[1,2],8,1,&mut work).unwrap();
         m.retract_known(&[1,0],2,1,&mut work).unwrap();
         assert!(m.model().is_none());
+        assert!(!m.has_cached_inverse());
+    }
+}
+
+
+#[cfg(test)]
+mod batch_model_tests{
+    use super::*;
+    #[test]
+    fn proportional_deltas_and_target_only_updates_are_exact(){
+        let mut work=1_000_000;
+        let mut stats=ExactRegression::new(2).unwrap();
+        stats.observe(&[1,0],2,1,&mut work).unwrap();
+        stats.observe(&[0,1],3,1,&mut work).unwrap();
+        let mut model=ExactIncrementalRegression::from_statistics(stats,&mut work).unwrap();
+        let a=[1,0];let b=[-2,0];
+        let deltas:[(&[i128],i128,i128);3]=[(&a,2,-1),(&a,5,1),(&b,8,2)];
+        let (_,groups)=compressed_deltas(&deltas,2,&mut work).unwrap();
+        assert_eq!(groups.len(),1);
+        assert_eq!(groups[&vec![1,0]],(8,-29));
+        assert_eq!(model.apply_batch_known(&deltas,&mut work),Some(ExactModelUpdate::Batch));
+        assert_eq!(model.model().cloned(),model.statistics().fit_rank_reduced(&mut work));
+        let before=model.inverse.clone();
+        let d:[(&[i128],i128,i128);2]=[(&a,5,-1),(&a,9,1)];
+        assert_eq!(model.apply_batch_known(&d,&mut work),Some(ExactModelUpdate::Batch));
+        assert_eq!(model.inverse,before);
+        assert_eq!(model.model().cloned(),model.statistics().fit_rank_reduced(&mut work));
+    }
+    #[test]
+    fn woodbury_two_directions_matches_rebuild_and_handles_transient_singularity(){
+        let mut work=1_000_000;
+        let mut stats=ExactRegression::new(4).unwrap();
+        for i in 0..4{
+            let mut row=[0i128;4];row[i]=1;
+            stats.observe(&row,i as i128+1,1,&mut work).unwrap();
+        }
+        let mut m=ExactIncrementalRegression::from_statistics(stats.clone(),&mut work).unwrap();
+        let a=[1,0,0,0];let b=[1,1,0,0];
+        // Removing a first would make the intermediate Gram singular.
+        let deltas:[(&[i128],i128,i128);2]=[(&a,1,-1),(&b,7,1)];
+        assert_eq!(m.apply_batch_known(&deltas,&mut work),Some(ExactModelUpdate::Batch));
+        stats.retract_known(&a,1,1,&mut work).unwrap();
+        stats.observe(&b,7,1,&mut work).unwrap();
+        assert_eq!(m.statistics(),&stats);
+        assert_eq!(m.model().cloned(),stats.fit_rank_reduced(&mut work));
+        assert_eq!(m.inverse,ExactGramInverse::rebuild(&stats.gram,&mut work));
+        let before=m.clone();
+        assert!(m.apply_batch_known(&[(&b,7,-2),(&a,1,1)],&mut 0).is_none());
+        assert_eq!(m,before);
+    }
+    #[test]
+    fn batch_rank_loss_falls_back_to_reduced_model(){
+        let mut work=1_000_000;
+        let mut stats=ExactRegression::new(4).unwrap();
+        for i in 0..4{
+            let mut row=[0i128;4];row[i]=1;
+            stats.observe(&row,1,1,&mut work).unwrap();
+        }
+        let mut m=ExactIncrementalRegression::from_statistics(stats,&mut work).unwrap();
+        let a=[1,0,0,0];let b=[0,1,0,0];
+        assert_eq!(m.apply_batch_known(&[(&a,1,-1),(&b,1,-1)],&mut work),Some(ExactModelUpdate::Rebuilt));
+        assert_eq!(m.model().unwrap().rank(),2);
         assert!(!m.has_cached_inverse());
     }
 }
