@@ -130,7 +130,8 @@ pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSp
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum WindowKind{
     RowNumber,Rank,DenseRank,PercentRank,CumeDist,Ntile(usize),
-    Lag(usize),Lead(usize),FirstValue,LastValue,
+    Lag(usize),Lead(usize),FirstValue,LastValue,NthValue(usize),
+    CountStar,Count,Sum,Avg,Min,Max,
 }
 impl WindowKind{
     pub(crate) fn name(self)->&'static str{
@@ -138,13 +139,35 @@ impl WindowKind{
             Self::RowNumber=>"row_number",Self::Rank=>"rank",Self::DenseRank=>"dense_rank",
             Self::PercentRank=>"percent_rank",Self::CumeDist=>"cume_dist",Self::Ntile(_)=>"ntile",
             Self::Lag(_)=>"lag",Self::Lead(_)=>"lead",Self::FirstValue=>"first_value",Self::LastValue=>"last_value",
+            Self::NthValue(_)=>"nth_value",Self::Count|Self::CountStar=>"count",Self::Sum=>"sum",Self::Avg=>"avg",Self::Min=>"min",Self::Max=>"max",
         }
     }
-    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue)}
+    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue|Self::NthValue(_)|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max)}
+    pub(crate) fn aggregate(self)->bool{matches!(self,Self::CountStar|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max)}
+    pub(crate) fn framed(self)->bool{self.aggregate()||matches!(self,Self::FirstValue|Self::LastValue|Self::NthValue(_))}
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) enum FrameUnit{Rows,Groups,Range}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) enum FrameBound{UnboundedPreceding,Preceding(usize),Current,Following(usize),UnboundedFollowing}
+impl FrameBound{
+    fn coordinate(self)->i128{match self{
+        Self::UnboundedPreceding=>i128::MIN,Self::Preceding(n)=>-(n as i128),
+        Self::Current=>0,Self::Following(n)=>n as i128,Self::UnboundedFollowing=>i128::MAX,
+    }}
+    fn label(self)->String{match self{
+        Self::UnboundedPreceding=>"UNBOUNDED PRECEDING".into(),
+        Self::UnboundedFollowing=>"UNBOUNDED FOLLOWING".into(),
+        Self::Current=>"CURRENT ROW".into(),
+        Self::Preceding(n)=>format!("{n} PRECEDING"),Self::Following(n)=>format!("{n} FOLLOWING"),
+    }}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) struct WindowFrame{pub unit:FrameUnit,pub start:FrameBound,pub end:FrameBound}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct WindowSpec{
     pub kind:WindowKind,pub partitions:u8,pub descending:u32,pub nulls_first:u32,
+    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,
 }
 impl WindowSpec{
     pub(crate) fn label(self,args:&[Scalar])->String{
@@ -153,9 +176,12 @@ impl WindowSpec{
         let mut call=match self.kind{
             WindowKind::Ntile(n)=>format!("ntile({n})"),
             WindowKind::Lag(n)|WindowKind::Lead(n)=>format!("{}({}, {n})",self.kind.name(),args[0].label()),
-            WindowKind::FirstValue|WindowKind::LastValue=>format!("{}({})",self.kind.name(),args[0].label()),
+            WindowKind::NthValue(n)=>format!("nth_value({}, {n})",args[0].label()),
+            WindowKind::CountStar=>"count(*)".into(),
+            k if k.has_value()=>format!("{}({})",k.name(),args[0].label()),
             _=>format!("{}()",self.kind.name()),
         };
+        if self.ignore_nulls{call.pop();call.push_str(" IGNORE NULLS)");}
         call.push_str(" OVER (");
         if split>start{
             call.push_str("PARTITION BY ");
@@ -170,6 +196,11 @@ impl WindowSpec{
                 call.push_str(if self.descending&(1u32<<i)!=0{" DESC"}else{" ASC"});
                 call.push_str(if self.nulls_first&(1u32<<i)!=0{" NULLS FIRST"}else{" NULLS LAST"});
             }
+        }
+        if let Some(f)=self.frame{
+            if args.len()>start{call.push(' ');}
+            call.push_str(match f.unit{FrameUnit::Rows=>"ROWS",FrameUnit::Groups=>"GROUPS",FrameUnit::Range=>"RANGE"});
+            call.push_str(&format!(" BETWEEN {} AND {}",f.start.label(),f.end.label()));
         }
         call.push(')');call
     }
@@ -1246,18 +1277,44 @@ impl Parser<'_> {
         let alias=if self.eat("as"){self.ident()?}else{default_alias};
         Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None})
     }
+    fn window_bound(&mut self)->Result<FrameBound,String>{
+        use FrameBound::*;
+        if self.eat("unbounded"){
+            if self.eat("preceding"){return Ok(UnboundedPreceding);}
+            self.word("following")?;return Ok(UnboundedFollowing);
+        }
+        if self.eat("current"){self.word("row")?;return Ok(Current);}
+        let n=self.nonnegative()?;
+        if self.eat("preceding"){Ok(Preceding(n))}
+        else{self.word("following")?;Ok(Following(n))}
+    }
     fn window_item(&mut self)->Result<Option<Item>,String>{
         use WindowKind::*;
         let kind=match self.peek(){
             Some(Token::Word(w))=>match w.as_str(){
                 "row_number"=>RowNumber,"rank"=>Rank,"dense_rank"=>DenseRank,
                 "percent_rank"=>PercentRank,"cume_dist"=>CumeDist,"ntile"=>Ntile(0),
-                "lag"=>Lag(1),"lead"=>Lead(1),"first_value"=>FirstValue,"last_value"=>LastValue,
+                "lag"=>Lag(1),"lead"=>Lead(1),"first_value"=>FirstValue,"last_value"=>LastValue,"nth_value"=>NthValue(0),
+                "count"=>Count,"sum"=>Sum,"avg"=>Avg,"min"=>Min,"max"=>Max,
                 _=>return Ok(None),
             },
             _=>return Ok(None),
         };
         if self.tokens.get(self.at+1)!=Some(&Token::L){return Ok(None);}
+        // Ordinary aggregate calls must remain with the aggregate parser.
+        if kind.aggregate(){
+            let mut depth=0usize;let mut over=false;
+            for (i,t) in self.tokens.iter().enumerate().skip(self.at+1){
+                match t{
+                    Token::L=>depth+=1,
+                    Token::R=>{depth-=1;if depth==0{
+                        over=matches!(self.tokens.get(i+1),Some(Token::Word(w)) if w=="over");break;
+                    }},
+                    _=>{},
+                }
+            }
+            if !over{return Ok(None);}
+        }
         self.ident()?;self.expect(Token::L)?;
         let mut args=Vec::new();
         let kind=match kind{
@@ -1267,9 +1324,19 @@ impl Parser<'_> {
                 let n=if self.take(Token::Comma){self.nonnegative()?}else{1};
                 if kind==Lag(1){Lag(n)}else{Lead(n)}
             }
-            FirstValue|LastValue=>{args.push(Scalar::Column(self.name()?));kind}
+            NthValue(_)=>{
+                args.push(Scalar::Column(self.name()?));self.expect(Token::Comma)?;
+                let n=self.nonnegative()?;if n==0{return Err("NTH_VALUE requires a positive index".into());}NthValue(n)
+            }
+            Count if self.take(Token::Star)=>CountStar,
+            k if k.has_value()=>{args.push(Scalar::Column(self.name()?));k}
             _=>kind,
         };
+        let ignore_nulls=if self.eat("ignore"){self.word("nulls")?;true}
+            else{if self.eat("respect"){self.word("nulls")?;}false};
+        if ignore_nulls&&!matches!(kind,Lag(_)|Lead(_)|FirstValue|LastValue|NthValue(_)){
+            return Err("IGNORE NULLS unsupported for this window function".into());
+        }
         self.expect(Token::R)?;self.word("over")?;self.expect(Token::L)?;
         let mut partitions=0u8;let mut descending=0u32;let mut nulls_first=0u32;
         if self.eat("partition"){
@@ -1292,10 +1359,29 @@ impl Parser<'_> {
                 n+=1;if !self.take(Token::Comma){break;}
             }
         }
-        // Only the SQL default frame is admitted at this stage.
+        let unit=if self.eat("rows"){Some(FrameUnit::Rows)}
+            else if self.eat("groups"){Some(FrameUnit::Groups)}
+            else if self.eat("range"){Some(FrameUnit::Range)}else{None};
+        let frame=if let Some(unit)=unit{
+            let between=self.eat("between");
+            let start=self.window_bound()?;
+            let end=if between{self.word("and")?;self.window_bound()?}else{FrameBound::Current};
+            use FrameBound::*;
+            if start==UnboundedFollowing||end==UnboundedPreceding||start.coordinate()>end.coordinate(){
+                return Err("invalid window frame bounds".into());
+            }
+            if unit==FrameUnit::Range&&[start,end].iter().any(|b|matches!(b,Preceding(_)|Following(_))){
+                return Err("RANGE value offsets not yet supported".into());
+            }
+            if unit==FrameUnit::Groups&&args.len()==usize::from(kind.has_value())+usize::from(partitions){
+                return Err("GROUPS requires ORDER BY".into());
+            }
+            if matches!(kind,Lag(_)|Lead(_)){return Err("explicit frames for LAG/LEAD not yet supported".into());}
+            Some(WindowFrame{unit,start,end})
+        }else{None};
         self.expect(Token::R)?;
         Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(
-            WindowSpec{kind,partitions,descending,nulls_first}),args))))
+            WindowSpec{kind,partitions,descending,nulls_first,frame,ignore_nulls}),args))))
     }
     fn item(&mut self)->Result<Item,String>{
         if let Some(window)=self.window_item()?{return Ok(window);}

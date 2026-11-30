@@ -2,7 +2,8 @@
 //! A shared permutation per identical window definition is sufficient;
 //! no Cartesian expansion of the input or separate database is needed.
 use super::*;
-use crate::sql::{Scalar,WindowKind,WindowSpec};
+use crate::sql::{Scalar,WindowKind,WindowSpec,WindowFrame,FrameUnit,FrameBound};
+use std::collections::VecDeque;
 use crate::blob::Function;
 
 const MAX_WINDOW_CELLS:usize=2_000_000;
@@ -18,7 +19,7 @@ pub(super) fn has_window(s:&Select)->bool{s.items.iter().any(|i|window(i).is_som
 #[derive(Clone,Copy)]
 enum Projection{Input(usize),Window}
 #[derive(Clone,Copy)]
-struct Call{output:usize,kind:WindowKind,value:Option<usize>}
+struct Call{output:usize,kind:WindowKind,value:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType}
 type Groups=BTreeMap<(usize,Vec<SortKey>),Vec<Call>>;
 
 fn key_type(t:LogicalType)->bool{
@@ -86,7 +87,8 @@ impl Database{
                     keys.push((slot,spec.descending&(1u32<<i)!=0,spec.nulls_first&(1u32<<i)!=0));
                 }
                 let output=projection.len();
-                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value});
+                let ty=result_type(spec.kind,if payload==1{Some(types[slots[0].1])}else{None})?;
+                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty});
                 projection.push(Projection::Window);
                 headings.push(output_alias.clone().unwrap_or_else(||spec.label(args)));
                 continue;
@@ -121,7 +123,7 @@ impl Database{
                 Projection::Input(i)=>types[columns[i]],
                 Projection::Window=>{
                     let call=groups.values().flatten().find(|c|c.output==slot).ok_or_else(||error("invalid window order slot"))?;
-                    call.value.map_or(LogicalType::BigInt,|i|types[columns[i]])
+                    call.ty
                 }
             };
             if !key_type(ty){return Err(error("unsupported window result ordering type"));}
@@ -130,7 +132,7 @@ impl Database{
             if names.is_empty(){return Err(error("window source has no columns"));}
             columns.push(0);
         }
-        let per=columns.len().checked_add(projection.len()).and_then(|v|v.checked_add(4)).ok_or(QueryError::Overflow)?;
+        let per=columns.len().checked_add(projection.len()).and_then(|v|v.checked_add(16)).ok_or(QueryError::Overflow)?;
         let cap=(MAX_WINDOW_CELLS/per).min(self.limits.max_result_rows);
         let mut base=s.clone();
         base.items=columns.iter().map(|&i|Item::Column(Name{qualifier:Some(alias.clone()),column:names[i].clone()})).collect();
@@ -142,7 +144,9 @@ impl Database{
         let ResultSet::Rows{rows:source,..}=self.select(base)?else{return Err(error("window requires rows"));};
         let n=source.len();if n>cap{return Err(QueryError::JoinOutputLimit.into());}
         let mut work=0usize;
-        for ((_,keys),calls) in &groups{window_work(&mut work,n,keys.len(),calls.len())?;}
+        for ((_,keys),calls) in &groups{
+            window_work(&mut work,n,keys.len(),calls.len().checked_mul(12).ok_or(QueryError::Overflow)?)?;
+        }
         let mut output=source.iter().map(|r|projection.iter().map(|p|match p{
             Projection::Input(i)=>r[*i].clone(),Projection::Window=>Value::Null,
         }).collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -156,13 +160,17 @@ impl Database{
                 let mut end=start+1;
                 while end<n&&compare_rows(&source[permutation[start]],&source[permutation[end]],&keys[..part])==Ordering::Equal{end+=1;}
                 let size=end-start;let mut peer=start;let mut dense=0usize;
+                let mut boundaries=vec![start];
+                let mut peer_index=vec![0usize;size];
                 while peer<end{
                     dense+=1;
                     let mut next=peer+1;
                     while next<end&&compare_rows(&source[permutation[peer]],&source[permutation[next]],&keys[part..])==Ordering::Equal{next+=1;}
+                    boundaries.push(next);
                     for k in peer..next{
-                        let pos=k-start;
+                        let pos=k-start;peer_index[pos]=dense-1;
                         for c in &calls{
+                            if c.kind.framed()||c.ignore_nulls{continue;}
                             let at=|i:usize|source[permutation[i]][c.value.expect("bound window payload")].clone();
                             use WindowKind::*;
                             let v=match c.kind{
@@ -174,16 +182,14 @@ impl Database{
                                 Ntile(b)=>Value::Integer(bucket(pos,size,b) as i128),
                                 Lag(offset)=>k.checked_sub(offset).filter(|&j|j>=start).map_or(Value::Null,at),
                                 Lead(offset)=>k.checked_add(offset).filter(|&j|j<end).map_or(Value::Null,at),
-                                FirstValue=>at(start),
-                                // SQL default RANGE ends at the current peer
-                                // group; without ORDER BY all rows are peers.
-                                LastValue=>at(next-1),
+                                _=>return Err(error("invalid unframed window call")),
                             };
                             output[permutation[k]][c.output]=v;
                         }
                     }
                     peer=next;
                 }
+                evaluate_frames(&source,&permutation,&calls,&boundaries,&peer_index,&mut output)?;
                 start=end;
             }
         }
@@ -191,6 +197,158 @@ impl Database{
         finish_rows(output,headings,&order,s.offset,s.limit,self.limits.max_result_rows)
     }
 }
+
+pub(super) fn result_type(kind:WindowKind,input:Option<LogicalType>)->Result<LogicalType,DatabaseError>{
+    use WindowKind::*;use LogicalType::*;
+    let input_type=||input.ok_or_else(||error("window argument required"));
+    match kind{
+        Count|CountStar=>Ok(BigInt),
+        Sum|Avg=>{
+            let ty=input_type()?;
+            // Bound exact prefixes: with <=100,000 default rows, any
+            // signed/unsigned 64-bit input or <=18-digit decimal fits i128.
+            // Checked arithmetic remains in force with custom limits.
+            if !(matches!(ty,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger|UBigInt)
+                ||matches!(ty,Decimal(d) if d.width()<=18)){
+                return Err(error("window SUM/AVG requires <=64-bit integer or DECIMAL width <=18"));
+            }
+            if kind==Avg{Ok(Double)}else if let Decimal(d)=ty{
+                Ok(Decimal(crate::numeric::DecimalType::new(38,d.scale()).map_err(|_|error("invalid window decimal type"))?))
+            }else{Ok(HugeInt)}
+        }
+        Min|Max=>{
+            let ty=input_type()?;if !key_type(ty){return Err(error("unsupported window extrema type"));}Ok(ty)
+        }
+        PercentRank|CumeDist=>Ok(Double),
+        k if k.has_value()=>input_type(),
+        _=>Ok(BigInt),
+    }
+}
+fn clipped(bound:FrameBound,pos:usize,size:usize,upper:bool)->usize{
+    use FrameBound::*;
+    let p=pos as i128;
+    let x=match bound{
+        UnboundedPreceding=>return 0,UnboundedFollowing=>return size,
+        Preceding(n)=>p-n as i128,Current=>p,Following(n)=>p+n as i128,
+    }+i128::from(upper);
+    x.clamp(0,size as i128) as usize
+}
+fn frame_at(frame:Option<WindowFrame>,pos:usize,group:usize,edges:&[usize])->(usize,usize){
+    let start=edges[0];let size=edges[edges.len()-1]-start;
+    let f=frame.unwrap_or(WindowFrame{unit:FrameUnit::Range,start:FrameBound::UnboundedPreceding,end:FrameBound::Current});
+    let (a,b)=match f.unit{
+        FrameUnit::Rows=>(start+clipped(f.start,pos,size,false),start+clipped(f.end,pos,size,true)),
+        FrameUnit::Groups|FrameUnit::Range=>{
+            let n=edges.len()-1;
+            (edges[clipped(f.start,group,n,false)],edges[clipped(f.end,group,n,true)])
+        }
+    };
+    (a,b.max(a))
+}
+fn coefficient(v:&Value)->Result<i128,DatabaseError>{
+    match v{
+        Value::Integer(v)=>Ok(*v),Value::Unsigned(v)|Value::Count(v)=>i128::try_from(*v).map_err(|_|QueryError::Overflow.into()),
+        Value::Decimal(v)=>Ok(v.coefficient()),Value::Null=>Ok(0),
+        _=>Err(error("invalid exact window coefficient")),
+    }
+}
+// Process each payload separately, so only one validity/sum prefix and
+// one monotone extrema deque are live at a time. SUM, AVG and COUNT
+// with different frames reuse the same prefix; no n-by-frame expansion.
+fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges:&[usize],
+    peer_index:&[usize],output:&mut [Vec<Value>])->Result<(),DatabaseError>{
+    use WindowKind::*;
+    let start=edges[0];let end=edges[edges.len()-1];let size=end-start;
+    let mut by_value=BTreeMap::<Option<usize>,Vec<&Call>>::new();
+    for c in calls{if c.kind.framed()||c.ignore_nulls{by_value.entry(c.value).or_default().push(c);}}
+    for (slot,group) in by_value{
+        let at=|k:usize|->&Value{&source[permutation[k]][slot.expect("window payload")]};
+        let valid=|k:usize|slot.is_none()||*at(k)!=Value::Null;
+        let need_sum=group.iter().any(|c|matches!(c.kind,Sum|Avg));
+        let scale=if need_sum{(start..end).find_map(|k|match at(k){Value::Decimal(v)=>Some(v.ty().scale()),_=>None}).unwrap_or(0)}else{0};
+        let mut count=Vec::with_capacity(size+1);count.push(0usize);
+        let mut sum=Vec::new();if need_sum{sum.reserve(size+1);sum.push(0i128);}
+        let mut nonnull=Vec::new();
+        for k in start..end{
+            let is_valid=valid(k);
+            count.push(count.last().copied().unwrap()+usize::from(is_valid));
+            if is_valid{nonnull.push(k);}
+            if need_sum{
+                sum.push(sum.last().copied().unwrap().checked_add(coefficient(at(k))?).ok_or(QueryError::Overflow)?);
+            }
+        }
+        for c in group{
+            let mut deque=VecDeque::<usize>::new();let mut added=start;
+            for k in start..end{
+                let (a,b)=frame_at(c.frame,k-start,peer_index[k-start],edges);
+                let lo=count[a-start];let hi=count[b-start];let cnt=hi-lo;
+                let v=match c.kind{
+                    Count|CountStar=>Value::Integer(cnt as i128),
+                    Sum|Avg=>{
+                        if cnt==0{Value::Null}else{
+                            let delta=sum[b-start].checked_sub(sum[a-start]).ok_or(QueryError::Overflow)?;
+                            match c.ty{
+                                LogicalType::Decimal(d)=>Value::Decimal(crate::numeric::Decimal::from_scaled(d,delta).map_err(|_|QueryError::Overflow)?),
+                                LogicalType::Double=>Value::float(delta as f64/(10f64.powi(i32::from(scale))*cnt as f64)),
+                                _=>Value::Integer(delta),
+                            }
+                        }
+                    }
+                    Min|Max=>{
+                        // All admitted frame boundaries are monotone.
+                        // Remove expired indices, append each row once,
+                        // and retain a monotone deque of candidate extrema.
+                        while deque.front().is_some_and(|&j|j<a){deque.pop_front();}
+                        added=added.max(a);
+                        while added<b{
+                            if valid(added){
+                                while deque.back().is_some_and(|&j|{
+                                    let cmp=compare_values(at(j),at(added),false,false);
+                                    if c.kind==Min{cmp!=Ordering::Less}else{cmp!=Ordering::Greater}
+                                }){deque.pop_back();}
+                                deque.push_back(added);
+                            }
+                            added+=1;
+                        }
+                        if a==b{Value::Null}else{deque.front().map_or(Value::Null,|&j|at(j).clone())}
+                    }
+                    FirstValue|LastValue|NthValue(_)=>{
+                        let pos=if c.ignore_nulls{
+                            match c.kind{
+                                FirstValue=>nonnull.get(lo).copied().filter(|_|lo<hi),
+                                LastValue=>hi.checked_sub(1).filter(|&j|j>=lo).and_then(|j|nonnull.get(j).copied()),
+                                NthValue(n)=>lo.checked_add(n-1).filter(|&j|j<hi).and_then(|j|nonnull.get(j).copied()),
+                                _=>None,
+                            }
+                        }else{
+                            match c.kind{
+                                FirstValue=>(a<b).then_some(a),LastValue=>b.checked_sub(1).filter(|&j|j>=a),
+                                NthValue(n)=>a.checked_add(n-1).filter(|&j|j<b),_=>None,
+                            }
+                        };
+                        pos.map_or(Value::Null,|j|at(j).clone())
+                    }
+                    Lag(n)|Lead(n)=>{
+                        // IGNORE NULLS uses validity-prefix ranks, not a
+                        // linear backward/forward scan for every row.
+                        if n==0{at(k).clone()}else{
+                            let pos=if matches!(c.kind,Lag(_)){
+                                count[k-start].checked_sub(n)
+                            }else{
+                                count[k-start+1].checked_add(n-1)
+                            };
+                            pos.and_then(|j|nonnull.get(j)).map_or(Value::Null,|&j|at(j).clone())
+                        }
+                    }
+                    _=>return Err(error("invalid framed window function")),
+                };
+                output[permutation[k]][c.output]=v;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

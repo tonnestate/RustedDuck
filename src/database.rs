@@ -730,11 +730,11 @@ impl Database{
                     if *stat==crate::statistics::Statistic::Count{LogicalType::BigInt}else{LogicalType::Double}
                 }
                 Item::Expression(sql::Scalar::BinaryCall(crate::blob::Function::Window(spec),args))=>{
-                    if spec.kind.has_value(){
+                    let input=if spec.kind.has_value(){
                         let Some(sql::Scalar::Column(n))=args.first()else{return Err(error("window value must be a named column"));};
-                        ty(n)?
-                    }else if matches!(spec.kind,sql::WindowKind::PercentRank|sql::WindowKind::CumeDist){LogicalType::Double}
-                    else{LogicalType::BigInt}
+                        Some(ty(n)?)
+                    }else{None};
+                    window::result_type(spec.kind,input)?
                 }
                 Item::Expression(e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
