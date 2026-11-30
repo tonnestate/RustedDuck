@@ -91,7 +91,7 @@ impl Database{
                 }
                 if spec.frame.is_some_and(offset_range){
                     if slots.len()-split!=1||!range_key_type(types[slots[split].1]){
-                        return Err(error("RANGE offsets currently require a <=64-bit integral ORDER BY column"));
+                        return Err(error("RANGE offsets currently require a <=64-bit integral or DECIMAL ORDER BY column"));
                     }
                 }
                 let output=projection.len();
@@ -251,6 +251,7 @@ fn clipped(bound:FrameBound,pos:usize,size:usize,upper:bool)->usize{
     let x=match bound{
         UnboundedPreceding=>return 0,UnboundedFollowing=>return size,
         Preceding(n)=>p-n as i128,Current=>p,Following(n)=>p+n as i128,
+        DecimalPreceding(..)|DecimalFollowing(..)=>unreachable!("decimal offset only admitted for RANGE"),
     }+i128::from(upper);
     x.clamp(0,size as i128) as usize
 }
@@ -267,26 +268,27 @@ fn frame_at(frame:Option<WindowFrame>,pos:usize,group:usize,edges:&[usize])->(us
     (a,b.max(a))
 }
 fn offset_range(f:WindowFrame)->bool{
-    f.unit==FrameUnit::Range&&[f.start,f.end].iter().any(|b|matches!(b,FrameBound::Preceding(_)|FrameBound::Following(_)))
+    f.unit==FrameUnit::Range&&[f.start,f.end].iter().any(|b|b.offset().is_some())
 }
 fn range_key_type(t:LogicalType)->bool{
     matches!(t,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::BigInt|
-        LogicalType::UTinyInt|LogicalType::USmallInt|LogicalType::UInteger|LogicalType::UBigInt)
+        LogicalType::UTinyInt|LogicalType::USmallInt|LogicalType::UInteger|LogicalType::UBigInt)||t.is_decimal()
 }
 // Transform DESC to an ascending exact i128 coordinate. NULL keys
 // form a separate contiguous peer group and are never numeric deltas.
-struct RangeCoordinates{start:usize,values:Vec<i128>}
+struct RangeCoordinates{start:usize,values:Vec<i128>,scale:u8}
 impl RangeCoordinates{
     fn new(source:&[Vec<Value>],permutation:&[usize],start:usize,end:usize,key:SortKey)->Result<Self,DatabaseError>{
         let (slot,desc,_)=key;
-        let mut first=start;let mut values=Vec::new();
+        let mut first=start;let mut values=Vec::new();let mut scale=0;
         for k in start..end{
             let v=&source[permutation[k]][slot];
             if *v==Value::Null{if values.is_empty(){first=k+1;}continue;}
+            if let Value::Decimal(d)=v{scale=d.ty().scale();}
             let x=coefficient(v)?;
             values.push(if desc{x.checked_neg().ok_or(QueryError::Overflow)?}else{x});
         }
-        Ok(Self{start:first,values})
+        Ok(Self{start:first,values,scale})
     }
     fn boundary(&self,k:usize,peer:usize,edges:&[usize],bound:FrameBound,upper:bool)->usize{
         use FrameBound::*;
@@ -294,11 +296,26 @@ impl RangeCoordinates{
             UnboundedPreceding=>edges[0],
             UnboundedFollowing=>edges[edges.len()-1],
             Current=>edges[peer+usize::from(upper)],
-            Preceding(n)|Following(n)=>{
+            b=>{
                 let Some(x)=k.checked_sub(self.start).and_then(|i|self.values.get(i)).copied()
                     else{return edges[peer+usize::from(upper)];};
-                let target=if matches!(bound,Preceding(_)){x.saturating_sub(n as i128)}else{x.saturating_add(n as i128)};
-                self.start+self.values.partition_point(|&v|if upper{v<=target}else{v<target})
+                let (preceding,n,s)=b.offset().expect("RANGE offset");
+                // Compare exact distances rather than forming x +/- n:
+                // the target need not fit the key's signed storage lane.
+                // Keep sub-lattice fractions for strict endpoint tests.
+                let (units,fraction)=if self.scale>=s{
+                    (n.saturating_mul(10u128.pow(u32::from(self.scale-s))),false)
+                }else{
+                    let base=10u128.pow(u32::from(s-self.scale));
+                    (n/base,n%base!=0)
+                };
+                let distance_cmp=|d:u128|d.cmp(&units).then_with(||if fraction{Ordering::Less}else{Ordering::Equal});
+                self.start+self.values.partition_point(|&v|{
+                    let cmp=if preceding{
+                        if v>x{Ordering::Greater}else{distance_cmp(x.abs_diff(v)).reverse()}
+                    }else if v<x{Ordering::Less}else{distance_cmp(x.abs_diff(v))};
+                    if upper{cmp!=Ordering::Greater}else{cmp==Ordering::Less}
+                })
             }
         }
     }
@@ -661,6 +678,7 @@ mod advanced_frame_tests{
         let coordinate=|b:FrameBound|match b{
             UnboundedPreceding=>i128::MIN,UnboundedFollowing=>i128::MAX,
             Preceding(n)=>-(n as i128),Current=>0,Following(n)=>n as i128,
+            DecimalPreceding(..)|DecimalFollowing(..)=>unreachable!(),
         };
         for unit in [FrameUnit::Rows,FrameUnit::Groups]{
             for &a in &bounds{for &b in &bounds{

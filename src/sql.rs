@@ -150,17 +150,37 @@ impl WindowKind{
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub(crate) enum FrameUnit{Rows,Groups,Range}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
-pub(crate) enum FrameBound{UnboundedPreceding,Preceding(usize),Current,Following(usize),UnboundedFollowing}
+pub(crate) enum FrameBound{UnboundedPreceding,Preceding(usize),Current,Following(usize),UnboundedFollowing,DecimalPreceding(u128,u8),DecimalFollowing(u128,u8)}
 impl FrameBound{
-    fn coordinate(self)->i128{match self{
-        Self::UnboundedPreceding=>i128::MIN,Self::Preceding(n)=>-(n as i128),
-        Self::Current=>0,Self::Following(n)=>n as i128,Self::UnboundedFollowing=>i128::MAX,
-    }}
+    pub(crate) fn offset(self)->Option<(bool,u128,u8)>{
+        match self{
+            Self::Preceding(n)=>Some((true,n as u128,0)),Self::Following(n)=>Some((false,n as u128,0)),
+            Self::DecimalPreceding(n,s)=>Some((true,n,s)),Self::DecimalFollowing(n,s)=>Some((false,n,s)),
+            _=>None,
+        }
+    }
+    fn coordinate(self)->(i8,i128,i128){
+        match self{
+            Self::UnboundedPreceding=>(-2,0,0),Self::UnboundedFollowing=>(2,0,0),Self::Current=>(0,0,0),
+            b=>{
+                let (negative,n,s)=b.offset().expect("offset bound");
+                if n==0{return (0,0,0);}
+                let base=10u128.pow(u32::from(s));
+                let whole=(n/base) as i128;
+                let frac=((n%base)*10u128.pow(u32::from(38-s))) as i128;
+                if negative{(-1,-whole,-frac)}else{(1,whole,frac)}
+            }
+        }
+    }
     fn label(self)->String{match self{
         Self::UnboundedPreceding=>"UNBOUNDED PRECEDING".into(),
         Self::UnboundedFollowing=>"UNBOUNDED FOLLOWING".into(),
         Self::Current=>"CURRENT ROW".into(),
         Self::Preceding(n)=>format!("{n} PRECEDING"),Self::Following(n)=>format!("{n} FOLLOWING"),
+        Self::DecimalPreceding(n,s)|Self::DecimalFollowing(n,s)=>{
+            let base=10u128.pow(u32::from(s));
+            format!("{}.{:0width$} {}",n/base,n%base,if matches!(self,Self::DecimalPreceding(..)){"PRECEDING"}else{"FOLLOWING"},width=usize::from(s))
+        }
     }}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -1287,14 +1307,30 @@ impl Parser<'_> {
         let alias=if self.eat("as"){self.ident()?}else{default_alias};
         Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None})
     }
-    fn window_bound(&mut self)->Result<FrameBound,String>{
+    fn window_bound(&mut self,unit:FrameUnit)->Result<FrameBound,String>{
         use FrameBound::*;
         if self.eat("unbounded"){
             if self.eat("preceding"){return Ok(UnboundedPreceding);}
             self.word("following")?;return Ok(UnboundedFollowing);
         }
         if self.eat("current"){self.word("row")?;return Ok(Current);}
-        let n=self.nonnegative()?;
+        self.take(Token::Plus);
+        if unit==FrameUnit::Range{
+            if let Some(Token::Real(raw))=self.peek().cloned(){
+                self.next();
+                let (whole,frac)=raw.split_once('.').ok_or("RANGE decimal offset requires fixed-point notation")?;
+                if frac.is_empty()||frac.len()>38||!whole.bytes().chain(frac.bytes()).all(|b|b.is_ascii_digit()){
+                    return Err("invalid RANGE decimal offset".into());
+                }
+                let n=format!("{whole}{frac}").parse::<u128>().map_err(|_|"RANGE decimal offset overflow")?;
+                if n>=10u128.pow(38){return Err("RANGE decimal offset exceeds 38 digits".into());}
+                let scale=frac.len() as u8;
+                if self.eat("preceding"){return Ok(DecimalPreceding(n,scale));}
+                self.word("following")?;return Ok(DecimalFollowing(n,scale));
+            }
+        }
+        let n=match self.next(){Some(Token::Int(n))=>usize::try_from(n).map_err(|_|"window offset overflow")?,
+            _=>return Err("expected nonnegative window offset".into())};
         if self.eat("preceding"){Ok(Preceding(n))}
         else{self.word("following")?;Ok(Following(n))}
     }
@@ -1400,13 +1436,13 @@ impl Parser<'_> {
             else if self.eat("range"){Some(FrameUnit::Range)}else{None};
         let frame=if let Some(unit)=unit{
             let between=self.eat("between");
-            let start=self.window_bound()?;
-            let end=if between{self.word("and")?;self.window_bound()?}else{FrameBound::Current};
+            let start=self.window_bound(unit)?;
+            let end=if between{self.word("and")?;self.window_bound(unit)?}else{FrameBound::Current};
             use FrameBound::*;
             if start==UnboundedFollowing||end==UnboundedPreceding||start.coordinate()>end.coordinate(){
                 return Err("invalid window frame bounds".into());
             }
-            if unit==FrameUnit::Range&&[start,end].iter().any(|b|matches!(b,Preceding(_)|Following(_))){
+            if unit==FrameUnit::Range&&[start,end].iter().any(|b|b.offset().is_some()){
                 if args.len()!=usize::from(partitions)+1{
                     return Err("RANGE offset requires exactly one ORDER BY column".into());
                 }
