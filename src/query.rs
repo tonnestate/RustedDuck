@@ -16,6 +16,8 @@ pub enum QueryError {
     SchemaWidth,
     MissingColumn(usize),
     InvalidBindings,
+    /// Explicit row-local SQL data error eligible for TRY.
+    ScalarData(String),
     MissingVariable(Var),
     NullableRetainedKey(Var),
     GroupLimit,
