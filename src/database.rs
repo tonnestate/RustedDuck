@@ -2114,3 +2114,52 @@ mod native_unicode_sql_tests{
         assert!(db.execute("SELECT substring_grapheme('abc')").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod native_numeric_scalar_sql_tests{
+    use super::*;
+    #[test]
+    fn exact_integer_functions_and_errors(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT abs(-42),sign(-349),gcd(-84,30),lcm(-21,6),mod(-7,3),factorial(0),factorial(10),round(125,-1),round_even(125,-1),round_even(-125,-1),gcd(NULL,3),mod(1,0)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(42),Value::Integer(-1),Value::Integer(6),
+            Value::Integer(42),Value::Integer(-1),Value::Integer(1),Value::Integer(3628800),
+            Value::Integer(130),Value::Integer(120),Value::Integer(-120),Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT factorial(34)").is_err());
+        assert!(db.execute("SELECT factorial(-1)").is_err());
+        assert!(db.execute("SELECT abs(CAST('-9223372036854775808' AS BIGINT))").is_err());
+    }
+    #[test]
+    fn floating_functions_and_typed_results(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT sqrt(9),pow(2,10),cbrt(27),exp(0),ln(1),log2(8),log10(100),sin(0),cos(0),atan2(0,1),round(CAST('-2.5' AS DOUBLE)),round_even(CAST('2.5' AS DOUBLE),0),isnan(CAST('NaN' AS DOUBLE)),isinf(CAST('Infinity' AS DOUBLE)),isfinite(CAST('Infinity' AS DOUBLE))").unwrap()else{panic!("rows")};
+        for (i,v) in [3.0,1024.0,3.0,1.0,0.0,3.0,2.0,0.0,1.0,0.0,-3.0,2.0].iter().enumerate(){
+            assert!((rows[0][i].as_float().unwrap()-v).abs()<1e-12);
+        }
+        assert_eq!(&rows[0][12..],&[Value::Boolean(true),Value::Boolean(true),Value::Boolean(false)]);
+        assert!(db.execute("SELECT sqrt(-1)").is_err());
+        assert!(db.execute("SELECT ln(0)").is_err());
+        db.execute("CREATE TABLE nums(id INTEGER,x DOUBLE,y BIGINT,d DECIMAL(20,3))").unwrap();
+        db.execute("INSERT INTO nums VALUES (1,9,-12,-12.345),(2,9,-12,-12.345),(3,NULL,NULL,NULL)").unwrap();
+        db.execute("CREATE TABLE nums_out AS SELECT sqrt(x) AS root,abs(y) AS magnitude,sign(y) AS direction,abs(d) AS exact_value,round(d,2) AS rounded FROM nums").unwrap();
+        let t=db.column_types("nums_out").unwrap();
+        assert_eq!(&t[..4],&[LogicalType::Double,LogicalType::BigInt,LogicalType::TinyInt,LogicalType::Decimal(crate::numeric::DecimalType::new(20,3).unwrap())]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT root,magnitude,direction,exact_value,rounded FROM nums_out").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],rows[1]);
+        assert_eq!(rows[0][0],Value::float(3.0));
+        assert_eq!(rows[0][1],Value::Integer(12));
+        assert_eq!(rows[0][2],Value::Integer(-1));
+        assert!(matches!(rows[0][3],Value::Decimal(v) if v.coefficient()==12345));
+        assert!(matches!(rows[0][4],Value::Decimal(v) if v.coefficient()== -1235));
+        assert_eq!(rows[2],vec![Value::Null;5]);
+    }
+    #[test]
+    fn exact_decimal_halfway_and_negative_scale(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT round(2.5),round_even(2.5,0),round(-2.5),round_even(-2.5,0),floor(-1.23),ceil(-1.23),trunc(-1.23),round(125.0,-1)").unwrap()else{panic!("rows")};
+        for (i,c) in [3,2,-3,-2,-2,-1,-1,130].iter().enumerate(){
+            assert!(matches!(rows[0][i],Value::Decimal(v) if v.coefficient()==*c));
+        }
+    }
+}
