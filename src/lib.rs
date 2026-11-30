@@ -48,6 +48,8 @@ mod substitution;
 mod basis;
 pub use basis::{join_basis_cache_stats,join_basis_evolution_stats,JoinBasisEvolutionStats};
 mod planner;
+mod incremental_join;
+pub use incremental_join::{join_contraction_cache_stats,join_contraction_delta_stats,JoinDeltaStats};
 pub use reduce::evaluate_projected;
 
 pub type Var = u32;

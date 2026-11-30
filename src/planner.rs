@@ -203,13 +203,17 @@ pub(super) fn contract_pair<S: Semiring>(
     a: &Factor<S>, b: &Factor<S>, var: Var,
 ) -> Result<Factor<S>, Error> {
     let Some(pair) = Pair::new(a, b, var) else { return a.contract(b, Some(var)); };
+    let probe=crate::incremental_join::prepare(&pair,var);
+    if let Some(result)=probe.as_ref().and_then(|p|p.reuse(&pair)){
+        return Ok(result);
+    }
     let optimized = match choose_pair(&pair) {
         PairPlan::Direct => None,
         PairPlan::Quotient => quotient::try_contract(&pair, var).ok().flatten(),
         PairPlan::Basis => basis::try_contract(&pair),
     };
     // Never attempt another expensive method after rejection.
-    match optimized {
+    let out=match optimized {
         Some(out) => Ok(out),
         None => {
             // On a checked failure, use the pre-existing ordinary order
@@ -219,7 +223,9 @@ pub(super) fn contract_pair<S: Semiring>(
                 Err(_) => a.contract(b, Some(var)),
             }
         }
-    }
+    }?;
+    if let Some(probe)=probe{probe.remember(&out);}
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
