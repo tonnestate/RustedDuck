@@ -2838,6 +2838,30 @@ impl GridTransfer{
         }}
         Some(Self{left,right,values})
     }
+    // The local transfer is linear in its physical-axis weights.
+    // Reuse the old exact matrix when the two train cores are equal.
+    // Only changed coordinates contribute to the signed delta.
+    fn with_weight_delta(&self,a:&Core,b:&Core,delta:&[(usize,i128)],work:&mut usize)->Option<Self>{
+        let (left,right)=Self::dimensions(a,b)?;
+        if left!=self.left||right!=self.right||delta.is_empty()||delta.len()>=a.axis||
+            delta.iter().any(|&(i,w)|i>=a.axis||w==0){return None;}
+        let cells=left.checked_mul(right)?;
+        kernel_charge(work,cells.checked_mul(4*delta.len()+3)?)?;
+        let mut next=self.clone();
+        for l in 0..a.left{for m in 0..b.left{
+            for r in 0..a.right{for n in 0..b.right{
+                let k=(l*b.left+m)*right+r*b.right+n;
+                let mut z=next.values[k];
+                for &(i,w) in delta{
+                    let x=a.at(l,i,r);let y=b.at(m,i,n);
+                    if x==0||y==0{continue;}
+                    z=z.checked_add(x.checked_mul(y)?.checked_mul(w)?)?;
+                }
+                next.values[k]=z;
+            }}
+        }}
+        Some(next)
+    }
     fn contract(&self,prefix:&[i128],work:&mut usize)->Option<Vec<i128>>{
         if prefix.len()!=self.left{return None;}
         kernel_charge(work,self.left.checked_mul(self.right)?.checked_mul(2)?.checked_add(self.right)?)?;
@@ -2865,8 +2889,8 @@ impl GridPairCertificate{
         })
     }
     fn evolve(a:&TensorTrain,b:&TensorTrain,weights:&[Vec<u64>],
-        old:Option<&Self>,dirty:&[bool],stats:&mut TensorGridUpdateStats,
-        work:&mut usize)->Option<Self>{
+        old:Option<&Self>,dirty:&[bool],weight_delta:&[Option<&[(usize,i128)]>],
+        stats:&mut TensorGridUpdateStats,work:&mut usize)->Option<Self>{
         let axes=weights.len();
         kernel_charge(work,4*axes+1)?;
         let first=if old.is_some(){dirty.iter().position(|&x|x).unwrap_or(axes)}else{0};
@@ -2882,7 +2906,24 @@ impl GridPairCertificate{
                 old.transfers[j].clone()
             }else{
                 stats.computed_transfers+=1;
-                GridArc::new(GridTransfer::new(&a.cores[j],&b.cores[j],&weights[j],work)?)
+                let mut updated=None;
+                if let (Some(old),Some(delta))=(old,weight_delta[j]){
+                    if !delta.is_empty()&&delta.len()<a.cores[j].axis{
+                        // Reserve enough budget for the full local
+                        // contraction if checked delta arithmetic fails.
+                        let mut trial=*work/2;let budget=trial;
+                        updated=old.transfers[j].with_weight_delta(&a.cores[j],&b.cores[j],delta,&mut trial);
+                        *work-=budget-trial;
+                        if updated.is_some(){
+                            stats.delta_transfers+=1;
+                            stats.delta_coordinates+=delta.len();
+                        }
+                    }
+                }
+                GridArc::new(if let Some(t)=updated{t}else{
+                    stats.full_transfers+=1;
+                    GridTransfer::new(&a.cores[j],&b.cores[j],&weights[j],work)?
+                })
             };
             if j>=first{
                 let p=transfer.contract(prefixes.last()?.as_slice(),work)?;
@@ -2913,6 +2954,9 @@ pub struct TensorGridUpdateStats{
     pub reused_targets:usize,
     pub reused_transfers:usize,
     pub computed_transfers:usize,
+    pub delta_transfers:usize,
+    pub full_transfers:usize,
+    pub delta_coordinates:usize,
     pub reused_prefixes:usize,
     pub computed_prefixes:usize,
     pub reused_model:bool,
@@ -3033,7 +3077,7 @@ impl ExactTensorGridLearning{
     }
     fn pair(a:&TensorTrain,b:&TensorTrain,weights:&[Vec<u64>],
         prior:Option<&GridArc<GridPairCertificate>>,weight_dirty:&[bool],
-        a_dirty:&[bool],b_dirty:&[bool],report:&mut TensorGridUpdateStats,
+        weight_deltas:&[Vec<(usize,i128)>],a_dirty:&[bool],b_dirty:&[bool],report:&mut TensorGridUpdateStats,
         work:&mut usize)->Option<GridArc<GridPairCertificate>>{
         let axes=weights.len();
         kernel_charge(work,axes*2)?;
@@ -3044,10 +3088,15 @@ impl ExactTensorGridLearning{
                 return Some(old.clone());
             }
         }
-        Some(GridArc::new(GridPairCertificate::evolve(a,b,weights,prior.map(|p|p.as_ref()),&dirty,report,work)?))
+        // A changed core (including its bond sizes) invalidates
+        // the local matrix. A pure weight change can use its delta.
+        let local=(0..axes).map(|j|{
+            if weight_dirty[j]&&!a_dirty[j]&&!b_dirty[j]{Some(weight_deltas[j].as_slice())}else{None}
+        }).collect::<Vec<_>>();
+        Some(GridArc::new(GridPairCertificate::evolve(a,b,weights,prior.map(|p|p.as_ref()),&dirty,&local,report,work)?))
     }
     fn compute(features:&[GridArc<TensorTrain>],targets:&[GridArc<TensorTrain>],weights:&[Vec<u64>],
-        prior:&[GridArc<GridPairCertificate>],weight_dirty:&[bool],
+        prior:&[GridArc<GridPairCertificate>],weight_dirty:&[bool],weight_deltas:&[Vec<(usize,i128)>],
         feature_dirty:&[Vec<bool>],target_dirty:&[Vec<bool>],report:&mut TensorGridUpdateStats,
         work:&mut usize)->Option<(ExactMultiTargetRegression,Vec<GridArc<GridPairCertificate>>)>{
         let n=features.len();let p=targets.len();
@@ -3062,14 +3111,14 @@ impl ExactTensorGridLearning{
         for i in 0..n{
             for j in i..n{
                 let pair=Self::pair(&features[i],&features[j],weights,prior.get(pairs.len()),
-                    weight_dirty,&feature_dirty[i],&feature_dirty[j],report,work)?;
+                    weight_dirty,weight_deltas,&feature_dirty[i],&feature_dirty[j],report,work)?;
                 let v=pair.value()?;
                 result.gram[i][j]=v;result.gram[j][i]=v;
                 pairs.push(pair);
             }
             for j in 0..p{
                 let pair=Self::pair(&features[i],&targets[j],weights,prior.get(pairs.len()),
-                    weight_dirty,&feature_dirty[i],&target_dirty[j],report,work)?;
+                    weight_dirty,weight_deltas,&feature_dirty[i],&target_dirty[j],report,work)?;
                 result.rhs[i][j]=pair.value()?;
                 pairs.push(pair);
             }
@@ -3085,7 +3134,8 @@ impl ExactTensorGridLearning{
         let dirty=vec![true;weights.len()];
         let fdirty=vec![dirty.clone();features.len()];
         let tdirty=vec![dirty.clone();targets.len()];
-        let (statistics,pairs)=Self::compute(&features,&targets,&weights,&[],&dirty,&fdirty,&tdirty,
+        let no_deltas=vec![Vec::new();weights.len()];
+        let (statistics,pairs)=Self::compute(&features,&targets,&weights,&[],&dirty,&no_deltas,&fdirty,&tdirty,
             &mut TensorGridUpdateStats::default(),work)?;
         let model=if statistics.weight==0{None}else{Some(GridArc::new(statistics.fit(work)?))};
         Some(Self{features:GridArc::new(features),targets:GridArc::new(targets),
@@ -3113,12 +3163,19 @@ impl ExactTensorGridLearning{
         if weight_edits.len()>axes{return None;}
         kernel_charge(work,axes+weight_edits.len())?;
         let mut seen=vec![false;axes];let mut dirty=vec![false;axes];
+        let mut weight_deltas=vec![Vec::new();axes];
         let mut report=TensorGridUpdateStats::default();
         for (j,w) in weight_edits{
             if *j>=axes||seen[*j]||w.len()!=self.weights[*j].len(){return None;}
             seen[*j]=true;
             kernel_charge(work,w.len())?;
-            if w!=&self.weights[*j]{dirty[*j]=true;report.changed_axes+=1;}
+            if w!=&self.weights[*j]{
+                dirty[*j]=true;report.changed_axes+=1;
+                kernel_charge(work,3*w.len())?;
+                weight_deltas[*j]=self.weights[*j].iter().zip(w).enumerate()
+                    .filter(|(_, (a,b))|a!=b)
+                    .map(|(i,(&a,&b))|(i,i128::from(b)-i128::from(a))).collect();
+            }
         }
         let (features,fdirty,fcount)=grid_edit_trains(&self.features,feature_edits,axes,work)?;
         let (targets,tdirty,tcount)=grid_edit_trains(&self.targets,target_edits,axes,work)?;
@@ -3142,7 +3199,7 @@ impl ExactTensorGridLearning{
         // footprint. Revalidate the shared transfer cap before allocating.
         if fcount+tcount>0{Self::validate(&features,&targets,&weights,work)?;}
         let (statistics,pairs)=Self::compute(&features,&targets,&weights,
-            &self.pairs,&dirty,&fdirty,&tdirty,&mut report,work)?;
+            &self.pairs,&dirty,&weight_deltas,&fdirty,&tdirty,&mut report,work)?;
         let n=statistics.feature_count();let p=statistics.target_count();
         kernel_charge(work,2*(n*n+n*p)+1)?;
         report.changed_gram_entries=statistics.gram.iter().zip(&self.statistics.gram)
@@ -3312,5 +3369,49 @@ mod tensor_structural_mutation_tests{
             check(&next,&mut work);
             grid=next;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tensor_transfer_sparse_delta_tests{
+    use super::*;
+    #[test]
+    fn one_coordinate_delta_matches_full_local_transfer(){
+        let mut work=100_000;
+        let a=TensorTrain::from_separable_sum(&[1,2],&[
+            vec![vec![1,2],vec![1,0,2,3],vec![1,2]],
+            vec![vec![0,1],vec![2,-1,0,1],vec![2,1]]],&mut work).unwrap();
+        let b=TensorTrain::from_separable_sum(&[1],&[
+            vec![vec![1,2],vec![3,1,2,0],vec![1,3]]],&mut work).unwrap();
+        let old=GridTransfer::new(&a.cores[1],&b.cores[1],&[1,3,2,4],&mut work).unwrap();
+        let delta=old.with_weight_delta(&a.cores[1],&b.cores[1],&[(1,-2)],&mut work).unwrap();
+        let fresh=GridTransfer::new(&a.cores[1],&b.cores[1],&[1,1,2,4],&mut work).unwrap();
+        assert_eq!(delta.values,fresh.values);
+        let plus=delta.with_weight_delta(&a.cores[1],&b.cores[1],&[(2,5)],&mut work).unwrap();
+        let fresh=GridTransfer::new(&a.cores[1],&b.cores[1],&[1,1,7,4],&mut work).unwrap();
+        assert_eq!(plus.values,fresh.values);
+        assert!(old.with_weight_delta(&a.cores[1],&b.cores[1],&[(4,1)],&mut work).is_none());
+        assert!(old.with_weight_delta(&a.cores[1],&b.cores[1],&[(1,-2)],&mut 0).is_none());
+    }
+    #[test]
+    fn sparse_weight_edits_are_reused_but_changed_cores_are_rebuilt(){
+        let mut work=1_000_000;
+        let a=TensorTrain::from_separable_sum(&[1],&[
+            vec![vec![1,2],vec![1,0,2,3],vec![1,2]]],&mut work).unwrap();
+        let b=TensorTrain::from_separable_sum(&[1],&[
+            vec![vec![1,2],vec![3,1,2,0],vec![1,3]]],&mut work).unwrap();
+        let grid=ExactTensorGridLearning::new(vec![a.clone()],vec![b.clone()],
+            vec![vec![1,1],vec![1,2,3,4],vec![1,1]],&mut work).unwrap();
+        let (next,s)=grid.update_weights(&[(1,vec![1,2,7,4])],&mut work).unwrap();
+        assert_eq!((s.computed_transfers,s.delta_transfers,s.full_transfers,s.delta_coordinates),(2,2,0,2));
+        let fresh=ExactMultiTargetRegression::from_tensor_grid(&[a.clone()],&[b.clone()],next.weights(),&mut work).unwrap();
+        assert_eq!(next.statistics(),&fresh);
+        let changed=b.with_core_values(1,vec![2,3,1,1],&mut work).unwrap();
+        let (next,s)=next.update_structure(&[(1,vec![1,1,7,4])],&[],&[(0,changed.clone())],&mut work).unwrap();
+        assert_eq!((s.computed_transfers,s.delta_transfers,s.full_transfers),(2,1,1));
+        let fresh=ExactMultiTargetRegression::from_tensor_grid(&[a],&[changed],next.weights(),&mut work).unwrap();
+        assert_eq!(next.statistics(),&fresh);
+        assert_eq!(next.shared_model().as_deref(),fresh.fit(&mut work).as_ref());
     }
 }
