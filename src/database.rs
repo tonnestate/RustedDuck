@@ -730,11 +730,11 @@ impl Database{
                     if *stat==crate::statistics::Statistic::Count{LogicalType::BigInt}else{LogicalType::Double}
                 }
                 Item::Expression(sql::Scalar::BinaryCall(crate::blob::Function::Window(spec),args))=>{
-                    let input=if spec.kind.has_value(){
-                        let Some(sql::Scalar::Column(n))=args.first()else{return Err(error("window value must be a named column"));};
-                        Some(ty(n)?)
-                    }else{None};
-                    window::result_type(spec.kind,input)?
+                    let inputs=args.iter().take(spec.kind.payload_count()).map(|e|{
+                        let sql::Scalar::Column(n)=e else{return Err(error("window value must be a named column"));};
+                        ty(n)
+                    }).collect::<Result<Vec<_>,_>>()?;
+                    window::result_type(spec.kind,&inputs)?
                 }
                 Item::Expression(e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>

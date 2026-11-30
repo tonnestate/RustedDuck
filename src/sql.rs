@@ -131,7 +131,7 @@ pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSp
 pub(crate) enum WindowKind{
     RowNumber,Rank,DenseRank,PercentRank,CumeDist,Ntile(usize),
     Lag(usize),Lead(usize),FirstValue,LastValue,NthValue(usize),
-    CountStar,Count,Sum,Avg,Min,Max,
+    CountStar,Count,Sum,Avg,Min,Max,Stat(crate::statistics::Statistic),
 }
 impl WindowKind{
     pub(crate) fn name(self)->&'static str{
@@ -139,11 +139,12 @@ impl WindowKind{
             Self::RowNumber=>"row_number",Self::Rank=>"rank",Self::DenseRank=>"dense_rank",
             Self::PercentRank=>"percent_rank",Self::CumeDist=>"cume_dist",Self::Ntile(_)=>"ntile",
             Self::Lag(_)=>"lag",Self::Lead(_)=>"lead",Self::FirstValue=>"first_value",Self::LastValue=>"last_value",
-            Self::NthValue(_)=>"nth_value",Self::Count|Self::CountStar=>"count",Self::Sum=>"sum",Self::Avg=>"avg",Self::Min=>"min",Self::Max=>"max",
+            Self::NthValue(_)=>"nth_value",Self::Count|Self::CountStar=>"count",Self::Sum=>"sum",Self::Avg=>"avg",Self::Min=>"min",Self::Max=>"max",Self::Stat(s)=>s.name(),
         }
     }
-    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue|Self::NthValue(_)|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max)}
-    pub(crate) fn aggregate(self)->bool{matches!(self,Self::CountStar|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max)}
+    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue|Self::NthValue(_)|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_))}
+    pub(crate) fn payload_count(self)->usize{if let Self::Stat(s)=self{s.arity()}else{usize::from(self.has_value())}}
+    pub(crate) fn aggregate(self)->bool{matches!(self,Self::CountStar|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_))}
     pub(crate) fn framed(self)->bool{self.aggregate()||matches!(self,Self::FirstValue|Self::LastValue|Self::NthValue(_))}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -173,13 +174,14 @@ pub(crate) struct WindowSpec{
 }
 impl WindowSpec{
     pub(crate) fn label(self,args:&[Scalar])->String{
-        let start=usize::from(self.kind.has_value());
+        let start=self.kind.payload_count();
         let split=start+usize::from(self.partitions);
         let mut call=match self.kind{
             WindowKind::Ntile(n)=>format!("ntile({n})"),
             WindowKind::Lag(n)|WindowKind::Lead(n)=>format!("{}({}, {n})",self.kind.name(),args[0].label()),
             WindowKind::NthValue(n)=>format!("nth_value({}, {n})",args[0].label()),
             WindowKind::CountStar=>"count(*)".into(),
+            WindowKind::Stat(s)=>format!("{}({})",s.name(),args[..start].iter().map(Scalar::label).collect::<Vec<_>>().join(", ")),
             k if k.has_value()=>format!("{}({})",k.name(),args[0].label()),
             _=>format!("{}()",self.kind.name()),
         };
@@ -1304,7 +1306,7 @@ impl Parser<'_> {
                 "percent_rank"=>PercentRank,"cume_dist"=>CumeDist,"ntile"=>Ntile(0),
                 "lag"=>Lag(1),"lead"=>Lead(1),"first_value"=>FirstValue,"last_value"=>LastValue,"nth_value"=>NthValue(0),
                 "count"=>Count,"sum"=>Sum,"avg"=>Avg,"min"=>Min,"max"=>Max,
-                _=>return Ok(None),
+                _=>match crate::statistics::Statistic::parse(w){Some(s)=>Stat(s),None=>return Ok(None)},
             },
             _=>return Ok(None),
         };
@@ -1337,6 +1339,11 @@ impl Parser<'_> {
                 let n=self.nonnegative()?;if n==0{return Err("NTH_VALUE requires a positive index".into());}NthValue(n)
             }
             Count if self.take(Token::Star)=>CountStar,
+            Stat(s)=>{
+                args.push(Scalar::Column(self.name()?));
+                if s.arity()==2{self.expect(Token::Comma)?;args.push(Scalar::Column(self.name()?));}
+                Stat(s)
+            }
             k if k.has_value()=>{args.push(Scalar::Column(self.name()?));k}
             _=>kind,
         };
@@ -1379,11 +1386,11 @@ impl Parser<'_> {
                 return Err("invalid window frame bounds".into());
             }
             if unit==FrameUnit::Range&&[start,end].iter().any(|b|matches!(b,Preceding(_)|Following(_))){
-                if args.len()!=usize::from(kind.has_value())+usize::from(partitions)+1{
+                if args.len()!=kind.payload_count()+usize::from(partitions)+1{
                     return Err("RANGE offset requires exactly one ORDER BY column".into());
                 }
             }
-            if unit==FrameUnit::Groups&&args.len()==usize::from(kind.has_value())+usize::from(partitions){
+            if unit==FrameUnit::Groups&&args.len()==kind.payload_count()+usize::from(partitions){
                 return Err("GROUPS requires ORDER BY".into());
             }
             if matches!(kind,Lag(_)|Lead(_)){return Err("explicit frames for LAG/LEAD not yet supported".into());}

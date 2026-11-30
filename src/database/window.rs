@@ -5,6 +5,7 @@ use super::*;
 use crate::sql::{Scalar,WindowKind,WindowSpec,WindowFrame,FrameUnit,FrameBound,FrameExclude};
 use std::collections::VecDeque;
 use crate::blob::Function;
+use crate::statistics::{PairMoments,Statistic};
 
 const MAX_WINDOW_CELLS:usize=2_000_000;
 const MAX_WINDOW_WORK:usize=100_000_000;
@@ -19,7 +20,7 @@ pub(super) fn has_window(s:&Select)->bool{s.items.iter().any(|i|window(i).is_som
 #[derive(Clone,Copy)]
 enum Projection{Input(usize),Window}
 #[derive(Clone,Copy)]
-struct Call{output:usize,kind:WindowKind,value:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType,exclude:FrameExclude}
+struct Call{output:usize,kind:WindowKind,value:Option<usize>,second:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType,exclude:FrameExclude}
 type Groups=BTreeMap<(usize,Vec<SortKey>),Vec<Call>>;
 
 fn key_type(t:LogicalType)->bool{
@@ -73,11 +74,12 @@ impl Database{
                     let Scalar::Column(n)=arg else{return Err(error("window input requires named column"));};
                     slots.push(input_column(n,&names,&alias,&mut columns)?);
                 }
-                let payload=usize::from(spec.kind.has_value());
+                let payload=spec.kind.payload_count();
                 let part=usize::from(spec.partitions);
                 let split=payload.checked_add(part).ok_or(QueryError::Overflow)?;
                 if split>slots.len()||slots.len()-split>32{return Err(error("invalid window specification"));}
-                let value=if payload==1{Some(slots[0].0)}else{None};
+                let value=if payload>=1{Some(slots[0].0)}else{None};
+                let second=if payload==2{Some(slots[1].0)}else{None};
                 let mut keys=Vec::new();
                 for &(slot,c) in &slots[payload..split]{
                     if !key_type(types[c]){return Err(error("unsupported window partition type"));}
@@ -93,8 +95,9 @@ impl Database{
                     }
                 }
                 let output=projection.len();
-                let ty=result_type(spec.kind,if payload==1{Some(types[slots[0].1])}else{None})?;
-                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty,exclude:spec.exclude});
+                let input_types=slots[..payload].iter().map(|&(_,c)|types[c]).collect::<Vec<_>>();
+                let ty=result_type(spec.kind,&input_types)?;
+                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,second,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty,exclude:spec.exclude});
                 projection.push(Projection::Window);
                 headings.push(output_alias.clone().unwrap_or_else(||spec.label(args)));
                 continue;
@@ -138,7 +141,7 @@ impl Database{
             if names.is_empty(){return Err(error("window source has no columns"));}
             columns.push(0);
         }
-        let per=columns.len().checked_add(projection.len()).and_then(|v|v.checked_add(32)).ok_or(QueryError::Overflow)?;
+        let per=columns.len().checked_add(projection.len()).and_then(|v|v.checked_add(64)).ok_or(QueryError::Overflow)?;
         let cap=(MAX_WINDOW_CELLS/per).min(self.limits.max_result_rows);
         let mut base=s.clone();
         base.items=columns.iter().map(|&i|Item::Column(Name{qualifier:Some(alias.clone()),column:names[i].clone()})).collect();
@@ -210,19 +213,25 @@ impl Database{
     }
 }
 
-pub(super) fn result_type(kind:WindowKind,input:Option<LogicalType>)->Result<LogicalType,DatabaseError>{
+pub(super) fn result_type(kind:WindowKind,inputs:&[LogicalType])->Result<LogicalType,DatabaseError>{
     use WindowKind::*;use LogicalType::*;
-    let input_type=||input.ok_or_else(||error("window argument required"));
+    let input_type=||inputs.first().copied().ok_or_else(||error("window argument required"));
     match kind{
         Count|CountStar=>Ok(BigInt),
+        Stat(s)=>{
+            if inputs.len()!=s.arity()||!inputs.iter().copied().all(statistical_aggregate::measure){
+                return Err(error("statistical windows currently require signed integer columns up to BIGINT"));
+            }
+            Ok(if s==Statistic::Count{BigInt}else{Double})
+        }
         Sum|Avg=>{
             let ty=input_type()?;
-            // Bound exact prefixes: with <=100,000 default rows, any
-            // signed/unsigned 64-bit input or <=18-digit decimal fits i128.
-            // Checked arithmetic remains in force with custom limits.
-            if !(matches!(ty,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger|UBigInt)
-                ||matches!(ty,Decimal(d) if d.width()<=18)){
-                return Err(error("window SUM/AVG requires <=64-bit integer or DECIMAL width <=18"));
+            // Exact prefixes retain integer coefficients; floating
+            // inputs use independently mergeable interval summaries.
+            if ty.is_float(){return Ok(Double);}
+            if !(matches!(ty,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger|UBigInt|HugeInt)
+                ||ty.is_decimal()){
+                return Err(error("window SUM/AVG requires a numeric column"));
             }
             if kind==Avg{Ok(Double)}else if let Decimal(d)=ty{
                 Ok(Decimal(crate::numeric::DecimalType::new(38,d.scale()).map_err(|_|error("invalid window decimal type"))?))
@@ -343,6 +352,107 @@ fn coefficient(v:&Value)->Result<i128,DatabaseError>{
         _=>Err(error("invalid exact window coefficient")),
     }
 }
+
+// Fixed two-limb signed prefix. Under the hard window cell limit,
+// summing signed i128 coefficients needs fewer than 150 signed bits.
+// Intermediate prefixes may exceed i128; only the final SQL result
+// must fit its declared domain. No arbitrary-precision dependency.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct WideSum{lo:u128,hi:i128}
+impl WideSum{
+    fn from_i128(v:i128)->Self{Self{lo:v as u128,hi:if v<0{-1}else{0}}}
+    fn add(self,b:Self)->Self{
+        let (lo,carry)=self.lo.overflowing_add(b.lo);
+        Self{lo,hi:self.hi.wrapping_add(b.hi).wrapping_add(i128::from(carry))}
+    }
+    fn sub(self,b:Self)->Self{
+        let (lo,borrow)=self.lo.overflowing_sub(b.lo);
+        Self{lo,hi:self.hi.wrapping_sub(b.hi).wrapping_sub(i128::from(borrow))}
+    }
+    fn i128(self)->Option<i128>{
+        let v=self.lo as i128;
+        ((self.hi==0&&v>=0)||(self.hi== -1&&v<0)).then_some(v)
+    }
+    fn f64(self)->f64{
+        if self.hi<0{return -Self::default().sub(self).f64();}
+        self.hi as f64*2f64.powi(128)+self.lo as f64
+    }
+}
+// Pairwise interval summaries avoid subtracting unrelated prefixes.
+// Finite values are scaled by the largest magnitude in each subtree;
+// compensation is retained across merges. Nonfinite inputs are tracked
+// independently so excluded NaNs/infinities cannot contaminate a frame.
+#[derive(Clone,Copy,Default)]
+struct FloatSum{scale:f64,sum:f64,correction:f64,nan:bool,pos:bool,neg:bool}
+impl FloatSum{
+    fn from_value(v:&Value)->Result<Self,DatabaseError>{
+        if *v==Value::Null{return Ok(Self::default());}
+        let x=v.as_float().ok_or_else(||error("invalid floating window value"))?;
+        if x.is_nan(){return Ok(Self{nan:true,..Self::default()});}
+        if x.is_infinite(){return Ok(Self{pos:x.is_sign_positive(),neg:x.is_sign_negative(),..Self::default()});}
+        Ok(Self{scale:x.abs(),sum:if x==0.0{0.0}else{x.signum()},..Self::default()})
+    }
+    fn add_scaled(&mut self,x:f64){
+        let t=self.sum+x;
+        self.correction+=if self.sum.abs()>=x.abs(){(self.sum-t)+x}else{(x-t)+self.sum};
+        self.sum=t;
+    }
+    fn value(self,divisor:usize)->f64{
+        if self.nan||(self.pos&&self.neg){f64::NAN}
+        else if self.pos{f64::INFINITY}else if self.neg{f64::NEG_INFINITY}
+        else{((self.sum+self.correction)/divisor as f64)*self.scale}
+    }
+}
+fn merge_float(a:FloatSum,b:FloatSum)->Result<FloatSum,DatabaseError>{
+    let scale=a.scale.max(b.scale);
+    let mut out=FloatSum{scale,nan:a.nan||b.nan,pos:a.pos||b.pos,neg:a.neg||b.neg,..FloatSum::default()};
+    if scale!=0.0{
+        let x=a.scale/scale;let y=b.scale/scale;
+        for v in [a.sum*x,a.correction*x,b.sum*y,b.correction*y]{out.add_scaled(v);}
+    }
+    Ok(out)
+}
+fn merge_moments(mut a:PairMoments,b:PairMoments)->Result<PairMoments,DatabaseError>{
+    a.merge(b).ok_or(QueryError::Overflow)?;Ok(a)
+}
+// Mergeable interval tree in logical sort order. Accumulate left and
+// right fragments separately: centered moments are order-sensitive in
+// floating arithmetic, even though the mathematical merge is associative.
+struct SummaryTree<T>{start:usize,size:usize,nodes:Vec<T>}
+impl<T:Copy+Default> SummaryTree<T>{
+    fn new(start:usize,end:usize,leaf:impl Fn(usize)->Result<T,DatabaseError>,
+        merge:impl Fn(T,T)->Result<T,DatabaseError>)->Result<Self,DatabaseError>{
+        let size=(end-start).next_power_of_two();
+        let mut nodes=vec![T::default();2*size];
+        for i in start..end{nodes[size+i-start]=leaf(i)?;}
+        for i in (1..size).rev(){nodes[i]=merge(nodes[2*i],nodes[2*i+1])?;}
+        Ok(Self{start,size,nodes})
+    }
+    fn query(&self,a:usize,b:usize,merge:impl Fn(T,T)->Result<T,DatabaseError>)->Result<T,DatabaseError>{
+        let mut l=self.size+a-self.start;let mut r=self.size+b-self.start;
+        let mut left=T::default();let mut right=T::default();
+        while l<r{
+            if l%2==1{left=merge(left,self.nodes[l])?;l+=1;}
+            if r%2==1{r-=1;right=merge(self.nodes[r],right)?;}
+            l/=2;r/=2;
+        }
+        merge(left,right)
+    }
+    fn intervals(&self,spans:&[(usize,usize);3],merge:impl Fn(T,T)->Result<T,DatabaseError>+Copy)->Result<T,DatabaseError>{
+        spans.iter().try_fold(T::default(),|acc,&(a,b)|merge(acc,self.query(a,b,merge)?))
+    }
+}
+fn call_intervals(c:&Call,k:usize,start:usize,peer_index:&[usize],edges:&[usize],
+    range:Option<&RangeCoordinates>)->Result<[(usize,usize);3],DatabaseError>{
+    let peer=peer_index[k-start];
+    let (a,b)=if let Some(f)=c.frame.filter(|f|offset_range(*f)){
+        let r=range.ok_or_else(||error("missing RANGE coordinates"))?;
+        let a=r.boundary(k,peer,edges,f.start,false);
+        let b=r.boundary(k,peer,edges,f.end,true);(a,b.max(a))
+    }else{frame_at(c.frame,k-start,peer,edges)};
+    Ok(included(a,b,k,edges[peer],edges[peer+1],c.exclude))
+}
+
 // Process each payload separately, so only one validity/sum prefix and
 // one monotone extrema deque are live at a time. SUM, AVG and COUNT
 // with different frames reuse the same prefix; no n-by-frame expansion.
@@ -354,21 +464,56 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
         Some(RangeCoordinates::new(source,permutation,start,end,*order.first().ok_or_else(||error("RANGE requires ORDER BY"))?)?)
     }else{None};
     let mut by_value=BTreeMap::<Option<usize>,Vec<&Call>>::new();
-    for c in calls{if c.kind.framed()||c.ignore_nulls{by_value.entry(c.value).or_default().push(c);}}
+    let mut pairs=BTreeMap::<(usize,usize),Vec<&Call>>::new();
+    for c in calls{
+        if let Stat(_)=c.kind{
+            let y=c.value.ok_or_else(||error("missing statistical value"))?;
+            pairs.entry((c.second.unwrap_or(y),y)).or_default().push(c);
+        }else if c.kind.framed()||c.ignore_nulls{by_value.entry(c.value).or_default().push(c);}
+    }
+    for ((x,y),group) in pairs{
+        let tree=SummaryTree::new(start,end,|k|{
+            let row=&source[permutation[k]];
+            let mut p=PairMoments::default();
+            match (&row[x],&row[y]){
+                (Value::Null,_)|(_,Value::Null)=>{},
+                (Value::Integer(x),Value::Integer(y))=>{
+                    p.add_affine(i64::try_from(*x).map_err(|_|QueryError::Overflow)?,0,
+                        i64::try_from(*y).map_err(|_|QueryError::Overflow)?,0,1,1).ok_or(QueryError::Overflow)?;
+                }
+                _=>return Err(error("invalid statistical window input")),
+            }
+            Ok(p)
+        },merge_moments)?;
+        for c in group{
+            let Stat(stat)=c.kind else{return Err(error("invalid statistical call"));};
+            for k in start..end{
+                let spans=call_intervals(c,k,start,peer_index,edges,range.as_ref())?;
+                let state=tree.intervals(&spans,merge_moments)?;
+                output[permutation[k]][c.output]=if stat==Statistic::Count{Value::Integer(state.count as i128)}
+                    else{state.value(stat).map_or(Value::Null,Value::float)};
+            }
+        }
+    }
     for (slot,group) in by_value{
         let at=|k:usize|->&Value{&source[permutation[k]][slot.expect("window payload")]};
         let valid=|k:usize|slot.is_none()||*at(k)!=Value::Null;
         let need_sum=group.iter().any(|c|matches!(c.kind,Sum|Avg));
-        let scale=if need_sum{(start..end).find_map(|k|match at(k){Value::Decimal(v)=>Some(v.ty().scale()),_=>None}).unwrap_or(0)}else{0};
+        let floating=need_sum&&(start..end).any(|k|matches!(at(k),Value::Float(_)));
+        let exact_sum=need_sum&&!floating;
+        let floats=if floating{
+            Some(SummaryTree::new(start,end,|k|Ok(FloatSum::from_value(at(k))?),merge_float)?)
+        }else{None};
+        let scale=if exact_sum{(start..end).find_map(|k|match at(k){Value::Decimal(v)=>Some(v.ty().scale()),_=>None}).unwrap_or(0)}else{0};
         let mut count=Vec::with_capacity(size+1);count.push(0usize);
-        let mut sum=Vec::new();if need_sum{sum.reserve(size+1);sum.push(0i128);}
+        let mut sum=Vec::new();if exact_sum{sum.reserve(size+1);sum.push(WideSum::default());}
         let mut nonnull=Vec::new();
         for k in start..end{
             let is_valid=valid(k);
             count.push(count.last().copied().unwrap()+usize::from(is_valid));
             if is_valid{nonnull.push(k);}
-            if need_sum{
-                sum.push(sum.last().copied().unwrap().checked_add(coefficient(at(k))?).ok_or(QueryError::Overflow)?);
+            if exact_sum{
+                sum.push(sum.last().copied().unwrap().add(WideSum::from_i128(coefficient(at(k))?)));
             }
         }
         let owned=|k|at(k).clone();
@@ -379,26 +524,22 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
         for c in group{
             let mut deque=VecDeque::<usize>::new();let mut added=start;
             for k in start..end{
-                let peer=peer_index[k-start];
-                let (a,b)=if let Some(f)=c.frame.filter(|f|offset_range(*f)){
-                    let r=range.as_ref().ok_or_else(||error("missing RANGE coordinates"))?;
-                    let a=r.boundary(k,peer,edges,f.start,false);let b=r.boundary(k,peer,edges,f.end,true);
-                    (a,b.max(a))
-                }else{frame_at(c.frame,k-start,peer,edges)};
-                let intervals=included(a,b,k,edges[peer],edges[peer+1],c.exclude);
+                let intervals=call_intervals(c,k,start,peer_index,edges,range.as_ref())?;
+                let (a,b)=intervals[0]; // used only for contiguous, non-excluded deque frames
                 let cnt:usize=intervals.iter().map(|&(l,r)|count[r-start]-count[l-start]).sum();
                 let v=match c.kind{
                     Count|CountStar=>Value::Integer(cnt as i128),
                     Sum|Avg=>{
-                        if cnt==0{Value::Null}else{
-                            let delta=intervals.iter().try_fold(0i128,|acc,&(l,r)|{
-                                let d=sum[r-start].checked_sub(sum[l-start]).ok_or(QueryError::Overflow)?;
-                                acc.checked_add(d).ok_or(QueryError::Overflow)
-                            })?;
+                        if cnt==0{Value::Null}
+                        else if let Some(tree)=floats.as_ref(){
+                            let state=tree.intervals(&intervals,merge_float)?;
+                            Value::float(state.value(if c.kind==Avg{cnt}else{1}))
+                        }else{
+                            let delta=intervals.iter().fold(WideSum::default(),|acc,&(l,r)|acc.add(sum[r-start].sub(sum[l-start])));
                             match c.ty{
-                                LogicalType::Decimal(d)=>Value::Decimal(crate::numeric::Decimal::from_scaled(d,delta).map_err(|_|QueryError::Overflow)?),
-                                LogicalType::Double=>Value::float(delta as f64/(10f64.powi(i32::from(scale))*cnt as f64)),
-                                _=>Value::Integer(delta),
+                                LogicalType::Decimal(d)=>Value::Decimal(crate::numeric::Decimal::from_scaled(d,delta.i128().ok_or(QueryError::Overflow)?).map_err(|_|QueryError::Overflow)?),
+                                LogicalType::Double=>Value::float(delta.f64()/(10f64.powi(i32::from(scale))*cnt as f64)),
+                                _=>Value::Integer(delta.i128().ok_or(QueryError::Overflow)?),
                             }
                         }
                     }
