@@ -1198,8 +1198,11 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         }
         Scalar::BinaryCall(f,args)=>{
             let mut bound=Vec::new();
-            for e in args{
-                let b=if matches!(e,Scalar::Literal(None)){Bound{ty:f.null_input(),kind:Kind::Constant(vec![None])}}else{bind(e,types,resolve)?};
+            for (i,e) in args.iter().enumerate(){
+                let b=if matches!(e,Scalar::Literal(None)){
+                    let ty=if f.numeric_arg(i){LogicalType::BigInt}else{f.null_input()};
+                    Bound{ty,kind:Kind::Constant(vec![None])}
+                }else{bind(e,types,resolve)?};
                 bound.push(b);
             }
             if *f==crate::blob::Function::Concat&&bound.iter().any(|b|b.ty.is_sequence()){
@@ -3562,6 +3565,36 @@ impl Bound{
             }
             Kind::BinaryCall(f,args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                if f.string_kernel(){
+                    // Every argument has a fixed bound type. A tuple
+                    // of lane values therefore identifies this exact
+                    // invocation within the current execution block.
+                    let mut cache=BTreeMap::<Vec<Option<i64>>,Option<i64>>::new();
+                    let mut values=Vec::with_capacity(n);
+                    for i in 0..n{
+                        let key=inputs.iter().map(|c|c[0].get(i)).collect::<Vec<_>>();
+                        if let Some(v)=cache.get(&key){values.push(*v);continue;}
+                        let result={
+                            use crate::blob::StringArg;
+                            let arguments=key.iter().enumerate().map(|(j,&v)|{
+                                match v{
+                                    None=>Ok(StringArg::Null),
+                                    Some(v) if f.numeric_arg(j)=>Ok(StringArg::Int(v)),
+                                    Some(v)=>dictionary.get(v).map(|s|StringArg::Text(s.as_ref())).ok_or(QueryError::InvalidBindings),
+                                }
+                            }).collect::<Result<Vec<_>,QueryError>>()?;
+                            f.apply_string(&arguments).map_err(|_|QueryError::InvalidBindings)?
+                        };
+                        let value=match result{
+                            None=>None,
+                            Some(crate::blob::Output::Text(s))=>Some(dictionary.intern(&s).map_err(|_|QueryError::JoinOutputLimit)?),
+                            Some(crate::blob::Output::Bytes(bytes))=>Some(dictionary.intern_blob(&bytes).map_err(|_|QueryError::JoinOutputLimit)?),
+                            Some(crate::blob::Output::Length(n))=>Some(n),
+                        };
+                        cache.insert(key,value);values.push(value);
+                    }
+                    vec![crate::representation::choose(values)]
+                }else{
                 let mut cache=BTreeMap::<(i64,Option<i64>),i64>::new();
                 let mut values=Vec::with_capacity(n);
                 for i in 0..n{
@@ -3584,6 +3617,7 @@ impl Bound{
                     cache.insert(key,v);values.push(Some(v));
                 }
                 vec![crate::representation::choose(values)]
+                }
             }
             Kind::BlobLiteral(key)=>{
                 vec![Column::constant(key.as_deref().map(|k|dictionary.intern_blob(k).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
