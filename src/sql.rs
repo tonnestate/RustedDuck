@@ -770,7 +770,7 @@ impl Parser<'_> {
                     args.push(self.scalar(depth+1)?);
                 }
                 self.expect(Token::R)?;
-                if args.len()!=function.arity(){return Err("invalid binary function arity".into());}
+                if !function.accepts_arity(args.len()){return Err("invalid binary function arity".into());}
                 return Ok(Scalar::BinaryCall(function,args));
             }
             let function=match self.peek(){Some(Token::Word(w))=>crate::temporal::CalendarCall::parse(w),_=>None};
