@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -70,6 +70,14 @@ impl Function{
             "strlen"=>Self::Strlen,"unicode"|"ord"=>Self::Unicode,"ascii"=>Self::Ascii,
             "bin"|"to_binary"=>Self::Bin,"unbin"|"from_binary"=>Self::Unbin,
             "trim"=>Self::Trim,"ltrim"=>Self::LTrim,"rtrim"=>Self::RTrim,
+            "upper"|"ucase"=>Self::Upper,"lower"|"lcase"=>Self::Lower,
+            "replace"=>Self::Replace,"translate"=>Self::Translate,
+            "substring"|"substr"=>Self::Substring,"left"=>Self::Left,"right"=>Self::Right,
+            "lpad"=>Self::Lpad,"rpad"=>Self::Rpad,"repeat"=>Self::Repeat,"reverse"=>Self::Reverse,
+            "concat"=>Self::ConcatMany,"concat_ws"=>Self::ConcatWs,
+            "instr"|"strpos"|"position"=>Self::Instr,
+            "string_split"|"str_split"|"split"|"string_to_array"=>Self::Split,
+            "split_part"=>Self::SplitPart,"chr"=>Self::Chr,
             _=>return None,
         })
     }
@@ -79,16 +87,47 @@ impl Function{
         Self::Md5=>"md5",Self::Sha1=>"sha1",Self::Sha256=>"sha256",Self::Strlen=>"strlen",
         Self::Unicode=>"unicode",Self::Ascii=>"ascii",Self::Bin=>"bin",Self::Unbin=>"unbin",
         Self::Trim=>"trim",Self::LTrim=>"ltrim",Self::RTrim=>"rtrim",Self::TextConcat=>"concat",
+        Self::Upper=>"upper",Self::Lower=>"lower",Self::Replace=>"replace",Self::Translate=>"translate",
+        Self::Substring=>"substring",Self::Left=>"left",Self::Right=>"right",Self::Lpad=>"lpad",
+        Self::Rpad=>"rpad",Self::Repeat=>"repeat",Self::Reverse=>"reverse",Self::ConcatMany=>"concat",
+        Self::ConcatWs=>"concat_ws",Self::Instr=>"instr",Self::Split=>"string_split",
+        Self::SplitPart=>"split_part",Self::Chr=>"chr",
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
-        if matches!(self,Self::Trim|Self::LTrim|Self::RTrim){(1..=2).contains(&n)}else{n==self.arity()}
+        match self{
+            Self::Trim|Self::LTrim|Self::RTrim=>(1..=2).contains(&n),
+            Self::Substring=>(2..=3).contains(&n),
+            Self::Replace|Self::Translate|Self::Lpad|Self::Rpad|Self::SplitPart=>n==3,
+            Self::Left|Self::Right|Self::Repeat|Self::Instr|Self::Split=>n==2,
+            Self::ConcatMany=>(1..=32).contains(&n),Self::ConcatWs=>(2..=32).contains(&n),
+            _=>n==self.arity(),
+        }
     }
     pub(crate) fn null_input(self)->LogicalType{
         match self{Self::ToBase64|Self::OctetLength|Self::Decode|Self::Concat=>LogicalType::Blob,_=>LogicalType::Varchar}
     }
+    pub(crate) fn string_kernel(self)->bool{
+        matches!(self,Self::Upper|Self::Lower|Self::Replace|Self::Translate|Self::Substring|
+            Self::Left|Self::Right|Self::Lpad|Self::Rpad|Self::Repeat|Self::Reverse|
+            Self::ConcatMany|Self::ConcatWs|Self::Instr|Self::Split|Self::SplitPart|Self::Chr)
+    }
+    pub(crate) fn numeric_arg(self,i:usize)->bool{
+        match self{
+            Self::Chr=>i==0,Self::Substring=>i>=1,
+            Self::Left|Self::Right|Self::Lpad|Self::Rpad|Self::Repeat=>i==1,
+            Self::SplitPart=>i==2,_=>false,
+        }
+    }
     pub(crate) fn result_type(self,types:&[LogicalType])->Option<LogicalType>{
         use LogicalType::*;
+        if self.string_kernel(){
+            if !self.accepts_arity(types.len())||types.iter().enumerate().any(|(i,&t)|{
+                if self.numeric_arg(i){!matches!(t,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger)}
+                else{t!=Varchar}
+            }){return None;}
+            return Some(match self{Self::Instr=>BigInt,Self::Split=>TextList,_=>Varchar});
+        }
         match (self,types){
             (Self::Hex,[Blob|Varchar])|(Self::ToBase64,[Blob])|(Self::Decode,[Blob])=>Some(Varchar),
             (Self::Unhex|Self::FromBase64|Self::Encode|Self::Unbin,[Varchar])=>Some(Blob),
@@ -105,6 +144,7 @@ impl Function{
     pub(crate) fn apply(self,left:&[u8],right:Option<&[u8]>)->Result<Output,String>{
         let max=crate::text::MAX_BYTES;
         match self{
+            f if f.string_kernel()=>Err("typed string arguments required".into()),
             Self::Md5=>Ok(Output::Text(key(&md5(left)))),
             Self::Sha1=>Ok(Output::Text(key(&sha1(left)))),
             Self::Sha256=>Ok(Output::Text(key(&sha256(left)))),
@@ -162,6 +202,7 @@ impl Function{
                 let mut out=Vec::with_capacity(len);out.extend_from_slice(left);out.extend_from_slice(right);
                 Ok(Output::Bytes(out))
             }
+            _=>Err("typed string arguments required".into()),
         }
     }
 }
@@ -388,5 +429,209 @@ mod trim_concat_tests{
         assert_eq!(text(Function::LTrim,"ääabcöö",Some("äö")),"abcöö");
         assert_eq!(text(Function::RTrim,"ääabcöö",Some("äö")),"ääabc");
         assert_eq!(text(Function::TextConcat,"Rusted","Duck".into()),"RustedDuck");
+    }
+}
+
+
+// Typed VARCHAR scalar functions reuse the binary dispatcher and
+// dictionary storage. Numeric arguments are signed lane values, never
+// dictionary identifiers. NULL policy belongs to each function.
+#[derive(Clone,Copy,Debug)]
+pub(crate) enum StringArg<'a>{Null,Text(&'a str),Int(i64)}
+fn push_text(out:&mut String,s:&str)->Result<(),String>{
+    if s.len()>crate::text::MAX_BYTES.saturating_sub(out.len()){return Err("string output limit".into());}
+    out.push_str(s);Ok(())
+}
+fn push_char(out:&mut String,c:char)->Result<(),String>{
+    if c.len_utf8()>crate::text::MAX_BYTES.saturating_sub(out.len()){return Err("string output limit".into());}
+    out.push(c);Ok(())
+}
+fn char_slice(s:&str,start:usize,end:usize)->&str{
+    let a=s.char_indices().nth(start).map_or(s.len(),|(i,_)|i);
+    let b=s.char_indices().nth(end).map_or(s.len(),|(i,_)|i);
+    &s[a..b.max(a)]
+}
+fn split_values<'a>(s:&'a str,sep:&str)->Box<dyn Iterator<Item=&'a str>+'a>{
+    // Empty separators split into Unicode code points without
+    // introducing artificial empty fields at the boundaries.
+    if sep.is_empty(){
+        if s.is_empty(){Box::new(std::iter::once(s))}
+        else{Box::new(s.char_indices().map(move |(i,c)|&s[i..i+c.len_utf8()]))}
+    }else{
+        // Own the separator to avoid coupling its lifetime to s.
+        let sep=sep.to_owned();
+        let mut rest=Some(s);
+        Box::new(std::iter::from_fn(move ||{
+            let value=rest.take()?;
+            if let Some(i)=value.find(&sep){
+                rest=Some(&value[i+sep.len()..]);Some(&value[..i])
+            }else{Some(value)}
+        }))
+    }
+}
+impl Function{
+    pub(crate) fn apply_string(self,args:&[StringArg<'_>])->Result<Option<Output>,String>{
+        use StringArg::*;
+        if !self.string_kernel()||!self.accepts_arity(args.len()){return Err("invalid string function".into());}
+        let text=|i:usize|match args.get(i){Some(Text(s))=>Ok(*s),_=>Err("VARCHAR argument required".to_owned())};
+        let int=|i:usize|match args.get(i){Some(Int(n))=>Ok(*n),_=>Err("integer argument required".to_owned())};
+        if matches!(self,Self::ConcatMany|Self::ConcatWs){
+            let start=usize::from(self==Self::ConcatWs);
+            if start==1&&matches!(args[0],Null){return Ok(None);}
+            let separator=if start==1{text(0)?}else{""};
+            let mut out=String::new();let mut first=true;
+            for a in &args[start..]{
+                match a{
+                    Null=>{},
+                    Text(s)=>{
+                        if !first{push_text(&mut out,separator)?;}
+                        push_text(&mut out,s)?;first=false;
+                    }
+                    _=>return Err("VARCHAR argument required".into()),
+                }
+            }
+            return Ok(Some(Output::Text(out)));
+        }
+        if args.iter().any(|a|matches!(a,Null)){return Ok(None);}
+        let mut out=String::new();
+        if self==Self::Chr{
+            let cp=u32::try_from(int(0)?).map_err(|_|"invalid Unicode code point")?;
+            push_char(&mut out,char::from_u32(cp).ok_or("invalid Unicode code point")?)?;
+            return Ok(Some(Output::Text(out)));
+        }
+        let s=text(0)?;
+        match self{
+            Self::Upper=>for c in s.chars(){for v in c.to_uppercase(){push_char(&mut out,v)?;}},
+            Self::Lower=>for c in s.chars(){for v in c.to_lowercase(){push_char(&mut out,v)?;}},
+            Self::Reverse=>for c in s.chars().rev(){push_char(&mut out,c)?;},
+            Self::Replace=>{
+                let from=text(1)?;let to=text(2)?;
+                if from.is_empty(){push_text(&mut out,s)?;}
+                else{
+                    let mut rest=s;
+                    for (i,m) in s.match_indices(from){
+                        let start=s.len()-rest.len();
+                        push_text(&mut out,&s[start..i])?;push_text(&mut out,to)?;
+                        rest=&s[i+m.len()..];
+                    }
+                    push_text(&mut out,rest)?;
+                }
+            }
+            Self::Translate=>{
+                let from=text(1)?;let to=text(2)?;
+                let mut replacements=std::collections::BTreeMap::new();
+                let mut values=to.chars();
+                for c in from.chars(){let v=values.next();replacements.entry(c).or_insert(v);}
+                for c in s.chars(){
+                    if let Some(v)=replacements.get(&c){if let Some(v)=v{push_char(&mut out,*v)?;}}
+                    else{push_char(&mut out,c)?;}
+                }
+            }
+            Self::Substring=>{
+                let n=s.chars().count() as i128;
+                let start=i128::from(int(1)?);
+                let pos=if start<0{n+start}else{start-1};
+                let length=if args.len()==3{i128::from(int(2)?)}else{n-pos};
+                // Compute boundaries in signed wide coordinates before
+                // clipping to valid UTF-8 character indices.
+                let (lo,hi)=if length<0{(pos+length,pos)}else{(pos,pos+length)};
+                push_text(&mut out,char_slice(s,lo.clamp(0,n) as usize,hi.clamp(0,n) as usize))?;
+            }
+            Self::Left|Self::Right=>{
+                let n=s.chars().count() as i128;let count=i128::from(int(1)?);
+                let take=if count<0{n+count}else{count}.clamp(0,n) as usize;
+                let n=n as usize;
+                let (lo,hi)=if self==Self::Left{(0,take)}else{(n-take,n)};
+                push_text(&mut out,char_slice(s,lo,hi))?;
+            }
+            Self::Lpad|Self::Rpad=>{
+                let width=int(1)?.max(0) as u64;
+                let n=s.chars().count() as u64;
+                if width<=n{push_text(&mut out,char_slice(s,0,width as usize))?;}
+                else{
+                    let padding=text(2)?;
+                    if padding.is_empty(){return Err("empty pad string".into());}
+                    let missing=usize::try_from(width-n).map_err(|_|"string output limit")?;
+                    if missing>crate::text::MAX_BYTES{return Err("string output limit".into());}
+                    if self==Self::Rpad{push_text(&mut out,s)?;}
+                    for c in padding.chars().cycle().take(missing){push_char(&mut out,c)?;}
+                    if self==Self::Lpad{push_text(&mut out,s)?;}
+                }
+            }
+            Self::Repeat=>{
+                let count=int(1)?.max(0);
+                if s.is_empty(){return Ok(Some(Output::Text(out)));}
+                let count=usize::try_from(count).map_err(|_|"string output limit")?;
+                if count>crate::text::MAX_BYTES/s.len(){return Err("string output limit".into());}
+                out=s.repeat(count);
+            }
+            Self::Instr=>{
+                let needle=text(1)?;
+                let pos=s.find(needle).map_or(0,|i|s[..i].chars().count()+1);
+                return Ok(Some(Output::Length(i64::try_from(pos).map_err(|_|"string position overflow")?)));
+            }
+            Self::SplitPart=>{
+                let sep=text(1)?;let index=int(2)?;
+                let mut iter=split_values(s,sep);
+                let pos=if index>0{usize::try_from(index-1).ok()}
+                    else if index<0{
+                        let n=split_values(s,sep).count() as i128;
+                        usize::try_from(n+i128::from(index)).ok()
+                    }else{None};
+                if let Some(v)=pos.and_then(|i|iter.nth(i)){push_text(&mut out,v)?;}
+            }
+            Self::Split=>{
+                let mut values=Vec::new();
+                let mut bytes=0usize;
+                for v in split_values(s,text(1)?){
+                    if values.len()>=crate::list::MAX_ELEMENTS{return Err("LIST element limit".into());}
+                    bytes=bytes.checked_add(v.len()+3+v.bytes().filter(|&b|b==0).count()).ok_or("LIST byte limit")?;
+                    if bytes>crate::text::MAX_BYTES{return Err("LIST byte limit".into());}
+                    values.push(Some(std::sync::Arc::<str>::from(v)));
+                }
+                return Ok(Some(Output::Bytes(crate::list::text_encode(&values)?)));
+            }
+            _=>return Err("unsupported string function".into()),
+        }
+        Ok(Some(Output::Text(out)))
+    }
+}
+#[cfg(test)]
+mod string_processing_tests{
+    use super::*;
+    use StringArg::*;
+    fn s(f:Function,args:&[StringArg<'_>])->String{
+        let Some(Output::Text(s))=f.apply_string(args).unwrap()else{panic!("text")};s
+    }
+    #[test]
+    fn codepoint_operations_and_limits(){
+        assert_eq!(s(Function::Upper,&[Text("äbc")]),"ÄBC");
+        assert_eq!(s(Function::Lower,&[Text("ÄBC")]),"äbc");
+        assert_eq!(s(Function::Reverse,&[Text("a🦆b")]),"b🦆a");
+        assert_eq!(s(Function::Substring,&[Text("a🦆bc"),Int(2),Int(2)]),"🦆b");
+        assert_eq!(s(Function::Substring,&[Text("a🦆bc"),Int(-2)]),"bc");
+        assert_eq!(s(Function::Left,&[Text("a🦆bc"),Int(2)]),"a🦆");
+        assert_eq!(s(Function::Right,&[Text("a🦆bc"),Int(-1)]),"🦆bc");
+        assert_eq!(s(Function::Lpad,&[Text("x"),Int(4),Text("äb")]),"äbäx");
+        assert_eq!(s(Function::Rpad,&[Text("abc"),Int(2),Text("x")]),"ab");
+        assert_eq!(s(Function::Repeat,&[Text("ä"),Int(3)]),"äää");
+        assert!(Function::Repeat.apply_string(&[Text("a"),Int(i64::MAX)]).is_err());
+        assert_eq!(s(Function::Chr,&[Int(129414)]),"🦆");
+        assert!(Function::Chr.apply_string(&[Int(0xd800)]).is_err());
+    }
+    #[test]
+    fn replacement_split_and_null_contract(){
+        assert_eq!(s(Function::Replace,&[Text("aba"),Text("a"),Text("xy")]),"xybxy");
+        assert_eq!(s(Function::Translate,&[Text("abcd"),Text("abc"),Text("XY")]),"XYd");
+        assert_eq!(s(Function::ConcatMany,&[Text("a"),Null,Text("b")]),"ab");
+        assert_eq!(s(Function::ConcatWs,&[Text(","),Text("a"),Null,Text(""),Text("b")]),"a,,b");
+        assert!(Function::ConcatWs.apply_string(&[Null,Text("a")]).unwrap().is_none());
+        assert!(matches!(Function::Instr.apply_string(&[Text("ä🦆x"),Text("x")]),Ok(Some(Output::Length(3)))));
+        assert_eq!(s(Function::SplitPart,&[Text("a;b;c"),Text(";"),Int(-1)]),"c");
+        assert_eq!(s(Function::SplitPart,&[Text("a;b"),Text(";"),Int(3)]),"");
+        let Some(Output::Bytes(v))=Function::Split.apply_string(&[Text("a;;b;"),Text(";")]).unwrap()else{panic!("list")};
+        let decoded=crate::list::text_decode(&v).unwrap();
+        assert_eq!(decoded.iter().map(|x|x.as_deref()).collect::<Vec<_>>(),vec![Some("a"),Some(""),Some("b"),Some("")]);
+        assert!(Function::Upper.apply_string(&[Null]).unwrap().is_none());
     }
 }
