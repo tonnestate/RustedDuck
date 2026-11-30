@@ -1197,6 +1197,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty:f.result_type(),kind:Kind::ListCall(*f,bound)}
         }
         Scalar::BinaryCall(f,args)=>{
+            if advanced_predicate(*f){
+                return bind_advanced_predicate(*f,args,types,resolve);
+            }
             if effect_function(*f){
                 return bind_effect(*f,args,types,resolve);
             }
@@ -3590,7 +3593,9 @@ impl Bound{
                     return eval_conditional(*f,self.ty,args,block,selected,n,work,dictionary);
                 }
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
-                if let crate::blob::Function::Math(math)=f{
+                if advanced_predicate(*f){
+                    eval_advanced_predicate(*f,args,&inputs,n,work,dictionary)?
+                }else if let crate::blob::Function::Math(math)=f{
                     let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
                     let mut cache=BTreeMap::<Vec<Option<i64>>,Vec<Option<i64>>>::new();
                     for i in 0..n{
@@ -6327,4 +6332,146 @@ fn eval_effect(f:crate::blob::Function,ty:LogicalType,args:&[Bound],block:&Predi
         }
         _=>Err(QueryError::InvalidBindings),
     }
+}
+
+
+// Predicate operands are bound to a common domain once. Unlike
+// rewriting BETWEEN or IN as multiple comparisons, this preserves
+// single evaluation of the left operand, including volatile inputs.
+fn advanced_predicate(f:crate::blob::Function)->bool{
+    use crate::blob::Function::*;
+    matches!(f,DistinctFrom(_)|Between(_)|TupleIn(_)|LikeMatch(..))
+}
+fn bind_advanced_predicate(f:crate::blob::Function,args:&[Scalar],types:&[LogicalType],
+    resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    use crate::blob::Function::*;
+    use LogicalType::*;
+    if !f.accepts_arity(args.len()){return Err(error("invalid predicate arity"));}
+    let mut bound=Vec::with_capacity(args.len());
+    let mut domains=Vec::new();
+    for e in args{
+        let b=conditional_value(e,types,resolve)?;
+        if !matches!(e,Scalar::Literal(None)){domains.push(b.ty);}
+        bound.push(b);
+    }
+    let ty=if matches!(f,LikeMatch(..)){
+        if domains.iter().any(|&t|t!=Varchar){return Err(error("LIKE requires VARCHAR operands"));}
+        Varchar
+    }else{
+        let t=conditional_domain(&domains)?;
+        if !(integer_type(t)||numeric_type(t)||matches!(t,Boolean|Varchar|Blob|Uuid|Date|Time|Timestamp|TimestampS|TimestampMs|TimestampNs|TimestampTz)){
+            return Err(error("advanced comparison unsupported for this domain"));
+        }
+        t
+    };
+    let args=bound.into_iter().zip(args).map(|(b,e)|conditional_cast(b,e,ty,types,resolve))
+        .collect::<Result<Vec<_>,_>>()?;
+    Ok(Bound{ty:Boolean,kind:Kind::BinaryCall(f,args)})
+}
+fn advanced_compare(ty:LogicalType,a:&[Column],b:&[Column],i:usize,dictionary:&Dictionary)
+    ->Result<Option<std::cmp::Ordering>,QueryError>{
+    let (Some(x),Some(y))=(a[0].get(i),b[0].get(i))else{return Ok(None);};
+    let order=match ty{
+        LogicalType::Varchar=>dictionary.get(x).ok_or(QueryError::InvalidBindings)?
+            .cmp(dictionary.get(y).ok_or(QueryError::InvalidBindings)?),
+        LogicalType::Blob=>dictionary.get_blob(x).ok_or(QueryError::InvalidBindings)?
+            .cmp(dictionary.get_blob(y).ok_or(QueryError::InvalidBindings)?),
+        _=>{
+            // Fixed common numeric/temporal domains use ordered
+            // physical coordinates. Wide low lanes are biased.
+            let mut cmp=x.cmp(&y);
+            for (l,r) in a.iter().zip(b).skip(1){
+                let l=l.get(i).ok_or(QueryError::InvalidBindings)?;
+                let r=r.get(i).ok_or(QueryError::InvalidBindings)?;
+                if cmp==std::cmp::Ordering::Equal{cmp=l.cmp(&r);}
+            }
+            cmp
+        }
+    };
+    Ok(Some(order))
+}
+fn predicate_not(v:Option<bool>,neg:bool)->Option<bool>{v.map(|v|v!=neg)}
+fn predicate_and(a:Option<bool>,b:Option<bool>)->Option<bool>{
+    match (a,b){
+        (Some(false),_)|(_,Some(false))=>Some(false),
+        (Some(true),Some(true))=>Some(true),
+        _=>None,
+    }
+}
+fn eval_advanced_predicate(f:crate::blob::Function,args:&[Bound],inputs:&[Vec<Column>],
+    n:usize,work:&mut usize,dictionary:&Dictionary)->Result<Vec<Column>,QueryError>{
+    use crate::blob::Function::*;
+    use std::cmp::Ordering::{Equal,Less,Greater};
+    let ty=args[0].ty;
+    charge(work,n,inputs.len().checked_mul(wide::width(&[ty])).ok_or(QueryError::Overflow)?)?;
+    let mut values=Vec::with_capacity(n);
+    let mut patterns=BTreeMap::<(i64,Option<i64>),crate::text::PatternPlan>::new();
+    let mut matches=BTreeMap::<(i64,i64,Option<i64>),bool>::new();
+    for i in 0..n{
+        let cmp=|j|advanced_compare(ty,&inputs[0],&inputs[j],i,dictionary);
+        let value=match f{
+            DistinctFrom(not)=>{
+                let a=inputs[0][0].get(i);let b=inputs[1][0].get(i);
+                let same=match (a,b){
+                    (None,None)=>true,(None,Some(_))|(Some(_),None)=>false,
+                    _=>cmp(1)?==Some(Equal),
+                };
+                Some(if not{same}else{!same})
+            }
+            Between(neg)=>{
+                let lo=cmp(1)?.map(|v|v!=Less);
+                let hi=cmp(2)?.map(|v|v!=Greater);
+                predicate_not(predicate_and(lo,hi),neg)
+            }
+            TupleIn(neg)=>{
+                let mut found=false;let mut unknown=false;
+                for j in 1..inputs.len(){
+                    match cmp(j)?{
+                        Some(Equal)=>{found=true;break;}
+                        Some(_)=>{},
+                        None=>unknown=true,
+                    }
+                }
+                predicate_not(if found{Some(true)}else if unknown{None}else{Some(false)},neg)
+            }
+            LikeMatch(insensitive,neg)=>{
+                let ids=(inputs[0][0].get(i),inputs[1][0].get(i));
+                let esc=if inputs.len()==3{
+                    match inputs[2][0].get(i){Some(v)=>Some(v),None=>{values.push(None);continue;}}
+                }else{None};
+                if let (Some(v),Some(p))=ids{
+                    let key=(v,p,esc);
+                    if let Some(&answer)=matches.get(&key){Some(answer!=neg)}
+                    else{
+                        let value=dictionary.get(v).ok_or(QueryError::InvalidBindings)?;
+                        let pattern=dictionary.get(p).ok_or(QueryError::InvalidBindings)?;
+                        if pattern.len()>4096{return Err(QueryError::JoinOutputLimit);}
+                        let escape=if let Some(id)=esc{
+                            let text=dictionary.get(id).ok_or(QueryError::InvalidBindings)?;
+                            let mut chars=text.chars();let first=chars.next();
+                            if chars.next().is_some(){return Err(QueryError::ScalarData("ESCAPE requires zero or one character".into()));}
+                            first
+                        }else{None};
+                        let kind=if insensitive{crate::sql::PatternKind::ILike}else{crate::sql::PatternKind::Like};
+                        charge(work,value.len().checked_add(1).ok_or(QueryError::Overflow)?,1)?;
+                        if !patterns.contains_key(&(p,esc)){
+                            // Bounded retained plans, no unbounded
+                            // regex cache for high-cardinality patterns.
+                            charge(work,pattern.len().checked_add(1).ok_or(QueryError::Overflow)?,16)?;
+                            let plan=crate::text::PatternPlan::compile(kind,pattern,escape)
+                                .map_err(|_|QueryError::InvalidBindings)?;
+                            if patterns.len()>=8{patterns.clear();}
+                            patterns.insert((p,esc),plan);
+                        }
+                        let answer=patterns.get(&(p,esc)).ok_or(QueryError::InvalidBindings)?.matches(value);
+                        if matches.len()<1024{matches.insert(key,answer);}
+                        Some(answer!=neg)
+                    }
+                }else{None}
+            }
+            _=>return Err(QueryError::InvalidBindings),
+        };
+        values.push(value.map(i64::from));
+    }
+    Ok(vec![crate::representation::choose(values)])
 }
