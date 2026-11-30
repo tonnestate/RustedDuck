@@ -1276,7 +1276,7 @@ impl Database{
         fn local(c:&Condition,bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,domains:&[Vec<LogicalType>],dictionaries:&[Dictionary])
             ->Result<(usize,Predicate),DatabaseError>{
             Ok(match c{
-                Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)=>return Err(error("unresolved subquery filter")),
+                Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)|Condition::ColumnCompare(..)=>return Err(error("unresolved or unsupported column/subquery filter")),
                 Condition::Constant(v)=>{
                     if domains.first().is_none_or(|d|d.is_empty()){return Err(error("constant predicate needs a relation"));}
                     let null=wide::is_null(&domains[0],0);
