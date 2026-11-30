@@ -282,6 +282,55 @@ fn local_coordinates(v:Column,a:Column,b:Column)->Option<[i128;2]>{
     }
     Some([x,y])
 }
+// Euclidean inner product of the implicit Newton coefficient tensors.
+// Positive definiteness permits an exact zero-residual certificate,
+// while separability avoids constructing any 3^D coefficient array.
+const MAX_SUBSPACE_RANK:usize=8;
+fn coefficient_gram(a:&RankOne,b:&RankOne,work:&mut usize)->Option<i128>{
+    if a.len()!=D||b.len()!=D{return None;}
+    charge(work,8*D+2)?;
+    inner(a,b)
+}
+enum SubspaceRelation{
+    Independent,
+    NonIntegral,
+    Exact(Vec<i128>),
+}
+// Fraction-free elimination of the augmented Gram matrix. Its upper
+// left block is positive definite by the independent-pivot invariant.
+// A zero final Schur numerator is equivalent to zero tensor residual.
+fn subspace_relation(mut g:Vec<Vec<i128>>,work:&mut usize)->Option<SubspaceRelation>{
+    let n=g.len().checked_sub(1)?;
+    if g.iter().any(|r|r.len()!=n+1){return None;}
+    let mut previous=1i128;
+    for k in 0..n{
+        let pivot=g[k][k];
+        if pivot<=0{return None;}
+        for i in k+1..=n{
+            for j in k+1..=n{
+                charge(work,6)?;
+                let v=g[i][j].checked_mul(pivot)?.checked_sub(g[i][k].checked_mul(g[k][j])?)?;
+                g[i][j]=div_exact(v,previous)?;
+            }
+            g[i][k]=0;
+        }
+        previous=pivot;
+    }
+    if g[n][n]>0{return Some(SubspaceRelation::Independent);}
+    if g[n][n]!=0{return None;}
+    let mut x=vec![0i128;n];
+    for i in (0..n).rev(){
+        let mut v=g[i][n];
+        for j in i+1..n{
+            charge(work,3)?;
+            v=v.checked_sub(g[i][j].checked_mul(x[j])?)?;
+        }
+        charge(work,2)?;
+        let Some(z)=div_exact(v,g[i][i])else{return Some(SubspaceRelation::NonIntegral);};
+        x[i]=z;
+    }
+    Some(SubspaceRelation::Exact(x))
+}
 impl SharedBasis{
     fn quotient(&self,axis:usize,work:&mut usize)->Option<Self>{
         if axis>=D{return None;}
@@ -309,6 +358,9 @@ impl SharedBasis{
                 shapes.push(v.clone());
             }
         }
+        self.remap(shapes,&mapping,work)
+    }
+    fn remap(&self,shapes:Vec<RankOne>,mapping:&[Vec<TermRef>],work:&mut usize)->Option<Self>{
         if shapes.len()>=self.shapes.len(){return None;}
         let mut groups=Vec::with_capacity(self.groups.len());
         for g in &self.groups{
@@ -328,6 +380,47 @@ impl SharedBasis{
             groups.push(lanes);
         }
         Some(Self{shapes,groups})
+    }
+    fn subspace_quotient(&self,work:&mut usize)->Option<Self>{
+        let mut shapes:Vec<RankOne>=Vec::new();
+        let mut mapping:Vec<Vec<TermRef>>=Vec::new();
+        let mut pivots:Vec<usize>=Vec::new();
+        let mut gram:Vec<Vec<i128>>=Vec::new();
+        for v in &self.shapes{
+            let n=pivots.len();
+            charge(work,(n+1).checked_mul(n+1)?)?;
+            let mut augmented=gram.clone();
+            let cross=pivots.iter().map(|&i|coefficient_gram(&shapes[i],v,work))
+                .collect::<Option<Vec<_>>>()?;
+            let norm=coefficient_gram(v,v,work)?;
+            for (row,&z) in augmented.iter_mut().zip(&cross){row.push(z);}
+            let mut last=cross;last.push(norm);augmented.push(last);
+            match subspace_relation(augmented.clone(),work)?{
+                SubspaceRelation::Exact(x)=>{
+                    mapping.push(pivots.iter().copied().zip(x).filter(|&(_,v)|v!=0).collect());
+                },
+                kind=>{
+                    let id=shapes.len();
+                    mapping.push(vec![(id,1)]);
+                    shapes.push(v.clone());
+                    // Rationally dependent but non-integral shapes are
+                    // retained, not used as independent Gram pivots.
+                    if matches!(kind,SubspaceRelation::Independent)&&n<MAX_SUBSPACE_RANK{
+                        pivots.push(id);
+                        gram=augmented;
+                    }
+                }
+            }
+        }
+        self.remap(shapes,&mapping,work)
+    }
+    fn reduce_subspaces(&self,work:&mut usize)->Option<Self>{
+        let mut local_budget=*work/2;
+        let allowance=local_budget;
+        let local=self.reduce_axes(&mut local_budget);
+        *work-=allowance-local_budget;
+        let source=local.as_ref().unwrap_or(self);
+        source.subspace_quotient(work).or(local)
     }
     fn reduce_axes(&self,work:&mut usize)->Option<Self>{
         let mut result=None;
@@ -375,8 +468,11 @@ impl SharedPlan{
         // old basis if the quotient is not cheaper.
         let mut trial=(*work/4).min(prep.checked_add(execute)?/4);
         let allowance=trial;
-        let l=left.reduce_axes(&mut trial);
-        let r=right.reduce_axes(&mut trial);
+        let mut left_trial=trial/2;
+        let left_allowance=left_trial;
+        let l=left.reduce_subspaces(&mut left_trial);
+        trial-=left_allowance-left_trial;
+        let r=right.reduce_subspaces(&mut trial);
         let candidate=if l.is_some()||r.is_some(){
             let x=l.as_ref().unwrap_or(&left);
             let y=r.as_ref().unwrap_or(&right);
@@ -580,6 +676,42 @@ mod tests{
         assert!(basis.quotient(0,&mut 0).is_none());
         assert!(local_coordinates([1,0,0],[1,1,0],[1,-1,0]).is_none());
         assert!(local_coordinates([0,0,1],[1,0,0],[0,1,0]).is_none());
+    }
+    #[test]
+    fn subspace_quotient_detects_nonlocal_tensor_identity(){
+        let e=[1,0,0];let f=[0,1,0];let p=[1,1,0];
+        let basis=SharedBasis{
+            shapes:vec![vec![e,e,e],vec![e,f,e],vec![f,e,e],vec![f,f,e],vec![p,p,e]],
+            groups:vec![vec![vec![(0,1),(1,1),(2,1),(3,1),(4,-1)]],
+                        vec![vec![(4,2)]]],
+        };
+        assert!(basis.reduce_axes(&mut 100_000).is_none());
+        let q=basis.subspace_quotient(&mut 100_000).unwrap();
+        assert_eq!(q.shapes.len(),4);
+        assert!(q.groups[0][0].is_empty());
+        assert_eq!(q.groups[1][0],vec![(0,2),(1,2),(2,2),(3,2)]);
+        let h=vec![[[1,2,3],[2,4,5],[3,5,8]];3];
+        let value=|s:&SharedBasis,x:usize,y:usize|{
+            let mut z=0i128;
+            for &(i,a) in &s.groups[x][0]{
+                for &(j,b) in &s.groups[y][0]{
+                    z+=a*b*inner(&transform(&s.shapes[i],&h).unwrap(),&s.shapes[j]).unwrap();
+                }
+            }
+            z
+        };
+        for x in 0..2{for y in 0..2{assert_eq!(value(&basis,x,y),value(&q,x,y));}}
+        assert!(basis.subspace_quotient(&mut 0).is_none());
+    }
+    #[test]
+    fn subspace_gram_rejects_fractional_coordinates_and_overflow(){
+        let mut work=1000;
+        // v=(1,0), a=(1,1), b=(1,-1): rational but not integer.
+        assert!(matches!(subspace_relation(vec![vec![2,0,1],vec![0,2,1],vec![1,1,1]],&mut work),
+            Some(SubspaceRelation::NonIntegral)));
+        assert!(matches!(subspace_relation(vec![vec![1,0],vec![0,1]],&mut work),
+            Some(SubspaceRelation::Independent)));
+        assert!(subspace_relation(vec![vec![i128::MAX,0],vec![0,2]],&mut work).is_none());
     }
     #[test]
     fn basis_rejects_fractional_and_third_independent_column(){
