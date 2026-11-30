@@ -2380,3 +2380,59 @@ mod volatile_expression_sql_tests{
             vec![Value::Integer(3),Value::Null,Value::Null],vec![Value::Integer(4),Value::float(3.0),Value::Integer(456)]]);
     }
 }
+
+
+#[cfg(test)]
+mod advanced_predicate_sql_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    #[test]
+    fn null_safe_equality_and_three_valued_ranges(){
+        let mut db=Database::default();
+        use Value::{Boolean as B,Null};
+        assert_eq!(rows(&mut db,"SELECT NULL IS DISTINCT FROM NULL, NULL IS DISTINCT FROM 1, 1 IS NOT DISTINCT FROM NULL, 1 IS NOT DISTINCT FROM 1, 1 IS DISTINCT FROM 2"),
+            vec![vec![B(false),B(true),B(false),B(true),B(true)]]);
+        assert_eq!(rows(&mut db,"SELECT 2 BETWEEN 1 AND 3, 2 NOT BETWEEN 1 AND 3, 2 BETWEEN NULL AND 1, 2 BETWEEN 1 AND NULL, 2 NOT BETWEEN NULL AND 1, NULL BETWEEN 1 AND 3, 2 BETWEEN 3 AND 1"),
+            vec![vec![B(true),B(false),B(false),Null,B(true),Null,B(false)]]);
+        assert_eq!(rows(&mut db,"SELECT 2 IN (1,2,NULL), 3 IN (1,2,NULL), 3 NOT IN (1,2,NULL), 3 NOT IN (1,2), NULL IN (1,2), 3 IN (1,2)"),
+            vec![vec![B(true),Null,Null,B(true),Null,B(false)]]);
+    }
+    #[test]
+    fn native_wide_and_dictionary_comparison(){
+        let mut db=Database::default();
+        use Value::Boolean as B;
+        assert_eq!(rows(&mut db,"SELECT CAST('170141183460469231731687303715884105727' AS HUGEINT) IS DISTINCT FROM CAST('170141183460469231731687303715884105726' AS HUGEINT), CAST('9.99' AS DECIMAL(20,2)) BETWEEN CAST('9.98' AS DECIMAL(20,2)) AND CAST('10.00' AS DECIMAL(20,2)), 'b' BETWEEN 'a' AND 'c', 'a' IN ('z','a','b')"),
+            vec![vec![B(true),B(true),B(true),B(true)]]);
+    }
+    #[test]
+    fn dynamic_patterns_nulls_and_case_expressions(){
+        let mut db=Database::default();
+        use Value::{Boolean as B,Null,Integer as I,Text};
+        db.execute("CREATE TABLE pred(id INTEGER,s VARCHAR,p VARCHAR,lo INTEGER,hi INTEGER,x INTEGER)").unwrap();
+        db.execute("INSERT INTO pred VALUES (1,'Duck','d%',1,4,3),(2,'a_b','a!_b',2,5,1),(3,NULL,'%',1,3,NULL),(4,'abc',NULL,0,9,5)").unwrap();
+        let r=rows(&mut db,"SELECT id,s ILIKE p,s LIKE p ESCAPE '!',x BETWEEN lo AND hi,x IN (lo,hi,NULL),CASE WHEN x BETWEEN lo AND hi THEN 'yes' ELSE 'no' END FROM pred ORDER BY id");
+        assert_eq!(r,vec![
+            vec![I(1),B(true),B(false),B(true),Null,Text("yes".into())],
+            vec![I(2),B(false),B(true),B(false),Null,Text("no".into())],
+            vec![I(3),Null,Null,Null,Null,Text("no".into())],
+            vec![I(4),Null,Null,B(true),Null,Text("yes".into())],
+        ]);
+        assert_eq!(rows(&mut db,"SELECT '🦆' LIKE '_', 'a_b' LIKE 'a!_b' ESCAPE '!', 'Duck' NOT ILIKE 'd%', 'x' LIKE '%' ESCAPE NULL"),
+            vec![vec![B(true),B(true),B(false),Null]]);
+    }
+    #[test]
+    fn literal_where_distinct_uses_two_valued_masks(){
+        let mut db=Database::default();
+        use Value::Integer as I;
+        db.execute("CREATE TABLE pred_filter(id INTEGER,x INTEGER,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO pred_filter VALUES (1,NULL,NULL),(2,2,'a'),(3,3,'b')").unwrap();
+        assert_eq!(rows(&mut db,"SELECT id FROM pred_filter WHERE x IS DISTINCT FROM 2 ORDER BY id"),vec![vec![I(1)],vec![I(3)]]);
+        assert_eq!(rows(&mut db,"SELECT id FROM pred_filter WHERE x IS NOT DISTINCT FROM NULL"),vec![vec![I(1)]]);
+        assert_eq!(rows(&mut db,"SELECT id FROM pred_filter WHERE NOT (s IS DISTINCT FROM 'a')"),vec![vec![I(2)]]);
+        assert_eq!(rows(&mut db,"SELECT id FROM pred_filter WHERE x IS DISTINCT FROM NULL ORDER BY id"),vec![vec![I(2)],vec![I(3)]]);
+        db.execute("CREATE TABLE pred_bool AS SELECT x IS DISTINCT FROM 2 AS d,x BETWEEN 1 AND 3 AS b,x IN (2,3) AS m FROM pred_filter").unwrap();
+        assert_eq!(db.column_types("pred_bool"),Some(&[LogicalType::Boolean;3][..]));
+    }
+}
