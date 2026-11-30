@@ -165,6 +165,16 @@ impl MathematicalStore{
         objects::join_contraction(&self.root,&generation(&self.root,self.generation),
             self.base.version(),left,right,self.base.value(left)?,self.base.value(right)?)
     }
+    /// Scalar contraction of two to eight unary factors on one shared
+    /// variable. Repeated node IDs retain their multiplicity.
+    /// Reads the persisted base checkpoint, not uncheckpointed WAL.
+    pub fn checkpoint_multiway_contraction(&self,inputs:&[NodeId])->Result<super::CheckpointMultiwayContraction>{
+        self.ready()?;
+        if !(2..=super::MAX_INPUTS).contains(&inputs.len()){return Err(DependencyError::SizeLimit);}
+        let values=inputs.iter().map(|&id|self.base.value(id)).collect::<Result<Vec<_>>>()?;
+        objects::multiway_contraction(&self.root,&generation(&self.root,self.generation),
+            self.base.version(),inputs,&values)
+    }
     pub fn checkpoint_weight_moments(&self,id:NodeId)->Result<super::CheckpointWeightMoments>{
         self.ready()?;
         let value=self.base.value(id)?;
