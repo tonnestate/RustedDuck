@@ -1197,6 +1197,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty:f.result_type(),kind:Kind::ListCall(*f,bound)}
         }
         Scalar::BinaryCall(f,args)=>{
+            if let crate::blob::Function::Math(math)=f{
+                return bind_math(*math,args,types,resolve);
+            }
             let mut bound=Vec::new();
             for (i,e) in args.iter().enumerate(){
                 let b=if matches!(e,Scalar::Literal(None)){
@@ -1204,6 +1207,14 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     Bound{ty,kind:Kind::Constant(vec![None])}
                 }else if f.score_arg(i){
                     bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::Double,false),types,resolve)?
+                }else if f.numeric_arg(i){
+                    // Integral SQL literals are otherwise inferred as
+                    // DECIMAL by the generic typed expression binder.
+                    let b=bind(e,types,resolve)?;
+                    if !integer_type(b.ty)&&!matches!(b.ty,LogicalType::Decimal(d) if d.scale()==0){
+                        return Err(error("string index requires an integral argument"));
+                    }
+                    bind(&Scalar::Cast(Box::new(e.clone()),LogicalType::BigInt,false),types,resolve)?
                 }else{bind(e,types,resolve)?};
                 bound.push(b);
             }
@@ -3567,7 +3578,21 @@ impl Bound{
             }
             Kind::BinaryCall(f,args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
-                if f.string_kernel(){
+                if let crate::blob::Function::Math(math)=f{
+                    let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                    let mut cache=BTreeMap::<Vec<Option<i64>>,Vec<Option<i64>>>::new();
+                    for i in 0..n{
+                        let key=inputs.iter().flat_map(|lanes|lanes.iter().map(|c|c.get(i))).collect::<Vec<_>>();
+                        let value=if let Some(v)=cache.get(&key){v.clone()}else{
+                            let v=eval_math(*math,self.ty,args,&inputs,i)?;
+                            if cache.len()<1024{cache.insert(key,v.clone());}
+                            v
+                        };
+                        if value.len()!=width{return Err(QueryError::InvalidBindings);}
+                        for (col,lane) in out.iter_mut().zip(value){col.push(lane);}
+                    }
+                    out.into_iter().map(crate::representation::choose).collect()
+                }else if f.string_kernel(){
                     // Every argument has a fixed bound type. A tuple
                     // of lane values therefore identifies this exact
                     // invocation within the current execution block.
@@ -5714,4 +5739,162 @@ pub(super) fn unnest_output_value(t:LogicalType,v:crate::nested::NestedValue,dic
     let columns=lanes.into_iter().map(|v|crate::representation::choose(vec![v])).collect();
     let block=PredicateBlock::from_columns(1,columns,cache_limit()).map_err(QueryError::from)?;
     Ok(super::wide_select::read_value_at(&block,t,dictionary,0,0))
+}
+
+
+// Native numeric SQL binding. Keep exact values and return domains
+// distinct from the encoded FLOAT/DOUBLE order coordinates.
+fn bind_math(f:numeric::MathFunction,args:&[Scalar],types:&[LogicalType],
+    resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    use numeric::MathFunction::*;
+    use LogicalType::*;
+    if !f.accepts_arity(args.len()){return Err(error("invalid numeric function arity"));}
+    let mut bound=Vec::with_capacity(args.len());
+    for (i,e) in args.iter().enumerate(){
+        let b=match e{
+            Scalar::Literal(None)=>Bound{ty:if i==1&&matches!(f,Round|RoundEven){BigInt}else{Double},kind:Kind::Constant(vec![None])},
+            Scalar::Literal(Some(v))=>{
+                let ty=if i32::try_from(*v).is_ok(){Integer}else{BigInt};
+                Bound{ty,kind:Kind::Constant(wide::encode_value(ty,Some(wide::Integer::Signed(i128::from(*v)))).ok_or_else(||error("numeric literal overflow"))?)}
+            }
+            Scalar::WideLiteral(v)=>{
+                let ty=if v.as_i128().is_some(){HugeInt}else{UHugeInt};
+                Bound{ty,kind:Kind::Constant(wide::encode_value(ty,Some(*v)).ok_or_else(||error("numeric literal overflow"))?)}
+            }
+            _=>bind(e,types,resolve)?,
+        };
+        if !integer_type(b.ty)&&!numeric_type(b.ty){return Err(error("numeric argument required"));}
+        bound.push(b);
+    }
+    let is_null=|i:usize|matches!(args.get(i),Some(Scalar::Literal(None)));
+    if f.integer_only(){
+        let target=if f==Factorial||bound.iter().any(|b|matches!(b.ty,HugeInt|UBigInt|UHugeInt)){HugeInt}else{BigInt};
+        for (i,b) in bound.iter_mut().enumerate(){
+            if is_null(i){*b=Bound{ty:target,kind:Kind::Constant(vec![None;wide::width(&[target])])};continue;}
+            if !integer_type(b.ty)||b.ty==UHugeInt{return Err(error("supported integral arguments required"));}
+            if b.ty!=target{
+                *b=bind(&Scalar::Cast(Box::new(args[i].clone()),target,false),types,resolve)?;
+            }
+        }
+        let ty=target;
+        return Ok(Bound{ty,kind:Kind::BinaryCall(crate::blob::Function::Math(f),bound)});
+    }
+    if matches!(f,Round|RoundEven)&&args.len()==2{
+        if !integer_type(bound[1].ty){return Err(error("rounding precision must be integral"));}
+        if bound[1].ty!=BigInt{
+            bound[1]=bind(&Scalar::Cast(Box::new(args[1].clone()),BigInt,false),types,resolve)?;
+        }
+    }
+    let source=bound[0].ty;
+    let ty=if f==Sign{TinyInt}
+    else if f.classification(){Boolean}
+    else if f.preserves_numeric(){
+        if let Decimal(d)=source{
+            match f{
+                Abs=>source,
+                Ceil|Floor|Trunc|Round|RoundEven=>{
+                    // Fixed-point precision is bound once, never chosen
+                    // from an arbitrary row. Keep a carry digit where
+                    // possible, and reject overflow at the width limit.
+                    let places=if matches!(f,Round|RoundEven)&&args.len()==2{
+                        match &args[1]{
+                            Scalar::Literal(Some(v))=>*v,
+                            Scalar::Literal(None)=>0,
+                            _=>return Err(error("DECIMAL rounding requires constant integral precision")),
+                        }
+                    }else{0};
+                    let scale=places.clamp(0,i64::from(d.scale())) as u8;
+                    let width=if scale==d.scale(){d.width()}else{
+                        (u16::from(d.width()-d.scale())+u16::from(scale)+1).min(38).max(1) as u8
+                    };
+                    Decimal(decimal_type(width,scale)?)
+                }
+                _=>return Err(error("unsupported DECIMAL operation")),
+            }
+        }else{source}
+    }else{Double};
+    if !f.preserves_numeric()&&!f.classification(){
+        for (i,b) in bound.iter_mut().enumerate(){
+            if is_null(i){*b=Bound{ty:Double,kind:Kind::Constant(vec![None])};}
+            else if b.ty!=Double{
+                *b=bind(&Scalar::Cast(Box::new(args[i].clone()),Double,false),types,resolve)?;
+            }
+        }
+    }
+    Ok(Bound{ty,kind:Kind::BinaryCall(crate::blob::Function::Math(f),bound)})
+}
+fn math_integer(ty:LogicalType,lanes:&[Column],i:usize)->Result<wide::Integer,QueryError>{
+    let h=lanes.first().and_then(|v|v.get(i)).ok_or(QueryError::InvalidBindings)?;
+    if matches!(ty,LogicalType::HugeInt|LogicalType::UHugeInt){
+        wide::combine(ty,h,lanes.get(1).and_then(|v|v.get(i)).ok_or(QueryError::InvalidBindings)?)
+            .ok_or(QueryError::InvalidBindings)
+    }else if ty.unsigned(){Ok(wide::Integer::Unsigned(u128::try_from(ty.decode(h)).map_err(|_|QueryError::Overflow)?))}
+    else if ty.signed(){Ok(wide::Integer::Signed(ty.decode(h)))}
+    else{Err(QueryError::InvalidBindings)}
+}
+fn math_decimal(ty:DecimalType,coeff:i128)->Result<Vec<Option<i64>>,QueryError>{
+    let d=Decimal::from_scaled(ty,coeff).map_err(|_|QueryError::Overflow)?;
+    if ty.physical_lanes()==1{Ok(vec![Some(i64::try_from(d.coefficient()).map_err(|_|QueryError::Overflow)?)])}
+    else{
+        let (h,l)=wide::split(LogicalType::HugeInt,wide::Integer::Signed(d.coefficient())).ok_or(QueryError::Overflow)?;
+        Ok(vec![Some(h),Some(l)])
+    }
+}
+fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[Vec<Column>],i:usize)
+    ->Result<Vec<Option<i64>>,QueryError>{
+    use numeric::MathFunction::*;
+    use LogicalType::*;
+    let null=||vec![None;wide::width(&[target])];
+    if inputs.iter().any(|lanes|lanes.first().and_then(|c|c.get(i)).is_none()){return Ok(null());}
+    let encode=|v:wide::Integer|wide::encode_value(target,Some(v)).ok_or(QueryError::Overflow);
+    let signed=|v:i128|encode(wide::Integer::Signed(v));
+    let source=args[0].ty;
+    let places=if matches!(f,Round|RoundEven)&&args.len()==2{
+        let v=math_integer(args[1].ty,&inputs[1],i)?.as_i128().ok_or(QueryError::Overflow)?;
+        i64::try_from(v).map_err(|_|QueryError::Overflow)?
+    }else{0};
+    let h=inputs[0][0].get(i).ok_or(QueryError::InvalidBindings)?;
+    if let Decimal(d)=source{
+        let value=numeric::decode_decimal(d,h,inputs[0].get(1).and_then(|c|c.get(i))).ok_or(QueryError::InvalidBindings)?;
+        let x=value.coefficient();
+        if f==Sign{return signed(x.signum());}
+        if f.classification(){return signed(if f==IsFinite||(f==Signbit&&x<0){1}else{0});}
+        let Decimal(out)=target else{return Err(QueryError::InvalidBindings);};
+        let result=if f==Abs{x.checked_abs().ok_or(QueryError::Overflow)?}
+        else{
+            let drop=(i128::from(d.scale())-i128::from(places)).max(0).min(39) as u32;
+            let q=numeric::rounded_coefficient(x,drop,f).ok_or(QueryError::Overflow)?;
+            let restore=if places<0{i128::from(places).abs().min(39) as u32}else{0};
+            if q==0{0}else{q.checked_mul(10i128.checked_pow(restore).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?}
+        };
+        return math_decimal(out,result);
+    }
+    if integer_type(source){
+        let value=math_integer(source,&inputs[0],i)?;
+        if f.classification(){return signed(if f==IsFinite||(f==Signbit&&matches!(value,wide::Integer::Signed(v) if v<0)){1}else{0});}
+        if f==Sign{return signed(match value{wide::Integer::Signed(v)=>v.signum(),wide::Integer::Unsigned(v)=>i128::from(v!=0)});}
+        if matches!(f,Ceil|Floor|Trunc)||matches!(f,Round|RoundEven)&&places>=0{return encode(value);}
+        if f==Abs&&matches!(value,wide::Integer::Unsigned(_)){return encode(value);}
+        let a=value.as_i128().ok_or(QueryError::Overflow)?;
+        if matches!(f,Round|RoundEven){
+            let drop=places.unsigned_abs().min(39) as u32;
+            let q=numeric::rounded_coefficient(a,drop,f).ok_or(QueryError::Overflow)?;
+            return signed(if q==0{0}else{q.checked_mul(10i128.checked_pow(drop).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?});
+        }
+        let b=if args.len()==2{math_integer(args[1].ty,&inputs[1],i)?.as_i128().ok_or(QueryError::Overflow)?}else{0};
+        // Legacy DuckDB 1.x integral modulo by zero returns NULL.
+        if f==Mod&&b==0{return Ok(null());}
+        return signed(numeric::exact_math(f,a,b).ok_or(QueryError::Overflow)?);
+    }
+    let x=match source{Float=>f64::from(numeric::float_from_key(h)),Double=>numeric::double_from_key(h),_=>return Err(QueryError::InvalidBindings)};
+    let y=if matches!(f,Pow|Atan2){
+        numeric::double_from_key(inputs[1][0].get(i).ok_or(QueryError::InvalidBindings)?)
+    }else{0.0};
+    let v=f.float_value(x,y,places).map_err(|_|QueryError::InvalidBindings)?;
+    match target{
+        Float=>Ok(vec![Some(numeric::float_key(v as f32))]),
+        Double=>Ok(vec![Some(numeric::double_key(v))]),
+        TinyInt|Boolean=>signed(v as i128),
+        _=>Err(QueryError::InvalidBindings),
+    }
 }
