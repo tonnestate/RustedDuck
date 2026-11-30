@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -82,6 +82,11 @@ impl Function{
             "hamming"|"mismatches"=>Self::Hamming,"jaccard"=>Self::Jaccard,
             "jaro_similarity"=>Self::Jaro,"jaro_winkler_similarity"=>Self::JaroWinkler,
             "url_encode"=>Self::UrlEncode,"url_decode"=>Self::UrlDecode,
+            "nfc_normalize"=>Self::NfcNormalize,"strip_accents"=>Self::StripAccents,
+            "length_grapheme"|"char_length_grapheme"|"character_length_grapheme"=>Self::LengthGrapheme,
+            "substring_grapheme"=>Self::SubstringGrapheme,
+            "left_grapheme"=>Self::LeftGrapheme,"right_grapheme"=>Self::RightGrapheme,
+            "regexp_escape"=>Self::RegexpEscape,
             _=>return None,
         })
     }
@@ -99,14 +104,18 @@ impl Function{
         Self::Levenshtein=>"levenshtein",Self::Damerau=>"damerau_levenshtein",Self::Hamming=>"hamming",
         Self::Jaccard=>"jaccard",Self::Jaro=>"jaro_similarity",Self::JaroWinkler=>"jaro_winkler_similarity",
         Self::UrlEncode=>"url_encode",Self::UrlDecode=>"url_decode",
+        Self::NfcNormalize=>"nfc_normalize",Self::StripAccents=>"strip_accents",
+        Self::LengthGrapheme=>"length_grapheme",Self::SubstringGrapheme=>"substring_grapheme",
+        Self::LeftGrapheme=>"left_grapheme",Self::RightGrapheme=>"right_grapheme",
+        Self::RegexpEscape=>"regexp_escape",
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         match self{
             Self::Trim|Self::LTrim|Self::RTrim=>(1..=2).contains(&n),
-            Self::Substring=>(2..=3).contains(&n),
+            Self::Substring|Self::SubstringGrapheme=>(2..=3).contains(&n),
             Self::Replace|Self::Translate|Self::Lpad|Self::Rpad|Self::SplitPart=>n==3,
-            Self::Left|Self::Right|Self::Repeat|Self::Instr|Self::Split|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard=>n==2,
+            Self::Left|Self::Right|Self::LeftGrapheme|Self::RightGrapheme|Self::Repeat|Self::Instr|Self::Split|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard=>n==2,
             Self::Jaro|Self::JaroWinkler=>(2..=3).contains(&n),
             Self::ConcatMany=>(1..=32).contains(&n),Self::ConcatWs=>(2..=32).contains(&n),
             _=>n==self.arity(),
@@ -119,12 +128,14 @@ impl Function{
         matches!(self,Self::Upper|Self::Lower|Self::Replace|Self::Translate|Self::Substring|
             Self::Left|Self::Right|Self::Lpad|Self::Rpad|Self::Repeat|Self::Reverse|
             Self::ConcatMany|Self::ConcatWs|Self::Instr|Self::Split|Self::SplitPart|Self::Chr|
-            Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard|Self::Jaro|Self::JaroWinkler|Self::UrlEncode|Self::UrlDecode)
+            Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard|Self::Jaro|Self::JaroWinkler|Self::UrlEncode|Self::UrlDecode|
+            Self::NfcNormalize|Self::StripAccents|Self::LengthGrapheme|Self::SubstringGrapheme|
+            Self::LeftGrapheme|Self::RightGrapheme|Self::RegexpEscape)
     }
     pub(crate) fn numeric_arg(self,i:usize)->bool{
         match self{
-            Self::Chr=>i==0,Self::Substring=>i>=1,
-            Self::Left|Self::Right|Self::Lpad|Self::Rpad|Self::Repeat=>i==1,
+            Self::Chr=>i==0,Self::Substring|Self::SubstringGrapheme=>i>=1,
+            Self::Left|Self::Right|Self::LeftGrapheme|Self::RightGrapheme|Self::Lpad|Self::Rpad|Self::Repeat=>i==1,
             Self::SplitPart=>i==2,_=>false,
         }
     }
@@ -133,6 +144,11 @@ impl Function{
     // argument tuple. Byte lengths upper-bound Unicode scalar counts.
     // The rolling edit kernel may actually do much less work.
     pub(crate) fn similarity_work(self,args:&[StringArg<'_>])->Option<usize>{
+        if matches!(self,Self::NfcNormalize|Self::StripAccents|Self::LengthGrapheme|Self::SubstringGrapheme|Self::LeftGrapheme|Self::RightGrapheme|Self::RegexpEscape){
+            if args.iter().any(|a|matches!(a,StringArg::Null)){return Some(0);}
+            let Some(StringArg::Text(s))=args.first()else{return None;};
+            return s.len().checked_mul(4)?.checked_add(1);
+        }
         if !matches!(self,Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard|Self::Jaro|Self::JaroWinkler){
             return Some(0);
         }
@@ -154,7 +170,7 @@ impl Function{
                 else if self.numeric_arg(i){!matches!(t,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger)}
                 else{t!=Varchar}
             }){return None;}
-            return Some(match self{Self::Instr|Self::Levenshtein|Self::Damerau|Self::Hamming=>BigInt,Self::Jaccard|Self::Jaro|Self::JaroWinkler=>Double,Self::Split=>TextList,_=>Varchar});
+            return Some(match self{Self::Instr|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::LengthGrapheme=>BigInt,Self::Jaccard|Self::Jaro|Self::JaroWinkler=>Double,Self::Split=>TextList,_=>Varchar});
         }
         match (self,types){
             (Self::Hex,[Blob|Varchar])|(Self::ToBase64,[Blob])|(Self::Decode,[Blob])=>Some(Varchar),
@@ -535,6 +551,40 @@ impl Function{
         match self{
             Self::UrlEncode=>out=url_encode(s)?,
             Self::UrlDecode=>out=url_decode(s)?,
+            Self::NfcNormalize|Self::StripAccents=>{
+                use unicode_normalization::{UnicodeNormalization,char::is_combining_mark};
+                if s.is_ascii(){push_text(&mut out,s)?;}
+                else if self==Self::NfcNormalize{
+                    for ch in s.nfc(){push_char(&mut out,ch)?;}
+                }else{
+                    // Canonical decomposition, mark removal, then
+                    // recomposition preserves unrelated letters and Hangul.
+                    for ch in s.nfd().filter(|&ch|!is_combining_mark(ch)).nfc(){push_char(&mut out,ch)?;}
+                }
+            }
+            Self::LengthGrapheme=>{
+                use unicode_segmentation::UnicodeSegmentation;
+                return Ok(Some(Output::Length(i64::try_from(s.graphemes(true).count()).map_err(|_|"grapheme length overflow")?)));
+            }
+            Self::SubstringGrapheme|Self::LeftGrapheme|Self::RightGrapheme=>{
+                use unicode_segmentation::UnicodeSegmentation;
+                let n=s.graphemes(true).count() as i128;
+                let index=i128::from(int(1)?);
+                let (lo,hi)=match self{
+                    Self::SubstringGrapheme=>{
+                        let pos=if index<0{n+index}else{index-1};
+                        let len=if args.len()==3{i128::from(int(2)?)}else{n-pos};
+                        if len<0{(pos+len,pos)}else{(pos,pos+len)}
+                    }
+                    Self::LeftGrapheme|Self::RightGrapheme=>{
+                        let count=(if index<0{n+index}else{index}).clamp(0,n);
+                        if self==Self::LeftGrapheme{(0,count)}else{(n-count,n)}
+                    }
+                    _=>unreachable!(),
+                };
+                push_text(&mut out,grapheme_slice(s,lo.clamp(0,n) as usize,hi.clamp(0,n) as usize))?;
+            }
+            Self::RegexpEscape=>out=regexp_escape(s)?,
             Self::Upper=>for c in s.chars(){for v in c.to_uppercase(){push_char(&mut out,v)?;}},
             Self::Lower=>for c in s.chars(){for v in c.to_lowercase(){push_char(&mut out,v)?;}},
             Self::Reverse=>for c in s.chars().rev(){push_char(&mut out,c)?;},
@@ -829,5 +879,69 @@ mod similarity_url_tests{
         assert_eq!(url_decode(&e),Ok(s.into()));
         assert_eq!(url_decode("a+b"),Ok("a+b".into()));
         assert!(url_decode("%ZZ").is_err());assert!(url_decode("%FF").is_err());
+    }
+}
+
+
+// Resolve both grapheme boundaries with one forward iterator. The
+// slices retain original UTF-8 bytes; no normalization is implicit.
+fn grapheme_slice(s:&str,start:usize,end:usize)->&str{
+    use unicode_segmentation::UnicodeSegmentation;
+    if end<=start{return "";}
+    let mut boundaries=s.grapheme_indices(true);
+    let Some((a,_))=boundaries.nth(start)else{return "";};
+    let b=boundaries.nth(end-start-1).map_or(s.len(),|(i,_)|i);
+    &s[a..b]
+}
+fn regexp_escape(s:&str)->Result<String,String>{
+    // DuckDB documents RE2-style quoting, including ASCII punctuation
+    // such as ':' and '/'. Preserve all non-ASCII UTF-8 characters.
+    let mut out=String::new();
+    for ch in s.chars(){
+        if ch=='\0'{push_text(&mut out,"\\x00")?;}
+        else{
+            if ch.is_ascii()&&!ch.is_ascii_alphanumeric()&&ch!='_'{push_char(&mut out,'\\')?;}
+            push_char(&mut out,ch)?;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod unicode_port_tests{
+    use super::*;
+    use StringArg::{Text,Int,Null};
+    fn text(f:Function,args:&[StringArg<'_>])->String{
+        match f.apply_string(args).unwrap(){Some(Output::Text(s))=>s,_=>panic!("expected text")}
+    }
+    #[test]
+    fn canonical_normalization_and_accent_removal(){
+        assert_eq!(text(Function::NfcNormalize,&[Text("a\u{308}")]),"ä");
+        assert_eq!(text(Function::NfcNormalize,&[Text("\u{1100}\u{1161}")]),"가");
+        assert_eq!(text(Function::StripAccents,&[Text("mühleisen")]),"muhleisen");
+        assert_eq!(text(Function::StripAccents,&[Text("großmøller ł")]),"großmøller ł");
+        assert_eq!(text(Function::StripAccents,&[Text("e\u{301}")]),"e");
+        assert_eq!(text(Function::StripAccents,&[Text("가")]),"가");
+        assert!(Function::NfcNormalize.apply_string(&[Null]).unwrap().is_none());
+    }
+    #[test]
+    fn extended_graphemes_and_preserved_bytes(){
+        let s="🦆🤦🏼‍♂️🤦🏽‍♀️🦆";
+        assert!(matches!(Function::LengthGrapheme.apply_string(&[Text(s)]),Ok(Some(Output::Length(4)))));
+        assert_eq!(text(Function::SubstringGrapheme,&[Text(s),Int(3),Int(2)]),"🤦🏽‍♀️🦆");
+        assert_eq!(text(Function::LeftGrapheme,&[Text(s),Int(2)]),"🦆🤦🏼‍♂️");
+        assert_eq!(text(Function::RightGrapheme,&[Text(s),Int(2)]),"🤦🏽‍♀️🦆");
+        assert_eq!(text(Function::SubstringGrapheme,&[Text("a\u{308}b"),Int(1),Int(1)]),"a\u{308}");
+        assert_eq!(text(Function::SubstringGrapheme,&[Text("🇩🇪🇫🇷"),Int(-1)]),"🇫🇷");
+        assert_eq!(text(Function::LeftGrapheme,&[Text("a\r\nb"),Int(-1)]),"a\r\n");
+        assert_eq!(text(Function::RightGrapheme,&[Text(""),Int(i64::MAX)]),"");
+    }
+    #[test]
+    fn escape_and_resource_bounds(){
+        assert_eq!(regexp_escape("https://duckdb.org"),Ok(r"https\:\/\/duckdb\.org".into()));
+        assert_eq!(regexp_escape("a\0b"),Ok(r"a\x00b".into()));
+        assert_eq!(regexp_escape("ä🦆_"),Ok("ä🦆_".into()));
+        assert_eq!(Function::NfcNormalize.similarity_work(&[Text("abc")]),Some(13));
+        assert_eq!(Function::LengthGrapheme.similarity_work(&[Null]),Some(0));
     }
 }
