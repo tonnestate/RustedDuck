@@ -179,7 +179,25 @@ pub(super) fn unary_run(bytes:&[u8])->Option<(Option<u64>,usize,usize,&[u8],Weig
     };
     Some((first,n,size,header,weights))
 }
+#[derive(Clone,Copy)]
 pub(super) enum WeightLane<'a>{Raw(&'a [u8]),Polynomial(u128,i128,i128)}
+/// Parse exactly three lanes of a rank-two leaf without reconstructing rows.
+pub(super) fn matrix_lanes(bytes:&[u8])->Option<(usize,usize,&[u8],[WeightLane<'_>;3])>{
+    let (arity,n,size,header,weights)=weight_lane(bytes)?;
+    if arity!=2{return None;}
+    let mut r=Reader{bytes,pos:13+header.len()};
+    let mut lanes=[weights;3];
+    for lane in &mut lanes[..2]{
+        *lane=match r.byte()?{
+            RAW=>WeightLane::Raw(r.take(n*8)?),
+            CONSTANT=>WeightLane::Polynomial(r.value(8)?,0,0),
+            AFFINE if n>=2=>WeightLane::Polynomial(r.value(8)?,r.signed()?,0),
+            QUADRATIC if n>=3=>WeightLane::Polynomial(r.value(8)?,r.signed()?,r.signed()?),
+            _=>return None,
+        };
+    }
+    Some((n,size,header,lanes))
+}
 #[cfg(test)]
 mod tests{
     use super::*;

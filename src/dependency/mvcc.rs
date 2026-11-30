@@ -175,6 +175,14 @@ impl MathematicalStore{
         objects::multiway_contraction(&self.root,&generation(&self.root,self.generation),
             self.base.version(),inputs,&values)
     }
+    /// Contract two rank-two factors over their sole common variable.
+    /// Reads the persisted base checkpoint. max_work is a conservative
+    /// arithmetic/row-access proxy, not a physical I/O or time limit.
+    pub fn checkpoint_tensor_contraction(&self,left:NodeId,right:NodeId,var:crate::Var,max_work:usize)->Result<super::CheckpointTensorContraction>{
+        self.ready()?;
+        objects::tensor_contraction(&self.root,&generation(&self.root,self.generation),
+            self.base.version(),left,right,self.base.value(left)?,self.base.value(right)?,var,max_work)
+    }
     pub fn checkpoint_weight_moments(&self,id:NodeId)->Result<super::CheckpointWeightMoments>{
         self.ready()?;
         let value=self.base.value(id)?;

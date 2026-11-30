@@ -15,6 +15,9 @@ pub use moments::CheckpointWeightMoments;
 mod contraction;
 pub use contraction::{CheckpointJoinContraction,CheckpointMultiwayContraction};
 pub(super) use contraction::{join_contraction,multiway_contraction};
+mod matrix;
+pub use matrix::CheckpointTensorContraction;
+pub(super) use matrix::tensor_contraction;
 
 pub(super) const REFERENCES:&str="graph.rdrefs";
 const LEGACY:&str="graph.rdmath";

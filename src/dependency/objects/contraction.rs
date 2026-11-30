@@ -48,17 +48,19 @@ impl CheckpointMultiwayContraction{
             scanned_pairs:self.scanned_keys,used_general_merge:self.used_general_merge}
     }
 }
-enum Weights{Raw(Vec<u128>),Polynomial(u128,i128,i128)}
+pub(super) enum Weights{Raw(Vec<u128>),Polynomial(u128,i128,i128)}
 impl Weights{
     fn at(&self,i:usize)->Option<u128>{
         match self{Self::Raw(v)=>v.get(i).copied(),Self::Polynomial(a,d,dd)=>term(*a,*d,*dd,i)}
     }
 }
 struct Run{first:u64,last:u64,n:usize,weights:Weights}
-struct Runs{runs:Vec<Run>,rows:usize,first:bool}
+pub(super) struct Runs{runs:Vec<Run>,rows:usize,first:bool}
 impl Runs{
-    fn new()->Self{Self{runs:Vec::new(),rows:0,first:true}}
-    fn push(&mut self,first:u64,n:usize,weights:Weights)->Result<()>{
+    pub(super) fn row_count(&self)->usize{self.rows}
+    pub(super) fn run_count(&self)->usize{self.runs.len()}
+    pub(super) fn new()->Self{Self{runs:Vec::new(),rows:0,first:true}}
+    pub(super) fn push(&mut self,first:u64,n:usize,weights:Weights)->Result<()>{
         if n==0{return Err(bad());}
         let last=first.checked_add((n-1) as u64).ok_or_else(bad)?;
         if self.runs.last().is_some_and(|r|r.last>=first){return Err(bad());}
@@ -160,7 +162,7 @@ fn polynomial_product(runs:&[&Run],offsets:&[usize],n:usize)->Option<(u128,usize
 /// Synchronize all ordered run cursors. Every iteration advances at
 /// least one cursor, including disjoint intervals. No key is counted
 /// twice, because each side's runs are strictly disjoint.
-fn contract_multi(inputs:&[&Runs],version:u64)->Option<CheckpointMultiwayContraction>{
+pub(super) fn contract_multi(inputs:&[&Runs],version:u64)->Option<CheckpointMultiwayContraction>{
     if !(2..=MAX_INPUTS).contains(&inputs.len()){return None;}
     let mut out=CheckpointMultiwayContraction::new(version,inputs.len());
     let mut positions=[0usize;MAX_INPUTS];
