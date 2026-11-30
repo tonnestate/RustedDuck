@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::statistics::{PairMoments,Statistic};
 mod symbolic;
 mod count_tensor;
+mod observation_tensor;
 use symbolic::{MomentSpec,MomentState,SymbolicOp};
 
 type JoinKey=Option<Vec<i64>>; // None: SQL equality cannot match.
@@ -568,13 +569,17 @@ impl Database{
             if contraction.max_groups==0{return Err(QueryError::GroupLimit.into());}
             contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect(),pairs:vec![PairMoments::default();pair_ops.len()]});
         }
-        // Strict admission: only inner COUNT(*) on both grouped sides
-        // and one canonical equality coordinate. Other aggregates and
-        // NULL-extension require their original observation channels.
+        // Exact polynomial observation admission: both grouped sides,
+        // one equality coordinate, no outer extension or statistical
+        // channels. The original profile executor remains authoritative
+        // whenever certification or the optional cost budget fails.
         let compressed=if kind==JoinType::Inner&&keys.iter().all(|k|k.len()==1)&&
-            groups.iter().all(|g|!g.is_empty())&&!kinds.is_empty()&&count_star.len()==kinds.len()&&
-            ops.iter().all(Vec::is_empty)&&cross.is_empty()&&symbolic.is_empty()&&pair_ops.is_empty(){
-            count_tensor::try_contract(&a,&b,kinds.len(),contraction.max_groups,limit)
+            groups.iter().all(|g|!g.is_empty())&&!kinds.is_empty()&&symbolic.is_empty()&&pair_ops.is_empty(){
+            if count_star.len()==kinds.len()&&ops.iter().all(Vec::is_empty)&&cross.is_empty(){
+                count_tensor::try_contract(&a,&b,kinds.len(),contraction.max_groups,limit)
+            }else{
+                observation_tensor::try_contract(&a,&b,&kinds,&count_star,[&ops[0],&ops[1]],&cross,contraction.max_groups,limit)
+            }
         }else{None};
         if let Some(result)=compressed{
             contraction.result=result;

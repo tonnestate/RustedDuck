@@ -112,6 +112,20 @@ fn core_entry(n:usize,a:usize,b:usize,p:usize,q:usize)->Option<i128>{
     }
     Some(sum)
 }
+/// Shared signed Newton Gram kernel for SQL observation channels.
+/// Intervals are certified by the caller; zero observations are
+/// allowed, unlike the natural-factor storage representation.
+pub(crate) fn observation_gram(a:(u64,u64),b:(u64,u64))->Option<(usize,[[i128;3];3])>{
+    if a.0>a.1||b.0>b.1{return None;}
+    let first=a.0.max(b.0);let last=a.1.min(b.1);
+    if first>last{return None;}
+    let n=usize::try_from(last-first).ok()?.checked_add(1)?;
+    let oa=usize::try_from(first-a.0).ok()?;
+    let ob=usize::try_from(first-b.0).ok()?;
+    let mut h=[[0i128;3];3];
+    for p in 0..3{for q in 0..3{h[p][q]=core_entry(n,oa,ob,p,q)?;}}
+    Some((n,h))
+}
 fn fold(rows:&[Vec<i128>],h:&[Vec<i128>],out:usize)->Option<Vec<Vec<i128>>>{
     rows.iter().map(|row|{
         (0..out).map(|j|{

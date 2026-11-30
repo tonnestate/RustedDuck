@@ -8,7 +8,7 @@ mod wal;
 pub use wal::{MathematicalWal,WalRecovery};
 mod mvcc;
 mod objects;
-pub(crate) use objects::try_count_profile_tensor;
+pub(crate) use objects::{try_count_profile_tensor,observation_gram};
 pub use objects::{ObjectStorageStats,ObjectGcReport,CheckpointWeightMoments,CheckpointJoinContraction,CheckpointMultiwayContraction,CheckpointTensorContraction,AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition,TensorObjectStats,TensorDependencyBuilder,TensorDependencyGraph,TensorNodeId,TensorDependencyStats};
 pub use mvcc::{MathematicalStore,MathematicalReader,CompactionReport};
 pub use objects::tensor_objects::dag::{TensorWal,TensorStore,TensorReader,TensorCompactionReport};
