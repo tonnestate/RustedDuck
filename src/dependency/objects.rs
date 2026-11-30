@@ -10,6 +10,8 @@ use std::io::Read;
 use std::path::{Path,PathBuf};
 use std::sync::Arc;
 mod algebraic;
+mod moments;
+pub use moments::CheckpointWeightMoments;
 
 pub(super) const REFERENCES:&str="graph.rdrefs";
 const LEGACY:&str="graph.rdmath";
@@ -365,6 +367,7 @@ pub(super) fn load(root:&Path,dir:&Path)->Result<DependencyGraph>{
     }
     Ok(graph)
 }
+pub(super) use moments::weight_moments;
 pub(super) fn collect(root:&Path,active:u64)->Result<ObjectGcReport>{
     let dir=root.join(DIRECTORY);
     match fs::symlink_metadata(&dir){

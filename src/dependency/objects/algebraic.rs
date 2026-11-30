@@ -119,6 +119,34 @@ pub(super) fn decode(bytes:&[u8])->Option<Vec<u8>>{
     if r.pos!=bytes.len(){return None;}
     Some(out)
 }
+// Read and validate a leaf's lane framing without allocating rows.
+// Coordinates are skipped: the active checkpoint was already fully
+// validated on open or produced by the trusted local writer.
+pub(super) fn weight_lane(bytes:&[u8])->Option<(usize,usize,usize,&[u8],WeightLane<'_>)>{
+    let mut r=Reader{bytes,pos:0};
+    if r.take(8)?!=MAGIC{return None;}
+    let arity=r.byte()? as usize;let header=r.u16()?;let n=r.u16()?;
+    let size=dimensions(arity,header,n)?;
+    if bytes.len()>=size+8{return None;}
+    let prefix=r.take(header)?;
+    for column in 0..=arity{
+        let width=if column==arity{16}else{8};
+        let mode=r.byte()?;
+        let lane=match mode{
+            RAW=>WeightLane::Raw(r.take(n*width)?),
+            CONSTANT=>WeightLane::Polynomial(r.value(width)?,0,0),
+            AFFINE if n>=2=>WeightLane::Polynomial(r.value(width)?,r.signed()?,0),
+            QUADRATIC if n>=3=>WeightLane::Polynomial(r.value(width)?,r.signed()?,r.signed()?),
+            _=>return None,
+        };
+        if column==arity{
+            if r.pos!=bytes.len(){return None;}
+            return Some((arity,n,size,prefix,lane));
+        }
+    }
+    None
+}
+pub(super) enum WeightLane<'a>{Raw(&'a [u8]),Polynomial(u128,i128,i128)}
 #[cfg(test)]
 mod tests{
     use super::*;

@@ -8,7 +8,7 @@ mod wal;
 pub use wal::{MathematicalWal,WalRecovery};
 mod mvcc;
 mod objects;
-pub use objects::{ObjectStorageStats,ObjectGcReport};
+pub use objects::{ObjectStorageStats,ObjectGcReport,CheckpointWeightMoments};
 pub use mvcc::{MathematicalStore,MathematicalReader,CompactionReport};
 use crate::{Error,Factor,Var};
 use std::collections::{BTreeMap,BTreeSet};

@@ -157,6 +157,12 @@ impl MathematicalStore{
     pub fn generation(&self)->u64{self.generation}
     pub fn checkpoint_version(&self)->u64{self.base.version()}
     pub fn log_bytes(&self)->usize{self.wal.log_bytes()}
+    /// Execute against the persisted base checkpoint, not uncheckpointed WAL changes.
+    pub fn checkpoint_weight_moments(&self,id:NodeId)->Result<super::CheckpointWeightMoments>{
+        self.ready()?;
+        let value=self.base.value(id)?;
+        objects::weight_moments(&self.root,&generation(&self.root,self.generation),self.base.version(),id,value)
+    }
     /// Optimistic single-writer version check. Compaction runs before a
     /// new transaction, never after its durable commit. This avoids
     /// reporting a compaction error as a failed committed transaction.
