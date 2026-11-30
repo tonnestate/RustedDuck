@@ -61,6 +61,33 @@ pub(crate) fn factor_costed(matrix:&[Vec<i128>])->Option<(Matrix,Matrix,usize)>{
     }
     Some((u,v,work.checked_add(lookup)?))
 }
+// Reuse the same verified matrix certificates as the ordinary tensor
+// path, but enforce the caller's remaining optimizer budget on both
+// hits and misses. Only coefficients and shape are dependencies;
+// observation weights, target values and other runtime inputs are not.
+fn factor_metered_cached(matrix:&[Vec<i128>],work:&mut usize)->Option<(Matrix,Matrix)>{
+    let m=matrix.len();let n=matrix.first()?.len();
+    if m==0||n==0||m>MAX_DIM||n>MAX_DIM||matrix.iter().any(|r|r.len()!=n){return None;}
+    let lookup=m.checked_mul(n)?.checked_add(2)?.checked_mul(MATRIX_CACHE_ENTRIES+1)?;
+    kernel_charge(work,lookup)?;
+    let key=CoefficientKey{shape:vec![m,n],values:matrix.iter().flatten().copied().collect()};
+    if let Some(c)=MATRIX_CERTIFICATES.try_with(|cache|cache.get(&key)).ok().flatten(){
+        kernel_charge(work,(m+n).checked_mul(c.v.len())?)?;
+        return Some((c.u.clone(),c.v.clone()));
+    }
+    let (u,v,_)=factor_uncached(matrix,m,n,Some(work))?;
+    let rank=v.len();
+    if rank<m.min(n){
+        let cells=(m+n).checked_mul(rank)?;
+        // Cache insertion is optional. Do not spend unmetered copying
+        // or comparison work merely to populate the shared catalog.
+        if kernel_charge(work,lookup.checked_add(cells)?).is_some(){
+            let weight=certificate_weight(&key,cells,m+rank);
+            let _=MATRIX_CERTIFICATES.try_with(|cache|cache.insert(key,MatrixCertificate{u:u.clone(),v:v.clone()},weight));
+        }
+    }
+    Some((u,v))
+}
 fn meter(work:&mut Option<&mut usize>,n:usize)->Option<()>{
     if let Some(left)=work.as_deref_mut(){*left=left.checked_sub(n)?;}
     Some(())
@@ -1248,6 +1275,37 @@ struct ExactGramInverse{
     numerator:Vec<Vec<i128>>,
     denominator:i128,
 }
+// Separate typed artifact namespace, same exact-key infrastructure.
+// The inverse depends on G only, not X^T y or observation count.
+// Changed coefficients cannot hit a stale certificate. Immutable
+// handles may survive eviction, but only their original key authorizes
+// reuse. This catalog is worker-local, not a persisted SQL object.
+const GRAM_CACHE_ENTRIES:usize=4;
+const GRAM_CACHE_WEIGHT:usize=256*1024;
+std::thread_local!{
+    static GRAM_CERTIFICATES:ExecutionCache<CoefficientKey,ExactGramInverse,GRAM_CACHE_ENTRIES,GRAM_CACHE_WEIGHT>=ExecutionCache::default();
+}
+pub fn gram_certificate_cache_stats()->ExecutionCacheStats{
+    GRAM_CERTIFICATES.try_with(|c|c.stats()).unwrap_or_default()
+}
+fn gram_key(gram:&[Vec<i128>],work:&mut usize)->Option<CoefficientKey>{
+    let n=gram.len();
+    if n==0||n>MAX_DIM||gram.iter().any(|row|row.len()!=n){return None;}
+    kernel_charge(work,(n*n+2)*(GRAM_CACHE_ENTRIES+1))?;
+    Some(CoefficientKey{shape:vec![n,n],values:gram.iter().flatten().copied().collect()})
+}
+fn cached_gram_inverse(key:&CoefficientKey,work:&mut usize)->Option<ExactGramInverse>{
+    let v=GRAM_CERTIFICATES.try_with(|c|c.get(key)).ok().flatten()?;
+    let n=v.numerator.len();
+    kernel_charge(work,n*n+1)?;
+    Some(v.as_ref().clone())
+}
+fn remember_gram_inverse(key:CoefficientKey,inverse:&ExactGramInverse,work:&mut usize){
+    let n=inverse.numerator.len();
+    if kernel_charge(work,(n*n+2)*(GRAM_CACHE_ENTRIES+1)+n*n+1).is_none(){return;}
+    let weight=certificate_weight(&key,n*n+1,n+1);
+    let _=GRAM_CERTIFICATES.try_with(|c|c.insert(key,inverse.clone(),weight));
+}
 fn common_gcd<'a>(values:impl Iterator<Item=&'a i128>,denominator:i128,
     work:&mut usize)->Option<i128>{
     if denominator<=0{return None;}
@@ -1450,7 +1508,7 @@ fn reduced_delta_core(dirs:&[(&[i128],i128)],n:usize,work:&mut usize)
         dirs.iter().any(|(x,w)|x.len()!=n||*w==0){return None;}
     kernel_charge(work,k.checked_mul(n)?)?;
     let p=dirs.iter().map(|(x,_)|x.to_vec()).collect::<Vec<_>>();
-    let (t,b,_)=factor_uncached(&p,k,n,Some(work))?;
+    let (t,b)=factor_metered_cached(&p,work)?;
     let rank=b.len();
     if rank==0||rank>=k||rank>8||rank>n/2{return None;}
     kernel_charge(work,k.checked_mul(rank)?.checked_mul(rank)?.checked_mul(4)?)?;
@@ -1579,11 +1637,26 @@ pub struct ExactIncrementalRegression{
 }
 impl ExactIncrementalRegression{
     pub fn from_statistics(stats:ExactRegression,work:&mut usize)->Option<Self>{
+        // Cache probing is optional and bounded, with a reserved
+        // fallback budget. Every hit must still certify the NEW rhs.
+        let mut trial=*work/4;let budget=trial;
+        let key=if stats.weight>0{gram_key(&stats.gram,&mut trial)}else{None};
+        let candidate=key.as_ref().and_then(|key|{
+            let inverse=cached_gram_inverse(key,&mut trial)?;
+            let model=inverse.model(&stats,&mut trial)?;
+            Some((inverse,model))
+        });
+        *work-=budget-trial;
+        if let Some((inverse,model))=candidate{
+            return Some(Self{stats,model:Some(model),inverse:Some(inverse)});
+        }
         let model=if stats.weight==0{None}else{Some(stats.fit_rank_reduced(work)?)};
         let inverse=if model.as_ref().is_some_and(|m|m.rank()==stats.feature_count()){
-            // Inverse caching is optional. Bound its setup cost.
             let mut trial=*work/2;let budget=trial;
             let v=ExactGramInverse::rebuild(&stats.gram,&mut trial);
+            if let (Some(key),Some(inverse))=(key,v.as_ref()){
+                remember_gram_inverse(key,inverse,&mut trial);
+            }
             *work-=budget-trial;v
         }else{None};
         Some(Self{stats,model,inverse})
@@ -1825,5 +1898,62 @@ mod delta_subspace_tests{
         let result=inv.update_subspace(&[&p,&q],&[vec![1,1],vec![1,1]],&mut work).unwrap();
         let mut expected=a;expected[0][0]=2;expected[1][1]=2;expected[0][1]=1;expected[1][0]=1;
         assert_eq!(Some(result),ExactGramInverse::rebuild(&expected,&mut work));
+    }
+}
+
+
+#[cfg(test)]
+mod mathematical_structure_catalog_tests{
+    use super::*;
+    #[test]
+    fn delta_certificate_reuses_structure_not_weights(){
+        let a=[1,0,0,0];let b=[0,1,0,0];let c=[1,1,0,0];
+        let first:[(&[i128],i128);3]=[(&a,2),(&b,3),(&c,1)];
+        let second:[(&[i128],i128);3]=[(&a,4),(&b,-1),(&c,2)];
+        let mut work=100_000;
+        let before=matrix_certificate_cache_stats();
+        let (basis,g)=reduced_delta_core(&first,4,&mut work).unwrap();
+        let after=matrix_certificate_cache_stats();
+        assert_eq!(after.inserts,before.inserts+1);
+        let (b2,h)=reduced_delta_core(&second,4,&mut work).unwrap();
+        assert_eq!(matrix_certificate_cache_stats().hits,after.hits+1);
+        assert_eq!(basis,b2);assert_ne!(g,h);
+        for i in 0..4{for j in 0..4{
+            let expected=second.iter().map(|(x,w)|w*x[i]*x[j]).sum::<i128>();
+            let mut actual=0;
+            for l in 0..b2.len(){for m in 0..b2.len(){actual+=b2[l][i]*h[l][m]*b2[m][j];}}
+            assert_eq!(actual,expected);
+        }}
+        assert!(reduced_delta_core(&second,4,&mut 0).is_none());
+        let changed=[1,1,1,0];
+        let third:[(&[i128],i128);3]=[(&a,4),(&b,-1),(&changed,2)];
+        let before=matrix_certificate_cache_stats();
+        assert!(reduced_delta_core(&third,4,&mut work).is_none());
+        assert_eq!(matrix_certificate_cache_stats().misses,before.misses+1);
+    }
+    #[test]
+    fn gram_inverse_reused_across_targets_but_not_changed_features(){
+        let mut work=1_000_000;
+        let mut a=ExactRegression::new(2).unwrap();
+        let mut b=ExactRegression::new(2).unwrap();
+        for x in 0i128..3{
+            a.observe(&[1,x],2+x,1,&mut work).unwrap();
+            b.observe(&[1,x],4-2*x,1,&mut work).unwrap();
+        }
+        let before=gram_certificate_cache_stats();
+        let first=ExactIncrementalRegression::from_statistics(a,&mut work).unwrap();
+        let after=gram_certificate_cache_stats();
+        assert_eq!(after.inserts,before.inserts+1);
+        let second=ExactIncrementalRegression::from_statistics(b.clone(),&mut work).unwrap();
+        assert_eq!(gram_certificate_cache_stats().hits,after.hits+1);
+        assert_eq!(first.inverse,second.inverse);
+        assert_ne!(first.model(),second.model());
+        assert_eq!(second.model().cloned(),b.fit_rank_reduced(&mut work));
+        b.observe(&[1,5],7,1,&mut work).unwrap();
+        let before=gram_certificate_cache_stats();
+        let third=ExactIncrementalRegression::from_statistics(b.clone(),&mut work).unwrap();
+        assert_eq!(gram_certificate_cache_stats().misses,before.misses+1);
+        assert_eq!(third.model().cloned(),b.fit_rank_reduced(&mut work));
+        assert!(ExactIncrementalRegression::from_statistics(b,&mut 0).is_none());
     }
 }
