@@ -3586,6 +3586,7 @@ impl Bound{
                                     Some(v)=>dictionary.get(v).map(|s|StringArg::Text(s.as_ref())).ok_or(QueryError::InvalidBindings),
                                 }
                             }).collect::<Result<Vec<_>,QueryError>>()?;
+                            charge(work,f.similarity_work(&arguments).ok_or(QueryError::Overflow)?,1)?;
                             f.apply_string(&arguments).map_err(|_|QueryError::InvalidBindings)?
                         };
                         let value=match result{
