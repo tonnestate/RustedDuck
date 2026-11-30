@@ -7,7 +7,7 @@ use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, JsonArrow(bool), BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Slash, IntSlash, Percent, Power, Semi, Colon, Op(Compare) }
-#[derive(Clone)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
 pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>,pub unnest_source:Option<UnnestSource>,pub ppr_source:Option<PprSource>,pub derived:Option<DerivedSource>}
@@ -159,8 +159,12 @@ pub(crate) struct Select {
     pub distinct_args:Vec<bool>,
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub joins:Vec<JoinType>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
+    pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
+#[derive(Clone)]
+pub(crate) struct HavingSpec{pub predicate:Condition,pub aggregates:Vec<(String,Item,bool)>}
+pub(crate) const MAX_GROUPING_SETS:usize=64;
 pub(crate) const MAX_KEYS:usize=32;
 pub(crate) const MAX_KEY_COLUMNS:usize=16;
 pub(crate) struct KeySpec{pub columns:Vec<String>,pub primary:bool}
@@ -283,7 +287,7 @@ fn render_tokens(tokens:&[Token])->String{
 pub(crate) fn parse_check(source:&str)->Result<Condition,String>{
     if source.len()>MAX_CHECK_BYTES{return Err("CHECK expression length limit".into());}
     let aliases=std::collections::BTreeMap::new();
-    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases:&aliases};
+    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases:&aliases,having_aggregates:None};
     let c=p.disjunction(0)?;
     if p.peek().is_some(){return Err("unexpected CHECK expression token".into());}
     Ok(c)
@@ -301,7 +305,7 @@ pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<Str
     if n.qualifier.is_some(){return Err("qualified CHECK column not supported".into());}
     out.insert(n.column.clone());Ok(())
 }
-struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>}
+struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>,having_aggregates:Option<Vec<(String,Item,bool)>>}
 impl Parser<'_> {
     fn peek(&self)->Option<&Token>{self.tokens.get(self.at)}
     fn next(&mut self)->Option<Token>{let t=self.peek()?.clone();self.at+=1;Some(t)}
@@ -1260,7 +1264,16 @@ impl Parser<'_> {
         }
         if let Some(spec)=self.regex_function()?{return Ok(Condition::Regex(spec));}
         if let Some(spec)=self.pattern_function()?{return Ok(Condition::Pattern(spec));}
-        let n=self.name()?;
+        let n=if self.having_aggregates.is_some()&&matches!(self.peek(),Some(Token::Word(w)) if matches!(w.as_str(),"count"|"sum"|"min"|"max"|"avg"))&&self.tokens.get(self.at+1)==Some(&Token::L){
+            let distinct=matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="distinct");
+            let item=self.item()?;
+            if !matches!(&item,Item::Aggregate(..)|Item::AggregateExpression(..)){return Err("HAVING requires aggregate reference".into());}
+            let aggregates=self.having_aggregates.as_mut().expect("HAVING scope");
+            if aggregates.len()>=32{return Err("HAVING aggregate limit".into());}
+            let name=format!(".having_{}",aggregates.len());
+            aggregates.push((name.clone(),item,distinct));
+            Name{qualifier:None,column:name}
+        }else{self.name()?};
         if let Some(spec)=self.pattern_after(n.clone())?{return Ok(Condition::Pattern(spec));}
         if self.eat("is"){
             let not=self.eat("not");
@@ -1535,10 +1548,69 @@ impl Parser<'_> {
             }
         }
         let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
-        let mut groups=Vec::new();
-        if self.eat("group"){self.word("by")?;groups.push(self.name()?);
-            while self.take(Token::Comma){groups.push(self.name()?);}}
-        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,aliases,
+        let mut groups=Vec::new();let mut grouping_sets=None;
+        if self.eat("group"){
+            self.word("by")?;
+            if self.eat("all"){
+                for item in &items{
+                    match item{
+                        Item::Column(n)=>{if !groups.contains(n){groups.push(n.clone());}},
+                        Item::Aggregate(..)|Item::AggregateExpression(..)=>{},
+                        Item::Expression(Scalar::ListCall(crate::list::Function::Statistical(_),_))=>{},
+                        _=>return Err("GROUP BY ALL currently requires named nonaggregate columns".into()),
+                    }
+                }
+            }else if self.eat("grouping"){
+                self.word("sets")?;self.expect(Token::L)?;
+                let mut sets=Vec::new();
+                loop{
+                    if sets.len()>=MAX_GROUPING_SETS{return Err("grouping set limit".into());}
+                    let set=if self.take(Token::L){
+                        let mut keys=Vec::new();
+                        if !self.take(Token::R){
+                            loop{keys.push(self.name()?);if keys.len()>64{return Err("group key limit".into());}if !self.take(Token::Comma){break;}}
+                            self.expect(Token::R)?;
+                        }
+                        keys
+                    }else{vec![self.name()?]};
+                    for key in &set{if !groups.contains(key){groups.push(key.clone());}}
+                    sets.push(set);
+                    if !self.take(Token::Comma){break;}
+                }
+                self.expect(Token::R)?;grouping_sets=Some(sets);
+            }else{
+                let rollup=self.eat("rollup");let cube=!rollup&&self.eat("cube");
+                if rollup||cube{
+                    self.expect(Token::L)?;
+                    if !self.take(Token::R){
+                        loop{
+                            if groups.len()>=64{return Err("group key limit".into());}
+                            groups.push(self.name()?);if !self.take(Token::Comma){break;}
+                        }
+                        self.expect(Token::R)?;
+                    }
+                    if groups.iter().enumerate().any(|(i,k)|groups[..i].contains(k)){return Err("duplicate ROLLUP/CUBE key".into());}
+                    let sets=if rollup{
+                        if groups.len()+1>MAX_GROUPING_SETS{return Err("ROLLUP set limit".into());}
+                        (0..=groups.len()).rev().map(|n|groups[..n].to_vec()).collect()
+                    }else{
+                        if groups.len()>6{return Err("CUBE set limit".into());}
+                        (0..(1usize<<groups.len())).rev().map(|mask|groups.iter().enumerate()
+                            .filter_map(|(i,k)|((mask>>i)&1!=0).then(||k.clone())).collect()).collect()
+                    };
+                    grouping_sets=Some(sets);
+                }else{
+                    groups.push(self.name()?);
+                    while self.take(Token::Comma){groups.push(self.name()?);}
+                }
+            }
+        }
+        let having=if self.eat("having"){
+            self.having_aggregates=Some(Vec::new());
+            let predicate=self.disjunction(0)?;
+            Some(HavingSpec{predicate,aggregates:self.having_aggregates.take().expect("HAVING scope")})
+        }else{None};
+        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,grouping_sets,having,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{
@@ -1771,7 +1843,7 @@ pub(crate) fn parse(sql:&str)->Result<Statement,String>{
     parse_with_types(sql,&std::collections::BTreeMap::new())
 }
 pub(crate) fn parse_with_types(sql:&str,aliases:&std::collections::BTreeMap<String,LogicalType>)->Result<Statement,String>{
-    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases};
+    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases,having_aggregates:None};
     let mut s=p.statement()?;
     if p.eat("returning"){
         if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){
@@ -3207,7 +3279,7 @@ mod conditional_ddl_tests{
 /// Parse one built-in logical type without admitting statement syntax.
 pub(crate) fn parse_type_expression(text:&str)->Result<LogicalType,String>{
     let aliases=std::collections::BTreeMap::new();
-    let mut p=Parser{tokens:lex(text)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases:&aliases};
+    let mut p=Parser{tokens:lex(text)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases:&aliases,having_aggregates:None};
     let ty=p.logical_type()?;
     if p.peek().is_some(){return Err("unexpected type expression token".into());}
     Ok(ty)
