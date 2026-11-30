@@ -2020,3 +2020,36 @@ mod trim_concat_compatibility_tests{
         assert!(db.execute("SELECT trim('a','b','c')").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod native_string_processing_sql_tests{
+    use super::*;
+    fn text(s:&str)->Value{Value::Text(s.into())}
+    #[test]
+    fn native_string_functions_in_scalar_queries(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT upper('äbc'),lcase('ÄBC'),replace('aba','a','xy'),translate('abcd','abc','XY'),substring('a🦆bc',2,2),substr('a🦆bc',-2),left('a🦆bc',2),right('a🦆bc',2),lpad('x',4,'äb'),rpad('abc',2,'x'),repeat('ä',3),reverse('a🦆b'),instr('ä🦆x','x'),strpos('abc','z'),chr(129414)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![text("ÄBC"),text("äbc"),text("xybxy"),text("XYd"),text("🦆b"),text("bc"),text("a🦆"),text("bc"),text("äbäx"),text("ab"),text("äää"),text("b🦆a"),Value::Integer(3),Value::Integer(0),text("🦆")]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT concat('a',NULL,'b'),concat_ws(',', 'a',NULL,'','b'),concat_ws(NULL,'a'),upper(NULL),substring('abc',NULL),repeat('a',NULL),split_part('a;b;c',';',2),split_part('a;b',';',3)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![text("ab"),text("a,,b"),Value::Null,Value::Null,Value::Null,Value::Null,text("b"),text("")]]);
+        assert!(db.execute("SELECT repeat('x',9223372036854775807)").is_err());
+        assert!(db.execute("SELECT replace('a','b')").is_err());
+    }
+    #[test]
+    fn column_inputs_list_projection_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE st(id INTEGER,s VARCHAR,sep VARCHAR,n INTEGER)").unwrap();
+        db.execute("INSERT INTO st VALUES (1,'a;;b;',';',2),(2,'ä🦆','',1),(3,NULL,';',1),(4,'a;;b;',';',2)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,string_split(s,sep),split_part(s,sep,n),substring(s,n),concat_ws(sep,s,'z') FROM st ORDER BY id").unwrap()else{panic!("rows")};
+        let list=|v:&[&str]|Value::TextList(v.iter().map(|&s|Some(std::sync::Arc::<str>::from(s))).collect::<Vec<_>>().into());
+        assert_eq!(rows[0],vec![Value::Integer(1),list(&["a","","b",""]),text(""),text(";;b;"),text("a;;b;;z")]);
+        assert_eq!(rows[1],vec![Value::Integer(2),list(&["ä","🦆"]),text("ä"),text("ä🦆"),text("ä🦆z")]);
+        assert_eq!(rows[2],vec![Value::Integer(3),Value::Null,Value::Null,Value::Null,text("z")]);
+        assert_eq!(&rows[0][1..],&rows[3][1..]);
+        db.execute("CREATE TABLE st_out AS SELECT split(s,sep) AS parts,upper(s) AS u,strpos(s,sep) AS p FROM st").unwrap();
+        assert_eq!(db.column_types("st_out"),Some(&[LogicalType::TextList,LogicalType::Varchar,LogicalType::BigInt][..]));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT parts FROM st_out").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![list(&["a","","b",""])]);
+    }
+}
