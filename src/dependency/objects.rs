@@ -16,7 +16,7 @@ mod contraction;
 pub use contraction::{CheckpointJoinContraction,CheckpointMultiwayContraction};
 pub(super) use contraction::{join_contraction,multiway_contraction};
 mod matrix;
-pub use matrix::{CheckpointTensorContraction,AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction};
+pub use matrix::{CheckpointTensorContraction,AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition};
 pub(super) use matrix::{tensor_contraction,algebraic_tensor_contraction};
 
 pub(super) const REFERENCES:&str="graph.rdrefs";

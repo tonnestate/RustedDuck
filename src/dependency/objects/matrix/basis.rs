@@ -8,6 +8,8 @@ use super::super::moments::choose;
 use crate::dependency::{charge,DependencyError,NodeId,Result,Value};
 use crate::{Error,Var};
 use std::path::Path;
+mod composition;
+pub use composition::AlgebraicTensorComposition;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AlgebraicTensor{
