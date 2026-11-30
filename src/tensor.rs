@@ -61,6 +61,120 @@ pub(crate) fn factor_costed(matrix:&[Vec<i128>])->Option<(Matrix,Matrix,usize)>{
     }
     Some((u,v,work.checked_add(lookup)?))
 }
+/// Evolution counters on the current worker. A related-key candidate
+/// is not an exact cache hit; only independently verified successors
+/// are counted. Old certificate handles are never modified.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct MatrixCertificateEvolutionStats{
+    pub evolved:u64,
+    pub reused_rows:u64,
+    pub reconstructed_rows:u64,
+    pub appended_directions:u64,
+}
+std::thread_local!{
+    static MATRIX_EVOLUTION:std::cell::Cell<MatrixCertificateEvolutionStats>=
+        std::cell::Cell::new(MatrixCertificateEvolutionStats::default());
+}
+pub fn matrix_certificate_evolution_stats()->MatrixCertificateEvolutionStats{
+    MATRIX_EVOLUTION.try_with(|c|c.get()).unwrap_or_default()
+}
+fn record_matrix_evolution(delta:MatrixCertificateEvolutionStats){
+    let _=MATRIX_EVOLUTION.try_with(|c|{
+        let mut v=c.get();
+        v.evolved=v.evolved.saturating_add(delta.evolved);
+        v.reused_rows=v.reused_rows.saturating_add(delta.reused_rows);
+        v.reconstructed_rows=v.reconstructed_rows.saturating_add(delta.reconstructed_rows);
+        v.appended_directions=v.appended_directions.saturating_add(delta.appended_directions);
+        c.set(v);
+    });
+}
+
+// A retained basis must be triangular in its own pivot order.
+// New residual directions vanish at every previous pivot; their
+// pivot column need not be larger than the preceding pivot column.
+fn certificate_pivots(b:&Matrix,n:usize,work:&mut usize)->Option<Vec<usize>>{
+    let mut pivots=Vec::with_capacity(b.len());
+    for (i,row) in b.iter().enumerate(){
+        if row.len()!=n{return None;}
+        kernel_charge(work,n+i)?;
+        if pivots.iter().any(|&p|row[p]!=0){return None;}
+        pivots.push(row.iter().position(|&x|x!=0)?);
+    }
+    Some(pivots)
+}
+
+// Evolve P=T*B using immutable predecessor rows and basis directions.
+// A changed row is reduced against B, with checked exact division.
+// An independent residual may extend B. The successor is published
+// only after full reconstruction AND a rank certificate for T;
+// otherwise a lost direction could inflate the reported true rank.
+fn evolve_matrix_certificate(matrix:&[Vec<i128>],key:&CoefficientKey,old:&MatrixCertificate,
+    work:&mut usize)->Option<(Matrix,Matrix,MatrixCertificateEvolutionStats)>{
+    let m=matrix.len();let n=matrix.first()?.len();
+    if key.shape.len()!=2||key.shape[1]!=n||key.shape[0]==0||
+        key.values.len()!=key.shape[0].checked_mul(n)?||old.u.len()!=key.shape[0]||
+        matrix.iter().any(|row|row.len()!=n){return None;}
+    let rank=old.v.len();
+    let max_rank=8usize.min(m.min(n).checked_sub(1)?);
+    if rank==0||rank>max_rank||old.u.iter().any(|row|row.len()!=rank){return None;}
+    kernel_charge(work,rank.checked_mul(n)?)?;
+    let mut basis=old.v.clone();
+    let mut pivots=certificate_pivots(&basis,n,work)?;
+    // Index exact old rows; hashes never authorize reuse.
+    let mut rows=std::collections::BTreeMap::<&[i128],usize>::new();
+    for (i,row) in key.values.chunks_exact(n).enumerate(){
+        kernel_charge(work,n.checked_mul(key.shape[0]+1)?)?;
+        rows.insert(row,i);
+    }
+    let mut matches=Vec::with_capacity(m);
+    for row in matrix{
+        kernel_charge(work,n.checked_mul(key.shape[0]+1)?)?;
+        matches.push(rows.get(row.as_slice()).copied());
+    }
+    let reused=matches.iter().filter(|v|v.is_some()).count();
+    // Require meaningful overlap before attempting an evolution.
+    if reused==0||reused*2<m{return None;}
+    let mut coefficients=Vec::<Vec<i128>>::with_capacity(m);
+    for (row,old_index) in matrix.iter().zip(matches){
+        if let Some(i)=old_index{
+            kernel_charge(work,basis.len())?;
+            let mut t=old.u[i].clone();t.resize(basis.len(),0);
+            coefficients.push(t);
+            continue;
+        }
+        kernel_charge(work,n)?;
+        let mut residual=row.clone();
+        let mut t=Vec::with_capacity(max_rank);
+        for (v,&p) in basis.iter().zip(&pivots){
+            kernel_charge(work,3*n+2)?;
+            let q=kernel_div_exact(residual[p],v[p])?;
+            for j in 0..n{residual[j]=residual[j].checked_sub(q.checked_mul(v[j])?)?;}
+            t.push(q);
+        }
+        kernel_charge(work,n)?;
+        if let Some(p)=residual.iter().position(|&x|x!=0){
+            if basis.len()>=max_rank{return None;}
+            // The residual has zero entries at all previous pivots.
+            basis.push(residual);pivots.push(p);t.push(1);
+        }
+        coefficients.push(t);
+    }
+    let r=basis.len();
+    kernel_charge(work,m.checked_mul(r)?.checked_add(r*n)?)?;
+    for row in &mut coefficients{row.resize(r,0);}
+    // Full reconstruction against the NEW matrix, including reused rows.
+    for i in 0..m{for j in 0..n{
+        kernel_charge(work,2*r+1)?;
+        let value=(0..r).try_fold(0i128,|s,k|s.checked_add(coefficients[i][k].checked_mul(basis[k][j])?))?;
+        if value!=matrix[i][j]{return None;}
+    }}
+    let transpose=(0..r).map(|k|coefficients.iter().map(|row|row[k]).collect::<Vec<_>>()).collect::<Vec<_>>();
+    factor_basis_columns(&transpose,work)?;
+    let delta=MatrixCertificateEvolutionStats{evolved:1,reused_rows:reused as u64,
+        reconstructed_rows:(m-reused) as u64,appended_directions:(r-rank) as u64};
+    Some((coefficients,basis,delta))
+}
+
 // Reuse the same verified matrix certificates as the ordinary tensor
 // path, but enforce the caller's remaining optimizer budget on both
 // hits and misses. Only coefficients and shape are dependencies;
@@ -75,7 +189,25 @@ fn factor_metered_cached(matrix:&[Vec<i128>],work:&mut usize)->Option<(Matrix,Ma
         kernel_charge(work,(m+n).checked_mul(c.v.len())?)?;
         return Some((c.u.clone(),c.v.clone()));
     }
-    let (u,v,_)=factor_uncached(matrix,m,n,Some(work))?;
+    // Try at most two recent related certificates, reserving most
+    // of the budget for ordinary exact factorization on failure.
+    let mut evolved=None;
+    let mut trial=*work/3;let allowance=trial;
+    if kernel_charge(&mut trial,MATRIX_CACHE_ENTRIES).is_some(){
+        let candidates=MATRIX_CERTIFICATES.try_with(|cache|cache.candidates()).unwrap_or_default();
+        for (prior,certificate) in candidates.into_iter().rev().take(2){
+            if prior.shape.get(1)!=Some(&n){continue;}
+            if let Some(value)=evolve_matrix_certificate(matrix,&prior,&certificate,&mut trial){
+                evolved=Some(value);break;
+            }
+        }
+    }
+    *work-=allowance-trial;
+    let (u,v)=if let Some((u,v,delta))=evolved{
+        record_matrix_evolution(delta);(u,v)
+    }else{
+        let (u,v,_)=factor_uncached(matrix,m,n,Some(work))?;(u,v)
+    };
     let rank=v.len();
     if rank<m.min(n){
         let cells=(m+n).checked_mul(rank)?;
@@ -1955,5 +2087,58 @@ mod mathematical_structure_catalog_tests{
         assert_eq!(gram_certificate_cache_stats().misses,before.misses+1);
         assert_eq!(third.model().cloned(),b.fit_rank_reduced(&mut work));
         assert!(ExactIncrementalRegression::from_statistics(b,&mut 0).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod certificate_evolution_tests{
+    use super::*;
+    fn key(m:&Matrix)->CoefficientKey{
+        CoefficientKey{shape:vec![m.len(),m[0].len()],values:m.iter().flatten().copied().collect()}
+    }
+    #[test]
+    fn changed_rows_reuse_basis_and_extend_only_for_new_direction(){
+        let old=vec![vec![1,0,0,0],vec![0,1,0,0],vec![1,1,0,0],vec![2,1,0,0]];
+        let (u,v,_)=factor_uncached(&old,4,4,None).unwrap();
+        let cert=MatrixCertificate{u,v};
+        let mut work=100_000;
+        let mut next=old.clone();next[2]=vec![3,2,0,0];
+        let (t,b,s)=evolve_matrix_certificate(&next,&key(&old),&cert,&mut work).unwrap();
+        assert_eq!(b,cert.v);
+        assert_eq!((s.reused_rows,s.reconstructed_rows,s.appended_directions),(3,1,0));
+        for i in 0..4{for j in 0..4{
+            assert_eq!((0..b.len()).map(|k|t[i][k]*b[k][j]).sum::<i128>(),next[i][j]);
+        }}
+        next[2]=vec![3,2,1,0];
+        let (_,b,s)=evolve_matrix_certificate(&next,&key(&old),&cert,&mut work).unwrap();
+        assert_eq!(b.len(),3);
+        assert_eq!(s.appended_directions,1);
+        assert!(evolve_matrix_certificate(&next,&key(&old),&cert,&mut 0).is_none());
+    }
+    #[test]
+    fn rank_loss_does_not_publish_an_overcomplete_basis(){
+        let old=vec![vec![1,0,0,0],vec![2,0,0,0],vec![0,1,0,0],vec![1,1,0,0]];
+        let (u,v,_)=factor_uncached(&old,4,4,None).unwrap();
+        let cert=MatrixCertificate{u,v};
+        let next=vec![old[0].clone(),old[1].clone(),vec![3,0,0,0],vec![4,0,0,0]];
+        assert!(evolve_matrix_certificate(&next,&key(&old),&cert,&mut 100_000).is_none());
+        let (_,b)=factor_metered_cached(&next,&mut 100_000).unwrap();
+        assert_eq!(b.len(),1);
+    }
+    #[test]
+    fn metered_catalog_evolves_and_reuses_the_successor(){
+        let old=vec![vec![1,0,0,0],vec![0,1,0,0],vec![1,1,0,0],vec![2,1,0,0]];
+        let mut work=100_000;
+        factor_metered_cached(&old,&mut work).unwrap();
+        let mut next=old.clone();next[3]=vec![5,3,0,0];
+        let before=matrix_certificate_evolution_stats();
+        let (u,v)=factor_metered_cached(&next,&mut work).unwrap();
+        let after=matrix_certificate_evolution_stats();
+        assert_eq!(after.evolved,before.evolved+1);
+        assert_eq!(after.reused_rows,before.reused_rows+3);
+        let before=matrix_certificate_cache_stats();
+        assert_eq!(factor_metered_cached(&next,&mut work),Some((u,v)));
+        assert_eq!(matrix_certificate_cache_stats().hits,before.hits+1);
     }
 }
