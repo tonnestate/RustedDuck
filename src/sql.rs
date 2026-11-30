@@ -131,7 +131,7 @@ pub(crate) enum Agg {Count,Sum,Min,Max,Avg}
 #[derive(Clone)]
 pub(crate) enum Condition {
     Compare(Name,Compare,Option<Integer>), RealCompare(Name,Compare,String), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
-    SubqueryExists(String),SubqueryCompare(Name,Compare,bool,String),Constant(bool),
+    SubqueryExists(String),SubqueryCompare(Name,Compare,bool,String),ColumnCompare(Name,Compare,Name),Constant(bool),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 #[derive(Clone)]
@@ -296,7 +296,7 @@ pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<Str
             check_columns(a,out)?;return check_columns(b,out);
         }
         Condition::Not(a)=>return check_columns(a,out),
-        Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)|Condition::Constant(_)=>return Err("subquery in CHECK unsupported".into()),
+        Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)|Condition::ColumnCompare(..)|Condition::Constant(_)=>return Err("subquery in CHECK unsupported".into()),
     };
     if n.qualifier.is_some(){return Err("qualified CHECK column not supported".into());}
     out.insert(n.column.clone());Ok(())
@@ -1318,6 +1318,13 @@ impl Parser<'_> {
             self.expect(Token::L)?;
             let Scalar::TextLiteral(source)=self.subquery_source()?else{return Err("invalid quantified source".into());};
             return Ok(Condition::SubqueryCompare(n,op,all,source));
+        }
+        // Qualified RHS columns permit an explicit correlation edge.
+        // Ordinary literals, including NULL/TRUE/FALSE, keep their
+        // original grammar. General column predicates still require
+        // a dedicated binder and are not lowered as literals.
+        if matches!(self.peek(),Some(Token::Word(_)))&&self.tokens.get(self.at+1)==Some(&Token::Dot){
+            return Ok(Condition::ColumnCompare(n,op,self.name()?));
         }
         self.comparison_literal(n,op)
     }
