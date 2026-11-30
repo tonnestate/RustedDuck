@@ -6004,7 +6004,7 @@ fn math_common_domain(types:&[LogicalType])->Result<LogicalType,DatabaseError>{
 // including when a parent expression already filtered the block.
 fn conditional_function(f:crate::blob::Function)->bool{
     use crate::blob::Function::*;
-    matches!(f,CaseWhen|If|Coalesce|IfNull|NullIf|TypeOf)
+    matches!(f,CaseWhen|CaseValue|If|Coalesce|IfNull|NullIf|TypeOf)
 }
 fn conditional_value(e:&Scalar,types:&[LogicalType],
     resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
@@ -6046,6 +6046,28 @@ fn bind_conditional(f:crate::blob::Function,args:&[Scalar],types:&[LogicalType],
             conditional_type_name(ty).ok_or_else(||error("TYPEOF unsupported nested descriptor"))?
         };
         return Ok(Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(name))});
+    }
+    if f==CaseValue{
+        // Bind comparison and result domains independently. NULL keys
+        // never match, even if the selector itself is NULL.
+        let key=|i:usize|i==0||(i+1<args.len()&&i%2==1);
+        let mut keys=Vec::new();let mut results=Vec::new();let mut bound=Vec::with_capacity(args.len());
+        for (i,e) in args.iter().enumerate(){
+            let b=conditional_value(e,types,resolve)?;
+            if !matches!(e,Scalar::Literal(None)){
+                if key(i){keys.push(b.ty);}else{results.push(b.ty);}
+            }
+            bound.push(b);
+        }
+        let kt=conditional_domain(&keys)?;let ty=conditional_domain(&results)?;
+        if !(integer_type(kt)||numeric_type(kt)||matches!(kt,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Blob|LogicalType::Uuid)){
+            return Err(error("simple CASE equality unsupported for this domain"));
+        }
+        let mut cast=Vec::with_capacity(args.len());
+        for (i,b) in bound.into_iter().enumerate(){
+            cast.push(conditional_cast(b,&args[i],if key(i){kt}else{ty},types,resolve)?);
+        }
+        return Ok(Bound{ty,kind:Kind::BinaryCall(f,cast)});
     }
     let case=matches!(f,CaseWhen|If);
     let is_condition=|i:usize|case&&i+1<args.len()&&i%2==0;
@@ -6133,6 +6155,35 @@ fn eval_conditional(f:crate::blob::Function,ty:LogicalType,args:&[Bound],block:&
                 }
                 remaining=no;
             }
+            if !remaining.is_empty(){
+                let values=eval_conditional_subset(args.last().ok_or(QueryError::InvalidBindings)?,
+                    block,selected,&remaining,work,dictionary)?;
+                conditional_scatter(&mut out,&values,&remaining)?;
+            }
+        }
+        CaseValue=>{
+            let selector=args[0].eval(block,selected,n,work,dictionary)?;
+            let mut default_rows=Vec::new();
+            remaining.retain(|&i|{
+                if selector[0].get(i).is_some(){true}else{default_rows.push(i);false}
+            });
+            for pair in args[1..args.len()-1].chunks_exact(2){
+                if remaining.is_empty(){break;}
+                let candidate=eval_conditional_subset(&pair[0],block,selected,&remaining,work,dictionary)?;
+                let mut yes=Vec::new();let mut no=Vec::new();
+                for (j,&i) in remaining.iter().enumerate(){
+                    if candidate[0].get(j).is_some()&&selector.iter().zip(&candidate).all(|(a,b)|a.get(i)==b.get(j)){
+                        yes.push(i);
+                    }else{no.push(i);}
+                }
+                if !yes.is_empty(){
+                    let values=eval_conditional_subset(&pair[1],block,selected,&yes,work,dictionary)?;
+                    conditional_scatter(&mut out,&values,&yes)?;
+                }
+                remaining=no;
+            }
+            remaining.extend(default_rows);
+            remaining.sort_unstable();
             if !remaining.is_empty(){
                 let values=eval_conditional_subset(args.last().ok_or(QueryError::InvalidBindings)?,
                     block,selected,&remaining,work,dictionary)?;
