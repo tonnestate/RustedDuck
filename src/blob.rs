@@ -129,6 +129,23 @@ impl Function{
         }
     }
     pub(crate) fn score_arg(self,i:usize)->bool{matches!(self,Self::Jaro|Self::JaroWinkler)&&i==2}
+    // Conservative logical work estimate for a previously unseen
+    // argument tuple. Byte lengths upper-bound Unicode scalar counts.
+    // The rolling edit kernel may actually do much less work.
+    pub(crate) fn similarity_work(self,args:&[StringArg<'_>])->Option<usize>{
+        if !matches!(self,Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard|Self::Jaro|Self::JaroWinkler){
+            return Some(0);
+        }
+        if args.iter().any(|a|matches!(a,StringArg::Null)){return Some(0);}
+        let [StringArg::Text(a),StringArg::Text(b),..]=args else{return None;};
+        let linear=a.len().checked_add(b.len())?.checked_add(1)?;
+        match self{
+            Self::Hamming=>Some(linear),
+            Self::Jaccard=>linear.checked_mul(usize::BITS as usize-linear.leading_zeros() as usize),
+            _ if a==b||a.is_empty()||b.is_empty()=>Some(linear),
+            _=>linear.checked_add(a.len().checked_mul(b.len())?),
+        }
+    }
     pub(crate) fn result_type(self,types:&[LogicalType])->Option<LogicalType>{
         use LogicalType::*;
         if self.string_kernel(){
