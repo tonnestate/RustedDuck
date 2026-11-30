@@ -2807,7 +2807,7 @@ mod recursive_tensor_learning_tests{
 const MAX_GRID_TRANSFER_CELLS:usize=262_144;
 type GridArc<T>=std::sync::Arc<T>;
 
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 struct GridTransfer{
     left:usize,
     right:usize,
@@ -2931,8 +2931,16 @@ fn grid_prefix_cost(dims:&[usize],first:usize)->Option<usize>{
         s.checked_add(grid_product_cost(dims[j],1,dims[j+1])?)
     })
 }
-fn grid_tree_dirty_cost(dims:&[usize],dirty:&[bool],lo:usize,hi:usize)->Option<usize>{
-    if hi-lo==1||!dirty[lo..hi].iter().any(|&v|v){return Some(0);}
+// At most eight observation axes: one exact bit per dependency.
+// A subtree test is constant-time and does not rescan its leaves.
+fn grid_interval_mask(lo:usize,hi:usize)->u16{
+    ((1u16<<(hi-lo))-1)<<lo
+}
+fn grid_dirty_mask(dirty:&[bool])->u16{
+    dirty.iter().enumerate().fold(0u16,|mask,(i,&v)|if v{mask|(1u16<<i)}else{mask})
+}
+fn grid_tree_dirty_cost(dims:&[usize],dirty:u16,lo:usize,hi:usize)->Option<usize>{
+    if hi-lo==1||dirty&grid_interval_mask(lo,hi)==0{return Some(0);}
     let mid=lo+(hi-lo)/2;
     grid_tree_dirty_cost(dims,dirty,lo,mid)?
         .checked_add(grid_tree_dirty_cost(dims,dirty,mid,hi)?)?
@@ -2949,11 +2957,11 @@ fn grid_tree_admissible(dims:&[usize])->Option<bool>{
     Some(e.cells<=prefix_cells&&e.single_edit_sum<prefix_sum)
 }
 impl GridContractionNode{
-    fn evolve(transfers:&[GridArc<GridTransfer>],dirty:&[bool],old:Option<&GridArc<Self>>,
+    fn evolve(transfers:&[GridArc<GridTransfer>],dirty:u16,old:Option<&GridArc<Self>>,
         lo:usize,hi:usize,stats:&mut TensorGridUpdateStats,work:&mut usize)->Option<GridArc<Self>>{
-        kernel_charge(work,1+hi-lo)?;
+        kernel_charge(work,2)?;
         if let Some(old)=old{
-            if !dirty[lo..hi].iter().any(|&v|v){
+            if dirty&grid_interval_mask(lo,hi)==0{
                 stats.reused_tree_nodes+=2*(hi-lo)-1;
                 return Some(old.clone());
             }
@@ -2965,8 +2973,24 @@ impl GridContractionNode{
         let prior=old.and_then(|n|n.children.as_ref());
         let a=Self::evolve(transfers,dirty,prior.map(|p|&p.0),lo,mid,stats,work)?;
         let b=Self::evolve(transfers,dirty,prior.map(|p|&p.1),mid,hi,stats,work)?;
-        let product=GridArc::new(a.product.compose(&b.product,work)?);
-        stats.computed_tree_nodes+=1;
+        // Descendants may change while their complete product does
+        // not. Propagate product identity, but retain NEW children:
+        // reverting to the old node would lose their dependencies.
+        let product=if let Some(old)=old.filter(|_|prior.is_some_and(|p|
+            GridArc::ptr_eq(&a.product,&p.0.product)&&GridArc::ptr_eq(&b.product,&p.1.product))){
+            stats.cutoff_tree_products+=1;
+            old.product.clone()
+        }else{
+            let value=a.product.compose(&b.product,work)?;
+            stats.computed_tree_nodes+=1;
+            if let Some(old)=old{
+                kernel_charge(work,value.values.len()+2)?;
+                if value==*old.product{
+                    stats.equal_tree_products+=1;
+                    old.product.clone()
+                }else{GridArc::new(value)}
+            }else{GridArc::new(value)}
+        };
         Some(GridArc::new(Self{product,children:Some((a,b))}))
     }
 }
@@ -3020,6 +3044,24 @@ impl GridPairCertificate{
         let mut dims=vec![transfers.first()?.left];
         dims.extend(transfers.iter().map(|t|t.right));
         let old_tree=old.and_then(|p|p.tree.as_ref());
+        let mut effective_dirty=grid_dirty_mask(dirty);
+        // Full dependency keys are still checked before local
+        // transfer construction. Once computed, exact output equality
+        // authorizes reusing its immutable mathematical value.
+        if old_tree.is_some(){
+            if let Some(old)=old{
+                for j in 0..axes{
+                    if dirty[j]{
+                        kernel_charge(work,transfers[j].values.len()+2)?;
+                        if transfers[j].as_ref()==old.transfers[j].as_ref(){
+                            transfers[j]=old.transfers[j].clone();
+                            effective_dirty&=!(1u16<<j);
+                            stats.equal_transfers+=1;
+                        }
+                    }
+                }
+            }
+        }
         // Prefix-only predecessors keep their existing representation.
         // On initial creation (or empty-grid recovery) and tree
         // evolution, compare admissibility against the prefix bound.
@@ -3029,16 +3071,18 @@ impl GridPairCertificate{
             let candidate=(||{
                 kernel_charge(&mut trial,axes*axes*4)?;
                 if !grid_tree_admissible(&dims)?{return None;}
-                if old_tree.is_some()&&grid_tree_dirty_cost(&dims,dirty,0,axes)?>grid_prefix_cost(&dims,0)?{
+                if old_tree.is_some()&&grid_tree_dirty_cost(&dims,effective_dirty,0,axes)?>grid_prefix_cost(&dims,0)?{
                     return None;
                 }
-                GridContractionNode::evolve(&transfers,dirty,old_tree,0,axes,&mut tree_stats,&mut trial)
+                GridContractionNode::evolve(&transfers,effective_dirty,old_tree,0,axes,&mut tree_stats,&mut trial)
             })();
             *work-=budget-trial;
             if let Some(tree)=candidate{
                 stats.tree_pairs+=1;
                 stats.reused_tree_nodes+=tree_stats.reused_tree_nodes;
                 stats.computed_tree_nodes+=tree_stats.computed_tree_nodes;
+                stats.equal_tree_products+=tree_stats.equal_tree_products;
+                stats.cutoff_tree_products+=tree_stats.cutoff_tree_products;
                 return Some(Self{transfers,prefixes:Vec::new(),tree:Some(tree)});
             }
             stats.tree_fallbacks+=1;
@@ -3089,6 +3133,9 @@ pub struct TensorGridUpdateStats{
     pub computed_tree_nodes:usize,
     pub reused_tree_nodes:usize,
     pub tree_fallbacks:usize,
+    pub equal_transfers:usize,
+    pub equal_tree_products:usize,
+    pub cutoff_tree_products:usize,
     pub reused_model:bool,
     pub work_units:usize,
 }
@@ -3614,5 +3661,47 @@ mod balanced_grid_contraction_tests{
         let fresh=ExactMultiTargetRegression::from_tensor_grid(&[changed],&[b],next.weights(),&mut work).unwrap();
         assert_eq!(next.statistics(),&fresh);
         assert_eq!(next.shared_model().as_deref(),fresh.fit(&mut work).as_ref());
+    }
+}
+
+
+#[cfg(test)]
+mod tree_semantic_cutoff_tests{
+    use super::*;
+    fn constant(scale:i128,work:&mut usize)->TensorTrain{
+        TensorTrain::from_separable_sum(&[scale],&[vec![vec![1,1];8]],work).unwrap()
+    }
+    #[test]
+    fn equal_local_transfer_does_not_recompute_any_ancestor(){
+        let mut work=2_000_000;
+        let x=constant(1,&mut work);let y=constant(3,&mut work);
+        let grid=ExactTensorGridLearning::new(vec![x],vec![y],
+            vec![vec![1,2];8],&mut work).unwrap();
+        let (next,s)=grid.update_weights(&[(0,vec![2,1])],&mut work).unwrap();
+        assert_eq!((s.computed_transfers,s.equal_transfers,s.computed_tree_nodes),(2,2,0));
+        assert!(s.reused_model);
+        assert!(GridArc::ptr_eq(grid.pairs[0].tree.as_ref().unwrap(),next.pairs[0].tree.as_ref().unwrap()));
+        assert_eq!(next.version(),1);
+    }
+    #[test]
+    fn equal_subproduct_cuts_off_ancestors_but_keeps_new_children(){
+        let mut work=2_000_000;
+        let x=constant(1,&mut work);let y=constant(2,&mut work);
+        let grid=ExactTensorGridLearning::new(vec![x.clone()],vec![y.clone()],
+            vec![vec![1,2];8],&mut work).unwrap();
+        // 3*3 -> 1*9, so the first two-axis product is unchanged.
+        let (next,s)=grid.update_weights(&[(0,vec![1,0]),(1,vec![4,5])],&mut work).unwrap();
+        assert_eq!((s.computed_tree_nodes,s.equal_tree_products,s.cutoff_tree_products),(2,2,4));
+        assert!(s.reused_model);
+        let before=grid.pairs[0].tree.as_ref().unwrap();
+        let after=next.pairs[0].tree.as_ref().unwrap();
+        assert!(!GridArc::ptr_eq(before,after));
+        assert!(GridArc::ptr_eq(&before.product,&after.product));
+        // Subsequent edit must use the NEW 9-weight sibling, not
+        // its old value 3, even though their parent output was equal.
+        let (next,_)=next.update_weights(&[(0,vec![2,0])],&mut work).unwrap();
+        let fresh=ExactMultiTargetRegression::from_tensor_grid(&[x],&[y],next.weights(),&mut work).unwrap();
+        assert_eq!(next.statistics(),&fresh);
+        assert_eq!(next.statistics().total_weight(),2*9*3i128.pow(6));
     }
 }
