@@ -46,6 +46,7 @@ mod reduce;
 mod quotient;
 mod substitution;
 mod basis;
+pub use basis::join_basis_cache_stats;
 mod planner;
 pub use reduce::evaluate_projected;
 

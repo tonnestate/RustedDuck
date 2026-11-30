@@ -5,6 +5,8 @@
 use crate::{Factor, Key, Semiring, Var};
 use crate::planner::{Pair, Row, MAX_BASIS_ROWS};
 use std::collections::BTreeMap;
+use crate::execution_cache::{ExecutionCache,ExecutionCacheStats};
+use std::sync::Arc;
 
 const MAX_RANK: usize = 8;
 const MAX_WORK: u128 = 2_000_000;
@@ -147,25 +149,137 @@ struct BasisVector {
     opposite: Sparse,
 }
 
-/// Construct A=UV by sparse rational elimination and accumulate VB online.
-/// Each new basis vector has zeros at every earlier pivot and value one at
-/// its own pivot. Later reductions cannot reintroduce earlier pivots.
-/// A profile that reduces to zero is reconstructed by its recorded
-/// coefficients; a nonzero residual adds its normalized vector exactly.
-pub(super) fn try_contract<S: Semiring>(
-    pair: &Pair<'_, S>,
-) -> Option<Factor<S>> {
-    S::quotient_from_natural(1)?;
-    let (left, right, lp, rp) = (pair.left, pair.right, pair.lp, pair.rp);
-    let (ls, rs) = (&pair.ls, &pair.rs);
-    let (input, baseline, matched) = (pair.input, pair.baseline, pair.matched);
-    if input > MAX_BASIS_ROWS || matched < 3 || baseline <= input.saturating_mul(8) {
-        return None;
+// The complete left factor, including the eliminated coordinate, is
+// the certificate key. No partner keys or values are cached. A change
+// in any left weight, scope or tuple cannot hit an old certificate.
+const CACHE_ENTRIES:usize=4;
+const CACHE_WEIGHT:usize=1024*1024;
+const MAX_KEY_WORDS:usize=8192;
+#[derive(Clone,Debug)]
+struct LeftBasis{
+    vectors:Vec<(Vec<Key>,Sparse)>,
+    coefficients:BTreeMap<Key,Vec<Rational>>,
+}
+std::thread_local!{
+    static LEFT_BASES:ExecutionCache<Vec<u64>,LeftBasis,CACHE_ENTRIES,CACHE_WEIGHT>=ExecutionCache::default();
+}
+/// Cache statistics for sparse rational JOIN basis certificates on the
+/// current worker thread. These are storage proxies, not process RSS.
+pub fn join_basis_cache_stats()->ExecutionCacheStats{
+    LEFT_BASES.try_with(|c|c.stats()).unwrap_or_default()
+}
+fn left_key<S:Semiring>(left:&Factor<S>,lp:usize,work:&mut Work)->Option<Vec<u64>>{
+    let arity=left.scope.len();
+    let words=3usize.checked_add(arity)?.checked_add(left.rows.len().checked_mul(arity.checked_add(2)?)?)?;
+    if words>MAX_KEY_WORDS{return None;}
+    // Bounded exact comparisons, including construction of the key.
+    work.charge((words as u128).checked_mul((CACHE_ENTRIES+1) as u128)?)?;
+    let mut key=Vec::with_capacity(words);
+    key.extend([arity as u64,lp as u64,left.rows.len() as u64]);
+    key.extend(left.scope.iter().map(|&v|u64::from(v)));
+    for (row,w) in &left.rows{
+        key.extend_from_slice(row);
+        let w=w.quotient_natural()?;
+        key.extend([w as u64,(w>>64) as u64]);
     }
-    // Count sparse-coordinate work, not wall time. Rational operations can
-    // cost more than native integer products; leave a conservative margin.
-    let mut work = Work { remaining: (baseline / 2).min(MAX_WORK) };
-    work.charge(input)?;
+    Some(key)
+}
+impl LeftBasis{
+    /// Exact elimination over *every* left join key. The certificate
+    /// reconstructs each left profile independently before admission.
+    fn build<S:Semiring>(pair:&Pair<'_,S>,work:&mut Work)->Option<Self>{
+        let mut vectors=Vec::<(Vec<Key>,Sparse)>::new();
+        let mut coefficients=BTreeMap::new();
+        for (&key,rows) in &pair.ls{
+            work.charge(rows.len() as u128)?;
+            let original=sparse_profile(rows,pair.lp)?;
+            let mut residual=original.clone();
+            let mut c=Vec::new();
+            for (pivot,v) in &vectors{
+                work.charge(1)?;
+                let a=residual.get(pivot).copied().unwrap_or(Rational::ZERO);
+                c.push(a);
+                if !a.is_zero(){
+                    work.charge(v.len() as u128)?;
+                    add_scaled(&mut residual,v,a.neg()?)?;
+                }
+            }
+            if let Some((pivot,&a))=residual.first_key_value(){
+                if vectors.len()>=MAX_RANK{return None;}
+                let pivot=pivot.clone();
+                work.charge(residual.len() as u128)?;
+                let inverse=Rational::ONE.div(a)?;
+                for x in residual.values_mut(){*x=x.mul(inverse)?;}
+                c.push(a);vectors.push((pivot,residual));
+            }
+            let mut check=Sparse::new();
+            for ((_,v),&a) in vectors.iter().zip(&c){
+                if a.is_zero(){continue;}
+                work.charge(v.len() as u128)?;
+                add_scaled(&mut check,v,a)?;
+            }
+            work.charge(original.len() as u128)?;
+            if check!=original{return None;}
+            coefficients.insert(key,c);
+        }
+        if vectors.len()>=pair.ls.len(){return None;}
+        Some(Self{vectors,coefficients})
+    }
+    fn weight(&self,key_words:usize)->usize{
+        let mut bytes=256usize.saturating_add(8usize.saturating_mul(key_words));
+        for (pivot,row) in &self.vectors{
+            bytes=bytes.saturating_add(128+8*pivot.len());
+            for coordinate in row.keys(){
+                bytes=bytes.saturating_add(128+8*coordinate.len());
+            }
+        }
+        for c in self.coefficients.values(){
+            bytes=bytes.saturating_add(128+32*c.len());
+        }
+        bytes
+    }
+    /// Contract the saved left coefficients against the *current* right
+    /// relation. Nonmatching left keys contribute zero.
+    fn bind<S:Semiring>(&self,pair:&Pair<'_,S>,work:&mut Work)->Option<Vec<BasisVector>>{
+        if self.vectors.len()>=pair.matched{return None;}
+        let mut basis=Vec::with_capacity(self.vectors.len());
+        for (pivot,v) in &self.vectors{
+            work.charge(v.len() as u128)?;
+            basis.push(BasisVector{pivot:pivot.clone(),vector:v.clone(),opposite:Sparse::new()});
+        }
+        for (&key,c) in &self.coefficients{
+            work.charge(1)?;
+            let Some(rows)=pair.rs.get(&key)else{continue;};
+            work.charge(rows.len() as u128)?;
+            let opposite=sparse_profile(rows,pair.rp)?;
+            for (entry,&a) in basis.iter_mut().zip(c){
+                if a.is_zero(){continue;}
+                work.charge(opposite.len() as u128)?;
+                add_scaled(&mut entry.opposite,&opposite,a)?;
+            }
+        }
+        Some(basis)
+    }
+}
+fn cached_basis<S:Semiring>(pair:&Pair<'_,S>,work:&mut Work)->Option<Vec<BasisVector>>{
+    let key=left_key(pair.left,pair.lp,work)?;
+    let hit=LEFT_BASES.try_with(|c|c.get(&key)).ok().flatten();
+    let certificate=if let Some(c)=hit{c}else{
+        let c=LeftBasis::build(pair,work)?;
+        let weight=c.weight(key.len());
+        // Cache insertion is optional; the proven factorization can
+        // still be used when the resident budget rejects it.
+        let _=LEFT_BASES.try_with(|cache|cache.insert(key,c.clone(),weight));
+        Arc::new(c)
+    };
+    certificate.bind(pair,work)
+}
+
+/// Original matched-key-only streaming path, retained for inputs where
+/// full left certification is not affordable or has too high a rank.
+fn online_basis<S:Semiring>(pair:&Pair<'_,S>,work:&mut Work)->Option<Vec<BasisVector>>{
+    let (lp,rp)=(pair.lp,pair.rp);
+    let (ls,rs)=(&pair.ls,&pair.rs);
     let mut basis: Vec<BasisVector> = Vec::new();
 
     for (k, lrows) in ls {
@@ -191,6 +305,32 @@ pub(super) fn try_contract<S: Semiring>(
             basis.push(BasisVector { pivot, vector: residual, opposite: scaled });
         }
     }
+    Some(basis)
+}
+
+/// Construct A=UV by exact rational elimination. Reuse an independently
+/// reconstructed complete left certificate when affordable, otherwise
+/// use matched-key streaming. Both attempts share one work allowance.
+pub(super) fn try_contract<S: Semiring>(
+    pair: &Pair<'_, S>,
+) -> Option<Factor<S>> {
+    S::quotient_from_natural(1)?;
+    let (left, right, lp, rp) = (pair.left, pair.right, pair.lp, pair.rp);
+    let (input, baseline, matched) = (pair.input, pair.baseline, pair.matched);
+    if input > MAX_BASIS_ROWS || matched < 3 || baseline <= input.saturating_mul(8) {
+        return None;
+    }
+    // Count sparse-coordinate work, not wall time. Rational operations can
+    // cost more than native integer products; leave a conservative margin.
+    let mut work = Work { remaining: (baseline / 2).min(MAX_WORK) };
+    work.charge(input)?;
+    // Reserve at least half the remaining allowance for the original
+    // path. Failed cache admission cannot consume the entire budget.
+    let cap=work.remaining/2;
+    let mut attempt=Work{remaining:cap};
+    let cached=cached_basis(pair,&mut attempt);
+    work.charge(cap-attempt.remaining)?;
+    let basis=match cached{Some(b)=>b,None=>online_basis(pair,&mut work)?};
     if basis.len() >= matched { return None; }
 
     let mut left_scope = left.scope.clone();
@@ -229,4 +369,61 @@ pub(super) fn try_contract<S: Semiring>(
         if weight != S::zero() { out.rows.insert(key, weight); }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod certificate_tests{
+    use super::*;
+    use crate::planner::Slices;
+    fn slices(f:&Factor<u128>,pos:usize)->Slices<'_,u128>{
+        let mut out=Slices::new();
+        for (row,w) in f.rows(){out.entry(row[pos]).or_default().push((row.as_slice(),w));}
+        out
+    }
+    fn pair<'a>(left:&'a Factor<u128>,right:&'a Factor<u128>)->Pair<'a,u128>{
+        let ls=slices(left,1);let rs=slices(right,0);
+        let mut baseline=0u128;let mut matched=0;
+        for (k,a) in &ls{if let Some(b)=rs.get(k){matched+=1;baseline+=a.len() as u128*b.len() as u128;}}
+        Pair{left,right,lp:1,rp:0,input:(left.rows.len()+right.rows.len()) as u128,ls,rs,baseline,matched}
+    }
+    #[test]
+    fn exact_left_basis_reused_with_different_right_support_and_weights(){
+        // Rank two, with nonproportional left profiles and actual
+        // join-key subsets changing between successive requests.
+        let left=Factor::new(vec![1,2],(0u64..24).flat_map(|k|
+            (0u64..16).map(move|x|(vec![x,k],(1+x+k*(1+x%3)) as u128)))).unwrap();
+        let right=|first:u64,last:u64,mul:u128|Factor::new(vec![2,3],(first..last).flat_map(|k|
+            (0u64..256).map(move|y|(vec![k,y],mul*(1+(k+y)%7) as u128)))).unwrap();
+        let a=right(0,24,1);let b=right(6,24,3);
+        let before=join_basis_cache_stats();
+        let p=pair(&left,&a);
+        let actual=try_contract(&p).unwrap();
+        assert_eq!(actual,left.contract(&a,Some(2)).unwrap());
+        let first=join_basis_cache_stats();
+        assert_eq!(first.inserts,before.inserts+1);
+        let q=pair(&left,&b);
+        let actual=try_contract(&q).unwrap();
+        assert_eq!(actual,left.contract(&b,Some(2)).unwrap());
+        assert_eq!(join_basis_cache_stats().hits,first.hits+1);
+        // Same scope/support but one changed weight must miss.
+        let changed=Factor::new(vec![1,2],left.rows().iter().map(|(row,&w)|
+            (row.clone(),w+u128::from(row.as_slice()==[0,0])))).unwrap();
+        let actual=try_contract(&pair(&changed,&a)).unwrap();
+        assert_eq!(actual,changed.contract(&a,Some(2)).unwrap());
+        assert_eq!(join_basis_cache_stats().misses,first.misses+1);
+    }
+    #[test]
+    fn full_rank_outside_matched_support_does_not_change_results(){
+        let left=Factor::new(vec![1,2],(0u64..24).flat_map(|k|(0u64..16).filter_map(move|x|{
+            let w=if k<12{1+x+k*(1+x%3)}else{u64::from(x==k-12)};
+            (w>0).then_some((vec![x,k],w as u128))
+        }))).unwrap();
+        let right=Factor::new(vec![2,3],(0u64..12).flat_map(|k|
+            (0u64..256).map(move|y|(vec![k,y],(1+(k+y)%5) as u128)))).unwrap();
+        let p=pair(&left,&right);
+        let before=join_basis_cache_stats();
+        let actual=try_contract(&p).unwrap();
+        assert_eq!(actual,left.contract(&right,Some(2)).unwrap());
+        assert_eq!(join_basis_cache_stats().inserts,before.inserts);
+    }
 }
