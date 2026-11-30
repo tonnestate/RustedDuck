@@ -20,7 +20,7 @@ impl Channel{
         }
     }
 }
-#[derive(Clone,Debug)]
+#[derive(Clone)]
 struct Request{
     kind:Agg,
     terms:Vec<(Pair,i128)>,
