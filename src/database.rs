@@ -2053,3 +2053,35 @@ mod native_string_processing_sql_tests{
         assert_eq!(rows[0],vec![list(&["a","","b",""])]);
     }
 }
+
+
+#[cfg(test)]
+mod native_similarity_url_sql_tests{
+    use super::*;
+    #[test]
+    fn duckdb_documented_distances_scores_and_cutoffs(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT levenshtein('duck','db'),editdist3('kitten','sitting'),damerau_levenshtein('duckdb','udckbd'),hamming('duck','luck'),mismatches('abc','axc'),jaccard('duck','luck'),jaro_similarity('duck','duckdb'),jaro_winkler_similarity('duck','duckdb'),jaro_similarity('duck','duckdb',0.9),jaro_winkler_similarity('duck','duckdb',1),levenshtein(NULL,'x'),jaro_similarity('a','a',NULL)").unwrap()else{panic!("rows")};
+        let row=&rows[0];
+        assert_eq!(&row[..5],&[Value::Integer(3),Value::Integer(3),Value::Integer(2),Value::Integer(1),Value::Integer(1)]);
+        for (i,v) in [(5,0.6),(6,8.0/9.0),(7,14.0/15.0),(8,0.0),(9,0.0)]{
+            assert!((row[i].as_float().unwrap()-v).abs()<1e-12);
+        }
+        assert_eq!(&row[10..],&[Value::Null,Value::Null]);
+        assert!(db.execute("SELECT hamming('a','ab')").is_err());
+    }
+    #[test]
+    fn url_roundtrip_columns_and_typed_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE urls(id INTEGER,s VARCHAR,t VARCHAR,c DOUBLE)").unwrap();
+        db.execute("INSERT INTO urls VALUES (1,'duck','luck',0.5),(2,'https://duckdb.org/ä','duck',0.9),(3,NULL,NULL,NULL),(4,'duck','luck',0.5)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,url_decode(url_encode(s)),jaro_similarity(s,t,c),jaccard(s,t) FROM urls ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0][1],Value::Text("duck".into()));
+        assert_eq!(rows[1][1],Value::Text("https://duckdb.org/ä".into()));
+        assert_eq!(&rows[2][1..],&[Value::Null,Value::Null,Value::Null]);
+        assert_eq!(&rows[0][1..],&rows[3][1..]);
+        db.execute("CREATE TABLE urls_out AS SELECT levenshtein(s,t) AS d,jaccard(s,t) AS j,url_encode(s) AS u FROM urls").unwrap();
+        assert_eq!(db.column_types("urls_out"),Some(&[LogicalType::BigInt,LogicalType::Double,LogicalType::Varchar][..]));
+        assert!(db.execute("SELECT url_decode('%FF')").is_err());
+    }
+}
