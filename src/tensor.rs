@@ -51,7 +51,7 @@ pub(crate) fn factor_costed(matrix:&[Vec<i128>])->Option<(Matrix,Matrix,usize)>{
         let work=lookup.checked_add((m+n).checked_mul(r)?)?;
         return Some((c.u.clone(),c.v.clone(),work));
     }
-    let (u,v,work)=factor_uncached(matrix,m,n)?;
+    let (u,v,work)=factor_uncached(matrix,m,n,None)?;
     let rank=v.len();
     // Only successful, independently reconstructed, low-rank
     // certificates are retained. Full-rank factorization still works.
@@ -61,7 +61,12 @@ pub(crate) fn factor_costed(matrix:&[Vec<i128>])->Option<(Matrix,Matrix,usize)>{
     }
     Some((u,v,work.checked_add(lookup)?))
 }
-fn factor_uncached(matrix:&[Vec<i128>],m:usize,n:usize)->Option<(Matrix,Matrix,usize)>{
+fn meter(work:&mut Option<&mut usize>,n:usize)->Option<()>{
+    if let Some(left)=work.as_deref_mut(){*left=left.checked_sub(n)?;}
+    Some(())
+}
+fn factor_uncached(matrix:&[Vec<i128>],m:usize,n:usize,mut remaining:Option<&mut usize>)->Option<(Matrix,Matrix,usize)>{
+    meter(&mut remaining,m*n+m*m)?;
     let mut v=matrix.to_vec();
     let mut u=vec![vec![0i128;m];m];
     for i in 0..m{u[i][i]=1;}
@@ -70,12 +75,15 @@ fn factor_uncached(matrix:&[Vec<i128>],m:usize,n:usize)->Option<(Matrix,Matrix,u
     let mut rank=0usize;let mut work=0usize;
     for col in 0..n{
         if rank==m{break;}
+        meter(&mut remaining,m-rank)?;
         let Some(p)=(rank..m).find(|&i|v[i][col]!=0)else{continue;};
+        meter(&mut remaining,m+1)?;
         v.swap(rank,p);for row in &mut u{row.swap(rank,p);}
         for i in rank+1..m{
             while v[i][col]!=0{
                 work=work.checked_add(m+n)?;
                 if work>MAX_WORK{return None;}
+                meter(&mut remaining,3*m+2*n+2)?;
                 let q=v[i][col].checked_div(v[rank][col])?;
                 for k in 0..n{
                     let delta=q.checked_mul(v[rank][k])?;
@@ -93,6 +101,7 @@ fn factor_uncached(matrix:&[Vec<i128>],m:usize,n:usize)->Option<(Matrix,Matrix,u
         }
         rank+=1;
     }
+    meter(&mut remaining,m*n*(2*rank+2))?;
     if v[rank..].iter().any(|r|r.iter().any(|&x|x!=0)){return None;}
     v.truncate(rank);for row in &mut u{row.truncate(rank);}
     // Independent checked reconstruction certificate, entry by entry.
@@ -230,12 +239,22 @@ impl TensorTrain{
         if let Some(c)=TRAIN_CERTIFICATES.try_with(|cache|cache.get(&key)).ok().flatten(){
             return Some(c.as_ref().clone());
         }
-        let candidate=Self::compress_uncached(shape,coefficients,total)?;
+        let candidate=Self::compress_uncached(shape,coefficients,total,None)?;
         let weight=certificate_weight(&key,candidate.coefficient_count(),candidate.cores.len());
         let _=TRAIN_CERTIFICATES.try_with(|cache|cache.insert(key,candidate.clone(),weight));
         Some(candidate)
     }
-    fn compress_uncached(shape:&[usize],coefficients:&[i128],total:usize)->Option<Self>{
+    /// Query-local, metered discovery. The caller can cache exact
+    /// coefficient keys and retains its dense fallback on failure.
+    pub(crate) fn try_compress_metered(shape:&[usize],coefficients:&[i128],work:&mut usize)->Option<Self>{
+        if !(2..=MAX_AXES).contains(&shape.len())||
+            shape.iter().any(|&d|d==0||d>MAX_DIM){return None;}
+        let total=shape.iter().try_fold(1usize,|n,&d|n.checked_mul(d))?;
+        if total>MAX_CELLS||coefficients.len()!=total{return None;}
+        Self::compress_uncached(shape,coefficients,total,Some(work))
+    }
+    fn compress_uncached(shape:&[usize],coefficients:&[i128],total:usize,mut remaining:Option<&mut usize>)->Option<Self>{
+        meter(&mut remaining,total*2+shape.len())?;
         // A zero tensor has an exact rank-one zero representation. Avoid
         // asking the next unfolding to handle a zero-sized bond.
         if coefficients.iter().all(|&x|x==0){
@@ -256,7 +275,11 @@ impl TensorTrain{
             if rows>MAX_DIM||suffix>MAX_DIM||
                 residual.len()!=rows.checked_mul(suffix)?{return None;}
             let matrix:Matrix=residual.chunks_exact(suffix).map(|row|row.to_vec()).collect();
-            let (u,v)=factor(&matrix)?;
+            let (u,v)=if remaining.is_some(){
+                meter(&mut remaining,rows*suffix)?;
+                let (u,v,_)=factor_uncached(&matrix,rows,suffix,remaining.as_deref_mut())?;
+                (u,v)
+            }else{factor(&matrix)?};
             let right=v.len();
             if right==0{return None;}
             cores.push(Core{left,axis,right,values:u.into_iter().flatten().collect()});
@@ -273,6 +296,7 @@ impl TensorTrain{
         let per_entry=candidate.cores.iter().try_fold(0usize,|n,c|
             n.checked_add(c.left.checked_mul(c.right)?))?;
         if total.checked_mul(per_entry)?>MAX_CERT_WORK{return None;}
+        meter(&mut remaining,total.checked_mul(per_entry.checked_mul(2)?.checked_add(shape.len())?)?)?;
         let mut index=vec![0usize;shape.len()];
         for (flat,&expected) in coefficients.iter().enumerate(){
             let mut k=flat;
@@ -289,6 +313,51 @@ impl TensorTrain{
     }
     pub fn coefficient_count(&self)->usize{
         self.cores.iter().map(|c|c.values.len()).sum()
+    }
+
+    /// Apply one 3x3 matrix to the physical index of each core.
+    /// Bond dimensions stay unchanged; no dense tensor is built.
+    pub(crate) fn transform_gram(&self,grams:&[[[i128;3];3]],work:&mut usize)->Option<Self>{
+        if grams.len()!=self.cores.len()||self.shape.iter().any(|&n|n!=3){return None;}
+        let units=self.coefficient_count().checked_mul(6)?;
+        *work=work.checked_sub(units)?;
+        let mut out=self.clone();
+        for (c,h) in out.cores.iter_mut().zip(grams){
+            for l in 0..c.left{for r in 0..c.right{
+                let a=[c.at(l,0,r),c.at(l,1,r),c.at(l,2,r)];
+                for j in 0..3{
+                    let v=(0..3).try_fold(0i128,|s,i|s.checked_add(a[i].checked_mul(h[i][j])?))?;
+                    let k=(l*3+j)*c.right+r;c.values[k]=v;
+                }
+            }}
+        }
+        Some(out)
+    }
+    /// Conservative operation proxy for pairwise train contraction.
+    pub(crate) fn inner_work(&self,rhs:&Self)->Option<usize>{
+        if self.shape!=rhs.shape{return None;}
+        self.cores.iter().zip(&rhs.cores).try_fold(0usize,|s,(a,b)|{
+            let n=a.left.checked_mul(b.left)?.checked_mul(a.right)?.checked_mul(b.right)?;
+            s.checked_add(n.checked_mul(2*a.axis+2)?.checked_add(a.right*b.right)?)
+        })
+    }
+    /// Exact inner product of two certified trains. At each mode
+    /// only the pair of current bond indices is retained.
+    pub(crate) fn inner_product(&self,rhs:&Self)->Option<i128>{
+        if self.shape!=rhs.shape{return None;}
+        let mut state=vec![1i128];
+        for (a,b) in self.cores.iter().zip(&rhs.cores){
+            let mut next=vec![0i128;a.right*b.right];
+            for l in 0..a.left{for m in 0..b.left{
+                let old=state[l*b.left+m];
+                for r in 0..a.right{for n in 0..b.right{
+                    let local=(0..a.axis).try_fold(0i128,|s,i|s.checked_add(a.at(l,i,r).checked_mul(b.at(m,i,n))?))?;
+                    let k=r*b.right+n;next[k]=next[k].checked_add(old.checked_mul(local)?)?;
+                }}
+            }}
+            state=next;
+        }
+        state.first().copied()
     }
 
     /// Reconstruct one tensor coefficient with checked integer arithmetic.
@@ -367,6 +436,23 @@ mod tensor_tests{
         let zero=TensorTrain::try_compress(&[3,3,3],&[0;27]).unwrap();
         assert_eq!(zero.entry(&[2,2,2]),Some(0));
         assert_eq!(zero.contract(&[&[1,2,3],&[4,5,6],&[7,8,9]]),Some(0));
+    }
+    #[test]
+    fn exact_bilinear_train_with_shifted_gram_and_budget(){
+        let a=(0..27).map(|i|(1+i as i128/9)*(2-i as i128/3%3)*(1+i as i128%3)).collect::<Vec<_>>();
+        let b=(0..27).map(|i|(2-i as i128/9)*(1+i as i128/3%3)*(1-i as i128%3)).collect::<Vec<_>>();
+        let h=[[[1,2,3],[4,5,6],[7,8,9]],[[2,0,1],[1,3,2],[4,1,1]],[[1,0,2],[3,1,2],[0,2,4]]];
+        let mut work=100_000;
+        let x=TensorTrain::try_compress_metered(&[3,3,3],&a,&mut work).unwrap();
+        let y=TensorTrain::try_compress_metered(&[3,3,3],&b,&mut work).unwrap();
+        let x=x.transform_gram(&h,&mut work).unwrap();
+        let mut expected=0i128;
+        for i in 0..27{for j in 0..27{
+            expected+=a[i]*b[j]*h[0][i/9][j/9]*h[1][i/3%3][j/3%3]*h[2][i%3][j%3];
+        }}
+        assert_eq!(x.inner_product(&y),Some(expected));
+        assert!(TensorTrain::try_compress_metered(&[3,3,3],&a,&mut 1).is_none());
+        assert!(x.transform_gram(&h,&mut 0).is_none());
     }
     #[test]
     fn decline_invalid_nonprofitable_or_unrepresentable(){

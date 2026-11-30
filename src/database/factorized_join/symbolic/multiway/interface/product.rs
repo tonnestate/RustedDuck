@@ -6,6 +6,7 @@
 use super::{Support,WeightRows,Weight,ChannelValue,WeightPool,charge,MAX_CHANNELS,MAX_GROUPS};
 use crate::{Key,Var};
 use std::collections::BTreeMap;
+mod train;
 
 const MAX_DOMAIN:usize=32768;
 type Domain=Vec<(Key,Key)>;
@@ -177,15 +178,21 @@ pub(in crate::database::factorized_join::symbolic::multiway) fn contract(a:&Supp
     let ordinary=cells.checked_mul(n)?.checked_mul(scope.len().checked_add(1)?.checked_add(width)?)?;
     let output=cells.checked_mul(scope.len().checked_add(8)?.checked_add(width.checked_mul(2*slots+2)?)?)?;
     let folding=a.groups.len().checked_mul(width)?.checked_mul(6*d*slots)?;
-    let cost=output.checked_add(folding)?.checked_add(512*d)?;
+    let mut cost=output.checked_add(folding)?.checked_add(512*d)?;
+    let plans=train::prepare(&a,&b,&h,slots,&mut cost,work)?;
     if (before-*work).checked_add(cost)? >=ordinary-ordinary/4{return None;}
     charge(work,cost)?;
     let mut rows=WeightRows::new();
-    for (x,g) in &a.groups{
-        let folded=g.coeff.iter().map(|v|fold(v.clone(),&h)).collect::<Option<Vec<_>>>()?;
-        for (y,r) in &b.groups{
-            let values=folded.iter().zip(&r.sparse).zip(&a.natural).map(|((v,r),&t)|{
-                let z=r.iter().try_fold(0i128,|s,&(j,c)|s.checked_add(v[j].checked_mul(c)?))?;
+    for (xi,(x,g)) in a.groups.iter().enumerate(){
+        let folded=g.coeff.iter().zip(&plans).map(|(v,p)|{
+            if p.is_some(){Some(None)}else{fold(v.clone(),&h).map(Some)}
+        }).collect::<Option<Vec<_>>>()?;
+        for (yi,(y,r)) in b.groups.iter().enumerate(){
+            let values=folded.iter().zip(&r.sparse).zip(&a.natural).zip(&plans).map(|(((v,r),&t),p)|{
+                let z=if let Some(p)=p{p.left[xi].inner_product(&p.right[yi])?}else{
+                    let v=v.as_ref()?;
+                    r.iter().try_fold(0i128,|s,&(j,c)|s.checked_add(v[j].checked_mul(c)?))?
+                };
                 if t{Some(ChannelValue::Natural(u128::try_from(z).ok()?))}else{Some(ChannelValue::Signed(z))}
             }).collect::<Option<Vec<_>>>()?;
             let key=residual.iter().map(|&(left,i)|if left{x[i]}else{y[i]}).collect();
