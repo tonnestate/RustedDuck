@@ -2876,6 +2876,89 @@ impl GridTransfer{
     }
 }
 
+// One temporary shared catalog for all pairs in a snapshot build.
+// Reuse the existing typed bounded cache infrastructure. Keys retain
+// full coefficient equality, shapes and ordered operands. No pointer
+// address or fingerprint alone is ever accepted as a mathematical key.
+// The temporary catalog is dropped before the new snapshot is returned;
+// only shared immutable results referenced by pairs survive.
+const GRID_MEMO_ENTRIES:usize=32;
+const GRID_MEMO_WEIGHT:usize=256*1024;
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct GridLocalKey{
+    a:Core,
+    b:Core,
+    weights:Vec<u64>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct GridProductKey{
+    a:GridArc<GridTransfer>,
+    b:GridArc<GridTransfer>,
+}
+#[derive(Default)]
+struct GridExpressionMemo{
+    local:ExecutionCache<GridLocalKey,GridTransfer,GRID_MEMO_ENTRIES,GRID_MEMO_WEIGHT>,
+    products:ExecutionCache<GridProductKey,GridTransfer,GRID_MEMO_ENTRIES,GRID_MEMO_WEIGHT>,
+    local_hits:usize,
+    product_hits:usize,
+    executed_products:usize,
+}
+impl GridExpressionMemo{
+    // Account for full comparisons and copies conservatively. Decline
+    // optional lookup or admission if its budget would be excessive.
+    fn optional_charge(work:&mut usize,cost:usize)->bool{
+        cost<=*work/8&&kernel_charge(work,cost).is_some()
+    }
+    fn local_key(&self,a:&Core,b:&Core,w:&[u64],work:&mut usize)->Option<GridLocalKey>{
+        let cells=a.values.len().checked_add(b.values.len())?.checked_add(w.len())?.checked_add(8)?;
+        let cost=cells.checked_mul(self.local.len()+2)?;
+        if !Self::optional_charge(work,cost){return None;}
+        Some(GridLocalKey{a:a.clone(),b:b.clone(),weights:w.to_vec()})
+    }
+    fn get_local(&mut self,key:&GridLocalKey)->Option<GridArc<GridTransfer>>{
+        let hit=self.local.get(key)?;
+        self.local_hits+=1;
+        Some(hit)
+    }
+    fn remember_local(&self,key:GridLocalKey,value:GridTransfer,work:&mut usize)->GridArc<GridTransfer>{
+        let cells=key.a.values.len()+key.b.values.len()+key.weights.len()+8;
+        let cost=cells.saturating_mul(self.local.len()+2).saturating_add(value.values.len());
+        let weight=256usize.saturating_add(16usize.saturating_mul(cells.saturating_add(value.values.len())));
+        if weight<=GRID_MEMO_WEIGHT&&Self::optional_charge(work,cost){
+            // Insert a cloned value; subsequent hits use the exact same
+            // Arc as this first producer, not a separately cloned result.
+            if self.local.insert(key.clone(),value.clone(),weight){
+                if let Some(v)=self.local.get(&key){return v;}
+            }
+        }
+        GridArc::new(value)
+    }
+    fn compose(&mut self,a:&GridArc<GridTransfer>,b:&GridArc<GridTransfer>,
+        work:&mut usize)->Option<GridArc<GridTransfer>>{
+        let cells=a.values.len().checked_add(b.values.len())?.checked_add(4)?;
+        let key=if Self::optional_charge(work,cells.checked_mul(self.products.len()+2)?){
+            Some(GridProductKey{a:a.clone(),b:b.clone()})
+        }else{None};
+        if let Some(key)=&key{
+            if let Some(hit)=self.products.get(key){
+                self.product_hits+=1;return Some(hit);
+            }
+        }
+        let value=a.compose(b,work)?;
+        self.executed_products+=1;
+        if let Some(key)=key{
+            let cost=cells.saturating_mul(self.products.len()+2).saturating_add(value.values.len());
+            let weight=256usize.saturating_add(16usize.saturating_mul(cells.saturating_add(value.values.len())));
+            if weight<=GRID_MEMO_WEIGHT&&Self::optional_charge(work,cost){
+                if self.products.insert(key.clone(),value.clone(),weight){
+                    if let Some(v)=self.products.get(&key){return Some(v);}
+                }
+            }
+        }
+        Some(GridArc::new(value))
+    }
+}
+
 // Balanced associative composition of transfer matrices. Each
 // internal node represents one contiguous interval. Leaves share
 // their existing transfer payload, so only internal cells count
@@ -2958,7 +3041,7 @@ fn grid_tree_admissible(dims:&[usize])->Option<bool>{
 }
 impl GridContractionNode{
     fn evolve(transfers:&[GridArc<GridTransfer>],dirty:u16,old:Option<&GridArc<Self>>,
-        lo:usize,hi:usize,stats:&mut TensorGridUpdateStats,work:&mut usize)->Option<GridArc<Self>>{
+        lo:usize,hi:usize,stats:&mut TensorGridUpdateStats,memo:&mut GridExpressionMemo,work:&mut usize)->Option<GridArc<Self>>{
         kernel_charge(work,2)?;
         if let Some(old)=old{
             if dirty&grid_interval_mask(lo,hi)==0{
@@ -2971,8 +3054,8 @@ impl GridContractionNode{
         }
         let mid=lo+(hi-lo)/2;
         let prior=old.and_then(|n|n.children.as_ref());
-        let a=Self::evolve(transfers,dirty,prior.map(|p|&p.0),lo,mid,stats,work)?;
-        let b=Self::evolve(transfers,dirty,prior.map(|p|&p.1),mid,hi,stats,work)?;
+        let a=Self::evolve(transfers,dirty,prior.map(|p|&p.0),lo,mid,stats,memo,work)?;
+        let b=Self::evolve(transfers,dirty,prior.map(|p|&p.1),mid,hi,stats,memo,work)?;
         // Descendants may change while their complete product does
         // not. Propagate product identity, but retain NEW children:
         // reverting to the old node would lose their dependencies.
@@ -2981,15 +3064,15 @@ impl GridContractionNode{
             stats.cutoff_tree_products+=1;
             old.product.clone()
         }else{
-            let value=a.product.compose(&b.product,work)?;
+            let value=memo.compose(&a.product,&b.product,work)?;
             stats.computed_tree_nodes+=1;
             if let Some(old)=old{
                 kernel_charge(work,value.values.len()+2)?;
-                if value==*old.product{
+                if value.as_ref()==old.product.as_ref(){
                     stats.equal_tree_products+=1;
                     old.product.clone()
-                }else{GridArc::new(value)}
-            }else{GridArc::new(value)}
+                }else{value}
+            }else{value}
         };
         Some(GridArc::new(Self{product,children:Some((a,b))}))
     }
@@ -3010,7 +3093,7 @@ impl GridPairCertificate{
     }
     fn evolve(a:&TensorTrain,b:&TensorTrain,weights:&[Vec<u64>],
         old:Option<&Self>,dirty:&[bool],weight_delta:&[Option<&[(usize,i128)]>],
-        stats:&mut TensorGridUpdateStats,work:&mut usize)->Option<Self>{
+        stats:&mut TensorGridUpdateStats,memo:&mut GridExpressionMemo,work:&mut usize)->Option<Self>{
         let axes=weights.len();
         kernel_charge(work,4*axes+1)?;
         let mut transfers=Vec::with_capacity(axes);
@@ -3020,6 +3103,9 @@ impl GridPairCertificate{
                 old.transfers[j].clone()
             }else{
                 stats.computed_transfers+=1;
+                let key=memo.local_key(&a.cores[j],&b.cores[j],&weights[j],work);
+                let cached=key.as_ref().and_then(|k|memo.get_local(k));
+                if let Some(hit)=cached{hit}else{
                 let mut updated=None;
                 if let (Some(old),Some(delta))=(old,weight_delta[j]){
                     if !delta.is_empty()&&delta.len()<a.cores[j].axis{
@@ -3034,10 +3120,12 @@ impl GridPairCertificate{
                         }
                     }
                 }
-                GridArc::new(if let Some(t)=updated{t}else{
+                let value=if let Some(t)=updated{t}else{
                     stats.full_transfers+=1;
                     GridTransfer::new(&a.cores[j],&b.cores[j],&weights[j],work)?
-                })
+                };
+                if let Some(key)=key{memo.remember_local(key,value,work)}else{GridArc::new(value)}
+                }
             };
             transfers.push(transfer);
         }
@@ -3074,7 +3162,7 @@ impl GridPairCertificate{
                 if old_tree.is_some()&&grid_tree_dirty_cost(&dims,effective_dirty,0,axes)?>grid_prefix_cost(&dims,0)?{
                     return None;
                 }
-                GridContractionNode::evolve(&transfers,effective_dirty,old_tree,0,axes,&mut tree_stats,&mut trial)
+                GridContractionNode::evolve(&transfers,effective_dirty,old_tree,0,axes,&mut tree_stats,memo,&mut trial)
             })();
             *work-=budget-trial;
             if let Some(tree)=candidate{
@@ -3136,6 +3224,9 @@ pub struct TensorGridUpdateStats{
     pub equal_transfers:usize,
     pub equal_tree_products:usize,
     pub cutoff_tree_products:usize,
+    pub shared_transfer_hits:usize,
+    pub shared_product_hits:usize,
+    pub executed_tree_products:usize,
     pub reused_model:bool,
     pub work_units:usize,
 }
@@ -3255,7 +3346,7 @@ impl ExactTensorGridLearning{
     fn pair(a:&TensorTrain,b:&TensorTrain,weights:&[Vec<u64>],
         prior:Option<&GridArc<GridPairCertificate>>,weight_dirty:&[bool],
         weight_deltas:&[Vec<(usize,i128)>],a_dirty:&[bool],b_dirty:&[bool],report:&mut TensorGridUpdateStats,
-        work:&mut usize)->Option<GridArc<GridPairCertificate>>{
+        memo:&mut GridExpressionMemo,work:&mut usize)->Option<GridArc<GridPairCertificate>>{
         let axes=weights.len();
         kernel_charge(work,axes*2)?;
         let dirty=(0..axes).map(|j|weight_dirty[j]||a_dirty[j]||b_dirty[j]).collect::<Vec<_>>();
@@ -3272,7 +3363,7 @@ impl ExactTensorGridLearning{
         let local=(0..axes).map(|j|{
             if weight_dirty[j]&&!a_dirty[j]&&!b_dirty[j]{Some(weight_deltas[j].as_slice())}else{None}
         }).collect::<Vec<_>>();
-        Some(GridArc::new(GridPairCertificate::evolve(a,b,weights,prior.map(|p|p.as_ref()),&dirty,&local,report,work)?))
+        Some(GridArc::new(GridPairCertificate::evolve(a,b,weights,prior.map(|p|p.as_ref()),&dirty,&local,report,memo,work)?))
     }
     fn compute(features:&[GridArc<TensorTrain>],targets:&[GridArc<TensorTrain>],weights:&[Vec<u64>],
         prior:&[GridArc<GridPairCertificate>],weight_dirty:&[bool],weight_deltas:&[Vec<(usize,i128)>],
@@ -3287,22 +3378,26 @@ impl ExactTensorGridLearning{
         if totals.contains(&0){return Some((result,Vec::new()));}
         result.weight=totals.iter().try_fold(1i128,|s,&v|s.checked_mul(v))?;
         let mut pairs=Vec::with_capacity(n*(n+1)/2+n*p);
+        let mut memo=GridExpressionMemo::default();
         for i in 0..n{
             for j in i..n{
                 let pair=Self::pair(&features[i],&features[j],weights,prior.get(pairs.len()),
-                    weight_dirty,weight_deltas,&feature_dirty[i],&feature_dirty[j],report,work)?;
+                    weight_dirty,weight_deltas,&feature_dirty[i],&feature_dirty[j],report,&mut memo,work)?;
                 let v=pair.value()?;
                 result.gram[i][j]=v;result.gram[j][i]=v;
                 pairs.push(pair);
             }
             for j in 0..p{
                 let pair=Self::pair(&features[i],&targets[j],weights,prior.get(pairs.len()),
-                    weight_dirty,weight_deltas,&feature_dirty[i],&target_dirty[j],report,work)?;
+                    weight_dirty,weight_deltas,&feature_dirty[i],&target_dirty[j],report,&mut memo,work)?;
                 result.rhs[i][j]=pair.value()?;
                 pairs.push(pair);
             }
         }
         result.valid(work)?;
+        report.shared_transfer_hits=memo.local_hits;
+        report.shared_product_hits=memo.product_hits;
+        report.executed_tree_products=memo.executed_products;
         Some((result,pairs))
     }
     pub fn new(features:Vec<TensorTrain>,targets:Vec<TensorTrain>,weights:Vec<Vec<u64>>,
@@ -3703,5 +3798,54 @@ mod tree_semantic_cutoff_tests{
         let fresh=ExactMultiTargetRegression::from_tensor_grid(&[x],&[y],next.weights(),&mut work).unwrap();
         assert_eq!(next.statistics(),&fresh);
         assert_eq!(next.statistics().total_weight(),2*9*3i128.pow(6));
+    }
+}
+
+
+#[cfg(test)]
+mod shared_grid_expression_tests{
+    use super::*;
+    fn constant(scale:i128,work:&mut usize)->TensorTrain{
+        TensorTrain::from_separable_sum(&[scale],&[vec![vec![1,1];8]],work).unwrap()
+    }
+    #[test]
+    fn exact_local_and_ordered_product_keys_share_payloads(){
+        let mut work=1_000_000;
+        let a=constant(1,&mut work);
+        let mut memo=GridExpressionMemo::default();
+        let k=memo.local_key(&a.cores[0],&a.cores[0],&[1,2],&mut work).unwrap();
+        let t=GridTransfer::new(&a.cores[0],&a.cores[0],&[1,2],&mut work).unwrap();
+        let first=memo.remember_local(k.clone(),t,&mut work);
+        assert!(GridArc::ptr_eq(&first,&memo.get_local(&k).unwrap()));
+        let changed=memo.local_key(&a.cores[0],&a.cores[0],&[2,2],&mut work).unwrap();
+        assert!(memo.get_local(&changed).is_none());
+        let l=GridArc::new(GridTransfer{left:2,right:2,values:vec![1,1,0,1]});
+        let r=GridArc::new(GridTransfer{left:2,right:2,values:vec![1,0,1,1]});
+        let lr=memo.compose(&l,&r,&mut work).unwrap();
+        let rl=memo.compose(&r,&l,&mut work).unwrap();
+        assert_ne!(lr,rl);
+        assert!(GridArc::ptr_eq(&lr,&memo.compose(&l,&r,&mut work).unwrap()));
+        assert_eq!((memo.product_hits,memo.executed_products),(1,2));
+    }
+    #[test]
+    fn shared_products_across_pairs_preserve_independent_dependencies(){
+        let mut work=5_000_000;
+        let x=constant(1,&mut work);let y=constant(2,&mut work);
+        let grid=ExactTensorGridLearning::new(vec![x.clone(),x.clone()],vec![y.clone()],
+            vec![vec![1,2];8],&mut work).unwrap();
+        // Gram pairs (0,0) and (0,1) share their exact transfer
+        // and root product values, but keep distinct dependencies.
+        assert!(GridArc::ptr_eq(&grid.pairs[0].transfers[0],&grid.pairs[1].transfers[0]));
+        assert!(GridArc::ptr_eq(&grid.pairs[0].tree.as_ref().unwrap().product,
+            &grid.pairs[1].tree.as_ref().unwrap().product));
+        let (next,s)=grid.update_weights(&[(0,vec![2,2])],&mut work).unwrap();
+        assert!(s.shared_transfer_hits>0);assert!(s.shared_product_hits>0);
+        assert!(s.executed_tree_products<s.computed_tree_nodes);
+        let changed=x.with_core_values(7,vec![1,3],&mut work).unwrap();
+        let (next,_)=next.update_structure(&[],&[(0,changed.clone())],&[],&mut work).unwrap();
+        let fresh=ExactMultiTargetRegression::from_tensor_grid(&[changed,x],&[y],next.weights(),&mut work).unwrap();
+        assert_eq!(next.statistics(),&fresh);
+        assert_eq!(next.shared_model().as_deref(),fresh.fit(&mut work).as_ref());
+        assert_eq!(grid.version(),0);
     }
 }
