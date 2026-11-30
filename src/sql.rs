@@ -132,6 +132,7 @@ pub(crate) enum WindowKind{
     RowNumber,Rank,DenseRank,PercentRank,CumeDist,Ntile(usize),
     Lag(usize),Lead(usize),FirstValue,LastValue,NthValue(usize),
     CountStar,Count,Sum,Avg,Min,Max,Stat(crate::statistics::Statistic),
+    Median,QuantileCont(i64,u64),QuantileDisc(i64,u64),
 }
 impl WindowKind{
     pub(crate) fn name(self)->&'static str{
@@ -139,12 +140,12 @@ impl WindowKind{
             Self::RowNumber=>"row_number",Self::Rank=>"rank",Self::DenseRank=>"dense_rank",
             Self::PercentRank=>"percent_rank",Self::CumeDist=>"cume_dist",Self::Ntile(_)=>"ntile",
             Self::Lag(_)=>"lag",Self::Lead(_)=>"lead",Self::FirstValue=>"first_value",Self::LastValue=>"last_value",
-            Self::NthValue(_)=>"nth_value",Self::Count|Self::CountStar=>"count",Self::Sum=>"sum",Self::Avg=>"avg",Self::Min=>"min",Self::Max=>"max",Self::Stat(s)=>s.name(),
+            Self::NthValue(_)=>"nth_value",Self::Count|Self::CountStar=>"count",Self::Sum=>"sum",Self::Avg=>"avg",Self::Min=>"min",Self::Max=>"max",Self::Stat(s)=>s.name(),Self::Median=>"median",Self::QuantileCont(..)=>"quantile_cont",Self::QuantileDisc(..)=>"quantile_disc",
         }
     }
-    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue|Self::NthValue(_)|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_))}
+    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue|Self::NthValue(_)|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_)|Self::Median|Self::QuantileCont(..)|Self::QuantileDisc(..))}
     pub(crate) fn payload_count(self)->usize{if let Self::Stat(s)=self{s.arity()}else{usize::from(self.has_value())}}
-    pub(crate) fn aggregate(self)->bool{matches!(self,Self::CountStar|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_))}
+    pub(crate) fn aggregate(self)->bool{matches!(self,Self::CountStar|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_)|Self::Median|Self::QuantileCont(..)|Self::QuantileDisc(..))}
     pub(crate) fn framed(self)->bool{self.aggregate()||matches!(self,Self::FirstValue|Self::LastValue|Self::NthValue(_))}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -201,6 +202,7 @@ impl WindowSpec{
             WindowKind::Lag(n)|WindowKind::Lead(n)=>format!("{}({}, {n})",self.kind.name(),args[0].label()),
             WindowKind::NthValue(n)=>format!("nth_value({}, {n})",args[0].label()),
             WindowKind::CountStar=>"count(*)".into(),
+            WindowKind::QuantileCont(n,d)|WindowKind::QuantileDisc(n,d)=>format!("{}({}, {})",self.kind.name(),args[0].label(),n as f64/d as f64),
             WindowKind::Stat(s)=>format!("{}({})",s.name(),args[..start].iter().map(Scalar::label).collect::<Vec<_>>().join(", ")),
             k if k.has_value()=>format!("{}({})",k.name(),args[0].label()),
             _=>format!("{}()",self.kind.name()),
@@ -1334,6 +1336,21 @@ impl Parser<'_> {
         if self.eat("preceding"){Ok(Preceding(n))}
         else{self.word("following")?;Ok(Following(n))}
     }
+    fn window_probability(&mut self)->Result<(i64,u64),String>{
+        let neg=self.take(Token::Minus);if !neg{self.take(Token::Plus);}
+        let raw=match self.next(){
+            Some(Token::Int(n))=>n.to_string(),Some(Token::Real(s))=>s,
+            _=>return Err("window quantile requires a constant decimal probability".into()),
+        };
+        let (whole,frac)=raw.split_once('.').unwrap_or((&raw,""));
+        if frac.len()>18||!whole.bytes().chain(frac.bytes()).all(|b|b.is_ascii_digit()){
+            return Err("window quantile requires fixed-point probability with <=18 fractional digits".into());
+        }
+        let den=10u64.pow(frac.len() as u32);
+        let num=format!("{whole}{frac}").parse::<u64>().map_err(|_|"invalid window quantile probability")?;
+        if num>den{return Err("quantile probability must be between -1 and 1".into());}
+        Ok((if neg{-(num as i64)}else{num as i64},den))
+    }
     fn window_item(&mut self)->Result<Option<Item>,String>{
         use WindowKind::*;
         let kind=match self.peek(){
@@ -1341,7 +1358,8 @@ impl Parser<'_> {
                 "row_number"=>RowNumber,"rank"=>Rank,"dense_rank"=>DenseRank,
                 "percent_rank"=>PercentRank,"cume_dist"=>CumeDist,"ntile"=>Ntile(0),
                 "lag"=>Lag(1),"lead"=>Lead(1),"first_value"=>FirstValue,"last_value"=>LastValue,"nth_value"=>NthValue(0),
-                "count"=>Count,"sum"=>Sum,"avg"=>Avg,"min"=>Min,"max"=>Max,
+                "count"=>Count,"sum"=>Sum,"avg"=>Avg,"min"=>Min,"max"=>Max,"median"=>Median,
+                "quantile_cont"=>QuantileCont(0,1),"quantile_disc"|"quantile"=>QuantileDisc(0,1),
                 _=>match crate::statistics::Statistic::parse(w){Some(s)=>Stat(s),None=>return Ok(None)},
             },
             _=>return Ok(None),
@@ -1375,6 +1393,11 @@ impl Parser<'_> {
                 let n=self.nonnegative()?;if n==0{return Err("NTH_VALUE requires a positive index".into());}NthValue(n)
             }
             Count if self.take(Token::Star)=>CountStar,
+            QuantileCont(..)|QuantileDisc(..)=>{
+                args.push(Scalar::Column(self.name()?));self.expect(Token::Comma)?;
+                let (n,d)=self.window_probability()?;
+                if matches!(kind,QuantileCont(..)){QuantileCont(n,d)}else{QuantileDisc(n,d)}
+            }
             Stat(s)=>{
                 args.push(Scalar::Column(self.name()?));
                 if s.arity()==2{self.expect(Token::Comma)?;args.push(Scalar::Column(self.name()?));}

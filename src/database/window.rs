@@ -240,6 +240,14 @@ pub(super) fn result_type(kind:WindowKind,inputs:&[LogicalType])->Result<Logical
         Min|Max=>{
             let ty=input_type()?;if !key_type(ty){return Err(error("unsupported window extrema type"));}Ok(ty)
         }
+        QuantileDisc(..)=>{let ty=input_type()?;if !key_type(ty){return Err(error("unsupported discrete quantile type"));}Ok(ty)}
+        Median|QuantileCont(..)=>{
+            let ty=input_type()?;
+            if ty.is_decimal()||ty==Float{Ok(ty)}
+            else if ty.is_float()||matches!(ty,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger|UBigInt){Ok(Double)}
+            else if kind==Median&&key_type(ty)&&!matches!(ty,HugeInt|UHugeInt|Date|Time|Timestamp|TimestampS|TimestampMs|TimestampNs|TimestampTz){Ok(ty)}
+            else{Err(error("unsupported continuous quantile type"))}
+        }
         PercentRank|CumeDist=>Ok(Double),
         k if k.has_value()=>input_type(),
         _=>Ok(BigInt),
@@ -470,6 +478,90 @@ fn call_intervals(c:&Call,k:usize,start:usize,peer_index:&[usize],edges:&[usize]
     Ok(included(a,b,k,edges[peer],edges[peer+1],c.exclude))
 }
 
+
+// Coordinate-compressed wavelet matrix. At each bit level a prefix
+// counts zeros, allowing exact rank selection over up to three
+// disjoint source intervals without materializing or sorting frames.
+struct RankLevel{zero:Vec<u32>,total:usize}
+struct WindowRanks{start:usize,levels:Vec<RankLevel>,values:Vec<Value>}
+impl WindowRanks{
+    fn new<'a>(start:usize,end:usize,at:&impl Fn(usize)->&'a Value)->Result<Self,DatabaseError>{
+        let mut positions=(start..end).filter(|&k|*at(k)!=Value::Null).collect::<Vec<_>>();
+        positions.sort_unstable_by(|&a,&b|compare_values(at(a),at(b),false,false));
+        let mut values:Vec<Value>=Vec::new();
+        let mut ranks=vec![0usize;end-start];
+        for k in positions{
+            if values.last().is_none_or(|v|compare_values(v,at(k),false,false)!=Ordering::Equal){
+                values.push(at(k).clone());
+            }
+            ranks[k-start]=values.len()-1;
+        }
+        // NULL has an extra greatest rank; callers ask only for ranks
+        // strictly below the number of non-NULL observations.
+        for k in start..end{if *at(k)==Value::Null{ranks[k-start]=values.len();}}
+        let bits=usize::BITS-values.len().leading_zeros();
+        let cells=(end-start+1).checked_mul(bits as usize).ok_or(QueryError::Overflow)?;
+        if cells>MAX_WINDOW_CELLS{return Err(QueryError::JoinOutputLimit.into());}
+        let mut levels=Vec::with_capacity(bits as usize);
+        for bit in (0..bits).rev(){
+            let mut zero=Vec::with_capacity(ranks.len()+1);zero.push(0u32);
+            let mut left=Vec::new();let mut right=Vec::new();
+            for rank in ranks{
+                let is_zero=(rank>>bit)&1==0;
+                zero.push(zero.last().copied().unwrap()+u32::from(is_zero));
+                if is_zero{left.push(rank);}else{right.push(rank);}
+            }
+            let total=left.len();left.extend(right);ranks=left;
+            levels.push(RankLevel{zero,total});
+        }
+        Ok(Self{start,levels,values})
+    }
+    fn select(&self,spans:&[(usize,usize);3],mut rank:usize)->Result<&Value,DatabaseError>{
+        let mut spans=spans.map(|(a,b)|(a-self.start,b-self.start));
+        let mut value=0usize;
+        for l in &self.levels{
+            let zeros:usize=spans.iter().map(|&(a,b)|(l.zero[b]-l.zero[a]) as usize).sum();
+            let right=rank>=zeros;value=(value<<1)|usize::from(right);
+            if right{rank-=zeros;}
+            for (a,b) in &mut spans{
+                let za=l.zero[*a] as usize;let zb=l.zero[*b] as usize;
+                if right{*a=l.total+*a-za;*b=l.total+*b-zb;}else{*a=za;*b=zb;}
+            }
+        }
+        self.values.get(value).ok_or_else(||error("invalid window quantile rank"))
+    }
+}
+fn window_quantile(c:&Call,ranks:&WindowRanks,spans:&[(usize,usize);3],n:usize)->Result<Value,DatabaseError>{
+    use WindowKind::*;
+    let (num,den,continuous)=match c.kind{
+        QuantileCont(n,d)=>(n,d,true),QuantileDisc(n,d)=>(n,d,false),
+        Median=>(1,2,c.ty.is_float()||c.ty.is_decimal()),_=>return Err(error("invalid window quantile")),
+    };
+    let p=u128::from(num.unsigned_abs());let d=u128::from(den);
+    let direction=|i:usize|if num<0{n-1-i}else{i};
+    if !continuous{
+        let i=crate::numeric::quantile_decimal_rank(n,p,d).ok_or_else(||error("invalid discrete quantile"))?;
+        return Ok(ranks.select(spans,direction(i))?.clone());
+    }
+    let position=(n-1) as u128*p;
+    let lo=(position/d) as usize;let rem=position%d;
+    let hi=lo+usize::from(rem!=0);
+    let a=ranks.select(spans,direction(lo))?;let b=ranks.select(spans,direction(hi))?;
+    let fraction=rem as f64/d as f64;
+    if let LogicalType::Decimal(ty)=c.ty{
+        let v=crate::numeric::quantile_interpolate_coeff(coefficient(a)?,coefficient(b)?,fraction).ok_or(QueryError::Overflow)?;
+        return Ok(Value::Decimal(crate::numeric::Decimal::from_scaled(ty,v).map_err(|_|QueryError::Overflow)?));
+    }
+    let real=|v:&Value|->Result<f64,DatabaseError>{
+        if let Some(x)=v.as_float(){Ok(x)}else{Ok(coefficient(v)? as f64)}
+    };
+    let x=real(a)?;let y=real(b)?;
+    let v=if rem==0||a==b{x}else if fraction==0.5&&matches!(a,Value::Integer(_)|Value::Unsigned(_)){
+        crate::numeric::scaled_mean(coefficient(a)?.checked_add(coefficient(b)?).ok_or(QueryError::Overflow)?,2,0).ok_or(QueryError::Overflow)?
+    }else{x*(1.0-fraction)+y*fraction};
+    Ok(Value::float(if c.ty==LogicalType::Float{f64::from(v as f32)}else{v}))
+}
+
 // Process each payload separately, so only one validity/sum prefix and
 // one monotone extrema deque are live at a time. SUM, AVG and COUNT
 // with different frames reuse the same prefix; no n-by-frame expansion.
@@ -515,6 +607,9 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
     for (slot,group) in by_value{
         let at=|k:usize|->&Value{&source[permutation[k]][slot.expect("window payload")]};
         let valid=|k:usize|slot.is_none()||*at(k)!=Value::Null;
+        let rank_index=if group.iter().any(|c|matches!(c.kind,Median|QuantileCont(..)|QuantileDisc(..))){
+            Some(WindowRanks::new(start,end,&at)?)
+        }else{None};
         let need_sum=group.iter().any(|c|matches!(c.kind,Sum|Avg));
         let floating=need_sum&&(start..end).any(|k|matches!(at(k),Value::Float(_)));
         let exact_sum=need_sum&&!floating;
@@ -546,6 +641,12 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
                 let cnt:usize=intervals.iter().map(|&(l,r)|count[r-start]-count[l-start]).sum();
                 let v=match c.kind{
                     Count|CountStar=>Value::Integer(cnt as i128),
+                    Median|QuantileCont(..)|QuantileDisc(..)=>{
+                        if cnt==0{Value::Null}else{
+                            let ranks=rank_index.as_ref().ok_or_else(||error("missing window rank index"))?;
+                            window_quantile(c,ranks,&intervals,cnt)?
+                        }
+                    }
                     Sum|Avg=>{
                         if cnt==0{Value::Null}
                         else if let Some(tree)=floats.as_ref(){
@@ -970,5 +1071,34 @@ mod named_decimal_window_tests{
         assert_eq!(r,vec![vec![i(1),i(2)],vec![i(2),i(2)],vec![i(3),i(1)],vec![i(4),i(1)],vec![i(5),i(1)]]);
         assert!(db.execute("SELECT SUM(x) OVER (ORDER BY k RANGE BETWEEN 0.1 FOLLOWING AND 0.09 FOLLOWING) FROM dr").is_err());
         assert!(db.execute("SELECT SUM(x) OVER (ORDER BY k ROWS BETWEEN 0.1 PRECEDING AND CURRENT ROW) FROM dr").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod window_rank_tests{
+    use super::*;
+    #[test]
+    fn wavelet_rank_matches_disjoint_reference(){
+        let values=[Value::Integer(8),Value::Null,Value::Integer(2),Value::Integer(2),Value::Integer(-1),Value::Integer(9)];
+        let r=WindowRanks::new(0,values.len(),&|k|&values[k]).unwrap();
+        for a in 0..=6{for b in a..=6{for c in b..=6{for d in c..=6{
+            let spans=[(a,b),(c,d),(6,6)];
+            let mut expected=spans.iter().flat_map(|&(l,r)|values[l..r].iter())
+                .filter(|v|**v!=Value::Null).collect::<Vec<_>>();
+            expected.sort_by(|a,b|compare_values(a,b,false,false));
+            for (i,v) in expected.iter().enumerate(){assert_eq!(r.select(&spans,i).unwrap(),*v);}
+        }}}}
+    }
+    #[test]
+    fn moving_median_and_quantile_sql(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE qw(id INTEGER,x BIGINT)").unwrap();
+        db.execute("INSERT INTO qw VALUES (1,10),(2,30),(3,NULL),(4,20),(5,40)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,MEDIAN(x) OVER w,QUANTILE_CONT(x,0.25) OVER w,QUANTILE_DISC(x,0.5) OVER w,QUANTILE_DISC(x,-0.5) OVER w FROM qw WINDOW w AS (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY id").unwrap()else{panic!("rows");};
+        let i=Value::Integer;let f=Value::float;
+        assert_eq!(rows,vec![vec![i(1),f(10.0),f(10.0),i(10),i(10)],vec![i(2),f(20.0),f(15.0),i(10),i(30)],
+            vec![i(3),f(20.0),f(15.0),i(10),i(30)],vec![i(4),f(25.0),f(22.5),i(20),i(30)],vec![i(5),f(30.0),f(25.0),i(20),i(40)]]);
+        assert!(db.execute("SELECT QUANTILE_DISC(x,1.1) OVER () FROM qw").is_err());
     }
 }
