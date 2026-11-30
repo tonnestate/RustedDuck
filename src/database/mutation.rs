@@ -18,6 +18,7 @@ fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
 }
 pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType],dictionary:&Dictionary)->Result<Predicate,DatabaseError>{
     Ok(match c {
+        Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)|Condition::Constant(_)=>return Err(error("subquery in mutation filter not yet supported")),
         Condition::RealCompare(n,op,value)=>{let col=bind(n,table,columns)?;
             crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql)?},
         Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
