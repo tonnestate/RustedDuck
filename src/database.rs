@@ -1210,7 +1210,7 @@ impl Database{
         let _random_scope=RandomScope::enter(self.random_state.clone());
         if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
-        if !s.ctes.is_empty()||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
+        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.set_ops.is_empty(){return self.select_set(s);}
         let distinct=s.distinct.take();
@@ -1276,6 +1276,14 @@ impl Database{
         fn local(c:&Condition,bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,domains:&[Vec<LogicalType>],dictionaries:&[Dictionary])
             ->Result<(usize,Predicate),DatabaseError>{
             Ok(match c{
+                Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)=>return Err(error("unresolved subquery filter")),
+                Condition::Constant(v)=>{
+                    if domains.first().is_none_or(|d|d.is_empty()){return Err(error("constant predicate needs a relation"));}
+                    let null=wide::is_null(&domains[0],0);
+                    let nonnull=Predicate::Not(Box::new(null.clone()));
+                    (0,if *v{Predicate::Or(Box::new(null),Box::new(nonnull))}
+                        else{Predicate::And(Box::new(null),Box::new(nonnull))})
+                }
                 Condition::RealCompare(n,op,value)=>{let r=bind(n)?;
                     let ty=domains[r.relation][r.column];
                     (r.relation,crate::numeric::predicate(ty,wide::start(&domains[r.relation],r.column),*op,value).map_err(DatabaseError::Sql)?)}
