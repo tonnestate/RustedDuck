@@ -2163,3 +2163,41 @@ mod native_numeric_scalar_sql_tests{
         }
     }
 }
+
+
+#[cfg(test)]
+mod extended_numeric_operator_sql_tests{
+    use super::*;
+    #[test]
+    fn arithmetic_operator_precedence_and_exact_division(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT 5 / 2, 5 // 2, divide(-7,3), -7 % 3, 10 + 3 * 2 ^ 2, 2 ** 3, (2 ^ 3) ^ 2, 16 // 2 * 3, 1 // 0, 1 % 0").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::float(2.5),Value::Integer(2),Value::Integer(-2),Value::Integer(-1),
+            Value::float(22.0),Value::float(8.0),Value::float(64.0),Value::Integer(24),Value::Null,Value::Null]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST('170141183460469231731687303715884105727' AS HUGEINT) // CAST(2 AS HUGEINT), CAST('340282366920938463463374607431768211455' AS UHUGEINT) % CAST(10 AS UHUGEINT)").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(i128::MAX/2),Value::Unsigned(5)]);
+        assert!(db.execute("SELECT CAST('-9223372036854775808' AS BIGINT) // CAST(-1 AS BIGINT)").is_err());
+    }
+    #[test]
+    fn floating_division_gamma_and_nextafter(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT pi(),gamma(5.5),lgamma(2),fdiv(-7,3),fmod(-7,3),nextafter(CAST(1 AS FLOAT),CAST(2 AS FLOAT)),nextafter(CAST(1 AS DOUBLE),CAST(2 AS DOUBLE)),isinf(1 / 0),isnan(0 / 0)").unwrap()else{panic!("rows")};
+        for (i,want) in [std::f64::consts::PI,52.34277778455352,0.0,-2.0,-1.0,
+            f64::from(f32::from_bits(1.0f32.to_bits()+1)),f64::from_bits(1.0f64.to_bits()+1)].into_iter().enumerate(){
+            let actual=rows[0][i].as_float().unwrap();
+            if i==1{assert!((actual-want).abs()<1e-12);}else{assert_eq!(actual.to_bits(),want.to_bits());}
+        }
+        assert_eq!(&rows[0][7..],&[Value::Boolean(true),Value::Boolean(true)]);
+        db.execute("CREATE TABLE nexts AS SELECT nextafter(CAST(1 AS FLOAT),CAST(2 AS FLOAT)) AS f,nextafter(CAST(1 AS DOUBLE),CAST(2 AS DOUBLE)) AS d,pi() AS p").unwrap();
+        assert_eq!(db.column_types("nexts"),Some(&[LogicalType::Float,LogicalType::Double,LogicalType::Double][..]));
+    }
+    #[test]
+    fn typed_extrema_ignore_null_and_preserve_wide_values(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT greatest(3,NULL,4,2),least(3,NULL,4,2),greatest(NULL,NULL),least(CAST('NaN' AS DOUBLE),CAST(2 AS DOUBLE)),greatest(CAST('170141183460469231731687303715884105726' AS HUGEINT),CAST('170141183460469231731687303715884105727' AS HUGEINT))").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(4),Value::Integer(2),Value::Null,Value::float(2.0),Value::Integer(i128::MAX)]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT greatest(CAST('9.99' AS DECIMAL(20,2)),CAST('9.98' AS DECIMAL(20,2))), CAST('7.25' AS DECIMAL(20,2)) % CAST('2.00' AS DECIMAL(20,2))").unwrap()else{panic!("rows")};
+        assert!(matches!(rows[0][0],Value::Decimal(v) if v.coefficient()==999));
+        assert!(matches!(rows[0][1],Value::Decimal(v) if v.coefficient()==125));
+    }
+}
