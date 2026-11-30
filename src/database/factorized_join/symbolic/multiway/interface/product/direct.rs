@@ -228,14 +228,42 @@ mod tests{
         assert!(collect(&a,&[1,2,3],3,&mut work).is_none());
     }
     #[test]
+    fn shifted_rank_one_grams(){
+        let a=vec![[1,2,-1],[0,1,0],[3,-1,0]];
+        let b=vec![[2,1,0],[1,1,1],[0,1,0]];
+        let mut h=Vec::new();
+        for _ in 0..3{h.push(crate::dependency::observation_gram((0,7),(1,8)).unwrap().1);}
+        let mut expected=0i128;
+        for i in 1..8usize{for j in 1..8usize{for k in 1..8usize{
+            let x=[binomial(i).unwrap(),binomial(j).unwrap(),binomial(k).unwrap()];
+            let y=[binomial(i-1).unwrap(),binomial(j-1).unwrap(),binomial(k-1).unwrap()];
+            expected+=eval(&a,&x).unwrap()*eval(&b,&y).unwrap();
+        }}}
+        assert_eq!(inner(&transform(&a,&h).unwrap(),&b),Some(expected));
+    }
+    #[test]
+    fn bounded_direct_path_admits_small_separable_profiles(){
+        fn small(var:u32)->Support{
+            let mut rows=WeightRows::new();
+            for x in 0..64u64{for i in 0..4u64{for j in 0..4u64{for k in 0..4u64{
+                rows.insert(vec![x,i,j,k],Weight::from(vec![Natural((x+1) as u128*(i+1) as u128*(j+1) as u128*(k+1) as u128)]));
+            }}}}
+            Support{scope:vec![var,2,3,4],rows}
+        }
+        let (a,b)=(small(0),small(1));
+        let got=contract(&a,&b,&[1,2,3],&[1,2,3],&[(true,0),(false,0)],2,1,&mut 1_000_000).unwrap();
+        assert_eq!(got.len(),4096);
+        assert_eq!(got[&vec![1,2]].to_vec(),vec![Natural(6*30u128.pow(3))]);
+    }
+    #[test]
     fn direct_bilinear_contraction_matches_enumeration(){
-        let a=factor(0,0,64);let b=factor(1,1,64);
+        let a=factor(0,0,64);let b=factor(1,0,64);
         let mut work=16_777_216;
         let got=contract(&a,&b,&[1,2,3],&[1,2,3],&[(true,0),(false,0)],2,3,&mut work).unwrap();
         assert_eq!(got.len(),64*64);
         for x in [0,4,63]{for y in [0,4,63]{
             let mut n=0u128;let mut z=0i128;
-            for i in 1..8u64{for j in 1..8u64{for k in 1..8u64{
+            for i in 0..8u64{for j in 0..8u64{for k in 0..8u64{
                 let a=a.rows[&vec![x,i,j,k]].to_vec();
                 let b=b.rows[&vec![y,i,j,k]].to_vec();
                 if let (Natural(l),Natural(r))=(a[0],b[0]){n+=l*r;}else{panic!("natural");}
