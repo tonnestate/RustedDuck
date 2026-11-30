@@ -43,6 +43,14 @@ impl Scalar {
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
             Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
+            Self::BinaryCall(crate::blob::Function::CaseWhen,args)=>{
+                let mut out=String::from("CASE");
+                for pair in args[..args.len()-1].chunks_exact(2){
+                    out.push_str(&format!(" WHEN {} THEN {}",pair[0].label(),pair[1].label()));
+                }
+                out.push_str(&format!(" ELSE {} END",args.last().expect("CASE default").label()));
+                out
+            }
             Self::ListCall(crate::list::Function::Reduce,args) if (5..=6).contains(&args.len())=>{
                 let params=match (&args[1],&args[2],&args[3]){
                     (Self::TextLiteral(a),Self::TextLiteral(x),Self::TextLiteral(i)) if i.is_empty()=>format!("{a}, {x}"),
@@ -680,6 +688,21 @@ impl Parser<'_> {
                 self.next();
                 return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(self.text_literal()?)),ty,false));
             }
+        }
+        if self.eat("case"){
+            // Searched CASE. Preserve ordered arms in a single node;
+            // the executor evaluates only the remaining row subset.
+            let mut args=Vec::new();
+            while self.eat("when"){
+                if args.len()>=62{return Err("CASE arm limit".into());}
+                args.push(self.scalar(depth+1)?);
+                self.word("then")?;
+                args.push(self.scalar(depth+1)?);
+            }
+            if args.is_empty(){return Err("searched CASE requires WHEN".into());}
+            args.push(if self.eat("else"){self.scalar(depth+1)?}else{Scalar::Literal(None)});
+            self.word("end")?;
+            return Ok(Scalar::BinaryCall(crate::blob::Function::CaseWhen,args));
         }
         if self.eat("extract"){
             self.expect(Token::L)?;let part=self.ident()?;self.word("from")?;
