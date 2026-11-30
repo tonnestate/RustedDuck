@@ -7,6 +7,8 @@ mod checkpoint;
 mod wal;
 pub use wal::{MathematicalWal,WalRecovery};
 mod mvcc;
+mod objects;
+pub use objects::{ObjectStorageStats,ObjectGcReport};
 pub use mvcc::{MathematicalStore,MathematicalReader,CompactionReport};
 use crate::{Error,Factor,Var};
 use std::collections::{BTreeMap,BTreeSet};
@@ -35,6 +37,7 @@ pub enum DependencyError{
     InvalidWal,
     WalNeedsRecovery,
     InvalidManifest,
+    InvalidObject,
     InvalidCompactionThreshold,
     VersionConflict{expected:u64,actual:u64},
     VersionUnavailable(u64),

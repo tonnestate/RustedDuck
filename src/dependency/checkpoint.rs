@@ -10,9 +10,9 @@ use std::io::{Read,Write};
 use std::path::Path;
 use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
 
-const MAGIC:&[u8;8]=b"RDMATH01";
-const HEADER:usize=24;
-const MAX_PAYLOAD:usize=24*1024*1024;
+pub(super) const MAGIC:&[u8;8]=b"RDMATH01";
+pub(super) const HEADER:usize=24;
+pub(super) const MAX_PAYLOAD:usize=24*1024*1024;
 static TEMP_ID:AtomicU64=AtomicU64::new(0);
 
 fn bad()->DependencyError{DependencyError::InvalidCheckpoint}
@@ -20,26 +20,26 @@ fn io(e:std::io::Error)->DependencyError{DependencyError::Io(e.kind())}
 pub(super) fn checksum(bytes:&[u8])->u64{
     bytes.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3))
 }
-fn put32(out:&mut Vec<u8>,n:usize)->Result<()>{
+pub(super) fn put32(out:&mut Vec<u8>,n:usize)->Result<()>{
     out.extend_from_slice(&u32::try_from(n).map_err(|_|DependencyError::SizeLimit)?.to_le_bytes());Ok(())
 }
-fn put64(out:&mut Vec<u8>,n:u64){out.extend_from_slice(&n.to_le_bytes());}
+pub(super) fn put64(out:&mut Vec<u8>,n:u64){out.extend_from_slice(&n.to_le_bytes());}
 fn put_scope(out:&mut Vec<u8>,scope:&[Var])->Result<()>{
     put32(out,scope.len())?;
     for &v in scope{out.extend_from_slice(&v.to_le_bytes());}Ok(())
 }
-struct Reader<'a>{bytes:&'a [u8],pos:usize}
+pub(super) struct Reader<'a>{pub(super) bytes:&'a [u8],pub(super) pos:usize}
 impl<'a> Reader<'a>{
-    fn take(&mut self,n:usize)->Result<&'a [u8]>{
+    pub(super) fn take(&mut self,n:usize)->Result<&'a [u8]>{
         let end=self.pos.checked_add(n).ok_or_else(bad)?;
         let value=self.bytes.get(self.pos..end).ok_or_else(bad)?;
         self.pos=end;Ok(value)
     }
     fn byte(&mut self)->Result<u8>{Ok(self.take(1)?[0])}
     fn u32(&mut self)->Result<u32>{Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_|bad())?))}
-    fn u64(&mut self)->Result<u64>{Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_|bad())?))}
+    pub(super) fn u64(&mut self)->Result<u64>{Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_|bad())?))}
     fn u128(&mut self)->Result<u128>{Ok(u128::from_le_bytes(self.take(16)?.try_into().map_err(|_|bad())?))}
-    fn count(&mut self,max:usize)->Result<usize>{
+    pub(super) fn count(&mut self,max:usize)->Result<usize>{
         let n=usize::try_from(self.u32()?).map_err(|_|bad())?;
         if n>max{return Err(DependencyError::SizeLimit);}Ok(n)
     }
@@ -53,7 +53,7 @@ impl<'a> Reader<'a>{
         if scope.windows(2).any(|p|p[0]>=p[1]){return Err(bad());}
         Ok(scope)
     }
-    fn operator(&mut self,ordinal:usize)->Result<Operator>{
+    pub(super) fn operator(&mut self,ordinal:usize)->Result<Operator>{
         match self.byte()?{
             0=>Ok(Operator::Source),
             1=>{
@@ -121,6 +121,28 @@ fn read_file(path:&Path)->Result<Vec<u8>>{
     if bytes.len()>HEADER+MAX_PAYLOAD{return Err(DependencyError::SizeLimit);}
     Ok(bytes)
 }
+pub(super) fn encode_operator(out:&mut Vec<u8>,op:&Operator)->Result<()>{
+            match op{
+                Operator::Source=>out.push(0),
+                Operator::Join(a,b)=>{out.push(1);put32(out,a.0)?;put32(out,b.0)?;},
+                Operator::Project(a,scope)=>{out.push(2);put32(out,a.0)?;put_scope(out,scope)?;},
+                Operator::Bucket(ids,var)=>{
+                    out.push(3);out.extend_from_slice(&var.to_le_bytes());put32(out,ids.len())?;
+                    for id in ids{put32(out,id.0)?;}
+                },
+            }
+    Ok(())
+}
+pub(super) fn encode_factor(out:&mut Vec<u8>,value:&Value)->Result<()>{
+            cells(value)?;
+            put_scope(out,value.scope())?;
+            put32(out,value.rows().len())?;
+            for (row,w) in value.rows(){
+                for &k in row{put64(out,k);}
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+    Ok(())
+}
 impl DependencyGraph{
     /// Encode a single immutable version. Canonical little-endian data
     /// includes all node values, not the thread-local optimization caches.
@@ -128,22 +150,8 @@ impl DependencyGraph{
         let mut payload=Vec::new();
         put64(&mut payload,self.version);put32(&mut payload,self.node_count())?;
         for (op,value) in self.plan.operators.iter().zip(&self.values){
-            match op{
-                Operator::Source=>payload.push(0),
-                Operator::Join(a,b)=>{payload.push(1);put32(&mut payload,a.0)?;put32(&mut payload,b.0)?;},
-                Operator::Project(a,scope)=>{payload.push(2);put32(&mut payload,a.0)?;put_scope(&mut payload,scope)?;},
-                Operator::Bucket(ids,var)=>{
-                    payload.push(3);payload.extend_from_slice(&var.to_le_bytes());put32(&mut payload,ids.len())?;
-                    for id in ids{put32(&mut payload,id.0)?;}
-                },
-            }
-            cells(value)?;
-            put_scope(&mut payload,value.scope())?;
-            put32(&mut payload,value.rows().len())?;
-            for (row,w) in value.rows(){
-                for &k in row{put64(&mut payload,k);}
-                payload.extend_from_slice(&w.to_le_bytes());
-            }
+            encode_operator(&mut payload,op)?;
+            encode_factor(&mut payload,value)?;
             if payload.len()>MAX_PAYLOAD{return Err(DependencyError::SizeLimit);}
         }
         let mut bytes=Vec::with_capacity(HEADER+payload.len());
@@ -203,7 +211,17 @@ impl DependencyGraph{
     /// directory too. A directory-sync failure after rename can mean
     /// the new checkpoint is visible but its crash durability is unknown.
     pub fn save_checkpoint(&self,path:impl AsRef<Path>)->Result<()>{
-        let path=path.as_ref();let bytes=self.checkpoint_bytes()?;
+        write_atomic(path.as_ref(),&self.checkpoint_bytes()?)
+    }
+    pub fn load_checkpoint_trusted(path:impl AsRef<Path>)->Result<Self>{
+        Self::restore_trusted(&read_file(path.as_ref())?)
+    }
+    pub fn load_checkpoint_verified(path:impl AsRef<Path>,max_work:usize)->Result<Self>{
+        Self::restore_verified(&read_file(path.as_ref())?,max_work)
+    }
+}
+/// Same-directory synchronized file replacement.
+pub(super) fn write_atomic(path:&Path,bytes:&[u8])->Result<()>{
         let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
         let name=path.file_name().ok_or_else(bad)?;
         let (temp,mut file)=loop{
@@ -218,7 +236,7 @@ impl DependencyGraph{
             }
         };
         let result=(||->Result<()>{
-            file.write_all(&bytes).map_err(io)?;
+            file.write_all(bytes).map_err(io)?;
             file.sync_all().map_err(io)?;
             drop(file);
             fs::rename(&temp,path).map_err(io)?;
@@ -228,13 +246,6 @@ impl DependencyGraph{
         })();
         if result.is_err(){let _=fs::remove_file(&temp);}
         result
-    }
-    pub fn load_checkpoint_trusted(path:impl AsRef<Path>)->Result<Self>{
-        Self::restore_trusted(&read_file(path.as_ref())?)
-    }
-    pub fn load_checkpoint_verified(path:impl AsRef<Path>,max_work:usize)->Result<Self>{
-        Self::restore_verified(&read_file(path.as_ref())?,max_work)
-    }
 }
 #[cfg(test)]
 mod tests{

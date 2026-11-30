@@ -5,6 +5,7 @@
 //! processes. Not integrated with SQL transaction isolation.
 use super::{DependencyError,DependencyGraph,DependencyUpdateStats,MathematicalWal,NodeId,Result,Value,WalRecovery};
 use super::checkpoint::checksum;
+use super::objects::{self,ObjectStorageStats,ObjectGcReport};
 use std::fs::{self,File,OpenOptions};
 use std::io::{Read,Write};
 use std::path::{Path,PathBuf};
@@ -71,15 +72,15 @@ fn publish(root:&Path,id:u64)->Result<()>{
 }
 /// Allocate a fresh generation even when a prior interrupted
 /// compaction left unreferenced files. Never overwrite an old WAL.
-fn stage(root:&Path,mut id:u64,base:&DependencyGraph)->Result<(u64,MathematicalWal)>{
+fn stage(root:&Path,mut id:u64,base:&DependencyGraph)->Result<(u64,MathematicalWal,ObjectStorageStats)>{
     loop{
         let dir=generation(root,id);
         match fs::create_dir(&dir){
             Ok(())=>{
-                base.save_checkpoint(dir.join(CHECKPOINT))?;
+                let storage=objects::save(root,&dir,base)?;
                 let wal=MathematicalWal::create(dir.join(WAL),base.clone())?;
                 sync_dir(&dir)?;sync_dir(root)?;
-                return Ok((id,wal));
+                return Ok((id,wal,storage));
             },
             Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{
                 id=id.checked_add(1).ok_or(DependencyError::SizeLimit)?;
@@ -105,6 +106,7 @@ pub struct CompactionReport{
     pub checkpoint_version:u64,
     pub previous_log_bytes:usize,
     pub new_log_bytes:usize,
+    pub object_storage:ObjectStorageStats,
 }
 
 #[derive(Debug)]
@@ -128,7 +130,7 @@ impl MathematicalStore{
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             Err(e)=>return Err(io(e)),
         }
-        let (id,wal)=stage(&root,0,&base)?;
+        let (id,wal,_)=stage(&root,0,&base)?;
         publish(&root,id)?;
         Ok(Self::new(root,id,base,wal,threshold))
     }
@@ -138,7 +140,7 @@ impl MathematicalStore{
         check_threshold(threshold)?;
         let root=root.as_ref().to_path_buf();let id=active(&root)?;
         let dir=generation(&root,id);
-        let base=DependencyGraph::load_checkpoint_trusted(dir.join(CHECKPOINT))?;
+        let base=objects::load(&root,&dir)?;
         let (wal,report)=MathematicalWal::open(dir.join(WAL),&base)?;
         Ok((Self::new(root,id,base,wal,threshold),report))
     }
@@ -178,12 +180,12 @@ impl MathematicalStore{
         let old=self.generation;let old_bytes=self.wal.log_bytes();
         let base=self.wal.graph().clone();
         let start=old.checked_add(1).ok_or(DependencyError::SizeLimit)?;
-        let (id,wal)=stage(&self.root,start,&base)?;
+        let (id,wal,storage)=stage(&self.root,start,&base)?;
         self.poisoned=true;
         publish(&self.root,id)?;
         self.generation=id;self.base=base;self.wal=wal;self.poisoned=false;
         Ok(CompactionReport{previous_generation:old,generation:id,
-            checkpoint_version:self.base.version(),previous_log_bytes:old_bytes,new_log_bytes:self.wal.log_bytes()})
+            checkpoint_version:self.base.version(),previous_log_bytes:old_bytes,new_log_bytes:self.wal.log_bytes(),object_storage:storage})
     }
     /// On-demand historical replay within the currently active WAL
     /// generation. Older versions require an already pinned snapshot
@@ -217,7 +219,7 @@ impl MathematicalStore{
             let dir=entry.path();
             // The namespace is dedicated to this store; unexpected
             // contents are not recursively removed.
-            for name in [CHECKPOINT,WAL]{
+            for name in [CHECKPOINT,WAL,objects::REFERENCES]{
                 match fs::remove_file(dir.join(name)){
                     Ok(())=>{},
                     Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
@@ -229,6 +231,14 @@ impl MathematicalStore{
         sync_dir(&self.root)?;
         Ok(removed)
     }
+    /// Explicit mark-and-sweep over all retained generation manifests,
+    /// including staged generations. Never delete on a failed mark pass.
+    pub fn collect_objects(&self)->Result<ObjectGcReport>{
+        self.ready()?;
+        if active(&self.root)?!=self.generation{return Err(bad());}
+        objects::collect(&self.root,self.generation)
+    }
+
 }
 #[cfg(test)]
 mod tests{
@@ -269,7 +279,7 @@ mod tests{
         let mut store=MathematicalStore::create(&dir,base,4096).unwrap();
         store.apply(0,vec![(a,Value::scalar(4))],10000).unwrap();
         let old=store.generation();
-        let (orphan,wal)=stage(&dir,old+1,&store.snapshot()).unwrap();drop(wal);drop(store);
+        let (orphan,wal,_)=stage(&dir,old+1,&store.snapshot()).unwrap();drop(wal);drop(store);
         let (mut store,_)=MathematicalStore::open(&dir,4096).unwrap();
         assert_eq!(store.generation(),old);
         assert_eq!(store.snapshot().value(root).unwrap(),&Value::scalar(12));
