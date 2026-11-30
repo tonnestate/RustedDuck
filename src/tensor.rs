@@ -490,6 +490,21 @@ pub(crate) fn separable_coefficient_inner<const W:usize>(
     })
 }
 
+// One Bareiss elimination step shared by the subspace classifier
+// and the general augmented linear system solver.
+fn bareiss_step(g:&mut [Vec<i128>],k:usize,previous:i128,work:&mut usize)->Option<()>{
+    let pivot=g[k][k];
+    let cols=g[k].len();
+    for i in k+1..g.len(){
+        for j in k+1..cols{
+            kernel_charge(work,6)?;
+            let v=g[i][j].checked_mul(pivot)?.checked_sub(g[i][k].checked_mul(g[k][j])?)?;
+            g[i][j]=kernel_div_exact(v,previous)?;
+        }
+        g[i][k]=0;
+    }
+    Some(())
+}
 /// Classification relative to independent real Gram pivots.
 /// Only exact integer coordinates are returned for reconstruction.
 /// The caller must supply a genuine Euclidean Gram matrix, with
@@ -510,14 +525,7 @@ pub(crate) fn subspace_relation(mut g:Vec<Vec<i128>>,work:&mut usize)->Option<Su
     for k in 0..n{
         let pivot=g[k][k];
         if pivot<=0{return None;}
-        for i in k+1..=n{
-            for j in k+1..=n{
-                kernel_charge(work,6)?;
-                let v=g[i][j].checked_mul(pivot)?.checked_sub(g[i][k].checked_mul(g[k][j])?)?;
-                g[i][j]=kernel_div_exact(v,previous)?;
-            }
-            g[i][k]=0;
-        }
+        bareiss_step(&mut g,k,previous,work)?;
         previous=pivot;
     }
     if g[n][n]>0{return Some(SubspaceRelation::Independent);}
@@ -565,5 +573,186 @@ mod shared_algebra_tests{
         assert!(matches!(subspace_relation(vec![vec![2,0,1],vec![0,2,1],vec![1,1,1]],&mut work),Some(SubspaceRelation::NonIntegral)));
         assert!(subspace_relation(vec![vec![1,2],vec![3,4]],&mut work).is_none());
         assert!(subspace_relation(vec![vec![1,0],vec![0,1]],&mut 0).is_none());
+    }
+}
+
+
+/// Exact common-denominator vector. The denominator is positive and
+/// gcd(denominator, all numerators) is one. No floating conversion.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactLinearSolution{
+    numerators:Vec<i128>,
+    denominator:i128,
+}
+impl ExactLinearSolution{
+    pub fn numerators(&self)->&[i128]{&self.numerators}
+    pub fn denominator(&self)->i128{self.denominator}
+    /// Exact dot product as numerator / common denominator.
+    pub fn predict(&self,features:&[i128],work:&mut usize)->Option<(i128,i128)>{
+        if features.len()!=self.numerators.len(){return None;}
+        kernel_charge(work,features.len().checked_mul(2)?)?;
+        let n=features.iter().zip(&self.numerators).try_fold(0i128,|s,(&x,&b)|s.checked_add(x.checked_mul(b)?))?;
+        Some((n,self.denominator))
+    }
+}
+fn kernel_gcd(mut a:u128,mut b:u128,work:&mut usize)->Option<u128>{
+    while b!=0{kernel_charge(work,1)?;let r=a%b;a=b;b=r;}
+    Some(a)
+}
+
+/// Solve a nonsingular integer system A*x=b exactly, using bounded
+/// fraction-free elimination and row pivoting. Singular, malformed,
+/// over-budget or overflowing systems decline without an approximation.
+/// The returned solution is independently verified against original A,b.
+pub fn solve_exact_linear(a:&[Vec<i128>],b:&[i128],work:&mut usize)->Option<ExactLinearSolution>{
+    let n=a.len();
+    if n==0||n>MAX_DIM||b.len()!=n||a.iter().any(|r|r.len()!=n){return None;}
+    kernel_charge(work,n.checked_mul(n+1)?)?;
+    let mut g=a.iter().zip(b).map(|(r,&v)|{
+        let mut row=r.clone();row.push(v);row
+    }).collect::<Vec<_>>();
+    let mut previous=1i128;
+    for k in 0..n-1{
+        kernel_charge(work,n-k)?;
+        let p=(k..n).find(|&i|g[i][k]!=0)?;
+        g.swap(k,p);
+        let pivot=g[k][k];
+        bareiss_step(&mut g,k,previous,work)?;
+        previous=pivot;
+    }
+    let mut denominator=g[n-1][n-1];
+    if denominator==0{return None;}
+    let mut numerators=vec![0i128;n];
+    for i in (0..n).rev(){
+        kernel_charge(work,4)?;
+        let mut v=g[i][n].checked_mul(denominator)?;
+        for j in i+1..n{
+            kernel_charge(work,3)?;
+            v=v.checked_sub(g[i][j].checked_mul(numerators[j])?)?;
+        }
+        numerators[i]=kernel_div_exact(v,g[i][i])?;
+    }
+    let mut gcd=denominator.unsigned_abs();
+    for &v in &numerators{gcd=kernel_gcd(gcd,v.unsigned_abs(),work)?;}
+    // i128::MIN magnitude is only representable as a negative divisor.
+    // Choose the divisor sign so the reduced denominator is positive.
+    let divisor=if denominator<0{
+        if gcd==(1u128<<127){i128::MIN}else{i128::try_from(gcd).ok()?.checked_neg()?}
+    }else{i128::try_from(gcd).ok()?};
+    denominator=kernel_div_exact(denominator,divisor)?;
+    for v in &mut numerators{*v=kernel_div_exact(*v,divisor)?;}
+    if denominator<=0{return None;}
+    for (row,&rhs) in a.iter().zip(b){
+        kernel_charge(work,2*n+2)?;
+        let lhs=row.iter().zip(&numerators).try_fold(0i128,|s,(&x,&y)|s.checked_add(x.checked_mul(y)?))?;
+        if lhs!=rhs.checked_mul(denominator)?{return None;}
+    }
+    Some(ExactLinearSolution{numerators,denominator})
+}
+
+/// Bounded sufficient statistics for exact weighted least squares.
+/// A row with integer multiplicity w contributes w*x*x^T and w*x*y.
+/// Include a constant feature explicitly when fitting an intercept.
+/// No input rows are retained; all updates are atomic on failure.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactRegression{
+    gram:Vec<Vec<i128>>,
+    rhs:Vec<i128>,
+    weight:i128,
+}
+impl ExactRegression{
+    pub fn new(features:usize)->Option<Self>{
+        if features==0||features>MAX_DIM{return None;}
+        Some(Self{gram:vec![vec![0;features];features],rhs:vec![0;features],weight:0})
+    }
+    pub fn total_weight(&self)->i128{self.weight}
+    pub fn feature_count(&self)->usize{self.rhs.len()}
+    pub fn observe(&mut self,x:&[i128],y:i128,weight:u64,work:&mut usize)->Option<()>{
+        let n=self.feature_count();
+        if x.len()!=n{return None;}
+        if weight==0{return Some(());}
+        kernel_charge(work,4*n*n+5*n+1)?;
+        let w=i128::from(weight);
+        let mut next=self.clone();
+        next.weight=next.weight.checked_add(w)?;
+        for i in 0..n{
+            let wx=w.checked_mul(x[i])?;
+            next.rhs[i]=next.rhs[i].checked_add(wx.checked_mul(y)?)?;
+            for j in i..n{
+                let v=next.gram[i][j].checked_add(wx.checked_mul(x[j])?)?;
+                next.gram[i][j]=v;next.gram[j][i]=v;
+            }
+        }
+        *self=next;Some(())
+    }
+    /// Combine disjoint partitions using sufficient statistics only.
+    pub fn merge(&mut self,other:&Self,work:&mut usize)->Option<()>{
+        let n=self.feature_count();
+        if n!=other.feature_count(){return None;}
+        kernel_charge(work,2*n*n+2*n+1)?;
+        let mut next=self.clone();
+        next.weight=next.weight.checked_add(other.weight)?;
+        for i in 0..n{
+            next.rhs[i]=next.rhs[i].checked_add(other.rhs[i])?;
+            for j in 0..n{next.gram[i][j]=next.gram[i][j].checked_add(other.gram[i][j])?;}
+        }
+        *self=next;Some(())
+    }
+    /// Unique least-squares minimizer if the design has full column
+    /// rank. Rank-deficient systems are declined, not pseudoinverted.
+    pub fn fit(&self,work:&mut usize)->Option<ExactLinearSolution>{
+        if self.weight==0{return None;}
+        solve_exact_linear(&self.gram,&self.rhs,work)
+    }
+}
+
+#[cfg(test)]
+mod exact_regression_tests{
+    use super::*;
+    #[test]
+    fn exact_rational_solution_with_row_pivot(){
+        let a=vec![vec![0,2],vec![3,4]];
+        let x=solve_exact_linear(&a,&[1,5],&mut 1000).unwrap();
+        assert_eq!(x.numerators(),&[2,1]);
+        assert_eq!(x.denominator(),2);
+        assert!(solve_exact_linear(&[vec![1,2],vec![2,4]],&[1,2],&mut 1000).is_none());
+        assert!(solve_exact_linear(&a,&[1,5],&mut 0).is_none());
+        assert!(solve_exact_linear(&[vec![i128::MAX,0],vec![0,2]],&[1,1],&mut 1000).is_none());
+    }
+    #[test]
+    fn exact_regression_partition_merge_and_fractional_prediction(){
+        let mut work=100_000;
+        let mut a=ExactRegression::new(2).unwrap();
+        let mut b=ExactRegression::new(2).unwrap();
+        let mut all=ExactRegression::new(2).unwrap();
+        for (x,y) in [(0,0),(1,1),(2,1)]{
+            all.observe(&[1,x],y,1,&mut work).unwrap();
+            if x==0{a.observe(&[1,x],y,1,&mut work).unwrap();}
+            else{b.observe(&[1,x],y,1,&mut work).unwrap();}
+        }
+        a.merge(&b,&mut work).unwrap();
+        assert_eq!(a,all);
+        let model=a.fit(&mut work).unwrap();
+        assert_eq!(model.numerators(),&[1,3]);
+        assert_eq!(model.denominator(),6);
+        assert_eq!(model.predict(&[1,4],&mut work),Some((13,6)));
+    }
+    #[test]
+    fn weighted_regression_and_atomic_rejection(){
+        let mut work=100_000;
+        let mut a=ExactRegression::new(2).unwrap();
+        let mut b=ExactRegression::new(2).unwrap();
+        a.observe(&[1,2],7,3,&mut work).unwrap();
+        for _ in 0..3{b.observe(&[1,2],7,1,&mut work).unwrap();}
+        assert_eq!(a,b);
+        assert!(a.fit(&mut work).is_none());
+        assert!(a.observe(&[1,i128::MAX],7,3,&mut work).is_none());
+        assert_eq!(a,b);
+        assert!(a.observe(&[1,3],9,1,&mut 0).is_none());
+        assert_eq!(a,b);
+        a.observe(&[1,3],9,1,&mut work).unwrap();
+        let model=a.fit(&mut work).unwrap();
+        assert_eq!(model.numerators(),&[3,2]);
+        assert_eq!(model.denominator(),1);
     }
 }
