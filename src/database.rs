@@ -2437,3 +2437,60 @@ mod advanced_predicate_sql_tests{
         assert_eq!(db.column_types("pred_bool"),Some(&[LogicalType::Boolean;3][..]));
     }
 }
+
+
+#[cfg(test)]
+mod uncorrelated_subquery_sql_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    #[test]
+    fn scalar_cardinality_empty_types_and_nested_queries(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE sq(id INTEGER,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO sq VALUES (1,'a'),(2,'b'),(3,NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT (SELECT id FROM sq WHERE id=2), (SELECT s FROM sq WHERE id=2), (SELECT id FROM sq WHERE id=99)"),
+            vec![vec![Value::Integer(2),Value::Text("b".into()),Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT (SELECT (SELECT CAST(42 AS INTEGER)))"),vec![vec![Value::Integer(42)]]);
+        assert!(db.execute("SELECT (SELECT id FROM sq)").is_err());
+        assert!(db.execute("SELECT (SELECT id,s FROM sq LIMIT 1)").is_err());
+        db.execute("CREATE TABLE sq_out AS SELECT (SELECT id FROM sq WHERE id=99) AS x,(SELECT s FROM sq WHERE id=2) AS y").unwrap();
+        assert_eq!(db.column_types("sq_out"),Some(&[LogicalType::Integer,LogicalType::Varchar][..]));
+    }
+    #[test]
+    fn exists_and_empty_quantifiers(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE sq(id INTEGER)").unwrap();
+        db.execute("INSERT INTO sq VALUES (1),(2),(NULL)").unwrap();
+        use Value::{Boolean as B,Null};
+        assert_eq!(rows(&mut db,"SELECT EXISTS(SELECT id FROM sq), NOT EXISTS(SELECT id FROM sq WHERE id=99), EXISTS(SELECT id FROM sq LIMIT 0), NULL = ANY(SELECT id FROM sq WHERE id=99), NULL = ALL(SELECT id FROM sq WHERE id=99)"),
+            vec![vec![B(true),B(true),B(false),B(false),B(true)]]);
+        assert_eq!(rows(&mut db,"SELECT 2 IN (SELECT id FROM sq),3 IN (SELECT id FROM sq),3 NOT IN (SELECT id FROM sq),2 NOT IN (SELECT id FROM sq),3 > ALL(SELECT id FROM sq),0 > ALL(SELECT id FROM sq),2 = SOME(SELECT id FROM sq)"),
+            vec![vec![B(true),Null,Null,B(false),Null,B(false),B(true)]]);
+    }
+    #[test]
+    fn quantified_extrema_and_equality_match_tuple_reference(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE rhs(x BIGINT)").unwrap();
+        db.execute("INSERT INTO rhs VALUES (1),(3),(3),(NULL)").unwrap();
+        db.execute("CREATE TABLE lhs(id INTEGER,x BIGINT)").unwrap();
+        db.execute("INSERT INTO lhs VALUES (1,0),(2,1),(3,2),(4,3),(5,4),(6,NULL)").unwrap();
+        let a=rows(&mut db,"SELECT id,x IN (SELECT x FROM rhs), x NOT IN (SELECT x FROM rhs),x < ANY(SELECT x FROM rhs),x >= ALL(SELECT x FROM rhs), x <> ANY(SELECT x FROM rhs), x = ALL(SELECT x FROM rhs) FROM lhs ORDER BY id");
+        let b=rows(&mut db,"SELECT id,x IN (1,3,NULL),x NOT IN (1,3,NULL),x<1 OR x<3 OR x<NULL,x>=1 AND x>=3 AND x>=NULL,x<>1 OR x<>3 OR x<>NULL,x=1 AND x=3 AND x=NULL FROM lhs ORDER BY id");
+        assert_eq!(a,b);
+        let empty=rows(&mut db,"SELECT id,x IN (SELECT x FROM rhs WHERE x=99),x NOT IN (SELECT x FROM rhs WHERE x=99) FROM lhs ORDER BY id");
+        assert!(empty.iter().all(|r|r[1]==Value::Boolean(false)&&r[2]==Value::Boolean(true)));
+    }
+    #[test]
+    fn cte_visibility_and_no_catalog_leaks(){
+        let mut db=Database::default();
+        let before=db.catalog.len();
+        let a=rows(&mut db,"WITH vals AS (SELECT CAST(7 AS INTEGER) AS x) SELECT (SELECT x FROM vals),7 = ANY(SELECT x FROM vals)");
+        assert_eq!(a,vec![vec![Value::Integer(7),Value::Boolean(true)]]);
+        assert_eq!(db.catalog.len(),before);
+        assert!(db.execute("SELECT (SELECT no_such_column)").is_err());
+        assert_eq!(db.catalog.len(),before);
+        assert!(db.execute("SELECT IF(FALSE,(SELECT sqrt(-1)),0)").is_err());
+    }
+}
