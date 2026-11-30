@@ -10,6 +10,8 @@ use crate::{Error,Var};
 use std::path::Path;
 mod composition;
 pub use composition::AlgebraicTensorComposition;
+pub(in crate::dependency) mod persistence;
+pub use persistence::TensorObjectStats;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AlgebraicTensor{

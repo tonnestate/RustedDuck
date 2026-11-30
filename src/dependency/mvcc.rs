@@ -191,6 +191,25 @@ impl MathematicalStore{
         objects::algebraic_tensor_contraction(&self.root,&generation(&self.root,self.generation),
             self.base.version(),left,right,self.base.value(left)?,self.base.value(right)?,var,max_work)
     }
+    /// Persist an immutable named algebraic tensor. Names are unique
+    /// inside this store; provenance is chosen by the caller.
+    pub fn save_tensor(&mut self,name:&str,tensor:&super::AlgebraicTensor)->Result<super::TensorObjectStats>{
+        self.ready()?;objects::tensor_objects::save(&self.root,name,tensor)
+    }
+    /// Fast structural restore of locally produced tensor objects.
+    pub fn load_tensor_trusted(&self,name:&str)->Result<super::AlgebraicTensor>{
+        self.ready()?;objects::tensor_objects::load(&self.root,name,None)
+    }
+    /// Independently verify natural-valued semantics under a work budget.
+    pub fn load_tensor_verified(&self,name:&str,max_work:usize)->Result<super::AlgebraicTensor>{
+        self.ready()?;objects::tensor_objects::load(&self.root,name,Some(max_work))
+    }
+    pub fn remove_tensor(&mut self,name:&str)->Result<()>{
+        self.ready()?;objects::tensor_objects::remove(&self.root,name)
+    }
+    pub fn collect_tensor_objects(&mut self)->Result<super::ObjectGcReport>{
+        self.ready()?;objects::tensor_objects::collect(&self.root)
+    }
     pub fn checkpoint_weight_moments(&self,id:NodeId)->Result<super::CheckpointWeightMoments>{
         self.ready()?;
         let value=self.base.value(id)?;

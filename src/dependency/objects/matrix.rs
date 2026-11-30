@@ -12,7 +12,8 @@ use crate::{Error,Var};
 use std::collections::BTreeMap;
 use std::path::Path;
 mod basis;
-pub use basis::{AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition};
+pub(in crate::dependency) use basis::persistence;
+pub use basis::{AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition,TensorObjectStats};
 pub(in crate::dependency) use basis::algebraic_tensor_contraction;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
