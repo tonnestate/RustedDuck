@@ -200,7 +200,7 @@ fn sync_recurring(entry:&mut Entry,state:&RecursionState,work:&mut usize)->Resul
 }
 
 fn identity(s:&Select)->bool{
-    !has_json_sources(s)&&!has_unnest_sources(s)&&!has_series_sources(s)&&!has_ppr_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
+    !has_derived_sources(s)&&!has_json_sources(s)&&!has_unnest_sources(s)&&!has_series_sources(s)&&!has_ppr_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
         &&s.joins.is_empty()&&s.equalities.is_empty()
         &&s.items.len()==1&&matches!(&s.items[0],Item::Star)
         &&s.aliases.iter().all(Option::is_none)
@@ -254,6 +254,7 @@ impl Database{
                 backups.push((name,old));
             }
             let mut graph_work=200_000_000usize;
+            self.materialize_derived_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_ppr_sources(&mut s,&mut cells,&mut backups,&mut graph_work)?;
             self.materialize_series_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
@@ -903,7 +904,7 @@ impl Database{
         let entry=self.build_cte(names.clone(),output_types,output)?;
         let name=temporary_relation_name(&self.catalog,backups.len(),"unnest")?;
         self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
-        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None}];
+        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}];
         s.items=names.into_iter().map(|column|Item::Column(Name{qualifier:None,column})).collect();
         s.aliases=output_names.into_iter().map(Some).collect();s.distinct_args=vec![false;s.items.len()];s.filter=None;
         Ok(())
@@ -1262,7 +1263,7 @@ impl Database{
         let name=temporary_relation_name(&self.catalog,backups.len(),"from_unnest_unit")?;
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
-            items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None}],
+            items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
             equalities:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
@@ -1883,6 +1884,7 @@ impl Database{
         self.resolve_subquery_select(s,&mut count)
     }
     fn resolve_subquery_select(&mut self,s:&mut Select,count:&mut usize)->Result<(),DatabaseError>{
+        if let Some(filter)=s.filter.take(){s.filter=Some(self.resolve_subquery_filter(filter,&s.relations,count)?);}
         for (i,item) in s.items.iter_mut().enumerate(){
             match item{
                 Item::Expression(e)|Item::AggregateExpression(_,e) if contains_subquery(e)=>{
@@ -1959,5 +1961,133 @@ impl Database{
             _=>{},
         }
         Ok(())
+    }
+}
+
+
+pub(super) fn has_derived_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.derived.is_some())||s.set_ops.iter().any(|(_,q)|has_derived_sources(q))
+}
+fn parse_subquery(db:&Database,source:&str)->Result<Select,DatabaseError>{
+    match sql::parse_with_types(source,&db.type_aliases).map_err(DatabaseError::Sql)?{
+        Statement::Select(q)=>Ok(q),_=>Err(error("subquery requires SELECT")),
+    }
+}
+fn subquery_charge(count:&mut usize)->Result<SubqueryDepth,DatabaseError>{
+    *count=count.checked_add(1).ok_or_else(||error("subquery count overflow"))?;
+    if *count>MAX_SUBQUERIES{return Err(error("subquery count limit"));}
+    SubqueryDepth::enter()
+}
+fn filter_join(a:sql::Condition,b:sql::Condition,and:bool)->sql::Condition{
+    use sql::Condition::*;
+    match (a,b){
+        (Constant(x),Constant(y))=>Constant(if and{x&&y}else{x||y}),
+        (Constant(x),y)|(y,Constant(x))=>if x==and{y}else{Constant(x)},
+        (a,b)=>if and{And(Box::new(a),Box::new(b))}else{Or(Box::new(a),Box::new(b))},
+    }
+}
+fn balanced_filter(mut terms:Vec<sql::Condition>,all:bool)->sql::Condition{
+    if terms.is_empty(){return sql::Condition::Constant(all);}
+    if terms.len()==1{return terms.pop().expect("single term");}
+    let rhs=terms.split_off(terms.len()/2);
+    filter_join(balanced_filter(terms,all),balanced_filter(rhs,all),all)
+}
+fn subquery_filter_literal(n:&sql::Name,op:crate::predicate::Compare,v:Value)->Result<sql::Condition,DatabaseError>{
+    use sql::{Condition as C,Input,InsertCell};
+    let InsertCell::Value(input)=insert_input_from_value(v)?else{return Err(error("invalid filter value"));};
+    Ok(match input{
+        None=>C::Compare(n.clone(),op,None),
+        Some(Input::Number(v))=>C::Compare(n.clone(),op,Some(v)),
+        Some(Input::Real(v))=>C::RealCompare(n.clone(),op,v),
+        Some(Input::Text(v))=>C::TextCompare(n.clone(),op,v),
+    })
+}
+impl Database{
+    fn materialize_derived_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        for relation in &mut s.relations{
+            let Some(source)=relation.derived.take()else{continue;};
+            let _depth=SubqueryDepth::enter()?;
+            let query=parse_subquery(self,&source.query)?;
+            // The identity CTE path shares compressed blocks; computed
+            // relations use the existing bounded typed builder.
+            let entry=self.cte_entry(sql::Cte{name:relation.alias.clone(),columns:source.columns,
+                source:query,recursive:false,key:None,payload:Vec::new()},cells)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"derived")?;
+            self.catalog.insert(name.clone(),entry);
+            relation.table=name.clone();backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_derived_sources(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn subquery_filter_type(&self,n:&sql::Name,relations:&[sql::Relation])->Result<LogicalType,DatabaseError>{
+        let mut found=None;
+        for r in relations{
+            if n.qualifier.as_ref().is_some_and(|q|q!=&r.alias){continue;}
+            let entry=self.catalog.get(&r.table).ok_or_else(||error("unknown filter relation"))?;
+            if let Some(i)=entry.names.iter().position(|v|v==&n.column){
+                if found.is_some(){return Err(error("ambiguous filter column"));}
+                found=Some(entry.types[i]);
+            }
+        }
+        found.ok_or_else(||error("unknown subquery filter column"))
+    }
+    fn resolve_subquery_filter(&mut self,c:sql::Condition,relations:&[sql::Relation],count:&mut usize)->Result<sql::Condition,DatabaseError>{
+        use sql::Condition::*;
+        use crate::predicate::Compare::*;
+        Ok(match c{
+            SubqueryExists(source)=>{
+                let _depth=subquery_charge(count)?;
+                let mut q=parse_subquery(self,&source)?;
+                q.limit=Some(q.limit.unwrap_or(1).min(1));
+                let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("EXISTS requires rows"));};
+                Constant(!rows.is_empty())
+            }
+            SubqueryCompare(n,op,all,source)=>{
+                let _depth=subquery_charge(count)?;
+                let left=self.subquery_filter_type(&n,relations)?;
+                let (types,result)=self.select_typed(parse_subquery(self,&source)?)?;
+                let ResultSet::Rows{rows,..}=result else{return Err(error("quantified filter requires rows"));};
+                if types.len()!=1||rows.iter().any(|r|r.len()!=1){return Err(error("quantified filter requires one column"));}
+                // Do not change comparison semantics by rounding an
+                // RHS to the left domain. Integral literals are exact;
+                // other mixed types need the future scalar filter binder.
+                let integral=|t:LogicalType|t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt);
+                if left!=types[0]&&!(integral(left)&&integral(types[0])){
+                    return Err(error("quantified WHERE requires matching types or explicit cast"));
+                }
+                if !(integral(left)||left.is_decimal()||matches!(left,LogicalType::Varchar|LogicalType::Boolean)){
+                    return Err(error("quantified WHERE type unsupported"));
+                }
+                if rows.is_empty(){Constant(all)}
+                else{
+                    let mut unique=HashSet::new();
+                    let mut null=false;
+                    let ordered=matches!(op,Lt|Le|Gt|Ge);
+                    let want_min=matches!(op,Gt|Ge)!=all;
+                    let mut best:Option<Value>=None;
+                    let mut terms=Vec::new();
+                    for mut row in rows{
+                        let v=row.pop().ok_or_else(||error("invalid quantified row"))?;
+                        if v==Value::Null{null=true;continue;}
+                        if ordered&&left==types[0]{
+                            if best.as_ref().map_or(true,|old|{
+                                let cmp=super::compare_values(&v,old,false,false);
+                                if want_min{cmp==Ordering::Less}else{cmp==Ordering::Greater}
+                            }){best=Some(v);}
+                        }else if unique.insert(v.clone()){
+                            if unique.len()>MAX_QUANTIFIED_DISTINCT{return Err(error("quantified WHERE distinct value limit"));}
+                            terms.push(subquery_filter_literal(&n,op,v)?);
+                        }
+                    }
+                    if let Some(v)=best{terms.push(subquery_filter_literal(&n,op,v)?);}
+                    if null{terms.push(Compare(n.clone(),op,None));}
+                    balanced_filter(terms,all)
+                }
+            }
+            And(a,b)=>filter_join(self.resolve_subquery_filter(*a,relations,count)?,self.resolve_subquery_filter(*b,relations,count)?,true),
+            Or(a,b)=>filter_join(self.resolve_subquery_filter(*a,relations,count)?,self.resolve_subquery_filter(*b,relations,count)?,false),
+            Not(a)=>match self.resolve_subquery_filter(*a,relations,count)?{Constant(v)=>Constant(!v),a=>Not(Box::new(a))},
+            other=>other,
+        })
     }
 }
