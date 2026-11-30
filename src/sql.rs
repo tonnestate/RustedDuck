@@ -1436,7 +1436,18 @@ impl Parser<'_> {
         let first=if self.eat("from"){self.relation()?}
         else if items.iter().any(|i|matches!(i,Item::Expression(Scalar::ListCall(crate::list::Function::Unnest,_)))){
             Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None}
-        }else{return Err("expected from".into());};
+        }else{
+            // A SELECT of scalar expressions has one implicit row.
+            // Reuse the native series source, with an internal alias
+            // and column that cannot be named by the SQL lexer.
+            if items.iter().any(|i|matches!(i,Item::Star|Item::Column(_)|Item::Aggregate(..)|Item::AggregateExpression(..))){
+                return Err("FROM required for column or aggregate projection".into());
+            }
+            Relation{table:"range".into(),alias:".scalar_unit".into(),json_source:None,
+                series_source:Some(SeriesSource{args:vec![Some(1)],input_columns:vec![None],
+                    temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
+                unnest_source:None,ppr_source:None}
+        };
         let mut relations=vec![first];let mut equalities=Vec::new();let mut joins=Vec::new();
         loop{
             let comma=self.take(Token::Comma);
