@@ -7,6 +7,7 @@ use super::{Support,WeightRows,Weight,ChannelValue,WeightPool,graph_charge};
 use crate::database::factorized_join::observation_tensor::{Lane,fold,dot};
 use crate::{Key,Var};
 use std::collections::BTreeMap;
+pub(super) mod product;
 
 const MAX_CHANNELS:usize=64;
 const MAX_GROUPS:usize=32768;

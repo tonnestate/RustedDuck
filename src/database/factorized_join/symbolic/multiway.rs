@@ -1699,6 +1699,14 @@ impl Support{
             *work-=before-trial;
             if let Some(rows)=attempt{return Ok(Self{scope,rows});}
         }
+        // Tensor-product Newton elimination of a complete composite
+        // hidden interface. Shared retained coordinates are excluded.
+        if (2..=3).contains(&shared.len())&&shared.len()==omit.len()&&index.len()>=9{
+            let mut trial=(*work/2).min(2_000_000);let before=trial;
+            let attempt=interface::product::contract(&a,&b,&shared,&scope,&projection,omit,&mut trial);
+            *work-=before-trial;
+            if let Some(rows)=attempt{return Ok(Self{scope,rows});}
+        }
         let mut rows=BTreeMap::new();let mut pool=WeightPool::default();let mut products=ProductCache::default();
         for (l,lv) in &a.rows{
             let key=shared.iter().map(|&(i,_)|l[i]).collect::<Vec<_>>();
