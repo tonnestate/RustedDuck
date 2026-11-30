@@ -2,7 +2,8 @@
 //! Stable node IDs belong to one builder/plan family. Operator interning
 //! shares identical expressions over identical dependencies, not merely
 //! similar values. Updates are atomic; old snapshots remain readable.
-//! This is an in-memory native factor API, not a persisted SQL view.
+//! Native factor API with explicit versioned checkpoints, not SQL views.
+mod checkpoint;
 use crate::{Error,Factor,Var};
 use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
@@ -26,6 +27,8 @@ pub enum DependencyError{
     InvalidScope,
     SizeLimit,
     WorkLimit,
+    InvalidCheckpoint,
+    Io(std::io::ErrorKind),
     Arithmetic(Error),
 }
 impl From<Error> for DependencyError{
@@ -195,6 +198,8 @@ impl DependencyGraph{
     /// Version is a depth within this lineage, not a globally unique ID.
     pub fn version(&self)->u64{self.version}
     pub fn node_count(&self)->usize{self.values.len()}
+    /// Resolve a stored ordinal in this plan family after restoration.
+    pub fn node_id(&self,index:usize)->Option<NodeId>{(index<self.node_count()).then_some(NodeId(index))}
     pub fn value(&self,id:NodeId)->Result<&Value>{get(&self.values,id)}
     /// Retain a value across subsequent snapshot updates.
     pub fn shared_value(&self,id:NodeId)->Result<Arc<Value>>{
