@@ -683,3 +683,165 @@ mod quantile_numeric_tests{
         assert_eq!(quantile_interpolate_coeff(1,-1,f64::from_bits(1)),Some(0));
     }
 }
+
+
+/// Native mathematical scalar operations. Exact integer kernels do not
+/// convert their operands through binary floating point.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum MathFunction{
+    Abs,Sign,Gcd,Lcm,Mod,Factorial,Round,RoundEven,Trunc,Ceil,Floor,
+    Pow,Sqrt,Cbrt,Exp,Ln,Log2,Log10,Sin,Cos,Tan,Asin,Acos,Atan,Atan2,
+    Sinh,Cosh,Tanh,Asinh,Acosh,Atanh,Cot,Degrees,Radians,Even,
+    IsFinite,IsInf,IsNan,Signbit,
+}
+impl MathFunction{
+    pub(crate) fn parse(s:&str)->Option<Self>{
+        use MathFunction::*;
+        Some(match s{
+            "abs"=>Abs,"sign"=>Sign,"gcd"|"greatest_common_divisor"=>Gcd,
+            "lcm"|"least_common_multiple"=>Lcm,"mod"=>Mod,"factorial"=>Factorial,
+            "round"=>Round,"round_even"|"roundbankers"=>RoundEven,"trunc"=>Trunc,
+            "ceil"|"ceiling"=>Ceil,"floor"=>Floor,
+            "pow"|"power"=>Pow,"sqrt"=>Sqrt,"cbrt"=>Cbrt,"exp"=>Exp,
+            "ln"=>Ln,"log2"=>Log2,"log"|"log10"=>Log10,
+            "sin"=>Sin,"cos"=>Cos,"tan"=>Tan,"asin"=>Asin,"acos"=>Acos,"atan"=>Atan,"atan2"=>Atan2,
+            "sinh"=>Sinh,"cosh"=>Cosh,"tanh"=>Tanh,"asinh"=>Asinh,"acosh"=>Acosh,"atanh"=>Atanh,
+            "cot"=>Cot,"degrees"=>Degrees,"radians"=>Radians,"even"=>Even,
+            "isfinite"=>IsFinite,"isinf"=>IsInf,"isnan"=>IsNan,"signbit"=>Signbit,
+            _=>return None,
+        })
+    }
+    pub(crate) fn name(self)->&'static str{
+        use MathFunction::*;
+        match self{
+            Abs=>"abs",Sign=>"sign",Gcd=>"gcd",Lcm=>"lcm",Mod=>"mod",Factorial=>"factorial",
+            Round=>"round",RoundEven=>"round_even",Trunc=>"trunc",Ceil=>"ceil",Floor=>"floor",
+            Pow=>"pow",Sqrt=>"sqrt",Cbrt=>"cbrt",Exp=>"exp",Ln=>"ln",Log2=>"log2",Log10=>"log10",
+            Sin=>"sin",Cos=>"cos",Tan=>"tan",Asin=>"asin",Acos=>"acos",Atan=>"atan",Atan2=>"atan2",
+            Sinh=>"sinh",Cosh=>"cosh",Tanh=>"tanh",Asinh=>"asinh",Acosh=>"acosh",Atanh=>"atanh",
+            Cot=>"cot",Degrees=>"degrees",Radians=>"radians",Even=>"even",
+            IsFinite=>"isfinite",IsInf=>"isinf",IsNan=>"isnan",Signbit=>"signbit",
+        }
+    }
+    pub(crate) fn accepts_arity(self,n:usize)->bool{
+        use MathFunction::*;
+        match self{
+            Gcd|Lcm|Mod|Pow|Atan2|RoundEven=>n==2,
+            Round=>(1..=2).contains(&n),_=>n==1,
+        }
+    }
+    pub(crate) fn integer_only(self)->bool{matches!(self,Self::Gcd|Self::Lcm|Self::Mod|Self::Factorial)}
+    pub(crate) fn classification(self)->bool{matches!(self,Self::IsFinite|Self::IsInf|Self::IsNan|Self::Signbit)}
+    pub(crate) fn preserves_numeric(self)->bool{
+        matches!(self,Self::Abs|Self::Sign|Self::Round|Self::RoundEven|Self::Trunc|Self::Ceil|Self::Floor)
+    }
+    pub(crate) fn float_value(self,x:f64,y:f64,places:i64)->Result<f64,NumericError>{
+        use MathFunction::*;
+        let value=match self{
+            Abs=>x.abs(),Sign=>if x>0.0{1.0}else if x<0.0{-1.0}else{0.0},
+            Ceil=>x.ceil(),Floor=>x.floor(),Trunc=>x.trunc(),
+            Round|RoundEven=>round_float(x,places,self==RoundEven),
+            Pow=>x.powf(y),Sqrt=>x.sqrt(),Cbrt=>x.cbrt(),Exp=>x.exp(),
+            Ln=>x.ln(),Log2=>x.log2(),Log10=>x.log10(),
+            Sin=>x.sin(),Cos=>x.cos(),Tan=>x.tan(),Asin=>x.asin(),Acos=>x.acos(),
+            Atan=>x.atan(),Atan2=>x.atan2(y),Sinh=>x.sinh(),Cosh=>x.cosh(),Tanh=>x.tanh(),
+            Asinh=>x.asinh(),Acosh=>x.acosh(),Atanh=>x.atanh(),
+            Cot=>1.0/x.tan(),Degrees=>x.to_degrees(),Radians=>x.to_radians(),
+            Even=>x.signum()*(x.abs()/2.0).ceil()*2.0,
+            IsFinite=>if x.is_finite(){1.0}else{0.0},
+            IsInf=>if x.is_infinite(){1.0}else{0.0},
+            IsNan=>if x.is_nan(){1.0}else{0.0},
+            Signbit=>if x.is_sign_negative(){1.0}else{0.0},
+            _=>return Err(NumericError::InvalidType),
+        };
+        if (value.is_nan()&&!x.is_nan()&&(!matches!(self,Pow|Atan2)||!y.is_nan()))
+            ||(matches!(self,Ln|Log2|Log10)&&x<=0.0)
+            ||(self==Atanh&&x.abs()>=1.0){
+            return Err(NumericError::InvalidLiteral);
+        }
+        Ok(value)
+    }
+}
+fn round_float(x:f64,places:i64,even:bool)->f64{
+    if !x.is_finite()||x==0.0{return x;}
+    if places>308{return x;}
+    if places< -308{return 0.0;}
+    let factor=10f64.powi(places.unsigned_abs() as i32);
+    let scaled=if places>=0{x*factor}else{x/factor};
+    if !scaled.is_finite(){return x;}
+    let r=if even{
+        let lo=scaled.floor();let delta=scaled-lo;
+        if delta>0.5||(delta==0.5&&lo%2.0!=0.0){lo+1.0}else{lo}
+    }else{scaled.round()};
+    if places>=0{r/factor}else{r*factor}
+}
+/// Exact fixed-point rounding: discard base-10 digits and return
+/// the coefficient at the reduced scale.
+pub(crate) fn rounded_coefficient(x:i128,drop:u32,f:MathFunction)->Option<i128>{
+    use MathFunction::*;
+    if drop==0{return Some(x);}
+    if drop>38{return match f{Round|RoundEven|Trunc=>Some(0),_=>None};}
+    let div=10i128.checked_pow(drop)?;
+    let q=x/div;let rem=x%div;
+    let sign=if x<0{-1}else{1};
+    let adjust=match f{
+        Round=>rem.unsigned_abs()>=(div/2) as u128,
+        RoundEven=>rem.unsigned_abs()>(div/2) as u128||
+            (rem.unsigned_abs()==(div/2) as u128&&q%2!=0),
+        Ceil=>rem>0,Floor=>rem<0,Trunc=>false,_=>return None,
+    };
+    if adjust{q.checked_add(sign)}else{Some(q)}
+}
+fn gcd_magnitude(mut a:u128,mut b:u128)->u128{
+    while b!=0{let r=a%b;a=b;b=r;}a
+}
+pub(crate) fn exact_math(f:MathFunction,a:i128,b:i128)->Option<i128>{
+    use MathFunction::*;
+    match f{
+        Abs=>a.checked_abs(),Sign=>Some(a.signum()),
+        Gcd=>i128::try_from(gcd_magnitude(a.unsigned_abs(),b.unsigned_abs())).ok(),
+        Lcm=>{
+            if a==0||b==0{return Some(0);}
+            let a=a.unsigned_abs();let b=b.unsigned_abs();
+            i128::try_from((a/gcd_magnitude(a,b)).checked_mul(b)?).ok()
+        }
+        Mod=>if b==0{None}else if b== -1{Some(0)}else{a.checked_rem(b)},
+        Factorial=>{
+            if !(0..=33).contains(&a){return None;}
+            (1..=a).try_fold(1i128,|acc,i|acc.checked_mul(i))
+        }
+        _=>None,
+    }
+}
+#[cfg(test)]
+mod native_numeric_scalar_tests{
+    use super::*;
+    use MathFunction::*;
+    #[test]
+    fn exact_arithmetic_and_rounding(){
+        assert_eq!(exact_math(Gcd,-84,30),Some(6));
+        assert_eq!(exact_math(Lcm,-21,6),Some(42));
+        assert_eq!(exact_math(Mod,-7,3),Some(-1));
+        assert_eq!(exact_math(Abs,i128::MIN,0),None);
+        assert_eq!(exact_math(Gcd,i128::MIN,0),None);
+        assert_eq!(exact_math(Factorial,0,0),Some(1));
+        assert_eq!(exact_math(Factorial,33,0),Some(8683317618811886495518194401280000000));
+        assert_eq!(exact_math(Factorial,34,0),None);
+        for (x,a,b) in [(25,3,2),(-25,-3,-2),(35,4,4),(-35,-4,-4)]{
+            assert_eq!(rounded_coefficient(x,1,Round),Some(a));
+            assert_eq!(rounded_coefficient(x,1,RoundEven),Some(b));
+        }
+        assert_eq!(rounded_coefficient(-123,2,Floor),Some(-2));
+        assert_eq!(rounded_coefficient(-123,2,Ceil),Some(-1));
+    }
+    #[test]
+    fn float_domains_and_classification(){
+        assert_eq!(Sqrt.float_value(9.0,0.0,0),Ok(3.0));
+        assert!(Sqrt.float_value(-1.0,0.0,0).is_err());
+        assert!(Ln.float_value(0.0,0.0,0).is_err());
+        assert_eq!(RoundEven.float_value(2.5,0.0,0),Ok(2.0));
+        assert_eq!(Round.float_value(-2.5,0.0,0),Ok(-3.0));
+        assert_eq!(IsNan.float_value(f64::NAN,0.0,0),Ok(1.0));
+        assert_eq!(IsFinite.float_value(f64::INFINITY,0.0,0),Ok(0.0));
+    }
+}
