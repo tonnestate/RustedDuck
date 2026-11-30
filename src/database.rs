@@ -2201,3 +2201,47 @@ mod extended_numeric_operator_sql_tests{
         assert!(matches!(rows[0][1],Value::Decimal(v) if v.coefficient()==125));
     }
 }
+
+
+#[cfg(test)]
+mod conditional_expression_sql_tests{
+    use super::*;
+    #[test]
+    fn lazy_branch_selection_and_null_semantics(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CASE WHEN TRUE THEN 7 WHEN sqrt(-1)=0.0 THEN 8 ELSE 9 END, IF(FALSE,sqrt(-1),sqrt(4)), COALESCE(CAST(3 AS DOUBLE),sqrt(-1)), IFNULL(NULL,'Duck'), NULLIF(7,7), NULLIF(7,NULL), CASE WHEN NULL THEN 1 ELSE 2 END, CASE WHEN FALSE THEN 1 END").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(7),Value::float(2.0),Value::float(3.0),
+            Value::Text("Duck".into()),Value::Null,Value::Integer(7),Value::Integer(2),Value::Null]);
+        assert!(db.execute("SELECT IF(TRUE,sqrt(-1),sqrt(4))").is_err());
+        assert!(db.execute("SELECT COALESCE(CAST(NULL AS DOUBLE),sqrt(-1))").is_err());
+    }
+    #[test]
+    fn simple_case_order_and_null_keys(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 2 THEN 'c' END, CASE NULL WHEN NULL THEN 1 ELSE 2 END, CASE 'x' WHEN 'y' THEN 1 END, CASE 1 WHEN 1 THEN sqrt(4) WHEN sqrt(-1) THEN sqrt(-1) END").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Text("b".into()),Value::Integer(2),Value::Null,Value::float(2.0)]);
+    }
+    #[test]
+    fn filtered_rows_nested_cases_and_wide_outputs(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE cond(id INTEGER,flag BOOLEAN,x DOUBLE,d DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO cond VALUES (1,TRUE,4,12.34),(2,FALSE,-1,NULL),(3,NULL,-1,56.78),(4,TRUE,9,90.12)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,CASE WHEN flag THEN sqrt(x) ELSE CAST(0 AS DOUBLE) END,IFNULL(d,CAST('1.23' AS DECIMAL(20,2))),CASE id WHEN 2 THEN 'b' WHEN 4 THEN 'd' ELSE 'c' END FROM cond WHERE id>1 ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows.len(),3);
+        assert_eq!(rows[0][0],Value::Integer(2));
+        assert_eq!(rows[0][1],Value::float(0.0));
+        assert!(matches!(rows[0][2],Value::Decimal(v) if v.coefficient()==123));
+        assert_eq!(rows[1][1],Value::float(0.0));
+        assert!(matches!(rows[1][2],Value::Decimal(v) if v.coefficient()==5678));
+        assert_eq!(rows[2][1],Value::float(3.0));
+        assert_eq!(rows[2][3],Value::Text("d".into()));
+        db.execute("CREATE TABLE cond_out AS SELECT IF(flag,d,CAST('0.00' AS DECIMAL(20,2))) AS amount,COALESCE(flag,FALSE) AS valid FROM cond").unwrap();
+        assert_eq!(db.column_types("cond_out"),Some(&[LogicalType::Decimal(crate::numeric::DecimalType::new(20,2).unwrap()),LogicalType::Boolean][..]));
+    }
+    #[test]
+    fn typeof_is_bound_without_value_execution(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT typeof(42),typeof('Duck'),typeof(sqrt(-1)),typeof(CAST('1.23' AS DECIMAL(20,2))),typeof(CAST(NULL AS BIGINT)),typeof(string_split('a,b',',')),typeof(NULL)").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],["INTEGER","VARCHAR","DOUBLE","DECIMAL(20,2)","BIGINT","VARCHAR[]","\"NULL\""].iter().map(|&s|Value::Text(s.into())).collect::<Vec<_>>());
+    }
+}
