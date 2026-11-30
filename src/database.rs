@@ -594,11 +594,11 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::DecimalList(v)=>Some(Input::Text(crate::list::decimal_format(&v))),
     }))
 }
-pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>)>}
+pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>)>,random_state:RandomState}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
 impl Database{
-    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),type_aliases:BTreeMap::new(),limits,transaction:None}}
+    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),type_aliases:BTreeMap::new(),limits,transaction:None,random_state:RandomState::default()}}
     pub fn in_transaction(&self)->bool{self.transaction.is_some()}
     pub fn column_types(&self,name:&str)->Option<&[LogicalType]>{self.catalog.get(name).map(|e|e.types.as_slice())}
 
@@ -1207,6 +1207,7 @@ impl Database{
         }
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        let _random_scope=RandomScope::enter(self.random_state.clone());
         if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
         if !s.ctes.is_empty()||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
@@ -2244,4 +2245,66 @@ mod conditional_expression_sql_tests{
         let ResultSet::Rows{rows,..}=db.execute("SELECT typeof(42),typeof('Duck'),typeof(sqrt(-1)),typeof(CAST('1.23' AS DECIMAL(20,2))),typeof(CAST(NULL AS BIGINT)),typeof(string_split('a,b',',')),typeof(NULL)").unwrap()else{panic!("rows")};
         assert_eq!(rows[0],["INTEGER","VARCHAR","DOUBLE","DECIMAL(20,2)","BIGINT","VARCHAR[]","\"NULL\""].iter().map(|&s|Value::Text(s.into())).collect::<Vec<_>>());
     }
+}
+
+
+// Session-local state, deliberately absent from snapshots and WAL.
+// Scope only SELECT, including source materialization for CTAS/INSERT
+// SELECT. Other scalar execution contexts cannot draw random values.
+// Nested SELECT restores the enclosing scope on return or unwind.
+type RandomState=std::sync::Arc<std::sync::Mutex<Option<u64>>>;
+thread_local!{
+    static ACTIVE_RANDOM:std::cell::RefCell<Option<RandomState>>=const{std::cell::RefCell::new(None)};
+}
+struct RandomScope(Option<RandomState>);
+impl RandomScope{
+    fn enter(state:RandomState)->Self{
+        Self(ACTIVE_RANDOM.with(|slot|slot.replace(Some(state))))
+    }
+}
+impl Drop for RandomScope{
+    fn drop(&mut self){ACTIVE_RANDOM.with(|slot|{slot.replace(self.0.take());});}
+}
+fn session_random_state()->Result<RandomState,QueryError>{
+    ACTIVE_RANDOM.with(|slot|slot.borrow().clone()).ok_or(QueryError::InvalidBindings)
+}
+fn session_setseed(seed:f64)->Result<(),QueryError>{
+    if !seed.is_finite()||!(-1.0..=1.0).contains(&seed){
+        return Err(QueryError::ScalarData("SETSEED requires a finite value between -1 and 1".into()));
+    }
+    let state=session_random_state()?;
+    let mut state=state.lock().map_err(|_|QueryError::Storage("random session lock poisoned".into()))?;
+    // Canonicalize signed zero. This is a stable RustedDuck mapping;
+    // DuckDB does not promise a portable identical PRNG sequence.
+    *state=Some(if seed==0.0{0}else{seed.to_bits()});
+    Ok(())
+}
+fn session_random()->Result<f64,QueryError>{
+    let state=session_random_state()?;
+    let mut state=state.lock().map_err(|_|QueryError::Storage("random session lock poisoned".into()))?;
+    let x=match *state{
+        Some(x)=>x,
+        None=>{
+            let mut bytes=[0u8;8];
+            getrandom::getrandom(&mut bytes).map_err(|_|QueryError::Storage("OS entropy unavailable".into()))?;
+            u64::from_le_bytes(bytes)
+        }
+    };
+    // SplitMix64: uniform 53-bit binary64 fraction in [0,1).
+    // For simulation only, not a cryptographic random generator.
+    let next=x.wrapping_add(0x9e3779b97f4a7c15);
+    *state=Some(next);
+    let mut z=next;
+    z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z=(z^(z>>27)).wrapping_mul(0x94d049bb133111eb);
+    z^=z>>31;
+    Ok((z>>11) as f64*(1.0/9007199254740992.0))
+}
+fn session_uuid()->Result<u128,QueryError>{
+    let _scope=session_random_state()?;
+    let mut bytes=[0u8;16];
+    getrandom::getrandom(&mut bytes).map_err(|_|QueryError::Storage("OS entropy unavailable".into()))?;
+    bytes[6]=(bytes[6]&0x0f)|0x40;
+    bytes[8]=(bytes[8]&0x3f)|0x80;
+    Ok(u128::from_be_bytes(bytes))
 }
