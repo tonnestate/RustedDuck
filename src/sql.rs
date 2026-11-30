@@ -10,7 +10,9 @@ enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, C
 #[derive(Clone)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
-pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>,pub unnest_source:Option<UnnestSource>,pub ppr_source:Option<PprSource>}
+pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>,pub unnest_source:Option<UnnestSource>,pub ppr_source:Option<PprSource>,pub derived:Option<DerivedSource>}
+#[derive(Clone)]
+pub(crate) struct DerivedSource{pub query:String,pub columns:Option<Vec<String>>}
 #[derive(Clone)]
 pub(crate) struct PprSource{
     pub nodes:String,pub node_id:String,pub edges:String,pub source:String,pub target:String,pub edge_weight:Option<String>,
@@ -129,6 +131,7 @@ pub(crate) enum Agg {Count,Sum,Min,Max,Avg}
 #[derive(Clone)]
 pub(crate) enum Condition {
     Compare(Name,Compare,Option<Integer>), RealCompare(Name,Compare,String), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
+    SubqueryExists(String),SubqueryCompare(Name,Compare,bool,String),Constant(bool),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 #[derive(Clone)]
@@ -293,6 +296,7 @@ pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<Str
             check_columns(a,out)?;return check_columns(b,out);
         }
         Condition::Not(a)=>return check_columns(a,out),
+        Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)|Condition::Constant(_)=>return Err("subquery in CHECK unsupported".into()),
     };
     if n.qualifier.is_some(){return Err("qualified CHECK column not supported".into());}
     out.insert(n.column.clone());Ok(())
@@ -1082,6 +1086,20 @@ impl Parser<'_> {
         }
     }
     fn relation(&mut self)->Result<Relation,String>{
+        if self.take(Token::L){
+            let Scalar::TextLiteral(query)=self.subquery_source()?else{return Err("invalid derived query".into());};
+            // Explicit aliases are supported with or without AS.
+            let alias=if self.eat("as"){self.ident()?}
+                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"group"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
+                else{".derived".into()};
+            let columns=if self.take(Token::L){
+                let mut names=vec![self.ident()?];
+                while self.take(Token::Comma){if names.len()>=256{return Err("derived alias width limit".into());}names.push(self.ident()?);}
+                self.expect(Token::R)?;Some(names)
+            }else{None};
+            return Ok(Relation{table:".derived".into(),alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,
+                derived:Some(DerivedSource{query,columns})});
+        }
         let first=self.ident()?;
         if first=="personalized_pagerank"&&self.take(Token::L){
             let nodes=self.ppr_name()?;self.expect(Token::Comma)?;
@@ -1105,7 +1123,7 @@ impl Parser<'_> {
             self.expect(Token::R)?;
             let alias=if self.eat("as"){self.ident()?}else{first.clone()};
             let ppr_source=Some(PprSource{nodes,node_id,edges,source,target,edge_weight,seeds,seed_id,seed_weight,top_k,options});
-            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:None,ppr_source});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:None,ppr_source,derived:None});
         }
         if first=="unnest"&&self.take(Token::L){
             let input=self.scalar(0)?;
@@ -1120,7 +1138,7 @@ impl Parser<'_> {
                 }
                 self.expect(Token::R)?;Some(names)
             }else{None};
-            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:Some(UnnestSource{input,ordinality,columns}),ppr_source:None});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:Some(UnnestSource{input,ordinality,columns}),ppr_source:None,derived:None});
         }
         if matches!(first.as_str(),"range"|"generate_series")&&self.take(Token::L){
             let mut args=Vec::new();
@@ -1159,7 +1177,7 @@ impl Parser<'_> {
                 Some(names)
             }else{None};
             let inclusive=first=="generate_series";
-            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,input_columns,temporal,inclusive,ordinality,columns}),unnest_source:None,ppr_source:None});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,input_columns,temporal,inclusive,ordinality,columns}),unnest_source:None,ppr_source:None,derived:None});
         }
         if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
             let document=self.json_argument()?;
@@ -1167,14 +1185,14 @@ impl Parser<'_> {
             self.expect(Token::R)?;
             let alias=if self.eat("as"){self.ident()?}else{first.clone()};
             let tree=first=="json_tree";
-            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None,unnest_source:None,ppr_source:None});
+            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None,unnest_source:None,ppr_source:None,derived:None});
         }
         let (table,default_alias)=if self.take(Token::Dot){
             if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
             let name=self.ident()?;(format!("recurring.{name}"),name)
         }else{(first.clone(),first)};
         let alias=if self.eat("as"){self.ident()?}else{default_alias};
-        Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None})
+        Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None})
     }
     fn item(&mut self)->Result<Item,String>{
         if self.take(Token::Star){return Ok(Item::Star);}
@@ -1235,6 +1253,11 @@ impl Parser<'_> {
         self.node()?;
         if self.eat("not"){return Ok(Condition::Not(Box::new(self.atom(depth+1)?)));}
         if self.take(Token::L){let c=self.disjunction(depth+1)?;self.expect(Token::R)?;return Ok(c);}
+        if self.eat("exists"){
+            self.expect(Token::L)?;
+            let Scalar::TextLiteral(source)=self.subquery_source()?else{return Err("invalid EXISTS source".into());};
+            return Ok(Condition::SubqueryExists(source));
+        }
         if let Some(spec)=self.regex_function()?{return Ok(Condition::Regex(spec));}
         if let Some(spec)=self.pattern_function()?{return Ok(Condition::Pattern(spec));}
         let n=self.name()?;
@@ -1271,6 +1294,10 @@ impl Parser<'_> {
             Some(Condition::And(Box::new(lower),Box::new(upper)))
         }else if self.eat("in"){
             self.expect(Token::L)?;
+            if self.subquery_start(){
+                let Scalar::TextLiteral(source)=self.subquery_source()?else{return Err("invalid IN source".into());};
+                return Ok(Condition::SubqueryCompare(n,if negated{Compare::Ne}else{Compare::Eq},negated,source));
+            }
             let mut terms=vec![self.comparison_literal(n.clone(),Compare::Eq)?];
             while self.take(Token::Comma){
                 // Charge both the additional leaf and its OR node.
@@ -1286,6 +1313,12 @@ impl Parser<'_> {
         self.at=saved;
         if !matches!(self.peek(),Some(Token::Op(_))){return Ok(Condition::Truth(n));}
         let Some(Token::Op(op))=self.next()else{unreachable!()};
+        let all=self.eat("all");
+        if all||self.eat("any")||self.eat("some"){
+            self.expect(Token::L)?;
+            let Scalar::TextLiteral(source)=self.subquery_source()?else{return Err("invalid quantified source".into());};
+            return Ok(Condition::SubqueryCompare(n,op,all,source));
+        }
         self.comparison_literal(n,op)
     }
     fn comparison_literal(&mut self,n:Name,op:Compare)->Result<Condition,String>{
@@ -1435,7 +1468,7 @@ impl Parser<'_> {
         }
         let first=if self.eat("from"){self.relation()?}
         else if items.iter().any(|i|matches!(i,Item::Expression(Scalar::ListCall(crate::list::Function::Unnest,_)))){
-            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None}
+            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}
         }else{
             // A SELECT of scalar expressions has one implicit row.
             // Reuse the native series source, with an internal alias
@@ -1446,7 +1479,7 @@ impl Parser<'_> {
             Relation{table:"range".into(),alias:".scalar_unit".into(),json_source:None,
                 series_source:Some(SeriesSource{args:vec![Some(1)],input_columns:vec![None],
                     temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
-                unnest_source:None,ppr_source:None}
+                unnest_source:None,ppr_source:None,derived:None}
         };
         let mut relations=vec![first];let mut equalities=Vec::new();let mut joins=Vec::new();
         loop{
