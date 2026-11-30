@@ -4,6 +4,8 @@
 //! similar values. Updates are atomic; old snapshots remain readable.
 //! Native factor API with explicit versioned checkpoints, not SQL views.
 mod checkpoint;
+mod wal;
+pub use wal::{MathematicalWal,WalRecovery};
 use crate::{Error,Factor,Var};
 use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
@@ -28,6 +30,8 @@ pub enum DependencyError{
     SizeLimit,
     WorkLimit,
     InvalidCheckpoint,
+    InvalidWal,
+    WalNeedsRecovery,
     Io(std::io::ErrorKind),
     Arithmetic(Error),
 }

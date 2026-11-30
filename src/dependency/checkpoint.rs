@@ -17,7 +17,7 @@ static TEMP_ID:AtomicU64=AtomicU64::new(0);
 
 fn bad()->DependencyError{DependencyError::InvalidCheckpoint}
 fn io(e:std::io::Error)->DependencyError{DependencyError::Io(e.kind())}
-fn checksum(bytes:&[u8])->u64{
+pub(super) fn checksum(bytes:&[u8])->u64{
     bytes.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3))
 }
 fn put32(out:&mut Vec<u8>,n:usize)->Result<()>{
