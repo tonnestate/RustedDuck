@@ -1329,33 +1329,45 @@ impl ExactGramInverse{
         Some(Self{numerator,denominator})
     }
     // G'=G+U*C*U^T, G^-1=N/D. With V=N*U and
-    // M=D*I+C*U^T*V, solve M*S=C once on the small subspace.
-    // The new inverse is (N-V*S*V^T)/D. No intermediate
-    // downdate needs to be invertible; only the final Gram does.
+    // M=D*I+C*U^T*V, solve M*S=C on the small subspace.
+    // C may be singular, indefinite or nondiagonal: only M needs
+    // to be invertible. This avoids forming C^-1.
     fn update_batch(&self,dirs:&[(&[i128],i128)],work:&mut usize)->Option<Self>{
         let n=self.numerator.len();let k=dirs.len();
         if k==0{return Some(self.clone());}
         if k==1{return self.update(dirs[0].0,dirs[0].1,work);}
         if k>8||k>n/2||dirs.iter().any(|(x,w)|x.len()!=n||*w==0){return None;}
-        kernel_charge(work,n*n*k*4+n*k*k*4+k*k*n*2+k*k*4)?;
+        kernel_charge(work,k*k)?;
+        let mut core=vec![vec![0i128;k];k];
+        for i in 0..k{core[i][i]=dirs[i].1;}
+        let axes=dirs.iter().map(|(x,_)|*x).collect::<Vec<_>>();
+        self.update_subspace(&axes,&core,work)
+    }
+    fn update_subspace(&self,axes:&[&[i128]],core:&[Vec<i128>],work:&mut usize)->Option<Self>{
+        let n=self.numerator.len();let k=axes.len();
+        if k==0{return Some(self.clone());}
+        if k>8||k>n/2||axes.iter().any(|x|x.len()!=n)||core.len()!=k||
+            core.iter().any(|row|row.len()!=k){return None;}
+        if k==1{return self.update(axes[0],core[0][0],work);}
+        kernel_charge(work,woodbury_work(n,k)?)?;
+        for i in 0..k{for j in 0..i{if core[i][j]!=core[j][i]{return None;}}}
         let mut v=vec![vec![0i128;k];n];
         for i in 0..n{for j in 0..k{
-            v[i][j]=self.numerator[i].iter().zip(dirs[j].0)
+            v[i][j]=self.numerator[i].iter().zip(axes[j])
                 .try_fold(0i128,|s,(&a,&b)|s.checked_add(a.checked_mul(b)?))?;
         }}
+        let mut h=vec![vec![0i128;k];k];
+        for i in 0..k{for j in 0..k{
+            h[i][j]=axes[i].iter().enumerate().try_fold(0i128,|s,(l,&x)|{
+                s.checked_add(x.checked_mul(v[l][j])?)
+            })?;
+        }}
         let mut m=vec![vec![0i128;k];k];
-        let mut rhs=vec![vec![0i128;k];k];
-        for i in 0..k{
-            rhs[i][i]=dirs[i].1;
-            for j in 0..k{
-                let h=dirs[i].0.iter().enumerate().try_fold(0i128,|s,(l,&x)|{
-                    s.checked_add(x.checked_mul(v[l][j])?)
-                })?;
-                let z=dirs[i].1.checked_mul(h)?;
-                m[i][j]=if i==j{z.checked_add(self.denominator)?}else{z};
-            }
-        }
-        let (s,den)=solve_multiple_exact(&m,&rhs,work)?;
+        for i in 0..k{for j in 0..k{
+            let z=(0..k).try_fold(0i128,|s,l|s.checked_add(core[i][l].checked_mul(h[l][j])?))?;
+            m[i][j]=if i==j{z.checked_add(self.denominator)?}else{z};
+        }}
+        let (s,den)=solve_multiple_exact(&m,core,work)?;
         let mut vs=vec![vec![0i128;k];n];
         for i in 0..n{for j in 0..k{
             vs[i][j]=(0..k).try_fold(0i128,|z,l|z.checked_add(v[i][l].checked_mul(s[l][j])?))?;
@@ -1372,6 +1384,30 @@ impl ExactGramInverse{
         denominator=kernel_div_exact(denominator,gcd)?;
         for v in numerator.iter_mut().flatten(){*v=kernel_div_exact(*v,gcd)?;}
         Some(Self{numerator,denominator})
+    }
+    fn update_reduced_batch(&self,dirs:&[(&[i128],i128)],work:&mut usize)->Option<Self>{
+        let n=self.numerator.len();let k=dirs.len();
+        if k<3||k>MAX_DIM{return self.update_batch(dirs,work);}
+        let direct=k<=8&&k<=n/2;
+        let mut trial=*work/3;
+        let budget=trial;
+        let candidate=reduced_delta_core(dirs,n,&mut trial);
+        let spent=budget-trial;
+        *work-=spent;
+        if let Some((basis,core))=candidate{
+            let rank=basis.len();
+            // Count factorization and core construction in the trial.
+            // Compare structural work proxies, not measured latency.
+            let profitable=!direct||spent.checked_add(woodbury_work(n,rank)?)?<woodbury_work(n,k)?;
+            if profitable{
+                let axes=basis.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let mut trial=*work/2;let budget=trial;
+                let result=self.update_subspace(&axes,&core,&mut trial);
+                *work-=budget-trial;
+                if result.is_some(){return result;}
+            }
+        }
+        self.update_batch(dirs,work)
     }
     fn model(&self,stats:&ExactRegression,work:&mut usize)->Option<ExactReducedRegression>{
         let n=stats.feature_count();
@@ -1391,6 +1427,44 @@ impl ExactGramInverse{
         Some(ExactReducedRegression{feature_count:n,basis:(0..n).collect(),
             solution:ExactLinearSolution{numerators,denominator}})
     }
+}
+
+// Structural estimate of the common Woodbury kernel, with dense
+// core multiplication included. All actual solver work is metered too.
+fn woodbury_work(n:usize,k:usize)->Option<usize>{
+    if k==0{return Some(0);}
+    if k==1{return n.checked_mul(n)?.checked_mul(8)?.checked_add(5*n+4);}
+    n.checked_mul(n)?.checked_mul(k)?.checked_mul(4)?
+        .checked_add(n.checked_mul(k)?.checked_mul(k)?.checked_mul(6)?)?
+        .checked_add(k.checked_mul(k)?.checked_mul(k)?.checked_mul(2)?)?
+        .checked_add(k.checked_mul(k)?.checked_mul(4)?)
+}
+
+// Rows of P are the distinct primitive delta directions. The
+// independently certified integer factorization P=T*B yields
+// P^T diag(w) P = B^T (T^T diag(w) T) B. No n-by-n delta is built.
+fn reduced_delta_core(dirs:&[(&[i128],i128)],n:usize,work:&mut usize)
+    ->Option<(Vec<Vec<i128>>,Vec<Vec<i128>>)>{
+    let k=dirs.len();
+    if k<3||k>MAX_DIM||n==0||n>MAX_DIM||
+        dirs.iter().any(|(x,w)|x.len()!=n||*w==0){return None;}
+    kernel_charge(work,k.checked_mul(n)?)?;
+    let p=dirs.iter().map(|(x,_)|x.to_vec()).collect::<Vec<_>>();
+    let (t,b,_)=factor_uncached(&p,k,n,Some(work))?;
+    let rank=b.len();
+    if rank==0||rank>=k||rank>8||rank>n/2{return None;}
+    kernel_charge(work,k.checked_mul(rank)?.checked_mul(rank)?.checked_mul(4)?)?;
+    let mut core=vec![vec![0i128;rank];rank];
+    for (row,&(_,w)) in t.iter().zip(dirs){
+        for i in 0..rank{
+            let v=w.checked_mul(row[i])?;
+            for j in i..rank{
+                let z=core[i][j].checked_add(v.checked_mul(row[j])?)?;
+                core[i][j]=z;core[j][i]=z;
+            }
+        }
+    }
+    Some((b,core))
 }
 
 // Multi-RHS Bareiss solve with a shared denominator and a complete
@@ -1572,7 +1646,7 @@ impl ExactIncrementalRegression{
                     .map(|(p,v)|(p.as_slice(),v.0)).collect::<Vec<_>>();
                 let mut trial=*work/2;let budget=trial;
                 let candidate=(||{
-                    let inverse=old.update_batch(&active,&mut trial)?;
+                    let inverse=old.update_reduced_batch(&active,&mut trial)?;
                     let model=inverse.model(&stats,&mut trial)?;
                     Some((inverse,model))
                 })();
@@ -1701,5 +1775,55 @@ mod batch_model_tests{
         assert_eq!(m.apply_batch_known(&[(&a,1,-1),(&b,1,-1)],&mut work),Some(ExactModelUpdate::Rebuilt));
         assert_eq!(m.model().unwrap().rank(),2);
         assert!(!m.has_cached_inverse());
+    }
+}
+
+
+#[cfg(test)]
+mod delta_subspace_tests{
+    use super::*;
+    #[test]
+    fn nonproportional_directions_reduce_to_coupled_core(){
+        let a=[1,0,0,0];let b=[0,1,0,0];let c=[1,1,0,0];
+        let dirs:[(&[i128],i128);3]=[(&a,2),(&b,3),(&c,-1)];
+        let mut work=100_000;
+        let (basis,core)=reduced_delta_core(&dirs,4,&mut work).unwrap();
+        assert_eq!(basis.len(),2);
+        for i in 0..4{for j in 0..4{
+            let expected=dirs.iter().map(|(x,w)|w*x[i]*x[j]).sum::<i128>();
+            let mut actual=0i128;
+            for l in 0..2{for m in 0..2{actual+=basis[l][i]*core[l][m]*basis[m][j];}}
+            assert_eq!(actual,expected);
+        }}
+        assert!(reduced_delta_core(&dirs,4,&mut 0).is_none());
+    }
+    #[test]
+    fn reduced_batch_admits_more_directions_than_direct_woodbury(){
+        let mut work=1_000_000;
+        let mut stats=ExactRegression::new(4).unwrap();
+        for i in 0..4{
+            let mut row=[0i128;4];row[i]=1;
+            stats.observe(&row,i as i128+1,1,&mut work).unwrap();
+        }
+        let mut model=ExactIncrementalRegression::from_statistics(stats.clone(),&mut work).unwrap();
+        let a=[1,0,0,0];let b=[0,1,0,0];let c=[1,1,0,0];
+        let dirs:[(&[i128],i128);3]=[(&a,1),(&b,2),(&c,1)];
+        assert!(model.inverse.as_ref().unwrap().update_batch(&dirs,&mut work).is_none());
+        let deltas:[(&[i128],i128,i128);3]=[(&a,2,1),(&b,3,2),(&c,7,1)];
+        assert_eq!(model.apply_batch_known(&deltas,&mut work),Some(ExactModelUpdate::Batch));
+        for &(x,y,w) in &deltas{stats.observe(x,y,w as u64,&mut work).unwrap();}
+        assert_eq!(model.statistics(),&stats);
+        assert_eq!(model.model().cloned(),stats.fit_rank_reduced(&mut work));
+        assert_eq!(model.inverse,ExactGramInverse::rebuild(&stats.gram,&mut work));
+    }
+    #[test]
+    fn coupled_singular_core_does_not_require_core_inverse(){
+        let mut work=100_000;
+        let a=vec![vec![1,0,0,0],vec![0,1,0,0],vec![0,0,1,0],vec![0,0,0,1]];
+        let inv=ExactGramInverse::rebuild(&a,&mut work).unwrap();
+        let p=[1,0,0,0];let q=[0,1,0,0];
+        let result=inv.update_subspace(&[&p,&q],&[vec![1,1],vec![1,1]],&mut work).unwrap();
+        let mut expected=a;expected[0][0]=2;expected[1][1]=2;expected[0][1]=1;expected[1][0]=1;
+        assert_eq!(Some(result),ExactGramInverse::rebuild(&expected,&mut work));
     }
 }
