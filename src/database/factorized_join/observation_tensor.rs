@@ -123,9 +123,9 @@ fn guard(sides:[&Side;2],cross:&[CrossOp],work:&mut usize)->Option<()>{
 /// Streaming exact degree <=2 certificate, including negative values
 /// and zeros. No series of raw observation values is retained.
 #[derive(Clone,Debug,Default)]
-struct Lane{c:[i128;3],prev:i128,diff:i128,max:u128}
+pub(in crate::database::factorized_join) struct Lane{pub(in crate::database::factorized_join) c:[i128;3],prev:i128,diff:i128,pub(in crate::database::factorized_join) max:u128}
 impl Lane{
-    fn push(&mut self,n:usize,v:i128)->Option<()>{
+    pub(in crate::database::factorized_join) fn push(&mut self,n:usize,v:i128)->Option<()>{
         self.max=self.max.max(v.unsigned_abs());
         match n{
             0=>self.c[0]=v,
@@ -187,12 +187,12 @@ fn safe(a:&Certified,b:&Certified,plan:&Plan,n:usize)->Option<()>{
     }
     Some(())
 }
-fn fold(c:[i128;3],h:&[[i128;3];3])->Option<[i128;3]>{
+pub(in crate::database::factorized_join) fn fold(c:[i128;3],h:&[[i128;3];3])->Option<[i128;3]>{
     let mut out=[0i128;3];
     for j in 0..3{for i in 0..3{out[j]=out[j].checked_add(c[i].checked_mul(h[i][j])?)?;}}
     Some(out)
 }
-fn dot(a:[i128;3],b:[i128;3])->Option<i128>{
+pub(in crate::database::factorized_join) fn dot(a:[i128;3],b:[i128;3])->Option<i128>{
     a.into_iter().zip(b).try_fold(0i128,|s,(a,b)|s.checked_add(a.checked_mul(b)?))
 }
 pub(super) fn try_contract(a:&Side,b:&Side,kinds:&[Agg],count_star:&[usize],ops:[&[LocalOp];2],cross:&[CrossOp],max_groups:usize,limit:usize)

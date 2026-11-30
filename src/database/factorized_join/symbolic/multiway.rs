@@ -4,6 +4,7 @@
 use super::*;
 use crate::tensor::TensorTrain;
 use crate::{Factor,Key,Semiring,Var};
+mod interface;
 
 type MultiMonomial=Vec<Vec<usize>>;
 type MultiTerms=BTreeMap<MultiMonomial,i128>;
@@ -1688,6 +1689,15 @@ impl Support{
                 Ok(None)|Err(QueryError::InputFactorLimit|QueryError::UncertifiedExpression|QueryError::Overflow)=>{},
                 Err(e)=>return Err(e),
             }
+        }
+        // The equal-fiber quotient above is preferable for repeated
+        // residuals. For nonidentical fibers, try a certified common
+        // Newton basis along a single eliminated equality coordinate.
+        if shared.len()==1&&omit.len()==1&&index.len()>=8{
+            let mut trial=(*work/2).min(2_000_000);let before=trial;
+            let attempt=interface::contract(&a,&b,shared[0],&scope,&projection,omit[0],&mut trial);
+            *work-=before-trial;
+            if let Some(rows)=attempt{return Ok(Self{scope,rows});}
         }
         let mut rows=BTreeMap::new();let mut pool=WeightPool::default();let mut products=ProductCache::default();
         for (l,lv) in &a.rows{
