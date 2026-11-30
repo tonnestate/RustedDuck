@@ -766,7 +766,7 @@ impl Parser<'_> {
                 self.next();self.expect(Token::L)?;
                 let mut args=vec![self.scalar(depth+1)?];
                 while self.take(Token::Comma){
-                    if args.len()>=2{return Err("binary function argument limit".into());}
+                    if args.len()>=32{return Err("binary function argument limit".into());}
                     args.push(self.scalar(depth+1)?);
                 }
                 self.expect(Token::R)?;
