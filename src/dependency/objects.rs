@@ -9,12 +9,14 @@ use std::fs::{self,File};
 use std::io::Read;
 use std::path::{Path,PathBuf};
 use std::sync::Arc;
+mod algebraic;
 
 pub(super) const REFERENCES:&str="graph.rdrefs";
 const LEGACY:&str="graph.rdmath";
 const DIRECTORY:&str="objects";
 const LEGACY_MAGIC:&[u8;8]=b"RDCAS001";
-const MAGIC:&[u8;8]=b"RDCAS002";
+const SEGMENT_MAGIC:&[u8;8]=b"RDCAS002";
+const MAGIC:&[u8;8]=b"RDCAS003";
 const MAX_MANIFEST:usize=1024*1024;
 const MAX_SLOTS:u32=16;
 const MAX_GC_ENTRIES:usize=65536;
@@ -51,6 +53,12 @@ pub struct ObjectStorageStats{
     pub segmented_factors:usize,
     pub leaf_references:usize,
     pub branch_references:usize,
+    pub algebraic_leaves:usize,
+    pub constant_lanes:usize,
+    pub affine_lanes:usize,
+    pub quadratic_lanes:usize,
+    /// Per-reference logical leaf byte savings before object deduplication.
+    pub algebraic_saved_bytes:usize,
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ObjectGcReport{
@@ -124,8 +132,11 @@ fn read_id(r:&mut Reader<'_>)->Result<ObjectId>{
 }
 #[derive(Clone,Copy)]
 struct Segment{id:ObjectId,expanded:usize,depth:usize}
-enum SegmentKind{Raw,Leaf,Branch{depth:usize,expanded:usize,children:Vec<Segment>}}
+enum SegmentKind{Raw,Leaf,Algebraic(Vec<u8>),Branch{depth:usize,expanded:usize,children:Vec<Segment>}}
 fn inspect(bytes:&[u8])->Result<SegmentKind>{
+    if bytes.starts_with(algebraic::MAGIC){
+        return Ok(SegmentKind::Algebraic(algebraic::decode(bytes).ok_or_else(bad)?));
+    }
     if bytes.starts_with(LEAF){
         if bytes.len()<=8{return Err(bad());}
         return Ok(SegmentKind::Leaf);
@@ -153,12 +164,25 @@ fn inspect(bytes:&[u8])->Result<SegmentKind>{
     if sum!=expanded||r.pos!=bytes.len(){return Err(bad());}
     Ok(SegmentKind::Branch{depth,expanded,children})
 }
-fn store_leaf(root:&Path,bytes:&[u8],stats:&mut ObjectStorageStats)->Result<Segment>{
-    let mut leaf=Vec::with_capacity(8+bytes.len());
-    leaf.extend_from_slice(LEAF);leaf.extend_from_slice(bytes);
+fn store_leaf(root:&Path,bytes:&[u8],arity:usize,header:usize,stats:&mut ObjectStorageStats)->Result<Segment>{
+    let leaf=if let Some((encoded,counts))=algebraic::encode(bytes,arity,header){
+        // Independently decode and compare every canonical byte before
+        // admission. An encoder failure retains the old raw leaf.
+        if algebraic::decode(&encoded).as_deref()==Some(bytes){
+            stats.algebraic_leaves+=1;
+            stats.constant_lanes+=counts[0];stats.affine_lanes+=counts[1];stats.quadratic_lanes+=counts[2];
+            stats.algebraic_saved_bytes+=8+bytes.len()-encoded.len();
+            encoded
+        }else{raw_leaf(bytes)}
+    }else{raw_leaf(bytes)};
+
     let id=intern(root,&leaf,stats)?;
     stats.leaf_references+=1;
     Ok(Segment{id,expanded:bytes.len(),depth:0})
+}
+fn raw_leaf(bytes:&[u8])->Vec<u8>{
+    let mut leaf=Vec::with_capacity(8+bytes.len());
+    leaf.extend_from_slice(LEAF);leaf.extend_from_slice(bytes);leaf
 }
 fn store_branch(root:&Path,children:&[Segment],stats:&mut ObjectStorageStats)->Result<Segment>{
     let depth=children.first().ok_or_else(bad)?.depth+1;
@@ -187,7 +211,7 @@ fn store_factor(root:&Path,value:&Value,stats:&mut ObjectStorageStats)->Result<O
         let anchor=checksum(&factor[offset..offset+stride-16])&127==0;
         if count==MAX_SEGMENT_ROWS||(count>=MIN_ROWS&&anchor)||i+1==value.rows().len(){
             let end=offset+stride;
-            level.push(store_leaf(root,&factor[start..end],stats)?);
+            level.push(store_leaf(root,&factor[start..end],value.scope().len(),if start==0{header}else{0},stats)?);
             start=end;count=0;
         }
     }
@@ -211,6 +235,7 @@ fn expand_segment(root:&Path,s:Segment,out:&mut Vec<u8>,limit:usize)->Result<()>
             if bytes.len()-8!=s.expanded{return Err(bad());}
             out.extend_from_slice(&bytes[8..]);
         },
+        SegmentKind::Algebraic(decoded) if s.depth==0&&decoded.len()==s.expanded=>out.extend_from_slice(&decoded),
         SegmentKind::Branch{depth,expanded,children} if depth==s.depth&&expanded==s.expanded=>{
             for child in children{expand_segment(root,child,out,limit)?;}
         },
@@ -226,7 +251,7 @@ fn expand_factor(root:&Path,id:ObjectId,limit:usize)->Result<Vec<u8>>{
             if bytes.len()>limit{return Err(DependencyError::SizeLimit);}
             Ok(bytes)
         },
-        SegmentKind::Leaf=>Err(bad()),
+        SegmentKind::Leaf|SegmentKind::Algebraic(_)=>Err(bad()),
         SegmentKind::Branch{expanded,children,..}=>{
             if expanded>limit{return Err(DependencyError::SizeLimit);}
             let mut out=Vec::with_capacity(expanded);
@@ -254,6 +279,10 @@ fn mark(root:&Path,id:ObjectId,expected:Option<(usize,usize)>,marked:&mut BTreeM
     let (meta,children)=match inspect(&bytes)?{
         SegmentKind::Raw if expected.is_none()=>(Mark::Raw,Vec::new()),
         SegmentKind::Leaf if expected==Some((0,bytes.len()-8))=>(Mark::Typed{depth:0,expanded:bytes.len()-8},Vec::new()),
+        SegmentKind::Algebraic(decoded) if expected==Some((0,decoded.len()))=>{
+            *remaining=remaining.checked_sub(decoded.len()).ok_or(DependencyError::SizeLimit)?;
+            (Mark::Typed{depth:0,expanded:decoded.len()},Vec::new())
+        },
         SegmentKind::Branch{depth,expanded,children} if expected.is_none()||expected==Some((depth,expanded))=>
             (Mark::Typed{depth,expanded},children),
         _=>return Err(bad()),
@@ -267,7 +296,7 @@ fn decode(bytes:&[u8])->Result<References>{
     if bytes.len()<24||bytes.len()>MAX_MANIFEST{return Err(bad());}
     let mut r=Reader{bytes,pos:0};
     let magic=r.take(8)?;
-    if magic!=MAGIC&&magic!=LEGACY_MAGIC{return Err(bad());}
+    if magic!=MAGIC&&magic!=SEGMENT_MAGIC&&magic!=LEGACY_MAGIC{return Err(bad());}
     let len=usize::try_from(r.u64()?).map_err(|_|bad())?;
     let hash=r.u64()?;
     if len!=bytes.len()-24{return Err(bad());}
@@ -428,6 +457,8 @@ mod tests{
         store.apply(0,vec![(a,factor(true))],1_000_000).unwrap();
         let report=store.compact().unwrap().object_storage;
         assert_eq!(report.segmented_factors,1);
+        assert!(report.algebraic_leaves>16);
+        assert!(report.algebraic_saved_bytes>0);
         assert!(report.leaf_references>16);
         assert!(report.created<=3);
         assert!(report.reused>16);
