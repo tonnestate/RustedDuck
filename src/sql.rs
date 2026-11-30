@@ -170,7 +170,7 @@ pub(crate) enum FrameExclude{None,Current,Group,Ties}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct WindowSpec{
     pub kind:WindowKind,pub partitions:u8,pub descending:u32,pub nulls_first:u32,
-    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,pub exclude:FrameExclude,
+    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,pub exclude:FrameExclude,pub named:bool,
 }
 impl WindowSpec{
     pub(crate) fn label(self,args:&[Scalar])->String{
@@ -1183,7 +1183,7 @@ impl Parser<'_> {
             let Scalar::TextLiteral(query)=self.subquery_source()?else{return Err("invalid derived query".into());};
             // Explicit aliases are supported with or without AS.
             let alias=if self.eat("as"){self.ident()?}
-                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"group"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
+                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"group"|"window"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
                 else{".derived".into()};
             let columns=if self.take(Token::L){
                 let mut names=vec![self.ident()?];
@@ -1352,7 +1352,28 @@ impl Parser<'_> {
         if ignore_nulls&&!matches!(kind,Lag(_)|Lead(_)|FirstValue|LastValue|NthValue(_)){
             return Err("IGNORE NULLS unsupported for this window function".into());
         }
-        self.expect(Token::R)?;self.word("over")?;self.expect(Token::L)?;
+        self.expect(Token::R)?;self.word("over")?;
+        let named=if self.take(Token::L){
+            // OVER (name) is admitted without inheritance/overrides.
+            if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"partition"|"order"|"rows"|"range"|"groups"|"exclude")){
+                let name=self.ident()?;self.expect(Token::R)?;Some(name)
+            }else{None}
+        }else{Some(self.ident()?)};
+        let spec=if let Some(name)=named{
+            // The marker is local to parsing. All references are
+            // resolved in select_core before the AST leaves the parser.
+            args.push(Scalar::TextLiteral(name));
+            WindowSpec{kind,partitions:0,descending:0,nulls_first:0,frame:None,ignore_nulls,
+                exclude:FrameExclude::None,named:true}
+        }else{
+            let (mut spec,keys)=self.window_definition()?;
+            spec.kind=kind;spec.ignore_nulls=ignore_nulls;
+            Self::validate_window(spec)?;args.extend(keys);spec
+        };
+        Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))))
+    }
+    fn window_definition(&mut self)->Result<(WindowSpec,Vec<Scalar>),String>{
+        let mut args=Vec::new();
         let mut partitions=0u8;let mut descending=0u32;let mut nulls_first=0u32;
         if self.eat("partition"){
             self.word("by")?;
@@ -1386,27 +1407,35 @@ impl Parser<'_> {
                 return Err("invalid window frame bounds".into());
             }
             if unit==FrameUnit::Range&&[start,end].iter().any(|b|matches!(b,Preceding(_)|Following(_))){
-                if args.len()!=kind.payload_count()+usize::from(partitions)+1{
+                if args.len()!=usize::from(partitions)+1{
                     return Err("RANGE offset requires exactly one ORDER BY column".into());
                 }
             }
-            if unit==FrameUnit::Groups&&args.len()==kind.payload_count()+usize::from(partitions){
+            if unit==FrameUnit::Groups&&args.len()==usize::from(partitions){
                 return Err("GROUPS requires ORDER BY".into());
             }
-            if matches!(kind,Lag(_)|Lead(_)){return Err("explicit frames for LAG/LEAD not yet supported".into());}
             Some(WindowFrame{unit,start,end})
         }else{None};
         let exclude=if self.eat("exclude"){
-            if frame.is_none()||!kind.framed(){return Err("EXCLUDE requires an explicit frame on a frame-sensitive function".into());}
+            if frame.is_none(){return Err("EXCLUDE requires an explicit frame".into());}
             if self.eat("current"){self.word("row")?;FrameExclude::Current}
             else if self.eat("group"){FrameExclude::Group}
             else if self.eat("ties"){FrameExclude::Ties}
             else{self.word("no")?;self.word("others")?;FrameExclude::None}
         }else{FrameExclude::None};
         self.expect(Token::R)?;
-        Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(
-            WindowSpec{kind,partitions,descending,nulls_first,frame,ignore_nulls,exclude}),args))))
+        Ok((WindowSpec{kind:WindowKind::RowNumber,partitions,descending,nulls_first,frame,ignore_nulls:false,exclude,named:false},args))
     }
+    fn validate_window(spec:WindowSpec)->Result<(),String>{
+        if spec.frame.is_some()&&matches!(spec.kind,WindowKind::Lag(_)|WindowKind::Lead(_)){
+            return Err("explicit frames for LAG/LEAD not yet supported".into());
+        }
+        if spec.exclude!=FrameExclude::None&&!spec.kind.framed(){
+            return Err("EXCLUDE requires a frame-sensitive window function".into());
+        }
+        Ok(())
+    }
+
     fn item(&mut self)->Result<Item,String>{
         if let Some(window)=self.window_item()?{return Ok(window);}
         if self.take(Token::Star){return Ok(Item::Star);}
@@ -1820,6 +1849,27 @@ impl Parser<'_> {
             let predicate=self.disjunction(0)?;
             Some(HavingSpec{predicate,aggregates:self.having_aggregates.take().expect("HAVING scope")})
         }else{None};
+        let mut windows=std::collections::BTreeMap::new();
+        if self.eat("window"){
+            loop{
+                if windows.len()>=64{return Err("named window limit".into());}
+                let name=self.ident()?;self.word("as")?;self.expect(Token::L)?;
+                let definition=self.window_definition()?;
+                if windows.insert(name,definition).is_some(){return Err("duplicate window name".into());}
+                if !self.take(Token::Comma){break;}
+            }
+        }
+        for item in &mut items{
+            if let Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))=item{
+                if spec.named{
+                    let Some(Scalar::TextLiteral(name))=args.pop()else{return Err("invalid window reference".into());};
+                    let (definition,keys)=windows.get(&name).ok_or_else(||format!("unknown window {name}"))?;
+                    let resolved=WindowSpec{kind:spec.kind,ignore_nulls:spec.ignore_nulls,..*definition};
+                    Self::validate_window(resolved)?;*spec=resolved;
+                    args.extend(keys.iter().cloned());
+                }
+            }
+        }
         let qualify=if self.eat("qualify"){Some(self.disjunction(0)?)}else{None};
         if qualify.is_some()&&!items.iter().any(|i|matches!(i,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)))){
             return Err("QUALIFY requires a projected window function".into());
