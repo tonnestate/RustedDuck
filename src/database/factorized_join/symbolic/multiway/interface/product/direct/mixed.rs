@@ -9,6 +9,7 @@ use super::{RankOne,primitive,transform,inner};
 use super::super::{Support,WeightRows,Weight,ChannelValue,Domain,charge,
     boundary,full_key,integer,binomial,dims,volume,MAX_DOMAIN,MAX_GROUPS};
 use crate::Key;
+use crate::tensor::{SubspaceRelation,subspace_relation};
 use crate::database::factorized_join::observation_tensor::dot;
 use std::collections::BTreeMap;
 
@@ -288,48 +289,7 @@ fn local_coordinates(v:Column,a:Column,b:Column)->Option<[i128;2]>{
 const MAX_SUBSPACE_RANK:usize=8;
 fn coefficient_gram(a:&RankOne,b:&RankOne,work:&mut usize)->Option<i128>{
     if a.len()!=D||b.len()!=D{return None;}
-    charge(work,8*D+2)?;
-    inner(a,b)
-}
-enum SubspaceRelation{
-    Independent,
-    NonIntegral,
-    Exact(Vec<i128>),
-}
-// Fraction-free elimination of the augmented Gram matrix. Its upper
-// left block is positive definite by the independent-pivot invariant.
-// A zero final Schur numerator is equivalent to zero tensor residual.
-fn subspace_relation(mut g:Vec<Vec<i128>>,work:&mut usize)->Option<SubspaceRelation>{
-    let n=g.len().checked_sub(1)?;
-    if g.iter().any(|r|r.len()!=n+1){return None;}
-    let mut previous=1i128;
-    for k in 0..n{
-        let pivot=g[k][k];
-        if pivot<=0{return None;}
-        for i in k+1..=n{
-            for j in k+1..=n{
-                charge(work,6)?;
-                let v=g[i][j].checked_mul(pivot)?.checked_sub(g[i][k].checked_mul(g[k][j])?)?;
-                g[i][j]=div_exact(v,previous)?;
-            }
-            g[i][k]=0;
-        }
-        previous=pivot;
-    }
-    if g[n][n]>0{return Some(SubspaceRelation::Independent);}
-    if g[n][n]!=0{return None;}
-    let mut x=vec![0i128;n];
-    for i in (0..n).rev(){
-        let mut v=g[i][n];
-        for j in i+1..n{
-            charge(work,3)?;
-            v=v.checked_sub(g[i][j].checked_mul(x[j])?)?;
-        }
-        charge(work,2)?;
-        let Some(z)=div_exact(v,g[i][i])else{return Some(SubspaceRelation::NonIntegral);};
-        x[i]=z;
-    }
-    Some(SubspaceRelation::Exact(x))
+    crate::tensor::separable_coefficient_inner(a,b,work)
 }
 impl SharedBasis{
     fn quotient(&self,axis:usize,work:&mut usize)->Option<Self>{
