@@ -1238,3 +1238,226 @@ mod incremental_regression_tests{
         assert_eq!(a.fit(&mut work).unwrap().latent_model().rank(),1);
     }
 }
+
+
+// A checked integer numerator matrix over one positive denominator.
+// The inverse is private: it can only originate from a verified
+// rebuild or an exact Sherman-Morrison update of that invariant.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct ExactGramInverse{
+    numerator:Vec<Vec<i128>>,
+    denominator:i128,
+}
+fn common_gcd<'a>(values:impl Iterator<Item=&'a i128>,denominator:i128,
+    work:&mut usize)->Option<i128>{
+    if denominator<=0{return None;}
+    let mut gcd=denominator as u128;
+    for v in values{gcd=kernel_gcd(gcd,v.unsigned_abs(),work)?;}
+    i128::try_from(gcd).ok()
+}
+impl ExactGramInverse{
+    fn rebuild(gram:&[Vec<i128>],work:&mut usize)->Option<Self>{
+        let n=gram.len();
+        if n==0||n>MAX_DIM||gram.iter().any(|r|r.len()!=n){return None;}
+        kernel_charge(work,2*n*n)?;
+        let mut g=gram.to_vec();
+        for (i,row) in g.iter_mut().enumerate(){
+            row.extend((0..n).map(|j|if i==j{1i128}else{0}));
+        }
+        let mut previous=1i128;
+        for k in 0..n-1{
+            let pivot=g[k][k];
+            if pivot<=0{return None;}
+            bareiss_step(&mut g,k,previous,work)?;
+            previous=pivot;
+        }
+        let mut denominator=g[n-1][n-1];
+        if denominator<=0{return None;}
+        let mut numerator=vec![vec![0i128;n];n];
+        for i in (0..n).rev(){
+            if g[i][i]<=0{return None;}
+            for j in 0..n{
+                kernel_charge(work,3)?;
+                let mut v=g[i][n+j].checked_mul(denominator)?;
+                for k in i+1..n{
+                    kernel_charge(work,3)?;
+                    v=v.checked_sub(g[i][k].checked_mul(numerator[k][j])?)?;
+                }
+                numerator[i][j]=kernel_div_exact(v,g[i][i])?;
+            }
+        }
+        let divisor=common_gcd(numerator.iter().flatten(),denominator,work)?;
+        denominator=kernel_div_exact(denominator,divisor)?;
+        for v in numerator.iter_mut().flatten(){*v=kernel_div_exact(*v,divisor)?;}
+        // Independent, full inverse certificate, paid only on rebuild.
+        for i in 0..n{for j in 0..n{
+            kernel_charge(work,2*n+2)?;
+            if numerator[i][j]!=numerator[j][i]{return None;}
+            let v=(0..n).try_fold(0i128,|s,k|s.checked_add(gram[i][k].checked_mul(numerator[k][j])?))?;
+            if v!=if i==j{denominator}else{0}{return None;}
+        }}
+        Some(Self{numerator,denominator})
+    }
+    // For G^-1=N/D, v=N*x and t=D+w*x^T*v:
+    // G'^-1=(N*t-w*v*v^T)/(D*t).
+    // For a genuine Gram update t>0 exactly when full rank survives.
+    // The verified old inverse and the exact identity are the new
+    // inverse certificate; the model is also checked independently.
+    fn update(&self,x:&[i128],w:i128,work:&mut usize)->Option<Self>{
+        let n=self.numerator.len();
+        if x.len()!=n{return None;}
+        kernel_charge(work,8*n*n+5*n+4)?;
+        if w==0{return Some(self.clone());}
+        let v=self.numerator.iter().map(|row|{
+            row.iter().zip(x).try_fold(0i128,|s,(&a,&b)|s.checked_add(a.checked_mul(b)?))
+        }).collect::<Option<Vec<_>>>()?;
+        let q=x.iter().zip(&v).try_fold(0i128,|s,(&a,&b)|s.checked_add(a.checked_mul(b)?))?;
+        let t=self.denominator.checked_add(w.checked_mul(q)?)?;
+        if t<=0{return None;}
+        let mut denominator=self.denominator.checked_mul(t)?;
+        let mut numerator=vec![vec![0i128;n];n];
+        for i in 0..n{
+            let a=w.checked_mul(v[i])?;
+            for j in i..n{
+                let z=self.numerator[i][j].checked_mul(t)?.checked_sub(a.checked_mul(v[j])?)?;
+                numerator[i][j]=z;numerator[j][i]=z;
+            }
+        }
+        let divisor=common_gcd(numerator.iter().flatten(),denominator,work)?;
+        denominator=kernel_div_exact(denominator,divisor)?;
+        for v in numerator.iter_mut().flatten(){*v=kernel_div_exact(*v,divisor)?;}
+        Some(Self{numerator,denominator})
+    }
+    fn model(&self,stats:&ExactRegression,work:&mut usize)->Option<ExactReducedRegression>{
+        let n=stats.feature_count();
+        if self.numerator.len()!=n||stats.weight==0{return None;}
+        kernel_charge(work,4*n*n+4*n)?;
+        let mut numerators=self.numerator.iter().map(|row|{
+            row.iter().zip(&stats.rhs).try_fold(0i128,|s,(&a,&b)|s.checked_add(a.checked_mul(b)?))
+        }).collect::<Option<Vec<_>>>()?;
+        let mut denominator=self.denominator;
+        let divisor=common_gcd(numerators.iter(),denominator,work)?;
+        denominator=kernel_div_exact(denominator,divisor)?;
+        for v in &mut numerators{*v=kernel_div_exact(*v,divisor)?;}
+        for (row,&rhs) in stats.gram.iter().zip(&stats.rhs){
+            let lhs=row.iter().zip(&numerators).try_fold(0i128,|s,(&a,&b)|s.checked_add(a.checked_mul(b)?))?;
+            if lhs!=rhs.checked_mul(denominator)?{return None;}
+        }
+        Some(ExactReducedRegression{feature_count:n,basis:(0..n).collect(),
+            solution:ExactLinearSolution{numerators,denominator}})
+    }
+}
+
+/// Indicates whether the cached full-rank inverse was updated or
+/// a fresh rank-reduced model was computed.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ExactModelUpdate{Unchanged,RankOne,Rebuilt}
+
+/// Owns the statistics and their matching model, so callers cannot
+/// accidentally pair a cached inverse with unrelated observations.
+/// Retractions require trusted row membership, just as ExactRegression.
+/// A failed update does not publish partially updated state.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactIncrementalRegression{
+    stats:ExactRegression,
+    model:Option<ExactReducedRegression>,
+    inverse:Option<ExactGramInverse>,
+}
+impl ExactIncrementalRegression{
+    pub fn from_statistics(stats:ExactRegression,work:&mut usize)->Option<Self>{
+        let model=if stats.weight==0{None}else{Some(stats.fit_rank_reduced(work)?)};
+        let inverse=if model.as_ref().is_some_and(|m|m.rank()==stats.feature_count()){
+            // Inverse caching is optional. Bound its setup cost.
+            let mut trial=*work/2;let budget=trial;
+            let v=ExactGramInverse::rebuild(&stats.gram,&mut trial);
+            *work-=budget-trial;v
+        }else{None};
+        Some(Self{stats,model,inverse})
+    }
+    pub fn statistics(&self)->&ExactRegression{&self.stats}
+    pub fn model(&self)->Option<&ExactReducedRegression>{self.model.as_ref()}
+    pub fn has_cached_inverse(&self)->bool{self.inverse.is_some()}
+    fn apply(&mut self,deltas:&[(&[i128],i128,i128)],work:&mut usize)->Option<ExactModelUpdate>{
+        if deltas.iter().any(|(x,_,_)|x.len()!=self.stats.feature_count()){return None;}
+        if deltas.iter().all(|(_,_,w)|*w==0){return Some(ExactModelUpdate::Unchanged);}
+        let mut stats=self.stats.clone();
+        for &(x,y,w) in deltas{
+            stats.apply_observation_delta(x,y,w,work)?;
+            stats.valid_delta_state(work)?;
+        }
+        if stats.weight!=0{
+            if let Some(inverse)=&self.inverse{
+                // Preserve budget for exact rebuild after a declined
+                // rank-one trial (rank change, overflow, or no certificate).
+                let mut trial=*work/2;let budget=trial;
+                let candidate=(||{
+                    let mut inverse=inverse.clone();
+                    for &(x,_,w) in deltas{inverse=inverse.update(x,w,&mut trial)?;}
+                    let model=inverse.model(&stats,&mut trial)?;
+                    Some((inverse,model))
+                })();
+                *work-=budget-trial;
+                if let Some((inverse,model))=candidate{
+                    *self=Self{stats,model:Some(model),inverse:Some(inverse)};
+                    return Some(ExactModelUpdate::RankOne);
+                }
+            }
+        }
+        let next=Self::from_statistics(stats,work)?;
+        *self=next;Some(ExactModelUpdate::Rebuilt)
+    }
+    pub fn observe(&mut self,x:&[i128],y:i128,weight:u64,work:&mut usize)->Option<ExactModelUpdate>{
+        self.apply(&[(x,y,i128::from(weight))],work)
+    }
+    pub fn retract_known(&mut self,x:&[i128],y:i128,weight:u64,work:&mut usize)->Option<ExactModelUpdate>{
+        self.apply(&[(x,y,-i128::from(weight))],work)
+    }
+    pub fn replace_known(&mut self,old_x:&[i128],old_y:i128,old_weight:u64,
+        new_x:&[i128],new_y:i128,new_weight:u64,work:&mut usize)->Option<ExactModelUpdate>{
+        self.apply(&[(old_x,old_y,-i128::from(old_weight)),(new_x,new_y,i128::from(new_weight))],work)
+    }
+}
+
+#[cfg(test)]
+mod incremental_solution_tests{
+    use super::*;
+    #[test]
+    fn exact_rank_one_updates_match_fresh_solution(){
+        let mut work=1_000_000;
+        let mut stats=ExactRegression::new(2).unwrap();
+        stats.observe(&[1,0],2,2,&mut work).unwrap();
+        stats.observe(&[1,1],5,2,&mut work).unwrap();
+        let mut model=ExactIncrementalRegression::from_statistics(stats,&mut work).unwrap();
+        assert!(model.has_cached_inverse());
+        assert_eq!(model.observe(&[1,2],7,1,&mut work),Some(ExactModelUpdate::RankOne));
+        assert_eq!(model.model().cloned(),model.statistics().fit_rank_reduced(&mut work));
+        assert_eq!(model.replace_known(&[1,2],7,1,&[1,3],12,1,&mut work),Some(ExactModelUpdate::RankOne));
+        assert_eq!(model.model().cloned(),model.statistics().fit_rank_reduced(&mut work));
+        assert_eq!(model.retract_known(&[1,3],12,1,&mut work),Some(ExactModelUpdate::RankOne));
+        assert_eq!(model.model().cloned(),model.statistics().fit_rank_reduced(&mut work));
+        let saved=model.clone();
+        assert!(model.observe(&[1,i128::MAX],7,1,&mut work).is_none());
+        assert_eq!(model,saved);
+        assert!(model.observe(&[1,3],7,1,&mut 0).is_none());
+        assert_eq!(model,saved);
+    }
+    #[test]
+    fn rank_loss_and_recovery_rebuild_instead_of_using_stale_inverse(){
+        let mut work=1_000_000;
+        let mut stats=ExactRegression::new(2).unwrap();
+        stats.observe(&[1,0],2,1,&mut work).unwrap();
+        stats.observe(&[1,1],5,1,&mut work).unwrap();
+        let mut m=ExactIncrementalRegression::from_statistics(stats,&mut work).unwrap();
+        assert_eq!(m.retract_known(&[1,1],5,1,&mut work),Some(ExactModelUpdate::Rebuilt));
+        assert_eq!(m.model().unwrap().rank(),1);
+        assert!(!m.has_cached_inverse());
+        assert_eq!(m.observe(&[1,2],8,1,&mut work),Some(ExactModelUpdate::Rebuilt));
+        assert_eq!(m.model().unwrap().rank(),2);
+        assert!(m.has_cached_inverse());
+        assert_eq!(m.model().cloned(),m.statistics().fit_rank_reduced(&mut work));
+        m.retract_known(&[1,2],8,1,&mut work).unwrap();
+        m.retract_known(&[1,0],2,1,&mut work).unwrap();
+        assert!(m.model().is_none());
+        assert!(!m.has_cached_inverse());
+    }
+}
