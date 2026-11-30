@@ -6,6 +6,8 @@
 mod checkpoint;
 mod wal;
 pub use wal::{MathematicalWal,WalRecovery};
+mod mvcc;
+pub use mvcc::{MathematicalStore,MathematicalReader,CompactionReport};
 use crate::{Error,Factor,Var};
 use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
@@ -32,6 +34,10 @@ pub enum DependencyError{
     InvalidCheckpoint,
     InvalidWal,
     WalNeedsRecovery,
+    InvalidManifest,
+    InvalidCompactionThreshold,
+    VersionConflict{expected:u64,actual:u64},
+    VersionUnavailable(u64),
     Io(std::io::ErrorKind),
     Arithmetic(Error),
 }

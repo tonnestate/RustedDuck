@@ -201,6 +201,7 @@ impl MathematicalWal{
     }
     pub fn graph(&self)->&DependencyGraph{&self.graph}
     pub fn log_bytes(&self)->usize{self.length}
+    pub(super) fn needs_recovery(&self)->bool{self.poisoned}
     /// Compute first, then append and synchronize, then publish the
     /// new graph. On I/O error commit status can be uncertain; no
     /// further writes are allowed until recovery.
