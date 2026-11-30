@@ -5,7 +5,7 @@
 //! support and every logical value are independently certified.
 //! A general rank-two tensor need not admit this particular integer
 //! basis; rejection is not a rank lower bound.
-use super::{RankOne,primitive,phi_at,eval,transform,inner};
+use super::{RankOne,primitive,transform,inner};
 use super::super::{Support,WeightRows,Weight,ChannelValue,Domain,charge,
     boundary,full_key,integer,binomial,dims,volume,MAX_DOMAIN,MAX_GROUPS};
 use crate::Key;
@@ -147,9 +147,6 @@ fn construct(s:&Samples<'_>,work:&mut usize)->Option<Mixed>{
     }
     Some(out)
 }
-fn evaluate(c:&Mixed,phi:&[[i128;3]])->Option<i128>{
-    c.iter().try_fold(0i128,|s,c|s.checked_add(eval(c,phi)?))
-}
 fn collect(s:&Support,inner:&[usize],width:usize,work:&mut usize)->Option<Certified>{
     if inner.len()!=D||width==0{return None;}
     let mut domain=vec![(Key::MAX,0);D];
@@ -185,20 +182,43 @@ fn collect(s:&Support,inner:&[usize],width:usize,work:&mut usize)->Option<Certif
         }
         groups.insert(outer,lanes);
     }
-    // Complete rectangle and independent full-value certificate.
-    // In particular a candidate may agree with ALL sampled points
-    // but disagree outside the sample grid; that candidate is rejected.
-    for (key,w) in &s.rows{
-        let g=groups.get(&boundary(key,inner))?;
+    // Cache only univariate polynomial evaluations for certification.
+    // The total length per term is the SUM of axis lengths, not
+    // their Cartesian product. This avoids repeating Newton dot
+    // products at every full-grid coordinate.
+    type AxisValues=Vec<Vec<i128>>;
+    let axis_cells=shape.iter().sum::<usize>();
+    let mut tables=BTreeMap::<Vec<Key>,Vec<Vec<AxisValues>>>::new();
+    for (key,g) in &groups{
         let terms=g.iter().map(Vec::len).sum::<usize>();
-        charge(work,4+key.len()+D*4+width+terms*(8*D+1))?;
-        let coords=inner.iter().map(|&i|key[i]).collect::<Vec<_>>();
-        let phi=phi_at(&coords,&domain)?;
+        charge(work,terms.checked_mul(axis_cells)?.checked_mul(10)?.checked_add(width+key.len())?)?;
+        let t=g.iter().map(|lane|{
+            lane.iter().map(|term|{
+                term.iter().zip(&shape).map(|(&c,&n)|{
+                    (0..n).map(|i|dot(c,binomial(i)?)).collect::<Option<Vec<_>>>()
+                }).collect::<Option<AxisValues>>()
+            }).collect::<Option<Vec<_>>>()
+        }).collect::<Option<Vec<_>>>()?;
+        tables.insert(key.clone(),t);
+    }
+    // Complete rectangle and independent full-value certificate.
+    // A candidate agreeing only with discovery samples is rejected.
+    for (key,w) in &s.rows{
+        let g=tables.get(&boundary(key,inner))?;
+        let terms=g.iter().map(Vec::len).sum::<usize>();
+        charge(work,4+key.len()+D+width+terms*6)?;
+        let i=usize::try_from(key[inner[0]]-domain[0].0).ok()?;
+        let j=usize::try_from(key[inner[1]]-domain[1].0).ok()?;
+        let k=usize::try_from(key[inner[2]]-domain[2].0).ok()?;
         for (c,v) in g.iter().zip(w.iter()){
             let (_,z)=integer(v)?;
-            if evaluate(c,&phi)?!=z{return None;}
+            let expected=c.iter().try_fold(0i128,|s,t|{
+                s.checked_add(t[0][i].checked_mul(t[1][j])?.checked_mul(t[2][k])?)
+            })?;
+            if expected!=z{return None;}
         }
     }
+    drop(tables);
     Some(Certified{domain,groups,natural,max})
 }
 fn mixed_inner(a:&Mixed,b:&Mixed)->Option<i128>{
@@ -295,6 +315,20 @@ mod tests{
             }}}
             assert_eq!(got[&vec![x,y]].to_vec(),vec![Natural(n),Signed(0)]);
         }}
+    }
+    #[test]
+    fn bounded_profitable_mixed_rank_candidate(){
+        let (mut a,mut b)=(factor(0,0,64,5),factor(1,0,64,5));
+        for w in a.rows.values_mut().chain(b.rows.values_mut()){
+            *w=Weight::from(vec![w.to_vec()[0]]);
+        }
+        let mut work=1_600_000;
+        let got=contract(&a,&b,&[1,2,3],&[1,2,3],&[(true,0),(false,0)],2,1,&mut work).unwrap();
+        assert_eq!(got.len(),4096);
+        let expected=a.rows.iter().filter(|(k,_)|k[0]==0).map(|(_,w)|{
+            let Natural(x)=w.to_vec()[0]else{panic!("natural");};x*x
+        }).sum::<u128>();
+        assert_eq!(got[&vec![0,0]].to_vec(),vec![Natural(expected)]);
     }
     #[test]
     fn basis_rejects_fractional_and_third_independent_column(){
