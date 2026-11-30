@@ -270,28 +270,134 @@ impl SharedBasis{
         Some(Self{shapes,groups})
     }
 }
+// Exact local quotient: if all other axes agree, a dependence of
+// the remaining three Newton coefficients is a tensor identity.
+// No dense coefficient tensor or rational approximation is needed.
+fn local_coordinates(v:Column,a:Column,b:Column)->Option<[i128;2]>{
+    let (i,j,d)=independent(a,b)??;
+    let x=div_exact(determinant(v,b,i,j)?,d)?;
+    let y=div_exact(determinant(a,v,i,j)?,d)?;
+    for k in 0..3{
+        if a[k].checked_mul(x)?.checked_add(b[k].checked_mul(y)?)?!=v[k]{return None;}
+    }
+    Some([x,y])
+}
+impl SharedBasis{
+    fn quotient(&self,axis:usize,work:&mut usize)->Option<Self>{
+        if axis>=D{return None;}
+        let mut shapes:Vec<RankOne>=Vec::new();
+        let mut mapping:Vec<Vec<TermRef>>=Vec::new();
+        for v in &self.shapes{
+            charge(work,1+3*D)?;
+            let mut candidates=Vec::new();
+            for (i,u) in shapes.iter().enumerate(){
+                charge(work,3*D)?;
+                if (0..D).all(|k|k==axis||u[k]==v[k]){candidates.push(i);}
+            }
+            let mut relation=None;
+            'search:for (p,&i) in candidates.iter().enumerate(){
+                for &j in &candidates[p+1..]{
+                    charge(work,40)?;
+                    if let Some([a,b])=local_coordinates(v[axis],shapes[i][axis],shapes[j][axis]){
+                        relation=Some(vec![(i,a),(j,b)]);break 'search;
+                    }
+                }
+            }
+            if let Some(relation)=relation{mapping.push(relation);}
+            else{
+                mapping.push(vec![(shapes.len(),1)]);
+                shapes.push(v.clone());
+            }
+        }
+        if shapes.len()>=self.shapes.len(){return None;}
+        let mut groups=Vec::with_capacity(self.groups.len());
+        for g in &self.groups{
+            charge(work,1+g.len())?;
+            let mut lanes=Vec::with_capacity(g.len());
+            for lane in g{
+                let mut terms=BTreeMap::<usize,i128>::new();
+                for &(id,scale) in lane{
+                    for &(j,factor) in mapping.get(id)?{
+                        charge(work,8)?;
+                        let v=terms.entry(j).or_default();
+                        *v=v.checked_add(scale.checked_mul(factor)?)?;
+                    }
+                }
+                lanes.push(terms.into_iter().filter(|&(_,v)|v!=0).collect());
+            }
+            groups.push(lanes);
+        }
+        Some(Self{shapes,groups})
+    }
+    fn reduce_axes(&self,work:&mut usize)->Option<Self>{
+        let mut result=None;
+        for axis in 0..D{
+            let source=result.as_ref().unwrap_or(self);
+            if let Some(next)=source.quotient(axis,work){result=Some(next);}
+        }
+        result
+    }
+    fn counts(&self,width:usize,work:&mut usize)->Option<Vec<usize>>{
+        let mut counts=vec![0usize;width];
+        for g in &self.groups{
+            if g.len()!=width{return None;}
+            charge(work,1+width)?;
+            for (n,lane) in counts.iter_mut().zip(g){*n=n.checked_add(lane.len())?;}
+        }
+        Some(counts)
+    }
+}
+fn shared_cost(a:&SharedBasis,b:&SharedBasis,pairs:usize)->Option<(usize,usize)>{
+    let kernels=a.shapes.len().checked_mul(b.shapes.len())?;
+    let prep=a.shapes.len().checked_mul(18*D)?
+        .checked_add(kernels.checked_mul(8*D+2)?)?;
+    Some((prep,pairs.checked_mul(6)?))
+}
+fn shared_pairs(a:&SharedBasis,b:&SharedBasis,width:usize,work:&mut usize)->Option<usize>{
+    let x=a.counts(width,work)?;let y=b.counts(width,work)?;
+    x.iter().zip(y).try_fold(0usize,|s,(&a,b)|s.checked_add(a.checked_mul(b)?))
+}
 struct SharedPlan{
     left:SharedBasis,
     right:SharedBasis,
     kernel:Vec<Vec<i128>>,
+    execution:usize,
 }
 impl SharedPlan{
     fn prepare(a:&Certified,b:&Certified,h:&[super::super::Gram],pairs:usize,
         baseline:usize,work:&mut usize)->Option<Self>{
         let before=*work;
-        let left=SharedBasis::build(a,work)?;
-        let right=SharedBasis::build(b,work)?;
-        let kernels=left.shapes.len().checked_mul(right.shapes.len())?;
-        let prep=left.shapes.len().checked_mul(18*D)?
-            .checked_add(kernels.checked_mul(8*D+2)?)?;
-        let execute=pairs.checked_mul(6)?;
+        let mut left=SharedBasis::build(a,work)?;
+        let mut right=SharedBasis::build(b,work)?;
+        let (mut prep,mut execute)=shared_cost(&left,&right,pairs)?;
+        // Compare both complete plans, including any extra references
+        // introduced by elimination and all discovery work. Retain the
+        // old basis if the quotient is not cheaper.
+        let mut trial=(*work/4).min(prep.checked_add(execute)?/4);
+        let allowance=trial;
+        let l=left.reduce_axes(&mut trial);
+        let r=right.reduce_axes(&mut trial);
+        let candidate=if l.is_some()||r.is_some(){
+            let x=l.as_ref().unwrap_or(&left);
+            let y=r.as_ref().unwrap_or(&right);
+            shared_pairs(x,y,a.natural.len(),&mut trial).and_then(|p|shared_cost(x,y,p))
+        }else{None};
+        let spent=allowance-trial;
+        *work-=spent;
+        if let Some((p,e))=candidate{
+            if spent.checked_add(p)?.checked_add(e)?<prep.checked_add(execute)?{
+                if let Some(l)=l{left=l;}
+                if let Some(r)=r{right=r;}
+                prep=p;execute=e;
+            }
+        }
         if (before-*work).checked_add(prep)?.checked_add(execute)? >=baseline{return None;}
         charge(work,prep)?;
         let folded=left.shapes.iter().map(|t|transform(t,h)).collect::<Option<Vec<_>>>()?;
         let kernel=folded.iter().map(|t|{
             right.shapes.iter().map(|u|inner(t,u)).collect::<Option<Vec<_>>>()
         }).collect::<Option<Vec<_>>>()?;
-        Some(Self{left,right,kernel})
+        Some(Self{left,right,kernel,execution:execute})
     }
     fn value(&self,x:usize,y:usize,lane:usize)->Option<i128>{
         let mut z=0i128;
@@ -339,7 +445,7 @@ pub(in crate::database::factorized_join::symbolic::multiway::interface::product)
         SharedPlan::prepare(&a,&b,&h,pairs,baseline,&mut trial)
     }else{None};
     *work-=allowance-trial;
-    let execution=if shared.is_some(){pairs.checked_mul(6)?}else{baseline};
+    let execution=shared.as_ref().map_or(baseline,|plan|plan.execution);
     let cost=output.checked_add(execution)?;
     if (before-*work).checked_add(cost)? >=ordinary-ordinary/4{return None;}
     charge(work,cost)?;
@@ -447,6 +553,33 @@ mod tests{
             }
         }
         assert!(SharedPlan::prepare(&a,&b,&h,32768,1,&mut trial).is_none());
+    }
+    #[test]
+    fn exact_local_quotient_preserves_tensor_and_cancels_references(){
+        let a=vec![[1,0,0],[1,1,0],[1,0,1]];
+        let b=vec![[0,1,0],[1,1,0],[1,0,1]];
+        let c=vec![[1,1,0],[1,1,0],[1,0,1]];
+        let basis=SharedBasis{shapes:vec![a,b,c],groups:vec![
+            vec![vec![(0,2),(2,-2)]],
+            vec![vec![(1,3),(2,5)]],
+        ]};
+        let q=basis.quotient(0,&mut 100_000).unwrap();
+        assert_eq!(q.shapes.len(),2);
+        assert_eq!(q.groups,vec![vec![vec![(1,-2)]],vec![vec![(0,5),(1,8)]]]);
+        let h=vec![[[1,2,3],[2,4,5],[3,5,8]];3];
+        for (x,g) in basis.groups.iter().enumerate(){
+            for (y,r) in basis.groups.iter().enumerate(){
+                let sum=|s:&SharedBasis,l:&[(usize,i128)],r:&[(usize,i128)]|{
+                    l.iter().flat_map(|&(i,a)|r.iter().map(move|&(j,b)|(i,a,j,b)))
+                        .map(|(i,a,j,b)|inner(&transform(&s.shapes[i],&h).unwrap(),&s.shapes[j]).unwrap()*a*b)
+                        .sum::<i128>()
+                };
+                assert_eq!(sum(&basis,&g[0],&r[0]),sum(&q,&q.groups[x][0],&q.groups[y][0]));
+            }
+        }
+        assert!(basis.quotient(0,&mut 0).is_none());
+        assert!(local_coordinates([1,0,0],[1,1,0],[1,-1,0]).is_none());
+        assert!(local_coordinates([0,0,1],[1,0,0],[0,1,0]).is_none());
     }
     #[test]
     fn basis_rejects_fractional_and_third_independent_column(){
