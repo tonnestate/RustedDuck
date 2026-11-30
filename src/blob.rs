@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool)}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -112,11 +112,17 @@ impl Function{
         Self::RegexpEscape=>"regexp_escape",Self::Math(f)=>f.name(),
         Self::CaseWhen|Self::CaseValue=>"case",Self::If=>"if",Self::Coalesce=>"coalesce",Self::IfNull=>"ifnull",Self::NullIf=>"nullif",Self::TypeOf=>"typeof",
         Self::Random=>"random",Self::Setseed=>"setseed",Self::RandomUuid=>"uuid",Self::Try=>"try",Self::SqlError=>"error",
+        Self::DistinctFrom(false)=>"is distinct from",Self::DistinctFrom(true)=>"is not distinct from",
+        Self::Between(false)=>"between",Self::Between(true)=>"not between",
+        Self::TupleIn(false)=>"in",Self::TupleIn(true)=>"not in",
+        Self::LikeMatch(false,false)=>"like",Self::LikeMatch(true,false)=>"ilike",
+        Self::LikeMatch(false,true)=>"not like",Self::LikeMatch(true,true)=>"not ilike",
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         match self{
             Self::Math(f)=>f.accepts_arity(n),
+            Self::DistinctFrom(_)=>n==2,Self::Between(_)=>n==3,Self::TupleIn(_)=>(2..=65).contains(&n),Self::LikeMatch(..)=>(2..=3).contains(&n),
             Self::Random|Self::RandomUuid=>n==0,Self::Setseed|Self::Try|Self::SqlError=>n==1,
             Self::CaseWhen=>(3..=63).contains(&n)&&n%2==1,
             Self::CaseValue=>(4..=64).contains(&n)&&n%2==0,
