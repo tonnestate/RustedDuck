@@ -9,6 +9,7 @@ use super::{Support,WeightRows,Weight,ChannelValue,Domain,Gram,charge,
 use crate::Key;
 use crate::database::factorized_join::observation_tensor::{fold,dot};
 use std::collections::BTreeMap;
+pub(super) mod mixed;
 
 type RankOne=Vec<[i128;3]>;
 struct Discovery{

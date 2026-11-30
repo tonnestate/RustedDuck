@@ -169,6 +169,12 @@ pub(in crate::database::factorized_join::symbolic::multiway) fn contract(a:&Supp
         let result=direct::contract(a,b,&ia,&ib,&residual,scope.len(),width,&mut trial);
         *work-=budget-trial;
         if let Some(rows)=result{return Some(rows);}
+        // Rank-two slice-basis construction is optional and charged
+        // separately. It never allocates a dense coefficient tensor.
+        let mut trial=*work/2;let budget=trial;
+        let result=direct::mixed::contract(a,b,&ia,&ib,&residual,scope.len(),width,&mut trial);
+        *work-=budget-trial;
+        if let Some(rows)=result{return Some(rows);}
     }
     let a=collect(a,&ia,width,work)?;let b=collect(b,&ib,width,work)?;
     if a.natural!=b.natural{return None;}
