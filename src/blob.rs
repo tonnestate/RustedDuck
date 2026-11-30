@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,If,Coalesce,IfNull,NullIf,TypeOf}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -109,13 +109,14 @@ impl Function{
         Self::LengthGrapheme=>"length_grapheme",Self::SubstringGrapheme=>"substring_grapheme",
         Self::LeftGrapheme=>"left_grapheme",Self::RightGrapheme=>"right_grapheme",
         Self::RegexpEscape=>"regexp_escape",Self::Math(f)=>f.name(),
-        Self::CaseWhen=>"case",Self::If=>"if",Self::Coalesce=>"coalesce",Self::IfNull=>"ifnull",Self::NullIf=>"nullif",Self::TypeOf=>"typeof",
+        Self::CaseWhen|Self::CaseValue=>"case",Self::If=>"if",Self::Coalesce=>"coalesce",Self::IfNull=>"ifnull",Self::NullIf=>"nullif",Self::TypeOf=>"typeof",
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         match self{
             Self::Math(f)=>f.accepts_arity(n),
             Self::CaseWhen=>(3..=63).contains(&n)&&n%2==1,
+            Self::CaseValue=>(4..=64).contains(&n)&&n%2==0,
             Self::If=>n==3,Self::Coalesce=>(1..=32).contains(&n),Self::IfNull|Self::NullIf=>n==2,Self::TypeOf=>n==1,
             Self::Trim|Self::LTrim|Self::RTrim=>(1..=2).contains(&n),
             Self::Substring|Self::SubstringGrapheme=>(2..=3).contains(&n),
