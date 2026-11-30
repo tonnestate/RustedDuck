@@ -43,9 +43,12 @@ impl Scalar {
             Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
             Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
             Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
-            Self::BinaryCall(crate::blob::Function::CaseWhen,args)=>{
+            Self::BinaryCall(f @ (crate::blob::Function::CaseWhen|crate::blob::Function::CaseValue),args)=>{
                 let mut out=String::from("CASE");
-                for pair in args[..args.len()-1].chunks_exact(2){
+                let start=if *f==crate::blob::Function::CaseValue{
+                    out.push(' ');out.push_str(&args[0].label());1
+                }else{0};
+                for pair in args[start..args.len()-1].chunks_exact(2){
                     out.push_str(&format!(" WHEN {} THEN {}",pair[0].label(),pair[1].label()));
                 }
                 out.push_str(&format!(" ELSE {} END",args.last().expect("CASE default").label()));
@@ -690,19 +693,19 @@ impl Parser<'_> {
             }
         }
         if self.eat("case"){
-            // Searched CASE. Preserve ordered arms in a single node;
-            // the executor evaluates only the remaining row subset.
-            let mut args=Vec::new();
+            let simple=!matches!(self.peek(),Some(Token::Word(w)) if w=="when");
+            let mut args=if simple{vec![self.scalar(depth+1)?]}else{Vec::new()};
+            let start=args.len();
             while self.eat("when"){
-                if args.len()>=62{return Err("CASE arm limit".into());}
+                if args.len()>=62+start{return Err("CASE arm limit".into());}
                 args.push(self.scalar(depth+1)?);
                 self.word("then")?;
                 args.push(self.scalar(depth+1)?);
             }
-            if args.is_empty(){return Err("searched CASE requires WHEN".into());}
+            if args.len()==start{return Err("CASE requires WHEN".into());}
             args.push(if self.eat("else"){self.scalar(depth+1)?}else{Scalar::Literal(None)});
             self.word("end")?;
-            return Ok(Scalar::BinaryCall(crate::blob::Function::CaseWhen,args));
+            return Ok(Scalar::BinaryCall(if simple{crate::blob::Function::CaseValue}else{crate::blob::Function::CaseWhen},args));
         }
         if self.eat("extract"){
             self.expect(Token::L)?;let part=self.ident()?;self.word("from")?;
