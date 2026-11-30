@@ -51,12 +51,13 @@ fn window_work(total:&mut usize,n:usize,keys:usize,calls:usize)->Result<(),Datab
     if *total>MAX_WINDOW_WORK{return Err(QueryError::JoinOutputLimit.into());}Ok(())
 }
 impl Database{
-    pub(super) fn select_window(&mut self,s:Select)->Result<ResultSet,DatabaseError>{
+    pub(super) fn select_window(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
         if s.relations.len()!=1||!s.joins.is_empty()||!s.equalities.is_empty()||
             !s.groups.is_empty()||s.grouping_sets.is_some()||s.having.is_some()||s.distinct.is_some()||
             s.distinct_args.iter().any(|&v|v){
             return Err(error("window projections currently require one ungrouped, non-DISTINCT source"));
         }
+        let qualify=s.qualify.take();
         let relation=&s.relations[0];
         let entry=self.catalog.get(&relation.table).ok_or_else(||error("unknown window source"))?;
         let names=entry.names.clone();let types=entry.types.clone();
@@ -199,6 +200,12 @@ impl Database{
             }
         }
         if visible!=headings.len(){return Err(error("window schema mismatch"));}
+        if let Some(predicate)=qualify{
+            // Calls have been consumed; infer the visible schema from
+            // the original bound SQL projection, not from NULL values.
+            let output_types=self.ctas_core_types(&s)?;
+            output=self.qualify_window_rows(predicate,&headings,&output_types,output)?;
+        }
         finish_rows(output,headings,&order,s.offset,s.limit,self.limits.max_result_rows)
     }
 }

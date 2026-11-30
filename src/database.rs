@@ -1224,6 +1224,7 @@ impl Database{
         self.resolve_subqueries(&mut s)?;
         if !s.set_ops.is_empty(){return self.select_set(s);}
         if window::has_window(&s){return self.select_window(s);}
+        if s.qualify.is_some(){return Err(error("QUALIFY requires window execution"));}
         if s.grouping_sets.is_some()||s.having.is_some(){return self.select_grouping_extensions(s);}
         let distinct=s.distinct.take();
         // Non-column projections and joins retain the existing binder

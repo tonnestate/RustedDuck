@@ -343,6 +343,9 @@ impl Database{
         Ok((headings,result))
     }
     pub(super) fn select_set(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        fn has_qualify(s:&Select)->bool{s.qualify.is_some()||s.set_ops.iter().any(|(_,q)|has_qualify(q))}
+        if has_qualify(&s){return Err(error("QUALIFY with set operations not yet supported"));}
+
         if has_named(&s){
             let plan=self.named_plan(&s)?;
             let headings=plan.output.names.clone();

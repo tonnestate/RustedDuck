@@ -246,7 +246,7 @@ pub(crate) struct Select {
     pub distinct_args:Vec<bool>,
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub joins:Vec<JoinType>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
-    pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,
+    pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,pub qualify:Option<Condition>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
 #[derive(Clone)]
@@ -1181,7 +1181,7 @@ impl Parser<'_> {
             let Scalar::TextLiteral(query)=self.subquery_source()?else{return Err("invalid derived query".into());};
             // Explicit aliases are supported with or without AS.
             let alias=if self.eat("as"){self.ident()?}
-                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"group"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
+                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"group"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
                 else{".derived".into()};
             let columns=if self.take(Token::L){
                 let mut names=vec![self.ident()?];
@@ -1813,7 +1813,11 @@ impl Parser<'_> {
             let predicate=self.disjunction(0)?;
             Some(HavingSpec{predicate,aggregates:self.having_aggregates.take().expect("HAVING scope")})
         }else{None};
-        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,grouping_sets,having,aliases,
+        let qualify=if self.eat("qualify"){Some(self.disjunction(0)?)}else{None};
+        if qualify.is_some()&&!items.iter().any(|i|matches!(i,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)))){
+            return Err("QUALIFY requires a projected window function".into());
+        }
+        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,grouping_sets,having,qualify,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{

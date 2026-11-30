@@ -204,7 +204,7 @@ fn identity(s:&Select)->bool{
         &&s.joins.is_empty()&&s.equalities.is_empty()
         &&s.items.len()==1&&matches!(&s.items[0],Item::Star)
         &&s.aliases.iter().all(Option::is_none)
-        &&s.distinct.is_none()&&s.filter.is_none()&&s.groups.is_empty()&&s.grouping_sets.is_none()&&s.having.is_none()
+        &&s.distinct.is_none()&&s.filter.is_none()&&s.groups.is_empty()&&s.grouping_sets.is_none()&&s.having.is_none()&&s.qualify.is_none()
         &&s.order.is_empty()&&s.limit.is_none()&&s.offset==0
 }
 fn names(columns:Vec<String>,aliases:Option<Vec<String>>)->Result<Vec<String>,DatabaseError>{
@@ -1264,7 +1264,7 @@ impl Database{
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
-            equalities:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
+            equalities:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
         let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
@@ -2110,7 +2110,7 @@ impl Database{
         };
         let mut q=parse_subquery(self,source)?;
         if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||!q.joins.is_empty()
-            ||!q.equalities.is_empty()||!q.groups.is_empty()||q.distinct.is_some()||q.offset!=0||q.grouping_sets.is_some()||q.having.is_some()
+            ||!q.equalities.is_empty()||!q.groups.is_empty()||q.distinct.is_some()||q.offset!=0||q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()
             ||q.limit.is_some()||!q.order.is_empty()||q.distinct_args.iter().any(|&v|v){
             return Ok(());
         }
@@ -2299,7 +2299,7 @@ impl Database{
                 items:vec![Item::Column(sql::Name{qualifier:None,column:"_group_row".into()})],
                 relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
                     unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),joins:Vec::new(),
-                filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,aliases:vec![None],
+                filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
                 order:Vec::new(),limit:None,offset:0};
             let result=self.select(q);
             self.catalog.remove(&name);
@@ -2313,5 +2313,51 @@ impl Database{
             all=retained;
         }
         super::finish_rows(all,headings,&keys,offset,limit,self.limits.max_result_rows)
+    }
+}
+
+
+impl Database{
+    // Apply the ordinary typed predicate binder to computed window
+    // values. Keep a row identity column so that hidden sort keys and
+    // original value representations survive filtering.
+    pub(super) fn qualify_window_rows(&mut self,mut predicate:sql::Condition,headings:&[String],
+        types:&[LogicalType],rows:Vec<Vec<Value>>)->Result<Vec<Vec<Value>>,DatabaseError>{
+        if headings.len()>types.len(){return Err(error("QUALIFY schema mismatch"));}
+        let resolve=|n:&sql::Name|->Result<usize,DatabaseError>{
+            if n.qualifier.is_some(){return Err(error("QUALIFY currently requires an unqualified projected name"));}
+            let mut found=headings.iter().enumerate().filter(|(_,h)|*h==&n.column).map(|(i,_)|i);
+            let slot=found.next().ok_or_else(||error("unknown QUALIFY output"))?;
+            if found.next().is_some(){return Err(error("ambiguous QUALIFY output"));}
+            Ok(slot)
+        };
+        remap_having(&mut predicate,&resolve)?;
+        let mut names=(0..headings.len()).map(|i|format!("_group_value_{i}")).collect::<Vec<_>>();
+        names.push("_qualify_row".into());
+        let mut domains=types[..headings.len()].to_vec();domains.push(LogicalType::BigInt);
+        if rows.len()>MAX_GROUPING_RESULT_CELLS/wide::width(&domains).max(1){return Err(QueryError::JoinOutputLimit.into());}
+        let mut materialized=Vec::with_capacity(rows.len());
+        for (i,row) in rows.iter().enumerate(){
+            let mut values=row[..headings.len()].to_vec();values.push(Value::Integer(i as i128));materialized.push(values);
+        }
+        let entry=self.build_cte(names,domains,materialized)?;
+        let name=temporary_relation_name(&self.catalog,0,"qualify")?;
+        self.catalog.insert(name.clone(),entry);
+        let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+            items:vec![Item::Column(sql::Name{qualifier:None,column:"_qualify_row".into()})],
+            relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
+                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),joins:Vec::new(),
+            filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
+            order:Vec::new(),limit:None,offset:0};
+        let result=self.select(q);
+        self.catalog.remove(&name);
+        let ResultSet::Rows{rows:ids,..}=result?else{return Err(error("QUALIFY requires rows"));};
+        let mut keep=vec![false;rows.len()];
+        for row in ids{
+            let [Value::Integer(i)]=row.as_slice()else{return Err(error("invalid QUALIFY row identity"));};
+            let i=usize::try_from(*i).map_err(|_|error("invalid QUALIFY row identity"))?;
+            *keep.get_mut(i).ok_or_else(||error("invalid QUALIFY row identity"))?=true;
+        }
+        Ok(rows.into_iter().zip(keep).filter_map(|(r,k)|k.then_some(r)).collect())
     }
 }
