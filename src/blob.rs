@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -78,6 +78,10 @@ impl Function{
             "instr"|"strpos"=>Self::Instr,
             "string_split"|"str_split"|"split"|"string_to_array"=>Self::Split,
             "split_part"=>Self::SplitPart,"chr"=>Self::Chr,
+            "levenshtein"|"editdist3"=>Self::Levenshtein,"damerau_levenshtein"=>Self::Damerau,
+            "hamming"|"mismatches"=>Self::Hamming,"jaccard"=>Self::Jaccard,
+            "jaro_similarity"=>Self::Jaro,"jaro_winkler_similarity"=>Self::JaroWinkler,
+            "url_encode"=>Self::UrlEncode,"url_decode"=>Self::UrlDecode,
             _=>return None,
         })
     }
@@ -92,6 +96,9 @@ impl Function{
         Self::Rpad=>"rpad",Self::Repeat=>"repeat",Self::Reverse=>"reverse",Self::ConcatMany=>"concat",
         Self::ConcatWs=>"concat_ws",Self::Instr=>"instr",Self::Split=>"string_split",
         Self::SplitPart=>"split_part",Self::Chr=>"chr",
+        Self::Levenshtein=>"levenshtein",Self::Damerau=>"damerau_levenshtein",Self::Hamming=>"hamming",
+        Self::Jaccard=>"jaccard",Self::Jaro=>"jaro_similarity",Self::JaroWinkler=>"jaro_winkler_similarity",
+        Self::UrlEncode=>"url_encode",Self::UrlDecode=>"url_decode",
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
@@ -99,7 +106,8 @@ impl Function{
             Self::Trim|Self::LTrim|Self::RTrim=>(1..=2).contains(&n),
             Self::Substring=>(2..=3).contains(&n),
             Self::Replace|Self::Translate|Self::Lpad|Self::Rpad|Self::SplitPart=>n==3,
-            Self::Left|Self::Right|Self::Repeat|Self::Instr|Self::Split=>n==2,
+            Self::Left|Self::Right|Self::Repeat|Self::Instr|Self::Split|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard=>n==2,
+            Self::Jaro|Self::JaroWinkler=>(2..=3).contains(&n),
             Self::ConcatMany=>(1..=32).contains(&n),Self::ConcatWs=>(2..=32).contains(&n),
             _=>n==self.arity(),
         }
@@ -110,7 +118,8 @@ impl Function{
     pub(crate) fn string_kernel(self)->bool{
         matches!(self,Self::Upper|Self::Lower|Self::Replace|Self::Translate|Self::Substring|
             Self::Left|Self::Right|Self::Lpad|Self::Rpad|Self::Repeat|Self::Reverse|
-            Self::ConcatMany|Self::ConcatWs|Self::Instr|Self::Split|Self::SplitPart|Self::Chr)
+            Self::ConcatMany|Self::ConcatWs|Self::Instr|Self::Split|Self::SplitPart|Self::Chr|
+            Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard|Self::Jaro|Self::JaroWinkler|Self::UrlEncode|Self::UrlDecode)
     }
     pub(crate) fn numeric_arg(self,i:usize)->bool{
         match self{
@@ -119,14 +128,16 @@ impl Function{
             Self::SplitPart=>i==2,_=>false,
         }
     }
+    pub(crate) fn score_arg(self,i:usize)->bool{matches!(self,Self::Jaro|Self::JaroWinkler)&&i==2}
     pub(crate) fn result_type(self,types:&[LogicalType])->Option<LogicalType>{
         use LogicalType::*;
         if self.string_kernel(){
             if !self.accepts_arity(types.len())||types.iter().enumerate().any(|(i,&t)|{
-                if self.numeric_arg(i){!matches!(t,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger)}
+                if self.score_arg(i){!matches!(t,Double)}
+                else if self.numeric_arg(i){!matches!(t,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger)}
                 else{t!=Varchar}
             }){return None;}
-            return Some(match self{Self::Instr=>BigInt,Self::Split=>TextList,_=>Varchar});
+            return Some(match self{Self::Instr|Self::Levenshtein|Self::Damerau|Self::Hamming=>BigInt,Self::Jaccard|Self::Jaro|Self::JaroWinkler=>Double,Self::Split=>TextList,_=>Varchar});
         }
         match (self,types){
             (Self::Hex,[Blob|Varchar])|(Self::ToBase64,[Blob])|(Self::Decode,[Blob])=>Some(Varchar),
@@ -436,7 +447,7 @@ mod trim_concat_tests{
 // dictionary storage. Numeric arguments are signed lane values, never
 // dictionary identifiers. NULL policy belongs to each function.
 #[derive(Clone,Copy,Debug)]
-pub(crate) enum StringArg<'a>{Null,Text(&'a str),Int(i64)}
+pub(crate) enum StringArg<'a>{Null,Text(&'a str),Int(i64),Score(f64)}
 fn push_text(out:&mut String,s:&str)->Result<(),String>{
     if s.len()>crate::text::MAX_BYTES.saturating_sub(out.len()){return Err("string output limit".into());}
     out.push_str(s);Ok(())
@@ -499,7 +510,14 @@ impl Function{
             return Ok(Some(Output::Text(out)));
         }
         let s=text(0)?;
+        if matches!(self,Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard|Self::Jaro|Self::JaroWinkler){
+            let t=text(1)?;
+            let cutoff=if args.len()==3{match args[2]{Score(x) if x.is_finite()=>x,_=>return Err("invalid score cutoff".into())}}else{0.0};
+            return Ok(Some(similarity(self,s,t,cutoff)?));
+        }
         match self{
+            Self::UrlEncode=>out=url_encode(s)?,
+            Self::UrlDecode=>out=url_decode(s)?,
             Self::Upper=>for c in s.chars(){for v in c.to_uppercase(){push_char(&mut out,v)?;}},
             Self::Lower=>for c in s.chars(){for v in c.to_lowercase(){push_char(&mut out,v)?;}},
             Self::Reverse=>for c in s.chars().rev(){push_char(&mut out,c)?;},
@@ -632,5 +650,167 @@ mod string_processing_tests{
         let decoded=crate::list::text_decode(&v).unwrap();
         assert_eq!(decoded.iter().map(|x|x.as_deref()).collect::<Vec<_>>(),vec![Some("a"),Some(""),Some("b"),Some("")]);
         assert!(Function::Upper.apply_string(&[Null]).unwrap().is_none());
+    }
+}
+
+
+// Bounded scalar kernels. The edit distance algorithms are independent
+// of the SQL dictionary. Unicode units are scalar values; no
+// normalization or case folding is implicit. Reference comparison
+// against the target DuckDB release is required before claiming parity.
+const MAX_EDIT_CELLS:usize=4_194_304;
+const MAX_SIMILARITY_UNITS:usize=65_536;
+fn similarity(f:Function,s:&str,t:&str,cutoff:f64)->Result<Output,String>{
+    let a=s.chars().count();let b=t.chars().count();
+    if a>MAX_SIMILARITY_UNITS||b>MAX_SIMILARITY_UNITS{return Err("similarity input limit".into());}
+    let a=s.chars().collect::<Vec<_>>();let b=t.chars().collect::<Vec<_>>();
+    let length=|v:usize|Output::Length(v as i64);
+    // DOUBLE uses the existing ordered native lane representation.
+    let score=|v:f64|Output::Length(crate::numeric::double_key(v));
+    Ok(match f{
+        Function::Hamming=>{
+            if a.len()!=b.len(){return Err("hamming requires equal length".into());}
+            length(a.iter().zip(&b).filter(|(x,y)|x!=y).count())
+        }
+        Function::Levenshtein=>length(levenshtein(&a,&b)?),
+        Function::Damerau=>length(damerau(&a,&b)?),
+        Function::Jaccard=>{
+            use std::collections::BTreeSet;
+            let x=a.iter().collect::<BTreeSet<_>>();let y=b.iter().collect::<BTreeSet<_>>();
+            let intersection=x.intersection(&y).count();
+            let union=x.len()+y.len()-intersection;
+            if union==0{return Err("jaccard requires nonempty union".into());}
+            score(intersection as f64/union as f64)
+        }
+        Function::Jaro|Function::JaroWinkler=>{
+            let mut j=jaro(&a,&b)?;
+            if f==Function::JaroWinkler&&j>0.7{
+                let prefix=a.iter().zip(&b).take(4).take_while(|(a,b)|a==b).count();
+                j+=(prefix as f64)*0.1*(1.0-j);
+            }
+            score(if j<cutoff{0.0}else{j.min(1.0)})
+        }
+        _=>return Err("unsupported similarity function".into()),
+    })
+}
+fn levenshtein(mut a:&[char],mut b:&[char])->Result<usize,String>{
+    // Trim identical ends; the remaining exact edit distance is
+    // unchanged. Keep only the shorter dimension as a rolling row.
+    while !a.is_empty()&&!b.is_empty()&&a[0]==b[0]{a=&a[1..];b=&b[1..];}
+    while !a.is_empty()&&!b.is_empty()&&a.last()==b.last(){a=&a[..a.len()-1];b=&b[..b.len()-1];}
+    if a.len()<b.len(){return levenshtein(b,a);}
+    if b.is_empty(){return Ok(a.len());}
+    if a.len().saturating_mul(b.len())>MAX_EDIT_CELLS{return Err("edit distance work limit".into());}
+    let mut row=(0..=b.len()).collect::<Vec<_>>();
+    for (i,&x) in a.iter().enumerate(){
+        let mut diagonal=row[0];row[0]=i+1;
+        for (j,&y) in b.iter().enumerate(){
+            let above=row[j+1];
+            row[j+1]=(above+1).min(row[j]+1).min(diagonal+usize::from(x!=y));
+            diagonal=above;
+        }
+    }
+    Ok(row[b.len()])
+}
+// Unrestricted Damerau-Levenshtein, not the more restrictive
+// optimal-string-alignment recurrence. Last-occurrence bookkeeping
+// permits transpositions across intervening insertions/deletions.
+fn damerau(a:&[char],b:&[char])->Result<usize,String>{
+    if a==b{return Ok(0);}
+    if a.is_empty(){return Ok(b.len());}
+    if b.is_empty(){return Ok(a.len());}
+    let width=b.len()+2;
+    let cells=(a.len()+2).checked_mul(width).ok_or("edit distance size overflow")?;
+    if cells>MAX_EDIT_CELLS{return Err("edit distance work limit".into());}
+    let inf=a.len()+b.len();
+    let mut d=vec![0u32;cells];
+    d[0]=inf as u32;
+    for i in 0..=a.len(){d[(i+1)*width]=inf as u32;d[(i+1)*width+1]=i as u32;}
+    for j in 0..=b.len(){d[j+1]=inf as u32;d[width+j+1]=j as u32;}
+    let mut last=std::collections::BTreeMap::<char,usize>::new();
+    for i in 1..=a.len(){
+        let mut matched=0;
+        for j in 1..=b.len(){
+            let k=last.get(&b[j-1]).copied().unwrap_or(0);
+            let l=matched;
+            let cost=if a[i-1]==b[j-1]{matched=j;0}else{1};
+            let trans=d[k*width+l]+(i-k-1) as u32+1+(j-l-1) as u32;
+            d[(i+1)*width+j+1]=(d[i*width+j]+cost)
+                .min(d[(i+1)*width+j]+1).min(d[i*width+j+1]+1).min(trans);
+        }
+        last.insert(a[i-1],i);
+    }
+    Ok(d[(a.len()+1)*width+b.len()+1] as usize)
+}
+fn jaro(a:&[char],b:&[char])->Result<f64,String>{
+    if a==b{return Ok(1.0);}
+    if a.is_empty()||b.is_empty(){return Ok(0.0);}
+    if a.len().saturating_mul(b.len())>MAX_EDIT_CELLS{return Err("similarity work limit".into());}
+    let radius=(a.len().max(b.len())/2).saturating_sub(1);
+    let mut am=vec![false;a.len()];let mut bm=vec![false;b.len()];
+    let mut matches=0usize;
+    for (i,&x) in a.iter().enumerate(){
+        let start=i.saturating_sub(radius);
+        let end=i.saturating_add(radius).saturating_add(1).min(b.len());
+        for j in start..end{
+            if !bm[j]&&x==b[j]{am[i]=true;bm[j]=true;matches+=1;break;}
+        }
+    }
+    if matches==0{return Ok(0.0);}
+    let trans=a.iter().zip(am).filter_map(|(c,m)|m.then_some(c))
+        .zip(b.iter().zip(bm).filter_map(|(c,m)|m.then_some(c)))
+        .filter(|(x,y)|x!=y).count()/2;
+    let m=matches as f64;
+    Ok((m/a.len() as f64+m/b.len() as f64+(m-trans as f64)/m)/3.0)
+}
+fn url_encode(s:&str)->Result<String,String>{
+    const HEX:&[u8;16]=b"0123456789ABCDEF";
+    let mut out=String::new();
+    for b in s.bytes(){
+        if b.is_ascii_alphanumeric()||matches!(b,b'-'|b'.'|b'_'|b'~'){
+            push_char(&mut out,char::from(b))?;
+        }else{
+            for c in [b'%',HEX[(b>>4) as usize],HEX[(b&15) as usize]]{push_char(&mut out,char::from(c))?;}
+        }
+    }
+    Ok(out)
+}
+fn url_decode(s:&str)->Result<String,String>{
+    let bytes=s.as_bytes();let mut out=Vec::with_capacity(bytes.len());let mut i=0;
+    while i<bytes.len(){
+        if bytes[i]==b'%'{
+            let hi=bytes.get(i+1).and_then(|&v|nibble(v)).ok_or("invalid percent escape")?;
+            let lo=bytes.get(i+2).and_then(|&v|nibble(v)).ok_or("invalid percent escape")?;
+            out.push(hi*16+lo);i+=3;
+        }else{out.push(bytes[i]);i+=1;}
+    }
+    String::from_utf8(out).map_err(|_|"invalid UTF-8 percent encoding".into())
+}
+#[cfg(test)]
+mod similarity_url_tests{
+    use super::*;
+    fn chars(s:&str)->Vec<char>{s.chars().collect()}
+    #[test]
+    fn exact_edit_distances(){
+        assert_eq!(levenshtein(&chars("kitten"),&chars("sitting")),Ok(3));
+        assert_eq!(damerau(&chars("duckdb"),&chars("udckbd")),Ok(2));
+        // Distinguishes unrestricted Damerau from OSA.
+        assert_eq!(damerau(&chars("CA"),&chars("ABC")),Ok(2));
+        assert_eq!(levenshtein(&chars("ä🦆"),&chars("äx")),Ok(1));
+        assert!(levenshtein(&vec!['a';3000],&vec!['b';3000]).is_err());
+    }
+    #[test]
+    fn scores_and_percent_encoding(){
+        let score=|f,a,b,c|match similarity(f,a,b,c).unwrap(){Output::Length(v)=>crate::numeric::double_from_key(v),_=>panic!("score")};
+        assert!((score(Function::Jaccard,"duck","luck",0.0)-0.6).abs()<1e-12);
+        assert!((score(Function::Jaro,"duck","duckdb",0.0)-8.0/9.0).abs()<1e-12);
+        assert!((score(Function::JaroWinkler,"duck","duckdb",0.0)-14.0/15.0).abs()<1e-12);
+        assert_eq!(score(Function::Jaro,"duck","duckdb",0.9),0.0);
+        let s="https://duckdb.org/ä?q=🦆+x#test";
+        let e=url_encode(s).unwrap();
+        assert_eq!(e,"https%3A%2F%2Fduckdb.org%2F%C3%A4%3Fq%3D%F0%9F%A6%86%2Bx%23test");
+        assert_eq!(url_decode(&e),Ok(s.into()));
+        assert_eq!(url_decode("a+b"),Ok("a+b".into()));
+        assert!(url_decode("%ZZ").is_err());assert!(url_decode("%FF").is_err());
     }
 }
