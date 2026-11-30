@@ -204,7 +204,7 @@ fn identity(s:&Select)->bool{
         &&s.joins.is_empty()&&s.equalities.is_empty()
         &&s.items.len()==1&&matches!(&s.items[0],Item::Star)
         &&s.aliases.iter().all(Option::is_none)
-        &&s.distinct.is_none()&&s.filter.is_none()&&s.groups.is_empty()
+        &&s.distinct.is_none()&&s.filter.is_none()&&s.groups.is_empty()&&s.grouping_sets.is_none()&&s.having.is_none()
         &&s.order.is_empty()&&s.limit.is_none()&&s.offset==0
 }
 fn names(columns:Vec<String>,aliases:Option<Vec<String>>)->Result<Vec<String>,DatabaseError>{
@@ -1264,7 +1264,7 @@ impl Database{
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
-            equalities:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
+            equalities:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
         let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
@@ -2137,5 +2137,181 @@ impl Database{
         s.joins.push(if anti{JoinType::Anti}else{JoinType::Semi});
         s.filter=None;
         Ok(())
+    }
+}
+
+
+// Grouping extensions reuse the ordinary typed aggregation path.
+// A grouping set is a bag-producing branch; omitted grouping keys
+// are NULL in the output, not synthetic NULLs in the input.
+const MAX_GROUPING_RESULT_CELLS:usize=8_388_608;
+fn grouping_label(item:&Item,alias:&Option<String>)->Result<String,DatabaseError>{
+    if let Some(a)=alias{return Ok(a.clone());}
+    let name=|a:Agg|match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
+    Ok(match item{
+        Item::Column(n)=>n.column.clone(),
+        Item::Aggregate(a,n)=>format!("{}({})",name(*a),n.as_ref().map_or_else(||"*".into(),|n|n.column.clone())),
+        Item::AggregateExpression(a,e)=>format!("{}({})",name(*a),e.label()),
+        _=>return Err(error("grouping extension requires columns or supported aggregates")),
+    })
+}
+fn remap_having(c:&mut sql::Condition,resolve:&impl Fn(&sql::Name)->Result<usize,DatabaseError>)->Result<(),DatabaseError>{
+    use sql::Condition::*;
+    let n=match c{
+        Compare(n,..)|RealCompare(n,..)|TextCompare(n,..)|IsNull(n)|Truth(n)=>n,
+        Regex(s)=>&mut s.column,Pattern(s)=>&mut s.column,
+        And(a,b)|Or(a,b)=>{remap_having(a,resolve)?;return remap_having(b,resolve);},
+        Not(a)=>return remap_having(a,resolve),
+        _=>return Err(error("HAVING subqueries and column-to-column comparisons are not yet supported")),
+    };
+    let slot=resolve(n)?;
+    *n=sql::Name{qualifier:None,column:format!("_group_value_{slot}")};
+    Ok(())
+}
+impl Database{
+    // Resolve qualified and unqualified names to the same identity.
+    fn grouping_column(&self,s:&Select,n:&sql::Name)->Result<(usize,usize),DatabaseError>{
+        let visible=if s.joins.first().is_some_and(|j|j.existence()){1}else{s.relations.len()};
+        let mut found=None;
+        for (r,rel) in s.relations.iter().take(visible).enumerate(){
+            if n.qualifier.as_ref().is_some_and(|q|q!=&rel.alias){continue;}
+            let entry=self.catalog.get(&rel.table).ok_or_else(||error("unknown grouping source"))?;
+            if let Some(i)=entry.names.iter().position(|v|v==&n.column){
+                if found.is_some(){return Err(error("ambiguous grouping column"));}
+                found=Some((r,i));
+            }
+        }
+        found.ok_or_else(||error("unknown grouping column"))
+    }
+    pub(super) fn select_grouping_extensions(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        if s.distinct.is_some(){return Err(error("DISTINCT with grouping extensions not yet supported"));}
+        let sets=s.grouping_sets.take();
+        let having=s.having.take();
+        let order=std::mem::take(&mut s.order);let limit=s.limit.take();let offset=std::mem::take(&mut s.offset);
+        let visible=s.items.len();
+        let headings=s.items.iter().zip(&s.aliases).map(|(i,a)|grouping_label(i,a)).collect::<Result<Vec<_>,_>>()?;
+        if let Some(h)=having.as_ref(){
+            for (name,item,distinct) in &h.aggregates{
+                // Repeated simple aggregates share their projected slot.
+                // Computed aggregate expressions are left independent.
+                let existing=s.items.iter().zip(&s.distinct_args).position(|(old,d)|{
+                    if d!=distinct{return false;}
+                    matches!((old,item),(Item::Aggregate(a,x),Item::Aggregate(b,y)) if a==b&&x==y)
+                });
+                if existing.is_none(){
+                    s.items.push(item.clone());s.aliases.push(Some(name.clone()));s.distinct_args.push(*distinct);
+                }
+            }
+        }
+        let types=self.ctas_core_types(&s)?;
+        if types.len()!=s.items.len(){return Err(error("grouping output width mismatch"));}
+        let group_keys=s.groups.iter().map(|n|self.grouping_column(&s,n)).collect::<Result<BTreeSet<_>,_>>()?;
+        let is_aggregate=|i:&Item|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..));
+        if !s.items.iter().any(is_aggregate)&&s.groups.is_empty()&&sets.is_none(){
+            return Err(error("HAVING requires grouping or an aggregate"));
+        }
+        let mut projection_keys=Vec::with_capacity(s.items.len());
+        for item in &s.items{
+            match item{
+                Item::Column(n)=>{
+                    let key=self.grouping_column(&s,n)?;
+                    if !group_keys.contains(&key){return Err(error("column must appear in GROUP BY"));}
+                    projection_keys.push(Some(key));
+                }
+                Item::Aggregate(..)|Item::AggregateExpression(..)=>projection_keys.push(None),
+                _=>return Err(error("unsupported grouping projection")),
+            }
+        }
+        if sets.is_some()&&s.items.iter().any(|i|matches!(i,Item::AggregateExpression(..))){
+            return Err(error("grouping sets with computed aggregate arguments not yet supported"));
+        }
+        // Resolve HAVING against output aliases, grouping columns and
+        // synthetic aggregate names. No ambiguous first-match binding.
+        let resolve=|n:&sql::Name|->Result<usize,DatabaseError>{
+            if let Some(h)=having.as_ref(){
+                if let Some((_,item,distinct))=h.aggregates.iter().find(|(k,_,_)|n.qualifier.is_none()&&k==&n.column){
+                    if let Some(i)=s.aliases.iter().position(|v|v.as_ref()==Some(&n.column)){return Ok(i);}
+                    return s.items.iter().zip(&s.distinct_args).position(|(old,d)|d==distinct&&matches!((old,item),(Item::Aggregate(a,x),Item::Aggregate(b,y)) if a==b&&x==y))
+                        .ok_or_else(||error("missing HAVING aggregate"));
+                }
+            }
+            if n.qualifier.is_none(){
+                let mut slots=headings.iter().enumerate().filter(|(_,h)|*h==&n.column).map(|(i,_)|i);
+                if let Some(i)=slots.next(){
+                    if slots.next().is_some(){return Err(error("ambiguous HAVING alias"));}
+                    return Ok(i);
+                }
+            }
+            let key=self.grouping_column(&s,n)?;
+            projection_keys.iter().position(|k|*k==Some(key)).ok_or_else(||error("HAVING requires a projected grouping key"))
+        };
+        let mut predicate=having.as_ref().map(|h|h.predicate.clone());
+        if let Some(p)=predicate.as_mut(){remap_having(p,&resolve)?;}
+        let keys=super::bind_order(&order,&headings,|n|{
+            let i=resolve(n)?;
+            if i>=visible{return Err(error("ORDER BY requires a projected output"));}
+            Ok(i)
+        })?;
+        let sets=sets.unwrap_or_else(||vec![s.groups.clone()]);
+        if sets.len()>sql::MAX_GROUPING_SETS{return Err(error("grouping set limit"));}
+        let mut all=Vec::new();
+        // Preserve duplicate grouping sets (UNION ALL semantics).
+        for set in sets{
+            let included=set.iter().map(|n|self.grouping_column(&s,n)).collect::<Result<BTreeSet<_>,_>>()?;
+            let mut q=s.clone();q.groups=set;
+            let positions=projection_keys.iter().enumerate().filter_map(|(i,k)|
+                k.map_or(true,|k|included.contains(&k)).then_some(i)).collect::<Vec<_>>();
+            q.items=positions.iter().map(|&i|s.items[i].clone()).collect();
+            q.aliases=positions.iter().map(|&i|s.aliases[i].clone()).collect();
+            q.distinct_args=positions.iter().map(|&i|s.distinct_args[i]).collect();
+            // The empty set returns one row even for an empty source.
+            // A hidden COUNT also keeps key-only grouped branches on
+            // the aggregation path when no visible key is retained.
+            let dummy=q.items.is_empty()||!q.items.iter().any(is_aggregate);
+            if dummy{q.items.push(Item::Aggregate(Agg::Count,None));q.aliases.push(Some("_group_dummy".into()));q.distinct_args.push(false);}
+            let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("grouping branch requires rows"));};
+            let width=positions.len()+usize::from(dummy);
+            if rows.iter().any(|r|r.len()!=width){return Err(error("grouping branch width mismatch"));}
+            if rows.len()>self.limits.max_result_rows.saturating_sub(all.len())||
+                rows.len()>MAX_GROUPING_RESULT_CELLS/types.len().max(1)-all.len().min(MAX_GROUPING_RESULT_CELLS/types.len().max(1)){
+                return Err(QueryError::JoinOutputLimit.into());
+            }
+            for row in rows{
+                let mut out=vec![Value::Null;types.len()];
+                for (&i,v) in positions.iter().zip(row){out[i]=v;}
+                all.push(out);
+            }
+        }
+        if let Some(predicate)=predicate{
+            // Run the established typed predicate engine on a private
+            // aggregate relation. Carry row indices to retain original
+            // logical result values and discard all hidden aggregates.
+            let mut names=(0..types.len()).map(|i|format!("_group_value_{i}")).collect::<Vec<_>>();
+            names.push("_group_row".into());
+            let mut domains=types.clone();domains.push(LogicalType::BigInt);
+            let mut materialized=all.clone();
+            for (i,r) in materialized.iter_mut().enumerate(){r.push(Value::Integer(i as i128));}
+            if materialized.len()>MAX_GROUPING_RESULT_CELLS/wide::width(&domains).max(1){return Err(QueryError::JoinOutputLimit.into());}
+            let entry=self.build_cte(names,domains,materialized)?;
+            let name=temporary_relation_name(&self.catalog,0,"having")?;
+            self.catalog.insert(name.clone(),entry);
+            let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+                items:vec![Item::Column(sql::Name{qualifier:None,column:"_group_row".into()})],
+                relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
+                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),joins:Vec::new(),
+                filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,aliases:vec![None],
+                order:Vec::new(),limit:None,offset:0};
+            let result=self.select(q);
+            self.catalog.remove(&name);
+            let ResultSet::Rows{rows,..}=result?else{return Err(error("HAVING requires rows"));};
+            let mut retained=Vec::with_capacity(rows.len());
+            for row in rows{
+                let [Value::Integer(i)]=row.as_slice()else{return Err(error("invalid HAVING row index"));};
+                let i=usize::try_from(*i).map_err(|_|error("invalid HAVING row index"))?;
+                retained.push(all.get(i).ok_or_else(||error("invalid HAVING row index"))?.clone());
+            }
+            all=retained;
+        }
+        super::finish_rows(all,headings,&keys,offset,limit,self.limits.max_result_rows)
     }
 }
