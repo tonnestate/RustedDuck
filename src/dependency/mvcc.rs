@@ -210,6 +210,20 @@ impl MathematicalStore{
     pub fn collect_tensor_objects(&mut self)->Result<super::ObjectGcReport>{
         self.ready()?;objects::tensor_objects::collect(&self.root)
     }
+    /// Persist an immutable tensor graph snapshot and all its block roots.
+    /// This is separate from the natural-factor WAL transaction domain.
+    pub fn save_tensor_graph(&mut self,name:&str,graph:&super::TensorDependencyGraph)->Result<super::TensorObjectStats>{
+        self.ready()?;objects::tensor_objects::dag::save(&self.root,name,graph)
+    }
+    pub fn load_tensor_graph_trusted(&self,name:&str)->Result<super::TensorDependencyGraph>{
+        self.ready()?;objects::tensor_objects::dag::load(&self.root,name,None)
+    }
+    pub fn load_tensor_graph_verified(&self,name:&str,max_work:usize)->Result<super::TensorDependencyGraph>{
+        self.ready()?;objects::tensor_objects::dag::load(&self.root,name,Some(max_work))
+    }
+    pub fn remove_tensor_graph(&mut self,name:&str)->Result<()>{
+        self.ready()?;objects::tensor_objects::dag::remove(&self.root,name)
+    }
     pub fn checkpoint_weight_moments(&self,id:NodeId)->Result<super::CheckpointWeightMoments>{
         self.ready()?;
         let value=self.base.value(id)?;

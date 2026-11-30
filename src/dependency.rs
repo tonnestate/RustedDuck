@@ -8,7 +8,7 @@ mod wal;
 pub use wal::{MathematicalWal,WalRecovery};
 mod mvcc;
 mod objects;
-pub use objects::{ObjectStorageStats,ObjectGcReport,CheckpointWeightMoments,CheckpointJoinContraction,CheckpointMultiwayContraction,CheckpointTensorContraction,AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition,TensorObjectStats};
+pub use objects::{ObjectStorageStats,ObjectGcReport,CheckpointWeightMoments,CheckpointJoinContraction,CheckpointMultiwayContraction,CheckpointTensorContraction,AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition,TensorObjectStats,TensorDependencyBuilder,TensorDependencyGraph,TensorNodeId,TensorDependencyStats};
 pub use mvcc::{MathematicalStore,MathematicalReader,CompactionReport};
 use crate::{Error,Factor,Var};
 use std::collections::{BTreeMap,BTreeSet};
@@ -40,6 +40,10 @@ pub enum DependencyError{
     InvalidObject,
     InvalidTensorName,
     TensorAlreadyExists,
+    TensorCompressionUnavailable,
+    UnknownTensorNode(usize),
+    NotTensorSource(usize),
+    DuplicateTensorEdit(usize),
     InvalidCompactionThreshold,
     VersionConflict{expected:u64,actual:u64},
     VersionUnavailable(u64),

@@ -9,6 +9,8 @@ use crate::dependency::checkpoint::{checksum,put32,put64,Reader,write_atomic};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path,PathBuf};
+pub(in crate::dependency) mod dag;
+pub use dag::{TensorDependencyBuilder,TensorDependencyGraph,TensorNodeId,TensorDependencyStats};
 
 const DIR:&str="algebraic-tensors";
 const MAGIC:&[u8;8]=b"RDTENS01";
@@ -150,8 +152,9 @@ fn restore(root:&Path,m:&Manifest)->Result<AlgebraicTensor>{
 /// Independent conservative natural-value certificate using extrema
 /// of each signed coefficient lane. If inconclusive, stream exact
 /// output checks under a caller-supplied budget without allocation.
-fn verify(t:&AlgebraicTensor,mut work:usize)->Result<()>{
-    charge(&mut work,(t.keys[0].len()+t.keys[1].len())*t.rank*2)?;
+fn verify(t:&AlgebraicTensor,mut work:usize)->Result<()>{verify_budget(t,&mut work)}
+fn verify_budget(t:&AlgebraicTensor,work:&mut usize)->Result<()>{
+    charge(work,(t.keys[0].len()+t.keys[1].len())*t.rank*2)?;
     let mut lower=0i128;let mut certified=true;
     for k in 0..t.rank{
         let min=|rows:&[Vec<i128>]|rows.iter().map(|r|r[k]).min().unwrap_or(0);
@@ -162,7 +165,7 @@ fn verify(t:&AlgebraicTensor,mut work:usize)->Result<()>{
         let Some(v)=lower.checked_add(v)else{certified=false;break;};lower=v;
     }
     if certified&&lower>=0{return Ok(());}
-    charge(&mut work,t.logical_cells().checked_mul(t.rank+1).ok_or(DependencyError::WorkLimit)?)?;
+    charge(work,t.logical_cells().checked_mul(t.rank+1).ok_or(DependencyError::WorkLimit)?)?;
     for i in 0..t.keys[0].len(){for j in 0..t.keys[1].len(){t.at(i,j).map_err(|_|bad())?;}}
     Ok(())
 }
@@ -206,19 +209,27 @@ pub(in crate::dependency) fn collect(root:&Path)->Result<ObjectGcReport>{
     let mut marked=BTreeSet::new();let mut manifests=0;let mut bytes=0usize;
     for entry in fs::read_dir(&dir).map_err(io)?{
         let entry=entry.map_err(io)?;
-        let name=entry.file_name();let Some(name)=name.to_str().and_then(|n|n.strip_suffix(".rdtensor"))else{continue;};
-        if !name_ok(name){return Err(bad());}
+        let name=entry.file_name();
+        let Some(name)=name.to_str()else{continue;};
+        let roots=if let Some(name)=name.strip_suffix(".rdtensor"){
+            if !name_ok(name){return Err(bad());}
+            vec![decode_manifest(&read_bounded(&entry.path(),MAX_MANIFEST)?)?]
+        }else if let Some(name)=name.strip_suffix(".rdtdag"){
+            if !name_ok(name){return Err(bad());}
+            dag::manifest_roots(&entry.path())?
+        }else{continue;};
         manifests+=1;if manifests>MAX_REFS{return Err(DependencyError::SizeLimit);}
-        let m=decode_manifest(&read_bounded(&entry.path(),MAX_MANIFEST)?)?;
-        // Bound total decoding work even if many manifests repeat blocks.
-        for axis in &m.axes{for &(k,c) in &axis.blocks{
-            for id in [k,c]{
-                bytes=bytes.checked_add(id.len as usize).ok_or(DependencyError::SizeLimit)?;
-                if bytes>MAX_MARK_BYTES{return Err(DependencyError::SizeLimit);}
-                marked.insert(id);if marked.len()>MAX_OBJECTS{return Err(DependencyError::SizeLimit);}
-            }
-        }}
-        restore(&dir,&m)?;
+        for m in roots{
+            // Bound total decoding work even if many manifests repeat blocks.
+            for axis in &m.axes{for &(k,c) in &axis.blocks{
+                for id in [k,c]{
+                    bytes=bytes.checked_add(id.len as usize).ok_or(DependencyError::SizeLimit)?;
+                    if bytes>MAX_MARK_BYTES{return Err(DependencyError::SizeLimit);}
+                    marked.insert(id);if marked.len()>MAX_OBJECTS{return Err(DependencyError::SizeLimit);}
+                }
+            }}
+            restore(&dir,&m)?;
+        }
     }
     let mut sweep=Vec::new();let mut scanned=0usize;
     let objects=dir.join(DIRECTORY);

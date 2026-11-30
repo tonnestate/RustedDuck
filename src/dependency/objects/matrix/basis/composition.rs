@@ -112,6 +112,12 @@ impl AlgebraicTensor{
     /// No implicit input expansion. A noncompact or arithmetically
     /// unsafe basis product uses a work-bounded exact sparse fallback.
     pub fn compose(&self,rhs:&Self,var:Var,max_work:usize)->Result<AlgebraicTensorComposition>{
+        self.compose_impl(rhs,var,max_work,true)
+    }
+    pub(super) fn compose_only(&self,rhs:&Self,var:Var,max_work:usize)->Result<AlgebraicTensorComposition>{
+        self.compose_impl(rhs,var,max_work,false)
+    }
+    fn compose_impl(&self,rhs:&Self,var:Var,max_work:usize,allow_sparse:bool)->Result<AlgebraicTensorComposition>{
         let a=Side::new(self,var)?;let b=Side::new(rhs,var)?;
         if a.outer_var==b.outer_var{return Err(DependencyError::InvalidScope);}
         let mut left=max_work;
@@ -143,6 +149,7 @@ impl AlgebraicTensor{
                 }
             }
         }
+        if !allow_sparse{return Err(DependencyError::TensorCompressionUnavailable);}
         let (value,evaluated)=sparse(&a,&b,&shared,&mut left)?;
         report.result=AlgebraicTensorResult::Sparse(value);
         report.output_cells_evaluated=evaluated;

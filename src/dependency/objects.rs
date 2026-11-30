@@ -17,7 +17,7 @@ pub use contraction::{CheckpointJoinContraction,CheckpointMultiwayContraction};
 pub(super) use contraction::{join_contraction,multiway_contraction};
 mod matrix;
 pub(super) use matrix::persistence as tensor_objects;
-pub use matrix::{CheckpointTensorContraction,AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition,TensorObjectStats};
+pub use matrix::{CheckpointTensorContraction,AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition,TensorObjectStats,TensorDependencyBuilder,TensorDependencyGraph,TensorNodeId,TensorDependencyStats};
 pub(super) use matrix::{tensor_contraction,algebraic_tensor_contraction};
 
 pub(super) const REFERENCES:&str="graph.rdrefs";
