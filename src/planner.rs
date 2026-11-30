@@ -251,6 +251,17 @@ fn choose_selector<S: Semiring>(bucket: &[&Factor<S>], var: Var) -> Option<Selec
 /// rejection proceeds to conventional contraction (whose final binary step
 /// has its own independent, bounded admission decision).
 pub(super) fn execute_bucket<S: Semiring>(
+    bucket: Vec<&Factor<S>>, var: Var,
+) -> Result<Vec<Factor<S>>, Error> {
+    let probe=crate::incremental_bucket::prepare(&bucket,var);
+    if let Some(result)=probe.as_ref().and_then(|p|p.reuse::<S>()){
+        return Ok(result);
+    }
+    let result=execute_bucket_uncached(bucket,var)?;
+    if let Some(probe)=probe{probe.remember(&result);}
+    Ok(result)
+}
+fn execute_bucket_uncached<S: Semiring>(
     mut bucket: Vec<&Factor<S>>, var: Var,
 ) -> Result<Vec<Factor<S>>, Error> {
     if bucket.is_empty() { return Err(Error::MissingVariable(var)); }
