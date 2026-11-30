@@ -756,3 +756,156 @@ mod exact_regression_tests{
         assert_eq!(model.denominator(),1);
     }
 }
+
+
+/// Select a deterministic independent principal basis of a genuine
+/// positive semidefinite integer Gram matrix. Symmetric pivoting
+/// preserves the correspondence between rows and feature columns.
+/// One fraction-free pass, not one solve per candidate feature.
+fn gram_feature_basis(gram:&[Vec<i128>],work:&mut usize)->Option<Vec<usize>>{
+    let n=gram.len();
+    if n==0||n>MAX_DIM||gram.iter().any(|r|r.len()!=n){return None;}
+    kernel_charge(work,n.checked_mul(n)?)?;
+    for i in 0..n{for j in 0..i{
+        if gram[i][j]!=gram[j][i]{return None;}
+    }}
+    let mut g=gram.to_vec();
+    let mut order=(0..n).collect::<Vec<_>>();
+    let mut previous=1i128;
+    for k in 0..n{
+        kernel_charge(work,n-k)?;
+        // All remaining diagonal entries of a PSD Schur complement
+        // are nonnegative. A zero diagonal cannot hide a nonzero row.
+        if (k..n).any(|i|g[i][i]<0){return None;}
+        let Some(p)=(k..n).find(|&i|g[i][i]>0)else{
+            for i in k..n{for j in k..n{
+                kernel_charge(work,1)?;
+                if g[i][j]!=0{return None;}
+            }}
+            order.truncate(k);
+            return Some(order);
+        };
+        if p!=k{
+            kernel_charge(work,n+2)?;
+            g.swap(k,p);
+            for row in &mut g{row.swap(k,p);}
+            order.swap(k,p);
+        }
+        let pivot=g[k][k];
+        bareiss_step(&mut g,k,previous,work)?;
+        previous=pivot;
+    }
+    Some(order)
+}
+
+/// A deterministic basic least-squares solution: coefficients for
+/// omitted features are zero. This is not a minimum-norm solution.
+/// Equivalent fitted predictions are guaranteed on the observed
+/// feature subspace, not for arbitrary out-of-subspace inputs.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ExactReducedRegression{
+    feature_count:usize,
+    basis:Vec<usize>,
+    solution:ExactLinearSolution,
+}
+impl ExactReducedRegression{
+    pub fn feature_count(&self)->usize{self.feature_count}
+    pub fn rank(&self)->usize{self.basis.len()}
+    pub fn basis_features(&self)->&[usize]{&self.basis}
+    pub fn solution(&self)->&ExactLinearSolution{&self.solution}
+    /// Predict directly from basis feature values in basis_features order.
+    pub fn predict_basis(&self,x:&[i128],work:&mut usize)->Option<(i128,i128)>{
+        self.solution.predict(x,work)
+    }
+    /// Predict from a full-width feature row without reconstructing
+    /// any discarded feature or allocating a dense coefficient vector.
+    pub fn predict(&self,x:&[i128],work:&mut usize)->Option<(i128,i128)>{
+        if x.len()!=self.feature_count{return None;}
+        kernel_charge(work,self.rank().checked_mul(2)?)?;
+        let n=self.basis.iter().zip(self.solution.numerators()).try_fold(0i128,|s,(&i,&b)|{
+            s.checked_add(x.get(i)?.checked_mul(b)?)
+        })?;
+        Some((n,self.solution.denominator()))
+    }
+}
+impl ExactRegression{
+    /// Fit over an independent feature basis derived solely from
+    /// accumulated sufficient statistics. For nonnegative weights,
+    /// rank(G)=rank(sqrt(W)X). A principal independent basis therefore
+    /// spans every weighted training feature, including rational
+    /// dependencies. Verify ALL original normal equations before
+    /// returning the compact basic solution.
+    pub fn fit_rank_reduced(&self,work:&mut usize)->Option<ExactReducedRegression>{
+        if self.weight==0{return None;}
+        let basis=gram_feature_basis(&self.gram,work)?;
+        let r=basis.len();
+        kernel_charge(work,r.checked_mul(r+1)?)?;
+        let solution=if r==0{
+            ExactLinearSolution{numerators:Vec::new(),denominator:1}
+        }else{
+            let a=basis.iter().map(|&i|basis.iter().map(|&j|self.gram[i][j]).collect()).collect::<Vec<Vec<i128>>>();
+            let b=basis.iter().map(|&i|self.rhs[i]).collect::<Vec<_>>();
+            solve_exact_linear(&a,&b,work)?
+        };
+        // Full certificate, including every omitted feature equation.
+        for (row,&rhs) in self.gram.iter().zip(&self.rhs){
+            kernel_charge(work,2*r+2)?;
+            let lhs=basis.iter().zip(solution.numerators()).try_fold(0i128,|s,(&j,&v)|{
+                s.checked_add(row[j].checked_mul(v)?)
+            })?;
+            if lhs!=rhs.checked_mul(solution.denominator())?{return None;}
+        }
+        Some(ExactReducedRegression{feature_count:self.feature_count(),basis,solution})
+    }
+}
+
+#[cfg(test)]
+mod reduced_regression_tests{
+    use super::*;
+    #[test]
+    fn rational_feature_dependencies_reduce_without_replaying_rows(){
+        let mut stats=ExactRegression::new(5).unwrap();
+        let mut work=100_000;
+        for x in -2i128..=2{
+            // The fourth feature needs a fractional coefficient
+            // relative to the second; the first feature is zero.
+            stats.observe(&[0,2*x,1,x,2*x+3],3*x+4,2,&mut work).unwrap();
+        }
+        assert!(stats.fit(&mut work).is_none());
+        let m=stats.fit_rank_reduced(&mut work).unwrap();
+        assert_eq!(m.rank(),2);
+        assert_eq!(m.basis_features(),&[1,2]);
+        assert_eq!(m.solution().numerators(),&[3,8]);
+        assert_eq!(m.solution().denominator(),2);
+        for x in -3i128..=3{
+            assert_eq!(m.predict(&[0,2*x,1,x,2*x+3],&mut work),Some((2*(3*x+4),2)));
+            assert_eq!(m.predict_basis(&[2*x,1],&mut work),Some((2*(3*x+4),2)));
+        }
+        assert!(m.predict_basis(&[1],&mut work).is_none());
+        assert!(stats.fit_rank_reduced(&mut 0).is_none());
+    }
+    #[test]
+    fn rank_zero_and_full_rank_models(){
+        let mut work=100_000;
+        let mut zero=ExactRegression::new(3).unwrap();
+        assert!(zero.fit_rank_reduced(&mut work).is_none());
+        zero.observe(&[0,0,0],7,1,&mut work).unwrap();
+        let m=zero.fit_rank_reduced(&mut work).unwrap();
+        assert_eq!(m.rank(),0);
+        assert_eq!(m.predict(&[0,0,0],&mut work),Some((0,1)));
+        let mut stats=ExactRegression::new(2).unwrap();
+        stats.observe(&[1,0],2,1,&mut work).unwrap();
+        stats.observe(&[1,1],5,1,&mut work).unwrap();
+        let m=stats.fit_rank_reduced(&mut work).unwrap();
+        assert_eq!(m.rank(),2);
+        assert_eq!(&stats.fit(&mut work).unwrap(),m.solution());
+    }
+    #[test]
+    fn pivot_basis_checks_psd_and_all_normal_equations(){
+        let mut work=100_000;
+        assert_eq!(gram_feature_basis(&[vec![0,0,0],vec![0,1,1],vec![0,1,1]],&mut work),Some(vec![1]));
+        assert!(gram_feature_basis(&[vec![0,1],vec![1,0]],&mut work).is_none());
+        let corrupt=ExactRegression{gram:vec![vec![1,1],vec![1,1]],rhs:vec![1,2],weight:1};
+        assert!(corrupt.fit_rank_reduced(&mut work).is_none());
+    }
+}
