@@ -906,3 +906,69 @@ mod statistical_window_tests{
         assert!(db.execute("SELECT SUM(x) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM widew").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod named_decimal_window_tests{
+    use super::*;
+    use FrameBound::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};rows
+    }
+    #[test]
+    fn named_windows_match_inline_definitions(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE nw(id INTEGER,g INTEGER,x BIGINT)").unwrap();
+        db.execute("INSERT INTO nw VALUES (1,1,10),(2,1,20),(3,1,NULL),(4,2,40),(5,2,50)").unwrap();
+        let actual=rows(&mut db,"SELECT id,SUM(x) OVER w AS s,COUNT(x) OVER (w) AS n,RANK() OVER w AS rk,ROW_NUMBER() OVER z AS rn FROM nw WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),z AS (ORDER BY id DESC) ORDER BY id");
+        let expected=rows(&mut db,"SELECT id,SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s,COUNT(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n,RANK() OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rk,ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM nw ORDER BY id");
+        assert_eq!(actual,expected);
+        assert_eq!(actual[2],vec![Value::Integer(3),Value::Integer(20),Value::Integer(1),Value::Integer(3),Value::Integer(3)]);
+        let r=rows(&mut db,"SELECT id,ROW_NUMBER() OVER w AS rn FROM nw WINDOW w AS (PARTITION BY g ORDER BY x DESC) QUALIFY rn=1 ORDER BY id");
+        assert_eq!(r,vec![vec![Value::Integer(2),Value::Integer(1)],vec![Value::Integer(5),Value::Integer(1)]]);
+        db.execute("CREATE TABLE nwout AS SELECT id,SUM(x) OVER w AS total FROM nw WINDOW w AS (PARTITION BY g)").unwrap();
+        assert_eq!(db.column_types("nwout"),Some(&[LogicalType::Integer,LogicalType::HugeInt][..]));
+        assert!(db.execute("SELECT SUM(x) OVER w FROM nw").is_err());
+        assert!(db.execute("SELECT SUM(x) OVER w FROM nw WINDOW w AS (),w AS ()").is_err());
+        assert!(db.execute("SELECT LAG(x) OVER w FROM nw WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)").is_err());
+    }
+    #[test]
+    fn exact_decimal_range_on_sub_lattice_boundaries(){
+        // DECIMAL scale 2, offset scale 3. Compare with independently
+        // evaluated integer inequalities at the finer scale.
+        let values=vec![-500,-125,-100,-100,0,124,125,900];
+        let edges=[0,1,2,4,5,6,7,8];
+        let peers=[0,1,2,2,3,4,5,6];
+        let r=RangeCoordinates{start:0,values:values.clone(),scale:2};
+        for k in 0..values.len(){
+            for offset in [0u128,1,5,10,11,249,250,251,1250,1251,10000]{
+                for preceding in [true,false]{
+                    let bound=if preceding{DecimalPreceding(offset,3)}else{DecimalFollowing(offset,3)};
+                    let target=values[k]*10+if preceding{-(offset as i128)}else{offset as i128};
+                    let lower=values.iter().filter(|&&v|v*10<target).count();
+                    let upper=values.iter().filter(|&&v|v*10<=target).count();
+                    assert_eq!(r.boundary(k,peers[k],&edges,bound,false),lower);
+                    assert_eq!(r.boundary(k,peers[k],&edges,bound,true),upper);
+                }
+            }
+        }
+        let edge=10i128.pow(38)-1;
+        let wide=RangeCoordinates{start:0,values:vec![-edge,0,edge],scale:38};
+        assert_eq!(wide.boundary(0,0,&[0,1,2,3],Following(4),true),3);
+        assert_eq!(wide.boundary(2,2,&[0,1,2,3],Preceding(4),false),0);
+    }
+    #[test]
+    fn decimal_range_sql_and_named_frames(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE dr(id INTEGER,k DECIMAL(12,2),x BIGINT)").unwrap();
+        db.execute("INSERT INTO dr VALUES (1,0.10,10),(2,0.20,20),(3,0.21,30),(4,0.40,40),(5,NULL,50)").unwrap();
+        let r=rows(&mut db,"SELECT id,SUM(x) OVER w AS s,COUNT(*) OVER w AS n FROM dr WINDOW w AS (ORDER BY k RANGE BETWEEN 0.105 PRECEDING AND CURRENT ROW) ORDER BY id");
+        let i=Value::Integer;
+        assert_eq!(r,vec![vec![i(1),i(10),i(1)],vec![i(2),i(30),i(2)],vec![i(3),i(50),i(2)],
+            vec![i(4),i(40),i(1)],vec![i(5),i(50),i(1)]]);
+        let r=rows(&mut db,"SELECT id,COUNT(*) OVER (ORDER BY k DESC RANGE BETWEEN 0.105 PRECEDING AND CURRENT ROW) FROM dr ORDER BY id");
+        assert_eq!(r,vec![vec![i(1),i(2)],vec![i(2),i(2)],vec![i(3),i(1)],vec![i(4),i(1)],vec![i(5),i(1)]]);
+        assert!(db.execute("SELECT SUM(x) OVER (ORDER BY k RANGE BETWEEN 0.1 FOLLOWING AND 0.09 FOLLOWING) FROM dr").is_err());
+        assert!(db.execute("SELECT SUM(x) OVER (ORDER BY k ROWS BETWEEN 0.1 PRECEDING AND CURRENT ROW) FROM dr").is_err());
+    }
+}
