@@ -1208,8 +1208,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             if *f==crate::blob::Function::OctetLength&&bound[0].ty==LogicalType::BitString{
                 return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::BitScalar(crate::list::Function::BitOctetLength, bound)});
             }
-            let ty=f.result_type(&bound.iter().map(|b|b.ty).collect::<Vec<_>>()).ok_or_else(||error("unsupported binary function argument types"))?;
-            Bound{ty,kind:Kind::BinaryCall(*f,bound)}
+            // The SQL || operator uses the binary dispatcher for BLOB
+            // and VARCHAR. Preserve strict NULL propagation, inferring
+            // an untyped NULL from the other string operand.
+            let function=if *f==crate::blob::Function::Concat&&bound.iter().any(|b|b.ty==LogicalType::Varchar){
+                for (b,e) in bound.iter_mut().zip(args){
+                    if matches!(e,Scalar::Literal(None)){b.ty=LogicalType::Varchar;}
+                }
+                crate::blob::Function::TextConcat
+            }else{*f};
+            let ty=function.result_type(&bound.iter().map(|b|b.ty).collect::<Vec<_>>()).ok_or_else(||error("unsupported binary function argument types"))?;
+            Bound{ty,kind:Kind::BinaryCall(function,bound)}
         }
         Scalar::Boolean(v)=>Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![Some(if *v{1}else{0})])},
         Scalar::Not(a)=>{
