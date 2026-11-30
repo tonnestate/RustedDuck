@@ -1197,6 +1197,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty:f.result_type(),kind:Kind::ListCall(*f,bound)}
         }
         Scalar::BinaryCall(f,args)=>{
+            if effect_function(*f){
+                return bind_effect(*f,args,types,resolve);
+            }
             if conditional_function(*f){
                 return bind_conditional(*f,args,types,resolve);
             }
@@ -3580,6 +3583,9 @@ impl Bound{
                 values.into_iter().map(crate::representation::choose).collect()
             }
             Kind::BinaryCall(f,args)=>{
+                if effect_function(*f){
+                    return eval_effect(*f,self.ty,args,block,selected,n,work,dictionary);
+                }
                 if conditional_function(*f){
                     return eval_conditional(*f,self.ty,args,block,selected,n,work,dictionary);
                 }
@@ -3749,6 +3755,7 @@ impl Bound{
                                     let v=match parse_text_numeric(text,self.ty){
                                         Ok(v)=>v,
                                         Err(QueryError::Overflow) if *try_cast=>vec![None;width],
+                                        Err(QueryError::Overflow)=>return Err(QueryError::ScalarData("invalid numeric text cast".into())),
                                         Err(e)=>return Err(e),
                                     };
                                     cache.insert(id,v.clone());v
@@ -5936,7 +5943,8 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
         let b=if args.len()==2{math_integer(args[1].ty,&inputs[1],i)?.as_i128().ok_or(QueryError::Overflow)?}else{0};
         // Legacy DuckDB 1.x integral modulo by zero returns NULL.
         if matches!(f,Mod|IntDivide)&&b==0{return Ok(null());}
-        return signed(numeric::exact_math(f,a,b).ok_or(QueryError::Overflow)?);
+        return signed(numeric::exact_math(f,a,b).ok_or_else(||QueryError::ScalarData(format!("{} argument or result out of range",f.name())))?)
+            .map_err(|e|if e==QueryError::Overflow{QueryError::ScalarData(format!("{} result overflow",f.name()))}else{e});
     }
     let x=match source{Float=>f64::from(numeric::float_from_key(h)),Double=>numeric::double_from_key(h),_=>return Err(QueryError::InvalidBindings)};
     let y=if matches!(f,Pow|Atan2|Divide|IntDivide|Mod|Fdiv|Fmod|NextAfter){
@@ -5946,7 +5954,10 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
     let v=if target==Float&&f==NextAfter{f64::from(libm::nextafterf(x as f32,y as f32))}
     else if target==Float&&matches!(f,Divide|IntDivide){f64::from((x as f32)/(y as f32))}
     else if target==Float&&f==Mod{f64::from((x as f32)%(y as f32))}
-    else{f.float_value(x,y,places).map_err(|_|QueryError::InvalidBindings)?};
+    else{f.float_value(x,y,places).map_err(|e|match e{
+        numeric::NumericError::InvalidLiteral=>QueryError::ScalarData(format!("invalid {} argument",f.name())),
+        _=>QueryError::InvalidBindings,
+    })?};
     match target{
         Float=>Ok(vec![Some(numeric::float_key(v as f32))]),
         Double=>Ok(vec![Some(numeric::double_key(v))]),
@@ -6214,4 +6225,106 @@ fn eval_conditional(f:crate::blob::Function,ty:LogicalType,args:&[Bound],block:&
         _=>return Err(QueryError::InvalidBindings),
     }
     Ok(out.into_iter().map(crate::representation::choose).collect())
+}
+
+
+// Side-effecting functions are evaluated before any argument-tuple
+// cache or algebraic constant shortcut. The session itself is scoped
+// by Database::select. TRY catches only explicit row-local data errors.
+fn effect_function(f:crate::blob::Function)->bool{
+    use crate::blob::Function::*;
+    matches!(f,Random|Setseed|RandomUuid|Try|SqlError)
+}
+fn contains_volatile(e:&Scalar)->bool{
+    use crate::blob::Function::{Random,Setseed,RandomUuid};
+    match e{
+        Scalar::BinaryCall(f,args)=>matches!(f,Random|Setseed|RandomUuid)||args.iter().any(contains_volatile),
+        Scalar::ListCall(_,args)|Scalar::TemporalCall(_,args)=>args.iter().any(contains_volatile),
+        Scalar::Cast(a,..)|Scalar::Not(a)|Scalar::TemporalPart(_,a,_)=>contains_volatile(a),
+        Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)|Scalar::TemporalDiff(_,a,b,_)=>contains_volatile(a)||contains_volatile(b),
+        _=>false,
+    }
+}
+fn bind_effect(f:crate::blob::Function,args:&[Scalar],types:&[LogicalType],
+    resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    use crate::blob::Function::*;
+    use LogicalType::*;
+    if !f.accepts_arity(args.len()){return Err(error("invalid volatile or error function arity"));}
+    let (ty,bound)=match f{
+        Random=>(Double,Vec::new()),
+        RandomUuid=>(Uuid,Vec::new()),
+        Setseed=>{
+            // A seed is a statement-level setting, not a row-dependent
+            // column transform. Admit numeric literals only for now.
+            if literal_text(&args[0]).is_none(){return Err(error("SETSEED requires a constant numeric literal"));}
+            let b=bind(&Scalar::Cast(Box::new(args[0].clone()),Double,false),types,resolve)?;
+            (Integer,vec![b])
+        }
+        Try=>{
+            if contains_volatile(&args[0]){return Err(error("TRY does not support volatile expressions"));}
+            let b=conditional_value(&args[0],types,resolve)?;
+            (b.ty,vec![b])
+        }
+        SqlError=>{
+            let b=if matches!(args[0],Scalar::Literal(None)){conditional_null(Varchar)}
+                else{bind(&args[0],types,resolve)?};
+            if b.ty!=Varchar{return Err(error("ERROR requires VARCHAR"));}
+            (Integer,vec![b])
+        }
+        _=>return Err(error("unknown effect function")),
+    };
+    Ok(Bound{ty,kind:Kind::BinaryCall(f,bound)})
+}
+fn eval_effect(f:crate::blob::Function,ty:LogicalType,args:&[Bound],block:&PredicateBlock,
+    selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+    use crate::blob::Function::*;
+    let width=wide::width(&[ty]);
+    match f{
+        Random=>{
+            let mut out=Vec::with_capacity(n);
+            for _ in 0..n{out.push(Some(numeric::double_key(super::session_random()?)));}
+            Ok(vec![crate::representation::choose(out)])
+        }
+        RandomUuid=>{
+            let mut high=Vec::with_capacity(n);let mut low=Vec::with_capacity(n);
+            for _ in 0..n{
+                let bits=super::session_uuid()?;
+                let (h,l)=wide::split(LogicalType::Uuid,wide::Integer::Unsigned(bits)).ok_or(QueryError::InvalidBindings)?;
+                high.push(Some(h));low.push(Some(l));
+            }
+            Ok(vec![crate::representation::choose(high),crate::representation::choose(low)])
+        }
+        Setseed=>{
+            if n==0{return Ok(vec![Column::constant(None,0)]);}
+            if n!=1{return Err(QueryError::InvalidBindings);}
+            let value=args[0].eval(block,selected,n,work,dictionary)?;
+            if let Some(k)=value[0].get(0){super::session_setseed(numeric::double_from_key(k))?;}
+            Ok(vec![Column::constant(None,n)])
+        }
+        SqlError=>{
+            let value=args[0].eval(block,selected,n,work,dictionary)?;
+            for i in 0..n{
+                if let Some(id)=value[0].get(i){
+                    let text=dictionary.get(id).ok_or(QueryError::InvalidBindings)?;
+                    return Err(QueryError::ScalarData(text.to_string()));
+                }
+            }
+            Ok(vec![Column::constant(None,n)])
+        }
+        Try=>{
+            let mut out=vec![vec![None;n];width];
+            for i in 0..n{
+                // No speculative retry: exactly one evaluation per row,
+                // using the original input coordinates and the SAME
+                // work budget. Never reset resource accounting on error.
+                match eval_conditional_subset(&args[0],block,selected,&[i],work,dictionary){
+                    Ok(lanes)=>conditional_scatter(&mut out,&lanes,&[i])?,
+                    Err(QueryError::ScalarData(_))=>{},
+                    Err(e)=>return Err(e),
+                }
+            }
+            Ok(out.into_iter().map(crate::representation::choose).collect())
+        }
+        _=>Err(QueryError::InvalidBindings),
+    }
 }
