@@ -158,6 +158,120 @@ impl AlgebraicTensor{
         Ok(report)
     }
 }
+/// A core belongs to the exact predecessor inputs of one DAG node.
+/// No public constructor or deserialization: trusted graph restores
+/// start without cores; verified restores rebuild them.
+#[derive(Clone,Debug)]
+pub(in crate::dependency) struct TensorCore{
+    h:Vec<Vec<i128>>,
+    widths:(usize,usize),
+}
+#[derive(Default)]
+pub(in crate::dependency) struct CoreEvolution{
+    pub incremental:bool,
+    pub unchanged_keys:usize,
+    pub changed_keys:usize,
+    pub products:usize,
+}
+fn delta_core(a:&Side<'_>,b:&Side<'_>,oa:&Side<'_>,ob:&Side<'_>,shared:&[(usize,usize)],old:&[(usize,usize)],
+    cached:&TensorCore,left:&mut usize)->Result<Option<(Vec<Vec<i128>>,CoreEvolution)>>{
+    if cached.widths!=(a.rank,b.rank)||(oa.rank,ob.rank)!=cached.widths{return Ok(None);}
+    let cells=a.rank*b.rank;
+    let scan=old.len().checked_add(shared.len()).and_then(|n|n.checked_mul(a.rank+b.rank+2)).ok_or(DependencyError::WorkLimit)?;
+    if scan>*left{return Ok(None);}
+    charge(left,scan)?;
+    let mut changes=Vec::new();
+    let (mut i,mut j)=(0,0);
+    let mut unchanged=0usize;
+    while i<old.len()||j<shared.len(){
+        let x=old.get(i).copied();
+        let y=shared.get(j).copied();
+        match (x,y){
+            (Some((u,v)),Some((s,t))) if oa.inner_keys[u]==a.inner_keys[s]=>{
+                if oa.inner[u]==a.inner[s]&&ob.inner[v]==b.inner[t]{unchanged+=1;}
+                else{changes.push((x,y));}
+                i+=1;j+=1;
+            },
+            (Some((u,_)),Some((s,_))) if oa.inner_keys[u]<a.inner_keys[s]=>{
+                changes.push((x,None));i+=1;
+            },
+            (Some(_),None)=>{changes.push((x,None));i+=1;},
+            (_,Some(_))=>{changes.push((None,y));j+=1;},
+            (None,None)=>break,
+        }
+    }
+    let contributions=changes.iter().map(|(x,y)|usize::from(x.is_some())+usize::from(y.is_some())).sum::<usize>();
+    // Prefer a complete core when the delta would multiply at least
+    // as many coefficients. Scan work is charged even on rejection.
+    if contributions>=shared.len(){return Ok(None);}
+    let products=contributions*cells;
+    let cost=products.checked_mul(2).and_then(|n|n.checked_add(cells)).ok_or(DependencyError::WorkLimit)?;
+    if cost>*left{return Ok(None);}
+    charge(left,cost)?;
+    let mut h=cached.h.clone();
+    // Checked subtraction/addition; any intermediate overflow abandons
+    // the candidate. A fresh core can still be representable.
+    for (x,y) in &changes{
+        for (p,row) in h.iter_mut().enumerate(){for (q,value) in row.iter_mut().enumerate(){
+            if let Some((u,v))=*x{
+                let Some(next)=oa.inner[u][p].checked_mul(ob.inner[v][q]).and_then(|p|value.checked_sub(p))else{return Ok(None);};
+                *value=next;
+            }
+            if let Some((s,t))=*y{
+                let Some(next)=a.inner[s][p].checked_mul(b.inner[t][q]).and_then(|p|value.checked_add(p))else{return Ok(None);};
+                *value=next;
+            }
+        }}
+    }
+    Ok(Some((h,CoreEvolution{incremental:true,unchanged_keys:unchanged,changed_keys:changes.len(),products})))
+}
+/// DAG-only core evolution. Inputs and the optional predecessor core
+/// are paired internally by stable node identity and snapshot version.
+/// Does not expand tensors. The caller accounts for all charged work.
+pub(in crate::dependency) fn evolve_core(a:&AlgebraicTensor,b:&AlgebraicTensor,var:Var,
+    previous:Option<(&AlgebraicTensor,&AlgebraicTensor,&TensorCore)>,left:&mut usize)
+    ->Result<(AlgebraicTensor,TensorCore,CoreEvolution)>{
+    let a=Side::new(a,var)?;let b=Side::new(b,var)?;
+    if a.outer_var==b.outer_var{return Err(DependencyError::InvalidScope);}
+    let shared=matches(a.inner_keys,b.inner_keys,left)?;
+    let rank=a.rank.min(b.rank);
+    let outer=a.outer_keys.len()+b.outer_keys.len();
+    let cells=a.rank*b.rank;
+    if shared.is_empty()||outer*rank>=a.outer_keys.len()*b.outer_keys.len(){
+        return Err(DependencyError::TensorCompressionUnavailable);
+    }
+    // Reserve fold and safety scanning first. Core work is charged
+    // separately, including unsuccessful delta discovery.
+    charge(left,outer*(cells*4+rank*4+4)+cells*4)?;
+    let mut evolved=None;
+    if let Some((old_a,old_b,cached))=previous{
+        if cached.widths==(a.rank,b.rank){
+            let oa=Side::new(old_a,var)?;let ob=Side::new(old_b,var)?;
+            let scan=oa.inner_keys.len()+ob.inner_keys.len();
+            // Reserve enough for full recomputation when attempting
+            // the delta. If insufficient, try the full path directly.
+            let full=shared.len()*cells*2;
+            if scan<=left.saturating_sub(full){
+                let mut allowance=left.saturating_sub(full);
+                let before=allowance;
+                let old=matches(oa.inner_keys,ob.inner_keys,&mut allowance)?;
+                evolved=delta_core(&a,&b,&oa,&ob,&shared,&old,cached,&mut allowance)?;
+                charge(left,before-allowance)?;
+            }
+        }
+    }
+    let (h,stats)=match evolved{
+        Some(v)=>v,
+        None=>{
+            let products=shared.len()*cells;
+            charge(left,products*2)?;
+            (core(&a,&b,&shared).ok_or(DependencyError::TensorCompressionUnavailable)?,
+                CoreEvolution{products,..CoreEvolution::default()})
+        },
+    };
+    let t=compressed(&a,&b,&h).ok_or(DependencyError::TensorCompressionUnavailable)?;
+    Ok((t,TensorCore{h,widths:(a.rank,b.rank)},stats))
+}
 #[cfg(test)]
 mod tests{
     use super::*;

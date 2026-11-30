@@ -4,7 +4,7 @@
 //! manifest. Separate from the natural factor WAL transaction domain.
 use super::{AlgebraicTensor,Manifest,TensorObjectStats,valid,verify_budget,store_axis,restore,
     encode_manifest,decode_manifest,namespace,name_ok,MAX_MANIFEST};
-use super::super::AlgebraicTensorResult;
+use super::super::composition::{evolve_core,TensorCore,CoreEvolution};
 use crate::dependency::{charge,DependencyError,Result,MAX_CELLS};
 use crate::dependency::objects::{ObjectStorageStats,read_bounded,sync_dir,bad,io};
 use crate::dependency::checkpoint::{checksum,put32,put64,Reader,write_atomic};
@@ -28,6 +28,7 @@ struct Plan{ops:Vec<Op>,dependents:Vec<Vec<TensorNodeId>>}
 pub struct TensorDependencyGraph{
     plan:Arc<Plan>,
     values:Vec<Arc<AlgebraicTensor>>,
+    cores:Vec<Option<Arc<TensorCore>>>,
     version:u64,
     resident:usize,
 }
@@ -37,11 +38,17 @@ pub struct TensorDependencyStats{
     pub recomputed_nodes:usize,
     pub unchanged_results:usize,
     pub shared_values:usize,
+    pub incremental_cores:usize,
+    pub full_cores:usize,
+    pub unchanged_core_keys:usize,
+    pub changed_core_keys:usize,
+    pub core_products:usize,
     pub work_units:usize,
 }
 pub struct TensorDependencyBuilder{
     plan:Plan,
     values:Vec<Arc<AlgebraicTensor>>,
+    cores:Vec<Option<Arc<TensorCore>>>,
     intern:BTreeMap<Op,TensorNodeId>,
     remaining:usize,
     resident:usize,
@@ -60,14 +67,14 @@ fn output_scope(a:&AlgebraicTensor,b:&AlgebraicTensor,k:Var)->Result<[Var;2]>{
     if x==y{return Err(DependencyError::InvalidScope);}
     Ok([x.min(y),x.max(y)])
 }
-fn evaluate(op:Op,values:&[Arc<AlgebraicTensor>],left:&mut usize)->Result<AlgebraicTensor>{
+fn evaluate(op:Op,values:&[Arc<AlgebraicTensor>],previous:Option<(&[Arc<AlgebraicTensor>],&TensorCore)>,left:&mut usize)
+    ->Result<(AlgebraicTensor,TensorCore,CoreEvolution)>{
     let Op::Compose(a,b,k)=op else{return Err(bad());};
-    let r=get(values,a)?.compose_only(get(values,b)?,k,*left)?;
-    charge(left,r.work_units)?;
-    match r.result{
-        AlgebraicTensorResult::Compressed(t)=>Ok(t),
-        AlgebraicTensorResult::Sparse(_)=>Err(DependencyError::TensorCompressionUnavailable),
-    }
+    let previous=match previous{
+        Some((old,h))=>Some((get(old,a)?,get(old,b)?,h)),
+        None=>None,
+    };
+    evolve_core(get(values,a)?,get(values,b)?,k,previous,left)
 }
 fn append(plan:&mut Plan,op:Op){
     let id=TensorNodeId(plan.ops.len());
@@ -79,31 +86,31 @@ fn append(plan:&mut Plan,op:Op){
 }
 impl TensorDependencyBuilder{
     pub fn new(max_work:usize)->Self{
-        Self{plan:Plan{ops:Vec::new(),dependents:Vec::new()},values:Vec::new(),
+        Self{plan:Plan{ops:Vec::new(),dependents:Vec::new()},values:Vec::new(),cores:Vec::new(),
             intern:BTreeMap::new(),remaining:max_work,resident:0}
     }
-    fn add(&mut self,op:Op,t:AlgebraicTensor)->Result<TensorNodeId>{
+    fn add(&mut self,op:Op,t:AlgebraicTensor,core:Option<TensorCore>)->Result<TensorNodeId>{
         if self.values.len()>=MAX_NODES{return Err(DependencyError::SizeLimit);}
         valid(&t)?;
         let n=cells(&t)?;charge(&mut self.remaining,n)?;
         let resident=self.resident.checked_add(n).ok_or(DependencyError::SizeLimit)?;
         if resident>MAX_CELLS{return Err(DependencyError::SizeLimit);}
         let id=TensorNodeId(self.values.len());
-        append(&mut self.plan,op);self.values.push(Arc::new(t));self.resident=resident;
+        append(&mut self.plan,op);self.values.push(Arc::new(t));self.cores.push(core.map(Arc::new));self.resident=resident;
         if op!=Op::Source{self.intern.insert(op,id);}
         Ok(id)
     }
     /// Input must originate from a certified tensor or trusted restore.
-    pub fn source(&mut self,t:AlgebraicTensor)->Result<TensorNodeId>{self.add(Op::Source,t)}
+    pub fn source(&mut self,t:AlgebraicTensor)->Result<TensorNodeId>{self.add(Op::Source,t,None)}
     pub fn compose(&mut self,a:TensorNodeId,b:TensorNodeId,k:Var)->Result<TensorNodeId>{
         get(&self.values,a)?;get(&self.values,b)?;
         let op=Op::Compose(a.min(b),a.max(b),k);
         if let Some(&id)=self.intern.get(&op){return Ok(id);}
-        let t=evaluate(op,&self.values,&mut self.remaining)?;
-        self.add(op,t)
+        let (t,h,_)=evaluate(op,&self.values,None,&mut self.remaining)?;
+        self.add(op,t,Some(h))
     }
     pub fn finish(self)->TensorDependencyGraph{
-        TensorDependencyGraph{plan:Arc::new(self.plan),values:self.values,version:0,resident:self.resident}
+        TensorDependencyGraph{plan:Arc::new(self.plan),values:self.values,cores:self.cores,version:0,resident:self.resident}
     }
 }
 impl TensorDependencyGraph{
@@ -125,7 +132,7 @@ impl TensorDependencyGraph{
     pub fn apply(&self,edits:Vec<(TensorNodeId,AlgebraicTensor)>,max_work:usize)->Result<(Self,TensorDependencyStats)>{
         if edits.len()>MAX_NODES{return Err(DependencyError::SizeLimit);}
         let mut left=max_work;charge(&mut left,self.node_count())?;
-        let mut values=self.values.clone();let mut resident=self.resident;
+        let mut values=self.values.clone();let mut cores=self.cores.clone();let mut resident=self.resident;
         let mut seen=BTreeSet::new();let mut pending=BTreeSet::new();
         let mut stats=TensorDependencyStats::default();
         for (id,t) in edits{
@@ -143,7 +150,15 @@ impl TensorDependencyGraph{
             pending.extend(self.plan.dependents[id.0].iter().copied());
         }
         while let Some(id)=pending.pop_first(){
-            let t=evaluate(self.plan.ops[id.0],&values,&mut left)?;
+            let previous=self.cores[id.0].as_deref().map(|h|(self.values.as_slice(),h));
+            let (t,h,evolution)=evaluate(self.plan.ops[id.0],&values,previous,&mut left)?;
+            // Even when the result representation is unchanged, its
+            // core must be rebound to the new input snapshot.
+            cores[id.0]=Some(Arc::new(h));
+            if evolution.incremental{stats.incremental_cores+=1;}else{stats.full_cores+=1;}
+            stats.unchanged_core_keys+=evolution.unchanged_keys;
+            stats.changed_core_keys+=evolution.changed_keys;
+            stats.core_products+=evolution.products;
             let old=get(&values,id)?;
             let n=cells(&t)?;let old_n=cells(old)?;
             charge(&mut left,n.checked_add(old_n).ok_or(DependencyError::WorkLimit)?)?;
@@ -157,7 +172,7 @@ impl TensorDependencyGraph{
         stats.shared_values=self.values.iter().zip(&values).filter(|(a,b)|Arc::ptr_eq(a,b)).count();
         stats.work_units=max_work-left;
         let version=if stats.changed_sources==0{self.version}else{self.version.checked_add(1).ok_or(DependencyError::SizeLimit)?};
-        Ok((Self{plan:self.plan.clone(),values,version,resident},stats))
+        Ok((Self{plan:self.plan.clone(),values,cores,version,resident},stats))
     }
 }
 fn path(root:&Path,name:&str)->Result<PathBuf>{
@@ -239,24 +254,29 @@ pub(in crate::dependency) fn load(root:&Path,name:&str,work:Option<usize>)->Resu
     if !name_ok(name){return Err(DependencyError::InvalidTensorName);}
     let dir=namespace(root,false)?.ok_or(DependencyError::Io(std::io::ErrorKind::NotFound))?;
     let (version,entries)=decode(&read_bounded(&path(&dir,name)?,MAX_DAG_BYTES)?)?;
-    let mut plan=Plan{ops:Vec::new(),dependents:Vec::new()};let mut values=Vec::new();let mut resident=0usize;
+    let mut plan=Plan{ops:Vec::new(),dependents:Vec::new()};let mut values=Vec::new();let mut cores=Vec::new();let mut resident=0usize;
     let mut work=work;
     for (op,m) in entries{
         let t=restore(&dir,&m)?;
         let n=cells(&t)?;
         resident=resident.checked_add(n).ok_or(DependencyError::SizeLimit)?;
         if resident>MAX_CELLS{return Err(DependencyError::SizeLimit);}
+        let mut cached=None;
         if let Some(left)=work.as_mut(){
             charge(left,n)?;
             if op==Op::Source{verify_budget(&t,left)?;}
-            else if evaluate(op,&values,left)?!=t{return Err(bad());}
+            else{
+                let (computed,h,_)=evaluate(op,&values,None,left)?;
+                if computed!=t{return Err(bad());}
+                cached=Some(Arc::new(h));
+            }
         }
         if let Op::Compose(a,b,k)=op{
             if output_scope(get(&values,a)?,get(&values,b)?,k)?!=*t.scope(){return Err(bad());}
         }
-        append(&mut plan,op);values.push(Arc::new(t));
+        append(&mut plan,op);values.push(Arc::new(t));cores.push(cached);
     }
-    Ok(TensorDependencyGraph{plan:Arc::new(plan),values,version,resident})
+    Ok(TensorDependencyGraph{plan:Arc::new(plan),values,cores,version,resident})
 }
 pub(in crate::dependency) fn remove(root:&Path,name:&str)->Result<()>{
     let dir=namespace(root,false)?.ok_or(DependencyError::Io(std::io::ErrorKind::NotFound))?;
@@ -301,6 +321,24 @@ mod tests{
         let restored=store.load_tensor_graph_verified("g1",1_000_000).unwrap();
         assert_eq!(restored.version(),1);assert_eq!(restored.value(xyz).unwrap(),h.value(xyz).unwrap());
         drop(store);fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn local_core_delta_and_rebound_unchanged_result(){
+        let mut b=TensorDependencyBuilder::new(1_000_000);
+        let x=b.source(t(1,2,2)).unwrap();let y=b.source(t(2,3,3)).unwrap();
+        let z=b.compose(x,y,2).unwrap();let g=b.finish();
+        let mut edit=t(1,2,2);edit.right[3][0]=2;
+        let (h,s)=g.apply(vec![(x,edit.clone())],1_000_000).unwrap();
+        assert_eq!(s.incremental_cores,1);assert_eq!(s.core_products,2);
+        assert_eq!(s.unchanged_core_keys,15);assert_eq!(s.changed_core_keys,1);
+        assert_eq!(h.value(z).unwrap().weight(0,0).unwrap(),102);
+        edit.right[3][0]=1;edit.right[4][0]=2;
+        let (j,s)=h.apply(vec![(x,edit.clone())],1_000_000).unwrap();
+        assert_eq!(s.unchanged_results,1);assert_eq!(s.core_products,4);
+        edit.right[4][0]=3;
+        let (k,s)=j.apply(vec![(x,edit)],1_000_000).unwrap();
+        assert_eq!(s.incremental_cores,1);assert_eq!(k.value(z).unwrap().weight(0,0).unwrap(),108);
+        assert_eq!(g.value(z).unwrap().weight(0,0).unwrap(),96);
     }
     #[test]
     fn zero_change_and_compression_failure_are_atomic(){
