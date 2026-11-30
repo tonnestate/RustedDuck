@@ -1197,6 +1197,19 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty:f.result_type(),kind:Kind::ListCall(*f,bound)}
         }
         Scalar::BinaryCall(f,args)=>{
+            if let crate::blob::Function::PreparedScalar(ty)=f{
+                let [value]=args.as_slice()else{return Err(error("invalid prepared scalar"));};
+                if matches!(value,Scalar::Literal(None)){return Ok(conditional_null(*ty));}
+                if *ty==LogicalType::Boolean{
+                    let Scalar::Boolean(v)=value else{return Err(error("invalid prepared boolean"));};
+                    return Ok(Bound{ty:*ty,kind:Kind::Constant(vec![Some(i64::from(*v))])});
+                }
+                if *ty==LogicalType::Varchar{
+                    let Scalar::TextLiteral(s)=value else{return Err(error("invalid prepared text"));};
+                    return Ok(Bound{ty:*ty,kind:Kind::StringLiteral(Some(s.clone()))});
+                }
+                return bind(&Scalar::Cast(Box::new(value.clone()),*ty,false),types,resolve);
+            }
             if advanced_predicate(*f){
                 return bind_advanced_predicate(*f,args,types,resolve);
             }
@@ -6340,7 +6353,7 @@ fn eval_effect(f:crate::blob::Function,ty:LogicalType,args:&[Bound],block:&Predi
 // single evaluation of the left operand, including volatile inputs.
 fn advanced_predicate(f:crate::blob::Function)->bool{
     use crate::blob::Function::*;
-    matches!(f,DistinctFrom(_)|Between(_)|TupleIn(_)|LikeMatch(..))
+    matches!(f,DistinctFrom(_)|Between(_)|TupleIn(_)|LikeMatch(..)|Quantified(..))
 }
 fn bind_advanced_predicate(f:crate::blob::Function,args:&[Scalar],types:&[LogicalType],
     resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
@@ -6403,6 +6416,9 @@ fn eval_advanced_predicate(f:crate::blob::Function,args:&[Bound],inputs:&[Vec<Co
     use crate::blob::Function::*;
     use std::cmp::Ordering::{Equal,Less,Greater};
     let ty=args[0].ty;
+    if let Quantified(op,all,empty)=f{
+        return eval_quantified(op,all,empty,ty,inputs,n,work,dictionary);
+    }
     charge(work,n,inputs.len().checked_mul(wide::width(&[ty])).ok_or(QueryError::Overflow)?)?;
     let mut values=Vec::with_capacity(n);
     let mut patterns=BTreeMap::<(i64,Option<i64>),crate::text::PatternPlan>::new();
@@ -6472,6 +6488,65 @@ fn eval_advanced_predicate(f:crate::blob::Function,args:&[Bound],inputs:&[Vec<Co
             _=>return Err(QueryError::InvalidBindings),
         };
         values.push(value.map(i64::from));
+    }
+    Ok(vec![crate::representation::choose(values)])
+}
+
+
+// The prepared RHS consists exclusively of statement constants.
+// Convert to a common domain in the binder FIRST, then summarize;
+// reducing before coercion could be wrong for mixed exact/float inputs.
+fn eval_quantified(op:crate::predicate::Compare,all:bool,empty:bool,ty:LogicalType,
+    inputs:&[Vec<Column>],n:usize,work:&mut usize,dictionary:&Dictionary)->Result<Vec<Column>,QueryError>{
+    use crate::predicate::Compare::*;
+    use std::cmp::Ordering::{Equal,Less,Greater};
+    if n==0{return Ok(vec![Column::constant(None,0)]);}
+    if empty{return Ok(vec![Column::constant(Some(i64::from(all)),n)]);}
+    let width=wide::width(&[ty]);
+    charge(work,inputs.len(),width.saturating_mul(16))?;
+    charge(work,n,width.saturating_mul(16))?;
+    let mut has_null=false;
+    let mut keys=std::collections::BTreeSet::<Vec<i64>>::new();
+    let mut extremum:Option<usize>=None;
+    let ordered=matches!(op,Lt|Le|Gt|Ge);
+    let want_min=matches!(op,Gt|Ge)!=all;
+    for j in 1..inputs.len(){
+        if inputs[j][0].get(0).is_none(){has_null=true;continue;}
+        if ordered{
+            if let Some(k)=extremum{
+                let cmp=advanced_compare(ty,&inputs[j],&inputs[k],0,dictionary)?.ok_or(QueryError::InvalidBindings)?;
+                if (want_min&&cmp==Less)||(!want_min&&cmp==Greater){extremum=Some(j);}
+            }else{extremum=Some(j);}
+        }else{
+            let key=inputs[j].iter().map(|c|c.get(0).ok_or(QueryError::InvalidBindings)).collect::<Result<Vec<_>,_>>()?;
+            keys.insert(key);
+        }
+    }
+    let mut values=Vec::with_capacity(n);
+    for i in 0..n{
+        if inputs[0][0].get(i).is_none(){values.push(None);continue;}
+        let decisive=if ordered{
+            match extremum{
+                None=>None,
+                Some(j)=>{
+                    let cmp=advanced_compare(ty,&inputs[0],&inputs[j],i,dictionary)?.ok_or(QueryError::InvalidBindings)?;
+                    Some(match op{Lt=>cmp==Less,Le=>cmp!=Greater,Gt=>cmp==Greater,Ge=>cmp!=Less,_=>unreachable!()})
+                }
+            }
+        }else if keys.is_empty(){None}else{
+            let key=inputs[0].iter().map(|c|c.get(i).ok_or(QueryError::InvalidBindings)).collect::<Result<Vec<_>,_>>()?;
+            let present=keys.contains(&key);
+            Some(match (op,all){
+                (Eq,false)=>present,(Eq,true)=>present&&keys.len()==1,
+                (Ne,false)=>!present||keys.len()>1,(Ne,true)=>!present,
+                _=>unreachable!(),
+            })
+        };
+        // ANY is settled by TRUE; ALL is settled by FALSE. Otherwise
+        // a NULL RHS leaves the answer unknown, including all-NULL sets.
+        let result=if decisive==Some(!all){Some(!all)}
+            else if has_null{None}else{Some(all)};
+        values.push(result.map(i64::from));
     }
     Ok(vec![crate::representation::choose(values)])
 }
