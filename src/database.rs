@@ -1997,3 +1997,26 @@ mod digest_binary_compatibility_tests{
         assert!(db.execute("SELECT unbin('102')").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod trim_concat_compatibility_tests{
+    use super::*;
+    #[test]
+    fn text_concat_and_trim_sql_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE tr(id INTEGER,s VARCHAR,t VARCHAR)").unwrap();
+        db.execute("INSERT INTO tr VALUES (1,'ääabcöö','äö'),(2,'  Rusted  ','Duck'),(3,NULL,'x'),(4,'a',NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,trim(s,t),ltrim(s,t),rtrim(s,t),s || t FROM tr ORDER BY id").unwrap()else{panic!("rows")};
+        let text=|s:&str|Value::Text(s.into());
+        assert_eq!(rows[0],vec![Value::Integer(1),text("abc"),text("abcöö"),text("ääabc"),text("ääabcööäö")]);
+        assert_eq!(rows[1],vec![Value::Integer(2),text("  Rusted  "),text("  Rusted  "),text("  Rusted  "),text("  Rusted  Duck")]);
+        assert_eq!(&rows[2][1..],vec![Value::Null;4].as_slice());
+        assert_eq!(&rows[3][1..],vec![Value::Null;4].as_slice());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT trim('  abc  '),ltrim('  abc  '),rtrim('  abc  '),'Rusted' || 'Duck','a' || NULL,NULL || 'a'").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![text("abc"),text("abc  "),text("  abc"),text("RustedDuck"),Value::Null,Value::Null]]);
+        db.execute("CREATE TABLE tr_out AS SELECT trim(s) AS a,s || t AS b FROM tr").unwrap();
+        assert_eq!(db.column_types("tr_out"),Some(&[LogicalType::Varchar,LogicalType::Varchar][..]));
+        assert!(db.execute("SELECT trim('a','b','c')").is_err());
+    }
+}
