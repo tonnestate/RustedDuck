@@ -284,7 +284,7 @@ impl Database{
             // result. Preserve multiplicities across precedence levels.
             return self.set_runs(s,types);
         }
-        let native=s.set_ops.is_empty()&&s.relations.len()==1&&s.groups.is_empty()&&s.distinct.is_none()
+        let native=s.set_ops.is_empty()&&s.relations.len()==1&&s.groups.is_empty()&&s.distinct.is_none()&&s.grouping_sets.is_none()&&s.having.is_none()
             &&s.order.is_empty()&&s.limit.is_none()&&s.offset==0
             &&s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)));
         if !native{
