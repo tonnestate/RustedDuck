@@ -4,6 +4,33 @@
 pub(crate) const MAX_DIM:usize=32;
 const MAX_WORK:usize=131_072;
 type Matrix=Vec<Vec<i128>>;
+use crate::execution_cache::{ExecutionCache,ExecutionCacheStats};
+
+// Full signed coefficient keys, not fingerprints. Thread-local scope
+// bounds cache contention and avoids global sharing across workers.
+const MATRIX_CACHE_ENTRIES:usize=8;
+const MATRIX_CACHE_WEIGHT:usize=512*1024;
+const TRAIN_CACHE_ENTRIES:usize=4;
+const TRAIN_CACHE_WEIGHT:usize=1024*1024;
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct CoefficientKey{shape:Vec<usize>,values:Vec<i128>}
+#[derive(Clone,Debug)]
+struct MatrixCertificate{u:Matrix,v:Matrix}
+std::thread_local!{
+    static MATRIX_CERTIFICATES:ExecutionCache<CoefficientKey,MatrixCertificate,MATRIX_CACHE_ENTRIES,MATRIX_CACHE_WEIGHT>=ExecutionCache::default();
+    static TRAIN_CERTIFICATES:ExecutionCache<CoefficientKey,TensorTrain,TRAIN_CACHE_ENTRIES,TRAIN_CACHE_WEIGHT>=ExecutionCache::default();
+}
+/// Cache counters for the current worker thread, not database-wide RSS.
+pub fn matrix_certificate_cache_stats()->ExecutionCacheStats{
+    MATRIX_CERTIFICATES.try_with(|c|c.stats()).unwrap_or_default()
+}
+pub fn tensor_certificate_cache_stats()->ExecutionCacheStats{
+    TRAIN_CERTIFICATES.try_with(|c|c.stats()).unwrap_or_default()
+}
+fn certificate_weight(key:&CoefficientKey,cells:usize,headers:usize)->usize{
+    256usize.saturating_add(16usize.saturating_mul(key.values.len().saturating_add(cells)))
+        .saturating_add(64usize.saturating_mul(key.shape.len().saturating_add(headers)))
+}
 
 pub(crate) fn factor(matrix:&[Vec<i128>])->Option<(Matrix,Matrix)>{
     factor_costed(matrix).map(|(u,v,_)|(u,v))
@@ -15,6 +42,26 @@ pub(crate) fn factor(matrix:&[Vec<i128>])->Option<(Matrix,Matrix)>{
 pub(crate) fn factor_costed(matrix:&[Vec<i128>])->Option<(Matrix,Matrix,usize)>{
     let m=matrix.len();let n=matrix.first()?.len();
     if m==0||n==0||m>MAX_DIM||n>MAX_DIM||matrix.iter().any(|r|r.len()!=n){return None;}
+    let key=CoefficientKey{shape:vec![m,n],values:matrix.iter().flatten().copied().collect()};
+    // Charge complete-key construction and a conservative bounded
+    // linear scan. Retain the previous arithmetic estimate on a miss.
+    let lookup=m.checked_mul(n)?.checked_add(2)?.checked_mul(MATRIX_CACHE_ENTRIES+1)?;
+    if let Some(c)=MATRIX_CERTIFICATES.try_with(|cache|cache.get(&key)).ok().flatten(){
+        let r=c.v.len();
+        let work=lookup.checked_add((m+n).checked_mul(r)?)?;
+        return Some((c.u.clone(),c.v.clone(),work));
+    }
+    let (u,v,work)=factor_uncached(matrix,m,n)?;
+    let rank=v.len();
+    // Only successful, independently reconstructed, low-rank
+    // certificates are retained. Full-rank factorization still works.
+    if rank<m.min(n){
+        let weight=certificate_weight(&key,(m+n)*rank,m+rank);
+        let _=MATRIX_CERTIFICATES.try_with(|cache|cache.insert(key,MatrixCertificate{u:u.clone(),v:v.clone()},weight));
+    }
+    Some((u,v,work.checked_add(lookup)?))
+}
+fn factor_uncached(matrix:&[Vec<i128>],m:usize,n:usize)->Option<(Matrix,Matrix,usize)>{
     let mut v=matrix.to_vec();
     let mut u=vec![vec![0i128;m];m];
     for i in 0..m{u[i][i]=1;}
@@ -81,6 +128,48 @@ mod tests{
         assert!(factor(&[vec![1;MAX_DIM+1]]).is_none());
     }
     #[test]
+    fn exact_matrix_certificate_reuse_and_key_separation(){
+        let m=vec![vec![2,4,6],vec![3,6,9],vec![5,10,15]];
+        let before=matrix_certificate_cache_stats();
+        let (u,v,_)=factor_costed(&m).unwrap();
+        let first=matrix_certificate_cache_stats();
+        assert_eq!(first.misses,before.misses+1);
+        assert_eq!(first.inserts,before.inserts+1);
+        let (a,b,_)=factor_costed(&m).unwrap();
+        assert_eq!((a,b),(u,v));
+        assert_eq!(matrix_certificate_cache_stats().hits,first.hits+1);
+        let mut changed=m.clone();changed[0][0]=-2;
+        let (a,b,_)=factor_costed(&changed).unwrap();
+        for i in 0..3{for j in 0..3{
+            assert_eq!((0..b.len()).map(|k|a[i][k]*b[k][j]).sum::<i128>(),changed[i][j]);
+        }}
+        assert_eq!(matrix_certificate_cache_stats().misses,first.misses+1);
+        let before=matrix_certificate_cache_stats().inserts;
+        assert!(factor_costed(&[vec![-1],vec![i128::MIN]]).is_none());
+        assert_eq!(matrix_certificate_cache_stats().inserts,before);
+    }
+    #[test]
+    fn exact_train_certificate_reuse_across_observations(){
+        let dense=(0..27).map(|i|((i/9+1)*(i/3%3+1)*(i%3+1)) as i128).collect::<Vec<_>>();
+        let before=tensor_certificate_cache_stats();
+        let a=TensorTrain::try_compress(&[3,3,3],&dense).unwrap();
+        let first=tensor_certificate_cache_stats();
+        assert_eq!(first.misses,before.misses+1);
+        assert_eq!(first.inserts,before.inserts+1);
+        let b=TensorTrain::try_compress(&[3,3,3],&dense).unwrap();
+        assert_eq!(tensor_certificate_cache_stats().hits,first.hits+1);
+        for values in [[1,2,3],[3,0,-1]]{
+            let v=values.map(|x|x as i128);
+            let observations=[v.as_slice(),v.as_slice(),v.as_slice()];
+            assert_eq!(a.contract(&observations),b.contract(&observations));
+            let expected=(0..27).map(|i|dense[i]*v[i/9]*v[i/3%3]*v[i%3]).sum::<i128>();
+            assert_eq!(b.contract(&observations),Some(expected));
+        }
+        let reshaped=TensorTrain::try_compress(&[9,3],&dense).unwrap();
+        assert_eq!(reshaped.shape(),&[9,3]);
+        assert_eq!(tensor_certificate_cache_stats().misses,first.misses+1);
+    }
+    #[test]
     fn generated_low_rank_matrices_reconstruct(){
         let mut seed=31u64;
         let mut value=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);((seed>>32)%11) as i128-5};
@@ -137,7 +226,16 @@ impl TensorTrain{
             shape.iter().any(|&d|d==0||d>MAX_DIM){return None;}
         let total=shape.iter().try_fold(1usize,|n,&d|n.checked_mul(d))?;
         if total>MAX_CELLS||coefficients.len()!=total{return None;}
-
+        let key=CoefficientKey{shape:shape.to_vec(),values:coefficients.to_vec()};
+        if let Some(c)=TRAIN_CERTIFICATES.try_with(|cache|cache.get(&key)).ok().flatten(){
+            return Some(c.as_ref().clone());
+        }
+        let candidate=Self::compress_uncached(shape,coefficients,total)?;
+        let weight=certificate_weight(&key,candidate.coefficient_count(),candidate.cores.len());
+        let _=TRAIN_CERTIFICATES.try_with(|cache|cache.insert(key,candidate.clone(),weight));
+        Some(candidate)
+    }
+    fn compress_uncached(shape:&[usize],coefficients:&[i128],total:usize)->Option<Self>{
         // A zero tensor has an exact rank-one zero representation. Avoid
         // asking the next unfolding to handle a zero-sized bond.
         if coefficients.iter().all(|&x|x==0){
