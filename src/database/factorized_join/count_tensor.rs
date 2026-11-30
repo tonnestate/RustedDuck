@@ -45,7 +45,8 @@ pub(super) fn try_contract(a:&Side,b:&Side,outputs:usize,max_groups:usize,limit:
         }
     }
     if baseline<1024{return None;}
-    let mut work=(baseline/2).min(limit).min(MAX_DISCOVERY);
+    // Leave a 25% margin against the conventional profile-pair proxy.
+    let mut work=(baseline-baseline/4).min(limit).min(MAX_DISCOVERY);
     let mut a=collect(a,&mut work)?;let mut b=collect(b,&mut work)?;
     let cells=a.len().checked_mul(b.len())?;
     if cells==0||cells>max_groups{return None;}
