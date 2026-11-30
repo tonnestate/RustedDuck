@@ -2593,3 +2593,198 @@ mod bilateral_learning_tests{
         assert!(ExactBilateralRegression::new(vec![vec![1]],vec![vec![1,2],vec![2,4]],&mut work).is_none());
     }
 }
+
+
+impl TensorTrain{
+    /// Construct a train directly from a sum of separable terms:
+    /// T(i)=sum_a coefficients[a]*prod_j terms[a][j][i_j].
+    /// The diagonal internal bonds preserve this identity by
+    /// construction. No Cartesian coefficient array is allocated.
+    /// The bond count is a representation bound, not a rank claim.
+    pub fn from_separable_sum(coefficients:&[i128],terms:&[Vec<Vec<i128>>],
+        work:&mut usize)->Option<Self>{
+        let rank=terms.len();
+        if rank==0||rank>MAX_DIM||coefficients.len()!=rank{return None;}
+        let shape=terms.first()?.iter().map(Vec::len).collect::<Vec<_>>();
+        let axes=shape.len();
+        if !(2..=MAX_AXES).contains(&axes)||shape.iter().any(|&n|n==0||n>MAX_DIM){return None;}
+        kernel_charge(work,rank.checked_mul(axes)?)?;
+        if terms.iter().any(|t|t.len()!=axes||t.iter().zip(&shape).any(|(v,&n)|v.len()!=n)){return None;}
+        let cells=shape.iter().enumerate().try_fold(0usize,|s,(j,&n)|{
+            let l=if j==0{1}else{rank};
+            let r=if j+1==axes{1}else{rank};
+            s.checked_add(l.checked_mul(n)?.checked_mul(r)?)
+        })?;
+        if cells>MAX_CELLS{return None;}
+        kernel_charge(work,cells.checked_add(rank.checked_mul(shape.iter().sum::<usize>())?)?)?;
+        let mut cores=Vec::with_capacity(axes);
+        for (j,&axis) in shape.iter().enumerate(){
+            let left=if j==0{1}else{rank};
+            let right=if j+1==axes{1}else{rank};
+            let mut values=vec![0i128;left*axis*right];
+            for a in 0..rank{for i in 0..axis{
+                let l=if j==0{0}else{a};
+                let r=if j+1==axes{0}else{a};
+                values[(l*axis+i)*right+r]=if j==0{
+                    coefficients[a].checked_mul(terms[a][j][i])?
+                }else{terms[a][j][i]};
+            }}
+            cores.push(Core{left,axis,right,values});
+        }
+        Some(Self{shape,cores})
+    }
+
+    /// Exact inner product on a product-weighted Cartesian grid.
+    /// Sum_i W(i)*T(i)*S(i), W(i)=prod_j weights[j][i_j].
+    /// Only paired bond states are retained between consecutive modes.
+    /// The supplied trains define the grid values by construction.
+    pub fn weighted_grid_inner(&self,rhs:&Self,weights:&[Vec<u64>],
+        work:&mut usize)->Option<i128>{
+        if self.shape!=rhs.shape||weights.len()!=self.shape.len()||
+            weights.iter().zip(&self.shape).any(|(w,&n)|w.len()!=n){return None;}
+        let cost=self.cores.iter().zip(&rhs.cores).try_fold(0usize,|s,(a,b)|{
+            let pairs=a.left.checked_mul(b.left)?.checked_mul(a.right)?.checked_mul(b.right)?;
+            s.checked_add(pairs.checked_mul(4*a.axis+4)?.checked_add(a.right*b.right)?)
+        })?;
+        kernel_charge(work,cost)?;
+        let mut state=vec![1i128];
+        for ((a,b),weight) in self.cores.iter().zip(&rhs.cores).zip(weights){
+            let mut next=vec![0i128;a.right*b.right];
+            for l in 0..a.left{for m in 0..b.left{
+                let old=state[l*b.left+m];
+                if old==0{continue;}
+                for r in 0..a.right{for n in 0..b.right{
+                    let mut local=0i128;
+                    for (i,&w) in weight.iter().enumerate(){
+                        if w==0{continue;}
+                        let x=a.at(l,i,r);let y=b.at(m,i,n);
+                        if x==0||y==0{continue;}
+                        let term=x.checked_mul(y)?.checked_mul(i128::from(w))?;
+                        local=local.checked_add(term)?;
+                    }
+                    let k=r*b.right+n;
+                    next[k]=next[k].checked_add(old.checked_mul(local)?)?;
+                }}
+            }}
+            state=next;
+        }
+        state.first().copied()
+    }
+}
+
+impl ExactMultiTargetRegression{
+    /// Sufficient statistics for an entire product-weighted training
+    /// grid. Each feature and target is an exact tensor train over the
+    /// same observation axes. Weight at a coordinate is the product
+    /// of its nonnegative local axis weights.
+    ///
+    /// G_ij=<X_i,X_j>_W, H_ik=<X_i,Y_k>_W. Each inner product
+    /// contracts paired bonds, never enumerating the logical rows.
+    /// The result is compatible with ordinary observations, partition
+    /// merges and the existing exact rank-reduced multi-target solver.
+    pub fn from_tensor_grid(features:&[TensorTrain],targets:&[TensorTrain],
+        weights:&[Vec<u64>],work:&mut usize)->Option<Self>{
+        let n=features.len();let p=targets.len();
+        let mut stats=Self::new(n,p)?;
+        let shape=features.first()?.shape();
+        if weights.len()!=shape.len()||weights.iter().zip(shape).any(|(w,&d)|w.len()!=d)||
+            features.iter().chain(targets).any(|t|t.shape()!=shape){return None;}
+        kernel_charge(work,(n+p)*shape.len()+weights.iter().map(Vec::len).sum::<usize>())?;
+        let totals=weights.iter().map(|w|{
+            w.iter().try_fold(0i128,|s,&v|s.checked_add(i128::from(v)))
+        }).collect::<Option<Vec<_>>>()?;
+        if totals.contains(&0){return Some(stats);}
+        stats.weight=totals.iter().try_fold(1i128,|s,&v|s.checked_mul(v))?;
+        kernel_charge(work,n*n+n*p+shape.len())?;
+        for i in 0..n{
+            for j in i..n{
+                let v=features[i].weighted_grid_inner(&features[j],weights,work)?;
+                stats.gram[i][j]=v;stats.gram[j][i]=v;
+            }
+            for j in 0..p{
+                stats.rhs[i][j]=features[i].weighted_grid_inner(&targets[j],weights,work)?;
+            }
+        }
+        stats.valid(work)?;
+        Some(stats)
+    }
+    /// Add the sufficient statistics of a disjoint declared grid.
+    /// Failure leaves the existing training accumulator unchanged.
+    pub fn merge_tensor_grid(&mut self,features:&[TensorTrain],targets:&[TensorTrain],
+        weights:&[Vec<u64>],work:&mut usize)->Option<()>{
+        if features.len()!=self.feature_count()||targets.len()!=self.target_count(){return None;}
+        let part=Self::from_tensor_grid(features,targets,weights,work)?;
+        self.merge(&part,work)
+    }
+}
+
+#[cfg(test)]
+mod recursive_tensor_learning_tests{
+    use super::*;
+    fn train(c:&[i128],t:Vec<Vec<Vec<i128>>>,work:&mut usize)->TensorTrain{
+        TensorTrain::from_separable_sum(c,&t,work).unwrap()
+    }
+    #[test]
+    fn weighted_tensor_grid_matches_every_expanded_training_row(){
+        let mut work=2_000_000;
+        let one=vec![vec![1,1,1],vec![1,1],vec![1,1,1]];
+        let x=vec![vec![-1,0,2],vec![2,-1],vec![1,0,3]];
+        let y=vec![vec![1,2,-1],vec![1,3],vec![0,1,2]];
+        let features=vec![
+            train(&[1],vec![one.clone()],&mut work),
+            train(&[1],vec![x.clone()],&mut work),
+            train(&[2,3],vec![one.clone(),x.clone()],&mut work),
+        ];
+        let targets=vec![
+            train(&[2,3,-1],vec![one.clone(),x.clone(),y.clone()],&mut work),
+            train(&[1,-2],vec![x.clone(),y.clone()],&mut work),
+        ];
+        let weights=vec![vec![2,0,3],vec![1,4],vec![2,1,3]];
+        let stats=ExactMultiTargetRegression::from_tensor_grid(&features,&targets,&weights,&mut work).unwrap();
+        let mut dense=ExactMultiTargetRegression::new(3,2).unwrap();
+        for i in 0..3{for j in 0..2{for k in 0..3{
+            let z=x[0][i]*x[1][j]*x[2][k];
+            let t=y[0][i]*y[1][j]*y[2][k];
+            let coord=[i,j,k];
+            assert_eq!(features[2].entry(&coord),Some(2+3*z));
+            assert_eq!(targets[0].entry(&coord),Some(2+3*z-t));
+            dense.observe(&[1,z,2+3*z],&[2+3*z-t,z-2*t],
+                weights[0][i]*weights[1][j]*weights[2][k],&mut work).unwrap();
+        }}}
+        assert_eq!(stats,dense);
+        assert_eq!(stats.fit(&mut work),dense.fit(&mut work));
+        assert_eq!(stats.fit(&mut work).unwrap().rank(),2);
+        let mut merged=ExactMultiTargetRegression::new(3,2).unwrap();
+        merged.merge_tensor_grid(&features,&targets,&weights,&mut work).unwrap();
+        assert_eq!(merged,stats);
+        let saved=merged.clone();
+        assert!(merged.merge_tensor_grid(&features,&targets,&weights,&mut 0).is_none());
+        assert_eq!(merged,saved);
+        let mut empty=weights.clone();empty[1]=vec![0,0];
+        let z=ExactMultiTargetRegression::from_tensor_grid(&features,&targets,&empty,&mut work).unwrap();
+        assert_eq!(z.total_weight(),0);assert!(z.fit(&mut work).is_none());
+    }
+    #[test]
+    fn large_logical_grid_without_dense_allocation(){
+        let mut work=10_000;
+        let a=train(&[1],vec![vec![vec![1;32];8]],&mut work);
+        let b=train(&[3],vec![vec![vec![1;32];8]],&mut work);
+        let weights=vec![vec![1u64;32];8];
+        let stats=ExactMultiTargetRegression::from_tensor_grid(&[a],&[b],&weights,&mut work).unwrap();
+        let rows=32i128.pow(8);
+        assert_eq!(stats.total_weight(),rows);
+        assert_eq!(stats.gram,vec![vec![rows]]);
+        assert_eq!(stats.rhs,vec![vec![3*rows]]);
+        assert_eq!(stats.fit(&mut work).unwrap().predict(&[2],&mut work),Some((vec![6],1)));
+    }
+    #[test]
+    fn malformed_shapes_and_overflow_decline(){
+        let mut work=100_000;
+        assert!(TensorTrain::from_separable_sum(&[1],&[vec![vec![1],vec![]]],&mut work).is_none());
+        assert!(TensorTrain::from_separable_sum(&[i128::MAX],&[vec![vec![2],vec![1]]],&mut work).is_none());
+        let a=train(&[i128::MAX],vec![vec![vec![1],vec![1]]],&mut work);
+        let weights=vec![vec![1],vec![1]];
+        assert!(ExactMultiTargetRegression::from_tensor_grid(&[a.clone()],&[a.clone()],&weights,&mut work).is_none());
+        assert!(a.weighted_grid_inner(&a,&[vec![1,2],vec![1]],&mut work).is_none());
+    }
+}
