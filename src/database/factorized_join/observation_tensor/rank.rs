@@ -130,7 +130,9 @@ pub(super) fn try_contract(a:&Certified,b:&Certified,plan:&Plan,h:&[[i128;3];3],
     let baseline=cost(&plan.requests,l,r,plan.channels[0].len(),width)?;
     // Reserve the original polynomial execution if it fits. Bound
     // discovery even when only a reduced execution would fit.
-    let budget=(*work/4).min(baseline/4).min(131_072);
+    let available=*work;
+    let budget=(available/4).min(baseline/4).min(131_072);
+    let budget=if available>=baseline{budget.min(available-baseline)}else{budget};
     let mut trial=budget;
     let candidate=(||{
         charge(&mut trial,l.checked_mul(plan.channels[0].len())?.checked_add(r.checked_mul(plan.channels[1].len())?)?.checked_mul(4)?)?;
