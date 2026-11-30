@@ -4,6 +4,7 @@
 //! is admitted. No approximation or stale persistent query state.
 use super::{Side,Profile,GroupKey,ResultGroup,Value,Agg,LocalOp,CrossOp,Operand,Arithmetic,arithmetic};
 use std::collections::BTreeMap;
+mod rank;
 
 const MAX_CHANNELS:usize=64;
 const MAX_DISCOVERY:usize=2_000_000;
@@ -216,6 +217,9 @@ pub(super) fn try_contract(a:&Side,b:&Side,kinds:&[Agg],count_star:&[usize],ops:
     let (n,h)=crate::dependency::observation_gram(a.domain,b.domain)?;
     charge(&mut work,512)?;
     safe(&a,&b,&plan,n)?;
+    // Optional coefficient quotient. All original scalar and running
+    // sum guards have already passed. The original plan stays intact.
+    if let Some(result)=rank::try_contract(&a,&b,&plan,&h,&mut work){return Some(result);}
     // Reuse every distinct requested channel pair across outputs.
     let mut pairs=vec![(0,0)];
     let mut index=BTreeMap::new();index.insert((0,0),0usize);

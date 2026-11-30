@@ -1834,7 +1834,7 @@ fn signed(v:&[ChannelValue],i:usize)->Result<i128,QueryError>{
 // channels, columns are ALL profiles on one axis. Elementary row
 // operations are compensated by inverse column operations on U:
 // original = U * basis. No sampled or floating rank is admitted.
-fn observation_basis(matrix:Vec<Vec<i128>>,work:&mut usize)->Result<Option<(Vec<Vec<i128>>,Vec<Vec<i128>>)>,QueryError>{
+pub(in crate::database::factorized_join) fn observation_basis(matrix:Vec<Vec<i128>>,work:&mut usize)->Result<Option<(Vec<Vec<i128>>,Vec<Vec<i128>>)>,QueryError>{
     let m=matrix.len();let n=matrix.first().map_or(0,Vec::len);
     if !(2..=crate::tensor::MAX_DIM).contains(&m)||n==0||matrix.iter().any(|r|r.len()!=n){return Ok(None);}
     graph_charge(work,m.saturating_mul(n).saturating_add(m.saturating_mul(m)))?;
