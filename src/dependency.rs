@@ -345,3 +345,278 @@ mod tests{
         assert_eq!(g.version(),0);assert_eq!(g.value(root).unwrap(),&Value::scalar(6));
     }
 }
+
+
+// Regression sinks on the EXISTING versioned factor DAG. They consume
+// natural-weight rows with explicit signed integer coordinate decoding;
+// no new SQL storage engine, transaction log or approximate ML runtime.
+use crate::tensor::{ExactRegression,ExactIncrementalRegression,ExactModelUpdate};
+
+const MAX_REGRESSION_SINKS:usize=64;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RegressionNodeId(usize);
+impl RegressionNodeId{pub fn index(self)->usize{self.0}}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum RegressionDependencyError{
+    Graph(DependencyError),
+    UnknownModel(RegressionNodeId),
+    KernelDeclined,
+}
+impl From<DependencyError> for RegressionDependencyError{
+    fn from(e:DependencyError)->Self{Self::Graph(e)}
+}
+type RegressionResult<T>=std::result::Result<T,RegressionDependencyError>;
+
+#[derive(Clone,Debug)]
+struct RegressionBinding{
+    input:NodeId,
+    features:Vec<usize>,
+    target:usize,
+    intercept:bool,
+}
+impl RegressionBinding{
+    fn decode(&self,row:&[u64])->(Vec<i128>,i128){
+        let mut x=Vec::with_capacity(self.features.len()+usize::from(self.intercept));
+        if self.intercept{x.push(1);}
+        for &i in &self.features{x.push(row[i] as i64 as i128);}
+        (x,row[self.target] as i64 as i128)
+    }
+    fn width(&self)->usize{self.features.len()+usize::from(self.intercept)}
+    fn rebuild(&self,value:&Value,work:&mut usize)->RegressionResult<ExactIncrementalRegression>{
+        let mut stats=ExactRegression::new(self.width()).ok_or(RegressionDependencyError::KernelDeclined)?;
+        for (row,&weight) in value.rows(){
+            charge(work,self.width()+2)?;
+            let weight=u64::try_from(weight).map_err(|_|DependencyError::SizeLimit)?;
+            let (x,y)=self.decode(row);
+            stats.observe(&x,y,weight,work).ok_or(RegressionDependencyError::KernelDeclined)?;
+        }
+        ExactIncrementalRegression::from_statistics(stats,work).ok_or(RegressionDependencyError::KernelDeclined)
+    }
+    // Merge sorted old/new factor rows in linear time. Each emitted
+    // negative contribution is backed by the old immutable snapshot;
+    // each positive contribution is backed by the new snapshot.
+    fn deltas(&self,old:&Value,new:&Value,work:&mut usize)
+        ->RegressionResult<Vec<(Vec<i128>,i128,i128)>>{
+        if old.scope()!=new.scope(){return Err(DependencyError::InvalidScope.into());}
+        let mut a=old.rows().iter().peekable();
+        let mut b=new.rows().iter().peekable();
+        let mut out=Vec::new();
+        loop{
+            let (row,prior,next)=match (a.peek(),b.peek()){
+                (None,None)=>break,
+                (Some((ak,_)),Some((bk,_)))=>{
+                    charge(work,old.scope().len()+1)?;
+                    match ak.cmp(bk){
+                        std::cmp::Ordering::Less=>{
+                            let (k,&w)=a.next().expect("peeked row");(k,w,0)
+                        },
+                        std::cmp::Ordering::Greater=>{
+                            let (k,&w)=b.next().expect("peeked row");(k,0,w)
+                        },
+                        std::cmp::Ordering::Equal=>{
+                            let (k,&w)=a.next().expect("peeked row");
+                            let (_,&v)=b.next().expect("peeked row");(k,w,v)
+                        },
+                    }
+                },
+                (Some(_),None)=>{
+                    let (k,&w)=a.next().expect("peeked row");(k,w,0)
+                },
+                (None,Some(_))=>{
+                    let (k,&w)=b.next().expect("peeked row");(k,0,w)
+                },
+            };
+            charge(work,2)?;
+            let prior=u64::try_from(prior).map_err(|_|DependencyError::SizeLimit)?;
+            let next=u64::try_from(next).map_err(|_|DependencyError::SizeLimit)?;
+            if prior==next{continue;}
+            charge(work,self.width()+3)?;
+            let (x,y)=self.decode(row);
+            out.push((x,y,i128::from(next)-i128::from(prior)));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct RegressionPropagationStats{
+    pub graph:DependencyUpdateStats,
+    pub unchanged_inputs:usize,
+    pub unchanged_statistics:usize,
+    pub updated_models:usize,
+    pub rank_one_models:usize,
+    pub batch_models:usize,
+    pub rebuilt_models:usize,
+    pub observation_deltas:usize,
+    pub work_units:usize,
+}
+
+/// An immutable factor-DAG snapshot with registered regression sinks.
+/// Cloning or updating preserves old model handles. A failed graph or
+/// model update publishes neither a new graph nor partial model state.
+#[derive(Clone,Debug)]
+pub struct RegressionDependencyGraph{
+    graph:DependencyGraph,
+    bindings:Vec<RegressionBinding>,
+    models:Vec<Arc<ExactIncrementalRegression>>,
+}
+impl RegressionDependencyGraph{
+    pub fn new(graph:DependencyGraph)->Self{
+        Self{graph,bindings:Vec::new(),models:Vec::new()}
+    }
+    pub fn graph(&self)->&DependencyGraph{&self.graph}
+    pub fn version(&self)->u64{self.graph.version()}
+    pub fn model_count(&self)->usize{self.models.len()}
+    pub fn shared_model(&self,id:RegressionNodeId)->RegressionResult<Arc<ExactIncrementalRegression>>{
+        self.models.get(id.0).cloned().ok_or(RegressionDependencyError::UnknownModel(id))
+    }
+    pub fn input(&self,id:RegressionNodeId)->RegressionResult<NodeId>{
+        self.bindings.get(id.0).map(|v|v.input).ok_or(RegressionDependencyError::UnknownModel(id))
+    }
+    /// Factor coordinates are interpreted as signed i64 bit patterns.
+    /// Require exactly the selected features and target in the input
+    /// scope (project first to remove irrelevant dimensions).
+    /// Weights must fit u64. Optional intercept is first in model order.
+    /// Registration changes the local sink directory, not the DAG version.
+    pub fn register(&mut self,input:NodeId,features:&[Var],target:Var,intercept:bool,max_work:usize)
+        ->RegressionResult<RegressionNodeId>{
+        if self.models.len()>=MAX_REGRESSION_SINKS||features.len()+usize::from(intercept)==0||
+            features.len()+usize::from(intercept)>crate::tensor::MAX_DIM{
+            return Err(DependencyError::SizeLimit.into());
+        }
+        let value=self.graph.value(input)?;
+        let mut required=features.to_vec();required.push(target);required.sort_unstable();
+        if required!=value.scope(){return Err(DependencyError::InvalidScope.into());}
+        let positions=features.iter().map(|v|value.scope().binary_search(v)
+            .map_err(|_|DependencyError::InvalidScope)).collect::<Result<Vec<_>>>()?;
+        let target=value.scope().binary_search(&target).map_err(|_|DependencyError::InvalidScope)?;
+        let binding=RegressionBinding{input,features:positions,target,intercept};
+        let mut work=max_work;
+        let model=binding.rebuild(value,&mut work)?;
+        let id=RegressionNodeId(self.models.len());
+        self.bindings.push(binding);self.models.push(Arc::new(model));
+        Ok(id)
+    }
+    /// Apply source replacements through the original dependency DAG,
+    /// then propagate changed result rows to the existing exact
+    /// regression update kernel. Unchanged inputs and statistics share
+    /// their prior model payload. A declined incremental calculation
+    /// receives a bounded rebuild from the new input snapshot.
+    pub fn apply(&self,edits:Vec<(NodeId,Value)>,max_work:usize)
+        ->RegressionResult<(Self,RegressionPropagationStats)>{
+        let (graph,graph_stats)=self.graph.apply(edits,max_work)?;
+        let mut work=max_work.checked_sub(graph_stats.work_units).ok_or(DependencyError::WorkLimit)?;
+        charge(&mut work,self.models.len()*2)?;
+        let mut models=self.models.clone();
+        let mut stats=RegressionPropagationStats{graph:graph_stats,..Default::default()};
+        for (i,binding) in self.bindings.iter().enumerate(){
+            charge(&mut work,1)?;
+            let old=self.graph.shared_value(binding.input)?;
+            let new=graph.shared_value(binding.input)?;
+            if Arc::ptr_eq(&old,&new){
+                stats.unchanged_inputs+=1;continue;
+            }
+            let deltas=binding.deltas(&old,&new,&mut work)?;
+            stats.observation_deltas+=deltas.len();
+            charge(&mut work,deltas.len())?;
+            let args=deltas.iter().map(|(x,y,w)|(x.as_slice(),*y,*w)).collect::<Vec<_>>();
+            // Try the same compressed delta / Woodbury kernel used by
+            // standalone models, reserving budget for a full rebuild.
+            let mut trial=work/2;let budget=trial;
+            let mut model=self.models[i].as_ref().clone();
+            let update=model.apply_batch_known(&args,&mut trial);
+            work-=budget-trial;
+            let mode=if let Some(mode)=update{mode}else{
+                model=binding.rebuild(&new,&mut work)?;
+                ExactModelUpdate::Rebuilt
+            };
+            if model.statistics()==self.models[i].statistics(){
+                stats.unchanged_statistics+=1;continue;
+            }
+            match mode{
+                ExactModelUpdate::RankOne=>stats.rank_one_models+=1,
+                ExactModelUpdate::Batch=>stats.batch_models+=1,
+                ExactModelUpdate::Rebuilt=>stats.rebuilt_models+=1,
+                ExactModelUpdate::Unchanged=>return Err(RegressionDependencyError::KernelDeclined),
+            }
+            stats.updated_models+=1;
+            models[i]=Arc::new(model);
+        }
+        stats.work_units=max_work-work;
+        Ok((Self{graph,bindings:self.bindings.clone(),models},stats))
+    }
+}
+
+#[cfg(test)]
+mod regression_dependency_tests{
+    use super::*;
+    fn f(rows:&[(i64,i64,u128)])->Value{
+        Factor::new(vec![1,2],rows.iter().map(|&(x,y,w)|(vec![x as u64,y as u64],w))).unwrap()
+    }
+    #[test]
+    fn derived_projection_propagates_only_changed_training_inputs(){
+        let mut builder=DependencyBuilder::new(1_000_000);
+        let source=builder.source(Factor::new(vec![1,2,3],vec![
+            (vec![0,2,1],2),(vec![1,5,1],2)]).unwrap()).unwrap();
+        let other=builder.source(f(&[(0,1,1),(1,3,1)])).unwrap();
+        let projected=builder.project(source,&[1,2]).unwrap();
+        let mut dag=RegressionDependencyGraph::new(builder.finish());
+        let a=dag.register(projected,&[1],2,true,1_000_000).unwrap();
+        let b=dag.register(other,&[1],2,true,1_000_000).unwrap();
+        let previous=dag.shared_model(a).unwrap();
+        let other_model=dag.shared_model(b).unwrap();
+        let same=Factor::new(vec![1,2,3],vec![(vec![0,2,2],2),(vec![1,5,2],2)]).unwrap();
+        let (unchanged,s)=dag.apply(vec![(source,same)],1_000_000).unwrap();
+        assert_eq!(s.unchanged_inputs,2);
+        assert!(Arc::ptr_eq(&previous,&unchanged.shared_model(a).unwrap()));
+        let changed=Factor::new(vec![1,2,3],vec![(vec![0,2,2],2),(vec![1,5,2],2),
+            (vec![(-1i64) as u64,(-1i64) as u64,2],1)]).unwrap();
+        let (next,s)=unchanged.apply(vec![(source,changed)],1_000_000).unwrap();
+        assert_eq!(s.updated_models,1);assert_eq!(s.observation_deltas,1);
+        assert_eq!(s.unchanged_inputs,1);
+        assert!(Arc::ptr_eq(&other_model,&next.shared_model(b).unwrap()));
+        let model=next.shared_model(a).unwrap();
+        assert_eq!(model.statistics().total_weight(),5);
+        assert_eq!(model.model().unwrap().predict(&[1,4],&mut 1000),Some((14,1)));
+        assert_eq!(previous.statistics().total_weight(),4);
+        assert_eq!(dag.version(),0);assert_eq!(next.version(),2);
+    }
+    #[test]
+    fn differential_updates_match_fresh_statistics_and_models(){
+        let mut builder=DependencyBuilder::new(1_000_000);
+        let source=builder.source(f(&[(0,2,1),(1,5,1)])).unwrap();
+        let mut dag=RegressionDependencyGraph::new(builder.finish());
+        let id=dag.register(source,&[1],2,true,1_000_000).unwrap();
+        let mut seed=17u64;
+        for _ in 0..32{
+            let mut rows=Vec::new();
+            for x in -2i64..=2{
+                seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let w=(seed>>32)%4;
+                if w>0{rows.push((x,3*x+2+(seed%3) as i64,w as u128));}
+            }
+            let value=f(&rows);
+            let fresh=dag.bindings[id.index()].rebuild(&value,&mut 1_000_000).unwrap();
+            let (next,_)=dag.apply(vec![(source,value)],1_000_000).unwrap();
+            let actual=next.shared_model(id).unwrap();
+            assert_eq!(actual.statistics(),fresh.statistics());
+            assert_eq!(actual.model(),fresh.model());
+            dag=next;
+        }
+    }
+    #[test]
+    fn failed_updates_and_invalid_bindings_preserve_snapshot(){
+        let mut builder=DependencyBuilder::new(1_000_000);
+        let source=builder.source(f(&[(0,2,1),(1,5,1)])).unwrap();
+        let mut dag=RegressionDependencyGraph::new(builder.finish());
+        assert!(dag.register(source,&[1,1],2,true,1_000_000).is_err());
+        let id=dag.register(source,&[1],2,true,1_000_000).unwrap();
+        let old=dag.shared_model(id).unwrap();
+        assert!(dag.apply(vec![(source,f(&[(0,2,u128::MAX)]))],1_000_000).is_err());
+        assert!(dag.apply(vec![(source,f(&[(0,2,2)]))],0).is_err());
+        assert!(Arc::ptr_eq(&old,&dag.shared_model(id).unwrap()));
+        assert_eq!(dag.version(),0);
+    }
+}
