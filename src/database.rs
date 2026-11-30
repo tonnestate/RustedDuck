@@ -1962,3 +1962,38 @@ mod named_type_catalog_tests{
         assert!(db.execute("CREATE TABLE x(v mood)").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod digest_binary_compatibility_tests{
+    use super::*;
+    #[test]
+    fn duckdb_digest_functions_on_text_blob_null_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE digests(id INTEGER,s VARCHAR,b BLOB)").unwrap();
+        db.execute(r"INSERT INTO digests VALUES (1,'abc','abc'),(2,'',''),(3,NULL,NULL),(4,'abc','abc'),(5,'🦆','\xF0\x9F\xA6\x86')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,md5(s),md5(b),sha1(s),sha256(b),strlen(s),unicode(s) FROM digests ORDER BY id").unwrap()else{panic!("rows")};
+        let text=|s:&str|Value::Text(s.into());
+        let v=vec![text("900150983cd24fb0d6963f7d28e17f72"),text("900150983cd24fb0d6963f7d28e17f72"),
+            text("a9993e364706816aba3e25717850c26c9cd0d89d"),
+            text("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),Value::Integer(3),Value::Integer(97)];
+        assert_eq!(&rows[0][1..],v.as_slice());
+        assert_eq!(&rows[3][1..],v.as_slice());
+        assert_eq!(&rows[2][1..],vec![Value::Null;6].as_slice());
+        assert_eq!(rows[1][6],Value::Integer(-1));
+        assert_eq!(rows[4][5],Value::Integer(4));
+        assert_eq!(rows[4][6],Value::Integer(129414));
+        assert_eq!(rows[4][4],text("d7a5c5e0d1d94c32218539e7e47d4ba9c3c7b77d61332fb60d633dde89e473fb"));
+        db.execute("CREATE TABLE digest_out AS SELECT md5(b) AS m,sha1(s) AS h,sha256(b) AS q,strlen(s) AS n,ord(s) AS cp FROM digests").unwrap();
+        assert_eq!(db.column_types("digest_out"),Some(&[LogicalType::Varchar,LogicalType::Varchar,LogicalType::Varchar,LogicalType::BigInt,LogicalType::Integer][..]));
+        assert!(db.execute("SELECT md5(id) FROM digests").is_err());
+    }
+    #[test]
+    fn binary_text_roundtrip_aliases_and_nulls(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT bin('Aa'),to_binary('Aa'),unbin('101'),from_binary('00000000'),ascii('Ω'),ord('â'),strlen(NULL),sha256(NULL)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text("0100000101100001".into()),Value::Text("0100000101100001".into()),
+            Value::Blob(vec![5].into()),Value::Blob(vec![0].into()),Value::Integer(937),Value::Integer(226),Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT unbin('102')").is_err());
+    }
+}
