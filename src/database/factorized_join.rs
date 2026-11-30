@@ -10,6 +10,7 @@ use crate::query::{PreparedAggregate,Selection};
 use std::sync::Arc;
 use crate::statistics::{PairMoments,Statistic};
 mod symbolic;
+mod count_tensor;
 use symbolic::{MomentSpec,MomentState,SymbolicOp};
 
 type JoinKey=Option<Vec<i64>>; // None: SQL equality cannot match.
@@ -567,6 +568,17 @@ impl Database{
             if contraction.max_groups==0{return Err(QueryError::GroupLimit.into());}
             contraction.result.insert(Vec::new(),ResultGroup{keys:Vec::new(),stats:kinds.iter().copied().map(initial).collect(),pairs:vec![PairMoments::default();pair_ops.len()]});
         }
+        // Strict admission: only inner COUNT(*) on both grouped sides
+        // and one canonical equality coordinate. Other aggregates and
+        // NULL-extension require their original observation channels.
+        let compressed=if kind==JoinType::Inner&&keys.iter().all(|k|k.len()==1)&&
+            groups.iter().all(|g|!g.is_empty())&&!kinds.is_empty()&&count_star.len()==kinds.len()&&
+            ops.iter().all(Vec::is_empty)&&cross.is_empty()&&symbolic.is_empty()&&pair_ops.is_empty(){
+            count_tensor::try_contract(&a,&b,kinds.len(),contraction.max_groups,limit)
+        }else{None};
+        if let Some(result)=compressed{
+            contraction.result=result;
+        }else{
         for (k,ga) in &a.profiles{
             let matched=b.contains(k);
             if kind.existence(){
@@ -588,6 +600,7 @@ impl Database{
             for (k,gb) in &b.profiles{
                 if !a.contains(k){for r in gb{contraction.emit(None,Some(r))?;}}
             }
+        }
         }
         let rows=contraction.result.into_values().map(|g|output.iter().map(|o|match o{
             Output::Group(i)=>Ok(g.keys[*i].clone()),Output::Agg(i)=>Ok(g.stats[*i].clone()),

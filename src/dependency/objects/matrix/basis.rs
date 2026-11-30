@@ -161,6 +161,41 @@ fn build(a:Basis,b:Basis,x:Var,y:Var,left:&mut usize)->Result<Option<(AlgebraicT
     };
     Ok(Some((tensor,(ra,rb),ra*rb)))
 }
+/// SQL bridge: certify actual positive multiplicity profiles in
+/// canonical key order. Shares the persistent Newton-basis core, but
+/// never persists query-specific keys or uses a stale checkpoint.
+/// Every raw input value is compared before accepting a polynomial.
+pub(crate) fn try_count_profile_tensor(a:&[Vec<(u64,u128)>],b:&[Vec<(u64,u128)>],work:&mut usize)->Option<AlgebraicTensor>{
+    fn side(profiles:&[Vec<(u64,u128)>],work:&mut usize)->Option<Basis>{
+        use crate::dependency::MAX_ROWS;
+        use super::super::moments::term;
+        if profiles.is_empty()||profiles.len()>MAX_ROWS{return None;}
+        let mut keys=Vec::with_capacity(profiles.len());
+        let mut coeff=Vec::with_capacity(profiles.len());
+        let mut domain=None;let mut width=1usize;
+        for (i,p) in profiles.iter().enumerate(){
+            if p.is_empty()||p.len()>MAX_ROWS{return None;}
+            charge(work,p.len().checked_mul(6)?.checked_add(8)?).ok()?;
+            let first=p.first()?.0;let last=p.last()?.0;
+            if first.checked_add((p.len()-1) as u64)!=Some(last){return None;}
+            if domain.is_some_and(|d|d!=(first,last)){return None;}
+            domain=Some((first,last));
+            let x=i128::try_from(p[0].1).ok()?;
+            let d=if p.len()>=2{i128::try_from(p[1].1).ok()?.checked_sub(x)?}else{0};
+            let dd=if p.len()>=3{i128::try_from(p[2].1).ok()?.checked_sub(i128::try_from(p[1].1).ok()?)?.checked_sub(d)?}else{0};
+            for (j,&(key,w)) in p.iter().enumerate(){
+                if first.checked_add(j as u64)!=Some(key)||w==0||term(x as u128,d,dd,j)!=Some(w){return None;}
+            }
+            width=width.max(if dd!=0{3}else if d!=0{2}else{1});
+            keys.push(i as u64);coeff.push(vec![x,d,dd]);
+        }
+        for row in &mut coeff{row.truncate(width);}
+        let (first,last)=domain?;
+        Some(Basis{keys,coeff,first,last,width})
+    }
+    let a=side(a,work)?;let b=side(b,work)?;
+    build(a,b,0,1,work).ok().flatten().map(|(tensor,_,_)|tensor)
+}
 pub(in crate::dependency) fn algebraic_tensor_contraction(root:&Path,dir:&Path,version:u64,left_id:NodeId,right_id:NodeId,a:&Value,b:&Value,var:Var,max_work:usize)->Result<CheckpointAlgebraicTensorContraction>{
     let mut remaining=max_work;
     let (a,b,x,y,fallback)=load_pair(root,dir,version,left_id,right_id,a,b,var,&mut remaining)?;

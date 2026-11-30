@@ -12,6 +12,7 @@ use crate::{Error,Var};
 use std::collections::BTreeMap;
 use std::path::Path;
 mod basis;
+pub(crate) use basis::try_count_profile_tensor;
 pub(in crate::dependency) use basis::persistence;
 pub use basis::{AlgebraicTensor,AlgebraicTensorResult,CheckpointAlgebraicTensorContraction,AlgebraicTensorComposition,TensorObjectStats,TensorDependencyBuilder,TensorDependencyGraph,TensorNodeId,TensorDependencyStats};
 pub(in crate::dependency) use basis::algebraic_tensor_contraction;
