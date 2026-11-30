@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction)}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -87,7 +87,7 @@ impl Function{
             "substring_grapheme"=>Self::SubstringGrapheme,
             "left_grapheme"=>Self::LeftGrapheme,"right_grapheme"=>Self::RightGrapheme,
             "regexp_escape"=>Self::RegexpEscape,
-            _=>return None,
+            _=>return crate::numeric::MathFunction::parse(s).map(Self::Math),
         })
     }
     pub(crate) fn name(self)->&'static str{match self{
@@ -107,11 +107,12 @@ impl Function{
         Self::NfcNormalize=>"nfc_normalize",Self::StripAccents=>"strip_accents",
         Self::LengthGrapheme=>"length_grapheme",Self::SubstringGrapheme=>"substring_grapheme",
         Self::LeftGrapheme=>"left_grapheme",Self::RightGrapheme=>"right_grapheme",
-        Self::RegexpEscape=>"regexp_escape",
+        Self::RegexpEscape=>"regexp_escape",Self::Math(f)=>f.name(),
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         match self{
+            Self::Math(f)=>f.accepts_arity(n),
             Self::Trim|Self::LTrim|Self::RTrim=>(1..=2).contains(&n),
             Self::Substring|Self::SubstringGrapheme=>(2..=3).contains(&n),
             Self::Replace|Self::Translate|Self::Lpad|Self::Rpad|Self::SplitPart=>n==3,
