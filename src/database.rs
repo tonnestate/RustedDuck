@@ -1208,11 +1208,14 @@ impl Database{
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
         let _random_scope=RandomScope::enter(self.random_state.clone());
-        if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
+        if s.grouping_sets.is_none()&&s.having.is_none(){
+            if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
+        }
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
         if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.set_ops.is_empty(){return self.select_set(s);}
+        if s.grouping_sets.is_some()||s.having.is_some(){return self.select_grouping_extensions(s);}
         let distinct=s.distinct.take();
         // Non-column projections and joins retain the existing binder
         // and execution paths. In this bounded fallback, keep the first
