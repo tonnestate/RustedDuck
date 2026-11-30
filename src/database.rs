@@ -2085,3 +2085,32 @@ mod native_similarity_url_sql_tests{
         assert!(db.execute("SELECT url_decode('%FF')").is_err());
     }
 }
+
+
+#[cfg(test)]
+mod native_unicode_sql_tests{
+    use super::*;
+    fn text(s:&str)->Value{Value::Text(s.into())}
+    #[test]
+    fn canonical_unicode_and_grapheme_sql(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT nfc_normalize('a\u{308}'),strip_accents('mühleisen'),strip_accents('großmøller'),length_grapheme('🦆🤦🏼‍♂️🤦🏽‍♀️🦆'),substring_grapheme('🦆🤦🏼‍♂️🤦🏽‍♀️🦆',3,2),left_grapheme('a\u{308}b',1),right_grapheme('🇩🇪🇫🇷',1),regexp_escape('https://duckdb.org')").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![text("ä"),text("muhleisen"),text("großmøller"),Value::Integer(4),text("🤦🏽‍♀️🦆"),text("a\u{308}"),text("🇫🇷"),text(r"https\:\/\/duckdb\.org")]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT nfc_normalize(NULL),strip_accents(NULL),length_grapheme(NULL),substring_grapheme('abc',NULL),left_grapheme('abc',NULL),right_grapheme(NULL,2),regexp_escape(NULL)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Null;7]]);
+    }
+    #[test]
+    fn unicode_column_inputs_and_typed_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE unicode_t(id INTEGER,s VARCHAR,n INTEGER)").unwrap();
+        db.execute("INSERT INTO unicode_t VALUES (1,'a\u{308}b',1),(2,'äb',2),(3,NULL,1),(4,'a\u{308}b',1)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,nfc_normalize(s),strip_accents(s),length_grapheme(s),substring_grapheme(s,n),left_grapheme(s,n) FROM unicode_t ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Integer(1),text("äb"),text("ab"),Value::Integer(2),text("a\u{308}b"),text("a\u{308}")]);
+        assert_eq!(rows[1],vec![Value::Integer(2),text("äb"),text("ab"),Value::Integer(2),text("b"),text("äb")]);
+        assert_eq!(&rows[2][1..],vec![Value::Null;5].as_slice());
+        assert_eq!(&rows[0][1..],&rows[3][1..]);
+        db.execute("CREATE TABLE unicode_out AS SELECT nfc_normalize(s) AS canonical, length_grapheme(s) AS graphemes, substring_grapheme(s,n) AS part FROM unicode_t").unwrap();
+        assert_eq!(db.column_types("unicode_out"),Some(&[LogicalType::Varchar,LogicalType::BigInt,LogicalType::Varchar][..]));
+        assert!(db.execute("SELECT substring_grapheme('abc')").is_err());
+    }
+}
