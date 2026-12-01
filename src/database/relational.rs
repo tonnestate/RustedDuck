@@ -663,3 +663,228 @@ mod exact_numeric_join_tests{
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k"),vec![vec![Value::Count(2)]]);
     }
 }
+
+
+// Logical ordered keys use the same comparator as ORDER BY, never
+// compare raw dictionary IDs or differently scaled decimal coefficients.
+fn ordered_join_compatible(a:LogicalType,b:LogicalType)->bool{
+    let integer=|t:LogicalType|t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt);
+    (integer(a)&&integer(b))||(a.is_float()&&b.is_float())||(a.is_decimal()&&b.is_decimal())||
+        (a==b&&matches!(a,LogicalType::Varchar|LogicalType::Boolean))
+}
+fn reverse_comparison(op:Compare)->Compare{
+    match op{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,x=>x}
+}
+fn ordered_test(a:&Value,b:&Value,op:Compare)->bool{
+    if matches!(a,Value::Null)||matches!(b,Value::Null){return false;}
+    let c=compare_values(a,b,false,false);
+    match op{Compare::Eq=>c==Ordering::Equal,Compare::Ne=>c!=Ordering::Equal,Compare::Lt=>c==Ordering::Less,
+        Compare::Le=>c!=Ordering::Greater,Compare::Gt=>c==Ordering::Greater,Compare::Ge=>c!=Ordering::Less}
+}
+fn comparison_spans(op:Compare,lo:usize,hi:usize,n:usize)->[(usize,usize);2]{
+    match op{Compare::Eq=>[(lo,hi),(0,0)],Compare::Ne=>[(0,lo),(hi,n)],Compare::Lt=>[(hi,n),(0,0)],
+        Compare::Le=>[(lo,n),(0,0)],Compare::Gt=>[(0,lo),(0,0)],Compare::Ge=>[(0,hi),(0,0)]}
+}
+struct OrderedJoinRow{values:Vec<Value>,pass:bool}
+#[derive(Clone,Copy)]
+struct OrderedJoinCondition{left:usize,right:usize,op:Compare}
+impl Database{
+    #[inline(never)]
+    pub(super) fn select_comparison_join(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
+        dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
+        output_bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,filters:&[Option<Predicate>])->Result<ResultSet,DatabaseError>{
+        if schemas.len()!=2||s.joins.len()!=1||!s.groups.is_empty()||s.distinct_args.iter().any(|&v|v){
+            return Err(error("comparison JOIN requires two inputs and no grouped or DISTINCT aggregate"));
+        }
+        let kind=s.joins[0];
+        let count_only=s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)));
+        let mut columns=[Vec::<usize>::new(),Vec::<usize>::new()];
+        fn slot(columns:&mut [Vec<usize>;2],c:ColumnRef)->usize{
+            let v=&mut columns[c.relation];
+            if let Some(i)=v.iter().position(|&x|x==c.column){i}else{let i=v.len();v.push(c.column);i}
+        }
+        let mut conditions=Vec::new();
+        // Keep a range predicate first so binary search restricts the
+        // candidate set before evaluating any residual conjunction.
+        for (a,op,b) in s.range_comparisons.iter().map(|(a,o,b)|(a,*o,b))
+            .chain(s.equalities.iter().map(|(a,b)|(a,Compare::Eq,b))){
+            let (mut a,mut b)=(bind(a)?,bind(b)?);let mut op=op;
+            if a.relation==b.relation{return Err(error("comparison JOIN requires cross-input conditions"));}
+            if a.relation==1{std::mem::swap(&mut a,&mut b);op=reverse_comparison(op);}
+            if !ordered_join_compatible(domains[0][a.column],domains[1][b.column]){
+                return Err(error("comparison JOIN requires compatible ordered scalar keys"));
+            }
+            conditions.push(OrderedJoinCondition{left:slot(&mut columns,a),right:slot(&mut columns,b),op});
+        }
+        if conditions.is_empty()||conditions.len()>64{return Err(error("comparison JOIN condition limit"));}
+        let driving=conditions[0];
+        let mut headings=Vec::new();let mut fields=Vec::<(usize,usize)>::new();let mut refs=Vec::new();
+        for (item,alias) in s.items.iter().zip(&s.aliases){
+            match item{
+                Item::Star=>{
+                    for (side,names) in schemas.iter().enumerate(){
+                        if kind.existence()&&side!=0{continue;}
+                        for (column,name) in names.iter().enumerate(){
+                            let c=ColumnRef{relation:side,column};
+                            refs.push(c);fields.push((side,slot(&mut columns,c)));headings.push(name.clone());
+                        }
+                    }
+                }
+                Item::Column(name)=>{
+                    let c=output_bind(name)?;
+                    refs.push(c);fields.push((c.relation,slot(&mut columns,c)));
+                    headings.push(alias.clone().unwrap_or_else(||name.column.clone()));
+                }
+                Item::Aggregate(Agg::Count,None) if count_only=>headings.push(alias.clone().unwrap_or_else(||"count(*)".into())),
+                _=>return Err(error("comparison JOIN supports named columns, star and COUNT(*)")),
+            }
+        }
+        let order=bind_order(&s.order,&headings,|n|{
+            if count_only{return Err(error("ORDER BY must reference aggregate output"));}
+            let c=output_bind(n)?;
+            if let Some(i)=refs.iter().position(|x|*x==c){return Ok(i);}
+            let i=refs.len();refs.push(c);fields.push((c.relation,slot(&mut columns,c)));Ok(i)
+        })?;
+        if fields.len()>256{return Err(error("comparison JOIN projection width limit"));}
+        if s.limit==Some(0){return Ok(ResultSet::Rows{columns:headings,rows:Vec::new()});}
+        let mut inputs=[Vec::<OrderedJoinRow>::new(),Vec::<OrderedJoinRow>::new()];
+        let mut null_pass=[true;2];let mut cells=0usize;let mut work=0usize;
+        for side in 0..2{
+            let mut table=self.catalog[&s.relations[side].table].table.query_view(cache_limit())?;
+            let program=filters[side].as_ref().map(|p|FilterProgram::compile(table.column_count(),p)).transpose().map_err(QueryError::from)?;
+            if kind.outer(){
+                if let Some(p)=&program{
+                    let mut block=PredicateBlock::new(1,vec![vec![None];table.column_count()],cache_limit()).map_err(QueryError::from)?;
+                    null_pass[side]=p.evaluate(&mut block).map_err(QueryError::from)?.at(0)==Some(Truth::True);
+                }
+            }
+            table.visit_indexed(if kind.outer(){None}else{program.as_ref()},|_,block,selection|{
+                let mask=if kind.outer(){
+                    if let Some(p)=&program{
+                        let lanes=(0..block.column_count()).map(|i|block.column(i).expect("bound column").clone()).collect();
+                        let mut copy=PredicateBlock::from_columns(block.row_count(),lanes,cache_limit())?;
+                        Some(p.evaluate(&mut copy)?)
+                    }else{None}
+                }else{None};
+                for row in selection.rows(){
+                    projected_charge(&mut work,1,self.limits.max_factor_rows)?;
+                    projected_charge(&mut cells,columns[side].len().saturating_add(2),MAX_PROJECTED_JOIN_CELLS)?;
+                    let values=columns[side].iter().map(|&c|super::wide_select::read_value_at(block,domains[side][c],
+                        &dictionaries[side],wide::start(&domains[side],c),row)).collect();
+                    inputs[side].push(OrderedJoinRow{values,pass:mask.as_ref().is_none_or(|m|m.at(row)==Some(Truth::True))});
+                }
+                Ok(())
+            })?;
+        }
+        let [left,right]=inputs;
+        let mut index=(0..right.len()).filter(|&j|!matches!(right[j].values[driving.right],Value::Null)).collect::<Vec<_>>();
+        index.sort_unstable_by(|&a,&b|compare_values(&right[a].values[driving.right],&right[b].values[driving.right],false,false));
+        let n=index.len();
+        let mut matched_right=if matches!(kind,JoinType::Right|JoinType::Full){vec![false;right.len()]}else{Vec::new()};
+        let mut count=0u128;let mut rows=Vec::new();let mut heap=BinaryHeap::<RankedRow<'_>>::new();
+        let max=self.limits.max_result_rows;
+        let cap=MAX_PROJECTED_JOIN_CELLS.saturating_sub(cells)/fields.len().max(1);
+        let top_k=s.limit.and_then(|n|s.offset.checked_add(n)).filter(|&n|!order.is_empty()&&n>0&&n<=self.limits.max_factor_rows);
+        if !count_only&&top_k.is_some_and(|n|n>cap){return Err(QueryError::JoinOutputLimit.into());}
+        let mut skip=if order.is_empty(){s.offset}else{0};
+        let mut emit=|a:Option<&OrderedJoinRow>,b:Option<&OrderedJoinRow>|->Result<bool,QueryError>{
+            if !a.map_or(null_pass[0],|r|r.pass)||!b.map_or(null_pass[1],|r|r.pass){return Ok(false);}
+            if count_only{count=count.checked_add(1).ok_or(QueryError::Overflow)?;return Ok(false);}
+            if skip>0{skip-=1;return Ok(false);}
+            let values=fields.iter().map(|&(side,slot)|if side==0{a}else{b}.map_or(Value::Null,|r|r.values[slot].clone())).collect();
+            if let Some(k)=top_k{
+                let candidate=RankedRow{values,keys:&order};
+                if heap.len()<k{heap.push(candidate);}
+                else if heap.peek().is_some_and(|worst|candidate.cmp(worst)==Ordering::Less){heap.pop();heap.push(candidate);}
+            }else{
+                if rows.len()>=max.min(cap){return Err(QueryError::JoinOutputLimit);}
+                rows.push(values);
+            }
+            Ok(order.is_empty()&&s.limit.is_some_and(|n|rows.len()>=n))
+        };
+        // One comparison plus INNER COUNT(*) has no residual or
+        // NULL-extension work. Count candidate intervals, not tuples.
+        if count_only&&kind==JoinType::Inner&&conditions.len()==1{
+            drop(emit);
+            for a in &left{
+                let key=&a.values[driving.left];
+                if matches!(key,Value::Null){continue;}
+                let lo=index.partition_point(|&j|compare_values(&right[j].values[driving.right],key,false,false)==Ordering::Less);
+                let hi=index.partition_point(|&j|compare_values(&right[j].values[driving.right],key,false,false)!=Ordering::Greater);
+                let spans=comparison_spans(driving.op,lo,hi,n);
+                count=count.checked_add(spans.iter().map(|&(a,b)|(b-a) as u128).sum::<u128>()).ok_or(QueryError::Overflow)?;
+            }
+            return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,max);
+        }
+        let mut done=false;
+        'left:for a in &left{
+            let key=&a.values[driving.left];
+            let spans=if matches!(key,Value::Null){[(0,0);2]}else{
+                let lo=index.partition_point(|&j|compare_values(&right[j].values[driving.right],key,false,false)==Ordering::Less);
+                let hi=index.partition_point(|&j|compare_values(&right[j].values[driving.right],key,false,false)!=Ordering::Greater);
+                comparison_spans(driving.op,lo,hi,n)
+            };
+            let mut matched=false;
+            'candidates:for (start,end) in spans{
+                for &j in &index[start..end]{
+                    projected_charge(&mut work,conditions.len(),self.limits.max_factor_rows)?;
+                    let b=&right[j];
+                    if !conditions[1..].iter().all(|c|ordered_test(&a.values[c.left],&b.values[c.right],c.op)){continue;}
+                    matched=true;
+                    if kind.existence(){break 'candidates;}
+                    if !matched_right.is_empty(){matched_right[j]=true;}
+                    if emit(Some(a),Some(b))?{done=true;break 'left;}
+                }
+            }
+            let retain=match kind{
+                JoinType::Semi=>matched,JoinType::Anti=>!matched,
+                JoinType::Left|JoinType::Full=>!matched,_=>false,
+            };
+            if retain&&emit(Some(a),None)?{done=true;break;}
+        }
+        if !done&&matches!(kind,JoinType::Right|JoinType::Full){
+            for (j,b) in right.iter().enumerate(){
+                if !matched_right[j]&&emit(None,Some(b))?{break;}
+            }
+        }
+        drop(emit);
+        if count_only{return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,max);}
+        if top_k.is_some(){rows=heap.into_vec().into_iter().map(|r|r.values).collect();}
+        finish_rows(rows,headings,&order,if order.is_empty(){0}else{s.offset},s.limit,max)
+    }
+}
+
+#[cfg(test)]
+mod comparison_join_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn comparison_counts_and_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(NULL),(4)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(2),(3),(NULL)").unwrap();
+        for (op,count) in [("<",4),("<=",6),(">",3),(">=",5),("<>",7)]{
+            assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a JOIN b ON a.k{op}b.k")),vec![vec![Value::Count(count)]]);
+        }
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"SELECT a.k,b.k FROM a LEFT JOIN b ON a.k<b.k ORDER BY a.k,b.k"),
+            vec![vec![i(1),i(2)],vec![i(1),i(2)],vec![i(1),i(3)],vec![i(2),i(3)],vec![i(4),Value::Null],vec![Value::Null,Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a FULL JOIN b ON a.k<b.k WHERE b.k IS NULL"),vec![vec![Value::Count(3)]]);
+        assert_eq!(rows(&mut db,"SELECT a.k FROM a ANTI JOIN b ON a.k<b.k ORDER BY a.k"),vec![vec![i(4)],vec![Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT a.k FROM a SEMI JOIN b ON a.k<b.k ORDER BY a.k"),vec![vec![i(1)],vec![i(2)]]);
+    }
+    #[test]
+    fn residual_equality_and_reverse_comparison(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(g BIGINT,k DECIMAL(18,2))").unwrap();
+        db.execute("CREATE TABLE b(g BIGINT,k DECIMAL(38,3))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1.00),(2,1.00),(1,3.00)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2.000),(2,0.500),(2,4.000)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON b.k>a.k AND a.g=b.g"),vec![vec![Value::Count(2)]]);
+        assert_eq!(rows(&mut db,"SELECT a.g FROM a JOIN b ON b.k>a.k AND a.g=b.g ORDER BY a.g LIMIT 1 OFFSET 1"),vec![vec![Value::Integer(2)]]);
+    }
+}

@@ -291,7 +291,7 @@ pub(crate) struct Select {
     // None = ALL, empty = DISTINCT, nonempty = DISTINCT ON columns.
     pub distinct:Option<Vec<Name>>,
     pub distinct_args:Vec<bool>,
-    pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub joins:Vec<JoinType>,
+    pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub range_comparisons:Vec<(Name,Compare,Name)>,pub joins:Vec<JoinType>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,pub qualify:Option<Condition>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
@@ -1883,7 +1883,7 @@ impl Parser<'_> {
                     temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
                 unnest_source:None,ppr_source:None,derived:None}
         };
-        let mut relations=vec![first];let mut equalities=Vec::new();let mut joins=Vec::new();
+        let mut relations=vec![first];let mut equalities=Vec::new();let mut range_comparisons=Vec::new();let mut joins=Vec::new();
         loop{
             let comma=self.take(Token::Comma);
             let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};
@@ -1925,16 +1925,19 @@ impl Parser<'_> {
             }
             if joins.last()==Some(&JoinType::Inner)&&self.eat("true"){continue;}
             loop{
-                let a=self.name()?;self.expect(Token::Op(Compare::Eq))?;let b=self.name()?;
+                let a=self.name()?;let Some(Token::Op(op))=self.next()else{return Err("JOIN ON requires a comparison".into());};let b=self.name()?;
                 // Bind ON names at the actual join stage, not to future inputs.
                 for n in [&a,&b] {
                     if n.qualifier.as_ref().map_or(true,|q|!relations.iter().any(|r|&r.alias==q)){
                         return Err("JOIN ON requires qualified columns of current inputs".into());
                     }
                 }
-                equalities.push((a,b));
+                if op==Compare::Eq{equalities.push((a,b));}else{range_comparisons.push((a,op,b));}
                 if !self.eat("and"){break;}
             }
+        }
+        if !range_comparisons.is_empty()&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("comparison JOIN currently requires two ordinary or derived inputs".into());
         }
         let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
         let mut groups=Vec::new();let mut grouping_sets=None;
@@ -2032,7 +2035,7 @@ impl Parser<'_> {
         if qualify.is_some()&&!items.iter().any(|i|matches!(i,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)))){
             return Err("QUALIFY requires a projected window function".into());
         }
-        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,grouping_sets,having,qualify,aliases,
+        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,joins,filter,groups,grouping_sets,having,qualify,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{

@@ -1223,6 +1223,9 @@ impl Database{
         if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.set_ops.is_empty(){return self.select_set(s);}
+        if !s.range_comparisons.is_empty()&&(window::has_window(&s)||s.grouping_sets.is_some()||s.having.is_some()){
+            return Err(error("comparison JOIN with windows or grouping extensions not yet supported"));
+        }
         if window::has_window(&s){return self.select_window(s);}
         if s.qualify.is_some(){return Err(error("QUALIFY requires window execution"));}
         if s.grouping_sets.is_some()||s.having.is_some(){return self.select_grouping_extensions(s);}
@@ -1375,6 +1378,9 @@ impl Database{
             filters[i]=Some(match filters[i].take(){
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
+        }
+        if !s.range_comparisons.is_empty(){
+            return self.select_comparison_join(&s,&schemas,&domains,&dictionaries,&bind,&output_bind,&filters);
         }
         let statistics=statistical_aggregate::has_statistics(&s);
         if statistics{
