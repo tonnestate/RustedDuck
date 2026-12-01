@@ -1936,8 +1936,8 @@ impl Parser<'_> {
                 if !self.eat("and"){break;}
             }
         }
-        if !range_comparisons.is_empty()&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
-            return Err("comparison JOIN currently requires two ordinary or derived inputs".into());
+        if !range_comparisons.is_empty()&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("comparison JOIN requires two to eight ordinary or derived inputs".into());
         }
         let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
         let mut groups=Vec::new();let mut grouping_sets=None;

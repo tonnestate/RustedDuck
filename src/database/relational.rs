@@ -293,6 +293,9 @@ struct ProjectedInput{
     index:BTreeMap<Vec<i64>,Vec<usize>>,
     // (local key position, preceding relation, preceding key position)
     edges:Vec<(usize,usize,usize)>,
+    // Logical comparisons use decoded values, never physical key IDs.
+    // The operator is oriented as preceding value OP local value.
+    ordered_edges:Vec<(usize,usize,usize,Compare)>,
 }
 fn projected_charge(work:&mut usize,n:usize,limit:usize)->Result<(),QueryError>{
     *work=work.checked_add(n).ok_or(QueryError::Overflow)?;
@@ -336,6 +339,9 @@ impl Database{
             s.joins.iter().any(|j|*j!=JoinType::Inner){
             return Err(error("multiway projected joins require two to eight INNER inputs"));
         }
+        let comparison=!s.range_comparisons.is_empty();
+        let count_only=comparison&&s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)));
+        if s.distinct_args.iter().any(|&v|v){return Err(error("DISTINCT multiway aggregates not yet supported"));}
         let mut requested=Vec::new();let mut headings=Vec::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
             match item{
@@ -349,10 +355,12 @@ impl Database{
                 Item::Column(name)=>{
                     requested.push(bind(name)?);headings.push(alias.clone().unwrap_or_else(||name.column.clone()));
                 }
-                _=>return Err(error("multiway JOIN projection requires named columns or star")),
+                Item::Aggregate(Agg::Count,None) if count_only=>headings.push(alias.clone().unwrap_or_else(||"count(*)".into())),
+                _=>return Err(error("multiway JOIN projection requires named columns, star or comparison COUNT(*)")),
             }
         }
         let order=bind_order(&s.order,&headings,|name|{
+            if count_only{return Err(error("ORDER BY must reference aggregate output"));}
             let c=bind(name)?;
             if let Some(i)=requested.iter().position(|v|*v==c){return Ok(i);}
             let i=requested.len();requested.push(c);Ok(i)
@@ -365,6 +373,27 @@ impl Database{
             let slot=if let Some(i)=columns.iter().position(|&i|i==c.column){i}
                 else{let i=columns.len();columns.push(c.column);i};
             fields.push((c.relation,slot));
+        }
+        let mut ordered_edges=vec![Vec::<(usize,usize,usize,Compare)>::new();n];
+        if comparison{
+            if s.range_comparisons.len().saturating_add(s.equalities.len())>64{
+                return Err(error("comparison JOIN condition limit"));
+            }
+            fn payload_slot(payloads:&mut [Vec<usize>],c:ColumnRef)->usize{
+                let cols=&mut payloads[c.relation];
+                if let Some(i)=cols.iter().position(|&i|i==c.column){i}else{let i=cols.len();cols.push(c.column);i}
+            }
+            for (a,op,b) in s.range_comparisons.iter().map(|(a,o,b)|(a,*o,b))
+                .chain(s.equalities.iter().map(|(a,b)|(a,Compare::Eq,b))){
+                let (mut a,mut b)=(bind(a)?,bind(b)?);let mut op=op;
+                if a.relation==b.relation{return Err(error("comparison JOIN requires cross-input conditions"));}
+                if a.relation>b.relation{std::mem::swap(&mut a,&mut b);op=reverse_comparison(op);}
+                if !ordered_join_compatible(domains[a.relation][a.column],domains[b.relation][b.column]){
+                    return Err(error("comparison JOIN requires compatible ordered scalar keys"));
+                }
+                let x=payload_slot(&mut payloads,a);let y=payload_slot(&mut payloads,b);
+                ordered_edges[b.relation].push((y,a.relation,x,op));
+            }
         }
         let mut key_lanes=vec![Vec::<usize>::new();n];
         let mut edges=vec![Vec::<(usize,usize,usize)>::new();n];
@@ -405,7 +434,7 @@ impl Database{
                     // Any NULL equality coordinate makes an INNER
                     // match impossible. Non-key NULLs remain payloads.
                     if keys.len()!=lanes.len(){continue;}
-                    projected_charge(&mut cells,lanes.len().saturating_add(payload.len()).saturating_add(edges[side].len()).saturating_add(2),MAX_PROJECTED_JOIN_CELLS)?;
+                    projected_charge(&mut cells,lanes.len().saturating_add(payload.len()).saturating_add(edges[side].len()).saturating_add(ordered_edges[side].len()).saturating_add(2),MAX_PROJECTED_JOIN_CELLS)?;
                     let values=payload.iter().map(|&c|super::wide_select::read_value_at(block,domains[side][c],&dictionaries[side],wide::start(&domains[side],c),row)).collect();
                     let key=edges[side].iter().map(|&(i,_,_)|keys[i]).collect::<Vec<_>>();
                     index.entry(key).or_default().push(rows.len());
@@ -413,9 +442,16 @@ impl Database{
                 }
                 Ok(())
             })?;
-            inputs.push(ProjectedInput{rows,index,edges:std::mem::take(&mut edges[side])});
+            if let Some(&(slot,_,_,_))=ordered_edges[side].first(){
+                for bucket in index.values_mut(){
+                    bucket.retain(|&j|rows[j].values[slot]!=Value::Null);
+                    bucket.sort_unstable_by(|&a,&b|compare_values(&rows[a].values[slot],&rows[b].values[slot],false,false));
+                }
+            }
+            inputs.push(ProjectedInput{rows,index,edges:std::mem::take(&mut edges[side]),ordered_edges:std::mem::take(&mut ordered_edges[side])});
         }
         if s.limit==Some(0)||inputs.iter().any(|i|i.rows.is_empty()){
+            if count_only{return finish_rows(vec![vec![Value::Count(0)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);}
             return Ok(ResultSet::Rows{columns:headings,rows:Vec::new()});
         }
         // Depth-first indexed traversal avoids storing the Cartesian
@@ -425,10 +461,15 @@ impl Database{
             inputs:&'a [ProjectedInput],fields:&'a [(usize,usize)],order:&'a [SortKey],
             chosen:Vec<usize>,rows:Vec<Vec<Value>>,heap:BinaryHeap<RankedRow<'a>>,
             work:usize,work_limit:usize,skip:usize,limit:Option<usize>,max:usize,top_k:Option<usize>,
+            count_only:bool,count:u128,
         }
         impl Walk<'_>{
             fn visit(&mut self,side:usize)->Result<bool,QueryError>{
                 if side==self.inputs.len(){
+                    if self.count_only{
+                        self.count=self.count.checked_add(1).ok_or(QueryError::Overflow)?;
+                        return Ok(false);
+                    }
                     if self.order.is_empty(){
                         if self.skip>0{self.skip-=1;return Ok(false);}
                         if self.limit.is_some_and(|n|self.rows.len()>=n){return Ok(true);}
@@ -447,12 +488,34 @@ impl Database{
                     return Ok(self.order.is_empty()&&self.limit.is_some_and(|n|self.rows.len()>=n));
                 }
                 let key=self.inputs[side].edges.iter().map(|&(_,r,c)|self.inputs[r].rows[self.chosen[r]].keys[c]).collect::<Vec<_>>();
-                let count=self.inputs[side].index.get(&key).map_or(0,Vec::len);
                 projected_charge(&mut self.work,1,self.work_limit)?;
-                for j in 0..count{
-                    projected_charge(&mut self.work,1,self.work_limit)?;
-                    self.chosen[side]=self.inputs[side].index[&key][j];
-                    if self.visit(side+1)?{return Ok(true);}
+                let inputs=self.inputs;
+                let input=&inputs[side];
+                let Some(bucket)=input.index.get(&key)else{return Ok(false);};
+                let spans=if let Some(&(slot,r,c,op))=input.ordered_edges.first(){
+                    let v=&self.inputs[r].rows[self.chosen[r]].values[c];
+                    if *v==Value::Null{return Ok(false);}
+                    let lo=bucket.partition_point(|&j|compare_values(&input.rows[j].values[slot],v,false,false)==Ordering::Less);
+                    let hi=bucket.partition_point(|&j|compare_values(&input.rows[j].values[slot],v,false,false)!=Ordering::Greater);
+                    comparison_spans(op,lo,hi,bucket.len())
+                }else{[(0,bucket.len()),(0,0)]};
+                // At the last input, an indexed interval with no residual
+                // comparisons can be counted directly without tuple expansion.
+                if self.count_only&&side+1==self.inputs.len()&&input.ordered_edges.len()<=1{
+                    self.count=self.count.checked_add(spans.iter().map(|&(a,b)|(b-a) as u128).sum::<u128>()).ok_or(QueryError::Overflow)?;
+                    return Ok(false);
+                }
+                for (a,b) in spans{
+                    for j in a..b{
+                        projected_charge(&mut self.work,input.ordered_edges.len().max(1),self.work_limit)?;
+                        let row=bucket[j];
+                        if !input.ordered_edges.iter().skip(1).all(|&(slot,r,c,op)|
+                            ordered_test(&self.inputs[r].rows[self.chosen[r]].values[c],&input.rows[row].values[slot],op)){
+                            continue;
+                        }
+                        self.chosen[side]=row;
+                        if self.visit(side+1)?{return Ok(true);}
+                    }
                 }
                 Ok(false)
             }
@@ -464,8 +527,9 @@ impl Database{
         let cell_cap=MAX_PROJECTED_JOIN_CELLS.saturating_sub(cells)/fields.len().max(1);
         if top_k.is_some_and(|k|k>cell_cap){return Err(QueryError::JoinOutputLimit.into());}
         let mut walk=Walk{inputs:&inputs,fields:&fields,order:&order,chosen:vec![0;n],rows:Vec::new(),heap:BinaryHeap::new(),
-            work:scanned,work_limit:self.limits.max_factor_rows,skip:if order.is_empty(){s.offset}else{0},limit:s.limit,max:max.min(cell_cap),top_k};
+            work:scanned,work_limit:self.limits.max_factor_rows,skip:if order.is_empty(){s.offset}else{0},limit:s.limit,max:max.min(cell_cap),top_k,count_only,count:0};
         walk.visit(0)?;
+        if count_only{return finish_rows(vec![vec![Value::Count(walk.count)]],headings,&order,s.offset,s.limit,max);}
         if order.is_empty(){return Ok(ResultSet::Rows{columns:headings,rows:walk.rows});}
         let rows=if top_k.is_some(){walk.heap.into_vec().into_iter().map(|r|r.values).collect()}else{walk.rows};
         finish_rows(rows,headings,&order,s.offset,s.limit,max)
@@ -693,6 +757,11 @@ impl Database{
     pub(super) fn select_comparison_join(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
         dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
         output_bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,filters:&[Option<Predicate>])->Result<ResultSet,DatabaseError>{
+        if schemas.len()>2{
+            // The common bounded traversal handles INNER chains. Logical
+            // equality conditions are bound there alongside range predicates.
+            return self.select_multiway_join_rows(s,schemas,domains,dictionaries,bind,filters,&[],&KeyRecodes::default(),None);
+        }
         if schemas.len()!=2||s.joins.len()!=1||!s.groups.is_empty()||s.distinct_args.iter().any(|&v|v){
             return Err(error("comparison JOIN requires two inputs and no grouped or DISTINCT aggregate"));
         }
@@ -886,5 +955,40 @@ mod comparison_join_tests{
         db.execute("INSERT INTO b VALUES (1,2.000),(2,0.500),(2,4.000)").unwrap();
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON b.k>a.k AND a.g=b.g"),vec![vec![Value::Count(2)]]);
         assert_eq!(rows(&mut db,"SELECT a.g FROM a JOIN b ON b.k>a.k AND a.g=b.g ORDER BY a.g LIMIT 1 OFFSET 1"),vec![vec![Value::Integer(2)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod multiway_comparison_join_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn mixed_range_chain_counts_and_projection(){
+        let mut db=Database::default();
+        for t in ["a","b","c"]{db.execute(&format!("CREATE TABLE {t}(k BIGINT,g BIGINT)")).unwrap();}
+        db.execute("INSERT INTO a VALUES (1,1),(2,2),(NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,1),(3,1),(3,2),(NULL,2)").unwrap();
+        db.execute("INSERT INTO c VALUES (3,1),(4,1),(4,2),(NULL,1)").unwrap();
+        let sql="FROM a JOIN b ON a.k<b.k AND a.g=b.g JOIN c ON b.k<c.k AND a.g=c.g";
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,&format!("SELECT a.k,b.k,c.k {sql} ORDER BY a.k,b.k,c.k")),
+            vec![vec![i(1),i(2),i(3)],vec![i(1),i(2),i(4)],vec![i(1),i(3),i(4)],vec![i(2),i(3),i(4)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) {sql}")),vec![vec![Value::Count(4)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) {sql} WHERE c.k>100")),vec![vec![Value::Count(0)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT a.k,b.k,c.k {sql} ORDER BY a.k,b.k,c.k LIMIT 1 OFFSET 2")),vec![vec![i(1),i(3),i(4)]]);
+    }
+    #[test]
+    fn reversed_and_disjoint_range_count_with_duplicates(){
+        let mut db=Database::default();
+        for t in ["a","b","c"]{db.execute(&format!("CREATE TABLE {t}(k BIGINT)")).unwrap();}
+        db.execute("INSERT INTO a VALUES (1),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(2),(3)").unwrap();
+        db.execute("INSERT INTO c VALUES (1),(2),(4),(NULL)").unwrap();
+        let sql="SELECT COUNT(*) FROM a JOIN b ON b.k>a.k JOIN c ON c.k<>b.k";
+        assert_eq!(rows(&mut db,sql),vec![vec![Value::Count(7)]]);
+        assert!(rows(&mut db,&format!("{sql} LIMIT 1 OFFSET 1")).is_empty());
     }
 }
