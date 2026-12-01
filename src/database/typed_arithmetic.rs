@@ -34,7 +34,7 @@ pub(super) fn expression_typed(e:&Scalar,types:&[LogicalType])->bool{
             _=>false,
         }
     }
-    schema_typed(types)||requires_typed(e)||(types.contains(&LogicalType::Varchar)&&contains_cast(e))
+    schema_typed(types)||requires_typed(e)||(types.contains(&LogicalType::Varchar)&&(contains_cast(e)||matches!(e,Scalar::Binary(..))))
 }
 pub(super) fn query_typed(s:&Select,types:&[LogicalType])->bool{
     s.items.iter().any(|i|match i{
@@ -1577,6 +1577,20 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     _=>return Err(error("unsupported temporal arithmetic")),
                 };
                 return Ok(Bound{ty:target,kind:Kind::TemporalBinary(*op,Box::new(l),Box::new(r))});
+            }
+            if integer_type(l.ty)||integer_type(r.ty){
+                let adopt=|e:&Scalar,b:Bound|->Result<Bound,DatabaseError>{
+                    if matches!(e,Scalar::Literal(Some(_))|Scalar::WideLiteral(_)){
+                        conditional_value(e,types,resolve)
+                    }else{Ok(b)}
+                };
+                l=adopt(a,l)?;r=adopt(b,r)?;
+            }
+            if integer_type(l.ty)&&integer_type(r.ty){
+                let target=math_common_domain(&[l.ty,r.ty])?;
+                if l.ty!=target{l=bind(&Scalar::Cast(Box::new(a.as_ref().clone()),target,false),types,resolve)?;}
+                if r.ty!=target{r=bind(&Scalar::Cast(Box::new(b.as_ref().clone()),target,false),types,resolve)?;}
+                return Ok(Bound{ty:target,kind:Kind::Binary(*op,Box::new(l),Box::new(r))});
             }
             // Literal adoption is performed in the floating operand's
             // precision, not by operating on a bit key or decimal coefficient.
@@ -3804,7 +3818,25 @@ impl Bound{
             }
             Kind::Binary(op,a,b)=>{
                 let left=a.eval(block,selected,n,work,dictionary)?;let right=b.eval(block,selected,n,work,dictionary)?;
-                if let LogicalType::Decimal(t)=self.ty{
+                if integer_type(self.ty){
+                    let mut out=vec![Vec::with_capacity(n);width];
+                    for i in 0..n{
+                        let value=if left[0].get(i).is_none()||right[0].get(i).is_none(){vec![None;width]}
+                        else{
+                            let x=math_integer(a.ty,&left,i)?;let y=math_integer(b.ty,&right,i)?;
+                            let v=if self.ty.unsigned()||self.ty==LogicalType::UHugeInt{
+                                let x=x.as_u128().ok_or(QueryError::Overflow)?;let y=y.as_u128().ok_or(QueryError::Overflow)?;
+                                wide::Integer::Unsigned(match op{Arithmetic::Add=>x.checked_add(y),Arithmetic::Subtract=>x.checked_sub(y),Arithmetic::Multiply=>x.checked_mul(y)}.ok_or(QueryError::Overflow)?)
+                            }else{
+                                let x=x.as_i128().ok_or(QueryError::Overflow)?;let y=y.as_i128().ok_or(QueryError::Overflow)?;
+                                wide::Integer::Signed(match op{Arithmetic::Add=>x.checked_add(y),Arithmetic::Subtract=>x.checked_sub(y),Arithmetic::Multiply=>x.checked_mul(y)}.ok_or(QueryError::Overflow)?)
+                            };
+                            wide::encode_value(self.ty,Some(v)).ok_or(QueryError::Overflow)?
+                        };
+                        for (dst,v) in out.iter_mut().zip(value){dst.push(v);}
+                    }
+                    out.into_iter().map(crate::representation::choose).collect()
+                }else if let LogicalType::Decimal(t)=self.ty{
                     let a=decimal_column(a.ty,left)?;let b=decimal_column(b.ty,right)?;
                     a.arithmetic(&b,*op,t).map_err(|_|QueryError::Overflow)?.lanes().to_vec()
                 }else{
@@ -4891,8 +4923,8 @@ mod stride_aggregate_sql_tests{
         db.execute("INSERT INTO t VALUES (1,[1,NULL,3,1,3],-2),(2,[],1),(3,NULL,1),(4,[1],NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT list_slice(l,-1,1,s),list_unique(l),list_count(l),list_aggregate(l,'sum'),list_aggregate(l,'min'),list_aggregate(l,'max'),list_aggregate(l,'avg'),list_aggregate(l,'count') FROM t ORDER BY id").unwrap()else{panic!("rows")};
         let list=|v:Vec<Option<i64>>|Value::BigIntList(v.into());
-        assert_eq!(rows[0],vec![list(vec![Some(3),Some(3),Some(1)]),Value::Unsigned(2),Value::Integer(4),Value::Integer(8),Value::Integer(1),Value::Integer(3),Value::float(2.0),Value::Integer(4)]);
-        assert_eq!(rows[1],vec![list(vec![]),Value::Unsigned(0),Value::Integer(0),Value::Null,Value::Null,Value::Null,Value::Null,Value::Integer(0)]);
+        assert_eq!(rows[0],vec![list(vec![Some(3),Some(3),Some(1)]),Value::Integer(2),Value::Integer(4),Value::Integer(8),Value::Integer(1),Value::Integer(3),Value::float(2.0),Value::Integer(4)]);
+        assert_eq!(rows[1],vec![list(vec![]),Value::Integer(0),Value::Integer(0),Value::Null,Value::Null,Value::Null,Value::Null,Value::Integer(0)]);
         assert_eq!(rows[2],vec![Value::Null;8]);
         assert_eq!(rows[3][0],Value::Null);
         db.execute("CREATE TABLE out AS SELECT list_unique(l) AS u,list_count(l) AS c FROM t").unwrap();
@@ -5163,7 +5195,7 @@ mod map_access_sql_tests{
         db.execute("CREATE TABLE out AS SELECT map_extract_value(list_histogram(k),3) AS n,map_keys(list_histogram(k)) AS k FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::UBigInt,LogicalType::BigIntList][..]));
         let ResultSet::Rows{rows,..}=db.execute("SELECT n FROM out WHERE n IS NOT NULL").unwrap()else{panic!("rows")};
-        assert_eq!(rows,vec![vec![Value::Unsigned(1)],vec![Value::Unsigned(1)]]);
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(1)]]);
     }
     #[test]
     fn wide_decimal_map_lookup(){
@@ -5187,10 +5219,12 @@ mod unsigned_list_sql_tests{
         db.execute("INSERT INTO t VALUES ([0,18446744073709551615,NULL],[9223372036854775808,0],[1,1,2])").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT list_min(u),list_max(u),list_extract(a,1),map_values(list_histogram(k)),map_extract(list_histogram(k),1),list_sort(u) FROM t").unwrap()else{panic!("rows")};
         let list=|v:Vec<Option<u64>>|Value::UBigIntList(v.into());
-        assert_eq!(rows[0],vec![Value::Unsigned(0),Value::Unsigned(u64::MAX as u128),Value::Unsigned(1u128<<63),list(vec![Some(2),Some(1)]),list(vec![Some(2)]),list(vec![Some(0),Some(u64::MAX),None])]);
+        assert_eq!(rows[0],vec![Value::Integer(0),Value::Integer(i128::from(u64::MAX)),Value::Integer(1i128<<63),list(vec![Some(2),Some(1)]),list(vec![Some(2)]),list(vec![Some(0),Some(u64::MAX),None])]);
         db.execute("CREATE TABLE out AS SELECT map_values(list_histogram(k)) AS c,CAST(a AS UBIGINT[]) AS a FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::UBigIntList,LogicalType::UBigIntList][..]));
         assert!(db.execute("INSERT INTO t VALUES ([-1],[0,1],[1])").is_err());
+        db.execute("CREATE TABLE bounds AS SELECT list_min(u) AS lo,list_max(u) AS hi,list_extract(a,1) AS first FROM t").unwrap();
+        assert_eq!(db.column_types("bounds"),Some(&[LogicalType::UBigInt;3][..]));
     }
 }
 
@@ -5288,7 +5322,7 @@ mod native_struct_sql_tests{
         db.execute("CREATE TABLE t(id BIGINT, name VARCHAR,k BIGINT[])").unwrap();
         db.execute("INSERT INTO t VALUES (1,'a',[1,1,2]),(2,NULL,[])").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(struct_pack(id:=id,name:=name),'ID'),struct_extract(struct_pack(id:=id,name:=name),'name'),map_extract_value(map_from_entries(map_entries(list_histogram(k))),1) FROM t ORDER BY id").unwrap()else{panic!("rows")};
-        assert_eq!(rows[0],vec![Value::Integer(1),Value::Text("a".into()),Value::Unsigned(2)]);
+        assert_eq!(rows[0],vec![Value::Integer(1),Value::Text("a".into()),Value::Integer(2)]);
         assert_eq!(rows[1],vec![Value::Integer(2),Value::Null,Value::Null]);
         db.execute("CREATE TABLE out AS SELECT struct_pack(id:=id,name:=name) AS s,map_entries(list_histogram(k)) AS e FROM t").unwrap();
         let types=db.column_types("out").unwrap();
@@ -5326,7 +5360,7 @@ mod native_struct_snapshot_tests{
         let ResultSet::Rows{rows:a,..}=db.execute(sql).unwrap()else{panic!("rows")};
         let ResultSet::Rows{rows:b,..}=restored.execute(sql).unwrap()else{panic!("rows")};
         assert_eq!(a,b);
-        assert_eq!(b,vec![vec![Value::Integer(1),Value::Unsigned(2)],vec![Value::Integer(2),Value::Null]]);
+        assert_eq!(b,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Null]]);
     }
 }
 
@@ -5402,7 +5436,7 @@ mod recursive_list_sql_tests{
         // Explicit BIGINT for the second ROW keeps both element schemas equal.
         let sql=sql.replace("row(10)","row(CAST(10 AS BIGINT))");
         let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows")};
-        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(1),Value::Integer(10),Value::Unsigned(2)],vec![Value::Integer(3),Value::Integer(1),Value::Integer(10),Value::Null]]);
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(1),Value::Integer(10),Value::Integer(2)],vec![Value::Integer(3),Value::Integer(1),Value::Integer(10),Value::Null]]);
     }
     #[test]
     fn recursive_array_cast_and_schema(){
@@ -5428,10 +5462,10 @@ mod recursive_key_sql_tests{
         db.execute("INSERT INTO t VALUES (7)").unwrap();
         let sql="SELECT list_sort([[3],[1],[2],[1],NULL])[1][1],list_reverse_sort([[3],[1],[2]])[1][1],list_grade_up([[3],[1],[2],[1],NULL]),list_unique([[3],[1],[2],[1],NULL]),length(list_distinct([[3],[1],[2],[1],NULL])) FROM t";
         let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
-        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(3),Value::BigIntList(vec![Some(2),Some(4),Some(3),Some(1),Some(5)].into()),Value::Unsigned(3),Value::Integer(3)]]);
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(3),Value::BigIntList(vec![Some(2),Some(4),Some(3),Some(1),Some(5)].into()),Value::Integer(3),Value::Integer(3)]]);
         db.execute("CREATE TABLE out AS SELECT list_sort([row(id),row(id),NULL]) AS r FROM t").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT r[1][1],list_unique(r),list_sort(r,'ASC','NULLS FIRST')[1] FROM out").unwrap()else{panic!("rows")};
-        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Unsigned(1),Value::Null]]);
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(1),Value::Null]]);
     }
 }
 
@@ -5566,11 +5600,11 @@ mod recursive_aggregate_sql_tests{
         db.execute("INSERT INTO t VALUES (7),(8)").unwrap();
         let sql="SELECT list_min([[2],[1],NULL])[1],list_max([[1],[2]])[1],list_mode([[2],[1],[1],[2]])[1],list_entropy([[1],[2],[1],[2],NULL]),struct_extract(map_entries(list_aggregate([[2],[1],[1]],'histogram'))[1],'value'),list_aggregate([[1],[2]],'max')[1] FROM t";
         let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
-        let expected=vec![Value::Integer(1),Value::Integer(2),Value::Integer(2),Value::float(1.0),Value::Unsigned(2),Value::Integer(2)];
+        let expected=vec![Value::Integer(1),Value::Integer(2),Value::Integer(2),Value::float(1.0),Value::Integer(2),Value::Integer(2)];
         assert_eq!(rows,vec![expected.clone(),expected]);
         db.execute("CREATE TABLE out AS SELECT list_histogram([row(id),row(id)]) AS h FROM t").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(map_entries(h)[1],'value') FROM out").unwrap()else{panic!("rows")};
-        assert_eq!(rows,vec![vec![Value::Unsigned(2)],vec![Value::Unsigned(2)]]);
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(2)]]);
     }
 }
 
@@ -5586,7 +5620,7 @@ mod recursive_map_sql_tests{
         db.execute("CREATE TABLE out AS SELECT map([[1],[2]],[[3],[4]]) AS m FROM t").unwrap();
         let sql="SELECT cardinality(m),map_extract_value(m,[1])[1],map_extract(m,[2])[1][1],map_contains(m,[1]),map_contains_value(m,[4]),map_contains_entry(m,[2],[4]),map_keys(m)[2][1],map_values(m)[1][1],m[CAST([1] AS BIGINT[])][1],map_extract_value(map_concat(m,map([[1]],[[9]])),[1])[1],length(map_extract(m,[9])) FROM out";
         let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows")};
-        let expected=vec![Value::Unsigned(2),Value::Integer(3),Value::Integer(4),Value::Boolean(true),Value::Boolean(true),Value::Boolean(true),Value::Integer(2),Value::Integer(3),Value::Integer(3),Value::Integer(9),Value::Integer(0)];
+        let expected=vec![Value::Integer(2),Value::Integer(3),Value::Integer(4),Value::Boolean(true),Value::Boolean(true),Value::Boolean(true),Value::Integer(2),Value::Integer(3),Value::Integer(3),Value::Integer(9),Value::Integer(0)];
         assert_eq!(rows,vec![expected.clone(),expected]);
         assert!(db.execute("SELECT map([[1],[1]],[[2],[3]]) FROM t").is_err());
         assert!(db.execute("SELECT map([[1],NULL],[[2],[3]]) FROM t").is_err());
@@ -5661,8 +5695,8 @@ mod enum_query_sql_tests{
         db.execute("INSERT INTO t VALUES (1,'z'),(2,'a'),(3,NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT enum_code(e),enum_first(e),enum_last(e),enum_range(e),enum_range_boundary(NULL,e),e < CAST('a' AS ENUM('z','a','m')),e < 'a' FROM t ORDER BY id").unwrap()else{panic!("rows")};
         let texts=|v:&[&str]|Value::TextList(v.iter().map(|s|Some(std::sync::Arc::<str>::from(*s))).collect::<Vec<_>>().into());
-        assert_eq!(rows[0],vec![Value::Unsigned(0),Value::Text("z".into()),Value::Text("m".into()),texts(&["z","a","m"]),texts(&["z"]),Value::Boolean(true),Value::Boolean(false)]);
-        assert_eq!(rows[1],vec![Value::Unsigned(1),Value::Text("z".into()),Value::Text("m".into()),texts(&["z","a","m"]),texts(&["z","a"]),Value::Boolean(false),Value::Boolean(false)]);
+        assert_eq!(rows[0],vec![Value::Integer(0),Value::Text("z".into()),Value::Text("m".into()),texts(&["z","a","m"]),texts(&["z"]),Value::Boolean(true),Value::Boolean(false)]);
+        assert_eq!(rows[1],vec![Value::Integer(1),Value::Text("z".into()),Value::Text("m".into()),texts(&["z","a","m"]),texts(&["z","a"]),Value::Boolean(false),Value::Boolean(false)]);
         assert_eq!(rows[2],vec![Value::Null,Value::Text("z".into()),Value::Text("m".into()),texts(&["z","a","m"]),texts(&["z","a","m"]),Value::Null,Value::Null]);
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t WHERE e > 'a'").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(1)]]);
@@ -5684,7 +5718,7 @@ mod json_sql_tests{
         db.execute("CREATE TABLE t(id BIGINT,j JSON)").unwrap();
         db.execute(r#"INSERT INTO t VALUES (1,'{ "a": [1,null,"x"], "n":123456789012345678901234567890 }'),(2,NULL)"#).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT json_valid(j),json_extract_string(j,'$.a[2]'),json_exists(j,'/a/1'),json_exists(j,'/absent'),json_type(j,'/a/1'),json_array_length(j,'/a'),CAST(json_extract(j,'/n') AS VARCHAR),json_extract_string(j,'/a/1'),json_valid('bad'),CAST(TRY_CAST('bad' AS JSON) AS VARCHAR) FROM t ORDER BY id").unwrap()else{panic!("rows")};
-        assert_eq!(rows[0],vec![Value::Boolean(true),Value::Text("x".into()),Value::Boolean(true),Value::Boolean(false),Value::Text("NULL".into()),Value::Unsigned(3),Value::Text("123456789012345678901234567890".into()),Value::Null,Value::Boolean(false),Value::Null]);
+        assert_eq!(rows[0],vec![Value::Boolean(true),Value::Text("x".into()),Value::Boolean(true),Value::Boolean(false),Value::Text("NULL".into()),Value::Integer(3),Value::Text("123456789012345678901234567890".into()),Value::Null,Value::Boolean(false),Value::Null]);
         assert_eq!(rows[1],vec![Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Boolean(false),Value::Null]);
         db.execute("CREATE TABLE copied AS SELECT j FROM t").unwrap();
         assert!(is_json_type(db.column_types("copied").unwrap()[0]));

@@ -3466,10 +3466,13 @@ mod native_avg_tests{
     fn avg_unsupported_paths_fail_closed(){
         let mut db=Database::default();
         db.execute("CREATE TABLE t (k BIGINT,v VARCHAR)").unwrap();
-        for q in ["SELECT AVG(v) FROM t","SELECT AVG(DISTINCT k) FROM t",
+        for q in ["SELECT AVG(v) FROM t",
             "SELECT AVG(a.k) FROM t AS a LEFT JOIN t AS b ON a.k=b.k LEFT JOIN t AS c ON b.k=c.k GROUP BY a.k","SELECT AVG(*) FROM t"]{
             assert!(db.execute(q).is_err(),"{q}");
         }
+        db.execute("INSERT INTO t VALUES (1,'a'),(1,'b'),(3,'c'),(NULL,'d')").unwrap();
+        let crate::database::ResultSet::Rows{rows,..}=db.execute("SELECT AVG(DISTINCT k) FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![crate::database::Value::float(2.0)]]);
     }
 }
 

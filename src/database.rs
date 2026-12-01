@@ -1256,8 +1256,13 @@ impl Database{
         if intervals&&(distinct.is_some()||!s.groups.is_empty()||s.distinct_args.iter().any(|&v|v)){
             return Err(error("INTERVAL grouping and DISTINCT normalization not yet supported"));
         }
-        let blobs=domains.iter().any(|d|d.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))));
-        if blobs&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){return Err(error("BLOB joins and DISTINCT aggregates not yet supported"));}
+        let blob_domain=|t:&LogicalType|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_);
+        let blobs=domains.iter().any(|d|d.iter().any(blob_domain));
+        let blob_payload_join=s.relations.len()==2&&s.groups.is_empty()&&distinct.is_none()&&
+            !s.distinct_args.iter().any(|&v|v)&&s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)));
+        if blobs&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v))&&!blob_payload_join{
+            return Err(error("BLOB aggregate joins and DISTINCT aggregates not yet supported"));
+        }
         let uuid=domains.iter().any(|d|d.contains(&LogicalType::Uuid));
         if uuid&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){return Err(error("UUID joins and DISTINCT aggregates not yet validated"));}
         let calendar=domains.iter().any(|d|d.iter().any(|t|t.is_temporal()));
@@ -1397,6 +1402,7 @@ impl Database{
             let mut text_keys=BTreeSet::new();let mut cross_text=false;
             for (a,b) in equalities{
                 let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
+                if blob_domain(&ta)||blob_domain(&tb){return Err(error("dictionary binary JOIN keys not yet supported"));}
                 if ta.is_float()||tb.is_float()||ta.is_decimal()||tb.is_decimal(){
                     return Err(error("floating/decimal JOIN keys not yet supported"));
                 }
@@ -1924,7 +1930,7 @@ mod native_map_sql_tests{
         let Value::Map(a,b,bytes)=&rows[0][0]else{panic!("map value")};
         assert_eq!((*a,*b),(k,v));
         assert_eq!(crate::nested::format_catalog_map(*a,*b,bytes).unwrap(),"{1=1, 3=2}");
-        assert_eq!(rows[0][1],Value::Unsigned(2));
+        assert_eq!(rows[0][1],Value::Integer(2));
         for row in &rows[1..]{assert_eq!(*row,vec![Value::Null;3]);}
         db.execute("CREATE TABLE h AS SELECT list_histogram(l) AS h FROM t").unwrap();
         assert_eq!(db.column_types("h"),Some(&[ty][..]));

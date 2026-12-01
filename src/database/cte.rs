@@ -722,12 +722,12 @@ mod json_relation_sql_tests{
     fn table_functions_ctas_scope_and_empty_schema(){
         let mut db=Database::default();
         let ResultSet::Rows{rows,..}=db.execute(r#"SELECT key,id,parent,CAST(value AS VARCHAR),fullkey FROM json_tree('{"a":[1,2]}') ORDER BY id"#).unwrap()else{panic!("rows")};
-        assert_eq!(rows[0],vec![Value::Null,Value::Unsigned(0),Value::Null,Value::Text(r#"{"a":[1,2]}"#.into()),Value::Text("$".into())]);
-        assert_eq!(rows[2],vec![Value::Text("0".into()),Value::Unsigned(3),Value::Unsigned(2),Value::Text("1".into()),Value::Text("$.a[0]".into())]);
+        assert_eq!(rows[0],vec![Value::Null,Value::Integer(0),Value::Null,Value::Text(r#"{"a":[1,2]}"#.into()),Value::Text("$".into())]);
+        assert_eq!(rows[2],vec![Value::Text("0".into()),Value::Integer(3),Value::Integer(2),Value::Text("1".into()),Value::Text("$.a[0]".into())]);
         db.execute(r#"CREATE TABLE out AS SELECT * FROM json_each('{"a":1,"b":2}')"#).unwrap();
         assert_eq!(db.column_types("out").unwrap().len(),9);
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM out ORDER BY id").unwrap()else{panic!("rows")};
-        assert_eq!(rows,vec![vec![Value::Unsigned(2)],vec![Value::Unsigned(4)]]);
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(4)]]);
         db.execute("CREATE TABLE empty_result AS SELECT * FROM json_tree(NULL)").unwrap();
         assert_eq!(db.column_types("empty_result").unwrap().len(),9);
         assert_eq!(db.catalog.len(),2);
@@ -761,7 +761,7 @@ mod json_lateral_tests{
         db.execute("CREATE TABLE t(id BIGINT,j JSON,p VARCHAR)").unwrap();
         db.execute(r#"INSERT INTO t VALUES (1,'{"a":[10,20]}','$.a'),(2,'{"a":[10,20]}','$.a'),(3,NULL,'$'),(4,'{"a":[]}','$.a'),(5,'{"a":[10,20]}','$.absent')"#).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,e.key,e.id FROM t, json_each(t.j,t.p) AS e ORDER BY t.id,e.id").unwrap()else{panic!("rows")};
-        let row=|i,k,n|vec![Value::Integer(i),Value::Text(k),Value::Unsigned(n)];
+        let row=|i,k,n|vec![Value::Integer(i),Value::Text(k),Value::Integer(n)];
         assert_eq!(rows,vec![row(1,"0".into(),3),row(1,"1".into(),4),row(2,"0".into(),3),row(2,"1".into(),4)]);
         let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,e.key FROM t LEFT JOIN LATERAL json_each(t.j,t.p) AS e ON TRUE ORDER BY t.id,e.key").unwrap()else{panic!("rows")};
         assert_eq!(rows.len(),7);
