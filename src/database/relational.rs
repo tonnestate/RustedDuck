@@ -25,7 +25,7 @@ impl Database{
         filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
         ->Result<ResultSet,DatabaseError>
     {
-        if schemas.len()>2{return self.select_multiway_join_rows(s,schemas,domains,dictionaries,bind,filters,equalities,recodes);}
+        if schemas.len()>2||equalities.is_empty(){return self.select_multiway_join_rows(s,schemas,domains,dictionaries,bind,filters,equalities,recodes);}
         if schemas.len()!=2||!s.groups.is_empty(){
             return Err(error("projected joins currently support two inputs without GROUP BY"));
         }
@@ -181,14 +181,40 @@ fn projected_charge(work:&mut usize,n:usize,limit:usize)->Result<(),QueryError>{
     Ok(())
 }
 impl Database{
+    // An independent product has cardinality equal to the product
+    // of its locally filtered input cardinalities. No pair allocation
+    // or tuple enumeration is required, including for self products.
+    pub(super) fn select_independent_count(&self,s:&Select,filters:&[Option<Predicate>])->Result<ResultSet,DatabaseError>{
+        if s.joins.iter().any(|j|*j!=JoinType::Inner)||filters.len()!=s.relations.len(){
+            return Err(error("invalid independent count plan"));
+        }
+        let mut counts=Vec::with_capacity(s.relations.len());
+        for (relation,filter) in s.relations.iter().zip(filters){
+            let mut table=self.catalog[&relation.table].table.query_view(cache_limit())?;
+            let program=filter.as_ref().map(|p|FilterProgram::compile(table.column_count(),p)).transpose().map_err(QueryError::from)?;
+            let mut count=0u128;
+            table.visit_indexed(program.as_ref(),|_,_,selection|{
+                count=count.checked_add(selection.rows().count() as u128).ok_or(QueryError::Overflow)?;
+                Ok(())
+            })?;
+            counts.push(count);
+            if count==0{break;}
+        }
+        let count=if counts.contains(&0){0}else{
+            counts.into_iter().try_fold(1u128,|a,b|a.checked_mul(b).ok_or(QueryError::Overflow))?
+        };
+        let headings=vec![s.aliases[0].clone().unwrap_or_else(||"count(*)".into())];
+        let keys=bind_order(&s.order,&headings,|_|Err(error("ORDER BY must reference the aggregate output")))?;
+        finish_rows(vec![vec![Value::Count(count)]],headings,&keys,s.offset,s.limit,self.limits.max_result_rows)
+    }
     fn select_multiway_join_rows(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
         dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
         filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
         ->Result<ResultSet,DatabaseError>{
         let n=schemas.len();
-        if !(3..=8).contains(&n)||!s.groups.is_empty()||s.joins.len()!=n-1||
+        if !(2..=8).contains(&n)||!s.groups.is_empty()||s.joins.len()!=n-1||
             s.joins.iter().any(|j|*j!=JoinType::Inner){
-            return Err(error("multiway projected joins require three to eight INNER inputs"));
+            return Err(error("multiway projected joins require two to eight INNER inputs"));
         }
         let mut requested=Vec::new();let mut headings=Vec::new();
         for (item,alias) in s.items.iter().zip(&s.aliases){
@@ -300,8 +326,9 @@ impl Database{
                 }
                 let key=self.inputs[side].edges.iter().map(|&(_,r,c)|self.inputs[r].rows[self.chosen[r]].keys[c]).collect::<Vec<_>>();
                 let count=self.inputs[side].index.get(&key).map_or(0,Vec::len);
-                projected_charge(&mut self.work,count.saturating_add(1),self.work_limit)?;
+                projected_charge(&mut self.work,1,self.work_limit)?;
                 for j in 0..count{
+                    projected_charge(&mut self.work,1,self.work_limit)?;
                     self.chosen[side]=self.inputs[side].index[&key][j];
                     if self.visit(side+1)?{return Ok(true);}
                 }
@@ -310,10 +337,12 @@ impl Database{
         }
         let max=self.limits.max_result_rows;
         let top_k=s.limit.and_then(|v|s.offset.checked_add(v)).filter(|&k|!order.is_empty()&&k>0&&k<=self.limits.max_factor_rows);
-        let result_cap=top_k.unwrap_or(max);
-        if result_cap.saturating_mul(fields.len().max(1))>MAX_PROJECTED_JOIN_CELLS{return Err(QueryError::JoinOutputLimit.into());}
+        // Charge actual retained output, rather than rejecting a wide
+        // small result using the configured maximum as its row count.
+        let cell_cap=MAX_PROJECTED_JOIN_CELLS.saturating_sub(cells)/fields.len().max(1);
+        if top_k.is_some_and(|k|k>cell_cap){return Err(QueryError::JoinOutputLimit.into());}
         let mut walk=Walk{inputs:&inputs,fields:&fields,order:&order,chosen:vec![0;n],rows:Vec::new(),heap:BinaryHeap::new(),
-            work:0,work_limit:self.limits.max_factor_rows,skip:if order.is_empty(){s.offset}else{0},limit:s.limit,max,top_k};
+            work:scanned,work_limit:self.limits.max_factor_rows,skip:if order.is_empty(){s.offset}else{0},limit:s.limit,max:max.min(cell_cap),top_k};
         walk.visit(0)?;
         if order.is_empty(){return Ok(ResultSet::Rows{columns:headings,rows:walk.rows});}
         let rows=if top_k.is_some(){walk.heap.into_vec().into_iter().map(|r|r.values).collect()}else{walk.rows};
@@ -334,5 +363,40 @@ mod projected_multiway_tests{
         db.execute("INSERT INTO c VALUES (9,7),(9,8),(NULL,0)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT a.x,c.y FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j WHERE c.y>7 ORDER BY a.x LIMIT 3 OFFSET 1").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Text("a".into()),Value::Integer(8)],vec![Value::Text("b".into()),Value::Integer(8)],vec![Value::Text("b".into()),Value::Integer(8)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod independent_product_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn cross_products_and_mixed_equijoins(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(NULL),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(1),(3)").unwrap();
+        db.execute("INSERT INTO c VALUES (1),(2)").unwrap();
+        let i=Value::Integer;
+        let result=rows(&mut db,"SELECT a.k,b.k FROM a CROSS JOIN b ORDER BY a.k,b.k LIMIT 4");
+        assert_eq!(result,vec![vec![i(1),i(1)],vec![i(1),i(1)],vec![i(1),i(3)],vec![i(2),i(1)]]);
+        assert_eq!(rows(&mut db,"SELECT a.k,c.k FROM a CROSS JOIN b JOIN c ON b.k=c.k WHERE a.k=2 ORDER BY c.k"),vec![vec![i(2),i(1)];2]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a,b,c"),vec![vec![Value::Count(18)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON TRUE WHERE a.k IS NULL"),vec![vec![Value::Count(3)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a CROSS JOIN b WHERE a.k=999"),vec![vec![Value::Count(0)]]);
+    }
+    #[test]
+    fn count_only_independent_self_products_do_not_expand(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)").unwrap();
+        let sql="SELECT COUNT(*) FROM a AS a1 CROSS JOIN a AS a2 CROSS JOIN a AS a3 CROSS JOIN a AS a4 CROSS JOIN a AS a5 CROSS JOIN a AS a6 CROSS JOIN a AS a7 CROSS JOIN a AS a8";
+        assert_eq!(rows(&mut db,sql),vec![vec![Value::Count(100_000_000)]]);
+        assert_eq!(rows(&mut db,"SELECT a1.k,a2.k FROM a AS a1 CROSS JOIN a AS a2 LIMIT 1").len(),1);
     }
 }

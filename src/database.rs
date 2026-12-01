@@ -1444,6 +1444,9 @@ impl Database{
             if !count_only||kind!=sql::JoinType::Inner{
                 return self.select_join_rows(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
             }
+            if physical_equalities.is_empty(){
+                return self.select_independent_count(&s,&filters);
+            }
             let plan=PreparedCountPlan::compile_recoded(&specs,&physical_equalities,self.limits.max_factor_rows,&recodes)?;
             // Each logical relation occurrence owns its own block wrappers
             // and predicate caches; immutable column buffers can be shared.

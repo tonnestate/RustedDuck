@@ -1888,11 +1888,17 @@ impl Parser<'_> {
             let comma=self.take(Token::Comma);
             let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};
             if comma||cross{
-                self.eat("lateral");
-                if relations.len()!=1{return Err("JSON lateral expansion currently requires one preceding table".into());}
+                let lateral=self.eat("lateral");
                 let relation=self.relation()?;
-                if relation.json_source.is_none()&&relation.unnest_source.is_none()&&relation.series_source.is_none(){return Err("CROSS JOIN currently requires a supported table function".into());}
-                relations.push(relation);joins.push(JoinType::Inner);break;
+                let expansion=relation.json_source.is_some()||relation.unnest_source.is_some()||relation.series_source.is_some();
+                if lateral||expansion{
+                    if relations.len()!=1||!expansion{return Err("lateral expansion requires one preceding table and a supported table function".into());}
+                    relations.push(relation);joins.push(JoinType::Inner);break;
+                }
+                if joins.iter().any(|j|*j!=JoinType::Inner){return Err("multiway outer/semi/anti joins not yet supported".into());}
+                relations.push(relation);joins.push(JoinType::Inner);
+                if relations.len()>16{return Err("too many relations".into());}
+                continue;
             }
             let explicit=if self.eat("inner"){Some(JoinType::Inner)}
                 else if self.eat("left"){Some(JoinType::Left)}
@@ -1917,6 +1923,7 @@ impl Parser<'_> {
                 }
                 self.word("true")?;break;
             }
+            if joins.last()==Some(&JoinType::Inner)&&self.eat("true"){continue;}
             loop{
                 let a=self.name()?;self.expect(Token::Op(Compare::Eq))?;let b=self.name()?;
                 // Bind ON names at the actual join stage, not to future inputs.
