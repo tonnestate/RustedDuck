@@ -1232,7 +1232,7 @@ mod named_decimal_window_tests{
         let mut db=Database::default();
         db.execute("CREATE TABLE nw(id INTEGER,g INTEGER,x BIGINT)").unwrap();
         db.execute("INSERT INTO nw VALUES (1,1,10),(2,1,20),(3,1,NULL),(4,2,40),(5,2,50)").unwrap();
-        let actual=rows(&mut db,"SELECT id,SUM(x) OVER w AS s,COUNT(x) OVER (w) AS n,RANK() OVER w AS rk,ROW_NUMBER() OVER z AS rn FROM nw WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),z AS (ORDER BY id DESC) ORDER BY id");
+        let actual=rows(&mut db,"SELECT id,SUM(x) OVER w AS s,COUNT(x) OVER w AS n,RANK() OVER w AS rk,ROW_NUMBER() OVER z AS rn FROM nw WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),z AS (ORDER BY id DESC) ORDER BY id");
         let expected=rows(&mut db,"SELECT id,SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s,COUNT(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n,RANK() OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rk,ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM nw ORDER BY id");
         assert_eq!(actual,expected);
         assert_eq!(actual[2],vec![Value::Integer(3),Value::Integer(20),Value::Integer(1),Value::Integer(3),Value::Integer(3)]);
@@ -1241,6 +1241,7 @@ mod named_decimal_window_tests{
         db.execute("CREATE TABLE nwout AS SELECT id,SUM(x) OVER w AS total FROM nw WINDOW w AS (PARTITION BY g)").unwrap();
         assert_eq!(db.column_types("nwout"),Some(&[LogicalType::Integer,LogicalType::HugeInt][..]));
         assert!(db.execute("SELECT SUM(x) OVER w FROM nw").is_err());
+        assert!(db.execute("SELECT SUM(x) OVER (w) FROM nw WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)").is_err());
         assert!(db.execute("SELECT SUM(x) OVER w FROM nw WINDOW w AS (),w AS ()").is_err());
         assert!(db.execute("SELECT LAG(x) OVER w FROM nw WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)").is_err());
     }
@@ -1398,5 +1399,43 @@ mod relative_argument_tests{
         let r=rows(&mut db,"SELECT LAG(x,step,'missing') OVER (ORDER BY id),LEAD(x,1,'end') OVER (ORDER BY id) FROM rw ORDER BY id");
         let t=|s:&str|Value::Text(s.into());
         assert_eq!(r,vec![vec![t("missing"),Value::Null],vec![Value::Null,t("c")],vec![Value::Null,t("end")]]);
+    }
+}
+
+
+#[cfg(test)]
+mod inherited_window_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn inherited_window_chain_matches_inline_and_direct_reference(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE iw(id BIGINT,g BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO iw VALUES (1,1,10),(2,1,20),(3,1,30),(4,2,40),(5,2,50)").unwrap();
+        let actual=rows(&mut db,"SELECT id,COUNT(*) OVER (p ORDER BY id),SUM(x) OVER (o ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),SUM(x) OVER f FROM iw WINDOW p AS (PARTITION BY g),o AS (p ORDER BY id),f AS (o ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id");
+        let expected=rows(&mut db,"SELECT id,COUNT(*) OVER (PARTITION BY g ORDER BY id),SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM iw ORDER BY id");
+        assert_eq!(actual,expected);
+        let i=Value::Integer;
+        assert_eq!(actual,vec![vec![i(1),i(1),i(10),i(60)],vec![i(2),i(2),i(30),i(50)],vec![i(3),i(3),i(50),i(30)],vec![i(4),i(1),i(40),i(90)],vec![i(5),i(2),i(90),i(50)]]);
+    }
+    #[test]
+    fn inherited_frames_validate_resolved_order_and_reject_overrides(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE iw(id BIGINT,g BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO iw VALUES (1,1,10),(2,1,20),(3,2,30)").unwrap();
+        let i=Value::Integer;
+        let r=rows(&mut db,"SELECT id,COUNT(*) OVER (o RANGE BETWEEN 1 PRECEDING AND CURRENT ROW),COUNT(*) OVER (o GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),COUNT(*) OVER (o) FROM iw WINDOW o AS (ORDER BY id) ORDER BY id");
+        assert_eq!(r,vec![vec![i(1),i(1),i(3),i(1)],vec![i(2),i(2),i(2),i(2)],vec![i(3),i(2),i(1),i(3)]]);
+        for sql in [
+            "SELECT COUNT(*) OVER (w ORDER BY x) FROM iw WINDOW w AS (ORDER BY id)",
+            "SELECT COUNT(*) OVER (w PARTITION BY x) FROM iw WINDOW w AS (PARTITION BY g)",
+            "SELECT COUNT(*) OVER (w) FROM iw WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            "SELECT COUNT(*) OVER w FROM iw WINDOW w AS (w)",
+            "SELECT COUNT(*) OVER w FROM iw WINDOW w AS (later),later AS (ORDER BY id)",
+            "SELECT COUNT(*) OVER (w RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM iw WINDOW w AS (PARTITION BY g)",
+            "SELECT COUNT(*) OVER (w GROUPS BETWEEN CURRENT ROW AND CURRENT ROW) FROM iw WINDOW w AS ()",
+        ]{assert!(db.execute(sql).is_err(),"{sql}");}
     }
 }

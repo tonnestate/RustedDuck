@@ -1464,26 +1464,29 @@ impl Parser<'_> {
             args.push(self.scalar(0)?);self.expect(Token::R)?;
         }
         self.word("over")?;
-        let named=if self.take(Token::L){
-            // OVER (name) is admitted without inheritance/overrides.
-            if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"partition"|"order"|"rows"|"range"|"groups"|"exclude")){
-                let name=self.ident()?;self.expect(Token::R)?;Some(name)
-            }else{None}
-        }else{Some(self.ident()?)};
-        let spec=if let Some(name)=named{
-            // The marker is local to parsing. All references are
-            // resolved in select_core before the AST leaves the parser.
-            args.push(Scalar::TextLiteral(name));
-            WindowSpec{kind,partitions:0,descending:0,nulls_first:0,frame:None,ignore_nulls,
-                exclude:FrameExclude::None,named:true,distinct,filtered,offset_arg,default_arg}
+        let (parent,mut spec,keys,copying)=if self.take(Token::L){
+            let (parent,spec,keys)=self.window_definition()?;
+            (parent,spec,keys,true)
         }else{
-            let (mut spec,keys)=self.window_definition()?;
-            spec.kind=kind;spec.ignore_nulls=ignore_nulls;spec.distinct=distinct;spec.filtered=filtered;spec.offset_arg=offset_arg;spec.default_arg=default_arg;
-            Self::validate_window(spec)?;args.extend(keys);spec
+            (Some(self.ident()?),WindowSpec{kind,partitions:0,descending:0,nulls_first:0,frame:None,
+                ignore_nulls,exclude:FrameExclude::None,named:false,distinct,filtered,offset_arg,default_arg},
+                Vec::new(),false)
         };
+        spec.kind=kind;spec.ignore_nulls=ignore_nulls;spec.distinct=distinct;spec.filtered=filtered;
+        spec.offset_arg=offset_arg;spec.default_arg=default_arg;
+        args.extend(keys);
+        if let Some(name)=parent{
+            // Parser-local markers are stripped before the AST is
+            // returned. Direct reference and copying have distinct
+            // frame semantics in DuckDB.
+            spec.named=true;args.push(Scalar::TextLiteral(name));args.push(Scalar::Boolean(copying));
+        }else{Self::validate_window(spec)?;}
         Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))))
     }
-    fn window_definition(&mut self)->Result<(WindowSpec,Vec<Scalar>),String>{
+    fn window_definition(&mut self)->Result<(Option<String>,WindowSpec,Vec<Scalar>),String>{
+        let parent=if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"partition"|"order"|"rows"|"range"|"groups"|"exclude")){
+            Some(self.ident()?)
+        }else{None};
         let mut args=Vec::new();
         let mut partitions=0u8;let mut descending=0u32;let mut nulls_first=0u32;
         if self.eat("partition"){
@@ -1521,14 +1524,6 @@ impl Parser<'_> {
             if interval&&[start,end].iter().any(|b|b.offset().is_some()){
                 return Err("cannot mix numeric and INTERVAL RANGE offsets".into());
             }
-            if unit==FrameUnit::Range&&[start,end].iter().any(|b|b.is_offset()){
-                if args.len()!=usize::from(partitions)+1{
-                    return Err("RANGE offset requires exactly one ORDER BY column".into());
-                }
-            }
-            if unit==FrameUnit::Groups&&args.len()==usize::from(partitions){
-                return Err("GROUPS requires ORDER BY".into());
-            }
             Some(WindowFrame{unit,start,end})
         }else{None};
         let exclude=if self.eat("exclude"){
@@ -1539,7 +1534,39 @@ impl Parser<'_> {
             else{self.word("no")?;self.word("others")?;FrameExclude::None}
         }else{FrameExclude::None};
         self.expect(Token::R)?;
-        Ok((WindowSpec{kind:WindowKind::RowNumber,partitions,descending,nulls_first,frame,ignore_nulls:false,exclude,named:false,distinct:false,filtered:false,offset_arg:false,default_arg:false},args))
+        let spec=WindowSpec{kind:WindowKind::RowNumber,partitions,descending,nulls_first,frame,ignore_nulls:false,exclude,named:false,distinct:false,filtered:false,offset_arg:false,default_arg:false};
+        if parent.is_none(){Self::validate_window_layout(spec,args.len())?;}
+        Ok((parent,spec,args))
+    }
+    fn validate_window_layout(spec:WindowSpec,keys:usize)->Result<(),String>{
+        let order=keys.checked_sub(usize::from(spec.partitions)).ok_or("invalid window layout")?;
+        if order>32{return Err("window ordering key limit".into());}
+        if let Some(f)=spec.frame{
+            if f.unit==FrameUnit::Range&&[f.start,f.end].iter().any(|b|b.is_offset())&&order!=1{
+                return Err("RANGE offset requires exactly one ORDER BY column".into());
+            }
+            if f.unit==FrameUnit::Groups&&order==0{return Err("GROUPS requires ORDER BY".into());}
+        }
+        Ok(())
+    }
+    fn inherit_window(name:&str,base:&(WindowSpec,Vec<Scalar>),mut child:WindowSpec,
+        local:Vec<Scalar>,copying:bool)->Result<(WindowSpec,Vec<Scalar>),String>{
+        let (parent,keys)=base;
+        if copying&&parent.frame.is_some(){return Err(format!("cannot copy frame clause of window {name}"));}
+        let pp=usize::from(parent.partitions);let cp=usize::from(child.partitions);
+        let inherited_order=keys.len().checked_sub(pp).ok_or("invalid inherited window")?;
+        let local_order=local.len().checked_sub(cp).ok_or("invalid local window")?;
+        if pp!=0&&cp!=0{return Err(format!("cannot override PARTITION BY clause of window {name}"));}
+        if inherited_order!=0&&local_order!=0{return Err(format!("cannot override ORDER BY clause of window {name}"));}
+        let mut merged=Vec::with_capacity(keys.len()+local.len());
+        if cp!=0{merged.extend_from_slice(&local[..cp]);}else{merged.extend_from_slice(&keys[..pp]);child.partitions=parent.partitions;}
+        if local_order!=0{merged.extend_from_slice(&local[cp..]);}else{
+            merged.extend_from_slice(&keys[pp..]);child.descending=parent.descending;child.nulls_first=parent.nulls_first;
+        }
+        if !copying{child.frame=parent.frame;child.exclude=parent.exclude;}
+        child.named=false;
+        Self::validate_window_layout(child,merged.len())?;
+        Ok((child,merged))
     }
     fn validate_window(spec:WindowSpec)->Result<(),String>{
         if spec.frame.is_some()&&matches!(spec.kind,WindowKind::Lag(_)|WindowKind::Lead(_)){
@@ -1970,7 +1997,11 @@ impl Parser<'_> {
             loop{
                 if windows.len()>=64{return Err("named window limit".into());}
                 let name=self.ident()?;self.word("as")?;self.expect(Token::L)?;
-                let definition=self.window_definition()?;
+                let (parent,spec,keys)=self.window_definition()?;
+                let definition=if let Some(parent)=parent{
+                    let base=windows.get(&parent).ok_or_else(||format!("window {parent} does not exist"))?;
+                    Self::inherit_window(&parent,base,spec,keys,true)?
+                }else{(spec,keys)};
                 if windows.insert(name,definition).is_some(){return Err("duplicate window name".into());}
                 if !self.take(Token::Comma){break;}
             }
@@ -1978,11 +2009,15 @@ impl Parser<'_> {
         for item in &mut items{
             if let Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))=item{
                 if spec.named{
+                    let Some(Scalar::Boolean(copying))=args.pop()else{return Err("invalid window reference mode".into());};
                     let Some(Scalar::TextLiteral(name))=args.pop()else{return Err("invalid window reference".into());};
-                    let (definition,keys)=windows.get(&name).ok_or_else(||format!("unknown window {name}"))?;
-                    let resolved=WindowSpec{kind:spec.kind,ignore_nulls:spec.ignore_nulls,distinct:spec.distinct,filtered:spec.filtered,offset_arg:spec.offset_arg,default_arg:spec.default_arg,..*definition};
+                    let base=windows.get(&name).ok_or_else(||format!("unknown window {name}"))?;
+                    let payload=spec.kind.payload_count()+usize::from(spec.offset_arg)+usize::from(spec.default_arg)+usize::from(spec.filtered);
+                    if args.len()<payload{return Err("invalid window argument layout".into());}
+                    let local=args.split_off(payload);
+                    let (resolved,keys)=Self::inherit_window(&name,base,*spec,local,copying)?;
                     Self::validate_window(resolved)?;*spec=resolved;
-                    args.extend(keys.iter().cloned());
+                    args.extend(keys);
                 }
             }
         }
