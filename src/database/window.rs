@@ -89,9 +89,15 @@ impl Database{
                     if !key_type(types[c]){return Err(error("unsupported window order type"));}
                     keys.push((slot,spec.descending&(1u32<<i)!=0,spec.nulls_first&(1u32<<i)!=0));
                 }
-                if spec.frame.is_some_and(offset_range){
-                    if slots.len()-split!=1||!range_key_type(types[slots[split].1]){
-                        return Err(error("RANGE offsets currently require a <=64-bit integral or DECIMAL ORDER BY column"));
+                if let Some(f)=spec.frame.filter(|f|offset_range(*f)){
+                    if slots.len()-split!=1{return Err(error("RANGE offset requires one ORDER BY column"));}
+                    let ty=types[slots[split].1];
+                    if temporal_range(f){
+                        if !matches!(ty,LogicalType::Date|LogicalType::Timestamp){
+                            return Err(error("INTERVAL RANGE currently requires DATE or TIMESTAMP"));
+                        }
+                    }else if !range_key_type(ty){
+                        return Err(error("numeric RANGE offsets require a <=64-bit integral or DECIMAL ORDER BY column"));
                     }
                 }
                 let output=projection.len();
@@ -259,7 +265,7 @@ fn clipped(bound:FrameBound,pos:usize,size:usize,upper:bool)->usize{
     let x=match bound{
         UnboundedPreceding=>return 0,UnboundedFollowing=>return size,
         Preceding(n)=>p-n as i128,Current=>p,Following(n)=>p+n as i128,
-        DecimalPreceding(..)|DecimalFollowing(..)=>unreachable!("decimal offset only admitted for RANGE"),
+        DecimalPreceding(..)|DecimalFollowing(..)|IntervalPreceding(..)|IntervalFollowing(..)=>unreachable!("decimal offset only admitted for RANGE"),
     }+i128::from(upper);
     x.clamp(0,size as i128) as usize
 }
@@ -276,7 +282,10 @@ fn frame_at(frame:Option<WindowFrame>,pos:usize,group:usize,edges:&[usize])->(us
     (a,b.max(a))
 }
 fn offset_range(f:WindowFrame)->bool{
-    f.unit==FrameUnit::Range&&[f.start,f.end].iter().any(|b|b.offset().is_some())
+    f.unit==FrameUnit::Range&&[f.start,f.end].iter().any(|b|b.is_offset())
+}
+fn temporal_range(f:WindowFrame)->bool{
+    f.unit==FrameUnit::Range&&[f.start,f.end].iter().any(|b|b.interval_offset().is_some())
 }
 fn range_key_type(t:LogicalType)->bool{
     matches!(t,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::BigInt|
@@ -325,6 +334,69 @@ impl RangeCoordinates{
                     if upper{cmp!=Ordering::Greater}else{cmp==Ordering::Less}
                 })
             }
+        }
+    }
+}
+
+// Calendar RANGE keys retain their original date/timestamp coordinate.
+// DATE keys are compared on a microsecond lattice in i128 to preserve
+// sub-day boundaries and avoid overflowing an intermediate day product.
+struct TemporalRange{
+    start:usize,keys:Vec<i128>,raw:Vec<i64>,ty:LogicalType,descending:bool,
+}
+impl TemporalRange{
+    fn new(source:&[Vec<Value>],permutation:&[usize],start:usize,end:usize,key:SortKey)->Result<Self,DatabaseError>{
+        let (slot,descending,_)=key;
+        let mut first=start;let mut keys=Vec::new();let mut raw=Vec::new();
+        let mut ty=LogicalType::Timestamp;
+        for k in start..end{
+            let v=&source[permutation[k]][slot];
+            let (t,r)=match v{
+                Value::Null=>{if keys.is_empty(){first=k+1;}continue;},
+                Value::Date(d)=>(LogicalType::Date,i64::from(*d)),
+                Value::Timestamp(t)=>(LogicalType::Timestamp,*t),
+                _=>return Err(error("invalid temporal RANGE key")),
+            };
+            ty=t;raw.push(r);
+            let coord=if t==LogicalType::Date{
+                if r==i64::from(i32::MIN){i128::from(i64::MIN)*1_000_000}
+                else if r==i64::from(i32::MAX){i128::from(i64::MAX)*1_000_000}
+                else{i128::from(r)*86_400_000_000}
+            }else{i128::from(r)};
+            keys.push(if descending{-coord}else{coord});
+        }
+        Ok(Self{start:first,keys,raw,ty,descending})
+    }
+    fn boundary(&self,k:usize,peer:usize,edges:&[usize],bound:FrameBound,upper:bool)->Result<usize,DatabaseError>{
+        use FrameBound::*;
+        Ok(match bound{
+            UnboundedPreceding=>edges[0],
+            UnboundedFollowing=>edges[edges.len()-1],
+            Current=>edges[peer+usize::from(upper)],
+            b=>{
+                let Some(i)=k.checked_sub(self.start).filter(|&i|i<self.raw.len())else{
+                    return Ok(edges[peer+usize::from(upper)]);
+                };
+                let (preceding,interval)=b.interval_offset().ok_or_else(||error("invalid temporal RANGE offset"))?;
+                let raw=self.raw[i];
+                let infinite=if self.ty==LogicalType::Date{
+                    raw==i64::from(i32::MIN)||raw==i64::from(i32::MAX)
+                }else{raw==i64::MIN||raw==i64::MAX};
+                if infinite{return Ok(edges[peer+usize::from(upper)]);}
+                let target=crate::temporal::apply_interval(self.ty,raw,interval,preceding!=self.descending)
+                    .map_err(error)?;
+                let target=if self.descending{-i128::from(target)}else{i128::from(target)};
+                self.start+self.keys.partition_point(|&v|if upper{v<=target}else{v<target})
+            }
+        })
+    }
+}
+enum RangeIndex{Numeric(RangeCoordinates),Temporal(TemporalRange)}
+impl RangeIndex{
+    fn boundary(&self,k:usize,peer:usize,edges:&[usize],bound:FrameBound,upper:bool)->Result<usize,DatabaseError>{
+        match self{
+            Self::Numeric(r)=>Ok(r.boundary(k,peer,edges,bound,upper)),
+            Self::Temporal(r)=>r.boundary(k,peer,edges,bound,upper),
         }
     }
 }
@@ -468,12 +540,12 @@ impl<T:Copy+Default> SummaryTree<T>{
     }
 }
 fn call_intervals(c:&Call,k:usize,start:usize,peer_index:&[usize],edges:&[usize],
-    range:Option<&RangeCoordinates>)->Result<[(usize,usize);3],DatabaseError>{
+    range:Option<&RangeIndex>)->Result<[(usize,usize);3],DatabaseError>{
     let peer=peer_index[k-start];
     let (a,b)=if let Some(f)=c.frame.filter(|f|offset_range(*f)){
         let r=range.ok_or_else(||error("missing RANGE coordinates"))?;
-        let a=r.boundary(k,peer,edges,f.start,false);
-        let b=r.boundary(k,peer,edges,f.end,true);(a,b.max(a))
+        let a=r.boundary(k,peer,edges,f.start,false)?;
+        let b=r.boundary(k,peer,edges,f.end,true)?;(a,b.max(a))
     }else{frame_at(c.frame,k-start,peer,edges)};
     Ok(included(a,b,k,edges[peer],edges[peer+1],c.exclude))
 }
@@ -570,7 +642,10 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
     use WindowKind::*;
     let start=edges[0];let end=edges[edges.len()-1];let size=end-start;
     let range=if calls.iter().any(|c|c.frame.is_some_and(offset_range)){
-        Some(RangeCoordinates::new(source,permutation,start,end,*order.first().ok_or_else(||error("RANGE requires ORDER BY"))?)?)
+        let key=*order.first().ok_or_else(||error("RANGE requires ORDER BY"))?;
+        if calls.iter().any(|c|c.frame.is_some_and(temporal_range)){
+            Some(RangeIndex::Temporal(TemporalRange::new(source,permutation,start,end,key)?))
+        }else{Some(RangeIndex::Numeric(RangeCoordinates::new(source,permutation,start,end,key)?))}
     }else{None};
     let mut by_value=BTreeMap::<Option<usize>,Vec<&Call>>::new();
     let mut pairs=BTreeMap::<(usize,usize),Vec<&Call>>::new();
@@ -779,7 +854,7 @@ mod advanced_frame_tests{
         let coordinate=|b:FrameBound|match b{
             UnboundedPreceding=>i128::MIN,UnboundedFollowing=>i128::MAX,
             Preceding(n)=>-(n as i128),Current=>0,Following(n)=>n as i128,
-            DecimalPreceding(..)|DecimalFollowing(..)=>unreachable!(),
+            DecimalPreceding(..)|DecimalFollowing(..)|IntervalPreceding(..)|IntervalFollowing(..)=>unreachable!(),
         };
         for unit in [FrameUnit::Rows,FrameUnit::Groups]{
             for &a in &bounds{for &b in &bounds{
@@ -1100,5 +1175,36 @@ mod window_rank_tests{
         assert_eq!(rows,vec![vec![i(1),f(10.0),f(10.0),i(10),i(10)],vec![i(2),f(20.0),f(15.0),i(10),i(30)],
             vec![i(3),f(20.0),f(15.0),i(10),i(30)],vec![i(4),f(25.0),f(22.5),i(20),i(30)],vec![i(5),f(30.0),f(25.0),i(20),i(40)]]);
         assert!(db.execute("SELECT QUANTILE_DISC(x,1.1) OVER () FROM qw").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod temporal_range_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn date_month_end_and_null_peers(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE tr(id INTEGER,d DATE,x BIGINT)").unwrap();
+        db.execute("INSERT INTO tr VALUES (1,'2024-01-30',10),(2,'2024-02-29',20),(3,'2024-03-30',30),(4,'2024-03-31',40),(5,NULL,50)").unwrap();
+        let i=Value::Integer;
+        let r=rows(&mut db,"SELECT id,SUM(x) OVER w,COUNT(*) OVER w FROM tr WINDOW w AS (ORDER BY d RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW) ORDER BY id");
+        assert_eq!(r,vec![vec![i(1),i(10),i(1)],vec![i(2),i(30),i(2)],vec![i(3),i(50),i(2)],vec![i(4),i(90),i(3)],vec![i(5),i(50),i(1)]]);
+        let r=rows(&mut db,"SELECT id,COUNT(*) OVER (ORDER BY d DESC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) FROM tr ORDER BY id");
+        assert_eq!(r,vec![vec![i(1),i(2)],vec![i(2),i(1)],vec![i(3),i(2)],vec![i(4),i(1)],vec![i(5),i(1)]]);
+        assert!(db.execute("SELECT COUNT(*) OVER (ORDER BY d RANGE INTERVAL '-1 day' PRECEDING) FROM tr").is_err());
+        assert!(db.execute("SELECT COUNT(*) OVER (ORDER BY id RANGE INTERVAL 1 DAY PRECEDING) FROM tr").is_err());
+    }
+    #[test]
+    fn timestamp_subday_range_with_exclusion(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE tr(id INTEGER,t TIMESTAMP,x BIGINT)").unwrap();
+        db.execute("INSERT INTO tr VALUES (1,'2024-02-29 23:00:00',10),(2,'2024-03-01 00:00:00',20),(3,'2024-03-01 00:30:00',30)").unwrap();
+        let i=Value::Integer;
+        let r=rows(&mut db,"SELECT id,SUM(x) OVER (ORDER BY t RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND INTERVAL '1' HOUR FOLLOWING EXCLUDE CURRENT ROW) FROM tr ORDER BY id");
+        assert_eq!(r,vec![vec![i(1),i(20)],vec![i(2),i(40)],vec![i(3),i(20)]]);
     }
 }

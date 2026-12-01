@@ -151,7 +151,7 @@ impl WindowKind{
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub(crate) enum FrameUnit{Rows,Groups,Range}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
-pub(crate) enum FrameBound{UnboundedPreceding,Preceding(usize),Current,Following(usize),UnboundedFollowing,DecimalPreceding(u128,u8),DecimalFollowing(u128,u8)}
+pub(crate) enum FrameBound{UnboundedPreceding,Preceding(usize),Current,Following(usize),UnboundedFollowing,DecimalPreceding(u128,u8),DecimalFollowing(u128,u8),IntervalPreceding(i32,i32,i64),IntervalFollowing(i32,i32,i64)}
 impl FrameBound{
     pub(crate) fn offset(self)->Option<(bool,u128,u8)>{
         match self{
@@ -160,10 +160,25 @@ impl FrameBound{
             _=>None,
         }
     }
+    pub(crate) fn interval_offset(self)->Option<(bool,crate::temporal::Interval)>{
+        match self{
+            Self::IntervalPreceding(months,days,micros)=>Some((true,crate::temporal::Interval{months,days,micros})),
+            Self::IntervalFollowing(months,days,micros)=>Some((false,crate::temporal::Interval{months,days,micros})),
+            _=>None,
+        }
+    }
+    pub(crate) fn is_offset(self)->bool{self.offset().is_some()||self.interval_offset().is_some()}
     fn coordinate(self)->(i8,i128,i128){
         match self{
             Self::UnboundedPreceding=>(-2,0,0),Self::UnboundedFollowing=>(2,0,0),Self::Current=>(0,0,0),
             b=>{
+                if let Some((negative,i))=b.interval_offset(){
+                    // Month and day lengths are calendar-dependent. Only
+                    // direction is statically comparable; the actual frame
+                    // endpoints are compared at execution for each row.
+                    if i.months==0&&i.days==0&&i.micros==0{return (0,0,0);}
+                    return (if negative{-1}else{1},0,0);
+                }
                 let (negative,n,s)=b.offset().expect("offset bound");
                 if n==0{return (0,0,0);}
                 let base=10u128.pow(u32::from(s));
@@ -178,6 +193,7 @@ impl FrameBound{
         Self::UnboundedFollowing=>"UNBOUNDED FOLLOWING".into(),
         Self::Current=>"CURRENT ROW".into(),
         Self::Preceding(n)=>format!("{n} PRECEDING"),Self::Following(n)=>format!("{n} FOLLOWING"),
+        Self::IntervalPreceding(m,d,u)|Self::IntervalFollowing(m,d,u)=>format!("INTERVAL '{m} months {d} days {u} microseconds' {}",if matches!(self,Self::IntervalPreceding(..)){"PRECEDING"}else{"FOLLOWING"}),
         Self::DecimalPreceding(n,s)|Self::DecimalFollowing(n,s)=>{
             let base=10u128.pow(u32::from(s));
             format!("{}.{:0width$} {}",n/base,n%base,if matches!(self,Self::DecimalPreceding(..)){"PRECEDING"}else{"FOLLOWING"},width=usize::from(s))
@@ -1316,6 +1332,21 @@ impl Parser<'_> {
             self.word("following")?;return Ok(UnboundedFollowing);
         }
         if self.eat("current"){self.word("row")?;return Ok(Current);}
+        if self.eat("interval"){
+            if unit!=FrameUnit::Range{return Err("INTERVAL offset requires RANGE".into());}
+            let raw=if matches!(self.peek(),Some(Token::Text(_))){
+                let raw=self.text_literal()?;
+                // Also support the standard INTERVAL '3' DAY spelling.
+                if raw.parse::<i128>().is_ok(){format!("{raw} {}",self.ident()?)}else{raw}
+            }else{
+                let n=self.nonnegative()?;
+                format!("{n} {}",self.ident()?)
+            };
+            let i=crate::temporal::Interval::parse(&raw)?;
+            if i.months<0||i.days<0||i.micros<0{return Err("negative or mixed-sign window interval".into());}
+            if self.eat("preceding"){return Ok(IntervalPreceding(i.months,i.days,i.micros));}
+            self.word("following")?;return Ok(IntervalFollowing(i.months,i.days,i.micros));
+        }
         self.take(Token::Plus);
         if unit==FrameUnit::Range{
             if let Some(Token::Real(raw))=self.peek().cloned(){
@@ -1465,7 +1496,11 @@ impl Parser<'_> {
             if start==UnboundedFollowing||end==UnboundedPreceding||start.coordinate()>end.coordinate(){
                 return Err("invalid window frame bounds".into());
             }
-            if unit==FrameUnit::Range&&[start,end].iter().any(|b|b.offset().is_some()){
+            let interval=[start,end].iter().any(|b|b.interval_offset().is_some());
+            if interval&&[start,end].iter().any(|b|b.offset().is_some()){
+                return Err("cannot mix numeric and INTERVAL RANGE offsets".into());
+            }
+            if unit==FrameUnit::Range&&[start,end].iter().any(|b|b.is_offset()){
                 if args.len()!=usize::from(partitions)+1{
                     return Err("RANGE offset requires exactly one ORDER BY column".into());
                 }
