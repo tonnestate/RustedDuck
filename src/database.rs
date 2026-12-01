@@ -1266,15 +1266,15 @@ impl Database{
             return Err(error("temporal joins and DISTINCT aggregates not yet supported"));
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
-        // Floating-point payloads in a plain two-input projection do
-        // not enter the key algebra. Preserve their original physical
-        // coordinates and decode them only when emitting the result.
-        let float_payload_join=s.relations.len()==2&&s.groups.is_empty()&&distinct.is_none()&&
+        // Canonical numeric coordinates can be compared for equality,
+        // but must never be treated as numeric measures by the integer
+        // aggregate kernel. Admit projection and COUNT(*) separately.
+        let numeric_join=s.relations.len()>=2&&s.relations.len()<=16&&s.groups.is_empty()&&distinct.is_none()&&
             !s.distinct_args.iter().any(|&v|v)&&
-            s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)))&&
-            !domains.iter().flatten().any(|t|t.is_decimal());
-        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v))&&!float_payload_join{
-            return Err(error("FLOAT/DOUBLE/DECIMAL aggregate joins and DISTINCT aggregates not yet supported"));
+            (s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)))||
+                (s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)))));
+        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v))&&!numeric_join{
+            return Err(error("numeric aggregate joins other than COUNT(*) and DISTINCT aggregates not yet supported"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
@@ -1399,10 +1399,20 @@ impl Database{
             for (a,b) in equalities{
                 let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
                 if blob_domain(&ta)||blob_domain(&tb){return Err(error("dictionary binary JOIN keys not yet supported"));}
-                if ta.is_float()||tb.is_float()||ta.is_decimal()||tb.is_decimal(){
-                    return Err(error("floating/decimal JOIN keys not yet supported"));
-                }
-                if ta==LogicalType::Varchar||tb==LogicalType::Varchar{
+                let numeric_key=ta.is_float()||tb.is_float()||ta.is_decimal()||tb.is_decimal();
+                if numeric_key{
+                    // FLOAT and DOUBLE have distinct physical codecs.
+                    // DECIMAL widths may differ only if coefficient scale
+                    // and lane layout are identical. In either case
+                    // physical tuple equality is exactly logical equality.
+                    let compatible=match (ta,tb){
+                        (LogicalType::Float,LogicalType::Float)|(LogicalType::Double,LogicalType::Double)=>true,
+                        (LogicalType::Decimal(a),LogicalType::Decimal(b))=>
+                            a.scale()==b.scale()&&a.physical_lanes()==b.physical_lanes(),
+                        _=>false,
+                    };
+                    if !compatible{return Err(error("numeric JOIN keys require matching FLOAT/DOUBLE precision or DECIMAL scale and lane layout")); }
+                }else if ta==LogicalType::Varchar||tb==LogicalType::Varchar{
                     if ta!=tb{return Err(error("mixed text/numeric join requires an explicit common logical type"));}
                     cross_text|=s.relations[a.relation].table!=s.relations[b.relation].table;
                     text_keys.insert(ColumnRef{relation:a.relation,column:wide::start(&domains[a.relation],a.column)});
@@ -1438,6 +1448,12 @@ impl Database{
                 }
             }
             let aggregate=statistics||!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)));
+            // COUNT is a multiplicity operation, not a sum of encoded
+            // numeric measures. Reuse the physical weighted count path
+            // for two inputs, including post-outer WHERE predicates.
+            if floating&&count_only&&s.relations.len()==2&&!physical_equalities.is_empty(){
+                return self.select_join_rows(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
+            }
             if aggregate && (!count_only || (kind.outer()&&filters.iter().any(Option::is_some))){
                 return self.select_factorized_join(&s,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
             }

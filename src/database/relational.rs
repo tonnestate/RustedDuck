@@ -194,7 +194,7 @@ impl Database{
             let program=filter.as_ref().map(|p|FilterProgram::compile(table.column_count(),p)).transpose().map_err(QueryError::from)?;
             let mut count=0u128;
             table.visit_indexed(program.as_ref(),|_,_,selection|{
-                count=count.checked_add(selection.rows().count() as u128).ok_or(QueryError::Overflow)?;
+                count=count.checked_add(selection.selected_count() as u128).ok_or(QueryError::Overflow)?;
                 Ok(())
             })?;
             counts.push(count);
@@ -398,5 +398,58 @@ mod independent_product_tests{
         let sql="SELECT COUNT(*) FROM a AS a1 CROSS JOIN a AS a2 CROSS JOIN a AS a3 CROSS JOIN a AS a4 CROSS JOIN a AS a5 CROSS JOIN a AS a6 CROSS JOIN a AS a7 CROSS JOIN a AS a8";
         assert_eq!(rows(&mut db,sql),vec![vec![Value::Count(100_000_000)]]);
         assert_eq!(rows(&mut db,"SELECT a1.k,a2.k FROM a AS a1 CROSS JOIN a AS a2 LIMIT 1").len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod numeric_join_key_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn float_keys_preserve_signed_zero_duplicates_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k FLOAT)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,k FLOAT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,-0.0),(2,1.5),(3,NULL),(4,1.5)").unwrap();
+        db.execute("INSERT INTO b VALUES (10,0.0),(20,1.5),(21,1.5),(30,NULL)").unwrap();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY a.id,b.id"),
+            vec![vec![i(1),i(10)],vec![i(2),i(20)],vec![i(2),i(21)],vec![i(4),i(20)],vec![i(4),i(21)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k"),vec![vec![Value::Count(5)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON a.k=b.k WHERE b.id IS NULL"),vec![vec![Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT a.id FROM a ANTI JOIN b ON a.k=b.k"),vec![vec![i(3)]]);
+        db.execute("CREATE TABLE d(k DOUBLE)").unwrap();
+        assert!(db.execute("SELECT a.id FROM a JOIN d ON a.k=d.k").is_err());
+    }
+    #[test]
+    fn wide_decimal_keys_compare_all_coefficient_lanes(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k DECIMAL(38,2))").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,k DECIMAL(32,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,184467440737095516.16),(2,0.00),(3,-1.25),(4,NULL),(5,184467440737095516.17)").unwrap();
+        db.execute("INSERT INTO b VALUES (10,184467440737095516.16),(20,0.00),(30,-1.25),(40,NULL)").unwrap();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY a.id"),vec![vec![i(1),i(10)],vec![i(2),i(20)],vec![i(3),i(30)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a FULL JOIN b ON a.k=b.k"),vec![vec![Value::Count(6)]]);
+        db.execute("CREATE TABLE out AS SELECT a.k AS ak,b.k AS bk FROM a JOIN b ON a.k=b.k").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Decimal(crate::numeric::DecimalType::new(38,2).unwrap()),LogicalType::Decimal(crate::numeric::DecimalType::new(32,2).unwrap())][..]));
+        db.execute("CREATE TABLE c(k DECIMAL(38,3))").unwrap();
+        assert!(db.execute("SELECT a.id FROM a JOIN c ON a.k=c.k").is_err());
+    }
+    #[test]
+    fn double_multiway_equalities_and_numeric_cross_counts(){
+        let mut db=Database::default();
+        for t in ["a","b","c"]{
+            db.execute(&format!("CREATE TABLE {t}(k DOUBLE)")).unwrap();
+            db.execute(&format!("INSERT INTO {t} VALUES (1.25),(1.25),(2.5),(NULL)")).unwrap();
+        }
+        let result=rows(&mut db,"SELECT a.k FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k ORDER BY a.k");
+        assert_eq!(result.len(),9);
+        assert_eq!(result[0],vec![Value::float(1.25)]);
+        assert_eq!(result[8],vec![Value::float(2.5)]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a CROSS JOIN b CROSS JOIN c"),vec![vec![Value::Count(64)]]);
     }
 }
