@@ -25,6 +25,7 @@ impl Database{
         filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
         ->Result<ResultSet,DatabaseError>
     {
+        if schemas.len()>2{return self.select_multiway_join_rows(s,schemas,domains,dictionaries,bind,filters,equalities,recodes);}
         if schemas.len()!=2||!s.groups.is_empty(){
             return Err(error("projected joins currently support two inputs without GROUP BY"));
         }
@@ -159,5 +160,179 @@ impl Database{
         if order.is_empty(){return Ok(ResultSet::Rows{columns:headings,rows});}
         if top_k.is_some(){rows=heap.into_vec().into_iter().map(|r|r.values).collect();}
         finish_rows(rows,headings,&order,s.offset,s.limit,max)
+    }
+}
+
+
+// Projected inner joins over three or more relations. The factorized
+// aggregation engine remains independent: only actual selected tuples
+// are expanded here, with a bounded keyed frontier per input.
+const MAX_PROJECTED_JOIN_CELLS:usize=8_388_608;
+struct ProjectedInputRow{keys:Vec<i64>,values:Vec<Value>}
+struct ProjectedInput{
+    rows:Vec<ProjectedInputRow>,
+    index:BTreeMap<Vec<i64>,Vec<usize>>,
+    // (local key position, preceding relation, preceding key position)
+    edges:Vec<(usize,usize,usize)>,
+}
+fn projected_charge(work:&mut usize,n:usize,limit:usize)->Result<(),QueryError>{
+    *work=work.checked_add(n).ok_or(QueryError::Overflow)?;
+    if *work>limit{return Err(QueryError::InputFactorLimit);}
+    Ok(())
+}
+impl Database{
+    fn select_multiway_join_rows(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
+        dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
+        filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
+        ->Result<ResultSet,DatabaseError>{
+        let n=schemas.len();
+        if !(3..=8).contains(&n)||!s.groups.is_empty()||s.joins.len()!=n-1||
+            s.joins.iter().any(|j|*j!=JoinType::Inner){
+            return Err(error("multiway projected joins require three to eight INNER inputs"));
+        }
+        let mut requested=Vec::new();let mut headings=Vec::new();
+        for (item,alias) in s.items.iter().zip(&s.aliases){
+            match item{
+                Item::Star=>{
+                    for (r,columns) in schemas.iter().enumerate(){
+                        for (column,name) in columns.iter().enumerate(){
+                            requested.push(ColumnRef{relation:r,column});headings.push(name.clone());
+                        }
+                    }
+                }
+                Item::Column(name)=>{
+                    requested.push(bind(name)?);headings.push(alias.clone().unwrap_or_else(||name.column.clone()));
+                }
+                _=>return Err(error("multiway JOIN projection requires named columns or star")),
+            }
+        }
+        let order=bind_order(&s.order,&headings,|name|{
+            let c=bind(name)?;
+            if let Some(i)=requested.iter().position(|v|*v==c){return Ok(i);}
+            let i=requested.len();requested.push(c);Ok(i)
+        })?;
+        if requested.len()>256{return Err(error("multiway projection width limit"));}
+        let mut payloads=vec![Vec::<usize>::new();n];
+        let mut fields=Vec::new();
+        for c in requested{
+            let columns=&mut payloads[c.relation];
+            let slot=if let Some(i)=columns.iter().position(|&i|i==c.column){i}
+                else{let i=columns.len();columns.push(c.column);i};
+            fields.push((c.relation,slot));
+        }
+        let mut key_lanes=vec![Vec::<usize>::new();n];
+        let mut edges=vec![Vec::<(usize,usize,usize)>::new();n];
+        // Deduplicate physical key lanes independently from projected
+        // payloads. Recoding is used exclusively for equality coordinates.
+        fn key_slot(lanes:&mut [Vec<usize>],c:ColumnRef)->usize{
+            let l=&mut lanes[c.relation];
+            if let Some(i)=l.iter().position(|&i|i==c.column){i}else{let i=l.len();l.push(c.column);i}
+        }
+        for &(mut a,mut b) in equalities{
+            if a.relation>=n||b.relation>=n||a.relation==b.relation{return Err(error("invalid multiway equality edge"));}
+            if a.relation>b.relation{std::mem::swap(&mut a,&mut b);}
+            let x=key_slot(&mut key_lanes,a);let y=key_slot(&mut key_lanes,b);
+            edges[b.relation].push((y,a.relation,x));
+        }
+        let mut inputs=Vec::<ProjectedInput>::with_capacity(n);
+        let mut cells=0usize;
+        let mut scanned=0usize;
+        for side in 0..n{
+            let mut table=self.catalog[&s.relations[side].table].table.query_view(cache_limit())?;
+            let program=filters[side].as_ref().map(|p|FilterProgram::compile(table.column_count(),p))
+                .transpose().map_err(QueryError::from)?;
+            let lanes=&key_lanes[side];let payload=&payloads[side];
+            let mut rows=Vec::new();let mut index=BTreeMap::<Vec<i64>,Vec<usize>>::new();
+            table.visit_indexed(program.as_ref(),|_,block,selection|{
+                for row in selection.rows(){
+                    projected_charge(&mut scanned,1,self.limits.max_factor_rows)?;
+                    let mut keys=Vec::with_capacity(lanes.len());
+                    for &lane in lanes{
+                        let Some(value)=block.column(lane).ok_or(QueryError::InvalidBindings)?.get(row)else{break;};
+                        let value=if let Some(map)=recodes.get(&ColumnRef{relation:side,column:lane}){
+                            usize::try_from(value).ok().and_then(|i|map.get(i)).copied().ok_or(QueryError::InvalidBindings)?
+                        }else{value};
+                        keys.push(value);
+                    }
+                    // Any NULL equality coordinate makes an INNER
+                    // match impossible. Non-key NULLs remain payloads.
+                    if keys.len()!=lanes.len(){continue;}
+                    projected_charge(&mut cells,lanes.len().saturating_add(payload.len()).saturating_add(edges[side].len()).saturating_add(2),MAX_PROJECTED_JOIN_CELLS)?;
+                    let values=payload.iter().map(|&c|super::wide_select::read_value_at(block,domains[side][c],&dictionaries[side],wide::start(&domains[side],c),row)).collect();
+                    let key=edges[side].iter().map(|&(i,_,_)|keys[i]).collect::<Vec<_>>();
+                    index.entry(key).or_default().push(rows.len());
+                    rows.push(ProjectedInputRow{keys,values});
+                }
+                Ok(())
+            })?;
+            inputs.push(ProjectedInput{rows,index,edges:std::mem::take(&mut edges[side])});
+        }
+        if s.limit==Some(0)||inputs.iter().any(|i|i.rows.is_empty()){
+            return Ok(ResultSet::Rows{columns:headings,rows:Vec::new()});
+        }
+        // Depth-first indexed traversal avoids storing the Cartesian
+        // product or a potentially large intermediate prefix relation.
+        // Every visited candidate consumes the existing factor budget.
+        struct Walk<'a>{
+            inputs:&'a [ProjectedInput],fields:&'a [(usize,usize)],order:&'a [SortKey],
+            chosen:Vec<usize>,rows:Vec<Vec<Value>>,heap:BinaryHeap<RankedRow<'a>>,
+            work:usize,work_limit:usize,skip:usize,limit:Option<usize>,max:usize,top_k:Option<usize>,
+        }
+        impl Walk<'_>{
+            fn visit(&mut self,side:usize)->Result<bool,QueryError>{
+                if side==self.inputs.len(){
+                    if self.order.is_empty(){
+                        if self.skip>0{self.skip-=1;return Ok(false);}
+                        if self.limit.is_some_and(|n|self.rows.len()>=n){return Ok(true);}
+                    }
+                    let values=self.fields.iter().map(|&(r,c)|self.inputs[r].rows[self.chosen[r]].values[c].clone()).collect::<Vec<_>>();
+                    if let Some(k)=self.top_k{
+                        let candidate=RankedRow{values,keys:self.order};
+                        if self.heap.len()<k{self.heap.push(candidate);}
+                        else if self.heap.peek().is_some_and(|worst|candidate.cmp(worst)==Ordering::Less){
+                            self.heap.pop();self.heap.push(candidate);
+                        }
+                    }else{
+                        if self.rows.len()>=self.max{return Err(QueryError::JoinOutputLimit);}
+                        self.rows.push(values);
+                    }
+                    return Ok(self.order.is_empty()&&self.limit.is_some_and(|n|self.rows.len()>=n));
+                }
+                let key=self.inputs[side].edges.iter().map(|&(_,r,c)|self.inputs[r].rows[self.chosen[r]].keys[c]).collect::<Vec<_>>();
+                let count=self.inputs[side].index.get(&key).map_or(0,Vec::len);
+                projected_charge(&mut self.work,count.saturating_add(1),self.work_limit)?;
+                for j in 0..count{
+                    self.chosen[side]=self.inputs[side].index[&key][j];
+                    if self.visit(side+1)?{return Ok(true);}
+                }
+                Ok(false)
+            }
+        }
+        let max=self.limits.max_result_rows;
+        let top_k=s.limit.and_then(|v|s.offset.checked_add(v)).filter(|&k|!order.is_empty()&&k>0&&k<=self.limits.max_factor_rows);
+        let result_cap=top_k.unwrap_or(max);
+        if result_cap.saturating_mul(fields.len().max(1))>MAX_PROJECTED_JOIN_CELLS{return Err(QueryError::JoinOutputLimit.into());}
+        let mut walk=Walk{inputs:&inputs,fields:&fields,order:&order,chosen:vec![0;n],rows:Vec::new(),heap:BinaryHeap::new(),
+            work:0,work_limit:self.limits.max_factor_rows,skip:if order.is_empty(){s.offset}else{0},limit:s.limit,max,top_k};
+        walk.visit(0)?;
+        if order.is_empty(){return Ok(ResultSet::Rows{columns:headings,rows:walk.rows});}
+        let rows=if top_k.is_some(){walk.heap.into_vec().into_iter().map(|r|r.values).collect()}else{walk.rows};
+        finish_rows(rows,headings,&order,s.offset,s.limit,max)
+    }
+}
+#[cfg(test)]
+mod projected_multiway_tests{
+    use super::*;
+    #[test]
+    fn inner_projection_preserves_duplicate_and_null_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x VARCHAR)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,j BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(j BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'a'),(1,'b'),(NULL,'c'),(2,'d')").unwrap();
+        db.execute("INSERT INTO b VALUES (1,9),(1,9),(2,NULL),(NULL,9)").unwrap();
+        db.execute("INSERT INTO c VALUES (9,7),(9,8),(NULL,0)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a.x,c.y FROM a JOIN b ON a.k=b.k JOIN c ON b.j=c.j WHERE c.y>7 ORDER BY a.x LIMIT 3 OFFSET 1").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("a".into()),Value::Integer(8)],vec![Value::Text("b".into()),Value::Integer(8)],vec![Value::Text("b".into()),Value::Integer(8)]]);
     }
 }
