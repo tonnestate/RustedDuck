@@ -132,7 +132,7 @@ pub(crate) enum WindowKind{
     RowNumber,Rank,DenseRank,PercentRank,CumeDist,Ntile(usize),
     Lag(usize),Lead(usize),FirstValue,LastValue,NthValue(usize),
     CountStar,Count,Sum,Avg,Min,Max,Stat(crate::statistics::Statistic),
-    Median,QuantileCont(i64,u64),QuantileDisc(i64,u64),
+    Median,Mode,QuantileCont(i64,u64),QuantileDisc(i64,u64),
 }
 impl WindowKind{
     pub(crate) fn name(self)->&'static str{
@@ -140,12 +140,12 @@ impl WindowKind{
             Self::RowNumber=>"row_number",Self::Rank=>"rank",Self::DenseRank=>"dense_rank",
             Self::PercentRank=>"percent_rank",Self::CumeDist=>"cume_dist",Self::Ntile(_)=>"ntile",
             Self::Lag(_)=>"lag",Self::Lead(_)=>"lead",Self::FirstValue=>"first_value",Self::LastValue=>"last_value",
-            Self::NthValue(_)=>"nth_value",Self::Count|Self::CountStar=>"count",Self::Sum=>"sum",Self::Avg=>"avg",Self::Min=>"min",Self::Max=>"max",Self::Stat(s)=>s.name(),Self::Median=>"median",Self::QuantileCont(..)=>"quantile_cont",Self::QuantileDisc(..)=>"quantile_disc",
+            Self::NthValue(_)=>"nth_value",Self::Count|Self::CountStar=>"count",Self::Sum=>"sum",Self::Avg=>"avg",Self::Min=>"min",Self::Max=>"max",Self::Stat(s)=>s.name(),Self::Median=>"median",Self::Mode=>"mode",Self::QuantileCont(..)=>"quantile_cont",Self::QuantileDisc(..)=>"quantile_disc",
         }
     }
-    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue|Self::NthValue(_)|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_)|Self::Median|Self::QuantileCont(..)|Self::QuantileDisc(..))}
+    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue|Self::NthValue(_)|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_)|Self::Median|Self::Mode|Self::QuantileCont(..)|Self::QuantileDisc(..))}
     pub(crate) fn payload_count(self)->usize{if let Self::Stat(s)=self{s.arity()}else{usize::from(self.has_value())}}
-    pub(crate) fn aggregate(self)->bool{matches!(self,Self::CountStar|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_)|Self::Median|Self::QuantileCont(..)|Self::QuantileDisc(..))}
+    pub(crate) fn aggregate(self)->bool{matches!(self,Self::CountStar|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_)|Self::Median|Self::Mode|Self::QuantileCont(..)|Self::QuantileDisc(..))}
     pub(crate) fn framed(self)->bool{self.aggregate()||matches!(self,Self::FirstValue|Self::LastValue|Self::NthValue(_))}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -207,11 +207,12 @@ pub(crate) enum FrameExclude{None,Current,Group,Ties}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct WindowSpec{
     pub kind:WindowKind,pub partitions:u8,pub descending:u32,pub nulls_first:u32,
-    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,pub exclude:FrameExclude,pub named:bool,
+    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,pub exclude:FrameExclude,pub named:bool,pub distinct:bool,pub filtered:bool,
 }
 impl WindowSpec{
     pub(crate) fn label(self,args:&[Scalar])->String{
-        let start=self.kind.payload_count();
+        let payload=self.kind.payload_count();
+        let start=payload+usize::from(self.filtered);
         let split=start+usize::from(self.partitions);
         let mut call=match self.kind{
             WindowKind::Ntile(n)=>format!("ntile({n})"),
@@ -219,11 +220,13 @@ impl WindowSpec{
             WindowKind::NthValue(n)=>format!("nth_value({}, {n})",args[0].label()),
             WindowKind::CountStar=>"count(*)".into(),
             WindowKind::QuantileCont(n,d)|WindowKind::QuantileDisc(n,d)=>format!("{}({}, {})",self.kind.name(),args[0].label(),n as f64/d as f64),
-            WindowKind::Stat(s)=>format!("{}({})",s.name(),args[..start].iter().map(Scalar::label).collect::<Vec<_>>().join(", ")),
+            WindowKind::Stat(s)=>format!("{}({})",s.name(),args[..payload].iter().map(Scalar::label).collect::<Vec<_>>().join(", ")),
             k if k.has_value()=>format!("{}({})",k.name(),args[0].label()),
             _=>format!("{}()",self.kind.name()),
         };
         if self.ignore_nulls{call.pop();call.push_str(" IGNORE NULLS)");}
+        if self.distinct{if let Some(i)=call.find('('){call.insert_str(i+1,"DISTINCT ");}}
+        if self.filtered{call.push_str(&format!(" FILTER (WHERE {})",args[payload].label()));}
         call.push_str(" OVER (");
         if split>start{
             call.push_str("PARTITION BY ");
@@ -1389,7 +1392,7 @@ impl Parser<'_> {
                 "row_number"=>RowNumber,"rank"=>Rank,"dense_rank"=>DenseRank,
                 "percent_rank"=>PercentRank,"cume_dist"=>CumeDist,"ntile"=>Ntile(0),
                 "lag"=>Lag(1),"lead"=>Lead(1),"first_value"=>FirstValue,"last_value"=>LastValue,"nth_value"=>NthValue(0),
-                "count"=>Count,"sum"=>Sum,"avg"=>Avg,"min"=>Min,"max"=>Max,"median"=>Median,
+                "count"=>Count,"sum"=>Sum,"avg"=>Avg,"min"=>Min,"max"=>Max,"median"=>Median,"mode"=>Mode,
                 "quantile_cont"=>QuantileCont(0,1),"quantile_disc"|"quantile"=>QuantileDisc(0,1),
                 _=>match crate::statistics::Statistic::parse(w){Some(s)=>Stat(s),None=>return Ok(None)},
             },
@@ -1403,7 +1406,7 @@ impl Parser<'_> {
                 match t{
                     Token::L=>depth+=1,
                     Token::R=>{depth-=1;if depth==0{
-                        over=matches!(self.tokens.get(i+1),Some(Token::Word(w)) if w=="over");break;
+                        over=matches!(self.tokens.get(i+1),Some(Token::Word(w)) if w=="over"||w=="filter");break;
                     }},
                     _=>{},
                 }
@@ -1411,6 +1414,8 @@ impl Parser<'_> {
             if !over{return Ok(None);}
         }
         self.ident()?;self.expect(Token::L)?;
+        let distinct=self.eat("distinct");
+        if distinct&&!matches!(kind,Count|Sum|Avg|Min|Max){return Err("DISTINCT not yet supported for this window function".into());}
         let mut args=Vec::new();
         let kind=match kind{
             Ntile(_)=>{let n=self.nonnegative()?;if n==0{return Err("NTILE requires a positive bucket count".into());}Ntile(n)},
@@ -1442,7 +1447,15 @@ impl Parser<'_> {
         if ignore_nulls&&!matches!(kind,Lag(_)|Lead(_)|FirstValue|LastValue|NthValue(_)){
             return Err("IGNORE NULLS unsupported for this window function".into());
         }
-        self.expect(Token::R)?;self.word("over")?;
+        self.expect(Token::R)?;
+        if distinct&&kind==CountStar{return Err("COUNT(DISTINCT *) is invalid".into());}
+        let filtered=self.eat("filter");
+        if filtered{
+            if !kind.aggregate(){return Err("FILTER requires a window aggregate".into());}
+            self.expect(Token::L)?;self.eat("where");
+            args.push(self.scalar(0)?);self.expect(Token::R)?;
+        }
+        self.word("over")?;
         let named=if self.take(Token::L){
             // OVER (name) is admitted without inheritance/overrides.
             if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"partition"|"order"|"rows"|"range"|"groups"|"exclude")){
@@ -1454,10 +1467,10 @@ impl Parser<'_> {
             // resolved in select_core before the AST leaves the parser.
             args.push(Scalar::TextLiteral(name));
             WindowSpec{kind,partitions:0,descending:0,nulls_first:0,frame:None,ignore_nulls,
-                exclude:FrameExclude::None,named:true}
+                exclude:FrameExclude::None,named:true,distinct,filtered}
         }else{
             let (mut spec,keys)=self.window_definition()?;
-            spec.kind=kind;spec.ignore_nulls=ignore_nulls;
+            spec.kind=kind;spec.ignore_nulls=ignore_nulls;spec.distinct=distinct;spec.filtered=filtered;
             Self::validate_window(spec)?;args.extend(keys);spec
         };
         Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))))
@@ -1518,7 +1531,7 @@ impl Parser<'_> {
             else{self.word("no")?;self.word("others")?;FrameExclude::None}
         }else{FrameExclude::None};
         self.expect(Token::R)?;
-        Ok((WindowSpec{kind:WindowKind::RowNumber,partitions,descending,nulls_first,frame,ignore_nulls:false,exclude,named:false},args))
+        Ok((WindowSpec{kind:WindowKind::RowNumber,partitions,descending,nulls_first,frame,ignore_nulls:false,exclude,named:false,distinct:false,filtered:false},args))
     }
     fn validate_window(spec:WindowSpec)->Result<(),String>{
         if spec.frame.is_some()&&matches!(spec.kind,WindowKind::Lag(_)|WindowKind::Lead(_)){
@@ -1816,7 +1829,8 @@ impl Parser<'_> {
                 if matches!(&item,Item::Star){return Err("cannot alias star".into());}
                 Some(self.ident()?)
             }else{None};
-            items.push(item);aliases.push(alias);distinct_args.push(distinct_arg);
+            let window=matches!(&item,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)));
+            items.push(item);aliases.push(alias);distinct_args.push(distinct_arg&&!window);
             if !self.take(Token::Comma){break;}
         }
         let first=if self.eat("from"){self.relation()?}
@@ -1958,7 +1972,7 @@ impl Parser<'_> {
                 if spec.named{
                     let Some(Scalar::TextLiteral(name))=args.pop()else{return Err("invalid window reference".into());};
                     let (definition,keys)=windows.get(&name).ok_or_else(||format!("unknown window {name}"))?;
-                    let resolved=WindowSpec{kind:spec.kind,ignore_nulls:spec.ignore_nulls,..*definition};
+                    let resolved=WindowSpec{kind:spec.kind,ignore_nulls:spec.ignore_nulls,distinct:spec.distinct,filtered:spec.filtered,..*definition};
                     Self::validate_window(resolved)?;*spec=resolved;
                     args.extend(keys.iter().cloned());
                 }

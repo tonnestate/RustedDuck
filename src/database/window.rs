@@ -20,7 +20,7 @@ pub(super) fn has_window(s:&Select)->bool{s.items.iter().any(|i|window(i).is_som
 #[derive(Clone,Copy)]
 enum Projection{Input(usize),Window}
 #[derive(Clone,Copy)]
-struct Call{output:usize,kind:WindowKind,value:Option<usize>,second:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType,exclude:FrameExclude}
+struct Call{output:usize,kind:WindowKind,value:Option<usize>,second:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType,exclude:FrameExclude,distinct:bool,filter:Option<usize>}
 type Groups=BTreeMap<(usize,Vec<SortKey>),Vec<Call>>;
 
 fn key_type(t:LogicalType)->bool{
@@ -64,17 +64,33 @@ impl Database{
         let names=entry.names.clone();let types=entry.types.clone();
         let alias=relation.alias.clone();
         let mut columns=Vec::new();let mut headings=Vec::new();let mut projection=Vec::new();
-        let mut groups=Groups::new();let mut function_count=0usize;
+        let mut groups=Groups::new();let mut function_count=0usize;let mut filter_exprs=Vec::<Scalar>::new();
         for (item,output_alias) in s.items.iter().zip(&s.aliases){
             if let Some((spec,args))=window(item){
                 function_count+=1;
                 if function_count>MAX_WINDOW_FUNCTIONS{return Err(error("window function limit"));}
+                let payload=spec.kind.payload_count();
+                let filter=if spec.filtered{
+                    let e=args.get(payload).ok_or_else(||error("missing window FILTER"))?;
+                    let e=if matches!(e,Scalar::Literal(None)){Scalar::Cast(Box::new(e.clone()),LogicalType::Boolean,false)}else{e.clone()};
+                    let resolve=|n:&Name|{
+                        if n.qualifier.as_ref().is_some_and(|q|q!=&alias){return Err(error("unknown FILTER qualifier"));}
+                        let column=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown FILTER column"))?;
+                        Ok(ColumnRef{relation:0,column})
+                    };
+                    if typed_arithmetic::output_type(&e,&types,&resolve)?!=LogicalType::Boolean{
+                        return Err(error("window FILTER requires BOOLEAN"));
+                    }
+                    // Do not deduplicate expressions by display label;
+                    // labels need not encode every semantic property.
+                    let i=filter_exprs.len();filter_exprs.push(Scalar::Cast(Box::new(e),LogicalType::Boolean,false));Some(i)
+                }else{None};
                 let mut slots=Vec::new();
-                for arg in args{
+                for (i,arg) in args.iter().enumerate(){
+                    if spec.filtered&&i==payload{continue;}
                     let Scalar::Column(n)=arg else{return Err(error("window input requires named column"));};
                     slots.push(input_column(n,&names,&alias,&mut columns)?);
                 }
-                let payload=spec.kind.payload_count();
                 let part=usize::from(spec.partitions);
                 let split=payload.checked_add(part).ok_or(QueryError::Overflow)?;
                 if split>slots.len()||slots.len()-split>32{return Err(error("invalid window specification"));}
@@ -103,7 +119,8 @@ impl Database{
                 let output=projection.len();
                 let input_types=slots[..payload].iter().map(|&(_,c)|types[c]).collect::<Vec<_>>();
                 let ty=result_type(spec.kind,&input_types)?;
-                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,second,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty,exclude:spec.exclude});
+                if spec.distinct&&!input_types.first().copied().is_some_and(key_type){return Err(error("unsupported DISTINCT window domain"));}
+                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,second,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty,exclude:spec.exclude,distinct:spec.distinct,filter});
                 projection.push(Projection::Window);
                 headings.push(output_alias.clone().unwrap_or_else(||spec.label(args)));
                 continue;
@@ -147,10 +164,12 @@ impl Database{
             if names.is_empty(){return Err(error("window source has no columns"));}
             columns.push(0);
         }
-        let per=columns.len().checked_add(projection.len()).and_then(|v|v.checked_add(64)).ok_or(QueryError::Overflow)?;
+        let filter_start=columns.len();
+        let per=columns.len().checked_add(projection.len()).and_then(|v|v.checked_add(filter_exprs.len())).and_then(|v|v.checked_add(64)).ok_or(QueryError::Overflow)?;
         let cap=(MAX_WINDOW_CELLS/per).min(self.limits.max_result_rows);
         let mut base=s.clone();
         base.items=columns.iter().map(|&i|Item::Column(Name{qualifier:Some(alias.clone()),column:names[i].clone()})).collect();
+        base.items.extend(filter_exprs.into_iter().map(Item::Expression));
         base.aliases=vec![None;base.items.len()];base.distinct_args=vec![false;base.items.len()];
         base.order.clear();base.offset=0;
         // A sentinel row distinguishes a complete partition from a
@@ -204,7 +223,7 @@ impl Database{
                     }
                     peer=next;
                 }
-                evaluate_frames(&source,&permutation,&calls,&boundaries,&peer_index,&keys[part..],&mut output)?;
+                evaluate_frames(&source,&permutation,&calls,&boundaries,&peer_index,&keys[part..],&mut output,filter_start,&mut work)?;
                 start=end;
             }
         }
@@ -243,7 +262,7 @@ pub(super) fn result_type(kind:WindowKind,inputs:&[LogicalType])->Result<Logical
                 Ok(Decimal(crate::numeric::DecimalType::new(38,d.scale()).map_err(|_|error("invalid window decimal type"))?))
             }else{Ok(HugeInt)}
         }
-        Min|Max=>{
+        Min|Max|Mode=>{
             let ty=input_type()?;if !key_type(ty){return Err(error("unsupported window extrema type"));}Ok(ty)
         }
         QuantileDisc(..)=>{let ty=input_type()?;if !key_type(ty){return Err(error("unsupported discrete quantile type"));}Ok(ty)}
@@ -637,8 +656,73 @@ fn window_quantile(c:&Call,ranks:&WindowRanks,spans:&[(usize,usize);3],n:usize)-
 // Process each payload separately, so only one validity/sum prefix and
 // one monotone extrema deque are live at a time. SUM, AVG and COUNT
 // with different frames reuse the same prefix; no n-by-frame expansion.
+
+// Exact DISTINCT/MODE fallback, bounded by the same global work budget.
+// Preserve first occurrence for MODE ties; NULL and filtered rows do
+// not enter the support. Ordinary windows retain the faster kernels.
+fn evaluate_frequency_window(c:&Call,source:&[Vec<Value>],permutation:&[usize],edges:&[usize],
+    peers:&[usize],range:Option<&RangeIndex>,filter_start:usize,output:&mut [Vec<Value>],
+    work:&mut usize)->Result<(),DatabaseError>{
+    use WindowKind::*;
+    let start=edges[0];let end=edges[edges.len()-1];
+    let slot=c.value.ok_or_else(||error("frequency window needs a value"))?;
+    for k in start..end{
+        let spans=call_intervals(c,k,start,peers,edges,range)?;
+        let visits:usize=spans.iter().map(|&(a,b)|b-a).sum();
+        *work=work.checked_add(visits).ok_or(QueryError::Overflow)?;
+        if *work>MAX_WINDOW_WORK{return Err(QueryError::JoinOutputLimit.into());}
+        let mut counts=std::collections::HashMap::<&Value,(usize,usize)>::new();
+        let mut unique=Vec::<&Value>::new();
+        for (a,b) in spans{
+            for j in a..b{
+                let row=&source[permutation[j]];
+                if c.filter.is_some_and(|i|row[filter_start+i]!=Value::Boolean(true)){continue;}
+                let v=&row[slot];if *v==Value::Null{continue;}
+                let entry=counts.entry(v).or_insert((0,j));
+                if entry.0==0{unique.push(v);}
+                entry.0+=1;
+            }
+        }
+        let n=unique.len();
+        let value=match c.kind{
+            Count=>Value::Integer(n as i128),
+            _ if n==0=>Value::Null,
+            Mode=>{
+                let mut best=unique[0];let mut frequency=0;
+                for v in unique{let count=counts[v].0;if count>frequency{best=v;frequency=count;}}
+                best.clone()
+            }
+            Min|Max=>{
+                let mut best=unique[0];
+                for v in unique{let cmp=compare_values(v,best,false,false);
+                    if (c.kind==Min&&cmp==Ordering::Less)||(c.kind==Max&&cmp==Ordering::Greater){best=v;}}
+                best.clone()
+            }
+            Sum|Avg=>{
+                if matches!(unique[0],Value::Float(_)){
+                    let mut state=FloatSum::default();
+                    for v in unique{state=merge_float(state,FloatSum::from_value(v)?)?;}
+                    Value::float(state.value(if c.kind==Avg{n}else{1}))
+                }else{
+                    let scale=match unique[0]{Value::Decimal(d)=>d.ty().scale(),_=>0};
+                    let mut sum=WideSum::default();
+                    for v in unique{sum=sum.add(WideSum::from_i128(coefficient(v)?));}
+                    match c.ty{
+                        LogicalType::Decimal(d)=>Value::Decimal(crate::numeric::Decimal::from_scaled(d,sum.i128().ok_or(QueryError::Overflow)?).map_err(|_|QueryError::Overflow)?),
+                        LogicalType::Double=>Value::float(sum.f64()/(10f64.powi(i32::from(scale))*n as f64)),
+                        _=>Value::Integer(sum.i128().ok_or(QueryError::Overflow)?),
+                    }
+                }
+            }
+            _=>return Err(error("unsupported DISTINCT window aggregate")),
+        };
+        output[permutation[k]][c.output]=value;
+    }
+    Ok(())
+}
+
 fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges:&[usize],
-    peer_index:&[usize],order:&[SortKey],output:&mut [Vec<Value>])->Result<(),DatabaseError>{
+    peer_index:&[usize],order:&[SortKey],output:&mut [Vec<Value>],filter_start:usize,work:&mut usize)->Result<(),DatabaseError>{
     use WindowKind::*;
     let start=edges[0];let end=edges[edges.len()-1];let size=end-start;
     let range=if calls.iter().any(|c|c.frame.is_some_and(offset_range)){
@@ -647,18 +731,22 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
             Some(RangeIndex::Temporal(TemporalRange::new(source,permutation,start,end,key)?))
         }else{Some(RangeIndex::Numeric(RangeCoordinates::new(source,permutation,start,end,key)?))}
     }else{None};
-    let mut by_value=BTreeMap::<Option<usize>,Vec<&Call>>::new();
-    let mut pairs=BTreeMap::<(usize,usize),Vec<&Call>>::new();
+    let passes=|k:usize,f:Option<usize>|f.is_none_or(|i|source[permutation[k]][filter_start+i]==Value::Boolean(true));
+    let mut by_value=BTreeMap::<(Option<usize>,Option<usize>),Vec<&Call>>::new();
+    let mut pairs=BTreeMap::<(usize,usize,Option<usize>),Vec<&Call>>::new();
     for c in calls{
-        if let Stat(_)=c.kind{
+        if c.distinct||c.kind==Mode{
+            evaluate_frequency_window(c,source,permutation,edges,peer_index,range.as_ref(),filter_start,output,work)?;
+        }else if let Stat(_)=c.kind{
             let y=c.value.ok_or_else(||error("missing statistical value"))?;
-            pairs.entry((c.second.unwrap_or(y),y)).or_default().push(c);
-        }else if c.kind.framed()||c.ignore_nulls{by_value.entry(c.value).or_default().push(c);}
+            pairs.entry((c.second.unwrap_or(y),y,c.filter)).or_default().push(c);
+        }else if c.kind.framed()||c.ignore_nulls{by_value.entry((c.value,c.filter)).or_default().push(c);}
     }
-    for ((x,y),group) in pairs{
+    for ((x,y,filter),group) in pairs{
         let tree=SummaryTree::new(start,end,|k|{
             let row=&source[permutation[k]];
             let mut p=PairMoments::default();
+            if !passes(k,filter){return Ok(p);}
             match (&row[x],&row[y]){
                 (Value::Null,_)|(_,Value::Null)=>{},
                 (Value::Integer(x),Value::Integer(y))=>{
@@ -679,9 +767,10 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
             }
         }
     }
-    for (slot,group) in by_value{
-        let at=|k:usize|->&Value{&source[permutation[k]][slot.expect("window payload")]};
-        let valid=|k:usize|slot.is_none()||*at(k)!=Value::Null;
+    for ((slot,filter),group) in by_value{
+        let null=Value::Null;
+        let at=|k:usize|->&Value{if passes(k,filter){&source[permutation[k]][slot.expect("window payload")]}else{&null}};
+        let valid=|k:usize|passes(k,filter)&&(slot.is_none()||*at(k)!=Value::Null);
         let rank_index=if group.iter().any(|c|matches!(c.kind,Median|QuantileCont(..)|QuantileDisc(..))){
             Some(WindowRanks::new(start,end,&at)?)
         }else{None};
@@ -1206,5 +1295,30 @@ mod temporal_range_tests{
         let i=Value::Integer;
         let r=rows(&mut db,"SELECT id,SUM(x) OVER (ORDER BY t RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND INTERVAL '1' HOUR FOLLOWING EXCLUDE CURRENT ROW) FROM tr ORDER BY id");
         assert_eq!(r,vec![vec![i(1),i(20)],vec![i(2),i(40)],vec![i(3),i(20)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod filtered_distinct_window_tests{
+    use super::*;
+    #[test]
+    fn filter_and_distinct_over_named_frames(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE fw(id INTEGER,x BIGINT,ok BOOLEAN)").unwrap();
+        db.execute("INSERT INTO fw VALUES (1,10,true),(2,10,true),(3,20,false),(4,30,NULL),(5,20,true)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,COUNT(DISTINCT x) FILTER (WHERE ok) OVER w,SUM(DISTINCT x) OVER w,COUNT(*) FILTER (WHERE x>10) OVER w,MODE(x) OVER w FROM fw WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(1),i(1),i(10),i(0),i(10)],vec![i(2),i(1),i(10),i(0),i(10)],
+            vec![i(3),i(1),i(30),i(1),i(10)],vec![i(4),i(1),i(60),i(2),i(10)],
+            vec![i(5),i(2),i(60),i(3),i(10)]]);
+    }
+    #[test]
+    fn filtered_empty_frames_and_exclusion(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE fw(id INTEGER,x BIGINT)").unwrap();
+        db.execute("INSERT INTO fw VALUES (1,10),(2,10),(3,20)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT SUM(x) FILTER (WHERE x>100) OVER (),COUNT(DISTINCT x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM fw ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Null,Value::Integer(2)],vec![Value::Null,Value::Integer(2)],vec![Value::Null,Value::Integer(1)]]);
     }
 }
