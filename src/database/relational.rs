@@ -25,7 +25,13 @@ impl Database{
         filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
         ->Result<ResultSet,DatabaseError>
     {
-        if schemas.len()>2||equalities.is_empty(){return self.select_multiway_join_rows(s,schemas,domains,dictionaries,bind,filters,equalities,recodes);}
+        self.select_join_rows_with_views(s,schemas,domains,dictionaries,bind,filters,equalities,recodes,None)
+    }
+    pub(super) fn select_join_rows_with_views(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
+        dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
+        filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes,
+        mut views:Option<Vec<Table>>)->Result<ResultSet,DatabaseError>{
+        if schemas.len()>2||equalities.is_empty(){return self.select_multiway_join_rows(s,schemas,domains,dictionaries,bind,filters,equalities,recodes,views);}
         if schemas.len()!=2||!s.groups.is_empty(){
             return Err(error("projected joins currently support two inputs without GROUP BY"));
         }
@@ -113,14 +119,20 @@ impl Database{
         let output_limit=if count_only&&!post_filter{u128::MAX}
             else if post_filter||!order.is_empty(){work_limit}
             else{prefix.unwrap_or_else(||(s.offset as u128).saturating_add(max as u128))};
-        let plan=PreparedJoin::compile(physical,wide::width(&domains[l]),wide::width(&domains[r]),
+        let width=|side:usize|views.as_ref().map_or_else(||wide::width(&domains[side]),|v|v[side].column_count());
+        let plan=PreparedJoin::compile(physical,width(l),width(r),
             &keys,&projections[l],&projections[r],
             if post_filter{None}else{filters[l].as_ref()},if post_filter{None}else{filters[r].as_ref()},
             JoinLimits{max_build_rows:self.limits.max_table_rows,max_output_rows:output_limit})?
             .with_recodes(left_maps,right_maps)?;
         if s.limit==Some(0){return Ok(ResultSet::Rows{columns:headings,rows:Vec::new()});}
-        let mut left=self.catalog[&s.relations[l].table].table.query_view(cache_limit())?;
-        let mut right=self.catalog[&s.relations[r].table].table.query_view(cache_limit())?;
+        let (mut left,mut right)=if let Some(mut tables)=views.take(){
+            let right=tables.remove(1);let left=tables.remove(0);
+            if swapped{(right,left)}else{(left,right)}
+        }else{
+            (self.catalog[&s.relations[l].table].table.query_view(cache_limit())?,
+             self.catalog[&s.relations[r].table].table.query_view(cache_limit())?)
+        };
         if count_only&&!post_filter{
             let count=plan.count(&mut left,&mut right)?;
             return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,max);
@@ -164,7 +176,96 @@ impl Database{
 }
 
 
-// Projected inner joins over three or more relations. The factorized
+// Canonical DECIMAL key: remove powers of ten only, never scale
+// upwards. This cannot overflow, including at the 38-digit boundary.
+fn decimal_join_key(mut coefficient:i128,mut scale:u8)->(i128,u8){
+    if coefficient==0{return (0,0);}
+    while scale!=0&&coefficient%10==0{coefficient/=10;scale-=1;}
+    (coefficient,scale)
+}
+fn numeric_key_family(a:LogicalType,b:LogicalType)->Option<bool>{
+    // true = decimal, false = binary floating point
+    if a.is_decimal()&&b.is_decimal(){Some(true)}
+    else if a.is_float()&&b.is_float(){Some(false)}
+    else{None}
+}
+impl Database{
+    // Hidden physical lanes are query-local; original payloads and
+    // filter coordinates remain unchanged. Both the weighted count
+    // optimizer and projected JOINs see the same equality encoding.
+    pub(super) fn normalized_numeric_join_views(&self,s:&Select,domains:&[Vec<LogicalType>],
+        dictionaries:&[Dictionary],equalities:&[(ColumnRef,ColumnRef)])
+        ->Result<(Option<Vec<Table>>,BTreeMap<ColumnRef,usize>),DatabaseError>{
+        let ty=|c:ColumnRef|domains[c.relation][c.column];
+        let mut needed=false;
+        for &(a,b) in equalities{
+            let (a,b)=(ty(a),ty(b));
+            if a.is_float()||b.is_float()||a.is_decimal()||b.is_decimal(){
+                if numeric_key_family(a,b).is_none(){
+                    return Err(error("mixed numeric JOIN families require explicit common casts"));
+                }
+                let compatible=match (a,b){
+                    (LogicalType::Decimal(a),LogicalType::Decimal(b))=>a.scale()==b.scale()&&a.physical_lanes()==b.physical_lanes(),
+                    _=>a==b,
+                };
+                needed|=!compatible;
+            }
+        }
+        if !needed{return Ok((None,BTreeMap::new()));}
+        let mut columns=vec![BTreeSet::<usize>::new();domains.len()];
+        // Normalize all numeric equality endpoints in this query once
+        // admitted, so chains share a single canonical coordinate.
+        for &(a,b) in equalities{
+            if numeric_key_family(ty(a),ty(b)).is_some(){
+                columns[a.relation].insert(a.column);columns[b.relation].insert(b.column);
+            }
+        }
+        let mut lanes=BTreeMap::new();
+        let mut views=Vec::with_capacity(domains.len());
+        let mut decimal_ids=BTreeMap::<(i128,u8),i64>::new();
+        let mut cells=0usize;
+        for side in 0..domains.len(){
+            let source=&self.catalog[&s.relations[side].table].table;
+            let base_width=source.column_count();
+            if columns[side].is_empty(){views.push(source.query_view(cache_limit())?);continue;}
+            let width=base_width.checked_add(columns[side].len()).ok_or(QueryError::Overflow)?;
+            if width>512{return Err(error("normalized JOIN physical width limit"));}
+            // Charge the materialized overlay conservatively, including
+            // original disk-backed payloads which may need to be loaded.
+            projected_charge(&mut cells,source.logical_rows().checked_mul(width).ok_or(QueryError::Overflow)?,MAX_PROJECTED_JOIN_CELLS)?;
+            for (i,&c) in columns[side].iter().enumerate(){lanes.insert(ColumnRef{relation:side,column:c},base_width+i);}
+            let mut blocks=Vec::with_capacity(source.block_count());
+            for id in 0..source.block_count(){
+                let block=source.block_at(id)?;
+                let mut physical=(0..base_width).map(|i|block.column(i).expect("bound column").clone()).collect::<Vec<_>>();
+                for &c in &columns[side]{
+                    let t=domains[side][c];let lane=wide::start(&domains[side],c);
+                    let mut keys=Vec::with_capacity(block.row_count());
+                    for row in 0..block.row_count(){
+                        let value=super::wide_select::read_value_at(&block,t,&dictionaries[side],lane,row);
+                        let key=match value{
+                            Value::Null=>None,
+                            Value::Float(k)=>Some(k), // already canonical binary64
+                            Value::Decimal(d)=>{
+                                let k=decimal_join_key(d.coefficient(),d.ty().scale());
+                                let next=i64::try_from(decimal_ids.len()).map_err(|_|QueryError::Overflow)?;
+                                Some(*decimal_ids.entry(k).or_insert(next))
+                            }
+                            _=>return Err(error("invalid normalized numeric key")),
+                        };
+                        keys.push(key);
+                    }
+                    physical.push(crate::representation::choose(keys));
+                }
+                blocks.push(PredicateBlock::from_columns(block.row_count(),physical,cache_limit()).map_err(QueryError::from)?);
+            }
+            views.push(Table::new(width,blocks)?);
+        }
+        Ok((Some(views),lanes))
+    }
+}
+
+// Projected inner joins over two or more relations. The factorized
 // aggregation engine remains independent: only actual selected tuples
 // are expanded here, with a bounded keyed frontier per input.
 const MAX_PROJECTED_JOIN_CELLS:usize=8_388_608;
@@ -209,7 +310,8 @@ impl Database{
     }
     fn select_multiway_join_rows(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
         dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
-        filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes)
+        filters:&[Option<Predicate>],equalities:&[(ColumnRef,ColumnRef)],recodes:&KeyRecodes,
+        views:Option<Vec<Table>>)
         ->Result<ResultSet,DatabaseError>{
         let n=schemas.len();
         if !(2..=8).contains(&n)||!s.groups.is_empty()||s.joins.len()!=n-1||
@@ -263,8 +365,10 @@ impl Database{
         let mut inputs=Vec::<ProjectedInput>::with_capacity(n);
         let mut cells=0usize;
         let mut scanned=0usize;
+        let mut views=views.map(|v|v.into_iter());
         for side in 0..n{
-            let mut table=self.catalog[&s.relations[side].table].table.query_view(cache_limit())?;
+            let mut table=if let Some(v)=&mut views{v.next().ok_or(QueryError::InvalidBindings)?}
+                else{self.catalog[&s.relations[side].table].table.query_view(cache_limit())?};
             let program=filters[side].as_ref().map(|p|FilterProgram::compile(table.column_count(),p))
                 .transpose().map_err(QueryError::from)?;
             let lanes=&key_lanes[side];let payload=&payloads[side];
@@ -422,7 +526,7 @@ mod numeric_join_key_tests{
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON a.k=b.k WHERE b.id IS NULL"),vec![vec![Value::Count(1)]]);
         assert_eq!(rows(&mut db,"SELECT a.id FROM a ANTI JOIN b ON a.k=b.k"),vec![vec![i(3)]]);
         db.execute("CREATE TABLE d(k DOUBLE)").unwrap();
-        assert!(db.execute("SELECT a.id FROM a JOIN d ON a.k=d.k").is_err());
+        assert!(rows(&mut db,"SELECT a.id FROM a JOIN d ON a.k=d.k").is_empty());
     }
     #[test]
     fn wide_decimal_keys_compare_all_coefficient_lanes(){
@@ -437,7 +541,7 @@ mod numeric_join_key_tests{
         db.execute("CREATE TABLE out AS SELECT a.k AS ak,b.k AS bk FROM a JOIN b ON a.k=b.k").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Decimal(crate::numeric::DecimalType::new(38,2).unwrap()),LogicalType::Decimal(crate::numeric::DecimalType::new(32,2).unwrap())][..]));
         db.execute("CREATE TABLE c(k DECIMAL(38,3))").unwrap();
-        assert!(db.execute("SELECT a.id FROM a JOIN c ON a.k=c.k").is_err());
+        assert!(rows(&mut db,"SELECT a.id FROM a JOIN c ON a.k=c.k").is_empty());
     }
     #[test]
     fn double_multiway_equalities_and_numeric_cross_counts(){
@@ -451,5 +555,50 @@ mod numeric_join_key_tests{
         assert_eq!(result[0],vec![Value::float(1.25)]);
         assert_eq!(result[8],vec![Value::float(2.5)]);
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a CROSS JOIN b CROSS JOIN c"),vec![vec![Value::Count(64)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod heterogeneous_numeric_join_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn decimal_normalization_never_requires_upscaling(){
+        assert_eq!(decimal_join_key(1234500,4),(12345,2));
+        assert_eq!(decimal_join_key(-1234500,4),(-12345,2));
+        assert_eq!(decimal_join_key(0,38),(0,0));
+        assert_eq!(decimal_join_key(i128::MAX,38),(i128::MAX,38));
+    }
+    #[test]
+    fn heterogeneous_decimal_width_scale_and_multiplicity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k DECIMAL(18,2))").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,k DECIMAL(38,5))").unwrap();
+        db.execute("CREATE TABLE c(id BIGINT,k DECIMAL(32,3))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1.25),(2,-2.50),(3,NULL),(4,1.25),(5,0.00)").unwrap();
+        db.execute("INSERT INTO b VALUES (10,1.25000),(11,1.25000),(20,-2.50000),(30,NULL),(40,0.00000),(50,1.25001)").unwrap();
+        db.execute("INSERT INTO c VALUES (100,1.250),(200,-2.500),(300,0.000)").unwrap();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY a.id,b.id"),
+            vec![vec![i(1),i(10)],vec![i(1),i(11)],vec![i(2),i(20)],vec![i(4),i(10)],vec![i(4),i(11)],vec![i(5),i(40)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k"),vec![vec![Value::Count(6)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a FULL JOIN b ON a.k=b.k"),vec![vec![Value::Count(9)]]);
+        assert_eq!(rows(&mut db,"SELECT b.id FROM a RIGHT JOIN b ON a.k=b.k WHERE a.id IS NULL ORDER BY b.id"),vec![vec![i(30)],vec![i(50)]]);
+        assert_eq!(rows(&mut db,"SELECT a.id FROM a ANTI JOIN b ON a.k=b.k"),vec![vec![i(3)]]);
+    }
+    #[test]
+    fn float_double_equality_uses_promoted_binary_value(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k FLOAT)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,k DOUBLE)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1.5),(2,-0.0),(3,0.1),(4,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (10,1.5),(20,0.0),(30,0.1),(31,0.10000000149011612),(40,NULL)").unwrap();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY a.id"),vec![vec![i(1),i(10)],vec![i(2),i(20)],vec![i(3),i(31)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k"),vec![vec![Value::Count(3)]]);
+        assert_eq!(rows(&mut db,"SELECT a.id FROM a SEMI JOIN b ON a.k=b.k ORDER BY a.id"),vec![vec![i(1)],vec![i(2)],vec![i(3)]]);
     }
 }

@@ -1394,6 +1394,13 @@ impl Database{
                 matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)));
             let equalities=s.equalities.iter().map(|(a,b)|Ok((bind(a)?,bind(b)?)))
                 .collect::<Result<Vec<_>,DatabaseError>>()?;
+            // Build a canonical overlay only if an equality actually
+            // crosses a numeric codec boundary. Compatible queries keep
+            // their original allocation-free key binding.
+            let (mut normalized_views,normalized_lanes)=self.normalized_numeric_join_views(&s,&domains,&dictionaries,&equalities)?;
+            let widths=if let Some(views)=&normalized_views{
+                views.iter().map(Table::column_count).collect::<Vec<_>>()
+            }else{domains.iter().map(|t|wide::width(t)).collect()};
             let mut physical_equalities=Vec::new();
             let mut text_keys=BTreeSet::new();let mut cross_text=false;
             for (a,b) in equalities{
@@ -1401,6 +1408,10 @@ impl Database{
                 if blob_domain(&ta)||blob_domain(&tb){return Err(error("dictionary binary JOIN keys not yet supported"));}
                 let numeric_key=ta.is_float()||tb.is_float()||ta.is_decimal()||tb.is_decimal();
                 if numeric_key{
+                    if let (Some(&ca),Some(&cb))=(normalized_lanes.get(&a),normalized_lanes.get(&b)){
+                        physical_equalities.push((ColumnRef{relation:a.relation,column:ca},ColumnRef{relation:b.relation,column:cb}));
+                        continue;
+                    }
                     // FLOAT and DOUBLE have distinct physical codecs.
                     // DECIMAL widths may differ only if coefficient scale
                     // and lane layout are identical. In either case
@@ -1429,8 +1440,8 @@ impl Database{
                     physical_equalities.push((ColumnRef{relation:a.relation,column:ca+1},ColumnRef{relation:b.relation,column:cb+1}));
                 }
             }
-            let specs:Vec<_>=domains.iter().zip(&filters).map(|(types,p)|
-                RelationSpec{width:wide::width(types),predicate:p.as_ref()}).collect();
+            let specs:Vec<_>=widths.iter().zip(&filters).map(|(&width,p)|
+                RelationSpec{width,predicate:p.as_ref()}).collect();
             // A query-wide code assignment covers every connected text
             // equality, including same-table edges linked transitively to
             // another table. Pure self joins retain the original fast path.
@@ -1452,13 +1463,13 @@ impl Database{
             // numeric measures. Reuse the physical weighted count path
             // for two inputs, including post-outer WHERE predicates.
             if floating&&count_only&&s.relations.len()==2&&!physical_equalities.is_empty(){
-                return self.select_join_rows(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
+                return self.select_join_rows_with_views(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes,normalized_views.take());
             }
             if aggregate && (!count_only || (kind.outer()&&filters.iter().any(Option::is_some))){
                 return self.select_factorized_join(&s,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
             }
             if !count_only||kind!=sql::JoinType::Inner{
-                return self.select_join_rows(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
+                return self.select_join_rows_with_views(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes,normalized_views.take());
             }
             if physical_equalities.is_empty(){
                 return self.select_independent_count(&s,&filters);
@@ -1467,11 +1478,14 @@ impl Database{
             // Each logical relation occurrence owns its own block wrappers
             // and predicate caches; immutable column buffers can be shared.
             // This also permits self joins without aliasing mutable tables.
-            let mut tables=Vec::new();
-            for r in &s.relations{
-                let source=&self.catalog[&r.table].table;
-                tables.push(source.query_view(cache_limit())?);
-            }
+            let mut tables=if let Some(views)=normalized_views.take(){views}else{
+                let mut tables=Vec::new();
+                for r in &s.relations{
+                    let source=&self.catalog[&r.table].table;
+                    tables.push(source.query_view(cache_limit())?);
+                }
+                tables
+            };
             let mut refs:Vec<_>=tables.iter_mut().collect();
             let headings=vec![s.aliases[0].clone().unwrap_or_else(||"count(*)".into())];
             let keys=bind_order(&s.order,&headings,|_|Err(error("ORDER BY must reference the aggregate output")))?;
