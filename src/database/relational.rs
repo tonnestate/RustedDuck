@@ -4,7 +4,7 @@ use super::*;
 use crate::join::{PreparedJoin,JoinKind,JoinLimits};
 use crate::optimizer::KeyRecodes;
 use crate::sql::JoinType;
-use crate::predicate::{FilterProgram,Truth};
+use crate::predicate::{Compare,FilterProgram,Truth};
 
 fn shifted(p:&Predicate,delta:usize)->Predicate{
     match p{
@@ -791,7 +791,7 @@ impl Database{
             if !a.map_or(null_pass[0],|r|r.pass)||!b.map_or(null_pass[1],|r|r.pass){return Ok(false);}
             if count_only{count=count.checked_add(1).ok_or(QueryError::Overflow)?;return Ok(false);}
             if skip>0{skip-=1;return Ok(false);}
-            let values=fields.iter().map(|&(side,slot)|if side==0{a}else{b}.map_or(Value::Null,|r|r.values[slot].clone())).collect();
+            let values=fields.iter().map(|&(side,slot)|(if side==0{a}else{b}).map_or(Value::Null,|r|r.values[slot].clone())).collect();
             if let Some(k)=top_k{
                 let candidate=RankedRow{values,keys:&order};
                 if heap.len()<k{heap.push(candidate);}
