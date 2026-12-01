@@ -268,8 +268,8 @@ pub(super) fn result_type(kind:WindowKind,inputs:&[LogicalType])->Result<Logical
     match kind{
         Count|CountStar=>Ok(BigInt),
         Stat(s)=>{
-            if inputs.len()!=s.arity()||!inputs.iter().copied().all(statistical_aggregate::measure){
-                return Err(error("statistical windows currently require signed integer columns up to BIGINT"));
+            if inputs.len()!=s.arity()||!inputs.iter().copied().all(window_stat_domain){
+                return Err(error("statistical window requires numeric columns"));
             }
             Ok(if s==Statistic::Count{BigInt}else{Double})
         }
@@ -552,6 +552,105 @@ fn merge_float(a:FloatSum,b:FloatSum)->Result<FloatSum,DatabaseError>{
     }
     Ok(out)
 }
+
+// Keep the original integer-only PairMoments kernel unchanged. The
+// wider statistical path preserves exact coordinates for signed,
+// unsigned and decimal domains, and centers differences before
+// conversion to DOUBLE. Each axis is typed independently.
+fn window_stat_domain(t:LogicalType)->bool{
+    t.signed()||t.unsigned()||t.is_float()||t.is_decimal()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)
+}
+#[derive(Clone,Copy,Debug)]
+enum StatCoordinate{Signed(i128,u8),Unsigned(u128),Float(f64)}
+impl Default for StatCoordinate{fn default()->Self{Self::Signed(0,0)}}
+impl StatCoordinate{
+    fn from_value(v:&Value)->Result<Self,DatabaseError>{
+        Ok(match v{
+            Value::Integer(n)=>Self::Signed(*n,0),
+            Value::Unsigned(n)=>Self::Unsigned(*n),
+            Value::Decimal(d)=>Self::Signed(d.coefficient(),d.ty().scale()),
+            Value::Float(_)=>Self::Float(v.as_float().ok_or_else(||error("invalid statistical float"))?),
+            _=>return Err(error("invalid numeric statistical input")),
+        })
+    }
+    fn real(self)->f64{
+        match self{
+            Self::Signed(n,s)=>n as f64/10f64.powi(i32::from(s)),
+            Self::Unsigned(n)=>n as f64,
+            Self::Float(n)=>n,
+        }
+    }
+    fn difference(self,origin:Self)->Result<f64,DatabaseError>{
+        // abs_diff also handles the full signed i128 range without
+        // constructing an overflowing signed subtraction.
+        Ok(match (self,origin){
+            (Self::Signed(a,s),Self::Signed(b,t)) if s==t=>{
+                let d=a.abs_diff(b) as f64/10f64.powi(i32::from(s));
+                if a<b{-d}else{d}
+            }
+            (Self::Unsigned(a),Self::Unsigned(b))=>{
+                let d=a.abs_diff(b) as f64;if a<b{-d}else{d}
+            }
+            (Self::Float(a),Self::Float(b))=>a-b,
+            _=>return Err(error("inconsistent statistical coordinate domain")),
+        })
+    }
+}
+// Pairwise centered moments (Chan merge). Invalid floating values
+// are carried as a state flag, not a tree-build error: a disjoint
+// frame or an EXCLUDE may remove every offending observation.
+#[derive(Clone,Copy,Debug,Default)]
+struct NumericPairMoments{
+    count:u128,ox:StatCoordinate,oy:StatCoordinate,
+    mx:f64,my:f64,xx:f64,yy:f64,xy:f64,invalid:bool,
+}
+impl NumericPairMoments{
+    fn leaf(x:&Value,y:&Value)->Result<Self,DatabaseError>{
+        if *x==Value::Null||*y==Value::Null{return Ok(Self::default());}
+        let ox=StatCoordinate::from_value(x)?;let oy=StatCoordinate::from_value(y)?;
+        Ok(Self{count:1,ox,oy,invalid:!ox.real().is_finite()||!oy.real().is_finite(),..Self::default()})
+    }
+    fn merge(a:Self,b:Self)->Result<Self,DatabaseError>{
+        if a.count==0{return Ok(b);}
+        if b.count==0{return Ok(a);}
+        let count=a.count.checked_add(b.count).ok_or(QueryError::Overflow)?;
+        if a.invalid||b.invalid{return Ok(Self{count,invalid:true,..a});}
+        let dx=b.ox.difference(a.ox)?+b.mx-a.mx;
+        let dy=b.oy.difference(a.oy)?+b.my-a.my;
+        let weight=b.count as f64/count as f64;
+        let cross=a.count as f64*weight;
+        let mut next=Self{count,ox:a.ox,oy:a.oy,mx:a.mx+dx*weight,my:a.my+dy*weight,
+            xx:a.xx+b.xx+dx*dx*cross,yy:a.yy+b.yy+dy*dy*cross,xy:a.xy+b.xy+dx*dy*cross,invalid:false};
+        next.invalid=[next.mx,next.my,next.xx,next.yy,next.xy].iter().any(|v|!v.is_finite());
+        Ok(next)
+    }
+    fn value(self,kind:Statistic)->Result<Value,DatabaseError>{
+        use Statistic::*;
+        if kind==Count{return Ok(Value::Integer(i128::try_from(self.count).map_err(|_|QueryError::Overflow)?));}
+        if self.count==0{return Ok(Value::Null);}
+        // Nonfinite and overflow semantics are deliberately fail-closed
+        // for moment results; REGR_COUNT does not require finite inputs.
+        if self.invalid{return Err(error("nonfinite or overflowing statistical window moments"));}
+        let n=self.count as f64;
+        let sample=(self.count>1).then_some((self.count-1) as f64);
+        let corr=||if self.xx==0.0||self.yy==0.0{f64::NAN}
+            else{(self.xy/self.xx.sqrt()/self.yy.sqrt()).clamp(-1.0,1.0)};
+        let slope=||if self.xx==0.0{None}else{Some(self.xy/self.xx)};
+        let value=match kind{
+            VarPop=>Some(self.yy/n),VarSamp=>sample.map(|d|self.yy/d),
+            StddevPop=>Some((self.yy/n).sqrt()),StddevSamp=>sample.map(|d|(self.yy/d).sqrt()),
+            CovarPop=>Some(self.xy/n),CovarSamp=>sample.map(|d|self.xy/d),Corr=>Some(corr()),
+            Slope=>slope(),
+            Intercept=>slope().map(|k|(-k).mul_add(self.ox.real(),self.oy.real())+(-k).mul_add(self.mx,self.my)),
+            R2=>if self.xx==0.0{None}else if self.yy==0.0{Some(1.0)}else{let r=corr();Some(r*r)},
+            AvgX=>Some(self.ox.real()+self.mx),AvgY=>Some(self.oy.real()+self.my),
+            Sxx=>sample.map(|d|self.xx/d),Syy=>sample.map(|d|self.yy/d),
+            Count=>unreachable!("count handled above"),
+        };
+        Ok(value.map_or(Value::Null,Value::float))
+    }
+}
+
 fn merge_moments(mut a:PairMoments,b:PairMoments)->Result<PairMoments,DatabaseError>{
     a.merge(b).ok_or(QueryError::Overflow)?;Ok(a)
 }
@@ -787,6 +886,30 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
         }else if c.kind.framed()||c.ignore_nulls{by_value.entry((c.value,c.filter)).or_default().push(c);}
     }
     for ((x,y,filter),group) in pairs{
+        // Determine whether every contributing pair fits the original
+        // i64 kernel. All-NULL/filtered partitions are safe there too.
+        let small_integer=|v:&Value|matches!(v,Value::Integer(n) if i64::try_from(*n).is_ok());
+        let narrow=(start..end).all(|k|{
+            if !passes(k,filter){return true;}
+            let row=&source[permutation[k]];
+            row[x]==Value::Null||row[y]==Value::Null||(small_integer(&row[x])&&small_integer(&row[y]))
+        });
+        if !narrow{
+            let tree=SummaryTree::new(start,end,|k|{
+                if !passes(k,filter){return Ok(NumericPairMoments::default());}
+                let row=&source[permutation[k]];
+                NumericPairMoments::leaf(&row[x],&row[y])
+            },NumericPairMoments::merge)?;
+            for c in group{
+                let Stat(stat)=c.kind else{return Err(error("invalid statistical call"));};
+                for k in start..end{
+                    let spans=call_intervals(c,k,start,peer_index,edges,range.as_ref())?;
+                    let state=tree.intervals(&spans,NumericPairMoments::merge)?;
+                    output[permutation[k]][c.output]=state.value(stat)?;
+                }
+            }
+            continue;
+        }
         let tree=SummaryTree::new(start,end,|k|{
             let row=&source[permutation[k]];
             let mut p=PairMoments::default();
@@ -1437,5 +1560,54 @@ mod inherited_window_tests{
             "SELECT COUNT(*) OVER (w RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM iw WINDOW w AS (PARTITION BY g)",
             "SELECT COUNT(*) OVER (w GROUPS BETWEEN CURRENT ROW AND CURRENT ROW) FROM iw WINDOW w AS ()",
         ]{assert!(db.execute(sql).is_err(),"{sql}");}
+    }
+}
+
+
+#[cfg(test)]
+mod extended_statistical_window_tests{
+    use super::*;
+    fn near(v:&Value,expected:f64){
+        let got=v.as_float().expect("DOUBLE result");
+        assert!((got-expected).abs()<=1e-12*expected.abs().max(1.0),"{got} != {expected}");
+    }
+    #[test]
+    fn exact_decimal_and_unsigned_coordinate_spacing(){
+        let ty=crate::numeric::DecimalType::new(38,2).unwrap();
+        let base=10i128.pow(36);
+        let decimal=|i|Value::Decimal(crate::numeric::Decimal::from_scaled(ty,base+i).unwrap());
+        let mut m=NumericPairMoments::default();
+        for i in 0..3{
+            let x=Value::Unsigned(u128::MAX-2+i as u128);
+            let y=decimal(i);
+            m=NumericPairMoments::merge(m,NumericPairMoments::leaf(&x,&y).unwrap()).unwrap();
+        }
+        near(&m.value(Statistic::VarPop).unwrap(),2.0/30000.0);
+        near(&m.value(Statistic::Slope).unwrap(),0.01);
+        near(&m.value(Statistic::Corr).unwrap(),1.0);
+        assert_eq!(m.value(Statistic::Count).unwrap(),Value::Integer(3));
+    }
+    #[test]
+    fn numeric_statistics_sql_mixed_types_and_filter(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE sw(id BIGINT,x DOUBLE,y DECIMAL(20,2),z FLOAT,ok BOOLEAN)").unwrap();
+        db.execute("INSERT INTO sw VALUES (1,1.0,2.00,1.0,true),(2,2.0,4.00,2.0,true),(3,NULL,6.00,3.0,true),(4,4.0,8.00,4.0,false)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,VAR_POP(z) OVER w,REGR_SLOPE(y,x) OVER w,REGR_COUNT(y,x) FILTER (WHERE ok) OVER w,COVAR_POP(y,x) OVER w FROM sw WINDOW w AS (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) ORDER BY id").unwrap()else{panic!("rows");};
+        near(&rows[3][1],1.25);
+        near(&rows[3][2],2.0);
+        assert_eq!(rows[3][3],Value::Integer(2));
+        near(&rows[3][4],28.0/9.0);
+        db.execute("CREATE TABLE swout AS SELECT VAR_POP(y) OVER () AS v,REGR_COUNT(y,x) OVER () AS n FROM sw").unwrap();
+        assert_eq!(db.column_types("swout"),Some(&[LogicalType::Double,LogicalType::BigInt][..]));
+    }
+    #[test]
+    fn invalid_numeric_observations_do_not_poison_disjoint_frames(){
+        let data=[Value::float(1.0),Value::float(f64::INFINITY),Value::float(3.0)];
+        let tree=SummaryTree::new(0,3,|i|NumericPairMoments::leaf(&data[i],&data[i]),NumericPairMoments::merge).unwrap();
+        let m=tree.intervals(&[(0,1),(2,3),(3,3)],NumericPairMoments::merge).unwrap();
+        near(&m.value(Statistic::VarPop).unwrap(),1.0);
+        let bad=tree.query(0,3,NumericPairMoments::merge).unwrap();
+        assert!(bad.value(Statistic::VarPop).is_err());
+        assert_eq!(bad.value(Statistic::Count).unwrap(),Value::Integer(3));
     }
 }
