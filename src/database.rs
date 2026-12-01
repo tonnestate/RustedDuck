@@ -1406,12 +1406,16 @@ impl Database{
             for (a,b) in equalities{
                 let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
                 if blob_domain(&ta)||blob_domain(&tb){return Err(error("dictionary binary JOIN keys not yet supported"));}
-                let numeric_key=ta.is_float()||tb.is_float()||ta.is_decimal()||tb.is_decimal();
-                if numeric_key{
-                    if let (Some(&ca),Some(&cb))=(normalized_lanes.get(&a),normalized_lanes.get(&b)){
+                if let (Some(&ca),Some(&cb))=(normalized_lanes.get(&a),normalized_lanes.get(&b)){
+                    // Only use the overlay for an admitted numeric pair.
+                    // Non-numeric mixed comparisons retain their guards.
+                    if relational::numeric_key_family(ta,tb).is_some(){
                         physical_equalities.push((ColumnRef{relation:a.relation,column:ca},ColumnRef{relation:b.relation,column:cb}));
                         continue;
                     }
+                }
+                let numeric_key=ta.is_float()||tb.is_float()||ta.is_decimal()||tb.is_decimal();
+                if numeric_key{
                     // FLOAT and DOUBLE have distinct physical codecs.
                     // DECIMAL widths may differ only if coefficient scale
                     // and lane layout are identical. In either case
@@ -1462,10 +1466,11 @@ impl Database{
             // COUNT is a multiplicity operation, not a sum of encoded
             // numeric measures. Reuse the physical weighted count path
             // for two inputs, including post-outer WHERE predicates.
-            if floating&&count_only&&s.relations.len()==2&&!physical_equalities.is_empty(){
+            if (floating||normalized_views.is_some())&&count_only&&s.relations.len()==2&&!physical_equalities.is_empty(){
                 return self.select_join_rows_with_views(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes,normalized_views.take());
             }
             if aggregate && (!count_only || (kind.outer()&&filters.iter().any(Option::is_some))){
+                if normalized_views.is_some(){return Err(error("normalized numeric aggregate joins currently support COUNT(*) only"));}
                 return self.select_factorized_join(&s,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
             }
             if !count_only||kind!=sql::JoinType::Inner{

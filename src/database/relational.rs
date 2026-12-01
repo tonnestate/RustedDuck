@@ -183,12 +183,31 @@ fn decimal_join_key(mut coefficient:i128,mut scale:u8)->(i128,u8){
     while scale!=0&&coefficient%10==0{coefficient/=10;scale-=1;}
     (coefficient,scale)
 }
-fn numeric_key_family(a:LogicalType,b:LogicalType)->Option<bool>{
-    // true = decimal, false = binary floating point
-    if a.is_decimal()&&b.is_decimal(){Some(true)}
+fn exact_numeric(t:LogicalType)->bool{
+    t.is_decimal()||t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt)
+}
+pub(super) fn numeric_key_family(a:LogicalType,b:LogicalType)->Option<bool>{
+    // true = exact rational decimal/integer, false = binary floating point
+    if exact_numeric(a)&&exact_numeric(b){Some(true)}
     else if a.is_float()&&b.is_float(){Some(false)}
     else{None}
 }
+fn numeric_codec_compatible(a:LogicalType,b:LogicalType)->bool{
+    match (a,b){
+        (LogicalType::Decimal(a),LogicalType::Decimal(b))=>a.scale()==b.scale()&&a.physical_lanes()==b.physical_lanes(),
+        _ if a==b=>true,
+        _ if exact_numeric(a)&&exact_numeric(b)&&!a.is_decimal()&&!b.is_decimal()=>
+            !a.is_wide()&&!b.is_wide()&&a!=LogicalType::UBigInt&&b!=LogicalType::UBigInt,
+        _=>false,
+    }
+}
+// Sign/magnitude representation covers both i128::MIN and u128::MAX.
+type ExactJoinKey=(bool,u128,u8);
+fn exact_signed_key(n:i128,scale:u8)->ExactJoinKey{
+    let (n,s)=decimal_join_key(n,scale);
+    (n<0,n.unsigned_abs(),s)
+}
+fn exact_unsigned_key(n:u128)->ExactJoinKey{(false,n,0)}
 impl Database{
     // Hidden physical lanes are query-local; original payloads and
     // filter coordinates remain unchanged. Both the weighted count
@@ -200,15 +219,10 @@ impl Database{
         let mut needed=false;
         for &(a,b) in equalities{
             let (a,b)=(ty(a),ty(b));
-            if a.is_float()||b.is_float()||a.is_decimal()||b.is_decimal(){
-                if numeric_key_family(a,b).is_none(){
-                    return Err(error("mixed numeric JOIN families require explicit common casts"));
-                }
-                let compatible=match (a,b){
-                    (LogicalType::Decimal(a),LogicalType::Decimal(b))=>a.scale()==b.scale()&&a.physical_lanes()==b.physical_lanes(),
-                    _=>a==b,
-                };
-                needed|=!compatible;
+            if numeric_key_family(a,b).is_some(){
+                needed|=!numeric_codec_compatible(a,b);
+            }else if a.is_float()||b.is_float()||a.is_decimal()||b.is_decimal(){
+                return Err(error("mixed numeric JOIN families require explicit common casts"));
             }
         }
         if !needed{return Ok((None,BTreeMap::new()));}
@@ -222,7 +236,7 @@ impl Database{
         }
         let mut lanes=BTreeMap::new();
         let mut views=Vec::with_capacity(domains.len());
-        let mut decimal_ids=BTreeMap::<(i128,u8),i64>::new();
+        let mut exact_ids=BTreeMap::<ExactJoinKey,i64>::new();
         let mut cells=0usize;
         for side in 0..domains.len(){
             let source=&self.catalog[&s.relations[side].table].table;
@@ -246,12 +260,16 @@ impl Database{
                         let key=match value{
                             Value::Null=>None,
                             Value::Float(k)=>Some(k), // already canonical binary64
-                            Value::Decimal(d)=>{
-                                let k=decimal_join_key(d.coefficient(),d.ty().scale());
-                                let next=i64::try_from(decimal_ids.len()).map_err(|_|QueryError::Overflow)?;
-                                Some(*decimal_ids.entry(k).or_insert(next))
-                            }
-                            _=>return Err(error("invalid normalized numeric key")),
+                            exact=>{
+                                let k=match exact{
+                                    Value::Decimal(d)=>exact_signed_key(d.coefficient(),d.ty().scale()),
+                                    Value::Integer(n)=>exact_signed_key(n,0),
+                                    Value::Unsigned(n)=>exact_unsigned_key(n),
+                                    _=>return Err(error("invalid normalized numeric key")),
+                                };
+                                let next=i64::try_from(exact_ids.len()).map_err(|_|QueryError::Overflow)?;
+                                Some(*exact_ids.entry(k).or_insert(next))
+                            },
                         };
                         keys.push(key);
                     }
@@ -600,5 +618,48 @@ mod heterogeneous_numeric_join_tests{
         assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY a.id"),vec![vec![i(1),i(10)],vec![i(2),i(20)],vec![i(3),i(31)]]);
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k"),vec![vec![Value::Count(3)]]);
         assert_eq!(rows(&mut db,"SELECT a.id FROM a SEMI JOIN b ON a.k=b.k ORDER BY a.id"),vec![vec![i(1)],vec![i(2)],vec![i(3)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod exact_numeric_join_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn exact_key_sign_magnitude_boundaries(){
+        assert_eq!(exact_signed_key(-1200,2),exact_signed_key(-12,0));
+        assert_eq!(exact_signed_key(1200,2),exact_unsigned_key(12));
+        assert_ne!(exact_signed_key(-1,0),exact_unsigned_key(u128::MAX));
+        assert_eq!(exact_signed_key(i128::MIN,0),(true,1u128<<127,0));
+        assert_eq!(exact_unsigned_key(u128::MAX),(false,u128::MAX,0));
+    }
+    #[test]
+    fn integers_decimals_and_unsigned_keys_share_exact_coordinates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,k DECIMAL(38,3))").unwrap();
+        db.execute("CREATE TABLE c(id BIGINT,k UBIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,-2),(2,0),(3,7),(4,NULL),(5,7)").unwrap();
+        db.execute("INSERT INTO b VALUES (10,-2.000),(20,0.000),(30,7.000),(31,7.001),(40,NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES (100,0),(200,7),(300,18446744073709551615)").unwrap();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY a.id,b.id"),
+            vec![vec![i(1),i(10)],vec![i(2),i(20)],vec![i(3),i(30)],vec![i(5),i(30)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k"),vec![vec![Value::Count(3)]]);
+        assert_eq!(rows(&mut db,"SELECT a.id,c.id FROM a JOIN c ON a.k=c.k ORDER BY a.id"),
+            vec![vec![i(2),i(100)],vec![i(3),i(200)],vec![i(5),i(200)]]);
+        assert_eq!(rows(&mut db,"SELECT a.id FROM a ANTI JOIN c ON a.k=c.k ORDER BY a.id"),vec![vec![i(1)],vec![i(4)]]);
+    }
+    #[test]
+    fn wide_signed_unsigned_keys_do_not_wrap(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k HUGEINT)").unwrap();
+        db.execute("CREATE TABLE b(k UHUGEINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (-1),(0),(170141183460469231731687303715884105727)").unwrap();
+        db.execute("INSERT INTO b VALUES (340282366920938463463374607431768211455),(0),(170141183460469231731687303715884105727)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k"),vec![vec![Value::Count(2)]]);
     }
 }
