@@ -207,16 +207,20 @@ pub(crate) enum FrameExclude{None,Current,Group,Ties}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct WindowSpec{
     pub kind:WindowKind,pub partitions:u8,pub descending:u32,pub nulls_first:u32,
-    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,pub exclude:FrameExclude,pub named:bool,pub distinct:bool,pub filtered:bool,
+    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,pub exclude:FrameExclude,pub named:bool,pub distinct:bool,pub filtered:bool,pub offset_arg:bool,pub default_arg:bool,
 }
 impl WindowSpec{
     pub(crate) fn label(self,args:&[Scalar])->String{
         let payload=self.kind.payload_count();
-        let start=payload+usize::from(self.filtered);
+        let start=payload+usize::from(self.offset_arg)+usize::from(self.default_arg)+usize::from(self.filtered);
         let split=start+usize::from(self.partitions);
         let mut call=match self.kind{
             WindowKind::Ntile(n)=>format!("ntile({n})"),
-            WindowKind::Lag(n)|WindowKind::Lead(n)=>format!("{}({}, {n})",self.kind.name(),args[0].label()),
+            WindowKind::Lag(n)|WindowKind::Lead(n)=>{
+                let offset=if self.offset_arg{args[1].label()}else{n.to_string()};
+                let default=if self.default_arg{format!(", {}",args[2].label())}else{String::new()};
+                format!("{}({}, {offset}{default})",self.kind.name(),args[0].label())
+            },
             WindowKind::NthValue(n)=>format!("nth_value({}, {n})",args[0].label()),
             WindowKind::CountStar=>"count(*)".into(),
             WindowKind::QuantileCont(n,d)|WindowKind::QuantileDisc(n,d)=>format!("{}({}, {})",self.kind.name(),args[0].label(),n as f64/d as f64),
@@ -226,7 +230,7 @@ impl WindowSpec{
         };
         if self.ignore_nulls{call.pop();call.push_str(" IGNORE NULLS)");}
         if self.distinct{if let Some(i)=call.find('('){call.insert_str(i+1,"DISTINCT ");}}
-        if self.filtered{call.push_str(&format!(" FILTER (WHERE {})",args[payload].label()));}
+        if self.filtered{call.push_str(&format!(" FILTER (WHERE {})",args[payload+usize::from(self.offset_arg)+usize::from(self.default_arg)].label()));}
         call.push_str(" OVER (");
         if split>start{
             call.push_str("PARTITION BY ");
@@ -1417,12 +1421,16 @@ impl Parser<'_> {
         let distinct=self.eat("distinct");
         if distinct&&!matches!(kind,Count|Sum|Avg|Min|Max){return Err("DISTINCT not yet supported for this window function".into());}
         let mut args=Vec::new();
+        let mut offset_arg=false;let mut default_arg=false;
         let kind=match kind{
             Ntile(_)=>{let n=self.nonnegative()?;if n==0{return Err("NTILE requires a positive bucket count".into());}Ntile(n)},
             Lag(_)|Lead(_)=>{
                 args.push(Scalar::Column(self.name()?));
-                let n=if self.take(Token::Comma){self.nonnegative()?}else{1};
-                if kind==Lag(1){Lag(n)}else{Lead(n)}
+                if self.take(Token::Comma){
+                    offset_arg=true;args.push(self.scalar(0)?);
+                    if self.take(Token::Comma){default_arg=true;args.push(self.scalar(0)?);}
+                }
+                kind
             }
             NthValue(_)=>{
                 args.push(Scalar::Column(self.name()?));self.expect(Token::Comma)?;
@@ -1467,10 +1475,10 @@ impl Parser<'_> {
             // resolved in select_core before the AST leaves the parser.
             args.push(Scalar::TextLiteral(name));
             WindowSpec{kind,partitions:0,descending:0,nulls_first:0,frame:None,ignore_nulls,
-                exclude:FrameExclude::None,named:true,distinct,filtered}
+                exclude:FrameExclude::None,named:true,distinct,filtered,offset_arg,default_arg}
         }else{
             let (mut spec,keys)=self.window_definition()?;
-            spec.kind=kind;spec.ignore_nulls=ignore_nulls;spec.distinct=distinct;spec.filtered=filtered;
+            spec.kind=kind;spec.ignore_nulls=ignore_nulls;spec.distinct=distinct;spec.filtered=filtered;spec.offset_arg=offset_arg;spec.default_arg=default_arg;
             Self::validate_window(spec)?;args.extend(keys);spec
         };
         Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))))
@@ -1531,7 +1539,7 @@ impl Parser<'_> {
             else{self.word("no")?;self.word("others")?;FrameExclude::None}
         }else{FrameExclude::None};
         self.expect(Token::R)?;
-        Ok((WindowSpec{kind:WindowKind::RowNumber,partitions,descending,nulls_first,frame,ignore_nulls:false,exclude,named:false,distinct:false,filtered:false},args))
+        Ok((WindowSpec{kind:WindowKind::RowNumber,partitions,descending,nulls_first,frame,ignore_nulls:false,exclude,named:false,distinct:false,filtered:false,offset_arg:false,default_arg:false},args))
     }
     fn validate_window(spec:WindowSpec)->Result<(),String>{
         if spec.frame.is_some()&&matches!(spec.kind,WindowKind::Lag(_)|WindowKind::Lead(_)){
@@ -1972,7 +1980,7 @@ impl Parser<'_> {
                 if spec.named{
                     let Some(Scalar::TextLiteral(name))=args.pop()else{return Err("invalid window reference".into());};
                     let (definition,keys)=windows.get(&name).ok_or_else(||format!("unknown window {name}"))?;
-                    let resolved=WindowSpec{kind:spec.kind,ignore_nulls:spec.ignore_nulls,distinct:spec.distinct,filtered:spec.filtered,..*definition};
+                    let resolved=WindowSpec{kind:spec.kind,ignore_nulls:spec.ignore_nulls,distinct:spec.distinct,filtered:spec.filtered,offset_arg:spec.offset_arg,default_arg:spec.default_arg,..*definition};
                     Self::validate_window(resolved)?;*spec=resolved;
                     args.extend(keys.iter().cloned());
                 }

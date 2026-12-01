@@ -20,7 +20,7 @@ pub(super) fn has_window(s:&Select)->bool{s.items.iter().any(|i|window(i).is_som
 #[derive(Clone,Copy)]
 enum Projection{Input(usize),Window}
 #[derive(Clone,Copy)]
-struct Call{output:usize,kind:WindowKind,value:Option<usize>,second:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType,exclude:FrameExclude,distinct:bool,filter:Option<usize>}
+struct Call{output:usize,kind:WindowKind,value:Option<usize>,second:Option<usize>,frame:Option<WindowFrame>,ignore_nulls:bool,ty:LogicalType,exclude:FrameExclude,distinct:bool,filter:Option<usize>,offset_arg:Option<usize>,default_arg:Option<usize>}
 type Groups=BTreeMap<(usize,Vec<SortKey>),Vec<Call>>;
 
 fn key_type(t:LogicalType)->bool{
@@ -70,14 +70,29 @@ impl Database{
                 function_count+=1;
                 if function_count>MAX_WINDOW_FUNCTIONS{return Err(error("window function limit"));}
                 let payload=spec.kind.payload_count();
+                let auxiliary=usize::from(spec.offset_arg)+usize::from(spec.default_arg)+usize::from(spec.filtered);
+                let resolve=|n:&Name|{
+                    if n.qualifier.as_ref().is_some_and(|q|q!=&alias){return Err(error("unknown window expression qualifier"));}
+                    let column=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown window expression column"))?;
+                    Ok(ColumnRef{relation:0,column})
+                };
+                let offset_arg=if spec.offset_arg{
+                    let e=args.get(payload).ok_or_else(||error("missing window offset"))?;
+                    let expr=Scalar::Cast(Box::new(e.clone()),LogicalType::BigInt,false);
+                    typed_arithmetic::output_type(&expr,&types,&resolve)?;
+                    let i=filter_exprs.len();filter_exprs.push(expr);Some(i)
+                }else{None};
+                let default_arg=if spec.default_arg{
+                    let Some(Scalar::Column(n))=args.first()else{return Err(error("window default requires a named value column"));};
+                    let ty=types[resolve(n)?.column];
+                    let e=args.get(payload+usize::from(spec.offset_arg)).ok_or_else(||error("missing window default"))?;
+                    let expr=Scalar::Cast(Box::new(e.clone()),ty,false);
+                    typed_arithmetic::output_type(&expr,&types,&resolve)?;
+                    let i=filter_exprs.len();filter_exprs.push(expr);Some(i)
+                }else{None};
                 let filter=if spec.filtered{
-                    let e=args.get(payload).ok_or_else(||error("missing window FILTER"))?;
+                    let e=args.get(payload+usize::from(spec.offset_arg)+usize::from(spec.default_arg)).ok_or_else(||error("missing window FILTER"))?;
                     let e=if matches!(e,Scalar::Literal(None)){Scalar::Cast(Box::new(e.clone()),LogicalType::Boolean,false)}else{e.clone()};
-                    let resolve=|n:&Name|{
-                        if n.qualifier.as_ref().is_some_and(|q|q!=&alias){return Err(error("unknown FILTER qualifier"));}
-                        let column=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown FILTER column"))?;
-                        Ok(ColumnRef{relation:0,column})
-                    };
                     if typed_arithmetic::output_type(&e,&types,&resolve)?!=LogicalType::Boolean{
                         return Err(error("window FILTER requires BOOLEAN"));
                     }
@@ -87,7 +102,7 @@ impl Database{
                 }else{None};
                 let mut slots=Vec::new();
                 for (i,arg) in args.iter().enumerate(){
-                    if spec.filtered&&i==payload{continue;}
+                    if i>=payload&&i<payload+auxiliary{continue;}
                     let Scalar::Column(n)=arg else{return Err(error("window input requires named column"));};
                     slots.push(input_column(n,&names,&alias,&mut columns)?);
                 }
@@ -120,7 +135,7 @@ impl Database{
                 let input_types=slots[..payload].iter().map(|&(_,c)|types[c]).collect::<Vec<_>>();
                 let ty=result_type(spec.kind,&input_types)?;
                 if spec.distinct&&!input_types.first().copied().is_some_and(key_type){return Err(error("unsupported DISTINCT window domain"));}
-                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,second,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty,exclude:spec.exclude,distinct:spec.distinct,filter});
+                groups.entry((part,keys)).or_default().push(Call{output,kind:spec.kind,value,second,frame:spec.frame,ignore_nulls:spec.ignore_nulls,ty,exclude:spec.exclude,distinct:spec.distinct,filter,offset_arg,default_arg});
                 projection.push(Projection::Window);
                 headings.push(output_alias.clone().unwrap_or_else(||spec.label(args)));
                 continue;
@@ -214,8 +229,17 @@ impl Database{
                                 PercentRank=>Value::float(if size<=1{0.0}else{(peer-start) as f64/(size-1) as f64}),
                                 CumeDist=>Value::float((next-start) as f64/size as f64),
                                 Ntile(b)=>Value::Integer(bucket(pos,size,b) as i128),
-                                Lag(offset)=>k.checked_sub(offset).filter(|&j|j>=start).map_or(Value::Null,at),
-                                Lead(offset)=>k.checked_add(offset).filter(|&j|j<end).map_or(Value::Null,at),
+                                Lag(_)|Lead(_)=>{
+                                    let current=&source[permutation[k]];
+                                    match relative_offset(c,current,filter_start)?{
+                                        None=>Value::Null,
+                                        Some(delta)=>{
+                                            let target=k as i128+delta;
+                                            if target>=start as i128&&target<end as i128{at(target as usize)}
+                                            else{relative_default(c,current,filter_start)}
+                                        }
+                                    }
+                                },
                                 _=>return Err(error("invalid unframed window call")),
                             };
                             output[permutation[k]][c.output]=v;
@@ -721,6 +745,26 @@ fn evaluate_frequency_window(c:&Call,source:&[Vec<Value>],permutation:&[usize],e
     Ok(())
 }
 
+// Relative functions use the current row's auxiliary values, never
+// the target row's. A missing target and a present NULL are distinct.
+fn relative_offset(c:&Call,row:&[Value],aux_start:usize)->Result<Option<i128>,DatabaseError>{
+    let (lag,default_offset)=match c.kind{
+        WindowKind::Lag(n)=>(true,n),WindowKind::Lead(n)=>(false,n),
+        _=>return Err(error("invalid relative function")),
+    };
+    let n=if let Some(i)=c.offset_arg{
+        match row.get(aux_start+i){
+            Some(Value::Null)=>return Ok(None),
+            Some(Value::Integer(n))=>*n,
+            _=>return Err(error("invalid relative offset")),
+        }
+    }else{default_offset as i128};
+    Ok(Some(if lag{-n}else{n}))
+}
+fn relative_default(c:&Call,row:&[Value],aux_start:usize)->Value{
+    c.default_arg.map_or(Value::Null,|i|row[aux_start+i].clone())
+}
+
 fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges:&[usize],
     peer_index:&[usize],order:&[SortKey],output:&mut [Vec<Value>],filter_start:usize,work:&mut usize)->Result<(),DatabaseError>{
     use WindowKind::*;
@@ -862,16 +906,19 @@ fn evaluate_frames(source:&[Vec<Value>],permutation:&[usize],calls:&[Call],edges
                         });
                         pos.map_or(Value::Null,|j|at(j).clone())
                     }
-                    Lag(n)|Lead(n)=>{
-                        // IGNORE NULLS uses validity-prefix ranks, not a
-                        // linear backward/forward scan for every row.
-                        if n==0{at(k).clone()}else{
-                            let pos=if matches!(c.kind,Lag(_)){
-                                count[k-start].checked_sub(n)
-                            }else{
-                                count[k-start+1].checked_add(n-1)
-                            };
-                            pos.and_then(|j|nonnull.get(j)).map_or(Value::Null,|&j|at(j).clone())
+                    Lag(_)|Lead(_)=>{
+                        let current=&source[permutation[k]];
+                        match relative_offset(c,current,filter_start)?{
+                            None=>Value::Null,
+                            Some(0)=>at(k).clone(),
+                            Some(delta)=>{
+                                // Prefix ranks are defined on the sorted
+                                // partition, and the offset on the current row.
+                                let rank=if delta<0{count[k-start] as i128+delta}
+                                    else{count[k-start+1] as i128+delta-1};
+                                usize::try_from(rank).ok().and_then(|j|nonnull.get(j))
+                                    .map_or_else(||relative_default(c,current,filter_start),|&j|at(j).clone())
+                            }
                         }
                     }
                     _=>return Err(error("invalid framed window function")),
@@ -1320,5 +1367,36 @@ mod filtered_distinct_window_tests{
         db.execute("INSERT INTO fw VALUES (1,10),(2,10),(3,20)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT SUM(x) FILTER (WHERE x>100) OVER (),COUNT(DISTINCT x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM fw ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Null,Value::Integer(2)],vec![Value::Null,Value::Integer(2)],vec![Value::Null,Value::Integer(1)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod relative_argument_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn current_row_offsets_defaults_and_null_targets(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE rw(id BIGINT,g BIGINT,x BIGINT,step BIGINT,fallback BIGINT)").unwrap();
+        db.execute("INSERT INTO rw VALUES (1,1,10,1,101),(2,1,NULL,1,102),(3,1,30,-1,103),(4,1,40,0,104),(5,2,50,1,105)").unwrap();
+        let r=rows(&mut db,"SELECT id,LAG(x,step,fallback) OVER w,LEAD(x,step,fallback) OVER w,LAG(x,1,fallback IGNORE NULLS) OVER w,LEAD(x,1,fallback IGNORE NULLS) OVER w FROM rw WINDOW w AS (PARTITION BY g ORDER BY id) ORDER BY id");
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(r,vec![vec![i(1),i(101),z.clone(),i(101),i(30)],vec![i(2),i(10),i(30),i(10),i(30)],
+            vec![i(3),i(40),z,i(10),i(40)],vec![i(4),i(40),i(40),i(30),i(104)],
+            vec![i(5),i(105),i(105),i(105),i(105)]]);
+        db.execute("CREATE TABLE rwout AS SELECT LAG(x,1,-1) OVER (ORDER BY id) AS prev FROM rw").unwrap();
+        assert_eq!(db.column_types("rwout"),Some(&[LogicalType::BigInt][..]));
+    }
+    #[test]
+    fn text_default_and_null_offset(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE rw(id BIGINT,x VARCHAR,step BIGINT)").unwrap();
+        db.execute("INSERT INTO rw VALUES (1,'a',1),(2,NULL,NULL),(3,'c',1)").unwrap();
+        let r=rows(&mut db,"SELECT LAG(x,step,'missing') OVER (ORDER BY id),LEAD(x,1,'end') OVER (ORDER BY id) FROM rw ORDER BY id");
+        let t=|s:&str|Value::Text(s.into());
+        assert_eq!(r,vec![vec![t("missing"),Value::Null],vec![Value::Null,t("c")],vec![Value::Null,t("end")]]);
     }
 }
