@@ -198,10 +198,34 @@ fn widen(b:Bound)->Bound{
 }
 #[inline(never)]
 fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
-    Ok({
+
             if matches!(f,crate::list::Function::Statistical(_)){return Err(error("statistical aggregate requires supported series query"));}
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
-            use crate::list::{Function,list_domain};
+    if let Some(b)=bind_list_stage_0(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_1(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_2(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_3(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_4(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_5(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_6(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_7(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_8(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_9(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_10(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_11(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_12(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_13(f,args,types,resolve)?{return Ok(b);}
+    if let Some(b)=bind_list_stage_14(f,args,types,resolve)?{return Ok(b);}
+    bind_list_fallback(f,args,types,resolve)
+}
+#[inline(never)]
+fn bind_list_stage_0(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if crate::bitstring::scalar_function(*f){
                 let mut bound=Vec::new();
                 for (i,e) in args.iter().enumerate(){
@@ -273,6 +297,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let b=bind(&args[0],types,resolve)?;
                 if b.ty==LogicalType::BitString{return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::BitScalar(Function::BitLength,vec![b])});}
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_1(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if *f==Function::Aggregate{
                 if let [input,Scalar::TextLiteral(name),lo,hi]=args.as_slice(){
                     if name.eq_ignore_ascii_case("bitstring_agg"){
@@ -347,6 +384,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let ty=crate::list::bit_fold_type(*f,input.ty).ok_or_else(||error("LIST bit aggregate requires BOOLEAN or BIGINT elements matching its operation"))?;
                 return Ok(Bound{ty,kind:Kind::SequenceBitFold(*f,Box::new(input))});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_2(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if matches!(f,Function::Min|Function::Max|Function::Mode|Function::Entropy|Function::Histogram)&&!matches!(&args[0],Scalar::Literal(None)){
                 let input=bind(&args[0],types,resolve)?;
                 if input.ty.is_nested(){
@@ -377,6 +427,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let ty=crate::list::statistic_type(*f,input.ty).ok_or_else(||error("LIST statistic requires supported numeric input"))?;
                 return Ok(Bound{ty,kind:Kind::SequenceStatistic(*f,Box::new(input))});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_3(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if *f==Function::BitStringAgg{
                 let input=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
@@ -416,6 +479,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let ty=if *f==Function::JsonContains{LogicalType::Boolean}else{crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|error("invalid JSON type"))?};
                 return Ok(Bound{ty,kind:Kind::JsonStructural(*f,inputs)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_4(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if matches!(f,Function::JsonExtract|Function::JsonExtractString|Function::JsonArrow|Function::JsonArrowText){
                 use crate::nested as ns;
                 let input=if matches!(&args[0],Scalar::Literal(None)){Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(None)}}else{bind(&args[0],types,resolve)?};
@@ -472,6 +548,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 };
                 return Ok(Bound{ty:result,kind:Kind::EnumQuery(*f,inputs,schema)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_5(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if *f==Function::UnionValue{
                 use crate::nested as ns;
                 let [Scalar::TextLiteral(name),expr]=args.as_slice()else{return Err(error("UNION_VALUE requires one named argument"));};
@@ -512,6 +601,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let ty=crate::nested::intern_catalog_schema(&crate::nested::NestedType::Tuple(children)).map_err(|e|error(format!("TUPLE schema: {e:?}")))?;
                 return Ok(Bound{ty,kind:Kind::StructPack(bound)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_6(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if *f==Function::StructPack{
                 let mut fields=Vec::new();let mut bound=Vec::new();
                 for pair in args.chunks_exact(2){
@@ -575,6 +677,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let ty=crate::nested::catalog_type(child).map_err(|_|error("unsupported STRUCT field type"))?;
                 return Ok(Bound{ty,kind:Kind::StructExtract(Box::new(input),index)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_7(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if matches!(f,Function::MapEntries|Function::MapFromEntries){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
                     let ty=LogicalType::map_type(LogicalType::BigInt,LogicalType::BigInt).ok_or_else(||error("MAP type"))?;
@@ -642,6 +757,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 };
                 return Ok(Bound{ty,kind:Kind::MapAccess(*f,inputs)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_8(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if matches!(f,Function::Histogram|Function::MapConstruct|Function::MapCardinality){
                 let mut bound=Vec::new();
                 for e in args{
@@ -686,6 +814,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                     }
                 }
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_9(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if matches!(f,Function::Count|Function::Unique){
                 let input=if matches!(&args[0],Scalar::Literal(None)){
                     Bound{ty:LogicalType::BigIntList,kind:Kind::Constant(vec![None])}
@@ -765,6 +906,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let ty=crate::nested::intern_catalog_schema(&schema).map_err(|e|error(format!("recursive sequence: {e:?}")))?;
                 return Ok(Bound{ty,kind:Kind::RecursiveConstruct(inputs)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_10(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if matches!(f,Function::Range|Function::GenerateSeries){
                 let mut bound=Vec::with_capacity(3);
                 let constant=|v|Bound{ty:LogicalType::BigInt,kind:Kind::Constant(vec![Some(v)])};
@@ -816,6 +970,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let a=aggregate_input(&args[0],types,&local)?;
                 return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::IsNull(Box::new(a),*not)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_11(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if *f==Function::Reduce{
                 let (Scalar::TextLiteral(acc),Scalar::TextLiteral(elem),Scalar::TextLiteral(index))=(&args[1],&args[2],&args[3])else{return Err(error("invalid reduce lambda parameters"));};
                 let list=if matches!(&args[0],Scalar::Literal(None)){
@@ -932,6 +1099,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 };
                 return Ok(Bound{ty,kind:Kind::SequenceResize(Box::new(list),Box::new(size),Box::new(fill))});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_12(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if *f==Function::CrossProduct{
                 let a=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
                 let b=if matches!(&args[1],Scalar::Literal(None)){None}else{Some(bind(&args[1],types,resolve)?)};
@@ -990,6 +1170,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 let ty=if *f==Function::Intersect{domain}else{LogicalType::Boolean};
                 return Ok(Bound{ty,kind:Kind::SequenceSet(*f,Box::new(a),Box::new(b),domain)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_13(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if matches!(f,Function::Position|Function::Contains){
                 let list=if matches!(&args[0],Scalar::Literal(None)){None}else{Some(bind(&args[0],types,resolve)?)};
                 let domain=if let Some(b)=&list{
@@ -1074,6 +1267,19 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                     return Ok(Bound{ty,kind:Kind::RecursiveSelection(*f,inputs)});
                 }
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_stage_14(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Option<Bound>,DatabaseError>{
+    #[allow(unused_imports)]
+    use crate::list::{Function,list_domain};
+    // A stage returns None only if no overload was selected.
+    // The local closure preserves all existing early return/error paths.
+    let mut matched=true;
+    let result=(||->Result<Bound,DatabaseError>{
             if matches!(f,Function::Concat|Function::StrictConcat|Function::Slice){
                 let count=if *f==Function::Slice{1}else{args.len()};
                 let mut bound=Vec::with_capacity(args.len());
@@ -1094,6 +1300,15 @@ fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],res
                 }
                 return Ok(Bound{ty,kind:Kind::SequenceEdit(*f,bound)});
             }
+        matched=false;
+        Err(QueryError::InvalidBindings.into())
+    })();
+    if matched{result.map(Some)}else{Ok(None)}
+}
+#[inline(never)]
+fn bind_list_fallback(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    use crate::list::{Function,list_domain};
+    Ok({
             let first=if matches!(args.first(),Some(Scalar::Literal(None))){None}else{Some(bind(&args[0],types,resolve)?)};
             if first.as_ref().is_some_and(|b|b.ty.is_ubigint_sequence()){
                 let ty=match f{
