@@ -1773,7 +1773,7 @@ impl Parser<'_> {
         loop{
             // The aggregate grammar admits DISTINCT only directly
             // after a recognized aggregate's opening parenthesis.
-            let distinct_arg=matches!(self.peek(),Some(Token::Word(w)) if matches!(w.as_str(),"count"|"sum"|"min"|"max"))
+            let distinct_arg=matches!(self.peek(),Some(Token::Word(w)) if matches!(w.as_str(),"count"|"sum"|"min"|"max"|"avg"))
                 &&self.tokens.get(self.at+1)==Some(&Token::L)
                 &&matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="distinct");
             let item=self.item()?;

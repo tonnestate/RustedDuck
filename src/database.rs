@@ -1248,10 +1248,6 @@ impl Database{
             domains.push(self.catalog[&r.table].types.clone());
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
-        let avg=s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_)|Item::AggregateExpression(Agg::Avg,_)));
-        if avg&&s.distinct_args.iter().any(|&v|v){
-            return Err(error("AVG with DISTINCT aggregates not yet supported"));
-        }
         let intervals=domains.iter().any(|d|d.contains(&LogicalType::Interval));
         if intervals&&(distinct.is_some()||!s.groups.is_empty()||s.distinct_args.iter().any(|&v|v)){
             return Err(error("INTERVAL grouping and DISTINCT normalization not yet supported"));

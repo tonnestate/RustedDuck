@@ -196,14 +196,9 @@ fn quantile_literal_list(e:&Scalar)->Result<Option<Vec<crate::list::QuantileProb
 fn widen(b:Bound)->Bound{
     if b.ty==LogicalType::Double{b}else{Bound{ty:LogicalType::Double,kind:Kind::WidenFloat(Box::new(b))}}
 }
-fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
-    if let Some(text)=literal_text(e){
-        let ty=text.as_deref().map(literal_type).transpose()?.unwrap_or(LogicalType::Decimal(decimal_type(1,0)?));
-        return constant(ty,text.as_deref(),false);
-    }
-    Ok(match e{
-        Scalar::TextLiteral(s)=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(s.clone()))},
-        Scalar::ListCall(f,args)=>{
+#[inline(never)]
+fn bind_list(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    Ok({
             if matches!(f,crate::list::Function::Statistical(_)){return Err(error("statistical aggregate requires supported series query"));}
             if !f.accepts_arity(args.len()){return Err(error("invalid LIST function arity"));}
             use crate::list::{Function,list_domain};
@@ -1195,8 +1190,11 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 bound.push(b);
             }
             Bound{ty:f.result_type(),kind:Kind::ListCall(*f,bound)}
-        }
-        Scalar::BinaryCall(f,args)=>{
+    })
+}
+#[inline(never)]
+fn bind_binary(f:&crate::blob::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    Ok({
             if let crate::blob::Function::PreparedScalar(ty)=f{
                 let [value]=args.as_slice()else{return Err(error("invalid prepared scalar"));};
                 if matches!(value,Scalar::Literal(None)){return Ok(conditional_null(*ty));}
@@ -1257,7 +1255,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             }else{*f};
             let ty=function.result_type(&bound.iter().map(|b|b.ty).collect::<Vec<_>>()).ok_or_else(||error("unsupported binary function argument types"))?;
             Bound{ty,kind:Kind::BinaryCall(function,bound)}
-        }
+    })
+}
+fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    if let Some(text)=literal_text(e){
+        let ty=text.as_deref().map(literal_type).transpose()?.unwrap_or(LogicalType::Decimal(decimal_type(1,0)?));
+        return constant(ty,text.as_deref(),false);
+    }
+    Ok(match e{
+        Scalar::TextLiteral(s)=>Bound{ty:LogicalType::Varchar,kind:Kind::StringLiteral(Some(s.clone()))},
+        Scalar::ListCall(f,args)=>return bind_list(f,args,types,resolve),
+        Scalar::BinaryCall(f,args)=>return bind_binary(f,args,types,resolve),
         Scalar::Boolean(v)=>Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![Some(if *v{1}else{0})])},
         Scalar::Not(a)=>{
             let a=bind_boolean(a,types,resolve)?;
@@ -1921,6 +1929,23 @@ impl Bound{
     fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
         let width=wide::width(&[self.ty]);
         charge(work,n,width)?;
+        match &self.kind{
+            Kind::Input(..)|Kind::Constant(..)|Kind::IntegerExpression(..)|Kind::WidenFloat(..)|Kind::IntegerCast(..)|Kind::RoundedIntegerCast(..)|Kind::RealNumericCast(..)|Kind::TemporalCall(..)=>self.eval_group_0(block,selected,n,work,dictionary),
+            Kind::TemporalDiff(..)|Kind::TemporalPart(..)|Kind::CalendarInterval(..)|Kind::TimestampDifference(..)|Kind::IntervalBinary(..)|Kind::TemporalBinary(..)|Kind::TemporalCast(..)|Kind::StringLiteral(..)=>self.eval_group_1(block,selected,n,work,dictionary),
+            Kind::DecimalSequenceCast(..)|Kind::DecimalSequenceCall(..)|Kind::FloatSequenceCast(..)|Kind::FloatSequenceCall(..)|Kind::BoolSequenceCall(..)|Kind::SequenceSearch(..)|Kind::Comparison(..)|Kind::IsNull(..)=>self.eval_group_2(block,selected,n,work,dictionary),
+            Kind::BooleanNot(..)|Kind::BooleanLogic(..)|Kind::SequenceQuantiles(..)|Kind::SequenceQuantile(..)|Kind::SequenceBitFold(..)|Kind::SequenceEndpoint(..)|Kind::SequenceStringAgg(..)|Kind::SequenceFrequency(..)=>self.eval_group_3(block,selected,n,work,dictionary),
+            Kind::SequenceStatistic(..)|Kind::SequenceBitStringAgg(..)|Kind::UnsignedSequenceCall(..)|Kind::RecursiveAggregate(..)|Kind::RecursiveKeyOp(..)|Kind::RecursiveSetOp(..)|Kind::RecursiveSelection(..)|Kind::RecursiveSequence(..)=>self.eval_group_4(block,selected,n,work,dictionary),
+            Kind::EnumQuery(..)|Kind::JsonCast(..)|Kind::JsonTransform(..)|Kind::JsonStructural(..)|Kind::JsonMultiPath(..)|Kind::JsonQuery(..)|Kind::EnumCast(..)|Kind::UnionConstruct(..)|Kind::UnionCast(..)=>self.eval_group_5(block,selected,n,work,dictionary),
+            Kind::UnionProject(..)|Kind::RecursiveArrayCast(..)|Kind::StructPack(..)|Kind::RecursiveConstruct(..)|Kind::StructProject(..)|Kind::StructExtract(..)|Kind::MapEntries(..)|Kind::MapAccess(..)|Kind::MapOperation(..)=>self.eval_group_6(block,selected,n,work,dictionary),
+            Kind::SequenceApproxCountDistinct(..)|Kind::SequenceCount(..)|Kind::SequenceOrder(..)|Kind::SequenceConstruct(..)|Kind::IntegerRange(..)|Kind::LambdaReduce(..)|Kind::LambdaTransform(..)|Kind::SequenceResize(..)=>self.eval_group_7(block,selected,n,work,dictionary),
+            Kind::SequenceSelect(..)|Kind::VectorCross(..)|Kind::VectorFold(..)|Kind::SequenceSet(..)|Kind::SequencePush(..)|Kind::SequenceEdit(..)|Kind::TextSequenceCall(..)|Kind::ArrayCast(..)=>self.eval_group_8(block,selected,n,work,dictionary),
+            Kind::ListCall(..)|Kind::BinaryCall(..)|Kind::BlobLiteral(..)|Kind::BitScalar(..)|Kind::BitStringCast(..)|Kind::BlobCast(..)|Kind::TextCast(..)|Kind::DecimalCast(..)=>self.eval_group_9(block,selected,n,work,dictionary),
+            Kind::Binary(..)=>self.eval_group_10(block,selected,n,work,dictionary),
+        }
+    }
+    #[inline(never)]
+    fn eval_group_0(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
         Ok(match &self.kind{
             Kind::Input(start)=>{
                 (0..width).map(|i|{
@@ -2037,7 +2062,14 @@ impl Bound{
                     let values=(0..n).map(calculate).collect::<Result<Vec<_>,_>>()?;
                     vec![crate::representation::choose(values)]
                 }
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_1(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::TemporalDiff(part,a,b,complete)=>{
                 let left=a.eval(block,selected,n,work,dictionary)?;
                 let right=b.eval(block,selected,n,work,dictionary)?;
@@ -2138,7 +2170,14 @@ impl Bound{
             }
             Kind::StringLiteral(s)=>{
                 vec![Column::constant(s.as_deref().map(|s|dictionary.intern(s).map_err(|_|QueryError::JoinOutputLimit)).transpose()?,n)]
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_2(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::DecimalSequenceCast(b,try_cast)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
                 let c=input.first().ok_or(QueryError::InvalidBindings)?;
@@ -2303,7 +2342,14 @@ impl Bound{
             Kind::IsNull(a,not)=>{
                 let input=a.eval(block,selected,n,work,dictionary)?;
                 vec![crate::representation::choose((0..n).map(|i|Some(i64::from(input[0].get(i).is_none()!=*not))).collect())]
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_3(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::BooleanNot(a)=>{
                 let input=a.eval(block,selected,n,work,dictionary)?;
                 vec![crate::representation::choose((0..n).map(|i|input[0].get(i).map(|v|i64::from(v==0))).collect())]
@@ -2472,7 +2518,14 @@ impl Bound{
                     for (lane,v) in values.iter_mut().zip(result){lane.push(v);}
                 }
                 values.into_iter().map(crate::representation::choose).collect()
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_4(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::SequenceStatistic(f,input)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
                 let mut cache=BTreeMap::<i64,Vec<Option<i64>>>::new();
@@ -2705,7 +2758,14 @@ impl Bound{
                     for (lane,v) in values.iter_mut().zip(v){lane.push(v);}
                 }
                 values.into_iter().map(crate::representation::choose).collect()
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_5(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::EnumQuery(f,args,schema)=>{
                 use crate::list::Function as F;
                 use crate::nested::{self as ns,NestedValue as V};
@@ -2980,7 +3040,14 @@ impl Bound{
                     cache.insert(key,v);out.push(v);
                 }
                 vec![crate::representation::choose(out)]
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_6(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::UnionProject(input,index)=>{
                 use crate::nested::{self as ns,NestedValue as V};
                 let lanes=input.eval(block,selected,n,work,dictionary)?;
@@ -3204,7 +3271,14 @@ impl Bound{
                     cache.insert(key,v);values.push(v);
                 }
                 vec![crate::representation::choose(values)]
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_7(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::SequenceApproxCountDistinct(input)=>{
                 let ids=input.eval(block,selected,n,work,dictionary)?;
                 let mut cache=BTreeMap::<i64,i64>::new();
@@ -3398,7 +3472,14 @@ impl Bound{
                     cache.insert(key,v);values.push(Some(v));
                 }
                 vec![crate::representation::choose(values)]
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_8(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::SequenceSelect(list,indices,mask)=>{
                 let lists=list.eval(block,selected,n,work,dictionary)?;
                 let indices=indices.eval(block,selected,n,work,dictionary)?;
@@ -3573,7 +3654,14 @@ impl Bound{
                     }
                     vec![crate::representation::choose(values)]
                 }
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_9(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::ListCall(f,args)=>{
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
                 let mut cache=BTreeMap::<Vec<Option<i64>>,Vec<Option<i64>>>::new();
@@ -3815,7 +3903,14 @@ impl Bound{
                     }
                 }).collect::<Result<Vec<_>,_>>()?;
                 DecimalColumn::from_scaled(t,&values).map_err(|_|QueryError::Overflow)?.lanes().to_vec()
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
+        })
+    }
+    #[inline(never)]
+    fn eval_group_10(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        let width=wide::width(&[self.ty]);
+        Ok(match &self.kind{
             Kind::Binary(op,a,b)=>{
                 let left=a.eval(block,selected,n,work,dictionary)?;let right=b.eval(block,selected,n,work,dictionary)?;
                 if integer_type(self.ty){
@@ -3844,7 +3939,8 @@ impl Bound{
                     let b=float_column(b.ty,right.into_iter().next().ok_or(QueryError::InvalidBindings)?);
                     vec![a.arithmetic(&b,*op).map_err(|_|QueryError::InvalidBindings)?.coordinates().clone()]
                 }
-            }
+            },
+            _=>return Err(QueryError::InvalidBindings),
         })
     }
 }

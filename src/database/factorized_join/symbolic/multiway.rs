@@ -2089,8 +2089,15 @@ fn contract_observations(axes:&[Vec<GraphInput<'_>>],observations:&[Vec<Observat
             plan.channels.iter().map(|c|plan.observe(axis,c[axis],row,p)).collect()
         })
     }else{
+        let signed_channels=observations.iter().map(|c|c.iter().any(|o|matches!(o,Observation::Moment(..)))).collect::<Vec<_>>();
         projected_groups(axes,max_groups,work,observations.len(),|axis,p|
-            observations.iter().map(|c|observe_channel(c[axis],p)).collect())
+            observations.iter().zip(&signed_channels).map(|(c,&signed)|{
+                let value=observe_channel(c[axis],p)?;
+                match value{
+                    ChannelValue::Natural(n) if signed=>Ok(ChannelValue::Signed(i128::try_from(n).map_err(|_|QueryError::Overflow)?)),
+                    v=>Ok(v),
+                }
+            }).collect())
     }
 }
 fn unified_grouped(axes:&[Vec<GraphInput<'_>>],plans:&[MultiOp],kinds:&[Agg],outputs:&[GroupOutput],
