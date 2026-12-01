@@ -273,7 +273,7 @@ impl Database{
                         let n=g.supports[i].count();
                         if n==0{Value::Null}else{
                             let Value::Integer(sum)=g.supports[i].sum(types[distinct[i]])?else{return Err(QueryError::InvalidBindings.into());};
-                            Value::float(crate::numeric::scaled_mean(sum,n,0).ok_or(QueryError::Overflow)?)
+                            Value::float(crate::numeric::scaled_mean(sum,u64::try_from(n).map_err(|_|QueryError::Overflow)?,0).ok_or(QueryError::Overflow)?)
                         }
                     },
                     _=>return Err(QueryError::InvalidBindings.into()),
