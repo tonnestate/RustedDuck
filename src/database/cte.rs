@@ -1861,7 +1861,7 @@ impl Database{
         use crate::predicate::Compare;
         use super::typed_arithmetic::{AggregateBound,AggregateState};
         if !has_scalar_projection_subqueries(s)||s.relations.len()!=1||!s.joins.is_empty()||
-            !s.groups.is_empty()||s.filter.is_some()||s.having.is_some()||s.grouping_sets.is_some()||
+            !s.groups.is_empty()||s.having.is_some()||s.grouping_sets.is_some()||
             s.qualify.is_some()||super::window::has_window(s)||!s.set_ops.is_empty()||
             s.distinct_args.iter().any(|&v|v)||
             !s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)|Item::Expression(S::BinaryCall(crate::blob::Function::SubqueryScalar,_)))){
@@ -1880,6 +1880,12 @@ impl Database{
                 C::And(a,b)|C::Or(a,b)=>local(a,bind)&&local(b,bind),C::Not(a)=>local(a,bind),
                 _=>false,
             }
+        }
+        // Only local, already bindable predicates are admitted here.
+        // Leave subquery predicates and other unsupported shapes to the
+        // existing resolver rather than moving them across a correlation.
+        if s.filter.as_ref().is_some_and(|p|!local(p,&|n|self.subquery_filter_type(n,&s.relations).is_ok())){
+            return Ok(());
         }
         for i in 0..s.items.len(){
             let (source,label)=match &s.items[i]{
@@ -1929,6 +1935,27 @@ impl Database{
                 }
                 _=>continue,
             };
+            // Apply the outer WHERE before collecting referenced keys.
+            // In particular, a duplicate scalar result for a rejected
+            // outer row must not trigger a cardinality error.
+            if let Some(predicate)=s.filter.clone(){
+                let entry=&self.catalog[&s.relations[0].table];
+                let names=entry.names.clone();let types=entry.types.clone();
+                let mut filtered=s.clone();
+                filtered.items=names.iter().map(|column|Item::Column(sql::Name{
+                    qualifier:Some(outer_alias.clone()),column:column.clone()})).collect();
+                filtered.aliases=vec![None;names.len()];
+                filtered.distinct_args=vec![false;names.len()];
+                filtered.distinct=None;filtered.order.clear();filtered.limit=None;filtered.offset=0;
+                filtered.filter=Some(predicate);
+                let ResultSet::Rows{rows,..}=self.select(filtered)?else{return Err(error("outer correlation filter requires rows"));};
+                charge(cells,rows.len().max(1),wide::width(&types))?;
+                let entry=self.build_cte(names,types,rows)?;
+                let name=temporary_relation_name(&self.catalog,backups.len(),"scalar_outer_filter")?;
+                self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
+                s.relations[0].table=name;s.filter=None;
+            }
+            let outer=&self.catalog[&s.relations[0].table];
             // Use the ordinary single-relation projection/filter engine.
             // Keys and measure have a fixed logical schema, independent of
             // the inner table's physical dictionaries and wide lanes.
@@ -2001,7 +2028,8 @@ impl Database{
                 columns.extend(lanes.into_iter().map(crate::representation::choose));
                 blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
             }
-            let hidden=format!(".scalar_value_{i}");
+            let mut hidden=format!(".scalar_value_{i}");
+            while outer.names.contains(&hidden){hidden.push('_');}
             let mut names=outer.names.clone();names.push(hidden.clone());
             let mut types=outer.types.clone();types.push(ty);
             let entry=Entry{names,types,table:crate::query::Table::new(width+extra,blocks)?,rows:outer.rows,dictionary,
@@ -2675,6 +2703,29 @@ mod scalar_correlation_tests{
             .chain([vec![Value::Integer(2),Value::Null],vec![Value::Null,Value::Null]]).collect::<Vec<_>>());
         db.execute("INSERT INTO b VALUES (1,'two')").unwrap();
         assert!(db.execute(sql).is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod filtered_scalar_correlation_tests{
+    use super::*;
+    #[test]
+    fn outer_filter_excludes_unneeded_scalar_cardinality_errors(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,active BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(1,1),(2,0),(3,1),(NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,10),(2,20),(2,21)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k) AS v FROM a AS o WHERE o.active=1 ORDER BY o.k").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(1),i(10)],vec![i(1),i(10)],vec![i(3),Value::Null],vec![Value::Null,Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+        assert!(db.execute("SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k) FROM a AS o WHERE o.active=0").is_err());
+        assert_eq!(db.catalog.len(),2);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(*) FROM b AS i WHERE i.k=o.k) FROM a AS o WHERE o.active=99").unwrap()else{panic!("rows");};
+        assert!(rows.is_empty());
         assert_eq!(db.catalog.len(),2);
     }
 }
