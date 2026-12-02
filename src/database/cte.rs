@@ -260,6 +260,7 @@ impl Database{
             self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
+            self.materialize_scalar_correlations(&mut s,&mut cells,&mut backups)?;
             self.resolve_subqueries(&mut s)?;
             // Decorrelation can introduce a private filtered key source.
             // Keep the original CTE scope alive until the nested scope
@@ -1846,6 +1847,185 @@ impl SubqueryDepth{
 impl Drop for SubqueryDepth{
     fn drop(&mut self){SUBQUERY_DEPTH.with(|depth|depth.set(depth.get()-1));}
 }
+pub(super) fn has_scalar_projection_subqueries(s:&Select)->bool{
+    s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::BinaryCall(crate::blob::Function::SubqueryScalar,_))))
+}
+
+// The direct scalar projection is lowered to a hidden value column.
+// Only referenced non-NULL equality keys get accumulator state. Outer
+// duplicates reuse that state; an empty scalar group is NULL except COUNT.
+impl Database{
+    fn materialize_scalar_correlations(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        use sql::{Condition as C,Scalar as S};
+        use crate::predicate::Compare;
+        use super::typed_arithmetic::{AggregateBound,AggregateState};
+        if !has_scalar_projection_subqueries(s)||s.relations.len()!=1||!s.joins.is_empty()||
+            !s.groups.is_empty()||s.filter.is_some()||s.having.is_some()||s.grouping_sets.is_some()||
+            s.qualify.is_some()||super::window::has_window(s)||!s.set_ops.is_empty()||
+            s.distinct_args.iter().any(|&v|v)||
+            !s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)|Item::Expression(S::BinaryCall(crate::blob::Function::SubqueryScalar,_)))){
+            return Ok(());
+        }
+        let outer_alias=s.relations[0].alias.clone();
+        let original_names=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown scalar correlation source"))?.names.clone();
+        let mut changed=false;
+        fn split(c:C,out:&mut Vec<C>){
+            match c{C::And(a,b)=>{split(*a,out);split(*b,out);},c=>out.push(c)}
+        }
+        fn local(c:&C,bind:&impl Fn(&sql::Name)->bool)->bool{
+            match c{
+                C::Compare(n,..)|C::RealCompare(n,..)|C::TextCompare(n,..)|C::IsNull(n)|C::Truth(n)=>bind(n),
+                C::Regex(r)=>bind(&r.column),C::Pattern(p)=>bind(&p.column),C::Constant(_)=>true,
+                C::And(a,b)|C::Or(a,b)=>local(a,bind)&&local(b,bind),C::Not(a)=>local(a,bind),
+                _=>false,
+            }
+        }
+        for i in 0..s.items.len(){
+            let (source,label)=match &s.items[i]{
+                Item::Expression(e @ S::BinaryCall(crate::blob::Function::SubqueryScalar,args))=>{
+                    let [S::TextLiteral(source)]=args.as_slice()else{continue;};
+                    (source.clone(),e.label())
+                }
+                _=>continue,
+            };
+            let _depth=SubqueryDepth::enter()?;
+            let mut q=parse_subquery(self,&source)?;
+            if q.relations.len()!=1||q.items.len()!=1||!q.ctes.is_empty()||!q.joins.is_empty()||
+                !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.set_ops.is_empty()||!q.groups.is_empty()||
+                q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||q.distinct.is_some()||
+                q.distinct_args.iter().any(|&v|v)||q.limit.is_some()||q.offset!=0||!q.order.is_empty(){continue;}
+            let inner=&q.relations[0];
+            if inner.alias==outer_alias||inner.derived.is_some()||inner.json_source.is_some()||
+                inner.unnest_source.is_some()||inner.series_source.is_some()||inner.ppr_source.is_some(){continue;}
+            let Some(filter)=q.filter.take()else{continue;};
+            let mut predicates=Vec::new();split(filter,&mut predicates);
+            let mut outer_keys=Vec::new();let mut inner_keys=Vec::new();let mut local_filters=Vec::new();
+            let outer=&self.catalog[&s.relations[0].table];
+            let mut valid=true;
+            for p in predicates{
+                if let C::ColumnCompare(a,Compare::Eq,b)=&p{
+                    let (l,r)=if a.qualifier.as_ref()==Some(&outer_alias)&&b.qualifier.as_ref()==Some(&inner.alias){(a,b)}
+                        else if b.qualifier.as_ref()==Some(&outer_alias)&&a.qualifier.as_ref()==Some(&inner.alias){(b,a)}
+                        else{valid=false;break;};
+                    let lt=self.subquery_filter_type(l,&s.relations)?;
+                    let rt=self.subquery_filter_type(r,&q.relations)?;
+                    if lt!=rt||!(lt.signed()||lt.unsigned()||lt.is_float()||lt.is_decimal()||
+                        matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Varchar))||
+                        lt.is_temporal(){valid=false;break;}
+                    let col=outer.names.iter().position(|n|n==&l.column).ok_or_else(||error("unknown outer correlation column"))?;
+                    if !original_names.contains(&l.column){return Err(error("invalid hidden correlation column"));}
+                    outer_keys.push(col);inner_keys.push(r.clone());
+                }else if local(&p,&|n|self.subquery_filter_type(n,&q.relations).is_ok()){local_filters.push(p);}
+                else{valid=false;break;}
+            }
+            if !valid||outer_keys.is_empty(){continue;}
+            let (aggregate,measure,ty)=match &q.items[0]{
+                Item::Column(n)=>(None,Some(n.clone()),self.subquery_filter_type(n,&q.relations)?),
+                Item::Aggregate(a,n)=>{
+                    let ty=if let Some(n)=n{super::typed_arithmetic::aggregate_type(*a,self.subquery_filter_type(n,&q.relations)?)?}
+                        else if *a==Agg::Count{LogicalType::BigInt}else{return Err(error("missing scalar aggregate argument"));};
+                    (Some(*a),n.clone(),ty)
+                }
+                _=>continue,
+            };
+            // Use the ordinary single-relation projection/filter engine.
+            // Keys and measure have a fixed logical schema, independent of
+            // the inner table's physical dictionaries and wide lanes.
+            let key_width=inner_keys.len();
+            q.items=inner_keys.into_iter().map(Item::Column).collect();
+            if let Some(n)=&measure{q.items.push(Item::Column(n.clone()));}
+            q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
+            q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
+            let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|{
+                outer_keys.iter().map(|&col|super::wide_select::read_value_at(block,entry.types[col],
+                    &entry.dictionary,wide::start(&entry.types,col),row)).collect::<Vec<_>>()
+            };
+            let mut keys=HashMap::<Vec<Value>,usize>::new();
+            let op=aggregate.map(AggregateBound::value_only);
+            let mut states=Vec::<AggregateState>::new();
+            let mut singles=Vec::<Option<Value>>::new();
+            let mut work=0usize;
+            for b in 0..outer.table.block_count(){
+                let block=outer.table.block_at(b)?;
+                for row in 0..block.row_count(){
+                    work=work.checked_add(1).ok_or(QueryError::Overflow)?;
+                    if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
+                    let key=read_key(&block,outer,row);
+                    if key.contains(&Value::Null)||keys.contains_key(&key){continue;}
+                    if keys.len()>=self.limits.max_groups{return Err(QueryError::GroupLimit.into());}
+                    charge(cells,1,key_width.saturating_add(3))?;
+                    let id=keys.len();keys.insert(key,id);
+                    if let Some(op)=&op{states.push(op.initial());}else{singles.push(None);}
+                }
+            }
+            // Drop the catalog borrow before evaluating the inner source.
+            let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("scalar correlation requires rows"));};
+            charge(cells,rows.len(),key_width+usize::from(measure.is_some()))?;
+            for mut row in rows{
+                work=work.checked_add(1).ok_or(QueryError::Overflow)?;
+                if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
+                if row.len()!=key_width+usize::from(measure.is_some()){return Err(error("scalar correlation width mismatch"));}
+                let value=if measure.is_some(){row.pop().expect("bound measure")}else{Value::Integer(1)};
+                if let Some(&id)=keys.get(&row){
+                    if let Some(op)=&op{op.fold(&mut states[id],value)?;}
+                    else if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
+                }
+            }
+            let values=if let Some(op)=&op{
+                states.into_iter().map(|state|op.finish(state)).collect::<Result<Vec<_>,_>>()?
+            }else{singles.into_iter().map(|v|v.unwrap_or(Value::Null)).collect()};
+            let absent=if aggregate==Some(Agg::Count){Value::Count(0)}else{Value::Null};
+            let outer=&self.catalog[&s.relations[0].table];
+            let width=outer.table.column_count();let extra=wide::width(&[ty]);
+            if width.saturating_add(extra)>256{return Err(error("scalar correlation physical width limit"));}
+            charge(cells,outer.rows.max(1),width+extra)?;
+            let mut dictionary=outer.dictionary.clone();
+            let mut encode=|v:Value|->Result<Vec<Option<i64>>,DatabaseError>{
+                let sql::InsertCell::Value(input)=insert_input_from_value(v)?else{return Err(error("invalid scalar correlation value"));};
+                dictionary.encode(ty,input).map_err(DatabaseError::Sql)
+            };
+            let default=encode(absent)?;
+            let encoded=values.into_iter().map(&mut encode).collect::<Result<Vec<_>,_>>()?;
+            charge(cells,encoded.len(),extra)?;
+            let mut blocks=Vec::new();
+            for b in 0..outer.table.block_count(){
+                let block=outer.table.block_at(b)?;
+                let mut lanes=vec![Vec::with_capacity(block.row_count());extra];
+                for row in 0..block.row_count(){
+                    let key=read_key(&block,outer,row);
+                    let value=keys.get(&key).map_or(&default,|&id|&encoded[id]);
+                    for (dst,&v) in lanes.iter_mut().zip(value){dst.push(v);}
+                }
+                let mut columns=(0..width).map(|j|block.column(j).expect("bound column").clone()).collect::<Vec<_>>();
+                columns.extend(lanes.into_iter().map(crate::representation::choose));
+                blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+            }
+            let hidden=format!(".scalar_value_{i}");
+            let mut names=outer.names.clone();names.push(hidden.clone());
+            let mut types=outer.types.clone();types.push(ty);
+            let entry=Entry{names,types,table:crate::query::Table::new(width+extra,blocks)?,rows:outer.rows,dictionary,
+                defaults:vec![None;width+extra],not_null:vec![false;outer.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+            let name=temporary_relation_name(&self.catalog,backups.len(),"scalar_correlation")?;
+            self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));s.relations[0].table=name;
+            s.items[i]=Item::Column(sql::Name{qualifier:Some(outer_alias.clone()),column:hidden});
+            if s.aliases[i].is_none(){s.aliases[i]=Some(label);}
+            changed=true;
+        }
+        if changed{
+            // Do not leak internal projection coordinates through SELECT *.
+            let mut items=Vec::new();let mut aliases=Vec::new();
+            for (item,alias) in std::mem::take(&mut s.items).into_iter().zip(std::mem::take(&mut s.aliases)){
+                if matches!(item,Item::Star){
+                    for column in &original_names{items.push(Item::Column(sql::Name{qualifier:Some(outer_alias.clone()),column:column.clone()}));aliases.push(None);}
+                }else{items.push(item);aliases.push(alias);}
+            }
+            s.distinct_args=vec![false;items.len()];s.items=items;s.aliases=aliases;
+        }
+        Ok(())
+    }
+}
+
 fn contains_subquery(e:&sql::Scalar)->bool{
     use sql::Scalar::*;
     use crate::blob::Function as F;
@@ -2453,6 +2633,48 @@ mod extended_exists_decorrelation_tests{
         assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE EXISTS({pred}) ORDER BY o.id")),ids(&[1]));
         assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE NOT EXISTS({pred}) ORDER BY o.id")),ids(&[2,3,4]));
         assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a AS o WHERE EXISTS({pred})")),vec![vec![Value::Count(1)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod scalar_correlation_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn scalar_aggregates_reuse_duplicate_composite_keys(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,g BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,g BIGINT,v BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(2,1,1),(3,2,1),(4,NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1,10,1),(1,1,20,1),(1,1,NULL,1),(1,2,90,1),(1,1,99,0)").unwrap();
+        let pred="FROM b AS i WHERE i.k=o.k AND i.g=o.g AND i.active=1";
+        let sql=format!("SELECT o.id,(SELECT COUNT(*) {pred}) AS n,(SELECT SUM(i.v) {pred}) AS total,(SELECT AVG(i.v) {pred}) AS mean FROM a AS o ORDER BY o.id");
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,&sql),vec![vec![i(1),i(3),i(30),Value::float(15.0)],vec![i(2),i(3),i(30),Value::float(15.0)],
+            vec![i(3),i(0),Value::Null,Value::Null],vec![i(4),i(0),Value::Null,Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(rows(&mut db,"SELECT id,n,total,mean FROM out ORDER BY id").len(),4);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn scalar_column_cardinality_text_and_hidden_scope(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v VARCHAR)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,'one'),(99,'unreferenced'),(99,'duplicate')").unwrap();
+        let sql="SELECT *,(SELECT i.v FROM b AS i WHERE i.k=o.k) AS value FROM a AS o ORDER BY k";
+        let ResultSet::Rows{columns,rows:r}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(columns,vec!["k","value"]);
+        assert_eq!(r,vec![vec![Value::Integer(1),Value::Text("one".into())];2].into_iter()
+            .chain([vec![Value::Integer(2),Value::Null],vec![Value::Null,Value::Null]]).collect::<Vec<_>>());
+        db.execute("INSERT INTO b VALUES (1,'two')").unwrap();
+        assert!(db.execute(sql).is_err());
         assert_eq!(db.catalog.len(),2);
     }
 }
