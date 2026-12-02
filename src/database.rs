@@ -1222,6 +1222,7 @@ impl Database{
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
         if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
+        if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
         if !s.range_comparisons.is_empty()&&(window::has_window(&s)||s.grouping_sets.is_some()||s.having.is_some()){
             return Err(error("comparison JOIN with windows or grouping extensions not yet supported"));
@@ -2621,7 +2622,8 @@ mod relational_subquery_sql_tests{
         assert_eq!(semi,vec![vec![Value::Integer(2)],vec![Value::Integer(3)],vec![Value::Integer(5)]]);
         let anti=rows(&mut db,"SELECT o.id FROM outer_t AS o WHERE NOT EXISTS(SELECT 1 FROM inner_t AS i WHERE o.x=i.x) ORDER BY o.id");
         assert_eq!(anti,vec![vec![Value::Integer(1)],vec![Value::Integer(4)]]);
-        assert!(db.execute("SELECT o.id FROM outer_t AS o WHERE EXISTS(SELECT 1 FROM inner_t AS i WHERE i.x>o.x)").is_err());
+        assert_eq!(rows(&mut db,"SELECT o.id FROM outer_t AS o WHERE EXISTS(SELECT 1 FROM inner_t AS i WHERE i.x>o.x) ORDER BY o.id"),
+            vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Integer(5)]]);
         assert!(db.execute("SELECT o.id FROM outer_t AS o WHERE EXISTS(SELECT COUNT(*) FROM inner_t AS i WHERE i.x=o.x)").is_err());
     }
 }

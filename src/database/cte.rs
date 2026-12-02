@@ -261,7 +261,10 @@ impl Database{
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
             self.resolve_subqueries(&mut s)?;
-            run(self,s)
+            // Decorrelation can introduce a private filtered key source.
+            // Keep the original CTE scope alive until the nested scope
+            // and its typed consumer have both completed.
+            if !s.ctes.is_empty(){self.with_ctes(s,run)}else{run(self,s)}
         })();
         // Includes definition errors, invalid body bindings, output
         // limits and all other ordinary failure paths.
@@ -1881,10 +1884,10 @@ fn prepared_subquery_value(ty:LogicalType,value:Value)->Result<sql::Scalar,Datab
 impl Database{
     pub(super) fn resolve_subqueries(&mut self,s:&mut Select)->Result<(),DatabaseError>{
         let mut count=0usize;
-        self.resolve_subquery_select(s,&mut count)
+        self.resolve_subquery_select(s,&mut count,true)
     }
-    fn resolve_subquery_select(&mut self,s:&mut Select,count:&mut usize)->Result<(),DatabaseError>{
-        self.try_decorrelate_exists(s)?;
+    fn resolve_subquery_select(&mut self,s:&mut Select,count:&mut usize,allow_private_source:bool)->Result<(),DatabaseError>{
+        self.try_decorrelate_exists(s,allow_private_source)?;
         if let Some(filter)=s.filter.take(){s.filter=Some(self.resolve_subquery_filter(filter,&s.relations,count)?);}
         for (i,item) in s.items.iter_mut().enumerate(){
             match item{
@@ -1896,7 +1899,7 @@ impl Database{
                 _=>{},
             }
         }
-        for (_,rhs) in &mut s.set_ops{self.resolve_subquery_select(rhs,count)?;}
+        for (_,rhs) in &mut s.set_ops{self.resolve_subquery_select(rhs,count,false)?;}
         Ok(())
     }
     fn resolve_subquery_expression(&mut self,e:&mut sql::Scalar,count:&mut usize)->Result<(),DatabaseError>{
@@ -2095,47 +2098,100 @@ impl Database{
 
 
 impl Database{
-    // Exact decorrelation for a single qualified equality and a
-    // top-level EXISTS/NOT EXISTS. No implicit outer lookup and no
-    // arbitrary first-row selection. Unsupported shapes stay on the
-    // ordinary path, which rejects unresolved correlation edges.
-    fn try_decorrelate_exists(&self,s:&mut Select)->Result<(),DatabaseError>{
+    // A qualified correlated existential predicate is a semi/anti
+    // join. Inner-local filters are evaluated once in a private source,
+    // before matching; outer-local conjuncts remain WHERE predicates.
+    // Never push an outer-dependent condition into an ANTI input.
+    fn try_decorrelate_exists(&self,s:&mut Select,allow_private_source:bool)->Result<(),DatabaseError>{
         use sql::{Condition as C,JoinType,Scalar};
         use crate::predicate::Compare;
-        if s.relations.len()!=1||!s.joins.is_empty()||!s.equalities.is_empty(){return Ok(());}
-        let (source,anti)=match s.filter.as_ref(){
-            Some(C::SubqueryExists(source))=>(source,false),
-            Some(C::Not(inner))=>match inner.as_ref(){C::SubqueryExists(source)=>(source,true),_=>return Ok(())},
-            _=>return Ok(()),
-        };
+        if s.relations.len()!=1||!s.joins.is_empty()||!s.equalities.is_empty()||!s.range_comparisons.is_empty(){return Ok(());}
+        fn conjuncts(c:C,out:&mut Vec<C>){
+            match c{C::And(a,b)=>{conjuncts(*a,out);conjuncts(*b,out);},c=>out.push(c)}
+        }
+        // Only existing scalar predicate forms with local names may
+        // move into the filtered input. OR/NOT remain intact.
+        fn local(c:&C,bind:&impl Fn(&sql::Name)->bool)->bool{
+            match c{
+                C::Compare(n,..)|C::RealCompare(n,..)|C::TextCompare(n,..)|C::IsNull(n)|C::Truth(n)=>bind(n),
+                C::Regex(r)=>bind(&r.column),C::Pattern(p)=>bind(&p.column),
+                C::Constant(_)=>true,
+                C::And(a,b)|C::Or(a,b)=>local(a,bind)&&local(b,bind),
+                C::Not(a)=>local(a,bind),
+                _=>false,
+            }
+        }
+        let Some(filter)=s.filter.clone()else{return Ok(());};
+        let mut terms=Vec::new();conjuncts(filter,&mut terms);
+        let mut candidate=None;
+        for (i,c) in terms.iter().enumerate(){
+            let found=match c{
+                C::SubqueryExists(src)=>Some((src,false)),
+                C::Not(a)=>match a.as_ref(){C::SubqueryExists(src)=>Some((src,true)),_=>None},
+                _=>None,
+            };
+            if let Some((source,anti))=found{
+                if candidate.is_some(){return Ok(());}
+                candidate=Some((i,source,anti));
+            }
+        }
+        let Some((position,source,anti))=candidate else{return Ok(());};
+        if terms.iter().enumerate().any(|(i,c)|i!=position&&!local(c,&|n|self.subquery_filter_type(n,&s.relations).is_ok())){return Ok(());}
         let mut q=parse_subquery(self,source)?;
         if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||!q.joins.is_empty()
-            ||!q.equalities.is_empty()||!q.groups.is_empty()||q.distinct.is_some()||q.offset!=0||q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()
-            ||q.limit.is_some()||!q.order.is_empty()||q.distinct_args.iter().any(|&v|v){
-            return Ok(());
-        }
-        let inner=&q.relations[0];
-        if inner.derived.is_some()||inner.json_source.is_some()||inner.unnest_source.is_some()
+            ||!q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.groups.is_empty()||q.distinct.is_some()||q.offset!=0
+            ||q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||q.limit.is_some()||!q.order.is_empty()
+            ||q.distinct_args.iter().any(|&v|v){return Ok(());}
+        let inner=&q.relations[0];let outer=&s.relations[0];
+        if outer.alias==inner.alias||inner.derived.is_some()||inner.json_source.is_some()||inner.unnest_source.is_some()
             ||inner.series_source.is_some()||inner.ppr_source.is_some(){return Ok(());}
         if !q.items.iter().all(|i|matches!(i,Item::Star|Item::Expression(Scalar::Literal(Some(_)))|Item::Expression(Scalar::Boolean(_)))){
             return Ok(());
         }
-        let Some(C::ColumnCompare(a,Compare::Eq,b))=q.filter.take()else{return Ok(());};
-        let outer=&s.relations[0];
-        if outer.alias==inner.alias{return Ok(());}
-        let (left,right)=if a.qualifier.as_ref()==Some(&outer.alias)&&b.qualifier.as_ref()==Some(&inner.alias){(a,b)}
-        else if b.qualifier.as_ref()==Some(&outer.alias)&&a.qualifier.as_ref()==Some(&inner.alias){(b,a)}
-        else{return Ok(());};
-        let lt=self.subquery_filter_type(&left,&s.relations)?;
-        let rt=self.subquery_filter_type(&right,&q.relations)?;
-        // Restrict to proven equality domains with identical physical
-        // representations (VARCHAR recodes via the existing JOIN path).
-        if lt!=rt||!(lt.signed()||lt.unsigned()||matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Varchar|LogicalType::Uuid|LogicalType::Boolean))
-            ||lt.is_temporal()||lt.is_decimal()||lt.is_float(){return Ok(());}
-        s.relations.push(q.relations.pop().expect("single inner relation"));
-        s.equalities.push((left,right));
+        let Some(filter)=q.filter.take()else{return Ok(());};
+        let mut predicates=Vec::new();conjuncts(filter,&mut predicates);
+        let mut equalities=Vec::new();let mut ranges=Vec::new();let mut inner_filters=Vec::new();
+        let mut key_columns=Vec::<sql::Name>::new();
+        for p in predicates{
+            if let C::ColumnCompare(a,op,b)=&p{
+                let (left,right,op)=if a.qualifier.as_ref()==Some(&outer.alias)&&b.qualifier.as_ref()==Some(&inner.alias){
+                    (a,b,*op)
+                }else if b.qualifier.as_ref()==Some(&outer.alias)&&a.qualifier.as_ref()==Some(&inner.alias){
+                    (b,a,match op{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,x=>*x})
+                }else{return Ok(());};
+                let lt=self.subquery_filter_type(left,&s.relations)?;
+                let rt=self.subquery_filter_type(right,&q.relations)?;
+                // Restrict coercion to already implemented comparator
+                // domains. In particular, never compare physical IDs
+                // from unrelated types as if they were logical values.
+                if lt!=rt||!(lt.signed()||lt.unsigned()||lt.is_decimal()||lt.is_float()||
+                    matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Varchar|LogicalType::Boolean))
+                    ||lt.is_temporal(){return Ok(());}
+                if !key_columns.contains(right){key_columns.push(right.clone());}
+                if op==Compare::Eq{equalities.push((left.clone(),right.clone()));}
+                else{ranges.push((left.clone(),op,right.clone()));}
+            }else if local(&p,&|n|self.subquery_filter_type(n,&q.relations).is_ok()){
+                inner_filters.push(p);
+            }else{return Ok(());}
+        }
+        if equalities.is_empty()&&ranges.is_empty(){return Ok(());}
+        if !inner_filters.is_empty()&&!allow_private_source{return Ok(());}
+        let mut relation=q.relations[0].clone();
+        if !inner_filters.is_empty(){
+            // The input only exposes key columns. Its aliases remain
+            // stable; the generated catalog name cannot be user-written.
+            let name=temporary_relation_name(&self.catalog,0,"exists_keys")?;
+            q.filter=Some(balanced_filter(inner_filters,true));
+            q.items=key_columns.into_iter().map(Item::Column).collect();
+            q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
+            relation.table=name.clone();
+            s.ctes.push(sql::Cte{name,columns:None,source:q,recursive:false,key:None,payload:Vec::new()});
+        }
+        terms.remove(position);
+        s.filter=if terms.is_empty(){None}else{Some(balanced_filter(terms,true))};
+        s.relations.push(relation);
+        s.equalities.extend(equalities);s.range_comparisons.extend(ranges);
         s.joins.push(if anti{JoinType::Anti}else{JoinType::Semi});
-        s.filter=None;
         Ok(())
     }
 }
@@ -2359,5 +2415,44 @@ impl Database{
             *keep.get_mut(i).ok_or_else(||error("invalid QUALIFY row identity"))?=true;
         }
         Ok(rows.into_iter().zip(keep).filter_map(|(r,k)|k.then_some(r)).collect())
+    }
+}
+
+
+#[cfg(test)]
+mod extended_exists_decorrelation_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn correlated_composite_keys_and_local_filters(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,g BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,g BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(2,2,1),(3,2,2),(4,NULL,1),(5,2,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,1,1),(2,1,1),(2,2,0),(1,1,0),(NULL,1,1)").unwrap();
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        let pred="SELECT 1 FROM b AS i WHERE i.k=o.k AND i.g=o.g AND (i.active=1 OR i.active=2)";
+        assert_eq!(rows(&mut db,&format!("SELECT id FROM a AS o WHERE id>1 AND EXISTS({pred}) ORDER BY id")),ids(&[2,5]));
+        assert_eq!(rows(&mut db,&format!("SELECT id FROM a AS o WHERE NOT EXISTS({pred}) ORDER BY id")),ids(&[1,3,4]));
+        assert_eq!(db.catalog.len(),2);
+        db.execute(&format!("CREATE TABLE out AS SELECT id FROM a AS o WHERE EXISTS({pred})")).unwrap();
+        assert_eq!(rows(&mut db,"SELECT id FROM out ORDER BY id"),ids(&[2,5]));
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn mixed_correlation_range_and_anti_join(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,g BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,g BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(2,3,1),(3,1,2),(4,NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,1,1),(3,1,1),(4,2,0),(NULL,1,1)").unwrap();
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        let pred="SELECT 1 FROM b AS i WHERE i.k>o.k AND o.g=i.g AND i.active=1";
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE EXISTS({pred}) ORDER BY o.id")),ids(&[1]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE NOT EXISTS({pred}) ORDER BY o.id")),ids(&[2,3,4]));
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a AS o WHERE EXISTS({pred})")),vec![vec![Value::Count(1)]]);
+        assert_eq!(db.catalog.len(),2);
     }
 }
