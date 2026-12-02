@@ -4246,11 +4246,13 @@ pub(super) fn aggregate_type(a:Agg,ty:LogicalType)->Result<LogicalType,DatabaseE
         },
     })
 }
-struct AggregateBound{kind:Agg,input:Option<Bound>}
-struct AggregateState{value:Value,count:u64}
+pub(super) struct AggregateBound{kind:Agg,input:Option<Bound>}
+pub(super) struct AggregateState{value:Value,count:u64}
 impl AggregateBound{
-    fn initial(&self)->AggregateState{AggregateState{value:if self.kind==Agg::Count{Value::Count(0)}else{Value::Null},count:0}}
-    fn fold(&self,state:&mut AggregateState,value:Value)->Result<(),QueryError>{
+    // A relational visitor supplies already-decoded logical values.
+    pub(super) fn value_only(kind:Agg)->Self{Self{kind,input:None}}
+    pub(super) fn initial(&self)->AggregateState{AggregateState{value:if self.kind==Agg::Count{Value::Count(0)}else{Value::Null},count:0}}
+    pub(super) fn fold(&self,state:&mut AggregateState,value:Value)->Result<(),QueryError>{
         if self.kind==Agg::Avg{
             if value==Value::Null{return Ok(());}
             let n=state.count.checked_add(1).ok_or(QueryError::Overflow)?;
@@ -4258,7 +4260,7 @@ impl AggregateBound{
             state.count=n;Ok(())
         }else{super::wide_select::accumulate_value(&mut state.value,self.kind,value)}
     }
-    fn finish(&self,state:AggregateState)->Result<Value,QueryError>{
+    pub(super) fn finish(&self,state:AggregateState)->Result<Value,QueryError>{
         if self.kind!=Agg::Avg{return Ok(state.value);}
         if state.count==0{return Ok(Value::Null);}
         let result=match state.value{

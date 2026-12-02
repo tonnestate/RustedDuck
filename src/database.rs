@@ -1276,8 +1276,10 @@ impl Database{
             !s.distinct_args.iter().any(|&v|v)&&
             (s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)))||
                 (s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)))));
-        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v))&&!numeric_join{
-            return Err(error("numeric aggregate joins other than COUNT(*) and DISTINCT aggregates not yet supported"));
+        let numeric_range_aggregate=!s.range_comparisons.is_empty()&&distinct.is_none()&&
+            !s.distinct_args.iter().any(|&v|v)&&s.items.iter().all(|i|matches!(i,Item::Column(_)|Item::Aggregate(..)));
+        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v))&&!numeric_join&&!numeric_range_aggregate{
+            return Err(error("numeric aggregate joins other than COUNT(*) and range aggregates not yet supported"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
