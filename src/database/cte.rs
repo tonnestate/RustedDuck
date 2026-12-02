@@ -1927,11 +1927,20 @@ impl Database{
             }
             if !valid||outer_keys.is_empty(){continue;}
             let (aggregate,measure,ty)=match &q.items[0]{
-                Item::Column(n)=>(None,Some(n.clone()),self.subquery_filter_type(n,&q.relations)?),
+                Item::Column(n)=>(None,Some(Item::Column(n.clone())),self.subquery_filter_type(n,&q.relations)?),
                 Item::Aggregate(a,n)=>{
                     let ty=if let Some(n)=n{super::typed_arithmetic::aggregate_type(*a,self.subquery_filter_type(n,&q.relations)?)?}
                         else if *a==Agg::Count{LogicalType::BigInt}else{return Err(error("missing scalar aggregate argument"));};
-                    (Some(*a),n.clone(),ty)
+                    (Some(*a),n.clone().map(Item::Column),ty)
+                }
+                Item::AggregateExpression(a,e) if !contains_subquery(e)=>{
+                    // Bind the projected measure with the ordinary
+                    // single-table type inference, before aggregating.
+                    let mut measure_query=q.clone();
+                    measure_query.items=vec![Item::Expression(e.clone())];
+                    let input=self.ctas_core_types(&measure_query)?[0];
+                    let ty=super::typed_arithmetic::aggregate_type(*a,input)?;
+                    (Some(*a),Some(Item::Expression(e.clone())),ty)
                 }
                 _=>continue,
             };
@@ -1961,7 +1970,7 @@ impl Database{
             // the inner table's physical dictionaries and wide lanes.
             let key_width=inner_keys.len();
             q.items=inner_keys.into_iter().map(Item::Column).collect();
-            if let Some(n)=&measure{q.items.push(Item::Column(n.clone()));}
+            if let Some(item)=&measure{q.items.push(item.clone());}
             q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
             q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
             let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|{
@@ -2726,6 +2735,24 @@ mod filtered_scalar_correlation_tests{
         assert_eq!(db.catalog.len(),2);
         let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(*) FROM b AS i WHERE i.k=o.k) FROM a AS o WHERE o.active=99").unwrap()else{panic!("rows");};
         assert!(rows.is_empty());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod expression_scalar_correlation_tests{
+    use super::*;
+    #[test]
+    fn aggregate_expression_reuses_composite_key_states(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2,3),(1,4,5),(1,NULL,7)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(i.v+i.w) FROM b AS i WHERE i.k=o.k) AS n FROM a AS o ORDER BY o.k").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(1),i(2)],vec![i(1),i(2)],vec![i(2),i(0)]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
