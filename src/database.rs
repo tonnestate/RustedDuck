@@ -1263,11 +1263,8 @@ impl Database{
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
         let intervals=domains.iter().any(|d|d.contains(&LogicalType::Interval));
-        // INTERVAL joins use logical ordered partitions rather than
-        // raw calendar lane equality. Multiway admission is separate.
-        if intervals&&s.relations.len()>2{
-            return Err(error("INTERVAL JOIN currently supports two inputs"));
-        }
+        // INTERVAL joins use logical partitions instead of raw
+        // calendar lane equality, including bounded INNER chains.
         let blob_domain=|t:&LogicalType|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_));
         let blobs=domains.iter().any(|d|d.iter().any(blob_domain));
         let blob_payload_join=s.relations.len()==2&&s.groups.is_empty()&&distinct.is_none()&&
@@ -1404,14 +1401,11 @@ impl Database{
             let (a,b)=(domains[a.relation][a.column],domains[b.relation][b.column]);
             mixed_temporal|=a!=b&&relational::naive_temporal_pair(a,b);
         }
-        if mixed_temporal&&s.relations.len()>2&&s.range_comparisons.is_empty(){
-            return Err(error("mixed temporal equality JOIN currently supports two inputs"));
-        }
-        if (intervals||mixed_temporal)&&s.relations.len()==2&&statistical_aggregate::has_statistics(&s){
+        if (intervals||mixed_temporal)&&s.relations.len()>1&&statistical_aggregate::has_statistics(&s){
             return Err(error("normalized temporal statistical JOIN not yet supported"));
         }
         if s.asof||!s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||
-            ((intervals||mixed_temporal)&&s.relations.len()==2){
+            ((intervals||mixed_temporal)&&s.relations.len()>1){
             return self.select_comparison_join(&s,&schemas,&domains,&dictionaries,&bind,&output_bind,&filters);
         }
         let statistics=statistical_aggregate::has_statistics(&s);
@@ -3621,5 +3615,44 @@ mod timetz_relational_port_tests{
             vec![vec![Value::Integer(1),Value::Boolean(false)],vec![Value::Integer(2),Value::Boolean(true)],vec![Value::Integer(3),Value::Boolean(false)]]);
         assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT a.t),COUNT(*) FROM a JOIN b ON a.t=b.t"),
             vec![vec![Value::Count(1),Value::Count(2)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod normalized_multiway_join_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn interval_and_mixed_timestamp_composite_inner_chain(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k INTERVAL,t DATE,id BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k INTERVAL,t TIMESTAMP_S,id BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k INTERVAL,t TIMESTAMP_MS,id BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1 month','1970-01-01',1),('30 days','1970-01-01',2),(NULL,'1970-01-01',3)").unwrap();
+        db.execute("INSERT INTO b VALUES ('720 hours','1970-01-01 00:00:00',4),('30 days','1970-01-01 00:00:01',5)").unwrap();
+        db.execute("INSERT INTO c VALUES ('30 days','1970-01-01 00:00:00.000',6),('1 month','1970-01-01 00:00:00.000',7),('30 days','1970-01-01 00:00:00.500',8)").unwrap();
+        let join="FROM a JOIN b ON a.k=b.k AND a.t=b.t JOIN c ON b.k=c.k AND b.t=c.t";
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) {join}")),vec![vec![Value::Count(4)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT a.id,c.id {join} ORDER BY 1,2")),
+            vec![vec![Value::Integer(1),Value::Integer(6)],vec![Value::Integer(1),Value::Integer(7)],
+                 vec![Value::Integer(2),Value::Integer(6)],vec![Value::Integer(2),Value::Integer(7)]]);
+        let result=rows(&mut db,&format!("SELECT a.k,COUNT(DISTINCT c.k),COUNT(*) {join} GROUP BY a.k"));
+        assert_eq!(result.len(),1);assert_eq!(&result[0][1..],&[Value::Count(1),Value::Count(4)]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k AND a.t=b.t JOIN c ON b.k=c.k AND b.t<c.t"),vec![vec![Value::Count(2)]]);
+    }
+    #[test]
+    fn normalized_multiway_keeps_nulls_out_of_composite_matches(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(t DATE)").unwrap();
+        db.execute("CREATE TABLE b(t TIMESTAMP_MS)").unwrap();
+        db.execute("CREATE TABLE c(t TIMESTAMP_NS)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1970-01-01'),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES ('1970-01-01 00:00:00'),(NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES ('1970-01-01 00:00:00'),(NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.t=b.t JOIN c ON b.t=c.t"),vec![vec![Value::Count(1)]]);
+        assert!(db.execute("SELECT COUNT(*) FROM a LEFT JOIN b ON a.t=b.t JOIN c ON b.t=c.t").is_err());
     }
 }

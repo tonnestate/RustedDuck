@@ -432,6 +432,8 @@ struct ProjectedInputRow{keys:Vec<i64>,values:Vec<Value>}
 struct ProjectedInput{
     rows:Vec<ProjectedInputRow>,
     index:BTreeMap<Vec<i64>,Vec<usize>>,
+    logical_index:std::collections::HashMap<Vec<OrderedEqualityKey>,Vec<usize>>,
+    logical_edges:Vec<(usize,usize,usize)>,
     // (local key position, preceding relation, preceding key position)
     edges:Vec<(usize,usize,usize)>,
     // Logical comparisons use decoded values, never physical key IDs.
@@ -480,7 +482,9 @@ impl Database{
             s.joins.iter().any(|j|*j!=JoinType::Inner){
             return Err(error("multiway projected joins require two to eight INNER inputs"));
         }
-        let comparison=!s.range_comparisons.is_empty();
+        let comparison=!s.range_comparisons.is_empty()||
+            (equalities.is_empty()&&!s.equalities.is_empty());
+        if s.asof||!s.join_predicates.is_empty(){return Err(error("multiway ASOF or Boolean residual JOIN not yet supported"));}
         let count_only=s.groups.is_empty()&&s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)));
         let aggregated=!count_only&&(!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..))));
         let mut requested=Vec::new();let mut headings=Vec::new();
@@ -560,6 +564,14 @@ impl Database{
                 ordered_edges[b.relation].push((y,a.relation,x,op));
             }
         }
+        // Equality conjuncts define a composite logical partition.
+        // Keep only genuine inequalities in the ordered range walker.
+        let mut logical_edges=vec![Vec::<(usize,usize,usize)>::new();n];
+        for side in 0..n{
+            ordered_edges[side].retain(|&(slot,r,c,op)|{
+                if op==Compare::Eq{logical_edges[side].push((slot,r,c));false}else{true}
+            });
+        }
         let mut key_lanes=vec![Vec::<usize>::new();n];
         let mut edges=vec![Vec::<(usize,usize,usize)>::new();n];
         // Deduplicate physical key lanes independently from projected
@@ -585,6 +597,7 @@ impl Database{
                 .transpose().map_err(QueryError::from)?;
             let lanes=&key_lanes[side];let payload=&payloads[side];
             let mut rows=Vec::new();let mut index=BTreeMap::<Vec<i64>,Vec<usize>>::new();
+            let mut logical_index=std::collections::HashMap::<Vec<OrderedEqualityKey>,Vec<usize>>::new();
             table.visit_indexed(program.as_ref(),|_,block,selection|{
                 for row in selection.rows(){
                     projected_charge(&mut scanned,1,self.limits.max_factor_rows)?;
@@ -599,21 +612,32 @@ impl Database{
                     // Any NULL equality coordinate makes an INNER
                     // match impossible. Non-key NULLs remain payloads.
                     if keys.len()!=lanes.len(){continue;}
-                    projected_charge(&mut cells,lanes.len().saturating_add(payload.len()).saturating_add(edges[side].len()).saturating_add(ordered_edges[side].len()).saturating_add(2),MAX_PROJECTED_JOIN_CELLS)?;
-                    let values=payload.iter().map(|&c|super::wide_select::read_value_at(block,domains[side][c],&dictionaries[side],wide::start(&domains[side],c),row)).collect();
-                    let key=edges[side].iter().map(|&(i,_,_)|keys[i]).collect::<Vec<_>>();
-                    index.entry(key).or_default().push(rows.len());
+                    projected_charge(&mut cells,lanes.len().saturating_add(payload.len()).saturating_add(edges[side].len()).saturating_add(ordered_edges[side].len()).saturating_add(logical_edges[side].len().saturating_mul(4)).saturating_add(2),MAX_PROJECTED_JOIN_CELLS)?;
+                    let values=payload.iter().map(|&c|super::wide_select::read_value_at(block,domains[side][c],&dictionaries[side],wide::start(&domains[side],c),row)).collect::<Vec<_>>();
+                    if logical_edges[side].is_empty(){
+                        let key=edges[side].iter().map(|&(i,_,_)|keys[i]).collect::<Vec<_>>();
+                        index.entry(key).or_default().push(rows.len());
+                    }else{
+                        let mut key=Vec::with_capacity(logical_edges[side].len());
+                        for &(i,_,_) in &logical_edges[side]{
+                            if values[i]==Value::Null{break;}
+                            key.push(OrderedEqualityKey::from_value(&values[i]));
+                        }
+                        if key.len()!=logical_edges[side].len(){continue;}
+                        logical_index.entry(key).or_default().push(rows.len());
+                    }
                     rows.push(ProjectedInputRow{keys,values});
                 }
                 Ok(())
             })?;
             if let Some(&(slot,_,_,_))=ordered_edges[side].first(){
-                for bucket in index.values_mut(){
+                for bucket in index.values_mut().chain(logical_index.values_mut()){
                     bucket.retain(|&j|rows[j].values[slot]!=Value::Null);
-                    bucket.sort_unstable_by(|&a,&b|compare_values(&rows[a].values[slot],&rows[b].values[slot],false,false));
+                    bucket.sort_unstable_by(|&a,&b|compare_join_values(&rows[a].values[slot],&rows[b].values[slot]));
                 }
             }
-            inputs.push(ProjectedInput{rows,index,edges:std::mem::take(&mut edges[side]),ordered_edges:std::mem::take(&mut ordered_edges[side])});
+            inputs.push(ProjectedInput{rows,index,logical_index,logical_edges:std::mem::take(&mut logical_edges[side]),
+                edges:std::mem::take(&mut edges[side]),ordered_edges:std::mem::take(&mut ordered_edges[side])});
         }
         if let Some(plan)=&mut group_plan{plan.budget(cells)?;}
         if s.limit==Some(0)||inputs.iter().any(|i|i.rows.is_empty()){
@@ -667,7 +691,16 @@ impl Database{
                 projected_charge(&mut self.work,1,self.work_limit)?;
                 let inputs=self.inputs;
                 let input=&inputs[side];
-                let Some(bucket)=input.index.get(&key)else{return Ok(false);};
+                let bucket=if input.logical_edges.is_empty(){input.index.get(&key)}else{
+                    let mut logical=Vec::with_capacity(input.logical_edges.len());
+                    for &(_,r,c) in &input.logical_edges{
+                        let v=&inputs[r].rows[self.chosen[r]].values[c];
+                        if *v==Value::Null{return Ok(false);}
+                        logical.push(OrderedEqualityKey::from_value(v));
+                    }
+                    input.logical_index.get(&logical)
+                };
+                let Some(bucket)=bucket else{return Ok(false);};
                 let spans=if let Some(&(slot,r,c,op))=input.ordered_edges.first(){
                     let v=&self.inputs[r].rows[self.chosen[r]].values[c];
                     if *v==Value::Null{return Ok(false);}
