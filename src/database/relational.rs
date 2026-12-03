@@ -1073,7 +1073,7 @@ impl JoinGroupPlan{
 struct OrderedJoinRow{values:Vec<Value>,pass:bool}
 #[derive(Clone,Copy)]
 struct OrderedJoinCondition{left:usize,right:usize,op:Compare}
-#[derive(PartialEq,Eq,Hash)]
+#[derive(Clone,PartialEq,Eq,Hash)]
 enum OrderedEqualityKey{Exact(ExactJoinKey),Logical(Value)}
 fn ordered_partition_key(row:&OrderedJoinRow,conditions:&[OrderedJoinCondition],right:bool)
     ->Option<Vec<OrderedEqualityKey>>{
@@ -1235,6 +1235,63 @@ impl DisjunctiveKey{
         if *v==Value::Null&&!self.null_safe{return None;}
         Some(match exact_join_key(v){Ok(k)=>OrderedEqualityKey::Exact(k),Err(_)=>OrderedEqualityKey::Logical(v.clone())})
     }
+}
+// For exactly two equality disjuncts, COUNT can contract their
+// union using three multiplicity dictionaries (A, B and A AND B).
+// Coverage still refers to ON, independently of WHERE.
+fn count_two_disjuncts(kind:JoinType,left:&[OrderedJoinRow],right:&[OrderedJoinRow],
+    keys:[DisjunctiveKey;2],null_pass:[bool;2],mut cells:usize,
+    work:&mut usize,work_limit:usize)->Result<u128,QueryError>{
+    type Counts<K>=std::collections::HashMap<K,EqualityCountClass>;
+    fn observe<K:Eq+std::hash::Hash>(map:&mut Counts<K>,key:K,pass:bool,cells:&mut usize,width:usize)->Result<(),QueryError>{
+        if !map.contains_key(&key){projected_charge(cells,width,MAX_PROJECTED_JOIN_CELLS)?;}
+        let s=map.entry(key).or_default();
+        s.total=s.total.checked_add(1).ok_or(QueryError::Overflow)?;
+        s.passing=s.passing.checked_add(usize::from(pass)).ok_or(QueryError::Overflow)?;
+        Ok(())
+    }
+    let mut first=Counts::<OrderedEqualityKey>::new();
+    let mut second=Counts::<OrderedEqualityKey>::new();
+    let mut both=Counts::<(OrderedEqualityKey,OrderedEqualityKey)>::new();
+    for b in right{
+        projected_charge(work,3,work_limit)?;
+        let a=keys[0].key(&b.values[keys[0].right]);
+        let z=keys[1].key(&b.values[keys[1].right]);
+        if let Some(k)=&a{observe(&mut first,k.clone(),b.pass,&mut cells,8)?;}
+        if let Some(k)=&z{observe(&mut second,k.clone(),b.pass,&mut cells,8)?;}
+        if let (Some(a),Some(z))=(a,z){observe(&mut both,(a,z),b.pass,&mut cells,12)?;}
+    }
+    let mut count=0u128;
+    for a in left{
+        projected_charge(work,3,work_limit)?;
+        let x=keys[0].key(&a.values[keys[0].left]);
+        let y=keys[1].key(&a.values[keys[1].left]);
+        let p=x.as_ref().and_then(|k|first.get_mut(k)).map_or((0,0),|s|{s.covered=true;(s.total,s.passing)});
+        let q=y.as_ref().and_then(|k|second.get_mut(k)).map_or((0,0),|s|{s.covered=true;(s.total,s.passing)});
+        let r=match (x,y){
+            (Some(x),Some(y))=>both.get(&(x,y)).map_or((0,0),|s|(s.total,s.passing)),
+            _=>(0,0),
+        };
+        let union=|a:usize,b:usize,c:usize|a.checked_add(b).and_then(|n|n.checked_sub(c)).ok_or(QueryError::Overflow);
+        let matched=union(p.0,q.0,r.0)?!=0;
+        if a.pass&&!kind.existence(){
+            count=count.checked_add(union(p.1,q.1,r.1)? as u128).ok_or(QueryError::Overflow)?;
+        }
+        let keep=a.pass&&match kind{
+            JoinType::Semi=>matched,JoinType::Anti=>!matched,
+            JoinType::Left|JoinType::Full=>!matched&&null_pass[1],_=>false,
+        };
+        if keep{count=count.checked_add(1).ok_or(QueryError::Overflow)?;}
+    }
+    if matches!(kind,JoinType::Right|JoinType::Full)&&null_pass[0]{
+        for b in right.iter().filter(|b|b.pass){
+            projected_charge(work,2,work_limit)?;
+            let p=keys[0].key(&b.values[keys[0].right]).and_then(|k|first.get(&k)).is_some_and(|s|s.covered);
+            let q=keys[1].key(&b.values[keys[1].right]).and_then(|k|second.get(&k)).is_some_and(|s|s.covered);
+            if !p&&!q{count=count.checked_add(1).ok_or(QueryError::Overflow)?;}
+        }
+    }
+    Ok(count)
 }
 struct DisjunctiveIndex{
     key:DisjunctiveKey,
@@ -1643,6 +1700,12 @@ impl Database{
                 (tree.disjunctive_keys(&mut keys)&&keys.len()>=2&&keys.len()<=8).then_some(keys)
             })
         }else{None};
+        if count_only&&on_trees.len()==1{
+            if let Some([a,b])=disjunctive_keys.as_deref(){
+                let count=count_two_disjuncts(kind,&left,&right,[*a,*b],null_pass,cells,&mut work,self.limits.max_factor_rows)?;
+                return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
+            }
+        }
         let mut disjunction=disjunctive_keys.map(|keys|
             DisjunctiveCandidates::build(keys,&right,&mut cells,&mut work,self.limits.max_factor_rows)).transpose()?;
         let mut index=std::collections::HashMap::<Vec<OrderedEqualityKey>,Vec<usize>>::new();

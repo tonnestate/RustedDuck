@@ -1234,8 +1234,8 @@ impl Database{
         self.resolve_subqueries(&mut s)?;
         if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
-        if !s.range_comparisons.is_empty()&&(window::has_window(&s)||s.grouping_sets.is_some()||s.having.is_some()){
-            return Err(error("comparison JOIN with windows or grouping extensions not yet supported"));
+        if (!s.range_comparisons.is_empty()||!s.join_predicates.is_empty())&&(window::has_window(&s)||s.grouping_sets.is_some()||s.having.is_some()){
+            return Err(error("comparison or Boolean JOIN with windows or grouping extensions not yet supported"));
         }
         if window::has_window(&s){return self.select_window(s);}
         if s.qualify.is_some(){return Err(error("QUALIFY requires window execution"));}
@@ -3172,5 +3172,46 @@ mod disjunctive_join_index_port_tests{
         db.execute(&format!("INSERT INTO a VALUES {a}")).unwrap();
         db.execute(&format!("INSERT INTO b VALUES {b}")).unwrap();
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.x=b.x OR a.y=b.y"),vec![vec![Value::Count(199)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod disjunctive_count_contraction_tests{
+    use super::*;
+    fn count(db:&mut Database,sql:&str)->u128{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        let Value::Count(n)=rows[0][0]else{panic!("count");};n
+    }
+    #[test]
+    fn dense_overlapping_disjuncts_contract_under_work_limit(){
+        let mut limits=Limits::default();limits.max_factor_rows=1500;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a(x BIGINT,y BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT,y BIGINT)").unwrap();
+        let data=vec!["(NULL,1)";100].join(",");
+        db.execute(&format!("INSERT INTO a VALUES {data}")).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES {data}")).unwrap();
+        let pred="a.x IS NOT DISTINCT FROM b.x OR a.y=b.y";
+        for (kind,expected) in [("INNER",10000),("LEFT",10000),("RIGHT",10000),("FULL",10000),("SEMI",100),("ANTI",0)]{
+            assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a {kind} JOIN b ON {pred}")),expected);
+        }
+    }
+    #[test]
+    fn disjunctive_count_matches_projection_with_nulls_and_filters(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,x BIGINT,y BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(2,1,2),(3,NULL,NULL),(4,9,9)").unwrap();
+        db.execute("INSERT INTO b VALUES (5,1,1),(6,2,2),(7,NULL,3),(8,7,7),(8,7,7)").unwrap();
+        for pred in ["a.x=b.x OR a.y=b.y","a.x IS NOT DISTINCT FROM b.x OR a.y=b.y"]{
+            for kind in ["INNER","LEFT","RIGHT","FULL","SEMI","ANTI"]{
+                for suffix in [""," WHERE a.id>2"," WHERE a.id IS NULL"]{
+                    let sql=format!("SELECT a.id FROM a {kind} JOIN b ON {pred}{suffix}");
+                    let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
+                    assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a {kind} JOIN b ON {pred}{suffix}")),rows.len() as u128);
+                }
+            }
+        }
     }
 }
