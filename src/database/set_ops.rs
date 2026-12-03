@@ -104,10 +104,60 @@ fn merge_domain(a:LogicalType,au:bool,b:LogicalType,bu:bool)->Result<(LogicalTyp
         (false,false)=>common(a,b).map(|t|(t,false)).ok_or_else(||error("set operation requires a lossless common type; use explicit CAST")),
     }
 }
+// Naive timestamp coordinates are signed counts since the same
+// epoch. A DATE contributes midnight. Select the finer resolution,
+// with checked conversion of each finite value and explicit infinity
+// handling. Do not mix zoned and unzoned instants implicitly here.
+fn timestamp_units(t:LogicalType)->Option<i128>{
+    match t{
+        LogicalType::TimestampS=>Some(1),
+        LogicalType::TimestampMs=>Some(1_000),
+        LogicalType::Timestamp=>Some(1_000_000),
+        LogicalType::TimestampNs=>Some(1_000_000_000),
+        _=>None,
+    }
+}
+fn timestamp_common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
+    match (timestamp_units(a),timestamp_units(b)){
+        (Some(x),Some(y))=>Some(if x>=y{a}else{b}),
+        (Some(_),None) if b==LogicalType::Date=>Some(a),
+        (None,Some(_)) if a==LogicalType::Date=>Some(b),
+        _=>None,
+    }
+}
+fn normalize_timestamp(value:Value,target:LogicalType)->Result<Value,QueryError>{
+    let units=timestamp_units(target).ok_or(QueryError::InvalidBindings)?;
+    let (n,from)=match value{
+        Value::Date(d)=>{
+            let v=if d==i32::MIN{i64::MIN}else if d==i32::MAX{i64::MAX}else{i64::from(d)*86_400};
+            (v,1)
+        }
+        Value::TimestampS(n)=>(n,1),
+        Value::TimestampMs(n)=>(n,1_000),
+        Value::Timestamp(n)=>(n,1_000_000),
+        Value::TimestampNs(n)=>(n,1_000_000_000),
+        _=>return Err(QueryError::InvalidBindings),
+    };
+    let n=if n==i64::MIN||n==i64::MAX{n}else{
+        let product=i128::from(n).checked_mul(units).ok_or(QueryError::Overflow)?;
+        if product%from!=0{return Err(QueryError::InvalidBindings);}
+        let result=i64::try_from(product/from).map_err(|_|QueryError::Overflow)?;
+        if result==i64::MIN||result==i64::MAX{return Err(QueryError::Overflow);}
+        result
+    };
+    Ok(match target{
+        LogicalType::TimestampS=>Value::TimestampS(n),
+        LogicalType::TimestampMs=>Value::TimestampMs(n),
+        LogicalType::Timestamp=>Value::Timestamp(n),
+        LogicalType::TimestampNs=>Value::TimestampNs(n),
+        _=>return Err(QueryError::InvalidBindings),
+    })
+}
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
     if a==Interval||b==Interval{return None;}
     if a==b{return Some(a);}
+    if let Some(t)=timestamp_common(a,b){return Some(t);}
     if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||matches!(a,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||matches!(b,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||a.is_sequence()||b.is_sequence(){return None;}
     if a.is_decimal()||b.is_decimal(){
         // All exact integer/decimal embeddings share the arithmetic
@@ -148,10 +198,7 @@ pub(super) fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::Varchar=>if matches!(&value,Value::Text(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Date=>if matches!(&value,Value::Date(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Time=>if matches!(&value,Value::Time(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
-        LogicalType::Timestamp=>if matches!(&value,Value::Timestamp(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
-        LogicalType::TimestampS=>if matches!(&value,Value::TimestampS(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
-        LogicalType::TimestampMs=>if matches!(&value,Value::TimestampMs(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
-        LogicalType::TimestampNs=>if matches!(&value,Value::TimestampNs(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs=>normalize_timestamp(value,ty),
         LogicalType::TimestampTz=>if matches!(&value,Value::TimestampTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::TimeTz=>if matches!(&value,Value::TimeTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Uuid=>if matches!(&value,Value::Uuid(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
@@ -584,5 +631,37 @@ mod scalar_literal_run_tests{
         let d=crate::numeric::DecimalType::new(21,2).unwrap();
         assert_eq!(rows,vec![vec![Value::Null,Value::Boolean(true)],
             vec![Value::Decimal(crate::numeric::Decimal::from_scaled(d,700).unwrap()),Value::Boolean(false)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod temporal_set_embedding_tests{
+    use super::*;
+    #[test]
+    fn exact_resolution_and_infinity_conversion(){
+        use LogicalType::*;
+        assert_eq!(common_schema(&[TimestampS,Date],&[TimestampMs,TimestampNs]).unwrap(),vec![TimestampMs,TimestampNs]);
+        assert_eq!(normalize(Value::TimestampS(-1),TimestampNs).unwrap(),Value::TimestampNs(-1_000_000_000));
+        assert_eq!(normalize(Value::Date(-1),Timestamp).unwrap(),Value::Timestamp(-86_400_000_000));
+        assert_eq!(normalize(Value::Date(i32::MIN),TimestampNs).unwrap(),Value::TimestampNs(i64::MIN));
+        assert_eq!(normalize(Value::TimestampS(i64::MAX),TimestampMs).unwrap(),Value::TimestampMs(i64::MAX));
+        assert!(normalize(Value::TimestampS(i64::MAX-1),TimestampNs).is_err());
+        assert!(normalize(Value::TimestampNs(-1),Timestamp).is_err());
+        assert!(common_schema(&[TimestampTz],&[Timestamp]).is_err());
+    }
+    #[test]
+    fn set_equality_uses_common_timestamp_resolution(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(t TIMESTAMP_S)").unwrap();
+        db.execute("CREATE TABLE b(t TIMESTAMP_MS)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1969-12-31 23:59:59'),('1970-01-01 00:00:00'),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES ('1969-12-31 23:59:59.000'),('1970-01-01 00:00:00.001'),(NULL)").unwrap();
+        db.execute("CREATE TABLE c AS TABLE a UNION TABLE b").unwrap();
+        assert_eq!(db.column_types("c"),Some(&[LogicalType::TimestampMs][..]));
+        let ResultSet::Rows{rows,..}=db.execute("TABLE c ORDER BY 1 NULLS LAST").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::TimestampMs(-1000)],vec![Value::TimestampMs(0)],vec![Value::TimestampMs(1)],vec![Value::Null]]);
+        let ResultSet::Rows{rows,..}=db.execute("TABLE a INTERSECT TABLE b ORDER BY 1 NULLS LAST").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::TimestampMs(-1000)],vec![Value::Null]]);
     }
 }
