@@ -1396,7 +1396,7 @@ impl Database{
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
         }
-        if !s.range_comparisons.is_empty(){
+        if !s.range_comparisons.is_empty()||!s.join_predicates.is_empty(){
             return self.select_comparison_join(&s,&schemas,&domains,&dictionaries,&bind,&output_bind,&filters);
         }
         let statistics=statistical_aggregate::has_statistics(&s);
@@ -3022,5 +3022,49 @@ mod constant_join_port_tests{
         assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.x=1 JOIN c ON b.y=c.z"),1);
         assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a FULL JOIN b ON b.y<8"),4);
         assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+#[cfg(test)]
+mod boolean_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn boolean_on_or_not_and_parentheses_preserve_unknown(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(2,2),(3,NULL),(4,9)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1),(2,3),(3,NULL)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a LEFT JOIN b ON (a.x=b.y OR a.id=b.id) AND NOT (b.id=2) ORDER BY a.id,b.id"),
+            vec![vec![i(1),i(1)],vec![i(2),z.clone()],vec![i(3),i(3)],vec![i(4),z]]);
+        assert_eq!(rows(&mut db,"SELECT a.id FROM a ANTI JOIN b ON a.x=b.y OR a.id=b.id ORDER BY a.id"),vec![vec![i(4)]]);
+    }
+    #[test]
+    fn nonseparable_arithmetic_with_equality_driver(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2),(1,5),(2,7)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,3),(1,8),(2,1)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.k=b.k AND a.x+b.y>8"),vec![vec![Value::Count(2)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.x+b.y=8"),vec![vec![Value::Count(2)]]);
+    }
+    #[test]
+    fn null_safe_named_mixed_numeric_and_text_keys(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,t VARCHAR)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,k DECIMAL(20,2),t VARCHAR)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,9007199254740993,'x'),(2,NULL,NULL),(3,NULL,'y'),(4,9007199254740992,'x')").unwrap();
+        db.execute("INSERT INTO b VALUES (5,9007199254740993.00,'x'),(6,NULL,NULL),(7,NULL,'z')").unwrap();
+        let i=Value::Integer;
+        let pred="a.k IS NOT DISTINCT FROM b.k AND a.t IS NOT DISTINCT FROM b.t";
+        assert_eq!(rows(&mut db,&format!("SELECT a.id,b.id FROM a JOIN b ON {pred} ORDER BY a.id")),vec![vec![i(1),i(5)],vec![i(2),i(6)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred}")),vec![vec![Value::Count(5)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT a.id FROM a ANTI JOIN b ON {pred} ORDER BY a.id")),vec![vec![i(3)],vec![i(4)]]);
     }
 }

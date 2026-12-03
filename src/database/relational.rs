@@ -1086,6 +1086,17 @@ fn ordered_partition_key(row:&OrderedJoinRow,conditions:&[OrderedJoinCondition],
         })
     }).collect()
 }
+// NULL-safe equality uses a real NULL key, distinct from every
+// numeric or dictionary value. Ordinary equality still rejects NULL.
+fn partition_with_nulls(row:&OrderedJoinRow,ordinary:&[OrderedJoinCondition],
+    null_safe:&[OrderedJoinCondition],right:bool)->Option<Vec<OrderedEqualityKey>>{
+    let mut keys=ordered_partition_key(row,ordinary,right)?;
+    keys.extend(null_safe.iter().map(|c|{
+        let v=&row.values[if right{c.right}else{c.left}];
+        match exact_join_key(v){Ok(k)=>OrderedEqualityKey::Exact(k),Err(_)=>OrderedEqualityKey::Logical(v.clone())}
+    }));
+    Some(keys)
+}
 // All inequalities on the same ordered right coordinate can be
 // intersected before visiting any tuple. NE may split a candidate
 // interval; every extra predicate adds at most one disjoint interval.
@@ -1265,8 +1276,36 @@ impl Database{
             }
             conditions.push(OrderedJoinCondition{left:slot(&mut columns,a),right:slot(&mut columns,b),op});
         }
-        if conditions.is_empty()||conditions.len()>64{return Err(error("comparison JOIN condition limit"));}
-        let driving=conditions[0];
+        if conditions.len()>64{return Err(error("comparison JOIN condition limit"));}
+        let driving=conditions.first().copied().filter(|c|c.op!=Compare::Eq);
+        let equalities=if driving.is_some(){&conditions[1..]}else{&conditions[..]};
+        let mut null_safe=Vec::new();
+        let mut on=LogicalJoinExpressions::new(domains,2);
+        for predicate in &s.join_predicates{
+            // The common NULL-safe named equality is a hash partition,
+            // not a pairwise residual. Logical VARCHAR and UUID keys
+            // retain their actual values rather than physical codes.
+            if let sql::Scalar::BinaryCall(crate::blob::Function::DistinctFrom(true),args)=predicate{
+                if let [sql::Scalar::Column(a),sql::Scalar::Column(b)]=args.as_slice(){
+                    let (mut a,mut b)=(bind(a)?,bind(b)?);
+                    if a.relation!=b.relation{
+                        if a.relation==1{std::mem::swap(&mut a,&mut b);}
+                        if !ordered_join_compatible(domains[0][a.column],domains[1][b.column]){
+                            return Err(error("NULL-safe JOIN requires compatible logical keys"));
+                        }
+                        null_safe.push(OrderedJoinCondition{left:slot(&mut columns,a),right:slot(&mut columns,b),op:Compare::Eq});
+                        continue;
+                    }
+                }
+            }
+            if matches!(predicate,sql::Scalar::Literal(None)){
+                on.bind(&sql::Scalar::Cast(Box::new(predicate.clone()),LogicalType::Boolean,false),bind)?;
+            }else{
+                let (_,ty)=on.bind(predicate,bind)?;
+                if ty!=LogicalType::Boolean{return Err(error("JOIN ON requires a Boolean expression"));}
+            }
+        }
+        on.prepare(|c|slot(&mut columns,c))?;
         let mut headings=Vec::new();let mut fields=Vec::<(usize,usize)>::new();let mut refs=Vec::new();
         let mut sources=Vec::<JoinValueSource>::new();
         let mut expressions=LogicalJoinExpressions::new(domains,if kind.existence(){1}else{2});
@@ -1350,12 +1389,11 @@ impl Database{
         // The range driver stays first. All remaining equality edges
         // define a canonical quotient of the right-hand observations.
         // NULL equality coordinates cannot enter any matching partition.
-        let equalities=&conditions[1..];
-        let key_width=equalities.iter().filter(|c|c.op==Compare::Eq).count();
+        let key_width=equalities.iter().filter(|c|c.op==Compare::Eq).count()+null_safe.len();
         let mut index=std::collections::HashMap::<Vec<OrderedEqualityKey>,Vec<usize>>::new();
         for (j,b) in right.iter().enumerate(){
-            if b.values[driving.right]==Value::Null{continue;}
-            if let Some(key)=ordered_partition_key(b,equalities,true){
+            if driving.is_some_and(|c|b.values[c.right]==Value::Null){continue;}
+            if let Some(key)=partition_with_nulls(b,equalities,&null_safe,true){
                 projected_charge(&mut cells,1,MAX_PROJECTED_JOIN_CELLS)?;
                 if !index.contains_key(&key){
                     projected_charge(&mut cells,key_width.saturating_mul(4).saturating_add(4),MAX_PROJECTED_JOIN_CELLS)?;
@@ -1363,16 +1401,18 @@ impl Database{
                 index.entry(key).or_default().push(j);
             }
         }
-        for bucket in index.values_mut(){
-            bucket.sort_unstable_by(|&a,&b|compare_join_values(&right[a].values[driving.right],&right[b].values[driving.right]));
-        }
-        if count_only&&driving.op!=Compare::Eq&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driving.right){
-            let count=count_ordered_partitions(kind,&left,&right,driving,equalities,index,null_pass,cells)?;
-            return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
+        if let Some(driver)=driving{
+            for bucket in index.values_mut(){
+                bucket.sort_unstable_by(|&a,&b|compare_join_values(&right[a].values[driver.right],&right[b].values[driver.right]));
+            }
+            if count_only&&null_safe.is_empty()&&on.expressions.is_empty()&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driver.right){
+                let count=count_ordered_partitions(kind,&left,&right,driver,equalities,index,null_pass,cells)?;
+                return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
+            }
         }
         if let Some(plan)=&mut group_plan{plan.budget(cells)?;}
         let bucket_for=|a:&OrderedJoinRow|->&[usize]{
-            ordered_partition_key(a,equalities,false).and_then(|k|index.get(&k)).map_or(&[],Vec::as_slice)
+            partition_with_nulls(a,equalities,&null_safe,false).and_then(|k|index.get(&k)).map_or(&[],Vec::as_slice)
         };
         let mut matched_right=if matches!(kind,JoinType::Right|JoinType::Full){vec![false;right.len()]}else{Vec::new()};
         let mut count=0u128;let mut rows=Vec::new();let mut heap=BinaryHeap::<RankedRow<'_>>::new();
@@ -1405,18 +1445,23 @@ impl Database{
         };
         let mut done=false;
         'left:for a in &left{
-            let key=&a.values[driving.left];let bucket=bucket_for(a);
-            let spans=if matches!(key,Value::Null){[(0,0);2]}else{
-                let lo=bucket.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)==Ordering::Less);
-                let hi=bucket.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)!=Ordering::Greater);
-                comparison_spans(driving.op,lo,hi,bucket.len())
-            };
+            let bucket=bucket_for(a);
+            let spans=if let Some(driver)=driving{
+                let key=&a.values[driver.left];
+                if *key==Value::Null{[(0,0);2]}else{
+                    let lo=bucket.partition_point(|&j|compare_join_values(&right[j].values[driver.right],key)==Ordering::Less);
+                    let hi=bucket.partition_point(|&j|compare_join_values(&right[j].values[driver.right],key)!=Ordering::Greater);
+                    comparison_spans(driver.op,lo,hi,bucket.len())
+                }
+            }else{[(0,bucket.len()),(0,0)]};
             let mut matched=false;
             'candidates:for (start,end) in spans{
                 for &j in &bucket[start..end]{
-                    projected_charge(&mut work,conditions.len().saturating_sub(key_width),self.limits.max_factor_rows)?;
+                    projected_charge(&mut work,conditions.len().saturating_add(null_safe.len()).saturating_sub(key_width).saturating_add(on.expressions.len()).max(1),self.limits.max_factor_rows)?;
                     let b=&right[j];
                     if !equalities.iter().filter(|c|c.op!=Compare::Eq).all(|c|ordered_test(&a.values[c.left],&b.values[c.right],c.op)){continue;}
+                    if !on.evaluate(|side,slot|if side==0{a.values[slot].clone()}else{b.values[slot].clone()})?
+                        .iter().all(|v|*v==Value::Boolean(true)){continue;}
                     matched=true;
                     if kind.existence(){break 'candidates;}
                     if !matched_right.is_empty(){matched_right[j]=true;}

@@ -314,6 +314,7 @@ pub(crate) struct Select {
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub range_comparisons:Vec<(Name,Compare,Name)>,pub joins:Vec<JoinType>,
     // The stage identifies the input introduced by this ON clause.
     pub join_expressions:Vec<(usize,Scalar,Compare,Scalar)>,
+    pub join_predicates:Vec<Scalar>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,pub qualify:Option<Condition>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
@@ -1909,7 +1910,7 @@ impl Parser<'_> {
                 unnest_source:None,ppr_source:None,derived:None}
         };
         let mut relations=vec![first];let mut equalities=Vec::new();let mut range_comparisons=Vec::new();let mut joins=Vec::new();
-        let mut join_expressions=Vec::new();
+        let mut join_expressions=Vec::new();let mut join_predicates=Vec::new();
         loop{
             let comma=self.take(Token::Comma);
             let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};
@@ -1949,43 +1950,50 @@ impl Parser<'_> {
                 }
                 self.word("true")?;break;
             }
-            loop{
-                let a=self.scalar_concat(0)?;
-                let stage=relations.len()-1;
-                if let Some(Token::Op(op))=self.peek().cloned(){
-                    self.next();
-                    let b=self.scalar_concat(0)?;
-                    // Bind names at the actual join stage, not to future inputs.
-                    let la=join_operand_alias(&a)?;let ra=join_operand_alias(&b)?;
-                    for alias in [la,ra].into_iter().flatten(){
-                        if !relations.iter().any(|r|r.alias==alias){
-                            return Err("JOIN ON requires qualified columns of current inputs".into());
-                        }
-                    }
-                    if let (Scalar::Column(a),Scalar::Column(b))=(&a,&b){
-                        if op==Compare::Eq{equalities.push((a.clone(),b.clone()));}else{range_comparisons.push((a.clone(),op,b.clone()));}
-                    }else{
-                        if let (Some(la),Some(ra))=(la,ra){
-                            if la==ra||!(relations[stage].alias==la||relations[stage].alias==ra){
-                                return Err("computed JOIN operands must connect the current input to a preceding input".into());
+            let stage=relations.len()-1;
+            // Parse the full Boolean expression, but extract only
+            // top-level conjuncts; never push a leaf through OR or NOT.
+            let predicate=self.scalar(0)?;
+            let mut pending=vec![predicate];
+            while let Some(p)=pending.pop(){
+                match p{
+                    Scalar::Logic(true,a,b)=>{pending.push(*b);pending.push(*a);}
+                    Scalar::ListCall(crate::list::Function::Comparison(op),args) if args.len()==2=>{
+                        let mut args=args.into_iter();let a=args.next().unwrap();let b=args.next().unwrap();
+                        let la=join_operand_alias(&a);let ra=join_operand_alias(&b);
+                        if let (Ok(la),Ok(ra))=(la,ra){
+                            for alias in [la,ra].into_iter().flatten(){
+                                if !relations.iter().any(|r|r.alias==alias){
+                                    return Err("JOIN ON requires qualified columns of current inputs".into());
+                                }
+                            }
+                            let separable=match (la,ra){
+                                (Some(l),Some(r))=>l!=r&&(relations[stage].alias==l||relations[stage].alias==r),
+                                _=>true,
+                            };
+                            if separable{
+                                if let (Scalar::Column(a),Scalar::Column(b))=(&a,&b){
+                                    if op==Compare::Eq{equalities.push((a.clone(),b.clone()));}
+                                    else{range_comparisons.push((a.clone(),op,b.clone()));}
+                                }else{
+                                    if join_expressions.len()>=32{return Err("computed JOIN condition limit".into());}
+                                    join_expressions.push((stage,a,op,b));
+                                }
+                                continue;
                             }
                         }
-                        if join_expressions.len()>=32{return Err("computed JOIN condition limit".into());}
-                        join_expressions.push((stage,a,op,b));
+                        join_predicates.push(Scalar::ListCall(crate::list::Function::Comparison(op),vec![a,b]));
                     }
-                }else{
-                    let pass=match a{
-                        Scalar::Boolean(v)=>v,
-                        Scalar::Literal(None)=>false, // ON UNKNOWN never matches
-                        _=>return Err("JOIN ON requires a comparison or Boolean constant".into()),
-                    };
-                    if !pass||joins.last()!=Some(&JoinType::Inner){
-                        if join_expressions.len()>=32{return Err("computed JOIN condition limit".into());}
-                        join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(pass)));
-                    }
+                    Scalar::Boolean(true) if joins.last()==Some(&JoinType::Inner)=>{},
+                    Scalar::Boolean(v)=>join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(v))),
+                    Scalar::Literal(None)=>join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(false))),
+                    p=>join_predicates.push(p),
                 }
-                if !self.eat("and"){break;}
+                if join_predicates.len()>32||join_expressions.len()>32{return Err("JOIN condition limit".into());}
             }
+        }
+        if !join_predicates.is_empty()&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("general Boolean JOIN currently requires two ordinary or derived inputs".into());
         }
         if (!range_comparisons.is_empty()||!join_expressions.is_empty())&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("comparison JOIN requires two to eight ordinary or derived inputs".into());
@@ -2086,7 +2094,7 @@ impl Parser<'_> {
         if qualify.is_some()&&!items.iter().any(|i|matches!(i,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)))){
             return Err("QUALIFY requires a projected window function".into());
         }
-        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,join_expressions,joins,filter,groups,grouping_sets,having,qualify,aliases,
+        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,join_expressions,join_predicates,joins,filter,groups,grouping_sets,having,qualify,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{

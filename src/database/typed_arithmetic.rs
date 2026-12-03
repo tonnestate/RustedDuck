@@ -1875,6 +1875,10 @@ impl JoinExpression{
                 Scalar::Binary(_,a,b)=>{check(a,types,resolve)?;check(b,types,resolve)?;}
                 Scalar::Not(a)=>check(a,types,resolve)?,
                 Scalar::Logic(_,a,b)=>{check(a,types,resolve)?;check(b,types,resolve)?;}
+                Scalar::ListCall(crate::list::Function::Comparison(_)|crate::list::Function::IsNull(_),args)|
+                Scalar::BinaryCall(crate::blob::Function::DistinctFrom(_)|crate::blob::Function::Between(_)|crate::blob::Function::TupleIn(_),args)=>{
+                    for arg in args{check(arg,types,resolve)?;}
+                }
                 _=>return Err(error("unsupported computed JOIN output expression")),
             }
             Ok(())

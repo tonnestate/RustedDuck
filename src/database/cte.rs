@@ -1270,7 +1270,7 @@ impl Database{
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
-            equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
+            equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
         let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
@@ -3121,7 +3121,7 @@ impl Database{
             let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
                 items:vec![Item::Column(sql::Name{qualifier:None,column:"_group_row".into()})],
                 relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
-                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),joins:Vec::new(),
+                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),joins:Vec::new(),
                 filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
                 order:Vec::new(),limit:None,offset:0};
             let result=self.select(q);
@@ -3174,7 +3174,7 @@ impl Database{
         let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Column(sql::Name{qualifier:None,column:"_qualify_row".into()})],
             relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
-                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),joins:Vec::new(),
+                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),joins:Vec::new(),
             filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
             order:Vec::new(),limit:None,offset:0};
         let result=self.select(q);
