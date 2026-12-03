@@ -260,6 +260,7 @@ impl Database{
             self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
+            self.bind_using_joins(&mut s)?;
             self.materialize_join_expressions(&mut s,&mut cells,&mut backups)?;
             self.materialize_filter_marks(&mut s,&mut cells,&mut backups)?;
             self.materialize_scalar_correlations(&mut s,&mut cells,&mut backups)?;
@@ -1270,7 +1271,7 @@ impl Database{
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
-            equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
+            equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
         let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
@@ -2677,6 +2678,58 @@ impl Database{
     // Append private computed coordinates to the original input blocks.
     // The relational engines still receive ordinary named keys, and
     // statement-local catalog restoration covers every error path.
+    // USING/NATURAL is a schema operation, not a second join engine.
+    // Lower equalities before key binding, and expand stars against
+    // the merged visible schema while keeping qualified input columns.
+    fn bind_using_joins(&self,s:&mut Select)->Result<(),DatabaseError>{
+        if let Some(mut keys)=s.using_join.take(){
+            if s.relations.len()!=2||s.joins.len()!=1||!s.equalities.is_empty()||
+                !s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
+                return Err(error("invalid USING/NATURAL join shape"));
+            }
+            let kind=s.joins[0];
+            if kind==sql::JoinType::Full{return Err(error("FULL USING requires merged COALESCE key binding"));}
+            let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown USING left input"))?;
+            let right=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown USING right input"))?;
+            if s.relations[0].alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
+            if keys.is_empty(){
+                keys=left.names.iter().filter(|n|right.names.contains(n)).cloned().collect();
+                if keys.is_empty(){return Err(error("NATURAL JOIN requires at least one common column"));}
+            }
+            if keys.len()>64{return Err(error("USING key limit"));}
+            let name=|side:usize,column:&str|sql::Name{qualifier:Some(s.relations[side].alias.clone()),column:column.to_owned()};
+            for (i,key) in keys.iter().enumerate(){
+                let l=left.names.iter().position(|n|n==key).ok_or_else(||error(format!("USING column {key} missing on left")))?;
+                let r=right.names.iter().position(|n|n==key).ok_or_else(||error(format!("USING column {key} missing on right")))?;
+                if left.types[l]!=right.types[r]{
+                    return Err(error("USING merged columns currently require identical logical types"));
+                }
+                let (a,b)=(name(0,key),name(1,key));
+                if s.asof&&i+1==keys.len(){s.range_comparisons.push((a,crate::predicate::Compare::Ge,b));}
+                else{s.equalities.push((a,b));}
+            }
+            let prefer=usize::from(kind==sql::JoinType::Right);
+            let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+            for ((item,alias),d) in std::mem::take(&mut s.items).into_iter()
+                .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+                if matches!(item,Item::Star){
+                    for column in &left.names{
+                        items.push(Item::Column(name(if keys.contains(column){prefer}else{0},column)));
+                        aliases.push(None);distinct.push(false);
+                    }
+                    if !kind.existence(){
+                        for column in right.names.iter().filter(|n|!keys.contains(n)){
+                            items.push(Item::Column(name(1,column)));
+                            aliases.push(None);distinct.push(false);
+                        }
+                    }
+                }else{items.push(item);aliases.push(alias);distinct.push(d);}
+            }
+            s.items=items;s.aliases=aliases;s.distinct_args=distinct;s.using_columns=keys;
+        }
+        for (_,rhs) in &mut s.set_ops{self.bind_using_joins(rhs)?;}
+        Ok(())
+    }
     fn materialize_join_expressions(&mut self,s:&mut Select,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         if !s.join_expressions.is_empty(){
@@ -3121,7 +3174,7 @@ impl Database{
             let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
                 items:vec![Item::Column(sql::Name{qualifier:None,column:"_group_row".into()})],
                 relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
-                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,joins:Vec::new(),
+                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
                 filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
                 order:Vec::new(),limit:None,offset:0};
             let result=self.select(q);
@@ -3174,7 +3227,7 @@ impl Database{
         let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Column(sql::Name{qualifier:None,column:"_qualify_row".into()})],
             relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
-                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,joins:Vec::new(),
+                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
             filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
             order:Vec::new(),limit:None,offset:0};
         let result=self.select(q);

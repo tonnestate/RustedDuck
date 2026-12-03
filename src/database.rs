@@ -677,6 +677,11 @@ impl Database{
         }
         let visible=if s.joins.first().is_some_and(|j|j.existence()){1}else{entries.len()};
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
+            if n.qualifier.is_none()&&s.using_columns.contains(&n.column){
+                let relation=usize::from(s.joins.first()==Some(&sql::JoinType::Right));
+                let column=entries[relation].names.iter().position(|c|c==&n.column).ok_or_else(||error("missing merged USING column"))?;
+                return Ok(ColumnRef{relation,column});
+            }
             let mut found=None;
             for (i,e) in entries.iter().take(visible).enumerate(){
                 if n.qualifier.as_ref().is_some_and(|q|q!=&s.relations[i].alias){continue;}
@@ -1230,7 +1235,7 @@ impl Database{
             if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
         }
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
-        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
+        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||s.using_join.is_some()||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
@@ -1297,6 +1302,11 @@ impl Database{
             return Err(error("typed JOIN requires named projections or named aggregates"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
+            if n.qualifier.is_none()&&s.using_columns.contains(&n.column){
+                let relation=usize::from(s.joins.first()==Some(&sql::JoinType::Right));
+                let column=schemas[relation].iter().position(|c|c==&n.column).ok_or_else(||error("missing merged USING column"))?;
+                return Ok(ColumnRef{relation,column});
+            }
             let mut found=None;
             for (i,r) in s.relations.iter().enumerate(){
                 if n.qualifier.as_ref().is_some_and(|q|q!=&r.alias){continue;}
@@ -3264,5 +3274,47 @@ mod asof_join_port_tests{
         assert_eq!(result.len(),2);
         assert!(result[0][0]==Value::Integer(7)||result[0][0]==Value::Integer(8));
         assert_eq!(result[1][0],Value::Integer(9));
+    }
+}
+
+
+#[cfg(test)]
+mod using_natural_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->(Vec<String>,Vec<Vec<Value>>){
+        let ResultSet::Rows{columns,rows}=db.execute(sql).unwrap()else{panic!("rows");};(columns,rows)
+    }
+    #[test]
+    fn using_star_merged_binding_and_qualified_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT,k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (10,1),(20,2),(30,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(3,9),(NULL,11)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        let (names,out)=rows(&mut db,"SELECT * FROM a LEFT JOIN b USING(k) ORDER BY k NULLS LAST");
+        assert_eq!(names,vec!["x","k","y"]);
+        assert_eq!(out,vec![vec![i(10),i(1),i(7)],vec![i(20),i(2),z.clone()],vec![i(30),z.clone(),z.clone()]]);
+        assert_eq!(rows(&mut db,"SELECT k,a.k,b.k FROM a RIGHT JOIN b USING(k) ORDER BY k NULLS LAST").1,
+            vec![vec![i(1),i(1),i(1)],vec![i(3),z.clone(),i(3)],vec![z.clone(),z.clone(),z]]);
+        assert_eq!(rows(&mut db,"SELECT k,SUM(x) FROM a JOIN b USING(k) GROUP BY k").1,vec![vec![i(1),i(10)]]);
+        db.execute("CREATE TABLE out AS SELECT * FROM a JOIN b USING(k)").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt;3][..]));
+    }
+    #[test]
+    fn natural_keys_and_asof_using_last_column(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,t BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,t BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,5,10),(1,8,20),(2,5,30)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,4,7),(1,8,9),(2,6,11)").unwrap();
+        let i=Value::Integer;
+        let (names,out)=rows(&mut db,"SELECT * FROM a NATURAL JOIN b");
+        assert_eq!(names,vec!["k","t","x","y"]);assert_eq!(out,vec![vec![i(1),i(8),i(20),i(9)]]);
+        assert_eq!(rows(&mut db,"SELECT k,t,b.t,y FROM a ASOF LEFT JOIN b USING(k,t) ORDER BY k,t").1,
+            vec![vec![i(1),i(5),i(4),i(7)],vec![i(1),i(8),i(8),i(9)],vec![i(2),i(5),Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT * FROM a JOIN b USING(no_such_key)").is_err());
+        assert!(db.execute("SELECT * FROM a FULL JOIN b USING(k)").is_err());
+        assert_eq!(db.catalog.len(),2);
     }
 }
