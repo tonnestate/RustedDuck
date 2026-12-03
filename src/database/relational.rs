@@ -484,11 +484,13 @@ impl Database{
         let count_only=s.groups.is_empty()&&s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)));
         let aggregated=!count_only&&(!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..))));
         let mut requested=Vec::new();let mut headings=Vec::new();
+        let mut sources=Vec::<JoinValueSource>::new();
+        let mut expressions=LogicalJoinExpressions::new(domains,n);
         let mut group_plan=None;
         let order=if aggregated{
-            let (plan,names,keys)=JoinGroupPlan::bind(s,domains,bind,&mut |c|{
+            let (plan,names,keys)=JoinGroupPlan::bind_with_expressions(s,domains,bind,&mut |c|{
                 if let Some(i)=requested.iter().position(|v|*v==c){i}else{let i=requested.len();requested.push(c);i}
-            },self.limits.max_groups)?;
+            },&mut |e|expressions.bind(e,bind),self.limits.max_groups)?;
             group_plan=Some(plan);headings=names;keys
         }else{
         for (item,alias) in s.items.iter().zip(&s.aliases){
@@ -496,12 +498,19 @@ impl Database{
                 Item::Star=>{
                     for (r,columns) in schemas.iter().enumerate(){
                         for (column,name) in columns.iter().enumerate(){
+                            sources.push(JoinValueSource::Field(requested.len()));
                             requested.push(ColumnRef{relation:r,column});headings.push(name.clone());
                         }
                     }
                 }
                 Item::Column(name)=>{
+                    sources.push(JoinValueSource::Field(requested.len()));
                     requested.push(bind(name)?);headings.push(alias.clone().unwrap_or_else(||name.column.clone()));
+                }
+                Item::Expression(e)=>{
+                    let (i,_)=expressions.bind(e,bind)?;
+                    sources.push(JoinValueSource::Expression(i));
+                    headings.push(alias.clone().unwrap_or_else(||e.label()));
                 }
                 Item::Aggregate(Agg::Count,None) if count_only=>headings.push(alias.clone().unwrap_or_else(||"count(*)".into())),
                 _=>return Err(error("multiway JOIN projection requires named columns, star or comparison COUNT(*)")),
@@ -510,10 +519,13 @@ impl Database{
         bind_order(&s.order,&headings,|name|{
             if count_only{return Err(error("ORDER BY must reference aggregate output"));}
             let c=bind(name)?;
-            if let Some(i)=requested.iter().position(|v|*v==c){return Ok(i);}
-            let i=requested.len();requested.push(c);Ok(i)
+            if let Some(i)=requested.iter().position(|v|*v==c){
+                if let Some(j)=sources.iter().position(|v|*v==JoinValueSource::Field(i)){return Ok(j);}
+            }
+            let i=requested.len();requested.push(c);
+            let j=sources.len();sources.push(JoinValueSource::Field(i));Ok(j)
         })?};
-        if requested.len()>256{return Err(error("multiway projection width limit"));}
+        if requested.len().max(sources.len())>256{return Err(error("multiway projection width limit"));}
         let mut payloads=vec![Vec::<usize>::new();n];
         let mut fields=Vec::new();
         for c in requested{
@@ -522,6 +534,11 @@ impl Database{
                 else{let i=columns.len();columns.push(c.column);i};
             fields.push((c.relation,slot));
         }
+        expressions.prepare(|c|{
+            let cols=&mut payloads[c.relation];
+            if let Some(i)=cols.iter().position(|&x|x==c.column){i}
+            else{let i=cols.len();cols.push(c.column);i}
+        })?;
         let mut ordered_edges=vec![Vec::<(usize,usize,usize,Compare)>::new();n];
         if comparison{
             if s.range_comparisons.len().saturating_add(s.equalities.len())>64{
@@ -609,6 +626,7 @@ impl Database{
         // Every visited candidate consumes the existing factor budget.
         struct Walk<'a>{
             inputs:&'a [ProjectedInput],fields:&'a [(usize,usize)],order:&'a [SortKey],
+            sources:&'a [JoinValueSource],expressions:LogicalJoinExpressions,
             chosen:Vec<usize>,rows:Vec<Vec<Value>>,heap:BinaryHeap<RankedRow<'a>>,
             work:usize,work_limit:usize,skip:usize,limit:Option<usize>,max:usize,top_k:Option<usize>,
             count_only:bool,count:u128,group_plan:Option<JoinGroupPlan>,
@@ -620,16 +638,19 @@ impl Database{
                         self.count=self.count.checked_add(1).ok_or(QueryError::Overflow)?;
                         return Ok(false);
                     }
-                    if let Some(plan)=&mut self.group_plan{
-                        let (inputs,fields,chosen)=(self.inputs,self.fields,&self.chosen);
-                        plan.fold(|source|{let JoinValueSource::Field(i)=source else{unreachable!("named multiway group")};let (r,c)=fields[i];inputs[r].rows[chosen[r]].values[c].clone()})?;
-                        return Ok(false);
-                    }
-                    if self.order.is_empty(){
+                    if self.group_plan.is_none()&&self.order.is_empty(){
                         if self.skip>0{self.skip-=1;return Ok(false);}
                         if self.limit.is_some_and(|n|self.rows.len()>=n){return Ok(true);}
                     }
-                    let values=self.fields.iter().map(|&(r,c)|self.inputs[r].rows[self.chosen[r]].values[c].clone()).collect::<Vec<_>>();
+                    let (inputs,fields,chosen)=(self.inputs,self.fields,&self.chosen);
+                    let read=|r:usize,c:usize|inputs[r].rows[chosen[r]].values[c].clone();
+                    let computed=self.expressions.evaluate(read)?;
+                    let value=|source:JoinValueSource|match source{
+                        JoinValueSource::Field(i)=>{let (r,c)=fields[i];read(r,c)}
+                        JoinValueSource::Expression(i)=>computed[i].clone(),
+                    };
+                    if let Some(plan)=&mut self.group_plan{plan.fold(value)?;return Ok(false);}
+                    let values=self.sources.iter().map(|&s|value(s)).collect::<Vec<_>>();
                     if let Some(k)=self.top_k{
                         let candidate=RankedRow{values,keys:self.order};
                         if self.heap.len()<k{self.heap.push(candidate);}
@@ -679,9 +700,9 @@ impl Database{
         let top_k=s.limit.and_then(|v|s.offset.checked_add(v)).filter(|&k|!order.is_empty()&&k>0&&k<=self.limits.max_factor_rows);
         // Charge actual retained output, rather than rejecting a wide
         // small result using the configured maximum as its row count.
-        let cell_cap=MAX_PROJECTED_JOIN_CELLS.saturating_sub(cells)/fields.len().max(1);
+        let cell_cap=MAX_PROJECTED_JOIN_CELLS.saturating_sub(cells)/sources.len().max(1);
         if !aggregated&&top_k.is_some_and(|k|k>cell_cap){return Err(QueryError::JoinOutputLimit.into());}
-        let mut walk=Walk{inputs:&inputs,fields:&fields,order:&order,chosen:vec![0;n],rows:Vec::new(),heap:BinaryHeap::new(),
+        let mut walk=Walk{inputs:&inputs,fields:&fields,order:&order,sources:&sources,expressions,chosen:vec![0;n],rows:Vec::new(),heap:BinaryHeap::new(),
             work:scanned,work_limit:self.limits.max_factor_rows,skip:if order.is_empty(){s.offset}else{0},limit:s.limit,max:max.min(cell_cap),top_k,count_only,count:0,group_plan};
         walk.visit(0)?;
         if count_only{return finish_rows(vec![vec![Value::Count(walk.count)]],headings,&order,s.offset,s.limit,max);}
@@ -952,12 +973,6 @@ struct JoinGroupState{
     supports:Vec<Option<std::collections::HashSet<Value>>>,
 }
 impl JoinGroupPlan{
-    fn bind(s:&Select,domains:&[Vec<LogicalType>],
-        resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
-        field:&mut impl FnMut(ColumnRef)->usize,max_groups:usize)
-        ->Result<(Self,Vec<String>,Vec<SortKey>),DatabaseError>{
-        Self::bind_with_expressions(s,domains,resolve,field,&mut |_|Err(error("computed aggregate requires a typed hash JOIN")),max_groups)
-    }
     fn bind_with_expressions(s:&Select,domains:&[Vec<LogicalType>],
         resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
         field:&mut impl FnMut(ColumnRef)->usize,
@@ -1443,5 +1458,38 @@ mod ordered_computed_output_port_tests{
         let result=rows(&mut db,"SELECT a.x+b.y AS s FROM a JOIN b ON a.k<b.k");
         let expected=rows(&mut db,"SELECT CAST(9007199254740993.01 AS DECIMAL(21,2)) AS s");
         assert_eq!(result,expected);
+    }
+}
+
+
+#[cfg(test)]
+mod multiway_computed_output_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn three_inputs_computed_projection_and_hidden_sort_key(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT,z BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,10),(2,20)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2),(2,3)").unwrap();
+        db.execute("INSERT INTO c VALUES (1,7),(1,8),(2,9)").unwrap();
+        let sql="SELECT a.x+b.y+c.z AS s FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k ORDER BY c.z DESC LIMIT 2";
+        assert_eq!(rows(&mut db,sql),vec![vec![Value::Integer(32)],vec![Value::Integer(20)]]);
+    }
+    #[test]
+    fn multiway_distinct_and_range_expression(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT,z BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,10),(1,10)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2)").unwrap();
+        db.execute("INSERT INTO c VALUES (2,7),(3,7),(3,NULL)").unwrap();
+        let sql="SELECT COUNT(*),SUM(DISTINCT a.x+b.y+c.z),AVG(a.x+b.y+c.z) FROM a JOIN b ON a.k=b.k JOIN c ON b.k<c.k";
+        assert_eq!(rows(&mut db,sql),vec![vec![Value::Count(6),Value::Integer(19),Value::float(19.0)]]);
     }
 }
