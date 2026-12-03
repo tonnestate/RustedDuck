@@ -1263,12 +1263,11 @@ impl Database{
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
         let intervals=domains.iter().any(|d|d.contains(&LogicalType::Interval));
-        // Native DISTINCT and named wide GROUP BY use normalized
-        // interval identity; other grouped expression paths have not
-        // yet been migrated to the shared key.
-        if intervals&&(s.distinct_args.iter().any(|&v|v)||
-            (!s.groups.is_empty()&&(s.relations.len()!=1||typed_arithmetic::query_typed(&s,&domains[0])))){
-            return Err(error("INTERVAL DISTINCT aggregate or typed grouping not yet supported"));
+        // The single-input native and typed aggregate paths share
+        // normalized INTERVAL identity. Cross-input normalization is
+        // still explicitly rejected.
+        if intervals&&s.relations.len()!=1{
+            return Err(error("INTERVAL JOIN normalization not yet supported"));
         }
         let blob_domain=|t:&LogicalType|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_));
         let blobs=domains.iter().any(|d|d.iter().any(blob_domain));
@@ -1279,10 +1278,9 @@ impl Database{
         }
         let uuid=domains.iter().any(|d|d.contains(&LogicalType::Uuid));
         let calendar=domains.iter().any(|d|d.iter().any(|t|t.is_temporal()));
-        // Admit only the temporal domains with canonical fixed-width
-        // equality. Retain the single-table DISTINCT restrictions.
-        if s.relations.len()==1&&(uuid||calendar)&&s.distinct_args.iter().any(|&v|v){
-            return Err(error("single-table UUID/temporal DISTINCT aggregate not yet supported"));
+        // TIMETZ has a separate normalization obligation.
+        if s.relations.len()==1&&domains[0].contains(&LogicalType::TimeTz)&&s.distinct_args.iter().any(|&v|v){
+            return Err(error("TIMETZ DISTINCT aggregate normalization not yet supported"));
         }
         if s.relations.len()>1&&domains.iter().flatten().any(|t|t.is_temporal()&&!relational::fixed_logical_join_type(*t)){
             return Err(error("INTERVAL and TIMETZ joins require normalization"));
@@ -1421,7 +1419,7 @@ impl Database{
             // Keep the existing compressed interval support for simple
             // integer columns; computed and decimal/float arguments
             // need the typed logical accumulator.
-            let typed=floating||s.items.iter().zip(&s.distinct_args).any(|(i,d)|
+            let typed=floating||uuid||calendar||s.items.iter().zip(&s.distinct_args).any(|(i,d)|
                 matches!(i,Item::AggregateExpression(..))||(!*d&&matches!(i,Item::Aggregate(Agg::Avg,_))));
             if typed{return self.select_typed_aggregates(&s,&domains[0],&bind,filters[0].as_ref());}
             return self.select_distinct_aggregates(&s,&domains[0],&bind,filters[0].as_ref());

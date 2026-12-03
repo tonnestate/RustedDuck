@@ -4408,19 +4408,31 @@ impl AggregateBound{
 }
 #[derive(Clone,Copy)]
 enum AggregateOutput{Key(usize),Agg(usize)}
-type TypedDistinctSupport=Option<std::collections::HashSet<Value>>;
+#[derive(PartialEq,Eq,Hash)]
+enum AggregateDistinctKey{Interval(i128),Other(Value)}
+impl AggregateDistinctKey{
+    fn from_value(v:&Value)->Self{
+        match v{
+            Value::Interval(i)=>Self::Interval(super::set_ops::interval_key(i)),
+            _=>Self::Other(v.clone()),
+        }
+    }
+}
+type TypedDistinctSupport=Option<std::collections::HashSet<AggregateDistinctKey>>;
 
 // Fixed-domain logical equality is canonical for the admitted scalar
 // types. NULL never contributes to an aggregate DISTINCT support.
 fn fold_typed_distinct(op:&AggregateBound,state:&mut AggregateState,support:&mut TypedDistinctSupport,
     value:Value,cells:&mut usize)->Result<(),QueryError>{
     if let Some(seen)=support{
-        if value==Value::Null||seen.contains(&value){return Ok(());}
+        if value==Value::Null{return Ok(());}
+        let key=AggregateDistinctKey::from_value(&value);
+        if seen.contains(&key){return Ok(());}
         let width=op.input.as_ref().map_or(1,|b|wide::width(&[b.ty]));
         // Charge key and hash-entry overhead before growing the support.
         *cells=cells.checked_add(width+4).ok_or(QueryError::Overflow)?;
         if *cells>MAX_GROUP_CELLS{return Err(QueryError::GroupLimit);}
-        seen.insert(value.clone());
+        seen.insert(key);
     }
     op.fold(state,value)
 }
@@ -4451,8 +4463,9 @@ impl Database{
                 // Variable-sized text keys retain the existing named-
                 // column support; the typed quotient is bounded and
                 // restricted to fixed-size logical values.
-                if !(integer_type(b.ty)||numeric_type(b.ty)||b.ty==LogicalType::Boolean){
-                    return Err(error("typed DISTINCT requires a fixed-size numeric or boolean argument"));
+                if !(integer_type(b.ty)||numeric_type(b.ty)||matches!(b.ty,LogicalType::Boolean|LogicalType::Interval)||
+                    super::relational::fixed_logical_join_type(b.ty)){
+                    return Err(error("typed DISTINCT requires a supported fixed-size logical argument"));
                 }
             }
             let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
@@ -4467,9 +4480,9 @@ impl Database{
             if let Some(i)=outputs.iter().position(|o|matches!(o,AggregateOutput::Key(k) if *k==key)){return Ok(i);}
             let i=outputs.len();outputs.push(AggregateOutput::Key(key));Ok(i)
         })?;
-        let mut group_lanes=Vec::new();
-        for &c in &group{let start=wide::start(types,c);group_lanes.extend(start..start+wide::width(&[types[c]]));}
-        let state_width=group_lanes.len().checked_add(ops.len().checked_mul(if distinct_ops.iter().any(|&v|v){7}else{3}).ok_or(QueryError::Overflow)?)
+        let group_fields=super::wide_select::group_key_fields(types,&group);
+        let group_width=group.iter().map(|&c|wide::width(&[types[c]])).sum::<usize>();
+        let state_width=group_width.checked_add(ops.len().checked_mul(if distinct_ops.iter().any(|&v|v){7}else{3}).ok_or(QueryError::Overflow)?)
             .ok_or(QueryError::Overflow)?.max(1);
         let cap=self.limits.max_groups.min(MAX_GROUP_CELLS/state_width);
         let max=self.limits.max_result_rows;
@@ -4521,7 +4534,7 @@ impl Database{
                 }).transpose()?);
             }
             for (i,row) in selection.rows().enumerate(){
-                let key=group_lanes.iter().map(|&c|block.column(c).expect("bound group lane").get(row)).collect::<Vec<_>>();
+                let key=super::wide_select::group_key(block,&group_fields,row);
                 if !groups.contains_key(&key){
                     if groups.len()>=cap{return Err(QueryError::GroupLimit);}
                     state_cells=state_cells.checked_add(state_width).ok_or(QueryError::Overflow)?;
@@ -7027,5 +7040,35 @@ mod typed_boolean_identity_tests {
         db.execute("INSERT INTO tb VALUES (1.0,true),(2.0,false),(3.0,NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(b AS BOOLEAN),CAST(NULL AS BOOLEAN) FROM tb ORDER BY v").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Boolean(true),Value::Null],vec![Value::Boolean(false),Value::Null],vec![Value::Null,Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod interval_typed_aggregate_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn interval_distinct_aggregates_and_typed_group_share_equivalence(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x INTERVAL,n BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1 month',1),('30 days',3),('26 days',4),('1 month -4 days',6),(NULL,8)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT x),COUNT(DISTINCT CAST(x AS INTERVAL)),COUNT(x) FROM a"),
+            vec![vec![Value::Count(2),Value::Count(2),Value::Count(4)]]);
+        let result=rows(&mut db,"SELECT x,AVG(n),COUNT(DISTINCT n) FROM a GROUP BY x ORDER BY x NULLS LAST");
+        assert_eq!(result.len(),3);
+        assert_eq!(&result[0][1..],&[Value::float(5.0),Value::Count(2)]);
+        assert_eq!(&result[1][1..],&[Value::float(2.0),Value::Count(2)]);
+        assert_eq!(&result[2][1..],&[Value::float(8.0),Value::Count(1)]);
+    }
+    #[test]
+    fn uuid_and_timestamp_distinct_use_logical_values(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(u UUID,t TIMESTAMP)").unwrap();
+        db.execute("INSERT INTO a VALUES ('00000000-0000-0000-0000-000000000001','1970-01-01 00:00:00'),('00000000-0000-0000-0000-000000000001','1970-01-01 00:00:01'),(NULL,NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT u),COUNT(DISTINCT t) FROM a"),vec![vec![Value::Count(1),Value::Count(2)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT u) FROM a WHERE t IS NULL"),vec![vec![Value::Count(0)]]);
     }
 }
