@@ -2086,12 +2086,14 @@ impl Database{
                 !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.set_ops.is_empty()||!q.groups.is_empty()||
                 q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||
                 q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
-                (q.limit.is_some()&&(membership.is_some()||q.limit==Some(0)))||q.offset!=0{continue;}
-            // ORDER BY LIMIT 1 retains a single best observation per
-            // delimiter class; no globally sorted intermediate is needed.
+                (q.limit.is_some()&&(membership.is_some()||q.limit==Some(0))){continue;}
+            // ORDER BY LIMIT 1 retains the needed prefix per delimiter
+            // class; no globally sorted intermediate is needed.
             let single_first=matches!(&projection,CorrelationProjection::Scalar)&&q.limit==Some(1);
             let ordered_single=single_first&&!q.order.is_empty();
-            if !q.order.is_empty()&&!ordered_single{continue;}
+            let single_offset=q.offset;
+            if (!q.order.is_empty()||single_offset!=0)&&!single_first{continue;}
+            let single_cap=single_offset.checked_add(1).ok_or(QueryError::Overflow)?;
             let distinct_projection=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct.is_some();
             let distinct_argument=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct_args.first().copied().unwrap_or(false);
             let inner=&q.relations[0];
@@ -2207,6 +2209,7 @@ impl Database{
                 }
                 _=>continue,
             }};
+            if single_offset!=0&&(aggregate.is_some()||distinct_projection){continue;}
             // Resolve ordering against the original one-column SELECT,
             // not the rewritten projection of correlation coordinates.
             let mut sort_items=Vec::<Item>::new();
@@ -2275,7 +2278,7 @@ impl Database{
             if let Some(item)=&measure{q.items.push(item.clone());}
             q.items.extend(sort_items.iter().cloned());
             q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
-            q.distinct=None;q.limit=None;q.order.clear();
+            q.distinct=None;q.limit=None;q.offset=0;q.order.clear();
             q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
             let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|->Result<Vec<Key>,DatabaseError>{
                 outer_keys.iter().zip(&exact_keys).map(|(&col,&exact)|normalize(
@@ -2287,6 +2290,8 @@ impl Database{
             let mut states=Vec::<AggregateState>::new();
             let mut singles=Vec::<Option<Value>>::new();
             let mut best_keys=Vec::<Option<Vec<Value>>>::new();
+            let mut skipped=Vec::<usize>::new();
+            let mut prefixes=Vec::<std::collections::BinaryHeap<super::RankedRow<'_>>>::new();
             let mut marks=Vec::<HashSet<Key>>::new();
             let mut extrema=Vec::<QuantifiedMark>::new();
             let mut distinct_values=HashSet::<(usize,Value)>::new();
@@ -2308,7 +2313,14 @@ impl Database{
                         charge(cells,1,6)?;extrema.push(QuantifiedMark::default());
                     }else if let Some(op)=&op{states.push(op.initial());}else{
                         singles.push(None);
-                        if ordered_single{charge(cells,1,sort_items.len().saturating_mul(2).saturating_add(2))?;best_keys.push(None);}
+                        if single_offset!=0{
+                            charge(cells,1,4)?;
+                            if ordered_single{prefixes.push(std::collections::BinaryHeap::new());}
+                            else{skipped.push(0);}
+                        }else if ordered_single{
+                            charge(cells,1,sort_items.len().saturating_mul(2).saturating_add(2))?;
+                            best_keys.push(None);
+                        }
                     }
                 }
             }
@@ -2335,11 +2347,26 @@ impl Database{
                     }
                     op.fold(&mut states[id],value)?;
                 }else{
+                    if ordered_single&&single_offset!=0{
+                        let heap=&mut prefixes[id];
+                        let mut values=rank;values.push(value);
+                        let candidate=super::RankedRow{values,keys:&sort_keys};
+                        if heap.len()<single_cap{
+                            charge(cells,1,sort_items.len().saturating_mul(2).saturating_add(6))?;
+                            heap.push(candidate);
+                        }else if heap.peek().is_some_and(|worst|candidate.cmp(worst)==Ordering::Less){
+                            heap.pop();heap.push(candidate);
+                        }
+                        return Ok(());
+                    }
                     if ordered_single{
                         if best_keys[id].as_ref().is_none_or(|old|super::compare_rows(&rank,old,&sort_keys)==Ordering::Less){
                             best_keys[id]=Some(rank);singles[id]=Some(value);
                         }
                         return Ok(());
+                    }
+                    if single_offset!=0&&skipped[id]<single_offset{
+                        skipped[id]+=1;return Ok(());
                     }
                     if single_first&&singles[id].is_some(){return Ok(());}
                     if distinct_projection&&singles[id].as_ref()==Some(&value){return Ok(());}
@@ -2396,6 +2423,15 @@ impl Database{
                     let key=row.into_iter().zip(&exact_keys).map(|(v,&exact)|normalize(v,exact))
                         .collect::<Result<Vec<_>,_>>()?;
                     if let Some(&id)=keys.get(&key){consume(id,value,rank,cells)?;}
+                }
+            }
+            if ordered_single&&single_offset!=0{
+                for (dst,mut heap) in singles.iter_mut().zip(prefixes){
+                    // The heap maximum is the (OFFSET+1)-th ordered
+                    // observation if the complete prefix exists.
+                    if heap.len()==single_cap{
+                        *dst=heap.pop().and_then(|mut row|row.values.pop());
+                    }
                 }
             }
             let absent=if let Some(negated)=exists{Value::Boolean(negated)}
@@ -3578,5 +3614,26 @@ mod projected_range_exists_port_tests{
         db.execute("DELETE FROM b").unwrap();
         assert_eq!(rows(&mut db,sql),vec![vec![i(1),b(false),b(false)],vec![i(2),b(false),b(false)],
             vec![i(3),b(false),b(false)],vec![Value::Null,b(false),b(false)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod offset_single_port_tests{
+    use super::*;
+    #[test]
+    fn bounded_prefix_is_local_to_parameter_class(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT,score BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,10,3),(1,20,9),(1,30,7),(1,40,NULL),(2,50,5)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        let sql="SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k ORDER BY i.score DESC NULLS LAST LIMIT 1 OFFSET 1) AS v FROM a AS o ORDER BY o.k NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![i(1),i(30)],vec![i(1),i(30)],vec![i(2),z.clone()],vec![i(3),z.clone()],vec![z.clone(),z]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k LIMIT 1 OFFSET 1) AS v FROM a AS o ORDER BY o.k NULLS LAST").unwrap()else{panic!("rows");};
+        assert_eq!(rows[0][1],i(20));assert_eq!(rows[1][1],i(20));assert_eq!(rows[2][1],Value::Null);
+        assert_eq!(db.catalog.len(),2);
     }
 }
