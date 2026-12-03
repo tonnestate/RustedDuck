@@ -200,12 +200,102 @@ fn normalize_decimal_sequence(value:Value,target:LogicalType)->Result<Value,Quer
         .collect::<Result<Vec<_>,_>>()?;
     Ok(Value::DecimalList(converted.into()))
 }
+// Recursive common domains for schema-backed values. Restrict
+// STRUCT to matching ordered fields and MAP to unchanged key types.
+// A wider value domain must not modify key identity or field layout.
+fn nested_common(a:&crate::nested::NestedType,b:&crate::nested::NestedType)->Option<crate::nested::NestedType>{
+    use crate::nested::{Field,NestedType as N};
+    if a==b{return Some(a.clone());}
+    Some(match(a,b){
+        (N::Scalar(a),N::Scalar(b))=>N::Scalar(common(*a,*b)?),
+        (N::Struct(a),N::Struct(b)) if a.len()==b.len()=>{
+            let fields=a.iter().zip(b).map(|(a,b)|{
+                if a.name!=b.name{return None;}
+                Some(Field{name:a.name.clone(),ty:nested_common(&a.ty,&b.ty)?})
+            }).collect::<Option<Vec<_>>>()?;
+            N::Struct(fields)
+        }
+        (N::Tuple(a),N::Tuple(b)) if a.len()==b.len()=>N::Tuple(a.iter().zip(b).map(|(a,b)|nested_common(a,b)).collect::<Option<Vec<_>>>()?),
+        (N::Array(a,n),N::Array(b,m)) if n==m=>N::Array(Box::new(nested_common(a,b)?),*n),
+        (N::List(a)|N::Array(a,_),N::List(b)|N::Array(b,_))=>N::List(Box::new(nested_common(a,b)?)),
+        (N::Map(ak,av),N::Map(bk,bv)) if ak==bk=>N::Map(ak.clone(),Box::new(nested_common(av,bv)?)),
+        _=>return None,
+    })
+}
+fn schema_backed(t:LogicalType)->bool{matches!(t,LogicalType::Nested(_)|LogicalType::Map(..))}
+fn nested_common_domain(a:LogicalType,b:LogicalType)->Option<LogicalType>{
+    if !schema_backed(a)||!schema_backed(b){return None;}
+    let a=crate::nested::catalog_schema(a).ok()?;
+    let b=crate::nested::catalog_schema(b).ok()?;
+    let common=nested_common(&a,&b)?;
+    let t=crate::nested::catalog_type(&common).ok()?;
+    schema_backed(t).then_some(t)
+}
+fn embed_nested(src:&crate::nested::NestedType,dst:&crate::nested::NestedType,value:crate::nested::NestedValue)
+    ->Result<crate::nested::NestedValue,QueryError>{
+    use crate::nested::{NestedType as N,NestedValue as V};
+    if src==dst||value==V::Null{return Ok(value);}
+    Ok(match(src,dst,value){
+        (N::Scalar(a),N::Scalar(LogicalType::Decimal(d)),V::Integer(n)) if a.logical_bounds().is_some()&&*a!=LogicalType::Boolean=>{
+            let Value::Decimal(v)=normalize(Value::Integer(n),LogicalType::Decimal(*d))?else{return Err(QueryError::InvalidBindings);};
+            V::Decimal(v.coefficient())
+        }
+        (N::Scalar(LogicalType::Decimal(a)),N::Scalar(LogicalType::Decimal(b)),V::Decimal(n))=>{
+            let d=crate::numeric::Decimal::from_scaled(*a,n).map_err(|_|QueryError::Overflow)?
+                .rescale_exact(*b).map_err(|_|QueryError::Overflow)?;
+            V::Decimal(d.coefficient())
+        }
+        (N::Scalar(LogicalType::Float),N::Scalar(LogicalType::Double),V::FloatKey(k))=>
+            V::FloatKey(crate::numeric::double_key(f64::from(crate::numeric::float_from_key(k)))),
+        (N::Scalar(a),N::Scalar(b),V::Integer(n)) if a.logical_bounds().is_some()&&b.logical_bounds().is_some()&&
+            *a!=LogicalType::Boolean&&*b!=LogicalType::Boolean=>{
+            let Value::Integer(v)=normalize(Value::Integer(n),*b)?else{return Err(QueryError::InvalidBindings);};
+            V::Integer(v)
+        }
+        (N::Struct(a),N::Struct(b),V::Struct(values)) if a.len()==b.len()&&a.len()==values.len()=>{
+            V::Struct(a.iter().zip(b).zip(values).map(|((a,b),v)|{
+                if a.name!=b.name{return Err(QueryError::InvalidBindings);}
+                embed_nested(&a.ty,&b.ty,v)
+            }).collect::<Result<Vec<_>,_>>()?)
+        }
+        (N::Tuple(a),N::Tuple(b),V::Struct(values)) if a.len()==b.len()&&a.len()==values.len()=>{
+            V::Struct(a.iter().zip(b).zip(values).map(|((a,b),v)|embed_nested(a,b,v)).collect::<Result<Vec<_>,_>>()?)
+        }
+        (N::List(a)|N::Array(a,_),N::List(b)|N::Array(b,_),V::Sequence(values))=>
+            V::Sequence(values.into_iter().map(|v|embed_nested(a,b,v)).collect::<Result<Vec<_>,_>>()?),
+        (N::Map(ak,av),N::Map(bk,bv),V::Map(entries)) if ak==bk=>
+            V::Map(entries.into_iter().map(|(k,v)|Ok((k,embed_nested(av,bv,v)?))).collect::<Result<Vec<_>,QueryError>>()?),
+        _=>return Err(QueryError::InvalidBindings),
+    })
+}
+fn normalize_nested(value:Value,target:LogicalType)->Result<Value,QueryError>{
+    let source=match &value{
+        Value::Nested(s,_)=>LogicalType::Nested(s),
+        Value::Map(k,v,_)=>LogicalType::Map(*k,*v),
+        _=>return Err(QueryError::InvalidBindings),
+    };
+    if source==target{return Ok(value);}
+    let bytes=match value{Value::Nested(_,b)|Value::Map(_,_,b)=>b,_=>unreachable!()};
+    let src=crate::nested::catalog_schema(source).map_err(|_|QueryError::InvalidBindings)?;
+    let dst=crate::nested::catalog_schema(target).map_err(|_|QueryError::InvalidBindings)?;
+    // Only the exact common-domain embedding is implicit.
+    if nested_common(&src,&dst).as_ref()!=Some(&dst){return Err(QueryError::InvalidBindings);}
+    let v=src.decode_value(&bytes).map_err(|_|QueryError::InvalidBindings)?;
+    let v=embed_nested(&src,&dst,v)?;
+    let bytes=dst.encode_value(&v).map_err(|_|QueryError::InvalidBindings)?;
+    Ok(match target{
+        LogicalType::Nested(s)=>Value::Nested(s,bytes.into()),
+        LogicalType::Map(k,v)=>Value::Map(k,v,bytes.into()),
+        _=>return Err(QueryError::InvalidBindings),
+    })
+}
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
     if a==b{return Some(a);}
     if a==Interval||b==Interval{return None;}
     if let Some(t)=timestamp_common(a,b){return Some(t);}
     if a.is_sequence()||b.is_sequence(){return sequence_common(a,b);}
+    if schema_backed(a)||schema_backed(b){return nested_common_domain(a,b);}
     if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||matches!(a,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||matches!(b,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||a.is_sequence()||b.is_sequence(){return None;}
     if a.is_decimal()||b.is_decimal(){
         // All exact integer/decimal embeddings share the arithmetic
@@ -252,8 +342,7 @@ pub(super) fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::TimeTz=>if matches!(&value,Value::TimeTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Uuid=>if matches!(&value,Value::Uuid(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Blob=>if matches!(&value,Value::Blob(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
-        LogicalType::Nested(schema)=>if matches!(&value,Value::Nested(s,_) if *s==schema){Ok(value)}else{Err(QueryError::InvalidBindings)},
-        LogicalType::Map(k,v)=>if matches!(&value,Value::Map(a,b,_) if *a==k&&*b==v){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Nested(_)|LogicalType::Map(..)=>normalize_nested(value,ty),
         LogicalType::BitString=>if matches!(&value,Value::BitString(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UBigIntList=>if matches!(&value,Value::UBigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UBigIntArray(n)=>if matches!(&value,Value::UBigIntList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
@@ -912,5 +1001,57 @@ mod interval_set_tests{
         assert!(interval_key(&a)>i128::from(i64::MAX));
         assert!(interval_key(&b)<i128::from(i64::MIN));
         assert!(common_schema(&[LogicalType::Interval],&[LogicalType::BigInt]).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod nested_set_domains_tests{
+    use super::*;
+    use crate::nested::{Field,NestedType as N,NestedValue as V,catalog_type,catalog_schema};
+    fn field(name:&str,t:N)->Field{Field{name:name.into(),ty:t}}
+    fn scalar(t:LogicalType)->N{N::Scalar(t)}
+    fn encode(s:&N,v:&V)->Value{
+        let bytes=s.encode_value(v).unwrap().into();
+        match catalog_type(s).unwrap(){
+            LogicalType::Nested(t)=>Value::Nested(t,bytes),
+            LogicalType::Map(k,v)=>Value::Map(k,v,bytes),
+            _=>panic!("schema-backed type"),
+        }
+    }
+    #[test]
+    fn nested_struct_and_sequence_widen_exactly(){
+        let a=N::Struct(vec![field("id",scalar(LogicalType::Integer)),field("v",N::Array(Box::new(scalar(LogicalType::Integer)),2))]);
+        let b=N::Struct(vec![field("id",scalar(LogicalType::BigInt)),field("v",N::List(Box::new(scalar(LogicalType::BigInt))))]);
+        let at=catalog_type(&a).unwrap();let bt=catalog_type(&b).unwrap();
+        assert_eq!(common_schema(&[at],&[bt]).unwrap(),vec![bt]);
+        let v=V::Struct(vec![V::Integer(7),V::Sequence(vec![V::Integer(9),V::Null])]);
+        assert_eq!(normalize(encode(&a,&v),bt).unwrap(),encode(&b,&v));
+        let bad=N::Struct(vec![field("other",scalar(LogicalType::BigInt))]);
+        assert!(common_schema(&[at],&[catalog_type(&bad).unwrap()]).is_err());
+    }
+    #[test]
+    fn map_value_widening_preserves_keys_and_nulls(){
+        let key=Box::new(scalar(LogicalType::BigInt));
+        let a=N::Map(key.clone(),Box::new(scalar(LogicalType::Integer)));
+        let b=N::Map(key,Box::new(scalar(LogicalType::BigInt)));
+        let at=catalog_type(&a).unwrap();let bt=catalog_type(&b).unwrap();
+        let target=common_schema(&[at],&[bt]).unwrap()[0];
+        assert_eq!(catalog_schema(target).unwrap(),b);
+        let v=V::Map(vec![(V::Integer(1),V::Integer(2)),(V::Integer(3),V::Null)]);
+        assert_eq!(normalize(encode(&a,&v),target).unwrap(),encode(&b,&v));
+        let bad=N::Map(Box::new(scalar(LogicalType::Integer)),Box::new(scalar(LogicalType::BigInt)));
+        assert!(common_schema(&[at],&[catalog_type(&bad).unwrap()]).is_err());
+    }
+    #[test]
+    fn struct_union_normalizes_before_deduplication(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x INTEGER)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(2)").unwrap();
+        db.execute("CREATE TABLE c AS SELECT struct_pack(x:=x) AS s FROM a UNION SELECT struct_pack(x:=x) AS s FROM b").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(s,'x') FROM c ORDER BY 1 NULLS LAST").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Null]]);
     }
 }
