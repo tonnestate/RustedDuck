@@ -4334,14 +4334,30 @@ impl AggregateBound{
 }
 #[derive(Clone,Copy)]
 enum AggregateOutput{Key(usize),Agg(usize)}
+type TypedDistinctSupport=Option<std::collections::HashSet<Value>>;
+
+// Fixed-domain logical equality is canonical for the admitted scalar
+// types. NULL never contributes to an aggregate DISTINCT support.
+fn fold_typed_distinct(op:&AggregateBound,state:&mut AggregateState,support:&mut TypedDistinctSupport,
+    value:Value,cells:&mut usize)->Result<(),QueryError>{
+    if let Some(seen)=support{
+        if value==Value::Null||seen.contains(&value){return Ok(());}
+        let width=op.input.as_ref().map_or(1,|b|wide::width(&[b.ty]));
+        // Charge key and hash-entry overhead before growing the support.
+        *cells=cells.checked_add(width+4).ok_or(QueryError::Overflow)?;
+        if *cells>MAX_GROUP_CELLS{return Err(QueryError::GroupLimit);}
+        seen.insert(value.clone());
+    }
+    op.fold(state,value)
+}
 impl Database{
-    fn select_typed_aggregates(&mut self,s:&Select,types:&[LogicalType],
+    pub(super) fn select_typed_aggregates(&mut self,s:&Select,types:&[LogicalType],
         resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,filter:Option<&Predicate>)->Result<ResultSet,DatabaseError>{
-        if s.distinct_args.iter().any(|&v|v){return Err(error("DISTINCT computed aggregates not yet supported"));}
         let group:Vec<usize>=s.groups.iter().map(|n|resolve(n).map(|c|c.column)).collect::<Result<_,_>>()?;
         let mut headings=Vec::new();let mut outputs=Vec::new();let mut ops=Vec::new();
+        let mut distinct_ops=Vec::new();
         let col=|c:usize|Bound{ty:types[c],kind:Kind::Input(wide::start(types,c))};
-        for (item,alias) in s.items.iter().zip(&s.aliases){
+        for (i,(item,alias)) in s.items.iter().zip(&s.aliases).enumerate(){
             let (kind,input,arg)=match item{
                 Item::Column(n)=>{
                     let c=resolve(n)?.column;
@@ -4355,9 +4371,21 @@ impl Database{
                 _=>return Err(error("typed aggregate projection requires grouping columns or aggregates")),
             };
             if let Some(b)=&input{aggregate_type(kind,b.ty)?;}else if kind!=Agg::Count{return Err(error("missing aggregate argument"));}
+            let distinct=s.distinct_args.get(i).copied().unwrap_or(false);
+            if distinct{
+                let b=input.as_ref().ok_or_else(||error("DISTINCT requires an aggregate argument"))?;
+                // Variable-sized text keys retain the existing named-
+                // column support; the typed quotient is bounded and
+                // restricted to fixed-size logical values.
+                if !(integer_type(b.ty)||numeric_type(b.ty)||b.ty==LogicalType::Boolean){
+                    return Err(error("typed DISTINCT requires a fixed-size numeric or boolean argument"));
+                }
+            }
             let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
-            headings.push(alias.clone().unwrap_or_else(||format!("{label}({arg})")));
+            headings.push(alias.clone().unwrap_or_else(||format!("{label}({}{arg})",if distinct{"DISTINCT "}else{""})));
             outputs.push(AggregateOutput::Agg(ops.len()));ops.push(AggregateBound{kind,input});
+            // MIN and MAX are idempotent and need no stored quotient.
+            distinct_ops.push(distinct&&!matches!(kind,Agg::Min|Agg::Max));
         }
         let order=bind_order(&s.order,&headings,|n|{
             let c=resolve(n)?.column;
@@ -4367,33 +4395,36 @@ impl Database{
         })?;
         let mut group_lanes=Vec::new();
         for &c in &group{let start=wide::start(types,c);group_lanes.extend(start..start+wide::width(&[types[c]]));}
-        let state_width=group_lanes.len().checked_add(ops.len().checked_mul(3).ok_or(QueryError::Overflow)?)
+        let state_width=group_lanes.len().checked_add(ops.len().checked_mul(if distinct_ops.iter().any(|&v|v){7}else{3}).ok_or(QueryError::Overflow)?)
             .ok_or(QueryError::Overflow)?.max(1);
         let cap=self.limits.max_groups.min(MAX_GROUP_CELLS/state_width);
         let max=self.limits.max_result_rows;
         let entry=self.catalog.get_mut(&s.relations[0].table).ok_or_else(||error("unknown typed input"))?;
         let mut dictionary=entry.dictionary.clone();
         let program=filter.map(|p|FilterProgram::compile(entry.table.column_count(),p)).transpose().map_err(QueryError::from)?;
-        let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<AggregateState>)>::new();
+        let supports=||distinct_ops.iter().map(|&v|v.then(std::collections::HashSet::new)).collect::<Vec<TypedDistinctSupport>>();
+        let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<AggregateState>,Vec<TypedDistinctSupport>)>::new();
+        let mut state_cells=0usize;
         if group.is_empty(){
             if cap==0{return Err(QueryError::GroupLimit.into());}
-            groups.insert(Vec::new(),(Vec::new(),ops.iter().map(AggregateBound::initial).collect()));
+            state_cells=state_width;
+            groups.insert(Vec::new(),(Vec::new(),ops.iter().map(AggregateBound::initial).collect(),supports()));
         }
         let mut work=0;
         entry.table.visit_indexed(program.as_ref(),|_,block,selection|{
             let n=selection.selected_count();if n==0{return Ok(());}
             if group.is_empty(){
-                let (_,state)=groups.get_mut(&Vec::new()).expect("global aggregate");
+                let (_,state,supports)=groups.get_mut(&Vec::new()).expect("global aggregate");
                 let mut moments=None;
                 let mut gathered=None;
-                for (op,state) in ops.iter().zip(state.iter_mut()){
+                for ((op,state),support) in ops.iter().zip(state.iter_mut()).zip(supports){
                     let Some(input)=&op.input else{AggregateBound::add_count(&mut state.value,n)?;continue;};
-                    if op.polynomial_sum(state,block,selection,&mut moments,&mut work)?{continue;}
+                    if support.is_none()&&op.polynomial_sum(state,block,selection,&mut moments,&mut work)?{continue;}
                     let selected=if n==block.row_count(){None}else{
                         Some(gathered.get_or_insert_with(||selection.rows().collect::<Vec<_>>()).as_slice())
                     };
                     let lanes=input.eval(block,selected,n,&mut work,&mut dictionary)?;
-                    if op.kind==Agg::Count{
+                    if op.kind==Agg::Count&&support.is_none(){
                         let valid=if lanes[0].range().is_none(){0}else{
                             lanes[0].validity_words().map_or(n,|w|w.iter().map(|x|x.count_ones() as usize).sum())
                         };
@@ -4402,7 +4433,7 @@ impl Database{
                     let computed=PredicateBlock::from_columns(n,lanes,cache_limit())?;
                     for i in 0..n{
                         let v=super::wide_select::read_value_at(&computed,input.ty,&dictionary,0,i);
-                        op.fold(state,v)?;
+                        fold_typed_distinct(op,state,support,v,&mut state_cells)?;
                     }
                 }
                 return Ok(());
@@ -4419,23 +4450,25 @@ impl Database{
                 let key=group_lanes.iter().map(|&c|block.column(c).expect("bound group lane").get(row)).collect::<Vec<_>>();
                 if !groups.contains_key(&key){
                     if groups.len()>=cap{return Err(QueryError::GroupLimit);}
+                    state_cells=state_cells.checked_add(state_width).ok_or(QueryError::Overflow)?;
+                    if state_cells>MAX_GROUP_CELLS{return Err(QueryError::GroupLimit);}
                     let values=group.iter().map(|&c|super::wide_select::read_value_at(block,types[c],&dictionary,wide::start(types,c),row)).collect();
-                    groups.insert(key.clone(),(values,ops.iter().map(AggregateBound::initial).collect()));
+                    groups.insert(key.clone(),(values,ops.iter().map(AggregateBound::initial).collect(),supports()));
                 }
-                let (_,state)=groups.get_mut(&key).expect("bound group");
-                for ((op,computed),dst) in ops.iter().zip(&computed).zip(state){
+                let (_,state,supports)=groups.get_mut(&key).expect("bound group");
+                for (((op,computed),dst),support) in ops.iter().zip(&computed).zip(state).zip(supports){
                     let v=match (&op.input,computed){
                         (Some(input),Some(block))=>super::wide_select::read_value_at(block,input.ty,&dictionary,0,i),
                         (None,None)=>Value::Integer(1),
                         _=>return Err(QueryError::InvalidBindings),
                     };
-                    op.fold(dst,v)?;
+                    fold_typed_distinct(op,dst,support,v,&mut state_cells)?;
                 }
             }
             Ok(())
         })?;
         let mut rows=Vec::with_capacity(groups.len());
-        for (keys,states) in groups.into_values(){
+        for (keys,states,_) in groups.into_values(){
             let values=ops.iter().zip(states).map(|(op,state)|op.finish(state)).collect::<Result<Vec<_>,_>>()?;
             rows.push(outputs.iter().map(|o|match o{
                 AggregateOutput::Key(i)=>keys[*i].clone(),AggregateOutput::Agg(i)=>values[*i].clone()
