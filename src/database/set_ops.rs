@@ -12,12 +12,12 @@ pub(super) fn has_named(s:&Select)->bool{
     s.set_ops.iter().any(|(op,rhs)|op.by_name||has_named(rhs))
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct Schema{names:Vec<String>,types:Vec<LogicalType>}
+struct Schema{names:Vec<String>,types:Vec<LogicalType>,untyped:Vec<bool>}
 struct Alignment{output:Schema,left:Vec<Option<usize>>,right:Vec<Option<usize>>}
 struct NamedPlan{core:Schema,steps:Vec<(SetOp,NamedPlan,Alignment)>,output:Schema}
 
 fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseError>{
-    let (names,types,l,r)=if op.by_name{
+    let (names,l,r)=if op.by_name{
         // Names are folded by the existing unquoted identifier parser.
         // Duplicate names on either side cannot define a function.
         let index=|names:&[String]|->Result<HashMap<String,usize>,DatabaseError>{
@@ -33,20 +33,24 @@ fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseErro
         if names.len()>256{return Err(error("UNION BY NAME width limit"));}
         let l:Vec<_>=names.iter().map(|n|li.get(n).copied()).collect();
         let r:Vec<_>=names.iter().map(|n|ri.get(n).copied()).collect();
-        let types=l.iter().zip(&r).map(|(&a,&b)|match(a,b){
-            (Some(a),Some(b))=>common(left.types[a],right.types[b]).ok_or_else(||error("UNION BY NAME requires a lossless common type")),
-            (Some(a),None)=>Ok(left.types[a]),(None,Some(b))=>Ok(right.types[b]),
-            _=>Err(error("invalid UNION BY NAME mapping")),
-        }).collect::<Result<Vec<_>,_>>()?;
-        (names,types,l,r)
+        (names,l,r)
     }else{
-        let types=common_schema(&left.types,&right.types)?;
-        let positions:Vec<_>=(0..types.len()).map(Some).collect();
-        (left.names.clone(),types,positions.clone(),positions)
+        if left.types.len()!=right.types.len(){return Err(error("set operation column count mismatch"));}
+        let positions:Vec<_>=(0..left.types.len()).map(Some).collect();
+        (left.names.clone(),positions.clone(),positions)
     };
+    let mut types=Vec::with_capacity(names.len());let mut untyped=Vec::with_capacity(names.len());
+    for (&a,&b) in l.iter().zip(&r){
+        let (ty,unknown)=match(a,b){
+            (Some(a),Some(b))=>merge_domain(left.types[a],left.untyped[a],right.types[b],right.untyped[b])?,
+            (Some(a),None)=>(left.types[a],left.untyped[a]),(None,Some(b))=>(right.types[b],right.untyped[b]),
+            _=>return Err(error("invalid UNION BY NAME mapping")),
+        };
+        types.push(ty);untyped.push(unknown);
+    }
     if types.contains(&LogicalType::Interval){return Err(error("INTERVAL set normalization not yet supported"));}
     if wide::width(&types)>256{return Err(error("set operation physical width limit"));}
-    Ok(Alignment{output:Schema{names,types},left:l,right:r})
+    Ok(Alignment{output:Schema{names,types,untyped},left:l,right:r})
 }
 
 // A schema mapping changes one run, not every occurrence. The fast
@@ -87,6 +91,18 @@ pub(super) fn common_schema(left:&[LogicalType],right:&[LogicalType])->Result<Ve
     if left.len()!=right.len(){return Err(error("set operation column count mismatch"));}
     left.iter().zip(right).map(|(&a,&b)|common(a,b).ok_or_else(||
         error("set operation requires a lossless common type; use explicit CAST"))).collect()
+}
+// A syntactically bare NULL is an untyped observation, not evidence
+// that the entire column has an integer domain. Keep its unresolved
+// flag through compound branches and name alignment. CAST(NULL AS T)
+// is intentionally a real declared type and does not enter this rule.
+fn merge_domain(a:LogicalType,au:bool,b:LogicalType,bu:bool)->Result<(LogicalType,bool),DatabaseError>{
+    match (au,bu){
+        (true,true)=>Ok((LogicalType::BigInt,true)),
+        (true,false)=>Ok((b,false)),
+        (false,true)=>Ok((a,false)),
+        (false,false)=>common(a,b).map(|t|(t,false)).ok_or_else(||error("set operation requires a lossless common type; use explicit CAST")),
+    }
 }
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
@@ -237,6 +253,38 @@ fn finish(mut runs:Runs,headings:Vec<String>,order:&[super::SortKey],offset:usiz
     Ok(ResultSet::Rows{columns:headings,rows})
 }
 impl Database{
+    fn set_core_untyped(&self,s:&Select,width:usize)->Result<Vec<bool>,DatabaseError>{
+        let visible=if s.joins.first().is_some_and(|j|j.existence()){1}else{s.relations.len()};
+        let mut flags=Vec::with_capacity(width);
+        for item in &s.items{
+            if matches!(item,Item::Star){
+                for rel in s.relations.iter().take(visible){
+                    let entry=self.catalog.get(&rel.table).ok_or_else(||error("unknown set operand table"))?;
+                    flags.extend(std::iter::repeat(false).take(entry.types.len()));
+                }
+            }else{
+                flags.push(matches!(item,Item::Expression(crate::sql::Scalar::Literal(None))));
+            }
+        }
+        if flags.len()!=width{return Err(error("set operand type mask mismatch"));}
+        Ok(flags)
+    }
+    // Preserve untyped NULL through nested positional operands until
+    // the outer query boundary resolves the public schema.
+    pub(super) fn positional_set_domains(&self,s:&Select)->Result<(Vec<LogicalType>,Vec<bool>),DatabaseError>{
+        let mut types=self.ctas_core_types(s)?;
+        let mut unknown=self.set_core_untyped(s,types.len())?;
+        for (_,rhs) in &s.set_ops{
+            let (right,ru)=self.positional_set_domains(rhs)?;
+            if types.len()!=right.len(){return Err(error("set operation column count mismatch"));}
+            for i in 0..types.len(){
+                (types[i],unknown[i])=merge_domain(types[i],unknown[i],right[i],ru[i])?;
+            }
+        }
+        if !s.set_ops.is_empty()&&types.contains(&LogicalType::Interval){return Err(error("INTERVAL set normalization not yet supported"));}
+        if wide::width(&types)>256{return Err(error("set operation physical width limit"));}
+        Ok((types,unknown))
+    }
     // Build the complete alignment plan before reading any data.
     // Even an empty branch contributes names and declared types.
     fn named_plan(&self,s:&Select)->Result<NamedPlan,DatabaseError>{
@@ -255,7 +303,8 @@ impl Database{
             }
         }
         if names.len()!=types.len(){return Err(error("set operand schema mismatch"));}
-        let core=Schema{names,types};
+        let untyped=self.set_core_untyped(s,types.len())?;
+        let core=Schema{names,types,untyped};
         let mut output=core.clone();let mut steps=Vec::new();
         for &(op,ref rhs) in &s.set_ops{
             let plan=self.named_plan(rhs)?;
@@ -441,5 +490,40 @@ mod append_bag_tests{
         a.push(vec![Value::Null],usize::MAX).unwrap();
         b.push(vec![Value::Null],1).unwrap();
         assert!(matches!(apply(SetOp{kind:SetKind::Union,all:true,by_name:false},a,b),Err(QueryError::Overflow)));
+    }
+}
+
+
+#[cfg(test)]
+mod untyped_set_null_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn null_literals_adopt_declared_text_and_boolean_domains(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t AS VALUES (NULL),(CAST('a' AS VARCHAR)),(NULL)").unwrap();
+        assert_eq!(db.column_types("t"),Some(&[LogicalType::Varchar][..]));
+        assert_eq!(rows(&mut db,"TABLE t ORDER BY 1 NULLS LAST"),vec![vec![Value::Text("a".into())],vec![Value::Null],vec![Value::Null]]);
+        db.execute("CREATE TABLE b AS VALUES (NULL),(TRUE),(FALSE)").unwrap();
+        assert_eq!(db.column_types("b"),Some(&[LogicalType::Boolean][..]));
+        assert_eq!(rows(&mut db,"TABLE b ORDER BY 1 NULLS LAST"),vec![vec![Value::Boolean(false)],vec![Value::Boolean(true)],vec![Value::Null]]);
+    }
+    #[test]
+    fn named_missing_and_unknown_columns_resolve_later(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE n AS SELECT NULL AS x UNION ALL BY NAME SELECT TRUE AS y UNION ALL BY NAME SELECT 'a' AS x").unwrap();
+        assert_eq!(db.column_types("n"),Some(&[LogicalType::Varchar,LogicalType::Boolean][..]));
+        assert_eq!(rows(&mut db,"TABLE n"),vec![vec![Value::Null,Value::Null],vec![Value::Null,Value::Boolean(true)],vec![Value::Text("a".into()),Value::Null]]);
+        assert!(db.execute("SELECT CAST(NULL AS BIGINT) AS x UNION SELECT 'a' AS x").is_err());
+    }
+    #[test]
+    fn null_set_equality_and_declared_type_are_distinct_rules(){
+        let mut db=Database::default();
+        assert_eq!(rows(&mut db,"SELECT NULL UNION SELECT NULL UNION SELECT 'a' ORDER BY 1 NULLS LAST"),vec![vec![Value::Text("a".into())],vec![Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT NULL INTERSECT VALUES (NULL),('a')"),vec![vec![Value::Null]]);
+        assert!(rows(&mut db,"SELECT NULL EXCEPT VALUES (NULL),('a')").is_empty());
+        assert_eq!(merge_domain(LogicalType::BigInt,true,LogicalType::Boolean,false).unwrap(),(LogicalType::Boolean,false));
     }
 }

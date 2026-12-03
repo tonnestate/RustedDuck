@@ -662,12 +662,8 @@ impl Database{
     // values. Empty and all-NULL sources retain their logical domains.
     fn ctas_types(&self,s:&Select)->Result<Vec<LogicalType>,DatabaseError>{
         if set_ops::has_named(s){return self.named_set_types(s);}
-        let mut types=self.ctas_core_types(s)?;
-        for (_,rhs) in &s.set_ops{
-            types=set_ops::common_schema(&types,&self.ctas_types(rhs)?)?;
-        }
-        if wide::width(&types)>256{return Err(error("CTAS physical schema width limit"));}
-        Ok(types)
+        if s.set_ops.is_empty(){return self.ctas_core_types(s);}
+        Ok(self.positional_set_domains(s)?.0)
     }
     fn ctas_core_types(&self,s:&Select)->Result<Vec<LogicalType>,DatabaseError>{
         let mut entries=Vec::new();let mut aliases=BTreeSet::new();
