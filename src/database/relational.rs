@@ -1086,6 +1086,130 @@ fn ordered_partition_key(row:&OrderedJoinRow,conditions:&[OrderedJoinCondition],
         })
     }).collect()
 }
+// Interpret the Boolean structure over logical values. Named
+// comparisons need no reconstructed scalar block or shared dictionary.
+// Only genuinely computed arithmetic leaves use the typed evaluator.
+enum OnOperand{Field(usize,usize),Constant(Value)}
+impl OnOperand{
+    fn read<'a>(&'a self,a:&'a OrderedJoinRow,b:&'a OrderedJoinRow)->&'a Value{
+        match self{
+            Self::Field(side,slot)=>&(if *side==0{a}else{b}).values[*slot],
+            Self::Constant(v)=>v,
+        }
+    }
+}
+enum OnTree{
+    Constant(Option<bool>),
+    Boolean(OnOperand),
+    Compare(OnOperand,Compare,OnOperand),
+    Distinct(OnOperand,OnOperand,bool),
+    IsNull(OnOperand,bool),
+    Not(Box<OnTree>),
+    Logic(bool,Box<OnTree>,Box<OnTree>),
+    Computed(usize),
+}
+impl OnTree{
+    fn operand(e:&sql::Scalar,domains:&[Vec<LogicalType>],
+        resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,field:&mut impl FnMut(ColumnRef)->usize)
+        ->Result<Option<(OnOperand,Option<LogicalType>)>,DatabaseError>{
+        Ok(match e{
+            sql::Scalar::Column(n)=>{
+                let c=resolve(n)?;
+                Some((OnOperand::Field(c.relation,field(c)),Some(domains[c.relation][c.column])))
+            }
+            sql::Scalar::TextLiteral(v)=>Some((OnOperand::Constant(Value::Text(v.as_str().into())),Some(LogicalType::Varchar))),
+            sql::Scalar::Boolean(v)=>Some((OnOperand::Constant(Value::Boolean(*v)),Some(LogicalType::Boolean))),
+            sql::Scalar::Literal(None)=>Some((OnOperand::Constant(Value::Null),None)),
+            _=>None,
+        })
+    }
+    fn operands(args:&[sql::Scalar],domains:&[Vec<LogicalType>],
+        resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,field:&mut impl FnMut(ColumnRef)->usize)
+        ->Result<Option<(OnOperand,OnOperand)>,DatabaseError>{
+        let [a,b]=args else{return Err(error("invalid JOIN comparison arity"));};
+        let Some((a,at))=Self::operand(a,domains,resolve,field)?else{return Ok(None);};
+        let Some((b,bt))=Self::operand(b,domains,resolve,field)?else{return Ok(None);};
+        let compatible=match (at,bt){
+            (Some(a),Some(b))=>ordered_join_compatible(a,b),
+            _=>true,
+        };
+        // Unsupported implicit conversions remain delegated to the
+        // typed binder, which either binds a numeric common type or
+        // returns an ordinary error.
+        Ok(compatible.then_some((a,b)))
+    }
+    fn bind(e:&sql::Scalar,domains:&[Vec<LogicalType>],
+        resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,field:&mut impl FnMut(ColumnRef)->usize,
+        computed:&mut LogicalJoinExpressions)->Result<Self,DatabaseError>{
+        use sql::Scalar as S;
+        match e{
+            S::Boolean(v)=>return Ok(Self::Constant(Some(*v))),
+            S::Literal(None)=>return Ok(Self::Constant(None)),
+            S::Column(_)=>{
+                let (v,t)=Self::operand(e,domains,resolve,field)?.expect("bound column");
+                if t!=Some(LogicalType::Boolean){return Err(error("JOIN ON requires BOOLEAN"));}
+                return Ok(Self::Boolean(v));
+            }
+            S::Not(a)=>return Ok(Self::Not(Box::new(Self::bind(a,domains,resolve,field,computed)?))),
+            S::Logic(and,a,b)=>return Ok(Self::Logic(*and,
+                Box::new(Self::bind(a,domains,resolve,field,computed)?),
+                Box::new(Self::bind(b,domains,resolve,field,computed)?))),
+            S::ListCall(crate::list::Function::Comparison(op),args)=>{
+                if let Some((a,b))=Self::operands(args,domains,resolve,field)?{
+                    return Ok(Self::Compare(a,*op,b));
+                }
+            }
+            S::BinaryCall(crate::blob::Function::DistinctFrom(not),args)=>{
+                if let Some((a,b))=Self::operands(args,domains,resolve,field)?{
+                    return Ok(Self::Distinct(a,b,*not));
+                }
+            }
+            S::ListCall(crate::list::Function::IsNull(not),args)=>{
+                let [a]=args.as_slice()else{return Err(error("invalid IS NULL arity"));};
+                if let Some((a,_))=Self::operand(a,domains,resolve,field)?{
+                    return Ok(Self::IsNull(a,*not));
+                }
+            }
+            _=>{},
+        }
+        let (i,t)=computed.bind(e,resolve)?;
+        if t!=LogicalType::Boolean{return Err(error("JOIN ON requires a Boolean expression"));}
+        Ok(Self::Computed(i))
+    }
+    fn nodes(&self)->usize{
+        match self{
+            Self::Not(a)=>1+a.nodes(),
+            Self::Logic(_,a,b)=>1+a.nodes()+b.nodes(),
+            _=>1,
+        }
+    }
+    fn evaluate(&self,a:&OrderedJoinRow,b:&OrderedJoinRow,computed:&[Value])->Option<bool>{
+        let truth=|v:&Value|if let Value::Boolean(v)=v{Some(*v)}else{None};
+        match self{
+            Self::Constant(v)=>*v,
+            Self::Boolean(v)=>truth(v.read(a,b)),
+            Self::Compare(l,op,r)=>{
+                let (l,r)=(l.read(a,b),r.read(a,b));
+                if *l==Value::Null||*r==Value::Null{None}else{Some(ordered_test(l,r,*op))}
+            }
+            Self::Distinct(l,r,not)=>{
+                let (l,r)=(l.read(a,b),r.read(a,b));
+                let same=if *l==Value::Null||*r==Value::Null{l==r}else{ordered_test(l,r,Compare::Eq)};
+                Some(same==*not)
+            }
+            Self::IsNull(v,not)=>Some((v.read(a,b)==&Value::Null)!=*not),
+            Self::Not(v)=>v.evaluate(a,b,computed).map(|v|!v),
+            Self::Logic(and,l,r)=>{
+                let l=l.evaluate(a,b,computed);
+                // Strong Kleene logic: FALSE absorbs AND, TRUE absorbs OR.
+                if l==Some(!*and){return l;}
+                let r=r.evaluate(a,b,computed);
+                if r==Some(!*and){r}else if l==Some(*and)&&r==Some(*and){Some(*and)}else{None}
+            }
+            Self::Computed(i)=>truth(&computed[*i]),
+        }
+    }
+}
 // NULL-safe equality uses a real NULL key, distinct from every
 // numeric or dictionary value. Ordinary equality still rejects NULL.
 fn partition_with_nulls(row:&OrderedJoinRow,ordinary:&[OrderedJoinCondition],
@@ -1328,6 +1452,7 @@ impl Database{
         let equalities=if driving.is_some(){&conditions[1..]}else{&conditions[..]};
         let mut null_safe=Vec::new();
         let mut on=LogicalJoinExpressions::new(domains,2);
+        let mut on_trees=Vec::new();
         for predicate in &s.join_predicates{
             // The common NULL-safe named equality is a hash partition,
             // not a pairwise residual. Logical VARCHAR and UUID keys
@@ -1345,13 +1470,9 @@ impl Database{
                     }
                 }
             }
-            if matches!(predicate,sql::Scalar::Literal(None)){
-                on.bind(&sql::Scalar::Cast(Box::new(predicate.clone()),LogicalType::Boolean,false),bind)?;
-            }else{
-                let (_,ty)=on.bind(predicate,bind)?;
-                if ty!=LogicalType::Boolean{return Err(error("JOIN ON requires a Boolean expression"));}
-            }
+            on_trees.push(OnTree::bind(predicate,domains,bind,&mut |c|slot(&mut columns,c),&mut on)?);
         }
+        let on_cost=on_trees.iter().map(OnTree::nodes).sum::<usize>();
         on.prepare(|c|slot(&mut columns,c))?;
         let mut headings=Vec::new();let mut fields=Vec::<(usize,usize)>::new();let mut refs=Vec::new();
         let mut sources=Vec::<JoinValueSource>::new();
@@ -1433,7 +1554,7 @@ impl Database{
             })?;
         }
         let [left,right]=inputs;
-        if count_only&&driving.is_none()&&on.expressions.is_empty(){
+        if count_only&&driving.is_none()&&on_trees.is_empty(){
             let count=count_equality_partitions(kind,&left,&right,equalities,&null_safe,null_pass,cells)?;
             return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
         }
@@ -1456,7 +1577,7 @@ impl Database{
             for bucket in index.values_mut(){
                 bucket.sort_unstable_by(|&a,&b|compare_join_values(&right[a].values[driver.right],&right[b].values[driver.right]));
             }
-            if count_only&&on.expressions.is_empty()&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driver.right){
+            if count_only&&on_trees.is_empty()&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driver.right){
                 let count=count_ordered_partitions(kind,&left,&right,driver,equalities,&null_safe,index,null_pass,cells)?;
                 return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
             }
@@ -1508,11 +1629,11 @@ impl Database{
             let mut matched=false;
             'candidates:for (start,end) in spans{
                 for &j in &bucket[start..end]{
-                    projected_charge(&mut work,conditions.len().saturating_add(null_safe.len()).saturating_sub(key_width).saturating_add(on.expressions.len()).max(1),self.limits.max_factor_rows)?;
+                    projected_charge(&mut work,conditions.len().saturating_add(null_safe.len()).saturating_sub(key_width).saturating_add(on_cost).max(1),self.limits.max_factor_rows)?;
                     let b=&right[j];
                     if !equalities.iter().filter(|c|c.op!=Compare::Eq).all(|c|ordered_test(&a.values[c.left],&b.values[c.right],c.op)){continue;}
-                    if !on.evaluate(|side,slot|if side==0{a.values[slot].clone()}else{b.values[slot].clone()})?
-                        .iter().all(|v|*v==Value::Boolean(true)){continue;}
+                    let computed=on.evaluate(|side,slot|if side==0{a.values[slot].clone()}else{b.values[slot].clone()})?;
+                    if !on_trees.iter().all(|p|p.evaluate(a,b,&computed)==Some(true)){continue;}
                     matched=true;
                     if kind.existence(){break 'candidates;}
                     if !matched_right.is_empty(){matched_right[j]=true;}

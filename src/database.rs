@@ -3106,3 +3106,37 @@ mod contracted_null_safe_join_counts{
         assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred} WHERE b.x=7")),2);
     }
 }
+
+
+#[cfg(test)]
+mod logical_on_tree_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn text_on_tree_uses_logical_values_and_preserves_null(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,t VARCHAR)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,t VARCHAR)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'alpha'),(2,'beta'),(3,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (4,'beta'),(5,'alpha'),(6,NULL)").unwrap();
+        let i=Value::Integer;
+        let pred="a.t=b.t OR (a.t IS NULL AND b.t IS NULL)";
+        assert_eq!(rows(&mut db,&format!("SELECT a.id,b.id FROM a JOIN b ON {pred} ORDER BY a.id")),vec![vec![i(1),i(5)],vec![i(2),i(4)],vec![i(3),i(6)]]);
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON NOT (a.t IS DISTINCT FROM b.t) AND (a.t<>'beta' OR a.t IS NULL) ORDER BY a.id"),
+            vec![vec![i(1),i(5)],vec![i(3),i(6)]]);
+    }
+    #[test]
+    fn date_and_boolean_conditions_with_computed_residual(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,d DATE,ok BOOLEAN)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,d DATE,ok BOOLEAN)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'2024-01-01',TRUE),(2,'2024-01-02',FALSE),(3,NULL,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (4,'2024-01-02',TRUE),(5,'2024-01-01',FALSE),(6,NULL,NULL)").unwrap();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON (a.d<b.d AND a.ok AND b.ok) OR (a.d IS NULL AND b.d IS NULL AND a.id+b.id=9) ORDER BY a.id"),
+            vec![vec![i(1),i(4)],vec![i(3),i(6)]]);
+        assert_eq!(rows(&mut db,"SELECT a.id FROM a ANTI JOIN b ON a.d=b.d OR (a.d IS NULL AND b.d IS NULL)"),Vec::<Vec<Value>>::new());
+    }
+}
