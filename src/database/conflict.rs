@@ -286,7 +286,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
                             *dst=Some(dst.map_or((lo,hi),|(a,b):(i64,i64)|(a.min(lo),b.max(hi))));
                         }
                     }
-                }else{extend_ranges(&mut ranges,&entry.table.block_at(id)?);}
+                }else{extend_ranges(&mut ranges,&*entry.table.block_at(id)?);}
             }
             Some(disk.subset(&kept,ranges)?)
         }else{Some(disk.clone())}

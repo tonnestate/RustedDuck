@@ -44,6 +44,7 @@ fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseErro
         let positions:Vec<_>=(0..types.len()).map(Some).collect();
         (left.names.clone(),types,positions.clone(),positions)
     };
+    if types.contains(&LogicalType::Interval){return Err(error("INTERVAL set normalization not yet supported"));}
     if wide::width(&types)>256{return Err(error("set operation physical width limit"));}
     Ok(Alignment{output:Schema{names,types},left:l,right:r})
 }
@@ -89,12 +90,14 @@ pub(super) fn common_schema(left:&[LogicalType],right:&[LogicalType])->Result<Ve
 }
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
+    if a==Interval||b==Interval{return None;}
     if a==b{return Some(a);}
+    if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||matches!(a,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||matches!(b,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||a.is_sequence()||b.is_sequence(){return None;}
     if a.is_decimal()||b.is_decimal(){
-        let (Decimal(a),Decimal(b))=(a,b)else{return None;};
-        let scale=a.scale().max(b.scale());
-        let digits=(a.width()-a.scale()).max(b.width()-b.scale());
-        return crate::numeric::DecimalType::new(digits+scale,scale).ok().map(Decimal);
+        // All exact integer/decimal embeddings share the arithmetic
+        // domain rule. Never introduce a floating comparison surrogate.
+        if super::relational::numeric_key_family(a,b)!=Some(true){return None;}
+        return super::typed_arithmetic::math_common_domain(&[a,b]).ok();
     }
     if a.is_float()||b.is_float(){return (a.is_float()&&b.is_float()).then_some(Double);}
     if matches!(a,Varchar|Boolean)||matches!(b,Varchar|Boolean){return None;}
@@ -112,15 +115,46 @@ fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
         let (l,h)=t.logical_bounds().expect("integer bounds");l<=lo&&h>=hi
     })
 }
-fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
+pub(super) fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
     if value==Value::Null{return Ok(value);}
     match ty{
-        LogicalType::Decimal(t)=>match value{
-            Value::Decimal(d)=>d.rescale_exact(t).map(Value::Decimal).map_err(|_|QueryError::Overflow),
-            _=>Err(QueryError::InvalidBindings),
+        LogicalType::Decimal(t)=>{
+            if let Value::Decimal(d)=&value{return d.rescale_exact(t).map(Value::Decimal).map_err(|_|QueryError::Overflow);}
+            let n=match value{
+                Value::Integer(n)=>n,
+                Value::Unsigned(n)|Value::Count(n)=>i128::try_from(n).map_err(|_|QueryError::Overflow)?,
+                _=>return Err(QueryError::InvalidBindings),
+            };
+            let coefficient=n.checked_mul(10i128.pow(u32::from(t.scale()))).ok_or(QueryError::Overflow)?;
+            crate::numeric::Decimal::from_scaled(t,coefficient).map(Value::Decimal).map_err(|_|QueryError::Overflow)
         },
         LogicalType::Float|LogicalType::Double=>value.as_float().map(|v|Value::float(if ty==LogicalType::Float{f64::from(v as f32)}else{v})).ok_or(QueryError::InvalidBindings),
         LogicalType::Varchar=>if matches!(&value,Value::Text(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Date=>if matches!(&value,Value::Date(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Time=>if matches!(&value,Value::Time(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Timestamp=>if matches!(&value,Value::Timestamp(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TimestampS=>if matches!(&value,Value::TimestampS(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TimestampMs=>if matches!(&value,Value::TimestampMs(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TimestampNs=>if matches!(&value,Value::TimestampNs(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TimestampTz=>if matches!(&value,Value::TimestampTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TimeTz=>if matches!(&value,Value::TimeTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Uuid=>if matches!(&value,Value::Uuid(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Blob=>if matches!(&value,Value::Blob(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Nested(schema)=>if matches!(&value,Value::Nested(s,_) if *s==schema){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Map(k,v)=>if matches!(&value,Value::Map(a,b,_) if *a==k&&*b==v){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::BitString=>if matches!(&value,Value::BitString(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::UBigIntList=>if matches!(&value,Value::UBigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::UBigIntArray(n)=>if matches!(&value,Value::UBigIntList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::BigIntList=>if matches!(&value,Value::BigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::DecimalList(d)=>if matches!(&value,Value::DecimalList(v) if v.iter().flatten().all(|x|x.ty()==d)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::DecimalArray(d,n)=>if matches!(&value,Value::DecimalList(v) if v.len()==n as usize&&v.iter().flatten().all(|x|x.ty()==d)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::FloatList|LogicalType::DoubleList=>if matches!(&value,Value::FloatList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::FloatArray(n)|LogicalType::DoubleArray(n)=>if matches!(&value,Value::FloatList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::BoolList=>if matches!(&value,Value::BoolList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::BoolArray(n)=>if matches!(&value,Value::BoolList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TextList=>if matches!(&value,Value::TextList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::TextArray(n)=>if matches!(&value,Value::TextList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::BigIntArray(n)=>if matches!(&value,Value::BigIntList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Boolean=>if matches!(&value,Value::Boolean(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UHugeInt=>{
             let n=match value{Value::Count(n)|Value::Unsigned(n)=>n,
@@ -256,7 +290,7 @@ impl Database{
             // result. Preserve multiplicities across precedence levels.
             return self.set_runs(s,types);
         }
-        let native=s.set_ops.is_empty()&&s.relations.len()==1&&s.groups.is_empty()&&s.distinct.is_none()
+        let native=s.set_ops.is_empty()&&s.relations.len()==1&&s.groups.is_empty()&&s.distinct.is_none()&&s.grouping_sets.is_none()&&s.having.is_none()
             &&s.order.is_empty()&&s.limit.is_none()&&s.offset==0
             &&s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)));
         if !native{
@@ -315,6 +349,9 @@ impl Database{
         Ok((headings,result))
     }
     pub(super) fn select_set(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        fn has_qualify(s:&Select)->bool{s.qualify.is_some()||s.set_ops.iter().any(|(_,q)|has_qualify(q))}
+        if has_qualify(&s){return Err(error("QUALIFY with set operations not yet supported"));}
+
         if has_named(&s){
             let plan=self.named_plan(&s)?;
             let headings=plan.output.names.clone();
@@ -340,5 +377,44 @@ mod tests{
         b.push(vec![Value::Null],999_997).unwrap();
         let r=apply(SetOp{kind:SetKind::Except,all:true,by_name:false},a,b).unwrap();
         assert_eq!(r.items,vec![(vec![Value::Null],3)]);
+    }
+}
+
+
+#[cfg(test)]
+mod exact_numeric_set_port_tests{
+    use super::*;
+    use crate::numeric::{Decimal,DecimalType};
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn exact_decimal_common_type_and_overflow_guard(){
+        let d=LogicalType::Decimal(DecimalType::new(20,2).unwrap());
+        let target=DecimalType::new(21,2).unwrap();
+        assert_eq!(common_schema(&[LogicalType::BigInt],&[d]).unwrap(),vec![LogicalType::Decimal(target)]);
+        assert_eq!(normalize(Value::Integer(9007199254740993),LogicalType::Decimal(target)).unwrap(),
+            Value::Decimal(Decimal::from_scaled(target,900719925474099300).unwrap()));
+        assert!(normalize(Value::Unsigned(u128::MAX),LogicalType::Decimal(target)).is_err());
+        assert!(common_schema(&[LogicalType::BigInt],&[LogicalType::Decimal(DecimalType::new(38,38).unwrap())]).is_err());
+        assert!(common_schema(&[LogicalType::Double],&[d]).is_err());
+    }
+    #[test]
+    fn values_and_union_normalize_before_exact_deduplication(){
+        let mut db=Database::default();
+        let t=DecimalType::new(21,2).unwrap();
+        let d=|n|vec![Value::Decimal(Decimal::from_scaled(t,n).unwrap())];
+        let q="VALUES (CAST(9007199254740993 AS BIGINT)),(CAST(9007199254740993.00 AS DECIMAL(20,2))),(CAST(9007199254740993.01 AS DECIMAL(20,2)))";
+        db.execute(&format!("CREATE TABLE v AS {q}")).unwrap();
+        assert_eq!(db.column_types("v"),Some(&[LogicalType::Decimal(t)][..]));
+        assert_eq!(rows(&mut db,"SELECT * FROM v ORDER BY 1"),vec![d(900719925474099300),d(900719925474099300),d(900719925474099301)]);
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740993)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740993.00),(9007199254740993.01)").unwrap();
+        assert_eq!(rows(&mut db,"TABLE a UNION TABLE b ORDER BY 1"),vec![d(900719925474099300),d(900719925474099301)]);
+        assert_eq!(rows(&mut db,"TABLE a INTERSECT TABLE b"),vec![d(900719925474099300)]);
+        assert!(rows(&mut db,"TABLE a EXCEPT TABLE b").is_empty());
+        assert_eq!(rows(&mut db,"TABLE a UNION BY NAME TABLE b ORDER BY 1"),vec![d(900719925474099300),d(900719925474099301)]);
     }
 }

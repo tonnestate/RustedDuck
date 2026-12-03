@@ -1,0 +1,37 @@
+name: Rust integration validation
+
+on:
+  push:
+    branches:
+      - integration/duckdb-port-20261129
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustc +stable --version
+          cargo +stable --version
+      - name: Compile all targets
+        run: cargo +stable check --all-targets
+      - name: Run regression tests
+        run: cargo +stable test --all-targets -- --nocapture
+      - name: Diagnose stack-sensitive failures (not a release gate substitute)
+        if: failure()
+        env:
+          RUST_MIN_STACK: '16777216'
+        run: cargo +stable test --lib -- --nocapture --test-threads=1

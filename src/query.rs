@@ -16,6 +16,8 @@ pub enum QueryError {
     SchemaWidth,
     MissingColumn(usize),
     InvalidBindings,
+    /// Explicit row-local SQL data error eligible for TRY.
+    ScalarData(String),
     MissingVariable(Var),
     NullableRetainedKey(Var),
     GroupLimit,
@@ -870,6 +872,27 @@ pub struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
+    /// Internal masks are generated from live row positions only.
+    pub(crate) fn from_mask(count:usize,words:&'a [u64])->Self{
+        debug_assert_eq!(words.len(),(count+63)/64);
+        Self{count,words:Some(words)}
+    }
+    /// Exact selected-index moments over the intersection of two
+    /// validity masks and the SQL TRUE selection.
+    pub(crate) fn paired_polynomial_moments(self,x:&Column,y:&Column)->(i128,i128,i128){
+        if x.range().is_none()||y.range().is_none(){return (0,0,0);}
+        let a=x.validity_words();let b=y.validity_words();
+        if a.is_none()&&b.is_none(){return self.polynomial_moments();}
+        let mut words=(0..(self.count+63)/64).map(|i|{
+            self.words.map_or(u64::MAX,|m|m[i]) & a.map_or(u64::MAX,|m|m[i]) & b.map_or(u64::MAX,|m|m[i])
+        }).collect::<Vec<_>>();
+        if self.count%64!=0{
+            if let Some(last)=words.last_mut(){*last&=(1u64<<(self.count%64))-1;}
+        }
+        // A new local selection borrows the temporary intersection,
+        // not the lifetime of the input selection.
+        Selection{count:self.count,words:Some(&words)}.polynomial_moments()
+    }
     pub fn selected_count(self) -> usize {
         match self.words {
             None => self.count,

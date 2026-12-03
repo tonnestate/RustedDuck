@@ -18,6 +18,39 @@ enum Node{Column(usize,usize),Literal(i128),Binary(Arithmetic,usize,usize)}
 pub(super) struct Program{nodes:Vec<Node>,roots:Vec<usize>}
 impl Program{
     pub(super) fn len(&self)->usize{self.roots.len()}
+    /// Exact internal observation roots, not SQL arithmetic expressions.
+    /// Subtract a fixed integer origin before forming products, so large
+    /// absolute BIGINT offsets need not inflate the second moments.
+    pub(super) fn shifted_moments(side:usize,origins:&BTreeMap<usize,i64>,monomials:&[Vec<usize>])->Result<Self,QueryError>{
+        let mut dag=Dag::default();
+        let mut roots=Vec::new();
+        let one=dag.node(Node::Literal(1))?;
+        for term in monomials{
+            let mut root=one;
+            for lane in term{
+                let c=dag.node(Node::Column(side,*lane))?;
+                let origin=dag.node(Node::Literal(i128::from(*origins.get(lane).ok_or(QueryError::InvalidBindings)?)))?;
+                let shifted=dag.node(Node::Binary(Arithmetic::Subtract,c,origin))?;
+                root=dag.multiply_local(root,shifted,one)?;
+            }
+            roots.push(root);
+        }
+        Ok(Self{nodes:dag.nodes,roots})
+    }
+    /// Reuse structural DAG sharing while lowering every local root
+    /// into a certified polynomial of the common affine block index.
+    pub(super) fn affine_polynomials(&self,block:&PredicateBlock)->Option<Vec<super::AffinePolynomial>>{
+        let mut values:Vec<super::AffinePolynomial>=Vec::with_capacity(self.nodes.len());
+        for &node in &self.nodes{
+            let p=match node{
+                Node::Column(_,c)=>super::AffinePolynomial::column(block,c)?,
+                Node::Literal(v)=>super::AffinePolynomial::literal(v)?,
+                Node::Binary(op,a,b)=>values.get(a)?.combine(op,values.get(b)?)?,
+            };
+            values.push(p);
+        }
+        self.roots.iter().map(|&r|values.get(r).cloned()).collect()
+    }
     pub(super) fn evaluate(&self,block:&PredicateBlock,row:usize,scratch:&mut Vec<Option<i128>>){
         scratch.clear();
         for &node in &self.nodes{

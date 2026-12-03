@@ -9,8 +9,28 @@ fn read_value(block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,
 // Used by both the typed scan and the physical relational join.
 pub(super) fn read_value_at(block:&PredicateBlock,t:LogicalType,dictionary:&Dictionary,lane:usize,row:usize)->Value{
     let Some(h)=block.column(lane).and_then(|c|c.get(row))else{return Value::Null;};
+    if t.decimal_element().is_some(){return Value::DecimalList(crate::list::decimal_decode(t,dictionary.get_blob(h).expect("validated decimal LIST ID")).expect("validated decimal LIST bytes").into());}
+    if t.float_element().is_some(){return Value::FloatList(crate::list::float_value_keys(t,dictionary.get_blob(h).expect("validated float LIST ID")).expect("validated float LIST bytes").into());}
+    if t.is_bool_sequence(){return Value::BoolList(crate::list::bool_decode(dictionary.get_blob(h).expect("validated boolean LIST ID")).expect("validated boolean LIST bytes").into());}
+    if t.is_text_sequence(){return Value::TextList(crate::list::text_decode(dictionary.get_blob(h).expect("validated text LIST ID")).expect("validated text LIST bytes").into());}
+    if t.is_ubigint_sequence(){return Value::UBigIntList(crate::list::unsigned_decode(dictionary.get_blob(h).expect("validated UBIGINT LIST ID")).expect("validated UBIGINT LIST bytes").into());}
+    if t.is_bigint_sequence(){return Value::BigIntList(crate::list::decode(dictionary.get_blob(h).expect("validated LIST ID")).expect("validated LIST bytes").into());}
+    if let LogicalType::Nested(schema)=t{return Value::Nested(schema,dictionary.get_blob(h).expect("validated nested ID").clone());}
+    if let LogicalType::Map(k,v)=t{return Value::Map(k,v,dictionary.get_blob(h).expect("validated MAP ID").clone());}
+    if t==LogicalType::BitString{return Value::BitString(dictionary.get_blob(h).expect("validated BITSTRING ID").clone());}
+    if t==LogicalType::Blob{return Value::Blob(dictionary.get_blob(h).expect("validated BLOB ID").clone());}
     if t==LogicalType::Varchar{return Value::Text(dictionary.get(h).expect("validated dictionary ID").clone());}
     if t==LogicalType::Boolean{return Value::Boolean(h!=0);}
+    if t==LogicalType::Date{return Value::Date(i32::try_from(h).expect("validated DATE coordinate"));}
+    if t==LogicalType::Time{return Value::Time(h);}
+    if t==LogicalType::Timestamp{return Value::Timestamp(h);}
+    if t==LogicalType::TimestampS{return Value::TimestampS(h);}
+    if t==LogicalType::TimestampMs{return Value::TimestampMs(h);}
+    if t==LogicalType::TimestampNs{return Value::TimestampNs(h);}
+    if t==LogicalType::TimestampTz{return Value::TimestampTz(h);}
+    if t==LogicalType::TimeTz{return Value::TimeTz(h);}
+    if t==LogicalType::Uuid{return Value::Uuid(crate::uuid::decode(h,block.column(lane+1).and_then(|c|c.get(row)).expect("UUID low lane")));}
+    if t==LogicalType::Interval{return Value::Interval(crate::temporal::Interval::from_lanes(h,block.column(lane+1).and_then(|c|c.get(row)).expect("validated INTERVAL lanes")));}
     if t.is_float(){return Value::Float(crate::numeric::logical_key(t,h));}
     if let LogicalType::Decimal(d)=t{
         let l=if t.is_wide(){block.column(lane+1).and_then(|c|c.get(row))}else{None};
@@ -135,7 +155,7 @@ impl Database{
                 Item::Aggregate(a,n)=>{
                     let c=n.as_ref().map(|n|bind(n).map(|r|r.column)).transpose()?;
                     if c.is_none()&&*a!=Agg::Count{return Err(error("missing aggregate column"));}
-                    if *a==Agg::Sum && c.is_some_and(|c|matches!(types[c],LogicalType::UHugeInt|LogicalType::Varchar)){return Err(error("SUM not supported for this type"));}
+                    if *a==Agg::Sum && c.is_some_and(|c|matches!(types[c],LogicalType::UHugeInt|LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){return Err(error("SUM not supported for this type"));}
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",n.as_ref().map_or("*",|n|n.column.as_str()))));
                     output.push(Output::Agg(operations.len()));operations.push(Operation{kind:*a,column:c});

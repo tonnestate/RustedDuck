@@ -37,6 +37,9 @@ const KEY_JOURNALED:&[u8;8]=b"RDUCK023";
 const FK_MANIFEST:&[u8;8]=b"RDUCK024";
 const FK_SNAPSHOT:&[u8;8]=b"RDUCK025";
 const FK_JOURNALED:&[u8;8]=b"RDUCK026";
+const TYPE_MANIFEST:&[u8;8]=b"RDUCK027";
+const TYPE_SNAPSHOT:&[u8;8]=b"RDUCK028";
+const TYPE_JOURNALED:&[u8;8]=b"RDUCK029";
 mod residual;
 mod incremental;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
@@ -244,7 +247,7 @@ fn summarize(block:&PredicateBlock)->Option<Arc<[ColumnSummary]>> {
 }
 struct Directory {
     file:Arc<Mutex<File>>,pages:Vec<Page>,ranges:Vec<Option<(i64,i64)>>,rows:usize,
-    store:Option<([u8;16],u8)>,types:Arc<[LogicalType]>,text_count:usize,
+    store:Option<([u8;16],u8)>,types:Arc<[LogicalType]>,text_count:usize,dictionary:Dictionary,
 }
 /// Share a validated directory and pin the immutable snapshot inode.
 #[derive(Clone)]
@@ -266,7 +269,7 @@ impl DiskBlocks {
             rows=rows.checked_add(page.rows).ok_or(QueryError::Overflow)?;
             pages.push(page);
         }
-        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store,types:self.0.types.clone(),text_count:self.0.text_count})))
+        Ok(Self(Arc::new(Directory{file:self.0.file.clone(),pages,ranges,rows,store:self.0.store,types:self.0.types.clone(),text_count:self.0.text_count,dictionary:self.0.dictionary.clone()})))
     }
     pub(crate) fn summary(&self,id:usize)->Option<&[ColumnSummary]> {
         self.0.pages.get(id)?.summary.as_deref()
@@ -299,7 +302,7 @@ impl DiskBlocks {
             return Err(invalid("snapshot page checksum mismatch").into());
         }
         let lane_types=crate::wide::lane_types(&self.0.types);
-        if !crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!crate::text::valid_range(*t,c.range(),self.0.text_count)){
+        if !validate_blob_keys(&self.0.types,&columns,&self.0.dictionary)||!crate::wide::validate_pairs(&self.0.types,&columns) || columns.iter().zip(&lane_types).any(|(c,t)|!crate::text::valid_range(*t,c.range(),self.0.dictionary.count_for(*t))){
             return Err(invalid("page value outside logical type").into());
         }
         if let Some(summary)=&page.summary{
@@ -315,6 +318,33 @@ fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<
     if !typed{return Ok(vec![LogicalType::BigInt;width]);}
     (0..width).map(|_|{
         let tag=d.u8()?;
+        if tag==25{return Err(invalid("legacy hexadecimal BLOB snapshot requires logical export and reimport"));}
+        if tag==43{
+            let size=d.count(crate::nested::MAX_CATALOG_SCHEMA_BYTES)?;
+            if size as u64>d.remaining{return Err(invalid("truncated nested schema"));}
+            let mut bytes=vec![0;size];d.get(&mut bytes)?;
+            let schema=crate::nested::NestedType::decode_schema(&bytes).map_err(|_|invalid("invalid nested schema"))?;
+            return crate::nested::intern_catalog_schema(&schema).map_err(|_|invalid("nested schema limit"));
+        }
+        if tag==40{
+            let k=u16::from_be_bytes([d.u8()?,d.u8()?]);let v=u16::from_be_bytes([d.u8()?,d.u8()?]);
+            let t=LogicalType::Map(k,v);
+            if t.map_children().is_none(){return Err(invalid("invalid MAP child type"));}
+            return Ok(t);
+        }
+        if tag==37||tag==38{
+            let width=d.u8()?;let scale=d.u8()?;
+            let ty=crate::numeric::DecimalType::new(width,scale).map_err(|_|invalid("invalid DECIMAL sequence parameters"))?;
+            if tag==37{return Ok(LogicalType::DecimalList(ty));}
+            let n=d.u64()?;
+            if n==0||n>crate::list::MAX_ELEMENTS as u64{return Err(invalid("invalid ARRAY dimension"));}
+            return Ok(LogicalType::DecimalArray(ty,n as u32));
+        }
+        if matches!(tag,28|30|32|34|36|42){
+            let n=d.u64()?;
+            if n==0||n>crate::list::MAX_ELEMENTS as u64{return Err(invalid("invalid ARRAY dimension"));}
+            return Ok(match tag{30=>LogicalType::TextArray(n as u32),32=>LogicalType::BoolArray(n as u32),34=>LogicalType::FloatArray(n as u32),36=>LogicalType::DoubleArray(n as u32),42=>LogicalType::UBigIntArray(n as u32),_=>LogicalType::BigIntArray(n as u32)});
+        }
         if tag==14{
             let width=d.u8()?;let scale=d.u8()?;
             return crate::numeric::DecimalType::new(width,scale).map(LogicalType::Decimal)
@@ -325,7 +355,17 @@ fn read_types<R:Read>(d:&mut Decoder<R>,width:usize,typed:bool)->io::Result<Vec<
 }
 fn write_type<W:Write>(e:&mut Encoder<W>,ty:LogicalType)->io::Result<()>{
     e.u8(ty.tag())?;
-    if let LogicalType::Decimal(d)=ty{e.u8(d.width())?;e.u8(d.scale())?;}
+    if let LogicalType::Nested(bytes)=ty{
+        crate::nested::catalog_schema(ty).map_err(|_|invalid("invalid nested schema"))?;
+        e.count(bytes.len())?;e.put(bytes)?;return Ok(());
+    }
+    if let LogicalType::Map(k,v)=ty{
+        if ty.map_children().is_none(){return Err(invalid("invalid MAP child type"));}
+        for b in k.to_be_bytes().into_iter().chain(v.to_be_bytes()){e.u8(b)?;}
+        return Ok(());
+    }
+    if let Some(d)=match ty{LogicalType::Decimal(d)=>Some(d),_=>ty.decimal_element()}{e.u8(d.width())?;e.u8(d.scale())?;}
+    if let Some(n)=ty.array_length(){if n==0||n as usize>crate::list::MAX_ELEMENTS{return Err(invalid("invalid ARRAY dimension"));}e.u64(u64::from(n))?;}
     Ok(())
 }
 fn write_dictionary<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
@@ -333,6 +373,7 @@ fn write_dictionary<W:Write>(e:&mut Encoder<W>,entry:&Entry)->io::Result<()>{
         e.count(entry.dictionary.len())?;
         for s in entry.dictionary.values(){e.count(s.len())?;e.put(s.as_bytes())?;}
     }
+    if entry.types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){write_binary_dictionary(e,&entry.dictionary)?;}
     Ok(())
 }
 fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<Dictionary>{
@@ -350,15 +391,71 @@ fn read_dictionary<R:Read>(d:&mut Decoder<R>,types:&[LogicalType])->io::Result<D
             }
         }
     }
+    if types.iter().any(|t|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))){read_binary_dictionary(d,&mut dictionary)?;}
     Ok(dictionary)
+}
+// Front-code consecutive binary dictionary entries only when the
+// certified shared prefix saves more bytes than its length field.
+// IDs and reconstructed raw values remain unchanged.
+const BINARY_PREFIX_FLAG:u64=1u64<<63;
+fn write_binary_dictionary<W:Write>(e:&mut Encoder<W>,dictionary:&Dictionary)->io::Result<()>{
+    e.count(dictionary.blob_len())?;
+    let mut previous:&[u8]=&[];
+    for bytes in dictionary.blob_values(){
+        let prefix=previous.iter().zip(bytes.iter()).take_while(|(a,b)|a==b).count();
+        if prefix>8{
+            e.u64(BINARY_PREFIX_FLAG|bytes.len() as u64)?;
+            e.count(prefix)?;e.put(&bytes[prefix..])?;
+        }else{e.count(bytes.len())?;e.put(bytes)?;}
+        previous=bytes;
+    }
+    Ok(())
+}
+fn read_binary_dictionary<R:Read>(d:&mut Decoder<R>,dictionary:&mut Dictionary)->io::Result<()>{
+    let n=d.count(crate::text::MAX_ENTRIES)?;
+    let mut remaining=crate::text::MAX_BYTES;
+    for id in 0..n{
+        let record=d.u64()?;
+        let size=usize::try_from(record&!BINARY_PREFIX_FLAG).map_err(|_|invalid("binary size overflow"))?;
+        if size>remaining{return Err(invalid("binary dictionary byte limit"));}
+        remaining-=size;
+        let mut bytes=Vec::with_capacity(size);
+        if record&BINARY_PREFIX_FLAG!=0{
+            let prefix=d.count(size)?;
+            let previous=id.checked_sub(1).and_then(|i|dictionary.get_blob(i as i64)).ok_or_else(||invalid("missing binary prefix base"))?;
+            if prefix<=8||prefix>previous.len(){return Err(invalid("invalid binary prefix certificate"));}
+            bytes.extend_from_slice(&previous[..prefix]);
+        }
+        let suffix=size-bytes.len();
+        if suffix as u64>d.remaining{return Err(invalid("truncated binary dictionary"));}
+        let offset=bytes.len();bytes.resize(size,0);d.get(&mut bytes[offset..])?;
+        if dictionary.intern_blob(&bytes).map_err(|_|invalid("binary dictionary limit"))?!=id as i64{
+            return Err(invalid("duplicate binary dictionary value"));
+        }
+    }
+    Ok(())
 }
 // Defaults are native physical coordinates with the same dictionary
 // and logical type certificate as data pages. No page codec changes.
+fn validate_blob_keys(types:&[LogicalType],columns:&[crate::predicate::Column],dictionary:&Dictionary)->bool{
+    for (i,t) in types.iter().enumerate(){
+        if !matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){continue;}
+        let Some(c)=columns.get(crate::wide::start(types,i))else{return false;};
+        let mut checked=std::collections::BTreeSet::new();
+        for row in 0..c.len(){
+            if let Some(id)=c.get(row){
+                if checked.insert(id)&&!dictionary.get_blob(id).is_some_and(|b|crate::list::valid_binary_for(*t,b)){return false;}
+            }
+        }
+    }
+    true
+}
 fn validate_defaults(types:&[LogicalType],dictionary:&Dictionary,defaults:&[Option<i64>])->io::Result<()>{
     let lanes=crate::wide::lane_types(types);
     if lanes.len()!=defaults.len()||lanes.iter().zip(defaults).any(|(&t,&v)|
-        !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.len())||
-        (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))){
+        !crate::text::valid_range(t,v.map(|x|(x,x)),dictionary.count_for(t))||
+        (t.is_float()&&v.is_some_and(|x|!crate::numeric::canonical_key(t,x)))||
+        (matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))&&v.is_some_and(|x|!dictionary.get_blob(x).is_some_and(|b|crate::list::valid_binary_for(t,b))))){
         return Err(invalid("default outside logical domain"));
     }
     let mut start=0;
@@ -471,15 +568,17 @@ fn read_foreign<R:Read>(d:&mut Decoder<R>,enabled:bool)->Result<Vec<crate::sql::
 }
 fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),DatabaseError>{
     let mut e=Encoder::new(output);
-    let foreign=db.catalog.values().any(|e|!e.foreign.is_empty());
+    let named=!db.type_aliases.is_empty();
+    let foreign=named||db.catalog.values().any(|e|!e.foreign.is_empty());
     let keys=foreign||db.catalog.values().any(|e|!e.keys.is_empty());
     let checks=keys||db.catalog.values().any(|e|!e.checks.is_empty());
     let constraints=checks||db.catalog.values().any(|e|e.not_null.iter().any(|&v|v));
     let defaults=constraints||db.catalog.values().any(|e|e.defaults.iter().any(Option::is_some));
     let typed=defaults||db.catalog.values().any(|e|e.types.iter().any(|t|*t!=LogicalType::BigInt));
     if let Some(meta)=meta {
-        e.put(if foreign{FK_JOURNALED}else if keys{KEY_JOURNALED}else if checks{CHECK_JOURNALED}else if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
-    }else{e.put(if foreign{FK_SNAPSHOT}else if keys{KEY_SNAPSHOT}else if checks{CHECK_SNAPSHOT}else if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
+        e.put(if named{TYPE_JOURNALED}else if foreign{FK_JOURNALED}else if keys{KEY_JOURNALED}else if checks{CHECK_JOURNALED}else if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
+    }else{e.put(if named{TYPE_SNAPSHOT}else if foreign{FK_SNAPSHOT}else if keys{KEY_SNAPSHOT}else if checks{CHECK_SNAPSHOT}else if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
+    if named{write_type_aliases(&mut e,&db.type_aliases)?;}
     e.count(db.catalog.len())?;
     let mut remaining=MAX_CELLS;
     for (name,entry) in &db.catalog{
@@ -513,17 +612,19 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    let has_foreign=&magic==FK_SNAPSHOT||&magic==FK_JOURNALED;
+    let named=&magic==TYPE_SNAPSHOT||&magic==TYPE_JOURNALED;
+    let has_foreign=named||&magic==FK_SNAPSHOT||&magic==FK_JOURNALED;
     let has_keys=has_foreign||&magic==KEY_SNAPSHOT||&magic==KEY_JOURNALED;
     let has_checks=has_keys||&magic==CHECK_SNAPSHOT||&magic==CHECK_JOURNALED;
     let has_constraints=has_checks||&magic==CONSTRAINT_SNAPSHOT||&magic==CONSTRAINT_JOURNALED;
     let has_defaults=has_constraints||&magic==DEFAULT_SNAPSHOT||&magic==DEFAULT_JOURNALED;
     let typed=has_defaults||&magic==TYPED_SNAPSHOT || &magic==TYPED_JOURNALED;
-    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT||&magic==DEFAULT_SNAPSHOT||&magic==CONSTRAINT_SNAPSHOT||&magic==CHECK_SNAPSHOT||&magic==KEY_SNAPSHOT||&magic==FK_SNAPSHOT{None}
-    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED||&magic==DEFAULT_JOURNALED||&magic==CONSTRAINT_JOURNALED||&magic==CHECK_JOURNALED||&magic==KEY_JOURNALED||&magic==FK_JOURNALED{
+    let meta=if &magic==MAGIC || &magic==TYPED_SNAPSHOT||&magic==DEFAULT_SNAPSHOT||&magic==CONSTRAINT_SNAPSHOT||&magic==CHECK_SNAPSHOT||&magic==KEY_SNAPSHOT||&magic==FK_SNAPSHOT||&magic==TYPE_SNAPSHOT{None}
+    else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED||&magic==DEFAULT_JOURNALED||&magic==CONSTRAINT_JOURNALED||&magic==CHECK_JOURNALED||&magic==KEY_JOURNALED||&magic==FK_JOURNALED||&magic==TYPE_JOURNALED{
         let mut id=[0;16];d.get(&mut id)?;
         Some(SnapshotMeta{id,sequence:d.u64()?})
     }else{return Err(invalid("unsupported snapshot format or version").into());};
+    let type_aliases=if named{read_type_aliases(&mut d)?}else{BTreeMap::new()};
     let tables=d.count(limits.max_tables)?;
     let mut catalog=BTreeMap::new();let mut remaining=MAX_CELLS;
     for _ in 0..tables{
@@ -567,13 +668,13 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
             let mut columns=Vec::with_capacity(width);
             for (range,t) in ranges.iter_mut().zip(&lane_types){
                 let c=read_column(&mut d,n)?;
-                if !crate::text::valid_range(*t,c.range(),dictionary.len()){return Err(invalid("snapshot value outside logical type").into());}
+                if !crate::text::valid_range(*t,c.range(),dictionary.count_for(*t)){return Err(invalid("snapshot value outside logical type").into());}
                 if let Some((lo,hi))=c.range(){
                     *range=Some(range.map_or((lo,hi),|(a,b)|(a.min(lo),b.max(hi))));
                 }
                 columns.push(c);
             }
-            if !crate::wide::validate_pairs(&types,&columns){return Err(invalid("invalid wide NULL mask or floating coordinate").into());}
+            if !validate_blob_keys(&types,&columns,&dictionary)||!crate::wide::validate_pairs(&types,&columns){return Err(invalid("invalid wide NULL mask or floating coordinate").into());}
             if required.iter().any(|&i|!super::all_valid(&columns[i])){return Err(invalid("snapshot NOT NULL violation").into());}
             if !programs.is_empty(){
                 let mut block=PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?;
@@ -583,14 +684,14 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         }
         if observed!=rows{return Err(invalid("snapshot row count mismatch").into());}
         let table=Table::from_disk(width,DiskBlocks(Arc::new(Directory{
-            file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),text_count:dictionary.len(),
+            file:file.clone(),pages,ranges,rows,store:None,types:Arc::from(types.clone()),text_count:dictionary.len(),dictionary:dictionary.clone(),
         })));
         super::validate_keys(&table,&[],&types,&keys,None)?;
         catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults,not_null,checks,keys,foreign});
     }
     d.finish()?;
     super::foreign::validate_catalog(&catalog)?;
-    Ok((Database{catalog,limits,transaction:None},meta))
+    Ok((Database{catalog,type_aliases,limits,transaction:None,random_state:super::RandomState::default()},meta))
 }
 
 struct Temporary{path:PathBuf,armed:bool}
@@ -622,7 +723,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }
@@ -667,3 +768,27 @@ pub(super) fn atomic_write(path:&Path,write:impl FnOnce(&File)->Result<(),Databa
         File::open(parent)?.sync_all()?;
         Ok(())
     }
+
+
+fn write_type_aliases<W:Write>(e:&mut Encoder<W>,aliases:&BTreeMap<String,LogicalType>)->io::Result<()>{
+    if aliases.len()>1024{return Err(invalid("type catalog limit"));}
+    e.count(aliases.len())?;
+    for (name,ty) in aliases{
+        if !super::valid_type_alias_name(name){return Err(invalid("invalid type alias"));}
+        e.name(name)?;write_type(e,*ty)?;
+    }
+    Ok(())
+}
+fn read_type_aliases<R:Read>(d:&mut Decoder<R>)->io::Result<BTreeMap<String,LogicalType>>{
+    let count=d.count(1024)?;
+    let mut out=BTreeMap::new();
+    for _ in 0..count{
+        let name=d.name()?;
+        if !super::valid_type_alias_name(&name){return Err(invalid("invalid type alias"));}
+        let ty=read_types(d,1,true)?[0];
+        let schema=crate::nested::catalog_schema(ty).map_err(|_|invalid("invalid named type schema"))?;
+        schema.validate().map_err(|_|invalid("invalid named type schema"))?;
+        if out.insert(name,ty).is_some(){return Err(invalid("duplicate type alias"));}
+    }
+    Ok(out)
+}

@@ -99,3 +99,79 @@ unsafe fn neon<const OP: u8, const INVERT: bool>(values: &[i64], rhs: i64, out: 
         *dst = finish::<OP, INVERT>(chunk, rhs, processed, bits);
     }
 }
+
+
+// Lower the existing strong-Kleene DAG to native register pairs.
+// The portable evaluator handles the tail and unsupported processors.
+// The caller supplies already-bound, same-length atomic truth masks.
+pub(crate) fn filter_masks(
+    instructions: &[crate::predicate::Instruction], root: usize,
+    atoms: &[Option<std::sync::Arc<crate::predicate::TruthMask>>],
+    yes: &mut [u64], no: &mut [u64],
+) -> usize {
+    assert_eq!(yes.len(), no.len());
+    #[cfg(target_arch = "x86_64")]
+    if yes.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime AVX2 detection includes OS support; Rust
+        // slices ensure output validity and non-aliasing. Each atomic
+        // mask has the checked word count of the originating block.
+        return unsafe { filter_avx2(instructions, root, atoms, yes, no) };
+    }
+    let _ = (instructions, root, atoms);
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn filter_avx2(
+    instructions: &[crate::predicate::Instruction], root: usize,
+    atoms: &[Option<std::sync::Arc<crate::predicate::TruthMask>>],
+    yes: &mut [u64], no: &mut [u64],
+) -> usize {
+    use crate::predicate::Instruction;
+    use std::arch::x86_64::*;
+    let end = yes.len() / 4 * 4;
+    assert_eq!(atoms.len(), instructions.len());
+    for mask in atoms.iter().flatten() {
+        assert_eq!(mask.true_words().len(), yes.len());
+        assert_eq!(mask.false_words().len(), yes.len());
+    }
+    let zero = _mm256_setzero_si256();
+    let mut registers = vec![(zero, zero); instructions.len()];
+    for word in (0..end).step_by(4) {
+        for (i, &inst) in instructions.iter().enumerate() {
+            let pair = match inst {
+                Instruction::Atom(_) | Instruction::Membership(..) => {
+                    let mask = atoms[i].as_ref().expect("bound atomic mask");
+                    // SAFETY: word+4 <= end <= both slice lengths.
+                    unsafe {
+                        (_mm256_loadu_si256(mask.true_words().as_ptr().add(word).cast()),
+                         _mm256_loadu_si256(mask.false_words().as_ptr().add(word).cast()))
+                    }
+                }
+                Instruction::And(a,b) => {
+                    let (at,af) = registers[a];
+                    let (bt,bf) = registers[b];
+                    (_mm256_and_si256(at,bt), _mm256_or_si256(af,bf))
+                }
+                Instruction::Or(a,b) => {
+                    let (at,af) = registers[a];
+                    let (bt,bf) = registers[b];
+                    (_mm256_or_si256(at,bt), _mm256_and_si256(af,bf))
+                }
+                Instruction::Not(a) => {
+                    let (t,f) = registers[a];
+                    (f,t)
+                }
+            };
+            registers[i] = pair;
+        }
+        let (t,f) = registers[root];
+        // SAFETY: both output slices contain four words at this offset.
+        unsafe {
+            _mm256_storeu_si256(yes.as_mut_ptr().add(word).cast(),t);
+            _mm256_storeu_si256(no.as_mut_ptr().add(word).cast(),f);
+        }
+    }
+    end
+}

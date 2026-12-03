@@ -9,9 +9,75 @@ pub(crate) const MAX_BYTES:usize=16*1024*1024;
 #[derive(Clone,Default)]
 struct Data{values:Vec<Arc<str>>,ids:BTreeMap<Arc<str>,i64>,bytes:usize}
 #[derive(Clone,Default)]
-pub(crate) struct Dictionary(Arc<Data>);
+pub(crate) struct Dictionary(Arc<Data>,Arc<BinaryData>);
+#[derive(Clone,Default)]
+struct BinaryData{values:Vec<Arc<[u8]>>,ids:BTreeMap<Arc<[u8]>,i64>,bytes:usize}
 impl Dictionary{
     pub(crate) fn len(&self)->usize{self.0.values.len()}
+    pub(crate) fn blob_len(&self)->usize{self.1.values.len()}
+    pub(crate) fn blob_values(&self)->&[Arc<[u8]>]{&self.1.values}
+    pub(crate) fn get_blob(&self,id:i64)->Option<&Arc<[u8]>>{self.1.values.get(usize::try_from(id).ok()?)}
+    pub(crate) fn blob_id(&self,bytes:&[u8])->Option<i64>{self.1.ids.get(bytes).copied()}
+    pub(crate) fn intern_blob(&mut self,bytes:&[u8])->Result<i64,String>{
+        if let Some(id)=self.blob_id(bytes){return Ok(id);}
+        let total=self.1.bytes.checked_add(bytes.len()).ok_or("binary size overflow")?;
+        if self.blob_len()>=MAX_ENTRIES||total>MAX_BYTES{return Err("table binary dictionary limit".into());}
+        let data=Arc::make_mut(&mut self.1);
+        let id=data.values.len() as i64;let bytes:Arc<[u8]>=Arc::from(bytes);
+        data.values.push(bytes.clone());data.ids.insert(bytes,id);data.bytes=total;
+        Ok(id)
+    }
+    // The catalog must supply the schema; dictionary IDs remain physical
+    // coordinates and never stand in for logical type identity.
+    pub(crate) fn intern_nested(&mut self,ty:&crate::nested::NestedType,value:&crate::nested::NestedValue)->Result<i64,crate::nested::NestedError>{
+        let bytes=ty.encode_value(value)?;
+        self.intern_blob(&bytes).map_err(|_|crate::nested::NestedError::Limit)
+    }
+    pub(crate) fn get_nested(&self,ty:&crate::nested::NestedType,id:i64)->Result<crate::nested::NestedValue,crate::nested::NestedError>{
+        let bytes=self.get_blob(id).ok_or(crate::nested::NestedError::InvalidEncoding)?;
+        ty.decode_value(bytes)
+    }
+    pub(crate) fn count_for(&self,ty:LogicalType)->usize{
+        if matches!(ty,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){self.blob_len()}else{self.len()}
+    }
+    pub(crate) fn compare_blob(&self,column:usize,op:Compare,value:&[u8])->Predicate{
+        if matches!(op,Compare::Eq|Compare::Ne){
+            return Predicate::Atom(Atom::Compare{column,op,value:Some(self.blob_id(value).unwrap_or(-1))});
+        }
+        let ids=self.1.values.iter().enumerate().filter_map(|(i,s)|{
+            let cmp=s.as_ref().cmp(value);
+            let yes=match op{Compare::Lt=>cmp.is_lt(),Compare::Le=>cmp.is_le(),Compare::Gt=>cmp.is_gt(),Compare::Ge=>cmp.is_ge(),_=>unreachable!()};
+            yes.then_some(i as i64)
+        }).collect::<Vec<_>>();
+        Predicate::Membership{column,values:ids.into()}
+    }
+    pub(crate) fn compare_enum_text(&self,column:usize,op:Compare,schema:&crate::nested::NestedType,value:&str)->Result<Predicate,String>{
+        let crate::nested::NestedType::Enum(labels)=schema else{return Err("ENUM predicate type mismatch".into());};
+        // Resolve logical label comparisons to a set of existing physical
+        // IDs. Avoid decoding unrelated entries in the shared dictionary.
+        let mut ids=Vec::new();
+        for (index,label) in labels.iter().enumerate(){
+            let cmp=label.as_str().cmp(value);
+            let yes=match op{Compare::Eq=>cmp.is_eq(),Compare::Ne=>!cmp.is_eq(),Compare::Lt=>cmp.is_lt(),Compare::Le=>!cmp.is_gt(),Compare::Gt=>cmp.is_gt(),Compare::Ge=>!cmp.is_lt()};
+            if yes{
+                let bytes=if labels.len()<=256{vec![1,index as u8]}else{
+                    let [hi,lo]=(index as u16).to_be_bytes();vec![1,hi,lo]
+                };
+                if let Some(id)=self.blob_id(&bytes){ids.push(id);}
+            }
+        }
+        ids.sort_unstable();ids.dedup();
+        Ok(Predicate::Membership{column,values:ids.into()})
+    }
+    pub(crate) fn compare_bitstring(&self,column:usize,op:Compare,value:&[u8])->Predicate{
+        if matches!(op,Compare::Eq|Compare::Ne){return self.compare_blob(column,op,value);}
+        let ids=self.1.values.iter().enumerate().filter_map(|(i,s)|{
+            let cmp=crate::bitstring::compare_encoded(s,value)?;
+            let yes=match op{Compare::Lt=>cmp.is_lt(),Compare::Le=>cmp.is_le(),Compare::Gt=>cmp.is_gt(),Compare::Ge=>cmp.is_ge(),_=>unreachable!()};
+            yes.then_some(i as i64)
+        }).collect::<Vec<_>>();
+        Predicate::Membership{column,values:ids.into()}
+    }
     pub(crate) fn values(&self)->&[Arc<str>]{&self.0.values}
     pub(crate) fn get(&self,id:i64)->Option<&Arc<str>>{self.0.values.get(usize::try_from(id).ok()?)}
     pub(crate) fn intern(&mut self,s:&str)->Result<i64,String>{
@@ -23,6 +89,51 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        if t.decimal_element().is_some(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::decimal_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("DECIMAL LIST requires a list literal".into())};}
+        if t.float_element().is_some(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::float_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("floating LIST requires a list literal".into())};}
+        if t.is_bool_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::bool_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BOOLEAN LIST requires a list literal".into())};}
+        if t.is_text_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::text_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("VARCHAR LIST requires a list literal".into())};}
+        if t.is_ubigint_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let b=crate::list::unsigned_encode_for(t,&s)?;self.intern_blob(&b).map(|id|vec![Some(id)])},_=>Err("UBIGINT LIST requires list literal".into())};}
+        if t.is_bigint_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let v=crate::list::parse(&s)?;if t.array_length().is_some_and(|n|n as usize!=v.len()){return Err("ARRAY dimension mismatch".into());}let bytes=crate::list::encode(&v);self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BIGINT LIST requires a list literal".into())};}
+        if t.is_nested(){return match v{
+            None=>Ok(vec![None]),
+            Some(crate::sql::Input::Text(s))=>{
+                if matches!(crate::nested::catalog_schema(t),Ok(crate::nested::NestedType::Json)){
+                    let bytes=crate::nested::NestedType::Json.encode_value(&crate::nested::NestedValue::Json(s)).map_err(|_|"invalid JSON")?;
+                    return self.intern_blob(&bytes).map(|id|vec![Some(id)]);
+                }
+                if let Some(bytes)=crate::nested::enum_input(t,&s).map_err(|e|format!("ENUM input: {e:?}"))?{
+                    return self.intern_blob(&bytes).map(|id|vec![Some(id)]);
+                }
+                let bytes=crate::blob::parse(&s)?;
+                if !crate::nested::valid_catalog_nested(t,&bytes){return Err("invalid nested payload".into());}
+                self.intern_blob(&bytes).map(|id|vec![Some(id)])
+            }
+            _=>Err("nested value requires typed input".into()),
+        };}
+        if t.is_map(){return match v{
+            None=>Ok(vec![None]),
+            Some(crate::sql::Input::Text(s))=>{
+                // Internal lossless row transport (CTAS / INSERT SELECT).
+                let bytes=crate::blob::parse(&s)?;
+                if !crate::nested::valid_catalog_map(t,&bytes){return Err("invalid typed MAP payload".into());}
+                self.intern_blob(&bytes).map(|id|vec![Some(id)])
+            }
+            _=>Err("MAP requires typed input".into()),
+        };}
+        if t==LogicalType::BitString{return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let b=crate::bitstring::BitString::parse(&s)?;self.intern_blob(b.as_bytes()).map(|id|vec![Some(id)])},_=>Err("BITSTRING requires a bit literal".into())};}
+        if t==LogicalType::Blob{return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::blob::parse(&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BLOB requires a byte literal".into())};}
+        if t==LogicalType::Uuid{return match v{None=>Ok(vec![None,None]),Some(crate::sql::Input::Text(s))=>crate::uuid::encode(&s),_=>Err("UUID requires a hexadecimal literal".into())};}
+        if t==LogicalType::Interval{return match v{
+            None=>Ok(vec![None,None]),
+            Some(crate::sql::Input::Text(s))=>{let (h,l)=crate::temporal::Interval::parse(&s)?.lanes();Ok(vec![Some(h),Some(l)])},
+            _=>Err("INTERVAL requires a unit literal".into()),
+        };}
+        if t.is_temporal(){return match v{
+            None=>Ok(vec![None]),
+            Some(crate::sql::Input::Text(s))=>Ok(vec![Some(crate::temporal::parse_coordinate(t,&s)?)]),
+            _=>Err("temporal type requires a calendar or time literal".into()),
+        };}
         if let LogicalType::Decimal(d)=t{
             let text=match v{
                 None=>return Ok(vec![None;d.physical_lanes()]),
@@ -127,9 +238,9 @@ fn like_tokens(pattern:&str,escape:Option<char>)->Result<Vec<LikeToken>,String>{
     if !literal.is_empty(){tokens.push(LikeToken::Literal(literal));}
     Ok(tokens)
 }
-enum PatternPlan{Equal(String),Prefix(String),Suffix(String),Contains(String),Any,Regex(regex::Regex)}
+pub(crate) enum PatternPlan{Equal(String),Prefix(String),Suffix(String),Contains(String),Any,Regex(regex::Regex)}
 impl PatternPlan{
-    fn compile(kind:crate::sql::PatternKind,pattern:&str,escape:Option<char>)->Result<Self,String>{
+    pub(crate) fn compile(kind:crate::sql::PatternKind,pattern:&str,escape:Option<char>)->Result<Self,String>{
         use crate::sql::PatternKind::*;
         if pattern.len()>4096{return Err("pattern size limit".into());}
         match kind{
@@ -172,7 +283,7 @@ impl PatternPlan{
             .map_err(|e|format!("invalid LIKE pattern: {e}"))?;
         Ok(Self::Regex(compiled))
     }
-    fn matches(&self,value:&str)->bool{
+    pub(crate) fn matches(&self,value:&str)->bool{
         match self{
             Self::Equal(s)=>value==s.as_str(),Self::Prefix(s)=>value.starts_with(s.as_str()),
             Self::Suffix(s)=>value.ends_with(s.as_str()),Self::Contains(s)=>value.contains(s.as_str()),
@@ -335,5 +446,24 @@ impl JoinDictionary{
     }
 }
 pub(crate) fn valid_range(t:LogicalType,range:Option<(i64,i64)>,count:usize)->bool{
-    t.accepts(range) && (t!=LogicalType::Varchar||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
+    t.accepts(range) && (!matches!(t,LogicalType::Varchar|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||range.map_or(true,|(_,hi)|hi>=0&&(hi as usize)<count))
+}
+
+#[cfg(test)]
+mod binary_dictionary_tests{
+    use super::*;
+    #[test]
+    fn independent_domains_and_copy_on_write(){
+        let mut d=Dictionary::default();
+        assert_eq!(d.intern("ff"),Ok(0));
+        assert_eq!(d.intern_blob(&[0,255]),Ok(0));
+        assert_eq!(d.intern_blob(&[0,255]),Ok(0));
+        assert_eq!(d.intern_blob(b"ff"),Ok(1));
+        assert_eq!(d.get(0).unwrap().as_ref(),"ff");
+        assert_eq!(d.get_blob(0).unwrap().as_ref(),&[0,255]);
+        let old=d.clone();
+        assert_eq!(d.intern_blob(&[]),Ok(2));
+        assert_eq!(old.blob_len(),2);
+        assert_eq!(old.get_blob(2),None);
+    }
 }

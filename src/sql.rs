@@ -6,14 +6,31 @@ use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, L, R, Comma, Dot, Star, Semi, Op(Compare) }
-#[derive(Clone)]
+enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, JsonArrow(bool), BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Slash, IntSlash, Percent, Power, Semi, Colon, Op(Compare) }
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
-pub(crate) struct Relation {pub table:String,pub alias:String}
+pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>,pub unnest_source:Option<UnnestSource>,pub ppr_source:Option<PprSource>,pub derived:Option<DerivedSource>}
+#[derive(Clone)]
+pub(crate) struct DerivedSource{pub query:String,pub columns:Option<Vec<String>>}
+#[derive(Clone)]
+pub(crate) struct PprSource{
+    pub nodes:String,pub node_id:String,pub edges:String,pub source:String,pub target:String,pub edge_weight:Option<String>,
+    pub seeds:String,pub seed_id:String,pub seed_weight:Option<String>,pub top_k:usize,pub options:crate::graph::PprOptions,
+}
+#[derive(Clone)]
+pub(crate) struct UnnestSource{pub input:Scalar,pub ordinality:bool,pub columns:Option<Vec<String>>}
+#[derive(Clone)]
+pub(crate) struct SeriesSource{pub args:Vec<Option<i64>>,pub input_columns:Vec<Option<Name>>,pub temporal:Option<TemporalSeries>,pub inclusive:bool,pub ordinality:bool,pub columns:Option<Vec<String>>}
+#[derive(Clone,Copy)]
+pub(crate) struct TemporalSeries{pub start:Option<i64>,pub stop:Option<i64>,pub step:Option<crate::temporal::Interval>}
+#[derive(Clone)]
+pub(crate) struct JsonSource{pub document:JsonArgument,pub path:JsonArgument,pub tree:bool}
+#[derive(Clone)]
+pub(crate) enum JsonArgument{Literal(Option<String>),Column(Name)}
 #[derive(Clone)]
 pub(crate) enum Scalar {
-    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
+    Column(Name),Literal(Option<i64>),WideLiteral(Integer),RealLiteral(String),TextLiteral(String),TemporalPart(String,Box<Scalar>,bool),TemporalDiff(String,Box<Scalar>,Box<Scalar>,bool),TemporalCall(crate::temporal::CalendarCall,Vec<Scalar>),BinaryCall(crate::blob::Function,Vec<Scalar>),ListCall(crate::list::Function,Vec<Scalar>),Boolean(bool),Cast(Box<Scalar>,LogicalType,bool),
     Binary(Arithmetic,Box<Scalar>,Box<Scalar>),
     Not(Box<Scalar>),Logic(bool,Box<Scalar>,Box<Scalar>),
 }
@@ -25,6 +42,49 @@ impl Scalar {
             Self::Literal(None)=>"NULL".into(),
             Self::WideLiteral(v)=>v.to_string(),
             Self::RealLiteral(v)=>v.clone(),
+            Self::TextLiteral(v)=>format!("'{}'",v.replace('\'',"''")),
+            Self::TemporalPart(p,e,truncate)=>format!("{}('{p}',{})",if *truncate{"date_trunc"}else{"date_part"},e.label()),
+            Self::TemporalDiff(p,a,b,complete)=>format!("{}('{p}',{},{})",if *complete{"date_sub"}else{"date_diff"},a.label(),b.label()),
+            Self::BinaryCall(crate::blob::Function::Window(spec),args)=>spec.label(args),
+            Self::BinaryCall(f @ (crate::blob::Function::CaseWhen|crate::blob::Function::CaseValue),args)=>{
+                let mut out=String::from("CASE");
+                let start=if *f==crate::blob::Function::CaseValue{
+                    out.push(' ');out.push_str(&args[0].label());1
+                }else{0};
+                for pair in args[start..args.len()-1].chunks_exact(2){
+                    out.push_str(&format!(" WHEN {} THEN {}",pair[0].label(),pair[1].label()));
+                }
+                out.push_str(&format!(" ELSE {} END",args.last().expect("CASE default").label()));
+                out
+            }
+            Self::ListCall(crate::list::Function::Reduce,args) if (5..=6).contains(&args.len())=>{
+                let params=match (&args[1],&args[2],&args[3]){
+                    (Self::TextLiteral(a),Self::TextLiteral(x),Self::TextLiteral(i)) if i.is_empty()=>format!("{a}, {x}"),
+                    (Self::TextLiteral(a),Self::TextLiteral(x),Self::TextLiteral(i))=>format!("{a}, {x}, {i}"),
+                    _=>String::new(),
+                };
+                let initial=args.get(5).map(|v|format!(", {}",v.label())).unwrap_or_default();
+                format!("list_reduce({}, lambda {}: {}{})",args[0].label(),params,args[4].label(),initial)
+            }
+            Self::ListCall(f @ (crate::list::Function::Transform|crate::list::Function::Filter),args) if args.len()==4=>{
+                let params=match (&args[1],&args[2]){
+                    (Self::TextLiteral(p),Self::TextLiteral(i)) if i.is_empty()=>p.clone(),
+                    (Self::TextLiteral(p),Self::TextLiteral(i))=>format!("{p}, {i}"),
+                    _=>String::new(),
+                };
+                format!("{}({}, lambda {}: {})",f.name(),args[0].label(),params,args[3].label())
+            }
+            Self::ListCall(f @ crate::list::Function::Comparison(_),args) if args.len()==2=>format!("({} {} {})",args[0].label(),f.name(),args[1].label()),
+            Self::ListCall(f @ crate::list::Function::IsNull(_),args) if args.len()==1=>format!("({} {})",args[0].label(),f.name()),
+            Self::ListCall(f @ (crate::list::Function::StructInsert|crate::list::Function::StructUpdate),args) if args.len()>=3=>{
+                let tail=args[1..].chunks_exact(2).map(|p|if let Scalar::TextLiteral(name)=&p[0]{format!("{name}:={}",p[1].label())}else{String::new()}).collect::<Vec<_>>().join(",");
+                format!("{}({},{tail})",f.name(),args[0].label())
+            }
+            Self::ListCall(crate::list::Function::StructPack,args)=>format!("struct_pack({})",args.chunks_exact(2).map(|p|if let Scalar::TextLiteral(name)=&p[0]{format!("{name}:={}",p[1].label())}else{String::new()}).collect::<Vec<_>>().join(",")),
+            Self::ListCall(crate::list::Function::Subscript,args) if args.len()==2=>format!("{}[{}]",args[0].label(),args[1].label()),
+            Self::ListCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
+            Self::BinaryCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
+            Self::TemporalCall(f,args)=>format!("{}({})",f.name(),args.iter().map(Scalar::label).collect::<Vec<_>>().join(",")),
             Self::Boolean(v)=>v.to_string(),
             Self::Cast(e,t,try_cast)=>format!("{}({} AS {t:?})",if *try_cast{"TRY_CAST"}else{"CAST"},e.label()),
             Self::Not(a)=>format!("(NOT {})",a.label()),
@@ -67,11 +127,145 @@ impl PatternSpec{
 #[derive(Clone)]
 pub(crate) enum Item { Star, Column(Name), Regex(RegexSpec),TextTransform(TextSpec),Pattern(PatternSpec), Aggregate(Agg,Option<Name>),
     Expression(Scalar),AggregateExpression(Agg,Scalar) }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum WindowKind{
+    RowNumber,Rank,DenseRank,PercentRank,CumeDist,Ntile(usize),
+    Lag(usize),Lead(usize),FirstValue,LastValue,NthValue(usize),
+    CountStar,Count,Sum,Avg,Min,Max,Stat(crate::statistics::Statistic),
+    Median,Mode,QuantileCont(i64,u64),QuantileDisc(i64,u64),
+}
+impl WindowKind{
+    pub(crate) fn name(self)->&'static str{
+        match self{
+            Self::RowNumber=>"row_number",Self::Rank=>"rank",Self::DenseRank=>"dense_rank",
+            Self::PercentRank=>"percent_rank",Self::CumeDist=>"cume_dist",Self::Ntile(_)=>"ntile",
+            Self::Lag(_)=>"lag",Self::Lead(_)=>"lead",Self::FirstValue=>"first_value",Self::LastValue=>"last_value",
+            Self::NthValue(_)=>"nth_value",Self::Count|Self::CountStar=>"count",Self::Sum=>"sum",Self::Avg=>"avg",Self::Min=>"min",Self::Max=>"max",Self::Stat(s)=>s.name(),Self::Median=>"median",Self::Mode=>"mode",Self::QuantileCont(..)=>"quantile_cont",Self::QuantileDisc(..)=>"quantile_disc",
+        }
+    }
+    pub(crate) fn has_value(self)->bool{matches!(self,Self::Lag(_)|Self::Lead(_)|Self::FirstValue|Self::LastValue|Self::NthValue(_)|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_)|Self::Median|Self::Mode|Self::QuantileCont(..)|Self::QuantileDisc(..))}
+    pub(crate) fn payload_count(self)->usize{if let Self::Stat(s)=self{s.arity()}else{usize::from(self.has_value())}}
+    pub(crate) fn aggregate(self)->bool{matches!(self,Self::CountStar|Self::Count|Self::Sum|Self::Avg|Self::Min|Self::Max|Self::Stat(_)|Self::Median|Self::Mode|Self::QuantileCont(..)|Self::QuantileDisc(..))}
+    pub(crate) fn framed(self)->bool{self.aggregate()||matches!(self,Self::FirstValue|Self::LastValue|Self::NthValue(_))}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) enum FrameUnit{Rows,Groups,Range}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) enum FrameBound{UnboundedPreceding,Preceding(usize),Current,Following(usize),UnboundedFollowing,DecimalPreceding(u128,u8),DecimalFollowing(u128,u8),IntervalPreceding(i32,i32,i64),IntervalFollowing(i32,i32,i64)}
+impl FrameBound{
+    pub(crate) fn offset(self)->Option<(bool,u128,u8)>{
+        match self{
+            Self::Preceding(n)=>Some((true,n as u128,0)),Self::Following(n)=>Some((false,n as u128,0)),
+            Self::DecimalPreceding(n,s)=>Some((true,n,s)),Self::DecimalFollowing(n,s)=>Some((false,n,s)),
+            _=>None,
+        }
+    }
+    pub(crate) fn interval_offset(self)->Option<(bool,crate::temporal::Interval)>{
+        match self{
+            Self::IntervalPreceding(months,days,micros)=>Some((true,crate::temporal::Interval{months,days,micros})),
+            Self::IntervalFollowing(months,days,micros)=>Some((false,crate::temporal::Interval{months,days,micros})),
+            _=>None,
+        }
+    }
+    pub(crate) fn is_offset(self)->bool{self.offset().is_some()||self.interval_offset().is_some()}
+    fn coordinate(self)->(i8,i128,i128){
+        match self{
+            Self::UnboundedPreceding=>(-2,0,0),Self::UnboundedFollowing=>(2,0,0),Self::Current=>(0,0,0),
+            b=>{
+                if let Some((negative,i))=b.interval_offset(){
+                    // Month and day lengths are calendar-dependent. Only
+                    // direction is statically comparable; the actual frame
+                    // endpoints are compared at execution for each row.
+                    if i.months==0&&i.days==0&&i.micros==0{return (0,0,0);}
+                    return (if negative{-1}else{1},0,0);
+                }
+                let (negative,n,s)=b.offset().expect("offset bound");
+                if n==0{return (0,0,0);}
+                let base=10u128.pow(u32::from(s));
+                let whole=(n/base) as i128;
+                let frac=((n%base)*10u128.pow(u32::from(38-s))) as i128;
+                if negative{(-1,-whole,-frac)}else{(1,whole,frac)}
+            }
+        }
+    }
+    fn label(self)->String{match self{
+        Self::UnboundedPreceding=>"UNBOUNDED PRECEDING".into(),
+        Self::UnboundedFollowing=>"UNBOUNDED FOLLOWING".into(),
+        Self::Current=>"CURRENT ROW".into(),
+        Self::Preceding(n)=>format!("{n} PRECEDING"),Self::Following(n)=>format!("{n} FOLLOWING"),
+        Self::IntervalPreceding(m,d,u)|Self::IntervalFollowing(m,d,u)=>format!("INTERVAL '{m} months {d} days {u} microseconds' {}",if matches!(self,Self::IntervalPreceding(..)){"PRECEDING"}else{"FOLLOWING"}),
+        Self::DecimalPreceding(n,s)|Self::DecimalFollowing(n,s)=>{
+            let base=10u128.pow(u32::from(s));
+            format!("{}.{:0width$} {}",n/base,n%base,if matches!(self,Self::DecimalPreceding(..)){"PRECEDING"}else{"FOLLOWING"},width=usize::from(s))
+        }
+    }}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) struct WindowFrame{pub unit:FrameUnit,pub start:FrameBound,pub end:FrameBound}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum FrameExclude{None,Current,Group,Ties}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct WindowSpec{
+    pub kind:WindowKind,pub partitions:u8,pub descending:u32,pub nulls_first:u32,
+    pub frame:Option<WindowFrame>,pub ignore_nulls:bool,pub exclude:FrameExclude,pub named:bool,pub distinct:bool,pub filtered:bool,pub offset_arg:bool,pub default_arg:bool,
+}
+impl WindowSpec{
+    pub(crate) fn label(self,args:&[Scalar])->String{
+        let payload=self.kind.payload_count();
+        let start=payload+usize::from(self.offset_arg)+usize::from(self.default_arg)+usize::from(self.filtered);
+        let split=start+usize::from(self.partitions);
+        let mut call=match self.kind{
+            WindowKind::Ntile(n)=>format!("ntile({n})"),
+            WindowKind::Lag(n)|WindowKind::Lead(n)=>{
+                let offset=if self.offset_arg{args[1].label()}else{n.to_string()};
+                let default=if self.default_arg{format!(", {}",args[2].label())}else{String::new()};
+                format!("{}({}, {offset}{default})",self.kind.name(),args[0].label())
+            },
+            WindowKind::NthValue(n)=>format!("nth_value({}, {n})",args[0].label()),
+            WindowKind::CountStar=>"count(*)".into(),
+            WindowKind::QuantileCont(n,d)|WindowKind::QuantileDisc(n,d)=>format!("{}({}, {})",self.kind.name(),args[0].label(),n as f64/d as f64),
+            WindowKind::Stat(s)=>format!("{}({})",s.name(),args[..payload].iter().map(Scalar::label).collect::<Vec<_>>().join(", ")),
+            k if k.has_value()=>format!("{}({})",k.name(),args[0].label()),
+            _=>format!("{}()",self.kind.name()),
+        };
+        if self.ignore_nulls{call.pop();call.push_str(" IGNORE NULLS)");}
+        if self.distinct{if let Some(i)=call.find('('){call.insert_str(i+1,"DISTINCT ");}}
+        if self.filtered{call.push_str(&format!(" FILTER (WHERE {})",args[payload+usize::from(self.offset_arg)+usize::from(self.default_arg)].label()));}
+        call.push_str(" OVER (");
+        if split>start{
+            call.push_str("PARTITION BY ");
+            call.push_str(&args[start..split].iter().map(Scalar::label).collect::<Vec<_>>().join(", "));
+        }
+        if split<args.len(){
+            if split>start{call.push(' ');}
+            call.push_str("ORDER BY ");
+            for (i,e) in args[split..].iter().enumerate(){
+                if i>0{call.push_str(", ");}
+                call.push_str(&e.label());
+                call.push_str(if self.descending&(1u32<<i)!=0{" DESC"}else{" ASC"});
+                call.push_str(if self.nulls_first&(1u32<<i)!=0{" NULLS FIRST"}else{" NULLS LAST"});
+            }
+        }
+        if let Some(f)=self.frame{
+            if args.len()>start{call.push(' ');}
+            call.push_str(match f.unit{FrameUnit::Rows=>"ROWS",FrameUnit::Groups=>"GROUPS",FrameUnit::Range=>"RANGE"});
+            call.push_str(&format!(" BETWEEN {} AND {}",f.start.label(),f.end.label()));
+        }
+        match self.exclude{
+            FrameExclude::None=>{},
+            FrameExclude::Current=>call.push_str(" EXCLUDE CURRENT ROW"),
+            FrameExclude::Group=>call.push_str(" EXCLUDE GROUP"),
+            FrameExclude::Ties=>call.push_str(" EXCLUDE TIES"),
+        }
+        call.push(')');call
+    }
+}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Agg {Count,Sum,Min,Max,Avg}
 #[derive(Clone)]
 pub(crate) enum Condition {
     Compare(Name,Compare,Option<Integer>), RealCompare(Name,Compare,String), TextCompare(Name,Compare,String), Regex(RegexSpec), Pattern(PatternSpec), IsNull(Name), Truth(Name),
+    SubqueryExists(String),SubqueryCompare(Name,Compare,bool,String),ColumnCompare(Name,Compare,Name),Constant(bool),
     And(Box<Self>,Box<Self>), Or(Box<Self>,Box<Self>), Not(Box<Self>),
 }
 #[derive(Clone)]
@@ -90,6 +284,26 @@ pub(crate) enum SetKind{Union,Intersect,Except}
 pub(crate) struct SetOp{pub kind:SetKind,pub all:bool,pub by_name:bool}
 #[derive(Clone)]
 pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select,pub recursive:bool,pub key:Option<Vec<String>>,pub payload:Vec<(String,Agg)>}
+// Deterministic scalar operands evaluated on a single input before
+// joining. Do not admit effects, subqueries or cross-input arithmetic.
+pub(crate) fn join_operand_alias(e:&Scalar)->Result<Option<&str>,String>{
+    fn visit<'a>(e:&'a Scalar,alias:&mut Option<&'a str>)->Result<(),String>{
+        match e{
+            Scalar::Column(n)=>{
+                let q=n.qualifier.as_deref().ok_or("JOIN ON requires qualified columns")?;
+                if alias.is_some_and(|a|a!=q){return Err("computed JOIN operand spans multiple inputs".into());}
+                *alias=Some(q);
+            }
+            Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
+            Scalar::Cast(a,..)=>visit(a,alias)?,
+            Scalar::Binary(_,a,b)=>{visit(a,alias)?;visit(b,alias)?;}
+            _=>return Err("JOIN operand currently requires a column, arithmetic or CAST".into()),
+        }
+        Ok(())
+    }
+    let mut alias=None;visit(e,&mut alias)?;
+    Ok(alias)
+}
 #[derive(Clone)]
 pub(crate) struct Select {
     pub ctes:Vec<Cte>,
@@ -97,10 +311,22 @@ pub(crate) struct Select {
     // None = ALL, empty = DISTINCT, nonempty = DISTINCT ON columns.
     pub distinct:Option<Vec<Name>>,
     pub distinct_args:Vec<bool>,
-    pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub joins:Vec<JoinType>,
+    pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub range_comparisons:Vec<(Name,Compare,Name)>,pub joins:Vec<JoinType>,
+    // The stage identifies the input introduced by this ON clause.
+    pub join_expressions:Vec<(usize,Scalar,Compare,Scalar)>,
+    pub join_predicates:Vec<Scalar>,
+    // ASOF is directional and emits at most one right observation.
+    pub asof:bool,pub positional:bool,
+    // Empty pending list means NATURAL. After schema binding the
+    // resolved list identifies the visible merged column names.
+    pub using_join:Option<Vec<String>>,pub using_columns:Vec<String>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
+    pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,pub qualify:Option<Condition>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
 }
+#[derive(Clone)]
+pub(crate) struct HavingSpec{pub predicate:Condition,pub aggregates:Vec<(String,Item,bool)>}
+pub(crate) const MAX_GROUPING_SETS:usize=64;
 pub(crate) const MAX_KEYS:usize=32;
 pub(crate) const MAX_KEY_COLUMNS:usize=16;
 pub(crate) struct KeySpec{pub columns:Vec<String>,pub primary:bool}
@@ -121,6 +347,8 @@ impl ConflictAction{
 }
 pub(crate) enum ReturnItem{Star,Column(Name,Option<String>)}
 pub(crate) enum Statement {
+    ConditionalDdl(Box<Statement>),
+    CreateType(String,LogicalType),DropType(String),
     Returning(Box<Statement>,Vec<ReturnItem>),
     Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>,ConflictAction),
     InsertSelect(String,Option<Vec<String>>,bool,Select,ConflictAction),CreateAs(String,Select),Drop(String),Select(Select),
@@ -176,9 +404,21 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
                 }
                 Token::Real(sql[start..i].to_owned())
             }
+            b'-' if b.get(i)==Some(&b'>')=>{
+                i+=1;let text=b.get(i)==Some(&b'>');if text{i+=1;}Token::JsonArrow(text)
+            }
             b'+'=>Token::Plus,b'-'=>Token::Minus,
-            b'('=>Token::L,b')'=>Token::R,b','=>Token::Comma,b'.'=>Token::Dot,
-            b'*'=>Token::Star,b';'=>Token::Semi,b'='=>Token::Op(Compare::Eq),
+            b'|' if b.get(i)==Some(&b'|')=>{i+=1;Token::Concat},
+            b'&'=>Token::BitOp(crate::list::Function::BitwiseAnd),
+            b'|'=>Token::BitOp(crate::list::Function::BitwiseOr),
+            b'~'=>Token::BitOp(crate::list::Function::BitwiseNot),
+            b'<' if b.get(i)==Some(&b'<')=>{i+=1;Token::BitOp(crate::list::Function::BitShiftLeft)},
+            b'>' if b.get(i)==Some(&b'>')=>{i+=1;Token::BitOp(crate::list::Function::BitShiftRight)},
+            b'('=>Token::L,b')'=>Token::R,b'['=>Token::LB,b']'=>Token::RB,b','=>Token::Comma,b'.'=>Token::Dot,
+            b'*' if b.get(i)==Some(&b'*')=>{i+=1;Token::Power},
+            b'/' if b.get(i)==Some(&b'/')=>{i+=1;Token::IntSlash},
+            b'/'=>Token::Slash,b'%'=>Token::Percent,b'^'=>Token::Power,
+            b'*'=>Token::Star,b';'=>Token::Semi,b':'=>Token::Colon,b'='=>Token::Op(Compare::Eq),
             b'<'|b'>'|b'!'=>Token::Op(match(c,b.get(i).copied()){
                 (b'<',Some(b'='))=>{i+=1;Compare::Le}
                 (b'>',Some(b'='))=>{i+=1;Compare::Ge}
@@ -200,15 +440,16 @@ fn render_tokens(tokens:&[Token])->String{
     tokens.iter().map(|t|match t{
         Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
-        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::L=>"(".into(),Token::R=>")".into(),
-        Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Semi=>";".into(),
+        Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::JsonArrow(text)=>if *text{"->>".into()}else{"->".into()},Token::BitOp(f)=>f.name().into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
+        Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Slash=>"/".into(),Token::IntSlash=>"//".into(),Token::Percent=>"%".into(),Token::Power=>"^".into(),Token::Semi=>";".into(),Token::Colon=>":".into(),
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
             Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
     }).collect::<Vec<_>>().join(" ")
 }
 pub(crate) fn parse_check(source:&str)->Result<Condition,String>{
     if source.len()>MAX_CHECK_BYTES{return Err("CHECK expression length limit".into());}
-    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0};
+    let aliases=std::collections::BTreeMap::new();
+    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
     let c=p.disjunction(0)?;
     if p.peek().is_some(){return Err("unexpected CHECK expression token".into());}
     Ok(c)
@@ -221,12 +462,15 @@ pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<Str
             check_columns(a,out)?;return check_columns(b,out);
         }
         Condition::Not(a)=>return check_columns(a,out),
+        Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)|Condition::ColumnCompare(..)|Condition::Constant(_)=>return Err("subquery in CHECK unsupported".into()),
     };
     if n.qualifier.is_some(){return Err("qualified CHECK column not supported".into());}
     out.insert(n.column.clone());Ok(())
 }
-struct Parser {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize}
-impl Parser {
+#[derive(Clone,Copy)]
+enum QueryHead{Select,Values,Table}
+struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,with_depth:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>,having_aggregates:Option<Vec<(String,Item,bool)>>}
+impl Parser<'_> {
     fn peek(&self)->Option<&Token>{self.tokens.get(self.at)}
     fn next(&mut self)->Option<Token>{let t=self.peek()?.clone();self.at+=1;Some(t)}
     fn take(&mut self,t:Token)->bool{if self.peek()==Some(&t){self.at+=1;true}else{false}}
@@ -271,7 +515,38 @@ impl Parser {
             self.at+=1;Some(n)
         }else{self.at=saved;None}
     }
+    fn sequence_literal(&mut self)->Result<(String,LogicalType),String>{
+        self.expect(Token::LB)?;
+        let mut fields=Vec::<String>::new();
+        let mut has_int=false;let mut has_real=false;let mut has_text=false;let mut has_bool=false;
+        if !self.take(Token::RB){
+            loop{
+                if fields.len()>=crate::list::MAX_ELEMENTS{return Err("LIST element limit".into());}
+                let value=if self.eat("null"){"NULL".into()}
+                else if self.eat("true"){has_bool=true;"true".into()}
+                else if self.eat("false"){has_bool=true;"false".into()}
+                else if matches!(self.peek(),Some(Token::Text(_))){
+                    has_text=true;format!("'{}'",self.text_literal()?.replace('\'',"''"))
+                }else if let Some(real)=self.real_literal(){has_real=true;real}
+                else{
+                    if matches!(self.peek(),Some(Token::Word(_))){return Err("unsupported LIST element literal".into());}
+                    has_int=true;
+                    self.literal()?.ok_or("expected numeric LIST element")?.to_string()
+                };
+                if u8::from(has_int||has_real)+u8::from(has_text)+u8::from(has_bool)>1{
+                    return Err("mixed LIST literal types not yet supported".into());
+                }
+                fields.push(value);
+                if self.take(Token::RB){break;}
+                self.expect(Token::Comma)?;
+            }
+        }
+        let ty=if has_real{LogicalType::DoubleList}else if has_text{LogicalType::TextList}
+            else if has_bool{LogicalType::BoolList}else{LogicalType::BigIntList};
+        Ok((format!("[{}]",fields.join(", ")),ty))
+    }
     fn input(&mut self)->Result<Option<Input>,String>{
+        if self.peek()==Some(&Token::LB){return Ok(Some(Input::Text(self.sequence_literal()?.0)));}
         if let Some(n)=self.real_literal(){return Ok(Some(Input::Real(n)));}
         if matches!(self.peek(),Some(Token::Text(_))){
             let Some(Token::Text(s))=self.next()else{unreachable!()};
@@ -419,7 +694,96 @@ impl Parser {
         self.expect(Token::R)?;Ok(Some(TextSpec{column,pattern,options,op}))
     }
     fn logical_type(&mut self)->Result<LogicalType,String>{
+        self.logical_type_at(1)
+    }
+    fn logical_type_at(&mut self,depth:usize)->Result<LogicalType,String>{
+        if depth>crate::nested::MAX_DEPTH{return Err("nested type depth limit".into());}
         let name=self.ident()?;
+        if name=="json"{
+            let ty=crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|"invalid JSON type")?;
+            return self.sequence_type_suffix(ty);
+        }
+        if name=="enum"{
+            self.expect(Token::L)?;
+            let mut labels=Vec::new();
+            loop{
+                if labels.len()>=crate::nested::MAX_ELEMENTS{return Err("ENUM label limit".into());}
+                labels.push(self.text_literal()?);
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;
+            let t=crate::nested::catalog_type(&crate::nested::NestedType::Enum(labels)).map_err(|e|format!("ENUM type: {e:?}"))?;
+            return self.sequence_type_suffix(t);
+        }
+        if name=="tuple"{
+            let mut children=Vec::new();
+            if self.take(Token::L)&&!self.take(Token::R){
+                loop{
+                    if children.len()>=crate::nested::MAX_FIELDS{return Err("TUPLE field limit".into());}
+                    let ty=crate::nested::catalog_schema(self.logical_type_at(depth+1)?).map_err(|e|format!("TUPLE child: {e:?}"))?;
+                    children.push(ty);
+                    if !self.take(Token::Comma){break;}
+                }
+                self.expect(Token::R)?;
+            }
+            let mut schema=crate::nested::NestedType::Tuple(children);
+            while self.take(Token::LB){
+                if self.take(Token::RB){schema=crate::nested::NestedType::List(Box::new(schema));}
+                else{
+                    let n=self.nonnegative()?;
+                    if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension limit".into());}
+                    self.expect(Token::RB)?;
+                    schema=crate::nested::NestedType::Array(Box::new(schema),n as u32);
+                }
+                schema.validate().map_err(|e|format!("TUPLE schema: {e:?}"))?;
+            }
+            return crate::nested::intern_catalog_schema(&schema).map_err(|e|format!("TUPLE schema: {e:?}"));
+        }
+        if name=="struct"||name=="union"{
+            self.expect(Token::L)?;
+            let mut fields=Vec::new();
+            loop{
+                if fields.len()>=crate::nested::MAX_FIELDS{return Err("STRUCT field limit".into());}
+                let name=self.ident()?;
+                let ty=crate::nested::catalog_schema(self.logical_type_at(depth+1)?).map_err(|e|format!("STRUCT field: {e:?}"))?;
+                fields.push(crate::nested::Field{name,ty});
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;
+            let mut schema=if name=="union"{crate::nested::NestedType::Union(fields)}else{crate::nested::NestedType::Struct(fields)};
+            while self.take(Token::LB){
+                if self.take(Token::RB){schema=crate::nested::NestedType::List(Box::new(schema));}
+                else{
+                    let n=self.nonnegative()?;
+                    if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension limit".into());}
+                    self.expect(Token::RB)?;
+                    schema=crate::nested::NestedType::Array(Box::new(schema),n as u32);
+                }
+                schema.validate().map_err(|e|format!("nested type: {e:?}"))?;
+            }
+            return crate::nested::intern_catalog_schema(&schema).map_err(|e|format!("STRUCT type: {e:?}"));
+        }
+        if name=="map"{
+            self.expect(Token::L)?;
+            let key=self.logical_type_at(depth+1)?;
+            self.expect(Token::Comma)?;
+            let value=self.logical_type_at(depth+1)?;
+            self.expect(Token::R)?;
+            let key=crate::nested::catalog_schema(key).map_err(|e|format!("MAP key schema: {e:?}"))?;
+            let value=crate::nested::catalog_schema(value).map_err(|e|format!("MAP value schema: {e:?}"))?;
+            let mut schema=crate::nested::NestedType::Map(Box::new(key),Box::new(value));
+            while self.take(Token::LB){
+                if self.take(Token::RB){schema=crate::nested::NestedType::List(Box::new(schema));}
+                else{
+                    let n=self.nonnegative()?;
+                    if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension limit".into());}
+                    self.expect(Token::RB)?;
+                    schema=crate::nested::NestedType::Array(Box::new(schema),n as u32);
+                }
+                schema.validate().map_err(|e|format!("MAP schema: {e:?}"))?;
+            }
+            return crate::nested::catalog_type(&schema).map_err(|e|format!("MAP schema: {e:?}"));
+        }
         if name=="decimal"||name=="numeric"{
             let t=if self.take(Token::L){
                 let w=self.nonnegative()?;
@@ -429,22 +793,253 @@ impl Parser {
                 let s=u8::try_from(s).map_err(|_|"DECIMAL scale out of range")?;
                 crate::numeric::DecimalType::new(w,s).map_err(|_|"invalid DECIMAL precision or scale")?
             }else{crate::numeric::DecimalType::default()};
-            return Ok(LogicalType::Decimal(t));
+            return self.sequence_type_suffix(LogicalType::Decimal(t));
         }
+        if name=="time"&&self.eat("with"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::TimeTz);}
+        if name=="time"&&self.eat("without"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::Time);}
+        if name=="timestamp"&&self.eat("with"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::TimestampTz);}
+        if name=="timestamp"&&self.eat("without"){self.word("time")?;self.word("zone")?;return Ok(LogicalType::Timestamp);}
         if name=="double"{self.eat("precision");}
-        LogicalType::parse(&name).ok_or_else(||format!("unsupported SQL type {name}"))
+        let t=LogicalType::parse(&name).or_else(||self.aliases.get(&name).copied()).ok_or_else(||format!("unsupported SQL type {name}"))?;
+        self.sequence_type_suffix(t)
+    }
+    fn sequence_type_suffix(&mut self,mut t:LogicalType)->Result<LogicalType,String>{
+        while self.take(Token::LB){
+            let dim=if self.take(Token::RB){None}else{
+                let n=self.nonnegative()?;
+                if n==0||n>crate::list::MAX_ELEMENTS{return Err("ARRAY dimension limit".into());}
+                self.expect(Token::RB)?;
+                Some(n as u32)
+            };
+            let child=crate::nested::catalog_schema(t).map_err(|e|format!("sequence child: {e:?}"))?;
+            let schema=if let Some(n)=dim{crate::nested::NestedType::Array(Box::new(child),n)}else{crate::nested::NestedType::List(Box::new(child))};
+            t=crate::nested::catalog_type(&schema).map_err(|e|format!("sequence schema: {e:?}"))?;
+        }
+        Ok(t)
     }
     fn scalar_node(&mut self)->Result<(),String>{
         self.scalar_nodes+=1;
         if self.scalar_nodes>256{Err("scalar expression too large".into())}else{Ok(())}
     }
+    // Capture one parenthesized SELECT as canonical admitted tokens.
+    // Reparse in the current catalog/type scope during statement
+    // preparation. Round-trip equality prevents token reinterpretation.
+    fn subquery_start(&self)->bool{
+        matches!(self.peek(),Some(Token::Word(w)) if w=="select"||w=="with"||w=="values"||w=="table")
+    }
+    fn subquery_source(&mut self)->Result<Scalar,String>{
+        if !self.subquery_start(){return Err("expected SELECT subquery".into());}
+        let start=self.at;let mut nesting=0usize;
+        while let Some(t)=self.peek(){
+            match t{
+                Token::L=>{nesting+=1;if nesting>64{return Err("subquery nesting limit".into());}},
+                Token::R if nesting==0=>{
+                    let tokens=&self.tokens[start..self.at];
+                    let source=render_tokens(tokens);
+                    if lex(&source)?.as_slice()!=tokens{return Err("subquery token round trip unsupported".into());}
+                    self.at+=1;
+                    return Ok(Scalar::TextLiteral(source));
+                }
+                Token::R=>nesting-=1,
+                Token::Semi=>return Err("statement separator inside subquery".into()),
+                _=>{},
+            }
+            self.at+=1;
+        }
+        Err("unterminated subquery".into())
+    }
     fn primary(&mut self,depth:usize)->Result<Scalar,String>{
         if depth>64{return Err("scalar nesting too deep".into());}
         self.scalar_node()?;
+        if self.peek()==Some(&Token::LB){
+            // Preserve the existing fast literal codec, including its large
+            // flat-list limit. Fall back to the expression grammar for nested
+            // lists or computed elements.
+            let start=self.at;
+            if let Ok((text,ty))=self.sequence_literal(){return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(text)),ty,false));}
+            self.at=start;
+            self.expect(Token::LB)?;
+            let mut args=Vec::new();
+            if !self.take(Token::RB){
+                loop{
+                    if args.len()>=64{return Err("recursive LIST constructor argument limit".into());}
+                    args.push(self.scalar(depth+1)?);
+                    if self.take(Token::RB){break;}
+                    self.expect(Token::Comma)?;
+                }
+            }
+            return Ok(Scalar::ListCall(crate::list::Function::ListValue,args));
+        }
+        if self.eat("exists"){
+            self.expect(Token::L)?;
+            return Ok(Scalar::BinaryCall(crate::blob::Function::SubqueryExists,vec![self.subquery_source()?]));
+        }
         if self.take(Token::L){
-            let e=self.scalar(depth+1)?;self.expect(Token::R)?;return Ok(e);
+            if self.subquery_start(){
+                return Ok(Scalar::BinaryCall(crate::blob::Function::SubqueryScalar,vec![self.subquery_source()?]));
+            }
+            if self.take(Token::R){return Ok(Scalar::ListCall(crate::list::Function::Row,Vec::new()));}
+            let e=self.scalar(depth+1)?;
+            if !self.take(Token::Comma){self.expect(Token::R)?;return Ok(e);}
+            let mut args=vec![e];
+            while !self.take(Token::R){
+                if args.len()>=64{return Err("TUPLE argument limit".into());}
+                args.push(self.scalar(depth+1)?);
+                if !self.take(Token::Comma){self.expect(Token::R)?;break;}
+            }
+            return Ok(Scalar::ListCall(crate::list::Function::Row,args));
         }
         if let Some(v)=self.real_literal(){return Ok(Scalar::RealLiteral(v));}
+        if matches!(self.peek(),Some(Token::Text(_))){return Ok(Scalar::TextLiteral(self.text_literal()?));}
+        if matches!(self.tokens.get(self.at+1),Some(Token::Text(_))){
+            let ty=match self.peek(){Some(Token::Word(w))=>LogicalType::parse(w).filter(|t|t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString)),_=>None};
+            if let Some(ty)=ty{
+                self.next();
+                return Ok(Scalar::Cast(Box::new(Scalar::TextLiteral(self.text_literal()?)),ty,false));
+            }
+        }
+        if self.eat("case"){
+            let simple=!matches!(self.peek(),Some(Token::Word(w)) if w=="when");
+            let mut args=if simple{vec![self.scalar(depth+1)?]}else{Vec::new()};
+            let start=args.len();
+            while self.eat("when"){
+                if args.len()>=62+start{return Err("CASE arm limit".into());}
+                args.push(self.scalar(depth+1)?);
+                self.word("then")?;
+                args.push(self.scalar(depth+1)?);
+            }
+            if args.len()==start{return Err("CASE requires WHEN".into());}
+            args.push(if self.eat("else"){self.scalar(depth+1)?}else{Scalar::Literal(None)});
+            self.word("end")?;
+            return Ok(Scalar::BinaryCall(if simple{crate::blob::Function::CaseValue}else{crate::blob::Function::CaseWhen},args));
+        }
+        if self.eat("extract"){
+            self.expect(Token::L)?;let part=self.ident()?;self.word("from")?;
+            let e=self.scalar(depth+1)?;self.expect(Token::R)?;
+            return Ok(Scalar::TemporalPart(part,Box::new(e),false));
+        }
+        if self.tokens.get(self.at+1)==Some(&Token::L){
+            let list=match self.peek(){Some(Token::Word(w))=>crate::list::Function::parse(w),_=>None};
+            if let Some(function)=list{
+                let push_front=matches!(self.peek(),Some(Token::Word(w)) if w=="array_push_front");
+                self.next();self.expect(Token::L)?;
+                if matches!(function,crate::list::Function::UnionValue|crate::list::Function::StructPack|crate::list::Function::StructInsert|crate::list::Function::StructUpdate){
+                    let mut args=Vec::new();
+                    if !matches!(function,crate::list::Function::StructPack|crate::list::Function::UnionValue){
+                        args.push(self.scalar(depth+1)?);
+                        self.expect(Token::Comma)?;
+                    }
+                    loop{
+                        if args.len()>=128{return Err("STRUCT named argument limit".into());}
+                        let field=self.ident()?;
+                        self.expect(Token::Colon)?;self.expect(Token::Op(Compare::Eq))?;
+                        args.push(Scalar::TextLiteral(field));
+                        args.push(self.scalar(depth+1)?);
+                        if !self.take(Token::Comma){break;}
+                    }
+                    self.expect(Token::R)?;
+                    if !function.accepts_arity(args.len()){return Err("invalid named function arity".into());}
+                    return Ok(Scalar::ListCall(function,args));
+                }
+                if function==crate::list::Function::Unnest{
+                    let expr=self.scalar(depth+1)?;
+                    let mut args=vec![expr];
+                    if self.take(Token::Comma){
+                        let name=self.ident()?;
+                        self.expect(Token::Colon)?;self.expect(Token::Op(Compare::Eq))?;
+                        let depth=match name.as_str(){
+                            "recursive"=>if self.eat("true"){crate::nested::MAX_DEPTH as i64}else if self.eat("false"){1}else{return Err("UNNEST recursive requires boolean constant".into());},
+                            "max_depth"=>match self.next(){Some(Token::Int(n)) if n>0&&n<=crate::nested::MAX_DEPTH as u128=>n as i64,_=>return Err("UNNEST max_depth out of range".into())},
+                            _=>return Err("unsupported UNNEST option".into()),
+                        };
+                        args.push(Scalar::Literal(Some(depth)));
+                    }
+                    self.expect(Token::R)?;
+                    return Ok(Scalar::ListCall(function,args));
+                }
+                if function==crate::list::Function::Reduce{
+                    let list=self.scalar(depth+1)?;
+                    self.expect(Token::Comma)?;self.word("lambda")?;
+                    let acc=self.ident()?;self.expect(Token::Comma)?;
+                    let elem=self.ident()?;
+                    let index=if self.take(Token::Comma){self.ident()?}else{String::new()};
+                    if acc==elem||acc==index||elem==index{return Err("duplicate lambda parameter".into());}
+                    self.expect(Token::Colon)?;
+                    let body=self.scalar(depth+1)?;
+                    let mut args=vec![list,Scalar::TextLiteral(acc),Scalar::TextLiteral(elem),Scalar::TextLiteral(index),body];
+                    if self.take(Token::Comma){args.push(self.scalar(depth+1)?);}
+                    self.expect(Token::R)?;
+                    return Ok(Scalar::ListCall(function,args));
+                }
+                if matches!(function,crate::list::Function::Transform|crate::list::Function::Filter){
+                    let list=self.scalar(depth+1)?;
+                    self.expect(Token::Comma)?;self.word("lambda")?;
+                    let param=self.ident()?;
+                    let index=if self.take(Token::Comma){self.ident()?}else{String::new()};
+                    if param==index{return Err("duplicate lambda parameter".into());}
+                    self.expect(Token::Colon)?;
+                    let body=self.scalar(depth+1)?;
+                    self.expect(Token::R)?;
+                    return Ok(Scalar::ListCall(function,vec![list,Scalar::TextLiteral(param),Scalar::TextLiteral(index),body]));
+                }
+                if self.take(Token::R){
+                    if !function.accepts_arity(0){return Err("invalid LIST function arity".into());}
+                    return Ok(Scalar::ListCall(function,Vec::new()));
+                }
+                let mut args=vec![self.scalar(depth+1)?];
+                while self.take(Token::Comma){
+                    if args.len()>=64{return Err("LIST function argument limit".into());}
+                    args.push(self.scalar(depth+1)?);
+                }
+                self.expect(Token::R)?;
+                if !function.accepts_arity(args.len()){return Err("invalid LIST function arity".into());}
+                if push_front{args.swap(0,1);}
+                return Ok(Scalar::ListCall(function,args));
+            }
+            let binary=match self.peek(){Some(Token::Word(w))=>crate::blob::Function::parse(w),_=>None};
+            if let Some(function)=binary{
+                self.next();self.expect(Token::L)?;
+                let mut args=Vec::new();
+                if !self.take(Token::R){
+                    loop{
+                        if args.len()>=32{return Err("binary function argument limit".into());}
+                        args.push(self.scalar(depth+1)?);
+                        if self.take(Token::R){break;}
+                        self.expect(Token::Comma)?;
+                    }
+                }
+                if !function.accepts_arity(args.len()){return Err("invalid binary function arity".into());}
+                return Ok(Scalar::BinaryCall(function,args));
+            }
+            let function=match self.peek(){Some(Token::Word(w))=>crate::temporal::CalendarCall::parse(w),_=>None};
+            if let Some(function)=function{
+                self.next();self.expect(Token::L)?;
+                let mut args=Vec::new();
+                if !self.take(Token::R){
+                    loop{
+                        if args.len()>=6{return Err("temporal argument limit".into());}
+                        args.push(self.scalar(depth+1)?);
+                        if self.take(Token::R){break;}
+                        self.expect(Token::Comma)?;
+                    }
+                }
+                if !function.accepts_arity(args.len()){return Err("invalid temporal function arity".into());}
+                return Ok(Scalar::TemporalCall(function,args));
+            }
+        }
+        let complete=self.eat("date_sub")||self.eat("datesub");
+        if complete||self.eat("date_diff")||self.eat("datediff"){
+            self.expect(Token::L)?;let part=self.text_literal()?;self.expect(Token::Comma)?;
+            let a=self.scalar(depth+1)?;self.expect(Token::Comma)?;
+            let b=self.scalar(depth+1)?;self.expect(Token::R)?;
+            return Ok(Scalar::TemporalDiff(part,Box::new(a),Box::new(b),complete));
+        }
+        let truncate=self.eat("date_trunc")||self.eat("datetrunc");
+        if truncate||self.eat("date_part")||self.eat("datepart"){
+            self.expect(Token::L)?;let part=self.text_literal()?;self.expect(Token::Comma)?;
+            let e=self.scalar(depth+1)?;self.expect(Token::R)?;
+            return Ok(Scalar::TemporalPart(part,Box::new(e),truncate));
+        }
         // Fold a signed numeric literal before range checking, admitting
         // i64::MIN without first trying to represent its positive magnitude.
         if matches!(self.peek(),Some(Token::Int(_))) ||
@@ -468,6 +1063,10 @@ impl Parser {
             let ty=self.logical_type()?;self.expect(Token::R)?;
             return Ok(Scalar::Cast(Box::new(e),ty,try_cast));
         }
+        if self.take(Token::BitOp(crate::list::Function::BitwiseNot)){
+            self.scalar_node()?;
+            return Ok(Scalar::ListCall(crate::list::Function::BitwiseNot,vec![self.primary(depth+1)?]));
+        }
         if self.take(Token::Plus){return self.primary(depth+1);}
         if self.take(Token::Minus){
             return Ok(Scalar::Binary(Arithmetic::Subtract,Box::new(Scalar::Literal(Some(0))),
@@ -475,11 +1074,45 @@ impl Parser {
         }
         Ok(Scalar::Column(self.name()?))
     }
-    fn product(&mut self,depth:usize)->Result<Scalar,String>{
+    fn indexed_primary(&mut self,depth:usize)->Result<Scalar,String>{
         let mut e=self.primary(depth)?;
-        while self.take(Token::Star){
+        loop{
+            if self.take(Token::LB){
+                self.scalar_node()?;
+                let index=self.scalar(depth+1)?;self.expect(Token::RB)?;
+                e=Scalar::ListCall(crate::list::Function::Subscript,vec![e,index]);
+            }else if self.take(Token::Dot){
+                self.scalar_node()?;
+                let field=self.ident()?;
+                e=Scalar::ListCall(crate::list::Function::StructExtract,vec![e,Scalar::TextLiteral(field)]);
+            }else{break;}
+        }
+        Ok(e)
+    }
+    fn power(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.indexed_primary(depth)?;
+        while self.take(Token::Power){
             self.scalar_node()?;
-            e=Scalar::Binary(Arithmetic::Multiply,Box::new(e),Box::new(self.primary(depth)?));
+            e=Scalar::BinaryCall(crate::blob::Function::Math(crate::numeric::MathFunction::Pow),
+                vec![e,self.indexed_primary(depth)?]);
+        }
+        Ok(e)
+    }
+    fn product(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.power(depth)?;
+        loop{
+            if self.take(Token::Star){
+                self.scalar_node()?;
+                e=Scalar::Binary(Arithmetic::Multiply,Box::new(e),Box::new(self.power(depth)?));
+                continue;
+            }
+            use crate::numeric::MathFunction as M;
+            let f=if self.take(Token::Slash){M::Divide}
+                else if self.take(Token::IntSlash){M::IntDivide}
+                else if self.take(Token::Percent){M::Mod}
+                else{break;};
+            self.scalar_node()?;
+            e=Scalar::BinaryCall(crate::blob::Function::Math(f),vec![e,self.power(depth)?]);
         }
         Ok(e)
     }
@@ -498,12 +1131,85 @@ impl Parser {
         if self.eat("not"){
             self.scalar_node()?;return Ok(Scalar::Not(Box::new(self.scalar_not(depth+1)?)));
         }
-        self.sum(depth)
+        let mut e=self.scalar_concat(depth)?;
+        if let Some(Token::Op(op))=self.peek().cloned(){
+            self.next();self.scalar_node()?;
+            let all=self.eat("all");
+            if all||self.eat("any")||self.eat("some"){
+                self.expect(Token::L)?;
+                e=Scalar::BinaryCall(crate::blob::Function::SubqueryQuantified(op,all),vec![e,self.subquery_source()?]);
+            }else{
+                e=Scalar::ListCall(crate::list::Function::Comparison(op),vec![e,self.scalar_concat(depth)?]);
+            }
+        }else if self.eat("is"){
+            let not=self.eat("not");self.scalar_node()?;
+            if self.eat("distinct"){
+                self.word("from")?;
+                e=Scalar::BinaryCall(crate::blob::Function::DistinctFrom(not),vec![e,self.scalar_concat(depth)?]);
+            }else{
+                self.word("null")?;
+                e=Scalar::ListCall(crate::list::Function::IsNull(not),vec![e]);
+            }
+        }else{
+            let saved=self.at;let neg=self.eat("not");
+            use crate::blob::Function as F;
+            if self.eat("between"){
+                self.scalar_node()?;
+                let lo=self.scalar_concat(depth)?;self.word("and")?;
+                let hi=self.scalar_concat(depth)?;
+                e=Scalar::BinaryCall(F::Between(neg),vec![e,lo,hi]);
+            }else if self.eat("in"){
+                self.scalar_node()?;self.expect(Token::L)?;
+                if self.subquery_start(){
+                    return Ok(Scalar::BinaryCall(F::SubqueryQuantified(if neg{Compare::Ne}else{Compare::Eq},neg),vec![e,self.subquery_source()?]));
+                }
+                let mut args=vec![e];
+                loop{
+                    if args.len()>=65{return Err("IN tuple limit".into());}
+                    args.push(self.scalar(depth+1)?);
+                    if !self.take(Token::Comma){break;}
+                }
+                self.expect(Token::R)?;e=Scalar::BinaryCall(F::TupleIn(neg),args);
+            }else{
+                let insensitive=self.eat("ilike");
+                if insensitive||self.eat("like"){
+                    self.scalar_node()?;
+                    let mut args=vec![e,self.scalar_concat(depth)?];
+                    if self.eat("escape"){args.push(self.scalar_concat(depth)?);}
+                    e=Scalar::BinaryCall(F::LikeMatch(insensitive,neg),args);
+                }else{self.at=saved;}
+            }
+        }
+        Ok(e)
+    }
+    fn scalar_concat(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.sum(depth)?;
+        loop{
+            if self.take(Token::Concat){
+                self.scalar_node()?;
+                e=Scalar::BinaryCall(crate::blob::Function::Concat,vec![e,self.sum(depth)?]);
+            }else if let Some(Token::BitOp(op))=self.peek().cloned(){
+                if op==crate::list::Function::BitwiseNot{break;}
+                self.next();self.scalar_node()?;
+                e=Scalar::ListCall(op,vec![e,self.sum(depth)?]);
+            }else{break;}
+        }
+        Ok(e)
+    }
+    fn scalar_json_arrow(&mut self,depth:usize)->Result<Scalar,String>{
+        let mut e=self.scalar_not(depth)?;
+        while let Some(Token::JsonArrow(text))=self.peek().cloned(){
+            self.next();self.scalar_node()?;
+            let path=self.scalar_not(depth)?;
+            let f=if text{crate::list::Function::JsonArrowText}else{crate::list::Function::JsonArrow};
+            e=Scalar::ListCall(f,vec![e,path]);
+        }
+        Ok(e)
     }
     fn scalar_and(&mut self,depth:usize)->Result<Scalar,String>{
-        let mut e=self.scalar_not(depth)?;
+        let mut e=self.scalar_json_arrow(depth)?;
         while self.eat("and"){
-            self.scalar_node()?;e=Scalar::Logic(true,Box::new(e),Box::new(self.scalar_not(depth)?));
+            self.scalar_node()?;e=Scalar::Logic(true,Box::new(e),Box::new(self.scalar_json_arrow(depth)?));
         }
         Ok(e)
     }
@@ -514,16 +1220,401 @@ impl Parser {
         }
         Ok(e)
     }
+    fn json_argument(&mut self)->Result<JsonArgument,String>{
+        if self.eat("null"){return Ok(JsonArgument::Literal(None));}
+        if matches!(self.peek(),Some(Token::Text(_))){return Ok(JsonArgument::Literal(Some(self.text_literal()?)));}
+        Ok(JsonArgument::Column(self.name()?))
+    }
+    fn series_timestamp(&mut self)->Result<Option<i64>,String>{
+        if self.eat("null"){return Ok(None);}
+        let date=if self.eat("date"){true}else{self.word("timestamp")?;false};
+        let s=self.text_literal()?;
+        let n=if date{crate::temporal::date_to_timestamp(crate::temporal::parse_date(&s)?)?}else{crate::temporal::parse_timestamp(&s)?};
+        if n==i64::MIN||n==i64::MAX{return Err("series bounds must be finite".into());}
+        Ok(Some(n))
+    }
+    fn ppr_name(&mut self)->Result<String,String>{
+        let name=self.text_literal()?;
+        let mut bytes=name.bytes();
+        if !bytes.next().is_some_and(|b|b.is_ascii_alphabetic()||b==b'_')||
+            !bytes.all(|b|b.is_ascii_alphanumeric()||b==b'_'){return Err("PPR requires an ordinary table or column identifier".into());}
+        Ok(name.to_ascii_lowercase())
+    }
+    fn ppr_weight_name(&mut self)->Result<Option<String>,String>{
+        if self.eat("null"){Ok(None)}else{self.ppr_name().map(Some)}
+    }
+    fn ppr_size(&mut self)->Result<usize,String>{
+        match self.next(){Some(Token::Int(n))=>usize::try_from(n).map_err(|_|"PPR integer argument overflow".into()),_=>Err("PPR requires a nonnegative integer literal".into())}
+    }
+    fn ppr_real(&mut self)->Result<f64,String>{
+        match self.next(){
+            Some(Token::Int(n))=>Ok(n as f64),
+            Some(Token::Real(s))=>s.parse().map_err(|_|"invalid PPR numeric argument".into()),
+            _=>Err("PPR requires a nonnegative numeric literal".into()),
+        }
+    }
     fn relation(&mut self)->Result<Relation,String>{
+        if self.take(Token::L){
+            let Scalar::TextLiteral(query)=self.subquery_source()?else{return Err("invalid derived query".into());};
+            // Explicit aliases are supported with or without AS.
+            let alias=if self.eat("as"){self.ident()?}
+                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"asof"|"positional"|"natural"|"using"|"group"|"window"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
+                else{".derived".into()};
+            let columns=if self.take(Token::L){
+                let mut names=vec![self.ident()?];
+                while self.take(Token::Comma){if names.len()>=256{return Err("derived alias width limit".into());}names.push(self.ident()?);}
+                self.expect(Token::R)?;Some(names)
+            }else{None};
+            return Ok(Relation{table:".derived".into(),alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,
+                derived:Some(DerivedSource{query,columns})});
+        }
         let first=self.ident()?;
+        if first=="personalized_pagerank"&&self.take(Token::L){
+            let nodes=self.ppr_name()?;self.expect(Token::Comma)?;
+            let node_id=self.ppr_name()?;self.expect(Token::Comma)?;
+            let edges=self.ppr_name()?;self.expect(Token::Comma)?;
+            let source=self.ppr_name()?;self.expect(Token::Comma)?;
+            let target=self.ppr_name()?;self.expect(Token::Comma)?;
+            let edge_weight=self.ppr_weight_name()?;self.expect(Token::Comma)?;
+            let seeds=self.ppr_name()?;self.expect(Token::Comma)?;
+            let seed_id=self.ppr_name()?;self.expect(Token::Comma)?;
+            let seed_weight=self.ppr_weight_name()?;self.expect(Token::Comma)?;
+            let top_k=self.ppr_size()?;
+            let mut options=crate::graph::PprOptions::default();
+            if self.take(Token::Comma){
+                options.damping=self.ppr_real()?;
+                if self.take(Token::Comma){
+                    options.tolerance=self.ppr_real()?;
+                    if self.take(Token::Comma){options.max_iterations=self.ppr_size()?;}
+                }
+            }
+            self.expect(Token::R)?;
+            let alias=if self.eat("as"){self.ident()?}else{first.clone()};
+            let ppr_source=Some(PprSource{nodes,node_id,edges,source,target,edge_weight,seeds,seed_id,seed_weight,top_k,options});
+            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:None,ppr_source,derived:None});
+        }
+        if first=="unnest"&&self.take(Token::L){
+            let input=self.scalar(0)?;
+            self.expect(Token::R)?;
+            let ordinality=if self.eat("with"){self.word("ordinality")?;true}else{false};
+            let alias=if self.eat("as"){self.ident()?}else{first.clone()};
+            let columns=if self.take(Token::L){
+                let mut names=vec![self.ident()?];
+                while self.take(Token::Comma){
+                    if names.len()>=2{return Err("UNNEST column alias width".into());}
+                    names.push(self.ident()?);
+                }
+                self.expect(Token::R)?;Some(names)
+            }else{None};
+            return Ok(Relation{table:first,alias,json_source:None,series_source:None,unnest_source:Some(UnnestSource{input,ordinality,columns}),ppr_source:None,derived:None});
+        }
+        if matches!(first.as_str(),"range"|"generate_series")&&self.take(Token::L){
+            let mut args=Vec::new();
+            let mut input_columns=Vec::new();
+            let temporal=if matches!(self.peek(),Some(Token::Word(w)) if w=="date"||w=="timestamp")||
+                (matches!(self.peek(),Some(Token::Word(w)) if w=="null")&&self.tokens.get(self.at+1)==Some(&Token::Comma)&&matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="date"||w=="timestamp")){
+                let start=self.series_timestamp()?;self.expect(Token::Comma)?;
+                let stop=self.series_timestamp()?;self.expect(Token::Comma)?;
+                let step=if self.eat("null"){None}else{self.word("interval")?;Some(crate::temporal::Interval::parse(&self.text_literal()?)?)};
+                Some(TemporalSeries{start,stop,step})
+            }else{
+            loop{
+                if args.len()>=3{return Err("series accepts at most three arguments".into());}
+                if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"null"|"true"|"false")){
+                    input_columns.push(Some(self.name()?));args.push(None);
+                }else{
+                    let value=self.literal()?.map(|n|match n{
+                        Integer::Signed(v)=>i64::try_from(v).map_err(|_|"series BIGINT argument overflow"),
+                        Integer::Unsigned(v)=>i64::try_from(v).map_err(|_|"series BIGINT argument overflow"),
+                    }).transpose()?;
+                    args.push(value);input_columns.push(None);
+                }
+                if !self.take(Token::Comma){break;}
+            }
+            None};
+            self.expect(Token::R)?;
+            let ordinality=if self.eat("with"){self.word("ordinality")?;true}else{false};
+            let alias=if self.eat("as"){self.ident()?}else{first.clone()};
+            let columns=if self.take(Token::L){
+                let mut names=vec![self.ident()?];
+                while self.take(Token::Comma){
+                    if names.len()>=2{return Err("series column alias width".into());}
+                    names.push(self.ident()?);
+                }
+                self.expect(Token::R)?;
+                Some(names)
+            }else{None};
+            let inclusive=first=="generate_series";
+            return Ok(Relation{table:first,alias,json_source:None,series_source:Some(SeriesSource{args,input_columns,temporal,inclusive,ordinality,columns}),unnest_source:None,ppr_source:None,derived:None});
+        }
+        if matches!(first.as_str(),"json_each"|"json_tree")&&self.take(Token::L){
+            let document=self.json_argument()?;
+            let path=if self.take(Token::Comma){self.json_argument()?}else{JsonArgument::Literal(Some("$".into()))};
+            self.expect(Token::R)?;
+            let alias=if self.eat("as"){self.ident()?}else{first.clone()};
+            let tree=first=="json_tree";
+            return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None,unnest_source:None,ppr_source:None,derived:None});
+        }
         let (table,default_alias)=if self.take(Token::Dot){
             if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
             let name=self.ident()?;(format!("recurring.{name}"),name)
         }else{(first.clone(),first)};
-        let alias=if self.eat("as"){self.ident()?}else{default_alias};
-        Ok(Relation{table,alias})
+        let alias=if self.eat("as"){self.ident()?}
+            else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),
+                "where"|"join"|"inner"|"left"|"right"|"full"|"outer"|"semi"|"anti"|"cross"|"asof"|
+                "positional"|"natural"|"using"|"on"|"group"|"having"|"window"|"qualify"|"order"|"limit"|"offset"|
+                "union"|"intersect"|"except"|"fetch"|"sample"|"tablesample"|"pivot"|"unpivot"|"with"|"returning"
+            )){self.ident()?}else{default_alias};
+        Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None})
     }
+    fn window_bound(&mut self,unit:FrameUnit)->Result<FrameBound,String>{
+        use FrameBound::*;
+        if self.eat("unbounded"){
+            if self.eat("preceding"){return Ok(UnboundedPreceding);}
+            self.word("following")?;return Ok(UnboundedFollowing);
+        }
+        if self.eat("current"){self.word("row")?;return Ok(Current);}
+        if self.eat("interval"){
+            if unit!=FrameUnit::Range{return Err("INTERVAL offset requires RANGE".into());}
+            let raw=if matches!(self.peek(),Some(Token::Text(_))){
+                let raw=self.text_literal()?;
+                // Also support the standard INTERVAL '3' DAY spelling.
+                if raw.parse::<i128>().is_ok(){format!("{raw} {}",self.ident()?)}else{raw}
+            }else{
+                let n=self.nonnegative()?;
+                format!("{n} {}",self.ident()?)
+            };
+            let i=crate::temporal::Interval::parse(&raw)?;
+            if i.months<0||i.days<0||i.micros<0{return Err("negative or mixed-sign window interval".into());}
+            if self.eat("preceding"){return Ok(IntervalPreceding(i.months,i.days,i.micros));}
+            self.word("following")?;return Ok(IntervalFollowing(i.months,i.days,i.micros));
+        }
+        self.take(Token::Plus);
+        if unit==FrameUnit::Range{
+            if let Some(Token::Real(raw))=self.peek().cloned(){
+                self.next();
+                let (whole,frac)=raw.split_once('.').ok_or("RANGE decimal offset requires fixed-point notation")?;
+                if frac.is_empty()||frac.len()>38||!whole.bytes().chain(frac.bytes()).all(|b|b.is_ascii_digit()){
+                    return Err("invalid RANGE decimal offset".into());
+                }
+                let n=format!("{whole}{frac}").parse::<u128>().map_err(|_|"RANGE decimal offset overflow")?;
+                if n>=10u128.pow(38){return Err("RANGE decimal offset exceeds 38 digits".into());}
+                let scale=frac.len() as u8;
+                if self.eat("preceding"){return Ok(DecimalPreceding(n,scale));}
+                self.word("following")?;return Ok(DecimalFollowing(n,scale));
+            }
+        }
+        let n=match self.next(){Some(Token::Int(n))=>usize::try_from(n).map_err(|_|"window offset overflow")?,
+            _=>return Err("expected nonnegative window offset".into())};
+        if self.eat("preceding"){Ok(Preceding(n))}
+        else{self.word("following")?;Ok(Following(n))}
+    }
+    fn window_probability(&mut self)->Result<(i64,u64),String>{
+        let neg=self.take(Token::Minus);if !neg{self.take(Token::Plus);}
+        let raw=match self.next(){
+            Some(Token::Int(n))=>n.to_string(),Some(Token::Real(s))=>s,
+            _=>return Err("window quantile requires a constant decimal probability".into()),
+        };
+        let (whole,frac)=raw.split_once('.').unwrap_or((&raw,""));
+        if frac.len()>18||!whole.bytes().chain(frac.bytes()).all(|b|b.is_ascii_digit()){
+            return Err("window quantile requires fixed-point probability with <=18 fractional digits".into());
+        }
+        let den=10u64.pow(frac.len() as u32);
+        let num=format!("{whole}{frac}").parse::<u64>().map_err(|_|"invalid window quantile probability")?;
+        if num>den{return Err("quantile probability must be between -1 and 1".into());}
+        Ok((if neg{-(num as i64)}else{num as i64},den))
+    }
+    fn window_item(&mut self)->Result<Option<Item>,String>{
+        use WindowKind::*;
+        let kind=match self.peek(){
+            Some(Token::Word(w))=>match w.as_str(){
+                "row_number"=>RowNumber,"rank"=>Rank,"dense_rank"=>DenseRank,
+                "percent_rank"=>PercentRank,"cume_dist"=>CumeDist,"ntile"=>Ntile(0),
+                "lag"=>Lag(1),"lead"=>Lead(1),"first_value"=>FirstValue,"last_value"=>LastValue,"nth_value"=>NthValue(0),
+                "count"=>Count,"sum"=>Sum,"avg"=>Avg,"min"=>Min,"max"=>Max,"median"=>Median,"mode"=>Mode,
+                "quantile_cont"=>QuantileCont(0,1),"quantile_disc"|"quantile"=>QuantileDisc(0,1),
+                _=>match crate::statistics::Statistic::parse(w){Some(s)=>Stat(s),None=>return Ok(None)},
+            },
+            _=>return Ok(None),
+        };
+        if self.tokens.get(self.at+1)!=Some(&Token::L){return Ok(None);}
+        // Ordinary aggregate calls must remain with the aggregate parser.
+        if kind.aggregate(){
+            let mut depth=0usize;let mut over=false;
+            for (i,t) in self.tokens.iter().enumerate().skip(self.at+1){
+                match t{
+                    Token::L=>depth+=1,
+                    Token::R=>{depth-=1;if depth==0{
+                        over=matches!(self.tokens.get(i+1),Some(Token::Word(w)) if w=="over"||w=="filter");break;
+                    }},
+                    _=>{},
+                }
+            }
+            if !over{return Ok(None);}
+        }
+        self.ident()?;self.expect(Token::L)?;
+        let distinct=self.eat("distinct");
+        if distinct&&!matches!(kind,Count|Sum|Avg|Min|Max){return Err("DISTINCT not yet supported for this window function".into());}
+        let mut args=Vec::new();
+        let mut offset_arg=false;let mut default_arg=false;
+        let kind=match kind{
+            Ntile(_)=>{let n=self.nonnegative()?;if n==0{return Err("NTILE requires a positive bucket count".into());}Ntile(n)},
+            Lag(_)|Lead(_)=>{
+                args.push(Scalar::Column(self.name()?));
+                if self.take(Token::Comma){
+                    offset_arg=true;args.push(self.scalar(0)?);
+                    if self.take(Token::Comma){default_arg=true;args.push(self.scalar(0)?);}
+                }
+                kind
+            }
+            NthValue(_)=>{
+                args.push(Scalar::Column(self.name()?));self.expect(Token::Comma)?;
+                let n=self.nonnegative()?;if n==0{return Err("NTH_VALUE requires a positive index".into());}NthValue(n)
+            }
+            Count if self.take(Token::Star)=>CountStar,
+            QuantileCont(..)|QuantileDisc(..)=>{
+                args.push(Scalar::Column(self.name()?));self.expect(Token::Comma)?;
+                let (n,d)=self.window_probability()?;
+                if matches!(kind,QuantileCont(..)){QuantileCont(n,d)}else{QuantileDisc(n,d)}
+            }
+            Stat(s)=>{
+                args.push(Scalar::Column(self.name()?));
+                if s.arity()==2{self.expect(Token::Comma)?;args.push(Scalar::Column(self.name()?));}
+                Stat(s)
+            }
+            k if k.has_value()=>{args.push(Scalar::Column(self.name()?));k}
+            _=>kind,
+        };
+        let ignore_nulls=if self.eat("ignore"){self.word("nulls")?;true}
+            else{if self.eat("respect"){self.word("nulls")?;}false};
+        if ignore_nulls&&!matches!(kind,Lag(_)|Lead(_)|FirstValue|LastValue|NthValue(_)){
+            return Err("IGNORE NULLS unsupported for this window function".into());
+        }
+        self.expect(Token::R)?;
+        if distinct&&kind==CountStar{return Err("COUNT(DISTINCT *) is invalid".into());}
+        let filtered=self.eat("filter");
+        if filtered{
+            if !kind.aggregate(){return Err("FILTER requires a window aggregate".into());}
+            self.expect(Token::L)?;self.eat("where");
+            args.push(self.scalar(0)?);self.expect(Token::R)?;
+        }
+        self.word("over")?;
+        let (parent,mut spec,keys,copying)=if self.take(Token::L){
+            let (parent,spec,keys)=self.window_definition()?;
+            (parent,spec,keys,true)
+        }else{
+            (Some(self.ident()?),WindowSpec{kind,partitions:0,descending:0,nulls_first:0,frame:None,
+                ignore_nulls,exclude:FrameExclude::None,named:false,distinct,filtered,offset_arg,default_arg},
+                Vec::new(),false)
+        };
+        spec.kind=kind;spec.ignore_nulls=ignore_nulls;spec.distinct=distinct;spec.filtered=filtered;
+        spec.offset_arg=offset_arg;spec.default_arg=default_arg;
+        args.extend(keys);
+        if let Some(name)=parent{
+            // Parser-local markers are stripped before the AST is
+            // returned. Direct reference and copying have distinct
+            // frame semantics in DuckDB.
+            spec.named=true;args.push(Scalar::TextLiteral(name));args.push(Scalar::Boolean(copying));
+        }else{Self::validate_window(spec)?;}
+        Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))))
+    }
+    fn window_definition(&mut self)->Result<(Option<String>,WindowSpec,Vec<Scalar>),String>{
+        let parent=if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"partition"|"order"|"rows"|"range"|"groups"|"exclude")){
+            Some(self.ident()?)
+        }else{None};
+        let mut args=Vec::new();
+        let mut partitions=0u8;let mut descending=0u32;let mut nulls_first=0u32;
+        if self.eat("partition"){
+            self.word("by")?;
+            loop{
+                if partitions>=32{return Err("window partition key limit".into());}
+                args.push(Scalar::Column(self.name()?));partitions+=1;
+                if !self.take(Token::Comma){break;}
+            }
+        }
+        if self.eat("order"){
+            self.word("by")?;let mut n=0u32;
+            loop{
+                if n>=32{return Err("window ordering key limit".into());}
+                args.push(Scalar::Column(self.name()?));
+                if self.eat("desc"){descending|=1u32<<n;}else{self.eat("asc");}
+                if self.eat("nulls"){
+                    if self.eat("first"){nulls_first|=1u32<<n;}else{self.word("last")?;}
+                }
+                n+=1;if !self.take(Token::Comma){break;}
+            }
+        }
+        let unit=if self.eat("rows"){Some(FrameUnit::Rows)}
+            else if self.eat("groups"){Some(FrameUnit::Groups)}
+            else if self.eat("range"){Some(FrameUnit::Range)}else{None};
+        let frame=if let Some(unit)=unit{
+            let between=self.eat("between");
+            let start=self.window_bound(unit)?;
+            let end=if between{self.word("and")?;self.window_bound(unit)?}else{FrameBound::Current};
+            use FrameBound::*;
+            if start==UnboundedFollowing||end==UnboundedPreceding||start.coordinate()>end.coordinate(){
+                return Err("invalid window frame bounds".into());
+            }
+            let interval=[start,end].iter().any(|b|b.interval_offset().is_some());
+            if interval&&[start,end].iter().any(|b|b.offset().is_some()){
+                return Err("cannot mix numeric and INTERVAL RANGE offsets".into());
+            }
+            Some(WindowFrame{unit,start,end})
+        }else{None};
+        let exclude=if self.eat("exclude"){
+            if frame.is_none(){return Err("EXCLUDE requires an explicit frame".into());}
+            if self.eat("current"){self.word("row")?;FrameExclude::Current}
+            else if self.eat("group"){FrameExclude::Group}
+            else if self.eat("ties"){FrameExclude::Ties}
+            else{self.word("no")?;self.word("others")?;FrameExclude::None}
+        }else{FrameExclude::None};
+        self.expect(Token::R)?;
+        let spec=WindowSpec{kind:WindowKind::RowNumber,partitions,descending,nulls_first,frame,ignore_nulls:false,exclude,named:false,distinct:false,filtered:false,offset_arg:false,default_arg:false};
+        if parent.is_none(){Self::validate_window_layout(spec,args.len())?;}
+        Ok((parent,spec,args))
+    }
+    fn validate_window_layout(spec:WindowSpec,keys:usize)->Result<(),String>{
+        let order=keys.checked_sub(usize::from(spec.partitions)).ok_or("invalid window layout")?;
+        if order>32{return Err("window ordering key limit".into());}
+        if let Some(f)=spec.frame{
+            if f.unit==FrameUnit::Range&&[f.start,f.end].iter().any(|b|b.is_offset())&&order!=1{
+                return Err("RANGE offset requires exactly one ORDER BY column".into());
+            }
+            if f.unit==FrameUnit::Groups&&order==0{return Err("GROUPS requires ORDER BY".into());}
+        }
+        Ok(())
+    }
+    fn inherit_window(name:&str,base:&(WindowSpec,Vec<Scalar>),mut child:WindowSpec,
+        local:Vec<Scalar>,copying:bool)->Result<(WindowSpec,Vec<Scalar>),String>{
+        let (parent,keys)=base;
+        if copying&&parent.frame.is_some(){return Err(format!("cannot copy frame clause of window {name}"));}
+        let pp=usize::from(parent.partitions);let cp=usize::from(child.partitions);
+        let inherited_order=keys.len().checked_sub(pp).ok_or("invalid inherited window")?;
+        let local_order=local.len().checked_sub(cp).ok_or("invalid local window")?;
+        if pp!=0&&cp!=0{return Err(format!("cannot override PARTITION BY clause of window {name}"));}
+        if inherited_order!=0&&local_order!=0{return Err(format!("cannot override ORDER BY clause of window {name}"));}
+        let mut merged=Vec::with_capacity(keys.len()+local.len());
+        if cp!=0{merged.extend_from_slice(&local[..cp]);}else{merged.extend_from_slice(&keys[..pp]);child.partitions=parent.partitions;}
+        if local_order!=0{merged.extend_from_slice(&local[cp..]);}else{
+            merged.extend_from_slice(&keys[pp..]);child.descending=parent.descending;child.nulls_first=parent.nulls_first;
+        }
+        if !copying{child.frame=parent.frame;child.exclude=parent.exclude;}
+        child.named=false;
+        Self::validate_window_layout(child,merged.len())?;
+        Ok((child,merged))
+    }
+    fn validate_window(spec:WindowSpec)->Result<(),String>{
+        if spec.frame.is_some()&&matches!(spec.kind,WindowKind::Lag(_)|WindowKind::Lead(_)){
+            return Err("explicit frames for LAG/LEAD not yet supported".into());
+        }
+        if spec.exclude!=FrameExclude::None&&!spec.kind.framed(){
+            return Err("EXCLUDE requires a frame-sensitive window function".into());
+        }
+        Ok(())
+    }
+
     fn item(&mut self)->Result<Item,String>{
+        if let Some(window)=self.window_item()?{return Ok(window);}
         if self.take(Token::Star){return Ok(Item::Star);}
         if let Some(spec)=self.regex_function()?{return Ok(Item::Regex(spec));}
         if let Some(spec)=self.text_transform()?{return Ok(Item::TextTransform(spec));}
@@ -533,18 +1624,33 @@ impl Parser {
         let saved=self.at;
         if matches!(self.peek(),Some(Token::Word(_))){
             if let Ok(name)=self.name(){
-                if let Some(spec)=self.pattern_after(name)?{return Ok(Item::Pattern(spec));}
+                if let Ok(Some(spec))=self.pattern_after(name){
+                    // Preserve the dictionary fast path for a standalone
+                    // literal pattern; otherwise use the scalar grammar.
+                    if !matches!(self.peek(),Some(Token::Word(w)) if w=="and"||w=="or"||w=="is"){
+                        return Ok(Item::Pattern(spec));
+                    }
+                }
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if w!="cast" && w!="try_cast" && w!="not") &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
+            if let Some(stat)=crate::statistics::Statistic::parse(&word){
+                let mut args=vec![Scalar::Column(self.name()?)];
+                if stat.arity()==2{self.expect(Token::Comma)?;args.push(Scalar::Column(self.name()?));}
+                self.expect(Token::R)?;
+                return Ok(Item::Expression(Scalar::ListCall(crate::list::Function::Statistical(stat),args)));
+            }
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
                 "min"=>Agg::Min,"max"=>Agg::Max,"avg"=>Agg::Avg,_=>return Err("unsupported aggregate or function".into())};
             if self.eat("distinct"){
-                let name=self.name()?;self.expect(Token::R)?;
-                return Ok(Item::Aggregate(agg,Some(name)));
+                let e=self.scalar(0)?;self.expect(Token::R)?;
+                return Ok(match e{
+                    Scalar::Column(n)=>Item::Aggregate(agg,Some(n)),
+                    e=>Item::AggregateExpression(agg,e),
+                });
             }
             if self.take(Token::Star){
                 if agg!=Agg::Count{return Err("only COUNT accepts *".into());}
@@ -570,12 +1676,41 @@ impl Parser {
         self.node()?;
         if self.eat("not"){return Ok(Condition::Not(Box::new(self.atom(depth+1)?)));}
         if self.take(Token::L){let c=self.disjunction(depth+1)?;self.expect(Token::R)?;return Ok(c);}
+        if self.eat("exists"){
+            self.expect(Token::L)?;
+            let Scalar::TextLiteral(source)=self.subquery_source()?else{return Err("invalid EXISTS source".into());};
+            return Ok(Condition::SubqueryExists(source));
+        }
         if let Some(spec)=self.regex_function()?{return Ok(Condition::Regex(spec));}
         if let Some(spec)=self.pattern_function()?{return Ok(Condition::Pattern(spec));}
-        let n=self.name()?;
+        let n=if self.having_aggregates.is_some()&&matches!(self.peek(),Some(Token::Word(w)) if matches!(w.as_str(),"count"|"sum"|"min"|"max"|"avg"))&&self.tokens.get(self.at+1)==Some(&Token::L){
+            let distinct=matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="distinct");
+            let item=self.item()?;
+            if !matches!(&item,Item::Aggregate(..)|Item::AggregateExpression(..)){return Err("HAVING requires aggregate reference".into());}
+            let aggregates=self.having_aggregates.as_mut().expect("HAVING scope");
+            if aggregates.len()>=32{return Err("HAVING aggregate limit".into());}
+            let name=format!(".having_{}",aggregates.len());
+            aggregates.push((name.clone(),item,distinct));
+            Name{qualifier:None,column:name}
+        }else{self.name()?};
         if let Some(spec)=self.pattern_after(n.clone())?{return Ok(Condition::Pattern(spec));}
         if self.eat("is"){
-            let not=self.eat("not");self.word("null")?;
+            let not=self.eat("not");
+            if self.eat("distinct"){
+                self.word("from")?;
+                // Lower to a two-valued expression using existing
+                // exact literal comparison and null-mask operators.
+                // For a non-NULL RHS: NOT NULL AND equality.
+                let eq=self.comparison_literal(n.clone(),Compare::Eq)?;
+                let same=if matches!(&eq,Condition::Compare(_,_,None)){
+                    Condition::IsNull(n)
+                }else{
+                    self.node()?;self.node()?;self.node()?;
+                    Condition::And(Box::new(Condition::Not(Box::new(Condition::IsNull(n)))),Box::new(eq))
+                };
+                return Ok(if not{same}else{self.node()?;Condition::Not(Box::new(same))});
+            }
+            self.word("null")?;
             let c=Condition::IsNull(n);
             return Ok(if not{Condition::Not(Box::new(c))}else{c});
         }
@@ -591,6 +1726,10 @@ impl Parser {
             Some(Condition::And(Box::new(lower),Box::new(upper)))
         }else if self.eat("in"){
             self.expect(Token::L)?;
+            if self.subquery_start(){
+                let Scalar::TextLiteral(source)=self.subquery_source()?else{return Err("invalid IN source".into());};
+                return Ok(Condition::SubqueryCompare(n,if negated{Compare::Ne}else{Compare::Eq},negated,source));
+            }
             let mut terms=vec![self.comparison_literal(n.clone(),Compare::Eq)?];
             while self.take(Token::Comma){
                 // Charge both the additional leaf and its OR node.
@@ -606,9 +1745,23 @@ impl Parser {
         self.at=saved;
         if !matches!(self.peek(),Some(Token::Op(_))){return Ok(Condition::Truth(n));}
         let Some(Token::Op(op))=self.next()else{unreachable!()};
+        let all=self.eat("all");
+        if all||self.eat("any")||self.eat("some"){
+            self.expect(Token::L)?;
+            let Scalar::TextLiteral(source)=self.subquery_source()?else{return Err("invalid quantified source".into());};
+            return Ok(Condition::SubqueryCompare(n,op,all,source));
+        }
+        // Qualified RHS columns permit an explicit correlation edge.
+        // Ordinary literals, including NULL/TRUE/FALSE, keep their
+        // original grammar. General column predicates still require
+        // a dedicated binder and are not lowered as literals.
+        if matches!(self.peek(),Some(Token::Word(_)))&&self.tokens.get(self.at+1)==Some(&Token::Dot){
+            return Ok(Condition::ColumnCompare(n,op,self.name()?));
+        }
         self.comparison_literal(n,op)
     }
     fn comparison_literal(&mut self,n:Name,op:Compare)->Result<Condition,String>{
+        if self.peek()==Some(&Token::LB){return Ok(Condition::TextCompare(n,op,self.sequence_literal()?.0));}
         if matches!(self.peek(),Some(Token::Text(_))){
             return Ok(Condition::TextCompare(n,op,self.text_literal()?));
         }
@@ -639,12 +1792,24 @@ impl Parser {
     // INTERSECT binds more tightly than UNION and EXCEPT. Each
     // level is left associative; a single final tail applies to the
     // whole compound, not the last operand.
-    // WITH is a query-local prefix, not a catalog mutation. Nested WITH remains outside this grammar.
+    // WITH is a query-local prefix, not a catalog mutation.
     fn query(&mut self)->Result<Select,String>{
         if self.eat("with"){self.with_select()}
-        else{self.word("select")?;self.select()}
+        else{let head=self.query_head()?;self.select_compound(head)}
+    }
+    fn query_head(&mut self)->Result<QueryHead,String>{
+        if self.eat("values"){Ok(QueryHead::Values)}
+        else if self.eat("table"){Ok(QueryHead::Table)}
+        else{self.word("select")?;Ok(QueryHead::Select)}
     }
     fn with_select(&mut self)->Result<Select,String>{
+        if self.with_depth>=16{return Err("nested WITH depth limit".into());}
+        self.with_depth+=1;
+        let result=self.with_select_inner();
+        self.with_depth-=1;
+        result
+    }
+    fn with_select_inner(&mut self)->Result<Select,String>{
         let recursive=self.eat("recursive");
         let mut ctes=Vec::new();
         let mut names=std::collections::BTreeSet::new();
@@ -686,42 +1851,98 @@ impl Parser {
                 Some(key)
             }else{None};
             self.word("as")?;
-            self.eat("materialized");
+            // NOT MATERIALIZED is a planning hint. The bounded engine
+            // still shares a query-local relation when inlining is
+            // unavailable; do not duplicate volatile expressions.
+            if self.eat("not"){self.word("materialized")?;}else{self.eat("materialized");}
             self.expect(Token::L)?;
-            self.word("select")?;
-            let source=self.select()?;
+            let source=self.query()?;
             self.expect(Token::R)?;
             ctes.push(Cte{name,columns,source,recursive,key,payload});
             if !self.take(Token::Comma){break;}
         }
-        self.word("select")?;
-        let mut query=self.select()?;query.ctes=ctes;Ok(query)
+        let head=self.query_head()?;
+        let mut query=self.select_compound(head)?;query.ctes=ctes;Ok(query)
     }
-    fn select(&mut self)->Result<Select,String>{
+    fn select(&mut self)->Result<Select,String>{self.select_compound(QueryHead::Select)}
+    fn select_compound(&mut self,head:QueryHead)->Result<Select,String>{
         let mut budget=32;
-        let mut select=self.set_term(&mut budget)?;
+        let mut select=self.set_term(&mut budget,head)?;
         loop{
             let kind=if self.eat("union"){SetKind::Union}
                 else if self.eat("except"){SetKind::Except}else{break;};
             budget=budget.checked_sub(1).ok_or("set operation limit")?;
             let all=self.eat("all");if !all{self.eat("distinct");}
             let by_name=if kind==SetKind::Union&&self.eat("by"){self.word("name")?;true}else{false};
-            self.word("select")?;
-            select.set_ops.push((SetOp{kind,all,by_name},self.set_term(&mut budget)?));
+            let head=self.query_head()?;
+            select.set_ops.push((SetOp{kind,all,by_name},self.set_term(&mut budget,head)?));
         }
         let (order,limit,offset)=self.select_tail()?;
         select.order=order;select.limit=limit;select.offset=offset;
         Ok(select)
     }
-    fn set_term(&mut self,budget:&mut usize)->Result<Select,String>{
-        let mut select=self.select_core()?;
+    fn set_term(&mut self,budget:&mut usize,head:QueryHead)->Result<Select,String>{
+        let mut select=self.query_core(budget,head)?;
         while self.eat("intersect"){
             *budget=budget.checked_sub(1).ok_or("set operation limit")?;
             let all=self.eat("all");if !all{self.eat("distinct");}
-            self.word("select")?;
-            select.set_ops.push((SetOp{kind:SetKind::Intersect,all,by_name:false},self.select_core()?));
+            let head=self.query_head()?;
+            let rhs=self.query_core(budget,head)?;
+            select.set_ops.push((SetOp{kind:SetKind::Intersect,all,by_name:false},rhs));
         }
         Ok(select)
+    }
+    fn query_core(&mut self,budget:&mut usize,head:QueryHead)->Result<Select,String>{
+        match head{
+            QueryHead::Select=>self.select_core(),
+            QueryHead::Values=>self.values_core(budget),
+            QueryHead::Table=>{
+                let relation=self.relation()?;
+                Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+                    items:vec![Item::Star],relations:vec![relation],equalities:Vec::new(),range_comparisons:Vec::new(),
+                    join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,
+                    using_join:None,using_columns:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),
+                    grouping_sets:None,having:None,qualify:None,aliases:vec![None],
+                    order:Vec::new(),limit:None,offset:0})
+            }
+        }
+    }
+    // VALUES is a bag of scalar rows. Reuse scalar projection and
+    // positional UNION ALL type alignment. A multirow right operand
+    // remains nested, so EXCEPT/INTERSECT see the whole input bag.
+    fn values_core(&mut self,budget:&mut usize)->Result<Select,String>{
+        fn unit(items:Vec<Item>)->Select{
+            let width=items.len();
+            Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false;width],
+                items,relations:vec![Relation{table:"range".into(),alias:".scalar_unit".into(),json_source:None,
+                    series_source:Some(SeriesSource{args:vec![Some(1)],input_columns:vec![None],
+                        temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
+                    unnest_source:None,ppr_source:None,derived:None}],
+                equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),
+                join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),
+                joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,
+                aliases:(0..width).map(|i|Some(format!("col{i}"))).collect(),
+                order:Vec::new(),limit:None,offset:0}
+        }
+        let mut first:Option<Select>=None;
+        loop{
+            self.expect(Token::L)?;
+            let mut items=Vec::new();
+            loop{
+                if items.len()>=256{return Err("VALUES column limit".into());}
+                items.push(Item::Expression(self.scalar(0)?));
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;
+            let row=unit(items);
+            if let Some(q)=&mut first{
+                if q.items.len()!=row.items.len(){return Err("VALUES row width mismatch".into());}
+                *budget=budget.checked_sub(1).ok_or("VALUES/set operation limit")?;
+                q.set_ops.push((SetOp{kind:SetKind::Union,all:true,by_name:false},row));
+            }else{first=Some(row);}
+            if !self.take(Token::Comma){break;}
+        }
+        Ok(first.expect("at least one VALUES row"))
     }
     fn select_core(&mut self)->Result<Select,String>{
         let distinct=if self.eat("distinct"){
@@ -741,7 +1962,7 @@ impl Parser {
         loop{
             // The aggregate grammar admits DISTINCT only directly
             // after a recognized aggregate's opening parenthesis.
-            let distinct_arg=matches!(self.peek(),Some(Token::Word(w)) if matches!(w.as_str(),"count"|"sum"|"min"|"max"))
+            let distinct_arg=matches!(self.peek(),Some(Token::Word(w)) if matches!(w.as_str(),"count"|"sum"|"min"|"max"|"avg"))
                 &&self.tokens.get(self.at+1)==Some(&Token::L)
                 &&matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="distinct");
             let item=self.item()?;
@@ -749,12 +1970,51 @@ impl Parser {
                 if matches!(&item,Item::Star){return Err("cannot alias star".into());}
                 Some(self.ident()?)
             }else{None};
-            items.push(item);aliases.push(alias);distinct_args.push(distinct_arg);
+            let window=matches!(&item,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)));
+            items.push(item);aliases.push(alias);distinct_args.push(distinct_arg&&!window);
             if !self.take(Token::Comma){break;}
         }
-        self.word("from")?;
-        let mut relations=vec![self.relation()?];let mut equalities=Vec::new();let mut joins=Vec::new();
+        let first=if self.eat("from"){self.relation()?}
+        else if items.iter().any(|i|matches!(i,Item::Expression(Scalar::ListCall(crate::list::Function::Unnest,_)))){
+            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}
+        }else{
+            // A SELECT of scalar expressions has one implicit row.
+            // Reuse the native series source, with an internal alias
+            // and column that cannot be named by the SQL lexer.
+            if items.iter().any(|i|matches!(i,Item::Star|Item::Column(_)|Item::Aggregate(..)|Item::AggregateExpression(..))){
+                return Err("FROM required for column or aggregate projection".into());
+            }
+            Relation{table:"range".into(),alias:".scalar_unit".into(),json_source:None,
+                series_source:Some(SeriesSource{args:vec![Some(1)],input_columns:vec![None],
+                    temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
+                unnest_source:None,ppr_source:None,derived:None}
+        };
+        let mut relations=vec![first];let mut equalities=Vec::new();let mut range_comparisons=Vec::new();let mut joins=Vec::new();
+        let mut join_expressions=Vec::new();let mut join_predicates=Vec::new();let mut asof=false;let mut positional=false;let mut using_join=None;
         loop{
+            let comma=self.take(Token::Comma);
+            let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};
+            if comma||cross{
+                let lateral=self.eat("lateral");
+                let relation=self.relation()?;
+                let expansion=relation.json_source.is_some()||relation.unnest_source.is_some()||relation.series_source.is_some();
+                if lateral||expansion{
+                    if relations.len()!=1||!expansion{return Err("lateral expansion requires one preceding table and a supported table function".into());}
+                    relations.push(relation);joins.push(JoinType::Inner);break;
+                }
+                if joins.iter().any(|j|*j!=JoinType::Inner){return Err("multiway outer/semi/anti joins not yet supported".into());}
+                relations.push(relation);joins.push(JoinType::Inner);
+                if relations.len()>16{return Err("too many relations".into());}
+                continue;
+            }
+            if self.eat("positional"){
+                if !joins.is_empty(){return Err("POSITIONAL currently requires exactly two inputs".into());}
+                self.word("join")?;relations.push(self.relation()?);
+                joins.push(JoinType::Full);positional=true;continue;
+            }
+            let natural=self.eat("natural");
+            let this_asof=self.eat("asof");
+            if natural&&this_asof{return Err("NATURAL ASOF is not supported".into());}
             let explicit=if self.eat("inner"){Some(JoinType::Inner)}
                 else if self.eat("left"){Some(JoinType::Left)}
                 else if self.eat("right"){Some(JoinType::Right)}
@@ -763,31 +2023,197 @@ impl Parser {
                 else if self.eat("anti"){Some(JoinType::Anti)}
                 else{None};
             if explicit.is_some_and(JoinType::outer){self.eat("outer");}
-            if !self.eat("join"){if explicit.is_some(){return Err("expected JOIN".into());}break;}
+            if !self.eat("join"){if explicit.is_some()||this_asof||natural{return Err("expected JOIN".into());}break;}
+            if this_asof{
+                if !joins.is_empty(){
+                    return Err("ASOF currently supports two inputs".into());
+                }
+                asof=true;
+            }
             joins.push(explicit.unwrap_or(JoinType::Inner));
             if joins.len()>1 && joins.iter().any(|j|*j!=JoinType::Inner){
                 return Err("outer/semi/anti joins currently require exactly two inputs".into());
             }
+            let lateral=self.eat("lateral");
             relations.push(self.relation()?);
             if relations.len()>16{return Err("too many relations".into());}
-            self.word("on")?;
-            loop{
-                let a=self.name()?;self.expect(Token::Op(Compare::Eq))?;let b=self.name()?;
-                // Bind ON names at the actual join stage, not to future inputs.
-                for n in [&a,&b] {
-                    if n.qualifier.as_ref().map_or(true,|q|!relations.iter().any(|r|&r.alias==q)){
-                        return Err("JOIN ON requires qualified columns of current inputs".into());
+            if natural||self.eat("using"){
+                if lateral||using_join.is_some()||relations.len()!=2{return Err("USING/NATURAL currently requires two ordinary inputs".into());}
+                if natural{using_join=Some(Vec::new());}
+                else{
+                    self.expect(Token::L)?;
+                    let mut keys=vec![self.ident()?];
+                    while self.take(Token::Comma){
+                        if keys.len()>=64{return Err("USING key limit".into());}
+                        let k=self.ident()?;
+                        if keys.contains(&k){return Err("duplicate USING column".into());}
+                        keys.push(k);
                     }
+                    self.expect(Token::R)?;using_join=Some(keys);
                 }
-                equalities.push((a,b));
-                if !self.eat("and"){break;}
+                continue;
+            }
+            self.word("on")?;
+            if lateral{
+                if relations.len()!=2||(relations[1].json_source.is_none()&&relations[1].unnest_source.is_none()&&relations[1].series_source.is_none())||!matches!(joins[0],JoinType::Inner|JoinType::Left){
+                    return Err("unsupported LATERAL join shape".into());
+                }
+                self.word("true")?;break;
+            }
+            let stage=relations.len()-1;
+            // Parse the full Boolean expression, but extract only
+            // top-level conjuncts; never push a leaf through OR or NOT.
+            let predicate=self.scalar(0)?;
+            let mut pending=vec![predicate];
+            while let Some(p)=pending.pop(){
+                match p{
+                    Scalar::Logic(true,a,b)=>{pending.push(*b);pending.push(*a);}
+                    Scalar::ListCall(crate::list::Function::Comparison(op),args) if args.len()==2=>{
+                        let mut args=args.into_iter();let a=args.next().unwrap();let b=args.next().unwrap();
+                        let la=join_operand_alias(&a);let ra=join_operand_alias(&b);
+                        if let (Ok(la),Ok(ra))=(la,ra){
+                            for alias in [la,ra].into_iter().flatten(){
+                                if !relations.iter().any(|r|r.alias==alias){
+                                    return Err("JOIN ON requires qualified columns of current inputs".into());
+                                }
+                            }
+                            let separable=match (la,ra){
+                                (Some(l),Some(r))=>l!=r&&(relations[stage].alias==l||relations[stage].alias==r),
+                                _=>true,
+                            };
+                            if separable{
+                                if let (Scalar::Column(a),Scalar::Column(b))=(&a,&b){
+                                    if op==Compare::Eq{equalities.push((a.clone(),b.clone()));}
+                                    else{range_comparisons.push((a.clone(),op,b.clone()));}
+                                }else{
+                                    if join_expressions.len()>=32{return Err("computed JOIN condition limit".into());}
+                                    join_expressions.push((stage,a,op,b));
+                                }
+                                continue;
+                            }
+                        }
+                        join_predicates.push(Scalar::ListCall(crate::list::Function::Comparison(op),vec![a,b]));
+                    }
+                    Scalar::Boolean(true) if joins.last()==Some(&JoinType::Inner)=>{},
+                    Scalar::Boolean(v)=>join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(v))),
+                    Scalar::Literal(None)=>join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(false))),
+                    p=>join_predicates.push(p),
+                }
+                if join_predicates.len()>32||join_expressions.len()>32{return Err("JOIN condition limit".into());}
             }
         }
+        if positional&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("POSITIONAL requires two ordinary or derived inputs".into());
+        }
+        if using_join.is_some()&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("USING/NATURAL requires two ordinary or derived inputs".into());
+        }
+        if asof&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("ASOF requires two ordinary or derived inputs".into());
+        }
+        if !join_predicates.is_empty()&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("general Boolean JOIN currently requires two ordinary or derived inputs".into());
+        }
+        if (!range_comparisons.is_empty()||!join_expressions.is_empty())&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("comparison JOIN requires two to eight ordinary or derived inputs".into());
+        }
         let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
-        let mut groups=Vec::new();
-        if self.eat("group"){self.word("by")?;groups.push(self.name()?);
-            while self.take(Token::Comma){groups.push(self.name()?);}}
-        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,joins,filter,groups,aliases,
+        let mut groups=Vec::new();let mut grouping_sets=None;
+        if self.eat("group"){
+            self.word("by")?;
+            if self.eat("all"){
+                for item in &items{
+                    match item{
+                        Item::Column(n)=>{if !groups.contains(n){groups.push(n.clone());}},
+                        Item::Aggregate(..)|Item::AggregateExpression(..)=>{},
+                        Item::Expression(Scalar::ListCall(crate::list::Function::Statistical(_),_))=>{},
+                        _=>return Err("GROUP BY ALL currently requires named nonaggregate columns".into()),
+                    }
+                }
+            }else if self.eat("grouping"){
+                self.word("sets")?;self.expect(Token::L)?;
+                let mut sets=Vec::new();
+                loop{
+                    if sets.len()>=MAX_GROUPING_SETS{return Err("grouping set limit".into());}
+                    let set=if self.take(Token::L){
+                        let mut keys=Vec::new();
+                        if !self.take(Token::R){
+                            loop{keys.push(self.name()?);if keys.len()>64{return Err("group key limit".into());}if !self.take(Token::Comma){break;}}
+                            self.expect(Token::R)?;
+                        }
+                        keys
+                    }else{vec![self.name()?]};
+                    for key in &set{if !groups.contains(key){groups.push(key.clone());}}
+                    sets.push(set);
+                    if !self.take(Token::Comma){break;}
+                }
+                self.expect(Token::R)?;grouping_sets=Some(sets);
+            }else{
+                let rollup=self.eat("rollup");let cube=!rollup&&self.eat("cube");
+                if rollup||cube{
+                    self.expect(Token::L)?;
+                    if !self.take(Token::R){
+                        loop{
+                            if groups.len()>=64{return Err("group key limit".into());}
+                            groups.push(self.name()?);if !self.take(Token::Comma){break;}
+                        }
+                        self.expect(Token::R)?;
+                    }
+                    if groups.iter().enumerate().any(|(i,k)|groups[..i].contains(k)){return Err("duplicate ROLLUP/CUBE key".into());}
+                    let sets=if rollup{
+                        if groups.len()+1>MAX_GROUPING_SETS{return Err("ROLLUP set limit".into());}
+                        (0..=groups.len()).rev().map(|n|groups[..n].to_vec()).collect()
+                    }else{
+                        if groups.len()>6{return Err("CUBE set limit".into());}
+                        (0..(1usize<<groups.len())).rev().map(|mask|groups.iter().enumerate()
+                            .filter_map(|(i,k)|((mask>>i)&1!=0).then(||k.clone())).collect()).collect()
+                    };
+                    grouping_sets=Some(sets);
+                }else{
+                    groups.push(self.name()?);
+                    while self.take(Token::Comma){groups.push(self.name()?);}
+                }
+            }
+        }
+        let having=if self.eat("having"){
+            self.having_aggregates=Some(Vec::new());
+            let predicate=self.disjunction(0)?;
+            Some(HavingSpec{predicate,aggregates:self.having_aggregates.take().expect("HAVING scope")})
+        }else{None};
+        let mut windows=std::collections::BTreeMap::new();
+        if self.eat("window"){
+            loop{
+                if windows.len()>=64{return Err("named window limit".into());}
+                let name=self.ident()?;self.word("as")?;self.expect(Token::L)?;
+                let (parent,spec,keys)=self.window_definition()?;
+                let definition=if let Some(parent)=parent{
+                    let base=windows.get(&parent).ok_or_else(||format!("window {parent} does not exist"))?;
+                    Self::inherit_window(&parent,base,spec,keys,true)?
+                }else{(spec,keys)};
+                if windows.insert(name,definition).is_some(){return Err("duplicate window name".into());}
+                if !self.take(Token::Comma){break;}
+            }
+        }
+        for item in &mut items{
+            if let Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))=item{
+                if spec.named{
+                    let Some(Scalar::Boolean(copying))=args.pop()else{return Err("invalid window reference mode".into());};
+                    let Some(Scalar::TextLiteral(name))=args.pop()else{return Err("invalid window reference".into());};
+                    let base=windows.get(&name).ok_or_else(||format!("unknown window {name}"))?;
+                    let payload=spec.kind.payload_count()+usize::from(spec.offset_arg)+usize::from(spec.default_arg)+usize::from(spec.filtered);
+                    if args.len()<payload{return Err("invalid window argument layout".into());}
+                    let local=args.split_off(payload);
+                    let (resolved,keys)=Self::inherit_window(&name,base,*spec,local,copying)?;
+                    Self::validate_window(resolved)?;*spec=resolved;
+                    args.extend(keys);
+                }
+            }
+        }
+        let qualify=if self.eat("qualify"){Some(self.disjunction(0)?)}else{None};
+        if qualify.is_some()&&!items.iter().any(|i|matches!(i,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)))){
+            return Err("QUALIFY requires a projected window function".into());
+        }
+        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,join_expressions,join_predicates,asof,positional,using_join,using_columns:Vec::new(),joins,filter,groups,grouping_sets,having,qualify,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{
@@ -836,12 +2262,21 @@ impl Parser {
         }else if self.eat("rollback"){
             self.eat("work");Ok(Statement::Rollback)
         }else if self.eat("create"){
-            self.word("table")?;let name=self.ident()?;
+            if self.eat("type"){
+                let name=self.ident()?;
+                self.word("as")?;
+                let ty=self.logical_type()?;
+                return Ok(Statement::CreateType(name,ty));
+            }
+            self.word("table")?;
+            let conditional=if self.eat("if"){self.word("not")?;self.word("exists")?;true}else{false};
+            let name=self.ident()?;
             if self.eat("as"){
                 let wrapped=self.take(Token::L);
                 let source=self.query()?;
                 if wrapped{self.expect(Token::R)?;}
-                return Ok(Statement::CreateAs(name,source));
+                let stmt=Statement::CreateAs(name,source);
+                return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
             }
             self.expect(Token::L)?;
             let mut columns=Vec::new();let mut checks=Vec::new();let mut keys=Vec::new();let mut foreign=Vec::new();
@@ -893,7 +2328,8 @@ impl Parser {
                 if !self.take(Token::Comma){break;}
             }self.expect(Token::R)?;
             if columns.is_empty(){return Err("empty schema".into());}
-            Ok(Statement::Create(name,columns,checks,keys,foreign))
+            let stmt=Statement::Create(name,columns,checks,keys,foreign);
+            Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt})
         }else if self.eat("insert"){
             let prefix=if self.eat("or"){
                 if self.eat("ignore"){ConflictAction::Ignore(None)}
@@ -905,7 +2341,7 @@ impl Parser {
             }else{false};
             // Parenthesized SELECT is not an explicit target list.
             let query_paren=self.peek()==Some(&Token::L)&&matches!(
-                self.tokens.get(self.at+1),Some(Token::Word(w)) if w=="select"||w=="with");
+                self.tokens.get(self.at+1),Some(Token::Word(w)) if w=="select"||w=="with"||w=="table");
             let columns=if !query_paren&&self.take(Token::L){
                 let mut columns=vec![self.ident()?];
                 while self.take(Token::Comma){
@@ -916,7 +2352,7 @@ impl Parser {
             }else{None};
             if by_name&&columns.is_some(){return Err("BY NAME cannot use an explicit target list".into());}
             let wrapped=self.take(Token::L);
-            if matches!(self.peek(),Some(Token::Word(w)) if w=="select"||w=="with"){
+            if matches!(self.peek(),Some(Token::Word(w)) if w=="select"||w=="with"||w=="table"){
                 let source=self.query()?;
                 if wrapped{self.expect(Token::R)?;}
                 let conflict=self.conflict_action(prefix)?;
@@ -948,6 +2384,14 @@ impl Parser {
             }
             let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
             Ok(Statement::Update(name,assignments,filter))
+        }else if self.eat("truncate"){
+            self.eat("table");
+            let name=self.ident()?;
+            if !matches!(self.peek(),None|Some(Token::Semi)){
+                return Err("unsupported TRUNCATE syntax".into());
+            }
+            // DuckDB TRUNCATE is an unfiltered DELETE, including transaction semantics.
+            Ok(Statement::Delete(name,None))
         }else if self.eat("delete"){
             self.word("from")?;let name=self.ident()?;
             let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
@@ -984,14 +2428,27 @@ impl Parser {
             }else{return Err("unsupported ALTER TABLE action".into());};
             Ok(Statement::Alter(table,action))
         }else if self.eat("drop"){
-            self.word("table")?;Ok(Statement::Drop(self.ident()?))
+            if self.eat("type"){
+                let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
+                let stmt=Statement::DropType(self.ident()?);
+                return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
+            }
+            self.word("table")?;
+            let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
+            let stmt=Statement::Drop(self.ident()?);
+            Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt})
         }else if self.eat("select"){Ok(Statement::Select(self.select()?))}
+        else if self.eat("values"){Ok(Statement::Select(self.select_compound(QueryHead::Values)?))}
+        else if self.eat("table"){Ok(Statement::Select(self.select_compound(QueryHead::Table)?))}
         else if self.eat("with"){Ok(Statement::Select(self.with_select()?))}
         else{Err("unsupported SQL statement".into())}
     }
 }
 pub(crate) fn parse(sql:&str)->Result<Statement,String>{
-    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0};
+    parse_with_types(sql,&std::collections::BTreeMap::new())
+}
+pub(crate) fn parse_with_types(sql:&str,aliases:&std::collections::BTreeMap<String,LogicalType>)->Result<Statement,String>{
+    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases,having_aggregates:None};
     let mut s=p.statement()?;
     if p.eat("returning"){
         if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){
@@ -1894,7 +3351,7 @@ mod recursive_cte_tests{
         db.execute("INSERT INTO seed VALUES (1)").unwrap();
         assert!(db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION ALL SELECT n FROM q) SELECT n FROM q").is_err());
         assert_eq!(rows(db.execute("SELECT n FROM q").unwrap()),vec![vec![Value::Integer(99)]]);
-        assert!(db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION SELECT a.n FROM q AS a JOIN q AS b ON a.n=b.n) SELECT n FROM q").is_err());
+        assert_eq!(rows(db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION SELECT a.n FROM q AS a JOIN q AS b ON a.n=b.n) SELECT n FROM q").unwrap()),vec![vec![Value::Integer(1)]]);
         assert_eq!(rows(db.execute("SELECT n FROM q").unwrap()),vec![vec![Value::Integer(99)]]);
     }
     #[test]
@@ -2072,7 +3529,7 @@ mod floating_sql_tests{
         assert_eq!(db.column_types("s"),Some([LogicalType::Double].as_slice()));
         assert_eq!(rows(db.execute("SELECT v FROM s").unwrap()),vec![vec![Value::float(1.75)]]);
         assert_eq!(rows(db.execute("SELECT f+1 FROM a ORDER BY f").unwrap()),vec![vec![Value::float(1.25)],vec![Value::float(2.5)],vec![Value::Null]]);
-        assert!(db.execute("SELECT CAST(f AS BIGINT) FROM a").is_err());
+        assert_eq!(rows(db.execute("SELECT CAST(f AS BIGINT) FROM a ORDER BY f").unwrap()),vec![vec![Value::Integer(0)],vec![Value::Integer(2)],vec![Value::Null]]);
         assert!(db.execute("SELECT COUNT(DISTINCT f) FROM a").is_err());
         assert!(db.execute("SELECT a.f FROM a JOIN b ON a.f=b.f").is_err());
     }
@@ -2141,7 +3598,7 @@ mod decimal_sql_tests{
         db.execute("INSERT INTO w VALUES (99999999999999999999999999999999999999),(1)").unwrap();
         assert!(db.execute("SELECT SUM(v) FROM w").is_err());
         assert!(rows(db.execute("SELECT v+1 FROM t").unwrap()).is_empty());
-        assert!(db.execute("SELECT CAST(v AS BIGINT) FROM t").is_err());
+        assert!(rows(db.execute("SELECT CAST(v AS BIGINT) FROM t").unwrap()).is_empty());
         assert!(db.execute("SELECT COUNT(DISTINCT v) FROM t").is_err());
         assert!(db.execute("SELECT a.v FROM t AS a JOIN t AS b ON a.v=b.v").is_err());
         assert!(db.execute("ALTER TABLE t ALTER COLUMN v TYPE BIGINT").is_err());
@@ -2291,10 +3748,13 @@ mod native_avg_tests{
     fn avg_unsupported_paths_fail_closed(){
         let mut db=Database::default();
         db.execute("CREATE TABLE t (k BIGINT,v VARCHAR)").unwrap();
-        for q in ["SELECT AVG(v) FROM t","SELECT AVG(DISTINCT k) FROM t",
+        for q in ["SELECT AVG(v) FROM t",
             "SELECT AVG(a.k) FROM t AS a LEFT JOIN t AS b ON a.k=b.k LEFT JOIN t AS c ON b.k=c.k GROUP BY a.k","SELECT AVG(*) FROM t"]{
             assert!(db.execute(q).is_err(),"{q}");
         }
+        db.execute("INSERT INTO t VALUES (1,'a'),(1,'b'),(3,'c'),(NULL,'d')").unwrap();
+        let crate::database::ResultSet::Rows{rows,..}=db.execute("SELECT AVG(DISTINCT k) FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![crate::database::Value::float(2.0)]]);
     }
 }
 
@@ -2338,5 +3798,188 @@ mod factorized_avg_tests{
         assert_eq!(rows(db.execute("SELECT mean FROM result").unwrap()),vec![vec![Value::float(108.0/5.0)]]);
         assert_eq!(rows(db.execute("SELECT AVG(a.v),AVG(a.v*b.w) FROM a JOIN b ON a.k=b.k WHERE a.k=99").unwrap()),
             vec![vec![Value::Null,Value::Null]]);
+    }
+}
+
+#[cfg(test)]
+mod truncate_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn count(db:&mut Database,table:&str,expected:u128){
+        let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT COUNT(*) FROM {table}")).unwrap()
+            else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Count(expected)]]);
+    }
+    #[test]
+    fn truncate_alias_preserves_schema_and_transaction_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY,n BIGINT DEFAULT 7)").unwrap();
+        db.execute("INSERT INTO t(id) VALUES (1),(2)").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("TRUNCATE TABLE t").unwrap();
+        count(&mut db,"t",0);
+        db.execute("ROLLBACK").unwrap();
+        count(&mut db,"t",2);
+        db.execute("TRUNCATE t;").unwrap();
+        count(&mut db,"t",0);
+        db.execute("INSERT INTO t(id) VALUES (1)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT n FROM t").unwrap()
+            else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7)]]);
+        for q in ["TRUNCATE missing","TRUNCATE t WHERE id=1","TRUNCATE t RETURNING *","TRUNCATE t, t"]{
+            assert!(db.execute(q).is_err(),"{q}");
+        }
+        count(&mut db,"t",1);
+    }
+    #[test]
+    fn truncate_preserves_foreign_key_checks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE p (id BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE c (id BIGINT REFERENCES p(id))").unwrap();
+        db.execute("INSERT INTO p VALUES (1)").unwrap();
+        db.execute("INSERT INTO c VALUES (1)").unwrap();
+        assert!(db.execute("TRUNCATE p").is_err());
+        count(&mut db,"p",1);
+        db.execute("TRUNCATE c").unwrap();
+        db.execute("TRUNCATE p").unwrap();
+        count(&mut db,"p",0);
+        count(&mut db,"c",0);
+    }
+}
+
+#[cfg(test)]
+mod conditional_ddl_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn guarded_ddl_preserves_existing_data_and_transaction_catalog(){
+        let mut db=Database::default();
+        db.execute("DROP TABLE IF EXISTS t").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (x BIGINT PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (other VARCHAR)").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t AS SELECT x FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        db.execute("BEGIN").unwrap();
+        db.execute("DROP TABLE IF EXISTS t").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (y BIGINT)").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        db.execute("CREATE TABLE IF NOT EXISTS copied AS SELECT x FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM copied").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        assert!(db.execute("CREATE TABLE t (x BIGINT)").is_err());
+        assert!(db.execute("DROP TABLE missing").is_err());
+    }
+    #[test]
+    fn guarded_drop_keeps_foreign_key_checks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE p (id BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE c (id BIGINT REFERENCES p(id))").unwrap();
+        assert!(db.execute("DROP TABLE IF EXISTS p").is_err());
+        db.execute("DROP TABLE IF EXISTS c").unwrap();
+        db.execute("DROP TABLE IF EXISTS p").unwrap();
+        db.execute("DROP TABLE IF EXISTS p").unwrap();
+    }
+}
+
+
+/// Parse one built-in logical type without admitting statement syntax.
+pub(crate) fn parse_type_expression(text:&str)->Result<LogicalType,String>{
+    let aliases=std::collections::BTreeMap::new();
+    let mut p=Parser{tokens:lex(text)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
+    let ty=p.logical_type()?;
+    if p.peek().is_some(){return Err("unexpected type expression token".into());}
+    Ok(ty)
+}
+
+
+#[cfg(test)]
+mod nested_with_port_tests{
+    use super::*;
+    #[test]
+    fn nested_with_and_materialization_hints_parse(){
+        let Statement::Select(q)=parse("WITH a AS NOT MATERIALIZED (WITH b AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM b) SELECT x FROM a").unwrap()else{panic!("select");};
+        assert_eq!(q.ctes.len(),1);
+        assert_eq!(q.ctes[0].source.ctes.len(),1);
+        assert_eq!(q.ctes[0].source.ctes[0].name,"b");
+    }
+    #[test]
+    fn nested_with_depth_is_bounded(){
+        let mut sql="SELECT 1 AS x".to_owned();
+        for i in 0..17{sql=format!("WITH c{i} AS ({sql}) SELECT x FROM c{i}");}
+        assert!(parse(&sql).is_err());
+    }
+    #[test]
+    fn nested_with_catalog_scope_restores_outer_binding(){
+        let mut db=crate::database::Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (9)").unwrap();
+        let sql="WITH a AS MATERIALIZED (SELECT CAST(1 AS BIGINT) AS x), b AS NOT MATERIALIZED (WITH a AS (SELECT CAST(2 AS BIGINT) AS x) SELECT x FROM a) SELECT a.x AS ax,b.x AS bx FROM a CROSS JOIN b";
+        let crate::database::ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![crate::database::Value::Integer(1),crate::database::Value::Integer(2)]]);
+        let crate::database::ResultSet::Rows{rows,..}=db.execute("SELECT x FROM a").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![crate::database::Value::Integer(9)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod values_query_port_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn values_bag_and_compound_precedence(){
+        let mut db=Database::default();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"VALUES (2),(1),(2) ORDER BY 1"),vec![vec![i(1)],vec![i(2)],vec![i(2)]]);
+        assert_eq!(rows(&mut db,"VALUES (1),(2),(3) EXCEPT VALUES (1),(3)"),vec![vec![i(2)]]);
+        assert_eq!(rows(&mut db,"VALUES (1),(2) INTERSECT VALUES (2),(3)"),vec![vec![i(2)]]);
+        assert!(db.execute("VALUES (1,2),(3)").is_err());
+    }
+    #[test]
+    fn values_cte_and_recursive_seed(){
+        let mut db=Database::default();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"WITH seed(x) AS (VALUES (1),(2)) SELECT x FROM seed ORDER BY x"),vec![vec![i(1)],vec![i(2)]]);
+        assert_eq!(rows(&mut db,"WITH RECURSIVE t(x) AS (VALUES (CAST(1 AS BIGINT)),(CAST(2 AS BIGINT)) UNION SELECT CAST(x+2 AS BIGINT) FROM t WHERE x<3) SELECT x FROM t ORDER BY x"),
+            [1,2,3,4].into_iter().map(|n|vec![i(n)]).collect::<Vec<_>>());
+        assert_eq!(rows(&mut db,"SELECT d.x FROM (VALUES (1),(2)) AS d(x) ORDER BY d.x"),vec![vec![i(1)],vec![i(2)]]);
+    }
+    #[test]
+    fn values_using_key_raw_frontier(){
+        let mut db=Database::default();
+        assert_eq!(rows(&mut db,"WITH RECURSIVE t(k,v) USING KEY(k) AS (VALUES (CAST(1 AS BIGINT),CAST(1 AS BIGINT)) UNION ALL SELECT k,CAST(v+1 AS BIGINT) FROM t WHERE v<4) SELECT k,v FROM t"),
+            vec![vec![Value::Integer(1),Value::Integer(4)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod table_query_port_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn table_shorthand_in_compounds_and_nested_queries(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (3),(1),(2)").unwrap();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"TABLE a ORDER BY x LIMIT 2"),vec![vec![i(1)],vec![i(2)]]);
+        assert_eq!(rows(&mut db,"TABLE a EXCEPT VALUES (CAST(2 AS BIGINT)) ORDER BY 1"),vec![vec![i(1)],vec![i(3)]]);
+        assert_eq!(rows(&mut db,"SELECT d.x FROM (TABLE a) d ORDER BY d.x"),vec![vec![i(1)],vec![i(2)],vec![i(3)]]);
+        db.execute("CREATE TABLE b AS TABLE a").unwrap();
+        db.execute("INSERT INTO b TABLE a").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM b"),vec![vec![Value::Count(6)]]);
+    }
+    #[test]
+    fn table_shorthand_recursive_consumer(){
+        let mut db=Database::default();
+        let q="WITH RECURSIVE t(x) AS (VALUES (CAST(1 AS BIGINT)) UNION ALL SELECT CAST(x+1 AS BIGINT) FROM t WHERE x<3) TABLE t ORDER BY x";
+        assert_eq!(rows(&mut db,q),[1,2,3].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
     }
 }

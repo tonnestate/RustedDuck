@@ -200,7 +200,13 @@ impl Database{
                     let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({}{})",
                         if is_distinct{"DISTINCT "}else{""},n.as_ref().map_or("*",|n|n.column.as_str()))));
-                    if is_distinct&&matches!(kind,Agg::Count|Agg::Sum){
+                    if *kind==Agg::Avg{
+                        if !is_distinct{return Err(error("ordinary AVG mixed with DISTINCT aggregates not yet supported"));}
+                        if !c.is_some_and(|c|types[c].signed()||types[c].unsigned()||types[c]==LogicalType::HugeInt){
+                            return Err(error("AVG DISTINCT currently requires integer input"));
+                        }
+                    }
+                    if is_distinct&&matches!(kind,Agg::Count|Agg::Sum|Agg::Avg){
                         let c=c.ok_or_else(||error("DISTINCT requires column"))?;
                         let slot=if let Some(i)=distinct.iter().position(|&x|x==c){i}else{distinct.push(c);distinct.len()-1};
                         output.push(Output::Distinct(slot,*kind));
@@ -263,6 +269,13 @@ impl Database{
                     Output::Ordinary(i)=>g.ordinary[i].clone(),
                     Output::Distinct(i,Agg::Count)=>Value::Count(g.supports[i].count()),
                     Output::Distinct(i,Agg::Sum)=>g.supports[i].sum(types[distinct[i]])?,
+                    Output::Distinct(i,Agg::Avg)=>{
+                        let n=g.supports[i].count();
+                        if n==0{Value::Null}else{
+                            let Value::Integer(sum)=g.supports[i].sum(types[distinct[i]])?else{return Err(QueryError::InvalidBindings.into());};
+                            Value::float(crate::numeric::scaled_mean(sum,u64::try_from(n).map_err(|_|QueryError::Overflow)?,0).ok_or(QueryError::Overflow)?)
+                        }
+                    },
                     _=>return Err(QueryError::InvalidBindings.into()),
                 });
             }

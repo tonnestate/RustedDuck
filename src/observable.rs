@@ -125,3 +125,85 @@ pub(crate) fn try_count(matrix:&[u128],d:usize,left:&[u128],right:&[u128],
     }
     None
 }
+
+/// An exact orbit certificate. The independent starting vectors and
+/// closing recurrence are immutable and reusable across powers.
+#[derive(Clone,Debug)]
+pub(crate) struct KrylovCertificate{
+    sequence:Vec<Vec<Q>>,
+    coefficients:Vec<Q>,
+}
+impl KrylovCertificate{
+pub(crate) fn discover(matrix:&[Q],d:usize,start:&[Q],allowance:usize)
+    ->Option<(Self,usize)>
+{
+    if d==0||matrix.len()!=d.checked_mul(d)?||start.len()!=d{return None;}
+    let cap=MAX_RANK.min(d);
+    let initial=allowance.min(MAX_WORK);
+    let mut work=Work(initial);
+    work.charge(matrix.len().saturating_add(d))?;
+    let mut current=start.to_vec();
+    let mut basis=Vec::<Vector>::new();
+    let mut sequence=Vec::<Vec<Q>>::new();
+    for t in 0..=cap{
+        work.charge(d+cap+1)?;
+        let mut residual=current.clone();
+        let mut combination=vec![Q::ZERO;cap+1];combination[t]=Q::ONE;
+        for b in &basis{
+            let coefficient=residual[b.pivot];
+            subtract_scaled(&mut residual,&b.entries,coefficient,&mut work)?;
+            subtract_scaled(&mut combination,&b.combination,coefficient,&mut work)?;
+        }
+        let pivot=residual.iter().position(|q|!q.is_zero());
+        if pivot.is_none(){
+            if t==0{return None;}
+            if combination[t]!=Q::ONE{return None;}
+            let coefficients=combination[..t].iter().map(|q|q.neg()).collect::<Option<Vec<_>>>()?;
+            return Some((Self{sequence,coefficients},initial-work.0));
+        }
+        if t==cap{return None;}
+        let pivot=pivot?;
+        work.charge(d+cap+2)?;
+        let inverse=Q::ONE.div(residual[pivot])?;
+        for q in &mut residual{*q=q.mul(inverse)?;}
+        for q in &mut combination{*q=q.mul(inverse)?;}
+        basis.push(Vector{pivot,entries:residual,combination});
+        sequence.push(current.clone());
+        current=matrix.chunks_exact(d).map(|row|dot(row,&current,&mut work)).collect::<Option<_>>()?;
+    }
+    None
+}
+
+    pub(crate) fn rank(&self)->usize{self.coefficients.len()}
+    pub(crate) fn evaluate(&self,steps:u64,allowance:usize)->Option<(Vec<Q>,usize)>{
+        let r=self.rank();let d=self.sequence.first()?.len();
+        let initial=allowance.min(MAX_WORK);let mut work=Work(initial);
+        let power=polynomial_power(steps,&self.coefficients,&mut work)?;
+        work.charge(2*d*r)?;
+        let mut out=vec![Q::ZERO;d];
+        for (v,&c) in self.sequence.iter().zip(&power){
+            if c.is_zero(){continue;}
+            for (x,&y) in out.iter_mut().zip(v){*x=x.add(y.mul(c)?)?;}
+        }
+        Some((out,initial-work.0))
+    }
+    /// Prove the same entire orbit for a different operator, rather
+    /// than assuming that a matching recurrence polynomial suffices.
+    pub(crate) fn revalidate(&self,matrix:&[Q],start:&[Q],allowance:usize)->Option<usize>{
+        let r=self.rank();let d=start.len();
+        if self.sequence.first()?.as_slice()!=start||matrix.len()!=d.checked_mul(d)?{return None;}
+        let initial=allowance.min(MAX_WORK);let mut work=Work(initial);
+        work.charge(2*d*r)?;
+        let mut closing=vec![Q::ZERO;d];
+        for (v,&c) in self.sequence.iter().zip(&self.coefficients){
+            for (x,&y) in closing.iter_mut().zip(v){*x=x.add(y.mul(c)?)?;}
+        }
+        for i in 0..r{
+            let expected=if i+1<r{&self.sequence[i+1]}else{&closing};
+            for (row,&y) in matrix.chunks_exact(d).zip(expected){
+                if dot(row,&self.sequence[i],&mut work)?!=y{return None;}
+            }
+        }
+        Some(initial-work.0)
+    }
+}

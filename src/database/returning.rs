@@ -60,10 +60,36 @@ impl Output{
         for f in &self.fields{
             let value=match get(f.lane){
                 None=>Value::Null,
+                Some(h) if f.ty.decimal_element().is_some()=>Value::DecimalList(crate::list::decimal_decode(f.ty,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
+                Some(h) if f.ty.float_element().is_some()=>Value::FloatList(crate::list::float_value_keys(f.ty,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
+                Some(h) if f.ty.is_bool_sequence()=>Value::BoolList(crate::list::bool_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
+                Some(h) if f.ty.is_text_sequence()=>Value::TextList(crate::list::text_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
+                Some(h) if f.ty.is_ubigint_sequence()=>Value::UBigIntList(crate::list::unsigned_decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
+                Some(h) if f.ty.is_bigint_sequence()=>Value::BigIntList(crate::list::decode(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?.into()),
+                Some(h) if f.ty.is_nested()=>{
+                    let LogicalType::Nested(schema)=f.ty else{return Err(QueryError::InvalidBindings.into());};
+                    Value::Nested(schema,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone())
+                },
+                Some(h) if f.ty.is_map()=>{
+                    let LogicalType::Map(k,v)=f.ty else{return Err(QueryError::InvalidBindings.into());};
+                    Value::Map(k,v,dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone())
+                },
+                Some(h) if f.ty==LogicalType::BitString=>Value::BitString(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone()),
+                Some(h) if f.ty==LogicalType::Blob=>Value::Blob(dictionary.get_blob(h).ok_or(QueryError::InvalidBindings)?.clone()),
                 Some(h) if f.ty==LogicalType::Varchar=>{
                     Value::Text(dictionary.get(h).ok_or(QueryError::InvalidBindings)?.clone())
                 }
                 Some(h) if f.ty==LogicalType::Boolean=>Value::Boolean(h!=0),
+                Some(h) if f.ty==LogicalType::Date=>Value::Date(i32::try_from(h).map_err(|_|QueryError::InvalidBindings)?),
+                Some(h) if f.ty==LogicalType::Time=>Value::Time(h),
+                Some(h) if f.ty==LogicalType::Timestamp=>Value::Timestamp(h),
+                Some(h) if f.ty==LogicalType::TimestampS=>Value::TimestampS(h),
+                Some(h) if f.ty==LogicalType::TimestampMs=>Value::TimestampMs(h),
+                Some(h) if f.ty==LogicalType::TimestampNs=>Value::TimestampNs(h),
+                Some(h) if f.ty==LogicalType::TimestampTz=>Value::TimestampTz(h),
+                Some(h) if f.ty==LogicalType::TimeTz=>Value::TimeTz(h),
+                Some(h) if f.ty==LogicalType::Uuid=>Value::Uuid(crate::uuid::decode(h,get(f.lane+1).ok_or(QueryError::InvalidBindings)?)),
+                Some(h) if f.ty==LogicalType::Interval=>Value::Interval(crate::temporal::Interval::from_lanes(h,get(f.lane+1).ok_or(QueryError::InvalidBindings)?)),
                 Some(h) if f.ty.is_float()=>Value::Float(crate::numeric::logical_key(f.ty,h)),
                 Some(h) if f.ty.is_decimal()=>{
                     let LogicalType::Decimal(d)=f.ty else{unreachable!()};

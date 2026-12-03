@@ -18,9 +18,20 @@ fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
 }
 pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super::LogicalType],dictionary:&Dictionary)->Result<Predicate,DatabaseError>{
     Ok(match c {
+        Condition::SubqueryExists(_)|Condition::SubqueryCompare(..)|Condition::ColumnCompare(..)|Condition::Constant(_)=>return Err(error("subquery in mutation filter not yet supported")),
         Condition::RealCompare(n,op,value)=>{let col=bind(n,table,columns)?;
             crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql)?},
         Condition::TextCompare(n,op,value)=>{let col=bind(n,table,columns)?;
+            if types[col].decimal_element().is_some(){let bytes=crate::list::decimal_encode_for(types[col],value).map_err(DatabaseError::Sql)?;return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
+            if types[col].float_element().is_some(){let bytes=crate::list::float_encode_for(types[col],value).map_err(DatabaseError::Sql)?;return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
+            if types[col].is_bool_sequence(){let bytes=crate::list::bool_encode_for(types[col],value).map_err(DatabaseError::Sql)?;return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
+            if types[col].is_text_sequence(){let bytes=crate::list::text_encode_for(types[col],value).map_err(DatabaseError::Sql)?;return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
+            if types[col].is_bigint_sequence(){let bytes=crate::list::encode(&crate::list::parse(value).map_err(DatabaseError::Sql)?);return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
+            if types[col]==super::LogicalType::BitString{let bits=crate::bitstring::BitString::parse(value).map_err(DatabaseError::Sql)?;return Ok(dictionary.compare_bitstring(wide::start(types,col),*op,bits.as_bytes()));}
+            if types[col]==super::LogicalType::Blob{let bytes=crate::blob::parse(value).map_err(DatabaseError::Sql)?;return Ok(dictionary.compare_blob(wide::start(types,col),*op,&bytes));}
+            if types[col]==super::LogicalType::Uuid{return crate::uuid::predicate(types,col,*op,value).map_err(DatabaseError::Sql);}
+            if types[col]==super::LogicalType::Interval{return Err(error("INTERVAL comparison normalization not yet supported"));}
+            if types[col].is_temporal(){return crate::temporal::temporal_predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql);}
             if types[col].is_float()||types[col].is_decimal(){return crate::numeric::predicate(types[col],wide::start(types,col),*op,value).map_err(DatabaseError::Sql);}
             if types[col]!=super::LogicalType::Varchar{return Err(error("string comparison requires VARCHAR"));}
             dictionary.compare(wide::start(types,col),*op,value)},
@@ -35,11 +46,11 @@ pub(super) fn predicate(c:&Condition,table:&str,columns:&[String],types:&[super:
             if let Some(v)=value{
                 if types[col].is_decimal(){return crate::numeric::predicate(types[col],wide::start(types,col),*op,&v.to_string()).map_err(DatabaseError::Sql);}
             }
-            if types[col]==super::LogicalType::Varchar && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
+            if matches!(types[col],super::LogicalType::Varchar|super::LogicalType::Date|super::LogicalType::Time|super::LogicalType::Timestamp|super::LogicalType::Interval|super::LogicalType::TimestampS|super::LogicalType::TimestampMs|super::LogicalType::TimestampNs|super::LogicalType::TimestampTz|super::LogicalType::TimeTz|super::LogicalType::Uuid|super::LogicalType::Blob|super::LogicalType::BitString|super::LogicalType::Map(..)|super::LogicalType::Nested(_)|super::LogicalType::BigIntList|super::LogicalType::BigIntArray(_)|super::LogicalType::UBigIntList|super::LogicalType::UBigIntArray(_)|super::LogicalType::TextList|super::LogicalType::TextArray(_)|super::LogicalType::BoolList|super::LogicalType::BoolArray(_)|super::LogicalType::FloatList|super::LogicalType::FloatArray(_)|super::LogicalType::DoubleList|super::LogicalType::DoubleArray(_)|super::LogicalType::DecimalList(_)|super::LogicalType::DecimalArray(_,_)) && value.is_some(){return Err(error("numeric comparison with VARCHAR not supported"));}
             wide::comparison(types,col,*op,*value)
         },
         Condition::Truth(n)=>{let col=bind(n,table,columns)?;
-            if types[col]==super::LogicalType::Varchar{return Err(error("VARCHAR cannot be used as BOOLEAN"));}
+            if matches!(types[col],super::LogicalType::Varchar|super::LogicalType::Date|super::LogicalType::Time|super::LogicalType::Timestamp|super::LogicalType::Interval|super::LogicalType::TimestampS|super::LogicalType::TimestampMs|super::LogicalType::TimestampNs|super::LogicalType::TimestampTz|super::LogicalType::TimeTz|super::LogicalType::Uuid|super::LogicalType::Blob|super::LogicalType::BitString|super::LogicalType::Map(..)|super::LogicalType::Nested(_)|super::LogicalType::BigIntList|super::LogicalType::BigIntArray(_)|super::LogicalType::UBigIntList|super::LogicalType::UBigIntArray(_)|super::LogicalType::TextList|super::LogicalType::TextArray(_)|super::LogicalType::BoolList|super::LogicalType::BoolArray(_)|super::LogicalType::FloatList|super::LogicalType::FloatArray(_)|super::LogicalType::DoubleList|super::LogicalType::DoubleArray(_)|super::LogicalType::DecimalList(_)|super::LogicalType::DecimalArray(_,_)){return Err(error("VARCHAR or DATE cannot be used as BOOLEAN"));}
             wide::comparison(types,col,crate::predicate::Compare::Ne,Some(wide::Integer::Signed(0)))},
         Condition::IsNull(n)=>wide::is_null(types,bind(n,table,columns)?),
         Condition::Not(a)=>Predicate::Not(Box::new(predicate(a,table,columns,types,dictionary)?)),

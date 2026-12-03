@@ -16,11 +16,118 @@ const MAX_CTE_CELLS:usize=8_388_608;
 const MAX_ROUNDS:usize=1024;
 const MAX_RECURSIVE_CANDIDATE_CELLS:usize=8_388_608;
 const MAX_RECURRING_RECODE_CELLS:usize=64*1024*1024;
-fn references(s:&Select,name:&str)->usize{
-    s.relations.iter().filter(|r|r.table==name).count()+s.set_ops.iter().map(|(_,rhs)|references(rhs,name)).sum::<usize>()
+// Inspect nested derived SELECTs in the same lexical scope. A local
+// CTE can shadow a recursive name; do not mistake its consumer for
+// a frontier reference. Bound traversal independently of row limits.
+fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,DatabaseError>{
+    if depth>16{return Err(error("recursive reference nesting limit"));}
+    fn query(db:&Database,source:&str,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        references(db,&parse_subquery(db,source)?,name,depth+1)
+    }
+    fn scalar(db:&Database,e:&sql::Scalar,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        use sql::Scalar::*;
+        use crate::blob::Function as F;
+        Ok(match e{
+            BinaryCall(f,args) if matches!(f,F::SubqueryScalar|F::SubqueryExists|F::SubqueryQuantified(..))=>{
+                let Some(TextLiteral(source))=args.last()else{return Err(error("invalid recursive subquery source"));};
+                let mut count=query(db,source,name,depth)?;
+                for arg in &args[..args.len()-1]{
+                    count=count.saturating_add(scalar(db,arg,name,depth)?);
+                }
+                count
+            }
+            BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>{
+                let mut count=0usize;
+                for arg in args{count=count.saturating_add(scalar(db,arg,name,depth)?);}
+                count
+            }
+            Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar(db,a,name,depth)?,
+            Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>scalar(db,a,name,depth)?
+                .saturating_add(scalar(db,b,name,depth)?),
+            _=>0,
+        })
+    }
+    fn condition(db:&Database,c:&sql::Condition,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        use sql::Condition::*;
+        Ok(match c{
+            SubqueryExists(source)|SubqueryCompare(_,_,_,source)=>query(db,source,name,depth)?,
+            And(a,b)|Or(a,b)=>condition(db,a,name,depth)?.saturating_add(condition(db,b,name,depth)?),
+            Not(a)=>condition(db,a,name,depth)?,
+            _=>0,
+        })
+    }
+    fn item(db:&Database,i:&Item,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        match i{
+            Item::Expression(e)|Item::AggregateExpression(_,e)=>scalar(db,e,name,depth),
+            _=>Ok(0),
+        }
+    }
+    let mut count=0usize;
+    let mut shadowed=false;
+    for c in &s.ctes{
+        if !shadowed&&!(c.recursive&&c.name==name){
+            count=count.saturating_add(references(db,&c.source,name,depth+1)?);
+        }
+        if c.name==name{shadowed=true;}
+    }
+    if shadowed{return Ok(count);}
+    for r in &s.relations{
+        count=count.saturating_add(usize::from(r.table==name));
+        count=count.saturating_add(r.ppr_source.as_ref().map_or(0,|p|[&p.nodes,&p.edges,&p.seeds].iter().filter(|n|n.as_str()==name).count()));
+        if let Some(derived)=&r.derived{
+            let q=parse_subquery(db,&derived.query)?;
+            count=count.saturating_add(references(db,&q,name,depth+1)?);
+        }
+    }
+    for i in &s.items{count=count.saturating_add(item(db,i,name,depth)?);}
+    for e in &s.join_predicates{count=count.saturating_add(scalar(db,e,name,depth)?);}
+    for (_,a,_,b) in &s.join_expressions{
+        count=count.saturating_add(scalar(db,a,name,depth)?).saturating_add(scalar(db,b,name,depth)?);
+    }
+    for c in [s.filter.as_ref(),s.qualify.as_ref()].into_iter().flatten(){
+        count=count.saturating_add(condition(db,c,name,depth)?);
+    }
+    if let Some(h)=&s.having{
+        count=count.saturating_add(condition(db,&h.predicate,name,depth)?);
+        for (_,i,_) in &h.aggregates{count=count.saturating_add(item(db,i,name,depth)?);}
+    }
+    for (_,rhs) in &s.set_ops{
+        count=count.saturating_add(references(db,rhs,name,depth+1)?);
+    }
+    Ok(count)
 }
 
 type Row=Vec<Value>;
+// The anchor fixes the public type. An admitted recursive input must
+// have a lossless embedding into that domain. Do not silently round
+// exact coordinates or narrow the declared candidate domain.
+fn check_recursive_domains(anchor:&[LogicalType],candidate:&[LogicalType])->Result<(),DatabaseError>{
+    if anchor.len()!=candidate.len(){return Err(error("recursive term width mismatch"));}
+    for (&a,&b) in anchor.iter().zip(candidate){
+        if a==b{
+            if a==LogicalType::Interval{return Err(error("recursive INTERVAL normalization not yet supported"));}
+            continue;
+        }
+        let common=if super::relational::numeric_key_family(a,b).is_some(){
+            super::typed_arithmetic::math_common_domain(&[a,b])?
+        }else{
+            super::set_ops::common_schema(&[a],&[b])?[0]
+        };
+        if common!=a{return Err(error("recursive term requires lossless conversion to anchor types; use CAST"));}
+    }
+    Ok(())
+}
+fn normalize_recursive_candidates(rows:Vec<Row>,anchor:&[LogicalType],candidate:&[LogicalType])
+    ->Result<Vec<Row>,DatabaseError>{
+    check_recursive_domains(anchor,candidate)?;
+    if anchor==candidate{return Ok(rows);}
+    rows.into_iter().map(|row|{
+        if row.len()!=anchor.len(){return Err(error("recursive candidate width mismatch"));}
+        row.into_iter().zip(anchor.iter().zip(candidate)).map(|(value,(&a,&b))|{
+            if a==b{Ok(value)}else{Database::normalize_using_value(value,a)}
+        }).collect()
+    }).collect()
+}
 struct Keyed{
     columns:Vec<usize>,
     index:HashMap<Row,usize>,
@@ -49,15 +156,12 @@ fn merge_payload(prior:Option<&Row>,mut candidate:Row,aggregates:&[(usize,Agg)])
                 Value::Integer(n)
             }
             Agg::Sum=>{
-                if *new==Value::Null{old.clone()}else{
-                    let n=match new{
-                        Value::Integer(n)=>*n,
-                        Value::Boolean(b)=>i128::from(u8::from(*b)),
-                        _=>return Err(QueryError::InvalidBindings.into()),
-                    };
-                    let prior=match old{Value::Null=>0,Value::Integer(n)=>*n,_=>return Err(QueryError::InvalidBindings.into())};
-                    Value::Integer(prior.checked_add(n).ok_or(QueryError::Overflow)?)
-                }
+                // Share the ordinary checked typed SUM kernel. Its
+                // finalized value remains a sufficient accumulator:
+                // DECIMAL(38,s), HUGEINT or DOUBLE respectively.
+                let mut value=old.clone();
+                super::wide_select::accumulate_value(&mut value,Agg::Sum,new.clone())?;
+                value
             }
         };
         candidate[i]=value;
@@ -198,11 +302,11 @@ fn sync_recurring(entry:&mut Entry,state:&RecursionState,work:&mut usize)->Resul
 }
 
 fn identity(s:&Select)->bool{
-    s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
+    !has_derived_sources(s)&&!has_json_sources(s)&&!has_unnest_sources(s)&&!has_series_sources(s)&&!has_ppr_sources(s)&&s.ctes.is_empty()&&s.set_ops.is_empty()&&s.relations.len()==1
         &&s.joins.is_empty()&&s.equalities.is_empty()
         &&s.items.len()==1&&matches!(&s.items[0],Item::Star)
         &&s.aliases.iter().all(Option::is_none)
-        &&s.distinct.is_none()&&s.filter.is_none()&&s.groups.is_empty()
+        &&s.distinct.is_none()&&s.filter.is_none()&&s.groups.is_empty()&&s.grouping_sets.is_none()&&s.having.is_none()&&s.qualify.is_none()
         &&s.order.is_empty()&&s.limit.is_none()&&s.offset==0
 }
 fn names(columns:Vec<String>,aliases:Option<Vec<String>>)->Result<Vec<String>,DatabaseError>{
@@ -251,7 +355,22 @@ impl Database{
                 let old=self.catalog.insert(name.clone(),entry);
                 backups.push((name,old));
             }
-            run(self,s)
+            let mut graph_work=200_000_000usize;
+            self.materialize_derived_sources(&mut s,&mut cells,&mut backups)?;
+            self.materialize_ppr_sources(&mut s,&mut cells,&mut backups,&mut graph_work)?;
+            self.materialize_series_sources(&mut s,&mut cells,&mut backups)?;
+            self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
+            self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
+            self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
+            self.bind_using_joins(&mut s,&mut cells,&mut backups)?;
+            self.materialize_join_expressions(&mut s,&mut cells,&mut backups)?;
+            self.materialize_filter_marks(&mut s,&mut cells,&mut backups)?;
+            self.materialize_scalar_correlations(&mut s,&mut cells,&mut backups)?;
+            self.resolve_subqueries(&mut s)?;
+            // Decorrelation can introduce a private filtered key source.
+            // Keep the original CTE scope alive until the nested scope
+            // and its typed consumer have both completed.
+            if !s.ctes.is_empty(){self.with_ctes(s,run)}else{run(self,s)}
         })();
         // Includes definition errors, invalid body bindings, output
         // limits and all other ordinary failure paths.
@@ -261,8 +380,154 @@ impl Database{
         }
         result
     }
+    fn materialize_json_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.relations.len()==2&&s.relations[0].json_source.is_none()&&s.relations[1].json_source.is_some()&&s.equalities.is_empty()&&s.joins.len()==1{
+            self.materialize_json_lateral(s,cells,backups)?;
+        }
+        for relation in &mut s.relations{
+            let Some(source)=relation.json_source.take()else{continue;};
+            let entry=self.json_relation(source,cells)?;
+            // The dot is not an admitted table identifier. Reserve a
+            // fresh name, so no user table or nested scope is shadowed.
+            let mut i=backups.len();
+            let name=loop{
+                let name=format!(".json_source_{i}");
+                if !self.catalog.contains_key(&name){break name;}
+                i=i.checked_add(1).ok_or_else(||error("JSON relation name overflow"))?;
+            };
+            self.catalog.insert(name.clone(),entry);
+            relation.table=name.clone();
+            backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_json_sources(rhs,cells,backups)?;}
+        Ok(())
+    }
+    /// Correlation is a finite quotient over the pair of physical input
+    /// coordinates. The left scan adds one synthetic lane; the right
+    /// relation expands each distinct non-null pair once.
+    fn materialize_json_lateral(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        use crate::nested::{NestedType as T,NestedValue as V};
+        let source=s.relations[1].json_source.take().ok_or_else(||error("missing JSON lateral source"))?;
+        let left_alias=s.relations[0].alias.clone();
+        let right_alias=s.relations[1].alias.clone();
+        if left_alias==right_alias{return Err(error("duplicate relation alias"));}
+        let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown lateral source table"))?;
+        let json=crate::nested::catalog_type(&T::Json).map_err(|_|error("invalid JSON type"))?;
+        let LogicalType::Nested(schema)=json else{return Err(error("invalid JSON schema"));};
+        // Resolve only against the preceding relation. A forward or
+        // unrelated qualifier is an error, even for an empty table.
+        let bind_arg=|arg:&sql::JsonArgument,document:bool|->Result<Option<(usize,LogicalType)>,DatabaseError>{
+            match arg{
+                sql::JsonArgument::Literal(_)=>Ok(None),
+                sql::JsonArgument::Column(name)=>{
+                    if name.qualifier.as_ref().is_some_and(|q|q!=&left_alias){return Err(error("invalid lateral input qualifier"));}
+                    let col=left.names.iter().position(|n|n==&name.column).ok_or_else(||error("unknown lateral input column"))?;
+                    let ty=left.types[col];
+                    if ty!=LogicalType::Varchar&&!(document&&ty==json){return Err(error("JSON lateral requires JSON or VARCHAR document and VARCHAR path"));}
+                    Ok(Some((wide::start(&left.types,col),ty)))
+                }
+            }
+        };
+        let document=bind_arg(&source.document,true)?;
+        let path=bind_arg(&source.path,false)?;
+        let left_width=left.table.column_count();
+        if left_width>=256{return Err(error("lateral physical schema width limit"));}
+        let mut keys=BTreeMap::<(Option<i64>,Option<i64>),i64>::new();
+        let mut blocks=Vec::new();
+        let mut right_rows=Vec::new();
+        let mut fragment_bytes=0usize;
+        let right_names=["key","value","type","atom","id","parent","fullkey","path","rowid"].into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let mut right_types=vec![LogicalType::Varchar,json,LogicalType::Varchar,json,LogicalType::UBigInt,LogicalType::UBigInt,LogicalType::Varchar,LogicalType::Varchar,LogicalType::BigInt];
+        right_types.push(LogicalType::BigInt);
+        charge(cells,left.rows.max(1),left_width+1)?;
+        for b in 0..left.table.block_count(){
+            let block=left.table.block_at(b)?;
+            let mut correlation=Vec::with_capacity(block.row_count());
+            for row in 0..block.row_count(){
+                let physical=|arg:Option<(usize,LogicalType)>|arg.and_then(|(lane,_)|block.column(lane).and_then(|c|c.get(row)));
+                let key=(physical(document),physical(path));
+                let null=|arg:&sql::JsonArgument,bound:Option<(usize,LogicalType)>,id:Option<i64>|match arg{
+                    sql::JsonArgument::Literal(v)=>v.is_none(),
+                    sql::JsonArgument::Column(_)=>bound.is_none()||id.is_none(),
+                };
+                if null(&source.document,document,key.0)||null(&source.path,path,key.1){correlation.push(None);continue;}
+                if let Some(&id)=keys.get(&key){correlation.push(Some(id));continue;}
+                if keys.len()>=crate::text::MAX_ENTRIES{return Err(error("lateral distinct input limit"));}
+                let read=|arg:&sql::JsonArgument,bound:Option<(usize,LogicalType)>,id:Option<i64>|->Result<String,DatabaseError>{
+                    if let sql::JsonArgument::Literal(Some(v))=arg{return Ok(v.clone());}
+                    let (_,ty)=bound.ok_or_else(||error("missing lateral binding"))?;
+                    let id=id.ok_or_else(||error("missing lateral input"))?;
+                    if ty==LogicalType::Varchar{return left.dictionary.get(id).map(|s|s.to_string()).ok_or_else(||error("invalid lateral text coordinate"));}
+                    let bytes=left.dictionary.get_blob(id).ok_or_else(||error("invalid lateral JSON coordinate"))?;
+                    match T::Json.decode_value(bytes).map_err(|_|error("invalid lateral JSON value"))?{V::Json(v)=>Ok(v),_=>Err(error("invalid lateral JSON value"))}
+                };
+                let doc=read(&source.document,document,key.0)?;
+                let p=read(&source.path,path,key.1)?;
+                fragment_bytes=fragment_bytes.checked_add(doc.len()).and_then(|n|n.checked_add(p.len())).ok_or_else(||error("lateral input byte overflow"))?;
+                if fragment_bytes>crate::text::MAX_BYTES{return Err(error("lateral input byte limit"));}
+                let remaining=self.limits.max_table_rows.min(MAX_CTE_CELLS/10).saturating_sub(right_rows.len());
+                let expanded=crate::json::expand(&doc,&p,source.tree,remaining).map_err(|e|error(format!("JSON lateral expansion: {e:?}")))?;
+                for r in &expanded{
+                    fragment_bytes=fragment_bytes.checked_add(r.value.len()).and_then(|n|n.checked_add(r.atom.as_ref().map_or(0,String::len))).and_then(|n|n.checked_add(r.fullkey.len())).and_then(|n|n.checked_add(r.path.len())).and_then(|n|n.checked_add(r.key.as_ref().map_or(0,String::len))).ok_or_else(||error("lateral fragment byte overflow"))?;
+                    if fragment_bytes>crate::text::MAX_BYTES{return Err(error("lateral fragment byte limit"));}
+                }
+                charge(cells,expanded.len(),10)?;
+                let id=i64::try_from(keys.len()).map_err(|_|error("lateral coordinate overflow"))?;
+                for mut r in json_rows(schema,expanded)?{r.push(Value::Integer(i128::from(id)));right_rows.push(r);}
+                keys.insert(key,id);correlation.push(Some(id));
+            }
+            let mut columns=(0..left_width).map(|i|block.column(i).expect("bound column").clone()).collect::<Vec<_>>();
+            columns.push(crate::representation::choose(correlation));
+            blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let visible_left=left.names.clone();
+        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut types=left.types.clone();types.push(LogicalType::BigInt);
+        let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
+            defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        let mut names=right_names.clone();names.push("_rd_json_correlation".into());
+        let mut right_entry=self.build_cte(names,right_types,right_rows)?;
+        *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?=".json_correlation".into();
+        self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
+    }
+    fn install_correlated_sources(&mut self,s:&mut Select,left_entry:Entry,right_entry:Entry,visible_left:Vec<String>,right_names:Vec<String>,_cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let left_alias=s.relations[0].alias.clone();
+        let right_alias=s.relations[1].alias.clone();
+        // Rewrite star before adding hidden keys to the visible binder.
+        let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+        for ((item,alias),arg) in std::mem::take(&mut s.items).into_iter().zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+            if matches!(item,Item::Star){
+                for (qualifier,columns) in [(&left_alias,&visible_left),(&right_alias,&right_names)]{
+                    for column in columns{items.push(Item::Column(sql::Name{qualifier:Some(qualifier.clone()),column:column.clone()}));aliases.push(None);distinct.push(false);}
+                }
+            }else{items.push(item);aliases.push(alias);distinct.push(arg);}
+        }
+        s.items=items;s.aliases=aliases;s.distinct_args=distinct;
+        for (i,entry) in [left_entry,right_entry].into_iter().enumerate(){
+            let mut ordinal=backups.len();
+            let name=loop{let name=format!(".correlated_source_{ordinal}");if !self.catalog.contains_key(&name){break name;}ordinal=ordinal.checked_add(1).ok_or_else(||error("lateral scope overflow"))?;};
+            self.catalog.insert(name.clone(),entry);s.relations[i].table=name.clone();backups.push((name,None));
+        }
+        s.equalities.push((sql::Name{qualifier:Some(left_alias),column:".json_correlation".into()},sql::Name{qualifier:Some(right_alias),column:".json_correlation".into()}));
+        Ok(())
+    }
+    fn json_relation(&self,source:sql::JsonSource,cells:&mut usize)->Result<Entry,DatabaseError>{
+        use crate::nested::{NestedType as T,NestedValue as V};
+        let json=crate::nested::catalog_type(&T::Json).map_err(|_|error("invalid JSON result type"))?;
+        let LogicalType::Nested(schema)=json else{return Err(error("invalid JSON result type"));};
+        let names=["key","value","type","atom","id","parent","fullkey","path","rowid"].into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let types=vec![LogicalType::Varchar,json,LogicalType::Varchar,json,LogicalType::UBigInt,LogicalType::UBigInt,LogicalType::Varchar,LogicalType::Varchar,LogicalType::BigInt];
+        let (sql::JsonArgument::Literal(doc),sql::JsonArgument::Literal(path))=(source.document,source.path)else{return Err(error("correlated JSON source requires CROSS JOIN or LATERAL ON TRUE"));};
+        let rows=match (&doc,&path){
+            (Some(doc),Some(path))=>crate::json::expand(doc,path,source.tree,self.limits.max_table_rows.min(MAX_CTE_CELLS/9)).map_err(|e|error(format!("JSON expansion: {e:?}")))?,
+            _=>Vec::new(),
+        };
+        charge(cells,rows.len().max(1),wide::width(&types))?;
+        let rows=json_rows(schema,rows)?;
+        self.build_cte(names,types,rows)
+    }
     fn cte_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
-        if cte.recursive&&(cte.key.is_some()||references(&cte.source,&cte.name)!=0||references(&cte.source,&format!("recurring.{}",cte.name))!=0){return self.recursive_entry(cte,cells);}
+        if cte.recursive&&(cte.key.is_some()||references(self,&cte.source,&cte.name,0)?!=0||references(self,&cte.source,&format!("recurring.{}",cte.name),0)?!=0){return self.recursive_entry(cte,cells);}
         let Cte{name:_,columns,source,recursive:_,key:_,payload:_}=cte;
         if identity(&source){
             let table=&source.relations[0].table;
@@ -307,16 +572,25 @@ impl Database{
     fn recursive_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
         let Cte{name,columns,mut source,key,payload,..}=cte;
         let recurring=format!("recurring.{name}");
-        if source.set_ops.len()!=1||!source.order.is_empty()||source.limit.is_some()||source.offset!=0{
+        if source.set_ops.is_empty()||!source.order.is_empty()||source.limit.is_some()||source.offset!=0{
             return Err(error("recursive CTE requires anchor UNION [ALL] recursive term"));
         }
+        // The last UNION separates the complete nonrecursive anchor
+        // compound from the recursive term. Do not reinterpret earlier
+        // recursive branches as independent seeds.
         let (op,term)=source.set_ops.pop().expect("checked recursive shape");
-        let use_recurring=references(&term,&recurring);
-        if op.kind!=SetKind::Union||op.by_name||references(&source,&name)!=0||
-            references(&source,&recurring)!=0||references(&term,&name)!=1||use_recurring>1||
+        let use_recurring=references(self,&term,&recurring,0)?;
+        let frontier_refs=references(self,&term,&name,0)?;
+        if has_ppr_sources(&term){return Err(error("PPR in a recursive CTE term is not supported"));}
+        if op.kind!=SetKind::Union||op.by_name||references(self,&source,&name,0)?!=0||
+            references(self,&source,&recurring,0)?!=0||frontier_refs==0||
+            frontier_refs.saturating_add(use_recurring)>8||
             !term.set_ops.is_empty()||!term.ctes.is_empty(){
-            return Err(error("recursive CTE requires one frontier reference and at most one recurring reference"));
+            return Err(error("recursive CTE requires a nonrecursive anchor and one to eight direct recursive input occurrences including a frontier reference"));
         }
+        // Every occurrence binds the same immutable round relation.
+        // Query views own their caches; no occurrence observes a
+        // partially admitted candidate from the current round.
         let (types,result)=self.select_typed(source)?;
         let ResultSet::Rows{columns:headings,rows}=result else{return Err(error("recursive anchor requires rows"));};
         let names=names(headings,columns)?;
@@ -346,10 +620,11 @@ impl Database{
                 Agg::Avg=>return Err(error("recursive AVG payload not yet supported")),
                 Agg::Count=>LogicalType::BigInt,
                 Agg::Sum=>{
-                    if types[i].is_float()||types[i].is_decimal()||matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt){
-                        return Err(error("recursive SUM requires a supported signed/unsigned <=64-bit integer, HUGEINT or BOOLEAN"));
+                    let t=types[i];
+                    if !(t.signed()||t.unsigned()||t==LogicalType::HugeInt||t==LogicalType::Boolean||t.is_float()||t.is_decimal())||t==LogicalType::UHugeInt{
+                        return Err(error("recursive SUM requires a supported numeric or BOOLEAN input"));
                     }
-                    LogicalType::HugeInt
+                    super::typed_arithmetic::aggregate_type(Agg::Sum,t)?
                 }
                 _=>types[i],
             };
@@ -380,15 +655,20 @@ impl Database{
                     let snapshot=self.catalog.get_mut(&recurring).ok_or_else(||error("missing recurring state"))?;
                     sync_recurring(snapshot,&state,&mut recode_work)?;
                 }
-                if round==0{
-                    let recursive_types=self.ctas_types(&term)?;
-                    if super::set_ops::common_schema(&types,&recursive_types)?!=types{
-                        return Err(error("recursive term requires lossless conversion to anchor types; use CAST"));
+                if empty{
+                    if round==0{
+                        // Even an empty anchor must bind the recursive
+                        // output schema. Use the same scoped lowering
+                        // as a nonempty round, including USING/ASOF.
+                        let recursive_types=self.with_ctes(term.clone(),|db,q|db.ctas_types(&q))?;
+                        check_recursive_domains(&types,&recursive_types)?;
                     }
+                    break;
                 }
-                if empty{break;}
                 if round==MAX_ROUNDS{return Err(error("recursive CTE iteration limit"));}
-                let ResultSet::Rows{rows,..}=self.select(term.clone())?else{return Err(error("recursive term requires rows"));};
+                let (recursive_types,result)=self.select_typed(term.clone())?;
+                let ResultSet::Rows{rows,..}=result else{return Err(error("recursive term requires rows"));};
+                let rows=normalize_recursive_candidates(rows,&types,&recursive_types)?;
                 delta=state.admit(rows,&types)?;
             }
             charge(cells,state.rows.len().max(1),width)?;
@@ -551,5 +831,3456 @@ mod keyed_state_tests{
         assert_eq!(s.admit(candidates.clone(),&types).unwrap(),candidates);
         assert_eq!(s.rows,vec![row(1,3)]);
         assert_eq!(s.admit(vec![row(1,3)],&types).unwrap(),vec![row(1,3)]);
+    }
+}
+
+
+pub(super) fn has_json_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.json_source.is_some())||s.set_ops.iter().any(|(_,rhs)|has_json_sources(rhs))
+}
+#[cfg(test)]
+mod json_relation_sql_tests{
+    use super::*;
+    #[test]
+    fn table_functions_ctas_scope_and_empty_schema(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute(r#"SELECT key,id,parent,CAST(value AS VARCHAR),fullkey FROM json_tree('{"a":[1,2]}') ORDER BY id"#).unwrap()else{panic!("rows")};
+        assert_eq!(rows[0],vec![Value::Null,Value::Integer(0),Value::Null,Value::Text(r#"{"a":[1,2]}"#.into()),Value::Text("$".into())]);
+        assert_eq!(rows[2],vec![Value::Text("0".into()),Value::Integer(3),Value::Integer(2),Value::Text("1".into()),Value::Text("$.a[0]".into())]);
+        db.execute(r#"CREATE TABLE out AS SELECT * FROM json_each('{"a":1,"b":2}')"#).unwrap();
+        assert_eq!(db.column_types("out").unwrap().len(),9);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM out ORDER BY id").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(4)]]);
+        db.execute("CREATE TABLE empty_result AS SELECT * FROM json_tree(NULL)").unwrap();
+        assert_eq!(db.column_types("empty_result").unwrap().len(),9);
+        assert_eq!(db.catalog.len(),2);
+        assert!(db.execute("SELECT * FROM json_each('invalid')").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+fn json_rows(schema:&'static [u8],rows:Vec<crate::json::TreeRow>)->Result<Vec<Vec<Value>>,DatabaseError>{
+        let json_value=|s:String|->Result<Value,DatabaseError>{
+            let encoded=crate::nested::NestedType::Json.encode_value(&crate::nested::NestedValue::Json(s)).map_err(|_|error("invalid expanded JSON value"))?;
+            Ok(Value::Nested(schema,encoded.into()))
+        };
+        let text=|s:Option<String>|s.map(|s|Value::Text(s.into())).unwrap_or(Value::Null);
+        rows.into_iter().map(|r|Ok(vec![
+            text(r.key),json_value(r.value)?,Value::Text(r.type_name.into()),
+            r.atom.map(json_value).transpose()?.unwrap_or(Value::Null),
+            Value::Unsigned(r.id.into()),r.parent.map(|p|Value::Unsigned(p.into())).unwrap_or(Value::Null),
+            Value::Text(r.fullkey.into()),Value::Text(r.path.into()),Value::Integer(r.rowid.into()),
+        ])).collect::<Result<Vec<_>,DatabaseError>>()
+
+}
+
+
+#[cfg(test)]
+mod json_lateral_tests{
+    use super::*;
+    #[test]
+    fn correlated_duplicate_documents_and_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,j JSON,p VARCHAR)").unwrap();
+        db.execute(r#"INSERT INTO t VALUES (1,'{"a":[10,20]}','$.a'),(2,'{"a":[10,20]}','$.a'),(3,NULL,'$'),(4,'{"a":[]}','$.a'),(5,'{"a":[10,20]}','$.absent')"#).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,e.key,e.id FROM t, json_each(t.j,t.p) AS e ORDER BY t.id,e.id").unwrap()else{panic!("rows")};
+        let row=|i,k,n|vec![Value::Integer(i),Value::Text(k),Value::Integer(n)];
+        assert_eq!(rows,vec![row(1,"0".into(),3),row(1,"1".into(),4),row(2,"0".into(),3),row(2,"1".into(),4)]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,e.key FROM t LEFT JOIN LATERAL json_each(t.j,t.p) AS e ON TRUE ORDER BY t.id,e.key").unwrap()else{panic!("rows")};
+        assert_eq!(rows.len(),7);
+        assert_eq!(&rows[4..],&[vec![Value::Integer(3),Value::Null],vec![Value::Integer(4),Value::Null],vec![Value::Integer(5),Value::Null]]);
+        let ResultSet::Rows{columns,..}=db.execute("SELECT * FROM t CROSS JOIN LATERAL json_each(t.j,t.p) AS e").unwrap()else{panic!("rows")};
+        assert_eq!(columns.len(),12);assert!(!columns.iter().any(|c|c.contains("correlation")));
+        assert!(db.execute("SELECT * FROM t, json_each(other.j) AS e").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+pub(super) fn has_unnest_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.unnest_source.is_some())||s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::ListCall(crate::list::Function::Unnest,_))))||
+        s.set_ops.iter().any(|(_,rhs)|has_unnest_sources(rhs))
+}
+struct UnnestProjection{
+    plan:Option<crate::nested::UnnestPlan>,
+    schema:Option<crate::nested::NestedType>,
+    input_type:LogicalType,types:Vec<LogicalType>,
+    cache:HashMap<Value,std::sync::Arc<Vec<Vec<Value>>>>,
+}
+impl Database{
+    fn materialize_unnest_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::ListCall(crate::list::Function::Unnest,_)))){
+            self.materialize_unnest(s,cells,backups)?;
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_unnest_sources(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn materialize_unnest(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        use crate::nested::{self as ns,NestedType as T,UnnestPlan};
+        use crate::list::Function;
+        use sql::{Scalar,Name,OrderKey};
+        if s.relations.len()!=1||!s.groups.is_empty()||!s.joins.is_empty()||
+            s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)))||
+            s.distinct.as_ref().is_some_and(|v|!v.is_empty()){
+            return Err(error("UNNEST currently requires a single input and nonaggregate projection"));
+        }
+        if s.relations[0].table==".unnest_unit"{
+            let entry=self.build_cte(vec!["_unit".into()],vec![LogicalType::BigInt],vec![vec![Value::Integer(1)]])?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"unnest_unit")?;
+            self.catalog.insert(name.clone(),entry);s.relations[0].table=name.clone();backups.push((name,None));
+        }
+        let input=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown UNNEST source"))?;
+        let alias=s.relations[0].alias.clone();
+        let mut items=Vec::new();let mut headings=Vec::new();let mut depths=Vec::new();let mut nulls=Vec::new();
+        for (item,heading) in s.items.iter().zip(&s.aliases){
+            if matches!(item,Item::Star){
+                for n in &input.names{
+                    items.push(Item::Column(Name{qualifier:Some(alias.clone()),column:n.clone()}));
+                    headings.push(n.clone());depths.push(0);nulls.push(false);
+                }
+            }else if let Item::Expression(Scalar::ListCall(Function::Unnest,args))=item{
+                let expr=args.first().ok_or_else(||error("UNNEST argument required"))?;
+                let depth=match args.get(1){None=>1,Some(Scalar::Literal(Some(n))) if *n>0=>*n as usize,_=>return Err(error("invalid UNNEST depth"))};
+                items.push(Item::Expression(expr.clone()));
+                headings.push(heading.clone().unwrap_or_else(||item_label(item)));
+                depths.push(depth);nulls.push(matches!(expr,Scalar::Literal(None)));
+            }else{
+                items.push(item.clone());headings.push(heading.clone().unwrap_or_else(||item_label(item)));
+                depths.push(0);nulls.push(false);
+            }
+        }
+        let mut source=s.clone();
+        source.items=items;source.aliases=(0..depths.len()).map(|i|Some(format!("_un_input_{i}"))).collect();
+        source.distinct_args=vec![false;depths.len()];
+        source.set_ops.clear();source.ctes.clear();source.order.clear();source.limit=None;source.offset=0;source.distinct=None;
+        let (input_types,result)=self.select_typed(source)?;
+        let ResultSet::Rows{rows,..}=result else{return Err(error("UNNEST source requires rows"));};
+        let mut projections=Vec::new();let mut output_names=Vec::new();let mut output_types=Vec::new();
+        for (i,&ty) in input_types.iter().enumerate(){
+            let (schema,plan,types)=if depths[i]==0{(None,None,vec![ty])}
+            else{
+                let schema=if nulls[i]{T::List(Box::new(T::Scalar(LogicalType::BigInt)))}
+                else{ns::catalog_schema(ty).map_err(|_|error("unsupported UNNEST input type"))?};
+                let plan=UnnestPlan::new(&schema,depths[i]).map_err(|_|error("invalid UNNEST schema or depth"))?;
+                let types=plan.fields.iter().map(|(_,t)|ns::catalog_type(t).map_err(|_|error("unsupported UNNEST output type"))).collect::<Result<Vec<_>,_>>()?;
+                (Some(schema),Some(plan),types)
+            };
+            if let Some(plan)=&plan{
+                for (field,_) in &plan.fields{
+                    output_names.push(field.clone().unwrap_or_else(||headings[i].clone()));
+                }
+            }else{output_names.push(headings[i].clone());}
+            output_types.extend(types.iter().copied());
+            projections.push(UnnestProjection{plan,schema,input_type:ty,types,cache:HashMap::new()});
+        }
+        let width=wide::width(&output_types);
+        if width==0||width>256{return Err(error("UNNEST output width limit"));}
+        let mut output=Vec::new();let mut dictionary=super::Dictionary::default();let mut work=0usize;
+        let mut cache_cells=0usize;let mut output_bytes=0usize;
+        for row in rows{
+            if row.len()!=projections.len(){return Err(error("UNNEST input width mismatch"));}
+            let mut chunks=Vec::new();let mut row_count=0;let mut any_list=false;
+            for (p,value) in projections.iter_mut().zip(row){
+                if let (Some(plan),Some(schema))=(&p.plan,&p.schema){
+                    let chunk=if let Some(v)=p.cache.get(&value){v.clone()}else{
+                        let nested=super::typed_arithmetic::unnest_input_value(p.input_type,&value)?;
+                        let rows=plan.expand(schema,nested).map_err(|_|error("UNNEST expansion limit or value mismatch"))?;
+                        charge(&mut cache_cells,rows.len().max(1),p.types.len())?;
+                        let rows=rows.into_iter().map(|row|{
+                            if row.len()!=p.types.len(){return Err(error("UNNEST plan width mismatch"));}
+                            row.into_iter().zip(&p.types).map(|(v,t)|super::typed_arithmetic::unnest_output_value(*t,v,&mut dictionary,&mut work)).collect::<Result<Vec<_>,_>>()
+                        }).collect::<Result<Vec<_>,DatabaseError>>()?;
+                        let rows=std::sync::Arc::new(rows);
+                        if p.cache.len()>=crate::text::MAX_ENTRIES{return Err(error("UNNEST distinct input limit"));}
+                        p.cache.insert(value,rows.clone());rows
+                    };
+                    if plan.expands_rows{any_list=true;row_count=row_count.max(chunk.len());}
+                    chunks.push((plan.expands_rows,p.types.len(),chunk));
+                }else{chunks.push((false,1,std::sync::Arc::new(vec![vec![value]])));}
+            }
+            if !any_list{row_count=1;}
+            if row_count>self.limits.max_table_rows.saturating_sub(output.len()){return Err(error("UNNEST output row limit"));}
+            charge(cells,row_count,width)?;
+            for i in 0..row_count{
+                let mut values=Vec::with_capacity(output_types.len());
+                for (expand,w,chunk) in &chunks{
+                    let index=if *expand{i}else{0};
+                    if let Some(v)=chunk.get(index){values.extend(v.iter().cloned());}
+                    else{values.extend(std::iter::repeat(Value::Null).take(*w));}
+                }
+                for v in &values{
+                    let bytes=unnest_value_bytes(v);
+                    output_bytes=output_bytes.checked_add(bytes).ok_or_else(||error("UNNEST payload overflow"))?;
+                    if output_bytes>crate::text::MAX_BYTES{return Err(error("UNNEST payload limit"));}
+                }
+                output.push(values);
+            }
+        }
+        let keys=super::bind_order(&s.order,&output_names,|n|{
+            if n.qualifier.as_ref().is_some_and(|q|q!=&alias){return Err(error("unknown UNNEST ORDER BY qualifier"));}
+            let mut found=output_names.iter().enumerate().filter(|(_,name)|*name==&n.column).map(|(i,_)|i);
+            let i=found.next().ok_or_else(||error("UNNEST ORDER BY requires projected column"))?;
+            if found.next().is_some(){return Err(error("ambiguous UNNEST ORDER BY column"));}Ok(i)
+        })?;
+        s.order=keys.into_iter().map(|(i,descending,nulls_first)|sql::Order{key:OrderKey::Position(i),descending,nulls_first}).collect();
+        let names=(0..output_names.len()).map(|i|format!("_un_output_{i}")).collect::<Vec<_>>();
+        let entry=self.build_cte(names.clone(),output_types,output)?;
+        let name=temporary_relation_name(&self.catalog,backups.len(),"unnest")?;
+        self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
+        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}];
+        s.items=names.into_iter().map(|column|Item::Column(Name{qualifier:None,column})).collect();
+        s.aliases=output_names.into_iter().map(Some).collect();s.distinct_args=vec![false;s.items.len()];s.filter=None;
+        Ok(())
+    }
+}
+fn temporary_relation_name(catalog:&BTreeMap<String,Entry>,mut i:usize,kind:&str)->Result<String,DatabaseError>{
+    loop{
+        let name=format!(".{kind}_{i}");
+        if !catalog.contains_key(&name){return Ok(name);}
+        i=i.checked_add(1).ok_or_else(||error("temporary relation name overflow"))?;
+    }
+}
+fn item_label(item:&Item)->String{
+    match item{Item::Column(n)=>n.column.clone(),Item::Expression(e)=>e.label(),_=>"_expression".into()}
+}
+fn unnest_value_bytes(v:&Value)->usize{
+    match v{
+        Value::Text(s)=>s.len(),Value::Nested(_,s)|Value::Blob(s)|Value::BitString(s)|Value::Map(_,_,s)=>s.len(),
+        Value::TextList(v)=>v.iter().map(|s|s.as_ref().map_or(1,|s|s.len().saturating_add(1))).fold(0usize,usize::saturating_add),
+        Value::BigIntList(v)=>v.len().saturating_mul(9),Value::UBigIntList(v)=>v.len().saturating_mul(9),
+        Value::BoolList(v)=>v.len(),Value::FloatList(v)=>v.len().saturating_mul(9),Value::DecimalList(v)=>v.len().saturating_mul(17),
+        _=>0,
+    }
+}
+#[cfg(test)]
+mod unnest_sql_tests{
+    use super::*;
+    #[test]
+    fn zip_padding_recursion_structs_and_scope(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT unnest([1,2,3]) AS a,unnest([10,20]) AS b").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(20)],vec![Value::Integer(3),Value::Null]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT unnest([[1,2],[3]],recursive := true) AS x").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Integer(3)]]);
+        let ResultSet::Rows{columns,rows}=db.execute("SELECT unnest(struct_pack(a:=1,b:=struct_pack(c:=2)),max_depth := 2)").unwrap()else{panic!("rows")};
+        assert_eq!(columns,vec!["a","c"]);assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT unnest(NULL)").unwrap()else{panic!("rows")};assert!(rows.is_empty());
+        db.execute("CREATE TABLE t(id BIGINT, a BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[5,6]),(2,[5,6]),(3,[]),(4,NULL)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT id,unnest(a) AS x FROM t WHERE id > 1").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,x FROM out ORDER BY id,x").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(5)],vec![Value::Integer(2),Value::Integer(6)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+pub(super) fn has_series_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.series_source.is_some())||s.set_ops.iter().any(|(_,rhs)|has_series_sources(rhs))
+}
+/// Exact cardinality in a widened domain, independent of the scalar LIST
+/// element cap. Every emitted point is admitted by the two endpoints.
+fn series_count(start:i64,stop:i64,step:i64,inclusive:bool)->Result<u128,DatabaseError>{
+    if step==0{return Err(error("series step cannot be zero"));}
+    let delta=i128::from(stop)-i128::from(start);
+    if (step>0&&delta<0)||(step<0&&delta>0){return Ok(0);}
+    let distance=delta.unsigned_abs();
+    let stride=i128::from(step).unsigned_abs();
+    Ok(if inclusive{distance/stride+1}else{distance/stride+u128::from(distance%stride!=0)})
+}
+fn series_parameters(source:&sql::SeriesSource)->Result<Option<(i64,i64,i64)>,DatabaseError>{
+    if source.input_columns.iter().any(Option::is_some){return Err(error("series column argument requires a preceding relation"));}
+    if source.args.iter().any(Option::is_none){return Ok(None);}
+    Ok(Some(match source.args.as_slice(){
+        [Some(stop)] => (0,*stop,1),
+        [Some(start),Some(stop)] => (*start,*stop,1),
+        [Some(start),Some(stop),Some(step)] => (*start,*stop,*step),
+        _=>return Err(error("invalid series arity")),
+    }))
+}
+impl Database{
+    fn materialize_series_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        // First resolve a standalone preceding series, if present.
+        // The second relation may then reference its generated columns.
+        if s.relations.len()==2&&s.relations[1].series_source.is_some()&&s.equalities.is_empty()&&s.joins.len()==1{
+            if let Some(source)=s.relations[0].series_source.take(){
+                let entry=self.series_relation(source,cells)?;
+                let name=temporary_relation_name(&self.catalog,backups.len(),"series")?;
+                self.catalog.insert(name.clone(),entry);s.relations[0].table=name.clone();backups.push((name,None));
+            }
+            self.correlated_series(s,cells,backups)?;
+        }
+        for relation in &mut s.relations{
+            let Some(source)=relation.series_source.take()else{continue;};
+            let entry=self.series_relation(source,cells)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"series")?;
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_series_sources(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn series_relation(&self,source:sql::SeriesSource,cells:&mut usize)->Result<Entry,DatabaseError>{
+        let mut names=vec![if source.inclusive{"generate_series".into()}else{"range".into()}];
+        if source.ordinality{names.push("ordinality".into());}
+        let width=names.len();
+        if let Some(aliases)=source.columns.as_ref(){
+            if aliases.len()>width{return Err(error("series column alias width"));}
+            for (dst,src) in names.iter_mut().zip(aliases){*dst=src.clone();}
+        }
+        if names.iter().collect::<BTreeSet<_>>().len()!=width{return Err(error("duplicate series column name"));}
+        if let Some(temporal)=source.temporal{
+            return self.temporal_series_relation(names,source.ordinality,source.inclusive,temporal,cells);
+        }
+        let parameters=series_parameters(&source)?;
+        let rows=if let Some((a,b,step))=parameters{
+            let count=series_count(a,b,step,source.inclusive)?;
+            if count>self.limits.max_table_rows as u128{return Err(error("series row limit"));}
+            usize::try_from(count).map_err(|_|error("series cardinality overflow"))?
+        }else{0};
+        let block_count=rows/BLOCK_ROWS+usize::from(rows%BLOCK_ROWS!=0);
+        // Charge physical descriptors rather than nonexistent dense
+        // scalar payloads. Normal query/result limits still apply.
+        charge(cells,block_count.max(1),width)?;
+        let mut blocks=Vec::with_capacity(block_count);
+        if let Some((start,_,step))=parameters{
+            let mut offset=0usize;
+            while offset<rows{
+                let len=(rows-offset).min(BLOCK_ROWS);
+                let base=i64::try_from(i128::from(start)+i128::from(step)*(offset as i128)).map_err(|_|error("series endpoint overflow"))?;
+                let mut cols=vec![crate::predicate::Column::affine(base,step,len).map_err(QueryError::from)?];
+                if source.ordinality{
+                    let ordinal=i64::try_from(offset.checked_add(1).ok_or_else(||error("ordinality overflow"))?).map_err(|_|error("ordinality overflow"))?;
+                    cols.push(crate::predicate::Column::affine(ordinal,1,len).map_err(QueryError::from)?);
+                }
+                blocks.push(PredicateBlock::from_columns(len,cols,cache_limit()).map_err(QueryError::from)?);
+                offset+=len;
+            }
+        }
+        Ok(Entry{names,types:vec![LogicalType::BigInt;width],
+            table:crate::query::Table::new(width,blocks)?,rows,dictionary:super::Dictionary::default(),
+            defaults:vec![None;width],not_null:vec![true;width],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()})
+    }
+}
+#[cfg(test)]
+mod native_series_relation_tests{
+    use super::*;
+    #[test]
+    fn exact_cardinality_and_endpoint_edges(){
+        assert_eq!(series_count(0,10,3,false).unwrap(),4);
+        assert_eq!(series_count(0,9,3,false).unwrap(),3);
+        assert_eq!(series_count(0,9,3,true).unwrap(),4);
+        assert_eq!(series_count(9,0,-3,true).unwrap(),4);
+        assert_eq!(series_count(9,0,-3,false).unwrap(),3);
+        assert_eq!(series_count(5,5,1,false).unwrap(),0);
+        assert_eq!(series_count(5,5,-1,true).unwrap(),1);
+        assert_eq!(series_count(i64::MIN,i64::MAX,1,true).unwrap(),1u128<<64);
+        assert_eq!(series_count(i64::MAX,i64::MIN,i64::MIN,true).unwrap(),2);
+        assert!(series_count(1,2,0,false).is_err());
+    }
+    #[test]
+    fn physical_affine_series_blocks(){
+        let db=Database::default();
+        let entry=db.series_relation(sql::SeriesSource{args:vec![Some(-2),Some(100_000),Some(2)],input_columns:vec![None;3],temporal:None,inclusive:false,ordinality:true,columns:None},&mut 0).unwrap();
+        assert_eq!(entry.rows,50_001);
+        for b in 0..entry.table.block_count(){
+            let block=entry.table.block_at(b).unwrap();
+            let offset=b*BLOCK_ROWS;
+            assert_eq!(block.column(0).unwrap().get(0),Some(-2+2*offset as i64));
+            assert_eq!(block.column(1).unwrap().get(0),Some(1+offset as i64));
+            if block.row_count()>1{
+                assert_eq!(block.column(0).unwrap().affine_parameters(),Some((-2+2*offset as i64,2)));
+            }
+        }
+    }
+    #[test]
+    fn series_sql_count_filter_ordinal_and_scope(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM range(1000000)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(1000000)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x,n FROM generate_series(9,0,-3) WITH ORDINALITY AS r(x,n) ORDER BY n").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(9),Value::Integer(1)],vec![Value::Integer(6),Value::Integer(2)],vec![Value::Integer(3),Value::Integer(3)],vec![Value::Integer(0),Value::Integer(4)]]);
+        db.execute("CREATE TABLE out AS SELECT range AS x FROM range(0,10,2) WHERE range >= 4").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM out ORDER BY x").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(4)],vec![Value::Integer(6)],vec![Value::Integer(8)]]);
+        assert!(db.execute("SELECT * FROM range(0,10,0)").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+/// A same-sign calendar interval is monotone. Reject ambiguous mixed
+/// signs rather than infer a direction from a nominal month duration.
+fn calendar_direction(step:crate::temporal::Interval)->Result<bool,DatabaseError>{
+    let positive=step.months>0||step.days>0||step.micros>0;
+    let negative=step.months<0||step.days<0||step.micros<0;
+    if positive&&negative{return Err(error("mixed-sign calendar interval is not supported"));}
+    if !positive&&!negative{return Err(error("series step cannot be zero"));}
+    Ok(positive)
+}
+fn temporal_within(value:i64,stop:i64,ascending:bool,inclusive:bool)->bool{
+    if ascending{value<stop||(inclusive&&value==stop)}else{value>stop||(inclusive&&value==stop)}
+}
+impl Database{
+    fn temporal_series_relation(&self,names:Vec<String>,ordinality:bool,inclusive:bool,source:sql::TemporalSeries,cells:&mut usize)->Result<Entry,DatabaseError>{
+        use crate::predicate::Column;
+        use crate::temporal::{self, MICROS_PER_DAY};
+        let width=names.len();
+        let mut types=vec![LogicalType::Timestamp];if ordinality{types.push(LogicalType::BigInt);}
+        let mut blocks=Vec::new();let mut rows=0usize;
+        if let (Some(start),Some(stop),Some(step))=(source.start,source.stop,source.step){
+            if [start,stop].iter().any(|&v|v==i64::MIN||v==i64::MAX){return Err(error("series bounds must be finite"));}
+            let delta=i128::from(step.days)*i128::from(MICROS_PER_DAY)+i128::from(step.micros);
+            if step.months==0{
+                // In the timezone-free TIMESTAMP domain, day and
+                // microsecond intervals are exactly additive.
+                if delta==0{return Err(error("series step cannot be zero"));}
+                let distance=i128::from(stop)-i128::from(start);
+                let count=if (delta>0&&distance<0)||(delta<0&&distance>0){0}else{
+                    let n=distance.unsigned_abs();let d=delta.unsigned_abs();
+                    if inclusive{n/d+1}else{n/d+u128::from(n%d!=0)}
+                };
+                if count>self.limits.max_table_rows as u128{return Err(error("temporal series row limit"));}
+                rows=usize::try_from(count).map_err(|_|error("temporal series count overflow"))?;
+                let count=rows/BLOCK_ROWS+usize::from(rows%BLOCK_ROWS!=0);
+                charge(cells,count.max(1),width)?;
+                blocks.reserve(count);
+                let mut offset=0usize;
+                while offset<rows{
+                    let len=(rows-offset).min(BLOCK_ROWS);
+                    let base=i64::try_from(i128::from(start)+delta*(offset as i128)).map_err(|_|error("timestamp series overflow"))?;
+                    let first=if len==1{Column::constant(Some(base),1)}
+                    else if let Ok(stride)=i64::try_from(delta){
+                        Column::affine(base,stride,len).map_err(QueryError::from)?
+                    }else{
+                        // A stride wider than i64 can span at most two
+                        // representable points; retain exact coordinates.
+                        let values=(0..len).map(|i|i64::try_from(i128::from(base)+delta*(i as i128)).map(Some).map_err(|_|error("timestamp series overflow"))).collect::<Result<Vec<_>,_>>()?;
+                        crate::representation::choose(values)
+                    };
+                    let mut cols=vec![first];
+                    if ordinality{
+                        let ordinal=i64::try_from(offset+1).map_err(|_|error("ordinality overflow"))?;
+                        cols.push(Column::affine(ordinal,1,len).map_err(QueryError::from)?);
+                    }
+                    blocks.push(PredicateBlock::from_columns(len,cols,cache_limit()).map_err(QueryError::from)?);
+                    offset+=len;
+                }
+            }else{
+                let ascending=calendar_direction(step)?;
+                let mut current=start;
+                let mut values=Vec::with_capacity(BLOCK_ROWS);
+                while temporal_within(current,stop,ascending,inclusive){
+                    if rows>=self.limits.max_table_rows{return Err(error("temporal series row limit"));}
+                    charge(cells,1,width)?;
+                    values.push(Some(current));rows+=1;
+                    if values.len()==BLOCK_ROWS{
+                        push_calendar_block(&mut blocks,&mut values,rows,ordinality)?;
+                    }
+                    if current==stop{break;}
+                    // Repeated calendar addition is intentional: e.g.
+                    // Jan 31 -> Feb 28 -> Mar 28, not Mar 31.
+                    let next=temporal::apply_interval(LogicalType::Timestamp,current,step,false).map_err(DatabaseError::Sql)?;
+                    if (ascending&&next<=current)||(!ascending&&next>=current){return Err(error("calendar series did not advance"));}
+                    current=next;
+                }
+                if !values.is_empty(){push_calendar_block(&mut blocks,&mut values,rows,ordinality)?;}
+            }
+        }
+        Ok(Entry{names,types,table:crate::query::Table::new(width,blocks)?,rows,dictionary:super::Dictionary::default(),
+            defaults:vec![None;width],not_null:vec![true;width],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()})
+    }
+}
+fn push_calendar_block(blocks:&mut Vec<PredicateBlock>,values:&mut Vec<Option<i64>>,rows:usize,ordinality:bool)->Result<(),DatabaseError>{
+    let len=values.len();
+    let mut cols=vec![crate::representation::choose(std::mem::take(values))];
+    if ordinality{
+        let first=i64::try_from(rows-len+1).map_err(|_|error("ordinality overflow"))?;
+        cols.push(crate::predicate::Column::affine(first,1,len).map_err(QueryError::from)?);
+    }
+    blocks.push(PredicateBlock::from_columns(len,cols,cache_limit()).map_err(QueryError::from)?);
+    Ok(())
+}
+#[cfg(test)]
+mod temporal_series_tests{
+    use super::*;
+    #[test]
+    fn affine_and_calendar_series(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(x AS VARCHAR),n FROM generate_series(DATE '2024-01-31',DATE '2024-04-30',INTERVAL '1 month') WITH ORDINALITY AS s(x,n) ORDER BY n").unwrap()else{panic!("rows")};
+        let dates=["2024-01-31","2024-02-29","2024-03-29","2024-04-29"];
+        assert_eq!(rows,dates.iter().enumerate().map(|(i,date)|vec![Value::Text(crate::temporal::format_timestamp(crate::temporal::parse_timestamp(date).unwrap()).into()),Value::Integer(i as i128+1)]).collect::<Vec<_>>());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM range(TIMESTAMP '2024-01-01 00:00:00',TIMESTAMP '2024-01-02 00:00:00',INTERVAL '1 hour')").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(24)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM generate_series(DATE '2024-01-03',DATE '2024-01-01',INTERVAL '-1 day')").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(3)]]);
+        db.execute("CREATE TABLE out AS SELECT range AS ts FROM range(DATE '2024-01-01',DATE '2024-01-03',INTERVAL '1 day')").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Timestamp][..]));
+        assert!(db.execute("SELECT * FROM range(DATE '2024-01-01',DATE '2024-01-03',INTERVAL '0 days')").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn temporal_fixed_stride_remains_affine(){
+        let db=Database::default();
+        let entry=db.temporal_series_relation(vec!["range".into(),"ordinality".into()],true,false,sql::TemporalSeries{
+            start:Some(0),stop:Some(100_000),step:Some(crate::temporal::Interval{months:0,days:0,micros:1})
+        },&mut 0).unwrap();
+        assert_eq!(entry.rows,100_000);
+        let b=entry.table.block_at(0).unwrap();
+        assert_eq!(b.column(0).unwrap().affine_parameters(),Some((0,1)));
+        assert_eq!(b.column(1).unwrap().affine_parameters(),Some((1,1)));
+    }
+}
+
+
+/// FROM UNNEST is a row-producing sequence function. Unlike SELECT
+/// UNNEST, a STRUCT-valued element is one logical output column.
+fn from_unnest_schema(ty:LogicalType,untyped_null:bool,source:&sql::UnnestSource)->Result<(crate::nested::NestedType,LogicalType,Vec<String>,Vec<LogicalType>),DatabaseError>{
+    use crate::nested::{self as ns,NestedType as T};
+    let schema=if untyped_null{T::List(Box::new(T::Scalar(LogicalType::BigInt)))}
+        else{ns::catalog_schema(ty).map_err(|_|error("unsupported FROM UNNEST input"))?};
+    let child=ns::sequence_child(&schema).ok_or_else(||error("FROM UNNEST requires LIST or ARRAY"))?;
+    let child_ty=ns::catalog_type(child).map_err(|_|error("unsupported UNNEST element type"))?;
+    let child=child.clone();
+    let mut names=vec!["unnest".to_owned()];let mut types=vec![child_ty];
+    if source.ordinality{names.push("ordinality".into());types.push(LogicalType::BigInt);}
+    if let Some(aliases)=&source.columns{
+        if aliases.len()>names.len(){return Err(error("UNNEST alias width mismatch"));}
+        for (n,a) in names.iter_mut().zip(aliases){*n=a.clone();}
+    }
+    if names.iter().collect::<BTreeSet<_>>().len()!=names.len(){return Err(error("duplicate UNNEST output name"));}
+    Ok((child,child_ty,names,types))
+}
+fn from_unnest_rows(value:crate::nested::NestedValue,child:&crate::nested::NestedType,child_ty:LogicalType,ordinality:bool,dictionary:&mut super::Dictionary,work:&mut usize,bytes:&mut usize,remaining:usize)->Result<Vec<Vec<Value>>,DatabaseError>{
+    use crate::nested::NestedValue as V;
+    let values=match value{V::Null=>return Ok(Vec::new()),V::Sequence(v)=>v,_=>return Err(error("invalid FROM UNNEST input"))};
+    if values.len()>remaining{return Err(error("FROM UNNEST row limit"));}
+    let mut rows=Vec::with_capacity(values.len());
+    for (i,v) in values.into_iter().enumerate(){
+        let encoded=child.encode_value(&v).map_err(|_|error("invalid UNNEST element"))?;
+        *bytes=bytes.checked_add(encoded.len()).ok_or_else(||error("UNNEST byte overflow"))?;
+        if *bytes>crate::text::MAX_BYTES{return Err(error("UNNEST byte limit"));}
+        let v=super::typed_arithmetic::unnest_output_value(child_ty,v,dictionary,work)?;
+        let mut row=vec![v];
+        if ordinality{row.push(Value::Integer(i as i128+1));}
+        rows.push(row);
+    }
+    Ok(rows)
+}
+impl Database{
+    fn materialize_from_unnest(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.relations.len()==2&&s.relations[0].unnest_source.is_none()&&s.relations[1].unnest_source.is_some()&&s.equalities.is_empty()&&s.joins.len()==1{
+            if !matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left){return Err(error("unsupported UNNEST lateral join"));}
+            self.correlated_from_unnest(s,cells,backups)?;
+        }
+        for relation in &mut s.relations{
+            let Some(source)=relation.unnest_source.take()else{continue;};
+            let entry=self.constant_from_unnest(source,cells,backups)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"from_unnest")?;
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_from_unnest(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn constant_from_unnest(&mut self,source:sql::UnnestSource,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<Entry,DatabaseError>{
+        let unit=self.build_cte(vec!["_unit".into()],vec![LogicalType::BigInt],vec![vec![Value::Integer(1)]])?;
+        let name=temporary_relation_name(&self.catalog,backups.len(),"from_unnest_unit")?;
+        self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
+        let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+            items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
+            equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
+        let (types,result)=self.select_typed(query)?;
+        let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
+        let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
+        let ty=*types.first().ok_or_else(||error("missing UNNEST input type"))?;
+        let (child,child_ty,names,types)=from_unnest_schema(ty,matches!(&source.input,sql::Scalar::Literal(None)),&source)?;
+        let nested=super::typed_arithmetic::unnest_input_value(ty,&value)?;
+        let mut dictionary=super::Dictionary::default();
+        let rows=from_unnest_rows(nested,&child,child_ty,source.ordinality,&mut dictionary,&mut 0,&mut 0,self.limits.max_table_rows)?;
+        charge(cells,rows.len().max(1),wide::width(&types))?;
+        self.build_cte(names,types,rows)
+    }
+    fn correlated_from_unnest(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let source=s.relations[1].unnest_source.take().ok_or_else(||error("missing UNNEST source"))?;
+        let left_alias=s.relations[0].alias.clone();
+        if left_alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
+        let sql::Scalar::Column(column)=&source.input else{return Err(error("correlated FROM UNNEST currently requires a preceding column"));};
+        if column.qualifier.as_ref().is_some_and(|q|q!=&left_alias){return Err(error("invalid UNNEST correlation qualifier"));}
+        let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown UNNEST preceding table"))?;
+        let col=left.names.iter().position(|n|n==&column.column).ok_or_else(||error("unknown UNNEST input column"))?;
+        let ty=left.types[col];let lane=wide::start(&left.types,col);
+        let (child,child_ty,right_names,mut right_types)=from_unnest_schema(ty,false,&source)?;
+        let left_width=left.table.column_count();
+        if left_width>=256||wide::width(&right_types)>=256{return Err(error("UNNEST lateral width limit"));}
+        right_types.push(LogicalType::BigInt);
+        let mut keys=BTreeMap::<i64,i64>::new();let mut blocks=Vec::new();let mut right_rows=Vec::new();
+        let mut dictionary=super::Dictionary::default();let mut work=0usize;let mut bytes=0usize;
+        charge(cells,left.rows.max(1),left_width+1)?;
+        for b in 0..left.table.block_count(){
+            let block=left.table.block_at(b)?;
+            let mut correlation=Vec::with_capacity(block.row_count());
+            for row in 0..block.row_count(){
+                let Some(key)=block.column(lane).and_then(|c|c.get(row))else{correlation.push(None);continue;};
+                if let Some(&id)=keys.get(&key){correlation.push(Some(id));continue;}
+                if keys.len()>=crate::text::MAX_ENTRIES{return Err(error("UNNEST distinct input limit"));}
+                let bytes_in=left.dictionary.get_blob(key).ok_or_else(||error("invalid UNNEST dictionary coordinate"))?;
+                bytes=bytes.checked_add(bytes_in.len()).ok_or_else(||error("UNNEST input byte overflow"))?;
+                if bytes>crate::text::MAX_BYTES{return Err(error("UNNEST input byte limit"));}
+                let value=if ty.is_nested(){crate::nested::catalog_schema(ty).and_then(|t|t.decode_value(bytes_in)).map_err(|_|error("invalid UNNEST payload"))?}
+                    else{crate::list::nested_sequence_value(ty,bytes_in).map_err(DatabaseError::Sql)?};
+                let remaining=self.limits.max_table_rows.saturating_sub(right_rows.len());
+                let expanded=from_unnest_rows(value,&child,child_ty,source.ordinality,&mut dictionary,&mut work,&mut bytes,remaining)?;
+                charge(cells,expanded.len(),wide::width(&right_types))?;
+                let id=i64::try_from(keys.len()).map_err(|_|error("UNNEST correlation overflow"))?;
+                for mut row in expanded{row.push(Value::Integer(i128::from(id)));right_rows.push(row);}
+                keys.insert(key,id);correlation.push(Some(id));
+            }
+            let mut columns=(0..left_width).map(|i|block.column(i).expect("bound column").clone()).collect::<Vec<_>>();
+            columns.push(crate::representation::choose(correlation));
+            blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let visible_left=left.names.clone();
+        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut types=left.types.clone();types.push(LogicalType::BigInt);
+        let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
+            defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        let mut names=right_names.clone();
+        let mut suffix=0usize;
+        let hidden=loop{let name=format!("_rd_correlation_{suffix}");if !names.contains(&name){break name;}suffix+=1;};
+        names.push(hidden);
+        let mut right_entry=self.build_cte(names,right_types,right_rows)?;
+        *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?=".json_correlation".into();
+        self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
+    }
+}
+#[cfg(test)]
+mod from_unnest_tests{
+    use super::*;
+    #[test]
+    fn standalone_ordinality_and_ctas(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x,n FROM unnest([7,NULL,9]) WITH ORDINALITY AS u(x,n) ORDER BY n").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(1)],vec![Value::Null,Value::Integer(2)],vec![Value::Integer(9),Value::Integer(3)]]);
+        db.execute("CREATE TABLE out AS SELECT * FROM unnest(CAST(NULL AS BIGINT[])) WITH ORDINALITY").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn correlated_duplicates_empty_and_null(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,a BIGINT[])").unwrap();
+        db.execute("INSERT INTO t VALUES (1,[5,NULL]),(2,[5,NULL]),(3,[]),(4,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,u.x,u.n FROM t LEFT JOIN LATERAL unnest(t.a) WITH ORDINALITY AS u(x,n) ON TRUE ORDER BY t.id,u.n").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(5),Value::Integer(1)],vec![Value::Integer(1),Value::Null,Value::Integer(2)],vec![Value::Integer(2),Value::Integer(5),Value::Integer(1)],vec![Value::Integer(2),Value::Null,Value::Integer(2)],vec![Value::Integer(3),Value::Null,Value::Null],vec![Value::Integer(4),Value::Null,Value::Null]]);
+        let ResultSet::Rows{columns,..}=db.execute("SELECT * FROM t,unnest(t.a) AS u(x)").unwrap()else{panic!("rows")};
+        assert_eq!(columns,vec!["id","a","x"]);
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+/// Build a quotient relation of numeric sequences. Each distinct
+/// (start, stop, step) is represented by affine blocks with a constant
+/// correlation lane. No dense right-hand sequence vector is allocated.
+impl Database{
+    fn correlated_series(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        use crate::predicate::Column;
+        if !matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left){return Err(error("unsupported correlated series join"));}
+        let source=s.relations[1].series_source.take().ok_or_else(||error("missing correlated series"))?;
+        if source.temporal.is_some(){return Err(error("correlated temporal series is not supported"));}
+        let alias=s.relations[0].alias.clone();
+        if alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
+        let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown preceding series relation"))?;
+        let left_width=left.table.column_count();
+        if left_width>=256{return Err(error("series correlation width limit"));}
+        if source.args.len()!=source.input_columns.len()||!(1..=3).contains(&source.args.len()){return Err(error("invalid series arguments"));}
+        let bindings=source.input_columns.iter().map(|name|{
+            let Some(name)=name else{return Ok(None);};
+            if name.qualifier.as_ref().is_some_and(|q|q!=&alias){return Err(error("invalid series correlation qualifier"));}
+            let col=left.names.iter().position(|n|n==&name.column).ok_or_else(||error("unknown series argument column"))?;
+            let ty=left.types[col];
+            if !matches!(ty,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::BigInt|LogicalType::UTinyInt|LogicalType::USmallInt|LogicalType::UInteger|LogicalType::UBigInt){return Err(error("series argument requires integer type"));}
+            Ok(Some((wide::start(&left.types,col),ty)))
+        }).collect::<Result<Vec<_>,DatabaseError>>()?;
+        let mut right_names=vec![if source.inclusive{"generate_series".to_owned()}else{"range".to_owned()}];
+        if source.ordinality{right_names.push("ordinality".into());}
+        if let Some(names)=&source.columns{
+            if names.len()>right_names.len(){return Err(error("series alias width mismatch"));}
+            for (dst,name) in right_names.iter_mut().zip(names){*dst=name.clone();}
+        }
+        if right_names.iter().collect::<BTreeSet<_>>().len()!=right_names.len(){return Err(error("duplicate series column name"));}
+        let right_width=right_names.len()+1;
+        let mut keys=BTreeMap::<(i64,i64,i64),i64>::new();
+        let mut left_blocks=Vec::new();let mut right_blocks=Vec::new();let mut right_rows=0usize;
+        charge(cells,left.rows.max(1),left_width+1)?;
+        for b in 0..left.table.block_count(){
+            let block=left.table.block_at(b)?;
+            let mut correlation=Vec::with_capacity(block.row_count());
+            for row in 0..block.row_count(){
+                let mut values=[Some(0),None,Some(1)];
+                let offset=if source.args.len()==1{1}else{0};
+                for (i,(constant,binding)) in source.args.iter().zip(&bindings).enumerate(){
+                    values[i+offset]=if let Some((lane,ty))=binding{
+                        block.column(*lane).and_then(|c|c.get(row)).map(|v|i64::try_from(ty.decode(v)).map_err(|_|error("series argument BIGINT overflow"))).transpose()?
+                    }else{*constant};
+                }
+                let [Some(a),Some(z),Some(step)]=values else{correlation.push(None);continue;};
+                let key=(a,z,step);
+                if let Some(&id)=keys.get(&key){correlation.push(Some(id));continue;}
+                if keys.len()>=crate::text::MAX_ENTRIES{return Err(error("series distinct argument limit"));}
+                let count=series_count(a,z,step,source.inclusive)?;
+                if count>self.limits.max_table_rows.saturating_sub(right_rows) as u128{return Err(error("correlated series row limit"));}
+                let count=usize::try_from(count).map_err(|_|error("series cardinality overflow"))?;
+                let id=i64::try_from(keys.len()).map_err(|_|error("series correlation overflow"))?;
+                let mut pos=0usize;
+                while pos<count{
+                    let len=(count-pos).min(BLOCK_ROWS);
+                    let base=i64::try_from(i128::from(a)+i128::from(step)*(pos as i128)).map_err(|_|error("series endpoint overflow"))?;
+                    let mut columns=vec![Column::affine(base,step,len).map_err(QueryError::from)?];
+                    if source.ordinality{
+                        let ordinal=i64::try_from(pos+1).map_err(|_|error("series ordinality overflow"))?;
+                        columns.push(Column::affine(ordinal,1,len).map_err(QueryError::from)?);
+                    }
+                    columns.push(Column::constant(Some(id),len));
+                    charge(cells,1,right_width)?;
+                    right_blocks.push(PredicateBlock::from_columns(len,columns,cache_limit()).map_err(QueryError::from)?);
+                    pos+=len;
+                }
+                right_rows+=count;keys.insert(key,id);correlation.push(Some(id));
+            }
+            let mut columns=(0..left_width).map(|i|block.column(i).expect("bound column").clone()).collect::<Vec<_>>();
+            columns.push(crate::representation::choose(correlation));
+            left_blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let visible_left=left.names.clone();
+        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut types=left.types.clone();types.push(LogicalType::BigInt);
+        let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,left_blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
+            defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        let mut names=right_names.clone();names.push(".json_correlation".into());
+        let right_entry=Entry{names,types:vec![LogicalType::BigInt;right_width],table:crate::query::Table::new(right_width,right_blocks)?,rows:right_rows,
+            dictionary:super::Dictionary::default(),defaults:vec![None;right_width],not_null:vec![true;right_width],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
+    }
+}
+#[cfg(test)]
+mod correlated_series_tests{
+    use super::*;
+    #[test]
+    fn correlated_series_duplicates_direction_and_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,a BIGINT,z BIGINT,d BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,0,5,2),(2,0,5,2),(3,5,0,-2),(4,5,0,1),(5,NULL,5,1)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT t.id,r.x,r.n FROM t LEFT JOIN LATERAL range(t.a,t.z,t.d) WITH ORDINALITY AS r(x,n) ON TRUE ORDER BY t.id,r.n").unwrap()else{panic!("rows")};
+        let row=|id,x,n|vec![Value::Integer(id),Value::Integer(x),Value::Integer(n)];
+        assert_eq!(rows,vec![row(1,0,1),row(1,2,2),row(1,4,3),row(2,0,1),row(2,2,2),row(2,4,3),row(3,5,1),row(3,3,2),row(3,1,3),vec![Value::Integer(4),Value::Null,Value::Null],vec![Value::Integer(5),Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT * FROM t,range(0,t.z,0) AS r").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn series_quotient_keeps_native_affine_blocks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(n BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (100000),(100000),(100000),(0),(NULL)").unwrap();
+        let s=match crate::sql::parse("SELECT COUNT(*) FROM t,range(t.n) AS r").unwrap(){Statement::Select(s)=>s,_=>panic!("SELECT")};
+        db.with_ctes(s,|db,s|{
+            let right=&db.catalog[&s.relations[1].table];
+            assert_eq!(right.rows,100000);
+            let block=right.table.block_at(0).unwrap();
+            assert_eq!(block.column(0).unwrap().affine_parameters(),Some((0,1)));
+            assert_eq!(block.column(1).unwrap().get(0),Some(0));
+            Ok(())
+        }).unwrap();
+        assert_eq!(db.catalog.len(),1);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM t,range(t.n) AS r").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(300000)]]);
+    }
+}
+
+
+/// Sufficient statistics for one exact arithmetic progression. The
+/// division precedes multiplication, including negative endpoint sums.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ClosedSeriesStats{count:u128,sum:i128,min:i128,max:i128}
+impl ClosedSeriesStats{
+    fn new(start:i64,step:i64,count:u128)->Option<Self>{
+        if count==0{return None;}
+        let n=i128::try_from(count).ok()?;
+        let first=i128::from(start);
+        let last=first.checked_add(i128::from(step).checked_mul(n-1)?)?;
+        i64::try_from(last).ok()?;
+        let pair=first.checked_add(last)?;
+        let sum=if n%2==0{(n/2).checked_mul(pair)?}else{
+            if pair%2!=0{return None;}(pair/2).checked_mul(n)?
+        };
+        Some(Self{count,sum,min:first.min(last),max:first.max(last)})
+    }
+}
+#[derive(Clone,Copy)]
+enum SeriesOutput{Basic(Agg,Option<usize>),Stat(crate::statistics::Statistic,usize,usize)}
+#[derive(Default)]
+struct ClosedSeriesTotal{count:u128,sum:i128,min:Option<i128>,max:Option<i128>,absolute_bound:u128}
+impl ClosedSeriesTotal{
+    /// Conservative certificate: even a differently ordered dense
+    /// accumulation cannot overflow i128. Decline the shortcut on
+    /// certificate failure instead of changing overflow semantics.
+    fn add(&mut self,s:ClosedSeriesStats,multiplicity:u128)->Option<()>{
+        let n=s.count.checked_mul(multiplicity)?;
+        let bound=s.min.unsigned_abs().max(s.max.unsigned_abs()).checked_mul(n)?;
+        self.absolute_bound=self.absolute_bound.checked_add(bound)?;
+        if self.absolute_bound>i128::MAX as u128{return None;}
+        self.count=self.count.checked_add(n)?;
+        self.sum=self.sum.checked_add(s.sum.checked_mul(i128::try_from(multiplicity).ok()?)?)?;
+        self.min=Some(self.min.map_or(s.min,|v|v.min(s.min)));
+        self.max=Some(self.max.map_or(s.max,|v|v.max(s.max)));
+        Some(())
+    }
+    fn value(&self,kind:Agg)->Option<Value>{
+        Some(match kind{
+            Agg::Count=>Value::Count(self.count),
+            Agg::Sum=>if self.count==0{Value::Null}else{Value::Integer(self.sum)},
+            Agg::Min=>self.min.map_or(Value::Null,Value::Integer),
+            Agg::Max=>self.max.map_or(Value::Null,Value::Integer),
+            Agg::Avg=>if self.count==0{Value::Null}else{Value::float(crate::numeric::wide_count_mean(self.sum,self.count)?)},
+        })
+    }
+}
+impl Database{
+    /// Narrow, optional source-level contraction. Ineligible queries
+    /// fall through to the existing typed/factorized executor. In
+    /// particular, do not move WHERE, DISTINCT or GROUP BY across
+    /// expansion. No right-hand table or sequence block is constructed.
+    pub(super) fn try_closed_series_aggregate(&self,s:&Select)->Result<Option<ResultSet>,DatabaseError>{
+        if !s.ctes.is_empty()||!s.set_ops.is_empty()||s.distinct.is_some()||
+            s.distinct_args.iter().any(|&v|v)||!s.groups.is_empty()||s.filter.is_some()||
+            !s.order.is_empty()||!s.equalities.is_empty()||s.items.is_empty()||
+            s.items.len()!=s.aliases.len()||self.limits.max_groups==0||self.limits.max_factor_rows==0{
+            return Ok(None);
+        }
+        let correlated=match s.relations.len(){1 if s.joins.is_empty()=>false,2 if s.joins.len()==1&&matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left)=>true,_=>return Ok(None)};
+        let right=&s.relations[usize::from(correlated)];
+        let Some(source)=right.series_source.as_ref()else{return Ok(None);};
+        if source.temporal.is_some(){return Ok(None);}
+        let left=if correlated{
+            let relation=&s.relations[0];
+            if relation.series_source.is_some()||relation.json_source.is_some()||relation.unnest_source.is_some()||relation.ppr_source.is_some()||relation.alias==right.alias{return Ok(None);}
+            let Some(entry)=self.catalog.get(&relation.table)else{return Ok(None);};
+            // Existing join executor rejects various wide/nested domains.
+            // Admit only ordinary signed BIGINT-family columns here.
+            if entry.types.iter().any(|t|!matches!(t,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::BigInt)){return Ok(None);}
+            if entry.table.column_count()>=256{return Ok(None);}
+            Some((relation,entry))
+        }else{None};
+        let mut names=vec![if source.inclusive{"generate_series".to_owned()}else{"range".to_owned()}];
+        if source.ordinality{names.push("ordinality".into());}
+        if let Some(aliases)=&source.columns{
+            if aliases.len()>names.len(){return Ok(None);}
+            for (dst,name) in names.iter_mut().zip(aliases){*dst=name.clone();}
+        }
+        if names.iter().collect::<BTreeSet<_>>().len()!=names.len(){return Ok(None);}
+        let mut outputs=Vec::new();let mut headings=Vec::new();
+        let bind_column=|name:&sql::Name|->Option<usize>{
+            if name.qualifier.as_ref().is_some_and(|q|q!=&right.alias){return None;}
+            if name.qualifier.is_none()&&left.is_some_and(|(_,e)|e.names.contains(&name.column)){return None;}
+            names.iter().position(|v|v==&name.column)
+        };
+        for (item,alias) in s.items.iter().zip(&s.aliases){
+            if let Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(stat),args))=item{
+                if args.len()!=stat.arity(){return Ok(None);}
+                let sql::Scalar::Column(y)=&args[0]else{return Ok(None);};
+                let Some(y)=bind_column(y)else{return Ok(None);};
+                let x=if stat.arity()==2{
+                    let sql::Scalar::Column(x)=&args[1]else{return Ok(None);};
+                    let Some(x)=bind_column(x)else{return Ok(None);};x
+                }else{y};
+                outputs.push(SeriesOutput::Stat(*stat,y,x));
+                headings.push(alias.clone().unwrap_or_else(||format!("{}({})",stat.name(),args.iter().map(sql::Scalar::label).collect::<Vec<_>>().join(","))));
+                continue;
+            }
+            let Item::Aggregate(kind,name)=item else{return Ok(None);};
+            let index=if let Some(name)=name{
+                let Some(i)=bind_column(name)else{return Ok(None);};Some(i)
+            }else if *kind==Agg::Count{None}else{return Ok(None);};
+            outputs.push(SeriesOutput::Basic(*kind,index));
+            let label=match kind{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",Agg::Min=>"min",Agg::Max=>"max"};
+            headings.push(alias.clone().unwrap_or_else(||format!("{label}({})",name.as_ref().map_or("*",|n|n.column.as_str()))));
+        }
+        // Count input multiplicities by normalized numeric argument
+        // triples. Uniform blocks contribute in one step.
+        let mut multiplicities=BTreeMap::<Option<(i64,i64,i64)>,u128>::new();
+        if let Some((relation,entry))=left{
+            if source.args.len()!=source.input_columns.len()||!(1..=3).contains(&source.args.len()){return Ok(None);}
+            let mut bindings=Vec::new();
+            for name in &source.input_columns{
+                let Some(name)=name else{bindings.push(None);continue;};
+                if name.qualifier.as_ref().is_some_and(|q|q!=&relation.alias){return Ok(None);}
+                let Some(col)=entry.names.iter().position(|n|n==&name.column)else{return Ok(None);};
+                bindings.push(Some(wide::start(&entry.types,col)));
+            }
+            for b in 0..entry.table.block_count(){
+                let block=entry.table.block_at(b)?;
+                let len=block.row_count();
+                if len==0{continue;}
+                let uniform=bindings.iter().flatten().all(|&lane|{
+                    let c=block.column(lane).expect("bound series lane");
+                    match c.range(){None=>true,Some((a,b))=>a==b&&c.validity_words().is_none()}
+                });
+                for row in 0..if uniform{1}else{len}{
+                    let mut values=[Some(0),None,Some(1)];
+                    let offset=if source.args.len()==1{1}else{0};
+                    for (i,(constant,lane)) in source.args.iter().zip(&bindings).enumerate(){
+                        values[i+offset]=if let Some(lane)=lane{block.column(*lane).and_then(|c|c.get(row))}else{*constant};
+                    }
+                    let key=match values{[Some(a),Some(z),Some(d)]=>Some((a,z,d)),_=>None};
+                    if !multiplicities.contains_key(&key)&&multiplicities.len()>=self.limits.max_factor_rows.min(crate::text::MAX_ENTRIES){return Ok(None);}
+                    let m=multiplicities.entry(key).or_default();
+                    *m=m.checked_add(if uniform{len as u128}else{1}).ok_or(QueryError::Overflow)?;
+                }
+            }
+        }else{
+            let parameters=series_parameters(source)?;
+            multiplicities.insert(parameters,1);
+        }
+        let preserve_left=correlated&&s.joins[0]==sql::JoinType::Left;
+        let mut star=0u128;let mut distinct_rows=0u128;
+        let mut values=ClosedSeriesTotal::default();let mut ordinals=ClosedSeriesTotal::default();
+        let mut pairs=[[crate::statistics::PairMoments::default();2];2];
+        let mut needed=[[false;2];2];
+        for output in &outputs{if let SeriesOutput::Stat(_,y,x)=*output{needed[y][x]=true;}}
+        for (key,m) in multiplicities{
+            let n=if let Some((a,z,d))=key{series_count(a,z,d,source.inclusive)?}else{0};
+            distinct_rows=distinct_rows.checked_add(n).ok_or(QueryError::Overflow)?;
+            // Retain the existing logical right-relation cap.
+            if distinct_rows>self.limits.max_table_rows as u128{return Ok(None);}
+            if n==0{
+                if preserve_left{star=star.checked_add(m).ok_or(QueryError::Overflow)?;}
+                continue;
+            }
+            star=star.checked_add(n.checked_mul(m).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
+            let Some((a,_,d))=key else{return Ok(None);};
+            let Some(stats)=ClosedSeriesStats::new(a,d,n)else{return Ok(None);};
+            if values.add(stats,m).is_none(){return Ok(None);}
+            let starts=[a,1];let steps=[d,1];
+            for y in 0..2{for x in 0..2{if needed[y][x]&&pairs[y][x].add_affine(starts[x],steps[x],starts[y],steps[y],n,m).is_none(){return Ok(None);}}}
+            if source.ordinality{
+                let Some(stats)=ClosedSeriesStats::new(1,1,n)else{return Ok(None);};
+                if ordinals.add(stats,m).is_none(){return Ok(None);}
+            }
+        }
+        let mut row=Vec::with_capacity(outputs.len());
+        for output in outputs{
+            let v=match output{
+                SeriesOutput::Basic(kind,index)=>match index{
+                    None=>Some(Value::Count(star)),Some(0)=>values.value(kind),Some(1)=>ordinals.value(kind),_=>return Ok(None),
+                },
+                SeriesOutput::Stat(kind,y,x)=>{
+                    let p=&pairs[y][x];
+                    Some(if kind==crate::statistics::Statistic::Count{Value::Count(p.count)}else{p.value(kind).map_or(Value::Null,Value::float)})
+                }
+            };
+            let Some(v)=v else{return Ok(None);};row.push(v);
+        }
+        super::finish_rows(vec![row],headings,&[],s.offset,s.limit,self.limits.max_result_rows).map(Some)
+    }
+}
+#[cfg(test)]
+mod closed_series_aggregate_tests{
+    use super::*;
+    #[test]
+    fn exact_progression_statistics(){
+        for a in -12i64..=12{
+            for d in -5i64..=5{
+                if d==0{continue;}
+                for n in 1u128..=20{
+                    let stats=ClosedSeriesStats::new(a,d,n).unwrap();
+                    let v=(0..n).map(|i|i128::from(a)+i128::from(d)*i as i128).collect::<Vec<_>>();
+                    assert_eq!(stats.sum,v.iter().sum::<i128>());
+                    assert_eq!(stats.min,*v.iter().min().unwrap());
+                    assert_eq!(stats.max,*v.iter().max().unwrap());
+                }
+            }
+        }
+        assert_eq!(ClosedSeriesStats::new(i64::MIN,1,1u128<<64).unwrap().sum,i128::from(i64::MIN));
+        assert!(ClosedSeriesStats::new(i64::MAX,1,2).is_none());
+    }
+    #[test]
+    fn source_contraction_matches_existing_execution(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT,a BIGINT,z BIGINT,d BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,0,5,2),(2,0,5,2),(3,5,0,-2),(4,5,0,1),(5,NULL,5,1)").unwrap();
+        for sql in [
+            "SELECT count(*),count(r.x),sum(r.x),avg(r.x),min(r.x),max(r.x),sum(r.n) FROM t LEFT JOIN LATERAL range(t.a,t.z,t.d) WITH ORDINALITY AS r(x,n) ON TRUE",
+            "SELECT count(*),count(r.x),sum(r.x),avg(r.x),min(r.x),max(r.x) FROM t,generate_series(t.a,t.z,t.d) AS r(x)",
+            "SELECT count(*),sum(x),avg(x),min(x),max(x),sum(n) FROM range(-7,8,2) WITH ORDINALITY AS r(x,n)",
+            "SELECT count(*),count(x),sum(x),avg(x),min(x),max(x) FROM range(0) AS r(x)",
+        ]{
+            let Statement::Select(s)=crate::sql::parse(sql).unwrap()else{panic!("select")};
+            let ResultSet::Rows{columns:a,rows:x}=db.try_closed_series_aggregate(&s).unwrap().expect("closed route")else{panic!("rows")};
+            let ResultSet::Rows{columns:b,rows:y}=db.with_ctes(s,|db,q|db.select(q)).unwrap()else{panic!("rows")};
+            assert_eq!(a,b,"{sql}");assert_eq!(x,y,"{sql}");
+        }
+        let Statement::Select(s)=crate::sql::parse("SELECT sum(x) FROM range(10) AS r(x) WHERE x>2").unwrap()else{panic!("select")};
+        assert!(db.try_closed_series_aggregate(&s).unwrap().is_none());
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+#[cfg(test)]
+mod closed_series_statistical_tests{
+    use super::*;
+    #[test]
+    fn sql_statistics_and_null_extension(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT var_pop(x),var_samp(x),covar_pop(x,n),corr(x,n),regr_slope(x,n),regr_intercept(x,n),regr_count(x,n) FROM range(10,18,2) WITH ORDINALITY AS r(x,n)").unwrap()else{panic!("rows")};
+        let row=&rows[0];
+        for (i,want) in [(0,5.0),(1,20.0/3.0),(2,2.5),(3,1.0),(4,2.0),(5,8.0)]{
+            assert!((row[i].as_float().unwrap()-want).abs()<1e-12);
+        }
+        assert_eq!(row[6],Value::Count(4));
+        db.execute("CREATE TABLE t(n BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (4),(4),(0),(NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT count(*),regr_count(r.x,r.n),var_pop(r.x) FROM t LEFT JOIN LATERAL range(t.n) WITH ORDINALITY AS r(x,n) ON TRUE").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Count(10),Value::Count(8),Value::float(1.25)]]);
+    }
+}
+
+
+pub(super) fn has_ppr_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.ppr_source.is_some())||s.set_ops.iter().any(|(_,rhs)|has_ppr_sources(rhs))
+}
+impl Database{
+    fn materialize_ppr_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>,work:&mut usize)->Result<(),DatabaseError>{
+        for relation in &mut s.relations{
+            let Some(source)=relation.ppr_source.take()else{continue;};
+            let entry=self.ppr_relation(source,cells,work)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"ppr")?;
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_ppr_sources(rhs,cells,backups,work)?;}
+        Ok(())
+    }
+    fn ppr_relation(&self,source:sql::PprSource,cells:&mut usize,work:&mut usize)->Result<Entry,DatabaseError>{
+        let g=self.load_weighted_graph(&source.nodes,&source.node_id,&source.edges,&source.source,&source.target,source.edge_weight.as_deref())?;
+        let seeds=self.load_pagerank_seeds(&source.seeds,&source.seed_id,source.seed_weight.as_deref())?;
+        // Reserve the graph setup and seed visits in the statement-local
+        // work allowance before running the native iteration.
+        let setup=g.node_count().checked_add(g.edge_count()).and_then(|n|n.checked_add(seeds.len())).ok_or(QueryError::Overflow)?;
+        *work=work.checked_sub(setup).ok_or(QueryError::InputFactorLimit)?;
+        let mut options=source.options;
+        options.max_work=options.max_work.min(*work);
+        if options.max_work==0{return Err(QueryError::InputFactorLimit.into());}
+        let result=g.personalized_pagerank(&seeds,options).map_err(|e|error(format!("PPR: {e:?}")))?;
+        let used=result.work_units;
+        *work=work.checked_sub(used).ok_or(QueryError::InputFactorLimit)?;
+        let n=source.top_k.min(g.node_count());
+        if n>self.limits.max_table_rows{return Err(QueryError::JoinOutputLimit.into());}
+        charge(cells,n.max(1),8)?;
+        let rows=result.ranked(n).into_iter().enumerate().map(|(i,r)|vec![
+            Value::Integer(r.node as i128),Value::float(r.score),Value::Integer(i as i128+1),
+            Value::Boolean(result.converged),Value::Integer(result.iterations as i128),
+            Value::float(result.l1_step),Value::float(result.estimated_l1_error),Value::float(result.probability_mass),
+        ]).collect();
+        let names=["node_id","score","rank","converged","iterations","l1_step","estimated_l1_error","probability_mass"].into_iter().map(str::to_owned).collect();
+        let types=vec![LogicalType::BigInt,LogicalType::Double,LogicalType::BigInt,LogicalType::Boolean,
+            LogicalType::BigInt,LogicalType::Double,LogicalType::Double,LogicalType::Double];
+        self.build_cte(names,types,rows)
+    }
+}
+#[cfg(test)]
+mod ppr_sql_tests{
+    use super::*;
+    const SOURCE:&str="personalized_pagerank('nodes','id','edges','src','dst',NULL,'seeds','id','w',2)";
+    fn setup()->Database{
+        let mut db=Database::default();
+        for sql in [
+            "CREATE TABLE nodes(id BIGINT)",
+            "CREATE TABLE edges(src BIGINT,dst BIGINT)",
+            "CREATE TABLE seeds(id BIGINT,w DOUBLE)",
+            "INSERT INTO nodes VALUES (1),(2),(3)",
+            "INSERT INTO edges VALUES (1,2),(2,1)",
+            "INSERT INTO seeds VALUES (1,1.0)",
+        ]{db.execute(sql).unwrap();}
+        db
+    }
+    #[test]
+    fn ranking_filter_and_ctas(){
+        let mut db=setup();
+        let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT node_id,score,rank,converged FROM {SOURCE} ORDER BY rank")).unwrap()else{panic!("rows")};
+        assert_eq!(rows.len(),2);assert_eq!(rows[0][0],Value::Integer(1));
+        assert_eq!(rows[0][2],Value::Integer(1));assert_eq!(rows[0][3],Value::Boolean(true));
+        assert!((rows[0][1].as_float().unwrap()-1.0/1.85).abs()<1e-9);
+        db.execute(&format!("CREATE TABLE ranks AS SELECT node_id,score FROM {SOURCE} WHERE rank=1")).unwrap();
+        assert_eq!(db.column_types("ranks"),Some(&[LogicalType::BigInt,LogicalType::Double][..]));
+        assert_eq!(db.catalog.len(),4);
+    }
+    #[test]
+    fn iteration_status_and_error_cleanup(){
+        let mut db=setup();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT converged,iterations FROM personalized_pagerank('nodes','id','edges','src','dst',NULL,'seeds','id','w',1,0.85,1e-10,1)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Boolean(false),Value::Integer(1)]]);
+        assert!(db.execute("SELECT * FROM personalized_pagerank('nodes','id','edges','src','dst',NULL,'seeds','id','w',1,1.0)").is_err());
+        assert!(db.execute(&format!("SELECT missing_column FROM {SOURCE}")).is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn rank_document_join_preserves_score(){
+        let mut db=setup();
+        db.execute("CREATE TABLE documents(id BIGINT,body VARCHAR)").unwrap();
+        db.execute("INSERT INTO documents VALUES (1,'first'),(2,'second'),(3,'isolated')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT d.body,p.score,p.rank FROM {SOURCE} AS p JOIN documents AS d ON p.node_id=d.id ORDER BY p.rank")).unwrap()else{panic!("rows")};
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0][0],Value::Text("first".into()));assert_eq!(rows[0][2],Value::Integer(1));
+        assert_eq!(rows[1][0],Value::Text("second".into()));
+        assert!((rows[0][1].as_float().unwrap()-1.0/1.85).abs()<1e-9);
+        assert_eq!(db.catalog.len(),4);
+        assert!(db.execute(&format!("SELECT p.node_id FROM {SOURCE} AS p JOIN seeds AS s ON p.score=s.w")).is_err());
+    }
+    #[test]
+    fn statement_cte_seed_scope(){
+        let mut db=setup();
+        let ResultSet::Rows{rows,..}=db.execute("WITH local_seeds AS (SELECT id FROM nodes WHERE id=3) SELECT node_id,score FROM personalized_pagerank('nodes','id','edges','src','dst',NULL,'local_seeds','id',NULL,1)").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::float(1.0)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+// Subquery resolution is statement-local and never writes catalog
+// values. Each admitted syntactic occurrence is evaluated once, before
+// binding the outer expression. Correlation is deliberately rejected
+// by the independent inner query binder, not approximated.
+const MAX_SUBQUERY_DEPTH:usize=8;
+const MAX_SUBQUERIES:usize=32;
+const MAX_QUANTIFIED_DISTINCT:usize=256;
+thread_local!{
+    static SUBQUERY_DEPTH:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+struct SubqueryDepth;
+impl SubqueryDepth{
+    fn enter()->Result<Self,DatabaseError>{
+        SUBQUERY_DEPTH.with(|depth|{
+            if depth.get()>=MAX_SUBQUERY_DEPTH{return Err(error("subquery nesting limit"));}
+            depth.set(depth.get()+1);Ok(Self)
+        })
+    }
+}
+impl Drop for SubqueryDepth{
+    fn drop(&mut self){SUBQUERY_DEPTH.with(|depth|depth.set(depth.get()-1));}
+}
+enum CorrelationProjection{
+    Scalar,
+    Exists{negated:bool},
+    Membership{op:crate::predicate::Compare,all:bool,lhs:sql::Name},
+}
+fn direct_correlation_projection(e:&sql::Scalar)->Option<(&str,CorrelationProjection)>{
+    use sql::Scalar as S;
+    use crate::blob::Function as F;
+    use crate::predicate::Compare;
+    match e{
+        S::BinaryCall(F::SubqueryScalar,args)=>{
+            let [S::TextLiteral(src)]=args.as_slice()else{return None;};
+            Some((src,CorrelationProjection::Scalar))
+        }
+        S::BinaryCall(F::SubqueryExists,args)=>{
+            let [S::TextLiteral(src)]=args.as_slice()else{return None;};
+            Some((src,CorrelationProjection::Exists{negated:false}))
+        }
+        S::Not(inner)=>{
+            let S::BinaryCall(F::SubqueryExists,args)=inner.as_ref()else{return None;};
+            let [S::TextLiteral(src)]=args.as_slice()else{return None;};
+            Some((src,CorrelationProjection::Exists{negated:true}))
+        }
+        S::BinaryCall(F::SubqueryQuantified(op,all),args)=>{
+            let [S::Column(lhs),S::TextLiteral(src)]=args.as_slice()else{return None;};
+            Some((src,CorrelationProjection::Membership{op:*op,all:*all,lhs:lhs.clone()}))
+        }
+        _=>None,
+    }
+}
+pub(super) fn has_scalar_projection_subqueries(s:&Select)->bool{
+    s.items.iter().any(|i|matches!(i,Item::Expression(e) if direct_correlation_projection(e).is_some()))
+}
+// Preserve the existing direct SEMI/ANTI route for one conjunctive
+// EXISTS. Composite Boolean trees and quantified equality need marks.
+pub(super) fn has_mark_filter(s:&Select)->bool{
+    use sql::Condition as C;
+    use crate::predicate::Compare;
+    fn scan(c:&C,complex:bool,count:&mut usize)->bool{
+        match c{
+            C::SubqueryCompare(..)=>true,
+            C::SubqueryExists(_)=>{*count+=1;complex},
+            C::And(a,b)=>{
+                let x=scan(a,complex,count);let y=scan(b,complex,count);x||y
+            }
+            C::Or(a,b)=>{
+                let x=scan(a,true,count);let y=scan(b,true,count);x||y
+            }
+            C::Not(a)=>scan(a,complex||!matches!(a.as_ref(),C::SubqueryExists(_)),count),
+            _=>false,
+        }
+    }
+    let mut count=0;
+    s.filter.as_ref().is_some_and(|p|scan(p,false,&mut count))||count>1
+}
+fn collect_filter_marks(c:&sql::Condition,items:&mut Vec<Item>){
+    use sql::{Condition as C,Scalar as S};
+    use crate::blob::Function as F;
+    use crate::predicate::Compare;
+    match c{
+        C::SubqueryExists(src)=>items.push(Item::Expression(S::BinaryCall(F::SubqueryExists,vec![S::TextLiteral(src.clone())]))),
+        C::SubqueryCompare(n,op,all,src)=>{
+            items.push(Item::Expression(S::BinaryCall(F::SubqueryQuantified(*op,*all),
+                vec![S::Column(n.clone()),S::TextLiteral(src.clone())])));
+        }
+        C::And(a,b)|C::Or(a,b)=>{collect_filter_marks(a,items);collect_filter_marks(b,items);}
+        C::Not(a)=>collect_filter_marks(a,items),
+        _=>{},
+    }
+}
+fn replace_filter_marks(c:&mut sql::Condition,slots:&mut impl Iterator<Item=Option<sql::Name>>)->Result<(),DatabaseError>{
+    use sql::Condition as C;
+    use crate::predicate::Compare;
+    match c{
+        C::SubqueryExists(_)=>{
+            if let Some(n)=slots.next().ok_or_else(||error("missing EXISTS mark slot"))?{*c=C::Truth(n);}
+        }
+        C::SubqueryCompare(..)=>{
+            if let Some(n)=slots.next().ok_or_else(||error("missing membership mark slot"))?{*c=C::Truth(n);}
+        }
+        C::And(a,b)|C::Or(a,b)=>{replace_filter_marks(a,slots)?;replace_filter_marks(b,slots)?;}
+        C::Not(a)=>replace_filter_marks(a,slots)?,
+        _=>{},
+    }
+    Ok(())
+}
+impl Database{
+    // Lower supported correlated filter leaves to private Boolean
+    // columns, then evaluate the original Boolean tree unchanged.
+    // UNKNOWN stays NULL in the typed three-valued predicate engine.
+    fn materialize_filter_marks(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if !has_mark_filter(s)||s.relations.len()!=1||!s.joins.is_empty()||
+            !s.equalities.is_empty()||!s.range_comparisons.is_empty(){return Ok(());}
+        let Some(mut predicate)=s.filter.clone()else{return Ok(());};
+        let mut items=Vec::new();collect_filter_marks(&predicate,&mut items);
+        if items.len()>MAX_SUBQUERIES{return Err(error("filter mark count limit"));}
+        if items.is_empty(){return Ok(());}
+        let relation=&s.relations[0];
+        let original_names=self.catalog.get(&relation.table).ok_or_else(||error("unknown mark source"))?.names.clone();
+        let mut probe=s.clone();
+        probe.items=items;probe.aliases=vec![None;probe.items.len()];probe.distinct_args=vec![false;probe.items.len()];
+        probe.filter=None;probe.groups.clear();probe.having=None;probe.grouping_sets=None;probe.qualify=None;
+        probe.distinct=None;probe.order.clear();probe.limit=None;probe.offset=0;probe.set_ops.clear();probe.ctes.clear();
+        self.materialize_scalar_correlations(&mut probe,cells,backups)?;
+        let mut slots=probe.items.into_iter().map(|item|match item{Item::Column(n)=>Some(n),_=>None});
+        replace_filter_marks(&mut predicate,&mut slots)?;
+        if slots.next().is_some(){return Err(error("unused filter mark slot"));}
+        if probe.relations[0].table==s.relations[0].table{return Ok(());}
+        s.relations[0].table=probe.relations[0].table.clone();s.filter=Some(predicate);
+        // Keep the original visible schema, including when a later
+        // scalar projection builds additional private coordinates.
+        let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+        for ((item,alias),d) in std::mem::take(&mut s.items).into_iter()
+            .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+            if matches!(item,Item::Star){
+                for column in &original_names{
+                    items.push(Item::Column(sql::Name{qualifier:Some(s.relations[0].alias.clone()),column:column.clone()}));
+                    aliases.push(None);distinct.push(false);
+                }
+            }else{items.push(item);aliases.push(alias);distinct.push(d);}
+        }
+        s.items=items;s.aliases=aliases;s.distinct_args=distinct;
+        Ok(())
+    }
+}
+fn membership_mark<T:Eq+std::hash::Hash>(support:Option<&HashSet<T>>,lhs:&T,null:&T,negated:bool)->Value{
+    let Some(s)=support.filter(|s|!s.is_empty())else{return Value::Boolean(negated);};
+    if lhs==null{return Value::Null;}
+    if s.contains(lhs){return Value::Boolean(!negated);}
+    if s.contains(null){return Value::Null;}
+    Value::Boolean(negated)
+}
+
+// Extremal reduction is exact for ordered quantifiers. Equality ALL
+// and inequality ANY use at most two distinct non-NULL representatives.
+#[derive(Default)]
+struct QuantifiedMark{
+    has_null:bool,
+    low:Option<Value>,
+    high:Option<Value>,
+}
+impl QuantifiedMark{
+    fn observe(&mut self,v:Value){
+        if v==Value::Null{self.has_null=true;return;}
+        if self.low.as_ref().is_none_or(|old|super::relational::compare_join_values(&v,old)==Ordering::Less){self.low=Some(v.clone());}
+        if self.high.as_ref().is_none_or(|old|super::relational::compare_join_values(&v,old)==Ordering::Greater){self.high=Some(v);}
+    }
+    fn evaluate(&self,lhs:&Value,op:crate::predicate::Compare,all:bool)->Value{
+        use crate::predicate::Compare::*;
+        let Some(lo)=&self.low else{
+            return if self.has_null{Value::Null}else{Value::Boolean(all)};
+        };
+        if *lhs==Value::Null{return Value::Null;}
+        let hi=self.high.as_ref().expect("paired extrema");
+        let a=super::relational::compare_join_values(lhs,lo);
+        let b=super::relational::compare_join_values(lhs,hi);
+        let result=match (op,all){
+            (Eq,true)=>a==Ordering::Equal&&b==Ordering::Equal,
+            (Ne,false)=>a!=Ordering::Equal||b!=Ordering::Equal,
+            (Lt,true)=>a==Ordering::Less,
+            (Lt,false)=>b==Ordering::Less,
+            (Le,true)=>a!=Ordering::Greater,
+            (Le,false)=>b!=Ordering::Greater,
+            (Gt,true)=>b==Ordering::Greater,
+            (Gt,false)=>a==Ordering::Greater,
+            (Ge,true)=>b!=Ordering::Less,
+            (Ge,false)=>a!=Ordering::Less,
+            _=>unreachable!("membership requires exact support"),
+        };
+        if result!=all||!self.has_null{Value::Boolean(result)}else{Value::Null}
+    }
+}
+
+// The direct scalar projection is lowered to a hidden value column.
+// Only referenced non-NULL equality keys get accumulator state. Outer
+// duplicates reuse that state; an empty scalar group is NULL except COUNT.
+impl Database{
+    fn materialize_scalar_correlations(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        use sql::{Condition as C,Scalar as S};
+        use crate::predicate::Compare;
+        use super::typed_arithmetic::{AggregateBound,AggregateState};
+        #[derive(PartialEq,Eq,Hash)]
+        enum Key { Logical(Value), Exact(super::relational::ExactJoinKey) }
+        let normalize=|value:Value,exact:bool|->Result<Key,DatabaseError>{
+            if exact&&value!=Value::Null{
+                Ok(Key::Exact(super::relational::exact_join_key(&value)?))
+            }else{Ok(Key::Logical(value))}
+        };
+        if !has_scalar_projection_subqueries(s)||s.relations.len()!=1||!s.joins.is_empty()||
+            !s.groups.is_empty()||s.having.is_some()||s.grouping_sets.is_some()||
+            s.qualify.is_some()||super::window::has_window(s)||!s.set_ops.is_empty()||
+            s.distinct_args.iter().any(|&v|v)||
+            !s.items.iter().all(|i|match i{
+                Item::Star|Item::Column(_)=>true,
+                Item::Expression(e)=>direct_correlation_projection(e).is_some()||!contains_subquery(e),
+                _=>false,
+            }){
+            return Ok(());
+        }
+        let outer_alias=s.relations[0].alias.clone();
+        let original_names=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown scalar correlation source"))?.names.clone();
+        let mut changed=false;
+        fn split(c:C,out:&mut Vec<C>){
+            match c{C::And(a,b)=>{split(*a,out);split(*b,out);},c=>out.push(c)}
+        }
+        fn local(c:&C,bind:&impl Fn(&sql::Name)->bool)->bool{
+            match c{
+                C::Compare(n,..)|C::RealCompare(n,..)|C::TextCompare(n,..)|C::IsNull(n)|C::Truth(n)=>bind(n),
+                C::Regex(r)=>bind(&r.column),C::Pattern(p)=>bind(&p.column),C::Constant(_)=>true,
+                C::And(a,b)|C::Or(a,b)=>local(a,bind)&&local(b,bind),C::Not(a)=>local(a,bind),
+                _=>false,
+            }
+        }
+        // Only local, already bindable predicates are admitted here.
+        // Leave subquery predicates and other unsupported shapes to the
+        // existing resolver rather than moving them across a correlation.
+        if s.filter.as_ref().is_some_and(|p|!local(p,&|n|self.subquery_filter_type(n,&s.relations).is_ok())){
+            return Ok(());
+        }
+        for i in 0..s.items.len(){
+            let (source,label,projection)=match &s.items[i]{
+                Item::Expression(e)=>{
+                    let Some((source,kind))=direct_correlation_projection(e)else{continue;};
+                    (source.to_owned(),e.label(),kind)
+                }
+                _=>continue,
+            };
+            let exists=match &projection{CorrelationProjection::Exists{negated}=>Some(*negated),_=>None};
+            let membership=match &projection{CorrelationProjection::Membership{op,all,lhs}=>Some((*op,*all,lhs)),_=>None};
+            let exact_support=membership.is_some_and(|(op,all,_)|(op==Compare::Eq&&!all)||(op==Compare::Ne&&all));
+            let _depth=SubqueryDepth::enter()?;
+            let mut q=parse_subquery(self,&source)?;
+            if q.relations.len()!=1||(exists.is_none()&&q.items.len()!=1)||!q.ctes.is_empty()||!q.joins.is_empty()||
+                !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.set_ops.is_empty()||!q.groups.is_empty()||
+                q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||
+                q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
+                (q.limit.is_some()&&(membership.is_some()||q.limit==Some(0))){continue;}
+            // ORDER BY LIMIT 1 retains the needed prefix per delimiter
+            // class; no globally sorted intermediate is needed.
+            let single_first=matches!(&projection,CorrelationProjection::Scalar)&&q.limit==Some(1);
+            let ordered_single=single_first&&!q.order.is_empty();
+            let single_offset=q.offset;
+            if (!q.order.is_empty()||single_offset!=0)&&!single_first{continue;}
+            let single_cap=single_offset.checked_add(1).ok_or(QueryError::Overflow)?;
+            let distinct_projection=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct.is_some();
+            let distinct_argument=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct_args.first().copied().unwrap_or(false);
+            let inner=&q.relations[0];
+            if inner.alias==outer_alias||inner.derived.is_some()||inner.json_source.is_some()||
+                inner.unnest_source.is_some()||inner.series_source.is_some()||inner.ppr_source.is_some(){continue;}
+            let Some(filter)=q.filter.take()else{continue;};
+            let mut predicates=Vec::new();split(filter,&mut predicates);
+            let mut outer_keys=Vec::new();let mut inner_keys=Vec::new();let mut local_filters=Vec::new();
+            let mut exact_keys=Vec::new();
+            let mut range_exists:Option<(usize,Compare,sql::Name)>=None;
+            let outer=&self.catalog[&s.relations[0].table];
+            let mut valid=true;
+            for p in predicates{
+                if let C::ColumnCompare(a,cmp,b)=&p{
+                    let (l,r,cmp)=if a.qualifier.as_ref()==Some(&outer_alias)&&b.qualifier.as_ref()==Some(&inner.alias){(a,b,*cmp)}
+                        else if b.qualifier.as_ref()==Some(&outer_alias)&&a.qualifier.as_ref()==Some(&inner.alias){
+                            (b,a,match cmp{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,
+                                Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,x=>*x})
+                        }else{valid=false;break;};
+                    let lt=self.subquery_filter_type(l,&s.relations)?;
+                    let rt=self.subquery_filter_type(r,&q.relations)?;
+                    if cmp!=Compare::Eq{
+                        // A single ordered edge is an existential
+                        // comparison against an extremal observation.
+                        // Multiple inequalities require a joint index.
+                        let family=super::relational::numeric_key_family(lt,rt);
+                        let compatible=if lt==rt{
+                            family.is_some()||lt==LogicalType::Boolean||super::relational::fixed_logical_join_type(lt)
+                        }else{
+                            family.is_some()&&super::typed_arithmetic::math_common_domain(&[lt,rt]).is_ok()
+                        };
+                        if exists.is_none()||range_exists.is_some()||!compatible{
+                            valid=false;break;
+                        }
+                        let col=outer.names.iter().position(|n|n==&l.column).ok_or_else(||error("unknown range correlation column"))?;
+                        if !original_names.contains(&l.column){return Err(error("invalid hidden range correlation column"));}
+                        range_exists=Some((col,cmp,r.clone()));
+                        continue;
+                    }
+                    let family=super::relational::numeric_key_family(lt,rt);
+                    let exact=lt!=rt&&family==Some(true);
+                    // Admit mixed exact types only if the existing
+                    // binder can represent their full common domain.
+                    // Mixed exact/float, unrepresentable signed/unsigned
+                    // and excessive decimal precision remain guarded.
+                    if lt!=rt{
+                        if family.is_none()||super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){valid=false;break;}
+                    }else if family.is_none()&&!matches!(lt,
+                        LogicalType::Boolean|LogicalType::Varchar|LogicalType::Date|LogicalType::Time|
+                        LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
+                        LogicalType::TimestampNs|LogicalType::TimestampTz){
+                        valid=false;break;
+                    }
+                    exact_keys.push(exact);
+                    let col=outer.names.iter().position(|n|n==&l.column).ok_or_else(||error("unknown outer correlation column"))?;
+                    if !original_names.contains(&l.column){return Err(error("invalid hidden correlation column"));}
+                    outer_keys.push(col);inner_keys.push(r.clone());
+                }else if local(&p,&|n|self.subquery_filter_type(n,&q.relations).is_ok()){local_filters.push(p);}
+                else{valid=false;break;}
+            }
+            if !valid||(outer_keys.is_empty()&&range_exists.is_none()){continue;}
+            let (member_column,member_exact)=if let Some((_,_,lhs))=membership{
+                if lhs.qualifier.as_ref().is_some_and(|a|a!=&outer_alias)||!original_names.contains(&lhs.column){continue;}
+                let col=outer.names.iter().position(|n|n==&lhs.column).ok_or_else(||error("unknown membership input"))?;
+                let Item::Column(rhs)=&q.items[0]else{continue;};
+                let rt=self.subquery_filter_type(rhs,&q.relations)?;
+                let lt=outer.types[col];
+                // Reuse the same exact common coordinate as JOINs and
+                // correlation keys. No exact/float coercion is admitted.
+                let family=super::relational::numeric_key_family(lt,rt);
+                let exact=lt!=rt&&family==Some(true);
+                if lt!=rt{
+                    if family.is_none()||super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){continue;}
+                }else if family.is_none()&&lt!=LogicalType::Boolean&&!super::relational::fixed_logical_join_type(lt){continue;}
+                // The shared ordered comparison preserves exact mixed
+                // decimal/integer coordinates. Binary floats use their
+                // canonical logical key; exact/float remains guarded.
+                (Some(col),exact)
+            }else{(None,false)};
+            let (aggregate,measure,ty)=if exists.is_some(){
+                // EXISTS ignores payloads, but still binds admitted
+                // named projections; aggregate subqueries are different.
+                if q.distinct_args.iter().any(|&v|v){continue;}
+                let mut valid_projection=true;
+                for item in &q.items{
+                    match item{
+                        Item::Star|Item::Expression(S::Literal(_)|S::Boolean(_)|S::TextLiteral(_))=>{},
+                        Item::Column(n)=>{self.subquery_filter_type(n,&q.relations)?;},
+                        _=>{valid_projection=false;break;},
+                    }
+                }
+                if !valid_projection{continue;}
+                (None,range_exists.as_ref().map(|(_,_,r)|Item::Column(r.clone())),LogicalType::Boolean)
+            }else if membership.is_some(){
+                if q.distinct_args.iter().any(|&v|v){continue;}
+                (None,Some(q.items[0].clone()),LogicalType::Boolean)
+            }else{match &q.items[0]{
+                Item::Column(n)=>(None,Some(Item::Column(n.clone())),self.subquery_filter_type(n,&q.relations)?),
+                Item::Aggregate(a,n)=>{
+                    let ty=if let Some(n)=n{super::typed_arithmetic::aggregate_type(*a,self.subquery_filter_type(n,&q.relations)?)?}
+                        else if *a==Agg::Count{LogicalType::BigInt}else{return Err(error("missing scalar aggregate argument"));};
+                    (Some(*a),n.clone().map(Item::Column),ty)
+                }
+                Item::AggregateExpression(a,e) if !contains_subquery(e)=>{
+                    // Bind the projected measure with the ordinary
+                    // single-table type inference, before aggregating.
+                    let mut measure_query=q.clone();
+                    measure_query.items=vec![Item::Expression(e.clone())];
+                    let input=self.ctas_core_types(&measure_query)?[0];
+                    let ty=super::typed_arithmetic::aggregate_type(*a,input)?;
+                    (Some(*a),Some(Item::Expression(e.clone())),ty)
+                }
+                _=>continue,
+            }};
+            if single_offset!=0&&(aggregate.is_some()||distinct_projection){continue;}
+            // Resolve ordering against the original one-column SELECT,
+            // not the rewritten projection of correlation coordinates.
+            let mut sort_items=Vec::<Item>::new();
+            let sort_keys=if ordered_single{
+                if aggregate.is_some()||distinct_projection{continue;}
+                let Some(Item::Column(payload))=&measure else{continue;};
+                let headings=vec![q.aliases.first().and_then(|a|a.clone()).unwrap_or_else(||payload.column.clone())];
+                sort_items.push(Item::Column(payload.clone()));
+                let keys=super::bind_order(&q.order,&headings,|n|{
+                    self.subquery_filter_type(n,&q.relations)?;
+                    if let Some(i)=sort_items.iter().position(|v|matches!(v,Item::Column(c) if c==n)){return Ok(i);}
+                    let slot=sort_items.len();sort_items.push(Item::Column(n.clone()));Ok(slot)
+                })?;
+                let supported=|t:LogicalType|t.signed()||t.unsigned()||t.is_float()||t.is_decimal()||
+                    matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Varchar|
+                        LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::TimestampS|
+                        LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz);
+                let mut valid_sort=true;
+                for item in &sort_items{
+                    let Item::Column(n)=item else{unreachable!()};
+                    if !supported(self.subquery_filter_type(n,&q.relations)?){valid_sort=false;break;}
+                }
+                if !valid_sort{continue;}
+                keys
+            }else{Vec::new()};
+            // DISTINCT is a quotient on (parameter class, measure).
+            // Restrict it to named measures whose fixed-type logical
+            // equality is already canonical. Nested and interval
+            // equality require their own normalization contract.
+            if distinct_projection||distinct_argument{
+                let Some(Item::Column(n))=&measure else{continue;};
+                let input=self.subquery_filter_type(n,&q.relations)?;
+                if !(input.signed()||input.unsigned()||input.is_float()||input.is_decimal()||
+                    matches!(input,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Varchar)){continue;}
+                if distinct_projection&&aggregate.is_some(){continue;}
+                if distinct_argument&&aggregate.is_none(){continue;}
+                if matches!(aggregate,Some(Agg::Sum|Agg::Avg))&&
+                    !(input.signed()||input.is_decimal()||input.is_float()||input==LogicalType::HugeInt){continue;}
+            }
+            // Apply the outer WHERE before collecting referenced keys.
+            // In particular, a duplicate scalar result for a rejected
+            // outer row must not trigger a cardinality error.
+            if let Some(predicate)=s.filter.clone(){
+                let entry=&self.catalog[&s.relations[0].table];
+                let names=entry.names.clone();let types=entry.types.clone();
+                let mut filtered=s.clone();
+                filtered.items=names.iter().map(|column|Item::Column(sql::Name{
+                    qualifier:Some(outer_alias.clone()),column:column.clone()})).collect();
+                filtered.aliases=vec![None;names.len()];
+                filtered.distinct_args=vec![false;names.len()];
+                filtered.distinct=None;filtered.order.clear();filtered.limit=None;filtered.offset=0;
+                filtered.filter=Some(predicate);
+                let ResultSet::Rows{rows,..}=self.select(filtered)?else{return Err(error("outer correlation filter requires rows"));};
+                charge(cells,rows.len().max(1),wide::width(&types))?;
+                let entry=self.build_cte(names,types,rows)?;
+                let name=temporary_relation_name(&self.catalog,backups.len(),"scalar_outer_filter")?;
+                self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
+                s.relations[0].table=name;s.filter=None;
+            }
+            let outer=&self.catalog[&s.relations[0].table];
+            // Use the ordinary single-relation projection/filter engine.
+            // Keys and measure have a fixed logical schema, independent of
+            // the inner table's physical dictionaries and wide lanes.
+            let key_width=inner_keys.len();
+            q.items=inner_keys.into_iter().map(Item::Column).collect();
+            if let Some(item)=&measure{q.items.push(item.clone());}
+            q.items.extend(sort_items.iter().cloned());
+            q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
+            q.distinct=None;q.limit=None;q.offset=0;q.order.clear();
+            q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
+            let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|->Result<Vec<Key>,DatabaseError>{
+                outer_keys.iter().zip(&exact_keys).map(|(&col,&exact)|normalize(
+                    super::wide_select::read_value_at(block,entry.types[col],
+                    &entry.dictionary,wide::start(&entry.types,col),row),exact)).collect()
+            };
+            let mut keys=HashMap::<Vec<Key>,usize>::new();
+            let op=aggregate.map(AggregateBound::value_only);
+            let mut states=Vec::<AggregateState>::new();
+            let mut singles=Vec::<Option<Value>>::new();
+            let mut best_keys=Vec::<Option<Vec<Value>>>::new();
+            let mut skipped=Vec::<usize>::new();
+            let mut prefixes=Vec::<std::collections::BinaryHeap<super::RankedRow<'_>>>::new();
+            let mut marks=Vec::<HashSet<Key>>::new();
+            let mut extrema=Vec::<QuantifiedMark>::new();
+            let mut distinct_values=HashSet::<(usize,Value)>::new();
+            let mut work=0usize;
+            for b in 0..outer.table.block_count(){
+                let block=outer.table.block_at(b)?;
+                for row in 0..block.row_count(){
+                    work=work.checked_add(1).ok_or(QueryError::Overflow)?;
+                    if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
+                    let key=read_key(&block,outer,row)?;
+                    if key.iter().any(|k|matches!(k,Key::Logical(Value::Null)))||keys.contains_key(&key){continue;}
+                    if keys.len()>=self.limits.max_groups{return Err(QueryError::GroupLimit.into());}
+                    charge(cells,1,key_width.saturating_add(3))?;
+                    let id=keys.len();keys.insert(key,id);
+                    if membership.is_some(){
+                        if exact_support{marks.push(HashSet::new());}
+                        else{charge(cells,1,6)?;extrema.push(QuantifiedMark::default());}
+                    }else if range_exists.is_some(){
+                        charge(cells,1,6)?;extrema.push(QuantifiedMark::default());
+                    }else if let Some(op)=&op{states.push(op.initial());}else{
+                        singles.push(None);
+                        if single_offset!=0{
+                            charge(cells,1,4)?;
+                            if ordered_single{prefixes.push(std::collections::BinaryHeap::new());}
+                            else{skipped.push(0);}
+                        }else if ordered_single{
+                            charge(cells,1,sort_items.len().saturating_mul(2).saturating_add(2))?;
+                            best_keys.push(None);
+                        }
+                    }
+                }
+            }
+            // AGG/SINGLE consume the same logical input in either
+            // execution path. The parameter ID is the delimiter quotient.
+            let mut consume=|id:usize,value:Value,rank:Vec<Value>,cells:&mut usize|->Result<(),DatabaseError>{
+                if membership.is_some(){
+                    if exact_support{
+                        let value=normalize(value,member_exact)?;
+                        if !marks[id].contains(&value){
+                            charge(cells,1,8)?;
+                            marks[id].insert(value);
+                        }
+                    }else{extrema[id].observe(value);}
+                }else if range_exists.is_some(){
+                    extrema[id].observe(value);
+                }else if let Some(negated)=exists{
+                    singles[id]=Some(Value::Boolean(!negated));
+                }else if let Some(op)=&op{
+                    if distinct_argument{
+                        if value==Value::Null{return Ok(());}
+                        if !distinct_values.insert((id,value.clone())){return Ok(());}
+                        charge(cells,1,2+wide::width(&[ty]))?;
+                    }
+                    op.fold(&mut states[id],value)?;
+                }else{
+                    if ordered_single&&single_offset!=0{
+                        let heap=&mut prefixes[id];
+                        let mut values=rank;values.push(value);
+                        let candidate=super::RankedRow{values,keys:&sort_keys};
+                        if heap.len()<single_cap{
+                            charge(cells,1,sort_items.len().saturating_mul(2).saturating_add(6))?;
+                            heap.push(candidate);
+                        }else if heap.peek().is_some_and(|worst|candidate.cmp(worst)==Ordering::Less){
+                            heap.pop();heap.push(candidate);
+                        }
+                        return Ok(());
+                    }
+                    if ordered_single{
+                        if best_keys[id].as_ref().is_none_or(|old|super::compare_rows(&rank,old,&sort_keys)==Ordering::Less){
+                            best_keys[id]=Some(rank);singles[id]=Some(value);
+                        }
+                        return Ok(());
+                    }
+                    if single_offset!=0&&skipped[id]<single_offset{
+                        skipped[id]+=1;return Ok(());
+                    }
+                    if single_first&&singles[id].is_some(){return Ok(());}
+                    if distinct_projection&&singles[id].as_ref()==Some(&value){return Ok(());}
+                    if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
+                }
+                Ok(())
+            };
+            if q.filter.is_none()&&matches!(&measure,None|Some(Item::Column(_))){
+                // For a plain inner scan, avoid constructing any projected
+                // relation. Read the logical key from existing compressed
+                // blocks and decode the measure only for requested keys.
+                // All columns have already been bound in the outer pass.
+                let inner=&self.catalog[&q.relations[0].table];
+                let coordinate=|item:&Item|->Result<(LogicalType,usize),DatabaseError>{
+                    let Item::Column(n)=item else{return Err(error("invalid correlation scan column"));};
+                    let col=inner.names.iter().position(|v|v==&n.column)
+                        .ok_or_else(||error("unknown correlation scan column"))?;
+                    Ok((inner.types[col],wide::start(&inner.types,col)))
+                };
+                let coords=q.items[..key_width].iter().map(&coordinate).collect::<Result<Vec<_>,_>>()?;
+                let payload=measure.as_ref().map(&coordinate).transpose()?;
+                let sort_coords=sort_items.iter().map(&coordinate).collect::<Result<Vec<_>,_>>()?;
+                let mut probe=Vec::with_capacity(key_width);
+                if !keys.is_empty(){
+                    for b in 0..inner.table.block_count(){
+                        let block=inner.table.block_at(b)?;
+                        for row in 0..block.row_count(){
+                            work=work.checked_add(1).ok_or(QueryError::Overflow)?;
+                            if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
+                            probe.clear();
+                            for (&(t,lane),&exact) in coords.iter().zip(&exact_keys){
+                                probe.push(normalize(super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row),exact)?);
+                            }
+                            if let Some(&id)=keys.get(probe.as_slice()){
+                                let value=payload.map_or(Value::Integer(1),|(t,lane)|
+                                    super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row));
+                                let rank=sort_coords.iter().map(|&(t,lane)|super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row)).collect();
+                                consume(id,value,rank,cells)?;
+                            }
+                        }
+                    }
+                }
+            }else{
+                // General expressions and local predicates retain the
+                // existing typed projection path until they can be fused.
+                let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("scalar correlation requires rows"));};
+                charge(cells,rows.len(),key_width+usize::from(measure.is_some())+sort_items.len())?;
+                for mut row in rows{
+                    work=work.checked_add(1).ok_or(QueryError::Overflow)?;
+                    if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
+                    if row.len()!=key_width+usize::from(measure.is_some())+sort_items.len(){return Err(error("scalar correlation width mismatch"));}
+                    let rank=row.split_off(key_width+usize::from(measure.is_some()));
+                    let value=if measure.is_some(){row.pop().expect("bound measure")}else{Value::Integer(1)};
+                    let key=row.into_iter().zip(&exact_keys).map(|(v,&exact)|normalize(v,exact))
+                        .collect::<Result<Vec<_>,_>>()?;
+                    if let Some(&id)=keys.get(&key){consume(id,value,rank,cells)?;}
+                }
+            }
+            if ordered_single&&single_offset!=0{
+                for (dst,mut heap) in singles.iter_mut().zip(prefixes){
+                    // The heap maximum is the (OFFSET+1)-th ordered
+                    // observation if the complete prefix exists.
+                    if heap.len()==single_cap{
+                        *dst=heap.pop().and_then(|mut row|row.values.pop());
+                    }
+                }
+            }
+            let absent=if let Some(negated)=exists{Value::Boolean(negated)}
+                else if aggregate==Some(Agg::Count){Value::Count(0)}else{Value::Null};
+            let values=if let Some(op)=&op{
+                states.into_iter().map(|state|op.finish(state)).collect::<Result<Vec<_>,_>>()?
+            }else{singles.into_iter().map(|v|v.unwrap_or_else(||absent.clone())).collect()};
+            let outer=&self.catalog[&s.relations[0].table];
+            let width=outer.table.column_count();let extra=wide::width(&[ty]);
+            if width.saturating_add(extra)>256{return Err(error("scalar correlation physical width limit"));}
+            charge(cells,outer.rows.max(1),width+extra)?;
+            let mut dictionary=outer.dictionary.clone();
+            let mut encode=|v:Value|->Result<Vec<Option<i64>>,DatabaseError>{
+                let sql::InsertCell::Value(input)=insert_input_from_value(v)?else{return Err(error("invalid scalar correlation value"));};
+                dictionary.encode(ty,input).map_err(DatabaseError::Sql)
+            };
+            let default=encode(absent)?;
+            let encoded=values.into_iter().map(&mut encode).collect::<Result<Vec<_>,_>>()?;
+            charge(cells,encoded.len(),extra)?;
+            let mut blocks=Vec::new();
+            for b in 0..outer.table.block_count(){
+                let block=outer.table.block_at(b)?;
+                let mut lanes=vec![Vec::with_capacity(block.row_count());extra];
+                for row in 0..block.row_count(){
+                    let key=read_key(&block,outer,row)?;
+                    if let (Some((cmp,all,_)),Some(col))=(membership,member_column){
+                        let lhs=super::wide_select::read_value_at(&block,outer.types[col],
+                            &outer.dictionary,wide::start(&outer.types,col),row);
+                        let mark=if exact_support{
+                            let lhs=normalize(lhs,member_exact)?;
+                            membership_mark(keys.get(&key).map(|&id|&marks[id]),&lhs,&Key::Logical(Value::Null),all)
+                        }else{
+                            keys.get(&key).map_or(Value::Boolean(all),|&id|extrema[id].evaluate(&lhs,cmp,all))
+                        };
+                        lanes[0].push(match mark{
+                            Value::Boolean(v)=>Some(i64::from(u8::from(v))),
+                            Value::Null=>None,_=>return Err(error("invalid membership mark")),
+                        });
+                    }else if let Some((col,cmp,_))=&range_exists{
+                        let lhs=super::wide_select::read_value_at(&block,outer.types[*col],
+                            &outer.dictionary,wide::start(&outer.types,*col),row);
+                        // WHERE accepts TRUE only. UNKNOWN and FALSE
+                        // are both nonmatches; NOT EXISTS is two-valued.
+                        let matched=keys.get(&key).is_some_and(|&id|
+                            extrema[id].evaluate(&lhs,*cmp,false)==Value::Boolean(true));
+                        lanes[0].push(Some(i64::from(u8::from(matched!=exists.expect("range exists mode")))));
+                    }else{
+                        let value=keys.get(&key).map_or(&default,|&id|&encoded[id]);
+                        for (dst,&v) in lanes.iter_mut().zip(value){dst.push(v);}
+                    }
+                }
+                let mut columns=(0..width).map(|j|block.column(j).expect("bound column").clone()).collect::<Vec<_>>();
+                columns.extend(lanes.into_iter().map(crate::representation::choose));
+                blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+            }
+            let mut hidden=format!(".scalar_value_{i}");
+            while outer.names.contains(&hidden){hidden.push('_');}
+            let mut names=outer.names.clone();names.push(hidden.clone());
+            let mut types=outer.types.clone();types.push(ty);
+            let entry=Entry{names,types,table:crate::query::Table::new(width+extra,blocks)?,rows:outer.rows,dictionary,
+                defaults:vec![None;width+extra],not_null:vec![false;outer.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+            let name=temporary_relation_name(&self.catalog,backups.len(),"scalar_correlation")?;
+            self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));s.relations[0].table=name;
+            s.items[i]=Item::Column(sql::Name{qualifier:Some(outer_alias.clone()),column:hidden});
+            if s.aliases[i].is_none(){s.aliases[i]=Some(label);}
+            changed=true;
+        }
+        if changed{
+            // Do not leak internal projection coordinates through SELECT *.
+            let mut items=Vec::new();let mut aliases=Vec::new();
+            for (item,alias) in std::mem::take(&mut s.items).into_iter().zip(std::mem::take(&mut s.aliases)){
+                if matches!(item,Item::Star){
+                    for column in &original_names{items.push(Item::Column(sql::Name{qualifier:Some(outer_alias.clone()),column:column.clone()}));aliases.push(None);}
+                }else{items.push(item);aliases.push(alias);}
+            }
+            s.distinct_args=vec![false;items.len()];s.items=items;s.aliases=aliases;
+        }
+        Ok(())
+    }
+}
+
+fn contains_subquery(e:&sql::Scalar)->bool{
+    use sql::Scalar::*;
+    use crate::blob::Function as F;
+    match e{
+        BinaryCall(f,args)=>matches!(f,F::SubqueryScalar|F::SubqueryExists|F::SubqueryQuantified(..))||args.iter().any(contains_subquery),
+        ListCall(_,args)|TemporalCall(_,args)=>args.iter().any(contains_subquery),
+        Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>contains_subquery(a),
+        Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>contains_subquery(a)||contains_subquery(b),
+        _=>false,
+    }
+}
+fn prepared_subquery_value(ty:LogicalType,value:Value)->Result<sql::Scalar,DatabaseError>{
+    use sql::{Scalar as S,Input,InsertCell};
+    use crate::blob::Function::PreparedScalar;
+    // Keep the source type even for empty/all-NULL relations.
+    // Reuse the same logical-value transport as CTAS.
+    if !(ty.signed()||ty.unsigned()||ty.is_wide()||ty.is_float()||ty.is_decimal()||
+        matches!(ty,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Blob|LogicalType::Uuid)||
+        ty.is_temporal())||ty==LogicalType::Interval{
+        return Err(error("subquery scalar type not yet supported"));
+    }
+    let payload=match value{
+        Value::Boolean(v)=>S::Boolean(v),
+        other=>{
+            let InsertCell::Value(input)=insert_input_from_value(other)?else{return Err(error("invalid subquery value"));};
+            match input{
+                None=>S::Literal(None),
+                Some(Input::Number(n))=>S::WideLiteral(n),
+                Some(Input::Real(s))=>S::RealLiteral(s),
+                Some(Input::Text(s))=>S::TextLiteral(s),
+            }
+        }
+    };
+    Ok(S::BinaryCall(PreparedScalar(ty),vec![payload]))
+}
+impl Database{
+    pub(super) fn resolve_subqueries(&mut self,s:&mut Select)->Result<(),DatabaseError>{
+        let mut count=0usize;
+        self.resolve_subquery_select(s,&mut count,true)
+    }
+    fn resolve_subquery_select(&mut self,s:&mut Select,count:&mut usize,allow_private_source:bool)->Result<(),DatabaseError>{
+        self.try_decorrelate_exists(s,allow_private_source)?;
+        if let Some(filter)=s.filter.take(){s.filter=Some(self.resolve_subquery_filter(filter,&s.relations,count)?);}
+        for (i,item) in s.items.iter_mut().enumerate(){
+            match item{
+                Item::Expression(e)|Item::AggregateExpression(_,e) if contains_subquery(e)=>{
+                    // Preserve the projection label before lowering.
+                    if s.aliases[i].is_none(){s.aliases[i]=Some(e.label());}
+                    self.resolve_subquery_expression(e,count)?;
+                }
+                _=>{},
+            }
+        }
+        for (_,rhs) in &mut s.set_ops{self.resolve_subquery_select(rhs,count,false)?;}
+        Ok(())
+    }
+    fn resolve_subquery_expression(&mut self,e:&mut sql::Scalar,count:&mut usize)->Result<(),DatabaseError>{
+        use sql::Scalar::*;
+        use crate::blob::Function as F;
+        match e{
+            BinaryCall(f,args) if matches!(f,F::SubqueryScalar|F::SubqueryExists|F::SubqueryQuantified(..))=>{
+                *count=count.checked_add(1).ok_or_else(||error("subquery count overflow"))?;
+                if *count>MAX_SUBQUERIES{return Err(error("subquery count limit"));}
+                let _depth=SubqueryDepth::enter()?;
+                let kind=*f;
+                let Some(TextLiteral(source))=args.pop()else{return Err(error("invalid subquery source"));};
+                let Statement::Select(mut query)=sql::parse_with_types(&source,&self.type_aliases).map_err(DatabaseError::Sql)?
+                    else{return Err(error("subquery must be SELECT"));};
+                if kind==F::SubqueryExists{
+                    query.limit=Some(query.limit.unwrap_or(1).min(1));
+                    let ResultSet::Rows{rows,..}=self.select(query)?else{return Err(error("EXISTS requires rows"));};
+                    *e=Boolean(!rows.is_empty());
+                    return Ok(());
+                }
+                if kind==F::SubqueryScalar{
+                    // Two rows suffice to distinguish scalar cardinality.
+                    query.limit=Some(query.limit.unwrap_or(2).min(2));
+                }
+                let (types,result)=self.select_typed(query)?;
+                let ResultSet::Rows{rows,..}=result else{return Err(error("subquery requires rows"));};
+                if types.len()!=1||rows.iter().any(|r|r.len()!=1){return Err(error("subquery requires exactly one output column"));}
+                let ty=types[0];
+                if kind==F::SubqueryScalar{
+                    if rows.len()>1{return Err(error("scalar subquery returned more than one row"));}
+                    let value=rows.into_iter().next().and_then(|mut r|r.pop()).unwrap_or(Value::Null);
+                    *e=prepared_subquery_value(ty,value)?;
+                }else if let F::SubqueryQuantified(op,all)=kind{
+                    let [lhs]=args.as_mut_slice()else{return Err(error("invalid quantified subquery"));};
+                    self.resolve_subquery_expression(lhs,count)?;
+                    let empty=rows.is_empty();
+                    let mut distinct=HashSet::new();
+                    for mut row in rows{
+                        let value=row.pop().ok_or_else(||error("invalid subquery row"))?;
+                        if distinct.insert(value.clone()){
+                            if distinct.len()>MAX_QUANTIFIED_DISTINCT{return Err(error("quantified subquery distinct value limit"));}
+                            args.push(prepared_subquery_value(ty,value)?);
+                        }
+                    }
+                    if empty{args.push(prepared_subquery_value(ty,Value::Null)?);}
+                    *f=F::Quantified(op,all,empty);
+                }
+            }
+            BinaryCall(f,args)=>{
+                // This initial materializer is eager. Do not silently
+                // violate lazy CASE/TRY/TYPEOF semantics.
+                if matches!(f,F::CaseWhen|F::CaseValue|F::If|F::Coalesce|F::IfNull|F::NullIf|F::Try|F::TypeOf)
+                    &&args.iter().any(contains_subquery){
+                    return Err(error("subquery in lazy expression not yet supported"));
+                }
+                for arg in args{self.resolve_subquery_expression(arg,count)?;}
+            }
+            ListCall(_,args)|TemporalCall(_,args)=>for arg in args{self.resolve_subquery_expression(arg,count)?;},
+            Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>self.resolve_subquery_expression(a,count)?,
+            Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>{
+                self.resolve_subquery_expression(a,count)?;self.resolve_subquery_expression(b,count)?;
+            }
+            _=>{},
+        }
+        Ok(())
+    }
+}
+
+
+pub(super) fn has_derived_sources(s:&Select)->bool{
+    s.relations.iter().any(|r|r.derived.is_some())||s.set_ops.iter().any(|(_,q)|has_derived_sources(q))
+}
+fn parse_subquery(db:&Database,source:&str)->Result<Select,DatabaseError>{
+    match sql::parse_with_types(source,&db.type_aliases).map_err(DatabaseError::Sql)?{
+        Statement::Select(q)=>Ok(q),_=>Err(error("subquery requires SELECT")),
+    }
+}
+fn subquery_charge(count:&mut usize)->Result<SubqueryDepth,DatabaseError>{
+    *count=count.checked_add(1).ok_or_else(||error("subquery count overflow"))?;
+    if *count>MAX_SUBQUERIES{return Err(error("subquery count limit"));}
+    SubqueryDepth::enter()
+}
+fn filter_join(a:sql::Condition,b:sql::Condition,and:bool)->sql::Condition{
+    use sql::Condition::*;
+    match (a,b){
+        (Constant(x),Constant(y))=>Constant(if and{x&&y}else{x||y}),
+        (Constant(x),y)|(y,Constant(x))=>if x==and{y}else{Constant(x)},
+        (a,b)=>if and{And(Box::new(a),Box::new(b))}else{Or(Box::new(a),Box::new(b))},
+    }
+}
+fn balanced_filter(mut terms:Vec<sql::Condition>,all:bool)->sql::Condition{
+    if terms.is_empty(){return sql::Condition::Constant(all);}
+    if terms.len()==1{return terms.pop().expect("single term");}
+    let rhs=terms.split_off(terms.len()/2);
+    filter_join(balanced_filter(terms,all),balanced_filter(rhs,all),all)
+}
+fn subquery_filter_literal(n:&sql::Name,op:crate::predicate::Compare,v:Value)->Result<sql::Condition,DatabaseError>{
+    use sql::{Condition as C,Input,InsertCell};
+    let InsertCell::Value(input)=insert_input_from_value(v)?else{return Err(error("invalid filter value"));};
+    Ok(match input{
+        None=>C::Compare(n.clone(),op,None),
+        Some(Input::Number(v))=>C::Compare(n.clone(),op,Some(v)),
+        Some(Input::Real(v))=>C::RealCompare(n.clone(),op,v),
+        Some(Input::Text(v))=>C::TextCompare(n.clone(),op,v),
+    })
+}
+impl Database{
+    // Append private computed coordinates to the original input blocks.
+    // The relational engines still receive ordinary named keys, and
+    // statement-local catalog restoration covers every error path.
+    // USING/NATURAL is a schema operation, not a second join engine.
+    // Lower equalities before key binding, and expand stars against
+    // the merged visible schema while keeping qualified input columns.
+    fn bind_using_joins(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.positional{
+            if s.relations.len()!=2||s.joins.as_slice()!=[sql::JoinType::Full]||s.asof||
+                s.using_join.is_some()||!s.equalities.is_empty()||!s.range_comparisons.is_empty()||
+                !s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
+                return Err(error("invalid POSITIONAL shape"));
+            }
+            let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown POSITIONAL left input"))?;
+            let right=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown POSITIONAL right input"))?;
+            if s.relations[0].alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
+            // The unfiltered cardinality is max(N,M), regardless of
+            // NULLs or duplicate values. Reuse the native COUNT path.
+            if s.filter.is_none()&&s.groups.is_empty()&&s.having.is_none()&&s.grouping_sets.is_none()&&
+                s.qualify.is_none()&&matches!(s.items.as_slice(),[Item::Aggregate(Agg::Count,None)])&&
+                !s.distinct_args.iter().any(|&v|v){
+                let keep=usize::from(right.rows>left.rows);
+                s.relations=vec![s.relations[keep].clone()];
+                s.joins.clear();s.positional=false;
+            }else{
+                self.materialize_full_using(s,&[],cells,backups)?;
+            }
+        }
+        if let Some(mut keys)=s.using_join.take(){
+            if s.relations.len()!=2||s.joins.len()!=1||!s.equalities.is_empty()||
+                !s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
+                return Err(error("invalid USING/NATURAL join shape"));
+            }
+            let kind=s.joins[0];
+            if s.asof&&kind==sql::JoinType::Full{return Err(error("ASOF FULL USING merged ordering coordinate not yet supported"));}
+            if s.asof&&kind==sql::JoinType::Right{return Err(error("ASOF RIGHT USING merged ordering coordinate not yet supported"));}
+            let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown USING left input"))?;
+            let right=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown USING right input"))?;
+            if s.relations[0].alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
+            if keys.is_empty(){
+                keys=left.names.iter().filter(|n|right.names.contains(n)).cloned().collect();
+                if keys.is_empty(){return Err(error("No columns found to join on in NATURAL JOIN; use CROSS JOIN"));}
+            }
+            if keys.len()>64{return Err(error("USING key limit"));}
+            let name=|side:usize,column:&str|sql::Name{qualifier:Some(s.relations[side].alias.clone()),column:column.to_owned()};
+            for (i,key) in keys.iter().enumerate(){
+                let l=left.names.iter().position(|n|n==key).ok_or_else(||error(format!("USING column {key} missing on left")))?;
+                let r=right.names.iter().position(|n|n==key).ok_or_else(||error(format!("USING column {key} missing on right")))?;
+                Self::using_common_type(left.types[l],right.types[r])?;
+                let (a,b)=(name(0,key),name(1,key));
+                if s.asof&&i+1==keys.len(){s.range_comparisons.push((a,crate::predicate::Compare::Ge,b));}
+                else{s.equalities.push((a,b));}
+            }
+            if kind==sql::JoinType::Full{
+                self.materialize_full_using(s,&keys,cells,backups)?;
+            }else{
+            let prefer=usize::from(kind==sql::JoinType::Right);
+            let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+            for ((item,alias),d) in std::mem::take(&mut s.items).into_iter()
+                .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+                if matches!(item,Item::Star){
+                    for column in &left.names{
+                        items.push(Item::Column(name(if keys.contains(column){prefer}else{0},column)));
+                        aliases.push(None);distinct.push(false);
+                    }
+                    if !kind.existence(){
+                        for column in right.names.iter().filter(|n|!keys.contains(n)){
+                            items.push(Item::Column(name(1,column)));
+                            aliases.push(None);distinct.push(false);
+                        }
+                    }
+                }else{items.push(item);aliases.push(alias);distinct.push(d);}
+            }
+            s.items=items;s.aliases=aliases;s.distinct_args=distinct;s.using_columns=keys;
+            }
+        }
+        for (_,rhs) in &mut s.set_ops{self.bind_using_joins(rhs,cells,backups)?;}
+        Ok(())
+    }
+    // The primary binding of INNER/LEFT/RIGHT USING keeps its own
+    // declared type. FULL must coalesce into a lossless common domain.
+    fn using_common_type(a:LogicalType,b:LogicalType)->Result<LogicalType,DatabaseError>{
+        if a==b{return Ok(a);}
+        if super::relational::numeric_key_family(a,b).is_none(){
+            return Err(error("USING mixed key types require a lossless numeric common domain or explicit casts"));
+        }
+        super::typed_arithmetic::math_common_domain(&[a,b])
+    }
+    fn normalize_using_value(v:Value,t:LogicalType)->Result<Value,DatabaseError>{
+        Ok(super::set_ops::normalize(v,t)?)
+    }
+    // Bounded logical fallback for FULL USING. Preserve both qualified
+    // inputs and append COALESCE coordinates only for merged keys.
+    // The consumer then uses the existing single-relation SQL engine.
+    fn materialize_full_using(&mut self,s:&mut Select,keys:&[String],cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.having.is_some()||s.qualify.is_some()||super::window::has_window(s)||
+            s.grouping_sets.is_some()||s.distinct.as_ref().is_some_and(|v|!v.is_empty()){
+            return Err(error("FULL USING with grouping extensions, windows or DISTINCT ON not yet supported"));
+        }
+        let schemas=s.relations.iter().map(|r|self.catalog[&r.table].names.clone()).collect::<Vec<_>>();
+        let domains=s.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
+        let aliases=s.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
+        let mut physical_names=Vec::new();let mut types=Vec::new();
+        let mut q=s.clone();q.items.clear();q.aliases.clear();q.distinct_args.clear();
+        q.filter=None;q.groups.clear();q.grouping_sets=None;q.having=None;q.qualify=None;
+        q.distinct=None;q.order.clear();q.limit=None;q.offset=0;q.set_ops.clear();q.ctes.clear();
+        q.using_columns.clear();
+        for (side,names) in schemas.iter().enumerate(){
+            for (i,column) in names.iter().enumerate(){
+                let private=format!("_using_{side}_{i}");
+                q.items.push(Item::Column(sql::Name{qualifier:Some(aliases[side].clone()),column:column.clone()}));
+                q.aliases.push(Some(private.clone()));q.distinct_args.push(false);
+                physical_names.push(private);types.push(domains[side][i]);
+            }
+        }
+        let mut merged=Vec::new();
+        for (i,key) in keys.iter().enumerate(){
+            let l=schemas[0].iter().position(|v|v==key).ok_or_else(||error("missing FULL USING left key"))?;
+            let r=schemas[1].iter().position(|v|v==key).ok_or_else(||error("missing FULL USING right key"))?;
+            let name=format!("_using_merged_{i}");
+            physical_names.push(name.clone());types.push(Self::using_common_type(domains[0][l],domains[1][r])?);
+            merged.push((key.clone(),name,l,schemas[0].len()+r));
+        }
+        if wide::width(&types)>256{return Err(error("FULL USING physical schema width limit"));}
+        let private=temporary_relation_name(&self.catalog,backups.len(),"full_using")?;
+        let remap=|n:&mut sql::Name|->Result<(),DatabaseError>{
+            if n.qualifier.is_none(){
+                if let Some((_,name,_,_))=merged.iter().find(|(k,_,_,_)|k==&n.column){
+                    n.column=name.clone();n.qualifier=Some(private.clone());return Ok(());
+                }
+            }
+            let mut found=None;
+            for side in 0..2{
+                if n.qualifier.as_ref().is_some_and(|v|v!=&aliases[side]){continue;}
+                if let Some(i)=schemas[side].iter().position(|v|v==&n.column){
+                    if found.is_some(){return Err(error("ambiguous FULL USING column"));}
+                    found=Some(format!("_using_{side}_{i}"));
+                }
+            }
+            n.column=found.ok_or_else(||error(format!("unknown FULL USING column {}",n.column)))?;
+            n.qualifier=Some(private.clone());Ok(())
+        };
+        fn scalar(e:&mut sql::Scalar,remap:&impl Fn(&mut sql::Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+            use sql::Scalar::*;
+            match e{
+                Column(n)=>remap(n)?,
+                BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>{
+                    for a in args{scalar(a,remap)?;}
+                }
+                Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar(a,remap)?,
+                Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>{scalar(a,remap)?;scalar(b,remap)?;}
+                _=>{},
+            }
+            Ok(())
+        }
+        fn condition(c:&mut sql::Condition,remap:&impl Fn(&mut sql::Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+            use sql::Condition::*;
+            match c{
+                Compare(n,..)|RealCompare(n,..)|TextCompare(n,..)|IsNull(n)|Truth(n)=>remap(n)?,
+                Regex(v)=>remap(&mut v.column)?,Pattern(v)=>remap(&mut v.column)?,
+                ColumnCompare(a,_,b)=>{remap(a)?;remap(b)?;}
+                And(a,b)|Or(a,b)=>{condition(a,remap)?;condition(b,remap)?;}
+                Not(a)=>condition(a,remap)?,
+                Constant(_)=>{},
+                SubqueryExists(_)|SubqueryCompare(..)=>return Err(error("FULL USING with correlated subquery filter not yet supported")),
+            }
+            Ok(())
+        }
+        let mut items=Vec::new();let mut out_aliases=Vec::new();let mut distinct=Vec::new();
+        for ((mut item,alias),d) in std::mem::take(&mut s.items).into_iter()
+            .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+            if matches!(item,Item::Star){
+                for side in 0..2{
+                    for (i,column) in schemas[side].iter().enumerate(){
+                        if side==1&&keys.contains(column){continue;}
+                        let name=merged.iter().find(|(k,_,_,_)|k==column)
+                            .map_or_else(||format!("_using_{side}_{i}"),|(_,n,_,_)|n.clone());
+                        items.push(Item::Column(sql::Name{qualifier:Some(private.clone()),column:name}));
+                        out_aliases.push(Some(column.clone()));distinct.push(false);
+                    }
+                }
+                continue;
+            }
+            let label=match &mut item{
+                Item::Column(n)=>{let label=n.column.clone();remap(n)?;label}
+                Item::Aggregate(a,n)=>{
+                    let f=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=format!("{f}({}{})",if d{"DISTINCT "}else{""},n.as_ref().map_or("*",|n|n.column.as_str()));
+                    if let Some(n)=n{remap(n)?;}label
+                }
+                Item::Expression(e)|Item::AggregateExpression(_,e) if contains_subquery(e)=>
+                    return Err(error("FULL USING with subquery projection not yet supported")),
+                Item::Expression(e)=>{let label=e.label();scalar(e,&remap)?;label}
+                Item::AggregateExpression(a,e)=>{
+                    let f=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=format!("{f}({}{})",if d{"DISTINCT "}else{""},e.label());
+                    scalar(e,&remap)?;label
+                }
+                _=>return Err(error("FULL USING specialized text projection not yet supported")),
+            };
+            items.push(item);out_aliases.push(Some(alias.unwrap_or(label)));distinct.push(d);
+        }
+        for g in &mut s.groups{remap(g)?;}
+        if let Some(c)=&mut s.filter{condition(c,&remap)?;}
+        for o in &mut s.order{
+            if let sql::OrderKey::Column(n)=&mut o.key{
+                if n.qualifier.is_some()||!out_aliases.iter().any(|a|a.as_ref()==Some(&n.column)){remap(n)?;}
+            }
+        }
+        let mut rows=if s.positional{
+            // The physical scan preserves input order. Do not push
+            // predicates or LIMIT below pairing: either changes ordinals.
+            let count=self.catalog[&s.relations[0].table].rows.max(self.catalog[&s.relations[1].table].rows);
+            if count>self.limits.max_result_rows{return Err(QueryError::JoinOutputLimit.into());}
+            charge(cells,count.max(1),wide::width(&types))?;
+            let left_width=schemas[0].len();
+            let right_width=schemas[1].len();
+            let mut rows=vec![vec![Value::Null;left_width+right_width];count];
+            for side in 0..2{
+                let entry=&self.catalog[&s.relations[side].table];
+                let mut table=entry.table.query_view(cache_limit())?;
+                let mut ordinal=0usize;
+                let start=if side==0{0}else{left_width};
+                table.visit_indexed(None,|_,block,selection|{
+                    for row in selection.rows(){
+                        let dst=rows.get_mut(ordinal).ok_or(QueryError::InvalidBindings)?;
+                        for (i,&ty) in entry.types.iter().enumerate(){
+                            dst[start+i]=super::wide_select::read_value_at(block,ty,&entry.dictionary,wide::start(&entry.types,i),row);
+                        }
+                        ordinal=ordinal.checked_add(1).ok_or(QueryError::Overflow)?;
+                    }
+                    Ok(())
+                })?;
+                if ordinal!=entry.rows{return Err(error("POSITIONAL row count mismatch"));}
+            }
+            rows
+        }else{
+            let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("FULL USING requires row result"));};
+            charge(cells,rows.len().max(1),wide::width(&types))?;
+            rows
+        };
+        let merged_start=schemas[0].len()+schemas[1].len();
+        for row in &mut rows{
+            for (i,(_,_,l,r)) in merged.iter().enumerate(){
+                let (v,source)=if row[*l]==Value::Null{(row[*r].clone(),types[*r])}
+                    else{(row[*l].clone(),types[*l])};
+                let target=types[merged_start+i];
+                row.push(if source==target{v}else{Self::normalize_using_value(v,target)?});
+            }
+        }
+        let entry=self.build_cte(physical_names,types,rows)?;
+        self.catalog.insert(private.clone(),entry);backups.push((private.clone(),None));
+        s.relations=vec![sql::Relation{table:private.clone(),alias:private,json_source:None,series_source:None,
+            unnest_source:None,ppr_source:None,derived:None}];
+        s.items=items;s.aliases=out_aliases;s.distinct_args=distinct;
+        s.joins.clear();s.equalities.clear();s.range_comparisons.clear();s.join_predicates.clear();s.join_expressions.clear();
+        s.using_columns.clear();s.positional=false;
+        Ok(())
+    }
+    fn materialize_join_expressions(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if !s.join_expressions.is_empty(){
+            let schemas=s.relations.iter().map(|r|self.catalog.get(&r.table)
+                .map(|e|e.names.clone()).ok_or_else(||error("unknown computed JOIN input")))
+                .collect::<Result<Vec<_>,_>>()?;
+            let mut keys=vec![Vec::<(String,sql::Scalar)>::new();s.relations.len()];
+            let aliases=s.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
+            let mut bind_key=|expr:sql::Scalar,side:usize|->Result<sql::Name,DatabaseError>{
+                if let sql::Scalar::Column(n)=&expr{return Ok(n.clone());}
+                let alias=aliases[side].clone();
+                let mut name=format!(".join_key_{}",keys[side].len());
+                while schemas[side].contains(&name)||keys[side].iter().any(|(n,_)|n==&name){name.push('_');}
+                keys[side].push((name.clone(),expr));
+                Ok(sql::Name{qualifier:Some(alias),column:name})
+            };
+            for (stage,a,op,b) in std::mem::take(&mut s.join_expressions){
+                if stage==0||stage>=aliases.len(){return Err(error("invalid computed JOIN stage"));}
+                let side=|e:&sql::Scalar|->Result<Option<usize>,DatabaseError>{
+                    sql::join_operand_alias(e).map_err(DatabaseError::Sql)?.map(|q|
+                        aliases[..=stage].iter().position(|a|a==q).ok_or_else(||error("unknown computed JOIN alias"))).transpose()
+                };
+                let (l,r)=match (side(&a)?,side(&b)?){
+                    (Some(l),Some(r))=>(l,r),
+                    (Some(l),None)=>(l,if l==stage{stage-1}else{stage}),
+                    (None,Some(r))=>(if r==stage{stage-1}else{stage},r),
+                    (None,None)=>(stage-1,stage),
+                };
+                if l==r||l.max(r)!=stage{return Err(error("invalid computed JOIN input pairing"));}
+                let a=bind_key(a,l)?;let b=bind_key(b,r)?;
+                if op==crate::predicate::Compare::Eq{s.equalities.push((a,b));}
+                else{s.range_comparisons.push((a,op,b));}
+            }
+            drop(bind_key);
+            for (side,keys) in keys.into_iter().enumerate(){
+                if keys.is_empty(){continue;}
+                let r=&s.relations[side];
+                let old=&self.catalog[&r.table];
+                let entry=super::typed_arithmetic::computed_join_entry(old,&r.alias,&keys,|rows,width|charge(cells,rows,width))?;
+                let name=temporary_relation_name(&self.catalog,backups.len(),"computed_join")?;
+                self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
+                s.relations[side].table=name;
+            }
+            // Star must expose the pre-overlay schemas. SEMI/ANTI still
+            // expose only the left input. ORDER BY ALL sees only outputs.
+            let visible=if s.joins.first().is_some_and(|j|j.existence()){1}else{s.relations.len()};
+            let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+            for ((item,alias),d) in std::mem::take(&mut s.items).into_iter()
+                .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+                if matches!(item,Item::Star){
+                    for (side,names) in schemas.iter().take(visible).enumerate(){
+                        for column in names{
+                            items.push(Item::Column(sql::Name{qualifier:Some(s.relations[side].alias.clone()),column:column.clone()}));
+                            aliases.push(None);distinct.push(false);
+                        }
+                    }
+                }else{items.push(item);aliases.push(alias);distinct.push(d);}
+            }
+            s.items=items;s.aliases=aliases;s.distinct_args=distinct;
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_join_expressions(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn materialize_derived_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        for relation in &mut s.relations{
+            let Some(source)=relation.derived.take()else{continue;};
+            let _depth=SubqueryDepth::enter()?;
+            let query=parse_subquery(self,&source.query)?;
+            // The identity CTE path shares compressed blocks; computed
+            // relations use the existing bounded typed builder.
+            let entry=self.cte_entry(sql::Cte{name:relation.alias.clone(),columns:source.columns,
+                source:query,recursive:false,key:None,payload:Vec::new()},cells)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"derived")?;
+            self.catalog.insert(name.clone(),entry);
+            relation.table=name.clone();backups.push((name,None));
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_derived_sources(rhs,cells,backups)?;}
+        Ok(())
+    }
+    fn subquery_filter_type(&self,n:&sql::Name,relations:&[sql::Relation])->Result<LogicalType,DatabaseError>{
+        let mut found=None;
+        for r in relations{
+            if n.qualifier.as_ref().is_some_and(|q|q!=&r.alias){continue;}
+            let entry=self.catalog.get(&r.table).ok_or_else(||error("unknown filter relation"))?;
+            if let Some(i)=entry.names.iter().position(|v|v==&n.column){
+                if found.is_some(){return Err(error("ambiguous filter column"));}
+                found=Some(entry.types[i]);
+            }
+        }
+        found.ok_or_else(||error("unknown subquery filter column"))
+    }
+    fn resolve_subquery_filter(&mut self,c:sql::Condition,relations:&[sql::Relation],count:&mut usize)->Result<sql::Condition,DatabaseError>{
+        use sql::Condition::*;
+        use crate::predicate::Compare::*;
+        Ok(match c{
+            SubqueryExists(source)=>{
+                let _depth=subquery_charge(count)?;
+                let mut q=parse_subquery(self,&source)?;
+                q.limit=Some(q.limit.unwrap_or(1).min(1));
+                let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("EXISTS requires rows"));};
+                Constant(!rows.is_empty())
+            }
+            SubqueryCompare(n,op,all,source)=>{
+                let _depth=subquery_charge(count)?;
+                let left=self.subquery_filter_type(&n,relations)?;
+                let (types,result)=self.select_typed(parse_subquery(self,&source)?)?;
+                let ResultSet::Rows{rows,..}=result else{return Err(error("quantified filter requires rows"));};
+                if types.len()!=1||rows.iter().any(|r|r.len()!=1){return Err(error("quantified filter requires one column"));}
+                // Do not change comparison semantics by rounding an
+                // RHS to the left domain. Integral literals are exact;
+                // other mixed types need the future scalar filter binder.
+                let integral=|t:LogicalType|t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt);
+                if left!=types[0]&&!(integral(left)&&integral(types[0])){
+                    return Err(error("quantified WHERE requires matching types or explicit cast"));
+                }
+                if !(integral(left)||left.is_decimal()||matches!(left,LogicalType::Varchar|LogicalType::Boolean)){
+                    return Err(error("quantified WHERE type unsupported"));
+                }
+                if rows.is_empty(){Constant(all)}
+                else{
+                    let mut unique=HashSet::new();
+                    let mut null=false;
+                    let ordered=matches!(op,Lt|Le|Gt|Ge);
+                    let want_min=matches!(op,Gt|Ge)!=all;
+                    let mut best:Option<Value>=None;
+                    let mut terms=Vec::new();
+                    for mut row in rows{
+                        let v=row.pop().ok_or_else(||error("invalid quantified row"))?;
+                        if v==Value::Null{null=true;continue;}
+                        if ordered&&left==types[0]{
+                            if best.as_ref().map_or(true,|old|{
+                                let cmp=super::compare_values(&v,old,false,false);
+                                if want_min{cmp==Ordering::Less}else{cmp==Ordering::Greater}
+                            }){best=Some(v);}
+                        }else if unique.insert(v.clone()){
+                            if unique.len()>MAX_QUANTIFIED_DISTINCT{return Err(error("quantified WHERE distinct value limit"));}
+                            terms.push(subquery_filter_literal(&n,op,v)?);
+                        }
+                    }
+                    if let Some(v)=best{terms.push(subquery_filter_literal(&n,op,v)?);}
+                    if null{terms.push(Compare(n.clone(),op,None));}
+                    balanced_filter(terms,all)
+                }
+            }
+            And(a,b)=>filter_join(self.resolve_subquery_filter(*a,relations,count)?,self.resolve_subquery_filter(*b,relations,count)?,true),
+            Or(a,b)=>filter_join(self.resolve_subquery_filter(*a,relations,count)?,self.resolve_subquery_filter(*b,relations,count)?,false),
+            Not(a)=>match self.resolve_subquery_filter(*a,relations,count)?{Constant(v)=>Constant(!v),a=>Not(Box::new(a))},
+            other=>other,
+        })
+    }
+}
+
+
+impl Database{
+    // A qualified correlated existential predicate is a semi/anti
+    // join. Inner-local filters are evaluated once in a private source,
+    // before matching; outer-local conjuncts remain WHERE predicates.
+    // Never push an outer-dependent condition into an ANTI input.
+    fn try_decorrelate_exists(&self,s:&mut Select,allow_private_source:bool)->Result<(),DatabaseError>{
+        use sql::{Condition as C,JoinType,Scalar};
+        use crate::predicate::Compare;
+        if s.relations.len()!=1||!s.joins.is_empty()||!s.equalities.is_empty()||!s.range_comparisons.is_empty(){return Ok(());}
+        fn conjuncts(c:C,out:&mut Vec<C>){
+            match c{C::And(a,b)=>{conjuncts(*a,out);conjuncts(*b,out);},c=>out.push(c)}
+        }
+        // Only existing scalar predicate forms with local names may
+        // move into the filtered input. OR/NOT remain intact.
+        fn local(c:&C,bind:&impl Fn(&sql::Name)->bool)->bool{
+            match c{
+                C::Compare(n,..)|C::RealCompare(n,..)|C::TextCompare(n,..)|C::IsNull(n)|C::Truth(n)=>bind(n),
+                C::Regex(r)=>bind(&r.column),C::Pattern(p)=>bind(&p.column),
+                C::Constant(_)=>true,
+                C::And(a,b)|C::Or(a,b)=>local(a,bind)&&local(b,bind),
+                C::Not(a)=>local(a,bind),
+                _=>false,
+            }
+        }
+        let Some(filter)=s.filter.clone()else{return Ok(());};
+        let mut terms=Vec::new();conjuncts(filter,&mut terms);
+        let mut candidate=None;
+        for (i,c) in terms.iter().enumerate(){
+            let found=match c{
+                C::SubqueryExists(src)=>Some((src,false)),
+                C::Not(a)=>match a.as_ref(){C::SubqueryExists(src)=>Some((src,true)),_=>None},
+                _=>None,
+            };
+            if let Some((source,anti))=found{
+                if candidate.is_some(){return Ok(());}
+                candidate=Some((i,source,anti));
+            }
+        }
+        let Some((position,source,anti))=candidate else{return Ok(());};
+        if terms.iter().enumerate().any(|(i,c)|i!=position&&!local(c,&|n|self.subquery_filter_type(n,&s.relations).is_ok())){return Ok(());}
+        let mut q=parse_subquery(self,source)?;
+        if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||!q.joins.is_empty()
+            ||!q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.groups.is_empty()||q.distinct.is_some()||q.offset!=0
+            ||q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||q.limit.is_some()||!q.order.is_empty()
+            ||q.distinct_args.iter().any(|&v|v){return Ok(());}
+        let inner=&q.relations[0];let outer=&s.relations[0];
+        if outer.alias==inner.alias||inner.derived.is_some()||inner.json_source.is_some()||inner.unnest_source.is_some()
+            ||inner.series_source.is_some()||inner.ppr_source.is_some(){return Ok(());}
+        if !q.items.iter().all(|i|matches!(i,Item::Star|Item::Expression(Scalar::Literal(Some(_)))|Item::Expression(Scalar::Boolean(_)))){
+            return Ok(());
+        }
+        let Some(filter)=q.filter.take()else{return Ok(());};
+        let mut predicates=Vec::new();conjuncts(filter,&mut predicates);
+        let mut equalities=Vec::new();let mut ranges=Vec::new();let mut inner_filters=Vec::new();
+        let mut mixed_exact=false;
+        let mut key_columns=Vec::<sql::Name>::new();
+        for p in predicates{
+            if let C::ColumnCompare(a,op,b)=&p{
+                let (left,right,op)=if a.qualifier.as_ref()==Some(&outer.alias)&&b.qualifier.as_ref()==Some(&inner.alias){
+                    (a,b,*op)
+                }else if b.qualifier.as_ref()==Some(&outer.alias)&&a.qualifier.as_ref()==Some(&inner.alias){
+                    (b,a,match op{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,x=>*x})
+                }else{return Ok(());};
+                let lt=self.subquery_filter_type(left,&s.relations)?;
+                let rt=self.subquery_filter_type(right,&q.relations)?;
+                // Equality can share the canonical exact coordinate of
+                // ordinary joins and scalar correlation quotients. Keep
+                // the same common-domain guard as the scalar binder.
+                // Ordered comparisons retain their existing admission.
+                if lt!=rt{
+                    if op!=Compare::Eq||super::relational::numeric_key_family(lt,rt)!=Some(true)||
+                        super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){return Ok(());}
+                    mixed_exact=true;
+                }else if !(lt.signed()||lt.unsigned()||lt.is_decimal()||lt.is_float()||
+                    matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Varchar|LogicalType::Boolean))
+                    ||lt.is_temporal(){return Ok(());}
+                if !key_columns.contains(right){key_columns.push(right.clone());}
+                if op==Compare::Eq{equalities.push((left.clone(),right.clone()));}
+                else{ranges.push((left.clone(),op,right.clone()));}
+            }else if local(&p,&|n|self.subquery_filter_type(n,&q.relations).is_ok()){
+                inner_filters.push(p);
+            }else{return Ok(());}
+        }
+        if equalities.is_empty()&&ranges.is_empty(){return Ok(());}
+        // Comparison joins use a separate ordered-value path, not the
+        // canonical equality overlay. Do not mix the contracts.
+        if mixed_exact&&!ranges.is_empty(){return Ok(());}
+        if !inner_filters.is_empty()&&!allow_private_source{return Ok(());}
+        let mut relation=q.relations[0].clone();
+        if !inner_filters.is_empty(){
+            // The input only exposes key columns. Its aliases remain
+            // stable; the generated catalog name cannot be user-written.
+            let name=temporary_relation_name(&self.catalog,0,"exists_keys")?;
+            q.filter=Some(balanced_filter(inner_filters,true));
+            q.items=key_columns.into_iter().map(Item::Column).collect();
+            q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
+            relation.table=name.clone();
+            s.ctes.push(sql::Cte{name,columns:None,source:q,recursive:false,key:None,payload:Vec::new()});
+        }
+        terms.remove(position);
+        s.filter=if terms.is_empty(){None}else{Some(balanced_filter(terms,true))};
+        s.relations.push(relation);
+        s.equalities.extend(equalities);s.range_comparisons.extend(ranges);
+        s.joins.push(if anti{JoinType::Anti}else{JoinType::Semi});
+        Ok(())
+    }
+}
+
+
+// Grouping extensions reuse the ordinary typed aggregation path.
+// A grouping set is a bag-producing branch; omitted grouping keys
+// are NULL in the output, not synthetic NULLs in the input.
+const MAX_GROUPING_RESULT_CELLS:usize=8_388_608;
+fn grouping_label(item:&Item,alias:&Option<String>,distinct:bool)->Result<String,DatabaseError>{
+    if let Some(a)=alias{return Ok(a.clone());}
+    let name=|a:Agg|match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
+    let prefix=if distinct{"DISTINCT "}else{""};
+    Ok(match item{
+        Item::Column(n)=>n.column.clone(),
+        Item::Aggregate(a,n)=>format!("{}({prefix}{})",name(*a),n.as_ref().map_or_else(||"*".into(),|n|n.column.clone())),
+        Item::AggregateExpression(a,e)=>format!("{}({prefix}{})",name(*a),e.label()),
+        _=>return Err(error("grouping extension requires columns or supported aggregates")),
+    })
+}
+// Conservative first admission for computed grouping measures.
+// Scalar arithmetic and casts are delegated to the established binder;
+// arbitrary function calls retain their explicit unsupported boundary.
+fn grouping_measure_safe(e:&sql::Scalar)->bool{
+    use sql::Scalar::*;
+    match e{
+        Column(_)|Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>true,
+        Cast(a,..)|Not(a)=>grouping_measure_safe(a),
+        Binary(_,a,b)|Logic(_,a,b)=>grouping_measure_safe(a)&&grouping_measure_safe(b),
+        _=>false,
+    }
+}
+fn remap_having(c:&mut sql::Condition,resolve:&impl Fn(&sql::Name)->Result<usize,DatabaseError>)->Result<(),DatabaseError>{
+    use sql::Condition::*;
+    let n=match c{
+        Compare(n,..)|RealCompare(n,..)|TextCompare(n,..)|IsNull(n)|Truth(n)=>n,
+        Regex(s)=>&mut s.column,Pattern(s)=>&mut s.column,
+        And(a,b)|Or(a,b)=>{remap_having(a,resolve)?;return remap_having(b,resolve);},
+        Not(a)=>return remap_having(a,resolve),
+        _=>return Err(error("HAVING subqueries and column-to-column comparisons are not yet supported")),
+    };
+    let slot=resolve(n)?;
+    *n=sql::Name{qualifier:None,column:format!("_group_value_{slot}")};
+    Ok(())
+}
+impl Database{
+    // Resolve qualified and unqualified names to the same identity.
+    fn grouping_column(&self,s:&Select,n:&sql::Name)->Result<(usize,usize),DatabaseError>{
+        let visible=if s.joins.first().is_some_and(|j|j.existence()){1}else{s.relations.len()};
+        let mut found=None;
+        for (r,rel) in s.relations.iter().take(visible).enumerate(){
+            if n.qualifier.as_ref().is_some_and(|q|q!=&rel.alias){continue;}
+            let entry=self.catalog.get(&rel.table).ok_or_else(||error("unknown grouping source"))?;
+            if let Some(i)=entry.names.iter().position(|v|v==&n.column){
+                if found.is_some(){return Err(error("ambiguous grouping column"));}
+                found=Some((r,i));
+            }
+        }
+        found.ok_or_else(||error("unknown grouping column"))
+    }
+    pub(super) fn select_grouping_extensions(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        // DISTINCT is applied to visible result rows after HAVING,
+        // never to grouping-set inputs or hidden aggregate columns.
+        let distinct=s.distinct.take();
+        if distinct.as_ref().is_some_and(|on|!on.is_empty()){return Err(error("DISTINCT ON with grouping extensions not yet supported"));}
+        let sets=s.grouping_sets.take();
+        let having=s.having.take();
+        let order=std::mem::take(&mut s.order);let limit=s.limit.take();let offset=std::mem::take(&mut s.offset);
+        let visible=s.items.len();
+        let headings=s.items.iter().zip(&s.aliases).zip(&s.distinct_args)
+            .map(|((i,a),d)|grouping_label(i,a,*d)).collect::<Result<Vec<_>,_>>()?;
+        if let Some(h)=having.as_ref(){
+            for (name,item,distinct) in &h.aggregates{
+                // Repeated simple aggregates share their projected slot.
+                // Computed aggregate expressions are left independent.
+                let existing=s.items.iter().zip(&s.distinct_args).position(|(old,d)|{
+                    if d!=distinct{return false;}
+                    matches!((old,item),(Item::Aggregate(a,x),Item::Aggregate(b,y)) if a==b&&x==y)
+                });
+                if existing.is_none(){
+                    s.items.push(item.clone());s.aliases.push(Some(name.clone()));s.distinct_args.push(*distinct);
+                }
+            }
+        }
+        let types=self.ctas_core_types(&s)?;
+        if types.len()!=s.items.len(){return Err(error("grouping output width mismatch"));}
+        if distinct.is_some()&&types[..visible].iter().any(|t|
+            !(t.signed()||t.unsigned()||t.is_float()||t.is_decimal()||
+                matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Varchar))){
+            return Err(error("DISTINCT grouping output requires canonical numeric, boolean or text values"));
+        }
+        let group_keys=s.groups.iter().map(|n|self.grouping_column(&s,n)).collect::<Result<BTreeSet<_>,_>>()?;
+        let is_aggregate=|i:&Item|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..));
+        if !s.items.iter().any(is_aggregate)&&s.groups.is_empty()&&sets.is_none(){
+            return Err(error("HAVING requires grouping or an aggregate"));
+        }
+        let mut projection_keys=Vec::with_capacity(s.items.len());
+        for item in &s.items{
+            match item{
+                Item::Column(n)=>{
+                    let key=self.grouping_column(&s,n)?;
+                    if !group_keys.contains(&key){return Err(error("column must appear in GROUP BY"));}
+                    projection_keys.push(Some(key));
+                }
+                Item::Aggregate(..)|Item::AggregateExpression(..)=>projection_keys.push(None),
+                _=>return Err(error("unsupported grouping projection")),
+            }
+        }
+        // Computed measures are independent of omitted grouping
+        // coordinates: every branch evaluates them on its real input.
+        // Do not admit effectful calls to this repeated-scan lowering.
+        if sets.is_some()&&s.items.iter().any(|i|matches!(i,Item::AggregateExpression(_,e) if !grouping_measure_safe(e))){
+            return Err(error("effectful or unsupported computed grouping-set measure"));
+        }
+        // Resolve HAVING against output aliases, grouping columns and
+        // synthetic aggregate names. No ambiguous first-match binding.
+        let resolve=|n:&sql::Name|->Result<usize,DatabaseError>{
+            if let Some(h)=having.as_ref(){
+                if let Some((_,item,distinct))=h.aggregates.iter().find(|(k,_,_)|n.qualifier.is_none()&&k==&n.column){
+                    if let Some(i)=s.aliases.iter().position(|v|v.as_ref()==Some(&n.column)){return Ok(i);}
+                    return s.items.iter().zip(&s.distinct_args).position(|(old,d)|d==distinct&&matches!((old,item),(Item::Aggregate(a,x),Item::Aggregate(b,y)) if a==b&&x==y))
+                        .ok_or_else(||error("missing HAVING aggregate"));
+                }
+            }
+            if n.qualifier.is_none(){
+                let mut slots=headings.iter().enumerate().filter(|(_,h)|*h==&n.column).map(|(i,_)|i);
+                if let Some(i)=slots.next(){
+                    if slots.next().is_some(){return Err(error("ambiguous HAVING alias"));}
+                    return Ok(i);
+                }
+            }
+            let key=self.grouping_column(&s,n)?;
+            projection_keys.iter().position(|k|*k==Some(key)).ok_or_else(||error("HAVING requires a projected grouping key"))
+        };
+        let mut predicate=having.as_ref().map(|h|h.predicate.clone());
+        if let Some(p)=predicate.as_mut(){remap_having(p,&resolve)?;}
+        let keys=super::bind_order(&order,&headings,|n|{
+            let i=resolve(n)?;
+            if i>=visible{return Err(error("ORDER BY requires a projected output"));}
+            Ok(i)
+        })?;
+        let sets=sets.unwrap_or_else(||vec![s.groups.clone()]);
+        if sets.len()>sql::MAX_GROUPING_SETS{return Err(error("grouping set limit"));}
+        let mut all=Vec::new();
+        // Preserve duplicate grouping sets (UNION ALL semantics).
+        for set in sets{
+            let included=set.iter().map(|n|self.grouping_column(&s,n)).collect::<Result<BTreeSet<_>,_>>()?;
+            let mut q=s.clone();q.groups=set;
+            let positions=projection_keys.iter().enumerate().filter_map(|(i,k)|
+                k.map_or(true,|k|included.contains(&k)).then_some(i)).collect::<Vec<_>>();
+            q.items=positions.iter().map(|&i|s.items[i].clone()).collect();
+            q.aliases=positions.iter().map(|&i|s.aliases[i].clone()).collect();
+            q.distinct_args=positions.iter().map(|&i|s.distinct_args[i]).collect();
+            // The empty set returns one row even for an empty source.
+            // A hidden COUNT also keeps key-only grouped branches on
+            // the aggregation path when no visible key is retained.
+            let dummy=q.items.is_empty()||!q.items.iter().any(is_aggregate);
+            if dummy{q.items.push(Item::Aggregate(Agg::Count,None));q.aliases.push(Some("_group_dummy".into()));q.distinct_args.push(false);}
+            let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("grouping branch requires rows"));};
+            let width=positions.len()+usize::from(dummy);
+            if rows.iter().any(|r|r.len()!=width){return Err(error("grouping branch width mismatch"));}
+            if rows.len()>self.limits.max_result_rows.saturating_sub(all.len())||
+                rows.len()>MAX_GROUPING_RESULT_CELLS/types.len().max(1)-all.len().min(MAX_GROUPING_RESULT_CELLS/types.len().max(1)){
+                return Err(QueryError::JoinOutputLimit.into());
+            }
+            for row in rows{
+                let mut out=vec![Value::Null;types.len()];
+                for (&i,v) in positions.iter().zip(row){out[i]=v;}
+                all.push(out);
+            }
+        }
+        if let Some(predicate)=predicate{
+            // Run the established typed predicate engine on a private
+            // aggregate relation. Carry row indices to retain original
+            // logical result values and discard all hidden aggregates.
+            let mut names=(0..types.len()).map(|i|format!("_group_value_{i}")).collect::<Vec<_>>();
+            names.push("_group_row".into());
+            let mut domains=types.clone();domains.push(LogicalType::BigInt);
+            if all.len()>MAX_GROUPING_RESULT_CELLS/wide::width(&domains).max(1){return Err(QueryError::JoinOutputLimit.into());}
+            let mut materialized=all.clone();
+            for (i,r) in materialized.iter_mut().enumerate(){r.push(Value::Integer(i as i128));}
+            let entry=self.build_cte(names,domains,materialized)?;
+            let name=temporary_relation_name(&self.catalog,0,"having")?;
+            self.catalog.insert(name.clone(),entry);
+            let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+                items:vec![Item::Column(sql::Name{qualifier:None,column:"_group_row".into()})],
+                relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
+                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
+                filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
+                order:Vec::new(),limit:None,offset:0};
+            let result=self.select(q);
+            self.catalog.remove(&name);
+            let ResultSet::Rows{rows,..}=result?else{return Err(error("HAVING requires rows"));};
+            let mut retained=Vec::with_capacity(rows.len());
+            for row in rows{
+                let [Value::Integer(i)]=row.as_slice()else{return Err(error("invalid HAVING row index"));};
+                let i=usize::try_from(*i).map_err(|_|error("invalid HAVING row index"))?;
+                retained.push(all.get(i).ok_or_else(||error("invalid HAVING row index"))?.clone());
+            }
+            all=retained;
+        }
+        if distinct.is_some(){
+            let ordered=super::finish_rows(all,headings,&keys,0,None,self.limits.max_result_rows)?;
+            super::distinct::finish_materialized(ordered,offset,limit,self.limits.max_result_rows)
+        }else{
+            super::finish_rows(all,headings,&keys,offset,limit,self.limits.max_result_rows)
+        }
+    }
+}
+
+
+impl Database{
+    // Apply the ordinary typed predicate binder to computed window
+    // values. Keep a row identity column so that hidden sort keys and
+    // original value representations survive filtering.
+    pub(super) fn qualify_window_rows(&mut self,mut predicate:sql::Condition,headings:&[String],
+        types:&[LogicalType],rows:Vec<Vec<Value>>)->Result<Vec<Vec<Value>>,DatabaseError>{
+        if headings.len()>types.len(){return Err(error("QUALIFY schema mismatch"));}
+        let resolve=|n:&sql::Name|->Result<usize,DatabaseError>{
+            if n.qualifier.is_some(){return Err(error("QUALIFY currently requires an unqualified projected name"));}
+            let mut found=headings.iter().enumerate().filter(|(_,h)|*h==&n.column).map(|(i,_)|i);
+            let slot=found.next().ok_or_else(||error("unknown QUALIFY output"))?;
+            if found.next().is_some(){return Err(error("ambiguous QUALIFY output"));}
+            Ok(slot)
+        };
+        remap_having(&mut predicate,&resolve)?;
+        let mut names=(0..headings.len()).map(|i|format!("_group_value_{i}")).collect::<Vec<_>>();
+        names.push("_qualify_row".into());
+        let mut domains=types[..headings.len()].to_vec();domains.push(LogicalType::BigInt);
+        if rows.len()>MAX_GROUPING_RESULT_CELLS/wide::width(&domains).max(1){return Err(QueryError::JoinOutputLimit.into());}
+        let mut materialized=Vec::with_capacity(rows.len());
+        for (i,row) in rows.iter().enumerate(){
+            let mut values=row[..headings.len()].to_vec();values.push(Value::Integer(i as i128));materialized.push(values);
+        }
+        let entry=self.build_cte(names,domains,materialized)?;
+        let name=temporary_relation_name(&self.catalog,0,"qualify")?;
+        self.catalog.insert(name.clone(),entry);
+        let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+            items:vec![Item::Column(sql::Name{qualifier:None,column:"_qualify_row".into()})],
+            relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
+                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
+            filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
+            order:Vec::new(),limit:None,offset:0};
+        let result=self.select(q);
+        self.catalog.remove(&name);
+        let ResultSet::Rows{rows:ids,..}=result?else{return Err(error("QUALIFY requires rows"));};
+        let mut keep=vec![false;rows.len()];
+        for row in ids{
+            let [Value::Integer(i)]=row.as_slice()else{return Err(error("invalid QUALIFY row identity"));};
+            let i=usize::try_from(*i).map_err(|_|error("invalid QUALIFY row identity"))?;
+            *keep.get_mut(i).ok_or_else(||error("invalid QUALIFY row identity"))?=true;
+        }
+        Ok(rows.into_iter().zip(keep).filter_map(|(r,k)|k.then_some(r)).collect())
+    }
+}
+
+
+#[cfg(test)]
+mod extended_exists_decorrelation_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn correlated_composite_keys_and_local_filters(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,g BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,g BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(2,2,1),(3,2,2),(4,NULL,1),(5,2,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,1,1),(2,1,1),(2,2,0),(1,1,0),(NULL,1,1)").unwrap();
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        let pred="SELECT 1 FROM b AS i WHERE i.k=o.k AND i.g=o.g AND (i.active=1 OR i.active=2)";
+        assert_eq!(rows(&mut db,&format!("SELECT id FROM a AS o WHERE id>1 AND EXISTS({pred}) ORDER BY id")),ids(&[2,5]));
+        assert_eq!(rows(&mut db,&format!("SELECT id FROM a AS o WHERE NOT EXISTS({pred}) ORDER BY id")),ids(&[1,3,4]));
+        assert_eq!(db.catalog.len(),2);
+        db.execute(&format!("CREATE TABLE out AS SELECT id FROM a AS o WHERE EXISTS({pred})")).unwrap();
+        assert_eq!(rows(&mut db,"SELECT id FROM out ORDER BY id"),ids(&[2,5]));
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn mixed_exact_equality_exists_and_not_exists(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,g INTEGER)").unwrap();
+        db.execute("CREATE TABLE b(k DECIMAL(20,2),g BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,9007199254740992,1),(2,9007199254740993,1),(3,9007199254740993,2),(4,NULL,1),(5,9007199254740993,1),(6,-7,1),(7,9007199254740994,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740993.00,1,1),(9007199254740993.00,1,1),(9007199254740993.01,2,1),(NULL,1,1),(-7.00,1,1),(9007199254740992.00,1,0)").unwrap();
+        let pred="SELECT 1 FROM b AS i WHERE i.k=o.k AND o.g=i.g AND i.active=1";
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE EXISTS({pred}) ORDER BY o.id")),ids(&[2,5,6]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE NOT EXISTS({pred}) ORDER BY o.id")),ids(&[1,3,4,7]));
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a AS o WHERE EXISTS({pred})")),vec![vec![Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn mixed_correlation_range_and_anti_join(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,g BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,g BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(2,3,1),(3,1,2),(4,NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,1,1),(3,1,1),(4,2,0),(NULL,1,1)").unwrap();
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        let pred="SELECT 1 FROM b AS i WHERE i.k>o.k AND o.g=i.g AND i.active=1";
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE EXISTS({pred}) ORDER BY o.id")),ids(&[1]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE NOT EXISTS({pred}) ORDER BY o.id")),ids(&[2,3,4]));
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a AS o WHERE EXISTS({pred})")),vec![vec![Value::Count(1)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod scalar_correlation_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn scalar_aggregates_reuse_duplicate_composite_keys(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,g BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,g BIGINT,v BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(2,1,1),(3,2,1),(4,NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1,10,1),(1,1,20,1),(1,1,NULL,1),(1,2,90,1),(1,1,99,0)").unwrap();
+        let pred="FROM b AS i WHERE i.k=o.k AND i.g=o.g AND i.active=1";
+        let sql=format!("SELECT o.id,(SELECT COUNT(*) {pred}) AS n,(SELECT SUM(i.v) {pred}) AS total,(SELECT AVG(i.v) {pred}) AS mean FROM a AS o ORDER BY o.id");
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,&sql),vec![vec![i(1),i(3),i(30),Value::float(15.0)],vec![i(2),i(3),i(30),Value::float(15.0)],
+            vec![i(3),i(0),Value::Null,Value::Null],vec![i(4),i(0),Value::Null,Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(rows(&mut db,"SELECT id,n,total,mean FROM out ORDER BY id").len(),4);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn scalar_column_cardinality_text_and_hidden_scope(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v VARCHAR)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,'one'),(99,'unreferenced'),(99,'duplicate')").unwrap();
+        let sql="SELECT *,(SELECT i.v FROM b AS i WHERE i.k=o.k) AS value FROM a AS o ORDER BY k";
+        let ResultSet::Rows{columns,rows:r}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(columns,vec!["k","value"]);
+        assert_eq!(r,vec![vec![Value::Integer(1),Value::Text("one".into())];2].into_iter()
+            .chain([vec![Value::Integer(2),Value::Null],vec![Value::Null,Value::Null]]).collect::<Vec<_>>());
+        db.execute("INSERT INTO b VALUES (1,'two')").unwrap();
+        assert!(db.execute(sql).is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod filtered_scalar_correlation_tests{
+    use super::*;
+    #[test]
+    fn outer_filter_excludes_unneeded_scalar_cardinality_errors(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,active BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(1,1),(2,0),(3,1),(NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,10),(2,20),(2,21)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k) AS v FROM a AS o WHERE o.active=1 ORDER BY o.k").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(1),i(10)],vec![i(1),i(10)],vec![i(3),Value::Null],vec![Value::Null,Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+        assert!(db.execute("SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k) FROM a AS o WHERE o.active=0").is_err());
+        assert_eq!(db.catalog.len(),2);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(*) FROM b AS i WHERE i.k=o.k) FROM a AS o WHERE o.active=99").unwrap()else{panic!("rows");};
+        assert!(rows.is_empty());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod expression_scalar_correlation_tests{
+    use super::*;
+    #[test]
+    fn aggregate_expression_reuses_composite_key_states(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2,3),(1,4,5),(1,NULL,7)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(i.v+i.w) FROM b AS i WHERE i.k=o.k) AS n FROM a AS o ORDER BY o.k").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(1),i(2)],vec![i(1),i(2)],vec![i(2),i(0)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn correlated_distinct_uses_parameter_local_quotients(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(1,9),(1,NULL),(2,7),(2,7),(3,NULL),(NULL,4)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(DISTINCT i.v) FROM b AS i WHERE i.k=o.k) AS n,(SELECT SUM(DISTINCT i.v) FROM b AS i WHERE i.k=o.k) AS s FROM a AS o ORDER BY o.k NULLS LAST").unwrap()else{panic!("rows");};
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows,vec![vec![i(1),i(2),i(16)],vec![i(1),i(2),i(16)],vec![i(2),i(1),i(7)],vec![i(3),i(0),z.clone()],vec![z.clone(),i(0),z]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn scalar_distinct_checks_cardinality_after_quotient(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(2,NULL),(2,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT DISTINCT i.v FROM b AS i WHERE i.k=o.k) AS v FROM a AS o ORDER BY o.k").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(2),Value::Null],vec![Value::Integer(3),Value::Null]]);
+        db.execute("INSERT INTO b VALUES (1,NULL)").unwrap();
+        assert!(db.execute("SELECT (SELECT DISTINCT i.v FROM b AS i WHERE i.k=o.k) FROM a AS o").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+
+    #[test]
+    fn plain_correlation_scan_does_not_materialize_inner_result(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,8),(3,9),(3,10),(NULL,4)").unwrap();
+        db.limits.max_result_rows=2;
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(*) FROM b AS i WHERE i.k=o.k) AS n,(SELECT SUM(i.v) FROM b AS i WHERE i.k=o.k) AS s FROM a AS o ORDER BY o.k").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(1),i(2),i(15)],vec![i(2),i(0),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+
+    #[test]
+    fn exact_mixed_correlation_keys_do_not_round_to_double(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,j INTEGER)").unwrap();
+        db.execute("CREATE TABLE b(k DECIMAL(20,2),j BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740992,1),(9007199254740993,1),(9007199254740993,2),(NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740992.00,1),(9007199254740993.00,1),(9007199254740993.00,1),(9007199254740993.01,2)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,o.j,(SELECT COUNT(*) FROM b AS i WHERE i.k=o.k AND i.j=o.j) AS n FROM a AS o ORDER BY o.k NULLS LAST,o.j").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(9007199254740992),i(1),i(1)],vec![i(9007199254740993),i(1),i(2)],vec![i(9007199254740993),i(2),i(0)],vec![Value::Null,i(1),i(0)]]);
+    }
+    #[test]
+    fn same_type_temporal_parameter_keys(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k DATE)").unwrap();
+        db.execute("CREATE TABLE b(k DATE,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('2026-01-01'),('2026-01-02'),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES ('2026-01-01',3),('2026-01-01',4),(NULL,8)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT (SELECT COUNT(i.v) FROM b AS i WHERE i.k=o.k) AS n FROM a AS o ORDER BY o.k NULLS LAST").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(0)],vec![Value::Integer(0)]]);
+    }
+
+}
+
+
+#[cfg(test)]
+mod grouping_extension_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn computed_distinct_rollup_and_empty_grand_total(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(g BIGINT,x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1,2),(1,2,1),(2,3,4),(2,NULL,3)").unwrap();
+        let i=Value::Integer;let n=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT g,SUM(x+y) AS s,COUNT(DISTINCT x+y) AS d FROM t GROUP BY ROLLUP(g) ORDER BY g NULLS LAST"),
+            vec![vec![i(1),i(6),Value::Count(1)],vec![i(2),i(7),Value::Count(1)],vec![n.clone(),i(13),Value::Count(2)]]);
+        assert_eq!(rows(&mut db,"SELECT g,SUM(x+y) AS s,COUNT(DISTINCT x+y) AS d FROM t WHERE g=99 GROUP BY ROLLUP(g)"),
+            vec![vec![n.clone(),n,Value::Count(0)]]);
+    }
+    #[test]
+    fn distinct_grouping_sets_after_having_before_slice(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(g BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,5),(1,5),(2,7)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT DISTINCT g FROM t GROUP BY GROUPING SETS ((g),(g),()) HAVING COUNT(*)>0 ORDER BY g NULLS LAST LIMIT 2 OFFSET 1"),
+            vec![vec![Value::Integer(2)],vec![Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT DISTINCT COUNT(*) AS n FROM t GROUP BY GROUPING SETS ((),())"),
+            vec![vec![Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod correlation_mark_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn membership_truth_table(){
+        let empty=HashSet::new();
+        let null=HashSet::from([Value::Null]);
+        let one=HashSet::from([Value::Integer(1)]);
+        let mixed=HashSet::from([Value::Integer(1),Value::Null]);
+        for neg in [false,true]{
+            assert_eq!(membership_mark(Some(&empty),&Value::Null,&Value::Null,neg),Value::Boolean(neg));
+            assert_eq!(membership_mark(None,&Value::Integer(2),&Value::Null,neg),Value::Boolean(neg));
+            assert_eq!(membership_mark(Some(&one),&Value::Null,&Value::Null,neg),Value::Null);
+            assert_eq!(membership_mark(Some(&null),&Value::Integer(2),&Value::Null,neg),Value::Null);
+            assert_eq!(membership_mark(Some(&mixed),&Value::Integer(1),&Value::Null,neg),Value::Boolean(!neg));
+            assert_eq!(membership_mark(Some(&mixed),&Value::Integer(2),&Value::Null,neg),Value::Null);
+            assert_eq!(membership_mark(Some(&one),&Value::Integer(2),&Value::Null,neg),Value::Boolean(neg));
+        }
+    }
+    #[test]
+    fn projected_exists_and_not_exists_preserve_outer_bag(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(2,1),(3,2),(4,NULL),(5,3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1),(1,1),(2,0),(NULL,1)").unwrap();
+        let sql="SELECT o.id,EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.active=1) AS present,NOT EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.active=1) AS absent FROM a AS o ORDER BY o.id";
+        let expected=(1..=5).map(|i|vec![Value::Integer(i),Value::Boolean(i<=2),Value::Boolean(i>2)]).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,sql),expected);
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::Boolean,LogicalType::Boolean][..]));
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn correlated_in_and_not_in_null_and_empty_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,7),(2,1,8),(3,1,NULL),(4,2,8),(5,3,NULL),(6,NULL,7),(7,1,7)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(1,NULL),(2,7),(NULL,7)").unwrap();
+        let sql="SELECT o.id,o.x IN (SELECT i.v FROM b AS i WHERE i.k=o.k) AS m,o.x NOT IN (SELECT i.v FROM b AS i WHERE i.k=o.k) AS n FROM a AS o ORDER BY o.id";
+        let b=Value::Boolean;let z=Value::Null;let i=Value::Integer;
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),b(true),b(false)],vec![i(2),z.clone(),z.clone()],
+            vec![i(3),z.clone(),z],vec![i(4),b(false),b(true)],vec![i(5),b(false),b(true)],
+            vec![i(6),b(false),b(true)],vec![i(7),b(true),b(false)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod correlation_mark_filter_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn membership_filter_and_boolean_composition(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,7),(2,1,8),(3,1,NULL),(4,2,8),(5,3,NULL),(6,NULL,7)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,NULL),(2,7)").unwrap();
+        let pred="o.x IN (SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let anti="o.x NOT IN (SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE {pred} ORDER BY o.id")),ids(&[1]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE {anti} ORDER BY o.id")),ids(&[4,5,6]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE ({pred} OR o.id=2) ORDER BY o.id")),ids(&[1,2]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE NOT ({pred}) ORDER BY o.id")),ids(&[4,5,6]));
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a AS o WHERE {anti}")),vec![vec![Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn multiple_exists_and_star_do_not_expose_marks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(2,2),(3,3),(4,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO c VALUES (2),(3)").unwrap();
+        let p="EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k)";
+        let q="EXISTS(SELECT 1 FROM c AS j WHERE j.k=o.k)";
+        let sql=format!("SELECT * FROM a AS o WHERE {p} AND NOT {q} ORDER BY id");
+        let ResultSet::Rows{columns,rows:r}=db.execute(&sql).unwrap()else{panic!("rows");};
+        assert_eq!(columns,vec!["id","k"]);
+        assert_eq!(r,vec![vec![Value::Integer(1),Value::Integer(1)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT id FROM a AS o WHERE {p} OR {q} ORDER BY id")),
+            (1..=3).map(|i|vec![Value::Integer(i)]).collect::<Vec<_>>());
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert_eq!(db.catalog.len(),4);
+    }
+}
+
+
+#[cfg(test)]
+mod correlation_numeric_mark_and_single_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn exact_mixed_membership_preserves_large_integer_identity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k INTEGER,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,9007199254740992),(2,1,9007199254740993),(3,2,9007199254740993),(4,1,NULL),(5,3,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,9007199254740993.00),(1,9007199254740993.01),(2,NULL)").unwrap();
+        let p="o.x IN (SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let b=Value::Boolean;let n=Value::Null;let i=Value::Integer;
+        assert_eq!(rows(&mut db,&format!("SELECT o.id,{p} AS m FROM a AS o ORDER BY o.id")),
+            vec![vec![i(1),b(false)],vec![i(2),b(true)],vec![i(3),n.clone()],vec![i(4),n],vec![i(5),b(false)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE {p} ORDER BY o.id")),vec![vec![i(2)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn scalar_limit_one_preserves_empty_result_and_unbounded_error(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(2,NULL)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        let sql="SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k LIMIT 1) AS v FROM a AS o ORDER BY o.k NULLS LAST";
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),i(7)],vec![i(1),i(7)],vec![i(2),z.clone()],vec![i(3),z.clone()],vec![z.clone(),z]]);
+        assert!(db.execute("SELECT (SELECT i.v FROM b AS i WHERE i.k=o.k) FROM a AS o").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod quantified_correlation_port_tests{
+    use super::*;
+    use crate::predicate::Compare;
+    #[test]
+    fn extrema_against_three_valued_fold(){
+        use Compare::*;
+        let domain=[Value::Null,Value::Integer(-1),Value::Integer(0),Value::Integer(1)];
+        for mask in 0..16{
+            let mut state=QuantifiedMark::default();
+            let mut rhs=Vec::new();
+            for (i,v) in domain.iter().enumerate(){if mask&(1<<i)!=0{state.observe(v.clone());rhs.push(v);}}
+            for lhs in &domain{
+                for (cmp,all) in [(Eq,true),(Ne,false),(Lt,true),(Lt,false),(Le,true),(Le,false),
+                    (Gt,true),(Gt,false),(Ge,true),(Ge,false)]{
+                    let mut unknown=false;let mut result=all;
+                    for v in &rhs{
+                        if lhs==&Value::Null||**v==Value::Null{unknown=true;continue;}
+                        let c=super::super::compare_values(lhs,v,false,false);
+                        let b=match cmp{Eq=>c==Ordering::Equal,Ne=>c!=Ordering::Equal,Lt=>c==Ordering::Less,
+                            Le=>c!=Ordering::Greater,Gt=>c==Ordering::Greater,Ge=>c!=Ordering::Less};
+                        if b!=all{result=b;break;}
+                    }
+                    let expected=if result==all&&unknown{Value::Null}else{Value::Boolean(result)};
+                    assert_eq!(state.evaluate(lhs,cmp,all),expected);
+                }
+            }
+        }
+    }
+    #[test]
+    fn correlated_quantifiers_in_projection_and_filter(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,3),(2,1,1),(3,2,4),(4,3,NULL),(5,1,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2),(1,4),(1,NULL),(2,4),(2,4)").unwrap();
+        let sub="(SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let sql=format!("SELECT o.id,o.x > ANY {sub} AS a,o.x < ALL {sub} AS b,o.x = ALL {sub} AS c,o.x <> ANY {sub} AS d FROM a AS o ORDER BY o.id");
+        let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
+        let i=Value::Integer;let b=Value::Boolean;let n=Value::Null;
+        assert_eq!(rows,vec![vec![i(1),b(true),b(false),b(false),b(true)],
+            vec![i(2),n.clone(),n.clone(),b(false),b(true)],vec![i(3),b(false),b(false),b(true),b(false)],
+            vec![i(4),b(false),b(true),b(true),b(false)],vec![i(5),n.clone(),n.clone(),n.clone(),n]]);
+        let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT o.id FROM a AS o WHERE o.x > ANY {sub} ORDER BY o.id")).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![i(1)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod ordered_single_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn correlated_top_one_uses_hidden_sort_columns_and_null_order(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT,score BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(2,1),(3,2),(4,3),(5,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,10,4,1),(1,20,7,1),(1,30,7,1),(1,99,100,0),(2,50,NULL,1),(2,60,1,1)").unwrap();
+        let sql="SELECT o.id,(SELECT i.v FROM b AS i WHERE i.k=o.k AND i.active=1 ORDER BY i.score DESC NULLS LAST,i.v DESC LIMIT 1) AS best FROM a AS o ORDER BY o.id";
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),i(30)],vec![i(2),i(30)],vec![i(3),i(60)],vec![i(4),z.clone()],vec![i(5),z]]);
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn direct_scan_top_one_by_alias_position_and_null_first(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,8),(1,2),(2,4),(2,NULL)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT o.k,(SELECT i.v AS x FROM b AS i WHERE i.k=o.k ORDER BY x ASC NULLS FIRST LIMIT 1) AS best FROM a AS o ORDER BY o.k"),
+            vec![vec![i(1),i(2)],vec![i(2),z.clone()],vec![i(3),z]]);
+        assert_eq!(rows(&mut db,"SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k ORDER BY 1 DESC NULLS LAST LIMIT 1) AS best FROM a AS o ORDER BY o.k"),
+            vec![vec![i(1),i(8)],vec![i(2),i(4)],vec![i(3),Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod projected_range_exists_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn equality_partition_with_range_exists_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,3),(2,1,5),(3,2,2),(4,1,NULL),(5,NULL,1),(6,3,0),(7,1,3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2,1),(1,4,1),(1,99,0),(1,NULL,1),(2,NULL,1),(NULL,8,1)").unwrap();
+        let p="EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.v>o.x AND i.active=1)";
+        let sql=format!("SELECT o.id,{p} AS m,NOT {p} AS n FROM a AS o ORDER BY o.id");
+        let expected=(1..=7).map(|i|{
+            let matched=i==1||i==7;
+            vec![Value::Integer(i),Value::Boolean(matched),Value::Boolean(!matched)]
+        }).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,&sql),expected);
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE {p} OR o.id=2 ORDER BY o.id")),
+            [1,2,7].into_iter().map(|i|vec![Value::Integer(i)]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn global_range_exists_and_not_equal(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(NULL)").unwrap();
+        let b=Value::Boolean;let i=Value::Integer;
+        let sql="SELECT o.x,EXISTS(SELECT 1 FROM b AS i WHERE o.x<i.v) AS less,EXISTS(SELECT 1 FROM b AS i WHERE o.x<>i.v) AS different FROM a AS o ORDER BY o.x NULLS LAST";
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),b(true),b(true)],vec![i(2),b(false),b(false)],
+            vec![i(3),b(false),b(true)],vec![Value::Null,b(false),b(false)]]);
+        db.execute("DELETE FROM b").unwrap();
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),b(false),b(false)],vec![i(2),b(false),b(false)],
+            vec![i(3),b(false),b(false)],vec![Value::Null,b(false),b(false)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod offset_single_port_tests{
+    use super::*;
+    #[test]
+    fn bounded_prefix_is_local_to_parameter_class(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT,score BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,10,3),(1,20,9),(1,30,7),(1,40,NULL),(2,50,5)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        let sql="SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k ORDER BY i.score DESC NULLS LAST LIMIT 1 OFFSET 1) AS v FROM a AS o ORDER BY o.k NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![i(1),i(30)],vec![i(1),i(30)],vec![i(2),z.clone()],vec![i(3),z.clone()],vec![z.clone(),z]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k LIMIT 1 OFFSET 1) AS v FROM a AS o ORDER BY o.k NULLS LAST").unwrap()else{panic!("rows");};
+        assert_eq!(rows[0][1],i(20));assert_eq!(rows[1][1],i(20));assert_eq!(rows[2][1],Value::Null);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod mixed_quantified_exact_port_tests{
+    use super::*;
+    #[test]
+    fn exact_mixed_quantifiers_and_range_exists(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,9007199254740992),(2,1,9007199254740993),(3,2,9007199254740993),(4,3,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,9007199254740993.00),(1,9007199254740993.01),(2,9007199254740993.00),(2,NULL)").unwrap();
+        let sub="(SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let sql=format!("SELECT o.id,o.x < ANY {sub} AS m,o.x = ALL {sub} AS a,EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.v>o.x) AS e FROM a AS o ORDER BY o.id");
+        let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
+        let i=Value::Integer;let b=Value::Boolean;
+        assert_eq!(rows,vec![vec![i(1),b(true),b(false),b(true)],vec![i(2),b(true),b(false),b(true)],
+            vec![i(3),Value::Null,Value::Null,b(false)],vec![i(4),b(false),b(true),b(false)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod multi_reference_recursive_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn multiple_anchors_and_two_frontier_occurrences(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM a UNION ALL SELECT x FROM b UNION SELECT CAST(l.x+r.x AS BIGINT) FROM t l JOIN t r ON l.x=r.x WHERE l.x<8) SELECT x FROM t ORDER BY x";
+        assert_eq!(rows(&mut db,sql),[1,2,4,8].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn duplicate_frontier_occurrences_preserve_union_all_bag(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(x BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1),(1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed UNION ALL SELECT CAST(l.x+r.x AS BIGINT) FROM t l JOIN t r ON l.x=r.x WHERE l.x<2) SELECT x,COUNT(*) FROM t GROUP BY x ORDER BY x";
+        assert_eq!(rows(&mut db,sql),vec![vec![Value::Integer(1),Value::Count(2)],vec![Value::Integer(2),Value::Count(4)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn recursive_using_binding_and_empty_anchor(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE edge(k BIGINT,n BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        db.execute("INSERT INTO edge VALUES (1,2),(2,3)").unwrap();
+        let sql="WITH RECURSIVE t(k) AS (SELECT k FROM seed UNION SELECT n FROM t JOIN edge USING(k)) SELECT k FROM t ORDER BY k";
+        assert_eq!(rows(&mut db,sql),[1,2,3].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
+        db.execute("DELETE FROM seed").unwrap();
+        assert!(rows(&mut db,sql).is_empty());
+        let bad="WITH RECURSIVE t(k) AS (SELECT k FROM seed UNION SELECT n FROM t JOIN edge USING(missing)) SELECT k FROM t";
+        assert!(db.execute(bad).is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod derived_recursive_reference_port_tests{
+    use super::*;
+    #[test]
+    fn recursive_frontier_inside_derived_relation(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(x BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed UNION ALL SELECT CAST(d.x+1 AS BIGINT) FROM (SELECT * FROM t) d WHERE d.x<4) SELECT x FROM t ORDER BY x";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,[1,2,3,4].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn nested_anchor_self_reference_is_rejected_without_catalog_damage(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (9)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM (SELECT * FROM t) d UNION ALL SELECT CAST(x+1 AS BIGINT) FROM t WHERE x<3) SELECT x FROM t";
+        assert!(db.execute(sql).is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_domain_embedding_tests{
+    use super::*;
+    #[test]
+    fn exact_integer_into_decimal_anchor_and_declared_narrowing_guard(){
+        let ty=crate::numeric::DecimalType::new(21,2).unwrap();
+        let anchor=[LogicalType::Decimal(ty)];
+        let candidate=[LogicalType::BigInt];
+        let values=vec![vec![Value::Integer(9007199254740993)],vec![Value::Integer(-7)],vec![Value::Null]];
+        let rows=normalize_recursive_candidates(values,&anchor,&candidate).unwrap();
+        assert_eq!(rows,vec![
+            vec![Value::Decimal(crate::numeric::Decimal::from_scaled(ty,900719925474099300).unwrap())],
+            vec![Value::Decimal(crate::numeric::Decimal::from_scaled(ty,-700).unwrap())],
+            vec![Value::Null],
+        ]);
+        assert!(check_recursive_domains(&candidate,&anchor).is_err());
+        assert!(check_recursive_domains(&[LogicalType::Float],&[LogicalType::Double]).is_err());
+        assert!(check_recursive_domains(&[LogicalType::Double],&candidate).is_err());
+        assert!(check_recursive_domains(&[],&candidate).is_err());
+    }
+    #[test]
+    fn recursive_decimal_anchor_admits_integer_candidate_and_deduplicates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(x DECIMAL(21,2))").unwrap();
+        db.execute("CREATE TABLE edge(a DECIMAL(21,2),b BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1.00)").unwrap();
+        db.execute("INSERT INTO edge VALUES (1.00,2),(2.00,3),(3.00,1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed UNION SELECT e.b FROM t JOIN edge e ON t.x=e.a) SELECT x FROM t ORDER BY x";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        let ty=crate::numeric::DecimalType::new(21,2).unwrap();
+        assert_eq!(rows,[100,200,300].into_iter().map(|n|vec![Value::Decimal(crate::numeric::Decimal::from_scaled(ty,n).unwrap())]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_typed_sum_port_tests{
+    use super::*;
+    #[test]
+    fn decimal_payload_accumulates_exactly_across_epochs(){
+        let input=crate::numeric::DecimalType::new(20,2).unwrap();
+        let target=crate::numeric::DecimalType::new(38,2).unwrap();
+        let types=[LogicalType::BigInt,LogicalType::Decimal(input)];
+        let r=|n|vec![Value::Integer(1),Value::Decimal(crate::numeric::Decimal::from_scaled(input,n).unwrap())];
+        let out=|n|vec![Value::Integer(1),Value::Decimal(crate::numeric::Decimal::from_scaled(target,n).unwrap())];
+        let mut state=RecursionState::new(Some(vec![0]),false,10,3);
+        state.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum)];
+        assert_eq!(state.admit(vec![r(900719925474099300),r(1)],&types).unwrap(),vec![out(900719925474099301)]);
+        assert_eq!(state.admit(vec![r(-1)],&types).unwrap(),vec![out(900719925474099300)]);
+        assert!(state.admit(vec![vec![Value::Integer(1),Value::Null]],&types).unwrap().is_empty());
+        assert_eq!(state.rows,vec![out(900719925474099300)]);
+    }
+    #[test]
+    fn floating_payload_uses_shared_sum_and_preserves_null(){
+        let types=[LogicalType::BigInt,LogicalType::Double];
+        let r=|v|vec![Value::Integer(1),v];
+        let mut state=RecursionState::new(Some(vec![0]),false,10,2);
+        state.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum)];
+        assert_eq!(state.admit(vec![r(Value::Null)],&types).unwrap(),vec![r(Value::Null)]);
+        assert_eq!(state.admit(vec![r(Value::float(1.5)),r(Value::float(2.25))],&types).unwrap(),vec![r(Value::float(3.75))]);
+        assert_eq!(state.admit(vec![r(Value::float(-0.75))],&types).unwrap(),vec![r(Value::float(3.0))]);
+    }
+    #[test]
+    fn decimal_payload_overflow_does_not_wrap(){
+        let t=crate::numeric::DecimalType::new(38,0).unwrap();
+        let types=[LogicalType::BigInt,LogicalType::Decimal(t)];
+        let row=|v|vec![Value::Integer(1),Value::Decimal(crate::numeric::Decimal::from_scaled(t,v).unwrap())];
+        let mut state=RecursionState::new(Some(vec![0]),true,10,3);
+        state.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum)];
+        state.admit(vec![row(10i128.pow(38)-1)],&types).unwrap();
+        assert!(state.admit(vec![row(1)],&types).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_subquery_reference_port_tests{
+    use super::*;
+    #[test]
+    fn references_in_scalar_and_quantified_queries_are_counted(){
+        let db=Database::default();
+        let q=parse_subquery(&db,"SELECT (SELECT MAX(x) FROM recurring.t) AS v FROM t WHERE x IN (SELECT x FROM recurring.t)").unwrap();
+        assert_eq!(references(&db,&q,"t",0).unwrap(),1);
+        assert_eq!(references(&db,&q,"recurring.t",0).unwrap(),2);
+        let q=parse_subquery(&db,"SELECT x FROM seed WHERE NOT EXISTS (SELECT x FROM t)").unwrap();
+        assert_eq!(references(&db,&q,"t",0).unwrap(),1);
+    }
+    #[test]
+    fn anchor_subquery_self_reference_cannot_read_shadowed_catalog(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE seed(x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (9)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed WHERE EXISTS (SELECT x FROM t) UNION ALL SELECT CAST(x+1 AS BIGINT) FROM t WHERE x<3) SELECT x FROM t";
+        assert!(db.execute(sql).is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn recurring_snapshot_is_available_inside_exists(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(x BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed UNION ALL SELECT CAST(x+1 AS BIGINT) FROM t WHERE x<3 AND EXISTS (SELECT x FROM recurring.t)) SELECT x FROM t ORDER BY x";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Integer(3)]]);
+        assert_eq!(db.catalog.len(),1);
     }
 }
