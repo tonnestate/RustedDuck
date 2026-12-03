@@ -90,8 +90,7 @@ fn compare_values(a:&Value,b:&Value,descending:bool,nulls_first:bool)->Ordering{
                 (Value::DecimalList(a),Value::DecimalList(b))=>crate::list::decimal_compare(a,b),
                 (Value::Time(a),Value::Time(b))|(Value::Timestamp(a),Value::Timestamp(b))|(Value::TimestampS(a),Value::TimestampS(b))|(Value::TimestampMs(a),Value::TimestampMs(b))|(Value::TimestampNs(a),Value::TimestampNs(b))|(Value::TimestampTz(a),Value::TimestampTz(b))|(Value::TimeTz(a),Value::TimeTz(b))=>a.cmp(b),
                 (Value::Interval(a),Value::Interval(b))=>{
-                    let key=|v:&crate::temporal::Interval| (i128::from(v.months)*30+i128::from(v.days))*i128::from(crate::temporal::MICROS_PER_DAY)+i128::from(v.micros);
-                    key(a).cmp(&key(b))
+                    set_ops::interval_key(a).cmp(&set_ops::interval_key(b))
                 },
                 (Value::Text(a),Value::Text(b))=>a.cmp(b),
                 (Value::TextList(a),Value::TextList(b))=>{
@@ -1264,8 +1263,12 @@ impl Database{
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
         let intervals=domains.iter().any(|d|d.contains(&LogicalType::Interval));
-        if intervals&&(distinct.is_some()||!s.groups.is_empty()||s.distinct_args.iter().any(|&v|v)){
-            return Err(error("INTERVAL grouping and DISTINCT normalization not yet supported"));
+        // Native DISTINCT and named wide GROUP BY use normalized
+        // interval identity; other grouped expression paths have not
+        // yet been migrated to the shared key.
+        if intervals&&(s.distinct_args.iter().any(|&v|v)||
+            (!s.groups.is_empty()&&(s.relations.len()!=1||typed_arithmetic::query_typed(&s,&domains[0])))){
+            return Err(error("INTERVAL DISTINCT aggregate or typed grouping not yet supported"));
         }
         let blob_domain=|t:&LogicalType|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_));
         let blobs=domains.iter().any(|d|d.iter().any(blob_domain));
@@ -1820,7 +1823,7 @@ mod interval_sql_tests{
         assert_eq!(rows,vec![vec![Value::Interval(Interval{months:3,days:1,micros:7}),Value::Interval(Interval{months:-1,days:-5,micros:-1}),Value::Text("1 months -2 days 3 microseconds".into())],vec![Value::Null;3]]);
         db.execute("CREATE TABLE out AS SELECT a+b AS v FROM t").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Interval][..]));
-        assert!(db.execute("SELECT DISTINCT a FROM t").is_err());
+        assert!(db.execute("SELECT DISTINCT a FROM t").is_ok());
         assert!(db.execute("CREATE TABLE bad(v INTERVAL PRIMARY KEY)").is_err());
     }
 }
@@ -3472,5 +3475,36 @@ mod mixed_using_numeric_port_tests{
         db.execute("CREATE TABLE f AS SELECT k FROM a FULL JOIN b USING(k)").unwrap();
         assert_eq!(db.column_types("f"),Some(&[LogicalType::HugeInt][..]));
         assert_eq!(rows(&mut db,"SELECT k FROM f ORDER BY k"),vec![vec![Value::Integer(-1)],vec![Value::Integer(7)],vec![Value::Integer(18446744073709551615)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod interval_distinct_group_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    fn interval(months:i32,days:i32,micros:i64)->Value{Value::Interval(crate::temporal::Interval{months,days,micros})}
+    #[test]
+    fn native_distinct_and_group_share_normalized_calendar_key(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,x INTERVAL)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'1 month'),(2,'30 days'),(3,'1 month -4 days'),(4,'26 days'),(5,NULL),(6,NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT DISTINCT x FROM a ORDER BY x NULLS LAST"),
+            vec![vec![interval(1,-4,0)],vec![interval(1,0,0)],vec![Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT x,COUNT(*) FROM a GROUP BY x ORDER BY x NULLS LAST"),
+            vec![vec![interval(1,-4,0),Value::Count(2)],vec![interval(1,0,0),Value::Count(2)],vec![Value::Null,Value::Count(2)]]);
+        assert_eq!(rows(&mut db,"SELECT DISTINCT ON (x) id,x FROM a ORDER BY x NULLS LAST,id DESC"),
+            vec![vec![Value::Integer(4),interval(0,26,0)],vec![Value::Integer(2),interval(0,30,0)],vec![Value::Integer(6),Value::Null]]);
+    }
+    #[test]
+    fn computed_interval_distinct_and_native_composite_key(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x INTERVAL)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'1 month'),(1,'30 days'),(2,'30 days'),(2,NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT DISTINCT k,x FROM a").len(),3);
+        assert_eq!(rows(&mut db,"SELECT DISTINCT CAST(x AS INTERVAL) FROM a").len(),2);
+        assert_eq!(rows(&mut db,"SELECT k,COUNT(*) FROM a GROUP BY k,x ORDER BY k").len(),3);
     }
 }

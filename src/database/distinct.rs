@@ -21,7 +21,7 @@ pub(super) fn finish_materialized(result:ResultSet,offset:usize,limit:Option<usi
         return Err(error("DISTINCT materialized cell limit"));
     }
     let mut seen=HashSet::new();
-    rows.retain(|r|seen.insert(r.clone()));
+    rows.retain(|r|seen.insert(super::set_ops::SetRowKey(r.clone())));
     drop(seen);
     // The existing SELECT has already ordered the complete result.
     finish_rows(rows,columns,&[],offset,limit,max)
@@ -60,9 +60,6 @@ fn representative(block:&PredicateBlock,selection:Selection<'_>,key_lanes:&[usiz
     }
     selection.rows().next()
 }
-fn key(block:&PredicateBlock,lanes:&[usize],row:usize)->Key{
-    lanes.iter().map(|&i|block.column(i).expect("bound DISTINCT lane").get(row)).collect()
-}
 fn admit(count:usize,width:usize,cap:usize)->Result<(),QueryError>{
     if count>cap||count.checked_mul(width).map_or(true,|n|n>MAX_CELLS){
         Err(QueryError::JoinOutputLimit)
@@ -95,6 +92,9 @@ impl Database{
             let i=projection.len();projection.push(c);Ok(i)
         })?;
         let key_lanes=lanes(types,&key_columns);
+        let mut canonical_columns=key_columns.clone();
+        canonical_columns.sort_unstable();canonical_columns.dedup();
+        let key_fields=wide_select::group_key_fields(types,&canonical_columns);
         let entry=self.catalog.get_mut(&s.relations[0].table).expect("bound table");
         // UNIQUE alone is insufficient: SQL UNIQUE admits duplicate
         // NULL tuples. Every component of a covering key must also
@@ -138,7 +138,7 @@ impl Database{
             let one=representative(block,selection,&key_lanes,&order,&projection,types);
             let count=if one.is_some(){0}else{usize::MAX};
             for row in one.into_iter().chain(selection.rows().take(count)){
-                let k=key(block,&key_lanes,row);
+                let k=wide_select::group_key(block,&key_fields,row);
                 let read=|c:usize|wide_select::read_value_at(block,types[c],dictionary,wide::start(types,c),row);
                 if let Some(previous)=groups.get_mut(&k){
                     if on.is_empty()||order.is_empty(){continue;}

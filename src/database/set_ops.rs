@@ -270,7 +270,7 @@ fn embed_nested(src:&crate::nested::NestedType,dst:&crate::nested::NestedType,va
 }
 fn normalize_nested(value:Value,target:LogicalType)->Result<Value,QueryError>{
     let source=match &value{
-        Value::Nested(s,_)=>LogicalType::Nested(s),
+        Value::Nested(s,_)=>LogicalType::Nested(*s),
         Value::Map(k,v,_)=>LogicalType::Map(*k,*v),
         _=>return Err(QueryError::InvalidBindings),
     };
@@ -382,7 +382,7 @@ fn constant(c:&Column)->bool{
 // Calendar arithmetic needs the original three fields. Set equality
 // instead compares months as 30 days and days as 24 hours. i128 is
 // sufficient even for the full signed storage range of all fields.
-fn interval_key(v:&crate::temporal::Interval)->i128{
+pub(super) fn interval_key(v:&crate::temporal::Interval)->i128{
     (i128::from(v.months)*30+i128::from(v.days))*i128::from(crate::temporal::MICROS_PER_DAY)+i128::from(v.micros)
 }
 #[derive(Clone)]

@@ -2,6 +2,39 @@
 use super::*;
 use crate::predicate::FilterProgram;
 
+// Preserve the existing two-lane key width for an INTERVAL but
+// replace raw calendar fields by an ordered exact comparison coordinate.
+// Other fixed-domain columns retain their native lane identities.
+pub(super) enum GroupKeyField{Raw(usize),Interval(usize)}
+pub(super) fn group_key_fields(types:&[LogicalType],columns:&[usize])->Vec<GroupKeyField>{
+    let mut fields=Vec::new();
+    for &c in columns{
+        let lane=wide::start(types,c);
+        if types[c]==LogicalType::Interval{fields.push(GroupKeyField::Interval(lane));}
+        else{
+            fields.push(GroupKeyField::Raw(lane));
+            if types[c].is_wide(){fields.push(GroupKeyField::Raw(lane+1));}
+        }
+    }
+    fields
+}
+pub(super) fn group_key(block:&PredicateBlock,fields:&[GroupKeyField],row:usize)->Vec<Option<i64>>{
+    let mut out=Vec::with_capacity(fields.len());
+    let read=|lane|block.column(lane).expect("bound grouping lane").get(row);
+    for field in fields{
+        match *field{
+            GroupKeyField::Raw(lane)=>out.push(read(lane)),
+            GroupKeyField::Interval(lane)=>{
+                if let (Some(h),Some(l))=(read(lane),read(lane+1)){
+                    let n=super::set_ops::interval_key(&crate::temporal::Interval::from_lanes(h,l));
+                    out.push(Some((n>>64) as i64));
+                    out.push(Some(((n as u64)^(1u64<<63)) as i64));
+                }else{out.push(None);out.push(None);}
+            }
+        }
+    }
+    out
+}
 fn read_value(block:&PredicateBlock,types:&[LogicalType],dictionary:&Dictionary,c:usize,row:usize)->Value{
     read_value_at(block,types[c],dictionary,wide::start(types,c),row)
 }
@@ -178,10 +211,7 @@ impl Database{
         let program=filter.map(|p|FilterProgram::compile(table.column_count(),p)).transpose().map_err(QueryError::from)?;
         let mut rows=Vec::new();
         if aggregated{
-            let mut lanes=Vec::new();
-            for &c in &group{
-                let start=wide::start(types,c);lanes.push(start);if types[c].is_wide(){lanes.push(start+1);}
-            }
+            let key_fields=group_key_fields(types,&group);
             let mut groups=BTreeMap::<Vec<Option<i64>>,(Vec<Value>,Vec<Value>)>::new();
             let cap=self.limits.max_groups;
             if group.is_empty(){
@@ -190,7 +220,7 @@ impl Database{
             }
             table.visit_indexed(program.as_ref(),|_,block,selection|{
                 for row in selection.rows(){
-                    let key=lanes.iter().map(|&c|block.column(c).expect("bound lane").get(row)).collect::<Vec<_>>();
+                    let key=group_key(block,&key_fields,row);
                     if !groups.contains_key(&key){
                         if groups.len()>=cap{return Err(QueryError::GroupLimit);}
                         groups.insert(key.clone(),(group.iter().map(|&c|read_value(block,types,&dictionary,c,row)).collect(),operations.iter().copied().map(initial).collect()));
