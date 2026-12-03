@@ -21,6 +21,81 @@ struct Field{relation:usize,ty:LogicalType,lane:usize}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum JoinValueSource{Field(usize),Expression(usize)}
 
+// The ordered visitors retain logical payloads rather than a physical
+// joined block. Bind against the same schema as the hash visitor, and
+// reconstruct only the referenced numeric coordinates when emitting a
+// surviving tuple. Other lanes are never read by the expression program.
+struct LogicalJoinExpressions{
+    types:Vec<LogicalType>,
+    refs:Vec<ColumnRef>,
+    needed:std::cell::RefCell<BTreeSet<usize>>,
+    slots:Vec<Option<(usize,usize)>>,
+    expressions:Vec<typed_arithmetic::JoinExpression>,
+    work:usize,
+    dictionary:Dictionary,
+}
+impl LogicalJoinExpressions{
+    fn new(domains:&[Vec<LogicalType>],visible:usize)->Self{
+        let types=domains.iter().take(visible).flatten().copied().collect();
+        let refs=domains.iter().take(visible).enumerate().flat_map(|(relation,d)|
+            (0..d.len()).map(move |column|ColumnRef{relation,column})).collect();
+        Self{types,refs,needed:std::cell::RefCell::new(BTreeSet::new()),slots:Vec::new(),
+            expressions:Vec::new(),work:0,dictionary:Dictionary::default()}
+    }
+    fn bind(&mut self,e:&sql::Scalar,resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
+        ->Result<(usize,LogicalType),DatabaseError>{
+        let b=typed_arithmetic::JoinExpression::bind(e,&self.types,&|n|{
+            let c=resolve(n)?;
+            let column=self.refs.iter().position(|v|*v==c).ok_or_else(||error("JOIN expression references a hidden input"))?;
+            self.needed.borrow_mut().insert(column);
+            Ok(ColumnRef{relation:0,column})
+        })?;
+        let i=self.expressions.len();let ty=b.ty();self.expressions.push(b);Ok((i,ty))
+    }
+    fn prepare(&mut self,mut slot:impl FnMut(ColumnRef)->usize)->Result<(),DatabaseError>{
+        if self.expressions.is_empty(){return Ok(());}
+        if wide::width(&self.types)>256||self.expressions.len()>256{
+            return Err(error("ordered JOIN expression width limit"));
+        }
+        let needed=self.needed.get_mut();
+        self.slots=self.refs.iter().enumerate().map(|(i,&c)|
+            needed.contains(&i).then(||(c.relation,slot(c)))).collect();
+        Ok(())
+    }
+    fn evaluate(&mut self,mut read:impl FnMut(usize,usize)->Value)->Result<Vec<Value>,QueryError>{
+        if self.expressions.is_empty(){return Ok(Vec::new());}
+        let mut lanes=Vec::with_capacity(wide::width(&self.types));
+        for (&t,slot) in self.types.iter().zip(&self.slots){
+            let v=slot.map_or(Value::Null,|(r,c)|read(r,c));
+            let physical=match v{
+                Value::Null=>vec![None;wide::width(&[t])],
+                Value::Integer(n)=>wide::encode_value(t,Some(wide::Integer::Signed(n))).ok_or(QueryError::InvalidBindings)?,
+                Value::Unsigned(n)=>wide::encode_value(t,Some(wide::Integer::Unsigned(n))).ok_or(QueryError::InvalidBindings)?,
+                Value::Boolean(v)=>vec![Some(i64::from(u8::from(v)))],
+                Value::Float(k)=>vec![Some(if t==LogicalType::Float{
+                    crate::numeric::float_key(crate::numeric::double_from_key(k) as f32)
+                }else{k})],
+                Value::Decimal(d)=>{
+                    let n=d.coefficient();
+                    if t.is_wide(){
+                        let (h,l)=wide::split(LogicalType::HugeInt,wide::Integer::Signed(n)).ok_or(QueryError::InvalidBindings)?;
+                        vec![Some(h),Some(l)]
+                    }else{vec![Some(i64::try_from(n).map_err(|_|QueryError::Overflow)?)]}
+                }
+                _=>return Err(QueryError::InvalidBindings),
+            };
+            lanes.extend(physical.into_iter().map(|v|Column::constant(v,1)));
+        }
+        let block=PredicateBlock::from_columns(1,lanes,cache_limit())?;
+        let mut values=Vec::with_capacity(self.expressions.len());
+        for b in &self.expressions{
+            let out=PredicateBlock::from_columns(1,b.eval(&block,None,1,&mut self.work,&mut self.dictionary)?,cache_limit())?;
+            values.push(super::wide_select::read_value_at(&out,b.ty(),&self.dictionary,0,0));
+        }
+        Ok(values)
+    }
+}
+
 impl Database{
     pub(super) fn select_join_rows(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
         dictionaries:&[Dictionary],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
@@ -1020,12 +1095,14 @@ impl Database{
         if conditions.is_empty()||conditions.len()>64{return Err(error("comparison JOIN condition limit"));}
         let driving=conditions[0];
         let mut headings=Vec::new();let mut fields=Vec::<(usize,usize)>::new();let mut refs=Vec::new();
+        let mut sources=Vec::<JoinValueSource>::new();
+        let mut expressions=LogicalJoinExpressions::new(domains,if kind.existence(){1}else{2});
         let mut group_plan=None;
         let order=if aggregated{
-            let (plan,names,keys)=JoinGroupPlan::bind(s,domains,output_bind,&mut |c|{
+            let (plan,names,keys)=JoinGroupPlan::bind_with_expressions(s,domains,output_bind,&mut |c|{
                 let pair=(c.relation,slot(&mut columns,c));
                 if let Some(i)=fields.iter().position(|v|*v==pair){i}else{let i=fields.len();fields.push(pair);i}
-            },self.limits.max_groups)?;
+            },&mut |e|expressions.bind(e,output_bind),self.limits.max_groups)?;
             group_plan=Some(plan);headings=names;keys
         }else{
         for (item,alias) in s.items.iter().zip(&s.aliases){
@@ -1035,14 +1112,21 @@ impl Database{
                         if kind.existence()&&side!=0{continue;}
                         for (column,name) in names.iter().enumerate(){
                             let c=ColumnRef{relation:side,column};
+                            sources.push(JoinValueSource::Field(fields.len()));
                             refs.push(c);fields.push((side,slot(&mut columns,c)));headings.push(name.clone());
                         }
                     }
                 }
                 Item::Column(name)=>{
                     let c=output_bind(name)?;
+                    sources.push(JoinValueSource::Field(fields.len()));
                     refs.push(c);fields.push((c.relation,slot(&mut columns,c)));
                     headings.push(alias.clone().unwrap_or_else(||name.column.clone()));
+                }
+                Item::Expression(e)=>{
+                    let (i,_)=expressions.bind(e,output_bind)?;
+                    sources.push(JoinValueSource::Expression(i));
+                    headings.push(alias.clone().unwrap_or_else(||e.label()));
                 }
                 Item::Aggregate(Agg::Count,None) if count_only=>headings.push(alias.clone().unwrap_or_else(||"count(*)".into())),
                 _=>return Err(error("comparison JOIN supports named columns, star and COUNT(*)")),
@@ -1051,10 +1135,14 @@ impl Database{
         bind_order(&s.order,&headings,|n|{
             if count_only{return Err(error("ORDER BY must reference aggregate output"));}
             let c=output_bind(n)?;
-            if let Some(i)=refs.iter().position(|x|*x==c){return Ok(i);}
-            let i=refs.len();refs.push(c);fields.push((c.relation,slot(&mut columns,c)));Ok(i)
+            if let Some(i)=refs.iter().position(|x|*x==c){
+                if let Some(j)=sources.iter().position(|v|*v==JoinValueSource::Field(i)){return Ok(j);}
+            }
+            let i=refs.len();refs.push(c);fields.push((c.relation,slot(&mut columns,c)));
+            let j=sources.len();sources.push(JoinValueSource::Field(i));Ok(j)
         })?};
-        if fields.len()>256{return Err(error("comparison JOIN projection width limit"));}
+        expressions.prepare(|c|slot(&mut columns,c))?;
+        if fields.len().max(sources.len())>256{return Err(error("comparison JOIN projection width limit"));}
         if s.limit==Some(0){return Ok(ResultSet::Rows{columns:headings,rows:Vec::new()});}
         let mut inputs=[Vec::<OrderedJoinRow>::new(),Vec::<OrderedJoinRow>::new()];
         let mut null_pass=[true;2];let mut cells=0usize;let mut work=0usize;
@@ -1093,19 +1181,22 @@ impl Database{
         let mut matched_right=if matches!(kind,JoinType::Right|JoinType::Full){vec![false;right.len()]}else{Vec::new()};
         let mut count=0u128;let mut rows=Vec::new();let mut heap=BinaryHeap::<RankedRow<'_>>::new();
         let max=self.limits.max_result_rows;
-        let cap=MAX_PROJECTED_JOIN_CELLS.saturating_sub(cells)/fields.len().max(1);
+        let cap=MAX_PROJECTED_JOIN_CELLS.saturating_sub(cells)/sources.len().max(1);
         let top_k=s.limit.and_then(|n|s.offset.checked_add(n)).filter(|&n|!order.is_empty()&&n>0&&n<=self.limits.max_factor_rows);
         if !count_only&&!aggregated&&top_k.is_some_and(|n|n>cap){return Err(QueryError::JoinOutputLimit.into());}
         let mut skip=if order.is_empty(){s.offset}else{0};
         let mut emit=|a:Option<&OrderedJoinRow>,b:Option<&OrderedJoinRow>|->Result<bool,QueryError>{
             if !a.map_or(null_pass[0],|r|r.pass)||!b.map_or(null_pass[1],|r|r.pass){return Ok(false);}
             if count_only{count=count.checked_add(1).ok_or(QueryError::Overflow)?;return Ok(false);}
-            if let Some(plan)=&mut group_plan{
-                plan.fold(|source|{let JoinValueSource::Field(i)=source else{unreachable!("named comparison group")};let (side,slot)=fields[i];(if side==0{a}else{b}).map_or(Value::Null,|r|r.values[slot].clone())})?;
-                return Ok(false);
-            }
-            if skip>0{skip-=1;return Ok(false);}
-            let values=fields.iter().map(|&(side,slot)|(if side==0{a}else{b}).map_or(Value::Null,|r|r.values[slot].clone())).collect();
+            if group_plan.is_none()&&skip>0{skip-=1;return Ok(false);}
+            let read=|side:usize,slot:usize|(if side==0{a}else{b}).map_or(Value::Null,|r|r.values[slot].clone());
+            let computed=expressions.evaluate(read)?;
+            let value=|source:JoinValueSource|match source{
+                JoinValueSource::Field(i)=>{let (side,slot)=fields[i];read(side,slot)}
+                JoinValueSource::Expression(i)=>computed[i].clone(),
+            };
+            if let Some(plan)=&mut group_plan{plan.fold(value)?;return Ok(false);}
+            let values=sources.iter().map(|&s|value(s)).collect();
             if let Some(k)=top_k{
                 let candidate=RankedRow{values,keys:&order};
                 if heap.len()<k{heap.push(candidate);}
@@ -1309,5 +1400,48 @@ mod exact_range_join_port_tests{
         db.execute("INSERT INTO b VALUES (9007199254740992.99,7),(9007199254740993.00,9),(9007199254740993.01,11),(NULL,13)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT a.k,SUM(b.v) FROM a JOIN b ON a.k<b.k GROUP BY a.k ORDER BY a.k").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(9007199254740992),Value::Integer(27)],vec![Value::Integer(9007199254740993),Value::Integer(11)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod ordered_computed_output_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn range_projection_outer_null_and_hidden_order(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,10),(3,30),(4,40)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,7),(3,8)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT a.x+b.y AS s,a.k FROM a LEFT JOIN b ON a.k<b.k ORDER BY a.k,b.k NULLS LAST"),
+            vec![vec![i(17),i(1)],vec![i(18),i(1)],vec![z.clone(),i(3)],vec![z,i(4)]]);
+    }
+    #[test]
+    fn range_computed_aggregate_distinct_and_offset(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,10),(3,30),(4,40)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,7),(3,7),(3,NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*),COUNT(DISTINCT a.x+b.y),SUM(DISTINCT a.x+b.y) FROM a JOIN b ON a.k<b.k"),
+            vec![vec![Value::Count(3),Value::Count(1),Value::Integer(17)]]);
+        assert_eq!(rows(&mut db,"SELECT a.k,SUM(a.x+b.y) AS s FROM a LEFT JOIN b ON a.k<b.k GROUP BY a.k ORDER BY a.k LIMIT 1 OFFSET 1"),
+            vec![vec![Value::Integer(3),Value::Null]]);
+    }
+    #[test]
+    fn typed_range_expression_uses_exact_decimal_coordinates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x DECIMAL(20,2))").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,9007199254740993.00)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,0.01)").unwrap();
+        let result=rows(&mut db,"SELECT a.x+b.y AS s FROM a JOIN b ON a.k<b.k");
+        let expected=rows(&mut db,"SELECT CAST(9007199254740993.01 AS DECIMAL(21,2)) AS s");
+        assert_eq!(result,expected);
     }
 }
