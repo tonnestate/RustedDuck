@@ -1975,11 +1975,11 @@ impl Database{
         Ok(())
     }
 }
-fn membership_mark(support:Option<&HashSet<Value>>,lhs:&Value,negated:bool)->Value{
+fn membership_mark<T:Eq+std::hash::Hash>(support:Option<&HashSet<T>>,lhs:&T,null:&T,negated:bool)->Value{
     let Some(s)=support.filter(|s|!s.is_empty())else{return Value::Boolean(negated);};
-    if *lhs==Value::Null{return Value::Null;}
+    if lhs==null{return Value::Null;}
     if s.contains(lhs){return Value::Boolean(!negated);}
-    if s.contains(&Value::Null){return Value::Null;}
+    if s.contains(null){return Value::Null;}
     Value::Boolean(negated)
 }
 
@@ -2046,7 +2046,10 @@ impl Database{
                 !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.set_ops.is_empty()||!q.groups.is_empty()||
                 q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||
                 q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
-                (q.limit.is_some()&&!(exists.is_some()&&q.limit.is_some_and(|n|n>0)))||q.offset!=0||!q.order.is_empty(){continue;}
+                (q.limit.is_some()&&(membership.is_some()||q.limit==Some(0)))||q.offset!=0||!q.order.is_empty(){continue;}
+            // Without ORDER BY a scalar LIMIT 1 may select any member
+            // of the parameter class. Preserve the first scan member.
+            let single_first=matches!(&projection,CorrelationProjection::Scalar)&&q.limit==Some(1);
             let distinct_projection=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct.is_some();
             let distinct_argument=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct_args.first().copied().unwrap_or(false);
             let inner=&q.relations[0];
@@ -2087,18 +2090,23 @@ impl Database{
                 else{valid=false;break;}
             }
             if !valid||outer_keys.is_empty(){continue;}
-            let member_column=if let Some((_,lhs))=membership{
+            let (member_column,member_exact)=if let Some((_,lhs))=membership{
                 if lhs.qualifier.as_ref().is_some_and(|a|a!=&outer_alias)||!original_names.contains(&lhs.column){continue;}
                 let col=outer.names.iter().position(|n|n==&lhs.column).ok_or_else(||error("unknown membership input"))?;
                 let Item::Column(rhs)=&q.items[0]else{continue;};
                 let rt=self.subquery_filter_type(rhs,&q.relations)?;
                 let lt=outer.types[col];
-                // The first MARK implementation admits only fixed-size,
-                // same-domain equality; no lossy common-type conversion.
-                if lt!=rt||!(lt.signed()||lt.unsigned()||lt.is_float()||lt.is_decimal()||
-                    matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean)){continue;}
-                Some(col)
-            }else{None};
+                // Reuse the same exact common coordinate as JOINs and
+                // correlation keys. No exact/float coercion is admitted.
+                let family=super::relational::numeric_key_family(lt,rt);
+                let exact=lt!=rt&&family==Some(true);
+                if lt!=rt{
+                    if family.is_none()||super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){continue;}
+                }else if family.is_none()&&!matches!(lt,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|
+                    LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
+                    LogicalType::TimestampNs|LogicalType::TimestampTz){continue;}
+                (Some(col),exact)
+            }else{(None,false)};
             let (aggregate,measure,ty)=if exists.is_some(){
                 // EXISTS ignores payloads, but still binds admitted
                 // named projections; aggregate subqueries are different.
@@ -2187,7 +2195,7 @@ impl Database{
             let op=aggregate.map(AggregateBound::value_only);
             let mut states=Vec::<AggregateState>::new();
             let mut singles=Vec::<Option<Value>>::new();
-            let mut marks=Vec::<HashSet<Value>>::new();
+            let mut marks=Vec::<HashSet<Key>>::new();
             let mut distinct_values=HashSet::<(usize,Value)>::new();
             let mut work=0usize;
             for b in 0..outer.table.block_count(){
@@ -2208,9 +2216,10 @@ impl Database{
             // execution path. The parameter ID is the delimiter quotient.
             let mut consume=|id:usize,value:Value,cells:&mut usize|->Result<(),DatabaseError>{
                 if membership.is_some(){
+                    let value=normalize(value,member_exact)?;
                     if !marks[id].contains(&value){
                         // Fixed-size admitted values plus hash overhead.
-                        charge(cells,1,6)?;
+                        charge(cells,1,8)?;
                         marks[id].insert(value);
                     }
                 }else if let Some(negated)=exists{
@@ -2223,6 +2232,7 @@ impl Database{
                     }
                     op.fold(&mut states[id],value)?;
                 }else{
+                    if single_first&&singles[id].is_some(){return Ok(());}
                     if distinct_projection&&singles[id].as_ref()==Some(&value){return Ok(());}
                     if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
                 }
@@ -2302,7 +2312,8 @@ impl Database{
                     if let (Some((negated,_)),Some(col))=(membership,member_column){
                         let lhs=super::wide_select::read_value_at(&block,outer.types[col],
                             &outer.dictionary,wide::start(&outer.types,col),row);
-                        let mark=membership_mark(keys.get(&key).map(|&id|&marks[id]),&lhs,negated);
+                        let lhs=normalize(lhs,member_exact)?;
+                        let mark=membership_mark(keys.get(&key).map(|&id|&marks[id]),&lhs,&Key::Logical(Value::Null),negated);
                         lanes[0].push(match mark{
                             Value::Boolean(v)=>Some(i64::from(u8::from(v))),
                             Value::Null=>None,_=>return Err(error("invalid membership mark")),
@@ -3196,13 +3207,13 @@ mod correlation_mark_port_tests{
         let one=HashSet::from([Value::Integer(1)]);
         let mixed=HashSet::from([Value::Integer(1),Value::Null]);
         for neg in [false,true]{
-            assert_eq!(membership_mark(Some(&empty),&Value::Null,neg),Value::Boolean(neg));
-            assert_eq!(membership_mark(None,&Value::Integer(2),neg),Value::Boolean(neg));
-            assert_eq!(membership_mark(Some(&one),&Value::Null,neg),Value::Null);
-            assert_eq!(membership_mark(Some(&null),&Value::Integer(2),neg),Value::Null);
-            assert_eq!(membership_mark(Some(&mixed),&Value::Integer(1),neg),Value::Boolean(!neg));
-            assert_eq!(membership_mark(Some(&mixed),&Value::Integer(2),neg),Value::Null);
-            assert_eq!(membership_mark(Some(&one),&Value::Integer(2),neg),Value::Boolean(neg));
+            assert_eq!(membership_mark(Some(&empty),&Value::Null,&Value::Null,neg),Value::Boolean(neg));
+            assert_eq!(membership_mark(None,&Value::Integer(2),&Value::Null,neg),Value::Boolean(neg));
+            assert_eq!(membership_mark(Some(&one),&Value::Null,&Value::Null,neg),Value::Null);
+            assert_eq!(membership_mark(Some(&null),&Value::Integer(2),&Value::Null,neg),Value::Null);
+            assert_eq!(membership_mark(Some(&mixed),&Value::Integer(1),&Value::Null,neg),Value::Boolean(!neg));
+            assert_eq!(membership_mark(Some(&mixed),&Value::Integer(2),&Value::Null,neg),Value::Null);
+            assert_eq!(membership_mark(Some(&one),&Value::Integer(2),&Value::Null,neg),Value::Boolean(neg));
         }
     }
     #[test]
@@ -3279,5 +3290,41 @@ mod correlation_mark_filter_tests{
         db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
         assert_eq!(db.catalog.len(),4);
+    }
+}
+
+
+#[cfg(test)]
+mod correlation_numeric_mark_and_single_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn exact_mixed_membership_preserves_large_integer_identity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k INTEGER,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,9007199254740992),(2,1,9007199254740993),(3,2,9007199254740993),(4,1,NULL),(5,3,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,9007199254740993.00),(1,9007199254740993.01),(2,NULL)").unwrap();
+        let p="o.x IN (SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let b=Value::Boolean;let n=Value::Null;let i=Value::Integer;
+        assert_eq!(rows(&mut db,&format!("SELECT o.id,{p} AS m FROM a AS o ORDER BY o.id")),
+            vec![vec![i(1),b(false)],vec![i(2),b(true)],vec![i(3),n.clone()],vec![i(4),n],vec![i(5),b(false)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE {p} ORDER BY o.id")),vec![vec![i(2)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn scalar_limit_one_preserves_empty_result_and_unbounded_error(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(2,NULL)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        let sql="SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k LIMIT 1) AS v FROM a AS o ORDER BY o.k NULLS LAST";
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),i(7)],vec![i(1),i(7)],vec![i(2),z.clone()],vec![i(3),z.clone()],vec![z.clone(),z]]);
+        assert!(db.execute("SELECT (SELECT i.v FROM b AS i WHERE i.k=o.k) FROM a AS o").is_err());
+        assert_eq!(db.catalog.len(),2);
     }
 }
