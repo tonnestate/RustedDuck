@@ -2881,24 +2881,7 @@ impl Database{
         super::typed_arithmetic::math_common_domain(&[a,b])
     }
     fn normalize_using_value(v:Value,t:LogicalType)->Result<Value,DatabaseError>{
-        if v==Value::Null{return Ok(v);}
-        if let LogicalType::Decimal(d)=t{
-            let value=match v{
-                Value::Decimal(v)=>v.rescale_exact(d).map_err(|_|QueryError::Overflow)?,
-                Value::Integer(n)=>{
-                    let coefficient=n.checked_mul(10i128.pow(u32::from(d.scale()))).ok_or(QueryError::Overflow)?;
-                    crate::numeric::Decimal::from_scaled(d,coefficient).map_err(|_|QueryError::Overflow)?
-                }
-                Value::Unsigned(n)=>{
-                    let coefficient=i128::try_from(n).map_err(|_|QueryError::Overflow)?
-                        .checked_mul(10i128.pow(u32::from(d.scale()))).ok_or(QueryError::Overflow)?;
-                    crate::numeric::Decimal::from_scaled(d,coefficient).map_err(|_|QueryError::Overflow)?
-                }
-                _=>return Err(QueryError::InvalidBindings.into()),
-            };
-            return Ok(Value::Decimal(value));
-        }
-        Ok(super::set_ops::normalize_row(vec![v],&[t])?.pop().expect("single merged value"))
+        Ok(super::set_ops::normalize(v,t)?)
     }
     // Bounded logical fallback for FULL USING. Preserve both qualified
     // inputs and append COALESCE coordinates only for merged keys.

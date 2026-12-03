@@ -94,10 +94,10 @@ fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     if a==b{return Some(a);}
     if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||matches!(a,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||matches!(b,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||a.is_sequence()||b.is_sequence(){return None;}
     if a.is_decimal()||b.is_decimal(){
-        let (Decimal(a),Decimal(b))=(a,b)else{return None;};
-        let scale=a.scale().max(b.scale());
-        let digits=(a.width()-a.scale()).max(b.width()-b.scale());
-        return crate::numeric::DecimalType::new(digits+scale,scale).ok().map(Decimal);
+        // All exact integer/decimal embeddings share the arithmetic
+        // domain rule. Never introduce a floating comparison surrogate.
+        if super::relational::numeric_key_family(a,b)!=Some(true){return None;}
+        return super::typed_arithmetic::math_common_domain(&[a,b]).ok();
     }
     if a.is_float()||b.is_float(){return (a.is_float()&&b.is_float()).then_some(Double);}
     if matches!(a,Varchar|Boolean)||matches!(b,Varchar|Boolean){return None;}
@@ -115,12 +115,18 @@ fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
         let (l,h)=t.logical_bounds().expect("integer bounds");l<=lo&&h>=hi
     })
 }
-fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
+pub(super) fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
     if value==Value::Null{return Ok(value);}
     match ty{
-        LogicalType::Decimal(t)=>match value{
-            Value::Decimal(d)=>d.rescale_exact(t).map(Value::Decimal).map_err(|_|QueryError::Overflow),
-            _=>Err(QueryError::InvalidBindings),
+        LogicalType::Decimal(t)=>{
+            if let Value::Decimal(d)=&value{return d.rescale_exact(t).map(Value::Decimal).map_err(|_|QueryError::Overflow);}
+            let n=match value{
+                Value::Integer(n)=>n,
+                Value::Unsigned(n)|Value::Count(n)=>i128::try_from(n).map_err(|_|QueryError::Overflow)?,
+                _=>return Err(QueryError::InvalidBindings),
+            };
+            let coefficient=n.checked_mul(10i128.pow(u32::from(t.scale()))).ok_or(QueryError::Overflow)?;
+            crate::numeric::Decimal::from_scaled(t,coefficient).map(Value::Decimal).map_err(|_|QueryError::Overflow)
         },
         LogicalType::Float|LogicalType::Double=>value.as_float().map(|v|Value::float(if ty==LogicalType::Float{f64::from(v as f32)}else{v})).ok_or(QueryError::InvalidBindings),
         LogicalType::Varchar=>if matches!(&value,Value::Text(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
@@ -371,5 +377,44 @@ mod tests{
         b.push(vec![Value::Null],999_997).unwrap();
         let r=apply(SetOp{kind:SetKind::Except,all:true,by_name:false},a,b).unwrap();
         assert_eq!(r.items,vec![(vec![Value::Null],3)]);
+    }
+}
+
+
+#[cfg(test)]
+mod exact_numeric_set_port_tests{
+    use super::*;
+    use crate::numeric::{Decimal,DecimalType};
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn exact_decimal_common_type_and_overflow_guard(){
+        let d=LogicalType::Decimal(DecimalType::new(20,2).unwrap());
+        let target=DecimalType::new(21,2).unwrap();
+        assert_eq!(common_schema(&[LogicalType::BigInt],&[d]).unwrap(),vec![LogicalType::Decimal(target)]);
+        assert_eq!(normalize(Value::Integer(9007199254740993),LogicalType::Decimal(target)).unwrap(),
+            Value::Decimal(Decimal::from_scaled(target,900719925474099300).unwrap()));
+        assert!(normalize(Value::Unsigned(u128::MAX),LogicalType::Decimal(target)).is_err());
+        assert!(common_schema(&[LogicalType::BigInt],&[LogicalType::Decimal(DecimalType::new(38,38).unwrap())]).is_err());
+        assert!(common_schema(&[LogicalType::Double],&[d]).is_err());
+    }
+    #[test]
+    fn values_and_union_normalize_before_exact_deduplication(){
+        let mut db=Database::default();
+        let t=DecimalType::new(21,2).unwrap();
+        let d=|n|vec![Value::Decimal(Decimal::from_scaled(t,n).unwrap())];
+        let q="VALUES (CAST(9007199254740993 AS BIGINT)),(CAST(9007199254740993.00 AS DECIMAL(20,2))),(CAST(9007199254740993.01 AS DECIMAL(20,2)))";
+        db.execute(&format!("CREATE TABLE v AS {q}")).unwrap();
+        assert_eq!(db.column_types("v"),Some(&[LogicalType::Decimal(t)][..]));
+        assert_eq!(rows(&mut db,"SELECT * FROM v ORDER BY 1"),vec![d(900719925474099300),d(900719925474099300),d(900719925474099301)]);
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740993)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740993.00),(9007199254740993.01)").unwrap();
+        assert_eq!(rows(&mut db,"TABLE a UNION TABLE b ORDER BY 1"),vec![d(900719925474099300),d(900719925474099301)]);
+        assert_eq!(rows(&mut db,"TABLE a INTERSECT TABLE b"),vec![d(900719925474099300)]);
+        assert!(rows(&mut db,"TABLE a EXCEPT TABLE b").is_empty());
+        assert_eq!(rows(&mut db,"TABLE a UNION BY NAME TABLE b ORDER BY 1"),vec![d(900719925474099300),d(900719925474099301)]);
     }
 }

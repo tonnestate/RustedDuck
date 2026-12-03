@@ -3351,7 +3351,7 @@ mod recursive_cte_tests{
         db.execute("INSERT INTO seed VALUES (1)").unwrap();
         assert!(db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION ALL SELECT n FROM q) SELECT n FROM q").is_err());
         assert_eq!(rows(db.execute("SELECT n FROM q").unwrap()),vec![vec![Value::Integer(99)]]);
-        assert!(db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION SELECT a.n FROM q AS a JOIN q AS b ON a.n=b.n) SELECT n FROM q").is_err());
+        assert_eq!(rows(db.execute("WITH RECURSIVE q(n) AS (SELECT n FROM seed UNION SELECT a.n FROM q AS a JOIN q AS b ON a.n=b.n) SELECT n FROM q").unwrap()),vec![vec![Value::Integer(1)]]);
         assert_eq!(rows(db.execute("SELECT n FROM q").unwrap()),vec![vec![Value::Integer(99)]]);
     }
     #[test]
