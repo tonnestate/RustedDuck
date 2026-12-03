@@ -1086,6 +1086,90 @@ fn ordered_partition_key(row:&OrderedJoinRow,conditions:&[OrderedJoinCondition],
         })
     }).collect()
 }
+// Each ordered inequality produces a prefix, a suffix, or both.
+// The union of arbitrarily many such spans has the same form. Keep
+// ON coverage separately from WHERE validity: a filtered-out match
+// must not turn into a NULL-extended outer row.
+struct CountPartition{
+    rows:Vec<usize>,
+    pass_prefix:Vec<usize>,
+    covered_prefix:usize,
+    covered_suffix:usize,
+}
+impl CountPartition{
+    fn passing(&self,start:usize,end:usize)->usize{
+        if self.pass_prefix.is_empty(){end-start}
+        else{self.pass_prefix[end]-self.pass_prefix[start]}
+    }
+    fn cover(&mut self,start:usize,end:usize){
+        if start==end{return;}
+        if start==0{self.covered_prefix=self.covered_prefix.max(end);}
+        else{
+            debug_assert_eq!(end,self.rows.len());
+            self.covered_suffix=self.covered_suffix.min(start);
+        }
+    }
+    fn covered_passing(&self)->usize{
+        let prefix=self.covered_prefix;
+        let suffix=self.covered_suffix.max(prefix);
+        self.passing(0,prefix)+self.passing(suffix,self.rows.len())
+    }
+}
+fn count_ordered_partitions(
+    kind:JoinType,left:&[OrderedJoinRow],right:&[OrderedJoinRow],
+    driver:OrderedJoinCondition,equalities:&[OrderedJoinCondition],
+    index:std::collections::HashMap<Vec<OrderedEqualityKey>,Vec<usize>>,
+    null_pass:[bool;2],mut cells:usize,
+)->Result<u128,QueryError>{
+    debug_assert_ne!(driver.op,Compare::Eq);
+    let preserve_right=matches!(kind,JoinType::Right|JoinType::Full);
+    let preserve_left=matches!(kind,JoinType::Left|JoinType::Full);
+    let mut partitions=std::collections::HashMap::with_capacity(index.len());
+    for (key,rows) in index{
+        projected_charge(&mut cells,6,MAX_PROJECTED_JOIN_CELLS)?;
+        let mut pass_prefix=Vec::new();
+        if !kind.existence()&&rows.iter().any(|&j|!right[j].pass){
+            projected_charge(&mut cells,rows.len().saturating_add(1),MAX_PROJECTED_JOIN_CELLS)?;
+            pass_prefix.reserve(rows.len().saturating_add(1));pass_prefix.push(0usize);
+            for &j in &rows{pass_prefix.push(pass_prefix.last().copied().unwrap()+usize::from(right[j].pass));}
+        }
+        let covered_suffix=rows.len();
+        partitions.insert(key,CountPartition{rows,pass_prefix,covered_prefix:0,covered_suffix});
+    }
+    let mut count=0u128;
+    for a in left{
+        let v=&a.values[driver.left];
+        let mut matched=false;
+        if *v!=Value::Null{
+            if let Some(part)=ordered_partition_key(a,equalities,false).and_then(|k|partitions.get_mut(&k)){
+                let lo=part.rows.partition_point(|&j|compare_join_values(&right[j].values[driver.right],v)==Ordering::Less);
+                let hi=part.rows.partition_point(|&j|compare_join_values(&right[j].values[driver.right],v)!=Ordering::Greater);
+                let spans=comparison_spans(driver.op,lo,hi,part.rows.len());
+                for (start,end) in spans{
+                    if start==end{continue;}
+                    matched=true;
+                    if preserve_right{part.cover(start,end);}
+                    if !kind.existence()&&a.pass{
+                        count=count.checked_add(part.passing(start,end) as u128).ok_or(QueryError::Overflow)?;
+                    }
+                }
+            }
+        }
+        let emit_left=match kind{
+            JoinType::Semi=>matched&&a.pass,
+            JoinType::Anti=>!matched&&a.pass,
+            _=>preserve_left&&!matched&&a.pass&&null_pass[1],
+        };
+        if emit_left{count=count.checked_add(1).ok_or(QueryError::Overflow)?;}
+    }
+    if preserve_right&&null_pass[0]{
+        let passing=right.iter().filter(|r|r.pass).count();
+        let covered=partitions.values().try_fold(0usize,|n,p|n.checked_add(p.covered_passing()).ok_or(QueryError::Overflow))?;
+        let unmatched=passing.checked_sub(covered).ok_or(QueryError::InvalidBindings)?;
+        count=count.checked_add(unmatched as u128).ok_or(QueryError::Overflow)?;
+    }
+    Ok(count)
+}
 impl Database{
     #[inline(never)]
     pub(super) fn select_comparison_join(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
@@ -1221,6 +1305,10 @@ impl Database{
         for bucket in index.values_mut(){
             bucket.sort_unstable_by(|&a,&b|compare_join_values(&right[a].values[driving.right],&right[b].values[driving.right]));
         }
+        if count_only&&driving.op!=Compare::Eq&&equalities.iter().all(|c|c.op==Compare::Eq){
+            let count=count_ordered_partitions(kind,&left,&right,driving,equalities,index,null_pass,cells)?;
+            return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
+        }
         if let Some(plan)=&mut group_plan{plan.budget(cells)?;}
         let bucket_for=|a:&OrderedJoinRow|->&[usize]{
             ordered_partition_key(a,equalities,false).and_then(|k|index.get(&k)).map_or(&[],Vec::as_slice)
@@ -1254,22 +1342,6 @@ impl Database{
             }
             Ok(order.is_empty()&&s.limit.is_some_and(|n|rows.len()>=n))
         };
-        // Equality partitions discharge their predicates before the
-        // range search. With no other residual inequalities, INNER
-        // COUNT(*) counts whole intervals without expanding matches.
-        if count_only&&kind==JoinType::Inner&&equalities.iter().all(|c|c.op==Compare::Eq){
-            drop(emit);
-            for a in &left{
-                let key=&a.values[driving.left];
-                if matches!(key,Value::Null){continue;}
-                let bucket=bucket_for(a);
-                let lo=bucket.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)==Ordering::Less);
-                let hi=bucket.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)!=Ordering::Greater);
-                let spans=comparison_spans(driving.op,lo,hi,bucket.len());
-                count=count.checked_add(spans.iter().map(|&(a,b)|(b-a) as u128).sum::<u128>()).ok_or(QueryError::Overflow)?;
-            }
-            return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,max);
-        }
         let mut done=false;
         'left:for a in &left{
             let key=&a.values[driving.left];let bucket=bucket_for(a);
@@ -1558,5 +1630,82 @@ mod partitioned_range_port_tests{
             vec![vec![Value::Count(1)]]);
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a FULL JOIN b ON a.g=b.g AND a.t=b.t AND a.x<b.x"),
             vec![vec![Value::Count(5)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod contracted_outer_range_count_tests{
+    use super::*;
+    #[test]
+    fn coverage_and_filtered_counts_agree_with_pair_reference(){
+        // Duplicate values, NULL range coordinates and NULL partition keys.
+        let make=|mask:usize|[
+            (Value::Integer(1),Value::Integer(0)),
+            (Value::Integer(1),Value::Integer(2)),
+            (Value::Integer(1),Value::Integer(2)),
+            (Value::Integer(2),Value::Integer(1)),
+            (Value::Null,Value::Integer(1)),
+            (Value::Integer(1),Value::Null),
+        ].into_iter().enumerate().map(|(i,(k,x))|OrderedJoinRow{values:vec![k,x],pass:mask&(1<<i)!=0}).collect::<Vec<_>>();
+        let eq=[OrderedJoinCondition{left:0,right:0,op:Compare::Eq}];
+        for op in [Compare::Lt,Compare::Le,Compare::Gt,Compare::Ge,Compare::Ne]{
+            let driver=OrderedJoinCondition{left:1,right:1,op};
+            for kind in [JoinType::Inner,JoinType::Left,JoinType::Right,JoinType::Full,JoinType::Semi,JoinType::Anti]{
+                for lm in 0..64{
+                    for rm in [0,1,7,21,42,63]{
+                        let mut l=make(lm);let mut r=make(rm);
+                        // Non-outer visitors prefilter input rows.
+                        if !kind.outer(){l.retain(|a|a.pass);r.retain(|a|a.pass);}
+                        for null_pass in [[true,true],[false,true],[true,false],[false,false]]{
+                            let mut index=std::collections::HashMap::<Vec<OrderedEqualityKey>,Vec<usize>>::new();
+                            for (j,b) in r.iter().enumerate(){
+                                if b.values[1]!=Value::Null{
+                                    if let Some(k)=ordered_partition_key(b,&eq,true){index.entry(k).or_default().push(j);}
+                                }
+                            }
+                            for bucket in index.values_mut(){
+                                bucket.sort_unstable_by(|&a,&b|compare_join_values(&r[a].values[1],&r[b].values[1]));
+                            }
+                            let mut expected=0u128;let mut right_matched=vec![false;r.len()];
+                            for a in &l{
+                                let mut matched=false;
+                                for (j,b) in r.iter().enumerate(){
+                                    if ordered_test(&a.values[0],&b.values[0],Compare::Eq)&&ordered_test(&a.values[1],&b.values[1],op){
+                                        matched=true;right_matched[j]=true;
+                                        if !kind.existence()&&a.pass&&b.pass{expected+=1;}
+                                    }
+                                }
+                                if a.pass&&match kind{
+                                    JoinType::Semi=>matched,JoinType::Anti=>!matched,
+                                    JoinType::Left|JoinType::Full=>!matched&&null_pass[1],_=>false,
+                                }{expected+=1;}
+                            }
+                            if matches!(kind,JoinType::Right|JoinType::Full)&&null_pass[0]{
+                                expected+=r.iter().zip(right_matched).filter(|(b,m)|b.pass&&!*m).count() as u128;
+                            }
+                            assert_eq!(count_ordered_partitions(kind,&l,&r,driver,&eq,index,null_pass,0).unwrap(),expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn outer_interval_count_avoids_expanding_matches_under_factor_limit(){
+        let mut limits=Limits::default();limits.max_factor_rows=250;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        let values=(0..100).map(|x|format!("({x})")).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO a VALUES {values}")).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES {values}")).unwrap();
+        for (kind,expected) in [("LEFT",4951),("RIGHT",4951),("FULL",4952),("SEMI",99),("ANTI",1)]{
+            let sql=format!("SELECT COUNT(*) FROM a {kind} JOIN b ON a.x<b.x");
+            let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
+            assert_eq!(rows,vec![vec![Value::Count(expected)]]);
+        }
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM a FULL JOIN b ON a.x<b.x WHERE b.x IS NULL").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(1)]]);
     }
 }
