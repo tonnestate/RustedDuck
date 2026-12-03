@@ -2459,6 +2459,7 @@ impl Database{
         let Some(filter)=q.filter.take()else{return Ok(());};
         let mut predicates=Vec::new();conjuncts(filter,&mut predicates);
         let mut equalities=Vec::new();let mut ranges=Vec::new();let mut inner_filters=Vec::new();
+        let mut mixed_exact=false;
         let mut key_columns=Vec::<sql::Name>::new();
         for p in predicates{
             if let C::ColumnCompare(a,op,b)=&p{
@@ -2469,10 +2470,15 @@ impl Database{
                 }else{return Ok(());};
                 let lt=self.subquery_filter_type(left,&s.relations)?;
                 let rt=self.subquery_filter_type(right,&q.relations)?;
-                // Restrict coercion to already implemented comparator
-                // domains. In particular, never compare physical IDs
-                // from unrelated types as if they were logical values.
-                if lt!=rt||!(lt.signed()||lt.unsigned()||lt.is_decimal()||lt.is_float()||
+                // Equality can share the canonical exact coordinate of
+                // ordinary joins and scalar correlation quotients. Keep
+                // the same common-domain guard as the scalar binder.
+                // Ordered comparisons retain their existing admission.
+                if lt!=rt{
+                    if op!=Compare::Eq||super::relational::numeric_key_family(lt,rt)!=Some(true)||
+                        super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){return Ok(());}
+                    mixed_exact=true;
+                }else if !(lt.signed()||lt.unsigned()||lt.is_decimal()||lt.is_float()||
                     matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Varchar|LogicalType::Boolean))
                     ||lt.is_temporal(){return Ok(());}
                 if !key_columns.contains(right){key_columns.push(right.clone());}
@@ -2483,6 +2489,9 @@ impl Database{
             }else{return Ok(());}
         }
         if equalities.is_empty()&&ranges.is_empty(){return Ok(());}
+        // Comparison joins use a separate ordered-value path, not the
+        // canonical equality overlay. Do not mix the contracts.
+        if mixed_exact&&!ranges.is_empty(){return Ok(());}
         if !inner_filters.is_empty()&&!allow_private_source{return Ok(());}
         let mut relation=q.relations[0].clone();
         if !inner_filters.is_empty(){
@@ -2748,6 +2757,20 @@ mod extended_exists_decorrelation_tests{
         db.execute(&format!("CREATE TABLE out AS SELECT id FROM a AS o WHERE EXISTS({pred})")).unwrap();
         assert_eq!(rows(&mut db,"SELECT id FROM out ORDER BY id"),ids(&[2,5]));
         assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn mixed_exact_equality_exists_and_not_exists(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,g INTEGER)").unwrap();
+        db.execute("CREATE TABLE b(k DECIMAL(20,2),g BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,9007199254740992,1),(2,9007199254740993,1),(3,9007199254740993,2),(4,NULL,1),(5,9007199254740993,1),(6,-7,1),(7,9007199254740994,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740993.00,1,1),(9007199254740993.00,1,1),(9007199254740993.01,2,1),(NULL,1,1),(-7.00,1,1),(9007199254740992.00,1,0)").unwrap();
+        let pred="SELECT 1 FROM b AS i WHERE i.k=o.k AND o.g=i.g AND i.active=1";
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE EXISTS({pred}) ORDER BY o.id")),ids(&[2,5,6]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE NOT EXISTS({pred}) ORDER BY o.id")),ids(&[1,3,4,7]));
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a AS o WHERE EXISTS({pred})")),vec![vec![Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),2);
     }
     #[test]
     fn mixed_correlation_range_and_anti_join(){
