@@ -1994,8 +1994,8 @@ struct QuantifiedMark{
 impl QuantifiedMark{
     fn observe(&mut self,v:Value){
         if v==Value::Null{self.has_null=true;return;}
-        if self.low.as_ref().is_none_or(|old|super::compare_values(&v,old,false,false)==Ordering::Less){self.low=Some(v.clone());}
-        if self.high.as_ref().is_none_or(|old|super::compare_values(&v,old,false,false)==Ordering::Greater){self.high=Some(v);}
+        if self.low.as_ref().is_none_or(|old|super::relational::compare_join_values(&v,old)==Ordering::Less){self.low=Some(v.clone());}
+        if self.high.as_ref().is_none_or(|old|super::relational::compare_join_values(&v,old)==Ordering::Greater){self.high=Some(v);}
     }
     fn evaluate(&self,lhs:&Value,op:crate::predicate::Compare,all:bool)->Value{
         use crate::predicate::Compare::*;
@@ -2004,8 +2004,8 @@ impl QuantifiedMark{
         };
         if *lhs==Value::Null{return Value::Null;}
         let hi=self.high.as_ref().expect("paired extrema");
-        let a=super::compare_values(lhs,lo,false,false);
-        let b=super::compare_values(lhs,hi,false,false);
+        let a=super::relational::compare_join_values(lhs,lo);
+        let b=super::relational::compare_join_values(lhs,hi);
         let result=match (op,all){
             (Eq,true)=>a==Ordering::Equal&&b==Ordering::Equal,
             (Ne,false)=>a!=Ordering::Equal||b!=Ordering::Equal,
@@ -2120,11 +2120,13 @@ impl Database{
                         // A single ordered edge is an existential
                         // comparison against an extremal observation.
                         // Multiple inequalities require a joint index.
-                        if exists.is_none()||range_exists.is_some()||lt!=rt||
-                            !(super::relational::numeric_key_family(lt,rt).is_some()||
-                                matches!(lt,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|
-                                    LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
-                                    LogicalType::TimestampNs|LogicalType::TimestampTz)){
+                        let family=super::relational::numeric_key_family(lt,rt);
+                        let compatible=if lt==rt{
+                            family.is_some()||lt==LogicalType::Boolean||super::relational::fixed_logical_join_type(lt)
+                        }else{
+                            family.is_some()&&super::typed_arithmetic::math_common_domain(&[lt,rt]).is_ok()
+                        };
+                        if exists.is_none()||range_exists.is_some()||!compatible{
                             valid=false;break;
                         }
                         let col=outer.names.iter().position(|n|n==&l.column).ok_or_else(||error("unknown range correlation column"))?;
@@ -2166,13 +2168,10 @@ impl Database{
                 let exact=lt!=rt&&family==Some(true);
                 if lt!=rt{
                     if family.is_none()||super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){continue;}
-                }else if family.is_none()&&!matches!(lt,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|
-                    LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
-                    LogicalType::TimestampNs|LogicalType::TimestampTz){continue;}
-                // compare_values accepts homogeneous logical domains.
-                // Mixed decimal/integer equality uses the hash coordinate,
-                // but ordered mixed-domain comparisons remain guarded.
-                if !exact_support&&lt!=rt{continue;}
+                }else if family.is_none()&&lt!=LogicalType::Boolean&&!super::relational::fixed_logical_join_type(lt){continue;}
+                // The shared ordered comparison preserves exact mixed
+                // decimal/integer coordinates. Binary floats use their
+                // canonical logical key; exact/float remains guarded.
                 (Some(col),exact)
             }else{(None,false)};
             let (aggregate,measure,ty)=if exists.is_some(){
@@ -3689,6 +3688,27 @@ mod offset_single_port_tests{
         assert_eq!(rows,vec![vec![i(1),i(30)],vec![i(1),i(30)],vec![i(2),z.clone()],vec![i(3),z.clone()],vec![z.clone(),z]]);
         let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k LIMIT 1 OFFSET 1) AS v FROM a AS o ORDER BY o.k NULLS LAST").unwrap()else{panic!("rows");};
         assert_eq!(rows[0][1],i(20));assert_eq!(rows[1][1],i(20));assert_eq!(rows[2][1],Value::Null);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod mixed_quantified_exact_port_tests{
+    use super::*;
+    #[test]
+    fn exact_mixed_quantifiers_and_range_exists(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,9007199254740992),(2,1,9007199254740993),(3,2,9007199254740993),(4,3,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,9007199254740993.00),(1,9007199254740993.01),(2,9007199254740993.00),(2,NULL)").unwrap();
+        let sub="(SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let sql=format!("SELECT o.id,o.x < ANY {sub} AS m,o.x = ALL {sub} AS a,EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.v>o.x) AS e FROM a AS o ORDER BY o.id");
+        let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
+        let i=Value::Integer;let b=Value::Boolean;
+        assert_eq!(rows,vec![vec![i(1),b(true),b(false),b(true)],vec![i(2),b(true),b(false),b(true)],
+            vec![i(3),Value::Null,Value::Null,b(false)],vec![i(4),b(false),b(true),b(false)]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
