@@ -202,12 +202,22 @@ fn numeric_codec_compatible(a:LogicalType,b:LogicalType)->bool{
     }
 }
 // Sign/magnitude representation covers both i128::MIN and u128::MAX.
-type ExactJoinKey=(bool,u128,u8);
+pub(super) type ExactJoinKey=(bool,u128,u8);
 fn exact_signed_key(n:i128,scale:u8)->ExactJoinKey{
     let (n,s)=decimal_join_key(n,scale);
     (n<0,n.unsigned_abs(),s)
 }
 fn exact_unsigned_key(n:u128)->ExactJoinKey{(false,n,0)}
+// Shared exact equality coordinate for joins and delimiter quotients.
+// Never round an exact input to binary floating point.
+pub(super) fn exact_join_key(value:&Value)->Result<ExactJoinKey,DatabaseError>{
+    match value{
+        Value::Decimal(d)=>Ok(exact_signed_key(d.coefficient(),d.ty().scale())),
+        Value::Integer(n)=>Ok(exact_signed_key(*n,0)),
+        Value::Unsigned(n)=>Ok(exact_unsigned_key(*n)),
+        _=>Err(error("invalid normalized numeric key")),
+    }
+}
 impl Database{
     // Hidden physical lanes are query-local; original payloads and
     // filter coordinates remain unchanged. Both the weighted count
@@ -261,12 +271,7 @@ impl Database{
                             Value::Null=>None,
                             Value::Float(k)=>Some(k), // already canonical binary64
                             exact=>{
-                                let k=match exact{
-                                    Value::Decimal(d)=>exact_signed_key(d.coefficient(),d.ty().scale()),
-                                    Value::Integer(n)=>exact_signed_key(n,0),
-                                    Value::Unsigned(n)=>exact_unsigned_key(n),
-                                    _=>return Err(error("invalid normalized numeric key")),
-                                };
+                                let k=exact_join_key(&exact)?;
                                 let next=i64::try_from(exact_ids.len()).map_err(|_|QueryError::Overflow)?;
                                 Some(*exact_ids.entry(k).or_insert(next))
                             },

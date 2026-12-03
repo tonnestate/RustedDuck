@@ -1860,6 +1860,13 @@ impl Database{
         use sql::{Condition as C,Scalar as S};
         use crate::predicate::Compare;
         use super::typed_arithmetic::{AggregateBound,AggregateState};
+        #[derive(PartialEq,Eq,Hash)]
+        enum Key { Logical(Value), Exact(super::relational::ExactJoinKey) }
+        let normalize=|value:Value,exact:bool|->Result<Key,DatabaseError>{
+            if exact&&value!=Value::Null{
+                Ok(Key::Exact(super::relational::exact_join_key(&value)?))
+            }else{Ok(Key::Logical(value))}
+        };
         if !has_scalar_projection_subqueries(s)||s.relations.len()!=1||!s.joins.is_empty()||
             !s.groups.is_empty()||s.having.is_some()||s.grouping_sets.is_some()||
             s.qualify.is_some()||super::window::has_window(s)||!s.set_ops.is_empty()||
@@ -1910,6 +1917,7 @@ impl Database{
             let Some(filter)=q.filter.take()else{continue;};
             let mut predicates=Vec::new();split(filter,&mut predicates);
             let mut outer_keys=Vec::new();let mut inner_keys=Vec::new();let mut local_filters=Vec::new();
+            let mut exact_keys=Vec::new();
             let outer=&self.catalog[&s.relations[0].table];
             let mut valid=true;
             for p in predicates{
@@ -1919,9 +1927,21 @@ impl Database{
                         else{valid=false;break;};
                     let lt=self.subquery_filter_type(l,&s.relations)?;
                     let rt=self.subquery_filter_type(r,&q.relations)?;
-                    if lt!=rt||!(lt.signed()||lt.unsigned()||lt.is_float()||lt.is_decimal()||
-                        matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Varchar))||
-                        lt.is_temporal(){valid=false;break;}
+                    let family=super::relational::numeric_key_family(lt,rt);
+                    let exact=lt!=rt&&family==Some(true);
+                    // Admit mixed exact types only if the existing
+                    // binder can represent their full common domain.
+                    // Mixed exact/float, unrepresentable signed/unsigned
+                    // and excessive decimal precision remain guarded.
+                    if lt!=rt{
+                        if family.is_none()||super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){valid=false;break;}
+                    }else if family.is_none()&&!matches!(lt,
+                        LogicalType::Boolean|LogicalType::Varchar|LogicalType::Date|LogicalType::Time|
+                        LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
+                        LogicalType::TimestampNs|LogicalType::TimestampTz){
+                        valid=false;break;
+                    }
+                    exact_keys.push(exact);
                     let col=outer.names.iter().position(|n|n==&l.column).ok_or_else(||error("unknown outer correlation column"))?;
                     if !original_names.contains(&l.column){return Err(error("invalid hidden correlation column"));}
                     outer_keys.push(col);inner_keys.push(r.clone());
@@ -1991,11 +2011,12 @@ impl Database{
             q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
             q.distinct=None;
             q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
-            let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|{
-                outer_keys.iter().map(|&col|super::wide_select::read_value_at(block,entry.types[col],
-                    &entry.dictionary,wide::start(&entry.types,col),row)).collect::<Vec<_>>()
+            let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|->Result<Vec<Key>,DatabaseError>{
+                outer_keys.iter().zip(&exact_keys).map(|(&col,&exact)|normalize(
+                    super::wide_select::read_value_at(block,entry.types[col],
+                    &entry.dictionary,wide::start(&entry.types,col),row),exact)).collect()
             };
-            let mut keys=HashMap::<Vec<Value>,usize>::new();
+            let mut keys=HashMap::<Vec<Key>,usize>::new();
             let op=aggregate.map(AggregateBound::value_only);
             let mut states=Vec::<AggregateState>::new();
             let mut singles=Vec::<Option<Value>>::new();
@@ -2006,8 +2027,8 @@ impl Database{
                 for row in 0..block.row_count(){
                     work=work.checked_add(1).ok_or(QueryError::Overflow)?;
                     if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
-                    let key=read_key(&block,outer,row);
-                    if key.contains(&Value::Null)||keys.contains_key(&key){continue;}
+                    let key=read_key(&block,outer,row)?;
+                    if key.iter().any(|k|matches!(k,Key::Logical(Value::Null)))||keys.contains_key(&key){continue;}
                     if keys.len()>=self.limits.max_groups{return Err(QueryError::GroupLimit.into());}
                     charge(cells,1,key_width.saturating_add(3))?;
                     let id=keys.len();keys.insert(key,id);
@@ -2052,8 +2073,9 @@ impl Database{
                             work=work.checked_add(1).ok_or(QueryError::Overflow)?;
                             if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
                             probe.clear();
-                            probe.extend(coords.iter().map(|&(t,lane)|
-                                super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row)));
+                            for (&(t,lane),&exact) in coords.iter().zip(&exact_keys){
+                                probe.push(normalize(super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row),exact)?);
+                            }
                             if let Some(&id)=keys.get(probe.as_slice()){
                                 let value=payload.map_or(Value::Integer(1),|(t,lane)|
                                     super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row));
@@ -2072,7 +2094,9 @@ impl Database{
                     if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
                     if row.len()!=key_width+usize::from(measure.is_some()){return Err(error("scalar correlation width mismatch"));}
                     let value=if measure.is_some(){row.pop().expect("bound measure")}else{Value::Integer(1)};
-                    if let Some(&id)=keys.get(&row){consume(id,value,cells)?;}
+                    let key=row.into_iter().zip(&exact_keys).map(|(v,&exact)|normalize(v,exact))
+                        .collect::<Result<Vec<_>,_>>()?;
+                    if let Some(&id)=keys.get(&key){consume(id,value,cells)?;}
                 }
             }
             let values=if let Some(op)=&op{
@@ -2096,7 +2120,7 @@ impl Database{
                 let block=outer.table.block_at(b)?;
                 let mut lanes=vec![Vec::with_capacity(block.row_count());extra];
                 for row in 0..block.row_count(){
-                    let key=read_key(&block,outer,row);
+                    let key=read_key(&block,outer,row)?;
                     let value=keys.get(&key).map_or(&default,|&id|&encoded[id]);
                     for (dst,&v) in lanes.iter_mut().zip(value){dst.push(v);}
                 }
@@ -2860,6 +2884,28 @@ mod expression_scalar_correlation_tests{
         let i=Value::Integer;
         assert_eq!(rows,vec![vec![i(1),i(2),i(15)],vec![i(2),i(0),Value::Null]]);
         assert_eq!(db.catalog.len(),2);
+    }
+
+    #[test]
+    fn exact_mixed_correlation_keys_do_not_round_to_double(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,j INTEGER)").unwrap();
+        db.execute("CREATE TABLE b(k DECIMAL(20,2),j BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740992,1),(9007199254740993,1),(9007199254740993,2),(NULL,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740992.00,1),(9007199254740993.00,1),(9007199254740993.00,1),(9007199254740993.01,2)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,o.j,(SELECT COUNT(*) FROM b AS i WHERE i.k=o.k AND i.j=o.j) AS n FROM a AS o ORDER BY o.k NULLS LAST,o.j").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(9007199254740992),i(1),i(1)],vec![i(9007199254740993),i(1),i(2)],vec![i(9007199254740993),i(2),i(0)],vec![Value::Null,i(1),i(0)]]);
+    }
+    #[test]
+    fn same_type_temporal_parameter_keys(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k DATE)").unwrap();
+        db.execute("CREATE TABLE b(k DATE,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('2026-01-01'),('2026-01-02'),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES ('2026-01-01',3),('2026-01-01',4),(NULL,8)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT (SELECT COUNT(i.v) FROM b AS i WHERE i.k=o.k) AS n FROM a AS o ORDER BY o.k NULLS LAST").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(0)],vec![Value::Integer(0)]]);
     }
 
 }

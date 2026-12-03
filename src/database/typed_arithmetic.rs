@@ -6345,7 +6345,7 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
 
 // Conservative numeric common domain. Do not silently route exact
 // mixed integer/decimal extrema or remainders through binary64.
-fn math_common_domain(types:&[LogicalType])->Result<LogicalType,DatabaseError>{
+pub(super) fn math_common_domain(types:&[LogicalType])->Result<LogicalType,DatabaseError>{
     use LogicalType::*;
     let Some(&first)=types.first()else{return Ok(Double);};
     if types.iter().all(|&t|t==first){return Ok(first);}
