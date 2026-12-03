@@ -2717,22 +2717,17 @@ impl Database{
             if s.relations[0].alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
             if keys.is_empty(){
                 keys=left.names.iter().filter(|n|right.names.contains(n)).cloned().collect();
-                // With no common columns NATURAL is ON TRUE.
+                if keys.is_empty(){return Err(error("No columns found to join on in NATURAL JOIN; use CROSS JOIN"));}
             }
             if keys.len()>64{return Err(error("USING key limit"));}
             let name=|side:usize,column:&str|sql::Name{qualifier:Some(s.relations[side].alias.clone()),column:column.to_owned()};
             for (i,key) in keys.iter().enumerate(){
                 let l=left.names.iter().position(|n|n==key).ok_or_else(||error(format!("USING column {key} missing on left")))?;
                 let r=right.names.iter().position(|n|n==key).ok_or_else(||error(format!("USING column {key} missing on right")))?;
-                if left.types[l]!=right.types[r]{
-                    return Err(error("USING merged columns currently require identical logical types"));
-                }
+                Self::using_common_type(left.types[l],right.types[r])?;
                 let (a,b)=(name(0,key),name(1,key));
                 if s.asof&&i+1==keys.len(){s.range_comparisons.push((a,crate::predicate::Compare::Ge,b));}
                 else{s.equalities.push((a,b));}
-            }
-            if keys.is_empty()&&kind!=sql::JoinType::Inner{
-                s.join_predicates.push(sql::Scalar::Boolean(true));
             }
             if kind==sql::JoinType::Full{
                 self.materialize_full_using(s,&keys,cells,backups)?;
@@ -2759,6 +2754,35 @@ impl Database{
         }
         for (_,rhs) in &mut s.set_ops{self.bind_using_joins(rhs,cells,backups)?;}
         Ok(())
+    }
+    // The primary binding of INNER/LEFT/RIGHT USING keeps its own
+    // declared type. FULL must coalesce into a lossless common domain.
+    fn using_common_type(a:LogicalType,b:LogicalType)->Result<LogicalType,DatabaseError>{
+        if a==b{return Ok(a);}
+        if super::relational::numeric_key_family(a,b).is_none(){
+            return Err(error("USING mixed key types require a lossless numeric common domain or explicit casts"));
+        }
+        super::typed_arithmetic::math_common_domain(&[a,b])
+    }
+    fn normalize_using_value(v:Value,t:LogicalType)->Result<Value,DatabaseError>{
+        if v==Value::Null{return Ok(v);}
+        if let LogicalType::Decimal(d)=t{
+            let value=match v{
+                Value::Decimal(v)=>v.rescale_exact(d).map_err(|_|QueryError::Overflow)?,
+                Value::Integer(n)=>{
+                    let coefficient=n.checked_mul(10i128.pow(u32::from(d.scale()))).ok_or(QueryError::Overflow)?;
+                    crate::numeric::Decimal::from_scaled(d,coefficient).map_err(|_|QueryError::Overflow)?
+                }
+                Value::Unsigned(n)=>{
+                    let coefficient=i128::try_from(n).map_err(|_|QueryError::Overflow)?
+                        .checked_mul(10i128.pow(u32::from(d.scale()))).ok_or(QueryError::Overflow)?;
+                    crate::numeric::Decimal::from_scaled(d,coefficient).map_err(|_|QueryError::Overflow)?
+                }
+                _=>return Err(QueryError::InvalidBindings.into()),
+            };
+            return Ok(Value::Decimal(value));
+        }
+        Ok(super::set_ops::normalize_row(vec![v],&[t])?.pop().expect("single merged value"))
     }
     // Bounded logical fallback for FULL USING. Preserve both qualified
     // inputs and append COALESCE coordinates only for merged keys.
@@ -2790,7 +2814,7 @@ impl Database{
             let l=schemas[0].iter().position(|v|v==key).ok_or_else(||error("missing FULL USING left key"))?;
             let r=schemas[1].iter().position(|v|v==key).ok_or_else(||error("missing FULL USING right key"))?;
             let name=format!("_using_merged_{i}");
-            physical_names.push(name.clone());types.push(domains[0][l]);
+            physical_names.push(name.clone());types.push(Self::using_common_type(domains[0][l],domains[1][r])?);
             merged.push((key.clone(),name,l,schemas[0].len()+r));
         }
         if wide::width(&types)>256{return Err(error("FULL USING physical schema width limit"));}
@@ -2911,10 +2935,13 @@ impl Database{
             charge(cells,rows.len().max(1),wide::width(&types))?;
             rows
         };
+        let merged_start=schemas[0].len()+schemas[1].len();
         for row in &mut rows{
-            for (_,_,l,r) in &merged{
-                let v=if row[*l]==Value::Null{row[*r].clone()}else{row[*l].clone()};
-                row.push(v);
+            for (i,(_,_,l,r)) in merged.iter().enumerate(){
+                let (v,source)=if row[*l]==Value::Null{(row[*r].clone(),types[*r])}
+                    else{(row[*l].clone(),types[*l])};
+                let target=types[merged_start+i];
+                row.push(if source==target{v}else{Self::normalize_using_value(v,target)?});
             }
         }
         let entry=self.build_cte(physical_names,types,rows)?;

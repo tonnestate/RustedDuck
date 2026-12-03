@@ -3383,7 +3383,7 @@ mod full_using_join_port_tests{
         assert_eq!(db.catalog.len(),3);
     }
     #[test]
-    fn natural_full_uses_all_common_keys_and_no_common_is_cross(){
+    fn natural_full_uses_all_common_keys_and_rejects_no_common(){
         let mut db=Database::default();
         db.execute("CREATE TABLE a(k BIGINT,t VARCHAR,x BIGINT)").unwrap();
         db.execute("CREATE TABLE b(k BIGINT,t VARCHAR,y BIGINT)").unwrap();
@@ -3393,7 +3393,8 @@ mod full_using_join_port_tests{
         assert_eq!(rows(&mut db,"SELECT k FROM a NATURAL FULL JOIN b WHERE t='c'").1,vec![vec![Value::Integer(1)]]);
         db.execute("CREATE TABLE c(z BIGINT)").unwrap();
         db.execute("INSERT INTO c VALUES (1),(2),(3)").unwrap();
-        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a NATURAL JOIN c").1,vec![vec![Value::Count(6)]]);
+        assert!(db.execute("SELECT COUNT(*) FROM a NATURAL JOIN c").is_err());
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a CROSS JOIN c").1,vec![vec![Value::Count(6)]]);
         assert_eq!(db.catalog.len(),3);
     }
 }
@@ -3436,5 +3437,44 @@ mod positional_join_port_tests{
         db.execute("DELETE FROM b").unwrap();
         assert_eq!(rows(&mut db,"SELECT * FROM a POSITIONAL JOIN b").1,Vec::<Vec<Value>>::new());
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod mixed_using_numeric_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn using_preserves_primary_binding_and_exact_mixed_keys(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740992),(9007199254740993)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740993.00),(9007199254740993.01)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT k FROM a JOIN b USING(k)"),vec![vec![Value::Integer(9007199254740993)]]);
+        db.execute("CREATE TABLE l AS SELECT k FROM a LEFT JOIN b USING(k)").unwrap();
+        db.execute("CREATE TABLE r AS SELECT k FROM a RIGHT JOIN b USING(k)").unwrap();
+        assert_eq!(db.column_types("l"),Some(&[LogicalType::BigInt][..]));
+        assert_eq!(db.column_types("r"),Some(&[LogicalType::Decimal(crate::numeric::DecimalType::new(20,2).unwrap())][..]));
+        db.execute("CREATE TABLE f AS SELECT k FROM a FULL JOIN b USING(k)").unwrap();
+        let ty=crate::numeric::DecimalType::new(21,2).unwrap();
+        assert_eq!(db.column_types("f"),Some(&[LogicalType::Decimal(ty)][..]));
+        let expected=[900719925474099200,900719925474099300,900719925474099301]
+            .into_iter().map(|n|vec![Value::Decimal(crate::numeric::Decimal::from_scaled(ty,n).unwrap())]).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,"SELECT k FROM f ORDER BY k"),expected);
+    }
+    #[test]
+    fn mixed_integer_full_key_keeps_both_signed_ranges(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k UBIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (-1),(7)").unwrap();
+        db.execute("INSERT INTO b VALUES (7),(18446744073709551615)").unwrap();
+        db.execute("CREATE TABLE f AS SELECT k FROM a FULL JOIN b USING(k)").unwrap();
+        assert_eq!(db.column_types("f"),Some(&[LogicalType::HugeInt][..]));
+        assert_eq!(rows(&mut db,"SELECT k FROM f ORDER BY k"),vec![vec![Value::Integer(-1)],vec![Value::Integer(7)],vec![Value::Integer(18446744073709551615)]]);
     }
 }
