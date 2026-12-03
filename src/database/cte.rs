@@ -1847,8 +1847,46 @@ impl SubqueryDepth{
 impl Drop for SubqueryDepth{
     fn drop(&mut self){SUBQUERY_DEPTH.with(|depth|depth.set(depth.get()-1));}
 }
+enum CorrelationProjection{
+    Scalar,
+    Exists{negated:bool},
+    Membership{negated:bool,lhs:sql::Name},
+}
+fn direct_correlation_projection(e:&sql::Scalar)->Option<(&str,CorrelationProjection)>{
+    use sql::Scalar as S;
+    use crate::blob::Function as F;
+    use crate::predicate::Compare;
+    match e{
+        S::BinaryCall(F::SubqueryScalar,args)=>{
+            let [S::TextLiteral(src)]=args.as_slice()else{return None;};
+            Some((src,CorrelationProjection::Scalar))
+        }
+        S::BinaryCall(F::SubqueryExists,args)=>{
+            let [S::TextLiteral(src)]=args.as_slice()else{return None;};
+            Some((src,CorrelationProjection::Exists{negated:false}))
+        }
+        S::Not(inner)=>{
+            let S::BinaryCall(F::SubqueryExists,args)=inner.as_ref()else{return None;};
+            let [S::TextLiteral(src)]=args.as_slice()else{return None;};
+            Some((src,CorrelationProjection::Exists{negated:true}))
+        }
+        S::BinaryCall(F::SubqueryQuantified(op,all),args)
+            if (*op==Compare::Eq&& !*all)||(*op==Compare::Ne&& *all)=>{
+            let [S::Column(lhs),S::TextLiteral(src)]=args.as_slice()else{return None;};
+            Some((src,CorrelationProjection::Membership{negated:*all,lhs:lhs.clone()}))
+        }
+        _=>None,
+    }
+}
 pub(super) fn has_scalar_projection_subqueries(s:&Select)->bool{
-    s.items.iter().any(|i|matches!(i,Item::Expression(sql::Scalar::BinaryCall(crate::blob::Function::SubqueryScalar,_))))
+    s.items.iter().any(|i|matches!(i,Item::Expression(e) if direct_correlation_projection(e).is_some()))
+}
+fn membership_mark(support:Option<&HashSet<Value>>,lhs:&Value,negated:bool)->Value{
+    let Some(s)=support.filter(|s|!s.is_empty())else{return Value::Boolean(negated);};
+    if *lhs==Value::Null{return Value::Null;}
+    if s.contains(lhs){return Value::Boolean(!negated);}
+    if s.contains(&Value::Null){return Value::Null;}
+    Value::Boolean(negated)
 }
 
 // The direct scalar projection is lowered to a hidden value column.
@@ -1871,7 +1909,11 @@ impl Database{
             !s.groups.is_empty()||s.having.is_some()||s.grouping_sets.is_some()||
             s.qualify.is_some()||super::window::has_window(s)||!s.set_ops.is_empty()||
             s.distinct_args.iter().any(|&v|v)||
-            !s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)|Item::Expression(S::BinaryCall(crate::blob::Function::SubqueryScalar,_)))){
+            !s.items.iter().all(|i|match i{
+                Item::Star|Item::Column(_)=>true,
+                Item::Expression(e)=>direct_correlation_projection(e).is_some()||!contains_subquery(e),
+                _=>false,
+            }){
             return Ok(());
         }
         let outer_alias=s.relations[0].alias.clone();
@@ -1895,22 +1937,24 @@ impl Database{
             return Ok(());
         }
         for i in 0..s.items.len(){
-            let (source,label)=match &s.items[i]{
-                Item::Expression(e @ S::BinaryCall(crate::blob::Function::SubqueryScalar,args))=>{
-                    let [S::TextLiteral(source)]=args.as_slice()else{continue;};
-                    (source.clone(),e.label())
+            let (source,label,projection)=match &s.items[i]{
+                Item::Expression(e)=>{
+                    let Some((source,kind))=direct_correlation_projection(e)else{continue;};
+                    (source.to_owned(),e.label(),kind)
                 }
                 _=>continue,
             };
+            let exists=match &projection{CorrelationProjection::Exists{negated}=>Some(*negated),_=>None};
+            let membership=match &projection{CorrelationProjection::Membership{negated,lhs}=>Some((*negated,lhs)),_=>None};
             let _depth=SubqueryDepth::enter()?;
             let mut q=parse_subquery(self,&source)?;
-            if q.relations.len()!=1||q.items.len()!=1||!q.ctes.is_empty()||!q.joins.is_empty()||
+            if q.relations.len()!=1||(exists.is_none()&&q.items.len()!=1)||!q.ctes.is_empty()||!q.joins.is_empty()||
                 !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.set_ops.is_empty()||!q.groups.is_empty()||
                 q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||
                 q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
-                q.limit.is_some()||q.offset!=0||!q.order.is_empty(){continue;}
-            let distinct_projection=q.distinct.is_some();
-            let distinct_argument=q.distinct_args.first().copied().unwrap_or(false);
+                (q.limit.is_some()&&!(exists.is_some()&&q.limit.is_some_and(|n|n>0)))||q.offset!=0||!q.order.is_empty(){continue;}
+            let distinct_projection=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct.is_some();
+            let distinct_argument=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct_args.first().copied().unwrap_or(false);
             let inner=&q.relations[0];
             if inner.alias==outer_alias||inner.derived.is_some()||inner.json_source.is_some()||
                 inner.unnest_source.is_some()||inner.series_source.is_some()||inner.ppr_source.is_some(){continue;}
@@ -1949,7 +1993,36 @@ impl Database{
                 else{valid=false;break;}
             }
             if !valid||outer_keys.is_empty(){continue;}
-            let (aggregate,measure,ty)=match &q.items[0]{
+            let member_column=if let Some((_,lhs))=membership{
+                if lhs.qualifier.as_ref().is_some_and(|a|a!=&outer_alias)||!original_names.contains(&lhs.column){continue;}
+                let col=outer.names.iter().position(|n|n==&lhs.column).ok_or_else(||error("unknown membership input"))?;
+                let Item::Column(rhs)=&q.items[0]else{continue;};
+                let rt=self.subquery_filter_type(rhs,&q.relations)?;
+                let lt=outer.types[col];
+                // The first MARK implementation admits only fixed-size,
+                // same-domain equality; no lossy common-type conversion.
+                if lt!=rt||!(lt.signed()||lt.unsigned()||lt.is_float()||lt.is_decimal()||
+                    matches!(lt,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean)){continue;}
+                Some(col)
+            }else{None};
+            let (aggregate,measure,ty)=if exists.is_some(){
+                // EXISTS ignores payloads, but still binds admitted
+                // named projections; aggregate subqueries are different.
+                if q.distinct_args.iter().any(|&v|v){continue;}
+                let mut valid_projection=true;
+                for item in &q.items{
+                    match item{
+                        Item::Star|Item::Expression(S::Literal(_)|S::Boolean(_)|S::TextLiteral(_))=>{},
+                        Item::Column(n)=>{self.subquery_filter_type(n,&q.relations)?;},
+                        _=>{valid_projection=false;break;},
+                    }
+                }
+                if !valid_projection{continue;}
+                (None,None,LogicalType::Boolean)
+            }else if membership.is_some(){
+                if q.distinct_args.iter().any(|&v|v){continue;}
+                (None,Some(q.items[0].clone()),LogicalType::Boolean)
+            }else{match &q.items[0]{
                 Item::Column(n)=>(None,Some(Item::Column(n.clone())),self.subquery_filter_type(n,&q.relations)?),
                 Item::Aggregate(a,n)=>{
                     let ty=if let Some(n)=n{super::typed_arithmetic::aggregate_type(*a,self.subquery_filter_type(n,&q.relations)?)?}
@@ -1966,7 +2039,7 @@ impl Database{
                     (Some(*a),Some(Item::Expression(e.clone())),ty)
                 }
                 _=>continue,
-            };
+            }};
             // DISTINCT is a quotient on (parameter class, measure).
             // Restrict it to named measures whose fixed-type logical
             // equality is already canonical. Nested and interval
@@ -2009,7 +2082,7 @@ impl Database{
             q.items=inner_keys.into_iter().map(Item::Column).collect();
             if let Some(item)=&measure{q.items.push(item.clone());}
             q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
-            q.distinct=None;
+            q.distinct=None;q.limit=None;
             q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
             let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|->Result<Vec<Key>,DatabaseError>{
                 outer_keys.iter().zip(&exact_keys).map(|(&col,&exact)|normalize(
@@ -2020,6 +2093,7 @@ impl Database{
             let op=aggregate.map(AggregateBound::value_only);
             let mut states=Vec::<AggregateState>::new();
             let mut singles=Vec::<Option<Value>>::new();
+            let mut marks=Vec::<HashSet<Value>>::new();
             let mut distinct_values=HashSet::<(usize,Value)>::new();
             let mut work=0usize;
             for b in 0..outer.table.block_count(){
@@ -2032,13 +2106,22 @@ impl Database{
                     if keys.len()>=self.limits.max_groups{return Err(QueryError::GroupLimit.into());}
                     charge(cells,1,key_width.saturating_add(3))?;
                     let id=keys.len();keys.insert(key,id);
-                    if let Some(op)=&op{states.push(op.initial());}else{singles.push(None);}
+                    if membership.is_some(){marks.push(HashSet::new());}
+                    else if let Some(op)=&op{states.push(op.initial());}else{singles.push(None);}
                 }
             }
             // AGG/SINGLE consume the same logical input in either
             // execution path. The parameter ID is the delimiter quotient.
             let mut consume=|id:usize,value:Value,cells:&mut usize|->Result<(),DatabaseError>{
-                if let Some(op)=&op{
+                if membership.is_some(){
+                    if !marks[id].contains(&value){
+                        // Fixed-size admitted values plus hash overhead.
+                        charge(cells,1,6)?;
+                        marks[id].insert(value);
+                    }
+                }else if let Some(negated)=exists{
+                    singles[id]=Some(Value::Boolean(!negated));
+                }else if let Some(op)=&op{
                     if distinct_argument{
                         if value==Value::Null{return Ok(());}
                         if !distinct_values.insert((id,value.clone())){return Ok(());}
@@ -2099,10 +2182,11 @@ impl Database{
                     if let Some(&id)=keys.get(&key){consume(id,value,cells)?;}
                 }
             }
+            let absent=if let Some(negated)=exists{Value::Boolean(negated)}
+                else if aggregate==Some(Agg::Count){Value::Count(0)}else{Value::Null};
             let values=if let Some(op)=&op{
                 states.into_iter().map(|state|op.finish(state)).collect::<Result<Vec<_>,_>>()?
-            }else{singles.into_iter().map(|v|v.unwrap_or(Value::Null)).collect()};
-            let absent=if aggregate==Some(Agg::Count){Value::Count(0)}else{Value::Null};
+            }else{singles.into_iter().map(|v|v.unwrap_or_else(||absent.clone())).collect()};
             let outer=&self.catalog[&s.relations[0].table];
             let width=outer.table.column_count();let extra=wide::width(&[ty]);
             if width.saturating_add(extra)>256{return Err(error("scalar correlation physical width limit"));}
@@ -2121,8 +2205,18 @@ impl Database{
                 let mut lanes=vec![Vec::with_capacity(block.row_count());extra];
                 for row in 0..block.row_count(){
                     let key=read_key(&block,outer,row)?;
-                    let value=keys.get(&key).map_or(&default,|&id|&encoded[id]);
-                    for (dst,&v) in lanes.iter_mut().zip(value){dst.push(v);}
+                    if let (Some((negated,_)),Some(col))=(membership,member_column){
+                        let lhs=super::wide_select::read_value_at(&block,outer.types[col],
+                            &outer.dictionary,wide::start(&outer.types,col),row);
+                        let mark=membership_mark(keys.get(&key).map(|&id|&marks[id]),&lhs,negated);
+                        lanes[0].push(match mark{
+                            Value::Boolean(v)=>Some(i64::from(u8::from(v))),
+                            Value::Null=>None,_=>return Err(error("invalid membership mark")),
+                        });
+                    }else{
+                        let value=keys.get(&key).map_or(&default,|&id|&encoded[id]);
+                        for (dst,&v) in lanes.iter_mut().zip(value){dst.push(v);}
+                    }
                 }
                 let mut columns=(0..width).map(|j|block.column(j).expect("bound column").clone()).collect::<Vec<_>>();
                 columns.extend(lanes.into_iter().map(crate::representation::choose));
@@ -2991,5 +3085,58 @@ mod grouping_extension_port_tests{
         assert_eq!(rows(&mut db,"SELECT DISTINCT COUNT(*) AS n FROM t GROUP BY GROUPING SETS ((),())"),
             vec![vec![Value::Count(3)]]);
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod correlation_mark_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn membership_truth_table(){
+        let empty=HashSet::new();
+        let null=HashSet::from([Value::Null]);
+        let one=HashSet::from([Value::Integer(1)]);
+        let mixed=HashSet::from([Value::Integer(1),Value::Null]);
+        for neg in [false,true]{
+            assert_eq!(membership_mark(Some(&empty),&Value::Null,neg),Value::Boolean(neg));
+            assert_eq!(membership_mark(None,&Value::Integer(2),neg),Value::Boolean(neg));
+            assert_eq!(membership_mark(Some(&one),&Value::Null,neg),Value::Null);
+            assert_eq!(membership_mark(Some(&null),&Value::Integer(2),neg),Value::Null);
+            assert_eq!(membership_mark(Some(&mixed),&Value::Integer(1),neg),Value::Boolean(!neg));
+            assert_eq!(membership_mark(Some(&mixed),&Value::Integer(2),neg),Value::Null);
+            assert_eq!(membership_mark(Some(&one),&Value::Integer(2),neg),Value::Boolean(neg));
+        }
+    }
+    #[test]
+    fn projected_exists_and_not_exists_preserve_outer_bag(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(2,1),(3,2),(4,NULL),(5,3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1),(1,1),(2,0),(NULL,1)").unwrap();
+        let sql="SELECT o.id,EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.active=1) AS present,NOT EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.active=1) AS absent FROM a AS o ORDER BY o.id";
+        let expected=(1..=5).map(|i|vec![Value::Integer(i),Value::Boolean(i<=2),Value::Boolean(i>2)]).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,sql),expected);
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::Boolean,LogicalType::Boolean][..]));
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn correlated_in_and_not_in_null_and_empty_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,7),(2,1,8),(3,1,NULL),(4,2,8),(5,3,NULL),(6,NULL,7),(7,1,7)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(1,NULL),(2,7),(NULL,7)").unwrap();
+        let sql="SELECT o.id,o.x IN (SELECT i.v FROM b AS i WHERE i.k=o.k) AS m,o.x NOT IN (SELECT i.v FROM b AS i WHERE i.k=o.k) AS n FROM a AS o ORDER BY o.id";
+        let b=Value::Boolean;let z=Value::Null;let i=Value::Integer;
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),b(true),b(false)],vec![i(2),z.clone(),z.clone()],
+            vec![i(3),z.clone(),z],vec![i(4),b(false),b(true)],vec![i(5),b(false),b(true)],
+            vec![i(6),b(false),b(true)],vec![i(7),b(true),b(false)]]);
+        assert_eq!(db.catalog.len(),2);
     }
 }
