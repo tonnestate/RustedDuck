@@ -314,7 +314,7 @@ pub(crate) struct Select {
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub range_comparisons:Vec<(Name,Compare,Name)>,pub joins:Vec<JoinType>,
     // The stage identifies the input introduced by this ON clause.
     pub join_expressions:Vec<(usize,Scalar,Compare,Scalar)>,
-    pub join_predicates:Vec<Scalar>,
+    pub join_predicates:Vec<(usize,Scalar)>,
     // ASOF is directional and emits at most one right observation.
     pub asof:bool,pub positional:bool,
     // Empty pending list means NATURAL. After schema binding the
@@ -2112,19 +2112,18 @@ impl Parser<'_> {
                                 continue;
                             }
                         }
-                        join_predicates.push(Scalar::ListCall(crate::list::Function::Comparison(op),vec![a,b]));
+                        join_predicates.push((stage,Scalar::ListCall(crate::list::Function::Comparison(op),vec![a,b])));
                     }
                     Scalar::Boolean(true) if joins.last()==Some(&JoinType::Inner)=>{},
                     Scalar::Boolean(v)=>join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(v))),
                     Scalar::Literal(None)=>join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(false))),
-                    p=>join_predicates.push(p),
+                    p=>join_predicates.push((stage,p)),
                 }
                 if join_predicates.len()>32||join_expressions.len()>32{return Err("JOIN condition limit".into());}
             }
         }
         if relations.len()>2&&joins.iter().any(|j|*j!=JoinType::Inner){
             if relations.len()>8||asof||positional||using_join.is_some()||
-                !join_predicates.is_empty()||
                 relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some()){
                 return Err("non-INNER JOIN chains require up to eight ordinary or derived inputs with separable ON comparisons".into());
             }
@@ -2138,8 +2137,8 @@ impl Parser<'_> {
         if asof&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("ASOF requires two ordinary or derived inputs".into());
         }
-        if !join_predicates.is_empty()&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
-            return Err("general Boolean JOIN currently requires two ordinary or derived inputs".into());
+        if !join_predicates.is_empty()&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("general Boolean JOIN requires two to eight ordinary or derived inputs".into());
         }
         if (!range_comparisons.is_empty()||!join_expressions.is_empty())&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("comparison JOIN requires two to eight ordinary or derived inputs".into());

@@ -1647,7 +1647,8 @@ impl Database{
         let mut null_safe=Vec::new();
         let mut on=LogicalJoinExpressions::new(domains,2);
         let mut on_trees=Vec::new();
-        for predicate in &s.join_predicates{
+        for (stage,predicate) in &s.join_predicates{
+            if *stage!=1{return Err(error("invalid binary JOIN predicate stage"));}
             // The common NULL-safe named equality is a hash partition,
             // not a pairwise residual. Logical VARCHAR and UUID keys
             // retain their actual values rather than physical codes.

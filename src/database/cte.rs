@@ -81,7 +81,7 @@ fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,Databa
         }
     }
     for i in &s.items{count=count.saturating_add(item(db,i,name,depth)?);}
-    for e in &s.join_predicates{count=count.saturating_add(scalar(db,e,name,depth)?);}
+    for (_,e) in &s.join_predicates{count=count.saturating_add(scalar(db,e,name,depth)?);}
     for (_,a,_,b) in &s.join_expressions{
         count=count.saturating_add(scalar(db,a,name,depth)?).saturating_add(scalar(db,b,name,depth)?);
     }
@@ -1033,7 +1033,7 @@ impl Database{
     }
 }
 pub(super) fn has_outer_chains(s:&Select)->bool{
-    (s.relations.len()>2&&s.joins.iter().any(|j|*j!=sql::JoinType::Inner))||
+    (s.relations.len()>2&&(s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty()))||
         s.set_ops.iter().any(|(_,rhs)|has_outer_chains(rhs))
 }
 fn temporary_relation_name(catalog:&BTreeMap<String,Entry>,mut i:usize,kind:&str)->Result<String,DatabaseError>{
@@ -2888,7 +2888,7 @@ impl Database{
     // inputs and append COALESCE coordinates only for merged keys.
     // The consumer then uses the existing single-relation SQL engine.
     fn materialize_outer_chains(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        if s.relations.len()>2&&s.joins.iter().any(|j|*j!=sql::JoinType::Inner){
+        if s.relations.len()>2&&(s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty()){
             self.materialize_full_using(s,&[],cells,backups)?;
         }
         for (_,rhs) in &mut s.set_ops{self.materialize_outer_chains(rhs,cells,backups)?;}
@@ -2903,7 +2903,7 @@ impl Database{
         use sql::{Name,Scalar,JoinType};
         let n=q.relations.len();
         if !(3..=8).contains(&n)||q.joins.len()!=n-1||
-            q.asof||q.positional||!q.join_predicates.is_empty(){
+            q.asof||q.positional{
             return Err(error("unsupported outer JOIN chain"));
         }
         let aliases=q.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
@@ -2927,11 +2927,20 @@ impl Database{
             if *stage==0||*stage>=n{return Err(error("invalid JOIN expression stage"));}
             expressions[*stage].push((a.clone(),*op,b.clone()));
         }
+        let mut predicates=vec![Vec::<Scalar>::new();n];
+        for (stage,p) in &q.join_predicates{
+            if *stage==0||*stage>=n{return Err(error("invalid residual JOIN stage"));}
+            predicates[*stage].push(p.clone());
+        }
         fn remap_operand(e:&mut Scalar,bind:&impl Fn(&Name)->Result<Name,DatabaseError>)->Result<(),DatabaseError>{
             match e{
                 Scalar::Column(n)=>*n=bind(n)?,
-                Scalar::Cast(a,..)=>remap_operand(a,bind)?,
-                Scalar::Binary(_,a,b)=>{remap_operand(a,bind)?;remap_operand(b,bind)?;}
+                Scalar::Cast(a,..)|Scalar::Not(a)|Scalar::TemporalPart(_,a,_)=>remap_operand(a,bind)?,
+                Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)|Scalar::TemporalDiff(_,a,b,_)=>{remap_operand(a,bind)?;remap_operand(b,bind)?;}
+                Scalar::BinaryCall(crate::blob::Function::Window(_),_)=>return Err(error("window expression in JOIN ON")),
+                Scalar::BinaryCall(_,args)|Scalar::ListCall(_,args)|Scalar::TemporalCall(_,args)=>{
+                    for a in args{remap_operand(a,bind)?;}
+                }
                 Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
                 _=>return Err(error("unsupported stage-local JOIN operand")),
             }
@@ -2945,18 +2954,33 @@ impl Database{
             s.equalities.clear();s.range_comparisons.clear();s.join_expressions.clear();
             s.join_predicates.clear();
             let bind_stage=|name:&Name|->Result<Name,DatabaseError>{
-                let (side,col)=locate(name)?;
+                let (side,col)=if name.qualifier.is_some(){locate(name)?}else{
+                    let mut found=None;
+                    for side in 0..=stage{
+                        if side<stage&&!visible(side){continue;}
+                        if let Some(col)=schemas[side].iter().position(|c|c==&name.column){
+                            if found.is_some(){return Err(error("ambiguous stage-local JOIN column"));}
+                            found=Some((side,col));
+                        }
+                    }
+                    found.ok_or_else(||error("unknown stage-local JOIN column"))?
+                };
                 if side>stage||(side<stage&&!visible(side)){return Err(error("JOIN input is not visible at this stage"));}
-                if side==stage||stage==1{return Ok(name.clone());}
+                if side==stage||stage==1{return Ok(Name{qualifier:Some(aliases[side].clone()),column:schemas[side][col].clone()});}
                 Ok(Name{qualifier:Some(prefix.alias.clone()),column:format!("_using_{side}_{col}")})
             };
             for (a,op,b) in &conditions[stage]{
                 let (a,b)=(bind_stage(a)?,bind_stage(b)?);
                 if *op==Compare::Eq{s.equalities.push((a,b));}else{s.range_comparisons.push((a,*op,b));}
             }
+            for mut p in std::mem::take(&mut predicates[stage]){
+                if contains_subquery(&p){return Err(error("subquery in stage-local JOIN ON not yet supported"));}
+                remap_operand(&mut p,&bind_stage)?;
+                s.join_predicates.push((1,p));
+            }
             for (mut a,op,mut b) in std::mem::take(&mut expressions[stage]){
                 if let (Scalar::Boolean(a),Scalar::Boolean(b))=(&a,&b){
-                    if op==Compare::Eq{s.join_predicates.push(Scalar::Boolean(a==b));continue;}
+                    if op==Compare::Eq{s.join_predicates.push((1,Scalar::Boolean(a==b)));continue;}
                 }
                 // Evaluate expressions against the already null-extended
                 // prefix, not its original base rows. Constants receive
@@ -2965,7 +2989,7 @@ impl Database{
                 s.join_expressions.push((1,a,op,b));
             }
             if s.equalities.is_empty()&&s.range_comparisons.is_empty()&&s.join_predicates.is_empty()&&s.join_expressions.is_empty()&&s.joins[0]!=JoinType::Inner{
-                s.join_predicates.push(Scalar::Boolean(true));
+                s.join_predicates.push((1,Scalar::Boolean(true)));
             }
             s.items.clear();s.aliases.clear();s.distinct_args.clear();
             let mut names=Vec::new();let mut types=Vec::new();

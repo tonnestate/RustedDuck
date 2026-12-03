@@ -3738,3 +3738,39 @@ mod existence_chain_port_tests{
         assert_eq!(db.catalog.len(),3);
     }
 }
+
+
+#[cfg(test)]
+mod boolean_join_chain_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn residuals_are_bound_at_their_original_stage(){
+        let mut db=Database::default();
+        for t in ["a","b","c"]{db.execute(&format!("CREATE TABLE {t}(k BIGINT)")).unwrap();}
+        db.execute("INSERT INTO a VALUES (1),(2),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(3)").unwrap();
+        db.execute("INSERT INTO c VALUES (3),(NULL)").unwrap();
+        let q="FROM a LEFT JOIN b ON a.k=b.k OR a.k IS NULL LEFT JOIN c ON b.k=c.k OR (b.k IS NULL AND c.k IS NULL)";
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) {q}")),vec![vec![Value::Count(4)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) {q} WHERE c.k=3")),vec![vec![Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN c ON b.k IS NOT DISTINCT FROM c.k"),vec![vec![Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn inner_boolean_chain_and_scope_errors(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(y BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(z BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(3)").unwrap();
+        db.execute("INSERT INTO c VALUES (3)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON x=y OR y=3 JOIN c ON NOT (y<>z)"),vec![vec![Value::Count(2)]]);
+        assert!(db.execute("SELECT COUNT(*) FROM a LEFT JOIN b ON a.x=b.y OR c.z=b.y LEFT JOIN c ON TRUE").is_err());
+        assert!(db.execute("SELECT COUNT(*) FROM a SEMI JOIN b ON a.x=b.y LEFT JOIN c ON b.y=c.z OR a.x=c.z").is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+}
