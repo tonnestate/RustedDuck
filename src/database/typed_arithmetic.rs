@@ -1856,6 +1856,40 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         _=>return Err(error("unsupported typed scalar expression")),
     })
 }
+// Numeric/boolean expressions over the physical output of a JOIN.
+// Dictionary-dependent operands are deliberately excluded: each input
+// retains its own independent string and nested-value coordinates.
+pub(super) struct JoinExpression(Bound);
+impl JoinExpression{
+    pub(super) fn bind(e:&Scalar,types:&[LogicalType],
+        resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Self,DatabaseError>{
+        fn allowed(t:LogicalType)->bool{integer_type(t)||numeric_type(t)||t==LogicalType::Boolean}
+        fn check(e:&Scalar,types:&[LogicalType],
+            resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<(),DatabaseError>{
+            match e{
+                Scalar::Column(n)=>{
+                    if !allowed(types[resolve(n)?.column]){return Err(error("computed JOIN output requires numeric or boolean operands"));}
+                }
+                Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::Boolean(_)=>{},
+                Scalar::Cast(a,t,_) if allowed(*t)=>check(a,types,resolve)?,
+                Scalar::Binary(_,a,b)=>{check(a,types,resolve)?;check(b,types,resolve)?;}
+                Scalar::Not(a)=>check(a,types,resolve)?,
+                Scalar::Logic(_,a,b)=>{check(a,types,resolve)?;check(b,types,resolve)?;}
+                _=>return Err(error("unsupported computed JOIN output expression")),
+            }
+            Ok(())
+        }
+        check(e,types,resolve)?;
+        let b=aggregate_input(e,types,resolve)?;
+        if !allowed(b.ty){return Err(error("unsupported computed JOIN output type"));}
+        Ok(Self(b))
+    }
+    pub(super) fn ty(&self)->LogicalType{self.0.ty}
+    pub(super) fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,
+        work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+        self.0.eval(block,selected,n,work,dictionary)
+    }
+}
 // The original physical payload columns are shared; only computed key
 // lanes are appended. The ordinary scalar binder provides their types.
 pub(super) fn computed_join_entry(entry:&super::Entry,alias:&str,keys:&[(String,Scalar)],

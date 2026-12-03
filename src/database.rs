@@ -690,6 +690,13 @@ impl Database{
         let ty=|n:&Name|->Result<LogicalType,DatabaseError>{
             let c=bind(n)?;Ok(entries[c.relation].types[c.column])
         };
+        let joined_types=entries.iter().take(visible).flat_map(|e|e.types.iter().copied()).collect::<Vec<_>>();
+        let joined_bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
+            let c=bind(n)?;
+            let base=entries.iter().take(c.relation).map(|e|e.types.len()).sum::<usize>();
+            Ok(ColumnRef{relation:0,column:base+c.column})
+        };
+        let joined_expression=|e:&sql::Scalar|typed_arithmetic::JoinExpression::bind(e,&joined_types,&joined_bind).map(|b|b.ty());
         let mut types=Vec::new();
         for item in &s.items{
             let t=match item{
@@ -716,6 +723,8 @@ impl Database{
                     let LogicalType::Decimal(d)=ty(n)? else{unreachable!()};
                     LogicalType::Decimal(crate::numeric::DecimalType::new(38,d.scale()).expect("valid scale"))
                 },
+                Item::AggregateExpression(a,e) if entries.len()==2&&joined_expression(e).is_ok()=>
+                    typed_arithmetic::aggregate_type(*a,joined_expression(e)?)?,
                 Item::AggregateExpression(a,e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
                     typed_arithmetic::aggregate_type(*a,typed_arithmetic::output_type(e,&entries[0].types,&bind)?)?,
@@ -736,6 +745,7 @@ impl Database{
                     }).collect::<Result<Vec<_>,_>>()?;
                     window::result_type(spec.kind,&inputs)?
                 }
+                Item::Expression(e) if entries.len()==2=>joined_expression(e)?,
                 Item::Expression(e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
                     typed_arithmetic::output_type(e,&entries[0].types,&bind)?,
@@ -1279,9 +1289,9 @@ impl Database{
         // aggregate kernel. Admit projection and COUNT(*) separately.
         let numeric_join=s.relations.len()>=2&&s.relations.len()<=16&&s.groups.is_empty()&&distinct.is_none()&&
             !s.distinct_args.iter().any(|&v|v)&&
-            (s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)))||
+            (s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)|Item::Expression(_)))||
                 (s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)))));
-        let named_join_aggregate=distinct.is_none()&&s.items.iter().all(|i|matches!(i,Item::Column(_)|Item::Aggregate(..)))&&
+        let named_join_aggregate=distinct.is_none()&&s.items.iter().all(|i|matches!(i,Item::Column(_)|Item::Aggregate(..)|Item::AggregateExpression(..)))&&
             (!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..))));
         if (floating||uuid||calendar)&&s.relations.len()!=1&&!numeric_join&&!named_join_aggregate{
             return Err(error("typed JOIN requires named projections or named aggregates"));
@@ -1505,7 +1515,7 @@ impl Database{
                 let typed=normalized_views.is_some()||floating||uuid||calendar||s.distinct_args.iter().any(|&v|v)||wide_measure||
                     physical_equalities.is_empty()||(kind.outer()&&filters.iter().any(Option::is_some));
                 if typed{
-                    if !named_join_aggregate{return Err(error("typed JOIN aggregate requires named columns or aggregates"));}
+                    if !named_join_aggregate{return Err(error("typed JOIN aggregate requires grouping columns or supported aggregates"));}
                     return self.select_join_rows_with_views(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes,normalized_views.take());
                 }
                 return self.select_factorized_join(&s,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
@@ -2901,5 +2911,51 @@ mod computed_join_port_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt;3][..]));
         assert!(db.execute("SELECT COUNT(*) FROM a JOIN b ON a.x+b.y=b.y").is_err());
         assert_eq!(db.catalog.len(),4);
+    }
+}
+
+
+#[cfg(test)]
+mod computed_join_output_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn computed_projections_over_outer_and_right_hash_joins(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,10),(2,20),(3,30)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2),(1,3),(4,7)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT a.k,a.x+b.y AS s,a.x*b.y AS p FROM a LEFT JOIN b ON a.k=b.k ORDER BY a.k,s"),
+            vec![vec![i(1),i(12),i(20)],vec![i(1),i(13),i(30)],vec![i(2),z.clone(),z.clone()],vec![i(3),z.clone(),z.clone()]]);
+        assert_eq!(rows(&mut db,"SELECT b.k,a.x-b.y AS d FROM a RIGHT JOIN b ON a.k=b.k ORDER BY b.k,d"),
+            vec![vec![i(1),i(7)],vec![i(1),i(8)],vec![i(4),z]]);
+    }
+    #[test]
+    fn computed_typed_distinct_aggregates_after_matching(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x DECIMAL(8,2))").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y DECIMAL(8,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1.50),(1,1.50),(2,9.00)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2.50),(1,3.50),(1,NULL)").unwrap();
+        let result=rows(&mut db,"SELECT COUNT(*),COUNT(DISTINCT a.x+b.y),SUM(DISTINCT a.x+b.y),AVG(a.x+b.y) FROM a JOIN b ON a.k=b.k");
+        db.execute("CREATE TABLE expected(x DECIMAL(9,2))").unwrap();
+        db.execute("INSERT INTO expected VALUES (4.00),(5.00),(NULL),(4.00),(5.00),(NULL)").unwrap();
+        let expected=rows(&mut db,"SELECT COUNT(*),COUNT(DISTINCT x),SUM(DISTINCT x),AVG(x) FROM expected");
+        assert_eq!(result,expected);
+    }
+    #[test]
+    fn computed_output_is_not_evaluated_on_filtered_outer_rows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,10),(2,9223372036854775807)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT a.x+1 FROM a LEFT JOIN b ON a.k=b.k WHERE b.k IS NOT NULL"),vec![vec![Value::Integer(11)]]);
+        db.execute("CREATE TABLE out AS SELECT a.x+b.y AS total FROM a JOIN b ON a.k=b.k").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
     }
 }

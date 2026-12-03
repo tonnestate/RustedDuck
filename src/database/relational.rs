@@ -18,6 +18,8 @@ fn shifted(p:&Predicate,delta:usize)->Predicate{
 }
 #[derive(Clone,Copy)]
 struct Field{relation:usize,ty:LogicalType,lane:usize}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum JoinValueSource{Field(usize),Expression(usize)}
 
 impl Database{
     pub(super) fn select_join_rows(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
@@ -54,11 +56,25 @@ impl Database{
             right_maps.push(recodes.get(&r).cloned());
         }
         let mut headings=Vec::new();let mut requested=Vec::new();
+        let mut output_sources=Vec::<JoinValueSource>::new();
+        let mut expressions=Vec::<typed_arithmetic::JoinExpression>::new();
+        // Physical output order follows the join plan, including RIGHT
+        // JOIN swapping. SEMI/ANTI never expose the other input.
+        let mut expression_types=domains[l].clone();
+        if !kind.existence(){expression_types.extend_from_slice(&domains[r]);}
+        let expression_bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
+            let c=bind(n)?;
+            Ok(ColumnRef{relation:0,column:c.column+if c.relation==r{domains[l].len()}else{0}})
+        };
+        let mut bind_expression=|e:&sql::Scalar|->Result<(usize,LogicalType),DatabaseError>{
+            let b=typed_arithmetic::JoinExpression::bind(e,&expression_types,&expression_bind)?;
+            let id=expressions.len();let ty=b.ty();expressions.push(b);Ok((id,ty))
+        };
         let mut group_plan=None;
         let order=if aggregated{
-            let (mut plan,names,keys)=JoinGroupPlan::bind(s,domains,bind,&mut |c|{
+            let (mut plan,names,keys)=JoinGroupPlan::bind_with_expressions(s,domains,bind,&mut |c|{
                 if let Some(i)=requested.iter().position(|v|*v==c){i}else{let i=requested.len();requested.push(c);i}
-            },self.limits.max_groups)?;
+            },&mut bind_expression,self.limits.max_groups)?;
             plan.budget(0)?;
             group_plan=Some(plan);headings=names;keys
         }else{
@@ -68,12 +84,19 @@ impl Database{
                     for (r,columns) in schemas.iter().enumerate(){
                         if kind.existence()&&r!=0{continue;}
                         for (c,name) in columns.iter().enumerate(){
+                            output_sources.push(JoinValueSource::Field(requested.len()));
                             requested.push(ColumnRef{relation:r,column:c});headings.push(name.clone());
                         }
                     }
                 }
                 Item::Column(n)=>{
+                    output_sources.push(JoinValueSource::Field(requested.len()));
                     requested.push(bind(n)?);headings.push(alias.clone().unwrap_or_else(||n.column.clone()));
+                }
+                Item::Expression(e)=>{
+                    let (id,_)=bind_expression(e)?;
+                    output_sources.push(JoinValueSource::Expression(id));
+                    headings.push(alias.clone().unwrap_or_else(||e.label()));
                 }
                 Item::Aggregate(Agg::Count,None) if count_only=>headings.push(alias.clone().unwrap_or_else(||"count(*)".into())),
                 _=>return Err(error("projected joins currently support named columns, star and scalar COUNT(*)")),
@@ -82,9 +105,19 @@ impl Database{
         bind_order(&s.order,&headings,|n|{
             if count_only{return Err(error("ORDER BY must reference the aggregate output"));}
             let c=bind(n)?;
-            if let Some(i)=requested.iter().position(|v|*v==c){return Ok(i);}
-            let i=requested.len();requested.push(c);Ok(i)
+            if let Some(i)=requested.iter().position(|v|*v==c){
+                if let Some(slot)=output_sources.iter().position(|v|*v==JoinValueSource::Field(i)){return Ok(slot);}
+            }
+            let field=requested.len();requested.push(c);
+            let slot=output_sources.len();output_sources.push(JoinValueSource::Field(field));Ok(slot)
         })?};
+        drop(bind_expression);
+        let expr_types=expressions.iter().map(|b|b.ty()).collect::<Vec<_>>();
+        let mut expr_dictionary=dictionaries[l].clone();
+        let mut expr_work=0usize;
+        if !expressions.is_empty()&&(wide::width(&expression_types)>256||wide::width(&expr_types)>256){
+            return Err(error("computed JOIN output physical width limit"));
+        }
         // Gather each physical payload lane only once, even if an output
         // is repeated under several aliases or needed as a hidden sort key.
         let mut projections=[Vec::new(),Vec::new()];
@@ -100,8 +133,9 @@ impl Database{
         // WHERE over an outer join must observe the NULL-extended
         // output, not filter away possible ON matches beforehand.
         // For this first version project all lanes only when required.
-        if post_filter{
+        if post_filter||!expressions.is_empty(){
             for side in 0..2{
+                if kind.existence()&&side!=l{continue;}
                 projections[side]=(0..wide::width(&domains[side])).collect();
             }
             for c in &requested{offsets.insert(*c,wide::start(&domains[c.relation],c.column));}
@@ -157,20 +191,30 @@ impl Database{
                     .ok_or(QueryError::Overflow)?;
                 return Ok(());
             }
-            for row in 0..block.row_count(){
-                if mask.as_ref().is_some_and(|m|m.at(row)!=Some(Truth::True)){continue;}
-                if let Some(plan)=&mut group_plan{
-                    plan.fold(|i|{
+            // Evaluate only surviving rows, not discarded matches or
+            // input tuples that never joined. Keep one block of results.
+            let selected=mask.as_ref().map(|m|(0..block.row_count()).filter(|&i|m.at(i)==Some(Truth::True)).collect::<Vec<_>>());
+            let n=selected.as_ref().map_or(block.row_count(),Vec::len);
+            let computed=if expressions.is_empty()||n==0{None}else{
+                let mut lanes=Vec::new();
+                for b in &expressions{lanes.extend(b.eval(&block,selected.as_deref(),n,&mut expr_work,&mut expr_dictionary)?);}
+                Some(PredicateBlock::from_columns(n,lanes,cache_limit())?)
+            };
+            for i in 0..n{
+                let row=selected.as_ref().map_or(i,|v|v[i]);
+                let value=|source:JoinValueSource|match source{
+                    JoinValueSource::Field(i)=>{
                         let f=&fields[i];
                         super::wide_select::read_value_at(&block,f.ty,&dictionaries[f.relation],f.lane,row)
-                    })?;
-                    continue;
-                }
+                    }
+                    JoinValueSource::Expression(j)=>super::wide_select::read_value_at(
+                        computed.as_ref().expect("bound expression output"),expr_types[j],&expr_dictionary,
+                        wide::start(&expr_types,j),i),
+                };
+                if let Some(plan)=&mut group_plan{plan.fold(value)?;continue;}
                 if skip>0{skip-=1;continue;}
                 if order.is_empty()&&s.limit.is_some_and(|n|rows.len()>=n){break;}
-                let values=fields.iter().map(|f|
-                    super::wide_select::read_value_at(&block,f.ty,&dictionaries[f.relation],f.lane,row))
-                    .collect::<Vec<_>>();
+                let values=output_sources.iter().map(|&f|value(f)).collect::<Vec<_>>();
                 if let Some(k)=top_k{
                     let candidate=RankedRow{values,keys:&order};
                     if heap.len()<k{heap.push(candidate);}
@@ -503,7 +547,7 @@ impl Database{
                     }
                     if let Some(plan)=&mut self.group_plan{
                         let (inputs,fields,chosen)=(self.inputs,self.fields,&self.chosen);
-                        plan.fold(|i|{let (r,c)=fields[i];inputs[r].rows[chosen[r]].values[c].clone()})?;
+                        plan.fold(|source|{let JoinValueSource::Field(i)=source else{unreachable!("named multiway group")};let (r,c)=fields[i];inputs[r].rows[chosen[r]].values[c].clone()})?;
                         return Ok(false);
                     }
                     if self.order.is_empty(){
@@ -821,7 +865,7 @@ fn comparison_spans(op:Compare,lo:usize,hi:usize,n:usize)->[(usize,usize);2]{
 enum JoinGroupOutput{Key(usize),Agg(usize)}
 struct JoinGroupPlan{
     keys:Vec<usize>,
-    ops:Vec<(typed_arithmetic::AggregateBound,Option<usize>,bool)>,
+    ops:Vec<(typed_arithmetic::AggregateBound,Option<JoinValueSource>,bool)>,
     output:Vec<JoinGroupOutput>,
     states:std::collections::HashMap<Vec<Value>,JoinGroupState>,
     max_groups:usize,
@@ -836,6 +880,13 @@ impl JoinGroupPlan{
     fn bind(s:&Select,domains:&[Vec<LogicalType>],
         resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
         field:&mut impl FnMut(ColumnRef)->usize,max_groups:usize)
+        ->Result<(Self,Vec<String>,Vec<SortKey>),DatabaseError>{
+        Self::bind_with_expressions(s,domains,resolve,field,&mut |_|Err(error("computed aggregate requires a typed hash JOIN")),max_groups)
+    }
+    fn bind_with_expressions(s:&Select,domains:&[Vec<LogicalType>],
+        resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,
+        field:&mut impl FnMut(ColumnRef)->usize,
+        expression:&mut impl FnMut(&sql::Scalar)->Result<(usize,LogicalType),DatabaseError>,max_groups:usize)
         ->Result<(Self,Vec<String>,Vec<SortKey>),DatabaseError>{
         let group=s.groups.iter().map(resolve).collect::<Result<Vec<_>,_>>()?;
         let keys=group.iter().map(|&c|field(c)).collect::<Vec<_>>();
@@ -862,9 +913,18 @@ impl JoinGroupPlan{
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
                     headings.push(alias.clone().unwrap_or_else(||format!("{label}({}{})",if distinct{"DISTINCT "}else{""},n.as_ref().map_or("*",|n|n.column.as_str()))));
                     output.push(JoinGroupOutput::Agg(ops.len()));
-                    ops.push((typed_arithmetic::AggregateBound::value_only(*a),c.map(&mut *field),distinct&&!matches!(a,Agg::Min|Agg::Max)));
+                    ops.push((typed_arithmetic::AggregateBound::value_only(*a),c.map(&mut *field).map(JoinValueSource::Field),distinct&&!matches!(a,Agg::Min|Agg::Max)));
                 }
-                _=>return Err(error("comparison JOIN aggregate requires grouping columns or named aggregates")),
+                Item::AggregateExpression(a,e)=>{
+                    let (id,ty)=expression(e)?;
+                    typed_arithmetic::aggregate_type(*a,ty)?;
+                    let distinct=s.distinct_args.get(i).copied().unwrap_or(false);
+                    let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
+                    headings.push(alias.clone().unwrap_or_else(||format!("{label}({}{})",if distinct{"DISTINCT "}else{""},e.label())));
+                    output.push(JoinGroupOutput::Agg(ops.len()));
+                    ops.push((typed_arithmetic::AggregateBound::value_only(*a),Some(JoinValueSource::Expression(id)),distinct&&!matches!(a,Agg::Min|Agg::Max)));
+                }
+                _=>return Err(error("JOIN aggregate requires grouping columns or supported aggregates")),
             }
         }
         let order=bind_order(&s.order,&headings,|n|{
@@ -893,8 +953,8 @@ impl JoinGroupPlan{
         if self.cells>self.cell_limit{return Err(QueryError::GroupLimit);}
         Ok(())
     }
-    fn fold(&mut self,mut value:impl FnMut(usize)->Value)->Result<(),QueryError>{
-        let key=self.keys.iter().map(|&i|value(i)).collect::<Vec<_>>();
+    fn fold(&mut self,mut value:impl FnMut(JoinValueSource)->Value)->Result<(),QueryError>{
+        let key=self.keys.iter().map(|&i|value(JoinValueSource::Field(i))).collect::<Vec<_>>();
         if !self.states.contains_key(&key){self.insert_empty(key.clone())?;}
         let state=self.states.get_mut(&key).expect("bound group");
         for ((dst,support),(op,c,_)) in state.accumulators.iter_mut().zip(&mut state.supports).zip(&self.ops){
@@ -1041,7 +1101,7 @@ impl Database{
             if !a.map_or(null_pass[0],|r|r.pass)||!b.map_or(null_pass[1],|r|r.pass){return Ok(false);}
             if count_only{count=count.checked_add(1).ok_or(QueryError::Overflow)?;return Ok(false);}
             if let Some(plan)=&mut group_plan{
-                plan.fold(|i|{let (side,slot)=fields[i];(if side==0{a}else{b}).map_or(Value::Null,|r|r.values[slot].clone())})?;
+                plan.fold(|source|{let JoinValueSource::Field(i)=source else{unreachable!("named comparison group")};let (side,slot)=fields[i];(if side==0{a}else{b}).map_or(Value::Null,|r|r.values[slot].clone())})?;
                 return Ok(false);
             }
             if skip>0{skip-=1;return Ok(false);}
