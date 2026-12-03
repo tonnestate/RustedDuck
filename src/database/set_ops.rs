@@ -333,6 +333,39 @@ impl Database{
         }
         Ok(runs)
     }
+    // A private scalar-unit relation has one row. For plain exact
+    // integer, Boolean and NULL literals, the logical tuple is already
+    // present in the bound SQL tree. No expression program or physical
+    // scan is required. Casts, computed expressions, dictionary values,
+    // filters and aggregates retain the ordinary evaluator.
+    fn scalar_literal_run(&self,s:&Select,types:&[LogicalType])->Result<Option<(Vec<String>,Runs)>,DatabaseError>{
+        if !s.set_ops.is_empty()||!s.ctes.is_empty()||s.relations.len()!=1||
+            !s.joins.is_empty()||s.filter.is_some()||s.distinct.is_some()||!s.groups.is_empty()||
+            s.grouping_sets.is_some()||s.having.is_some()||s.qualify.is_some()||
+            !s.order.is_empty()||s.limit.is_some()||s.offset!=0||
+            s.items.len()!=types.len()||s.aliases.len()!=s.items.len(){
+            return Ok(None);
+        }
+        let rel=&s.relations[0];
+        if rel.alias!=".scalar_unit"||!self.catalog.get(&rel.table).is_some_and(|e|
+            e.rows==1&&e.names.len()==1&&e.names[0]=="_scalar_unit"&&e.types.as_slice()==[LogicalType::BigInt]){
+            return Ok(None);
+        }
+        let mut row=Vec::with_capacity(types.len());let mut names=Vec::with_capacity(types.len());
+        use crate::sql::Scalar;
+        for ((item,alias),&ty) in s.items.iter().zip(&s.aliases).zip(types){
+            let Item::Expression(e)=item else{return Ok(None);};
+            let v=match e{
+                Scalar::Literal(n)=>Value::from(*n),
+                Scalar::Boolean(v)=>Value::Boolean(*v),
+                _=>return Ok(None),
+            };
+            row.push(normalize(v,ty)?);
+            names.push(alias.clone().unwrap_or_else(||e.label()));
+        }
+        let mut runs=Runs::new(types.len());runs.push(row,1)?;
+        Ok(Some((names,runs)))
+    }
     // This path avoids the intermediate client-result-row limit for
     // simple scans. Complex admitted operands retain existing SELECT
     // execution and its bounds.
@@ -342,6 +375,7 @@ impl Database{
             // result. Preserve multiplicities across precedence levels.
             return self.set_runs(s,types);
         }
+        if let Some(result)=self.scalar_literal_run(&s,types)?{return Ok(result);}
         let native=s.set_ops.is_empty()&&s.relations.len()==1&&s.groups.is_empty()&&s.distinct.is_none()&&s.grouping_sets.is_none()&&s.having.is_none()
             &&s.order.is_empty()&&s.limit.is_none()&&s.offset==0
             &&s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)));
@@ -525,5 +559,30 @@ mod untyped_set_null_tests{
         assert_eq!(rows(&mut db,"SELECT NULL INTERSECT VALUES (NULL),('a')"),vec![vec![Value::Null]]);
         assert!(rows(&mut db,"SELECT NULL EXCEPT VALUES (NULL),('a')").is_empty());
         assert_eq!(merge_domain(LogicalType::BigInt,true,LogicalType::Boolean,false).unwrap(),(LogicalType::Boolean,false));
+    }
+}
+
+
+#[cfg(test)]
+mod scalar_literal_run_tests{
+    use super::*;
+    #[test]
+    fn exact_literals_use_run_boundary_and_keep_computed_fallback(){
+        let mut db=Database::default();
+        let data=vec!["(7,NULL)";512].join(",");
+        let q=format!("VALUES {data} UNION ALL VALUES (3+4,NULL) ORDER BY 1 LIMIT 2 OFFSET 511");
+        let ResultSet::Rows{columns,rows}=db.execute(&q).unwrap()else{panic!("rows");};
+        assert_eq!(columns,vec!["col0","col1"]);
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Null];2]);
+        assert!(db.catalog.is_empty());
+    }
+    #[test]
+    fn literal_runs_adopt_numeric_and_boolean_target_domains(){
+        let mut db=Database::default();
+        let q="VALUES (NULL,TRUE),(7,FALSE),(7,FALSE) UNION VALUES (CAST(7 AS DECIMAL(21,2)),FALSE)";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        let d=crate::numeric::DecimalType::new(21,2).unwrap();
+        assert_eq!(rows,vec![vec![Value::Null,Value::Boolean(true)],
+            vec![Value::Decimal(crate::numeric::Decimal::from_scaled(d,700).unwrap()),Value::Boolean(false)]]);
     }
 }
