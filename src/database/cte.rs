@@ -103,15 +103,12 @@ fn merge_payload(prior:Option<&Row>,mut candidate:Row,aggregates:&[(usize,Agg)])
                 Value::Integer(n)
             }
             Agg::Sum=>{
-                if *new==Value::Null{old.clone()}else{
-                    let n=match new{
-                        Value::Integer(n)=>*n,
-                        Value::Boolean(b)=>i128::from(u8::from(*b)),
-                        _=>return Err(QueryError::InvalidBindings.into()),
-                    };
-                    let prior=match old{Value::Null=>0,Value::Integer(n)=>*n,_=>return Err(QueryError::InvalidBindings.into())};
-                    Value::Integer(prior.checked_add(n).ok_or(QueryError::Overflow)?)
-                }
+                // Share the ordinary checked typed SUM kernel. Its
+                // finalized value remains a sufficient accumulator:
+                // DECIMAL(38,s), HUGEINT or DOUBLE respectively.
+                let mut value=old.clone();
+                super::wide_select::accumulate_value(&mut value,Agg::Sum,new.clone())?;
+                value
             }
         };
         candidate[i]=value;
@@ -570,10 +567,11 @@ impl Database{
                 Agg::Avg=>return Err(error("recursive AVG payload not yet supported")),
                 Agg::Count=>LogicalType::BigInt,
                 Agg::Sum=>{
-                    if types[i].is_float()||types[i].is_decimal()||matches!(types[i],LogicalType::Varchar|LogicalType::UHugeInt|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)){
-                        return Err(error("recursive SUM requires a supported signed/unsigned <=64-bit integer, HUGEINT or BOOLEAN"));
+                    let t=types[i];
+                    if !(t.signed()||t.unsigned()||t==LogicalType::HugeInt||t==LogicalType::Boolean||t.is_float()||t.is_decimal())||t==LogicalType::UHugeInt{
+                        return Err(error("recursive SUM requires a supported numeric or BOOLEAN input"));
                     }
-                    LogicalType::HugeInt
+                    super::typed_arithmetic::aggregate_type(Agg::Sum,t)?
                 }
                 _=>types[i],
             };
@@ -4170,5 +4168,45 @@ mod recursive_domain_embedding_tests{
         let ty=crate::numeric::DecimalType::new(21,2).unwrap();
         assert_eq!(rows,[100,200,300].into_iter().map(|n|vec![Value::Decimal(crate::numeric::Decimal::from_scaled(ty,n).unwrap())]).collect::<Vec<_>>());
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_typed_sum_port_tests{
+    use super::*;
+    #[test]
+    fn decimal_payload_accumulates_exactly_across_epochs(){
+        let input=crate::numeric::DecimalType::new(20,2).unwrap();
+        let target=crate::numeric::DecimalType::new(38,2).unwrap();
+        let types=[LogicalType::BigInt,LogicalType::Decimal(input)];
+        let r=|n|vec![Value::Integer(1),Value::Decimal(crate::numeric::Decimal::from_scaled(input,n).unwrap())];
+        let out=|n|vec![Value::Integer(1),Value::Decimal(crate::numeric::Decimal::from_scaled(target,n).unwrap())];
+        let mut state=RecursionState::new(Some(vec![0]),false,10,3);
+        state.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum)];
+        assert_eq!(state.admit(vec![r(900719925474099300),r(1)],&types).unwrap(),vec![out(900719925474099301)]);
+        assert_eq!(state.admit(vec![r(-1)],&types).unwrap(),vec![out(900719925474099300)]);
+        assert!(state.admit(vec![vec![Value::Integer(1),Value::Null]],&types).unwrap().is_empty());
+        assert_eq!(state.rows,vec![out(900719925474099300)]);
+    }
+    #[test]
+    fn floating_payload_uses_shared_sum_and_preserves_null(){
+        let types=[LogicalType::BigInt,LogicalType::Double];
+        let r=|v|vec![Value::Integer(1),v];
+        let mut state=RecursionState::new(Some(vec![0]),false,10,2);
+        state.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum)];
+        assert_eq!(state.admit(vec![r(Value::Null)],&types).unwrap(),vec![r(Value::Null)]);
+        assert_eq!(state.admit(vec![r(Value::float(1.5)),r(Value::float(2.25))],&types).unwrap(),vec![r(Value::float(3.75))]);
+        assert_eq!(state.admit(vec![r(Value::float(-0.75))],&types).unwrap(),vec![r(Value::float(3.0))]);
+    }
+    #[test]
+    fn decimal_payload_overflow_does_not_wrap(){
+        let t=crate::numeric::DecimalType::new(38,0).unwrap();
+        let types=[LogicalType::BigInt,LogicalType::Decimal(t)];
+        let row=|v|vec![Value::Integer(1),Value::Decimal(crate::numeric::Decimal::from_scaled(t,v).unwrap())];
+        let mut state=RecursionState::new(Some(vec![0]),true,10,3);
+        state.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum)];
+        state.admit(vec![row(10i128.pow(38)-1)],&types).unwrap();
+        assert!(state.admit(vec![row(1)],&types).is_err());
     }
 }
