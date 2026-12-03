@@ -1603,7 +1603,7 @@ impl Database{
             on_trees.push(OnTree::bind(predicate,domains,bind,&mut |c|slot(&mut columns,c),&mut on)?);
         }
         if s.asof{
-            if !matches!(kind,JoinType::Inner|JoinType::Left)||s.range_comparisons.len()!=1||
+            if s.range_comparisons.len()!=1||
                 !driving.is_some_and(|c|matches!(c.op,Compare::Lt|Compare::Le|Compare::Gt|Compare::Ge))||
                 !on_trees.is_empty()||equalities.iter().any(|c|c.op!=Compare::Eq){
                 return Err(error("ASOF requires exactly one ordered inequality and optional equality or NULL-safe equality keys"));

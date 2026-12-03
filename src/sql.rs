@@ -1357,7 +1357,12 @@ impl Parser<'_> {
             if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
             let name=self.ident()?;(format!("recurring.{name}"),name)
         }else{(first.clone(),first)};
-        let alias=if self.eat("as"){self.ident()?}else{default_alias};
+        let alias=if self.eat("as"){self.ident()?}
+            else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),
+                "where"|"join"|"inner"|"left"|"right"|"full"|"outer"|"semi"|"anti"|"cross"|"asof"|
+                "natural"|"using"|"on"|"group"|"having"|"window"|"qualify"|"order"|"limit"|"offset"|
+                "union"|"intersect"|"except"|"fetch"|"sample"|"tablesample"|"pivot"|"unpivot"|"with"|"returning"
+            )){self.ident()?}else{default_alias};
         Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None})
     }
     fn window_bound(&mut self,unit:FrameUnit)->Result<FrameBound,String>{
@@ -1945,8 +1950,8 @@ impl Parser<'_> {
             if explicit.is_some_and(JoinType::outer){self.eat("outer");}
             if !self.eat("join"){if explicit.is_some()||this_asof||natural{return Err("expected JOIN".into());}break;}
             if this_asof{
-                if !joins.is_empty()||!matches!(explicit,None|Some(JoinType::Inner|JoinType::Left)){
-                    return Err("ASOF currently supports two inputs and INNER or LEFT".into());
+                if !joins.is_empty(){
+                    return Err("ASOF currently supports two inputs".into());
                 }
                 asof=true;
             }

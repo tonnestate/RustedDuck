@@ -3295,7 +3295,7 @@ mod using_natural_join_port_tests{
         let (names,out)=rows(&mut db,"SELECT * FROM a LEFT JOIN b USING(k) ORDER BY k NULLS LAST");
         assert_eq!(names,vec!["x","k","y"]);
         assert_eq!(out,vec![vec![i(10),i(1),i(7)],vec![i(20),i(2),z.clone()],vec![i(30),z.clone(),z.clone()]]);
-        assert_eq!(rows(&mut db,"SELECT k,a.k,b.k FROM a RIGHT JOIN b USING(k) ORDER BY k NULLS LAST").1,
+        assert_eq!(rows(&mut db,"SELECT k,a.k,b.k FROM a RIGHT JOIN b USING(k) ORDER BY 1 NULLS LAST").1,
             vec![vec![i(1),i(1),i(1)],vec![i(3),z.clone(),i(3)],vec![z.clone(),z.clone(),z]]);
         assert_eq!(rows(&mut db,"SELECT k,SUM(x) FROM a JOIN b USING(k) GROUP BY k").1,vec![vec![i(1),i(10)]]);
         db.execute("CREATE TABLE out AS SELECT * FROM a JOIN b USING(k)").unwrap();
@@ -3311,10 +3311,44 @@ mod using_natural_join_port_tests{
         let i=Value::Integer;
         let (names,out)=rows(&mut db,"SELECT * FROM a NATURAL JOIN b");
         assert_eq!(names,vec!["k","t","x","y"]);assert_eq!(out,vec![vec![i(1),i(8),i(20),i(9)]]);
-        assert_eq!(rows(&mut db,"SELECT k,t,b.t,y FROM a ASOF LEFT JOIN b USING(k,t) ORDER BY k,t").1,
+        assert_eq!(rows(&mut db,"SELECT k,t,b.t,y FROM a ASOF LEFT JOIN b USING(k,t) ORDER BY 1,2").1,
             vec![vec![i(1),i(5),i(4),i(7)],vec![i(1),i(8),i(8),i(9)],vec![i(2),i(5),Value::Null,Value::Null]]);
         assert!(db.execute("SELECT * FROM a JOIN b USING(no_such_key)").is_err());
         assert!(db.execute("SELECT * FROM a FULL JOIN b USING(k)").is_err());
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod asof_outer_and_alias_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn asof_right_full_preserve_only_unselected_build_rows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (0),(5),(6),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(3),(4),(7),(NULL)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT l.x,r.x FROM a l ASOF RIGHT JOIN b r ON l.x>=r.x ORDER BY l.x NULLS LAST,r.x NULLS LAST"),
+            vec![vec![i(5),i(4)],vec![i(6),i(4)],vec![z.clone(),i(1)],vec![z.clone(),i(3)],vec![z.clone(),i(7)],vec![z.clone(),z.clone()]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a l ASOF FULL JOIN b r ON l.x>=r.x"),vec![vec![Value::Count(8)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a l ASOF FULL JOIN b r ON l.x>=r.x WHERE l.x IS NULL"),vec![vec![Value::Count(5)]]);
+        assert_eq!(rows(&mut db,"SELECT l.x FROM a l ASOF SEMI JOIN b r ON l.x>=r.x ORDER BY l.x"),vec![vec![i(5)],vec![i(6)]]);
+        assert_eq!(rows(&mut db,"SELECT l.x FROM a l ASOF ANTI JOIN b r ON l.x>=r.x ORDER BY l.x NULLS LAST"),vec![vec![i(0)],vec![z]]);
+    }
+    #[test]
+    fn implicit_relation_alias_does_not_consume_join_or_query_clauses(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT t.x FROM a t WHERE t.x>1"),vec![vec![Value::Integer(2)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a l JOIN a r ON l.x=r.x"),vec![vec![Value::Count(2)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a WHERE x>1"),vec![vec![Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT * FROM a ORDER BY x LIMIT 1"),vec![vec![Value::Integer(1)]]);
     }
 }

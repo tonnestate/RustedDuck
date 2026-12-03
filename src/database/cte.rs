@@ -2689,6 +2689,7 @@ impl Database{
             }
             let kind=s.joins[0];
             if kind==sql::JoinType::Full{return Err(error("FULL USING requires merged COALESCE key binding"));}
+            if s.asof&&kind==sql::JoinType::Right{return Err(error("ASOF RIGHT USING merged ordering coordinate not yet supported"));}
             let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown USING left input"))?;
             let right=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown USING right input"))?;
             if s.relations[0].alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
