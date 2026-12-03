@@ -1032,6 +1032,9 @@ impl Database{
         Ok(())
     }
 }
+pub(super) fn has_using_joins(s:&Select)->bool{
+    s.using_join.is_some()||s.set_ops.iter().any(|(_,rhs)|has_using_joins(rhs))
+}
 pub(super) fn has_outer_chains(s:&Select)->bool{
     (s.relations.len()>2&&(s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty()))||
         s.set_ops.iter().any(|(_,rhs)|has_outer_chains(rhs))
@@ -3182,8 +3185,10 @@ impl Database{
                     if kind==JoinType::Full{
                         let p=format!("_using_merge_{stage}_{vi}");
                         for row in &mut rows{
-                            let v=if row[li]==Value::Null{row[left_width+ri].clone()}else{row[li].clone()};
-                            row.push(Self::normalize_using_value(v,common)?);
+                            let (v,source)=if row[li]==Value::Null{
+                                (row[left_width+ri].clone(),domains[stage][ri])
+                            }else{(row[li].clone(),types[li])};
+                            row.push(if source==common{v}else{Self::normalize_using_value(v,common)?});
                         }
                         names.push(p.clone());visible[vi].1=p;visible[vi].2=common;
                     }else if kind==JoinType::Right{
@@ -4841,5 +4846,44 @@ mod using_chain_port_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
         assert_eq!(rows(&mut db,"TABLE out").1,vec![vec![Value::Integer(2)]]);
         assert_eq!(db.catalog.len(),4);
+    }
+}
+
+
+#[cfg(test)]
+mod using_chain_scope_tests{
+    use super::*;
+    #[test]
+    fn using_chain_as_right_set_operand_is_lowered_in_scope(){
+        let mut db=Database::default();
+        for sql in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT)","CREATE TABLE seed(k BIGINT)",
+            "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (2),(3)","INSERT INTO c VALUES (2),(2)","INSERT INTO seed VALUES (9)"]{
+            db.execute(sql).unwrap();
+        }
+        let q="SELECT k FROM seed UNION ALL SELECT k FROM a JOIN b USING(k) JOIN c USING(k) ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(2)],vec![Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),4);
+    }
+    #[test]
+    fn later_natural_binding_failure_restores_all_private_prefixes(){
+        let mut db=Database::default();
+        for sql in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(z BIGINT)",
+            "INSERT INTO a VALUES (1)","INSERT INTO b VALUES (1)","INSERT INTO c VALUES (1)"]{db.execute(sql).unwrap();}
+        assert!(db.execute("SELECT * FROM a JOIN b USING(k) NATURAL JOIN c").is_err());
+        assert_eq!(db.catalog.len(),3);
+        assert!(db.catalog.keys().all(|n|!n.starts_with('.')));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM a JOIN b USING(k) JOIN c ON k=z").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(1)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn full_chain_grouping_uses_one_visible_key_with_bag_counts(){
+        let mut db=Database::default();
+        for sql in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT)",
+            "INSERT INTO a VALUES (1),(1),(NULL)","INSERT INTO b VALUES (1),(2)","INSERT INTO c VALUES (2),(2),(NULL)"]{db.execute(sql).unwrap();}
+        let ResultSet::Rows{rows,..}=db.execute("SELECT k,COUNT(*) FROM a FULL JOIN b USING(k) FULL JOIN c USING(k) GROUP BY k ORDER BY k NULLS LAST").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Count(2)],vec![Value::Integer(2),Value::Count(2)],vec![Value::Null,Value::Count(2)]]);
+        assert_eq!(db.catalog.len(),3);
     }
 }
