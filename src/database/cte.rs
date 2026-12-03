@@ -2101,15 +2101,34 @@ impl Database{
             let mut predicates=Vec::new();split(filter,&mut predicates);
             let mut outer_keys=Vec::new();let mut inner_keys=Vec::new();let mut local_filters=Vec::new();
             let mut exact_keys=Vec::new();
+            let mut range_exists:Option<(usize,Compare,sql::Name)>=None;
             let outer=&self.catalog[&s.relations[0].table];
             let mut valid=true;
             for p in predicates{
-                if let C::ColumnCompare(a,Compare::Eq,b)=&p{
-                    let (l,r)=if a.qualifier.as_ref()==Some(&outer_alias)&&b.qualifier.as_ref()==Some(&inner.alias){(a,b)}
-                        else if b.qualifier.as_ref()==Some(&outer_alias)&&a.qualifier.as_ref()==Some(&inner.alias){(b,a)}
-                        else{valid=false;break;};
+                if let C::ColumnCompare(a,cmp,b)=&p{
+                    let (l,r,cmp)=if a.qualifier.as_ref()==Some(&outer_alias)&&b.qualifier.as_ref()==Some(&inner.alias){(a,b,*cmp)}
+                        else if b.qualifier.as_ref()==Some(&outer_alias)&&a.qualifier.as_ref()==Some(&inner.alias){
+                            (b,a,match cmp{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,
+                                Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,x=>*x})
+                        }else{valid=false;break;};
                     let lt=self.subquery_filter_type(l,&s.relations)?;
                     let rt=self.subquery_filter_type(r,&q.relations)?;
+                    if cmp!=Compare::Eq{
+                        // A single ordered edge is an existential
+                        // comparison against an extremal observation.
+                        // Multiple inequalities require a joint index.
+                        if exists.is_none()||range_exists.is_some()||lt!=rt||
+                            !(super::relational::numeric_key_family(lt,rt).is_some()||
+                                matches!(lt,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|
+                                    LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
+                                    LogicalType::TimestampNs|LogicalType::TimestampTz)){
+                            valid=false;break;
+                        }
+                        let col=outer.names.iter().position(|n|n==&l.column).ok_or_else(||error("unknown range correlation column"))?;
+                        if !original_names.contains(&l.column){return Err(error("invalid hidden range correlation column"));}
+                        range_exists=Some((col,cmp,r.clone()));
+                        continue;
+                    }
                     let family=super::relational::numeric_key_family(lt,rt);
                     let exact=lt!=rt&&family==Some(true);
                     // Admit mixed exact types only if the existing
@@ -2131,7 +2150,7 @@ impl Database{
                 }else if local(&p,&|n|self.subquery_filter_type(n,&q.relations).is_ok()){local_filters.push(p);}
                 else{valid=false;break;}
             }
-            if !valid||outer_keys.is_empty(){continue;}
+            if !valid||(outer_keys.is_empty()&&range_exists.is_none()){continue;}
             let (member_column,member_exact)=if let Some((_,_,lhs))=membership{
                 if lhs.qualifier.as_ref().is_some_and(|a|a!=&outer_alias)||!original_names.contains(&lhs.column){continue;}
                 let col=outer.names.iter().position(|n|n==&lhs.column).ok_or_else(||error("unknown membership input"))?;
@@ -2166,7 +2185,7 @@ impl Database{
                     }
                 }
                 if !valid_projection{continue;}
-                (None,None,LogicalType::Boolean)
+                (None,range_exists.as_ref().map(|(_,_,r)|Item::Column(r.clone())),LogicalType::Boolean)
             }else if membership.is_some(){
                 if q.distinct_args.iter().any(|&v|v){continue;}
                 (None,Some(q.items[0].clone()),LogicalType::Boolean)
@@ -2285,6 +2304,8 @@ impl Database{
                     if membership.is_some(){
                         if exact_support{marks.push(HashSet::new());}
                         else{charge(cells,1,6)?;extrema.push(QuantifiedMark::default());}
+                    }else if range_exists.is_some(){
+                        charge(cells,1,6)?;extrema.push(QuantifiedMark::default());
                     }else if let Some(op)=&op{states.push(op.initial());}else{
                         singles.push(None);
                         if ordered_single{charge(cells,1,sort_items.len().saturating_mul(2).saturating_add(2))?;best_keys.push(None);}
@@ -2302,6 +2323,8 @@ impl Database{
                             marks[id].insert(value);
                         }
                     }else{extrema[id].observe(value);}
+                }else if range_exists.is_some(){
+                    extrema[id].observe(value);
                 }else if let Some(negated)=exists{
                     singles[id]=Some(Value::Boolean(!negated));
                 }else if let Some(op)=&op{
@@ -2411,6 +2434,14 @@ impl Database{
                             Value::Boolean(v)=>Some(i64::from(u8::from(v))),
                             Value::Null=>None,_=>return Err(error("invalid membership mark")),
                         });
+                    }else if let Some((col,cmp,_))=&range_exists{
+                        let lhs=super::wide_select::read_value_at(&block,outer.types[*col],
+                            &outer.dictionary,wide::start(&outer.types,*col),row);
+                        // WHERE accepts TRUE only. UNKNOWN and FALSE
+                        // are both nonmatches; NOT EXISTS is two-valued.
+                        let matched=keys.get(&key).is_some_and(|&id|
+                            extrema[id].evaluate(&lhs,*cmp,false)==Value::Boolean(true));
+                        lanes[0].push(Some(i64::from(u8::from(matched!=exists.expect("range exists mode")))));
                     }else{
                         let value=keys.get(&key).map_or(&default,|&id|&encoded[id]);
                         for (dst,&v) in lanes.iter_mut().zip(value){dst.push(v);}
@@ -3505,5 +3536,47 @@ mod ordered_single_port_tests{
             vec![vec![i(1),i(2)],vec![i(2),z.clone()],vec![i(3),z]]);
         assert_eq!(rows(&mut db,"SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k ORDER BY 1 DESC NULLS LAST LIMIT 1) AS best FROM a AS o ORDER BY o.k"),
             vec![vec![i(1),i(8)],vec![i(2),i(4)],vec![i(3),Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod projected_range_exists_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn equality_partition_with_range_exists_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,3),(2,1,5),(3,2,2),(4,1,NULL),(5,NULL,1),(6,3,0),(7,1,3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2,1),(1,4,1),(1,99,0),(1,NULL,1),(2,NULL,1),(NULL,8,1)").unwrap();
+        let p="EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.v>o.x AND i.active=1)";
+        let sql=format!("SELECT o.id,{p} AS m,NOT {p} AS n FROM a AS o ORDER BY o.id");
+        let expected=(1..=7).map(|i|{
+            let matched=i==1||i==7;
+            vec![Value::Integer(i),Value::Boolean(matched),Value::Boolean(!matched)]
+        }).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,&sql),expected);
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE {p} OR o.id=2 ORDER BY o.id")),
+            [1,2,7].into_iter().map(|i|vec![Value::Integer(i)]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn global_range_exists_and_not_equal(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(NULL)").unwrap();
+        let b=Value::Boolean;let i=Value::Integer;
+        let sql="SELECT o.x,EXISTS(SELECT 1 FROM b AS i WHERE o.x<i.v) AS less,EXISTS(SELECT 1 FROM b AS i WHERE o.x<>i.v) AS different FROM a AS o ORDER BY o.x NULLS LAST";
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),b(true),b(true)],vec![i(2),b(false),b(false)],
+            vec![i(3),b(false),b(true)],vec![Value::Null,b(false),b(false)]]);
+        db.execute("DELETE FROM b").unwrap();
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),b(false),b(false)],vec![i(2),b(false),b(false)],
+            vec![i(3),b(false),b(false)],vec![Value::Null,b(false),b(false)]]);
     }
 }
