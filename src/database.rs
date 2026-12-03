@@ -1279,7 +1279,7 @@ impl Database{
                 (s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)))));
         let numeric_range_aggregate=!s.range_comparisons.is_empty()&&distinct.is_none()&&
             !s.distinct_args.iter().any(|&v|v)&&s.items.iter().all(|i|matches!(i,Item::Column(_)|Item::Aggregate(..)));
-        if floating&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v))&&!numeric_join&&!numeric_range_aggregate{
+        if floating&&s.relations.len()!=1&&!numeric_join&&!numeric_range_aggregate{
             return Err(error("numeric aggregate joins other than COUNT(*) and range aggregates not yet supported"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
@@ -1396,6 +1396,12 @@ impl Database{
         }
         if s.distinct_args.iter().any(|&v|v){
             if s.relations.len()!=1{return Err(error("DISTINCT aggregate joins not yet supported"));}
+            // Keep the existing compressed interval support for simple
+            // integer columns; computed and decimal/float arguments
+            // need the typed logical accumulator.
+            let typed=floating||s.items.iter().zip(&s.distinct_args).any(|(i,d)|
+                matches!(i,Item::AggregateExpression(..))||(!*d&&matches!(i,Item::Aggregate(Agg::Avg,_))));
+            if typed{return self.select_typed_aggregates(&s,&domains[0],&bind,filters[0].as_ref());}
             return self.select_distinct_aggregates(&s,&domains[0],&bind,filters[0].as_ref());
         }
         if s.relations.len()>1{
@@ -2684,5 +2690,48 @@ mod grouping_extensions_sql_tests{
         assert_eq!(db.catalog.len(),before);
         db.execute("CREATE TABLE rollup_out AS SELECT region,COUNT(*) AS n FROM sales GROUP BY ROLLUP(region) HAVING COUNT(*)>0").unwrap();
         assert_eq!(db.column_types("rollup_out"),Some(&[LogicalType::Integer,LogicalType::BigInt][..]));
+    }
+}
+
+
+#[cfg(test)]
+mod typed_distinct_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn computed_distinct_per_group_and_mixed_ordinary_aggregates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(g BIGINT,x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1,2),(1,2,1),(1,3,4),(1,NULL,4),(2,1,2),(2,1,2),(3,NULL,4)").unwrap();
+        let i=Value::Integer;let n=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT g,COUNT(DISTINCT x+y),SUM(DISTINCT x+y),AVG(DISTINCT x+y),COUNT(*) FROM t GROUP BY g ORDER BY g"),
+            vec![vec![i(1),Value::Count(2),i(10),Value::float(5.0),Value::Count(4)],
+                 vec![i(2),Value::Count(1),i(3),Value::float(3.0),Value::Count(2)],
+                 vec![i(3),Value::Count(0),n.clone(),n,Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT x+y),SUM(DISTINCT x+y),AVG(DISTINCT x+y) FROM t WHERE g=99"),
+            vec![vec![Value::Count(0),Value::Null,Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT x),AVG(y) FROM t WHERE g=2"),
+            vec![vec![Value::Count(1),Value::float(2.0)]]);
+    }
+    #[test]
+    fn decimal_distinct_matches_explicit_unique_input(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x DECIMAL(20,2))").unwrap();
+        db.execute("CREATE TABLE u(x DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO t VALUES (9007199254740992.00),(9007199254740993.00),(9007199254740993.00),(NULL)").unwrap();
+        db.execute("INSERT INTO u VALUES (9007199254740992.00),(9007199254740993.00)").unwrap();
+        let expected=rows(&mut db,"SELECT COUNT(x),SUM(x),AVG(x),MIN(x),MAX(x) FROM u");
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT x),SUM(DISTINCT x),AVG(DISTINCT x),MIN(DISTINCT x),MAX(DISTINCT x) FROM t"),expected);
+        assert_eq!(expected[0][0],Value::Count(2));
+    }
+    #[test]
+    fn double_distinct_and_ordinary_sum(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x DOUBLE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1.5),(1.5),(2.5),(NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT x),SUM(DISTINCT x),AVG(DISTINCT x),SUM(x) FROM t"),
+            vec![vec![Value::Count(2),Value::float(4.0),Value::float(2.0),Value::float(5.5)]]);
     }
 }
