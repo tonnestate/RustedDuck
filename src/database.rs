@@ -1277,13 +1277,9 @@ impl Database{
         }
         let uuid=domains.iter().any(|d|d.contains(&LogicalType::Uuid));
         let calendar=domains.iter().any(|d|d.iter().any(|t|t.is_temporal()));
-        // TIMETZ has a separate normalization obligation.
-        if s.relations.len()==1&&domains[0].contains(&LogicalType::TimeTz)&&s.distinct_args.iter().any(|&v|v){
-            return Err(error("TIMETZ DISTINCT aggregate normalization not yet supported"));
-        }
-        if s.relations.len()>1&&domains.iter().flatten().any(|t|*t==LogicalType::TimeTz){
-            return Err(error("TIMETZ joins require normalization"));
-        }
+        // TIMETZ already has an injective ordered mixed-radix
+        // physical coordinate, including its original offset. Same
+        // domain equality and ordering need no further recoding.
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
         // Canonical numeric coordinates can be compared for equality,
         // but must never be treated as numeric measures by the integer
@@ -3588,5 +3584,42 @@ mod mixed_temporal_join_port_tests{
         db.execute("CREATE TABLE c AS SELECT t FROM a FULL JOIN b USING(t)").unwrap();
         assert_eq!(db.column_types("c"),Some(&[LogicalType::TimestampMs][..]));
         assert_eq!(rows(&mut db,"TABLE c ORDER BY 1"),vec![vec![Value::TimestampMs(0)],vec![Value::TimestampMs(1)],vec![Value::TimestampMs(86_400_000)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod timetz_relational_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn timetz_identity_preserves_offset_and_duplicate_multiplicity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(t TIMETZ,id BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(t TIMETZ,id BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('13:00:00+01',1),('13:00:00+01',2),('12:00:00+00',3),(NULL,4)").unwrap();
+        db.execute("INSERT INTO b VALUES ('12:00:00+00',5),('11:00:00-01',6),('13:00:00+01',7),(NULL,8)").unwrap();
+        for (q,n) in [
+            ("SELECT COUNT(*) FROM a JOIN b ON a.t=b.t",3),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.t IS NOT DISTINCT FROM b.t",4),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.t<b.t",5),
+            ("SELECT COUNT(DISTINCT t) FROM a",2),
+        ]{assert_eq!(rows(&mut db,q),vec![vec![Value::Count(n)]]);}
+        assert_eq!(rows(&mut db,"SELECT b.id FROM a ASOF LEFT JOIN b ON a.t>=b.t ORDER BY a.id"),
+            vec![vec![Value::Integer(7)],vec![Value::Integer(7)],vec![Value::Integer(5)],vec![Value::Null]]);
+    }
+    #[test]
+    fn timetz_correlation_and_grouping_share_offset_sensitive_identity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(t TIMETZ,id BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(t TIMETZ)").unwrap();
+        db.execute("INSERT INTO a VALUES ('13:00:00+01',1),('12:00:00+00',2),(NULL,3)").unwrap();
+        db.execute("INSERT INTO b VALUES ('12:00:00+00'),('12:00:00+00'),(NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT o.id,EXISTS(SELECT 1 FROM b AS i WHERE i.t=o.t) AS e FROM a AS o ORDER BY o.id"),
+            vec![vec![Value::Integer(1),Value::Boolean(false)],vec![Value::Integer(2),Value::Boolean(true)],vec![Value::Integer(3),Value::Boolean(false)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT a.t),COUNT(*) FROM a JOIN b ON a.t=b.t"),
+            vec![vec![Value::Count(1),Value::Count(2)]]);
     }
 }

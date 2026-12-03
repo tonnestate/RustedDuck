@@ -912,7 +912,7 @@ mod exact_numeric_join_tests{
 // INTERVAL and TIME WITH TIME ZONE need separate normalization.
 pub(super) fn fixed_logical_join_type(t:LogicalType)->bool{
     matches!(t,LogicalType::Uuid|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|
-        LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz)
+        LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz)
 }
 // All naive timestamp precisions share the Unix epoch; DATE denotes
 // midnight. An i128 comparison coordinate covers the full finite
