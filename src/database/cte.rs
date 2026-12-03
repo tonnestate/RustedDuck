@@ -45,6 +45,36 @@ fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,Databa
 }
 
 type Row=Vec<Value>;
+// The anchor fixes the public type. An admitted recursive input must
+// have a lossless embedding into that domain. Do not silently round
+// exact coordinates or narrow the declared candidate domain.
+fn check_recursive_domains(anchor:&[LogicalType],candidate:&[LogicalType])->Result<(),DatabaseError>{
+    if anchor.len()!=candidate.len(){return Err(error("recursive term width mismatch"));}
+    for (&a,&b) in anchor.iter().zip(candidate){
+        if a==b{
+            if a==LogicalType::Interval{return Err(error("recursive INTERVAL normalization not yet supported"));}
+            continue;
+        }
+        let common=if super::relational::numeric_key_family(a,b).is_some(){
+            super::typed_arithmetic::math_common_domain(&[a,b])?
+        }else{
+            super::set_ops::common_schema(&[a],&[b])?[0]
+        };
+        if common!=a{return Err(error("recursive term requires lossless conversion to anchor types; use CAST"));}
+    }
+    Ok(())
+}
+fn normalize_recursive_candidates(rows:Vec<Row>,anchor:&[LogicalType],candidate:&[LogicalType])
+    ->Result<Vec<Row>,DatabaseError>{
+    check_recursive_domains(anchor,candidate)?;
+    if anchor==candidate{return Ok(rows);}
+    rows.into_iter().map(|row|{
+        if row.len()!=anchor.len(){return Err(error("recursive candidate width mismatch"));}
+        row.into_iter().zip(anchor.iter().zip(candidate)).map(|(value,(&a,&b))|{
+            if a==b{Ok(value)}else{Database::normalize_using_value(value,a)}
+        }).collect()
+    }).collect()
+}
 struct Keyed{
     columns:Vec<usize>,
     index:HashMap<Row,usize>,
@@ -580,18 +610,14 @@ impl Database{
                         // output schema. Use the same scoped lowering
                         // as a nonempty round, including USING/ASOF.
                         let recursive_types=self.with_ctes(term.clone(),|db,q|db.ctas_types(&q))?;
-                        if super::set_ops::common_schema(&types,&recursive_types)?!=types{
-                            return Err(error("recursive term requires lossless conversion to anchor types; use CAST"));
-                        }
+                        check_recursive_domains(&types,&recursive_types)?;
                     }
                     break;
                 }
                 if round==MAX_ROUNDS{return Err(error("recursive CTE iteration limit"));}
                 let (recursive_types,result)=self.select_typed(term.clone())?;
-                if super::set_ops::common_schema(&types,&recursive_types)?!=types{
-                    return Err(error("recursive term requires lossless conversion to anchor types; use CAST"));
-                }
                 let ResultSet::Rows{rows,..}=result else{return Err(error("recursive term requires rows"));};
+                let rows=normalize_recursive_candidates(rows,&types,&recursive_types)?;
                 delta=state.admit(rows,&types)?;
             }
             charge(cells,state.rows.len().max(1),width)?;
@@ -4108,5 +4134,41 @@ mod derived_recursive_reference_port_tests{
         let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(9)]]);
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_domain_embedding_tests{
+    use super::*;
+    #[test]
+    fn exact_integer_into_decimal_anchor_and_declared_narrowing_guard(){
+        let ty=crate::numeric::DecimalType::new(21,2).unwrap();
+        let anchor=[LogicalType::Decimal(ty)];
+        let candidate=[LogicalType::BigInt];
+        let values=vec![vec![Value::Integer(9007199254740993)],vec![Value::Integer(-7)],vec![Value::Null]];
+        let rows=normalize_recursive_candidates(values,&anchor,&candidate).unwrap();
+        assert_eq!(rows,vec![
+            vec![Value::Decimal(crate::numeric::Decimal::from_scaled(ty,900719925474099300).unwrap())],
+            vec![Value::Decimal(crate::numeric::Decimal::from_scaled(ty,-700).unwrap())],
+            vec![Value::Null],
+        ]);
+        assert!(check_recursive_domains(&candidate,&anchor).is_err());
+        assert!(check_recursive_domains(&[LogicalType::Float],&[LogicalType::Double]).is_err());
+        assert!(check_recursive_domains(&[LogicalType::Double],&candidate).is_err());
+        assert!(check_recursive_domains(&[],&candidate).is_err());
+    }
+    #[test]
+    fn recursive_decimal_anchor_admits_integer_candidate_and_deduplicates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(x DECIMAL(21,2))").unwrap();
+        db.execute("CREATE TABLE edge(a DECIMAL(21,2),b BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1.00)").unwrap();
+        db.execute("INSERT INTO edge VALUES (1.00,2),(2.00,3),(3.00,1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed UNION SELECT e.b FROM t JOIN edge e ON t.x=e.a) SELECT x FROM t ORDER BY x";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        let ty=crate::numeric::DecimalType::new(21,2).unwrap();
+        assert_eq!(rows,[100,200,300].into_iter().map(|n|vec![Value::Decimal(crate::numeric::Decimal::from_scaled(ty,n).unwrap())]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),2);
     }
 }
