@@ -1101,9 +1101,9 @@ struct OrderedJoinRow{values:Vec<Value>,pass:bool}
 #[derive(Clone,Copy)]
 struct OrderedJoinCondition{left:usize,right:usize,op:Compare}
 #[derive(Clone,PartialEq,Eq,Hash)]
-enum OrderedEqualityKey{Exact(ExactJoinKey),Interval(i128),Temporal(i128),Logical(Value)}
+pub(super) enum OrderedEqualityKey{Exact(ExactJoinKey),Interval(i128),Temporal(i128),Logical(Value)}
 impl OrderedEqualityKey{
-    fn from_value(v:&Value)->Self{
+    pub(super) fn from_value(v:&Value)->Self{
         if let Value::Interval(i)=v{return Self::Interval(super::set_ops::interval_key(i));}
         if let Some(t)=temporal_join_key(v){return Self::Temporal(t);}
         match exact_join_key(v){Ok(k)=>Self::Exact(k),Err(_)=>Self::Logical(v.clone())}

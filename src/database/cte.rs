@@ -2165,12 +2165,19 @@ impl Database{
         use sql::{Condition as C,Scalar as S};
         use crate::predicate::Compare;
         use super::typed_arithmetic::{AggregateBound,AggregateState};
-        #[derive(PartialEq,Eq,Hash)]
-        enum Key { Logical(Value), Exact(super::relational::ExactJoinKey) }
-        let normalize=|value:Value,exact:bool|->Result<Key,DatabaseError>{
-            if exact&&value!=Value::Null{
-                Ok(Key::Exact(super::relational::exact_join_key(&value)?))
-            }else{Ok(Key::Logical(value))}
+        use super::relational::OrderedEqualityKey as Key;
+        // The delimiter and membership quotient use the same exact
+        // logical equivalence as ordered JOIN partitions. No physical
+        // timestamp narrowing or calendar payload rewrite is needed.
+        let compatible=|lt:LogicalType,rt:LogicalType|->bool{
+            if super::relational::naive_temporal_pair(lt,rt){return true;}
+            let family=super::relational::numeric_key_family(lt,rt);
+            if lt==rt{
+                family.is_some()||matches!(lt,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Interval)||
+                    super::relational::fixed_logical_join_type(lt)
+            }else{
+                family.is_some()&&super::typed_arithmetic::math_common_domain(&[lt,rt]).is_ok()
+            }
         };
         if !has_scalar_projection_subqueries(s)||s.relations.len()!=1||!s.joins.is_empty()||
             !s.groups.is_empty()||s.having.is_some()||s.grouping_sets.is_some()||
@@ -2236,7 +2243,6 @@ impl Database{
             let Some(filter)=q.filter.take()else{continue;};
             let mut predicates=Vec::new();split(filter,&mut predicates);
             let mut outer_keys=Vec::new();let mut inner_keys=Vec::new();let mut local_filters=Vec::new();
-            let mut exact_keys=Vec::new();
             let mut range_exists:Option<(usize,Compare,sql::Name)>=None;
             let outer=&self.catalog[&s.relations[0].table];
             let mut valid=true;
@@ -2253,13 +2259,7 @@ impl Database{
                         // A single ordered edge is an existential
                         // comparison against an extremal observation.
                         // Multiple inequalities require a joint index.
-                        let family=super::relational::numeric_key_family(lt,rt);
-                        let compatible=if lt==rt{
-                            family.is_some()||lt==LogicalType::Boolean||super::relational::fixed_logical_join_type(lt)
-                        }else{
-                            family.is_some()&&super::typed_arithmetic::math_common_domain(&[lt,rt]).is_ok()
-                        };
-                        if exists.is_none()||range_exists.is_some()||!compatible{
+                        if exists.is_none()||range_exists.is_some()||!compatible(lt,rt){
                             valid=false;break;
                         }
                         let col=outer.names.iter().position(|n|n==&l.column).ok_or_else(||error("unknown range correlation column"))?;
@@ -2267,21 +2267,7 @@ impl Database{
                         range_exists=Some((col,cmp,r.clone()));
                         continue;
                     }
-                    let family=super::relational::numeric_key_family(lt,rt);
-                    let exact=lt!=rt&&family==Some(true);
-                    // Admit mixed exact types only if the existing
-                    // binder can represent their full common domain.
-                    // Mixed exact/float, unrepresentable signed/unsigned
-                    // and excessive decimal precision remain guarded.
-                    if lt!=rt{
-                        if family.is_none()||super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){valid=false;break;}
-                    }else if family.is_none()&&!matches!(lt,
-                        LogicalType::Boolean|LogicalType::Varchar|LogicalType::Date|LogicalType::Time|
-                        LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
-                        LogicalType::TimestampNs|LogicalType::TimestampTz){
-                        valid=false;break;
-                    }
-                    exact_keys.push(exact);
+                    if !compatible(lt,rt){valid=false;break;}
                     let col=outer.names.iter().position(|n|n==&l.column).ok_or_else(||error("unknown outer correlation column"))?;
                     if !original_names.contains(&l.column){return Err(error("invalid hidden correlation column"));}
                     outer_keys.push(col);inner_keys.push(r.clone());
@@ -2289,24 +2275,15 @@ impl Database{
                 else{valid=false;break;}
             }
             if !valid||(outer_keys.is_empty()&&range_exists.is_none()){continue;}
-            let (member_column,member_exact)=if let Some((_,_,lhs))=membership{
+            let member_column=if let Some((_,_,lhs))=membership{
                 if lhs.qualifier.as_ref().is_some_and(|a|a!=&outer_alias)||!original_names.contains(&lhs.column){continue;}
                 let col=outer.names.iter().position(|n|n==&lhs.column).ok_or_else(||error("unknown membership input"))?;
                 let Item::Column(rhs)=&q.items[0]else{continue;};
                 let rt=self.subquery_filter_type(rhs,&q.relations)?;
                 let lt=outer.types[col];
-                // Reuse the same exact common coordinate as JOINs and
-                // correlation keys. No exact/float coercion is admitted.
-                let family=super::relational::numeric_key_family(lt,rt);
-                let exact=lt!=rt&&family==Some(true);
-                if lt!=rt{
-                    if family.is_none()||super::typed_arithmetic::math_common_domain(&[lt,rt]).is_err(){continue;}
-                }else if family.is_none()&&lt!=LogicalType::Boolean&&!super::relational::fixed_logical_join_type(lt){continue;}
-                // The shared ordered comparison preserves exact mixed
-                // decimal/integer coordinates. Binary floats use their
-                // canonical logical key; exact/float remains guarded.
-                (Some(col),exact)
-            }else{(None,false)};
+                if !compatible(lt,rt){continue;}
+                Some(col)
+            }else{None};
             let (aggregate,measure,ty)=if exists.is_some(){
                 // EXISTS ignores payloads, but still binds admitted
                 // named projections; aggregate subqueries are different.
@@ -2414,9 +2391,9 @@ impl Database{
             q.distinct=None;q.limit=None;q.offset=0;q.order.clear();
             q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
             let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|->Result<Vec<Key>,DatabaseError>{
-                outer_keys.iter().zip(&exact_keys).map(|(&col,&exact)|normalize(
-                    super::wide_select::read_value_at(block,entry.types[col],
-                    &entry.dictionary,wide::start(&entry.types,col),row),exact)).collect()
+                Ok(outer_keys.iter().map(|&col|Key::from_value(
+                    &super::wide_select::read_value_at(block,entry.types[col],
+                    &entry.dictionary,wide::start(&entry.types,col),row))).collect())
             };
             let mut keys=HashMap::<Vec<Key>,usize>::new();
             let op=aggregate.map(AggregateBound::value_only);
@@ -2427,7 +2404,7 @@ impl Database{
             let mut prefixes=Vec::<std::collections::BinaryHeap<super::RankedRow<'_>>>::new();
             let mut marks=Vec::<HashSet<Key>>::new();
             let mut extrema=Vec::<QuantifiedMark>::new();
-            let mut distinct_values=HashSet::<(usize,Value)>::new();
+            let mut distinct_values=HashSet::<(usize,super::typed_arithmetic::AggregateDistinctKey)>::new();
             let mut work=0usize;
             for b in 0..outer.table.block_count(){
                 let block=outer.table.block_at(b)?;
@@ -2462,7 +2439,7 @@ impl Database{
             let mut consume=|id:usize,value:Value,rank:Vec<Value>,cells:&mut usize|->Result<(),DatabaseError>{
                 if membership.is_some(){
                     if exact_support{
-                        let value=normalize(value,member_exact)?;
+                        let value=Key::from_value(&value);
                         if !marks[id].contains(&value){
                             charge(cells,1,8)?;
                             marks[id].insert(value);
@@ -2475,7 +2452,7 @@ impl Database{
                 }else if let Some(op)=&op{
                     if distinct_argument{
                         if value==Value::Null{return Ok(());}
-                        if !distinct_values.insert((id,value.clone())){return Ok(());}
+                        if !distinct_values.insert((id,super::typed_arithmetic::AggregateDistinctKey::from_value(&value))){return Ok(());}
                         charge(cells,1,2+wide::width(&[ty]))?;
                     }
                     op.fold(&mut states[id],value)?;
@@ -2502,7 +2479,8 @@ impl Database{
                         skipped[id]+=1;return Ok(());
                     }
                     if single_first&&singles[id].is_some(){return Ok(());}
-                    if distinct_projection&&singles[id].as_ref()==Some(&value){return Ok(());}
+                    if distinct_projection&&singles[id].as_ref().is_some_and(|v|
+                        super::typed_arithmetic::AggregateDistinctKey::from_value(v)==super::typed_arithmetic::AggregateDistinctKey::from_value(&value)){return Ok(());}
                     if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
                 }
                 Ok(())
@@ -2530,8 +2508,8 @@ impl Database{
                             work=work.checked_add(1).ok_or(QueryError::Overflow)?;
                             if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
                             probe.clear();
-                            for (&(t,lane),&exact) in coords.iter().zip(&exact_keys){
-                                probe.push(normalize(super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row),exact)?);
+                            for &(t,lane) in &coords{
+                                probe.push(Key::from_value(&super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row)));
                             }
                             if let Some(&id)=keys.get(probe.as_slice()){
                                 let value=payload.map_or(Value::Integer(1),|(t,lane)|
@@ -2553,8 +2531,7 @@ impl Database{
                     if row.len()!=key_width+usize::from(measure.is_some())+sort_items.len(){return Err(error("scalar correlation width mismatch"));}
                     let rank=row.split_off(key_width+usize::from(measure.is_some()));
                     let value=if measure.is_some(){row.pop().expect("bound measure")}else{Value::Integer(1)};
-                    let key=row.into_iter().zip(&exact_keys).map(|(v,&exact)|normalize(v,exact))
-                        .collect::<Result<Vec<_>,_>>()?;
+                    let key=row.iter().map(Key::from_value).collect::<Vec<_>>();
                     if let Some(&id)=keys.get(&key){consume(id,value,rank,cells)?;}
                 }
             }
@@ -2594,7 +2571,7 @@ impl Database{
                         let lhs=super::wide_select::read_value_at(&block,outer.types[col],
                             &outer.dictionary,wide::start(&outer.types,col),row);
                         let mark=if exact_support{
-                            let lhs=normalize(lhs,member_exact)?;
+                            let lhs=Key::from_value(&lhs);
                             membership_mark(keys.get(&key).map(|&id|&marks[id]),&lhs,&Key::Logical(Value::Null),all)
                         }else{
                             keys.get(&key).map_or(Value::Boolean(all),|&id|extrema[id].evaluate(&lhs,cmp,all))
@@ -4393,5 +4370,42 @@ mod recursive_interval_identity_tests{
         let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![interval(1,0)]]);
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod normalized_temporal_correlation_tests{
+    use super::*;
+    #[test]
+    fn mixed_temporal_delimiters_and_quantified_marks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k DATE,t TIMESTAMP_S)").unwrap();
+        db.execute("CREATE TABLE b(k TIMESTAMP_MS,t TIMESTAMP_MS)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'1970-01-01','1970-01-01 00:00:00'),(2,'1970-01-01','1970-01-01 00:00:01'),(3,'1970-01-02',NULL),(4,NULL,'1970-01-01 00:00:00')").unwrap();
+        db.execute("INSERT INTO b VALUES ('1970-01-01 00:00:00','1970-01-01 00:00:00.000'),('1970-01-01 00:00:00','1970-01-01 00:00:00.500'),('1970-01-01 00:00:00',NULL)").unwrap();
+        let sub="(SELECT i.t FROM b AS i WHERE i.k=o.k)";
+        let q=format!("SELECT o.id,o.t IN {sub} AS m,o.t < ANY {sub} AS a,EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k AND i.t>o.t) AS e,(SELECT COUNT(*) FROM b AS i WHERE i.k=o.k) AS n FROM a AS o ORDER BY o.id");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("rows");};
+        let i=Value::Integer;let b=Value::Boolean;
+        assert_eq!(rows,vec![vec![i(1),b(true),b(true),b(true),i(3)],
+            vec![i(2),Value::Null,Value::Null,b(false),i(3)],
+            vec![i(3),b(false),b(false),b(false),i(0)],
+            vec![i(4),b(false),b(false),b(false),i(0)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn interval_delimiter_and_membership_use_normalized_identity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k INTERVAL,x INTERVAL)").unwrap();
+        db.execute("CREATE TABLE b(k INTERVAL,x INTERVAL)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'1 month','2 days'),(2,'30 days','48 hours'),(3,'1 day','2 days')").unwrap();
+        db.execute("INSERT INTO b VALUES ('720 hours','48 hours')").unwrap();
+        let q="SELECT o.id,o.x IN (SELECT i.x FROM b AS i WHERE i.k=o.k) AS m,EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k) AS e FROM a AS o ORDER BY o.id";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Boolean(true),Value::Boolean(true)],
+            vec![Value::Integer(2),Value::Boolean(true),Value::Boolean(true)],
+            vec![Value::Integer(3),Value::Boolean(false),Value::Boolean(false)]]);
+        assert_eq!(db.catalog.len(),2);
     }
 }
