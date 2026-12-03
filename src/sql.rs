@@ -823,7 +823,7 @@ impl Parser<'_> {
     // Reparse in the current catalog/type scope during statement
     // preparation. Round-trip equality prevents token reinterpretation.
     fn subquery_start(&self)->bool{
-        matches!(self.peek(),Some(Token::Word(w)) if w=="select"||w=="with")
+        matches!(self.peek(),Some(Token::Word(w)) if w=="select"||w=="with"||w=="values")
     }
     fn subquery_source(&mut self)->Result<Scalar,String>{
         if !self.subquery_start(){return Err("expected SELECT subquery".into());}
@@ -1793,6 +1793,7 @@ impl Parser<'_> {
     // WITH is a query-local prefix, not a catalog mutation.
     fn query(&mut self)->Result<Select,String>{
         if self.eat("with"){self.with_select()}
+        else if self.eat("values"){self.select_compound(true)}
         else{self.word("select")?;self.select()}
     }
     fn with_select(&mut self)->Result<Select,String>{
@@ -1854,34 +1855,76 @@ impl Parser<'_> {
             ctes.push(Cte{name,columns,source,recursive,key,payload});
             if !self.take(Token::Comma){break;}
         }
-        self.word("select")?;
-        let mut query=self.select()?;query.ctes=ctes;Ok(query)
+        let values=self.eat("values");
+        if !values{self.word("select")?;}
+        let mut query=self.select_compound(values)?;query.ctes=ctes;Ok(query)
     }
-    fn select(&mut self)->Result<Select,String>{
+    fn select(&mut self)->Result<Select,String>{self.select_compound(false)}
+    fn select_compound(&mut self,values:bool)->Result<Select,String>{
         let mut budget=32;
-        let mut select=self.set_term(&mut budget)?;
+        let mut select=self.set_term(&mut budget,values)?;
         loop{
             let kind=if self.eat("union"){SetKind::Union}
                 else if self.eat("except"){SetKind::Except}else{break;};
             budget=budget.checked_sub(1).ok_or("set operation limit")?;
             let all=self.eat("all");if !all{self.eat("distinct");}
             let by_name=if kind==SetKind::Union&&self.eat("by"){self.word("name")?;true}else{false};
-            self.word("select")?;
-            select.set_ops.push((SetOp{kind,all,by_name},self.set_term(&mut budget)?));
+            let values=self.eat("values");
+            if !values{self.word("select")?;}
+            select.set_ops.push((SetOp{kind,all,by_name},self.set_term(&mut budget,values)?));
         }
         let (order,limit,offset)=self.select_tail()?;
         select.order=order;select.limit=limit;select.offset=offset;
         Ok(select)
     }
-    fn set_term(&mut self,budget:&mut usize)->Result<Select,String>{
-        let mut select=self.select_core()?;
+    fn set_term(&mut self,budget:&mut usize,values:bool)->Result<Select,String>{
+        let mut select=if values{self.values_core(budget)?}else{self.select_core()?};
         while self.eat("intersect"){
             *budget=budget.checked_sub(1).ok_or("set operation limit")?;
             let all=self.eat("all");if !all{self.eat("distinct");}
-            self.word("select")?;
-            select.set_ops.push((SetOp{kind:SetKind::Intersect,all,by_name:false},self.select_core()?));
+            let values=self.eat("values");
+            if !values{self.word("select")?;}
+            let rhs=if values{self.values_core(budget)?}else{self.select_core()?};
+            select.set_ops.push((SetOp{kind:SetKind::Intersect,all,by_name:false},rhs));
         }
         Ok(select)
+    }
+    // VALUES is a bag of scalar rows. Reuse scalar projection and
+    // positional UNION ALL type alignment. A multirow right operand
+    // remains nested, so EXCEPT/INTERSECT see the whole input bag.
+    fn values_core(&mut self,budget:&mut usize)->Result<Select,String>{
+        fn unit(items:Vec<Item>)->Select{
+            let width=items.len();
+            Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false;width],
+                items,relations:vec![Relation{table:"range".into(),alias:".scalar_unit".into(),json_source:None,
+                    series_source:Some(SeriesSource{args:vec![Some(1)],input_columns:vec![None],
+                        temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
+                    unnest_source:None,ppr_source:None,derived:None}],
+                equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),
+                join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),
+                joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,
+                aliases:(0..width).map(|i|Some(format!("col{i}"))).collect(),
+                order:Vec::new(),limit:None,offset:0}
+        }
+        let mut first:Option<Select>=None;
+        loop{
+            self.expect(Token::L)?;
+            let mut items=Vec::new();
+            loop{
+                if items.len()>=256{return Err("VALUES column limit".into());}
+                items.push(Item::Expression(self.scalar(0)?));
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;
+            let row=unit(items);
+            if let Some(q)=&mut first{
+                if q.items.len()!=row.items.len(){return Err("VALUES row width mismatch".into());}
+                *budget=budget.checked_sub(1).ok_or("VALUES/set operation limit")?;
+                q.set_ops.push((SetOp{kind:SetKind::Union,all:true,by_name:false},row));
+            }else{first=Some(row);}
+            if !self.take(Token::Comma){break;}
+        }
+        Ok(first.expect("at least one VALUES row"))
     }
     fn select_core(&mut self)->Result<Select,String>{
         let distinct=if self.eat("distinct"){
@@ -2377,6 +2420,7 @@ impl Parser<'_> {
             let stmt=Statement::Drop(self.ident()?);
             Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt})
         }else if self.eat("select"){Ok(Statement::Select(self.select()?))}
+        else if self.eat("values"){Ok(Statement::Select(self.select_compound(true)?))}
         else if self.eat("with"){Ok(Statement::Select(self.with_select()?))}
         else{Err("unsupported SQL statement".into())}
     }
@@ -3857,5 +3901,38 @@ mod nested_with_port_tests{
         assert_eq!(rows,vec![vec![crate::database::Value::Integer(1),crate::database::Value::Integer(2)]]);
         let crate::database::ResultSet::Rows{rows,..}=db.execute("SELECT x FROM a").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![crate::database::Value::Integer(9)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod values_query_port_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn values_bag_and_compound_precedence(){
+        let mut db=Database::default();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"VALUES (2),(1),(2) ORDER BY 1"),vec![vec![i(1)],vec![i(2)],vec![i(2)]]);
+        assert_eq!(rows(&mut db,"VALUES (1),(2),(3) EXCEPT VALUES (1),(3)"),vec![vec![i(2)]]);
+        assert_eq!(rows(&mut db,"VALUES (1),(2) INTERSECT VALUES (2),(3)"),vec![vec![i(2)]]);
+        assert!(db.execute("VALUES (1,2),(3)").is_err());
+    }
+    #[test]
+    fn values_cte_and_recursive_seed(){
+        let mut db=Database::default();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"WITH seed(x) AS (VALUES (1),(2)) SELECT x FROM seed ORDER BY x"),vec![vec![i(1)],vec![i(2)]]);
+        assert_eq!(rows(&mut db,"WITH RECURSIVE t(x) AS (VALUES (CAST(1 AS BIGINT)),(CAST(2 AS BIGINT)) UNION SELECT CAST(x+2 AS BIGINT) FROM t WHERE x<3) SELECT x FROM t ORDER BY x"),
+            [1,2,3,4].into_iter().map(|n|vec![i(n)]).collect::<Vec<_>>());
+        assert_eq!(rows(&mut db,"SELECT d.x FROM (VALUES (1),(2)) AS d(x) ORDER BY d.x"),vec![vec![i(1)],vec![i(2)]]);
+    }
+    #[test]
+    fn values_using_key_raw_frontier(){
+        let mut db=Database::default();
+        assert_eq!(rows(&mut db,"WITH RECURSIVE t(k,v) USING KEY(k) AS (VALUES (CAST(1 AS BIGINT),CAST(1 AS BIGINT)) UNION ALL SELECT k,CAST(v+1 AS BIGINT) FROM t WHERE v<4) SELECT k,v FROM t"),
+            vec![vec![Value::Integer(1),Value::Integer(4)]]);
     }
 }
