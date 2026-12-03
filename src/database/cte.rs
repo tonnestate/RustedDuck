@@ -3122,8 +3122,26 @@ impl Database{
             let query=parse_subquery(self,&source.query)?;
             // The identity CTE path shares compressed blocks; computed
             // relations use the existing bounded typed builder.
-            let entry=self.cte_entry(sql::Cte{name:relation.alias.clone(),columns:source.columns,
-                source:query,recursive:false,key:None,payload:Vec::new()},cells)?;
+            let entry=if relation.alias==".set_operand"{
+                // This is a private positional bag, not a user-named
+                // derived table. Preserve arbitrary output headings
+                // (including repeated names or expression labels)
+                // without imposing the public identifier constraint.
+                let (types,result)=self.select_typed(query)?;
+                let ResultSet::Rows{columns:headings,rows}=result else{return Err(error("grouped query requires rows"));};
+                if headings.len()!=types.len()||types.is_empty()||wide::width(&types)>256||
+                    rows.iter().any(|r|r.len()!=types.len()){
+                    return Err(error("grouped query schema mismatch"));
+                }
+                charge(cells,rows.len().max(1),wide::width(&types))?;
+                let internal=(0..types.len()).map(|i|format!("_set_col_{i}")).collect();
+                let mut entry=self.build_cte(internal,types,rows)?;
+                entry.names=headings;
+                entry
+            }else{
+                self.cte_entry(sql::Cte{name:relation.alias.clone(),columns:source.columns,
+                    source:query,recursive:false,key:None,payload:Vec::new()},cells)?
+            };
             let name=temporary_relation_name(&self.catalog,backups.len(),"derived")?;
             self.catalog.insert(name.clone(),entry);
             relation.table=name.clone();backups.push((name,None));

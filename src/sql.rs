@@ -468,7 +468,7 @@ pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<Str
     out.insert(n.column.clone());Ok(())
 }
 #[derive(Clone,Copy)]
-enum QueryHead{Select,Values,Table}
+enum QueryHead{Select,Values,Table,Grouped}
 struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,with_depth:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>,having_aggregates:Option<Vec<(String,Item,bool)>>}
 impl Parser<'_> {
     fn peek(&self)->Option<&Token>{self.tokens.get(self.at)}
@@ -829,6 +829,9 @@ impl Parser<'_> {
     }
     fn subquery_source(&mut self)->Result<Scalar,String>{
         if !self.subquery_start(){return Err("expected SELECT subquery".into());}
+        self.capture_query_tokens()
+    }
+    fn capture_query_tokens(&mut self)->Result<Scalar,String>{
         let start=self.at;let mut nesting=0usize;
         while let Some(t)=self.peek(){
             match t{
@@ -1798,7 +1801,8 @@ impl Parser<'_> {
         else{let head=self.query_head()?;self.select_compound(head)}
     }
     fn query_head(&mut self)->Result<QueryHead,String>{
-        if self.eat("values"){Ok(QueryHead::Values)}
+        if self.take(Token::L){Ok(QueryHead::Grouped)}
+        else if self.eat("values"){Ok(QueryHead::Values)}
         else if self.eat("table"){Ok(QueryHead::Table)}
         else{self.word("select")?;Ok(QueryHead::Select)}
     }
@@ -1896,8 +1900,21 @@ impl Parser<'_> {
         match head{
             QueryHead::Select=>self.select_core(),
             QueryHead::Values=>self.values_core(budget),
-            QueryHead::Table=>{
-                let relation=self.relation()?;
+            QueryHead::Table|QueryHead::Grouped=>{
+                // Parentheses define a separate query scope, including
+                // its ORDER/LIMIT/OFFSET and WITH definitions. Keep it
+                // as one operand rather than flattening its bag.
+                let relation=if matches!(head,QueryHead::Grouped){
+                    let mut i=self.at;
+                    while self.tokens.get(i)==Some(&Token::L){i+=1;}
+                    if !matches!(self.tokens.get(i),Some(Token::Word(w)) if matches!(w.as_str(),"select"|"values"|"table"|"with")){
+                        return Err("expected query inside set operand parentheses".into());
+                    }
+                    let Scalar::TextLiteral(query)=self.capture_query_tokens()?else{return Err("invalid grouped query".into());};
+                    Relation{table:".derived".into(),alias:".set_operand".into(),json_source:None,
+                        series_source:None,unnest_source:None,ppr_source:None,
+                        derived:Some(DerivedSource{query,columns:None})}
+                }else{self.relation()?};
                 Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
                     items:vec![Item::Star],relations:vec![relation],equalities:Vec::new(),range_comparisons:Vec::new(),
                     join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,
@@ -2440,6 +2457,7 @@ impl Parser<'_> {
         }else if self.eat("select"){Ok(Statement::Select(self.select()?))}
         else if self.eat("values"){Ok(Statement::Select(self.select_compound(QueryHead::Values)?))}
         else if self.eat("table"){Ok(Statement::Select(self.select_compound(QueryHead::Table)?))}
+        else if self.take(Token::L){Ok(Statement::Select(self.select_compound(QueryHead::Grouped)?))}
         else if self.eat("with"){Ok(Statement::Select(self.with_select()?))}
         else{Err("unsupported SQL statement".into())}
     }
@@ -3981,5 +3999,44 @@ mod table_query_port_tests{
         let mut db=Database::default();
         let q="WITH RECURSIVE t(x) AS (VALUES (CAST(1 AS BIGINT)) UNION ALL SELECT CAST(x+1 AS BIGINT) FROM t WHERE x<3) TABLE t ORDER BY x";
         assert_eq!(rows(&mut db,q),[1,2,3].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
+    }
+}
+
+
+#[cfg(test)]
+mod parenthesized_set_operand_port_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn parentheses_control_set_precedence_and_preserve_bags(){
+        let mut db=Database::default();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"(VALUES (1),(2) UNION VALUES (3)) INTERSECT VALUES (2),(3) ORDER BY 1"),
+            vec![vec![i(2)],vec![i(3)]]);
+        assert!(rows(&mut db,"VALUES (1),(2) INTERSECT (VALUES (2),(3) EXCEPT VALUES (2))").is_empty());
+        assert_eq!(rows(&mut db,"VALUES (2),(2) INTERSECT ALL (VALUES (2),(2),(2))"),vec![vec![i(2)],vec![i(2)]]);
+    }
+    #[test]
+    fn local_sort_slice_and_nested_scope_do_not_escape_operand(){
+        let mut db=Database::default();
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,"(VALUES (3),(1) ORDER BY 1 LIMIT 1) UNION ALL (VALUES (5),(2) ORDER BY 1 DESC LIMIT 1) ORDER BY 1"),
+            vec![vec![i(1)],vec![i(5)]]);
+        assert_eq!(rows(&mut db,"VALUES (0) UNION ALL (WITH t(x) AS (VALUES (4),(8)) SELECT x FROM t ORDER BY x LIMIT 1) ORDER BY 1"),
+            vec![vec![i(0)],vec![i(4)]]);
+        assert!(db.column_types("t").is_none());
+        assert_eq!(rows(&mut db,"((VALUES (2),(1))) ORDER BY 1"),vec![vec![i(1)],vec![i(2)]]);
+    }
+    #[test]
+    fn positional_headings_and_error_cleanup(){
+        let mut db=Database::default();
+        let ResultSet::Rows{columns,rows}=db.execute("(SELECT 1 AS x,2 AS x) UNION ALL SELECT 3 AS y,4 AS z ORDER BY 1").unwrap()else{panic!("rows");};
+        assert_eq!(columns,vec!["x","x"]);
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(3),Value::Integer(4)]]);
+        assert!(db.execute("VALUES (1) UNION ALL (WITH local(x) AS (VALUES (2)) SELECT absent FROM local)").is_err());
+        assert!(db.column_types("local").is_none());
+        assert!(db.execute("VALUES (1) UNION ALL (1+2)").is_err());
     }
 }
