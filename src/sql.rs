@@ -316,7 +316,7 @@ pub(crate) struct Select {
     pub join_expressions:Vec<(usize,Scalar,Compare,Scalar)>,
     pub join_predicates:Vec<Scalar>,
     // ASOF is directional and emits at most one right observation.
-    pub asof:bool,
+    pub asof:bool,pub positional:bool,
     // Empty pending list means NATURAL. After schema binding the
     // resolved list identifies the visible merged column names.
     pub using_join:Option<Vec<String>>,pub using_columns:Vec<String>,
@@ -1256,7 +1256,7 @@ impl Parser<'_> {
             let Scalar::TextLiteral(query)=self.subquery_source()?else{return Err("invalid derived query".into());};
             // Explicit aliases are supported with or without AS.
             let alias=if self.eat("as"){self.ident()?}
-                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"asof"|"natural"|"using"|"group"|"window"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
+                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"asof"|"positional"|"natural"|"using"|"group"|"window"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
                 else{".derived".into()};
             let columns=if self.take(Token::L){
                 let mut names=vec![self.ident()?];
@@ -1360,7 +1360,7 @@ impl Parser<'_> {
         let alias=if self.eat("as"){self.ident()?}
             else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),
                 "where"|"join"|"inner"|"left"|"right"|"full"|"outer"|"semi"|"anti"|"cross"|"asof"|
-                "natural"|"using"|"on"|"group"|"having"|"window"|"qualify"|"order"|"limit"|"offset"|
+                "positional"|"natural"|"using"|"on"|"group"|"having"|"window"|"qualify"|"order"|"limit"|"offset"|
                 "union"|"intersect"|"except"|"fetch"|"sample"|"tablesample"|"pivot"|"unpivot"|"with"|"returning"
             )){self.ident()?}else{default_alias};
         Ok(Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None})
@@ -1920,7 +1920,7 @@ impl Parser<'_> {
                 unnest_source:None,ppr_source:None,derived:None}
         };
         let mut relations=vec![first];let mut equalities=Vec::new();let mut range_comparisons=Vec::new();let mut joins=Vec::new();
-        let mut join_expressions=Vec::new();let mut join_predicates=Vec::new();let mut asof=false;let mut using_join=None;
+        let mut join_expressions=Vec::new();let mut join_predicates=Vec::new();let mut asof=false;let mut positional=false;let mut using_join=None;
         loop{
             let comma=self.take(Token::Comma);
             let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};
@@ -1936,6 +1936,11 @@ impl Parser<'_> {
                 relations.push(relation);joins.push(JoinType::Inner);
                 if relations.len()>16{return Err("too many relations".into());}
                 continue;
+            }
+            if self.eat("positional"){
+                if !joins.is_empty(){return Err("POSITIONAL currently requires exactly two inputs".into());}
+                self.word("join")?;relations.push(self.relation()?);
+                joins.push(JoinType::Full);positional=true;continue;
             }
             let natural=self.eat("natural");
             let this_asof=self.eat("asof");
@@ -2026,6 +2031,9 @@ impl Parser<'_> {
                 }
                 if join_predicates.len()>32||join_expressions.len()>32{return Err("JOIN condition limit".into());}
             }
+        }
+        if positional&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("POSITIONAL requires two ordinary or derived inputs".into());
         }
         if using_join.is_some()&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("USING/NATURAL requires two ordinary or derived inputs".into());
@@ -2135,7 +2143,7 @@ impl Parser<'_> {
         if qualify.is_some()&&!items.iter().any(|i|matches!(i,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)))){
             return Err("QUALIFY requires a projected window function".into());
         }
-        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,join_expressions,join_predicates,asof,using_join,using_columns:Vec::new(),joins,filter,groups,grouping_sets,having,qualify,aliases,
+        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,join_expressions,join_predicates,asof,positional,using_join,using_columns:Vec::new(),joins,filter,groups,grouping_sets,having,qualify,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{

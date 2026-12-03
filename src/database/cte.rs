@@ -1271,7 +1271,7 @@ impl Database{
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
-            equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
+            equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
         let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
@@ -2683,6 +2683,27 @@ impl Database{
     // the merged visible schema while keeping qualified input columns.
     fn bind_using_joins(&mut self,s:&mut Select,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.positional{
+            if s.relations.len()!=2||s.joins.as_slice()!=[sql::JoinType::Full]||s.asof||
+                s.using_join.is_some()||!s.equalities.is_empty()||!s.range_comparisons.is_empty()||
+                !s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
+                return Err(error("invalid POSITIONAL shape"));
+            }
+            let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown POSITIONAL left input"))?;
+            let right=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown POSITIONAL right input"))?;
+            if s.relations[0].alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
+            // The unfiltered cardinality is max(N,M), regardless of
+            // NULLs or duplicate values. Reuse the native COUNT path.
+            if s.filter.is_none()&&s.groups.is_empty()&&s.having.is_none()&&s.grouping_sets.is_none()&&
+                s.qualify.is_none()&&matches!(s.items.as_slice(),[Item::Aggregate(Agg::Count,None)])&&
+                !s.distinct_args.iter().any(|&v|v){
+                let keep=usize::from(right.rows>left.rows);
+                s.relations=vec![s.relations[keep].clone()];
+                s.joins.clear();s.positional=false;
+            }else{
+                self.materialize_full_using(s,&[],cells,backups)?;
+            }
+        }
         if let Some(mut keys)=s.using_join.take(){
             if s.relations.len()!=2||s.joins.len()!=1||!s.equalities.is_empty()||
                 !s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
@@ -2858,8 +2879,38 @@ impl Database{
                 if n.qualifier.is_some()||!out_aliases.iter().any(|a|a.as_ref()==Some(&n.column)){remap(n)?;}
             }
         }
-        let ResultSet::Rows{mut rows,..}=self.select(q)?else{return Err(error("FULL USING requires row result"));};
-        charge(cells,rows.len().max(1),wide::width(&types))?;
+        let mut rows=if s.positional{
+            // The physical scan preserves input order. Do not push
+            // predicates or LIMIT below pairing: either changes ordinals.
+            let count=self.catalog[&s.relations[0].table].rows.max(self.catalog[&s.relations[1].table].rows);
+            if count>self.limits.max_result_rows{return Err(QueryError::JoinOutputLimit.into());}
+            charge(cells,count.max(1),wide::width(&types))?;
+            let left_width=schemas[0].len();
+            let right_width=schemas[1].len();
+            let mut rows=vec![vec![Value::Null;left_width+right_width];count];
+            for side in 0..2{
+                let entry=&self.catalog[&s.relations[side].table];
+                let mut table=entry.table.query_view(cache_limit())?;
+                let mut ordinal=0usize;
+                let start=if side==0{0}else{left_width};
+                table.visit_indexed(None,|_,block,selection|{
+                    for row in selection.rows(){
+                        let dst=rows.get_mut(ordinal).ok_or(QueryError::InvalidBindings)?;
+                        for (i,&ty) in entry.types.iter().enumerate(){
+                            dst[start+i]=super::wide_select::read_value_at(block,ty,&entry.dictionary,wide::start(&entry.types,i),row);
+                        }
+                        ordinal=ordinal.checked_add(1).ok_or(QueryError::Overflow)?;
+                    }
+                    Ok(())
+                })?;
+                if ordinal!=entry.rows{return Err(error("POSITIONAL row count mismatch"));}
+            }
+            rows
+        }else{
+            let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("FULL USING requires row result"));};
+            charge(cells,rows.len().max(1),wide::width(&types))?;
+            rows
+        };
         for row in &mut rows{
             for (_,_,l,r) in &merged{
                 let v=if row[*l]==Value::Null{row[*r].clone()}else{row[*l].clone()};
@@ -2872,7 +2923,7 @@ impl Database{
             unnest_source:None,ppr_source:None,derived:None}];
         s.items=items;s.aliases=out_aliases;s.distinct_args=distinct;
         s.joins.clear();s.equalities.clear();s.range_comparisons.clear();s.join_predicates.clear();s.join_expressions.clear();
-        s.using_columns.clear();
+        s.using_columns.clear();s.positional=false;
         Ok(())
     }
     fn materialize_join_expressions(&mut self,s:&mut Select,cells:&mut usize,
@@ -3319,7 +3370,7 @@ impl Database{
             let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
                 items:vec![Item::Column(sql::Name{qualifier:None,column:"_group_row".into()})],
                 relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
-                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
+                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
                 filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
                 order:Vec::new(),limit:None,offset:0};
             let result=self.select(q);
@@ -3372,7 +3423,7 @@ impl Database{
         let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Column(sql::Name{qualifier:None,column:"_qualify_row".into()})],
             relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
-                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
+                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
             filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
             order:Vec::new(),limit:None,offset:0};
         let result=self.select(q);

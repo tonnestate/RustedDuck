@@ -1235,7 +1235,7 @@ impl Database{
             if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
         }
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
-        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||s.using_join.is_some()||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
+        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||s.positional||s.using_join.is_some()||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
@@ -3395,5 +3395,46 @@ mod full_using_join_port_tests{
         db.execute("INSERT INTO c VALUES (1),(2),(3)").unwrap();
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a NATURAL JOIN c").1,vec![vec![Value::Count(6)]]);
         assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+#[cfg(test)]
+mod positional_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->(Vec<String>,Vec<Vec<Value>>){
+        let ResultSet::Rows{columns,rows}=db.execute(sql).unwrap()else{panic!("rows");};(columns,rows)
+    }
+    #[test]
+    fn positional_pairs_duplicate_null_and_unequal_lengths(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (9),(1),(1),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (5),(NULL),(7)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        let (names,out)=rows(&mut db,"SELECT * FROM a POSITIONAL JOIN b");
+        assert_eq!(names,vec!["x","y"]);
+        assert_eq!(out,vec![vec![i(9),i(5)],vec![i(1),z.clone()],vec![i(1),i(7)],vec![z.clone(),z.clone()]]);
+        assert_eq!(rows(&mut db,"SELECT x,y FROM a POSITIONAL JOIN b WHERE x=1").1,
+            vec![vec![i(1),z.clone()],vec![i(1),i(7)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*),COUNT(y),SUM(x+y) FROM a POSITIONAL JOIN b").1,
+            vec![vec![Value::Count(4),Value::Count(2),i(22)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a POSITIONAL JOIN b").1,vec![vec![Value::Count(4)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn positional_empty_side_and_qualified_duplicate_names(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        db.execute("INSERT INTO b VALUES (4),(8)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT l.x AS lx,r.x AS rx FROM a l POSITIONAL JOIN b r").1,
+            vec![vec![Value::Null,Value::Integer(4)],vec![Value::Null,Value::Integer(8)]]);
+        assert!(db.execute("SELECT x FROM a POSITIONAL JOIN b").is_err());
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a POSITIONAL JOIN b").1,vec![vec![Value::Count(2)]]);
+        db.execute("DELETE FROM b").unwrap();
+        assert_eq!(rows(&mut db,"SELECT * FROM a POSITIONAL JOIN b").1,Vec::<Vec<Value>>::new());
+        assert_eq!(db.catalog.len(),2);
     }
 }
