@@ -1073,6 +1073,19 @@ impl JoinGroupPlan{
 struct OrderedJoinRow{values:Vec<Value>,pass:bool}
 #[derive(Clone,Copy)]
 struct OrderedJoinCondition{left:usize,right:usize,op:Compare}
+#[derive(PartialEq,Eq,Hash)]
+enum OrderedEqualityKey{Exact(ExactJoinKey),Logical(Value)}
+fn ordered_partition_key(row:&OrderedJoinRow,conditions:&[OrderedJoinCondition],right:bool)
+    ->Option<Vec<OrderedEqualityKey>>{
+    conditions.iter().filter(|c|c.op==Compare::Eq).map(|c|{
+        let v=&row.values[if right{c.right}else{c.left}];
+        if *v==Value::Null{return None;}
+        Some(match exact_join_key(v){
+            Ok(k)=>OrderedEqualityKey::Exact(k),
+            Err(_)=>OrderedEqualityKey::Logical(v.clone()),
+        })
+    }).collect()
+}
 impl Database{
     #[inline(never)]
     pub(super) fn select_comparison_join(&self,s:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
@@ -1188,11 +1201,30 @@ impl Database{
                 Ok(())
             })?;
         }
-        if let Some(plan)=&mut group_plan{plan.budget(cells)?;}
         let [left,right]=inputs;
-        let mut index=(0..right.len()).filter(|&j|!matches!(right[j].values[driving.right],Value::Null)).collect::<Vec<_>>();
-        index.sort_unstable_by(|&a,&b|compare_values(&right[a].values[driving.right],&right[b].values[driving.right],false,false));
-        let n=index.len();
+        // The range driver stays first. All remaining equality edges
+        // define a canonical quotient of the right-hand observations.
+        // NULL equality coordinates cannot enter any matching partition.
+        let equalities=&conditions[1..];
+        let key_width=equalities.iter().filter(|c|c.op==Compare::Eq).count();
+        let mut index=std::collections::HashMap::<Vec<OrderedEqualityKey>,Vec<usize>>::new();
+        for (j,b) in right.iter().enumerate(){
+            if b.values[driving.right]==Value::Null{continue;}
+            if let Some(key)=ordered_partition_key(b,equalities,true){
+                projected_charge(&mut cells,1,MAX_PROJECTED_JOIN_CELLS)?;
+                if !index.contains_key(&key){
+                    projected_charge(&mut cells,key_width.saturating_mul(4).saturating_add(4),MAX_PROJECTED_JOIN_CELLS)?;
+                }
+                index.entry(key).or_default().push(j);
+            }
+        }
+        for bucket in index.values_mut(){
+            bucket.sort_unstable_by(|&a,&b|compare_join_values(&right[a].values[driving.right],&right[b].values[driving.right]));
+        }
+        if let Some(plan)=&mut group_plan{plan.budget(cells)?;}
+        let bucket_for=|a:&OrderedJoinRow|->&[usize]{
+            ordered_partition_key(a,equalities,false).and_then(|k|index.get(&k)).map_or(&[],Vec::as_slice)
+        };
         let mut matched_right=if matches!(kind,JoinType::Right|JoinType::Full){vec![false;right.len()]}else{Vec::new()};
         let mut count=0u128;let mut rows=Vec::new();let mut heap=BinaryHeap::<RankedRow<'_>>::new();
         let max=self.limits.max_result_rows;
@@ -1222,34 +1254,36 @@ impl Database{
             }
             Ok(order.is_empty()&&s.limit.is_some_and(|n|rows.len()>=n))
         };
-        // One comparison plus INNER COUNT(*) has no residual or
-        // NULL-extension work. Count candidate intervals, not tuples.
-        if count_only&&kind==JoinType::Inner&&conditions.len()==1{
+        // Equality partitions discharge their predicates before the
+        // range search. With no other residual inequalities, INNER
+        // COUNT(*) counts whole intervals without expanding matches.
+        if count_only&&kind==JoinType::Inner&&equalities.iter().all(|c|c.op==Compare::Eq){
             drop(emit);
             for a in &left{
                 let key=&a.values[driving.left];
                 if matches!(key,Value::Null){continue;}
-                let lo=index.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)==Ordering::Less);
-                let hi=index.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)!=Ordering::Greater);
-                let spans=comparison_spans(driving.op,lo,hi,n);
+                let bucket=bucket_for(a);
+                let lo=bucket.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)==Ordering::Less);
+                let hi=bucket.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)!=Ordering::Greater);
+                let spans=comparison_spans(driving.op,lo,hi,bucket.len());
                 count=count.checked_add(spans.iter().map(|&(a,b)|(b-a) as u128).sum::<u128>()).ok_or(QueryError::Overflow)?;
             }
             return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,max);
         }
         let mut done=false;
         'left:for a in &left{
-            let key=&a.values[driving.left];
+            let key=&a.values[driving.left];let bucket=bucket_for(a);
             let spans=if matches!(key,Value::Null){[(0,0);2]}else{
-                let lo=index.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)==Ordering::Less);
-                let hi=index.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)!=Ordering::Greater);
-                comparison_spans(driving.op,lo,hi,n)
+                let lo=bucket.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)==Ordering::Less);
+                let hi=bucket.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)!=Ordering::Greater);
+                comparison_spans(driving.op,lo,hi,bucket.len())
             };
             let mut matched=false;
             'candidates:for (start,end) in spans{
-                for &j in &index[start..end]{
-                    projected_charge(&mut work,conditions.len(),self.limits.max_factor_rows)?;
+                for &j in &bucket[start..end]{
+                    projected_charge(&mut work,conditions.len().saturating_sub(key_width),self.limits.max_factor_rows)?;
                     let b=&right[j];
-                    if !conditions[1..].iter().all(|c|ordered_test(&a.values[c.left],&b.values[c.right],c.op)){continue;}
+                    if !equalities.iter().filter(|c|c.op!=Compare::Eq).all(|c|ordered_test(&a.values[c.left],&b.values[c.right],c.op)){continue;}
                     matched=true;
                     if kind.existence(){break 'candidates;}
                     if !matched_right.is_empty(){matched_right[j]=true;}
@@ -1491,5 +1525,38 @@ mod multiway_computed_output_port_tests{
         db.execute("INSERT INTO c VALUES (2,7),(3,7),(3,NULL)").unwrap();
         let sql="SELECT COUNT(*),SUM(DISTINCT a.x+b.y+c.z),AVG(a.x+b.y+c.z) FROM a JOIN b ON a.k=b.k JOIN c ON b.k<c.k";
         assert_eq!(rows(&mut db,sql),vec![vec![Value::Count(6),Value::Integer(19),Value::float(19.0)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod partitioned_range_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn equality_partition_count_contracts_whole_range_intervals(){
+        let mut limits=Limits::default();limits.max_factor_rows=250;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a(g BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(g BIGINT,x BIGINT)").unwrap();
+        let values=(0..20).flat_map(|g|(0..5).map(move |x|format!("({g},{x})"))).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO a VALUES {values}")).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES {values}")).unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.g=b.g AND a.x<b.x"),
+            vec![vec![Value::Count(200)]]);
+    }
+    #[test]
+    fn mixed_exact_and_text_partitions_preserve_full_join_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(g BIGINT,t VARCHAR,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(g DECIMAL(20,2),t VARCHAR,x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740993,'a',1),(9007199254740992,'a',1),(NULL,'a',1)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740993.00,'b',2),(9007199254740993.00,'a',2),(NULL,'a',2)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.g=b.g AND a.t=b.t AND a.x<b.x"),
+            vec![vec![Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a FULL JOIN b ON a.g=b.g AND a.t=b.t AND a.x<b.x"),
+            vec![vec![Value::Count(5)]]);
     }
 }
