@@ -1851,7 +1851,7 @@ impl Drop for SubqueryDepth{
 enum CorrelationProjection{
     Scalar,
     Exists{negated:bool},
-    Membership{negated:bool,lhs:sql::Name},
+    Membership{op:crate::predicate::Compare,all:bool,lhs:sql::Name},
 }
 fn direct_correlation_projection(e:&sql::Scalar)->Option<(&str,CorrelationProjection)>{
     use sql::Scalar as S;
@@ -1871,10 +1871,9 @@ fn direct_correlation_projection(e:&sql::Scalar)->Option<(&str,CorrelationProjec
             let [S::TextLiteral(src)]=args.as_slice()else{return None;};
             Some((src,CorrelationProjection::Exists{negated:true}))
         }
-        S::BinaryCall(F::SubqueryQuantified(op,all),args)
-            if (*op==Compare::Eq&& !*all)||(*op==Compare::Ne&& *all)=>{
+        S::BinaryCall(F::SubqueryQuantified(op,all),args)=>{
             let [S::Column(lhs),S::TextLiteral(src)]=args.as_slice()else{return None;};
-            Some((src,CorrelationProjection::Membership{negated:*all,lhs:lhs.clone()}))
+            Some((src,CorrelationProjection::Membership{op:*op,all:*all,lhs:lhs.clone()}))
         }
         _=>None,
     }
@@ -1889,7 +1888,7 @@ pub(super) fn has_mark_filter(s:&Select)->bool{
     use crate::predicate::Compare;
     fn scan(c:&C,complex:bool,count:&mut usize)->bool{
         match c{
-            C::SubqueryCompare(_,op,all,_)=> (*op==Compare::Eq&& !*all)||(*op==Compare::Ne&& *all),
+            C::SubqueryCompare(..)=>true,
             C::SubqueryExists(_)=>{*count+=1;complex},
             C::And(a,b)=>{
                 let x=scan(a,complex,count);let y=scan(b,complex,count);x||y
@@ -1910,7 +1909,7 @@ fn collect_filter_marks(c:&sql::Condition,items:&mut Vec<Item>){
     use crate::predicate::Compare;
     match c{
         C::SubqueryExists(src)=>items.push(Item::Expression(S::BinaryCall(F::SubqueryExists,vec![S::TextLiteral(src.clone())]))),
-        C::SubqueryCompare(n,op,all,src) if (*op==Compare::Eq&& !*all)||(*op==Compare::Ne&& *all)=>{
+        C::SubqueryCompare(n,op,all,src)=>{
             items.push(Item::Expression(S::BinaryCall(F::SubqueryQuantified(*op,*all),
                 vec![S::Column(n.clone()),S::TextLiteral(src.clone())])));
         }
@@ -1926,7 +1925,7 @@ fn replace_filter_marks(c:&mut sql::Condition,slots:&mut impl Iterator<Item=Opti
         C::SubqueryExists(_)=>{
             if let Some(n)=slots.next().ok_or_else(||error("missing EXISTS mark slot"))?{*c=C::Truth(n);}
         }
-        C::SubqueryCompare(_,op,all,_) if (*op==Compare::Eq&& !*all)||(*op==Compare::Ne&& *all)=>{
+        C::SubqueryCompare(..)=>{
             if let Some(n)=slots.next().ok_or_else(||error("missing membership mark slot"))?{*c=C::Truth(n);}
         }
         C::And(a,b)|C::Or(a,b)=>{replace_filter_marks(a,slots)?;replace_filter_marks(b,slots)?;}
@@ -1981,6 +1980,46 @@ fn membership_mark<T:Eq+std::hash::Hash>(support:Option<&HashSet<T>>,lhs:&T,null
     if s.contains(lhs){return Value::Boolean(!negated);}
     if s.contains(null){return Value::Null;}
     Value::Boolean(negated)
+}
+
+// Extremal reduction is exact for ordered quantifiers. Equality ALL
+// and inequality ANY use at most two distinct non-NULL representatives.
+#[derive(Default)]
+struct QuantifiedMark{
+    has_null:bool,
+    low:Option<Value>,
+    high:Option<Value>,
+}
+impl QuantifiedMark{
+    fn observe(&mut self,v:Value){
+        if v==Value::Null{self.has_null=true;return;}
+        if self.low.as_ref().is_none_or(|old|super::compare_values(&v,old,false,false)==Ordering::Less){self.low=Some(v.clone());}
+        if self.high.as_ref().is_none_or(|old|super::compare_values(&v,old,false,false)==Ordering::Greater){self.high=Some(v);}
+    }
+    fn evaluate(&self,lhs:&Value,op:crate::predicate::Compare,all:bool)->Value{
+        use crate::predicate::Compare::*;
+        let Some(lo)=&self.low else{
+            return if self.has_null{Value::Null}else{Value::Boolean(all)};
+        };
+        if *lhs==Value::Null{return Value::Null;}
+        let hi=self.high.as_ref().expect("paired extrema");
+        let a=super::compare_values(lhs,lo,false,false);
+        let b=super::compare_values(lhs,hi,false,false);
+        let result=match (op,all){
+            (Eq,true)=>a==Ordering::Equal&&b==Ordering::Equal,
+            (Ne,false)=>a!=Ordering::Equal||b!=Ordering::Equal,
+            (Lt,true)=>a==Ordering::Less,
+            (Lt,false)=>b==Ordering::Less,
+            (Le,true)=>a!=Ordering::Greater,
+            (Le,false)=>b!=Ordering::Greater,
+            (Gt,true)=>b==Ordering::Greater,
+            (Gt,false)=>a==Ordering::Greater,
+            (Ge,true)=>b!=Ordering::Less,
+            (Ge,false)=>a!=Ordering::Less,
+            _=>unreachable!("membership requires exact support"),
+        };
+        if result!=all||!self.has_null{Value::Boolean(result)}else{Value::Null}
+    }
 }
 
 // The direct scalar projection is lowered to a hidden value column.
@@ -2039,7 +2078,8 @@ impl Database{
                 _=>continue,
             };
             let exists=match &projection{CorrelationProjection::Exists{negated}=>Some(*negated),_=>None};
-            let membership=match &projection{CorrelationProjection::Membership{negated,lhs}=>Some((*negated,lhs)),_=>None};
+            let membership=match &projection{CorrelationProjection::Membership{op,all,lhs}=>Some((*op,*all,lhs)),_=>None};
+            let exact_support=membership.is_some_and(|(op,all,_)|(op==Compare::Eq&&!all)||(op==Compare::Ne&&all));
             let _depth=SubqueryDepth::enter()?;
             let mut q=parse_subquery(self,&source)?;
             if q.relations.len()!=1||(exists.is_none()&&q.items.len()!=1)||!q.ctes.is_empty()||!q.joins.is_empty()||
@@ -2090,7 +2130,7 @@ impl Database{
                 else{valid=false;break;}
             }
             if !valid||outer_keys.is_empty(){continue;}
-            let (member_column,member_exact)=if let Some((_,lhs))=membership{
+            let (member_column,member_exact)=if let Some((_,_,lhs))=membership{
                 if lhs.qualifier.as_ref().is_some_and(|a|a!=&outer_alias)||!original_names.contains(&lhs.column){continue;}
                 let col=outer.names.iter().position(|n|n==&lhs.column).ok_or_else(||error("unknown membership input"))?;
                 let Item::Column(rhs)=&q.items[0]else{continue;};
@@ -2105,6 +2145,10 @@ impl Database{
                 }else if family.is_none()&&!matches!(lt,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|
                     LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
                     LogicalType::TimestampNs|LogicalType::TimestampTz){continue;}
+                // compare_values accepts homogeneous logical domains.
+                // Mixed decimal/integer equality uses the hash coordinate,
+                // but ordered mixed-domain comparisons remain guarded.
+                if !exact_support&&lt!=rt{continue;}
                 (Some(col),exact)
             }else{(None,false)};
             let (aggregate,measure,ty)=if exists.is_some(){
@@ -2196,6 +2240,7 @@ impl Database{
             let mut states=Vec::<AggregateState>::new();
             let mut singles=Vec::<Option<Value>>::new();
             let mut marks=Vec::<HashSet<Key>>::new();
+            let mut extrema=Vec::<QuantifiedMark>::new();
             let mut distinct_values=HashSet::<(usize,Value)>::new();
             let mut work=0usize;
             for b in 0..outer.table.block_count(){
@@ -2208,20 +2253,23 @@ impl Database{
                     if keys.len()>=self.limits.max_groups{return Err(QueryError::GroupLimit.into());}
                     charge(cells,1,key_width.saturating_add(3))?;
                     let id=keys.len();keys.insert(key,id);
-                    if membership.is_some(){marks.push(HashSet::new());}
-                    else if let Some(op)=&op{states.push(op.initial());}else{singles.push(None);}
+                    if membership.is_some(){
+                        if exact_support{marks.push(HashSet::new());}
+                        else{charge(cells,1,6)?;extrema.push(QuantifiedMark::default());}
+                    }else if let Some(op)=&op{states.push(op.initial());}else{singles.push(None);}
                 }
             }
             // AGG/SINGLE consume the same logical input in either
             // execution path. The parameter ID is the delimiter quotient.
             let mut consume=|id:usize,value:Value,cells:&mut usize|->Result<(),DatabaseError>{
                 if membership.is_some(){
-                    let value=normalize(value,member_exact)?;
-                    if !marks[id].contains(&value){
-                        // Fixed-size admitted values plus hash overhead.
-                        charge(cells,1,8)?;
-                        marks[id].insert(value);
-                    }
+                    if exact_support{
+                        let value=normalize(value,member_exact)?;
+                        if !marks[id].contains(&value){
+                            charge(cells,1,8)?;
+                            marks[id].insert(value);
+                        }
+                    }else{extrema[id].observe(value);}
                 }else if let Some(negated)=exists{
                     singles[id]=Some(Value::Boolean(!negated));
                 }else if let Some(op)=&op{
@@ -2309,11 +2357,15 @@ impl Database{
                 let mut lanes=vec![Vec::with_capacity(block.row_count());extra];
                 for row in 0..block.row_count(){
                     let key=read_key(&block,outer,row)?;
-                    if let (Some((negated,_)),Some(col))=(membership,member_column){
+                    if let (Some((cmp,all,_)),Some(col))=(membership,member_column){
                         let lhs=super::wide_select::read_value_at(&block,outer.types[col],
                             &outer.dictionary,wide::start(&outer.types,col),row);
-                        let lhs=normalize(lhs,member_exact)?;
-                        let mark=membership_mark(keys.get(&key).map(|&id|&marks[id]),&lhs,&Key::Logical(Value::Null),negated);
+                        let mark=if exact_support{
+                            let lhs=normalize(lhs,member_exact)?;
+                            membership_mark(keys.get(&key).map(|&id|&marks[id]),&lhs,&Key::Logical(Value::Null),all)
+                        }else{
+                            keys.get(&key).map_or(Value::Boolean(all),|&id|extrema[id].evaluate(&lhs,cmp,all))
+                        };
                         lanes[0].push(match mark{
                             Value::Boolean(v)=>Some(i64::from(u8::from(v))),
                             Value::Null=>None,_=>return Err(error("invalid membership mark")),
@@ -3325,6 +3377,56 @@ mod correlation_numeric_mark_and_single_tests{
         let sql="SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k LIMIT 1) AS v FROM a AS o ORDER BY o.k NULLS LAST";
         assert_eq!(rows(&mut db,sql),vec![vec![i(1),i(7)],vec![i(1),i(7)],vec![i(2),z.clone()],vec![i(3),z.clone()],vec![z.clone(),z]]);
         assert!(db.execute("SELECT (SELECT i.v FROM b AS i WHERE i.k=o.k) FROM a AS o").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod quantified_correlation_port_tests{
+    use super::*;
+    use crate::predicate::Compare;
+    #[test]
+    fn extrema_against_three_valued_fold(){
+        use Compare::*;
+        let domain=[Value::Null,Value::Integer(-1),Value::Integer(0),Value::Integer(1)];
+        for mask in 0..16{
+            let mut state=QuantifiedMark::default();
+            let mut rhs=Vec::new();
+            for (i,v) in domain.iter().enumerate(){if mask&(1<<i)!=0{state.observe(v.clone());rhs.push(v);}}
+            for lhs in &domain{
+                for (cmp,all) in [(Eq,true),(Ne,false),(Lt,true),(Lt,false),(Le,true),(Le,false),
+                    (Gt,true),(Gt,false),(Ge,true),(Ge,false)]{
+                    let mut unknown=false;let mut result=all;
+                    for v in &rhs{
+                        if lhs==&Value::Null||**v==Value::Null{unknown=true;continue;}
+                        let c=super::super::compare_values(lhs,v,false,false);
+                        let b=match cmp{Eq=>c==Ordering::Equal,Ne=>c!=Ordering::Equal,Lt=>c==Ordering::Less,
+                            Le=>c!=Ordering::Greater,Gt=>c==Ordering::Greater,Ge=>c!=Ordering::Less};
+                        if b!=all{result=b;break;}
+                    }
+                    let expected=if result==all&&unknown{Value::Null}else{Value::Boolean(result)};
+                    assert_eq!(state.evaluate(lhs,cmp,all),expected);
+                }
+            }
+        }
+    }
+    #[test]
+    fn correlated_quantifiers_in_projection_and_filter(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,3),(2,1,1),(3,2,4),(4,3,NULL),(5,1,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2),(1,4),(1,NULL),(2,4),(2,4)").unwrap();
+        let sub="(SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let sql=format!("SELECT o.id,o.x > ANY {sub} AS a,o.x < ALL {sub} AS b,o.x = ALL {sub} AS c,o.x <> ANY {sub} AS d FROM a AS o ORDER BY o.id");
+        let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
+        let i=Value::Integer;let b=Value::Boolean;let n=Value::Null;
+        assert_eq!(rows,vec![vec![i(1),b(true),b(false),b(false),b(true)],
+            vec![i(2),n.clone(),n.clone(),b(false),b(true)],vec![i(3),b(false),b(false),b(true),b(false)],
+            vec![i(4),b(false),b(true),b(true),b(false)],vec![i(5),n.clone(),n.clone(),n.clone(),n]]);
+        let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT o.id FROM a AS o WHERE o.x > ANY {sub} ORDER BY o.id")).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![i(1)]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
