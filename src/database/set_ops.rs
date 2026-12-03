@@ -48,7 +48,6 @@ fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseErro
         };
         types.push(ty);untyped.push(unknown);
     }
-    if types.contains(&LogicalType::Interval){return Err(error("INTERVAL set normalization not yet supported"));}
     if wide::width(&types)>256{return Err(error("set operation physical width limit"));}
     Ok(Alignment{output:Schema{names,types,untyped},left:l,right:r})
 }
@@ -202,8 +201,8 @@ fn normalize_decimal_sequence(value:Value,target:LogicalType)->Result<Value,Quer
 }
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
-    if a==Interval||b==Interval{return None;}
     if a==b{return Some(a);}
+    if a==Interval||b==Interval{return None;}
     if let Some(t)=timestamp_common(a,b){return Some(t);}
     if a.is_sequence()||b.is_sequence(){return sequence_common(a,b);}
     if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||matches!(a,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||matches!(b,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||a.is_sequence()||b.is_sequence(){return None;}
@@ -246,6 +245,7 @@ pub(super) fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::Varchar=>if matches!(&value,Value::Text(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Date=>if matches!(&value,Value::Date(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Time=>if matches!(&value,Value::Time(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::Interval=>if matches!(&value,Value::Interval(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs=>normalize_timestamp(value,ty),
         LogicalType::TimestampTz=>if matches!(&value,Value::TimestampTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::TimeTz=>if matches!(&value,Value::TimeTz(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
@@ -289,6 +289,60 @@ pub(super) fn normalize_row(row:Row,types:&[LogicalType])->Result<Row,QueryError
 fn constant(c:&Column)->bool{
     match c.range(){None=>true,Some((a,b))=>a==b&&c.validity_words().is_none()}
 }
+// Calendar arithmetic needs the original three fields. Set equality
+// instead compares months as 30 days and days as 24 hours. i128 is
+// sufficient even for the full signed storage range of all fields.
+fn interval_key(v:&crate::temporal::Interval)->i128{
+    (i128::from(v.months)*30+i128::from(v.days))*i128::from(crate::temporal::MICROS_PER_DAY)+i128::from(v.micros)
+}
+struct IntervalSetKey(Row);
+impl PartialEq for IntervalSetKey{
+    fn eq(&self,other:&Self)->bool{
+        self.0.len()==other.0.len()&&self.0.iter().zip(&other.0).all(|(a,b)|match(a,b){
+            (Value::Interval(a),Value::Interval(b))=>interval_key(a)==interval_key(b),
+            _=>a==b,
+        })
+    }
+}
+impl Eq for IntervalSetKey{}
+impl std::hash::Hash for IntervalSetKey{
+    fn hash<H:std::hash::Hasher>(&self,state:&mut H){
+        use std::hash::Hash;
+        self.0.len().hash(state);
+        for v in &self.0{
+            match v{
+                Value::Interval(v)=>{true.hash(state);interval_key(v).hash(state);}
+                _=>{false.hash(state);v.hash(state);}
+            }
+        }
+    }
+}
+fn apply_interval(op:SetOp,left:Runs,right:Runs)->Result<Runs,QueryError>{
+    let mut out=Runs::new(left.width);
+    if op.kind==SetKind::Union{
+        let mut seen=HashSet::new();
+        for (row,_) in left.items.into_iter().chain(right.items){
+            if seen.insert(IntervalSetKey(row.clone())){out.push(row,1)?;}
+        }
+        return Ok(out);
+    }
+    let mut counts=HashMap::<IntervalSetKey,usize>::new();
+    for (row,n) in right.items{
+        let count=counts.entry(IntervalSetKey(row)).or_default();
+        if op.all{*count=count.checked_add(n).ok_or(QueryError::Overflow)?;}else{*count=1;}
+    }
+    let mut emitted=HashSet::new();
+    for (row,n) in left.items{
+        let key=IntervalSetKey(row.clone());
+        if op.all{
+            let matched=counts.get_mut(&key).map_or(0,|c|{let m=n.min(*c);*c-=m;m});
+            out.push(row,if op.kind==SetKind::Intersect{matched}else{n-matched})?;
+        }else if counts.contains_key(&key)==(op.kind==SetKind::Intersect)&&emitted.insert(key){
+            out.push(row,1)?;
+        }
+    }
+    Ok(out)
+}
 fn apply(op:SetOp,mut left:Runs,right:Runs)->Result<Runs,QueryError>{
     if left.width!=right.width{return Err(QueryError::InvalidBindings);}
     // UNION ALL is an append in the bag algebra. Keep the existing
@@ -297,6 +351,9 @@ fn apply(op:SetOp,mut left:Runs,right:Runs)->Result<Runs,QueryError>{
     if op.kind==SetKind::Union&&op.all{
         for (row,n) in right.items{left.push(row,n)?;}
         return Ok(left);
+    }
+    if left.items.iter().chain(&right.items).any(|(row,_)|row.iter().any(|v|matches!(v,Value::Interval(_)))){
+        return apply_interval(op,left,right);
     }
     let mut out=Runs::new(left.width);
     match op.kind{
@@ -381,7 +438,6 @@ impl Database{
                 (types[i],unknown[i])=merge_domain(types[i],unknown[i],right[i],ru[i])?;
             }
         }
-        if !s.set_ops.is_empty()&&types.contains(&LogicalType::Interval){return Err(error("INTERVAL set normalization not yet supported"));}
         if wide::width(&types)>256{return Err(error("set operation physical width limit"));}
         Ok((types,unknown))
     }
@@ -807,5 +863,52 @@ mod moved_set_payload_tests{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Text("O'Brien".into())],vec![Value::Text("ä".into())],
             vec![Value::Text("ä".into())],vec![Value::Text("東京".into())],vec![Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod interval_set_tests{
+    use super::*;
+    use crate::temporal::Interval;
+    fn v(months:i32,days:i32,micros:i64)->Value{Value::Interval(Interval{months,days,micros})}
+    #[test]
+    fn interval_equivalence_does_not_destroy_calendar_payload(){
+        let a=v(1,0,0);let b=v(0,30,0);let c=v(0,29,crate::temporal::MICROS_PER_DAY);
+        let mut l=Runs::new(1);let mut r=Runs::new(1);
+        l.push(vec![a.clone()],2).unwrap();r.push(vec![b.clone()],1).unwrap();
+        let all=apply(SetOp{kind:SetKind::Union,all:true,by_name:false},l,r).unwrap();
+        assert_eq!(all.items,vec![(vec![a.clone()],2),(vec![b],1)]);
+        let mut r=Runs::new(1);r.push(vec![c],1).unwrap();
+        let result=apply(SetOp{kind:SetKind::Except,all:true,by_name:false},all,r).unwrap();
+        assert_eq!(result.items.iter().map(|(_,n)|n).sum::<usize>(),2);
+        let mut l=Runs::new(1);let mut r=Runs::new(1);
+        l.push(vec![v(1,-4,0)],1).unwrap();r.push(vec![v(0,26,0)],1).unwrap();
+        let result=apply(SetOp{kind:SetKind::Intersect,all:false,by_name:false},l,r).unwrap();
+        assert_eq!(result.items.len(),1);
+    }
+    #[test]
+    fn interval_set_sql_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x INTERVAL)").unwrap();
+        db.execute("CREATE TABLE b(x INTERVAL)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1 month'),('30 days'),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES ('720 hours'),(NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("TABLE a UNION TABLE b").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![v(1,0,0)],vec![Value::Null]]);
+        let ResultSet::Rows{rows,..}=db.execute("TABLE a INTERSECT ALL TABLE b").unwrap()else{panic!("rows");};
+        assert_eq!(rows.len(),2);
+        db.execute("CREATE TABLE out AS TABLE a UNION ALL TABLE b").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Interval][..]));
+        let ResultSet::Rows{rows,..}=db.execute("TABLE out").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![v(1,0,0)],vec![v(0,30,0)],vec![Value::Null],vec![v(0,0,2_592_000_000_000)],vec![Value::Null]]);
+    }
+    #[test]
+    fn interval_key_handles_full_storage_range(){
+        let a=Interval{months:i32::MAX,days:i32::MAX,micros:i64::MAX};
+        let b=Interval{months:i32::MIN,days:i32::MIN,micros:i64::MIN};
+        assert!(interval_key(&a)>i128::from(i64::MAX));
+        assert!(interval_key(&b)<i128::from(i64::MIN));
+        assert!(common_schema(&[LogicalType::Interval],&[LogicalType::BigInt]).is_err());
     }
 }
