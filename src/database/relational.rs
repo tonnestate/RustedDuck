@@ -531,8 +531,8 @@ impl Database{
                 let spans=if let Some(&(slot,r,c,op))=input.ordered_edges.first(){
                     let v=&self.inputs[r].rows[self.chosen[r]].values[c];
                     if *v==Value::Null{return Ok(false);}
-                    let lo=bucket.partition_point(|&j|compare_values(&input.rows[j].values[slot],v,false,false)==Ordering::Less);
-                    let hi=bucket.partition_point(|&j|compare_values(&input.rows[j].values[slot],v,false,false)!=Ordering::Greater);
+                    let lo=bucket.partition_point(|&j|compare_join_values(&input.rows[j].values[slot],v)==Ordering::Less);
+                    let hi=bucket.partition_point(|&j|compare_join_values(&input.rows[j].values[slot],v)!=Ordering::Greater);
                     comparison_spans(op,lo,hi,bucket.len())
                 }else{[(0,bucket.len()),(0,0)]};
                 // At the last input, an indexed interval with no residual
@@ -777,14 +777,36 @@ pub(super) fn fixed_logical_join_type(t:LogicalType)->bool{
 fn ordered_join_compatible(a:LogicalType,b:LogicalType)->bool{
     let integer=|t:LogicalType|t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt);
     (integer(a)&&integer(b))||(a.is_float()&&b.is_float())||(a.is_decimal()&&b.is_decimal())||
+        (exact_numeric(a)&&exact_numeric(b)&&typed_arithmetic::math_common_domain(&[a,b]).is_ok())||
         (a==b&&(matches!(a,LogicalType::Varchar|LogicalType::Boolean)||fixed_logical_join_type(a)))
+}
+// Compare sign, integer part and aligned fractional remainder.
+// Multiplying the *whole* coefficient by a scale factor may overflow
+// u128. Each scaled remainder, however, is strictly below 10^38.
+pub(super) fn compare_exact_join_keys(a:ExactJoinKey,b:ExactJoinKey)->Ordering{
+    let (an,av,as_)=a;let (bn,bv,bs)=b;
+    if an!=bn{return if an{Ordering::Less}else{Ordering::Greater};}
+    let ad=10u128.pow(u32::from(as_));let bd=10u128.pow(u32::from(bs));
+    let whole=(av/ad).cmp(&(bv/bd));
+    let cmp=if whole!=Ordering::Equal{whole}else{
+        let scale=as_.max(bs);
+        let x=(av%ad)*10u128.pow(u32::from(scale-as_));
+        let y=(bv%bd)*10u128.pow(u32::from(scale-bs));
+        x.cmp(&y)
+    };
+    if an{cmp.reverse()}else{cmp}
+}
+pub(super) fn compare_join_values(a:&Value,b:&Value)->Ordering{
+    if let (Ok(x),Ok(y))=(exact_join_key(a),exact_join_key(b)){
+        compare_exact_join_keys(x,y)
+    }else{compare_values(a,b,false,false)}
 }
 fn reverse_comparison(op:Compare)->Compare{
     match op{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,x=>x}
 }
 fn ordered_test(a:&Value,b:&Value,op:Compare)->bool{
     if matches!(a,Value::Null)||matches!(b,Value::Null){return false;}
-    let c=compare_values(a,b,false,false);
+    let c=compare_join_values(a,b);
     match op{Compare::Eq=>c==Ordering::Equal,Compare::Ne=>c!=Ordering::Equal,Compare::Lt=>c==Ordering::Less,
         Compare::Le=>c!=Ordering::Greater,Compare::Gt=>c==Ordering::Greater,Compare::Ge=>c!=Ordering::Less}
 }
@@ -1041,8 +1063,8 @@ impl Database{
             for a in &left{
                 let key=&a.values[driving.left];
                 if matches!(key,Value::Null){continue;}
-                let lo=index.partition_point(|&j|compare_values(&right[j].values[driving.right],key,false,false)==Ordering::Less);
-                let hi=index.partition_point(|&j|compare_values(&right[j].values[driving.right],key,false,false)!=Ordering::Greater);
+                let lo=index.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)==Ordering::Less);
+                let hi=index.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)!=Ordering::Greater);
                 let spans=comparison_spans(driving.op,lo,hi,n);
                 count=count.checked_add(spans.iter().map(|&(a,b)|(b-a) as u128).sum::<u128>()).ok_or(QueryError::Overflow)?;
             }
@@ -1052,8 +1074,8 @@ impl Database{
         'left:for a in &left{
             let key=&a.values[driving.left];
             let spans=if matches!(key,Value::Null){[(0,0);2]}else{
-                let lo=index.partition_point(|&j|compare_values(&right[j].values[driving.right],key,false,false)==Ordering::Less);
-                let hi=index.partition_point(|&j|compare_values(&right[j].values[driving.right],key,false,false)!=Ordering::Greater);
+                let lo=index.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)==Ordering::Less);
+                let hi=index.partition_point(|&j|compare_join_values(&right[j].values[driving.right],key)!=Ordering::Greater);
                 comparison_spans(driving.op,lo,hi,n)
             };
             let mut matched=false;
@@ -1203,5 +1225,29 @@ mod grouped_comparison_join_tests{
         let out=rows(&mut db,"SELECT a.k,SUM(b.v),AVG(b.v) FROM a JOIN b ON a.k<b.k GROUP BY a.k ORDER BY a.k");
         let sum=|n|Value::Decimal(crate::numeric::Decimal::from_scaled(crate::numeric::DecimalType::new(38,2).unwrap(),n).unwrap());
         assert_eq!(out,vec![vec![Value::Integer(1),sum(400),Value::float(2.0)],vec![Value::Integer(2),sum(275),Value::float(2.75)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod exact_range_join_port_tests{
+    use super::*;
+    #[test]
+    fn exact_order_does_not_scale_whole_128_bit_coefficients(){
+        assert_eq!(compare_exact_join_keys((false,u128::MAX,0),(false,1,38)),Ordering::Greater);
+        assert_eq!(compare_exact_join_keys((true,1234,2),(true,1235,2)),Ordering::Greater);
+        assert_eq!(compare_exact_join_keys((false,100,2),(false,1,0)),Ordering::Equal);
+        assert_eq!(compare_exact_join_keys((false,900719925474099300,2),(false,9007199254740992,0)),Ordering::Greater);
+        assert_eq!(compare_exact_join_keys((false,1,38),(false,1,37)),Ordering::Less);
+    }
+    #[test]
+    fn decimal_integer_range_join_exact_above_binary64_boundary(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k DECIMAL(20,2),v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740992),(9007199254740993),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740992.99,7),(9007199254740993.00,9),(9007199254740993.01,11),(NULL,13)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a.k,SUM(b.v) FROM a JOIN b ON a.k<b.k GROUP BY a.k ORDER BY a.k").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9007199254740992),Value::Integer(27)],vec![Value::Integer(9007199254740993),Value::Integer(11)]]);
     }
 }
