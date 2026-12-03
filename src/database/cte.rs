@@ -260,7 +260,7 @@ impl Database{
             self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
-            self.bind_using_joins(&mut s)?;
+            self.bind_using_joins(&mut s,&mut cells,&mut backups)?;
             self.materialize_join_expressions(&mut s,&mut cells,&mut backups)?;
             self.materialize_filter_marks(&mut s,&mut cells,&mut backups)?;
             self.materialize_scalar_correlations(&mut s,&mut cells,&mut backups)?;
@@ -2681,21 +2681,22 @@ impl Database{
     // USING/NATURAL is a schema operation, not a second join engine.
     // Lower equalities before key binding, and expand stars against
     // the merged visible schema while keeping qualified input columns.
-    fn bind_using_joins(&self,s:&mut Select)->Result<(),DatabaseError>{
+    fn bind_using_joins(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         if let Some(mut keys)=s.using_join.take(){
             if s.relations.len()!=2||s.joins.len()!=1||!s.equalities.is_empty()||
                 !s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
                 return Err(error("invalid USING/NATURAL join shape"));
             }
             let kind=s.joins[0];
-            if kind==sql::JoinType::Full{return Err(error("FULL USING requires merged COALESCE key binding"));}
+            if s.asof&&kind==sql::JoinType::Full{return Err(error("ASOF FULL USING merged ordering coordinate not yet supported"));}
             if s.asof&&kind==sql::JoinType::Right{return Err(error("ASOF RIGHT USING merged ordering coordinate not yet supported"));}
             let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown USING left input"))?;
             let right=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown USING right input"))?;
             if s.relations[0].alias==s.relations[1].alias{return Err(error("duplicate relation alias"));}
             if keys.is_empty(){
                 keys=left.names.iter().filter(|n|right.names.contains(n)).cloned().collect();
-                if keys.is_empty(){return Err(error("NATURAL JOIN requires at least one common column"));}
+                // With no common columns NATURAL is ON TRUE.
             }
             if keys.len()>64{return Err(error("USING key limit"));}
             let name=|side:usize,column:&str|sql::Name{qualifier:Some(s.relations[side].alias.clone()),column:column.to_owned()};
@@ -2709,6 +2710,12 @@ impl Database{
                 if s.asof&&i+1==keys.len(){s.range_comparisons.push((a,crate::predicate::Compare::Ge,b));}
                 else{s.equalities.push((a,b));}
             }
+            if keys.is_empty()&&kind!=sql::JoinType::Inner{
+                s.join_predicates.push(sql::Scalar::Boolean(true));
+            }
+            if kind==sql::JoinType::Full{
+                self.materialize_full_using(s,&keys,cells,backups)?;
+            }else{
             let prefer=usize::from(kind==sql::JoinType::Right);
             let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
             for ((item,alias),d) in std::mem::take(&mut s.items).into_iter()
@@ -2727,8 +2734,145 @@ impl Database{
                 }else{items.push(item);aliases.push(alias);distinct.push(d);}
             }
             s.items=items;s.aliases=aliases;s.distinct_args=distinct;s.using_columns=keys;
+            }
         }
-        for (_,rhs) in &mut s.set_ops{self.bind_using_joins(rhs)?;}
+        for (_,rhs) in &mut s.set_ops{self.bind_using_joins(rhs,cells,backups)?;}
+        Ok(())
+    }
+    // Bounded logical fallback for FULL USING. Preserve both qualified
+    // inputs and append COALESCE coordinates only for merged keys.
+    // The consumer then uses the existing single-relation SQL engine.
+    fn materialize_full_using(&mut self,s:&mut Select,keys:&[String],cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.having.is_some()||s.qualify.is_some()||super::window::has_window(s)||
+            s.grouping_sets.is_some()||s.distinct.as_ref().is_some_and(|v|!v.is_empty()){
+            return Err(error("FULL USING with grouping extensions, windows or DISTINCT ON not yet supported"));
+        }
+        let schemas=s.relations.iter().map(|r|self.catalog[&r.table].names.clone()).collect::<Vec<_>>();
+        let domains=s.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
+        let aliases=s.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
+        let mut physical_names=Vec::new();let mut types=Vec::new();
+        let mut q=s.clone();q.items.clear();q.aliases.clear();q.distinct_args.clear();
+        q.filter=None;q.groups.clear();q.grouping_sets=None;q.having=None;q.qualify=None;
+        q.distinct=None;q.order.clear();q.limit=None;q.offset=0;q.set_ops.clear();q.ctes.clear();
+        q.using_columns.clear();
+        for (side,names) in schemas.iter().enumerate(){
+            for (i,column) in names.iter().enumerate(){
+                let private=format!("_using_{side}_{i}");
+                q.items.push(Item::Column(sql::Name{qualifier:Some(aliases[side].clone()),column:column.clone()}));
+                q.aliases.push(Some(private.clone()));q.distinct_args.push(false);
+                physical_names.push(private);types.push(domains[side][i]);
+            }
+        }
+        let mut merged=Vec::new();
+        for (i,key) in keys.iter().enumerate(){
+            let l=schemas[0].iter().position(|v|v==key).ok_or_else(||error("missing FULL USING left key"))?;
+            let r=schemas[1].iter().position(|v|v==key).ok_or_else(||error("missing FULL USING right key"))?;
+            let name=format!("_using_merged_{i}");
+            physical_names.push(name.clone());types.push(domains[0][l]);
+            merged.push((key.clone(),name,l,schemas[0].len()+r));
+        }
+        if wide::width(&types)>256{return Err(error("FULL USING physical schema width limit"));}
+        let private=temporary_relation_name(&self.catalog,backups.len(),"full_using")?;
+        let remap=|n:&mut sql::Name|->Result<(),DatabaseError>{
+            if n.qualifier.is_none(){
+                if let Some((_,name,_,_))=merged.iter().find(|(k,_,_,_)|k==&n.column){
+                    n.column=name.clone();n.qualifier=Some(private.clone());return Ok(());
+                }
+            }
+            let mut found=None;
+            for side in 0..2{
+                if n.qualifier.as_ref().is_some_and(|v|v!=&aliases[side]){continue;}
+                if let Some(i)=schemas[side].iter().position(|v|v==&n.column){
+                    if found.is_some(){return Err(error("ambiguous FULL USING column"));}
+                    found=Some(format!("_using_{side}_{i}"));
+                }
+            }
+            n.column=found.ok_or_else(||error(format!("unknown FULL USING column {}",n.column)))?;
+            n.qualifier=Some(private.clone());Ok(())
+        };
+        fn scalar(e:&mut sql::Scalar,remap:&impl Fn(&mut sql::Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+            use sql::Scalar::*;
+            match e{
+                Column(n)=>remap(n)?,
+                BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>{
+                    for a in args{scalar(a,remap)?;}
+                }
+                Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar(a,remap)?,
+                Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>{scalar(a,remap)?;scalar(b,remap)?;}
+                _=>{},
+            }
+            Ok(())
+        }
+        fn condition(c:&mut sql::Condition,remap:&impl Fn(&mut sql::Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+            use sql::Condition::*;
+            match c{
+                Compare(n,..)|RealCompare(n,..)|TextCompare(n,..)|IsNull(n)|Truth(n)=>remap(n)?,
+                Regex(v)=>remap(&mut v.column)?,Pattern(v)=>remap(&mut v.column)?,
+                ColumnCompare(a,_,b)=>{remap(a)?;remap(b)?;}
+                And(a,b)|Or(a,b)=>{condition(a,remap)?;condition(b,remap)?;}
+                Not(a)=>condition(a,remap)?,
+                Constant(_)=>{},
+                SubqueryExists(_)|SubqueryCompare(..)=>return Err(error("FULL USING with correlated subquery filter not yet supported")),
+            }
+            Ok(())
+        }
+        let mut items=Vec::new();let mut out_aliases=Vec::new();let mut distinct=Vec::new();
+        for ((mut item,alias),d) in std::mem::take(&mut s.items).into_iter()
+            .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+            if matches!(item,Item::Star){
+                for side in 0..2{
+                    for (i,column) in schemas[side].iter().enumerate(){
+                        if side==1&&keys.contains(column){continue;}
+                        let name=merged.iter().find(|(k,_,_,_)|k==column)
+                            .map_or_else(||format!("_using_{side}_{i}"),|(_,n,_,_)|n.clone());
+                        items.push(Item::Column(sql::Name{qualifier:Some(private.clone()),column:name}));
+                        out_aliases.push(Some(column.clone()));distinct.push(false);
+                    }
+                }
+                continue;
+            }
+            let label=match &mut item{
+                Item::Column(n)=>{let label=n.column.clone();remap(n)?;label}
+                Item::Aggregate(a,n)=>{
+                    let f=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=format!("{f}({}{})",if d{"DISTINCT "}else{""},n.as_ref().map_or("*",|n|n.column.as_str()));
+                    if let Some(n)=n{remap(n)?;}label
+                }
+                Item::Expression(e)|Item::AggregateExpression(_,e) if contains_subquery(e)=>
+                    return Err(error("FULL USING with subquery projection not yet supported")),
+                Item::Expression(e)=>{let label=e.label();scalar(e,&remap)?;label}
+                Item::AggregateExpression(a,e)=>{
+                    let f=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Avg=>"avg",Agg::Min=>"min",Agg::Max=>"max"};
+                    let label=format!("{f}({}{})",if d{"DISTINCT "}else{""},e.label());
+                    scalar(e,&remap)?;label
+                }
+                _=>return Err(error("FULL USING specialized text projection not yet supported")),
+            };
+            items.push(item);out_aliases.push(Some(alias.unwrap_or(label)));distinct.push(d);
+        }
+        for g in &mut s.groups{remap(g)?;}
+        if let Some(c)=&mut s.filter{condition(c,&remap)?;}
+        for o in &mut s.order{
+            if let sql::OrderKey::Column(n)=&mut o.key{
+                if n.qualifier.is_some()||!out_aliases.iter().any(|a|a.as_ref()==Some(&n.column)){remap(n)?;}
+            }
+        }
+        let ResultSet::Rows{mut rows,..}=self.select(q)?else{return Err(error("FULL USING requires row result"));};
+        charge(cells,rows.len().max(1),wide::width(&types))?;
+        for row in &mut rows{
+            for (_,_,l,r) in &merged{
+                let v=if row[*l]==Value::Null{row[*r].clone()}else{row[*l].clone()};
+                row.push(v);
+            }
+        }
+        let entry=self.build_cte(physical_names,types,rows)?;
+        self.catalog.insert(private.clone(),entry);backups.push((private.clone(),None));
+        s.relations=vec![sql::Relation{table:private.clone(),alias:private,json_source:None,series_source:None,
+            unnest_source:None,ppr_source:None,derived:None}];
+        s.items=items;s.aliases=out_aliases;s.distinct_args=distinct;
+        s.joins.clear();s.equalities.clear();s.range_comparisons.clear();s.join_predicates.clear();s.join_expressions.clear();
+        s.using_columns.clear();
         Ok(())
     }
     fn materialize_join_expressions(&mut self,s:&mut Select,cells:&mut usize,

@@ -3314,7 +3314,7 @@ mod using_natural_join_port_tests{
         assert_eq!(rows(&mut db,"SELECT k,t,b.t,y FROM a ASOF LEFT JOIN b USING(k,t) ORDER BY 1,2").1,
             vec![vec![i(1),i(5),i(4),i(7)],vec![i(1),i(8),i(8),i(9)],vec![i(2),i(5),Value::Null,Value::Null]]);
         assert!(db.execute("SELECT * FROM a JOIN b USING(no_such_key)").is_err());
-        assert!(db.execute("SELECT * FROM a FULL JOIN b USING(k)").is_err());
+        assert!(db.execute("SELECT * FROM a FULL JOIN b USING(k)").is_ok());
         assert_eq!(db.catalog.len(),2);
     }
 }
@@ -3350,5 +3350,50 @@ mod asof_outer_and_alias_port_tests{
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a l JOIN a r ON l.x=r.x"),vec![vec![Value::Count(2)]]);
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a WHERE x>1"),vec![vec![Value::Count(1)]]);
         assert_eq!(rows(&mut db,"SELECT * FROM a ORDER BY x LIMIT 1"),vec![vec![Value::Integer(1)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod full_using_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->(Vec<String>,Vec<Vec<Value>>){
+        let ResultSet::Rows{columns,rows}=db.execute(sql).unwrap()else{panic!("rows");};(columns,rows)
+    }
+    #[test]
+    fn full_using_coalesces_unqualified_key_but_keeps_both_inputs(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,10),(2,20),(NULL,30)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(3,9),(NULL,11)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        let (names,out)=rows(&mut db,"SELECT * FROM a FULL JOIN b USING(k) ORDER BY k NULLS LAST,x NULLS LAST");
+        assert_eq!(names,vec!["k","x","y"]);
+        assert_eq!(out,vec![vec![i(1),i(10),i(7)],vec![i(2),i(20),z.clone()],vec![i(3),z.clone(),i(9)],
+            vec![z.clone(),i(30),z.clone()],vec![z.clone(),z.clone(),i(11)]]);
+        assert_eq!(rows(&mut db,"SELECT k,a.k,b.k FROM a FULL JOIN b USING(k) WHERE k=3").1,vec![vec![i(3),z.clone(),i(3)]]);
+        assert_eq!(rows(&mut db,"SELECT k,COUNT(*),COUNT(a.k),COUNT(b.k) FROM a FULL JOIN b USING(k) GROUP BY k ORDER BY 1 NULLS LAST").1,
+            vec![vec![i(1),Value::Count(1),Value::Count(1),Value::Count(1)],
+                vec![i(2),Value::Count(1),Value::Count(1),Value::Count(0)],
+                vec![i(3),Value::Count(1),Value::Count(0),Value::Count(1)],
+                vec![z,Value::Count(2),Value::Count(0),Value::Count(0)]]);
+        db.execute("CREATE TABLE out AS SELECT * FROM a FULL JOIN b USING(k)").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt;3][..]));
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn natural_full_uses_all_common_keys_and_no_common_is_cross(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,t VARCHAR,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,t VARCHAR,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'a',5),(1,'b',6)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,'a',7),(1,'c',8)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a NATURAL FULL JOIN b").1,vec![vec![Value::Count(3)]]);
+        assert_eq!(rows(&mut db,"SELECT k FROM a NATURAL FULL JOIN b WHERE t='c'").1,vec![vec![Value::Integer(1)]]);
+        db.execute("CREATE TABLE c(z BIGINT)").unwrap();
+        db.execute("INSERT INTO c VALUES (1),(2),(3)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a NATURAL JOIN c").1,vec![vec![Value::Count(6)]]);
+        assert_eq!(db.catalog.len(),3);
     }
 }
