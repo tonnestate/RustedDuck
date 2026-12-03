@@ -2084,12 +2084,14 @@ impl Parser<'_> {
             if lateral{
                 if relations.len()==2&&!this_asof&&matches!(joins[0],JoinType::Inner|JoinType::Left)&&relations[1].derived.is_some(){
                     relations[1].derived.as_mut().expect("derived input").lateral=true;
+                    // The ordinary ON parser below binds the right
+                    // output, not the inner SELECT's private columns.
+                }else{
+                    if relations.len()!=2||(relations[1].json_source.is_none()&&relations[1].unnest_source.is_none()&&relations[1].series_source.is_none())||!matches!(joins[0],JoinType::Inner|JoinType::Left){
+                        return Err("unsupported LATERAL join shape".into());
+                    }
                     self.word("true")?;break;
                 }
-                if relations.len()!=2||(relations[1].json_source.is_none()&&relations[1].unnest_source.is_none()&&relations[1].series_source.is_none())||!matches!(joins[0],JoinType::Inner|JoinType::Left){
-                    return Err("unsupported LATERAL join shape".into());
-                }
-                self.word("true")?;break;
             }
             let stage=relations.len()-1;
             // Parse the full Boolean expression, but extract only
@@ -2125,13 +2127,17 @@ impl Parser<'_> {
                         }
                         join_predicates.push((stage,Scalar::ListCall(crate::list::Function::Comparison(op),vec![a,b])));
                     }
-                    Scalar::Boolean(true) if joins.last()==Some(&JoinType::Inner)=>{},
+                    Scalar::Boolean(true) if joins.last()==Some(&JoinType::Inner)||
+                        relations[stage].derived.as_ref().is_some_and(|d|d.lateral)=>{},
                     Scalar::Boolean(v)=>join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(v))),
                     Scalar::Literal(None)=>join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(false))),
                     p=>join_predicates.push((stage,p)),
                 }
                 if join_predicates.len()>32||join_expressions.len()>32{return Err("JOIN condition limit".into());}
             }
+        }
+        if relations.len()>2&&relations.iter().any(|r|r.derived.as_ref().is_some_and(|d|d.lateral)){
+            return Err("derived LATERAL currently requires exactly two inputs".into());
         }
         if relations.len()>2&&joins.iter().any(|j|*j!=JoinType::Inner){
             if relations.len()>8||asof||positional||

@@ -2823,7 +2823,7 @@ impl Database{
         }
         if let Some(mut stages)=s.using_join.take(){
             if s.relations.len()>2{
-                self.materialize_join_consumer(s,&[],Some(&stages),cells,backups)?;
+                self.materialize_join_consumer(s,&[],Some(&stages),false,cells,backups)?;
             }else{
             let (stage,mut keys)=stages.pop().ok_or_else(||error("missing USING stage"))?;
             if stage!=1||!stages.is_empty(){return Err(error("invalid USING stage"));}
@@ -3214,9 +3214,9 @@ impl Database{
     }
     fn materialize_full_using(&mut self,s:&mut Select,keys:&[String],cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        self.materialize_join_consumer(s,keys,None,cells,backups)
+        self.materialize_join_consumer(s,keys,None,false,cells,backups)
     }
-    fn materialize_join_consumer(&mut self,s:&mut Select,keys:&[String],stages:Option<&[(usize,Vec<String>)]>,cells:&mut usize,
+    fn materialize_join_consumer(&mut self,s:&mut Select,keys:&[String],stages:Option<&[(usize,Vec<String>)]>,local_precedence:bool,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         let schemas=s.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
             .ok_or_else(||error("unknown materialized JOIN input"))).collect::<Result<Vec<_>,_>>()?;
@@ -3254,6 +3254,14 @@ impl Database{
         let private=temporary_relation_name(&self.catalog,backups.len(),"full_using")?;
         let remap=|n:&mut sql::Name|->Result<(),DatabaseError>{
             if n.qualifier.is_none(){
+                // In a dependent SELECT, the first input is the
+                // local lexical scope, not an ordinary sibling of
+                // its outer parameter binding.
+                if local_precedence{
+                    if let Some(i)=schemas[0].iter().position(|v|v==&n.column){
+                        n.column=format!("_using_0_{i}");n.qualifier=Some(private.clone());return Ok(());
+                    }
+                }
                 if let Some(columns)=&chain_columns{
                     let mut matches=columns.iter().filter(|(name,_,_)|name==&n.column);
                     let (_,name,_)=matches.next().ok_or_else(||error(format!("unknown JOIN column {}",n.column)))?;
@@ -3501,9 +3509,8 @@ impl Database{
     fn derived_lateral(&mut self,s:&mut Select,source:sql::DerivedSource,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         if s.relations.len()!=2||s.joins.len()!=1||!matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left)||
-            s.asof||s.positional||s.using_join.is_some()||!s.equalities.is_empty()||!s.range_comparisons.is_empty()||
-            !s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
-            return Err(error("derived LATERAL requires two inputs with CROSS or ON TRUE"));
+            s.asof||s.positional||s.using_join.is_some(){
+            return Err(error("derived LATERAL requires two inputs with INNER or LEFT semantics"));
         }
         let _depth=SubqueryDepth::enter()?;
         let outer_alias=s.relations[0].alias.clone();
@@ -3584,7 +3591,7 @@ impl Database{
                     }
                     query.items=items;query.aliases=aliases;query.distinct_args=distinct;
                     query.relations.push(parameter);query.joins.push(sql::JoinType::Inner);
-                    self.materialize_full_using(&mut query,&[],cells,&mut local_scope)?;
+                    self.materialize_join_consumer(&mut query,&[],None,true,cells,&mut local_scope)?;
                 }
                 if empty{query.limit=Some(0);}
                 self.select_typed(query)
@@ -5057,6 +5064,45 @@ mod derived_lateral_port_tests{
         db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
         assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(0)]]);
         assert!(db.execute("SELECT * FROM a CROSS JOIN LATERAL (SELECT a.absent AS x) d").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod lateral_on_scope_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn left_on_is_applied_after_parameter_local_limit(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT,cutoff BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1,15),(2,40),(3,0)","INSERT INTO b VALUES (1,10),(1,20),(2,30)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.k=a.k ORDER BY b.v DESC LIMIT 1) d ON d.v>a.cutoff ORDER BY a.k";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(20)],vec![Value::Integer(2),Value::Null],vec![Value::Integer(3),Value::Null]]);
+        let q="SELECT a.k,d.v FROM a LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.k=a.k ORDER BY b.v DESC LIMIT 1) d ON d.v<a.cutoff ORDER BY a.k";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Null],vec![Value::Integer(2),Value::Integer(30)],vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn local_columns_shadow_outer_unqualified_names(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","INSERT INTO a VALUES (2)",
+            "INSERT INTO b VALUES (1),(2),(3)"]{db.execute(q).unwrap();}
+        let q="SELECT d.v FROM a CROSS JOIN LATERAL (SELECT k AS v FROM b WHERE k<a.k) d";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1)]]);
+        assert_eq!(rows(&mut db,"SELECT d.v FROM a CROSS JOIN LATERAL (SELECT a.k AS v) d"),vec![vec![Value::Integer(2)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn dependent_on_boolean_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(NULL)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT a.k,d.v FROM a LEFT JOIN LATERAL (SELECT a.k+1 AS v) d ON d.v=2 OR a.k IS NULL").unwrap();
+        assert_eq!(rows(&mut db,"TABLE out ORDER BY k NULLS LAST"),vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Null],vec![Value::Null,Value::Null]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
