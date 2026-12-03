@@ -1899,8 +1899,11 @@ impl Database{
             let mut q=parse_subquery(self,&source)?;
             if q.relations.len()!=1||q.items.len()!=1||!q.ctes.is_empty()||!q.joins.is_empty()||
                 !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.set_ops.is_empty()||!q.groups.is_empty()||
-                q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||q.distinct.is_some()||
-                q.distinct_args.iter().any(|&v|v)||q.limit.is_some()||q.offset!=0||!q.order.is_empty(){continue;}
+                q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||
+                q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
+                q.limit.is_some()||q.offset!=0||!q.order.is_empty(){continue;}
+            let distinct_projection=q.distinct.is_some();
+            let distinct_argument=q.distinct_args.first().copied().unwrap_or(false);
             let inner=&q.relations[0];
             if inner.alias==outer_alias||inner.derived.is_some()||inner.json_source.is_some()||
                 inner.unnest_source.is_some()||inner.series_source.is_some()||inner.ppr_source.is_some(){continue;}
@@ -1944,6 +1947,20 @@ impl Database{
                 }
                 _=>continue,
             };
+            // DISTINCT is a quotient on (parameter class, measure).
+            // Restrict it to named measures whose fixed-type logical
+            // equality is already canonical. Nested and interval
+            // equality require their own normalization contract.
+            if distinct_projection||distinct_argument{
+                let Some(Item::Column(n))=&measure else{continue;};
+                let input=self.subquery_filter_type(n,&q.relations)?;
+                if !(input.signed()||input.unsigned()||input.is_float()||input.is_decimal()||
+                    matches!(input,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Varchar)){continue;}
+                if distinct_projection&&aggregate.is_some(){continue;}
+                if distinct_argument&&aggregate.is_none(){continue;}
+                if matches!(aggregate,Some(Agg::Sum|Agg::Avg))&&
+                    !(input.signed()||input.is_decimal()||input.is_float()||input==LogicalType::HugeInt){continue;}
+            }
             // Apply the outer WHERE before collecting referenced keys.
             // In particular, a duplicate scalar result for a rejected
             // outer row must not trigger a cardinality error.
@@ -1972,6 +1989,7 @@ impl Database{
             q.items=inner_keys.into_iter().map(Item::Column).collect();
             if let Some(item)=&measure{q.items.push(item.clone());}
             q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
+            q.distinct=None;
             q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
             let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|{
                 outer_keys.iter().map(|&col|super::wide_select::read_value_at(block,entry.types[col],
@@ -1981,6 +1999,7 @@ impl Database{
             let op=aggregate.map(AggregateBound::value_only);
             let mut states=Vec::<AggregateState>::new();
             let mut singles=Vec::<Option<Value>>::new();
+            let mut distinct_values=HashSet::<(usize,Value)>::new();
             let mut work=0usize;
             for b in 0..outer.table.block_count(){
                 let block=outer.table.block_at(b)?;
@@ -2004,8 +2023,17 @@ impl Database{
                 if row.len()!=key_width+usize::from(measure.is_some()){return Err(error("scalar correlation width mismatch"));}
                 let value=if measure.is_some(){row.pop().expect("bound measure")}else{Value::Integer(1)};
                 if let Some(&id)=keys.get(&row){
-                    if let Some(op)=&op{op.fold(&mut states[id],value)?;}
-                    else if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
+                    if let Some(op)=&op{
+                        if distinct_argument{
+                            if value==Value::Null{continue;}
+                            if !distinct_values.insert((id,value.clone())){continue;}
+                            charge(cells,1,2+wide::width(&[ty]))?;
+                        }
+                        op.fold(&mut states[id],value)?;
+                    }else{
+                        if distinct_projection&&singles[id].as_ref()==Some(&value){continue;}
+                        if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
+                    }
                 }
             }
             let values=if let Some(op)=&op{
@@ -2755,4 +2783,30 @@ mod expression_scalar_correlation_tests{
         assert_eq!(rows,vec![vec![i(1),i(2)],vec![i(1),i(2)],vec![i(2),i(0)]]);
         assert_eq!(db.catalog.len(),2);
     }
+    #[test]
+    fn correlated_distinct_uses_parameter_local_quotients(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(1,9),(1,NULL),(2,7),(2,7),(3,NULL),(NULL,4)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(DISTINCT i.v) FROM b AS i WHERE i.k=o.k) AS n,(SELECT SUM(DISTINCT i.v) FROM b AS i WHERE i.k=o.k) AS s FROM a AS o ORDER BY o.k NULLS LAST").unwrap()else{panic!("rows");};
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows,vec![vec![i(1),i(2),i(16)],vec![i(1),i(2),i(16)],vec![i(2),i(1),i(7)],vec![i(3),i(0),z.clone()],vec![z.clone(),i(0),z]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn scalar_distinct_checks_cardinality_after_quotient(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(2,NULL),(2,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT DISTINCT i.v FROM b AS i WHERE i.k=o.k) AS v FROM a AS o ORDER BY o.k").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(2),Value::Null],vec![Value::Integer(3),Value::Null]]);
+        db.execute("INSERT INTO b VALUES (1,NULL)").unwrap();
+        assert!(db.execute("SELECT (SELECT DISTINCT i.v FROM b AS i WHERE i.k=o.k) FROM a AS o").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+
 }
