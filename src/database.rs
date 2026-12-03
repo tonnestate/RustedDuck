@@ -2909,7 +2909,7 @@ mod computed_join_port_tests{
         assert_eq!(rows(&mut db,sql),vec![vec![i(1),i(2),i(4)],vec![i(2),i(3),i(9)]]);
         db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt;3][..]));
-        assert!(db.execute("SELECT COUNT(*) FROM a JOIN b ON a.x+b.y=b.y").is_err());
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.x+b.y=b.y"),vec![vec![Value::Count(0)]]);
         assert_eq!(db.catalog.len(),4);
     }
 }
@@ -3066,5 +3066,43 @@ mod boolean_join_port_tests{
         assert_eq!(rows(&mut db,&format!("SELECT a.id,b.id FROM a JOIN b ON {pred} ORDER BY a.id")),vec![vec![i(1),i(5)],vec![i(2),i(6)]]);
         assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred}")),vec![vec![Value::Count(5)]]);
         assert_eq!(rows(&mut db,&format!("SELECT a.id FROM a ANTI JOIN b ON {pred} ORDER BY a.id")),vec![vec![i(3)],vec![i(4)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod contracted_null_safe_join_counts{
+    use super::*;
+    fn count(db:&mut Database,sql:&str)->u128{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        let Value::Count(n)=rows[0][0]else{panic!("count");};n
+    }
+    #[test]
+    fn null_safe_equality_counts_without_pair_expansion(){
+        let mut limits=Limits::default();limits.max_factor_rows=250;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,x BIGINT)").unwrap();
+        db.execute(&format!("INSERT INTO a VALUES {}",(0..100).map(|x|format!("(NULL,{x})")).collect::<Vec<_>>().join(","))).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES {}",(0..100).map(|x|format!("(NULL,{x})")).collect::<Vec<_>>().join(","))).unwrap();
+        for (kind,expected) in [("INNER",10000),("LEFT",10000),("RIGHT",10000),("FULL",10000),("SEMI",100),("ANTI",0)]{
+            assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a {kind} JOIN b ON a.k IS NOT DISTINCT FROM b.k")),expected);
+        }
+        let pred="a.k IS NOT DISTINCT FROM b.k AND a.x<b.x";
+        assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred}")),4952);
+        assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred} WHERE b.x IS NULL")),1);
+    }
+    #[test]
+    fn null_safe_coverage_is_not_where_coverage(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (NULL,1),(NULL,2),(1,3)").unwrap();
+        db.execute("INSERT INTO b VALUES (NULL,7),(NULL,8),(2,9)").unwrap();
+        let pred="a.k IS NOT DISTINCT FROM b.k";
+        assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred}")),6);
+        assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred} WHERE a.x IS NULL")),1);
+        assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred} WHERE a.x>10")),0);
+        assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred} WHERE b.x=7")),2);
     }
 }

@@ -1097,6 +1097,53 @@ fn partition_with_nulls(row:&OrderedJoinRow,ordinary:&[OrderedJoinCondition],
     }));
     Some(keys)
 }
+// Equality classes need only total and passing multiplicities for
+// COUNT. A single observed ON match covers an entire right class,
+// regardless of whether that particular left row passes WHERE.
+#[derive(Default)]
+struct EqualityCountClass{total:usize,passing:usize,covered:bool}
+fn count_equality_partitions(kind:JoinType,left:&[OrderedJoinRow],right:&[OrderedJoinRow],
+    ordinary:&[OrderedJoinCondition],null_safe:&[OrderedJoinCondition],
+    null_pass:[bool;2],mut cells:usize)->Result<u128,QueryError>{
+    let mut classes=std::collections::HashMap::<Vec<OrderedEqualityKey>,EqualityCountClass>::new();
+    let mut right_passing=0usize;
+    for b in right{
+        right_passing=right_passing.checked_add(usize::from(b.pass)).ok_or(QueryError::Overflow)?;
+        if let Some(key)=partition_with_nulls(b,ordinary,null_safe,true){
+            if !classes.contains_key(&key){
+                projected_charge(&mut cells,key.len().saturating_mul(4).saturating_add(6),MAX_PROJECTED_JOIN_CELLS)?;
+            }
+            let state=classes.entry(key).or_default();
+            state.total=state.total.checked_add(1).ok_or(QueryError::Overflow)?;
+            state.passing=state.passing.checked_add(usize::from(b.pass)).ok_or(QueryError::Overflow)?;
+        }
+    }
+    let mut count=0u128;
+    let mut covered_passing=0usize;
+    for a in left{
+        let mut matched=false;
+        if let Some(state)=partition_with_nulls(a,ordinary,null_safe,false).and_then(|k|classes.get_mut(&k)){
+            matched=state.total!=0;
+            if matched&&!state.covered{
+                state.covered=true;
+                covered_passing=covered_passing.checked_add(state.passing).ok_or(QueryError::Overflow)?;
+            }
+            if a.pass&&!kind.existence(){
+                count=count.checked_add(state.passing as u128).ok_or(QueryError::Overflow)?;
+            }
+        }
+        let keep=a.pass&&match kind{
+            JoinType::Semi=>matched,JoinType::Anti=>!matched,
+            JoinType::Left|JoinType::Full=>!matched&&null_pass[1],_=>false,
+        };
+        if keep{count=count.checked_add(1).ok_or(QueryError::Overflow)?;}
+    }
+    if matches!(kind,JoinType::Right|JoinType::Full)&&null_pass[0]{
+        count=count.checked_add(right_passing.checked_sub(covered_passing).ok_or(QueryError::InvalidBindings)? as u128)
+            .ok_or(QueryError::Overflow)?;
+    }
+    Ok(count)
+}
 // All inequalities on the same ordered right coordinate can be
 // intersected before visiting any tuple. NE may split a candidate
 // interval; every extra predicate adds at most one disjoint interval.
@@ -1168,7 +1215,7 @@ impl CountPartition{
 }
 fn count_ordered_partitions(
     kind:JoinType,left:&[OrderedJoinRow],right:&[OrderedJoinRow],
-    driver:OrderedJoinCondition,equalities:&[OrderedJoinCondition],
+    driver:OrderedJoinCondition,equalities:&[OrderedJoinCondition],null_safe:&[OrderedJoinCondition],
     index:std::collections::HashMap<Vec<OrderedEqualityKey>,Vec<usize>>,
     null_pass:[bool;2],mut cells:usize,
 )->Result<u128,QueryError>{
@@ -1181,7 +1228,7 @@ fn count_ordered_partitions(
     if !kind.outer(){
         let mut count=0u128;
         for a in left{
-            let hits=if !a.pass{0}else if let Some(bucket)=ordered_partition_key(a,equalities,false).and_then(|k|index.get(&k)){
+            let hits=if !a.pass{0}else if let Some(bucket)=partition_with_nulls(a,equalities,null_safe,false).and_then(|k|index.get(&k)){
                 ordered_count_spans(a,right,bucket,driver,equalities).iter().map(|(l,r)|r-l).sum::<usize>()
             }else{0};
             let add=if !a.pass{0}else{match kind{
@@ -1216,7 +1263,7 @@ fn count_ordered_partitions(
         let v=&a.values[driver.left];
         let mut matched=false;
         if *v!=Value::Null{
-            if let Some(part)=ordered_partition_key(a,equalities,false).and_then(|k|partitions.get_mut(&k)){
+            if let Some(part)=partition_with_nulls(a,equalities,null_safe,false).and_then(|k|partitions.get_mut(&k)){
                 let spans=ordered_count_spans(a,right,&part.rows,driver,equalities);
                 for (start,end) in spans{
                     matched=true;
@@ -1386,6 +1433,10 @@ impl Database{
             })?;
         }
         let [left,right]=inputs;
+        if count_only&&driving.is_none()&&on.expressions.is_empty(){
+            let count=count_equality_partitions(kind,&left,&right,equalities,&null_safe,null_pass,cells)?;
+            return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
+        }
         // The range driver stays first. All remaining equality edges
         // define a canonical quotient of the right-hand observations.
         // NULL equality coordinates cannot enter any matching partition.
@@ -1405,8 +1456,8 @@ impl Database{
             for bucket in index.values_mut(){
                 bucket.sort_unstable_by(|&a,&b|compare_join_values(&right[a].values[driver.right],&right[b].values[driver.right]));
             }
-            if count_only&&null_safe.is_empty()&&on.expressions.is_empty()&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driver.right){
-                let count=count_ordered_partitions(kind,&left,&right,driver,equalities,index,null_pass,cells)?;
+            if count_only&&on.expressions.is_empty()&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driver.right){
+                let count=count_ordered_partitions(kind,&left,&right,driver,equalities,&null_safe,index,null_pass,cells)?;
                 return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
             }
         }
@@ -1790,7 +1841,7 @@ mod contracted_outer_range_count_tests{
                             if matches!(kind,JoinType::Right|JoinType::Full)&&null_pass[0]{
                                 expected+=r.iter().zip(right_matched).filter(|(b,m)|b.pass&&!*m).count() as u128;
                             }
-                            assert_eq!(count_ordered_partitions(kind,&l,&r,driver,&eq,index,null_pass,0).unwrap(),expected);
+                            assert_eq!(count_ordered_partitions(kind,&l,&r,driver,&eq,&[],index,null_pass,0).unwrap(),expected);
                         }
                     }
                 }
