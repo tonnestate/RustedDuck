@@ -12,7 +12,7 @@ pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
 pub(crate) struct Relation {pub table:String,pub alias:String,pub json_source:Option<JsonSource>,pub series_source:Option<SeriesSource>,pub unnest_source:Option<UnnestSource>,pub ppr_source:Option<PprSource>,pub derived:Option<DerivedSource>}
 #[derive(Clone)]
-pub(crate) struct DerivedSource{pub query:String,pub columns:Option<Vec<String>>}
+pub(crate) struct DerivedSource{pub query:String,pub columns:Option<Vec<String>>,pub lateral:bool}
 #[derive(Clone)]
 pub(crate) struct PprSource{
     pub nodes:String,pub node_id:String,pub edges:String,pub source:String,pub target:String,pub edge_weight:Option<String>,
@@ -1269,7 +1269,7 @@ impl Parser<'_> {
                 self.expect(Token::R)?;Some(names)
             }else{None};
             return Ok(Relation{table:".derived".into(),alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,
-                derived:Some(DerivedSource{query,columns})});
+                derived:Some(DerivedSource{query,columns,lateral:false})});
         }
         let first=self.ident()?;
         if first=="personalized_pagerank"&&self.take(Token::L){
@@ -1913,7 +1913,7 @@ impl Parser<'_> {
                     let Scalar::TextLiteral(query)=self.capture_query_tokens()?else{return Err("invalid grouped query".into());};
                     Relation{table:".derived".into(),alias:".set_operand".into(),json_source:None,
                         series_source:None,unnest_source:None,ppr_source:None,
-                        derived:Some(DerivedSource{query,columns:None})}
+                        derived:Some(DerivedSource{query,columns:None,lateral:false})}
                 }else{self.relation()?};
                 Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
                     items:vec![Item::Star],relations:vec![relation],equalities:Vec::new(),range_comparisons:Vec::new(),
@@ -2005,7 +2005,8 @@ impl Parser<'_> {
             // A SELECT of scalar expressions has one implicit row.
             // Reuse the native series source, with an internal alias
             // and column that cannot be named by the SQL lexer.
-            if items.iter().any(|i|matches!(i,Item::Star|Item::Column(_)|Item::Aggregate(..)|Item::AggregateExpression(..))){
+            if items.iter().any(|i|matches!(i,Item::Star|Item::Aggregate(..)|Item::AggregateExpression(..))||
+                matches!(i,Item::Column(n) if n.qualifier.is_none())){
                 return Err("FROM required for column or aggregate projection".into());
             }
             Relation{table:"range".into(),alias:".scalar_unit".into(),json_source:None,
@@ -2020,7 +2021,12 @@ impl Parser<'_> {
             let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};
             if comma||cross{
                 let lateral=self.eat("lateral");
-                let relation=self.relation()?;
+                let mut relation=self.relation()?;
+                if lateral&&relation.derived.is_some(){
+                    if relations.len()!=1{return Err("derived LATERAL requires one preceding input".into());}
+                    relation.derived.as_mut().expect("derived input").lateral=true;
+                    relations.push(relation);joins.push(JoinType::Inner);break;
+                }
                 let expansion=relation.json_source.is_some()||relation.unnest_source.is_some()||relation.series_source.is_some();
                 if lateral||expansion{
                     if relations.len()!=1||!expansion{return Err("lateral expansion requires one preceding table and a supported table function".into());}
@@ -2076,6 +2082,10 @@ impl Parser<'_> {
             }
             self.word("on")?;
             if lateral{
+                if relations.len()==2&&!this_asof&&matches!(joins[0],JoinType::Inner|JoinType::Left)&&relations[1].derived.is_some(){
+                    relations[1].derived.as_mut().expect("derived input").lateral=true;
+                    self.word("true")?;break;
+                }
                 if relations.len()!=2||(relations[1].json_source.is_none()&&relations[1].unnest_source.is_none()&&relations[1].series_source.is_none())||!matches!(joins[0],JoinType::Inner|JoinType::Left){
                     return Err("unsupported LATERAL join shape".into());
                 }

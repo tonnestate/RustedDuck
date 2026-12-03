@@ -3494,8 +3494,132 @@ impl Database{
         for (_,rhs) in &mut s.set_ops{self.materialize_join_expressions(rhs,cells,backups)?;}
         Ok(())
     }
+    // A dependent SELECT is evaluated for each outer row, using a
+    // typed one-row parameter relation. Its ORDER/LIMIT and aggregates
+    // remain inside that invocation. Do not memoize arbitrary SELECTs:
+    // volatile expressions and raw calendar payloads may be observable.
+    fn derived_lateral(&mut self,s:&mut Select,source:sql::DerivedSource,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.relations.len()!=2||s.joins.len()!=1||!matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left)||
+            s.asof||s.positional||s.using_join.is_some()||!s.equalities.is_empty()||!s.range_comparisons.is_empty()||
+            !s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
+            return Err(error("derived LATERAL requires two inputs with CROSS or ON TRUE"));
+        }
+        let _depth=SubqueryDepth::enter()?;
+        let outer_alias=s.relations[0].alias.clone();
+        if outer_alias==s.relations[1].alias{return Err(error("duplicate LATERAL alias"));}
+        let inner=parse_subquery(self,&source.query)?;
+        if inner.relations.len()!=1||!inner.ctes.is_empty()||!inner.set_ops.is_empty()||
+            !inner.joins.is_empty()||inner.using_join.is_some()||inner.asof||inner.positional||
+            inner.relations[0].derived.is_some()||inner.relations[0].json_source.is_some()||
+            inner.relations[0].unnest_source.is_some()||inner.relations[0].ppr_source.is_some()||
+            has_scalar_projection_subqueries(&inner)||has_mark_filter(&inner){
+            return Err(error("derived LATERAL currently requires a scalar SELECT or one ordinary inner input"));
+        }
+        let scalar=inner.relations[0].alias==".scalar_unit";
+        if !scalar&&(inner.relations[0].series_source.is_some()||inner.relations[0].alias==outer_alias){
+            return Err(error("unsupported derived LATERAL inner source or shadowed outer alias"));
+        }
+        let (local_names,local_rows,local_width)=if scalar{(Vec::new(),1,0)}else{
+            let e=self.catalog.get(&inner.relations[0].table).ok_or_else(||error("unknown LATERAL inner table"))?;
+            (e.names.clone(),e.rows,wide::width(&e.types))
+        };
+        let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown LATERAL outer input"))?;
+        let left_names=left.names.clone();let left_types=left.types.clone();
+        let width=wide::width(&left_types);
+        if width>=256||width.saturating_add(local_width)>256{return Err(error("derived LATERAL physical width limit"));}
+        if left.rows>4096{return Err(error("derived LATERAL parameter row limit"));}
+        charge(cells,left.rows.max(1),width+1)?;
+        // Meter the repeated input scan even when no inner rows match.
+        charge(cells,left.rows.max(1).checked_mul(local_rows.max(1)).ok_or_else(||error("LATERAL work overflow"))?,
+            width.saturating_add(local_width).max(1))?;
+        let mut parameters=Vec::with_capacity(left.rows);let mut blocks=Vec::new();
+        for b in 0..left.table.block_count(){
+            let block=left.table.block_at(b)?;
+            let mut ids=Vec::with_capacity(block.row_count());
+            for row in 0..block.row_count(){
+                let id=i64::try_from(parameters.len()).map_err(|_|error("LATERAL row identity overflow"))?;
+                ids.push(Some(id));
+                parameters.push(left_types.iter().enumerate().map(|(i,&t)|
+                    super::wide_select::read_value_at(&block,t,&left.dictionary,wide::start(&left_types,i),row)).collect::<Vec<_>>());
+            }
+            let mut columns=(0..width).map(|i|block.column(i).expect("bound LATERAL column").clone()).collect::<Vec<_>>();
+            columns.push(crate::representation::choose(ids));
+            blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        if parameters.len()!=left.rows{return Err(error("LATERAL outer row count mismatch"));}
+        let mut ln=left_names.clone();ln.push(".json_correlation".into());
+        let mut lt=left_types.clone();lt.push(LogicalType::BigInt);
+        let left_entry=Entry{names:ln,types:lt,table:crate::query::Table::new(width+1,blocks)?,rows:left.rows,
+            dictionary:left.dictionary.clone(),defaults:vec![None;width+1],not_null:vec![false;left_types.len()+1],
+            checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
+        let mut output:Option<(Vec<String>,Vec<LogicalType>)>=None;let mut result_rows=Vec::new();
+        let empty=parameters.is_empty();
+        // An empty outer input still binds the declared right schema.
+        // LIMIT 0 in the schema probe prevents emitting a right row.
+        let invocations=if empty{vec![Vec::new()]}else{parameters.into_iter().map(|r|vec![r]).collect()};
+        for (id,rows) in invocations.into_iter().enumerate(){
+            let param=self.build_cte(left_names.clone(),left_types.clone(),rows)?;
+            let param_name=temporary_relation_name(&self.catalog,backups.len(),"lateral_param")?;
+            self.catalog.insert(param_name.clone(),param);
+            let mut local_scope=vec![(param_name.clone(),None)];
+            let result=(||{
+                let parameter=sql::Relation{table:param_name,alias:outer_alias.clone(),json_source:None,
+                    series_source:None,unnest_source:None,ppr_source:None,derived:None};
+                let mut query=inner.clone();
+                if scalar{query.relations=vec![parameter];}
+                else{
+                    // A plain star belongs to the inner table, not to
+                    // the additional parameter binding.
+                    let alias=query.relations[0].alias.clone();
+                    let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+                    for ((item,heading),d) in std::mem::take(&mut query.items).into_iter()
+                        .zip(std::mem::take(&mut query.aliases)).zip(std::mem::take(&mut query.distinct_args)){
+                        if matches!(item,Item::Star){
+                            for col in &local_names{
+                                items.push(Item::Column(sql::Name{qualifier:Some(alias.clone()),column:col.clone()}));
+                                aliases.push(None);distinct.push(false);
+                            }
+                        }else{items.push(item);aliases.push(heading);distinct.push(d);}
+                    }
+                    query.items=items;query.aliases=aliases;query.distinct_args=distinct;
+                    query.relations.push(parameter);query.joins.push(sql::JoinType::Inner);
+                    self.materialize_full_using(&mut query,&[],cells,&mut local_scope)?;
+                }
+                if empty{query.limit=Some(0);}
+                self.select_typed(query)
+            })();
+            for (name,old) in local_scope.into_iter().rev(){
+                self.catalog.remove(&name);
+                if let Some(entry)=old{self.catalog.insert(name,entry);}
+            }
+            let (types,result)=result?;
+            let ResultSet::Rows{columns,rows}=result else{return Err(error("LATERAL SELECT requires rows"));};
+            let headings=names(columns,source.columns.clone())?;
+            if headings.len()!=types.len()||wide::width(&types)>=256{return Err(error("LATERAL result schema limit"));}
+            if let Some((old_names,old_types))=&output{
+                if old_names!=&headings||old_types!=&types{return Err(error("LATERAL result schema changed"));}
+            }else{output=Some((headings,types.clone()));}
+            if empty{continue;}
+            charge(cells,rows.len().max(1),wide::width(&types)+1)?;
+            if rows.len()>self.limits.max_table_rows.saturating_sub(result_rows.len()){return Err(QueryError::JoinOutputLimit.into());}
+            for mut row in rows{
+                if row.len()!=types.len(){return Err(error("LATERAL result width mismatch"));}
+                row.push(Value::Integer(id as i128));result_rows.push(row);
+            }
+        }
+        let (right_names,mut types)=output.ok_or_else(||error("missing LATERAL result schema"))?;
+        let mut physical=right_names.clone();
+        let hidden=(0..=physical.len()).map(|i|format!("_rd_correlation_{i}")).find(|n|!physical.contains(n))
+            .ok_or_else(||error("LATERAL hidden column collision"))?;
+        physical.push(hidden);types.push(LogicalType::BigInt);
+        let mut right=self.build_cte(physical,types,result_rows)?;
+        *right.names.last_mut().ok_or_else(||error("missing LATERAL correlation column"))?=".json_correlation".into();
+        self.install_correlated_sources(s,left_entry,right,left_names,right_names,cells,backups)
+    }
     fn materialize_derived_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         for relation in &mut s.relations{
+            if relation.derived.as_ref().is_some_and(|d|d.lateral){continue;}
             let Some(source)=relation.derived.take()else{continue;};
             let _depth=SubqueryDepth::enter()?;
             let query=parse_subquery(self,&source.query)?;
@@ -3524,6 +3648,13 @@ impl Database{
             let name=temporary_relation_name(&self.catalog,backups.len(),"derived")?;
             self.catalog.insert(name.clone(),entry);
             relation.table=name.clone();backups.push((name,None));
+        }
+        if s.relations.iter().any(|r|r.derived.as_ref().is_some_and(|d|d.lateral)){
+            if s.relations.len()!=2||!s.relations[1].derived.as_ref().is_some_and(|d|d.lateral){
+                return Err(error("invalid derived LATERAL stage"));
+            }
+            let source=s.relations[1].derived.take().expect("checked LATERAL source");
+            self.derived_lateral(s,source,cells,backups)?;
         }
         for (_,rhs) in &mut s.set_ops{self.materialize_derived_sources(rhs,cells,backups)?;}
         Ok(())
@@ -4885,5 +5016,47 @@ mod using_chain_scope_tests{
         let ResultSet::Rows{rows,..}=db.execute("SELECT k,COUNT(*) FROM a FULL JOIN b USING(k) FULL JOIN c USING(k) GROUP BY k ORDER BY k NULLS LAST").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Count(2)],vec![Value::Integer(2),Value::Count(2)],vec![Value::Null,Value::Count(2)]]);
         assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+#[cfg(test)]
+mod derived_lateral_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn scalar_lateral_preserves_duplicates_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (2),(2),(NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT a.x,d.y FROM a CROSS JOIN LATERAL (SELECT a.x+1 AS y) d ORDER BY 1 NULLS LAST"),
+            vec![vec![Value::Integer(2),Value::Integer(3)],vec![Value::Integer(2),Value::Integer(3)],vec![Value::Null,Value::Null]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn left_lateral_top_one_is_parameter_local(){
+        let mut db=Database::default();
+        for sql in ["CREATE TABLE a(id BIGINT,k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1,1),(2,2),(3,3),(4,NULL)",
+            "INSERT INTO b VALUES (1,10),(1,20),(2,30)"]{db.execute(sql).unwrap();}
+        let q="SELECT a.id,d.v FROM a LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.k=a.k ORDER BY b.v DESC LIMIT 1) d ON TRUE ORDER BY a.id";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(20)],vec![Value::Integer(2),Value::Integer(30)],
+            vec![Value::Integer(3),Value::Null],vec![Value::Integer(4),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn lateral_aggregate_empty_schema_and_cleanup(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(1)").unwrap();
+        let q="SELECT a.k,d.n FROM a LEFT JOIN LATERAL (SELECT COUNT(*) AS n FROM b WHERE b.k=a.k) d ON TRUE ORDER BY a.k";
+        assert!(rows(&mut db,q).is_empty());
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(0)]]);
+        assert!(db.execute("SELECT * FROM a CROSS JOIN LATERAL (SELECT a.absent AS x) d").is_err());
+        assert_eq!(db.catalog.len(),2);
     }
 }
