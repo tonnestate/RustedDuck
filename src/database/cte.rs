@@ -1033,7 +1033,7 @@ impl Database{
     }
 }
 pub(super) fn has_outer_chains(s:&Select)->bool{
-    (s.relations.len()>2&&s.joins.iter().any(|j|j.outer()))||
+    (s.relations.len()>2&&s.joins.iter().any(|j|*j!=sql::JoinType::Inner))||
         s.set_ops.iter().any(|(_,rhs)|has_outer_chains(rhs))
 }
 fn temporary_relation_name(catalog:&BTreeMap<String,Entry>,mut i:usize,kind:&str)->Result<String,DatabaseError>{
@@ -2888,7 +2888,7 @@ impl Database{
     // inputs and append COALESCE coordinates only for merged keys.
     // The consumer then uses the existing single-relation SQL engine.
     fn materialize_outer_chains(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        if s.relations.len()>2&&s.joins.iter().any(|j|j.outer()){
+        if s.relations.len()>2&&s.joins.iter().any(|j|*j!=sql::JoinType::Inner){
             self.materialize_full_using(s,&[],cells,backups)?;
         }
         for (_,rhs) in &mut s.set_ops{self.materialize_outer_chains(rhs,cells,backups)?;}
@@ -2902,7 +2902,7 @@ impl Database{
         use crate::predicate::Compare;
         use sql::{Name,Scalar,JoinType};
         let n=q.relations.len();
-        if !(3..=8).contains(&n)||q.joins.len()!=n-1||q.joins.iter().any(|j|j.existence())||
+        if !(3..=8).contains(&n)||q.joins.len()!=n-1||
             q.asof||q.positional||!q.join_predicates.is_empty(){
             return Err(error("unsupported outer JOIN chain"));
         }
@@ -2921,11 +2921,21 @@ impl Database{
             if l==r{return Err(error("outer chain requires cross-input ON comparisons"));}
             conditions[l.max(r)].push((a.clone(),op,b.clone()));
         }
-        let mut constants=vec![Vec::<Scalar>::new();n];
+        let visible=|side:usize|side==0||!q.joins[side-1].existence();
+        let mut expressions=vec![Vec::<(Scalar,Compare,Scalar)>::new();n];
         for (stage,a,op,b) in &q.join_expressions{
-            if *stage==0||*stage>=n||*op!=Compare::Eq{return Err(error("unsupported outer chain expression"));}
-            let (Scalar::Boolean(a),Scalar::Boolean(b))=(a,b)else{return Err(error("outer chain computed keys not yet supported"));};
-            constants[*stage].push(Scalar::Boolean(a==b));
+            if *stage==0||*stage>=n{return Err(error("invalid JOIN expression stage"));}
+            expressions[*stage].push((a.clone(),*op,b.clone()));
+        }
+        fn remap_operand(e:&mut Scalar,bind:&impl Fn(&Name)->Result<Name,DatabaseError>)->Result<(),DatabaseError>{
+            match e{
+                Scalar::Column(n)=>*n=bind(n)?,
+                Scalar::Cast(a,..)=>remap_operand(a,bind)?,
+                Scalar::Binary(_,a,b)=>{remap_operand(a,bind)?;remap_operand(b,bind)?;}
+                Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
+                _=>return Err(error("unsupported stage-local JOIN operand")),
+            }
+            Ok(())
         }
         let mut prefix=q.relations[0].clone();
         for stage in 1..n{
@@ -2933,9 +2943,10 @@ impl Database{
             s.relations=vec![prefix.clone(),q.relations[stage].clone()];
             s.joins=vec![q.joins[stage-1]];
             s.equalities.clear();s.range_comparisons.clear();s.join_expressions.clear();
-            s.join_predicates=std::mem::take(&mut constants[stage]);
+            s.join_predicates.clear();
             let bind_stage=|name:&Name|->Result<Name,DatabaseError>{
                 let (side,col)=locate(name)?;
+                if side>stage||(side<stage&&!visible(side)){return Err(error("JOIN input is not visible at this stage"));}
                 if side==stage||stage==1{return Ok(name.clone());}
                 Ok(Name{qualifier:Some(prefix.alias.clone()),column:format!("_using_{side}_{col}")})
             };
@@ -2943,12 +2954,23 @@ impl Database{
                 let (a,b)=(bind_stage(a)?,bind_stage(b)?);
                 if *op==Compare::Eq{s.equalities.push((a,b));}else{s.range_comparisons.push((a,*op,b));}
             }
-            if s.equalities.is_empty()&&s.range_comparisons.is_empty()&&s.join_predicates.is_empty()&&s.joins[0]!=JoinType::Inner{
+            for (mut a,op,mut b) in std::mem::take(&mut expressions[stage]){
+                if let (Scalar::Boolean(a),Scalar::Boolean(b))=(&a,&b){
+                    if op==Compare::Eq{s.join_predicates.push(Scalar::Boolean(a==b));continue;}
+                }
+                // Evaluate expressions against the already null-extended
+                // prefix, not its original base rows. Constants receive
+                // their own fresh stage-local coordinate.
+                remap_operand(&mut a,&bind_stage)?;remap_operand(&mut b,&bind_stage)?;
+                s.join_expressions.push((1,a,op,b));
+            }
+            if s.equalities.is_empty()&&s.range_comparisons.is_empty()&&s.join_predicates.is_empty()&&s.join_expressions.is_empty()&&s.joins[0]!=JoinType::Inner{
                 s.join_predicates.push(Scalar::Boolean(true));
             }
             s.items.clear();s.aliases.clear();s.distinct_args.clear();
             let mut names=Vec::new();let mut types=Vec::new();
             for side in 0..=stage{
+                if !visible(side){continue;}
                 for (col,name) in schemas[side].iter().enumerate(){
                     let original=Name{qualifier:Some(aliases[side].clone()),column:name.clone()};
                     let private=format!("_using_{side}_{col}");
@@ -2957,6 +2979,13 @@ impl Database{
                 }
             }
             let ResultSet::Rows{rows,..}=self.select(s)?else{return Err(error("outer JOIN chain requires rows"));};
+            // Each prefix is consumed exactly once. Release its private
+            // catalog entry as soon as the next stage has completed.
+            if stage>1{
+                let (name,old)=backups.pop().ok_or_else(||error("missing outer prefix scope"))?;
+                if name!=prefix.table||old.is_some(){return Err(error("invalid outer prefix scope"));}
+                self.catalog.remove(&name);
+            }
             if stage==n-1{return Ok(rows);}
             charge(cells,rows.len().max(1),wide::width(&types))?;
             let entry=self.build_cte(names,types,rows)?;
@@ -2977,12 +3006,14 @@ impl Database{
             .ok_or_else(||error("unknown materialized JOIN input"))).collect::<Result<Vec<_>,_>>()?;
         let domains=s.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
         let aliases=s.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
+        let visible=(0..schemas.len()).map(|i|schemas.len()==2||i==0||!s.joins[i-1].existence()).collect::<Vec<_>>();
         let mut physical_names=Vec::new();let mut types=Vec::new();
         let mut q=s.clone();q.items.clear();q.aliases.clear();q.distinct_args.clear();
         q.filter=None;q.groups.clear();q.grouping_sets=None;q.having=None;q.qualify=None;
         q.distinct=None;q.order.clear();q.limit=None;q.offset=0;q.set_ops.clear();q.ctes.clear();
         q.using_columns.clear();
         for (side,names) in schemas.iter().enumerate(){
+            if !visible[side]{continue;}
             for (i,column) in names.iter().enumerate(){
                 let private=format!("_using_{side}_{i}");
                 q.items.push(Item::Column(sql::Name{qualifier:Some(aliases[side].clone()),column:column.clone()}));
@@ -3008,7 +3039,7 @@ impl Database{
             }
             let mut found=None;
             for side in 0..schemas.len(){
-                if n.qualifier.as_ref().is_some_and(|v|v!=&aliases[side]){continue;}
+                if !visible[side]||n.qualifier.as_ref().is_some_and(|v|v!=&aliases[side]){continue;}
                 if let Some(i)=schemas[side].iter().position(|v|v==&n.column){
                     if found.is_some(){return Err(error("ambiguous FULL USING column"));}
                     found=Some(format!("_using_{side}_{i}"));
@@ -3048,6 +3079,7 @@ impl Database{
             .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
             if matches!(item,Item::Star){
                 for side in 0..schemas.len(){
+                    if !visible[side]{continue;}
                     for (i,column) in schemas[side].iter().enumerate(){
                         if side==1&&keys.contains(column){continue;}
                         let name=merged.iter().find(|(k,_,_,_)|k==column)

@@ -3700,3 +3700,41 @@ mod outer_chain_port_tests{
         assert_eq!(db.catalog.len(),4);
     }
 }
+
+
+#[cfg(test)]
+mod existence_chain_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn semi_anti_chain_preserves_left_bag_and_hides_right_columns(){
+        let mut db=Database::default();
+        for t in ["a","b","c","d"]{db.execute(&format!("CREATE TABLE {t}(k BIGINT)")).unwrap();}
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(3),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(1),(2),(NULL)").unwrap();
+        db.execute("INSERT INTO c VALUES (2),(NULL)").unwrap();
+        db.execute("INSERT INTO d VALUES (1),(4)").unwrap();
+        let q="FROM a SEMI JOIN b ON a.k=b.k ANTI JOIN c ON a.k=c.k FULL JOIN d ON a.k=d.k";
+        assert_eq!(rows(&mut db,&format!("SELECT a.k,d.k {q} ORDER BY 1 NULLS LAST")),
+            vec![vec![Value::Integer(1),Value::Integer(1)],vec![Value::Integer(1),Value::Integer(1)],vec![Value::Null,Value::Integer(4)]]);
+        let ResultSet::Rows{columns,..}=db.execute(&format!("SELECT * {q}")).unwrap()else{panic!("rows");};
+        assert_eq!(columns,vec!["k","k"]);
+        assert!(db.execute(&format!("SELECT b.k {q}")).is_err());
+        assert!(db.execute("SELECT COUNT(*) FROM a SEMI JOIN b ON a.k=b.k LEFT JOIN c ON b.k=c.k").is_err());
+        assert_eq!(db.catalog.len(),4);
+    }
+    #[test]
+    fn stage_local_arithmetic_uses_null_extended_prefix(){
+        let mut db=Database::default();
+        for t in ["a","b","c"]{db.execute(&format!("CREATE TABLE {t}(k BIGINT)")).unwrap();}
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (2)").unwrap();
+        db.execute("INSERT INTO c VALUES (3),(4)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT a.k,b.k,c.k FROM a LEFT JOIN b ON a.k+1=b.k LEFT JOIN c ON b.k+1=c.k ORDER BY a.k"),
+            vec![vec![Value::Integer(1),Value::Integer(2),Value::Integer(3)],vec![Value::Integer(2),Value::Null,Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON a.k+1=b.k SEMI JOIN c ON b.k+1=c.k"),vec![vec![Value::Count(1)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+}

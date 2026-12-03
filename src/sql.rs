@@ -2123,12 +2123,10 @@ impl Parser<'_> {
             }
         }
         if relations.len()>2&&joins.iter().any(|j|*j!=JoinType::Inner){
-            if relations.len()>8||joins.iter().any(|j|j.existence())||asof||positional||using_join.is_some()||
+            if relations.len()>8||asof||positional||using_join.is_some()||
                 !join_predicates.is_empty()||
-                join_expressions.iter().any(|(_,a,op,b)|*op!=Compare::Eq||
-                    !matches!((a,b),(Scalar::Boolean(_),Scalar::Boolean(_))))||
                 relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some()){
-                return Err("outer JOIN chains require up to eight ordinary or derived inputs with named comparisons or constant ON".into());
+                return Err("non-INNER JOIN chains require up to eight ordinary or derived inputs with separable ON comparisons".into());
             }
         }
         if positional&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
