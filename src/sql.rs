@@ -1886,20 +1886,20 @@ impl Parser<'_> {
         Ok(select)
     }
     fn set_term(&mut self,budget:&mut usize,head:QueryHead)->Result<Select,String>{
-        let mut select=self.query_core(budget,head)?;
+        let mut select=self.query_core(head)?;
         while self.eat("intersect"){
             *budget=budget.checked_sub(1).ok_or("set operation limit")?;
             let all=self.eat("all");if !all{self.eat("distinct");}
             let head=self.query_head()?;
-            let rhs=self.query_core(budget,head)?;
+            let rhs=self.query_core(head)?;
             select.set_ops.push((SetOp{kind:SetKind::Intersect,all,by_name:false},rhs));
         }
         Ok(select)
     }
-    fn query_core(&mut self,budget:&mut usize,head:QueryHead)->Result<Select,String>{
+    fn query_core(&mut self,head:QueryHead)->Result<Select,String>{
         match head{
             QueryHead::Select=>self.select_core(),
-            QueryHead::Values=>self.values_core(budget),
+            QueryHead::Values=>self.values_core(),
             QueryHead::Table|QueryHead::Grouped=>{
                 // Parentheses define a separate query scope, including
                 // its ORDER/LIMIT/OFFSET and WITH definitions. Keep it
@@ -1927,7 +1927,7 @@ impl Parser<'_> {
     // VALUES is a bag of scalar rows. Reuse scalar projection and
     // positional UNION ALL type alignment. A multirow right operand
     // remains nested, so EXCEPT/INTERSECT see the whole input bag.
-    fn values_core(&mut self,budget:&mut usize)->Result<Select,String>{
+    fn values_core(&mut self)->Result<Select,String>{
         fn unit(items:Vec<Item>)->Select{
             let width=items.len();
             Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false;width],
@@ -1954,7 +1954,7 @@ impl Parser<'_> {
             let row=unit(items);
             if let Some(q)=&mut first{
                 if q.items.len()!=row.items.len(){return Err("VALUES row width mismatch".into());}
-                *budget=budget.checked_sub(1).ok_or("VALUES/set operation limit")?;
+                if q.set_ops.len()>=255{return Err("VALUES row limit".into());}
                 q.set_ops.push((SetOp{kind:SetKind::Union,all:true,by_name:false},row));
             }else{first=Some(row);}
             if !self.take(Token::Comma){break;}
@@ -4038,5 +4038,28 @@ mod parenthesized_set_operand_port_tests{
         assert!(db.execute("VALUES (1) UNION ALL (WITH local(x) AS (VALUES (2)) SELECT absent FROM local)").is_err());
         assert!(db.column_types("local").is_none());
         assert!(db.execute("VALUES (1) UNION ALL (1+2)").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod values_independent_budget_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn large_literal_bag_does_not_consume_set_operator_budget(){
+        let mut db=Database::default();
+        let data=(0..128).map(|i|format!("({})",i%8)).collect::<Vec<_>>().join(",");
+        let sql=format!("WITH v(x) AS (VALUES {data} UNION ALL VALUES (7)) SELECT x,COUNT(*) FROM v GROUP BY x ORDER BY x");
+        let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
+        let expected=(0..8).map(|i|vec![Value::Integer(i),Value::Count(if i==7{17}else{16})]).collect::<Vec<_>>();
+        assert_eq!(rows,expected);
+    }
+    #[test]
+    fn scalar_and_explicit_set_guards_remain(){
+        let mut db=Database::default();
+        let data=vec!["(1)";257].join(",");
+        assert!(db.execute(&format!("VALUES {data}")).is_err());
+        let sql=vec!["SELECT 1";34].join(" UNION ALL ");
+        assert!(db.execute(&sql).is_err());
     }
 }

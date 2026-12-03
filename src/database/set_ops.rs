@@ -179,18 +179,21 @@ pub(super) fn normalize_row(row:Row,types:&[LogicalType])->Result<Row,QueryError
 fn constant(c:&Column)->bool{
     match c.range(){None=>true,Some((a,b))=>a==b&&c.validity_words().is_none()}
 }
-fn apply(op:SetOp,left:Runs,right:Runs)->Result<Runs,QueryError>{
+fn apply(op:SetOp,mut left:Runs,right:Runs)->Result<Runs,QueryError>{
     if left.width!=right.width{return Err(QueryError::InvalidBindings);}
+    // UNION ALL is an append in the bag algebra. Keep the existing
+    // left directory and merge adjacent identical runs at the boundary.
+    // Rebuilding all previous runs on every VALUES row is quadratic.
+    if op.kind==SetKind::Union&&op.all{
+        for (row,n) in right.items{left.push(row,n)?;}
+        return Ok(left);
+    }
     let mut out=Runs::new(left.width);
     match op.kind{
         SetKind::Union=>{
-            if op.all{
-                for (row,n) in left.items.into_iter().chain(right.items){out.push(row,n)?;}
-            }else{
-                let mut seen=HashSet::new();
-                for (row,_) in left.items.into_iter().chain(right.items){
-                    if seen.insert(row.clone()){out.push(row,1)?;}
-                }
+            let mut seen=HashSet::new();
+            for (row,_) in left.items.into_iter().chain(right.items){
+                if seen.insert(row.clone()){out.push(row,1)?;}
             }
         }
         SetKind::Intersect|SetKind::Except=>{
@@ -416,5 +419,27 @@ mod exact_numeric_set_port_tests{
         assert_eq!(rows(&mut db,"TABLE a INTERSECT TABLE b"),vec![d(900719925474099300)]);
         assert!(rows(&mut db,"TABLE a EXCEPT TABLE b").is_empty());
         assert_eq!(rows(&mut db,"TABLE a UNION BY NAME TABLE b ORDER BY 1"),vec![d(900719925474099300),d(900719925474099301)]);
+    }
+}
+
+
+#[cfg(test)]
+mod append_bag_tests{
+    use super::*;
+    #[test]
+    fn append_preserves_order_and_merges_boundary_only(){
+        let mut a=Runs::new(1);let mut b=Runs::new(1);
+        let x=vec![Value::Integer(1)];let y=vec![Value::Null];
+        a.push(x.clone(),4).unwrap();a.push(y.clone(),2).unwrap();
+        b.push(y.clone(),3).unwrap();b.push(x.clone(),7).unwrap();
+        let result=apply(SetOp{kind:SetKind::Union,all:true,by_name:false},a,b).unwrap();
+        assert_eq!(result.items,vec![(x.clone(),4),(y,5),(x,7)]);
+    }
+    #[test]
+    fn append_checks_boundary_multiplicity_overflow(){
+        let mut a=Runs::new(1);let mut b=Runs::new(1);
+        a.push(vec![Value::Null],usize::MAX).unwrap();
+        b.push(vec![Value::Null],1).unwrap();
+        assert!(matches!(apply(SetOp{kind:SetKind::Union,all:true,by_name:false},a,b),Err(QueryError::Overflow)));
     }
 }
