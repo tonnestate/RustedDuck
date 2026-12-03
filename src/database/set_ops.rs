@@ -57,17 +57,40 @@ fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseErro
 // identity case keeps all existing row storage and multiplicities.
 fn remap(runs:Runs,source:&Schema,target:&Schema,map:&[Option<usize>])->Result<Runs,QueryError>{
     if runs.width!=source.types.len()||map.len()!=target.types.len(){return Err(QueryError::InvalidBindings);}
-    if source.types==target.types&&map.iter().enumerate().all(|(i,&c)|c==Some(i)){return Ok(runs);}
+    let identity=map.len()==source.types.len()&&map.iter().enumerate().all(|(i,&c)|c==Some(i));
+    if source.types==target.types&&identity{return Ok(runs);}
+    // The name and positional alignments are injective on occupied
+    // slots. Validate once before consuming values from each row.
+    let mut used=vec![false;source.types.len()];
+    for &slot in map.iter().flatten(){
+        let seen=used.get_mut(slot).ok_or(QueryError::InvalidBindings)?;
+        if *seen{return Err(QueryError::InvalidBindings);}
+        *seen=true;
+    }
     let mut out=Runs::new(target.types.len());
-    for (row,n) in runs.items{
-        let mut values=Vec::with_capacity(map.len());
-        for (&slot,&ty) in map.iter().zip(&target.types){
-            values.push(match slot{
-                Some(i)=>normalize(row.get(i).ok_or(QueryError::InvalidBindings)?.clone(),ty)?,
-                None=>Value::Null,
-            });
+    for (mut row,n) in runs.items{
+        if row.len()!=source.types.len(){return Err(QueryError::InvalidBindings);}
+        if identity{
+            // Widen in the existing tuple allocation.
+            for (i,&ty) in target.types.iter().enumerate(){
+                if source.types[i]!=ty{
+                    row[i]=normalize(std::mem::replace(&mut row[i],Value::Null),ty)?;
+                }
+            }
+            out.push(row,n)?;
+        }else{
+            let mut values=Vec::with_capacity(map.len());
+            for (&slot,&ty) in map.iter().zip(&target.types){
+                values.push(match slot{
+                    Some(i)=>{
+                        let v=std::mem::replace(&mut row[i],Value::Null);
+                        if source.types[i]==ty{v}else{normalize(v,ty)?}
+                    }
+                    None=>Value::Null,
+                });
+            }
+            out.push(values,n)?;
         }
-        out.push(values,n)?;
     }
     Ok(out)
 }
@@ -318,7 +341,13 @@ fn finish(mut runs:Runs,headings:Vec<String>,order:&[super::SortKey],offset:usiz
         let dropped=skip.min(n);skip-=dropped;
         let n=(n-dropped).min(cap.saturating_sub(rows.len()));
         if n>max.min(cell_cap).saturating_sub(rows.len()){return Err(QueryError::JoinOutputLimit.into());}
-        rows.extend(std::iter::repeat(row).take(n));
+        // Emit n-1 copies and move the final occurrence. In the
+        // common unique-row case this needs no tuple clone at all.
+        if n!=0{
+            rows.reserve(n);
+            for _ in 1..n{rows.push(row.clone());}
+            rows.push(row);
+        }
         if rows.len()==cap{break;}
     }
     Ok(ResultSet::Rows{columns:headings,rows})
@@ -405,9 +434,9 @@ impl Database{
         Ok(runs)
     }
     // A private scalar-unit relation has one row. For plain exact
-    // integer, Boolean and NULL literals, the logical tuple is already
-    // present in the bound SQL tree. No expression program or physical
-    // scan is required. Casts, computed expressions, dictionary values,
+    // integer, Boolean, text and NULL literals, the logical tuple is
+    // already present in the bound SQL tree. No expression program
+    // or physical scan is required. Casts, computed expressions,
     // filters and aggregates retain the ordinary evaluator.
     fn scalar_literal_run(&self,s:&Select,types:&[LogicalType])->Result<Option<(Vec<String>,Runs)>,DatabaseError>{
         if !s.set_ops.is_empty()||!s.ctes.is_empty()||s.relations.len()!=1||
@@ -429,6 +458,10 @@ impl Database{
             let v=match e{
                 Scalar::Literal(n)=>Value::from(*n),
                 Scalar::Boolean(v)=>Value::Boolean(*v),
+                // The lexer bounds the entire statement to 1 MiB,
+                // below the existing single evaluation dictionary
+                // byte limit; result runs retain owned logical text.
+                Scalar::TextLiteral(v)=>Value::Text(v.as_str().into()),
                 _=>return Ok(None),
             };
             row.push(normalize(v,ty)?);
@@ -733,5 +766,46 @@ mod sequence_set_embedding_tests{
         let row=|n|vec![Value::DecimalList(vec![Some(Decimal::from_scaled(d,n).unwrap()),None].into())];
         assert_eq!(rows,vec![row(12500),row(12501)]);
         assert!(normalize(Value::DecimalList(vec![None].into()),LogicalType::DecimalArray(d,2)).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod moved_set_payload_tests{
+    use super::*;
+    #[test]
+    fn remap_moves_existing_payload_and_preserves_run_multiplicity(){
+        use LogicalType::*;
+        let source=Schema{names:vec!["x".into(),"y".into()],types:vec![BigInt,Varchar],untyped:vec![false,false]};
+        let target=Schema{names:vec!["y".into(),"z".into(),"x".into()],types:vec![Varchar,Boolean,HugeInt],untyped:vec![false,false,false]};
+        let text:std::sync::Arc<str>="payload".into();
+        let mut runs=Runs::new(2);
+        runs.push(vec![Value::Integer(7),Value::Text(text.clone())],4).unwrap();
+        let result=remap(runs,&source,&target,&[Some(1),None,Some(0)]).unwrap();
+        assert_eq!(result.items,vec![(vec![Value::Text(text.clone()),Value::Null,Value::Integer(7)],4)]);
+        let Value::Text(value)=&result.items[0].0[0]else{panic!("text");};
+        assert!(std::sync::Arc::ptr_eq(value,&text));
+        let mut invalid=Runs::new(2);invalid.push(vec![Value::Integer(7),Value::Text(text)],1).unwrap();
+        assert!(remap(invalid,&source,&target,&[Some(1),Some(1),Some(0)]).is_err());
+    }
+    #[test]
+    fn identity_type_change_and_finish_preserve_the_unique_row_allocation(){
+        use LogicalType::*;
+        let a=Schema{names:vec!["x".into()],types:vec![BigInt],untyped:vec![false]};
+        let b=Schema{names:a.names.clone(),types:vec![HugeInt],untyped:vec![false]};
+        let row=vec![Value::Integer(7)];let ptr=row.as_ptr();
+        let mut runs=Runs::new(1);runs.push(row,1).unwrap();
+        let runs=remap(runs,&a,&b,&[Some(0)]).unwrap();
+        assert_eq!(runs.items[0].0.as_ptr(),ptr);
+        let ResultSet::Rows{rows,..}=finish(runs,b.names,&[],0,None,1).unwrap()else{panic!("rows");};
+        assert_eq!(rows[0].as_ptr(),ptr);
+    }
+    #[test]
+    fn text_literal_sets_preserve_unicode_null_and_duplicates(){
+        let mut db=Database::default();
+        let q="VALUES ('ä'),('東京'),('ä'),(NULL) UNION ALL VALUES ('O''Brien') ORDER BY 1 NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("O'Brien".into())],vec![Value::Text("ä".into())],
+            vec![Value::Text("ä".into())],vec![Value::Text("東京".into())],vec![Value::Null]]);
     }
 }
