@@ -1402,10 +1402,20 @@ impl Database{
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
         }
-        if intervals&&s.relations.len()==2&&statistical_aggregate::has_statistics(&s){
-            return Err(error("INTERVAL statistical JOIN not yet supported"));
+        let mut mixed_temporal=false;
+        for (a,b) in &s.equalities{
+            let (a,b)=(bind(a)?,bind(b)?);
+            let (a,b)=(domains[a.relation][a.column],domains[b.relation][b.column]);
+            mixed_temporal|=a!=b&&relational::naive_temporal_pair(a,b);
         }
-        if s.asof||!s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||(intervals&&s.relations.len()==2){
+        if mixed_temporal&&s.relations.len()>2&&s.range_comparisons.is_empty(){
+            return Err(error("mixed temporal equality JOIN currently supports two inputs"));
+        }
+        if (intervals||mixed_temporal)&&s.relations.len()==2&&statistical_aggregate::has_statistics(&s){
+            return Err(error("normalized temporal statistical JOIN not yet supported"));
+        }
+        if s.asof||!s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||
+            ((intervals||mixed_temporal)&&s.relations.len()==2){
             return self.select_comparison_join(&s,&schemas,&domains,&dictionaries,&bind,&output_bind,&filters);
         }
         let statistics=statistical_aggregate::has_statistics(&s);
@@ -3545,5 +3555,38 @@ mod interval_join_port_tests{
         let result=rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.x=b.x ORDER BY 1,2");
         assert_eq!(result,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(1),Value::Integer(8)],
             vec![Value::Integer(2),Value::Integer(7)],vec![Value::Integer(2),Value::Integer(8)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod mixed_temporal_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn mixed_precision_equality_range_and_asof(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(t TIMESTAMP_S,id BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(t TIMESTAMP_MS,id BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1969-12-31 23:59:59',1),('1970-01-01 00:00:00',2),(NULL,3)").unwrap();
+        db.execute("INSERT INTO b VALUES ('1969-12-31 23:59:59.000',4),('1969-12-31 23:59:59.500',5),('1970-01-01 00:00:00.001',6),(NULL,7)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.t=b.t"),vec![vec![Value::Integer(1),Value::Integer(4)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.t IS NOT DISTINCT FROM b.t"),vec![vec![Value::Count(2)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.t<b.t"),vec![vec![Value::Count(3)]]);
+        assert_eq!(rows(&mut db,"SELECT b.id FROM a ASOF LEFT JOIN b ON a.t>=b.t ORDER BY a.id"),vec![vec![Value::Integer(4)],vec![Value::Integer(5)],vec![Value::Null]]);
+    }
+    #[test]
+    fn mixed_date_using_preserves_primary_binding_and_full_common_type(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(t DATE)").unwrap();
+        db.execute("CREATE TABLE b(t TIMESTAMP_MS)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1970-01-01'),('1970-01-02')").unwrap();
+        db.execute("INSERT INTO b VALUES ('1970-01-01 00:00:00'),('1970-01-01 00:00:00.001')").unwrap();
+        assert_eq!(rows(&mut db,"SELECT t FROM a JOIN b USING(t)"),vec![vec![Value::Date(0)]]);
+        db.execute("CREATE TABLE c AS SELECT t FROM a FULL JOIN b USING(t)").unwrap();
+        assert_eq!(db.column_types("c"),Some(&[LogicalType::TimestampMs][..]));
+        assert_eq!(rows(&mut db,"TABLE c ORDER BY 1"),vec![vec![Value::TimestampMs(0)],vec![Value::TimestampMs(1)],vec![Value::TimestampMs(86_400_000)]]);
     }
 }

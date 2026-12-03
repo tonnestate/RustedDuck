@@ -914,10 +914,33 @@ pub(super) fn fixed_logical_join_type(t:LogicalType)->bool{
     matches!(t,LogicalType::Uuid|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|
         LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz)
 }
+// All naive timestamp precisions share the Unix epoch; DATE denotes
+// midnight. An i128 comparison coordinate covers the full finite
+// range of each source, without forcing a representable NS result.
+pub(super) fn naive_temporal_pair(a:LogicalType,b:LogicalType)->bool{
+    let valid=|t:LogicalType|t==LogicalType::Date||t.timestamp_units().is_some();
+    valid(a)&&valid(b)
+}
+fn temporal_join_key(v:&Value)->Option<i128>{
+    let (n,scale)=match v{
+        Value::Date(d)=>{
+            if *d==i32::MIN{return Some(i128::MIN);}
+            if *d==i32::MAX{return Some(i128::MAX);}
+            return Some(i128::from(*d)*86_400_000_000_000);
+        }
+        Value::TimestampS(n)=>(*n,1_000_000_000i128),
+        Value::TimestampMs(n)=>(*n,1_000_000),
+        Value::Timestamp(n)=>(*n,1_000),
+        Value::TimestampNs(n)=>(*n,1),
+        _=>return None,
+    };
+    Some(if n==i64::MIN{i128::MIN}else if n==i64::MAX{i128::MAX}else{i128::from(n)*scale})
+}
 fn ordered_join_compatible(a:LogicalType,b:LogicalType)->bool{
     let integer=|t:LogicalType|t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt);
     (integer(a)&&integer(b))||(a.is_float()&&b.is_float())||(a.is_decimal()&&b.is_decimal())||
         (exact_numeric(a)&&exact_numeric(b)&&typed_arithmetic::math_common_domain(&[a,b]).is_ok())||
+        naive_temporal_pair(a,b)||
         (a==b&&(matches!(a,LogicalType::Varchar|LogicalType::Boolean)||fixed_logical_join_type(a)||a==LogicalType::Interval))
 }
 // Compare sign, integer part and aligned fractional remainder.
@@ -939,6 +962,8 @@ pub(super) fn compare_exact_join_keys(a:ExactJoinKey,b:ExactJoinKey)->Ordering{
 pub(super) fn compare_join_values(a:&Value,b:&Value)->Ordering{
     if let (Ok(x),Ok(y))=(exact_join_key(a),exact_join_key(b)){
         compare_exact_join_keys(x,y)
+    }else if let (Some(x),Some(y))=(temporal_join_key(a),temporal_join_key(b)){
+        x.cmp(&y)
     }else{compare_values(a,b,false,false)}
 }
 fn reverse_comparison(op:Compare)->Compare{
@@ -1076,10 +1101,11 @@ struct OrderedJoinRow{values:Vec<Value>,pass:bool}
 #[derive(Clone,Copy)]
 struct OrderedJoinCondition{left:usize,right:usize,op:Compare}
 #[derive(Clone,PartialEq,Eq,Hash)]
-enum OrderedEqualityKey{Exact(ExactJoinKey),Interval(i128),Logical(Value)}
+enum OrderedEqualityKey{Exact(ExactJoinKey),Interval(i128),Temporal(i128),Logical(Value)}
 impl OrderedEqualityKey{
     fn from_value(v:&Value)->Self{
         if let Value::Interval(i)=v{return Self::Interval(super::set_ops::interval_key(i));}
+        if let Some(t)=temporal_join_key(v){return Self::Temporal(t);}
         match exact_join_key(v){Ok(k)=>Self::Exact(k),Err(_)=>Self::Logical(v.clone())}
     }
 }
@@ -2199,5 +2225,22 @@ mod intersected_ordered_count_port_tests{
             let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
             assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred}{suffix}")),rows.len() as u128);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod temporal_join_coordinate_tests{
+    use super::*;
+    #[test]
+    fn exact_cross_resolution_comparison_and_key_identity(){
+        let a=Value::TimestampS(-1);let b=Value::TimestampMs(-1000);
+        assert_eq!(compare_join_values(&a,&b),Ordering::Equal);
+        assert!(OrderedEqualityKey::from_value(&a)==OrderedEqualityKey::from_value(&b));
+        assert_eq!(compare_join_values(&Value::TimestampS(i64::MAX-1),&Value::TimestampNs(i64::MAX-1)),Ordering::Greater);
+        assert_eq!(compare_join_values(&Value::Date(-1),&Value::TimestampS(-86400)),Ordering::Equal);
+        assert!(OrderedEqualityKey::from_value(&Value::Date(i32::MIN))==OrderedEqualityKey::from_value(&Value::TimestampNs(i64::MIN)));
+        assert!(OrderedEqualityKey::from_value(&Value::Date(i32::MAX))==OrderedEqualityKey::from_value(&Value::TimestampMs(i64::MAX)));
+        assert!(!ordered_join_compatible(LogicalType::TimestampTz,LogicalType::Timestamp));
     }
 }

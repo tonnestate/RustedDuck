@@ -2891,8 +2891,11 @@ impl Database{
     // declared type. FULL must coalesce into a lossless common domain.
     fn using_common_type(a:LogicalType,b:LogicalType)->Result<LogicalType,DatabaseError>{
         if a==b{return Ok(a);}
+        if super::relational::naive_temporal_pair(a,b){
+            return Ok(super::set_ops::common_schema(&[a],&[b])?[0]);
+        }
         if super::relational::numeric_key_family(a,b).is_none(){
-            return Err(error("USING mixed key types require a lossless numeric common domain or explicit casts"));
+            return Err(error("USING mixed key types require a supported exact common domain or explicit casts"));
         }
         super::typed_arithmetic::math_common_domain(&[a,b])
     }
