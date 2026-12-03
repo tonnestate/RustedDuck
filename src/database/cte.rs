@@ -260,6 +260,7 @@ impl Database{
             self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
+            self.materialize_join_expressions(&mut s,&mut cells,&mut backups)?;
             self.materialize_filter_marks(&mut s,&mut cells,&mut backups)?;
             self.materialize_scalar_correlations(&mut s,&mut cells,&mut backups)?;
             self.resolve_subqueries(&mut s)?;
@@ -1269,7 +1270,7 @@ impl Database{
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
-            equalities:Vec::new(),range_comparisons:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
+            equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
         let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
@@ -2674,6 +2675,60 @@ fn subquery_filter_literal(n:&sql::Name,op:crate::predicate::Compare,v:Value)->R
     })
 }
 impl Database{
+    // Append private computed coordinates to the original input blocks.
+    // The relational engines still receive ordinary named keys, and
+    // statement-local catalog restoration covers every error path.
+    fn materialize_join_expressions(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if !s.join_expressions.is_empty(){
+            let schemas=s.relations.iter().map(|r|self.catalog.get(&r.table)
+                .map(|e|e.names.clone()).ok_or_else(||error("unknown computed JOIN input")))
+                .collect::<Result<Vec<_>,_>>()?;
+            let mut keys=vec![Vec::<(String,sql::Scalar)>::new();s.relations.len()];
+            let mut bind_key=|expr:sql::Scalar|->Result<sql::Name,DatabaseError>{
+                if let sql::Scalar::Column(n)=&expr{return Ok(n.clone());}
+                let alias=sql::join_operand_alias(&expr).map_err(DatabaseError::Sql)?.to_owned();
+                let side=s.relations.iter().position(|r|r.alias==alias).ok_or_else(||error("unknown computed JOIN alias"))?;
+                let mut name=format!(".join_key_{}",keys[side].len());
+                while schemas[side].contains(&name)||keys[side].iter().any(|(n,_)|n==&name){name.push('_');}
+                keys[side].push((name.clone(),expr));
+                Ok(sql::Name{qualifier:Some(alias),column:name})
+            };
+            for (a,op,b) in std::mem::take(&mut s.join_expressions){
+                let a=bind_key(a)?;let b=bind_key(b)?;
+                if op==crate::predicate::Compare::Eq{s.equalities.push((a,b));}
+                else{s.range_comparisons.push((a,op,b));}
+            }
+            drop(bind_key);
+            for (side,keys) in keys.into_iter().enumerate(){
+                if keys.is_empty(){continue;}
+                let r=&s.relations[side];
+                let old=&self.catalog[&r.table];
+                let entry=super::typed_arithmetic::computed_join_entry(old,&r.alias,&keys,|rows,width|charge(cells,rows,width))?;
+                let name=temporary_relation_name(&self.catalog,backups.len(),"computed_join")?;
+                self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
+                s.relations[side].table=name;
+            }
+            // Star must expose the pre-overlay schemas. SEMI/ANTI still
+            // expose only the left input. ORDER BY ALL sees only outputs.
+            let visible=if s.joins.first().is_some_and(|j|j.existence()){1}else{s.relations.len()};
+            let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+            for ((item,alias),d) in std::mem::take(&mut s.items).into_iter()
+                .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+                if matches!(item,Item::Star){
+                    for (side,names) in schemas.iter().take(visible).enumerate(){
+                        for column in names{
+                            items.push(Item::Column(sql::Name{qualifier:Some(s.relations[side].alias.clone()),column:column.clone()}));
+                            aliases.push(None);distinct.push(false);
+                        }
+                    }
+                }else{items.push(item);aliases.push(alias);distinct.push(d);}
+            }
+            s.items=items;s.aliases=aliases;s.distinct_args=distinct;
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_join_expressions(rhs,cells,backups)?;}
+        Ok(())
+    }
     fn materialize_derived_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         for relation in &mut s.relations{
             let Some(source)=relation.derived.take()else{continue;};
@@ -3055,7 +3110,7 @@ impl Database{
             let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
                 items:vec![Item::Column(sql::Name{qualifier:None,column:"_group_row".into()})],
                 relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
-                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),joins:Vec::new(),
+                    unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),joins:Vec::new(),
                 filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
                 order:Vec::new(),limit:None,offset:0};
             let result=self.select(q);
@@ -3108,7 +3163,7 @@ impl Database{
         let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Column(sql::Name{qualifier:None,column:"_qualify_row".into()})],
             relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
-                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),joins:Vec::new(),
+                unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),joins:Vec::new(),
             filter:Some(predicate),groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![None],
             order:Vec::new(),limit:None,offset:0};
         let result=self.select(q);

@@ -1220,7 +1220,7 @@ impl Database{
             if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
         }
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
-        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
+        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
@@ -2849,5 +2849,57 @@ mod fixed_logical_join_port_tests{
         assert_eq!(rows(&mut db,"SELECT a.id,COUNT(b.v),SUM(b.v),COUNT(DISTINCT b.k) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.id ORDER BY a.id"),
             vec![vec![i(1),c(0),Value::Null,c(0)],vec![i(2),c(2),i(16),c(1)],vec![i(3),c(0),Value::Null,c(0)]]);
         assert!(db.execute("SELECT COUNT(*) FROM a JOIN b ON a.id=b.k").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod computed_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn arithmetic_keys_preserve_bags_nulls_and_star_schema(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(2),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(3),(3),(NULL)").unwrap();
+        let i=Value::Integer;let c=Value::Count;
+        assert_eq!(rows(&mut db,"SELECT a.x,COUNT(*) FROM a JOIN b ON a.x+1=b.y GROUP BY a.x ORDER BY a.x"),vec![vec![i(1),c(1)],vec![i(2),c(4)]]);
+        let ResultSet::Rows{columns,rows:r}=db.execute("SELECT * FROM a LEFT JOIN b ON a.x+1=b.y ORDER BY a.x NULLS LAST,b.y").unwrap()else{panic!("rows");};
+        assert_eq!(columns,vec!["x","y"]);assert_eq!(r.len(),6);
+        assert_eq!(r[5],vec![Value::Null,Value::Null]);
+        assert_eq!(rows(&mut db,"SELECT * FROM a ANTI JOIN b ON a.x+1=b.y"),vec![vec![Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn computed_ranges_and_exact_cast_coordinates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(y DECIMAL(20,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740992),(9007199254740993),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740993.00),(9007199254740993.01),(NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT a.x,COUNT(*) FROM a JOIN b ON CAST(a.x AS DECIMAL(20,2))<b.y GROUP BY a.x ORDER BY a.x"),
+            vec![vec![Value::Integer(9007199254740992),Value::Count(2)],vec![Value::Integer(9007199254740993),Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON CAST(a.x AS DECIMAL(20,2))=b.y"),vec![vec![Value::Count(1)]]);
+    }
+    #[test]
+    fn multistage_keys_and_ctas_hide_private_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(y BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(z BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(3)").unwrap();
+        db.execute("INSERT INTO c VALUES (4),(9)").unwrap();
+        let sql="SELECT a.x,b.y,c.z FROM a JOIN b ON a.x+1=b.y JOIN c ON b.y*b.y=c.z ORDER BY a.x";
+        let i=Value::Integer;
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),i(2),i(4)],vec![i(2),i(3),i(9)]]);
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt;3][..]));
+        assert!(db.execute("SELECT COUNT(*) FROM a JOIN b ON a.x+b.y=b.y").is_err());
+        assert_eq!(db.catalog.len(),4);
     }
 }

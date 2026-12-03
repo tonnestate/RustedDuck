@@ -284,6 +284,26 @@ pub(crate) enum SetKind{Union,Intersect,Except}
 pub(crate) struct SetOp{pub kind:SetKind,pub all:bool,pub by_name:bool}
 #[derive(Clone)]
 pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select,pub recursive:bool,pub key:Option<Vec<String>>,pub payload:Vec<(String,Agg)>}
+// Deterministic scalar operands evaluated on a single input before
+// joining. Do not admit effects, subqueries or cross-input arithmetic.
+pub(crate) fn join_operand_alias(e:&Scalar)->Result<&str,String>{
+    fn visit<'a>(e:&'a Scalar,alias:&mut Option<&'a str>)->Result<(),String>{
+        match e{
+            Scalar::Column(n)=>{
+                let q=n.qualifier.as_deref().ok_or("JOIN ON requires qualified columns")?;
+                if alias.is_some_and(|a|a!=q){return Err("computed JOIN operand spans multiple inputs".into());}
+                *alias=Some(q);
+            }
+            Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
+            Scalar::Cast(a,..)=>visit(a,alias)?,
+            Scalar::Binary(_,a,b)=>{visit(a,alias)?;visit(b,alias)?;}
+            _=>return Err("JOIN operand currently requires a column, arithmetic or CAST".into()),
+        }
+        Ok(())
+    }
+    let mut alias=None;visit(e,&mut alias)?;
+    alias.ok_or_else(||"JOIN operand requires an input column".into())
+}
 #[derive(Clone)]
 pub(crate) struct Select {
     pub ctes:Vec<Cte>,
@@ -292,6 +312,7 @@ pub(crate) struct Select {
     pub distinct:Option<Vec<Name>>,
     pub distinct_args:Vec<bool>,
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub range_comparisons:Vec<(Name,Compare,Name)>,pub joins:Vec<JoinType>,
+    pub join_expressions:Vec<(Scalar,Compare,Scalar)>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,pub qualify:Option<Condition>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
@@ -1887,6 +1908,7 @@ impl Parser<'_> {
                 unnest_source:None,ppr_source:None,derived:None}
         };
         let mut relations=vec![first];let mut equalities=Vec::new();let mut range_comparisons=Vec::new();let mut joins=Vec::new();
+        let mut join_expressions=Vec::new();
         loop{
             let comma=self.take(Token::Comma);
             let cross=if !comma&&self.eat("cross"){self.word("join")?;true}else{false};
@@ -1928,18 +1950,27 @@ impl Parser<'_> {
             }
             if joins.last()==Some(&JoinType::Inner)&&self.eat("true"){continue;}
             loop{
-                let a=self.name()?;let Some(Token::Op(op))=self.next()else{return Err("JOIN ON requires a comparison".into());};let b=self.name()?;
-                // Bind ON names at the actual join stage, not to future inputs.
-                for n in [&a,&b] {
-                    if n.qualifier.as_ref().map_or(true,|q|!relations.iter().any(|r|&r.alias==q)){
-                        return Err("JOIN ON requires qualified columns of current inputs".into());
-                    }
+                let a=self.scalar_concat(0)?;
+                let Some(Token::Op(op))=self.next()else{return Err("JOIN ON requires a comparison".into());};
+                let b=self.scalar_concat(0)?;
+                // Bind names at the actual join stage, not to future inputs.
+                let la=join_operand_alias(&a)?;let ra=join_operand_alias(&b)?;
+                if !relations.iter().any(|r|r.alias==la)||!relations.iter().any(|r|r.alias==ra){
+                    return Err("JOIN ON requires qualified columns of current inputs".into());
                 }
-                if op==Compare::Eq{equalities.push((a,b));}else{range_comparisons.push((a,op,b));}
+                if let (Scalar::Column(a),Scalar::Column(b))=(&a,&b){
+                    if op==Compare::Eq{equalities.push((a.clone(),b.clone()));}else{range_comparisons.push((a.clone(),op,b.clone()));}
+                }else{
+                    if la==ra||!relations.last().is_some_and(|r|r.alias==la||r.alias==ra){
+                        return Err("computed JOIN operands must connect the current input to a preceding input".into());
+                    }
+                    if join_expressions.len()>=32{return Err("computed JOIN condition limit".into());}
+                    join_expressions.push((a,op,b));
+                }
                 if !self.eat("and"){break;}
             }
         }
-        if !range_comparisons.is_empty()&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+        if (!range_comparisons.is_empty()||!join_expressions.is_empty())&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("comparison JOIN requires two to eight ordinary or derived inputs".into());
         }
         let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
@@ -2038,7 +2069,7 @@ impl Parser<'_> {
         if qualify.is_some()&&!items.iter().any(|i|matches!(i,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)))){
             return Err("QUALIFY requires a projected window function".into());
         }
-        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,joins,filter,groups,grouping_sets,having,qualify,aliases,
+        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,join_expressions,joins,filter,groups,grouping_sets,having,qualify,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{

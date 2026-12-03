@@ -1856,6 +1856,42 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         _=>return Err(error("unsupported typed scalar expression")),
     })
 }
+// The original physical payload columns are shared; only computed key
+// lanes are appended. The ordinary scalar binder provides their types.
+pub(super) fn computed_join_entry(entry:&super::Entry,alias:&str,keys:&[(String,Scalar)],
+    mut budget:impl FnMut(usize,usize)->Result<(),DatabaseError>)->Result<super::Entry,DatabaseError>{
+    let resolve=|n:&Name|->Result<ColumnRef,DatabaseError>{
+        if n.qualifier.as_deref()!=Some(alias){return Err(error("computed JOIN key must belong to its input"));}
+        let column=entry.names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown computed JOIN column"))?;
+        Ok(ColumnRef{relation:0,column})
+    };
+    let bound=keys.iter().map(|(_,e)|aggregate_input(e,&entry.types,&resolve)).collect::<Result<Vec<_>,_>>()?;
+    for b in &bound{
+        let t=b.ty;
+        if !(integer_type(t)||numeric_type(t)||t==LogicalType::Boolean||t==LogicalType::Varchar||
+            super::relational::fixed_logical_join_type(t)){
+            return Err(error("computed JOIN requires a canonical scalar key"));
+        }
+    }
+    let mut names=entry.names.clone();names.extend(keys.iter().map(|(n,_)|n.clone()));
+    let mut types=entry.types.clone();types.extend(bound.iter().map(|b|b.ty));
+    let width=wide::width(&types);
+    if width>256{return Err(error("computed JOIN physical width limit"));}
+    budget(entry.rows.max(1),width)?;
+    let mut dictionary=entry.dictionary.clone();
+    let mut work=0usize;
+    let mut blocks=Vec::with_capacity(entry.table.block_count());
+    for id in 0..entry.table.block_count(){
+        let block=entry.table.block_at(id)?;
+        let n=block.row_count();
+        let mut columns=(0..block.column_count()).map(|i|block.column(i).expect("bound column").clone()).collect::<Vec<_>>();
+        for b in &bound{columns.extend(b.eval(&block,None,n,&mut work,&mut dictionary)?);}
+        blocks.push(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?);
+    }
+    Ok(super::Entry{names,types:types.clone(),table:crate::query::Table::new(width,blocks)?,
+        rows:entry.rows,dictionary,defaults:vec![None;width],not_null:vec![false;types.len()],
+        checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()})
+}
 pub(super) fn output_type(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<LogicalType,DatabaseError>{
     Ok(bind(e,types,resolve)?.ty)
 }
