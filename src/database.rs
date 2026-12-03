@@ -723,7 +723,7 @@ impl Database{
                     let LogicalType::Decimal(d)=ty(n)? else{unreachable!()};
                     LogicalType::Decimal(crate::numeric::DecimalType::new(38,d.scale()).expect("valid scale"))
                 },
-                Item::AggregateExpression(a,e) if entries.len()==2&&joined_expression(e).is_ok()=>
+                Item::AggregateExpression(a,e) if (2..=8).contains(&entries.len())&&joined_expression(e).is_ok()=>
                     typed_arithmetic::aggregate_type(*a,joined_expression(e)?)?,
                 Item::AggregateExpression(a,e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
@@ -745,7 +745,7 @@ impl Database{
                     }).collect::<Result<Vec<_>,_>>()?;
                     window::result_type(spec.kind,&inputs)?
                 }
-                Item::Expression(e) if entries.len()==2=>joined_expression(e)?,
+                Item::Expression(e) if (2..=8).contains(&entries.len())=>joined_expression(e)?,
                 Item::Expression(e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
                     typed_arithmetic::output_type(e,&entries[0].types,&bind)?,
@@ -1292,7 +1292,7 @@ impl Database{
             (s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)|Item::Expression(_)))||
                 (s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)))));
         let named_join_aggregate=distinct.is_none()&&s.items.iter().all(|i|matches!(i,Item::Column(_)|Item::Aggregate(..)|Item::AggregateExpression(..)))&&
-            (!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..))));
+            (!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..))));
         if (floating||uuid||calendar)&&s.relations.len()!=1&&!numeric_join&&!named_join_aggregate{
             return Err(error("typed JOIN requires named projections or named aggregates"));
         }
@@ -2957,5 +2957,26 @@ mod computed_join_output_port_tests{
         assert_eq!(rows(&mut db,"SELECT a.x+1 FROM a LEFT JOIN b ON a.k=b.k WHERE b.k IS NOT NULL"),vec![vec![Value::Integer(11)]]);
         db.execute("CREATE TABLE out AS SELECT a.x+b.y AS total FROM a JOIN b ON a.k=b.k").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
+    }
+}
+
+
+#[cfg(test)]
+mod ordered_computed_ctas_port_tests{
+    use super::*;
+    #[test]
+    fn pure_decimal_expression_aggregate_and_multiway_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x DECIMAL(8,2))").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y DECIMAL(8,2))").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT,z DECIMAL(8,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1.50)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2.50)").unwrap();
+        db.execute("INSERT INTO c VALUES (2,3.00)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT a.x+b.y+c.z AS total FROM a JOIN b ON a.k=b.k JOIN c ON b.k<c.k").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Decimal(crate::numeric::DecimalType::new(10,2).unwrap())][..]));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT SUM(a.x+b.y+c.z) AS total FROM a JOIN b ON a.k=b.k JOIN c ON b.k<c.k").unwrap()else{panic!("rows");};
+        let ResultSet::Rows{rows:expected,..}=db.execute("SELECT SUM(total) FROM out").unwrap()else{panic!("rows");};
+        assert_eq!(rows,expected);
     }
 }
