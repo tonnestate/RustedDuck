@@ -260,6 +260,7 @@ impl Database{
             self.materialize_from_unnest(&mut s,&mut cells,&mut backups)?;
             self.materialize_json_sources(&mut s,&mut cells,&mut backups)?;
             self.materialize_unnest_sources(&mut s,&mut cells,&mut backups)?;
+            self.materialize_filter_marks(&mut s,&mut cells,&mut backups)?;
             self.materialize_scalar_correlations(&mut s,&mut cells,&mut backups)?;
             self.resolve_subqueries(&mut s)?;
             // Decorrelation can introduce a private filtered key source.
@@ -1881,6 +1882,99 @@ fn direct_correlation_projection(e:&sql::Scalar)->Option<(&str,CorrelationProjec
 pub(super) fn has_scalar_projection_subqueries(s:&Select)->bool{
     s.items.iter().any(|i|matches!(i,Item::Expression(e) if direct_correlation_projection(e).is_some()))
 }
+// Preserve the existing direct SEMI/ANTI route for one conjunctive
+// EXISTS. Composite Boolean trees and quantified equality need marks.
+pub(super) fn has_mark_filter(s:&Select)->bool{
+    use sql::Condition as C;
+    use crate::predicate::Compare;
+    fn scan(c:&C,complex:bool,count:&mut usize)->bool{
+        match c{
+            C::SubqueryCompare(_,op,all,_)=> (*op==Compare::Eq&& !*all)||(*op==Compare::Ne&& *all),
+            C::SubqueryExists(_)=>{*count+=1;complex},
+            C::And(a,b)=>{
+                let x=scan(a,complex,count);let y=scan(b,complex,count);x||y
+            }
+            C::Or(a,b)=>{
+                let x=scan(a,true,count);let y=scan(b,true,count);x||y
+            }
+            C::Not(a)=>scan(a,complex||!matches!(a.as_ref(),C::SubqueryExists(_)),count),
+            _=>false,
+        }
+    }
+    let mut count=0;
+    s.filter.as_ref().is_some_and(|p|scan(p,false,&mut count))||count>1
+}
+fn collect_filter_marks(c:&sql::Condition,items:&mut Vec<Item>){
+    use sql::{Condition as C,Scalar as S};
+    use crate::blob::Function as F;
+    use crate::predicate::Compare;
+    match c{
+        C::SubqueryExists(src)=>items.push(Item::Expression(S::BinaryCall(F::SubqueryExists,vec![S::TextLiteral(src.clone())]))),
+        C::SubqueryCompare(n,op,all,src) if (*op==Compare::Eq&& !*all)||(*op==Compare::Ne&& *all)=>{
+            items.push(Item::Expression(S::BinaryCall(F::SubqueryQuantified(*op,*all),
+                vec![S::Column(n.clone()),S::TextLiteral(src.clone())])));
+        }
+        C::And(a,b)|C::Or(a,b)=>{collect_filter_marks(a,items);collect_filter_marks(b,items);}
+        C::Not(a)=>collect_filter_marks(a,items),
+        _=>{},
+    }
+}
+fn replace_filter_marks(c:&mut sql::Condition,slots:&mut impl Iterator<Item=Option<sql::Name>>)->Result<(),DatabaseError>{
+    use sql::Condition as C;
+    use crate::predicate::Compare;
+    match c{
+        C::SubqueryExists(_)=>{
+            if let Some(n)=slots.next().ok_or_else(||error("missing EXISTS mark slot"))?{*c=C::Truth(n);}
+        }
+        C::SubqueryCompare(_,op,all,_) if (*op==Compare::Eq&& !*all)||(*op==Compare::Ne&& *all)=>{
+            if let Some(n)=slots.next().ok_or_else(||error("missing membership mark slot"))?{*c=C::Truth(n);}
+        }
+        C::And(a,b)|C::Or(a,b)=>{replace_filter_marks(a,slots)?;replace_filter_marks(b,slots)?;}
+        C::Not(a)=>replace_filter_marks(a,slots)?,
+        _=>{},
+    }
+    Ok(())
+}
+impl Database{
+    // Lower supported correlated filter leaves to private Boolean
+    // columns, then evaluate the original Boolean tree unchanged.
+    // UNKNOWN stays NULL in the typed three-valued predicate engine.
+    fn materialize_filter_marks(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if !has_mark_filter(s)||s.relations.len()!=1||!s.joins.is_empty()||
+            !s.equalities.is_empty()||!s.range_comparisons.is_empty(){return Ok(());}
+        let Some(mut predicate)=s.filter.clone()else{return Ok(());};
+        let mut items=Vec::new();collect_filter_marks(&predicate,&mut items);
+        if items.len()>MAX_SUBQUERIES{return Err(error("filter mark count limit"));}
+        if items.is_empty(){return Ok(());}
+        let relation=&s.relations[0];
+        let original_names=self.catalog.get(&relation.table).ok_or_else(||error("unknown mark source"))?.names.clone();
+        let mut probe=s.clone();
+        probe.items=items;probe.aliases=vec![None;probe.items.len()];probe.distinct_args=vec![false;probe.items.len()];
+        probe.filter=None;probe.groups.clear();probe.having=None;probe.grouping_sets=None;probe.qualify=None;
+        probe.distinct=None;probe.order.clear();probe.limit=None;probe.offset=0;probe.set_ops.clear();probe.ctes.clear();
+        self.materialize_scalar_correlations(&mut probe,cells,backups)?;
+        let mut slots=probe.items.into_iter().map(|item|match item{Item::Column(n)=>Some(n),_=>None});
+        replace_filter_marks(&mut predicate,&mut slots)?;
+        if slots.next().is_some(){return Err(error("unused filter mark slot"));}
+        if probe.relations[0].table==s.relations[0].table{return Ok(());}
+        s.relations[0].table=probe.relations[0].table.clone();s.filter=Some(predicate);
+        // Keep the original visible schema, including when a later
+        // scalar projection builds additional private coordinates.
+        let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+        for ((item,alias),d) in std::mem::take(&mut s.items).into_iter()
+            .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
+            if matches!(item,Item::Star){
+                for column in &original_names{
+                    items.push(Item::Column(sql::Name{qualifier:Some(s.relations[0].alias.clone()),column:column.clone()}));
+                    aliases.push(None);distinct.push(false);
+                }
+            }else{items.push(item);aliases.push(alias);distinct.push(d);}
+        }
+        s.items=items;s.aliases=aliases;s.distinct_args=distinct;
+        Ok(())
+    }
+}
 fn membership_mark(support:Option<&HashSet<Value>>,lhs:&Value,negated:bool)->Value{
     let Some(s)=support.filter(|s|!s.is_empty())else{return Value::Boolean(negated);};
     if *lhs==Value::Null{return Value::Null;}
@@ -3138,5 +3232,52 @@ mod correlation_mark_port_tests{
             vec![i(3),z.clone(),z],vec![i(4),b(false),b(true)],vec![i(5),b(false),b(true)],
             vec![i(6),b(false),b(true)],vec![i(7),b(true),b(false)]]);
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod correlation_mark_filter_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn membership_filter_and_boolean_composition(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,7),(2,1,8),(3,1,NULL),(4,2,8),(5,3,NULL),(6,NULL,7)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,NULL),(2,7)").unwrap();
+        let pred="o.x IN (SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let anti="o.x NOT IN (SELECT i.v FROM b AS i WHERE i.k=o.k)";
+        let ids=|v:&[i128]|v.iter().map(|&x|vec![Value::Integer(x)]).collect::<Vec<_>>();
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE {pred} ORDER BY o.id")),ids(&[1]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE {anti} ORDER BY o.id")),ids(&[4,5,6]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE ({pred} OR o.id=2) ORDER BY o.id")),ids(&[1,2]));
+        assert_eq!(rows(&mut db,&format!("SELECT o.id FROM a AS o WHERE NOT ({pred}) ORDER BY o.id")),ids(&[4,5,6]));
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a AS o WHERE {anti}")),vec![vec![Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn multiple_exists_and_star_do_not_expose_marks(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(2,2),(3,3),(4,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO c VALUES (2),(3)").unwrap();
+        let p="EXISTS(SELECT 1 FROM b AS i WHERE i.k=o.k)";
+        let q="EXISTS(SELECT 1 FROM c AS j WHERE j.k=o.k)";
+        let sql=format!("SELECT * FROM a AS o WHERE {p} AND NOT {q} ORDER BY id");
+        let ResultSet::Rows{columns,rows:r}=db.execute(&sql).unwrap()else{panic!("rows");};
+        assert_eq!(columns,vec!["id","k"]);
+        assert_eq!(r,vec![vec![Value::Integer(1),Value::Integer(1)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT id FROM a AS o WHERE {p} OR {q} ORDER BY id")),
+            (1..=3).map(|i|vec![Value::Integer(i)]).collect::<Vec<_>>());
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert_eq!(db.catalog.len(),4);
     }
 }
