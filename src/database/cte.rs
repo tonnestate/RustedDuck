@@ -16,10 +16,32 @@ const MAX_CTE_CELLS:usize=8_388_608;
 const MAX_ROUNDS:usize=1024;
 const MAX_RECURSIVE_CANDIDATE_CELLS:usize=8_388_608;
 const MAX_RECURRING_RECODE_CELLS:usize=64*1024*1024;
-fn references(s:&Select,name:&str)->usize{
-    s.relations.iter().map(|r|{
-        usize::from(r.table==name)+r.ppr_source.as_ref().map_or(0,|p|[&p.nodes,&p.edges,&p.seeds].iter().filter(|n|n.as_str()==name).count())
-    }).sum::<usize>()+s.set_ops.iter().map(|(_,rhs)|references(rhs,name)).sum::<usize>()
+// Inspect nested derived SELECTs in the same lexical scope. A local
+// CTE can shadow a recursive name; do not mistake its consumer for
+// a frontier reference. Bound traversal independently of row limits.
+fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,DatabaseError>{
+    if depth>16{return Err(error("recursive reference nesting limit"));}
+    let mut count=0usize;
+    let mut shadowed=false;
+    for c in &s.ctes{
+        if !shadowed&&!(c.recursive&&c.name==name){
+            count=count.saturating_add(references(db,&c.source,name,depth+1)?);
+        }
+        if c.name==name{shadowed=true;}
+    }
+    if shadowed{return Ok(count);}
+    for r in &s.relations{
+        count=count.saturating_add(usize::from(r.table==name));
+        count=count.saturating_add(r.ppr_source.as_ref().map_or(0,|p|[&p.nodes,&p.edges,&p.seeds].iter().filter(|n|n.as_str()==name).count()));
+        if let Some(derived)=&r.derived{
+            let q=parse_subquery(db,&derived.query)?;
+            count=count.saturating_add(references(db,&q,name,depth+1)?);
+        }
+    }
+    for (_,rhs) in &s.set_ops{
+        count=count.saturating_add(references(db,rhs,name,depth+1)?);
+    }
+    Ok(count)
 }
 
 type Row=Vec<Value>;
@@ -425,7 +447,7 @@ impl Database{
         self.build_cte(names,types,rows)
     }
     fn cte_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
-        if cte.recursive&&(cte.key.is_some()||references(&cte.source,&cte.name)!=0||references(&cte.source,&format!("recurring.{}",cte.name))!=0){return self.recursive_entry(cte,cells);}
+        if cte.recursive&&(cte.key.is_some()||references(self,&cte.source,&cte.name,0)?!=0||references(self,&cte.source,&format!("recurring.{}",cte.name),0)?!=0){return self.recursive_entry(cte,cells);}
         let Cte{name:_,columns,source,recursive:_,key:_,payload:_}=cte;
         if identity(&source){
             let table=&source.relations[0].table;
@@ -477,11 +499,11 @@ impl Database{
         // compound from the recursive term. Do not reinterpret earlier
         // recursive branches as independent seeds.
         let (op,term)=source.set_ops.pop().expect("checked recursive shape");
-        let use_recurring=references(&term,&recurring);
-        let frontier_refs=references(&term,&name);
+        let use_recurring=references(self,&term,&recurring,0)?;
+        let frontier_refs=references(self,&term,&name,0)?;
         if has_ppr_sources(&term){return Err(error("PPR in a recursive CTE term is not supported"));}
-        if op.kind!=SetKind::Union||op.by_name||references(&source,&name)!=0||
-            references(&source,&recurring)!=0||frontier_refs==0||
+        if op.kind!=SetKind::Union||op.by_name||references(self,&source,&name,0)?!=0||
+            references(self,&source,&recurring,0)?!=0||frontier_refs==0||
             frontier_refs.saturating_add(use_recurring)>8||
             !term.set_ops.is_empty()||!term.ctes.is_empty(){
             return Err(error("recursive CTE requires a nonrecursive anchor and one to eight direct recursive input occurrences including a frontier reference"));
@@ -4059,5 +4081,32 @@ mod multi_reference_recursive_port_tests{
         let bad="WITH RECURSIVE t(k) AS (SELECT k FROM seed UNION SELECT n FROM t JOIN edge USING(missing)) SELECT k FROM t";
         assert!(db.execute(bad).is_err());
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod derived_recursive_reference_port_tests{
+    use super::*;
+    #[test]
+    fn recursive_frontier_inside_derived_relation(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(x BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed UNION ALL SELECT CAST(d.x+1 AS BIGINT) FROM (SELECT * FROM t) d WHERE d.x<4) SELECT x FROM t ORDER BY x";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,[1,2,3,4].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn nested_anchor_self_reference_is_rejected_without_catalog_damage(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (9)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM (SELECT * FROM t) d UNION ALL SELECT CAST(x+1 AS BIGINT) FROM t WHERE x<3) SELECT x FROM t";
+        assert!(db.execute(sql).is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),1);
     }
 }
