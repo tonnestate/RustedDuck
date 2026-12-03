@@ -768,10 +768,16 @@ mod exact_numeric_join_tests{
 
 // Logical ordered keys use the same comparator as ORDER BY, never
 // compare raw dictionary IDs or differently scaled decimal coefficients.
+// Fixed-width logical coordinates whose stored equality is exact.
+// INTERVAL and TIME WITH TIME ZONE need separate normalization.
+pub(super) fn fixed_logical_join_type(t:LogicalType)->bool{
+    matches!(t,LogicalType::Uuid|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|
+        LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz)
+}
 fn ordered_join_compatible(a:LogicalType,b:LogicalType)->bool{
     let integer=|t:LogicalType|t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt);
     (integer(a)&&integer(b))||(a.is_float()&&b.is_float())||(a.is_decimal()&&b.is_decimal())||
-        (a==b&&matches!(a,LogicalType::Varchar|LogicalType::Boolean))
+        (a==b&&(matches!(a,LogicalType::Varchar|LogicalType::Boolean)||fixed_logical_join_type(a)))
 }
 fn reverse_comparison(op:Compare)->Compare{
     match op{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,x=>x}
@@ -786,7 +792,7 @@ fn comparison_spans(op:Compare,lo:usize,hi:usize,n:usize)->[(usize,usize);2]{
     match op{Compare::Eq=>[(lo,hi),(0,0)],Compare::Ne=>[(0,lo),(hi,n)],Compare::Lt=>[(hi,n),(0,0)],
         Compare::Le=>[(lo,n),(0,0)],Compare::Gt=>[(0,lo),(0,0)],Compare::Ge=>[(0,hi),(0,0)]}
 }
-// Group state is shared by the two-input and multiway range walkers.
+// Group state is shared by hash joins and both range walkers.
 // Existing typed aggregation implements SQL NULLs, decimal SUM and AVG.
 // No joined intermediate table is constructed.
 #[derive(Clone,Copy)]
@@ -827,8 +833,8 @@ impl JoinGroupPlan{
                         let ty=domains[c.relation][c.column];
                         typed_arithmetic::aggregate_type(*a,ty)?;
                         if distinct&&!(ty.signed()||ty.unsigned()||ty.is_float()||ty.is_decimal()||
-                            matches!(ty,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean)){
-                            return Err(error("JOIN DISTINCT aggregate requires a fixed-size numeric or boolean input"));
+                            matches!(ty,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean)||fixed_logical_join_type(ty)){
+                            return Err(error("JOIN DISTINCT aggregate requires a canonical fixed-size input"));
                         }
                     }else if *a!=Agg::Count||distinct{return Err(error("missing aggregate argument"));}
                     let label=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
