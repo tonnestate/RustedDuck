@@ -1523,6 +1523,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty,kind:Kind::TemporalPart(part,Box::new(b),*truncate)}
         }
         Scalar::Cast(input,target,try_cast)=>{
+            // A typed Boolean identity cast (including the typed NULL)
+            // must survive the window FILTER lowering. Do not recode
+            // predicate values or change their UNKNOWN semantics.
+            if *target==LogicalType::Boolean{
+                if matches!(input.as_ref(),Scalar::Literal(None)){
+                    return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::Constant(vec![None])});
+                }
+                let bound=bind(input,types,resolve)?;
+                if bound.ty==LogicalType::Boolean{return Ok(bound);}
+                return Err(error("unsupported typed CAST to BOOLEAN"));
+            }
             if target.decimal_element().is_some(){
                 if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Bound{ty:*target,kind:Kind::BlobLiteral(None)});}
                 let spelling=match input.as_ref(){
@@ -6896,4 +6907,18 @@ fn eval_quantified(op:crate::predicate::Compare,all:bool,empty:bool,ty:LogicalTy
         values.push(result.map(i64::from));
     }
     Ok(vec![crate::representation::choose(values)])
+}
+
+
+#[cfg(test)]
+mod typed_boolean_identity_tests {
+    use super::*;
+    #[test]
+    fn typed_boolean_identity_and_null_keep_domain(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE tb(v DOUBLE, b BOOLEAN)").unwrap();
+        db.execute("INSERT INTO tb VALUES (1.0,true),(2.0,false),(3.0,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(b AS BOOLEAN),CAST(NULL AS BOOLEAN) FROM tb ORDER BY v").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Boolean(true),Value::Null],vec![Value::Boolean(false),Value::Null],vec![Value::Null,Value::Null]]);
+    }
 }
