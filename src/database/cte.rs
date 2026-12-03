@@ -3022,10 +3022,6 @@ impl Database{
     }
     fn materialize_full_using(&mut self,s:&mut Select,keys:&[String],cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        if s.having.is_some()||s.qualify.is_some()||super::window::has_window(s)||
-            s.grouping_sets.is_some()||s.distinct.as_ref().is_some_and(|v|!v.is_empty()){
-            return Err(error("FULL USING with grouping extensions, windows or DISTINCT ON not yet supported"));
-        }
         let schemas=s.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
             .ok_or_else(||error("unknown materialized JOIN input"))).collect::<Result<Vec<_>,_>>()?;
         let domains=s.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
@@ -3134,7 +3130,34 @@ impl Database{
             items.push(item);out_aliases.push(Some(alias.unwrap_or(label)));distinct.push(d);
         }
         for g in &mut s.groups{remap(g)?;}
+        if let Some(sets)=&mut s.grouping_sets{
+            for set in sets{for g in set{remap(g)?;}}
+        }
+        if let Some(on)=&mut s.distinct{
+            for n in on{remap(n)?;}
+        }
         if let Some(c)=&mut s.filter{condition(c,&remap)?;}
+        if let Some(h)=&mut s.having{
+            let aggregate_names=h.aggregates.iter().map(|(n,_,_)|n.clone()).collect::<Vec<_>>();
+            for (_,item,_) in &mut h.aggregates{
+                match item{
+                    Item::Aggregate(_,Some(n))=>remap(n)?,
+                    Item::Aggregate(_,None)=>{},
+                    Item::AggregateExpression(_,e) if !contains_subquery(e)=>scalar(e,&remap)?,
+                    _=>return Err(error("unsupported HAVING aggregate after JOIN")),
+                }
+            }
+            // HAVING names the projected headings and private aggregate
+            // aliases in addition to qualified grouping coordinates.
+            // QUALIFY is already defined by the single-input window
+            // engine over projected headings, so leave it unchanged.
+            let having_name=|n:&mut sql::Name|->Result<(),DatabaseError>{
+                if n.qualifier.is_none()&&(aggregate_names.contains(&n.column)||
+                    out_aliases.iter().any(|a|a.as_ref()==Some(&n.column))){return Ok(());}
+                remap(n)
+            };
+            condition(&mut h.predicate,&having_name)?;
+        }
         for o in &mut s.order{
             if let sql::OrderKey::Column(n)=&mut o.key{
                 if n.qualifier.is_some()||!out_aliases.iter().any(|a|a.as_ref()==Some(&n.column)){remap(n)?;}

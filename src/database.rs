@@ -3774,3 +3774,49 @@ mod boolean_join_chain_tests{
         assert_eq!(db.catalog.len(),3);
     }
 }
+
+
+#[cfg(test)]
+mod join_chain_consumer_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    fn setup()->Database{
+        let mut db=Database::default();
+        for t in ["a","b","c"]{db.execute(&format!("CREATE TABLE {t}(k BIGINT)")).unwrap();}
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(1)").unwrap();
+        db.execute("INSERT INTO c VALUES (3),(4)").unwrap();
+        db
+    }
+    const Q:&str="FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN c ON b.k<c.k";
+    #[test]
+    fn distinct_on_and_window_consume_completed_join(){
+        let mut db=setup();let i=Value::Integer;let z=Value::Null;
+        let expected=vec![vec![i(1),i(4)],vec![i(2),z.clone()]];
+        assert_eq!(rows(&mut db,&format!("SELECT DISTINCT ON (a.k) a.k AS ak,c.k AS ck {Q} ORDER BY a.k,c.k DESC NULLS LAST")),expected);
+        assert_eq!(rows(&mut db,&format!("SELECT a.k AS ak,c.k AS ck,ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY c.k DESC NULLS LAST) AS rn {Q} QUALIFY rn=1 ORDER BY ak")),
+            vec![vec![i(1),i(4),i(1)],vec![i(2),z,i(1)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn grouping_sets_and_hidden_having_aggregates_remain_post_join(){
+        let mut db=setup();
+        assert_eq!(rows(&mut db,&format!("SELECT a.k AS ak,COUNT(b.k) AS n {Q} GROUP BY ROLLUP(a.k) HAVING COUNT(*)>0 ORDER BY 1 NULLS LAST")),
+            vec![vec![Value::Integer(1),Value::Count(4)],vec![Value::Integer(2),Value::Count(0)],vec![Value::Null,Value::Count(4)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT a.k AS ak,COUNT(*) AS n {Q} GROUP BY a.k HAVING a.k=1 AND COUNT(c.k)>0")),
+            vec![vec![Value::Integer(1),Value::Count(4)]]);
+        assert!(db.execute(&format!("SELECT a.k AS ak,COUNT(*) {Q} GROUP BY a.k HAVING missing>0")).is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn full_using_and_positional_reuse_consumer_binding(){
+        let mut db=setup();
+        assert_eq!(rows(&mut db,"SELECT k,COUNT(*) FROM a FULL JOIN b USING(k) GROUP BY ROLLUP(k) ORDER BY 1 NULLS LAST"),
+            vec![vec![Value::Integer(1),Value::Count(2)],vec![Value::Integer(2),Value::Count(1)],vec![Value::Null,Value::Count(3)]]);
+        assert_eq!(rows(&mut db,"SELECT a.k AS ak,ROW_NUMBER() OVER (ORDER BY c.k DESC) AS rn FROM a POSITIONAL JOIN c QUALIFY rn=1"),
+            vec![vec![Value::Integer(2),Value::Integer(1)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+}
