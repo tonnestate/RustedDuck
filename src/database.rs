@@ -3140,3 +3140,37 @@ mod logical_on_tree_port_tests{
         assert_eq!(rows(&mut db,"SELECT a.id FROM a ANTI JOIN b ON a.d=b.d OR (a.d IS NULL AND b.d IS NULL)"),Vec::<Vec<Value>>::new());
     }
 }
+
+
+#[cfg(test)]
+mod disjunctive_join_index_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn union_of_postings_preserves_bags_and_outer_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,x BIGINT,y BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(id BIGINT,x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,2),(2,NULL,3),(3,9,9)").unwrap();
+        db.execute("INSERT INTO b VALUES (4,1,2),(4,1,2),(5,8,2),(6,NULL,3),(7,NULL,4),(8,7,7)").unwrap();
+        let pred="a.x IS NOT DISTINCT FROM b.x OR a.y=b.y";
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,&format!("SELECT a.id,b.id FROM a FULL JOIN b ON {pred} ORDER BY a.id NULLS LAST,b.id")),
+            vec![vec![i(1),i(4)],vec![i(1),i(4)],vec![i(1),i(5)],vec![i(2),i(6)],vec![i(2),i(7)],vec![i(3),z.clone()],vec![z,i(8)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) FROM a JOIN b ON {pred} AND NOT (b.id=7)")),vec![vec![Value::Count(4)]]);
+    }
+    #[test]
+    fn sparse_or_avoids_cartesian_candidate_work(){
+        let mut limits=Limits::default();limits.max_factor_rows=1500;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a(x BIGINT,y BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT,y BIGINT)").unwrap();
+        let a=(0..100).map(|x|format!("({x},{})",x+1000)).collect::<Vec<_>>().join(",");
+        let b=(0..100).map(|x|format!("({x},{})",x+1001)).collect::<Vec<_>>().join(",");
+        db.execute(&format!("INSERT INTO a VALUES {a}")).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES {b}")).unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.x=b.x OR a.y=b.y"),vec![vec![Value::Count(199)]]);
+    }
+}

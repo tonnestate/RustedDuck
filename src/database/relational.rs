@@ -1176,6 +1176,24 @@ impl OnTree{
         if t!=LogicalType::Boolean{return Err(error("JOIN ON requires a Boolean expression"));}
         Ok(Self::Computed(i))
     }
+    // OR of cross-input equality leaves admits a union of hash
+    // postings. No distributive expansion of arbitrary Boolean trees.
+    fn disjunctive_keys(&self,out:&mut Vec<DisjunctiveKey>)->bool{
+        let (l,r,null_safe)=match self{
+            Self::Logic(false,a,b)=>return a.disjunctive_keys(out)&&b.disjunctive_keys(out),
+            Self::Compare(l,Compare::Eq,r)=>(l,r,false),
+            Self::Distinct(l,r,true)=>(l,r,true),
+            _=>return false,
+        };
+        let (left,right)=match (l,r){
+            (OnOperand::Field(0,l),OnOperand::Field(1,r))|
+            (OnOperand::Field(1,r),OnOperand::Field(0,l))=>(*l,*r),
+            _=>return false,
+        };
+        let key=DisjunctiveKey{left,right,null_safe};
+        if !out.contains(&key){out.push(key);}
+        true
+    }
     fn nodes(&self)->usize{
         match self{
             Self::Not(a)=>1+a.nodes(),
@@ -1208,6 +1226,61 @@ impl OnTree{
             }
             Self::Computed(i)=>truth(&computed[*i]),
         }
+    }
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct DisjunctiveKey{left:usize,right:usize,null_safe:bool}
+impl DisjunctiveKey{
+    fn key(&self,v:&Value)->Option<OrderedEqualityKey>{
+        if *v==Value::Null&&!self.null_safe{return None;}
+        Some(match exact_join_key(v){Ok(k)=>OrderedEqualityKey::Exact(k),Err(_)=>OrderedEqualityKey::Logical(v.clone())})
+    }
+}
+struct DisjunctiveIndex{
+    key:DisjunctiveKey,
+    postings:std::collections::HashMap<OrderedEqualityKey,Vec<usize>>,
+}
+struct DisjunctiveCandidates{
+    indexes:Vec<DisjunctiveIndex>,
+    marks:Vec<usize>,
+    generation:usize,
+    candidates:Vec<usize>,
+}
+impl DisjunctiveCandidates{
+    fn build(keys:Vec<DisjunctiveKey>,right:&[OrderedJoinRow],cells:&mut usize,
+        work:&mut usize,work_limit:usize)->Result<Self,QueryError>{
+        projected_charge(cells,right.len().saturating_mul(2),MAX_PROJECTED_JOIN_CELLS)?;
+        let mut indexes=Vec::with_capacity(keys.len());
+        for key in keys{
+            let mut postings=std::collections::HashMap::<OrderedEqualityKey,Vec<usize>>::new();
+            for (j,b) in right.iter().enumerate(){
+                projected_charge(work,1,work_limit)?;
+                if let Some(k)=key.key(&b.values[key.right]){
+                    projected_charge(cells,1,MAX_PROJECTED_JOIN_CELLS)?;
+                    if !postings.contains_key(&k){projected_charge(cells,6,MAX_PROJECTED_JOIN_CELLS)?;}
+                    postings.entry(k).or_default().push(j);
+                }
+            }
+            indexes.push(DisjunctiveIndex{key,postings});
+        }
+        Ok(Self{indexes,marks:vec![0;right.len()],generation:0,candidates:Vec::new()})
+    }
+    fn probe(&mut self,a:&OrderedJoinRow,work:&mut usize,work_limit:usize)->Result<&[usize],QueryError>{
+        self.generation=self.generation.checked_add(1).ok_or(QueryError::Overflow)?;
+        self.candidates.clear();
+        for index in &self.indexes{
+            projected_charge(work,1,work_limit)?;
+            let Some(rows)=index.key.key(&a.values[index.key.left]).and_then(|k|index.postings.get(&k))else{continue;};
+            projected_charge(work,rows.len(),work_limit)?;
+            for &j in rows{
+                if self.marks[j]!=self.generation{
+                    self.marks[j]=self.generation;self.candidates.push(j);
+                }
+            }
+        }
+        // A right row present in several disjuncts is emitted once.
+        // Duplicate physical rows still occupy distinct row positions.
+        Ok(&self.candidates)
     }
 }
 // NULL-safe equality uses a real NULL key, distinct from every
@@ -1562,7 +1635,18 @@ impl Database{
         // define a canonical quotient of the right-hand observations.
         // NULL equality coordinates cannot enter any matching partition.
         let key_width=equalities.iter().filter(|c|c.op==Compare::Eq).count()+null_safe.len();
+        // Keep the existing range/partition driver when available.
+        // Otherwise one necessary OR conjunct can restrict candidates.
+        let disjunctive_keys=if driving.is_none()&&key_width==0{
+            on_trees.iter().find_map(|tree|{
+                let mut keys=Vec::new();
+                (tree.disjunctive_keys(&mut keys)&&keys.len()>=2&&keys.len()<=8).then_some(keys)
+            })
+        }else{None};
+        let mut disjunction=disjunctive_keys.map(|keys|
+            DisjunctiveCandidates::build(keys,&right,&mut cells,&mut work,self.limits.max_factor_rows)).transpose()?;
         let mut index=std::collections::HashMap::<Vec<OrderedEqualityKey>,Vec<usize>>::new();
+        if disjunction.is_none(){
         for (j,b) in right.iter().enumerate(){
             if driving.is_some_and(|c|b.values[c.right]==Value::Null){continue;}
             if let Some(key)=partition_with_nulls(b,equalities,&null_safe,true){
@@ -1572,6 +1656,7 @@ impl Database{
                 }
                 index.entry(key).or_default().push(j);
             }
+        }
         }
         if let Some(driver)=driving{
             for bucket in index.values_mut(){
@@ -1617,7 +1702,9 @@ impl Database{
         };
         let mut done=false;
         'left:for a in &left{
-            let bucket=bucket_for(a);
+            let bucket=if let Some(d)=&mut disjunction{
+                d.probe(a,&mut work,self.limits.max_factor_rows)?
+            }else{bucket_for(a)};
             let spans=if let Some(driver)=driving{
                 let key=&a.values[driver.left];
                 if *key==Value::Null{[(0,0);2]}else{
