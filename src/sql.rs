@@ -1611,8 +1611,11 @@ impl Parser<'_> {
             let agg=match word.as_str(){"count"=>Agg::Count,"sum"=>Agg::Sum,
                 "min"=>Agg::Min,"max"=>Agg::Max,"avg"=>Agg::Avg,_=>return Err("unsupported aggregate or function".into())};
             if self.eat("distinct"){
-                let name=self.name()?;self.expect(Token::R)?;
-                return Ok(Item::Aggregate(agg,Some(name)));
+                let e=self.scalar(0)?;self.expect(Token::R)?;
+                return Ok(match e{
+                    Scalar::Column(n)=>Item::Aggregate(agg,Some(n)),
+                    e=>Item::AggregateExpression(agg,e),
+                });
             }
             if self.take(Token::Star){
                 if agg!=Agg::Count{return Err("only COUNT accepts *".into());}
