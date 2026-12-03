@@ -108,15 +108,7 @@ fn merge_domain(a:LogicalType,au:bool,b:LogicalType,bu:bool)->Result<(LogicalTyp
 // epoch. A DATE contributes midnight. Select the finer resolution,
 // with checked conversion of each finite value and explicit infinity
 // handling. Do not mix zoned and unzoned instants implicitly here.
-fn timestamp_units(t:LogicalType)->Option<i128>{
-    match t{
-        LogicalType::TimestampS=>Some(1),
-        LogicalType::TimestampMs=>Some(1_000),
-        LogicalType::Timestamp=>Some(1_000_000),
-        LogicalType::TimestampNs=>Some(1_000_000_000),
-        _=>None,
-    }
-}
+fn timestamp_units(t:LogicalType)->Option<i128>{t.timestamp_units().map(i128::from)}
 fn timestamp_common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     match (timestamp_units(a),timestamp_units(b)){
         (Some(x),Some(y))=>Some(if x>=y{a}else{b}),
@@ -153,11 +145,44 @@ fn normalize_timestamp(value:Value,target:LogicalType)->Result<Value,QueryError>
         _=>return Err(QueryError::InvalidBindings),
     })
 }
+// Fixed lengths are preserved only when both inputs have the same
+// length. Otherwise the common sequence is a LIST. Identical element
+// domains share their logical payload, independent of the source codec.
+// The existing float keys are double coordinates; DECIMAL needs an
+// exact element-wise rescale before tuple equality and hashing.
+fn sequence_common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
+    use LogicalType::*;
+    let length=match (a.array_length(),b.array_length()){
+        (Some(a),Some(b)) if a==b=>Some(a),_=>None,
+    };
+    if a.is_bigint_sequence()&&b.is_bigint_sequence(){return Some(length.map_or(BigIntList,BigIntArray));}
+    if a.is_ubigint_sequence()&&b.is_ubigint_sequence(){return Some(length.map_or(UBigIntList,UBigIntArray));}
+    if a.is_text_sequence()&&b.is_text_sequence(){return Some(length.map_or(TextList,TextArray));}
+    if a.is_bool_sequence()&&b.is_bool_sequence(){return Some(length.map_or(BoolList,BoolArray));}
+    if let (Some(a),Some(b))=(a.float_element(),b.float_element()){
+        return Some(if a==Float&&b==Float{length.map_or(FloatList,FloatArray)}else{length.map_or(DoubleList,DoubleArray)});
+    }
+    if let (Some(a),Some(b))=(a.decimal_element(),b.decimal_element()){
+        let Decimal(d)=common(Decimal(a),Decimal(b))?else{return None;};
+        return Some(length.map_or(DecimalList(d),|n|DecimalArray(d,n)));
+    }
+    None
+}
+fn normalize_decimal_sequence(value:Value,target:LogicalType)->Result<Value,QueryError>{
+    let d=target.decimal_element().ok_or(QueryError::InvalidBindings)?;
+    let Value::DecimalList(values)=value else{return Err(QueryError::InvalidBindings);};
+    if target.array_length().is_some_and(|n|values.len()!=n as usize){return Err(QueryError::InvalidBindings);}
+    if values.iter().flatten().all(|v|v.ty()==d){return Ok(Value::DecimalList(values));}
+    let converted=values.iter().map(|v|v.map(|d0|d0.rescale_exact(d).map_err(|_|QueryError::Overflow)).transpose())
+        .collect::<Result<Vec<_>,_>>()?;
+    Ok(Value::DecimalList(converted.into()))
+}
 fn common(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     use LogicalType::*;
     if a==Interval||b==Interval{return None;}
     if a==b{return Some(a);}
     if let Some(t)=timestamp_common(a,b){return Some(t);}
+    if a.is_sequence()||b.is_sequence(){return sequence_common(a,b);}
     if a.is_temporal()||b.is_temporal()||a==LogicalType::Uuid||b==LogicalType::Uuid||matches!(a,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||matches!(b,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_))||a.is_sequence()||b.is_sequence(){return None;}
     if a.is_decimal()||b.is_decimal(){
         // All exact integer/decimal embeddings share the arithmetic
@@ -209,8 +234,7 @@ pub(super) fn normalize(value:Value,ty:LogicalType)->Result<Value,QueryError>{
         LogicalType::UBigIntList=>if matches!(&value,Value::UBigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::UBigIntArray(n)=>if matches!(&value,Value::UBigIntList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BigIntList=>if matches!(&value,Value::BigIntList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
-        LogicalType::DecimalList(d)=>if matches!(&value,Value::DecimalList(v) if v.iter().flatten().all(|x|x.ty()==d)){Ok(value)}else{Err(QueryError::InvalidBindings)},
-        LogicalType::DecimalArray(d,n)=>if matches!(&value,Value::DecimalList(v) if v.len()==n as usize&&v.iter().flatten().all(|x|x.ty()==d)){Ok(value)}else{Err(QueryError::InvalidBindings)},
+        LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_)=>normalize_decimal_sequence(value,ty),
         LogicalType::FloatList|LogicalType::DoubleList=>if matches!(&value,Value::FloatList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::FloatArray(n)|LogicalType::DoubleArray(n)=>if matches!(&value,Value::FloatList(v) if v.len()==n as usize){Ok(value)}else{Err(QueryError::InvalidBindings)},
         LogicalType::BoolList=>if matches!(&value,Value::BoolList(_)){Ok(value)}else{Err(QueryError::InvalidBindings)},
@@ -663,5 +687,51 @@ mod temporal_set_embedding_tests{
         assert_eq!(rows,vec![vec![Value::TimestampMs(-1000)],vec![Value::TimestampMs(0)],vec![Value::TimestampMs(1)],vec![Value::Null]]);
         let ResultSet::Rows{rows,..}=db.execute("TABLE a INTERSECT TABLE b ORDER BY 1 NULLS LAST").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::TimestampMs(-1000)],vec![Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod sequence_set_embedding_tests{
+    use super::*;
+    use crate::numeric::{Decimal,DecimalType};
+    #[test]
+    fn sequence_schema_preserves_fixed_length_only_when_shared(){
+        use LogicalType::*;
+        let d=DecimalType::new(8,2).unwrap();let e=DecimalType::new(10,4).unwrap();
+        assert_eq!(common_schema(&[BigIntArray(2),BoolArray(3),FloatArray(2)],&[BigIntArray(3),BoolList,DoubleArray(2)]).unwrap(),
+            vec![BigIntList,BoolList,DoubleArray(2)]);
+        assert_eq!(common_schema(&[DecimalArray(d,2)],&[DecimalArray(e,2)]).unwrap(),vec![DecimalArray(e,2)]);
+        assert!(common_schema(&[BigIntList],&[TextList]).is_err());
+    }
+    #[test]
+    fn array_and_list_union_keep_nulls_length_and_multiplicity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT[2])").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT[])").unwrap();
+        db.execute("INSERT INTO a VALUES ([1,NULL]),([1,NULL]),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES ([1,NULL]),([2,3,4]),(NULL)").unwrap();
+        db.execute("CREATE TABLE u AS TABLE a UNION TABLE b").unwrap();
+        assert_eq!(db.column_types("u"),Some(&[LogicalType::BigIntList][..]));
+        let ResultSet::Rows{rows,..}=db.execute("TABLE a INTERSECT ALL TABLE b").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::BigIntList(vec![Some(1),None].into())],vec![Value::Null]]);
+        let ResultSet::Rows{rows,..}=db.execute("TABLE u").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::BigIntList(vec![Some(1),None].into())],vec![Value::Null],
+            vec![Value::BigIntList(vec![Some(2),Some(3),Some(4)].into())]]);
+    }
+    #[test]
+    fn decimal_sequence_normalization_precedes_deduplication(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x DECIMAL(8,2)[2])").unwrap();
+        db.execute("CREATE TABLE b(x DECIMAL(10,4)[])").unwrap();
+        db.execute("INSERT INTO a VALUES ([1.25,NULL])").unwrap();
+        db.execute("INSERT INTO b VALUES ([1.2500,NULL]),([1.2501,NULL])").unwrap();
+        db.execute("CREATE TABLE c AS TABLE a UNION TABLE b").unwrap();
+        let d=DecimalType::new(10,4).unwrap();
+        assert_eq!(db.column_types("c"),Some(&[LogicalType::DecimalList(d)][..]));
+        let ResultSet::Rows{rows,..}=db.execute("TABLE c").unwrap()else{panic!("rows");};
+        let row=|n|vec![Value::DecimalList(vec![Some(Decimal::from_scaled(d,n).unwrap()),None].into())];
+        assert_eq!(rows,vec![row(12500),row(12501)]);
+        assert!(normalize(Value::DecimalList(vec![None].into()),LogicalType::DecimalArray(d,2)).is_err());
     }
 }
