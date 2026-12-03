@@ -1277,10 +1277,10 @@ impl Database{
             !s.distinct_args.iter().any(|&v|v)&&
             (s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)))||
                 (s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)))));
-        let numeric_range_aggregate=!s.range_comparisons.is_empty()&&distinct.is_none()&&
-            !s.distinct_args.iter().any(|&v|v)&&s.items.iter().all(|i|matches!(i,Item::Column(_)|Item::Aggregate(..)));
-        if floating&&s.relations.len()!=1&&!numeric_join&&!numeric_range_aggregate{
-            return Err(error("numeric aggregate joins other than COUNT(*) and range aggregates not yet supported"));
+        let named_join_aggregate=distinct.is_none()&&s.items.iter().all(|i|matches!(i,Item::Column(_)|Item::Aggregate(..)))&&
+            (!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..))));
+        if floating&&s.relations.len()!=1&&!numeric_join&&!named_join_aggregate{
+            return Err(error("numeric JOIN requires named projections or named aggregates"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
@@ -1394,8 +1394,7 @@ impl Database{
         if let Some(on)=distinct.as_ref(){
             return self.select_distinct(&s,on,&schemas[0],&domains[0],&bind,filters[0].as_ref());
         }
-        if s.distinct_args.iter().any(|&v|v){
-            if s.relations.len()!=1{return Err(error("DISTINCT aggregate joins not yet supported"));}
+        if s.relations.len()==1&&s.distinct_args.iter().any(|&v|v){
             // Keep the existing compressed interval support for simple
             // integer columns; computed and decimal/float arguments
             // need the typed logical accumulator.
@@ -1485,7 +1484,23 @@ impl Database{
                 return self.select_join_rows_with_views(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes,normalized_views.take());
             }
             if aggregate && (!count_only || (kind.outer()&&filters.iter().any(Option::is_some))){
-                if normalized_views.is_some(){return Err(error("normalized numeric aggregate joins currently support COUNT(*) only"));}
+                // Keep factorized integer algebra where admitted.
+                // Typed payloads, distinct supports and canonical numeric
+                // overlays use the common bounded logical group visitor.
+                let wide_measure=s.items.iter().any(|i|match i{
+                    Item::Aggregate(a,Some(n))=>output_bind(n).is_ok_and(|c|{
+                        let t=domains[c.relation][c.column];
+                        (matches!(a,Agg::Sum|Agg::Avg)&&t.is_wide())||
+                        (*a==Agg::Avg&&matches!(t,LogicalType::Boolean|LogicalType::Varchar))
+                    }),
+                    _=>false,
+                });
+                let typed=normalized_views.is_some()||floating||s.distinct_args.iter().any(|&v|v)||wide_measure||
+                    physical_equalities.is_empty()||(kind.outer()&&filters.iter().any(Option::is_some));
+                if typed{
+                    if !named_join_aggregate{return Err(error("typed JOIN aggregate requires named columns or aggregates"));}
+                    return self.select_join_rows_with_views(&s,&schemas,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes,normalized_views.take());
+                }
                 return self.select_factorized_join(&s,&domains,&dictionaries,&output_bind,&filters,&physical_equalities,&recodes);
             }
             if !count_only||kind!=sql::JoinType::Inner{
@@ -2733,5 +2748,65 @@ mod typed_distinct_port_tests{
         db.execute("INSERT INTO t VALUES (1.5),(1.5),(2.5),(NULL)").unwrap();
         assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT x),SUM(DISTINCT x),AVG(DISTINCT x),SUM(x) FROM t"),
             vec![vec![Value::Count(2),Value::float(4.0),Value::float(2.0),Value::float(5.5)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod typed_join_aggregate_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn exact_numeric_hash_keys_and_typed_payloads(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,g BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k DECIMAL(20,2),v DECIMAL(10,2))").unwrap();
+        db.execute("INSERT INTO a VALUES (9007199254740992,1),(9007199254740993,1),(9007199254740993,2)").unwrap();
+        db.execute("INSERT INTO b VALUES (9007199254740993.00,1.50),(9007199254740993.00,2.50),(9007199254740993.01,99.00)").unwrap();
+        let sql="SELECT a.g,COUNT(*),SUM(b.v),AVG(b.v) FROM a JOIN b ON a.k=b.k GROUP BY a.g ORDER BY a.g";
+        let result=rows(&mut db,sql);
+        let reference=rows(&mut db,"SELECT COUNT(*),SUM(v),AVG(v) FROM b WHERE k=9007199254740993.00");
+        assert_eq!(result.len(),2);
+        for (i,row) in result.iter().enumerate(){assert_eq!(row[0],Value::Integer(i as i128+1));assert_eq!(&row[1..],reference[0].as_slice());}
+    }
+    #[test]
+    fn distinct_supports_on_equality_and_comparison_joins(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1),(2),(3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,7),(1,NULL),(2,8)").unwrap();
+        let i=Value::Integer;let c=Value::Count;let n=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT a.k,COUNT(*),COUNT(DISTINCT b.v),SUM(DISTINCT b.v) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k ORDER BY a.k"),
+            vec![vec![i(1),c(6),c(1),i(7)],vec![i(2),c(1),c(1),i(8)],vec![i(3),c(1),c(0),n]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT b.v),SUM(DISTINCT b.v) FROM a JOIN b ON a.k>=b.k"),vec![vec![c(2),i(15)]]);
+    }
+    #[test]
+    fn multiway_distinct_with_multiplicity_and_empty_global_group(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(1)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,3),(1,4),(1,4)").unwrap();
+        db.execute("INSERT INTO c VALUES (1),(1)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*),SUM(DISTINCT b.v),AVG(DISTINCT b.v) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k"),
+            vec![vec![Value::Count(12),Value::Integer(7),Value::float(3.5)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT b.v),SUM(DISTINCT b.v) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k WHERE a.k=9"),
+            vec![vec![Value::Count(0),Value::Null]]);
+    }
+    #[test]
+    fn typed_group_after_outer_where_and_offset(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v DOUBLE)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1.5),(1,2.5),(2,4.0)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT a.k,SUM(b.v) AS s FROM a LEFT JOIN b ON a.k=b.k WHERE b.v IS NULL GROUP BY a.k"),
+            vec![vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT a.k,SUM(b.v) AS s FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k ORDER BY a.k LIMIT 1 OFFSET 1"),
+            vec![vec![Value::Integer(2),Value::float(4.0)]]);
     }
 }
