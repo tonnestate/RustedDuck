@@ -1602,6 +1602,13 @@ impl Database{
             }
             on_trees.push(OnTree::bind(predicate,domains,bind,&mut |c|slot(&mut columns,c),&mut on)?);
         }
+        if s.asof{
+            if !matches!(kind,JoinType::Inner|JoinType::Left)||s.range_comparisons.len()!=1||
+                !driving.is_some_and(|c|matches!(c.op,Compare::Lt|Compare::Le|Compare::Gt|Compare::Ge))||
+                !on_trees.is_empty()||equalities.iter().any(|c|c.op!=Compare::Eq){
+                return Err(error("ASOF requires exactly one ordered inequality and optional equality or NULL-safe equality keys"));
+            }
+        }
         let on_cost=on_trees.iter().map(OnTree::nodes).sum::<usize>();
         on.prepare(|c|slot(&mut columns,c))?;
         let mut headings=Vec::new();let mut fields=Vec::<(usize,usize)>::new();let mut refs=Vec::new();
@@ -1659,14 +1666,14 @@ impl Database{
         for side in 0..2{
             let mut table=self.catalog[&s.relations[side].table].table.query_view(cache_limit())?;
             let program=filters[side].as_ref().map(|p|FilterProgram::compile(table.column_count(),p)).transpose().map_err(QueryError::from)?;
-            if kind.outer(){
+            if kind.outer()||s.asof{
                 if let Some(p)=&program{
                     let mut block=PredicateBlock::new(1,vec![vec![None];table.column_count()],cache_limit()).map_err(QueryError::from)?;
                     null_pass[side]=p.evaluate(&mut block).map_err(QueryError::from)?.at(0)==Some(Truth::True);
                 }
             }
-            table.visit_indexed(if kind.outer(){None}else{program.as_ref()},|_,block,selection|{
-                let mask=if kind.outer(){
+            table.visit_indexed(if kind.outer()||s.asof{None}else{program.as_ref()},|_,block,selection|{
+                let mask=if kind.outer()||s.asof{
                     if let Some(p)=&program{
                         let lanes=(0..block.column_count()).map(|i|block.column(i).expect("bound column").clone()).collect();
                         let mut copy=PredicateBlock::from_columns(block.row_count(),lanes,cache_limit())?;
@@ -1725,7 +1732,7 @@ impl Database{
             for bucket in index.values_mut(){
                 bucket.sort_unstable_by(|&a,&b|compare_join_values(&right[a].values[driver.right],&right[b].values[driver.right]));
             }
-            if count_only&&on_trees.is_empty()&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driver.right){
+            if !s.asof&&count_only&&on_trees.is_empty()&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driver.right){
                 let count=count_ordered_partitions(kind,&left,&right,driver,equalities,&null_safe,index,null_pass,cells)?;
                 return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
             }
@@ -1773,7 +1780,18 @@ impl Database{
                 if *key==Value::Null{[(0,0);2]}else{
                     let lo=bucket.partition_point(|&j|compare_join_values(&right[j].values[driver.right],key)==Ordering::Less);
                     let hi=bucket.partition_point(|&j|compare_join_values(&right[j].values[driver.right],key)!=Ordering::Greater);
-                    comparison_spans(driver.op,lo,hi,bucket.len())
+                    if s.asof{
+                        // Nearest predecessor/successor. A duplicate
+                        // order coordinate may supply any tied row.
+                        let best=match driver.op{
+                            Compare::Gt=>lo.checked_sub(1),
+                            Compare::Ge=>hi.checked_sub(1),
+                            Compare::Lt=>(hi<bucket.len()).then_some(hi),
+                            Compare::Le=>(lo<bucket.len()).then_some(lo),
+                            _=>unreachable!("bound ASOF direction"),
+                        };
+                        best.map_or([(0,0);2],|i|[(i,i+1),(0,0)])
+                    }else{comparison_spans(driver.op,lo,hi,bucket.len())}
                 }
             }else{[(0,bucket.len()),(0,0)]};
             let mut matched=false;

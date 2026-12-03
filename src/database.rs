@@ -1234,7 +1234,7 @@ impl Database{
         self.resolve_subqueries(&mut s)?;
         if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
-        if (!s.range_comparisons.is_empty()||!s.join_predicates.is_empty())&&(window::has_window(&s)||s.grouping_sets.is_some()||s.having.is_some()){
+        if (s.asof||!s.range_comparisons.is_empty()||!s.join_predicates.is_empty())&&(window::has_window(&s)||s.grouping_sets.is_some()||s.having.is_some()){
             return Err(error("comparison or Boolean JOIN with windows or grouping extensions not yet supported"));
         }
         if window::has_window(&s){return self.select_window(s);}
@@ -1396,7 +1396,7 @@ impl Database{
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
         }
-        if !s.range_comparisons.is_empty()||!s.join_predicates.is_empty(){
+        if s.asof||!s.range_comparisons.is_empty()||!s.join_predicates.is_empty(){
             return self.select_comparison_join(&s,&schemas,&domains,&dictionaries,&bind,&output_bind,&filters);
         }
         let statistics=statistical_aggregate::has_statistics(&s);
@@ -3213,5 +3213,56 @@ mod disjunctive_count_contraction_tests{
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod asof_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn asof_predecessor_successor_strictness_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,x BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(2,1,2),(3,1,5),(4,1,9),(5,2,5),(6,1,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,2,20),(1,4,40),(1,8,80),(2,3,300),(1,NULL,99)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        for (op,expected) in [
+            (">=",vec![z.clone(),i(20),i(40),i(80),i(300),z.clone()]),
+            (">",vec![z.clone(),z.clone(),i(40),i(80),i(300),z.clone()]),
+            ("<=",vec![i(20),i(20),i(80),z.clone(),z.clone(),z.clone()]),
+            ("<",vec![i(20),i(40),i(80),z.clone(),z.clone(),z.clone()]),
+        ]{
+            let sql=format!("SELECT b.v FROM a ASOF LEFT JOIN b ON a.k=b.k AND a.x{op}b.x ORDER BY a.id");
+            assert_eq!(rows(&mut db,&sql),expected.into_iter().map(|x|vec![x]).collect::<Vec<_>>());
+        }
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a ASOF JOIN b ON a.k=b.k AND b.x<=a.x"),vec![vec![Value::Count(4)]]);
+    }
+    #[test]
+    fn asof_where_filters_chosen_observation_not_index_input(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (5),(1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,1),(4,9)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a ASOF JOIN b ON a.x>=b.x WHERE b.v<5"),vec![vec![Value::Count(0)]]);
+        assert_eq!(rows(&mut db,"SELECT a.x FROM a ASOF LEFT JOIN b ON a.x>=b.x WHERE b.v IS NULL"),vec![vec![Value::Integer(1)]]);
+        assert!(db.execute("SELECT COUNT(*) FROM a ASOF JOIN b ON a.x=b.x").is_err());
+    }
+    #[test]
+    fn asof_timestamp_null_safe_partition_and_tied_rows(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,t TIMESTAMP)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,t TIMESTAMP,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (NULL,'2024-01-02 00:00:00'),(1,'2024-01-02 00:00:00')").unwrap();
+        db.execute("INSERT INTO b VALUES (NULL,'2024-01-01 00:00:00',7),(NULL,'2024-01-01 00:00:00',8),(1,'2024-01-01 00:00:00',9)").unwrap();
+        let result=rows(&mut db,"SELECT b.v FROM a ASOF JOIN b ON a.k IS NOT DISTINCT FROM b.k AND a.t>=b.t ORDER BY a.k NULLS FIRST");
+        assert_eq!(result.len(),2);
+        assert!(result[0][0]==Value::Integer(7)||result[0][0]==Value::Integer(8));
+        assert_eq!(result[1][0],Value::Integer(9));
     }
 }
