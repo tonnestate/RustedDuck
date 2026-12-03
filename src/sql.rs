@@ -286,7 +286,7 @@ pub(crate) struct SetOp{pub kind:SetKind,pub all:bool,pub by_name:bool}
 pub(crate) struct Cte{pub name:String,pub columns:Option<Vec<String>>,pub source:Select,pub recursive:bool,pub key:Option<Vec<String>>,pub payload:Vec<(String,Agg)>}
 // Deterministic scalar operands evaluated on a single input before
 // joining. Do not admit effects, subqueries or cross-input arithmetic.
-pub(crate) fn join_operand_alias(e:&Scalar)->Result<&str,String>{
+pub(crate) fn join_operand_alias(e:&Scalar)->Result<Option<&str>,String>{
     fn visit<'a>(e:&'a Scalar,alias:&mut Option<&'a str>)->Result<(),String>{
         match e{
             Scalar::Column(n)=>{
@@ -302,7 +302,7 @@ pub(crate) fn join_operand_alias(e:&Scalar)->Result<&str,String>{
         Ok(())
     }
     let mut alias=None;visit(e,&mut alias)?;
-    alias.ok_or_else(||"JOIN operand requires an input column".into())
+    Ok(alias)
 }
 #[derive(Clone)]
 pub(crate) struct Select {
@@ -312,7 +312,8 @@ pub(crate) struct Select {
     pub distinct:Option<Vec<Name>>,
     pub distinct_args:Vec<bool>,
     pub items:Vec<Item>,pub relations:Vec<Relation>,pub equalities:Vec<(Name,Name)>,pub range_comparisons:Vec<(Name,Compare,Name)>,pub joins:Vec<JoinType>,
-    pub join_expressions:Vec<(Scalar,Compare,Scalar)>,
+    // The stage identifies the input introduced by this ON clause.
+    pub join_expressions:Vec<(usize,Scalar,Compare,Scalar)>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,pub qualify:Option<Condition>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
@@ -1948,24 +1949,40 @@ impl Parser<'_> {
                 }
                 self.word("true")?;break;
             }
-            if joins.last()==Some(&JoinType::Inner)&&self.eat("true"){continue;}
             loop{
                 let a=self.scalar_concat(0)?;
-                let Some(Token::Op(op))=self.next()else{return Err("JOIN ON requires a comparison".into());};
-                let b=self.scalar_concat(0)?;
-                // Bind names at the actual join stage, not to future inputs.
-                let la=join_operand_alias(&a)?;let ra=join_operand_alias(&b)?;
-                if !relations.iter().any(|r|r.alias==la)||!relations.iter().any(|r|r.alias==ra){
-                    return Err("JOIN ON requires qualified columns of current inputs".into());
-                }
-                if let (Scalar::Column(a),Scalar::Column(b))=(&a,&b){
-                    if op==Compare::Eq{equalities.push((a.clone(),b.clone()));}else{range_comparisons.push((a.clone(),op,b.clone()));}
-                }else{
-                    if la==ra||!relations.last().is_some_and(|r|r.alias==la||r.alias==ra){
-                        return Err("computed JOIN operands must connect the current input to a preceding input".into());
+                let stage=relations.len()-1;
+                if let Some(Token::Op(op))=self.peek().cloned(){
+                    self.next();
+                    let b=self.scalar_concat(0)?;
+                    // Bind names at the actual join stage, not to future inputs.
+                    let la=join_operand_alias(&a)?;let ra=join_operand_alias(&b)?;
+                    for alias in [la,ra].into_iter().flatten(){
+                        if !relations.iter().any(|r|r.alias==alias){
+                            return Err("JOIN ON requires qualified columns of current inputs".into());
+                        }
                     }
-                    if join_expressions.len()>=32{return Err("computed JOIN condition limit".into());}
-                    join_expressions.push((a,op,b));
+                    if let (Scalar::Column(a),Scalar::Column(b))=(&a,&b){
+                        if op==Compare::Eq{equalities.push((a.clone(),b.clone()));}else{range_comparisons.push((a.clone(),op,b.clone()));}
+                    }else{
+                        if let (Some(la),Some(ra))=(la,ra){
+                            if la==ra||!(relations[stage].alias==la||relations[stage].alias==ra){
+                                return Err("computed JOIN operands must connect the current input to a preceding input".into());
+                            }
+                        }
+                        if join_expressions.len()>=32{return Err("computed JOIN condition limit".into());}
+                        join_expressions.push((stage,a,op,b));
+                    }
+                }else{
+                    let pass=match a{
+                        Scalar::Boolean(v)=>v,
+                        Scalar::Literal(None)=>false, // ON UNKNOWN never matches
+                        _=>return Err("JOIN ON requires a comparison or Boolean constant".into()),
+                    };
+                    if !pass||joins.last()!=Some(&JoinType::Inner){
+                        if join_expressions.len()>=32{return Err("computed JOIN condition limit".into());}
+                        join_expressions.push((stage,Scalar::Boolean(true),Compare::Eq,Scalar::Boolean(pass)));
+                    }
                 }
                 if !self.eat("and"){break;}
             }

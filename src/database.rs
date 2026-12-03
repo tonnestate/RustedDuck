@@ -2980,3 +2980,47 @@ mod ordered_computed_ctas_port_tests{
         assert_eq!(rows,expected);
     }
 }
+
+
+#[cfg(test)]
+mod constant_join_port_tests{
+    use super::*;
+    fn count(db:&mut Database,sql:&str)->u128{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        let Value::Count(n)=rows[0][0]else{panic!("count");};n
+    }
+    #[test]
+    fn true_false_and_unknown_on_all_join_kinds(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (2),(3),(NULL)").unwrap();
+        for (kind,yes,no) in [("INNER",6,0),("LEFT",6,2),("RIGHT",6,3),("FULL",6,5),("SEMI",2,0),("ANTI",0,2)]{
+            assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a {kind} JOIN b ON TRUE")),yes);
+            for predicate in ["FALSE","NULL"]{
+                assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a {kind} JOIN b ON {predicate}")),no);
+            }
+        }
+        db.execute("DELETE FROM b").unwrap();
+        assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON TRUE"),2);
+        assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a ANTI JOIN b ON TRUE"),2);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn constant_comparison_preserves_unmatched_rows_and_join_stage(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(y BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(z BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (7),(8)").unwrap();
+        db.execute("INSERT INTO c VALUES (7),(9)").unwrap();
+        assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON a.x=1"),4);
+        assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON TRUE AND b.y=7"),3);
+        assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a JOIN b ON FALSE JOIN c ON b.y=c.z"),0);
+        assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.x=1 JOIN c ON b.y=c.z"),1);
+        assert_eq!(count(&mut db,"SELECT COUNT(*) FROM a FULL JOIN b ON b.y<8"),4);
+        assert_eq!(db.catalog.len(),3);
+    }
+}

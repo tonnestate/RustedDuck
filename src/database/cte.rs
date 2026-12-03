@@ -2684,17 +2684,29 @@ impl Database{
                 .map(|e|e.names.clone()).ok_or_else(||error("unknown computed JOIN input")))
                 .collect::<Result<Vec<_>,_>>()?;
             let mut keys=vec![Vec::<(String,sql::Scalar)>::new();s.relations.len()];
-            let mut bind_key=|expr:sql::Scalar|->Result<sql::Name,DatabaseError>{
+            let aliases=s.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
+            let mut bind_key=|expr:sql::Scalar,side:usize|->Result<sql::Name,DatabaseError>{
                 if let sql::Scalar::Column(n)=&expr{return Ok(n.clone());}
-                let alias=sql::join_operand_alias(&expr).map_err(DatabaseError::Sql)?.to_owned();
-                let side=s.relations.iter().position(|r|r.alias==alias).ok_or_else(||error("unknown computed JOIN alias"))?;
+                let alias=aliases[side].clone();
                 let mut name=format!(".join_key_{}",keys[side].len());
                 while schemas[side].contains(&name)||keys[side].iter().any(|(n,_)|n==&name){name.push('_');}
                 keys[side].push((name.clone(),expr));
                 Ok(sql::Name{qualifier:Some(alias),column:name})
             };
-            for (a,op,b) in std::mem::take(&mut s.join_expressions){
-                let a=bind_key(a)?;let b=bind_key(b)?;
+            for (stage,a,op,b) in std::mem::take(&mut s.join_expressions){
+                if stage==0||stage>=aliases.len(){return Err(error("invalid computed JOIN stage"));}
+                let side=|e:&sql::Scalar|->Result<Option<usize>,DatabaseError>{
+                    sql::join_operand_alias(e).map_err(DatabaseError::Sql)?.map(|q|
+                        aliases[..=stage].iter().position(|a|a==q).ok_or_else(||error("unknown computed JOIN alias"))).transpose()
+                };
+                let (l,r)=match (side(&a)?,side(&b)?){
+                    (Some(l),Some(r))=>(l,r),
+                    (Some(l),None)=>(l,if l==stage{stage-1}else{stage}),
+                    (None,Some(r))=>(if r==stage{stage-1}else{stage},r),
+                    (None,None)=>(stage-1,stage),
+                };
+                if l==r||l.max(r)!=stage{return Err(error("invalid computed JOIN input pairing"));}
+                let a=bind_key(a,l)?;let b=bind_key(b,r)?;
                 if op==crate::predicate::Compare::Eq{s.equalities.push((a,b));}
                 else{s.range_comparisons.push((a,op,b));}
             }
