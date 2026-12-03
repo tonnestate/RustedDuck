@@ -2518,15 +2518,28 @@ impl Database{
 // A grouping set is a bag-producing branch; omitted grouping keys
 // are NULL in the output, not synthetic NULLs in the input.
 const MAX_GROUPING_RESULT_CELLS:usize=8_388_608;
-fn grouping_label(item:&Item,alias:&Option<String>)->Result<String,DatabaseError>{
+fn grouping_label(item:&Item,alias:&Option<String>,distinct:bool)->Result<String,DatabaseError>{
     if let Some(a)=alias{return Ok(a.clone());}
     let name=|a:Agg|match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
+    let prefix=if distinct{"DISTINCT "}else{""};
     Ok(match item{
         Item::Column(n)=>n.column.clone(),
-        Item::Aggregate(a,n)=>format!("{}({})",name(*a),n.as_ref().map_or_else(||"*".into(),|n|n.column.clone())),
-        Item::AggregateExpression(a,e)=>format!("{}({})",name(*a),e.label()),
+        Item::Aggregate(a,n)=>format!("{}({prefix}{})",name(*a),n.as_ref().map_or_else(||"*".into(),|n|n.column.clone())),
+        Item::AggregateExpression(a,e)=>format!("{}({prefix}{})",name(*a),e.label()),
         _=>return Err(error("grouping extension requires columns or supported aggregates")),
     })
+}
+// Conservative first admission for computed grouping measures.
+// Scalar arithmetic and casts are delegated to the established binder;
+// arbitrary function calls retain their explicit unsupported boundary.
+fn grouping_measure_safe(e:&sql::Scalar)->bool{
+    use sql::Scalar::*;
+    match e{
+        Column(_)|Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>true,
+        Cast(a,..)|Not(a)=>grouping_measure_safe(a),
+        Binary(_,a,b)|Logic(_,a,b)=>grouping_measure_safe(a)&&grouping_measure_safe(b),
+        _=>false,
+    }
 }
 fn remap_having(c:&mut sql::Condition,resolve:&impl Fn(&sql::Name)->Result<usize,DatabaseError>)->Result<(),DatabaseError>{
     use sql::Condition::*;
@@ -2557,12 +2570,16 @@ impl Database{
         found.ok_or_else(||error("unknown grouping column"))
     }
     pub(super) fn select_grouping_extensions(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
-        if s.distinct.is_some(){return Err(error("DISTINCT with grouping extensions not yet supported"));}
+        // DISTINCT is applied to visible result rows after HAVING,
+        // never to grouping-set inputs or hidden aggregate columns.
+        let distinct=s.distinct.take();
+        if distinct.as_ref().is_some_and(|on|!on.is_empty()){return Err(error("DISTINCT ON with grouping extensions not yet supported"));}
         let sets=s.grouping_sets.take();
         let having=s.having.take();
         let order=std::mem::take(&mut s.order);let limit=s.limit.take();let offset=std::mem::take(&mut s.offset);
         let visible=s.items.len();
-        let headings=s.items.iter().zip(&s.aliases).map(|(i,a)|grouping_label(i,a)).collect::<Result<Vec<_>,_>>()?;
+        let headings=s.items.iter().zip(&s.aliases).zip(&s.distinct_args)
+            .map(|((i,a),d)|grouping_label(i,a,*d)).collect::<Result<Vec<_>,_>>()?;
         if let Some(h)=having.as_ref(){
             for (name,item,distinct) in &h.aggregates{
                 // Repeated simple aggregates share their projected slot.
@@ -2578,6 +2595,11 @@ impl Database{
         }
         let types=self.ctas_core_types(&s)?;
         if types.len()!=s.items.len(){return Err(error("grouping output width mismatch"));}
+        if distinct.is_some()&&types[..visible].iter().any(|t|
+            !(t.signed()||t.unsigned()||t.is_float()||t.is_decimal()||
+                matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Varchar))){
+            return Err(error("DISTINCT grouping output requires canonical numeric, boolean or text values"));
+        }
         let group_keys=s.groups.iter().map(|n|self.grouping_column(&s,n)).collect::<Result<BTreeSet<_>,_>>()?;
         let is_aggregate=|i:&Item|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..));
         if !s.items.iter().any(is_aggregate)&&s.groups.is_empty()&&sets.is_none(){
@@ -2595,8 +2617,11 @@ impl Database{
                 _=>return Err(error("unsupported grouping projection")),
             }
         }
-        if sets.is_some()&&s.items.iter().any(|i|matches!(i,Item::AggregateExpression(..))){
-            return Err(error("grouping sets with computed aggregate arguments not yet supported"));
+        // Computed measures are independent of omitted grouping
+        // coordinates: every branch evaluates them on its real input.
+        // Do not admit effectful calls to this repeated-scan lowering.
+        if sets.is_some()&&s.items.iter().any(|i|matches!(i,Item::AggregateExpression(_,e) if !grouping_measure_safe(e))){
+            return Err(error("effectful or unsupported computed grouping-set measure"));
         }
         // Resolve HAVING against output aliases, grouping columns and
         // synthetic aggregate names. No ambiguous first-match binding.
@@ -2685,7 +2710,12 @@ impl Database{
             }
             all=retained;
         }
-        super::finish_rows(all,headings,&keys,offset,limit,self.limits.max_result_rows)
+        if distinct.is_some(){
+            let ordered=super::finish_rows(all,headings,&keys,0,None,self.limits.max_result_rows)?;
+            super::distinct::finish_materialized(ordered,offset,limit,self.limits.max_result_rows)
+        }else{
+            super::finish_rows(all,headings,&keys,offset,limit,self.limits.max_result_rows)
+        }
     }
 }
 
@@ -2931,4 +2961,35 @@ mod expression_scalar_correlation_tests{
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(0)],vec![Value::Integer(0)]]);
     }
 
+}
+
+
+#[cfg(test)]
+mod grouping_extension_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn computed_distinct_rollup_and_empty_grand_total(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(g BIGINT,x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,1,2),(1,2,1),(2,3,4),(2,NULL,3)").unwrap();
+        let i=Value::Integer;let n=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT g,SUM(x+y) AS s,COUNT(DISTINCT x+y) AS d FROM t GROUP BY ROLLUP(g) ORDER BY g NULLS LAST"),
+            vec![vec![i(1),i(6),Value::Count(1)],vec![i(2),i(7),Value::Count(1)],vec![n.clone(),i(13),Value::Count(2)]]);
+        assert_eq!(rows(&mut db,"SELECT g,SUM(x+y) AS s,COUNT(DISTINCT x+y) AS d FROM t WHERE g=99 GROUP BY ROLLUP(g)"),
+            vec![vec![n.clone(),n,Value::Count(0)]]);
+    }
+    #[test]
+    fn distinct_grouping_sets_after_having_before_slice(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(g BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,5),(1,5),(2,7)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT DISTINCT g FROM t GROUP BY GROUPING SETS ((g),(g),()) HAVING COUNT(*)>0 ORDER BY g NULLS LAST LIMIT 2 OFFSET 1"),
+            vec![vec![Value::Integer(2)],vec![Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT DISTINCT COUNT(*) AS n FROM t GROUP BY GROUPING SETS ((),())"),
+            vec![vec![Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
 }
