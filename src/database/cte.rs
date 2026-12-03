@@ -470,17 +470,25 @@ impl Database{
     fn recursive_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
         let Cte{name,columns,mut source,key,payload,..}=cte;
         let recurring=format!("recurring.{name}");
-        if source.set_ops.len()!=1||!source.order.is_empty()||source.limit.is_some()||source.offset!=0{
+        if source.set_ops.is_empty()||!source.order.is_empty()||source.limit.is_some()||source.offset!=0{
             return Err(error("recursive CTE requires anchor UNION [ALL] recursive term"));
         }
+        // The last UNION separates the complete nonrecursive anchor
+        // compound from the recursive term. Do not reinterpret earlier
+        // recursive branches as independent seeds.
         let (op,term)=source.set_ops.pop().expect("checked recursive shape");
         let use_recurring=references(&term,&recurring);
+        let frontier_refs=references(&term,&name);
         if has_ppr_sources(&term){return Err(error("PPR in a recursive CTE term is not supported"));}
         if op.kind!=SetKind::Union||op.by_name||references(&source,&name)!=0||
-            references(&source,&recurring)!=0||references(&term,&name)!=1||use_recurring>1||
+            references(&source,&recurring)!=0||frontier_refs==0||
+            frontier_refs.saturating_add(use_recurring)>8||
             !term.set_ops.is_empty()||!term.ctes.is_empty(){
-            return Err(error("recursive CTE requires one frontier reference and at most one recurring reference"));
+            return Err(error("recursive CTE requires a nonrecursive anchor and one to eight direct recursive input occurrences including a frontier reference"));
         }
+        // Every occurrence binds the same immutable round relation.
+        // Query views own their caches; no occurrence observes a
+        // partially admitted candidate from the current round.
         let (types,result)=self.select_typed(source)?;
         let ResultSet::Rows{columns:headings,rows}=result else{return Err(error("recursive anchor requires rows"));};
         let names=names(headings,columns)?;
@@ -544,15 +552,24 @@ impl Database{
                     let snapshot=self.catalog.get_mut(&recurring).ok_or_else(||error("missing recurring state"))?;
                     sync_recurring(snapshot,&state,&mut recode_work)?;
                 }
-                if round==0{
-                    let recursive_types=self.ctas_types(&term)?;
-                    if super::set_ops::common_schema(&types,&recursive_types)?!=types{
-                        return Err(error("recursive term requires lossless conversion to anchor types; use CAST"));
+                if empty{
+                    if round==0{
+                        // Even an empty anchor must bind the recursive
+                        // output schema. Use the same scoped lowering
+                        // as a nonempty round, including USING/ASOF.
+                        let recursive_types=self.with_ctes(term.clone(),|db,q|db.ctas_types(&q))?;
+                        if super::set_ops::common_schema(&types,&recursive_types)?!=types{
+                            return Err(error("recursive term requires lossless conversion to anchor types; use CAST"));
+                        }
                     }
+                    break;
                 }
-                if empty{break;}
                 if round==MAX_ROUNDS{return Err(error("recursive CTE iteration limit"));}
-                let ResultSet::Rows{rows,..}=self.select(term.clone())?else{return Err(error("recursive term requires rows"));};
+                let (recursive_types,result)=self.select_typed(term.clone())?;
+                if super::set_ops::common_schema(&types,&recursive_types)?!=types{
+                    return Err(error("recursive term requires lossless conversion to anchor types; use CAST"));
+                }
+                let ResultSet::Rows{rows,..}=result else{return Err(error("recursive term requires rows"));};
                 delta=state.admit(rows,&types)?;
             }
             charge(cells,state.rows.len().max(1),width)?;
@@ -3997,6 +4014,50 @@ mod mixed_quantified_exact_port_tests{
         let i=Value::Integer;let b=Value::Boolean;
         assert_eq!(rows,vec![vec![i(1),b(true),b(false),b(true)],vec![i(2),b(true),b(false),b(true)],
             vec![i(3),Value::Null,Value::Null,b(false)],vec![i(4),b(false),b(true),b(false)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod multi_reference_recursive_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn multiple_anchors_and_two_frontier_occurrences(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1)").unwrap();
+        db.execute("INSERT INTO b VALUES (2)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM a UNION ALL SELECT x FROM b UNION SELECT CAST(l.x+r.x AS BIGINT) FROM t l JOIN t r ON l.x=r.x WHERE l.x<8) SELECT x FROM t ORDER BY x";
+        assert_eq!(rows(&mut db,sql),[1,2,4,8].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn duplicate_frontier_occurrences_preserve_union_all_bag(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(x BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1),(1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed UNION ALL SELECT CAST(l.x+r.x AS BIGINT) FROM t l JOIN t r ON l.x=r.x WHERE l.x<2) SELECT x,COUNT(*) FROM t GROUP BY x ORDER BY x";
+        assert_eq!(rows(&mut db,sql),vec![vec![Value::Integer(1),Value::Count(2)],vec![Value::Integer(2),Value::Count(4)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn recursive_using_binding_and_empty_anchor(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE edge(k BIGINT,n BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        db.execute("INSERT INTO edge VALUES (1,2),(2,3)").unwrap();
+        let sql="WITH RECURSIVE t(k) AS (SELECT k FROM seed UNION SELECT n FROM t JOIN edge USING(k)) SELECT k FROM t ORDER BY k";
+        assert_eq!(rows(&mut db,sql),[1,2,3].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
+        db.execute("DELETE FROM seed").unwrap();
+        assert!(rows(&mut db,sql).is_empty());
+        let bad="WITH RECURSIVE t(k) AS (SELECT k FROM seed UNION SELECT n FROM t JOIN edge USING(missing)) SELECT k FROM t";
+        assert!(db.execute(bad).is_err());
         assert_eq!(db.catalog.len(),2);
     }
 }
