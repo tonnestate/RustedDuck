@@ -1100,6 +1100,11 @@ fn series_parameters(source:&sql::SeriesSource)->Result<Option<(i64,i64,i64)>,Da
 }
 impl Database{
     fn materialize_series_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let mut unit=None;
+        self.materialize_series_scoped(s,cells,backups,&mut unit)
+    }
+    fn materialize_series_scoped(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>,unit:&mut Option<String>)->Result<(),DatabaseError>{
         // First resolve a standalone preceding series, if present.
         // The second relation may then reference its generated columns.
         if s.relations.len()==2&&s.relations[1].series_source.is_some()&&s.equalities.is_empty()&&s.joins.len()==1{
@@ -1112,11 +1117,24 @@ impl Database{
         }
         for relation in &mut s.relations{
             let Some(source)=relation.series_source.take()else{continue;};
+            // Only the parser's private zero-column SELECT/VALUES
+            // singleton is shared. User-created range sources retain
+            // independent bindings and their declared names.
+            let scalar_unit=relation.alias==".scalar_unit"&&source.args.as_slice()==[Some(1)]&&
+                source.input_columns.as_slice()==[None]&&source.temporal.is_none()&&!source.inclusive&&
+                !source.ordinality&&source.columns.as_deref().is_some_and(|c|c.len()==1&&c[0]=="_scalar_unit");
+            if scalar_unit{
+                if let Some(name)=unit.as_ref(){
+                    relation.table=name.clone();
+                    continue;
+                }
+            }
             let entry=self.series_relation(source,cells)?;
             let name=temporary_relation_name(&self.catalog,backups.len(),"series")?;
-            self.catalog.insert(name.clone(),entry);relation.table=name.clone();backups.push((name,None));
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();backups.push((name.clone(),None));
+            if scalar_unit{*unit=Some(name);}
         }
-        for (_,rhs) in &mut s.set_ops{self.materialize_series_sources(rhs,cells,backups)?;}
+        for (_,rhs) in &mut s.set_ops{self.materialize_series_scoped(rhs,cells,backups,unit)?;}
         Ok(())
     }
     fn series_relation(&self,source:sql::SeriesSource,cells:&mut usize)->Result<Entry,DatabaseError>{
@@ -4300,5 +4318,39 @@ mod recursive_subquery_reference_port_tests{
         let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Integer(3)]]);
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod shared_scalar_unit_tests{
+    use super::*;
+    #[test]
+    fn large_values_bag_reuses_one_statement_local_unit(){
+        let mut db=Database::default();
+        let data=(0..1024).map(|i|format!("({})",i%16)).collect::<Vec<_>>().join(",");
+        let query=parse_subquery(&db,&format!("VALUES {data}")).unwrap();
+        db.with_ctes(query,|db,s|{
+            let table=&s.relations[0].table;
+            assert_eq!(db.catalog.len(),1);
+            assert!(s.set_ops.iter().all(|(_,q)|q.relations[0].table==*table));
+            let ResultSet::Rows{rows,..}=db.select(s)?else{panic!("rows");};
+            assert_eq!(rows.len(),1024);
+            assert_eq!(rows[1023],vec![Value::Integer(15)]);
+            Ok(())
+        }).unwrap();
+        assert!(db.catalog.is_empty());
+    }
+    #[test]
+    fn scalar_unit_reuse_does_not_merge_user_ranges(){
+        let mut db=Database::default();
+        let q=parse_subquery(&db,"VALUES (8),(9) UNION ALL SELECT range FROM range(3)").unwrap();
+        db.with_ctes(q,|db,s|{
+            assert_eq!(db.catalog.len(),2);
+            let ResultSet::Rows{rows,..}=db.select(s)?else{panic!("rows");};
+            assert_eq!(rows,vec![8,9,0,1,2].into_iter().map(|n|vec![Value::Integer(n)]).collect::<Vec<_>>());
+            Ok(())
+        }).unwrap();
+        assert!(db.catalog.is_empty());
     }
 }

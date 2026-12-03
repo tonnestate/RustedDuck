@@ -449,7 +449,7 @@ fn render_tokens(tokens:&[Token])->String{
 pub(crate) fn parse_check(source:&str)->Result<Condition,String>{
     if source.len()>MAX_CHECK_BYTES{return Err("CHECK expression length limit".into());}
     let aliases=std::collections::BTreeMap::new();
-    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
+    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,values_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
     let c=p.disjunction(0)?;
     if p.peek().is_some(){return Err("unexpected CHECK expression token".into());}
     Ok(c)
@@ -469,7 +469,7 @@ pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<Str
 }
 #[derive(Clone,Copy)]
 enum QueryHead{Select,Values,Table,Grouped}
-struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,with_depth:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>,having_aggregates:Option<Vec<(String,Item,bool)>>}
+struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,values_nodes:usize,with_depth:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>,having_aggregates:Option<Vec<(String,Item,bool)>>}
 impl Parser<'_> {
     fn peek(&self)->Option<&Token>{self.tokens.get(self.at)}
     fn next(&mut self)->Option<Token>{let t=self.peek()?.clone();self.at+=1;Some(t)}
@@ -1942,7 +1942,11 @@ impl Parser<'_> {
                 order:Vec::new(),limit:None,offset:0}
         }
         let mut first:Option<Select>=None;
+        let outside_nodes=self.scalar_nodes;
         loop{
+            // Each row has its own expression budget. The statement
+            // also has a separately metered total VALUES node budget.
+            self.scalar_nodes=0;
             self.expect(Token::L)?;
             let mut items=Vec::new();
             loop{
@@ -1951,10 +1955,13 @@ impl Parser<'_> {
                 if !self.take(Token::Comma){break;}
             }
             self.expect(Token::R)?;
+            self.values_nodes=self.values_nodes.checked_add(self.scalar_nodes).ok_or("VALUES expression count overflow")?;
+            if self.values_nodes>65_536{return Err("VALUES statement expression limit".into());}
+            self.scalar_nodes=outside_nodes;
             let row=unit(items);
             if let Some(q)=&mut first{
                 if q.items.len()!=row.items.len(){return Err("VALUES row width mismatch".into());}
-                if q.set_ops.len()>=255{return Err("VALUES row limit".into());}
+                if q.set_ops.len()>=1023{return Err("VALUES row limit".into());}
                 q.set_ops.push((SetOp{kind:SetKind::Union,all:true,by_name:false},row));
             }else{first=Some(row);}
             if !self.take(Token::Comma){break;}
@@ -2466,7 +2473,7 @@ pub(crate) fn parse(sql:&str)->Result<Statement,String>{
     parse_with_types(sql,&std::collections::BTreeMap::new())
 }
 pub(crate) fn parse_with_types(sql:&str,aliases:&std::collections::BTreeMap<String,LogicalType>)->Result<Statement,String>{
-    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases,having_aggregates:None};
+    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,values_nodes:0,with_depth:0,aliases,having_aggregates:None};
     let mut s=p.statement()?;
     if p.eat("returning"){
         if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){
@@ -3905,7 +3912,7 @@ mod conditional_ddl_tests{
 /// Parse one built-in logical type without admitting statement syntax.
 pub(crate) fn parse_type_expression(text:&str)->Result<LogicalType,String>{
     let aliases=std::collections::BTreeMap::new();
-    let mut p=Parser{tokens:lex(text)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
+    let mut p=Parser{tokens:lex(text)?,at:0,boolean_nodes:0,scalar_nodes:0,values_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
     let ty=p.logical_type()?;
     if p.peek().is_some(){return Err("unexpected type expression token".into());}
     Ok(ty)
@@ -4057,7 +4064,7 @@ mod values_independent_budget_tests{
     #[test]
     fn scalar_and_explicit_set_guards_remain(){
         let mut db=Database::default();
-        let data=vec!["(1)";257].join(",");
+        let data=vec!["(1)";1025].join(",");
         assert!(db.execute(&format!("VALUES {data}")).is_err());
         let sql=vec!["SELECT 1";34].join(" UNION ALL ");
         assert!(db.execute(&sql).is_err());
