@@ -1086,33 +1086,73 @@ fn ordered_partition_key(row:&OrderedJoinRow,conditions:&[OrderedJoinCondition],
         })
     }).collect()
 }
-// Each ordered inequality produces a prefix, a suffix, or both.
-// The union of arbitrarily many such spans has the same form. Keep
-// ON coverage separately from WHERE validity: a filtered-out match
-// must not turn into a NULL-extended outer row.
+// All inequalities on the same ordered right coordinate can be
+// intersected before visiting any tuple. NE may split a candidate
+// interval; every extra predicate adds at most one disjoint interval.
+fn ordered_count_spans(a:&OrderedJoinRow,right:&[OrderedJoinRow],bucket:&[usize],
+    driver:OrderedJoinCondition,residual:&[OrderedJoinCondition])->Vec<(usize,usize)>{
+    let spans_for=|c:OrderedJoinCondition|{
+        let v=&a.values[c.left];
+        if *v==Value::Null{return [(0,0);2];}
+        let lo=bucket.partition_point(|&j|compare_join_values(&right[j].values[c.right],v)==Ordering::Less);
+        let hi=bucket.partition_point(|&j|compare_join_values(&right[j].values[c.right],v)!=Ordering::Greater);
+        comparison_spans(c.op,lo,hi,bucket.len())
+    };
+    let mut spans=spans_for(driver).into_iter().filter(|(l,r)|l<r).collect::<Vec<_>>();
+    for &c in residual.iter().filter(|c|c.op!=Compare::Eq){
+        debug_assert_eq!(c.right,driver.right);
+        if spans.is_empty(){break;}
+        let next=spans_for(c);
+        spans=spans.into_iter().flat_map(|(l,r)|next.into_iter().filter_map(move |(a,b)|{
+            let lo=l.max(a);let hi=r.min(b);(lo<hi).then_some((lo,hi))
+        })).collect();
+    }
+    spans
+}
+// A single inequality only needs prefix/suffix coverage. Intersected
+// bounds may produce interior spans; a signed endpoint difference
+// array records their union without visiting their member rows.
+// ON coverage is independent of post-join WHERE validity.
 struct CountPartition{
     rows:Vec<usize>,
     pass_prefix:Vec<usize>,
     covered_prefix:usize,
     covered_suffix:usize,
+    coverage:Vec<i64>,
 }
 impl CountPartition{
     fn passing(&self,start:usize,end:usize)->usize{
         if self.pass_prefix.is_empty(){end-start}
         else{self.pass_prefix[end]-self.pass_prefix[start]}
     }
-    fn cover(&mut self,start:usize,end:usize){
-        if start==end{return;}
-        if start==0{self.covered_prefix=self.covered_prefix.max(end);}
+    fn cover(&mut self,start:usize,end:usize)->Result<(),QueryError>{
+        if start==end{return Ok(());}
+        if !self.coverage.is_empty(){
+            self.coverage[start]=self.coverage[start].checked_add(1).ok_or(QueryError::Overflow)?;
+            self.coverage[end]=self.coverage[end].checked_sub(1).ok_or(QueryError::Overflow)?;
+        }else if start==0{self.covered_prefix=self.covered_prefix.max(end);}
         else{
             debug_assert_eq!(end,self.rows.len());
             self.covered_suffix=self.covered_suffix.min(start);
         }
+        Ok(())
     }
-    fn covered_passing(&self)->usize{
+    fn covered_passing(&self)->Result<usize,QueryError>{
+        if !self.coverage.is_empty(){
+            let mut active=0i64;let mut count=0usize;
+            for (i,&change) in self.coverage.iter().enumerate(){
+                active=active.checked_add(change).ok_or(QueryError::Overflow)?;
+                if active<0{return Err(QueryError::InvalidBindings);}
+                if active>0&&i<self.rows.len(){
+                    count=count.checked_add(self.passing(i,i+1)).ok_or(QueryError::Overflow)?;
+                }
+            }
+            if active!=0{return Err(QueryError::InvalidBindings);}
+            return Ok(count);
+        }
         let prefix=self.covered_prefix;
         let suffix=self.covered_suffix.max(prefix);
-        self.passing(0,prefix)+self.passing(suffix,self.rows.len())
+        Ok(self.passing(0,prefix)+self.passing(suffix,self.rows.len()))
     }
 }
 fn count_ordered_partitions(
@@ -1124,6 +1164,25 @@ fn count_ordered_partitions(
     debug_assert_ne!(driver.op,Compare::Eq);
     let preserve_right=matches!(kind,JoinType::Right|JoinType::Full);
     let preserve_left=matches!(kind,JoinType::Left|JoinType::Full);
+    let multiple=equalities.iter().any(|c|c.op!=Compare::Eq);
+    // INNER/SEMI/ANTI scans have already applied WHERE. Keep their
+    // existing compact sorted buckets rather than allocating coverage.
+    if !kind.outer(){
+        let mut count=0u128;
+        for a in left{
+            let hits=if !a.pass{0}else if let Some(bucket)=ordered_partition_key(a,equalities,false).and_then(|k|index.get(&k)){
+                ordered_count_spans(a,right,bucket,driver,equalities).iter().map(|(l,r)|r-l).sum::<usize>()
+            }else{0};
+            let add=if !a.pass{0}else{match kind{
+                JoinType::Inner=>hits,
+                JoinType::Semi=>usize::from(hits!=0),
+                JoinType::Anti=>usize::from(hits==0),
+                _=>unreachable!("non-outer range count"),
+            }};
+            count=count.checked_add(add as u128).ok_or(QueryError::Overflow)?;
+        }
+        return Ok(count);
+    }
     let mut partitions=std::collections::HashMap::with_capacity(index.len());
     for (key,rows) in index{
         projected_charge(&mut cells,6,MAX_PROJECTED_JOIN_CELLS)?;
@@ -1134,7 +1193,12 @@ fn count_ordered_partitions(
             for &j in &rows{pass_prefix.push(pass_prefix.last().copied().unwrap()+usize::from(right[j].pass));}
         }
         let covered_suffix=rows.len();
-        partitions.insert(key,CountPartition{rows,pass_prefix,covered_prefix:0,covered_suffix});
+        let coverage=if preserve_right&&multiple{
+            let width=rows.len().checked_add(1).ok_or(QueryError::Overflow)?;
+            projected_charge(&mut cells,width,MAX_PROJECTED_JOIN_CELLS)?;
+            vec![0i64;width]
+        }else{Vec::new()};
+        partitions.insert(key,CountPartition{rows,pass_prefix,covered_prefix:0,covered_suffix,coverage});
     }
     let mut count=0u128;
     for a in left{
@@ -1142,13 +1206,10 @@ fn count_ordered_partitions(
         let mut matched=false;
         if *v!=Value::Null{
             if let Some(part)=ordered_partition_key(a,equalities,false).and_then(|k|partitions.get_mut(&k)){
-                let lo=part.rows.partition_point(|&j|compare_join_values(&right[j].values[driver.right],v)==Ordering::Less);
-                let hi=part.rows.partition_point(|&j|compare_join_values(&right[j].values[driver.right],v)!=Ordering::Greater);
-                let spans=comparison_spans(driver.op,lo,hi,part.rows.len());
+                let spans=ordered_count_spans(a,right,&part.rows,driver,equalities);
                 for (start,end) in spans{
-                    if start==end{continue;}
                     matched=true;
-                    if preserve_right{part.cover(start,end);}
+                    if preserve_right{part.cover(start,end)?;}
                     if !kind.existence()&&a.pass{
                         count=count.checked_add(part.passing(start,end) as u128).ok_or(QueryError::Overflow)?;
                     }
@@ -1164,7 +1225,7 @@ fn count_ordered_partitions(
     }
     if preserve_right&&null_pass[0]{
         let passing=right.iter().filter(|r|r.pass).count();
-        let covered=partitions.values().try_fold(0usize,|n,p|n.checked_add(p.covered_passing()).ok_or(QueryError::Overflow))?;
+        let covered=partitions.values().try_fold(0usize,|n,p|n.checked_add(p.covered_passing()?).ok_or(QueryError::Overflow))?;
         let unmatched=passing.checked_sub(covered).ok_or(QueryError::InvalidBindings)?;
         count=count.checked_add(unmatched as u128).ok_or(QueryError::Overflow)?;
     }
@@ -1305,7 +1366,7 @@ impl Database{
         for bucket in index.values_mut(){
             bucket.sort_unstable_by(|&a,&b|compare_join_values(&right[a].values[driving.right],&right[b].values[driving.right]));
         }
-        if count_only&&driving.op!=Compare::Eq&&equalities.iter().all(|c|c.op==Compare::Eq){
+        if count_only&&driving.op!=Compare::Eq&&equalities.iter().all(|c|c.op==Compare::Eq||c.right==driving.right){
             let count=count_ordered_partitions(kind,&left,&right,driving,equalities,index,null_pass,cells)?;
             return finish_rows(vec![vec![Value::Count(count)]],headings,&order,s.offset,s.limit,self.limits.max_result_rows);
         }
@@ -1707,5 +1768,46 @@ mod contracted_outer_range_count_tests{
         }
         let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM a FULL JOIN b ON a.x<b.x WHERE b.x IS NULL").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(1)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod intersected_ordered_count_port_tests{
+    use super::*;
+    fn count(db:&mut Database,sql:&str)->u128{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        let Value::Count(n)=rows[0][0]else{panic!("count");};n
+    }
+    #[test]
+    fn intersected_bounds_and_holes_do_not_expand_range_pairs(){
+        let mut limits=Limits::default();limits.max_factor_rows=250;
+        let mut db=Database::new(limits);
+        db.execute("CREATE TABLE a(lo BIGINT,hi BIGINT,skip BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        db.execute(&format!("INSERT INTO a VALUES {}",vec!["(10,90,50)";100].join(","))).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES {}",(0..100).map(|x|format!("({x})")).collect::<Vec<_>>().join(","))).unwrap();
+        let pred="a.lo<=b.x AND a.hi>=b.x AND a.skip<>b.x";
+        for (kind,expected) in [("INNER",8000),("LEFT",8000),("RIGHT",8020),("FULL",8020),("SEMI",100),("ANTI",0)]{
+            assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a {kind} JOIN b ON {pred}")),expected);
+        }
+        assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred} WHERE b.x<20")),1010);
+        assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred} WHERE a.lo IS NULL")),20);
+    }
+    #[test]
+    fn overlapping_disjoint_and_empty_intervals_preserve_full_join_bags(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(lo BIGINT,hi BIGINT,skip BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,4,2),(3,6,5),(9,2,1),(NULL,6,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (0),(1),(2),(3),(3),(4),(5),(6),(7),(NULL)").unwrap();
+        // Compare the optimized count against the existing projected
+        // join visitor; the latter also exposes all duplicated matches.
+        let pred="a.lo<=b.x AND a.hi>=b.x AND a.skip<>b.x";
+        for suffix in [""," WHERE b.x IS NULL"," WHERE a.lo IS NULL"," WHERE b.x>=3"]{
+            let sql=format!("SELECT a.lo,b.x FROM a FULL JOIN b ON {pred}{suffix}");
+            let ResultSet::Rows{rows,..}=db.execute(&sql).unwrap()else{panic!("rows");};
+            assert_eq!(count(&mut db,&format!("SELECT COUNT(*) FROM a FULL JOIN b ON {pred}{suffix}")),rows.len() as u128);
+        }
     }
 }
