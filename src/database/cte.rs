@@ -2086,10 +2086,12 @@ impl Database{
                 !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.set_ops.is_empty()||!q.groups.is_empty()||
                 q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||
                 q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
-                (q.limit.is_some()&&(membership.is_some()||q.limit==Some(0)))||q.offset!=0||!q.order.is_empty(){continue;}
-            // Without ORDER BY a scalar LIMIT 1 may select any member
-            // of the parameter class. Preserve the first scan member.
+                (q.limit.is_some()&&(membership.is_some()||q.limit==Some(0)))||q.offset!=0{continue;}
+            // ORDER BY LIMIT 1 retains a single best observation per
+            // delimiter class; no globally sorted intermediate is needed.
             let single_first=matches!(&projection,CorrelationProjection::Scalar)&&q.limit==Some(1);
+            let ordered_single=single_first&&!q.order.is_empty();
+            if !q.order.is_empty()&&!ordered_single{continue;}
             let distinct_projection=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct.is_some();
             let distinct_argument=matches!(&projection,CorrelationProjection::Scalar)&&q.distinct_args.first().copied().unwrap_or(false);
             let inner=&q.relations[0];
@@ -2186,6 +2188,31 @@ impl Database{
                 }
                 _=>continue,
             }};
+            // Resolve ordering against the original one-column SELECT,
+            // not the rewritten projection of correlation coordinates.
+            let mut sort_items=Vec::<Item>::new();
+            let sort_keys=if ordered_single{
+                if aggregate.is_some()||distinct_projection{continue;}
+                let Some(Item::Column(payload))=&measure else{continue;};
+                let headings=vec![q.aliases.first().and_then(|a|a.clone()).unwrap_or_else(||payload.column.clone())];
+                sort_items.push(Item::Column(payload.clone()));
+                let keys=super::bind_order(&q.order,&headings,|n|{
+                    self.subquery_filter_type(n,&q.relations)?;
+                    if let Some(i)=sort_items.iter().position(|v|matches!(v,Item::Column(c) if c==n)){return Ok(i);}
+                    let slot=sort_items.len();sort_items.push(Item::Column(n.clone()));Ok(slot)
+                })?;
+                let supported=|t:LogicalType|t.signed()||t.unsigned()||t.is_float()||t.is_decimal()||
+                    matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Varchar|
+                        LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::TimestampS|
+                        LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz);
+                let mut valid_sort=true;
+                for item in &sort_items{
+                    let Item::Column(n)=item else{unreachable!()};
+                    if !supported(self.subquery_filter_type(n,&q.relations)?){valid_sort=false;break;}
+                }
+                if !valid_sort{continue;}
+                keys
+            }else{Vec::new()};
             // DISTINCT is a quotient on (parameter class, measure).
             // Restrict it to named measures whose fixed-type logical
             // equality is already canonical. Nested and interval
@@ -2227,8 +2254,9 @@ impl Database{
             let key_width=inner_keys.len();
             q.items=inner_keys.into_iter().map(Item::Column).collect();
             if let Some(item)=&measure{q.items.push(item.clone());}
+            q.items.extend(sort_items.iter().cloned());
             q.aliases=vec![None;q.items.len()];q.distinct_args=vec![false;q.items.len()];
-            q.distinct=None;q.limit=None;
+            q.distinct=None;q.limit=None;q.order.clear();
             q.filter=if local_filters.is_empty(){None}else{Some(balanced_filter(local_filters,true))};
             let read_key=|block:&PredicateBlock,entry:&Entry,row:usize|->Result<Vec<Key>,DatabaseError>{
                 outer_keys.iter().zip(&exact_keys).map(|(&col,&exact)|normalize(
@@ -2239,6 +2267,7 @@ impl Database{
             let op=aggregate.map(AggregateBound::value_only);
             let mut states=Vec::<AggregateState>::new();
             let mut singles=Vec::<Option<Value>>::new();
+            let mut best_keys=Vec::<Option<Vec<Value>>>::new();
             let mut marks=Vec::<HashSet<Key>>::new();
             let mut extrema=Vec::<QuantifiedMark>::new();
             let mut distinct_values=HashSet::<(usize,Value)>::new();
@@ -2256,12 +2285,15 @@ impl Database{
                     if membership.is_some(){
                         if exact_support{marks.push(HashSet::new());}
                         else{charge(cells,1,6)?;extrema.push(QuantifiedMark::default());}
-                    }else if let Some(op)=&op{states.push(op.initial());}else{singles.push(None);}
+                    }else if let Some(op)=&op{states.push(op.initial());}else{
+                        singles.push(None);
+                        if ordered_single{charge(cells,1,sort_items.len().saturating_mul(2).saturating_add(2))?;best_keys.push(None);}
+                    }
                 }
             }
             // AGG/SINGLE consume the same logical input in either
             // execution path. The parameter ID is the delimiter quotient.
-            let mut consume=|id:usize,value:Value,cells:&mut usize|->Result<(),DatabaseError>{
+            let mut consume=|id:usize,value:Value,rank:Vec<Value>,cells:&mut usize|->Result<(),DatabaseError>{
                 if membership.is_some(){
                     if exact_support{
                         let value=normalize(value,member_exact)?;
@@ -2280,6 +2312,12 @@ impl Database{
                     }
                     op.fold(&mut states[id],value)?;
                 }else{
+                    if ordered_single{
+                        if best_keys[id].as_ref().is_none_or(|old|super::compare_rows(&rank,old,&sort_keys)==Ordering::Less){
+                            best_keys[id]=Some(rank);singles[id]=Some(value);
+                        }
+                        return Ok(());
+                    }
                     if single_first&&singles[id].is_some(){return Ok(());}
                     if distinct_projection&&singles[id].as_ref()==Some(&value){return Ok(());}
                     if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
@@ -2300,6 +2338,7 @@ impl Database{
                 };
                 let coords=q.items[..key_width].iter().map(&coordinate).collect::<Result<Vec<_>,_>>()?;
                 let payload=measure.as_ref().map(&coordinate).transpose()?;
+                let sort_coords=sort_items.iter().map(&coordinate).collect::<Result<Vec<_>,_>>()?;
                 let mut probe=Vec::with_capacity(key_width);
                 if !keys.is_empty(){
                     for b in 0..inner.table.block_count(){
@@ -2314,7 +2353,8 @@ impl Database{
                             if let Some(&id)=keys.get(probe.as_slice()){
                                 let value=payload.map_or(Value::Integer(1),|(t,lane)|
                                     super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row));
-                                consume(id,value,cells)?;
+                                let rank=sort_coords.iter().map(|&(t,lane)|super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row)).collect();
+                                consume(id,value,rank,cells)?;
                             }
                         }
                     }
@@ -2323,15 +2363,16 @@ impl Database{
                 // General expressions and local predicates retain the
                 // existing typed projection path until they can be fused.
                 let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("scalar correlation requires rows"));};
-                charge(cells,rows.len(),key_width+usize::from(measure.is_some()))?;
+                charge(cells,rows.len(),key_width+usize::from(measure.is_some())+sort_items.len())?;
                 for mut row in rows{
                     work=work.checked_add(1).ok_or(QueryError::Overflow)?;
                     if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
-                    if row.len()!=key_width+usize::from(measure.is_some()){return Err(error("scalar correlation width mismatch"));}
+                    if row.len()!=key_width+usize::from(measure.is_some())+sort_items.len(){return Err(error("scalar correlation width mismatch"));}
+                    let rank=row.split_off(key_width+usize::from(measure.is_some()));
                     let value=if measure.is_some(){row.pop().expect("bound measure")}else{Value::Integer(1)};
                     let key=row.into_iter().zip(&exact_keys).map(|(v,&exact)|normalize(v,exact))
                         .collect::<Result<Vec<_>,_>>()?;
-                    if let Some(&id)=keys.get(&key){consume(id,value,cells)?;}
+                    if let Some(&id)=keys.get(&key){consume(id,value,rank,cells)?;}
                 }
             }
             let absent=if let Some(negated)=exists{Value::Boolean(negated)}
@@ -3428,5 +3469,41 @@ mod quantified_correlation_port_tests{
         let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT o.id FROM a AS o WHERE o.x > ANY {sub} ORDER BY o.id")).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![i(1)]]);
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod ordered_single_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn correlated_top_one_uses_hidden_sort_columns_and_null_order(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT,score BIGINT,active BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1),(2,1),(3,2),(4,3),(5,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,10,4,1),(1,20,7,1),(1,30,7,1),(1,99,100,0),(2,50,NULL,1),(2,60,1,1)").unwrap();
+        let sql="SELECT o.id,(SELECT i.v FROM b AS i WHERE i.k=o.k AND i.active=1 ORDER BY i.score DESC NULLS LAST,i.v DESC LIMIT 1) AS best FROM a AS o ORDER BY o.id";
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,sql),vec![vec![i(1),i(30)],vec![i(2),i(30)],vec![i(3),i(60)],vec![i(4),z.clone()],vec![i(5),z]]);
+        db.execute(&format!("CREATE TABLE out AS {sql}")).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn direct_scan_top_one_by_alias_position_and_null_first(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2),(3)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,8),(1,2),(2,4),(2,NULL)").unwrap();
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,"SELECT o.k,(SELECT i.v AS x FROM b AS i WHERE i.k=o.k ORDER BY x ASC NULLS FIRST LIMIT 1) AS best FROM a AS o ORDER BY o.k"),
+            vec![vec![i(1),i(2)],vec![i(2),z.clone()],vec![i(3),z]]);
+        assert_eq!(rows(&mut db,"SELECT o.k,(SELECT i.v FROM b AS i WHERE i.k=o.k ORDER BY 1 DESC NULLS LAST LIMIT 1) AS best FROM a AS o ORDER BY o.k"),
+            vec![vec![i(1),i(8)],vec![i(2),i(4)],vec![i(3),Value::Null]]);
     }
 }
