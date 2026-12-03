@@ -200,19 +200,24 @@ fn normalize_decimal_sequence(value:Value,target:LogicalType)->Result<Value,Quer
         .collect::<Result<Vec<_>,_>>()?;
     Ok(Value::DecimalList(converted.into()))
 }
-// Recursive common domains for schema-backed values. Restrict
-// STRUCT to matching ordered fields and MAP to unchanged key types.
-// A wider value domain must not modify key identity or field layout.
+// Recursive common domains for schema-backed values. STRUCT uses
+// the union of names, retaining left order and appending new fields.
+// MAP still requires unchanged key types.
 fn nested_common(a:&crate::nested::NestedType,b:&crate::nested::NestedType)->Option<crate::nested::NestedType>{
     use crate::nested::{Field,NestedType as N};
     if a==b{return Some(a.clone());}
     Some(match(a,b){
         (N::Scalar(a),N::Scalar(b))=>N::Scalar(common(*a,*b)?),
-        (N::Struct(a),N::Struct(b)) if a.len()==b.len()=>{
-            let fields=a.iter().zip(b).map(|(a,b)|{
-                if a.name!=b.name{return None;}
-                Some(Field{name:a.name.clone(),ty:nested_common(&a.ty,&b.ty)?})
-            }).collect::<Option<Vec<_>>>()?;
+        (N::Struct(a),N::Struct(b))=>{
+            let mut fields=a.clone();
+            for right in b{
+                if let Some(left)=fields.iter_mut().find(|f|f.name.eq_ignore_ascii_case(&right.name)){
+                    left.ty=nested_common(&left.ty,&right.ty)?;
+                }else{
+                    if fields.len()>=crate::nested::MAX_FIELDS{return None;}
+                    fields.push(Field{name:right.name.clone(),ty:right.ty.clone()});
+                }
+            }
             N::Struct(fields)
         }
         (N::Tuple(a),N::Tuple(b)) if a.len()==b.len()=>N::Tuple(a.iter().zip(b).map(|(a,b)|nested_common(a,b)).collect::<Option<Vec<_>>>()?),
@@ -230,6 +235,23 @@ fn nested_common_domain(a:LogicalType,b:LogicalType)->Option<LogicalType>{
     let common=nested_common(&a,&b)?;
     let t=crate::nested::catalog_type(&common).ok()?;
     schema_backed(t).then_some(t)
+}
+// Common type selection is left-order preserving, not commutative
+// in its field layout. Test directional inclusion by field name
+// rather than requiring identical serialized common schemas.
+fn nested_embeds(src:&crate::nested::NestedType,dst:&crate::nested::NestedType)->bool{
+    use crate::nested::NestedType as N;
+    if src==dst{return true;}
+    match(src,dst){
+        (N::Scalar(a),N::Scalar(b))=>common(*a,*b)==Some(*b),
+        (N::Struct(a),N::Struct(b))=>a.iter().all(|f|
+            b.iter().find(|g|g.name.eq_ignore_ascii_case(&f.name)).is_some_and(|g|nested_embeds(&f.ty,&g.ty))),
+        (N::Tuple(a),N::Tuple(b))=>a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|nested_embeds(a,b)),
+        (N::Array(a,n),N::Array(b,m))=>n==m&&nested_embeds(a,b),
+        (N::List(a)|N::Array(a,_),N::List(b))=>nested_embeds(a,b),
+        (N::Map(ak,av),N::Map(bk,bv))=>ak==bk&&nested_embeds(av,bv),
+        _=>false,
+    }
 }
 fn embed_nested(src:&crate::nested::NestedType,dst:&crate::nested::NestedType,value:crate::nested::NestedValue)
     ->Result<crate::nested::NestedValue,QueryError>{
@@ -252,10 +274,12 @@ fn embed_nested(src:&crate::nested::NestedType,dst:&crate::nested::NestedType,va
             let Value::Integer(v)=normalize(Value::Integer(n),*b)?else{return Err(QueryError::InvalidBindings);};
             V::Integer(v)
         }
-        (N::Struct(a),N::Struct(b),V::Struct(values)) if a.len()==b.len()&&a.len()==values.len()=>{
-            V::Struct(a.iter().zip(b).zip(values).map(|((a,b),v)|{
-                if a.name!=b.name{return Err(QueryError::InvalidBindings);}
-                embed_nested(&a.ty,&b.ty,v)
+        (N::Struct(a),N::Struct(b),V::Struct(mut values)) if a.len()==values.len()=>{
+            V::Struct(b.iter().map(|target|{
+                if let Some(i)=a.iter().position(|f|f.name.eq_ignore_ascii_case(&target.name)){
+                    let v=std::mem::replace(&mut values[i],V::Null);
+                    embed_nested(&a[i].ty,&target.ty,v)
+                }else{Ok(V::Null)}
             }).collect::<Result<Vec<_>,_>>()?)
         }
         (N::Tuple(a),N::Tuple(b),V::Struct(values)) if a.len()==b.len()&&a.len()==values.len()=>{
@@ -279,7 +303,7 @@ fn normalize_nested(value:Value,target:LogicalType)->Result<Value,QueryError>{
     let src=crate::nested::catalog_schema(source).map_err(|_|QueryError::InvalidBindings)?;
     let dst=crate::nested::catalog_schema(target).map_err(|_|QueryError::InvalidBindings)?;
     // Only the exact common-domain embedding is implicit.
-    if nested_common(&src,&dst).as_ref()!=Some(&dst){return Err(QueryError::InvalidBindings);}
+    if !nested_embeds(&src,&dst){return Err(QueryError::InvalidBindings);}
     let v=src.decode_value(&bytes).map_err(|_|QueryError::InvalidBindings)?;
     let v=embed_nested(&src,&dst,v)?;
     let bytes=dst.encode_value(&v).map_err(|_|QueryError::InvalidBindings)?;
@@ -1027,8 +1051,10 @@ mod nested_set_domains_tests{
         assert_eq!(common_schema(&[at],&[bt]).unwrap(),vec![bt]);
         let v=V::Struct(vec![V::Integer(7),V::Sequence(vec![V::Integer(9),V::Null])]);
         assert_eq!(normalize(encode(&a,&v),bt).unwrap(),encode(&b,&v));
-        let bad=N::Struct(vec![field("other",scalar(LogicalType::BigInt))]);
-        assert!(common_schema(&[at],&[catalog_type(&bad).unwrap()]).is_err());
+        let extra=N::Struct(vec![field("other",scalar(LogicalType::BigInt))]);
+        let target=common_schema(&[at],&[catalog_type(&extra).unwrap()]).unwrap()[0];
+        let N::Struct(fields)=catalog_schema(target).unwrap()else{panic!("struct");};
+        assert_eq!(fields.iter().map(|f|f.name.as_str()).collect::<Vec<_>>(),vec!["id","v","other"]);
     }
     #[test]
     fn map_value_widening_preserves_keys_and_nulls(){
@@ -1053,5 +1079,41 @@ mod nested_set_domains_tests{
         db.execute("CREATE TABLE c AS SELECT struct_pack(x:=x) AS s FROM a UNION SELECT struct_pack(x:=x) AS s FROM b").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(s,'x') FROM c ORDER BY 1 NULLS LAST").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Null]]);
+    }
+}
+
+
+#[cfg(test)]
+mod struct_set_field_union_tests{
+    use super::*;
+    use crate::nested::{Field,NestedType as N,NestedValue as V,catalog_type,catalog_schema};
+    fn field(name:&str,t:LogicalType)->Field{Field{name:name.into(),ty:N::Scalar(t)}}
+    #[test]
+    fn reorder_and_null_extend_without_dropping_fields(){
+        let a=N::Struct(vec![field("x",LogicalType::Integer),field("y",LogicalType::Varchar)]);
+        let b=N::Struct(vec![field("Y",LogicalType::Varchar),field("z",LogicalType::Boolean),field("x",LogicalType::BigInt)]);
+        let expected=N::Struct(vec![field("x",LogicalType::BigInt),field("y",LogicalType::Varchar),field("z",LogicalType::Boolean)]);
+        let t=common_schema(&[catalog_type(&a).unwrap()],&[catalog_type(&b).unwrap()]).unwrap()[0];
+        assert_eq!(catalog_schema(t).unwrap(),expected);
+        assert!(nested_embeds(&b,&expected));
+        assert!(!nested_embeds(&expected,&a));
+        assert_eq!(embed_nested(&a,&expected,V::Struct(vec![V::Integer(1),V::Text("x".into())])).unwrap(),
+            V::Struct(vec![V::Integer(1),V::Text("x".into()),V::Null]));
+        assert_eq!(embed_nested(&b,&expected,V::Struct(vec![V::Text("y".into()),V::Boolean(true),V::Integer(2)])).unwrap(),
+            V::Struct(vec![V::Integer(2),V::Text("y".into()),V::Boolean(true)]));
+        assert_eq!(embed_nested(&a,&expected,V::Null).unwrap(),V::Null);
+    }
+    #[test]
+    fn set_sql_matches_fields_by_name_and_fills_missing_fields(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x INTEGER,y VARCHAR)").unwrap();
+        db.execute("CREATE TABLE b(y VARCHAR,x BIGINT,z BOOLEAN)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'a'),(2,'b')").unwrap();
+        db.execute("INSERT INTO b VALUES ('a',1,NULL),('c',3,TRUE)").unwrap();
+        db.execute("CREATE TABLE c AS SELECT struct_pack(x:=x,y:=y) AS s FROM a UNION SELECT struct_pack(y:=y,x:=x,z:=z) AS s FROM b").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT struct_extract(s,'x'),struct_extract(s,'y'),struct_extract(s,'z') FROM c ORDER BY 1").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("a".into()),Value::Null],
+            vec![Value::Integer(2),Value::Text("b".into()),Value::Null],
+            vec![Value::Integer(3),Value::Text("c".into()),Value::Boolean(true)]]);
     }
 }
