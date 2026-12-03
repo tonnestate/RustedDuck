@@ -2014,26 +2014,65 @@ impl Database{
                     if let Some(op)=&op{states.push(op.initial());}else{singles.push(None);}
                 }
             }
-            // Drop the catalog borrow before evaluating the inner source.
-            let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("scalar correlation requires rows"));};
-            charge(cells,rows.len(),key_width+usize::from(measure.is_some()))?;
-            for mut row in rows{
-                work=work.checked_add(1).ok_or(QueryError::Overflow)?;
-                if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
-                if row.len()!=key_width+usize::from(measure.is_some()){return Err(error("scalar correlation width mismatch"));}
-                let value=if measure.is_some(){row.pop().expect("bound measure")}else{Value::Integer(1)};
-                if let Some(&id)=keys.get(&row){
-                    if let Some(op)=&op{
-                        if distinct_argument{
-                            if value==Value::Null{continue;}
-                            if !distinct_values.insert((id,value.clone())){continue;}
-                            charge(cells,1,2+wide::width(&[ty]))?;
-                        }
-                        op.fold(&mut states[id],value)?;
-                    }else{
-                        if distinct_projection&&singles[id].as_ref()==Some(&value){continue;}
-                        if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
+            // AGG/SINGLE consume the same logical input in either
+            // execution path. The parameter ID is the delimiter quotient.
+            let mut consume=|id:usize,value:Value,cells:&mut usize|->Result<(),DatabaseError>{
+                if let Some(op)=&op{
+                    if distinct_argument{
+                        if value==Value::Null{return Ok(());}
+                        if !distinct_values.insert((id,value.clone())){return Ok(());}
+                        charge(cells,1,2+wide::width(&[ty]))?;
                     }
+                    op.fold(&mut states[id],value)?;
+                }else{
+                    if distinct_projection&&singles[id].as_ref()==Some(&value){return Ok(());}
+                    if singles[id].replace(value).is_some(){return Err(error("scalar subquery returned more than one row"));}
+                }
+                Ok(())
+            };
+            if q.filter.is_none()&&matches!(&measure,None|Some(Item::Column(_))){
+                // For a plain inner scan, avoid constructing any projected
+                // relation. Read the logical key from existing compressed
+                // blocks and decode the measure only for requested keys.
+                // All columns have already been bound in the outer pass.
+                let inner=&self.catalog[&q.relations[0].table];
+                let coordinate=|item:&Item|->Result<(LogicalType,usize),DatabaseError>{
+                    let Item::Column(n)=item else{return Err(error("invalid correlation scan column"));};
+                    let col=inner.names.iter().position(|v|v==&n.column)
+                        .ok_or_else(||error("unknown correlation scan column"))?;
+                    Ok((inner.types[col],wide::start(&inner.types,col)))
+                };
+                let coords=q.items[..key_width].iter().map(&coordinate).collect::<Result<Vec<_>,_>>()?;
+                let payload=measure.as_ref().map(&coordinate).transpose()?;
+                let mut probe=Vec::with_capacity(key_width);
+                if !keys.is_empty(){
+                    for b in 0..inner.table.block_count(){
+                        let block=inner.table.block_at(b)?;
+                        for row in 0..block.row_count(){
+                            work=work.checked_add(1).ok_or(QueryError::Overflow)?;
+                            if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
+                            probe.clear();
+                            probe.extend(coords.iter().map(|&(t,lane)|
+                                super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row)));
+                            if let Some(&id)=keys.get(probe.as_slice()){
+                                let value=payload.map_or(Value::Integer(1),|(t,lane)|
+                                    super::wide_select::read_value_at(&block,t,&inner.dictionary,lane,row));
+                                consume(id,value,cells)?;
+                            }
+                        }
+                    }
+                }
+            }else{
+                // General expressions and local predicates retain the
+                // existing typed projection path until they can be fused.
+                let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("scalar correlation requires rows"));};
+                charge(cells,rows.len(),key_width+usize::from(measure.is_some()))?;
+                for mut row in rows{
+                    work=work.checked_add(1).ok_or(QueryError::Overflow)?;
+                    if work>self.limits.max_factor_rows{return Err(QueryError::InputFactorLimit.into());}
+                    if row.len()!=key_width+usize::from(measure.is_some()){return Err(error("scalar correlation width mismatch"));}
+                    let value=if measure.is_some(){row.pop().expect("bound measure")}else{Value::Integer(1)};
+                    if let Some(&id)=keys.get(&row){consume(id,value,cells)?;}
                 }
             }
             let values=if let Some(op)=&op{
@@ -2806,6 +2845,20 @@ mod expression_scalar_correlation_tests{
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(2),Value::Null],vec![Value::Integer(3),Value::Null]]);
         db.execute("INSERT INTO b VALUES (1,NULL)").unwrap();
         assert!(db.execute("SELECT (SELECT DISTINCT i.v FROM b AS i WHERE i.k=o.k) FROM a AS o").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+
+    #[test]
+    fn plain_correlation_scan_does_not_materialize_inner_result(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7),(1,8),(3,9),(3,10),(NULL,4)").unwrap();
+        db.limits.max_result_rows=2;
+        let ResultSet::Rows{rows,..}=db.execute("SELECT o.k,(SELECT COUNT(*) FROM b AS i WHERE i.k=o.k) AS n,(SELECT SUM(i.v) FROM b AS i WHERE i.k=o.k) AS s FROM a AS o ORDER BY o.k").unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(1),i(2),i(15)],vec![i(2),i(0),Value::Null]]);
         assert_eq!(db.catalog.len(),2);
     }
 
