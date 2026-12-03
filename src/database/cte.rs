@@ -2818,7 +2818,12 @@ impl Database{
                 self.materialize_full_using(s,&[],cells,backups)?;
             }
         }
-        if let Some(mut keys)=s.using_join.take(){
+        if let Some(mut stages)=s.using_join.take(){
+            if s.relations.len()>2{
+                self.materialize_join_consumer(s,&[],Some(&stages),cells,backups)?;
+            }else{
+            let (stage,mut keys)=stages.pop().ok_or_else(||error("missing USING stage"))?;
+            if stage!=1||!stages.is_empty(){return Err(error("invalid USING stage"));}
             if s.relations.len()!=2||s.joins.len()!=1||!s.equalities.is_empty()||
                 !s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
                 return Err(error("invalid USING/NATURAL join shape"));
@@ -2864,6 +2869,7 @@ impl Database{
                 }else{items.push(item);aliases.push(alias);distinct.push(d);}
             }
             s.items=items;s.aliases=aliases;s.distinct_args=distinct;s.using_columns=keys;
+            }
             }
         }
         for (_,rhs) in &mut s.set_ops{self.bind_using_joins(rhs,cells,backups)?;}
@@ -3020,7 +3026,192 @@ impl Database{
         }
         unreachable!("nonempty outer chain")
     }
+    // A chain retains original qualified columns separately from its
+    // evolving visible schema. Synthetic FULL keys are ordinary
+    // prefix coordinates in subsequent stages, never base-table keys.
+    fn using_chain_rows(&mut self,q:&Select,schemas:&[Vec<String>],domains:&[Vec<LogicalType>],
+        stages:&[(usize,Vec<String>)],cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)
+        ->Result<(Vec<String>,Vec<LogicalType>,Vec<(String,String,LogicalType)>,Vec<Vec<Value>>),DatabaseError>{
+        use crate::predicate::Compare;
+        use sql::{Name,Scalar,JoinType};
+        let n=q.relations.len();
+        if !(3..=8).contains(&n)||q.joins.len()!=n-1||q.asof||q.positional{
+            return Err(error("unsupported USING JOIN chain"));
+        }
+        let aliases=q.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
+        if aliases.iter().enumerate().any(|(i,a)|aliases[..i].contains(a)){return Err(error("duplicate relation alias"));}
+        let mut using=vec![None;n];
+        for (stage,keys) in stages{
+            if *stage==0||*stage>=n||using[*stage].replace(keys.as_slice()).is_some(){return Err(error("invalid USING chain stage"));}
+        }
+        let locate=|name:&Name|->Result<(usize,usize),DatabaseError>{
+            let alias=name.qualifier.as_ref().ok_or_else(||error("unqualified extracted JOIN key"))?;
+            let side=aliases.iter().position(|a|a==alias).ok_or_else(||error("unknown JOIN qualifier"))?;
+            let col=schemas[side].iter().position(|c|c==&name.column).ok_or_else(||error("unknown JOIN column"))?;
+            Ok((side,col))
+        };
+        let mut conditions=vec![Vec::<(Name,Compare,Name)>::new();n];
+        for (a,op,b) in q.equalities.iter().map(|(a,b)|(a,Compare::Eq,b))
+            .chain(q.range_comparisons.iter().map(|(a,op,b)|(a,*op,b))){
+            let (l,_)=locate(a)?;let (r,_)=locate(b)?;
+            let stage=l.max(r);
+            if l==r||using[stage].is_some(){return Err(error("invalid extracted JOIN chain comparison"));}
+            conditions[stage].push((a.clone(),op,b.clone()));
+        }
+        for (stage,..) in &q.join_expressions{
+            if *stage==0||*stage>=n||using[*stage].is_some(){return Err(error("invalid JOIN expression stage"));}
+        }
+        for (stage,_) in &q.join_predicates{
+            if *stage==0||*stage>=n||using[*stage].is_some(){return Err(error("invalid JOIN predicate stage"));}
+        }
+        fn remap_operand(e:&mut Scalar,bind:&impl Fn(&Name)->Result<Name,DatabaseError>)->Result<(),DatabaseError>{
+            match e{
+                Scalar::Column(n)=>*n=bind(n)?,
+                Scalar::Cast(a,..)|Scalar::Not(a)|Scalar::TemporalPart(_,a,_)=>remap_operand(a,bind)?,
+                Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)|Scalar::TemporalDiff(_,a,b,_)=>{remap_operand(a,bind)?;remap_operand(b,bind)?;}
+                Scalar::BinaryCall(crate::blob::Function::Window(_),_)=>return Err(error("window expression in JOIN ON")),
+                Scalar::BinaryCall(_,args)|Scalar::ListCall(_,args)|Scalar::TemporalCall(_,args)=>{
+                    for a in args{remap_operand(a,bind)?;}
+                }
+                Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
+            }
+            Ok(())
+        }
+        let mut names=(0..schemas[0].len()).map(|i|format!("_using_0_{i}")).collect::<Vec<_>>();
+        let mut types=domains[0].clone();
+        let mut visible=schemas[0].iter().zip(&names).zip(&types)
+            .map(|((n,p),&t)|(n.clone(),p.clone(),t)).collect::<Vec<_>>();
+        let mut prefix=q.relations[0].clone();
+        for stage in 1..n{
+            let kind=q.joins[stage-1];
+            let mut s=q.clone();
+            s.relations=vec![prefix.clone(),q.relations[stage].clone()];
+            s.joins=vec![kind];s.using_join=None;s.using_columns.clear();
+            s.equalities.clear();s.range_comparisons.clear();s.join_expressions.clear();s.join_predicates.clear();
+            s.items.clear();s.aliases.clear();s.distinct_args.clear();
+            let left=|i:usize|Name{qualifier:Some(prefix.alias.clone()),
+                column:if stage==1{schemas[0][i].clone()}else{names[i].clone()}};
+            let right=|i:usize|Name{qualifier:Some(aliases[stage].clone()),column:schemas[stage][i].clone()};
+            let left_slot=|p:&str|names.iter().position(|v|v==p).ok_or_else(||error("missing prefix coordinate"));
+            let bind_stage=|name:&Name|->Result<Name,DatabaseError>{
+                if name.qualifier.is_some(){
+                    let (side,col)=locate(name)?;
+                    if side==stage{return Ok(right(col));}
+                    if side>stage{return Err(error("JOIN input is not yet visible"));}
+                    return Ok(left(left_slot(&format!("_using_{side}_{col}"))?));
+                }
+                let mut found=None;
+                for (public,physical,_) in &visible{
+                    if public==&name.column{
+                        if found.is_some(){return Err(error("ambiguous prefix JOIN column"));}
+                        found=Some(left(left_slot(physical)?));
+                    }
+                }
+                for (i,column) in schemas[stage].iter().enumerate(){
+                    if column==&name.column{
+                        if found.is_some(){return Err(error("ambiguous JOIN column"));}
+                        found=Some(right(i));
+                    }
+                }
+                found.ok_or_else(||error("unknown stage-local JOIN column"))
+            };
+            let mut pairs=Vec::<(usize,usize,usize,LogicalType)>::new();
+            if let Some(keys)=using[stage]{
+                let keys=if keys.is_empty(){
+                    let keys=visible.iter().filter(|(k,_,_)|schemas[stage].contains(k)).map(|(k,_,_)|k.clone()).collect::<Vec<_>>();
+                    if keys.is_empty(){return Err(error("No columns found to join on in NATURAL JOIN; use CROSS JOIN"));}
+                    keys
+                }else{keys.to_vec()};
+                if keys.len()>64{return Err(error("USING key limit"));}
+                for key in keys{
+                    let mut matches=visible.iter().enumerate().filter(|(_,v)|v.0==key);
+                    let (vi,(_,physical,ty))=matches.next().ok_or_else(||error(format!("USING column {key} missing on left")))?;
+                    if matches.next().is_some(){return Err(error(format!("ambiguous USING column {key} on left")));}
+                    let mut right_matches=schemas[stage].iter().enumerate().filter(|(_,v)|**v==key);
+                    let (ri,_)=right_matches.next().ok_or_else(||error(format!("USING column {key} missing on right")))?;
+                    if right_matches.next().is_some(){return Err(error(format!("ambiguous USING column {key} on right")));}
+                    let li=left_slot(physical)?;
+                    let common=Self::using_common_type(*ty,domains[stage][ri])?;
+                    s.equalities.push((left(li),right(ri)));pairs.push((vi,li,ri,common));
+                }
+            }else{
+                for (a,op,b) in &conditions[stage]{
+                    let (a,b)=(bind_stage(a)?,bind_stage(b)?);
+                    if *op==Compare::Eq{s.equalities.push((a,b));}else{s.range_comparisons.push((a,*op,b));}
+                }
+                for (_,p) in q.join_predicates.iter().filter(|(i,_)|*i==stage){
+                    let mut p=p.clone();
+                    if contains_subquery(&p){return Err(error("subquery in JOIN ON not yet supported"));}
+                    remap_operand(&mut p,&bind_stage)?;s.join_predicates.push((1,p));
+                }
+                for (_,a,op,b) in q.join_expressions.iter().filter(|(i,..)|*i==stage){
+                    let (mut a,mut b)=(a.clone(),b.clone());
+                    if let (Scalar::Boolean(a),Scalar::Boolean(b))=(&a,&b){
+                        if *op==Compare::Eq{s.join_predicates.push((1,Scalar::Boolean(a==b)));continue;}
+                    }
+                    if contains_subquery(&a)||contains_subquery(&b){return Err(error("subquery in JOIN ON not yet supported"));}
+                    remap_operand(&mut a,&bind_stage)?;remap_operand(&mut b,&bind_stage)?;
+                    s.join_expressions.push((1,a,*op,b));
+                }
+                if s.equalities.is_empty()&&s.range_comparisons.is_empty()&&s.join_predicates.is_empty()&&s.join_expressions.is_empty()&&kind!=JoinType::Inner{
+                    s.join_predicates.push((1,Scalar::Boolean(true)));
+                }
+            }
+            let left_width=names.len();
+            for (i,name) in names.iter().enumerate(){
+                s.items.push(Item::Column(left(i)));s.aliases.push(Some(name.clone()));s.distinct_args.push(false);
+            }
+            if !kind.existence(){
+                for i in 0..schemas[stage].len(){
+                    s.items.push(Item::Column(right(i)));s.aliases.push(Some(format!("_using_{stage}_{i}")));s.distinct_args.push(false);
+                }
+            }
+            let mut next_types=types.clone();
+            if !kind.existence(){next_types.extend_from_slice(&domains[stage]);}
+            if kind==JoinType::Full{next_types.extend(pairs.iter().map(|p|p.3));}
+            if wide::width(&next_types)>256{return Err(error("USING chain physical schema width limit"));}
+            let ResultSet::Rows{mut rows,..}=self.select(s)?else{return Err(error("USING JOIN chain requires rows"));};
+            if stage>1{
+                let (name,old)=backups.pop().ok_or_else(||error("missing USING prefix scope"))?;
+                if name!=prefix.table||old.is_some(){return Err(error("invalid USING prefix scope"));}
+                self.catalog.remove(&name);
+            }
+            if !kind.existence(){
+                names.extend((0..schemas[stage].len()).map(|i|format!("_using_{stage}_{i}")));
+                for (vi,li,ri,common) in pairs.iter().copied(){
+                    if kind==JoinType::Full{
+                        let p=format!("_using_merge_{stage}_{vi}");
+                        for row in &mut rows{
+                            let v=if row[li]==Value::Null{row[left_width+ri].clone()}else{row[li].clone()};
+                            row.push(Self::normalize_using_value(v,common)?);
+                        }
+                        names.push(p.clone());visible[vi].1=p;visible[vi].2=common;
+                    }else if kind==JoinType::Right{
+                        visible[vi].1=format!("_using_{stage}_{ri}");visible[vi].2=domains[stage][ri];
+                    }
+                }
+                for (i,name) in schemas[stage].iter().enumerate(){
+                    if !pairs.iter().any(|p|p.2==i){
+                        visible.push((name.clone(),format!("_using_{stage}_{i}"),domains[stage][i]));
+                    }
+                }
+            }
+            types=next_types;
+            if stage==n-1{return Ok((names,types,visible,rows));}
+            charge(cells,rows.len().max(1),wide::width(&types))?;
+            let entry=self.build_cte(names.clone(),types.clone(),rows)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"using_prefix")?;
+            self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
+            prefix=sql::Relation{table:name.clone(),alias:name,json_source:None,series_source:None,
+                unnest_source:None,ppr_source:None,derived:None};
+        }
+        unreachable!("nonempty USING chain")
+    }
     fn materialize_full_using(&mut self,s:&mut Select,keys:&[String],cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        self.materialize_join_consumer(s,keys,None,cells,backups)
+    }
+    fn materialize_join_consumer(&mut self,s:&mut Select,keys:&[String],stages:Option<&[(usize,Vec<String>)]>,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         let schemas=s.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
             .ok_or_else(||error("unknown materialized JOIN input"))).collect::<Result<Vec<_>,_>>()?;
@@ -3049,10 +3240,21 @@ impl Database{
             physical_names.push(name.clone());types.push(Self::using_common_type(domains[0][l],domains[1][r])?);
             merged.push((key.clone(),name,l,schemas[0].len()+r));
         }
+        let (chain_columns,chain_rows)=if let Some(stages)=stages{
+            let (names,domains,columns,rows)=self.using_chain_rows(&q,&schemas,&domains,stages,cells,backups)?;
+            physical_names=names;types=domains;
+            (Some(columns),Some(rows))
+        }else{(None,None)};
         if wide::width(&types)>256{return Err(error("FULL USING physical schema width limit"));}
         let private=temporary_relation_name(&self.catalog,backups.len(),"full_using")?;
         let remap=|n:&mut sql::Name|->Result<(),DatabaseError>{
             if n.qualifier.is_none(){
+                if let Some(columns)=&chain_columns{
+                    let mut matches=columns.iter().filter(|(name,_,_)|name==&n.column);
+                    let (_,name,_)=matches.next().ok_or_else(||error(format!("unknown JOIN column {}",n.column)))?;
+                    if matches.next().is_some(){return Err(error(format!("ambiguous JOIN column {}",n.column)));}
+                    n.column=name.clone();n.qualifier=Some(private.clone());return Ok(());
+                }
                 if let Some((_,name,_,_))=merged.iter().find(|(k,_,_,_)|k==&n.column){
                     n.column=name.clone();n.qualifier=Some(private.clone());return Ok(());
                 }
@@ -3098,6 +3300,13 @@ impl Database{
         for ((mut item,alias),d) in std::mem::take(&mut s.items).into_iter()
             .zip(std::mem::take(&mut s.aliases)).zip(std::mem::take(&mut s.distinct_args)){
             if matches!(item,Item::Star){
+                if let Some(columns)=&chain_columns{
+                    for (public,name,_) in columns{
+                        items.push(Item::Column(sql::Name{qualifier:Some(private.clone()),column:name.clone()}));
+                        out_aliases.push(Some(public.clone()));distinct.push(false);
+                    }
+                    continue;
+                }
                 for side in 0..schemas.len(){
                     if !visible[side]{continue;}
                     for (i,column) in schemas[side].iter().enumerate(){
@@ -3163,7 +3372,10 @@ impl Database{
                 if n.qualifier.is_some()||!out_aliases.iter().any(|a|a.as_ref()==Some(&n.column)){remap(n)?;}
             }
         }
-        let mut rows=if s.positional{
+        let mut rows=if let Some(rows)=chain_rows{
+            charge(cells,rows.len().max(1),wide::width(&types))?;
+            rows
+        }else if s.positional{
             // The physical scan preserves input order. Do not push
             // predicates or LIMIT below pairing: either changes ordinals.
             let count=self.catalog[&s.relations[0].table].rows.max(self.catalog[&s.relations[1].table].rows);
@@ -4573,5 +4785,61 @@ mod normalized_temporal_correlation_tests{
             vec![Value::Integer(2),Value::Boolean(true),Value::Boolean(true)],
             vec![Value::Integer(3),Value::Boolean(false),Value::Boolean(false)]]);
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod using_chain_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->(Vec<String>,Vec<Vec<Value>>){
+        let ResultSet::Rows{columns,rows}=db.execute(q).unwrap()else{panic!("rows");};(columns,rows)
+    }
+    #[test]
+    fn full_using_prefix_merges_key_before_next_join(){
+        let mut db=Database::default();
+        for sql in ["CREATE TABLE a(k BIGINT,x BIGINT)","CREATE TABLE b(k BIGINT,y BIGINT)","CREATE TABLE c(k BIGINT,z BIGINT)",
+            "INSERT INTO a VALUES (1,10),(2,20),(NULL,90)","INSERT INTO b VALUES (2,200),(3,300)",
+            "INSERT INTO c VALUES (3,3000),(4,4000)"]{db.execute(sql).unwrap();}
+        let i=Value::Integer;let z=Value::Null;
+        let (names,out)=rows(&mut db,"SELECT * FROM a FULL JOIN b USING(k) FULL JOIN c USING(k) ORDER BY k NULLS LAST");
+        assert_eq!(names,vec!["k","x","y","z"]);
+        assert_eq!(out,vec![vec![i(1),i(10),z.clone(),z.clone()],vec![i(2),i(20),i(200),z.clone()],
+            vec![i(3),z.clone(),i(300),i(3000)],vec![i(4),z.clone(),z.clone(),i(4000)],vec![z.clone(),i(90),z.clone(),z.clone()]]);
+        assert_eq!(rows(&mut db,"SELECT k,a.k,b.k,c.k FROM a FULL JOIN b USING(k) LEFT JOIN c USING(k) WHERE k=3").1,
+            vec![vec![i(3),z,i(3),i(3)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn natural_resolves_prefix_schema_and_semi_does_not_expose_right(){
+        let mut db=Database::default();
+        for sql in ["CREATE TABLE a(k BIGINT,x BIGINT)","CREATE TABLE b(k BIGINT,y BIGINT)","CREATE TABLE c(k BIGINT,y BIGINT,z BIGINT)",
+            "INSERT INTO a VALUES (1,10),(2,20)","INSERT INTO b VALUES (1,30),(1,40),(2,50)",
+            "INSERT INTO c VALUES (1,40,400),(2,99,900)"]{db.execute(sql).unwrap();}
+        let i=Value::Integer;
+        let (names,out)=rows(&mut db,"SELECT * FROM a JOIN b USING(k) NATURAL JOIN c");
+        assert_eq!(names,vec!["k","x","y","z"]);assert_eq!(out,vec![vec![i(1),i(10),i(40),i(400)]]);
+        let (names,out)=rows(&mut db,"SELECT * FROM a SEMI JOIN b USING(k) ANTI JOIN c USING(k)");assert_eq!(names,vec!["k","x"]);assert!(out.is_empty());
+        assert!(db.execute("SELECT b.y FROM a SEMI JOIN b USING(k) JOIN c USING(k)").is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn mixed_on_and_using_bind_merged_prefix_and_preserve_ambiguity(){
+        let mut db=Database::default();
+        for sql in ["CREATE TABLE a(k BIGINT,x BIGINT)","CREATE TABLE b(k BIGINT,y BIGINT)","CREATE TABLE c(j BIGINT,z BIGINT)",
+            "INSERT INTO a VALUES (1,10)","INSERT INTO b VALUES (2,20)","INSERT INTO c VALUES (2,200),(3,300)"]{db.execute(sql).unwrap();}
+        assert_eq!(rows(&mut db,"SELECT k,c.z FROM a FULL JOIN b USING(k) JOIN c ON k=c.j OR a.x=999").1,vec![vec![Value::Integer(2),Value::Integer(200)]]);
+        assert!(db.execute("SELECT k FROM a JOIN b ON a.k=b.k JOIN c USING(k)").is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn right_using_primary_type_and_ctas_consumer(){
+        let mut db=Database::default();
+        for sql in ["CREATE TABLE a(k INTEGER)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT)",
+            "INSERT INTO a VALUES (1)","INSERT INTO b VALUES (2)","INSERT INTO c VALUES (2)"]{db.execute(sql).unwrap();}
+        db.execute("CREATE TABLE out AS SELECT k FROM a RIGHT JOIN b USING(k) JOIN c USING(k)").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
+        assert_eq!(rows(&mut db,"TABLE out").1,vec![vec![Value::Integer(2)]]);
+        assert_eq!(db.catalog.len(),4);
     }
 }

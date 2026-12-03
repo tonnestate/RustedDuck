@@ -317,9 +317,9 @@ pub(crate) struct Select {
     pub join_predicates:Vec<(usize,Scalar)>,
     // ASOF is directional and emits at most one right observation.
     pub asof:bool,pub positional:bool,
-    // Empty pending list means NATURAL. After schema binding the
-    // resolved list identifies the visible merged column names.
-    pub using_join:Option<Vec<String>>,pub using_columns:Vec<String>,
+    // Each pending entry identifies the introduced relation. An empty
+    // key list at that stage means NATURAL, resolved against the prefix.
+    pub using_join:Option<Vec<(usize,Vec<String>)>>,pub using_columns:Vec<String>,
     pub filter:Option<Condition>,pub groups:Vec<Name>,
     pub grouping_sets:Option<Vec<Vec<Name>>>,pub having:Option<HavingSpec>,pub qualify:Option<Condition>,
     pub aliases:Vec<Option<String>>,pub order:Vec<Order>,pub limit:Option<usize>,pub offset:usize,
@@ -2058,9 +2058,9 @@ impl Parser<'_> {
             relations.push(self.relation()?);
             if relations.len()>16{return Err("too many relations".into());}
             if natural||self.eat("using"){
-                if lateral||using_join.is_some()||relations.len()!=2{return Err("USING/NATURAL currently requires two ordinary inputs".into());}
-                if natural{using_join=Some(Vec::new());}
-                else{
+                if lateral{return Err("LATERAL USING/NATURAL is not supported".into());}
+                let stage=relations.len()-1;
+                let keys=if natural{Vec::new()}else{
                     self.expect(Token::L)?;
                     let mut keys=vec![self.ident()?];
                     while self.take(Token::Comma){
@@ -2069,8 +2069,9 @@ impl Parser<'_> {
                         if keys.contains(&k){return Err("duplicate USING column".into());}
                         keys.push(k);
                     }
-                    self.expect(Token::R)?;using_join=Some(keys);
-                }
+                    self.expect(Token::R)?;keys
+                };
+                using_join.get_or_insert_with(Vec::new).push((stage,keys));
                 continue;
             }
             self.word("on")?;
@@ -2123,7 +2124,7 @@ impl Parser<'_> {
             }
         }
         if relations.len()>2&&joins.iter().any(|j|*j!=JoinType::Inner){
-            if relations.len()>8||asof||positional||using_join.is_some()||
+            if relations.len()>8||asof||positional||
                 relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some()){
                 return Err("non-INNER JOIN chains require up to eight ordinary or derived inputs with separable ON comparisons".into());
             }
@@ -2131,8 +2132,8 @@ impl Parser<'_> {
         if positional&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("POSITIONAL requires two ordinary or derived inputs".into());
         }
-        if using_join.is_some()&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
-            return Err("USING/NATURAL requires two ordinary or derived inputs".into());
+        if using_join.is_some()&&(relations.len()>8||positional||(asof&&relations.len()!=2)||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("USING/NATURAL requires two to eight ordinary or derived inputs".into());
         }
         if asof&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("ASOF requires two ordinary or derived inputs".into());
