@@ -918,7 +918,7 @@ fn ordered_join_compatible(a:LogicalType,b:LogicalType)->bool{
     let integer=|t:LogicalType|t.signed()||t.unsigned()||matches!(t,LogicalType::HugeInt|LogicalType::UHugeInt);
     (integer(a)&&integer(b))||(a.is_float()&&b.is_float())||(a.is_decimal()&&b.is_decimal())||
         (exact_numeric(a)&&exact_numeric(b)&&typed_arithmetic::math_common_domain(&[a,b]).is_ok())||
-        (a==b&&(matches!(a,LogicalType::Varchar|LogicalType::Boolean)||fixed_logical_join_type(a)))
+        (a==b&&(matches!(a,LogicalType::Varchar|LogicalType::Boolean)||fixed_logical_join_type(a)||a==LogicalType::Interval))
 }
 // Compare sign, integer part and aligned fractional remainder.
 // Multiplying the *whole* coefficient by a scale factor may overflow
@@ -963,14 +963,14 @@ struct JoinGroupPlan{
     keys:Vec<usize>,
     ops:Vec<(typed_arithmetic::AggregateBound,Option<JoinValueSource>,bool)>,
     output:Vec<JoinGroupOutput>,
-    states:std::collections::HashMap<Vec<Value>,JoinGroupState>,
+    states:std::collections::HashMap<super::set_ops::SetRowKey,JoinGroupState>,
     max_groups:usize,
     cells:usize,
     cell_limit:usize,
 }
 struct JoinGroupState{
     accumulators:Vec<typed_arithmetic::AggregateState>,
-    supports:Vec<Option<std::collections::HashSet<Value>>>,
+    supports:Vec<Option<std::collections::HashSet<typed_arithmetic::AggregateDistinctKey>>>,
 }
 impl JoinGroupPlan{
     fn bind_with_expressions(s:&Select,domains:&[Vec<LogicalType>],
@@ -996,7 +996,7 @@ impl JoinGroupPlan{
                         let ty=domains[c.relation][c.column];
                         typed_arithmetic::aggregate_type(*a,ty)?;
                         if distinct&&!(ty.signed()||ty.unsigned()||ty.is_float()||ty.is_decimal()||
-                            matches!(ty,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean)||fixed_logical_join_type(ty)){
+                            matches!(ty,LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Boolean|LogicalType::Interval)||fixed_logical_join_type(ty)){
                             return Err(error("JOIN DISTINCT aggregate requires a canonical fixed-size input"));
                         }
                     }else if *a!=Agg::Count||distinct{return Err(error("missing aggregate argument"));}
@@ -1032,7 +1032,7 @@ impl JoinGroupPlan{
         let width=self.keys.len().saturating_add(self.ops.len().saturating_mul(8)).saturating_add(self.output.len()).saturating_add(2);
         self.cells=self.cells.checked_add(width).ok_or(QueryError::Overflow)?;
         if self.cells>self.cell_limit{return Err(QueryError::GroupLimit);}
-        self.states.insert(key,JoinGroupState{
+        self.states.insert(super::set_ops::SetRowKey(key),JoinGroupState{
             accumulators:self.ops.iter().map(|(op,_,_)|op.initial()).collect(),
             supports:self.ops.iter().map(|(_,_,d)|d.then(std::collections::HashSet::new)).collect(),
         });
@@ -1044,16 +1044,18 @@ impl JoinGroupPlan{
         Ok(())
     }
     fn fold(&mut self,mut value:impl FnMut(JoinValueSource)->Value)->Result<(),QueryError>{
-        let key=self.keys.iter().map(|&i|value(JoinValueSource::Field(i))).collect::<Vec<_>>();
-        if !self.states.contains_key(&key){self.insert_empty(key.clone())?;}
+        let key=super::set_ops::SetRowKey(self.keys.iter().map(|&i|value(JoinValueSource::Field(i))).collect());
+        if !self.states.contains_key(&key){self.insert_empty(key.0.clone())?;}
         let state=self.states.get_mut(&key).expect("bound group");
         for ((dst,support),(op,c,_)) in state.accumulators.iter_mut().zip(&mut state.supports).zip(&self.ops){
             let v=c.map_or(Value::Integer(1),&mut value);
             if let Some(seen)=support{
-                if v==Value::Null||seen.contains(&v){continue;}
+                if v==Value::Null{continue;}
+                let key=typed_arithmetic::AggregateDistinctKey::from_value(&v);
+                if seen.contains(&key){continue;}
                 self.cells=self.cells.checked_add(8).ok_or(QueryError::Overflow)?;
                 if self.cells>self.cell_limit{return Err(QueryError::GroupLimit);}
-                seen.insert(v.clone());
+                seen.insert(key);
             }
             op.fold(dst,v)?;
         }
@@ -1064,7 +1066,7 @@ impl JoinGroupPlan{
         for (key,state) in self.states{
             let values=self.ops.iter().zip(state.accumulators).map(|((op,_,_),v)|op.finish(v)).collect::<Result<Vec<_>,_>>()?;
             rows.push(self.output.iter().map(|o|match o{
-                JoinGroupOutput::Key(i)=>key[*i].clone(),JoinGroupOutput::Agg(i)=>values[*i].clone()
+                JoinGroupOutput::Key(i)=>key.0[*i].clone(),JoinGroupOutput::Agg(i)=>values[*i].clone()
             }).collect());
         }
         Ok(rows)
@@ -1074,16 +1076,19 @@ struct OrderedJoinRow{values:Vec<Value>,pass:bool}
 #[derive(Clone,Copy)]
 struct OrderedJoinCondition{left:usize,right:usize,op:Compare}
 #[derive(Clone,PartialEq,Eq,Hash)]
-enum OrderedEqualityKey{Exact(ExactJoinKey),Logical(Value)}
+enum OrderedEqualityKey{Exact(ExactJoinKey),Interval(i128),Logical(Value)}
+impl OrderedEqualityKey{
+    fn from_value(v:&Value)->Self{
+        if let Value::Interval(i)=v{return Self::Interval(super::set_ops::interval_key(i));}
+        match exact_join_key(v){Ok(k)=>Self::Exact(k),Err(_)=>Self::Logical(v.clone())}
+    }
+}
 fn ordered_partition_key(row:&OrderedJoinRow,conditions:&[OrderedJoinCondition],right:bool)
     ->Option<Vec<OrderedEqualityKey>>{
     conditions.iter().filter(|c|c.op==Compare::Eq).map(|c|{
         let v=&row.values[if right{c.right}else{c.left}];
         if *v==Value::Null{return None;}
-        Some(match exact_join_key(v){
-            Ok(k)=>OrderedEqualityKey::Exact(k),
-            Err(_)=>OrderedEqualityKey::Logical(v.clone()),
-        })
+        Some(OrderedEqualityKey::from_value(v))
     }).collect()
 }
 // Interpret the Boolean structure over logical values. Named
@@ -1233,7 +1238,7 @@ struct DisjunctiveKey{left:usize,right:usize,null_safe:bool}
 impl DisjunctiveKey{
     fn key(&self,v:&Value)->Option<OrderedEqualityKey>{
         if *v==Value::Null&&!self.null_safe{return None;}
-        Some(match exact_join_key(v){Ok(k)=>OrderedEqualityKey::Exact(k),Err(_)=>OrderedEqualityKey::Logical(v.clone())})
+        Some(OrderedEqualityKey::from_value(v))
     }
 }
 // For exactly two equality disjuncts, COUNT can contract their
@@ -1347,7 +1352,7 @@ fn partition_with_nulls(row:&OrderedJoinRow,ordinary:&[OrderedJoinCondition],
     let mut keys=ordered_partition_key(row,ordinary,right)?;
     keys.extend(null_safe.iter().map(|c|{
         let v=&row.values[if right{c.right}else{c.left}];
-        match exact_join_key(v){Ok(k)=>OrderedEqualityKey::Exact(k),Err(_)=>OrderedEqualityKey::Logical(v.clone())}
+        OrderedEqualityKey::from_value(v)
     }));
     Some(keys)
 }

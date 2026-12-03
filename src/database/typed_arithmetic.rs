@@ -4409,9 +4409,9 @@ impl AggregateBound{
 #[derive(Clone,Copy)]
 enum AggregateOutput{Key(usize),Agg(usize)}
 #[derive(PartialEq,Eq,Hash)]
-enum AggregateDistinctKey{Interval(i128),Other(Value)}
+pub(super) enum AggregateDistinctKey{Interval(i128),Other(Value)}
 impl AggregateDistinctKey{
-    fn from_value(v:&Value)->Self{
+    pub(super) fn from_value(v:&Value)->Self{
         match v{
             Value::Interval(i)=>Self::Interval(super::set_ops::interval_key(i)),
             _=>Self::Other(v.clone()),

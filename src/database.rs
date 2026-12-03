@@ -1263,11 +1263,10 @@ impl Database{
             dictionaries.push(self.catalog[&r.table].dictionary.clone());
         }
         let intervals=domains.iter().any(|d|d.contains(&LogicalType::Interval));
-        // The single-input native and typed aggregate paths share
-        // normalized INTERVAL identity. Cross-input normalization is
-        // still explicitly rejected.
-        if intervals&&s.relations.len()!=1{
-            return Err(error("INTERVAL JOIN normalization not yet supported"));
+        // INTERVAL joins use logical ordered partitions rather than
+        // raw calendar lane equality. Multiway admission is separate.
+        if intervals&&s.relations.len()>2{
+            return Err(error("INTERVAL JOIN currently supports two inputs"));
         }
         let blob_domain=|t:&LogicalType|matches!(t,LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_));
         let blobs=domains.iter().any(|d|d.iter().any(blob_domain));
@@ -1282,8 +1281,8 @@ impl Database{
         if s.relations.len()==1&&domains[0].contains(&LogicalType::TimeTz)&&s.distinct_args.iter().any(|&v|v){
             return Err(error("TIMETZ DISTINCT aggregate normalization not yet supported"));
         }
-        if s.relations.len()>1&&domains.iter().flatten().any(|t|t.is_temporal()&&!relational::fixed_logical_join_type(*t)){
-            return Err(error("INTERVAL and TIMETZ joins require normalization"));
+        if s.relations.len()>1&&domains.iter().flatten().any(|t|*t==LogicalType::TimeTz){
+            return Err(error("TIMETZ joins require normalization"));
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
         // Canonical numeric coordinates can be compared for equality,
@@ -1403,7 +1402,10 @@ impl Database{
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
         }
-        if s.asof||!s.range_comparisons.is_empty()||!s.join_predicates.is_empty(){
+        if intervals&&s.relations.len()==2&&statistical_aggregate::has_statistics(&s){
+            return Err(error("INTERVAL statistical JOIN not yet supported"));
+        }
+        if s.asof||!s.range_comparisons.is_empty()||!s.join_predicates.is_empty()||(intervals&&s.relations.len()==2){
             return self.select_comparison_join(&s,&schemas,&domains,&dictionaries,&bind,&output_bind,&filters);
         }
         let statistics=statistical_aggregate::has_statistics(&s);
@@ -3504,5 +3506,44 @@ mod interval_distinct_group_port_tests{
         assert_eq!(rows(&mut db,"SELECT DISTINCT k,x FROM a").len(),3);
         assert_eq!(rows(&mut db,"SELECT DISTINCT CAST(x AS INTERVAL) FROM a").len(),2);
         assert_eq!(rows(&mut db,"SELECT k,COUNT(*) FROM a GROUP BY k,x ORDER BY k").len(),3);
+    }
+}
+
+
+#[cfg(test)]
+mod interval_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn interval_equality_null_safe_outer_and_range_counts(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x INTERVAL,id BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x INTERVAL,id BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1 month',1),('30 days',2),('26 days',3),(NULL,4)").unwrap();
+        db.execute("INSERT INTO b VALUES ('720 hours',1),('1 month -4 days',2),('40 days',3),(NULL,4)").unwrap();
+        for (q,n) in [
+            ("SELECT COUNT(*) FROM a JOIN b ON a.x=b.x",3),
+            ("SELECT COUNT(*) FROM a FULL JOIN b ON a.x=b.x",6),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.x IS NOT DISTINCT FROM b.x",4),
+            ("SELECT COUNT(*) FROM a JOIN b ON a.x<b.x",4),
+            ("SELECT COUNT(*) FROM a SEMI JOIN b ON a.x=b.x",3),
+            ("SELECT COUNT(*) FROM a ANTI JOIN b ON a.x=b.x",1),
+        ]{assert_eq!(rows(&mut db,q),vec![vec![Value::Count(n)]]);}
+    }
+    #[test]
+    fn interval_join_grouping_and_distinct_preserve_calendar_representative(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x INTERVAL,id BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(x INTERVAL,id BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1 month',1),('30 days',2)").unwrap();
+        db.execute("INSERT INTO b VALUES ('30 days',7),('720 hours',8)").unwrap();
+        let result=rows(&mut db,"SELECT a.x,COUNT(*),COUNT(DISTINCT b.x),SUM(b.id) FROM a JOIN b ON a.x=b.x GROUP BY a.x");
+        assert_eq!(result.len(),1);
+        assert_eq!(&result[0][1..],&[Value::Count(4),Value::Count(1),Value::Integer(30)]);
+        let result=rows(&mut db,"SELECT a.id,b.id FROM a JOIN b ON a.x=b.x ORDER BY 1,2");
+        assert_eq!(result,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(1),Value::Integer(8)],
+            vec![Value::Integer(2),Value::Integer(7)],vec![Value::Integer(2),Value::Integer(8)]]);
     }
 }
