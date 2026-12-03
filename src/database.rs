@@ -1264,10 +1264,14 @@ impl Database{
             return Err(error("BLOB aggregate joins and DISTINCT aggregates not yet supported"));
         }
         let uuid=domains.iter().any(|d|d.contains(&LogicalType::Uuid));
-        if uuid&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){return Err(error("UUID joins and DISTINCT aggregates not yet validated"));}
         let calendar=domains.iter().any(|d|d.iter().any(|t|t.is_temporal()));
-        if calendar&&(s.relations.len()!=1||s.distinct_args.iter().any(|&v|v)){
-            return Err(error("temporal joins and DISTINCT aggregates not yet supported"));
+        // Admit only the temporal domains with canonical fixed-width
+        // equality. Retain the single-table DISTINCT restrictions.
+        if s.relations.len()==1&&(uuid||calendar)&&s.distinct_args.iter().any(|&v|v){
+            return Err(error("single-table UUID/temporal DISTINCT aggregate not yet supported"));
+        }
+        if s.relations.len()>1&&domains.iter().flatten().any(|t|t.is_temporal()&&!relational::fixed_logical_join_type(*t)){
+            return Err(error("INTERVAL and TIMETZ joins require normalization"));
         }
         let floating=domains.iter().any(|d|d.iter().any(|t|t.is_float()||t.is_decimal()));
         // Canonical numeric coordinates can be compared for equality,
@@ -1279,8 +1283,8 @@ impl Database{
                 (s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None)))));
         let named_join_aggregate=distinct.is_none()&&s.items.iter().all(|i|matches!(i,Item::Column(_)|Item::Aggregate(..)))&&
             (!s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..))));
-        if floating&&s.relations.len()!=1&&!numeric_join&&!named_join_aggregate{
-            return Err(error("numeric JOIN requires named projections or named aggregates"));
+        if (floating||uuid||calendar)&&s.relations.len()!=1&&!numeric_join&&!named_join_aggregate{
+            return Err(error("typed JOIN requires named projections or named aggregates"));
         }
         let bind=|n:&Name|->Result<ColumnRef,DatabaseError>{
             let mut found=None;
@@ -1420,6 +1424,9 @@ impl Database{
             for (a,b) in equalities{
                 let ta=domains[a.relation][a.column];let tb=domains[b.relation][b.column];
                 if blob_domain(&ta)||blob_domain(&tb){return Err(error("dictionary binary JOIN keys not yet supported"));}
+                if (relational::fixed_logical_join_type(ta)||relational::fixed_logical_join_type(tb))&&ta!=tb{
+                    return Err(error("temporal/UUID JOIN requires identical logical types or explicit casts"));
+                }
                 if let (Some(&ca),Some(&cb))=(normalized_lanes.get(&a),normalized_lanes.get(&b)){
                     // Only use the overlay for an admitted numeric pair.
                     // Non-numeric mixed comparisons retain their guards.
@@ -1495,7 +1502,7 @@ impl Database{
                     }),
                     _=>false,
                 });
-                let typed=normalized_views.is_some()||floating||s.distinct_args.iter().any(|&v|v)||wide_measure||
+                let typed=normalized_views.is_some()||floating||uuid||calendar||s.distinct_args.iter().any(|&v|v)||wide_measure||
                     physical_equalities.is_empty()||(kind.outer()&&filters.iter().any(Option::is_some));
                 if typed{
                     if !named_join_aggregate{return Err(error("typed JOIN aggregate requires named columns or aggregates"));}
@@ -2808,5 +2815,39 @@ mod typed_join_aggregate_port_tests{
             vec![vec![Value::Integer(3),Value::Null]]);
         assert_eq!(rows(&mut db,"SELECT a.k,SUM(b.v) AS s FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k ORDER BY a.k LIMIT 1 OFFSET 1"),
             vec![vec![Value::Integer(2),Value::float(4.0)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod fixed_logical_join_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn date_hash_range_and_distinct_grouping(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,d DATE)").unwrap();
+        db.execute("CREATE TABLE b(d DATE,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'2024-01-01'),(2,'2024-01-02'),(3,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES ('2024-01-01',5),('2024-01-01',7),('2024-01-03',9),(NULL,11)").unwrap();
+        let i=Value::Integer;let c=Value::Count;
+        assert_eq!(rows(&mut db,"SELECT a.id,SUM(b.v),COUNT(DISTINCT b.d) FROM a LEFT JOIN b ON a.d=b.d GROUP BY a.id ORDER BY a.id"),
+            vec![vec![i(1),i(12),c(1)],vec![i(2),Value::Null,c(0)],vec![i(3),Value::Null,c(0)]]);
+        assert_eq!(rows(&mut db,"SELECT a.id,COUNT(*) FROM a JOIN b ON a.d<b.d GROUP BY a.id ORDER BY a.id"),
+            vec![vec![i(1),c(1)],vec![i(2),c(1)]]);
+    }
+    #[test]
+    fn uuid_two_lane_key_and_null_extension(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,k UUID)").unwrap();
+        db.execute("CREATE TABLE b(k UUID,v BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,'00000000-0000-0000-0000-000000000001'),(2,'00000000-0000-0000-0000-000000000002'),(3,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES ('00000000-0000-0000-0000-000000000002',7),('00000000-0000-0000-0000-000000000002',9),(NULL,11)").unwrap();
+        let i=Value::Integer;let c=Value::Count;
+        assert_eq!(rows(&mut db,"SELECT a.id,COUNT(b.v),SUM(b.v),COUNT(DISTINCT b.k) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.id ORDER BY a.id"),
+            vec![vec![i(1),c(0),Value::Null,c(0)],vec![i(2),c(2),i(16),c(1)],vec![i(3),c(0),Value::Null,c(0)]]);
+        assert!(db.execute("SELECT COUNT(*) FROM a JOIN b ON a.id=b.k").is_err());
     }
 }
