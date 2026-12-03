@@ -21,6 +21,47 @@ const MAX_RECURRING_RECODE_CELLS:usize=64*1024*1024;
 // a frontier reference. Bound traversal independently of row limits.
 fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,DatabaseError>{
     if depth>16{return Err(error("recursive reference nesting limit"));}
+    fn query(db:&Database,source:&str,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        references(db,&parse_subquery(db,source)?,name,depth+1)
+    }
+    fn scalar(db:&Database,e:&sql::Scalar,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        use sql::Scalar::*;
+        use crate::blob::Function as F;
+        Ok(match e{
+            BinaryCall(f,args) if matches!(f,F::SubqueryScalar|F::SubqueryExists|F::SubqueryQuantified(..))=>{
+                let Some(TextLiteral(source))=args.last()else{return Err(error("invalid recursive subquery source"));};
+                let mut count=query(db,source,name,depth)?;
+                for arg in &args[..args.len()-1]{
+                    count=count.saturating_add(scalar(db,arg,name,depth)?);
+                }
+                count
+            }
+            BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>{
+                let mut count=0usize;
+                for arg in args{count=count.saturating_add(scalar(db,arg,name,depth)?);}
+                count
+            }
+            Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar(db,a,name,depth)?,
+            Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>scalar(db,a,name,depth)?
+                .saturating_add(scalar(db,b,name,depth)?),
+            _=>0,
+        })
+    }
+    fn condition(db:&Database,c:&sql::Condition,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        use sql::Condition::*;
+        Ok(match c{
+            SubqueryExists(source)|SubqueryCompare(_,_,_,source)=>query(db,source,name,depth)?,
+            And(a,b)|Or(a,b)=>condition(db,a,name,depth)?.saturating_add(condition(db,b,name,depth)?),
+            Not(a)=>condition(db,a,name,depth)?,
+            _=>0,
+        })
+    }
+    fn item(db:&Database,i:&Item,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        match i{
+            Item::Expression(e)|Item::AggregateExpression(_,e)=>scalar(db,e,name,depth),
+            _=>Ok(0),
+        }
+    }
     let mut count=0usize;
     let mut shadowed=false;
     for c in &s.ctes{
@@ -37,6 +78,18 @@ fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,Databa
             let q=parse_subquery(db,&derived.query)?;
             count=count.saturating_add(references(db,&q,name,depth+1)?);
         }
+    }
+    for i in &s.items{count=count.saturating_add(item(db,i,name,depth)?);}
+    for e in &s.join_predicates{count=count.saturating_add(scalar(db,e,name,depth)?);}
+    for (_,a,_,b) in &s.join_expressions{
+        count=count.saturating_add(scalar(db,a,name,depth)?).saturating_add(scalar(db,b,name,depth)?);
+    }
+    for c in [s.filter.as_ref(),s.qualify.as_ref()].into_iter().flatten(){
+        count=count.saturating_add(condition(db,c,name,depth)?);
+    }
+    if let Some(h)=&s.having{
+        count=count.saturating_add(condition(db,&h.predicate,name,depth)?);
+        for (_,i,_) in &h.aggregates{count=count.saturating_add(item(db,i,name,depth)?);}
     }
     for (_,rhs) in &s.set_ops{
         count=count.saturating_add(references(db,rhs,name,depth+1)?);
@@ -4208,5 +4261,43 @@ mod recursive_typed_sum_port_tests{
         state.keyed.as_mut().unwrap().payload=vec![(1,Agg::Sum)];
         state.admit(vec![row(10i128.pow(38)-1)],&types).unwrap();
         assert!(state.admit(vec![row(1)],&types).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_subquery_reference_port_tests{
+    use super::*;
+    #[test]
+    fn references_in_scalar_and_quantified_queries_are_counted(){
+        let db=Database::default();
+        let q=parse_subquery(&db,"SELECT (SELECT MAX(x) FROM recurring.t) AS v FROM t WHERE x IN (SELECT x FROM recurring.t)").unwrap();
+        assert_eq!(references(&db,&q,"t",0).unwrap(),1);
+        assert_eq!(references(&db,&q,"recurring.t",0).unwrap(),2);
+        let q=parse_subquery(&db,"SELECT x FROM seed WHERE NOT EXISTS (SELECT x FROM t)").unwrap();
+        assert_eq!(references(&db,&q,"t",0).unwrap(),1);
+    }
+    #[test]
+    fn anchor_subquery_self_reference_cannot_read_shadowed_catalog(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE seed(x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (9)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed WHERE EXISTS (SELECT x FROM t) UNION ALL SELECT CAST(x+1 AS BIGINT) FROM t WHERE x<3) SELECT x FROM t";
+        assert!(db.execute(sql).is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn recurring_snapshot_is_available_inside_exists(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE seed(x BIGINT)").unwrap();
+        db.execute("INSERT INTO seed VALUES (1)").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (SELECT x FROM seed UNION ALL SELECT CAST(x+1 AS BIGINT) FROM t WHERE x<3 AND EXISTS (SELECT x FROM recurring.t)) SELECT x FROM t ORDER BY x";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Integer(3)]]);
+        assert_eq!(db.catalog.len(),1);
     }
 }
