@@ -9,6 +9,7 @@ use std::collections::{BTreeMap,BTreeSet,HashSet,HashMap};
 use crate::predicate::PredicateBlock;
 use crate::query::{BLOCK_ROWS,QueryError};
 use super::Value;
+use super::set_ops::SetRowKey;
 use crate::sql::{Agg,SetKind};
 use std::cmp::Ordering;
 
@@ -104,10 +105,7 @@ type Row=Vec<Value>;
 fn check_recursive_domains(anchor:&[LogicalType],candidate:&[LogicalType])->Result<(),DatabaseError>{
     if anchor.len()!=candidate.len(){return Err(error("recursive term width mismatch"));}
     for (&a,&b) in anchor.iter().zip(candidate){
-        if a==b{
-            if a==LogicalType::Interval{return Err(error("recursive INTERVAL normalization not yet supported"));}
-            continue;
-        }
+        if a==b{continue;}
         let common=if super::relational::numeric_key_family(a,b).is_some(){
             super::typed_arithmetic::math_common_domain(&[a,b])?
         }else{
@@ -130,7 +128,7 @@ fn normalize_recursive_candidates(rows:Vec<Row>,anchor:&[LogicalType],candidate:
 }
 struct Keyed{
     columns:Vec<usize>,
-    index:HashMap<Row,usize>,
+    index:HashMap<SetRowKey,usize>,
     // Each admitted aggregate's finalized value is also a sufficient
     // accumulator. SUM and COUNT have separate result domains.
     payload:Vec<(usize,Agg)>,
@@ -169,13 +167,13 @@ fn merge_payload(prior:Option<&Row>,mut candidate:Row,aggregates:&[(usize,Agg)])
     Ok(candidate)
 }
 impl Keyed{
-    fn key(&self,row:&Row)->Row{self.columns.iter().map(|&i|row[i].clone()).collect()}
+    fn key(&self,row:&Row)->SetRowKey{SetRowKey(self.columns.iter().map(|&i|row[i].clone()).collect())}
 }
 struct RecursionState{
     rows:Vec<Row>,
     // Stable slots whose final logical payload changed in this epoch.
     dirty:Vec<usize>,
-    seen:HashSet<Row>,
+    seen:HashSet<SetRowKey>,
     keyed:Option<Keyed>,
     all:bool,
     max_rows:usize,
@@ -197,8 +195,8 @@ impl RecursionState{
             // Finalize each key's last payload for this epoch before
             // comparing with its old state. A transient update followed
             // by restoration is NOT a changed key under UNION.
-            let mut slots=HashMap::<Row,usize>::new();
-            let mut final_rows=Vec::<(Row,Row)>::new();
+            let mut slots=HashMap::<SetRowKey,usize>::new();
+            let mut final_rows=Vec::<(SetRowKey,Row)>::new();
             for row in rows{
                 let row=super::set_ops::normalize_row(row,types)?;
                 if self.all{delta.push(row.clone());}
@@ -232,7 +230,7 @@ impl RecursionState{
         }else{
             for row in rows{
                 let row=super::set_ops::normalize_row(row,types)?;
-                if !self.all&&!self.seen.insert(row.clone()){continue;}
+                if !self.all&&!self.seen.insert(SetRowKey(row.clone())){continue;}
                 if self.rows.len()>=self.max_rows{return Err(error("recursive CTE result limit"));}
                 self.dirty.push(self.rows.len());
                 self.rows.push(row.clone());delta.push(row);
@@ -4352,5 +4350,45 @@ mod shared_scalar_unit_tests{
             Ok(())
         }).unwrap();
         assert!(db.catalog.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod recursive_interval_identity_tests{
+    use super::*;
+    fn interval(months:i32,days:i32)->Value{
+        Value::Interval(crate::temporal::Interval{months,days,micros:0})
+    }
+    #[test]
+    fn union_equivalent_intervals_terminate_without_rewriting_payload(){
+        let types=[LogicalType::Interval];
+        let mut s=RecursionState::new(None,false,10,2);
+        assert_eq!(s.admit(vec![vec![interval(1,0)]],&types).unwrap(),vec![vec![interval(1,0)]]);
+        assert!(s.admit(vec![vec![interval(0,30)]],&types).unwrap().is_empty());
+        assert_eq!(s.rows,vec![vec![interval(1,0)]]);
+        let mut all=RecursionState::new(None,true,10,2);
+        all.admit(vec![vec![interval(1,0)],vec![interval(0,30)]],&types).unwrap();
+        assert_eq!(all.rows.len(),2);
+    }
+    #[test]
+    fn keyed_intervals_share_slot_but_preserve_last_raw_payload(){
+        let types=[LogicalType::Interval,LogicalType::BigInt];
+        let mut s=RecursionState::new(Some(vec![0]),false,10,3);
+        s.admit(vec![vec![interval(1,0),Value::Integer(1)]],&types).unwrap();
+        let delta=s.admit(vec![vec![interval(0,30),Value::Integer(2)]],&types).unwrap();
+        assert_eq!(s.rows,vec![vec![interval(0,30),Value::Integer(2)]]);
+        assert_eq!(delta,s.rows);
+        assert_eq!(s.dirty,vec![0]);
+    }
+    #[test]
+    fn recursive_interval_union_reaches_equivalent_anchor(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x INTERVAL)").unwrap();
+        db.execute("INSERT INTO a VALUES ('1 month')").unwrap();
+        let sql="WITH RECURSIVE t(x) AS (TABLE a UNION SELECT CAST('30 days' AS INTERVAL) FROM t) TABLE t";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![interval(1,0)]]);
+        assert_eq!(db.catalog.len(),1);
     }
 }

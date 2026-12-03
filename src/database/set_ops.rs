@@ -96,9 +96,9 @@ fn remap(runs:Runs,source:&Schema,target:&Schema,map:&[Option<usize>])->Result<R
 
 const MAX_RUN_CELLS:usize=8_388_608;
 type Row=Vec<Value>;
-struct Runs{width:usize,items:Vec<(Row,usize)>}
+struct Runs{width:usize,items:Vec<(Row,usize)>,has_interval:bool}
 impl Runs{
-    fn new(width:usize)->Self{Self{width,items:Vec::new()}}
+    fn new(width:usize)->Self{Self{width,items:Vec::new(),has_interval:false}}
     fn push(&mut self,row:Row,n:usize)->Result<(),QueryError>{
         if n==0{return Ok(());}
         if row.len()!=self.width{return Err(QueryError::InvalidBindings);}
@@ -106,6 +106,7 @@ impl Runs{
             if *last==row{*count=count.checked_add(n).ok_or(QueryError::Overflow)?;return Ok(());}
         }
         if self.items.len()>=MAX_RUN_CELLS/(self.width+1){return Err(QueryError::JoinOutputLimit);}
+        self.has_interval|=row.iter().any(|v|matches!(v,Value::Interval(_)));
         self.items.push((row,n));Ok(())
     }
 }
@@ -295,8 +296,9 @@ fn constant(c:&Column)->bool{
 fn interval_key(v:&crate::temporal::Interval)->i128{
     (i128::from(v.months)*30+i128::from(v.days))*i128::from(crate::temporal::MICROS_PER_DAY)+i128::from(v.micros)
 }
-struct IntervalSetKey(Row);
-impl PartialEq for IntervalSetKey{
+#[derive(Clone)]
+pub(super) struct SetRowKey(pub(super) Vec<Value>);
+impl PartialEq for SetRowKey{
     fn eq(&self,other:&Self)->bool{
         self.0.len()==other.0.len()&&self.0.iter().zip(&other.0).all(|(a,b)|match(a,b){
             (Value::Interval(a),Value::Interval(b))=>interval_key(a)==interval_key(b),
@@ -304,8 +306,8 @@ impl PartialEq for IntervalSetKey{
         })
     }
 }
-impl Eq for IntervalSetKey{}
-impl std::hash::Hash for IntervalSetKey{
+impl Eq for SetRowKey{}
+impl std::hash::Hash for SetRowKey{
     fn hash<H:std::hash::Hasher>(&self,state:&mut H){
         use std::hash::Hash;
         self.0.len().hash(state);
@@ -322,18 +324,18 @@ fn apply_interval(op:SetOp,left:Runs,right:Runs)->Result<Runs,QueryError>{
     if op.kind==SetKind::Union{
         let mut seen=HashSet::new();
         for (row,_) in left.items.into_iter().chain(right.items){
-            if seen.insert(IntervalSetKey(row.clone())){out.push(row,1)?;}
+            if seen.insert(SetRowKey(row.clone())){out.push(row,1)?;}
         }
         return Ok(out);
     }
-    let mut counts=HashMap::<IntervalSetKey,usize>::new();
+    let mut counts=HashMap::<SetRowKey,usize>::new();
     for (row,n) in right.items{
-        let count=counts.entry(IntervalSetKey(row)).or_default();
+        let count=counts.entry(SetRowKey(row)).or_default();
         if op.all{*count=count.checked_add(n).ok_or(QueryError::Overflow)?;}else{*count=1;}
     }
     let mut emitted=HashSet::new();
     for (row,n) in left.items{
-        let key=IntervalSetKey(row.clone());
+        let key=SetRowKey(row.clone());
         if op.all{
             let matched=counts.get_mut(&key).map_or(0,|c|{let m=n.min(*c);*c-=m;m});
             out.push(row,if op.kind==SetKind::Intersect{matched}else{n-matched})?;
@@ -352,7 +354,7 @@ fn apply(op:SetOp,mut left:Runs,right:Runs)->Result<Runs,QueryError>{
         for (row,n) in right.items{left.push(row,n)?;}
         return Ok(left);
     }
-    if left.items.iter().chain(&right.items).any(|(row,_)|row.iter().any(|v|matches!(v,Value::Interval(_)))){
+    if left.has_interval||right.has_interval{
         return apply_interval(op,left,right);
     }
     let mut out=Runs::new(left.width);
