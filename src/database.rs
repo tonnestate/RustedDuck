@@ -1230,7 +1230,7 @@ impl Database{
             if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
         }
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
-        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||s.positional||s.using_join.is_some()||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
+        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||s.positional||s.using_join.is_some()||cte::has_outer_chains(&s)||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
@@ -3653,6 +3653,50 @@ mod normalized_multiway_join_tests{
         db.execute("INSERT INTO b VALUES ('1970-01-01 00:00:00'),(NULL)").unwrap();
         db.execute("INSERT INTO c VALUES ('1970-01-01 00:00:00'),(NULL)").unwrap();
         assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a JOIN b ON a.t=b.t JOIN c ON b.t=c.t"),vec![vec![Value::Count(1)]]);
-        assert!(db.execute("SELECT COUNT(*) FROM a LEFT JOIN b ON a.t=b.t JOIN c ON b.t=c.t").is_err());
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON a.t=b.t JOIN c ON b.t=c.t"),vec![vec![Value::Count(1)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod outer_chain_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn left_association_and_final_where_preserve_null_extension(){
+        let mut db=Database::default();
+        for t in ["a","b","c"]{db.execute(&format!("CREATE TABLE {t}(k BIGINT)")).unwrap();}
+        db.execute("INSERT INTO a VALUES (1),(2),(NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(1),(3)").unwrap();
+        db.execute("INSERT INTO c VALUES (1),(4)").unwrap();
+        let q="FROM a LEFT JOIN b ON a.k=b.k FULL JOIN c ON b.k=c.k";
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows(&mut db,&format!("SELECT a.k,b.k,c.k {q} ORDER BY 1 NULLS LAST,3 NULLS LAST")),
+            vec![vec![i(1),i(1),i(1)],vec![i(1),i(1),i(1)],vec![i(2),z.clone(),z.clone()],
+                vec![z.clone(),z.clone(),i(4)],vec![z.clone(),z.clone(),z.clone()]]);
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*) {q} WHERE c.k IS NULL")),vec![vec![Value::Count(2)]]);
+        assert_eq!(rows(&mut db,&format!("SELECT COUNT(*),COUNT(a.k),COUNT(b.k),COUNT(c.k) {q}")),
+            vec![vec![Value::Count(5),Value::Count(3),Value::Count(2),Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn right_chain_can_reference_earlier_input_and_ctas(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(y BIGINT)").unwrap();
+        db.execute("CREATE TABLE c(z BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO b VALUES (1),(3)").unwrap();
+        db.execute("INSERT INTO c VALUES (2),(4)").unwrap();
+        db.execute("CREATE TABLE r AS SELECT a.x,b.y,c.z FROM a LEFT JOIN b ON a.x=b.y RIGHT JOIN c ON a.x=c.z").unwrap();
+        assert_eq!(rows(&mut db,"TABLE r ORDER BY z"),vec![vec![Value::Integer(2),Value::Null,Value::Integer(2)],
+            vec![Value::Null,Value::Null,Value::Integer(4)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*) FROM a LEFT JOIN b ON FALSE LEFT JOIN c ON TRUE"),
+            vec![vec![Value::Count(4)]]);
+        assert_eq!(db.catalog.len(),4);
+        assert!(db.execute("SELECT missing FROM a LEFT JOIN b ON a.x=b.y LEFT JOIN c ON a.x=c.z").is_err());
+        assert_eq!(db.catalog.len(),4);
     }
 }
