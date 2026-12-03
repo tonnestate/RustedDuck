@@ -202,7 +202,8 @@ fn normalize_decimal_sequence(value:Value,target:LogicalType)->Result<Value,Quer
 }
 // Recursive common domains for schema-backed values. STRUCT uses
 // the union of names, retaining left order and appending new fields.
-// MAP still requires unchanged key types.
+// MAP keys may widen only by an exact scalar embedding. The
+// target codec independently validates key uniqueness.
 fn nested_common(a:&crate::nested::NestedType,b:&crate::nested::NestedType)->Option<crate::nested::NestedType>{
     use crate::nested::{Field,NestedType as N};
     if a==b{return Some(a.clone());}
@@ -223,9 +224,16 @@ fn nested_common(a:&crate::nested::NestedType,b:&crate::nested::NestedType)->Opt
         (N::Tuple(a),N::Tuple(b)) if a.len()==b.len()=>N::Tuple(a.iter().zip(b).map(|(a,b)|nested_common(a,b)).collect::<Option<Vec<_>>>()?),
         (N::Array(a,n),N::Array(b,m)) if n==m=>N::Array(Box::new(nested_common(a,b)?),*n),
         (N::List(a)|N::Array(a,_),N::List(b)|N::Array(b,_))=>N::List(Box::new(nested_common(a,b)?)),
-        (N::Map(ak,av),N::Map(bk,bv)) if ak==bk=>N::Map(ak.clone(),Box::new(nested_common(av,bv)?)),
+        (N::Map(ak,av),N::Map(bk,bv))=>N::Map(Box::new(map_key_common(ak,bk)?),Box::new(nested_common(av,bv)?)),
         _=>return None,
     })
+}
+fn map_key_common(a:&crate::nested::NestedType,b:&crate::nested::NestedType)->Option<crate::nested::NestedType>{
+    use crate::nested::NestedType as N;
+    if a==b{return Some(a.clone());}
+    let (N::Scalar(a),N::Scalar(b))=(a,b)else{return None;};
+    if super::relational::numeric_key_family(*a,*b).is_none(){return None;}
+    Some(N::Scalar(common(*a,*b)?))
 }
 fn schema_backed(t:LogicalType)->bool{matches!(t,LogicalType::Nested(_)|LogicalType::Map(..))}
 fn nested_common_domain(a:LogicalType,b:LogicalType)->Option<LogicalType>{
@@ -249,7 +257,7 @@ fn nested_embeds(src:&crate::nested::NestedType,dst:&crate::nested::NestedType)-
         (N::Tuple(a),N::Tuple(b))=>a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|nested_embeds(a,b)),
         (N::Array(a,n),N::Array(b,m))=>n==m&&nested_embeds(a,b),
         (N::List(a)|N::Array(a,_),N::List(b))=>nested_embeds(a,b),
-        (N::Map(ak,av),N::Map(bk,bv))=>ak==bk&&nested_embeds(av,bv),
+        (N::Map(ak,av),N::Map(bk,bv))=>map_key_common(ak,bk).as_ref()==Some(bk.as_ref())&&nested_embeds(av,bv),
         _=>false,
     }
 }
@@ -287,8 +295,8 @@ fn embed_nested(src:&crate::nested::NestedType,dst:&crate::nested::NestedType,va
         }
         (N::List(a)|N::Array(a,_),N::List(b)|N::Array(b,_),V::Sequence(values))=>
             V::Sequence(values.into_iter().map(|v|embed_nested(a,b,v)).collect::<Result<Vec<_>,_>>()?),
-        (N::Map(ak,av),N::Map(bk,bv),V::Map(entries)) if ak==bk=>
-            V::Map(entries.into_iter().map(|(k,v)|Ok((k,embed_nested(av,bv,v)?))).collect::<Result<Vec<_>,QueryError>>()?),
+        (N::Map(ak,av),N::Map(bk,bv),V::Map(entries)) if map_key_common(ak,bk).as_ref()==Some(bk.as_ref())=>
+            V::Map(entries.into_iter().map(|(k,v)|Ok((embed_nested(ak,bk,k)?,embed_nested(av,bv,v)?))).collect::<Result<Vec<_>,QueryError>>()?),
         _=>return Err(QueryError::InvalidBindings),
     })
 }
@@ -1066,7 +1074,9 @@ mod nested_set_domains_tests{
         assert_eq!(catalog_schema(target).unwrap(),b);
         let v=V::Map(vec![(V::Integer(1),V::Integer(2)),(V::Integer(3),V::Null)]);
         assert_eq!(normalize(encode(&a,&v),target).unwrap(),encode(&b,&v));
-        let bad=N::Map(Box::new(scalar(LogicalType::Integer)),Box::new(scalar(LogicalType::BigInt)));
+        let mixed=N::Map(Box::new(scalar(LogicalType::Integer)),Box::new(scalar(LogicalType::BigInt)));
+        assert_eq!(common_schema(&[at],&[catalog_type(&mixed).unwrap()]).unwrap(),vec![bt]);
+        let bad=N::Map(Box::new(scalar(LogicalType::Varchar)),Box::new(scalar(LogicalType::BigInt)));
         assert!(common_schema(&[at],&[catalog_type(&bad).unwrap()]).is_err());
     }
     #[test]
@@ -1115,5 +1125,39 @@ mod struct_set_field_union_tests{
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("a".into()),Value::Null],
             vec![Value::Integer(2),Value::Text("b".into()),Value::Null],
             vec![Value::Integer(3),Value::Text("c".into()),Value::Boolean(true)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod exact_map_key_embedding_tests{
+    use super::*;
+    use crate::nested::{NestedType as N,NestedValue as V,catalog_type,catalog_schema};
+    #[test]
+    fn exact_numeric_keys_and_values_widen_together(){
+        let a=N::Map(Box::new(N::Scalar(LogicalType::Integer)),Box::new(N::Scalar(LogicalType::SmallInt)));
+        let b=N::Map(Box::new(N::Scalar(LogicalType::BigInt)),Box::new(N::Scalar(LogicalType::BigInt)));
+        let at=catalog_type(&a).unwrap();let bt=catalog_type(&b).unwrap();
+        assert_eq!(common_schema(&[at],&[bt]).unwrap(),vec![bt]);
+        let v=V::Map(vec![(V::Integer(-1),V::Integer(7)),(V::Integer(1),V::Null)]);
+        let encoded=a.encode_value(&v).unwrap();
+        let source=match at{LogicalType::Map(k,v)=>Value::Map(k,v,encoded.into()),LogicalType::Nested(s)=>Value::Nested(s,encoded.into()),_=>panic!("map")};
+        let normalized=normalize(source,bt).unwrap();
+        let bytes=match normalized{Value::Map(_,_,b)|Value::Nested(_,b)=>b,_=>panic!("map")};
+        assert_eq!(catalog_schema(bt).unwrap().decode_value(&bytes).unwrap(),v);
+    }
+    #[test]
+    fn decimal_key_embedding_preserves_adjacent_large_keys(){
+        use crate::numeric::DecimalType;
+        let a=N::Map(Box::new(N::Scalar(LogicalType::BigInt)),Box::new(N::Scalar(LogicalType::Boolean)));
+        let b=N::Map(Box::new(N::Scalar(LogicalType::Decimal(DecimalType::new(21,2).unwrap()))),Box::new(N::Scalar(LogicalType::Boolean)));
+        let at=catalog_type(&a).unwrap();let bt=catalog_type(&b).unwrap();
+        assert_eq!(common_schema(&[at],&[bt]).unwrap(),vec![bt]);
+        let v=V::Map(vec![(V::Integer(9007199254740992),V::Boolean(true)),(V::Integer(9007199254740993),V::Null)]);
+        let v=embed_nested(&a,&b,v).unwrap();
+        assert_eq!(v,V::Map(vec![(V::Decimal(900719925474099200),V::Boolean(true)),(V::Decimal(900719925474099300),V::Null)]));
+        assert!(b.encode_value(&v).is_ok());
+        let bad=N::Map(Box::new(N::Scalar(LogicalType::Double)),Box::new(N::Scalar(LogicalType::Boolean)));
+        assert!(nested_common(&a,&bad).is_none());
     }
 }
