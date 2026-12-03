@@ -449,7 +449,7 @@ fn render_tokens(tokens:&[Token])->String{
 pub(crate) fn parse_check(source:&str)->Result<Condition,String>{
     if source.len()>MAX_CHECK_BYTES{return Err("CHECK expression length limit".into());}
     let aliases=std::collections::BTreeMap::new();
-    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases:&aliases,having_aggregates:None};
+    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
     let c=p.disjunction(0)?;
     if p.peek().is_some(){return Err("unexpected CHECK expression token".into());}
     Ok(c)
@@ -467,7 +467,7 @@ pub(crate) fn check_columns(c:&Condition,out:&mut std::collections::BTreeSet<Str
     if n.qualifier.is_some(){return Err("qualified CHECK column not supported".into());}
     out.insert(n.column.clone());Ok(())
 }
-struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>,having_aggregates:Option<Vec<(String,Item,bool)>>}
+struct Parser<'a> {tokens:Vec<Token>,at:usize,boolean_nodes:usize,scalar_nodes:usize,with_depth:usize,aliases:&'a std::collections::BTreeMap<String,LogicalType>,having_aggregates:Option<Vec<(String,Item,bool)>>}
 impl Parser<'_> {
     fn peek(&self)->Option<&Token>{self.tokens.get(self.at)}
     fn next(&mut self)->Option<Token>{let t=self.peek()?.clone();self.at+=1;Some(t)}
@@ -1790,12 +1790,19 @@ impl Parser<'_> {
     // INTERSECT binds more tightly than UNION and EXCEPT. Each
     // level is left associative; a single final tail applies to the
     // whole compound, not the last operand.
-    // WITH is a query-local prefix, not a catalog mutation. Nested WITH remains outside this grammar.
+    // WITH is a query-local prefix, not a catalog mutation.
     fn query(&mut self)->Result<Select,String>{
         if self.eat("with"){self.with_select()}
         else{self.word("select")?;self.select()}
     }
     fn with_select(&mut self)->Result<Select,String>{
+        if self.with_depth>=16{return Err("nested WITH depth limit".into());}
+        self.with_depth+=1;
+        let result=self.with_select_inner();
+        self.with_depth-=1;
+        result
+    }
+    fn with_select_inner(&mut self)->Result<Select,String>{
         let recursive=self.eat("recursive");
         let mut ctes=Vec::new();
         let mut names=std::collections::BTreeSet::new();
@@ -1837,10 +1844,12 @@ impl Parser<'_> {
                 Some(key)
             }else{None};
             self.word("as")?;
-            self.eat("materialized");
+            // NOT MATERIALIZED is a planning hint. The bounded engine
+            // still shares a query-local relation when inlining is
+            // unavailable; do not duplicate volatile expressions.
+            if self.eat("not"){self.word("materialized")?;}else{self.eat("materialized");}
             self.expect(Token::L)?;
-            self.word("select")?;
-            let source=self.select()?;
+            let source=self.query()?;
             self.expect(Token::R)?;
             ctes.push(Cte{name,columns,source,recursive,key,payload});
             if !self.take(Token::Comma){break;}
@@ -2376,7 +2385,7 @@ pub(crate) fn parse(sql:&str)->Result<Statement,String>{
     parse_with_types(sql,&std::collections::BTreeMap::new())
 }
 pub(crate) fn parse_with_types(sql:&str,aliases:&std::collections::BTreeMap<String,LogicalType>)->Result<Statement,String>{
-    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases,having_aggregates:None};
+    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases,having_aggregates:None};
     let mut s=p.statement()?;
     if p.eat("returning"){
         if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){
@@ -3815,8 +3824,38 @@ mod conditional_ddl_tests{
 /// Parse one built-in logical type without admitting statement syntax.
 pub(crate) fn parse_type_expression(text:&str)->Result<LogicalType,String>{
     let aliases=std::collections::BTreeMap::new();
-    let mut p=Parser{tokens:lex(text)?,at:0,boolean_nodes:0,scalar_nodes:0,aliases:&aliases,having_aggregates:None};
+    let mut p=Parser{tokens:lex(text)?,at:0,boolean_nodes:0,scalar_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
     let ty=p.logical_type()?;
     if p.peek().is_some(){return Err("unexpected type expression token".into());}
     Ok(ty)
+}
+
+
+#[cfg(test)]
+mod nested_with_port_tests{
+    use super::*;
+    #[test]
+    fn nested_with_and_materialization_hints_parse(){
+        let Statement::Select(q)=parse("WITH a AS NOT MATERIALIZED (WITH b AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM b) SELECT x FROM a").unwrap()else{panic!("select");};
+        assert_eq!(q.ctes.len(),1);
+        assert_eq!(q.ctes[0].source.ctes.len(),1);
+        assert_eq!(q.ctes[0].source.ctes[0].name,"b");
+    }
+    #[test]
+    fn nested_with_depth_is_bounded(){
+        let mut sql="SELECT 1 AS x".to_owned();
+        for i in 0..17{sql=format!("WITH c{i} AS ({sql}) SELECT x FROM c{i}");}
+        assert!(parse(&sql).is_err());
+    }
+    #[test]
+    fn nested_with_catalog_scope_restores_outer_binding(){
+        let mut db=crate::database::Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (9)").unwrap();
+        let sql="WITH a AS MATERIALIZED (SELECT CAST(1 AS BIGINT) AS x), b AS NOT MATERIALIZED (WITH a AS (SELECT CAST(2 AS BIGINT) AS x) SELECT x FROM a) SELECT a.x AS ax,b.x AS bx FROM a CROSS JOIN b";
+        let crate::database::ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![crate::database::Value::Integer(1),crate::database::Value::Integer(2)]]);
+        let crate::database::ResultSet::Rows{rows,..}=db.execute("SELECT x FROM a").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![crate::database::Value::Integer(9)]]);
+    }
 }
