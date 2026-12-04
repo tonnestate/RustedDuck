@@ -8,6 +8,49 @@ use super::recursive::{RecursiveBudget,RecursiveOptions,RecursiveContraction,
     RecursiveTelemetry,PlannedContraction};
 use std::collections::BTreeMap;
 
+use super::parallel::{self,ParallelBudget,ParallelStats,Job};
+use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+
+/// Parallelism at one coupled separator frontier, with serial subtrees.
+/// execution.states caps frontier assignments, scratch_words reserves
+/// worker memo-key payload only (not stack or elimination allocations).
+/// Recursion and planning allowances are shared across all chunks.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct SeparatorParallelOptions{
+    pub execution:ParallelBudget,
+    pub minimum_factors:usize,
+    pub minimum_interface_states:usize,
+    pub max_chunks:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct SeparatorParallelStats{
+    pub scheduling:ParallelStats,
+    pub worker_memo_words:usize,
+    pub worker_memo_entries:usize,
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ParallelSeparatorContraction{
+    pub contraction:PlannedContraction,
+    pub parallel:SeparatorParallelStats,
+}
+
+struct SharedAllowance{
+    nodes:AtomicUsize,
+    interfaces:AtomicUsize,
+    extra:AtomicUsize,
+}
+impl SharedAllowance{
+    fn new(nodes:usize,interfaces:usize,extra:usize)->Self{
+        Self{nodes:AtomicUsize::new(nodes),interfaces:AtomicUsize::new(interfaces),
+            extra:AtomicUsize::new(extra)}
+    }
+    fn take(counter:&AtomicUsize,n:usize)->bool{
+        counter.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_sub(n)).is_ok()
+    }
+}
+
 type Key=(usize,Vec<LocalFactor>);
 
 struct Work{
@@ -18,18 +61,30 @@ struct Work{
     max_rank:usize,
     telemetry:RecursiveTelemetry,
     memo:BTreeMap<Key,u128>,
+    shared:Option<Arc<SharedAllowance>>,
+    parallel:Option<SeparatorParallelOptions>,
+    parallel_stats:SeparatorParallelStats,
 }
 impl Work{
     fn node(&mut self)->Result<(),Gf2Error>{
         if self.nodes>=self.budget.nodes{return Err(Gf2Error::StateBudget);}
+        if let Some(shared)=&self.shared{
+            if !SharedAllowance::take(&shared.nodes,1){return Err(Gf2Error::StateBudget);}
+        }
         self.nodes+=1;Ok(())
     }
     fn interface(&mut self,rank:usize)->Result<usize,Gf2Error>{
         let n=state_count(rank,self.budget.interfaces-self.states)?;
+        if let Some(shared)=&self.shared{
+            if !SharedAllowance::take(&shared.interfaces,n){return Err(Gf2Error::StateBudget);}
+        }
         self.states+=n;self.max_rank=self.max_rank.max(rank);Ok(n)
     }
     fn extra(&mut self)->bool{
         if self.telemetry.extra_checks>=self.options.extra_cut_checks{return false;}
+        if let Some(shared)=&self.shared{
+            if !SharedAllowance::take(&shared.extra,1){return false;}
+        }
         self.telemetry.extra_checks+=1;true
     }
     fn memo_key(&self,rank:usize,factors:&[LocalFactor])->Option<(Key,usize)>{
@@ -177,6 +232,94 @@ impl Side{
     }
 }
 
+/// A worker returns only its exact subtotal and counters. Memo maps are
+/// dropped inside the worker so scheduling results retain no cache keys.
+struct ChunkResult{
+    value:u128,
+    nodes:usize,
+    interfaces:usize,
+    max_rank:usize,
+    telemetry:RecursiveTelemetry,
+}
+
+fn parallel_frontier(left:&Side,right:&Side,states:usize,factors:usize,
+    work:&mut Work,policy:SeparatorParallelOptions)->Result<Option<u128>,Gf2Error>
+{
+    if policy.execution.workers<2||factors<policy.minimum_factors
+        ||states<policy.minimum_interface_states.max(2)||states>policy.execution.states{
+        return Ok(None);
+    }
+    let chunks=states.min(policy.max_chunks).min(policy.execution.workers.min(64).saturating_mul(4));
+    if chunks<2{return Ok(None);}
+    let remaining=RecursiveBudget{
+        nodes:work.budget.nodes-work.nodes,
+        interfaces:work.budget.interfaces-work.states,
+    };
+    let extra=work.options.extra_cut_checks-work.telemetry.extra_checks;
+    let shared=Arc::new(SharedAllowance::new(remaining.nodes,remaining.interfaces,extra));
+    // Reserve cache space conservatively over ALL chunks, even if some
+    // are not concurrent. The parent cache remains live during execution.
+    let words=(work.options.memo_words-work.telemetry.memo_words)
+        .min(policy.execution.scratch_words)/chunks;
+    let entries=(work.options.memo_entries-work.telemetry.memo_entries)/chunks;
+    let options=RecursiveOptions{extra_cut_checks:extra,memo_entries:entries,memo_words:words};
+    // Quotient/remainder partition avoids multiplication overflow for
+    // large admitted interfaces. All assignments appear exactly once.
+    let base=states/chunks;
+    let rem=states%chunks;
+    let mut ranges=Vec::with_capacity(chunks);
+    let mut cursor=0usize;
+    let mut jobs=Vec::with_capacity(chunks);
+    for i in 0..chunks{
+        let n=base+usize::from(i<rem);
+        let end=cursor.checked_add(n).ok_or(Gf2Error::Overflow)?;
+        ranges.push(cursor..end);cursor=end;
+        jobs.push(Job{states:n,scratch_words:words,
+            estimated_cost:(n as u128).saturating_mul(factors as u128)});
+    }
+    if cursor!=states{return Err(Gf2Error::NonIntegral);}
+    let (results,scheduling)=parallel::execute(&jobs,policy.execution,|i|{
+        let mut local=Work{budget:remaining,options,nodes:0,states:0,max_rank:0,
+            telemetry:RecursiveTelemetry::default(),memo:BTreeMap::new(),
+            shared:Some(Arc::clone(&shared)),parallel:None,
+            parallel_stats:SeparatorParallelStats::default()};
+        let mut subtotal=0u128;
+        for z in ranges[i].clone(){
+            let a=eval(left.width,left.condition(z)?,&mut local,1)?;
+            if a==0{continue;}
+            let b=eval(right.width,right.condition(z)?,&mut local,1)?;
+            subtotal=subtotal.checked_add(a.checked_mul(b).ok_or(Gf2Error::Overflow)?)
+                .ok_or(Gf2Error::Overflow)?;
+        }
+        Ok(ChunkResult{value:subtotal,nodes:local.nodes,interfaces:local.states,
+            max_rank:local.max_rank,telemetry:local.telemetry})
+    })?;
+    let mut total=0u128;
+    let mut stats=SeparatorParallelStats{scheduling,..Default::default()};
+    for result in results{
+        total=total.checked_add(result.value).ok_or(Gf2Error::Overflow)?;
+        work.nodes=work.nodes.checked_add(result.nodes).ok_or(Gf2Error::Overflow)?;
+        work.states=work.states.checked_add(result.interfaces).ok_or(Gf2Error::Overflow)?;
+        work.max_rank=work.max_rank.max(result.max_rank);
+        let t=result.telemetry;
+        work.telemetry.candidate_cuts=work.telemetry.candidate_cuts.saturating_add(t.candidate_cuts);
+        work.telemetry.extra_checks=work.telemetry.extra_checks.checked_add(t.extra_checks)
+            .ok_or(Gf2Error::Overflow)?;
+        work.telemetry.improved_cuts=work.telemetry.improved_cuts.saturating_add(t.improved_cuts);
+        work.telemetry.independent_splits=work.telemetry.independent_splits.saturating_add(t.independent_splits);
+        work.telemetry.memo_hits=work.telemetry.memo_hits.saturating_add(t.memo_hits);
+        stats.worker_memo_words=stats.worker_memo_words.checked_add(t.memo_words).ok_or(Gf2Error::Overflow)?;
+        stats.worker_memo_entries=stats.worker_memo_entries.checked_add(t.memo_entries).ok_or(Gf2Error::Overflow)?;
+    }
+    if work.nodes>work.budget.nodes||work.states>work.budget.interfaces
+        ||work.telemetry.extra_checks>work.options.extra_cut_checks
+        ||stats.worker_memo_words>policy.execution.scratch_words{
+        return Err(Gf2Error::NonIntegral);
+    }
+    work.parallel_stats=stats;
+    Ok(Some(total))
+}
+
 fn active(width:usize,factors:&[LocalFactor],work:&mut Work,depth:usize)->Result<u128,Gf2Error>{
     if factors.is_empty(){return scale(1,width);}
     if factors.len()==1{
@@ -207,6 +350,13 @@ fn active(width:usize,factors:&[LocalFactor],work:&mut Work,depth:usize)->Result
     let states=work.interface(cut.shared.len())?;
     let left=Side::prepare(factors,&cut.left,&cut.l,&cut.shared)?;
     let right=Side::prepare(factors,&cut.right,&cut.r,&cut.shared)?;
+    if depth==0 {
+        if let Some(policy)=work.parallel{
+            if let Some(value)=parallel_frontier(&left,&right,states,factors.len(),work,policy)?{
+                return Ok(value);
+            }
+        }
+    }
     let mut value=0u128;
     for z in 0..states{
         let a=eval(left.width,left.condition(z)?,work,depth+1)?;
@@ -249,7 +399,8 @@ pub fn contract_planned(width:usize,blocks:&[DynamicWeight<'_>],budget:Recursive
     let factors=blocks.iter().map(|b|LocalFactor::new(width,b.forms,b.weights))
         .collect::<Result<Vec<_>,_>>()?;
     let mut work=Work{budget,options,nodes:0,states:0,max_rank:0,
-        telemetry:RecursiveTelemetry::default(),memo:BTreeMap::new()};
+        telemetry:RecursiveTelemetry::default(),memo:BTreeMap::new(),shared:None,
+        parallel:None,parallel_stats:SeparatorParallelStats::default()};
     let value=eval(width,factors,&mut work,0)?;
     Ok(PlannedContraction{result:RecursiveContraction{value,nodes:work.nodes,
         interface_states:work.states,maximum_interface_rank:work.max_rank},telemetry:work.telemetry})
@@ -261,6 +412,27 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
     let options=RecursiveOptions{extra_cut_checks:budget.nodes.saturating_mul(16).min(65536),
         memo_entries:budget.nodes.min(1024),memo_words:65536};
     Ok(contract_planned(width,blocks,budget,options)?.result)
+}
+
+/// Explicit parallel root-frontier evaluation. A single shared atomic
+/// allowance admits recursive work; memo keys are bounded per chunk.
+/// Ineligible frontiers retain serial execution with the same budgets.
+pub fn contract_parallel_planned(width:usize,blocks:&[DynamicWeight<'_>],
+    budget:RecursiveBudget,options:RecursiveOptions,policy:SeparatorParallelOptions)
+    ->Result<ParallelSeparatorContraction,Gf2Error>
+{
+    let factors=blocks.iter().map(|b|LocalFactor::new(width,b.forms,b.weights))
+        .collect::<Result<Vec<_>,_>>()?;
+    let mut work=Work{budget,options,nodes:0,states:0,max_rank:0,
+        telemetry:RecursiveTelemetry::default(),memo:BTreeMap::new(),shared:None,
+        parallel:Some(policy),parallel_stats:SeparatorParallelStats::default()};
+    let value=eval(width,factors,&mut work,0)?;
+    Ok(ParallelSeparatorContraction{
+        contraction:PlannedContraction{result:RecursiveContraction{value,nodes:work.nodes,
+            interface_states:work.states,maximum_interface_rank:work.max_rank},
+            telemetry:work.telemetry},
+        parallel:work.parallel_stats,
+    })
 }
 
 #[cfg(test)]
@@ -302,5 +474,53 @@ mod tests{
         let f=[v(3,&[0]),v(3,&[1])];let g=[v(3,&[1]),v(3,&[2])];
         let blocks=[DynamicWeight{forms:&f,weights:&[1,1,1,0]},DynamicWeight{forms:&g,weights:&[1,1,1,0]}];
         assert_eq!(contract(3,&blocks,RecursiveBudget{nodes:1,interfaces:2}),Err(Gf2Error::StateBudget));
+    }
+
+    fn parallel_options()->RecursiveOptions{
+        RecursiveOptions{extra_cut_checks:4096,memo_entries:128,memo_words:8192}
+    }
+    fn policy()->SeparatorParallelOptions{
+        SeparatorParallelOptions{execution:ParallelBudget{workers:4,states:64,scratch_words:4096},
+            minimum_factors:2,minimum_interface_states:2,max_chunks:8}
+    }
+
+    #[test]
+    fn coupled_frontier_parallel_matches_direct_on_small_maps(){
+        for a in 1..8u64{for b in 1..8u64{
+            let f=[v(3,&[0]),v(3,&[1])];
+            let g=[BitVector::from_words(3,vec![a]).unwrap(),BitVector::from_words(3,vec![b]).unwrap()];
+            let blocks=[DynamicWeight{forms:&f,weights:&[1,2,3,5]},DynamicWeight{forms:&g,weights:&[2,0,1,4]}];
+            let r=contract_parallel_planned(3,&blocks,budget(),parallel_options(),policy()).unwrap();
+            assert_eq!(r.contraction.result.value,dynamic::contract(3,&blocks,32).unwrap().value);
+            assert!(r.parallel.scheduling.peak_scratch_words<=policy().execution.scratch_words);
+        }}
+    }
+
+    #[test]
+    fn parallel_frontier_respects_total_not_per_worker_recursion_budget(){
+        let f=[v(3,&[0]),v(3,&[1])];let g=[v(3,&[1]),v(3,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,2,3,5]},DynamicWeight{forms:&g,weights:&[1,2,3,5]}];
+        let r=contract_parallel_planned(3,&blocks,budget(),parallel_options(),policy()).unwrap();
+        assert_eq!(r.parallel.scheduling.jobs,2);
+        assert_eq!(r.parallel.scheduling.states,2);
+        assert_eq!(r.contraction.result.nodes,5);
+        assert_eq!(contract_parallel_planned(3,&blocks,RecursiveBudget{nodes:4,interfaces:64},
+            parallel_options(),policy()),Err(Gf2Error::StateBudget));
+        let serial=contract_parallel_planned(3,&blocks,budget(),parallel_options(),
+            SeparatorParallelOptions{minimum_factors:100,..policy()}).unwrap();
+        assert_eq!(serial.parallel.scheduling.jobs,0);
+        assert_eq!(serial.contraction.result.value,r.contraction.result.value);
+    }
+
+    #[test]
+    fn parallel_recursive_interface_allowance_is_shared(){
+        let forms:Vec<_>=(0..7).map(|i|[v(8,&[i]),v(8,&[i+1])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|DynamicWeight{forms:f,weights:&[1,2,3,5]}).collect();
+        let options=RecursiveOptions{extra_cut_checks:0,memo_entries:0,memo_words:0};
+        let r=contract_parallel_planned(8,&blocks,budget(),options,policy()).unwrap();
+        assert!(r.contraction.result.interface_states>2);
+        assert_eq!(contract_parallel_planned(8,&blocks,
+            RecursiveBudget{nodes:20000,interfaces:2},options,policy()),Err(Gf2Error::StateBudget));
+        assert_eq!(r.contraction.result.value,dynamic::contract(8,&blocks,256).unwrap().value);
     }
 }
