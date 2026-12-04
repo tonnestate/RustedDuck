@@ -7,6 +7,7 @@
 use super::{Node,NodeId,Session};
 use crate::gf2::Gf2Error;
 use std::collections::{BTreeMap,BTreeSet};
+pub mod sensitivity;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct PlanBudget{
