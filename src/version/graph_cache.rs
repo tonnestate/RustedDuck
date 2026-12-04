@@ -63,6 +63,7 @@ impl Default for GraphCache{
     fn default()->Self{Self::new(GraphCacheLimits::default())}
 }
 impl GraphCache{
+    pub(super) fn clear(&mut self){*self=Self::new(self.limits);}
     pub(super) fn new(limits:GraphCacheLimits)->Self{
         Self{limits,stats:GraphCacheStats::default(),entries:BTreeMap::new(),fifo:VecDeque::new()}
     }
