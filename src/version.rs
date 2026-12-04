@@ -13,6 +13,9 @@ mod persistence;
 mod knowledge;
 mod context;
 mod protocol;
+mod reason;
+pub use reason::{ReasonOp, ReasonLimits, ReasonError, ReasonValue, ReasonReceipt,
+    encode_gf2_rows, decode_gf2_rows};
 pub use protocol::{MemoryJsonLimits, MemoryJsonError};
 pub use context::{ContextLimits, ContextPolicy, ContextError, ContextEntry,
     ContextManifest, ContextDelta, ContextPackage, ContextCache, ContextPatch, ContextSession};
