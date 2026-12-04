@@ -7,8 +7,8 @@ use super::*;
 #[derive(Clone,Copy,Debug)]
 pub struct ReviewLimits{
     pub impact:ImpactLimits,
-    /// Global logical graph limits. The hash-byte limit applies to the
-    /// initial full audit and separately to pins checked per advance.
+    /// Same global logical graph and distinct pinned-content byte limits
+    /// as a complete audit. A separate counter bounds work per advance.
     pub knowledge:KnowledgeLimits,
     pub max_rechecked_edges:usize,
 }
@@ -24,6 +24,7 @@ pub struct ReviewStats{
     pub rechecked_edges:usize,
     pub revision_bytes:usize,
     pub closure_edges:usize,
+    pub logical_revision_bytes:usize,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ReviewTransition{
@@ -43,6 +44,9 @@ pub struct ReviewIndex{
     states:BTreeMap<ObjectKey,ReviewState>,
     issues:BTreeMap<ObjectKey,Vec<ReviewIssue>>,
     blocked:usize,
+    pins_by_target:BTreeMap<ObjectKey,BTreeSet<ContentId>>,
+    pin_counts:BTreeMap<ContentId,usize>,
+    logical_revision_bytes:usize,
     limits:ReviewLimits,
 }
 fn issue_key(issue:&ReviewIssue)->&ObjectKey{
@@ -74,10 +78,12 @@ struct Local{
     issues:Vec<ReviewIssue>,
     indegree:usize,
     outside_blocker:bool,
+    pins:BTreeSet<ContentId>,
 }
 fn pin_matches(store:&VersionStore,snapshot:&Snapshot,r:&Revision,seen:&mut BTreeSet<ContentId>,
-    stats:&mut ReviewStats,l:ReviewLimits)->Result<bool,ImpactError>{
+    pins:&mut BTreeSet<ContentId>,stats:&mut ReviewStats,l:ReviewLimits)->Result<bool,ImpactError>{
     let Some(id)=snapshot.get(&r.key).copied()else{return Ok(false);};
+    pins.insert(id);
     if seen.insert(id){
         let size=store.content(id).expect("snapshot content").len();
         charge(&mut stats.revision_bytes,size,l.knowledge.max_hashed_payload_bytes,"review revision bytes")?;
@@ -90,11 +96,14 @@ struct ReviewPatch{
     blocked:usize,
     stats:ReviewStats,
     transitions:Vec<ReviewTransition>,
+    pin_counts:BTreeMap<ContentId,usize>,
+    logical_revision_bytes:usize,
 }
 fn prepare_review(store:&VersionStore,index:&KnowledgeIndex,snapshot:&Snapshot,overlay:&Reverse,
     updates:&BTreeMap<ObjectKey,Option<IndexedRecord>>,impact:&KnowledgeImpact,
     states:&BTreeMap<ObjectKey,ReviewState>,issues:&BTreeMap<ObjectKey,Vec<ReviewIssue>>,
-    old_blocked:usize,l:ReviewLimits)->Result<ReviewPatch,ImpactError>{
+    old_blocked:usize,pins_by_target:&BTreeMap<ObjectKey,BTreeSet<ContentId>>,
+    pin_counts:&BTreeMap<ContentId,usize>,old_revision_bytes:usize,l:ReviewLimits)->Result<ReviewPatch,ImpactError>{
     // Changed declarations can create or remove a missing premise vertex
     // even when that vertex is upstream of the original impact closure.
     let mut seeds=impact.delta.affected.clone();
@@ -124,16 +133,16 @@ fn prepare_review(store:&VersionStore,index:&KnowledgeIndex,snapshot:&Snapshot,o
             continue;
         }
         let mut node=Local{state:if present{ReviewState::Untracked}else{ReviewState::Missing},
-            issues:Vec::new(),indegree:0,outside_blocker:false};
+            issues:Vec::new(),indegree:0,outside_blocker:false,pins:BTreeSet::new()};
         if let Some(record)=d{
             let knowledge::Record::Derivation(d)=&record.declaration else{unreachable!()};
-            if pin_matches(store,snapshot,&d.target,&mut seen,&mut stats,l)?{
+            if pin_matches(store,snapshot,&d.target,&mut seen,&mut node.pins,&mut stats,l)?{
                 node.state=ReviewState::Current;
             }else{
                 mark(&mut node.state);node.issues.push(ReviewIssue::TargetChanged(key.clone()));
             }
             for p in &d.premises{
-                if !pin_matches(store,snapshot,p,&mut seen,&mut stats,l)?{
+                if !pin_matches(store,snapshot,p,&mut seen,&mut node.pins,&mut stats,l)?{
                     mark(&mut node.state);
                     node.issues.push(ReviewIssue::PremiseChanged{target:key.clone(),premise:p.key.clone()});
                 }
@@ -141,9 +150,9 @@ fn prepare_review(store:&VersionStore,index:&KnowledgeIndex,snapshot:&Snapshot,o
         }
         if let Some(record)=r{
             let knowledge::Record::Refutation(r)=&record.declaration else{unreachable!()};
-            if !pin_matches(store,snapshot,&r.target,&mut seen,&mut stats,l)?{
+            if !pin_matches(store,snapshot,&r.target,&mut seen,&mut node.pins,&mut stats,l)?{
                 mark(&mut node.state);node.issues.push(ReviewIssue::TargetChanged(key.clone()));
-            }else if !pin_matches(store,snapshot,&r.evidence,&mut seen,&mut stats,l)?{
+            }else if !pin_matches(store,snapshot,&r.evidence,&mut seen,&mut node.pins,&mut stats,l)?{
                 mark(&mut node.state);
                 node.issues.push(ReviewIssue::EvidenceChanged{target:key.clone(),evidence:r.evidence.key.clone()});
             }else{
@@ -212,7 +221,33 @@ fn prepare_review(store:&VersionStore,index:&KnowledgeIndex,snapshot:&Snapshot,o
         let after=local.get(key).map(|node|node.state);
         (before!=after).then(||ReviewTransition{key:key.clone(),before,after})
     }).collect();
-    Ok(ReviewPatch{local,region,blocked:blocked_count,stats,transitions})
+    // Remove all previous references in the region before installing
+    // replacements. Charge each distinct present ContentId only once,
+    // just as full audit_knowledge does, including its refutation branch.
+    let mut counts=BTreeMap::<ContentId,usize>::new();
+    let mut revision_bytes=old_revision_bytes;
+    for key in &region{
+        if let Some(pins)=pins_by_target.get(key){
+            for id in pins{
+                let count=counts.entry(*id).or_insert_with(||*pin_counts.get(id).expect("indexed pin"));
+                *count-=1;
+                if *count==0{revision_bytes-=store.content(*id).expect("historical content").len();}
+            }
+        }
+    }
+    for node in local.values(){
+        for id in &node.pins{
+            let count=counts.entry(*id).or_insert_with(||pin_counts.get(id).copied().unwrap_or(0));
+            if *count==0{
+                charge(&mut revision_bytes,store.content(*id).expect("snapshot content").len(),
+                    l.knowledge.max_hashed_payload_bytes,"global review revision bytes")?;
+            }
+            *count+=1;
+        }
+    }
+    stats.logical_revision_bytes=revision_bytes;
+    Ok(ReviewPatch{local,region,blocked:blocked_count,stats,transitions,
+        pin_counts:counts,logical_revision_bytes:revision_bytes})
 }
 impl ReviewIndex{
     pub fn at(&self)->CommitId{self.index.at()}
@@ -223,6 +258,7 @@ impl ReviewIndex{
     pub fn is_clear(&self)->bool{self.blocked==0}
     pub fn blocker_count(&self)->usize{self.blocked}
     pub fn limits(&self)->ReviewLimits{self.limits}
+    pub fn logical_revision_bytes(&self)->usize{self.logical_revision_bytes}
     /// The view is valid only for the exact immutable local snapshot.
     pub(in crate::version) fn check_at(&self,store:&VersionStore,at:CommitId)->Result<(),ImpactError>{
         if at!=self.at(){return Err(ImpactError::ForeignSnapshot);}
@@ -230,13 +266,19 @@ impl ReviewIndex{
     }
     pub fn advance(&mut self,store:&VersionStore,after:CommitId)->Result<ReviewAdvance,ImpactError>{
         let states=&self.states;let issues=&self.issues;let blocked=self.blocked;let limits=self.limits;
+        let pins=&self.pins_by_target;let counts=&self.pin_counts;let logical=self.logical_revision_bytes;
         let (impact,patch)=self.index.advance_checked(store,after,|index,snapshot,overlay,updates,impact|
-            prepare_review(store,index,snapshot,overlay,updates,impact,states,issues,blocked,limits))?;
-        for key in &patch.region{self.states.remove(key);self.issues.remove(key);}
+            prepare_review(store,index,snapshot,overlay,updates,impact,states,issues,blocked,pins,counts,logical,limits))?;
+        for key in &patch.region{self.states.remove(key);self.issues.remove(key);self.pins_by_target.remove(key);}
         for (key,node) in patch.local{
             self.states.insert(key.clone(),node.state);
+            if !node.pins.is_empty(){self.pins_by_target.insert(key.clone(),node.pins);}
             if !node.issues.is_empty(){self.issues.insert(key,node.issues);}
         }
+        for (id,count) in patch.pin_counts{
+            if count==0{self.pin_counts.remove(&id);}else{self.pin_counts.insert(id,count);}
+        }
+        self.logical_revision_bytes=patch.logical_revision_bytes;
         self.blocked=patch.blocked;
         Ok(ReviewAdvance{impact,stats:patch.stats,transitions:patch.transitions})
     }
@@ -252,7 +294,39 @@ impl VersionStore{
         let blocked=audit.states.values().filter(|s|blocked(**s)).count();
         let mut issues=BTreeMap::<ObjectKey,Vec<ReviewIssue>>::new();
         for issue in audit.issues{issues.entry(issue_key(&issue).clone()).or_default().push(issue);}
-        Ok(ReviewIndex{index,states:audit.states,issues,blocked,limits})
+        let mut pins_by_target=BTreeMap::<ObjectKey,BTreeSet<ContentId>>::new();
+        let snapshot=&index.snapshot;
+        for record in index.records.values(){
+            let pins=pins_by_target.entry(record.target.clone()).or_default();
+            match &record.declaration{
+                knowledge::Record::Derivation(d)=>{
+                    if let Some(id)=snapshot.get(&d.target.key){pins.insert(*id);}
+                    for p in &d.premises{if let Some(id)=snapshot.get(&p.key){pins.insert(*id);}}
+                }
+                knowledge::Record::Refutation(r)=>{
+                    if let Some(id)=snapshot.get(&r.target.key){
+                        pins.insert(*id);
+                        // Full audit tests evidence only when the target pin matches.
+                        if self.content_digest(*id)==Some(r.target.digest){
+                            if let Some(evidence)=snapshot.get(&r.evidence.key){pins.insert(*evidence);}
+                        }
+                    }
+                }
+            }
+        }
+        pins_by_target.retain(|_,pins|!pins.is_empty());
+        let mut pin_counts=BTreeMap::<ContentId,usize>::new();let mut logical_revision_bytes=0;
+        for pins in pins_by_target.values(){
+            for id in pins{
+                let count=pin_counts.entry(*id).or_default();
+                if *count==0{
+                    charge(&mut logical_revision_bytes,self.content(*id).expect("snapshot content").len(),
+                        k.max_hashed_payload_bytes,"global review revision bytes")?;
+                }
+                *count+=1;
+            }
+        }
+        Ok(ReviewIndex{index,states:audit.states,issues,blocked,pins_by_target,pin_counts,logical_revision_bytes,limits})
     }
 }
 #[cfg(test)]
@@ -338,6 +412,25 @@ mod tests{
         }
     }
 
+    #[test]
+    fn global_distinct_revision_budget_survives_incremental_reuse(){
+        let mut s=VersionStore::new();
+        let a=s.commit("main",s.genesis(),vec![put("a",b"aa"),put("b",b"bb"),put("c",b"cc"),put("d",b"dd")],"base").unwrap();
+        let edges=vec![s.derivation_edit(a,&k("b"),&[k("a")]).unwrap(),
+            s.derivation_edit(a,&k("d"),&[k("c")]).unwrap()];
+        let b=s.commit("main",a,edges,"edges").unwrap();
+        let knowledge=KnowledgeLimits{max_hashed_payload_bytes:8,..KnowledgeLimits::default()};
+        let mut index=s.review_index(b,ReviewLimits{knowledge,..ReviewLimits::default()}).unwrap();
+        assert_eq!(index.logical_revision_bytes(),8);
+        let c=s.commit("main",b,vec![put("a",b"aaaa")],"expand one region").unwrap();
+        assert!(s.audit_knowledge(c,knowledge).is_err());
+        assert!(index.advance(&s,c).is_err());
+        assert_eq!(index.at(),b);assert_eq!(index.logical_revision_bytes(),8);
+        let d=s.commit("main",c,vec![put("a",b"cc")],"share another region's payload").unwrap();
+        let delta=index.advance(&s,d).unwrap();check(&s,&index);
+        assert_eq!(delta.stats.logical_revision_bytes,6);
+        assert!(s.audit_knowledge(d,KnowledgeLimits{max_hashed_payload_bytes:6,..knowledge}).is_ok());
+    }
     #[test]
     fn advance_failure_does_not_change_review_or_dependency_index(){
         let mut s=VersionStore::new();
