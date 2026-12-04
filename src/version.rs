@@ -17,7 +17,9 @@ mod reason;
 mod reason_cache;
 mod normal;
 mod reason_graph;
-pub use reason_graph::{GraphOp, GraphNode, ReasonGraph, GraphLimits, GraphStats, GraphOutput, GraphReceipt};
+mod graph_cache;
+pub use graph_cache::{GraphCacheLimits, GraphCacheStats};
+pub use reason_graph::{GraphOp, GraphNode, ReasonGraph, GraphLimits, GraphStats, GraphOutput, GraphReceipt, GraphRebinding};
 pub use normal::Gf2NormalForm;
 pub use reason_cache::{ReasonCacheLimits, ReasonCacheStats};
 pub use reason::{ReasonOp, ReasonLimits, ReasonError, ReasonValue, ReasonReceipt,
@@ -127,6 +129,7 @@ pub struct VersionStore {
     commits: Vec<Commit>,
     branches: BTreeMap<String, CommitId>,
     reason_cache: std::sync::Mutex<reason_cache::ReasonCache>,
+    graph_cache: std::sync::Mutex<graph_cache::GraphCache>,
 }
 
 impl Default for VersionStore {
@@ -147,6 +150,7 @@ impl VersionStore {
             commits: vec![root],
             branches: BTreeMap::from([(String::from("main"), CommitId(0))]),
             reason_cache: std::sync::Mutex::new(reason_cache::ReasonCache::default()),
+            graph_cache: std::sync::Mutex::new(graph_cache::GraphCache::default()),
         }
     }
 
