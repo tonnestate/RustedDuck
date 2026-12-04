@@ -4266,12 +4266,10 @@ impl Database{
                                 }
                             }
                             let (schemas,domains,mut joined)=if capture{
-                                // Carry the immutable enclosing parameter
-                                // through left-preserving local stages.
-                                // RIGHT/FULL can null-extend that coordinate
-                                // and require a separate captured environment.
-                                if query.relations.len()>=8||query.joins.iter().any(|j|matches!(j,sql::JoinType::Right|sql::JoinType::Full)){
-                                    return Err(error("ancestor LATERAL capture requires left-preserving stages"));
+                                // The enclosing parameter is an immutable
+                                // environment, not part of local null extension.
+                                if query.relations.len()>=8{
+                                    return Err(error("ancestor LATERAL capture exceeds stage limit"));
                                 }
                                 let mut chain=query.clone();
                                 chain.relations.insert(0,parameter.clone());
@@ -4279,7 +4277,7 @@ impl Database{
                                 for (stage,_,_,_) in &mut chain.join_expressions{*stage+=1;}
                                 for (stage,_) in &mut chain.join_predicates{*stage+=1;}
                                 let (mut schemas,mut domains,mut rows)=self.derived_lateral_chain_scoped(
-                                    &chain,Some(parameter.alias.as_str()),cells,&mut local_scope)?;
+                                    &chain,Some((parameter.alias.as_str(),parameter_row.as_deref())),cells,&mut local_scope)?;
                                 if schemas.first()!=Some(&parameter_names)||domains.first()!=Some(&parameter_types){
                                     return Err(error("ancestor LATERAL parameter schema mismatch"));
                                 }
@@ -4297,10 +4295,11 @@ impl Database{
                             let width=local_width.checked_add(parameter_width).ok_or_else(||error("nested dependent width overflow"))?;
                             if width>256{return Err(error("nested dependent schema width limit"));}
                             charge(cells,joined.len().max(1),width)?;
-                            if !capture{
+                            if parameter_row.is_none(){joined.clear();}
+                            else if !capture{
                                 if let Some(row)=&parameter_row{
                                     for r in &mut joined{r.extend(row.iter().cloned());}
-                                }else{joined.clear();}
+                                }
                             }
                             let mut all_schemas=schemas.clone();all_schemas.push(parameter_names.clone());
                             let mut all_domains=domains;all_domains.push(parameter_types.clone());
@@ -4555,7 +4554,7 @@ impl Database{
         ->Result<(Vec<Vec<String>>,Vec<Vec<LogicalType>>,Vec<Vec<Value>>),DatabaseError>{
         self.derived_lateral_chain_scoped(q,None,cells,backups)
     }
-    fn derived_lateral_chain_scoped(&mut self,q:&Select,ancestor:Option<&str>,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)
+    fn derived_lateral_chain_scoped(&mut self,q:&Select,ancestor:Option<(&str,Option<&[Value]>)>,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)
         ->Result<(Vec<Vec<String>>,Vec<Vec<LogicalType>>,Vec<Vec<Value>>),DatabaseError>{
         use sql::{Name,Scalar,JoinType};
         use crate::predicate::Compare;
@@ -4578,6 +4577,12 @@ impl Database{
         }
         let first=self.catalog.get(&q.relations[0].table).ok_or_else(||error("unknown first LATERAL input"))?;
         let mut schemas=vec![first.names.clone()];let mut domains=vec![first.types.clone()];
+        if let Some((alias,row))=ancestor{
+            if alias!=aliases[0]||row.is_some_and(|r|r.len()!=schemas[0].len())||
+                first.rows!=usize::from(row.is_some()){
+                return Err(error("invalid immutable ancestor binding"));
+            }
+        }
         let mut prefix=q.relations[0].clone();
         for stage in 1..n{
             let kind=q.joins[stage-1];
@@ -4586,7 +4591,7 @@ impl Database{
             let mut inner=if let Some(d)=&source{
                 if !d.lateral{return Err(error("unmaterialized derived JOIN input"));}
                 let mut inner=parse_subquery(self,&d.query)?;
-                if stage>1{self.remap_lateral_inner_scoped(&mut inner,&prefix,&aliases,&schemas,&visible,ancestor)?;}
+                if stage>1{self.remap_lateral_inner_scoped(&mut inner,&prefix,&aliases,&schemas,&visible,ancestor.map(|(alias,_)|alias))?;}
                 Some(inner)
             }else{None};
             // Lower the dependent right side before binding its ON
@@ -4613,18 +4618,21 @@ impl Database{
                 if count==0||entry.names.len()!=entry.types.len(){return Err(error("invalid LATERAL chain right schema"));}
                 schemas.push(entry.names[..count].to_vec());domains.push(entry.types[..count].to_vec());
                 let bind=|name:&Name|->Result<Name,DatabaseError>{
-                    let mut found=None;
+                    let mut found=None;let mut inherited=None;
                     for side in 0..=stage{
                         if side<stage&&!visible[side]{continue;}
                         if name.qualifier.as_ref().is_some_and(|a|a!=&aliases[side]){continue;}
                         for (col,c) in schemas[side].iter().enumerate(){
                             if c==&name.column{
-                                if found.is_some(){return Err(error("ambiguous stage-local LATERAL JOIN column"));}
-                                found=Some((side,col));
+                                let target=if side==0&&ancestor.is_some()&&name.qualifier.is_none(){
+                                    &mut inherited
+                                }else{&mut found};
+                                if target.is_some(){return Err(error("ambiguous stage-local LATERAL JOIN column"));}
+                                *target=Some((side,col));
                             }
                         }
                     }
-                    let (side,col)=found.ok_or_else(||error("unknown stage-local LATERAL JOIN column"))?;
+                    let (side,col)=found.or(inherited).ok_or_else(||error("unknown stage-local LATERAL JOIN column"))?;
                     Ok(if side==stage||stage==1{Name{qualifier:Some(aliases[side].clone()),column:schemas[side][col].clone()}}
                         else{Name{qualifier:Some(prefix.alias.clone()),column:format!("_using_{side}_{col}")}})
                 };
@@ -4675,7 +4683,19 @@ impl Database{
             for (name,old) in stage_scope.into_iter().rev(){
                 self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
             }
-            let (names,types,rows)=result?;
+            let (names,types,mut rows)=result?;
+            if let Some((_,binding))=ancestor{
+                // Restore only the environment coordinates. Local
+                // columns remain NULL on unmatched right rows.
+                if let Some(binding)=binding{
+                    if matches!(kind,JoinType::Right|JoinType::Full){
+                        for r in &mut rows{
+                            let env=r.get_mut(..binding.len()).ok_or_else(||error("ancestor stage row width mismatch"))?;
+                            env.clone_from_slice(binding);
+                        }
+                    }
+                }else{rows.clear();}
+            }
             if stage>1{
                 let (name,old)=backups.pop().ok_or_else(||error("missing LATERAL prefix scope"))?;
                 if name!=prefix.table||old.is_some(){return Err(error("invalid LATERAL prefix scope"));}
@@ -7113,5 +7133,42 @@ mod captured_grouped_set_operand_tests{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(2)],vec![Value::Integer(4),Value::Integer(4)]]);
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod immutable_ancestor_outer_join_tests{
+    use super::*;
+    #[test]
+    fn full_local_stage_restores_ancestor_before_next_lateral(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT)",
+            "INSERT INTO a VALUES (10),(20)","INSERT INTO b VALUES (1)","INSERT INTO c VALUES (2)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.u FROM a CROSS JOIN LATERAL (SELECT p.u FROM b FULL JOIN c ON b.k=c.k CROSS JOIN LATERAL (SELECT a.k+COALESCE(c.k,b.k) AS u) p) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(10),Value::Integer(11)],vec![Value::Integer(10),Value::Integer(12)],
+            vec![Value::Integer(20),Value::Integer(21)],vec![Value::Integer(20),Value::Integer(22)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn right_local_stage_with_empty_left_and_nullable_environment(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT)",
+            "INSERT INTO a VALUES (10),(NULL)","INSERT INTO c VALUES (2)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.u,d.old FROM a CROSS JOIN LATERAL (SELECT p.u,b.k AS old FROM b RIGHT JOIN c ON b.k=c.k CROSS JOIN LATERAL (SELECT a.k+c.k AS u) p) d ORDER BY 1 NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(10),Value::Integer(12),Value::Null],
+            vec![Value::Null,Value::Null,Value::Null]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn empty_outer_right_stage_binds_but_never_creates_parameter_rows(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT)","INSERT INTO c VALUES (2)"]{db.execute(q).unwrap();}
+        db.execute("CREATE TABLE out AS SELECT d.u FROM a CROSS JOIN LATERAL (SELECT p.u FROM b RIGHT JOIN c ON b.k=c.k CROSS JOIN LATERAL (SELECT CAST(a.k+c.k AS BIGINT) AS u) p) d").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
+        assert_eq!(db.catalog["out"].rows,0);
+        assert_eq!(db.catalog.len(),4);
     }
 }
