@@ -448,6 +448,38 @@ impl VersionStore{
         }
         let max=limits.max_response_bytes;
         match op{
+            "snapshot_identity"=>{
+                f.allow(&["op","at"])?;
+                let at=f.id("at")?;
+                let snapshot=self.get_commit(at)?.snapshot();
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"snapshot_digest\":")?;w.hex(&snapshot.merkle_digest())?;
+                w.raw(",\"objects\":")?;w.raw(&snapshot.len().to_string())?;
+                w.raw(",\"nodes\":")?;w.raw(&snapshot.node_count().to_string())?;
+                w.raw("}")?;Ok(w.out)
+            }
+            "snapshot_diff"=>{
+                f.allow(&["op","before","after"])?;
+                let (changes,stats)=self.diff_with_stats(f.id("before")?,f.id("after")?)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"changes\":[")?;
+                for(i,change)in changes.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"key\":")?;w.key(&change.key)?;
+                    for (field,id) in [(",\"before\":",change.before),(",\"after\":",change.after)]{
+                        w.raw(field)?;
+                        match id{
+                            Some(id)=>w.hex(&self.content_digest(id).expect("snapshot content"))?,
+                            None=>w.raw("null")?,
+                        }
+                    }
+                    w.raw("}")?;
+                }
+                w.raw(&format!(r#"],"stats":{{"compared_subtrees":{},"shared_subtrees":{},"skipped_entries":{}}}}}"#,
+                    stats.compared_subtrees,stats.shared_subtrees,stats.skipped_entries))?;
+                Ok(w.out)
+            }
             "head"=>{
                 f.allow(&["op","branch"])?;
                 acknowledgement(self.head(f.text("branch")?)?,max)
@@ -728,6 +760,20 @@ mod tests{
             Some(ReasonValue::Integer(81).to_payload().as_slice()));
         let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
         assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn snapshot_identity_and_structural_diff_json(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"b"},"encoding":"utf8","payload":"two"}]}"#);
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"1","message":"edit","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"three"}]}"#);
+        let identity=run(&mut s,r#"{"op":"snapshot_identity","at":"2"}"#);
+        assert!(identity.contains(r#""objects":2,"nodes":3"#));
+        let diff=run(&mut s,r#"{"op":"snapshot_diff","before":"1","after":"2"}"#);
+        assert!(diff.contains(r#""skipped_entries":1"#));
+        assert!(diff.contains(r#""name":"a""#));
+        assert!(!diff.contains(r#""name":"b""#));
+        assert!(run(&mut s,r#"{"op":"snapshot_diff","before":"2","after":"2"}"#).contains(r#""changes":[]"#));
     }
 
     #[test]
