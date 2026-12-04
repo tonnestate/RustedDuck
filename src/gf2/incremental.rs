@@ -55,6 +55,10 @@ pub fn calibrate(rounds:usize)->Result<Calibration,Gf2Error>{
         let rhs=[0x123456789abcdef0u64;N];
         let start=Instant::now();
         for _ in 0..rounds{
+            #[cfg(feature="explicit-simd")]
+            if crate::simd::xor_packed(black_box(&mut lhs[..]),black_box(&rhs[..])){
+                continue;
+            }
             for (a,b) in black_box(&mut lhs).iter_mut().zip(black_box(&rhs)){
                 *a^=*b;
             }
