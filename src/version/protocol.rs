@@ -31,6 +31,8 @@ pub enum MemoryJsonError {
     Merkle(MerkleSyncError),
     Replica(ReplicaError),
     Gf2Merge(Gf2MergeError),
+    Impact(ImpactError),
+    Refresh(RefreshError),
 }
 impl From<VersionError> for MemoryJsonError {
     fn from(e:VersionError)->Self { Self::Version(e) }
@@ -56,6 +58,8 @@ impl From<ReplicaError> for MemoryJsonError {
 impl From<Gf2MergeError> for MemoryJsonError {
     fn from(e:Gf2MergeError)->Self { Self::Gf2Merge(e) }
 }
+impl From<ImpactError> for MemoryJsonError {fn from(e:ImpactError)->Self{Self::Impact(e)}}
+impl From<RefreshError> for MemoryJsonError {fn from(e:RefreshError)->Self{Self::Refresh(e)}}
 impl MemoryJsonError {
     /// Stable coarse error codes. No user payload is echoed.
     pub fn code(&self)->&'static str {
@@ -93,6 +97,12 @@ impl MemoryJsonError {
             Self::Gf2Merge(Gf2MergeError::Version(VersionError::StaleHead{..}))=>"stale_head",
             Self::Gf2Merge(Gf2MergeError::Version(VersionError::MergeConflict(_)))=>"merge_conflict",
             Self::Gf2Merge(_)=>"gf2_merge_error",
+            Self::Impact(ImpactError::Limit(_))|Self::Refresh(RefreshError::Limit(_))=>"limit",
+            Self::Refresh(RefreshError::Reason(ReasonError::ReviewRequired(..)))|Self::Refresh(RefreshError::Refutation(_))=>"review_required",
+            Self::Refresh(RefreshError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Refresh(RefreshError::Changed(_))=>"refresh_conflict",
+            Self::Impact(_)=>"impact_error",
+            Self::Refresh(_)=>"refresh_error",
         }
     }
     pub fn error_json(&self)->String {
@@ -395,6 +405,14 @@ fn graph_operation(name:&str)->Result<GraphOp>{
         name=>GraphOp::Kernel(reason_op(name)?),
     })
 }
+fn impact_limits(limits:MemoryJsonLimits)->ImpactLimits{
+    let k=limits.context.knowledge;
+    let d=ImpactLimits::default();
+    ImpactLimits{max_objects:k.max_objects.min(d.max_objects),max_records:k.max_objects.min(d.max_records),
+        max_edges:k.max_edges.min(d.max_edges),max_metadata_bytes:k.max_metadata_bytes.min(d.max_metadata_bytes),
+        max_changes:k.max_objects.min(d.max_changes),max_affected:limits.context.max_objects.min(d.max_affected),
+        max_traversed_edges:d.max_traversed_edges.min(k.max_edges.saturating_mul(2))}
+}
 fn graph_limits(limits:MemoryJsonLimits)->GraphLimits{
     GraphLimits{max_nodes:limits.max_edits,reason:reason_limits(limits),..GraphLimits::default()}
 }
@@ -601,11 +619,39 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
         match op{
+            "knowledge_impact"=>{
+                f.allow(&["op","before","after"])?;
+                let mut index=self.knowledge_index(f.id("before")?,impact_limits(limits))?;
+                let impact=index.advance(self,f.id("after")?)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"changed_objects\":")?;w.keys(&impact.delta.changed_objects)?;
+                w.raw(",\"changed_metadata_targets\":")?;w.keys(&impact.delta.changed_metadata_targets)?;
+                w.raw(",\"affected\":")?;w.keys(&impact.delta.affected)?;
+                let s=impact.stats;
+                w.raw(&format!(r#","stats":{{"changed_snapshot_keys":{},"decoded_records":{},"affected_keys":{},"traversed_edges":{},"skipped_snapshot_entries":{}}}}}"#,
+                    s.changed_snapshot_keys,s.decoded_records,s.affected_keys,s.traversed_edges,s.skipped_snapshot_entries))?;
+                Ok(w.out)
+            }
+            "refresh_graphs"=>{
+                f.allow(&["op","branch","expected","baseline","allowed"])?;
+                let d=RefreshLimits::default();
+                let l=RefreshLimits{max_graphs:d.max_graphs.min(limits.max_edits),
+                    max_total_nodes:d.max_total_nodes.min(limits.max_edits),
+                    max_total_recipe_bytes:d.max_total_recipe_bytes.min(limits.context.max_logical_payload_bytes),
+                    max_total_output_bytes:d.max_total_output_bytes.min(limits.context.max_logical_payload_bytes),
+                    impact:impact_limits(limits),graph:graph_limits(limits)};
+                let mut allowed=BTreeSet::new();
+                for n in array(f.required("allowed")?,l.max_graphs)?{
+                    if !allowed.insert(key(n)?){return Err(MemoryJsonError::Invalid("duplicate allowed graph"));}
+                }
+                let r=self.refresh_affected_graphs(f.text("branch")?,f.id("expected")?,f.id("baseline")?,&allowed,l)?;
+                acknowledgement(r.commit,max)
+            }
             "replica_index_stats"=>{
                 f.allow(&["op"])?;
                 let stats=self.replica_index_stats(ReplicaLimits::default())?;
@@ -994,6 +1040,27 @@ mod tests{
             Some(ReasonValue::Integer(81).to_payload().as_slice()));
         let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
         assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn incremental_impact_and_graph_refresh_json(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["1","2"]}]}"#);
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let revision=s.revision(CommitId(1),&x).unwrap();
+        let mut w=Writer::new(1024);w.revision(&revision).unwrap();
+        let command=format!(r#"{{"op":"reason_graph_store","branch":"main","expected":"1","graph":{{"nodes":[{{"type":"input","revision":{}}},{{"type":"apply","operation":"sum","operands":["0"]}}],"outputs":["1"]}},"output":{{"kind":"state","name":"sum"}},"message":"derive"}}"#,w.out);
+        run(&mut s,&command);
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"2","message":"change","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["4","5"]}]}"#);
+        let impact=run(&mut s,r#"{"op":"knowledge_impact","before":"2","after":"3"}"#);
+        assert!(impact.contains(r#""decoded_records":0"#));assert!(impact.contains(r#""name":"sum""#));
+        let refresh=r#"{"op":"refresh_graphs","branch":"main","expected":"3","baseline":"2","allowed":[{"kind":"state","name":"sum"}]}"#;
+        assert!(s.execute_memory_json(refresh,MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()}).is_err());
+        assert_eq!(s.commit_count(),4);
+        assert_eq!(run(&mut s,refresh),r#"{"ok":true,"commit":"4"}"#);
+        let result=ObjectKey::new(ObjectKind::State,"sum");
+        assert_eq!(s.get(CommitId(4),&result).unwrap(),Some(ReasonValue::Integer(9).to_payload().as_slice()));
+        assert!(s.verify_stored_graph(CommitId(4),&result,GraphLimits::default()).unwrap());
     }
 
     #[test]
