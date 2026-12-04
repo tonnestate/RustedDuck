@@ -1,9 +1,13 @@
-//! Experimental in-memory version store for typed knowledge objects.
+//! Experimental native version store for typed knowledge objects.
 //!
-//! Identity is local to one VersionStore. Content IDs intern exact byte
-//! sequences, not hashes; no cross-store identity, durability, cryptographic
-//! integrity, SQL integration or semantic equivalence is claimed.
+//! Local IDs intern exact bytes. Canonical SHA-256 digests identify content
+//! and logical commits across stores. V1 archives support bounded recovery
+//! and single-owner atomic Unix checkpoints, not automatic WAL durability.
 //! Snapshots share immutable payloads but currently copy their ordered map.
+//! No SQL integration, semantic equivalence or concurrent writer protocol.
+
+mod persistence;
+pub use persistence::{ArchiveError, ArchiveLimits, VersionDigest};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
