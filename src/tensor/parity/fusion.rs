@@ -1,7 +1,7 @@
 //! Pointwise operator fusion over a common GF(2) domain.
 //! Unlike multiplication of scalar counts, this sums the product before
 //! marginalization. Tensor operands may share any linear forms.
-use super::{AxisBinding, ParityBudget, ParityContraction, ParityRoute,
+use super::{AxisBinding, ParityContraction, ParityRoute,
     AdaptiveParityBudget, contract_stages, finish, charge, checked_size};
 use crate::tensor::{Core,TensorTrain};
 use crate::gf2::{Gf2Error, state_count, mobius::AffineSpace,
@@ -127,7 +127,7 @@ impl FusedExpression{
     pub fn new(width:usize,mut tensors:Vec<TensorOperand>,mut factors:Vec<AxisBinding>,
         base:Option<AffineSpace>)->Result<Self,Gf2Error>
     {
-        if base.as_ref().is_some_and(|b|b.width()!=width)
+        if base.as_ref().map_or(false,|b|b.width()!=width)
             ||tensors.iter().flat_map(|t|t.axes.iter()).chain(&factors)
                 .flat_map(|a|a.forms()).any(|f|f.width()!=width){
             return Err(Gf2Error::InvalidShape);
@@ -270,6 +270,7 @@ fn direct(p:&Prepared,forms:&[BitVector],rank:usize,independent:bool,
 #[cfg(test)]
 mod tests{
     use super::*;
+    use super::super::ParityBudget;
     fn v(w:usize,i:&[usize])->BitVector{BitVector::from_indices(w,i).unwrap()}
     fn a(w:usize,i:&[usize],weights:&[i128],d:i128)->AxisBinding{
         AxisBinding::new(vec![v(w,i)],weights.to_vec(),d).unwrap()
