@@ -46,7 +46,8 @@ pub use reason::{ReasonOp, ReasonLimits, ReasonError, ReasonValue, ReasonReceipt
     encode_gf2_rows, decode_gf2_rows};
 pub use protocol::{MemoryJsonLimits, MemoryJsonError, decode_merkle_payload_json};
 pub use context::{ContextLimits, ContextPolicy, ContextError, ContextEntry,
-    ContextManifest, ContextDelta, ContextPackage, ContextCache, ContextPatch, ContextSession};
+    ContextManifest, ContextDelta, ContextPackage, ContextCache, ContextPatch, ContextSession,
+    ContextCandidate, ContextPlanLimits, ContextPlanError, ContextOmission, ContextDecision, ContextPlanStats, ContextPlan};
 pub use codec::{decode_i64_vector, encode_i64_vector};
 pub use persistence::{ArchiveError, ArchiveLimits, VersionDigest};
 #[cfg(unix)]
