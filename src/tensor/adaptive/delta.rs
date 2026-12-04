@@ -147,6 +147,92 @@ fn apply_step(a:&Core,b:&Core,old_input:&[i128],new_input:&[i128],old_output:&[i
 }
 
 impl<'a> PreparedGridInner<'a>{
+    /// Transactional lazy delta update. Work only between the latest
+    /// valid prefix before the first edit and the earliest valid suffix
+    /// after the final edit. Reuse an old local transfer by its certified
+    /// input/output environments when both are available; otherwise
+    /// perform the ordinary adaptive transfer. This also supports a
+    /// cold or partly warmed grid. The cache keeps exactly the intervals
+    /// proved unchanged or newly computed.
+    pub fn update_weights_delta(&mut self,edits:&[(usize,Vec<u64>)],
+        policy:DeltaPolicy,work:&mut usize)->Option<(i128,DeltaStats)>
+    {
+        let before=*work;
+        let axes=self.weights.len();
+        kernel_charge(work,self.weights.iter().try_fold(axes,|n,w|n.checked_add(w.len()))?)?;
+        let mut weights=self.weights.clone();
+        let mut seen=vec![false;axes];
+        let mut first=axes;let mut last=0;
+        let mut stats=DeltaStats::default();
+        for (i,w) in edits{
+            let old=self.weights.get(*i)?;
+            if seen[*i]||w.len()!=old.len(){return None;}
+            seen[*i]=true;
+            kernel_charge(work,w.len())?;
+            if w!=old{
+                first=first.min(*i);last=last.max(*i);
+                stats.changed_axes+=1;
+                stats.changed_coordinates=stats.changed_coordinates.checked_add(
+                    old.iter().zip(w).filter(|(x,y)|x!=y).count())?;
+                weights[*i].clone_from(w);
+            }
+        }
+        if stats.changed_axes==0{
+            // No mutation is required. evaluate() publishes its caches
+            // only after its complete contraction has succeeded.
+            let (value,reuse)=self.evaluate(work)?;
+            stats.full_transfers=reuse.transfers;
+            stats.reused_environments=reuse.reused_prefix_axes+reuse.reused_suffix_axes;
+            stats.charged_work=before-*work;
+            return Some((value,stats));
+        }
+        let start=(0..=first).rev().find(|&i|self.prefix[i].is_some())?;
+        let end=(last+1..=axes).find(|&i|self.suffix[i].is_some())?;
+        let mut state=self.prefix[start].as_ref()?.clone();
+        kernel_charge(work,state.len())?;
+        let mut pending=Vec::new();
+        let mut remaining=policy.delta_work;
+        stats.reused_environments=self.prefix[..=first].iter().filter(|v|v.is_some()).count()
+            +self.suffix[last+1..].iter().filter(|v|v.is_some()).count();
+        for i in start..end{
+            let a=&self.left.cores[i];let b=&self.right.cores[i];
+            state=if let (Some(old),Some(output))=(&self.prefix[i],&self.prefix[i+1]){
+                apply_step(a,b,old,&state,output,&self.weights[i],&weights[i],
+                    self.max_scratch,policy,&mut remaining,work,&mut stats)?
+            }else{
+                let p=plan(a,b,&weights[i],self.max_scratch)?;
+                kernel_charge(work,p.work)?;
+                stats.full_transfers+=1;
+                transfer(a,b,&state,&weights[i],p)?
+            };
+            kernel_charge(work,state.len())?;
+            pending.push((i+1,state.clone()));
+        }
+        let right=self.suffix[end].as_ref()?;
+        if state.len()!=right.len(){return None;}
+        kernel_charge(work,state.len().checked_mul(2)?)?;
+        let value=state.iter().zip(right).try_fold(0i128,|s,(&a,&b)|
+            s.checked_add(a.checked_mul(b)?))?;
+        // If the updated boundary is exactly equal to its predecessor,
+        // every old downstream prefix beyond the last edit remains valid.
+        // This is an equality certificate, not a fingerprint.
+        let preserve_tail=if let Some(old)=&self.prefix[end]{
+            kernel_charge(work,state.len())?;
+            old==&state
+        }else{false};
+        for p in &mut self.prefix[first+1..=end]{*p=None;}
+        if !preserve_tail{
+            for p in &mut self.prefix[end+1..]{*p=None;}
+        }else{
+            stats.reused_environments+=self.prefix[end+1..].iter().filter(|v|v.is_some()).count();
+        }
+        for p in &mut self.suffix[..=last]{*p=None;}
+        for (i,v) in pending{self.prefix[i]=Some(v);}
+        self.weights=weights;self.cached=Some(value);
+        stats.charged_work=before-*work;
+        Some((value,stats))
+    }
+
     /// Update a fully warmed pair of forward/backward environments.
     /// Both directions are maintained for subsequent local edits.
     /// Returns None without changing weights or caches on any decline;
@@ -311,5 +397,53 @@ mod tests{
         assert_eq!(stats.delta_transfers,0);
         assert!(stats.full_transfers>0);
         assert_eq!(value,t.weighted_grid_inner_adaptive(&t,&weights,1024,&mut 1000000).unwrap().value);
+    }
+
+    #[test]
+    fn lazy_delta_updates_only_the_interval_and_can_repeat_without_full_warming(){
+        let t=train();let mut weights=vec![vec![1,2,3];4];
+        let mut p=PreparedGridInner::new(&t,&t,&weights,1024,&mut 1000000).unwrap();
+        p.evaluate(&mut 1000000).unwrap();
+        p.warm_suffix(&mut 1000000).unwrap();
+        weights[2]=vec![1,0,3];
+        let (value,stats)=p.update_weights_delta(&[(2,weights[2].clone())],
+            policy(),&mut 1000000).unwrap();
+        assert_eq!(stats.full_transfers+stats.delta_transfers,1);
+        assert_eq!(value,t.weighted_grid_inner_adaptive(&t,&weights,1024,&mut 1000000).unwrap().value);
+        for edits in [vec![(0,vec![3,0,1]),(3,vec![2,2,0])],vec![(1,vec![0,0,0])],
+            vec![(1,vec![3,2,1])]]{
+            for (i,w) in &edits{weights[*i]=w.clone();}
+            let (value,_)=p.update_weights_delta(&edits,policy(),&mut 1000000).unwrap();
+            assert_eq!(value,t.weighted_grid_inner_adaptive(&t,&weights,1024,&mut 1000000).unwrap().value);
+            assert_eq!(p.evaluate(&mut 0).unwrap().0,value);
+        }
+    }
+
+    #[test]
+    fn lazy_delta_cold_start_and_failed_budget_are_atomic(){
+        let t=train();let mut weights=vec![vec![1,2,3];4];
+        let mut p=PreparedGridInner::new(&t,&t,&weights,1024,&mut 1000000).unwrap();
+        weights[1]=vec![2,2,3];
+        let (value,_)=p.update_weights_delta(&[(1,weights[1].clone())],policy(),&mut 1000000).unwrap();
+        assert_eq!(value,t.weighted_grid_inner_adaptive(&t,&weights,1024,&mut 1000000).unwrap().value);
+        let prefix=p.prefix.clone();let suffix=p.suffix.clone();
+        assert!(p.update_weights_delta(&[(1,vec![1,1,1])],policy(),&mut 1).is_none());
+        assert_eq!(p.prefix,prefix);assert_eq!(p.suffix,suffix);assert_eq!(p.weights,weights);
+        assert_eq!(p.evaluate(&mut 0).unwrap().0,value);
+    }
+
+    #[test]
+    fn unchanged_boundary_preserves_later_prefixes(){
+        let t=TensorTrain::from_separable_sum(&[1],&[vec![vec![1,0],vec![2,3],vec![1,2]]],
+            &mut 10000).unwrap();
+        let w=vec![vec![1,1];3];
+        let mut p=PreparedGridInner::new(&t,&t,&w,64,&mut 100000).unwrap();
+        let expected=p.evaluate(&mut 100000).unwrap().0;
+        p.warm_suffix(&mut 100000).unwrap();
+        let old=p.prefix.clone();
+        let (value,_)=p.update_weights_delta(&[(0,vec![1,99])],policy(),&mut 100000).unwrap();
+        assert_eq!(value,expected);
+        assert_eq!(p.prefix,old);
+        assert_eq!(p.evaluate(&mut 0).unwrap().0,expected);
     }
 }
