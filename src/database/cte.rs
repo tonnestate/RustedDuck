@@ -3843,6 +3843,54 @@ impl Database{
         for (_,a,_,b) in &mut query.join_expressions{rewrite(a,&bind)?;rewrite(b,&bind)?;}
         Ok(())
     }
+    // Explicit qualified captures in a direct query block. Local
+    // aliases shadow the enclosing parameter. Opaque nested SQL is
+    // deliberately not inspected here; each child binds separately.
+    fn qualified_parameter_capture(q:&Select,outer:&str)->bool{
+        use sql::{Condition as C,Scalar as S};
+        let name=|n:&sql::Name|n.qualifier.as_deref()==Some(outer);
+        fn scalar(e:&S,n:&impl Fn(&sql::Name)->bool)->bool{
+            match e{
+                S::Column(v)=>n(v),
+                S::Cast(a,..)|S::Not(a)|S::TemporalPart(_,a,_)=>scalar(a,n),
+                S::Binary(_,a,b)|S::Logic(_,a,b)|S::TemporalDiff(_,a,b,_)=>scalar(a,n)||scalar(b,n),
+                S::BinaryCall(_,args)|S::ListCall(_,args)|S::TemporalCall(_,args)=>args.iter().any(|a|scalar(a,n)),
+                _=>false,
+            }
+        }
+        fn condition(e:&C,n:&impl Fn(&sql::Name)->bool)->bool{
+            match e{
+                C::Compare(v,..)|C::RealCompare(v,..)|C::TextCompare(v,..)|C::IsNull(v)|C::Truth(v)|C::SubqueryCompare(v,..)=>n(v),
+                C::Regex(v)=>n(&v.column),C::Pattern(v)=>n(&v.column),
+                C::ColumnCompare(a,_,b)=>n(a)||n(b),
+                C::And(a,b)|C::Or(a,b)=>condition(a,n)||condition(b,n),
+                C::Not(a)=>condition(a,n),
+                _=>false,
+            }
+        }
+        fn item(i:&Item,n:&impl Fn(&sql::Name)->bool)->bool{
+            match i{
+                Item::Column(v)|Item::Aggregate(_,Some(v))=>n(v),
+                Item::Regex(v)=>n(&v.column),Item::TextTransform(v)=>n(&v.column),Item::Pattern(v)=>n(&v.column),
+                Item::Expression(e)|Item::AggregateExpression(_,e)=>scalar(e,n),
+                _=>false,
+            }
+        }
+        let direct=!q.relations.iter().any(|r|r.alias==outer)&&(
+            q.items.iter().any(|i|item(i,&name))||
+            q.filter.as_ref().is_some_and(|p|condition(p,&name))||
+            q.groups.iter().any(&name)||
+            q.grouping_sets.as_ref().is_some_and(|sets|sets.iter().flatten().any(&name))||
+            q.distinct.as_ref().is_some_and(|on|on.iter().any(&name))||
+            q.having.as_ref().is_some_and(|h|condition(&h.predicate,&name)||h.aggregates.iter().any(|(_,i,_)|item(i,&name)))||
+            q.qualify.as_ref().is_some_and(|p|condition(p,&name))||
+            q.order.iter().any(|o|matches!(&o.key,sql::OrderKey::Column(n) if name(n)))||
+            q.equalities.iter().any(|(a,b)|name(a)||name(b))||
+            q.range_comparisons.iter().any(|(a,_,b)|name(a)||name(b))||
+            q.join_expressions.iter().any(|(_,a,_,b)|scalar(a,&name)||scalar(b,&name))||
+            q.join_predicates.iter().any(|(_,p)|scalar(p,&name)));
+        direct||q.set_ops.iter().any(|(_,rhs)|Self::qualified_parameter_capture(rhs,outer))
+    }
     // Direct compound operands each have their own lexical FROM
     // scope. Inspect every branch before creating any parameter
     // classes; grouped/derived operands are still handled separately.
@@ -4058,14 +4106,27 @@ impl Database{
             let result=(||{
                 let parameter=sql::Relation{table:param_name,alias:outer_alias.clone(),json_source:None,
                     series_source:None,unnest_source:None,ppr_source:None,derived:None};
-                // CTE definitions use the ordinary lexical catalog.
-                // Keep all definitions alive through typed execution,
-                // including shadowed base tables, and restore in reverse
-                // order on success or failure. They are not implicitly
-                // correlated to the synthetic parameter relation.
-                for cte in std::mem::take(&mut query.ctes){
+                // A directly qualified outer reference in a nonrecursive
+                // CTE uses the same typed parameter as the body. Ordinary
+                // definitions and shadowing retain their original semantics.
+                for mut cte in std::mem::take(&mut query.ctes){
                     let name=cte.name.clone();
-                    let entry=self.cte_entry(cte,cells)?;
+                    let entry=if Self::qualified_parameter_capture(&cte.source,&parameter.alias){
+                        if cte.recursive{return Err(error("correlated recursive CTE definition not yet supported"));}
+                        let (_,w,_)=self.compound_dependent_layout(&cte.source,&parameter.alias,&parameter_names)?;
+                        let w=w.checked_add(parameter_width).ok_or_else(||error("dependent CTE width overflow"))?;
+                        if w>256{return Err(error("dependent CTE physical width limit"));}
+                        let mut definition_scope=Vec::new();
+                        let result=(||{
+                            self.prepare_dependent_compound(&mut cte.source,&parameter,&parameter_names,&parameter_types,
+                                parameter_row.as_deref(),cells,&mut definition_scope)?;
+                            self.cte_entry(cte,cells)
+                        })();
+                        for (name,old) in definition_scope.into_iter().rev(){
+                            self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
+                        }
+                        result?
+                    }else{self.cte_entry(cte,cells)?};
                     let old=self.catalog.insert(name.clone(),entry);
                     local_scope.push((name,old));
                 }
@@ -6573,6 +6634,46 @@ mod chained_compound_and_deferred_tests{
         let q="SELECT d.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (SELECT q.v AS v FROM (SELECT k,v FROM b) q WHERE q.k=a.k) d ORDER BY 1";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(7)],vec![Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod captured_cte_definition_tests{
+    use super::*;
+    #[test]
+    fn correlated_cte_definition_filters_and_projects_outer_parameter(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2),(3)","INSERT INTO b VALUES (1,7),(1,9),(2,3)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a LEFT JOIN LATERAL (WITH x AS (SELECT b.v+a.k AS v FROM b WHERE b.k=a.k), y AS (SELECT MAX(v) AS v FROM x) SELECT y.v FROM y) d ON TRUE ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(5)],
+            vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn scalar_and_compound_cte_capture_keep_parameter_identity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (WITH x AS (SELECT a.k AS v UNION ALL SELECT a.k+10 AS v) SELECT MAX(x.v) AS v FROM x) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(11)],vec![Value::Integer(2),Value::Integer(12)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn explicit_capture_respects_local_alias_and_failed_definition_restores_catalog(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","INSERT INTO a VALUES (1)","INSERT INTO b VALUES (9)"]{db.execute(q).unwrap();}
+        let q=parse_subquery(&db,"SELECT a.k FROM b a").unwrap();
+        assert!(!Database::qualified_parameter_capture(&q,"a"));
+        let q=parse_subquery(&db,"SELECT b.k FROM b WHERE b.k=a.k").unwrap();
+        assert!(Database::qualified_parameter_capture(&q,"a"));
+        assert!(db.execute("SELECT d.v FROM a CROSS JOIN LATERAL (WITH b AS (SELECT a.k AS k), q AS (SELECT a.missing AS v FROM b) SELECT q.v FROM q) d").is_err());
+        let ResultSet::Rows{rows,..}=db.execute("TABLE b").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9)]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
