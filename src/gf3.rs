@@ -55,7 +55,8 @@ impl TritVector{
 #[derive(Clone,Copy,Debug)]
 pub struct ReachLimits{
     pub max_columns:usize,
-    /// Number of distinct states retained by the residual search.
+    /// Maximum distinct table states in one residual component.
+    /// Affine free-coordinate enumeration does not allocate a state table.
     pub max_states:usize,
     /// Charged algebraic operations and residual transitions, not CPU time.
     pub max_work:usize,
@@ -300,7 +301,7 @@ fn solve_components(columns:&[Column],target:TritVector,selected:&mut [bool],
     // Every nonzero column lies in one connected coordinate component.
     // Components are independent direct summands, so their Boolean
     // witnesses concatenate and their state tables need not coexist.
-    let mut parent=std::array::from_fn::<_,128,_>(|i|i);
+    let mut parent:[usize;128]=std::array::from_fn(|i|i);
     let mut covered=0u128;
     for c in columns{
         let mut bits=c.value.ones|c.value.twos;
@@ -599,6 +600,22 @@ mod tests{
         let r=reach_boolean(3,&columns,v(2,3),ReachLimits::default()).unwrap();
         assert!(verify_boolean(3,&columns,v(2,3),&r.witness.unwrap()));
         assert_eq!(r.stats.free_search_components,0);
+    }
+
+    #[test]
+    fn affine_basis_slots_do_not_depend_on_original_column_indices(){
+        let mut original=vec![v(1,2);130];
+        original.push(v(3,2));
+        let columns:Vec<_>=original.iter().copied().enumerate()
+            .map(|(index,value)|Column{index,value}).collect();
+        let mut stats=ReachStats{independent_residual:true,..ReachStats::default()};
+        let mut selected=vec![false;original.len()];
+        assert!(residual_search(&columns,v(3,2),&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.residual_rank,2);
+        assert_eq!(stats.residual_nullity,129);
+        assert!(selected[130]);assert!(selected[..130].iter().all(|&x|!x));
+        assert!(verify_boolean(2,&original,v(3,2),&selected));
     }
 
     #[test]
