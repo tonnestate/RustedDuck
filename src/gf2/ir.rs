@@ -138,8 +138,35 @@ impl Program {
         if id.0<self.nodes.len(){Ok(())}else{Err(Gf2Error::InvalidShape)}
     }
 
+    /// Bounded associative normalization. Repeated edges retain their
+    /// multiplicity. On a shared DAG that would expand too far, keep
+    /// its compact original expression instead of distributing it.
+    fn flatten_associative(&self,children:&[NodeId],product:bool)->Option<Vec<NodeId>>{
+        let mut remaining=self.normalization_work.min(4096);
+        if children.len()>remaining{return None;}
+        let mut pending=children.to_vec();
+        let mut leaves=Vec::new();
+        while let Some(id)=pending.pop(){
+            remaining=remaining.checked_sub(1)?;
+            let nested=match &self.nodes[id.0]{
+                Node::Product(c) if product=>Some(c),
+                Node::Sum(c) if !product=>Some(c),
+                _=>None,
+            };
+            if let Some(c)=nested{
+                if c.len().checked_add(pending.len())?>remaining{return None;}
+                pending.extend_from_slice(c);
+            }else{
+                leaves.push(id);
+            }
+        }
+        Some(leaves)
+    }
+
     pub fn sum(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error> {
         for &id in children {self.check(id)?;}
+        let flattened=self.flatten_associative(children,false);
+        let children=flattened.as_deref().unwrap_or(children);
         let mut nodes=Vec::new();
         let mut constant=0u128;
         for &id in children {
@@ -157,6 +184,8 @@ impl Program {
 
     pub fn product(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error> {
         for &id in children {self.check(id)?;}
+        let flattened=self.flatten_associative(children,true);
+        let children=flattened.as_deref().unwrap_or(children);
         if children.iter().any(|id|self.nodes[id.0]==Node::Constant(0)){
             return Ok(self.constant(0));
         }
@@ -742,5 +771,40 @@ mod tests{
         let mut e=Evaluator::new(&p,budget());
         assert_eq!(e.evaluate(x),Ok(16));
         assert_eq!(e.evaluate(other),Ok(16));
+    }
+
+    #[test]
+    fn scalar_associativity_and_commutativity_share_graphs(){
+        let mut p=Program::new();
+        let forms=[v(1,&[0])];
+        let a=p.binary_count(1,&[DynamicWeight{forms:&forms,weights:&[1,2]}]).unwrap();
+        let b=p.binary_count(1,&[DynamicWeight{forms:&forms,weights:&[1,3]}]).unwrap();
+        let c=p.binary_count(1,&[DynamicWeight{forms:&forms,weights:&[1,4]}]).unwrap();
+        let ab=p.sum(&[a,b]).unwrap();
+        let bc=p.sum(&[b,c]).unwrap();
+        let x=p.sum(&[ab,c]).unwrap();
+        let y=p.sum(&[a,bc]).unwrap();
+        assert_eq!(x,y);
+        let ab=p.product(&[a,b]).unwrap();
+        let bc=p.product(&[b,c]).unwrap();
+        let x=p.product(&[ab,c]).unwrap();
+        let y=p.product(&[a,bc]).unwrap();
+        assert_eq!(x,y);
+        let mut e=Evaluator::new(&p,budget());
+        assert_eq!(e.evaluate(x),Ok(60));
+    }
+
+    #[test]
+    fn associative_normalization_does_not_expand_shared_dags_without_bound(){
+        let mut p=Program::with_normalization_budget(8);
+        let forms=[v(1,&[0])];
+        let a=p.binary_count(1,&[DynamicWeight{forms:&forms,weights:&[1,0]}]).unwrap();
+        let mut root=a;
+        for _ in 0..20{root=p.sum(&[root,root]).unwrap();}
+        assert!(p.len()<=21);
+        if let Node::Sum(children)=&p.nodes[root.0]{assert!(children.len()<=8);}
+        else{panic!("expected a compact sum");}
+        let mut e=Evaluator::new(&p,budget());
+        assert_eq!(e.evaluate(root),Ok(1<<20));
     }
 }
