@@ -5,6 +5,9 @@ use super::*;
 use super::knowledge::{self, Record};
 use std::collections::VecDeque;
 use sha2::{Digest,Sha256};
+mod planner;
+pub use planner::{ContextCandidate, ContextPlanLimits, ContextPlanError, ContextOmission,
+    ContextDecision, ContextPlanStats, ContextPlan};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ContextLimits {
