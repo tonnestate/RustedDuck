@@ -3,6 +3,8 @@
 //! and cycle-residual status. Recompute the same conservative fixed points
 //! as the full audit, including recovery when a cycle or refutation is removed.
 use super::*;
+mod certificate;
+pub use certificate::{ReviewCertificateLimits, ReviewCertificateError};
 
 #[derive(Clone,Copy,Debug)]
 pub struct ReviewLimits{
@@ -90,6 +92,40 @@ fn pin_matches(store:&VersionStore,snapshot:&Snapshot,r:&Revision,seen:&mut BTre
     }
     Ok(store.content_digest(id)==Some(r.digest))
 }
+fn direct_review(store:&VersionStore,snapshot:&Snapshot,key:&ObjectKey,present:bool,
+    d:Option<&IndexedRecord>,r:Option<&IndexedRecord>,seen:&mut BTreeSet<ContentId>,
+    stats:&mut ReviewStats,l:ReviewLimits)->Result<Local,ImpactError>{
+        let mut node=Local{state:if present{ReviewState::Untracked}else{ReviewState::Missing},
+            issues:Vec::new(),indegree:0,outside_blocker:false,pins:BTreeSet::new()};
+        if let Some(record)=d{
+            let knowledge::Record::Derivation(d)=&record.declaration else{unreachable!()};
+            if pin_matches(store,snapshot,&d.target,seen,&mut node.pins,stats,l)?{
+                node.state=ReviewState::Current;
+            }else{
+                mark(&mut node.state);node.issues.push(ReviewIssue::TargetChanged(key.clone()));
+            }
+            for p in &d.premises{
+                if !pin_matches(store,snapshot,p,seen,&mut node.pins,stats,l)?{
+                    mark(&mut node.state);
+                    node.issues.push(ReviewIssue::PremiseChanged{target:key.clone(),premise:p.key.clone()});
+                }
+            }
+        }
+        if let Some(record)=r{
+            let knowledge::Record::Refutation(r)=&record.declaration else{unreachable!()};
+            if !pin_matches(store,snapshot,&r.target,seen,&mut node.pins,stats,l)?{
+                mark(&mut node.state);node.issues.push(ReviewIssue::TargetChanged(key.clone()));
+            }else if !pin_matches(store,snapshot,&r.evidence,seen,&mut node.pins,stats,l)?{
+                mark(&mut node.state);
+                node.issues.push(ReviewIssue::EvidenceChanged{target:key.clone(),evidence:r.evidence.key.clone()});
+            }else{
+                node.state=ReviewState::DeclaredRefuted;
+                node.issues.push(ReviewIssue::RefutationDeclared{target:key.clone(),evidence:r.evidence.key.clone()});
+            }
+        }
+    Ok(node)
+}
+
 struct ReviewPatch{
     local:BTreeMap<ObjectKey,Local>,
     region:BTreeSet<ObjectKey>,
@@ -132,34 +168,7 @@ fn prepare_review(store:&VersionStore,index:&KnowledgeIndex,snapshot:&Snapshot,o
             // is not a Missing graph vertex: it disappears entirely.
             continue;
         }
-        let mut node=Local{state:if present{ReviewState::Untracked}else{ReviewState::Missing},
-            issues:Vec::new(),indegree:0,outside_blocker:false,pins:BTreeSet::new()};
-        if let Some(record)=d{
-            let knowledge::Record::Derivation(d)=&record.declaration else{unreachable!()};
-            if pin_matches(store,snapshot,&d.target,&mut seen,&mut node.pins,&mut stats,l)?{
-                node.state=ReviewState::Current;
-            }else{
-                mark(&mut node.state);node.issues.push(ReviewIssue::TargetChanged(key.clone()));
-            }
-            for p in &d.premises{
-                if !pin_matches(store,snapshot,p,&mut seen,&mut node.pins,&mut stats,l)?{
-                    mark(&mut node.state);
-                    node.issues.push(ReviewIssue::PremiseChanged{target:key.clone(),premise:p.key.clone()});
-                }
-            }
-        }
-        if let Some(record)=r{
-            let knowledge::Record::Refutation(r)=&record.declaration else{unreachable!()};
-            if !pin_matches(store,snapshot,&r.target,&mut seen,&mut node.pins,&mut stats,l)?{
-                mark(&mut node.state);node.issues.push(ReviewIssue::TargetChanged(key.clone()));
-            }else if !pin_matches(store,snapshot,&r.evidence,&mut seen,&mut node.pins,&mut stats,l)?{
-                mark(&mut node.state);
-                node.issues.push(ReviewIssue::EvidenceChanged{target:key.clone(),evidence:r.evidence.key.clone()});
-            }else{
-                node.state=ReviewState::DeclaredRefuted;
-                node.issues.push(ReviewIssue::RefutationDeclared{target:key.clone(),evidence:r.evidence.key.clone()});
-            }
-        }
+        let mut node=direct_review(store,snapshot,key,present,d,r,&mut seen,&mut stats,l)?;
         for record in [d,r].into_iter().flatten(){
             for input in &record.inputs{
                 charge(&mut stats.rechecked_edges,1,l.max_rechecked_edges,"review edges")?;
