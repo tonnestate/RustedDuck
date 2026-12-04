@@ -225,6 +225,181 @@ pub fn canonicalize(width:usize,blocks:&[DynamicWeight<'_>],max_work:usize)
     Ok(Some(key))
 }
 
+
+/// Compute one point and the tangent basis of a nonempty affine space.
+/// Canonical RREF makes every nonpivot coordinate independently free.
+fn affine_coordinates(space:&super::mobius::AffineSpace)->(u128,Vec<u128>){
+    let mut pivots=0u128;
+    let mut offset=0u128;
+    for &(row,rhs) in space.equations(){
+        let bit=1u128<<(127-row.leading_zeros());
+        pivots|=bit;
+        if rhs{offset|=bit;}
+    }
+    let mut directions=Vec::new();
+    for j in 0..space.width(){
+        let bit=1u128<<j;
+        if pivots&bit!=0{continue;}
+        let mut v=bit;
+        for &(row,_) in space.equations(){
+            if row&bit!=0{v|=1u128<<(127-row.leading_zeros());}
+        }
+        directions.push(v);
+    }
+    (offset,directions)
+}
+
+fn lift(offset:u128,directions:&[u128],coordinates:u128)->u128{
+    directions.iter().enumerate().fold(offset,|v,(i,&d)|
+        if coordinates>>i&1!=0{v^d}else{v})
+}
+
+/// Canonicalize a union-complement count in the quotient of its affine
+/// base. Only the effective residual rank is capped, not the dimension
+/// of the original base. The forbidden systems are pulled back exactly;
+/// impossible defects disappear and a universal defect gives zero.
+pub fn from_affine_cover(base:&super::mobius::AffineSpace,
+    forbidden:&[super::mobius::AffineSpace],max_work:usize)
+    ->Result<Option<CanonicalCount>,Gf2Error>
+{
+    if forbidden.iter().any(|a|a.width()!=base.width()){
+        return Err(Gf2Error::InvalidShape);
+    }
+    if forbidden.len()>MAX_FACTORS{return Ok(None);}
+    let mut work=max_work;
+    let d=base.dimension();
+    if charge(&mut work,base.width().saturating_mul(base.rank()+1)).is_none(){
+        return Ok(None);
+    }
+    let (offset,directions)=affine_coordinates(base);
+    let mut span=super::BinaryBasis::new(d)?;
+    let mut residual=Vec::new();
+    for defect in forbidden{
+        let cost=defect.rank().saturating_mul(d+1)
+            .saturating_add(defect.rank().saturating_mul(defect.rank()+1));
+        if charge(&mut work,cost).is_none(){return Ok(None);}
+        let mut equations=Vec::new();
+        for &(row,rhs) in defect.equations(){
+            let form=directions.iter().enumerate().fold(0u128,|v,(i,&b)|
+                if (row&b).count_ones()&1!=0{v|(1u128<<i)}else{v});
+            equations.push((form,rhs^((row&offset).count_ones()&1!=0)));
+        }
+        let Some(space)=super::mobius::AffineSpace::from_equations(d,&equations)?
+            else{continue;};
+        if space.rank()==0{return Ok(Some(CanonicalCount::zero()));}
+        for &(row,_) in space.equations(){
+            span.insert(row)?;
+            if span.rank()>MAX_RANK{return Ok(None);}
+        }
+        residual.push(space);
+    }
+    let basis=span.vectors();
+    let rank=basis.len();
+    let size=1usize<<rank;
+    if charge(&mut work,size.saturating_mul(residual.len().saturating_mul(MAX_RANK+1)+1))
+        .is_none(){return Ok(None);}
+    let mut table=vec![1u128;size];
+    for space in residual{
+        let mut equations=Vec::new();
+        for &(row,rhs) in space.equations(){
+            let coordinates=(0..size).find(|&v|super::xor_subset(&basis,v)==row)
+                .ok_or(Gf2Error::NonIntegral)?;
+            equations.push((coordinates,rhs));
+        }
+        for (z,w) in table.iter_mut().enumerate(){
+            if equations.iter().all(|&(row,rhs)|((row&z).count_ones()&1!=0)==rhs){
+                *w=0;
+            }
+        }
+    }
+    from_table(rank,&table,d-rank,work)
+}
+
+/// Canonicalize simultaneous quadratic equations on an affine base
+/// when its effective translation quotient is small. A translation t
+/// preserves every phase exactly iff all polar forms annihilate t and
+/// every phase has zero homogeneous increment at t. On the common
+/// polar radical these increments are linear. Add their extensions to
+/// the polar row span, then evaluate one representative per coset.
+pub fn from_phases(base:&super::mobius::AffineSpace,phases:&[super::phase::QuadraticPhase],
+    max_work:usize)->Result<Option<CanonicalCount>,Gf2Error>
+{
+    if phases.iter().any(|p|p.width()!=base.width()){return Err(Gf2Error::InvalidShape);}
+    if phases.len()>MAX_FACTORS{return Ok(None);}
+    let mut work=max_work;
+    let d=base.dimension();
+    if charge(&mut work,base.width().saturating_mul(base.rank()+1)).is_none(){
+        return Ok(None);
+    }
+    let (offset,directions)=affine_coordinates(base);
+    let mut span=super::BinaryBasis::new(d)?;
+    let mut constants=Vec::new();
+    // Bound the exact phase evaluations by their ambient coordinate
+    // scans. Rank may cause an early decline before this allowance.
+    let per_eval=base.width().max(1);
+    for phase in phases{
+        if charge(&mut work,per_eval.saturating_mul(1+d+d.saturating_mul(d.saturating_sub(1))/2))
+            .is_none(){return Ok(None);}
+        let constant=phase.evaluate(offset)?;
+        constants.push(constant);
+        let linear:Vec<_>=directions.iter().map(|&v|phase.evaluate(offset^v)
+            .map(|x|x^constant)).collect::<Result<_,_>>()?;
+        let mut rows=vec![0u128;d];
+        for i in 0..d{for j in i+1..d{
+            let value=phase.evaluate(offset^directions[i]^directions[j])?
+                ^constant^linear[i]^linear[j];
+            if value{rows[i]|=1u128<<j;rows[j]|=1u128<<i;}
+        }}
+        for row in rows{
+            span.insert(row)?;
+            if span.rank()>MAX_RANK{return Ok(None);}
+        }
+    }
+    // A linear extension from the common radical, using its canonical
+    // free coordinates. Each radical basis vector has one unique
+    // nonpivot coordinate. This fixes every linear increment on it.
+    let equations:Vec<_>=span.vectors().into_iter().map(|r|(r,false)).collect();
+    let radical=super::mobius::AffineSpace::from_equations(d,&equations)?
+        .ok_or(Gf2Error::NonIntegral)?;
+    let (_,radical_basis)=affine_coordinates(&radical);
+    let pivots=radical.equations().iter().fold(0u128,|v,&(r,_)|
+        v|(1u128<<(127-r.leading_zeros())));
+    let free_indices:Vec<_>=(0..d).filter(|&i|pivots>>i&1==0).collect();
+    if free_indices.len()!=radical_basis.len(){return Err(Gf2Error::NonIntegral);}
+    for (phase,&constant) in phases.iter().zip(&constants){
+        let cost=radical_basis.len().saturating_mul(d.saturating_add(per_eval));
+        if charge(&mut work,cost).is_none(){return Ok(None);}
+        let mut extension=0u128;
+        for (&v,&j) in radical_basis.iter().zip(&free_indices){
+            if phase.evaluate(lift(offset,&directions,v))?^constant{
+                extension|=1u128<<j;
+            }
+        }
+        span.insert(extension)?;
+        if span.rank()>MAX_RANK{return Ok(None);}
+    }
+    let basis=span.vectors();
+    let rank=basis.len();
+    let size=1usize<<rank;
+    if charge(&mut work,size.saturating_mul(d.saturating_mul(rank+1)
+        .saturating_add(phases.len().saturating_mul(per_eval)))).is_none(){return Ok(None);}
+    let mut table=Vec::with_capacity(size);
+    for z in 0..size{
+        let equations:Vec<_>=basis.iter().enumerate().map(|(i,&r)|(r,z>>i&1!=0)).collect();
+        let coset=super::mobius::AffineSpace::from_equations(d,&equations)?
+            .ok_or(Gf2Error::NonIntegral)?;
+        let point=coset.equations().iter().fold(0u128,|v,&(r,rhs)|
+            if rhs{v|(1u128<<(127-r.leading_zeros()))}else{v});
+        let original=lift(offset,&directions,point);
+        let mut valid=true;
+        for phase in phases{
+            if phase.evaluate(original)?{valid=false;break;}
+        }
+        table.push(u128::from(valid));
+    }
+    from_table(rank,&table,d-rank,work)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -296,5 +471,49 @@ mod tests{
         let blocks=[DynamicWeight{forms:&a,weights:&[1;8]},
             DynamicWeight{forms:&b,weights:&[1;4]}];
         assert_eq!(canonicalize(4,&blocks,WORK),Ok(None));
+    }
+
+    #[test]
+    fn affine_cover_and_phase_share_the_binary_orbit(){
+        use crate::gf2::{mobius::AffineSpace,phase::QuadraticPhase};
+        let base=AffineSpace::from_equations(8,&[(128,true)]).unwrap().unwrap();
+        let defect=AffineSpace::from_equations(8,&[(1,true),(2,true)]).unwrap().unwrap();
+        let affine=from_affine_cover(&base,&[defect],WORK).unwrap().unwrap();
+        let mut phase=QuadraticPhase::new(8).unwrap();
+        phase.add_product(1,false,2,false).unwrap();
+        let phases=from_phases(&base,&[phase],WORK).unwrap().unwrap();
+        let binary=from_table(2,&[1,1,1,0],5,WORK).unwrap().unwrap();
+        assert_eq!(affine,binary);
+        assert_eq!(phases,binary);
+        assert_eq!(affine.value(),Ok(96));
+    }
+
+    #[test]
+    fn common_polar_radical_keeps_nontrivial_linear_increments(){
+        use crate::gf2::{mobius::AffineSpace,phase::QuadraticPhase};
+        let base=AffineSpace::full(6).unwrap();
+        let mut q=QuadraticPhase::new(6).unwrap();
+        q.add_product(1,false,2,false).unwrap();
+        q.add_linear(4,false).unwrap();
+        let key=from_phases(&base,&[q.clone()],WORK).unwrap().unwrap();
+        assert_eq!(key.components()[0].rank(),3);
+        assert_eq!(key.value(),Ok(32));
+        let mut p=q.clone();p.toggle_constant();
+        assert!(from_phases(&base,&[q,p],WORK).unwrap().unwrap().is_zero());
+    }
+
+    #[test]
+    fn phase_quotient_matches_direct_count_for_every_three_variable_phase(){
+        use crate::gf2::{mobius::AffineSpace,phase::QuadraticPhase};
+        let base=AffineSpace::from_equations(3,&[(3,true)]).unwrap().unwrap();
+        for coefficients in 0..128u128{
+            let mut q=QuadraticPhase::new(3).unwrap();
+            q.add_linear(coefficients&7,coefficients&64!=0).unwrap();
+            for (i,(a,b)) in [(1,2),(1,4),(2,4)].into_iter().enumerate(){
+                if coefficients&(8<<i)!=0{q.add_product(a,false,b,false).unwrap();}
+            }
+            let expected=(0..8).filter(|&z|base.contains(z).unwrap()&&!q.evaluate(z).unwrap()).count() as u128;
+            assert_eq!(from_phases(&base,&[q],WORK).unwrap().unwrap().value(),Ok(expected));
+        }
     }
 }
