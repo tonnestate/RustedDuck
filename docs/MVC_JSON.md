@@ -27,6 +27,7 @@ The embedded Rust API is `VersionStore::execute_memory_json(input, MemoryJsonLim
 | reason | at, operation, inputs | | Read-only exact calculation at pinned revisions |
 | reason_store | branch, expected, operation, inputs, output, message | | Commit a fresh computed state, recipe and dependency metadata |
 | verify_reason | at, output | | Replay the saved recipe and compare the exact result |
+| reason_cache_stats | | | Read local result-cache counters and encoded result bytes |
 
 `known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. Exact algebraic reasoning is restricted to the explicitly defined operations below; no universal reasoning or proof solver is implemented.
 
@@ -69,6 +70,12 @@ Inputs are ordered revision objects with exact content digests. Both input ident
 In addition to utf8 and hex, identify and put accept encoding i64_vector with an array of decimal-string i64 lanes, or gf2_rows with a payload object containing width (decimal string, 0 to 128) and rows (array of decimal-string u128 bitmasks, within the width). These encode explicitly tagged binary payloads; ordinary text is never interpreted as an algebraic vector.
 
 The reason response includes operation, ordered inputs, canonical output digest, and a typed value. Integer results are decimal strings, vector results are arrays of decimal strings, and Boolean results are JSON Booleans. Arithmetic rejects overflow rather than silently rounding. reason_store accepts a fresh state output key, stores the ordered recipe under the procedure key mvc:reason:v1:<output-name>, and commits the result, recipe and revision-pinned dependencies together. A changed input or recipe invalidates dependent results. verify_reason recomputes from the stored recipe in the specified historical snapshot. A matching result establishes only the corresponding calculation, not authenticity or the mathematical truth of input assertions.
+
+## Exact calculation reuse
+
+The local computation cache uses immutable interned content identifiers, not names, branch IDs or SHA-256 equality, as its authority for exact reuse. Only explicitly symmetric operations canonicalize operand order. Every request still checks revision identities, dependency freshness and current resource limits. Receipts retain the requested operand order. Explicit replay through verify_reason bypasses the computation cache.
+
+The default cache holds at most 256 results and 16 MiB of canonical encoded result payloads, with FIFO eviction; these bounds exclude allocator overhead. Rust callers can reset the cache and set lower limits using ReasonCacheLimits. Results are not trusted from archives; reopening starts with an empty computation cache. The JSON reason_cache_stats response reports decimal-string hits, misses, evictions, skipped, entries and result_bytes. These counters measure logical cache activity, not elapsed time or model tokens.
 
 ## Context synchronization
 
