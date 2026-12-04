@@ -12,6 +12,8 @@ mod codec;
 mod persistence;
 mod knowledge;
 mod context;
+mod protocol;
+pub use protocol::{MemoryJsonLimits, MemoryJsonError};
 pub use context::{ContextLimits, ContextPolicy, ContextError, ContextEntry,
     ContextManifest, ContextDelta, ContextPackage, ContextCache, ContextPatch, ContextSession};
 pub use codec::{decode_i64_vector, encode_i64_vector};
