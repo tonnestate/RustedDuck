@@ -138,7 +138,12 @@ impl VersionStore {
     /// Domain-separated content hash, independent of local ContentId.
     /// The exact-byte interner remains the authority for local equality.
     pub fn content_digest(&self, id: ContentId) -> Option<VersionDigest> {
-        self.content(id).map(|p| hash(CONTENT_DOMAIN, p))
+        self.content(id).map(Self::payload_digest)
+    }
+
+    /// The same stable identity for a payload not yet committed.
+    pub fn payload_digest(payload: &[u8]) -> VersionDigest {
+        hash(CONTENT_DOMAIN, payload)
     }
 
     fn content_digests(&self) -> Result<Vec<VersionDigest>, ArchiveError> {
