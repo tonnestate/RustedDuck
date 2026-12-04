@@ -1,13 +1,15 @@
 //! Typed mathematical count IR. Immutable hash-consed (ordered-map interned)
 //! expressions share exact scalar subresults. Binary factor products, affine
 //! complements and quadratic phase equations use their respective exact
-//! kernels. This is a count IR, not yet a general SQL or tensor IR.
+//! kernels, including exact rational-weighted parity tensor counts.
+//! The result type remains a natural scalar, not a general SQL value.
 use super::{self as gf2, Gf2Error, HybridBudget, BinaryWeight};
 use super::dynamic::{self, BitVector, DynamicBasis, DynamicWeight};
 use super::mobius::{self, AffineSpace};
 use super::phase::{self, QuadraticPhase};
 use super::branch::{self, BranchBudget};
 use std::collections::BTreeMap;
+use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NodeId(usize);
@@ -87,6 +89,7 @@ enum Node {
     BinaryCount {width:usize, factors:Vec<LocalFactor>},
     AffineCount {base:AffineSpace, forbidden:Vec<AffineSpace>},
     PhaseCount {base:AffineSpace, phases:Vec<QuadraticPhase>},
+    TensorParityCount {width:usize, tensor:TensorTrain, axes:Vec<AxisBinding>},
 }
 
 /// IDs belong to one program. All dependencies precede their parent;
@@ -227,6 +230,21 @@ impl Program {
         Ok(self.intern(Node::AffineCount{base,forbidden:clipped}))
     }
 
+    /// A signed/rational tensor expression may enter this natural-count
+    /// IR only if its evaluated result is an exact nonnegative integer.
+    /// Full structural keys preserve cache correctness across representations.
+    pub fn tensor_parity_count(&mut self,width:usize,tensor:TensorTrain,axes:Vec<AxisBinding>)
+        ->Result<NodeId,Gf2Error>
+    {
+        if tensor.shape().len()!=axes.len() || tensor.shape().iter().zip(&axes).any(|(&n,a)|
+            n!=a.numerators().len() || a.forms().iter().any(|f|f.width()!=width))
+        {return Err(Gf2Error::InvalidShape);}
+        if axes.iter().any(|a|a.numerators().iter().all(|&x|x==0)){
+            return Ok(self.constant(0));
+        }
+        Ok(self.intern(Node::TensorParityCount{width,tensor,axes}))
+    }
+
     pub fn phase_count(&mut self,base:AffineSpace,mut phases:Vec<QuadraticPhase>)
         ->Result<NodeId,Gf2Error>
     {
@@ -244,6 +262,8 @@ pub struct IrBudget {
     /// Independent per-contraction allowances, not a global operation cap.
     pub hybrid:HybridBudget,
     pub branching:BranchBudget,
+    /// For tensor parity nodes this also bounds live frequency support.
+    /// hybrid.spectral_products bounds arithmetic work per tensor route.
     pub dynamic_states:usize,
 }
 
@@ -255,6 +275,7 @@ pub struct IrStats {
     pub dynamic_binary:usize,
     pub affine:usize,
     pub phase:usize,
+    pub tensor_parity:usize,
 }
 
 /// Memoized execution of an immutable program. Only successful exact
@@ -342,6 +363,17 @@ impl<'a> Evaluator<'a> {
                     self.stats.phase+=1;
                     phase::count_phases(base,phases,self.budget.hybrid.phase_sums)?.value
                 }
+                Node::TensorParityCount{width,tensor,axes}=>{
+                    self.stats.tensor_parity+=1;
+                    let budget=AdaptiveParityBudget{
+                        spectral:ParityBudget{work:self.budget.hybrid.spectral_products,
+                            support:self.budget.dynamic_states},
+                        primal_states:self.budget.dynamic_states,
+                        primal_work:self.budget.hybrid.spectral_products,
+                    };
+                    tensor.contract_parity_adaptive(*width,axes,budget)?
+                        .result.value.natural().ok_or(Gf2Error::NonIntegral)?
+                }
             };
             self.cache.insert(id,value);
         }
@@ -394,6 +426,11 @@ impl Session {
         ->Result<NodeId,Gf2Error>
     {
         self.program.phase_count(base,phases)
+    }
+    pub fn tensor_parity_count(&mut self,width:usize,tensor:TensorTrain,axes:Vec<AxisBinding>)
+        ->Result<NodeId,Gf2Error>
+    {
+        self.program.tensor_parity_count(width,tensor,axes)
     }
 
     /// Keep completed exact subresults even if a later node declines.
@@ -551,5 +588,32 @@ mod tests{
         session.set_budget(b);
         assert_eq!(session.evaluate(root),Ok(4));
         assert_eq!(session.stats().fixed_binary,1);
+    }
+
+    #[test]
+    fn tensor_parity_nodes_share_exact_results_with_scalar_dag(){
+        let t=TensorTrain::from_separable_sum(&[1],
+            &[vec![vec![2,3],vec![1,2]]],&mut 1000).unwrap();
+        let a=AxisBinding::new(vec![v(2,&[0])],vec![1,1],1).unwrap();
+        let b=AxisBinding::new(vec![v(2,&[0])],vec![1,1],1).unwrap();
+        let mut session=Session::new(budget());
+        let root=session.tensor_parity_count(2,t.clone(),vec![a.clone(),b.clone()]).unwrap();
+        assert_eq!(session.tensor_parity_count(2,t,vec![a,b]),Ok(root));
+        assert_eq!(session.evaluate(root),Ok(16));
+        let sum=session.sum(&[root,root]).unwrap();
+        assert_eq!(session.evaluate(sum),Ok(32));
+        assert_eq!(session.stats().tensor_parity,1);
+    }
+
+    #[test]
+    fn fractional_tensor_results_never_enter_natural_cache(){
+        let t=TensorTrain::from_separable_sum(&[1],
+            &[vec![vec![1,1],vec![1,1]]],&mut 1000).unwrap();
+        let a=AxisBinding::new(vec![v(1,&[0])],vec![1,1],3).unwrap();
+        let b=AxisBinding::new(vec![v(1,&[0])],vec![1,1],1).unwrap();
+        let mut session=Session::new(budget());
+        let root=session.tensor_parity_count(1,t,vec![a,b]).unwrap();
+        assert_eq!(session.evaluate(root),Err(Gf2Error::NonIntegral));
+        assert_eq!(session.cached_nodes(),0);
     }
 }
