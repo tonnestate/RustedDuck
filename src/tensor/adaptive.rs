@@ -3,6 +3,7 @@
 //! four-bond Cartesian intermediate. Signed arithmetic remains checked.
 use super::{Core, TensorTrain};
 pub mod ranked;
+pub mod delta;
 
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
