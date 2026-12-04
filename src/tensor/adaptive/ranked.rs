@@ -52,8 +52,10 @@ fn cost(a:&Core,b:&Core,k:usize,active:usize)->Option<usize>{
     let out=a.right.checked_mul(b.right)?;
     let arithmetic=left.checked_mul(a.left)?.checked_mul(2)?
         .checked_add(right.checked_mul(b.left)?.checked_mul(2)?)?
-        .checked_add(out.checked_mul(k)?.checked_mul(3)?)?;
-    active.checked_mul(arithmetic.checked_add(left)?.checked_add(right)?)?
+        .checked_add(out.checked_mul(k.checked_mul(2)?.checked_add(2)?)?)?;
+    // Include the support scan already performed by the ordinary planner.
+    let scan=a.left.checked_mul(a.right)?.checked_add(b.left.checked_mul(b.right)?)?;
+    active.checked_mul(arithmetic.checked_add(left)?.checked_add(right)?.checked_add(scan)?)?
         .checked_add(out)?.checked_add(a.axis)
 }
 
