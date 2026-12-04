@@ -175,3 +175,132 @@ unsafe fn filter_avx2(
     }
     end
 }
+
+/// Exact packed XOR. Return false on short slices or unsupported CPUs;
+/// in that case dst is unchanged and the caller uses its portable loop.
+pub(crate) fn xor_packed(dst:&mut [u64],src:&[u64])->bool{
+    assert_eq!(dst.len(),src.len());
+    if dst.len()<16{return false;}
+    #[cfg(target_arch="x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2"){
+        // SAFETY: feature detection, equal lengths and nonaliasing slices.
+        unsafe{xor_packed_avx2(dst,src);}
+        return true;
+    }
+    #[cfg(target_arch="aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon"){
+        // SAFETY: same invariants as the AVX2 path.
+        unsafe{xor_packed_neon(dst,src);}
+        return true;
+    }
+    false
+}
+
+/// GF(2) dot product is parity of the XOR-reduced bitwise AND words.
+/// None means the portable implementation must be used.
+pub(crate) fn parity_packed(a:&[u64],b:&[u64])->Option<bool>{
+    assert_eq!(a.len(),b.len());
+    if a.len()<16{return None;}
+    #[cfg(target_arch="x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2"){
+        // SAFETY: feature detection and equal valid slice lengths.
+        return Some(unsafe{parity_packed_avx2(a,b)});
+    }
+    #[cfg(target_arch="aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon"){
+        // SAFETY: feature detection and equal valid slice lengths.
+        return Some(unsafe{parity_packed_neon(a,b)});
+    }
+    None
+}
+
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx2")]
+unsafe fn xor_packed_avx2(dst:&mut [u64],src:&[u64]){
+    use std::arch::x86_64::*;
+    let end=dst.len()/4*4;
+    for i in (0..end).step_by(4){
+        // SAFETY: i+4 <= end <= both slice lengths. Unaligned loads/stores.
+        unsafe{
+            let a=_mm256_loadu_si256(dst.as_ptr().add(i).cast());
+            let b=_mm256_loadu_si256(src.as_ptr().add(i).cast());
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(),_mm256_xor_si256(a,b));
+        }
+    }
+    for (a,b) in dst[end..].iter_mut().zip(&src[end..]){*a^=*b;}
+}
+
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx2")]
+unsafe fn parity_packed_avx2(a:&[u64],b:&[u64])->bool{
+    use std::arch::x86_64::*;
+    let end=a.len()/4*4;
+    let mut acc=_mm256_setzero_si256();
+    for i in (0..end).step_by(4){
+        // SAFETY: all four input words are within the valid slices.
+        unsafe{
+            let x=_mm256_loadu_si256(a.as_ptr().add(i).cast());
+            let y=_mm256_loadu_si256(b.as_ptr().add(i).cast());
+            acc=_mm256_xor_si256(acc,_mm256_and_si256(x,y));
+        }
+    }
+    let mut lanes=[0u64;4];
+    // SAFETY: lanes has exactly 32 writable bytes.
+    unsafe{_mm256_storeu_si256(lanes.as_mut_ptr().cast(),acc);}
+    let mut reduced=lanes.into_iter().fold(0u64,|x,y|x^y);
+    for (&x,&y) in a[end..].iter().zip(&b[end..]){reduced^=x&y;}
+    reduced.count_ones()&1!=0
+}
+
+#[cfg(target_arch="aarch64")]
+#[target_feature(enable="neon")]
+unsafe fn xor_packed_neon(dst:&mut [u64],src:&[u64]){
+    use std::arch::aarch64::*;
+    let end=dst.len()/2*2;
+    for i in (0..end).step_by(2){
+        // SAFETY: both input words and both destination words are in range.
+        unsafe{
+            let a=vld1q_u64(dst.as_ptr().add(i));
+            let b=vld1q_u64(src.as_ptr().add(i));
+            vst1q_u64(dst.as_mut_ptr().add(i),veorq_u64(a,b));
+        }
+    }
+    for (a,b) in dst[end..].iter_mut().zip(&src[end..]){*a^=*b;}
+}
+
+#[cfg(target_arch="aarch64")]
+#[target_feature(enable="neon")]
+unsafe fn parity_packed_neon(a:&[u64],b:&[u64])->bool{
+    use std::arch::aarch64::*;
+    let end=a.len()/2*2;
+    let mut acc=vdupq_n_u64(0);
+    for i in (0..end).step_by(2){
+        // SAFETY: both loaded words are within the valid slices.
+        unsafe{
+            let x=vld1q_u64(a.as_ptr().add(i));
+            let y=vld1q_u64(b.as_ptr().add(i));
+            acc=veorq_u64(acc,vandq_u64(x,y));
+        }
+    }
+    let mut reduced=vgetq_lane_u64::<0>(acc)^vgetq_lane_u64::<1>(acc);
+    for (&x,&y) in a[end..].iter().zip(&b[end..]){reduced^=x&y;}
+    reduced.count_ones()&1!=0
+}
+
+#[cfg(test)]
+mod packed_tests{
+    use super::*;
+    #[test]
+    fn native_packed_operations_match_scalar_including_all_tails(){
+        for n in 0..70usize{
+            let a:Vec<_>=(0..n).map(|i|(i as u64).wrapping_mul(0x9e3779b97f4a7c15)).collect();
+            let b:Vec<_>=(0..n).map(|i|(!(i as u64)).rotate_left((i%64) as u32)).collect();
+            let expected:Vec<_>=a.iter().zip(&b).map(|(&x,&y)|x^y).collect();
+            let parity=a.iter().zip(&b).fold(0u64,|v,(&x,&y)|v^(x&y)).count_ones()&1!=0;
+            let mut out=a.clone();
+            if xor_packed(&mut out,&b){assert_eq!(out,expected);}
+            else{assert_eq!(out,a);}
+            if let Some(actual)=parity_packed(&a,&b){assert_eq!(actual,parity);}
+        }
+    }
+}
