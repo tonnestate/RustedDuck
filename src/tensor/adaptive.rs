@@ -4,13 +4,13 @@
 use super::{Core, TensorTrain};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TransferOrder { Direct, LeftFirst, RightFirst }
+pub enum TransferOrder { Direct, LeftFirst, RightFirst, SparsePairs }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferPlan {
     pub order: TransferOrder,
     pub work: usize,
-    /// Number of temporary coefficient cells (excluding the output).
+    /// Number of temporary matrix cells or sparse edge entries (excluding output).
     pub scratch_cells: usize,
     pub active_observations: usize,
 }
@@ -24,12 +24,18 @@ pub struct GridContraction {
 
 /// These costs upper-bound loop iterations and checked arithmetic, not
 /// latency or allocation bytes. The cap applies to each temporary matrix.
-fn plan(a:&Core,b:&Core,active:usize,max_scratch:usize)->Option<TransferPlan>{
+fn plan(a:&Core,b:&Core,weights:&[u64],max_scratch:usize)->Option<TransferPlan>{
     let al=a.left;let ar=a.right;let bl=b.left;let br=b.right;
     let input=al.checked_mul(bl)?;
     let output=ar.checked_mul(br)?;
     let pairs=input.checked_mul(output)?;
-    let base=a.axis.checked_add(output)?;
+    let active=weights.iter().filter(|&&w|w!=0).count();
+    let a_cells=al.checked_mul(ar)?;
+    let b_cells=bl.checked_mul(br)?;
+    // Planning scans only active physical slices. Account for this exact
+    // support discovery in every candidate, including the dense routes.
+    let scan=active.checked_mul(a_cells.checked_add(b_cells)?)?;
+    let base=a.axis.checked_add(output)?.checked_add(scan)?;
     let direct=base.checked_add(pairs.checked_mul(active.checked_mul(4)?.checked_add(4)?)?)?;
     let mut best=TransferPlan{order:TransferOrder::Direct,work:direct,scratch_cells:0,active_observations:active};
     let left_cells=ar.checked_mul(bl)?;
@@ -43,6 +49,24 @@ fn plan(a:&Core,b:&Core,active:usize,max_scratch:usize)->Option<TransferPlan>{
         if cells>max_scratch{continue;}
         let work=base.checked_add(active.checked_mul(cost)?)?;
         if work<best.work{best=TransferPlan{order,work,scratch_cells:cells,active_observations:active};}
+    }
+    let mut edge_pairs=0usize;
+    let mut peak_edges=0usize;
+    for (i,&w) in weights.iter().enumerate(){
+        if w==0{continue;}
+        let mut ac=0usize;
+        let mut bc=0usize;
+        for l in 0..al{for r in 0..ar{ac+=usize::from(a.at(l,i,r)!=0);}}
+        for m in 0..bl{for n in 0..br{bc+=usize::from(b.at(m,i,n)!=0);}}
+        peak_edges=peak_edges.max(ac.checked_add(bc)?);
+        edge_pairs=edge_pairs.checked_add(ac.checked_mul(bc)?)?;
+    }
+    // One further support scan builds sparse edges at execution time.
+    // Per edge pair: three checked products and one checked addition.
+    let sparse=base.checked_add(scan)?.checked_add(edge_pairs.checked_mul(4)?)?;
+    if peak_edges<=max_scratch && sparse<best.work{
+        best=TransferPlan{order:TransferOrder::SparsePairs,work:sparse,
+            scratch_cells:peak_edges,active_observations:active};
     }
     Some(best)
 }
@@ -95,6 +119,35 @@ fn transfer(a:&Core,b:&Core,state:&[i128],weights:&[u64],plan:TransferPlan)->Opt
                 }}
             }
         }
+        TransferOrder::SparsePairs=>{
+            // A and B have exact stored support. Only pairs of nonzero
+            // edges can contribute to S'[r,n]. This is especially useful
+            // for diagonal bonds from separable sums.
+            let mut ae=Vec::new();
+            let mut be=Vec::new();
+            for &(i,&w) in &active{
+                ae.clear();be.clear();
+                for l in 0..al{for r in 0..ar{
+                    let x=a.at(l,i,r);
+                    if x!=0{ae.push((l,r,x));}
+                }}
+                for m in 0..bl{for n in 0..br{
+                    let y=b.at(m,i,n);
+                    if y!=0{be.push((m,n,y));}
+                }}
+                if ae.len().checked_add(be.len())?>plan.scratch_cells{return None;}
+                for &(l,r,x) in &ae{
+                    for &(m,n,y) in &be{
+                        let old=state[l*bl+m];
+                        if old!=0{
+                            let term=old.checked_mul(x)?.checked_mul(y)?.checked_mul(i128::from(w))?;
+                            let k=r*br+n;
+                            next[k]=next[k].checked_add(term)?;
+                        }
+                    }
+                }
+            }
+        }
         TransferOrder::RightFirst=>{
             // tmp[l,n] = sum_m S[l,m] B[m,i,n].
             let mut tmp=vec![0i128;plan.scratch_cells];
@@ -130,7 +183,7 @@ impl TensorTrain{
         let mut plans=Vec::with_capacity(self.cores.len());
         let mut charged=0usize;
         for ((a,b),w) in self.cores.iter().zip(&rhs.cores).zip(weights){
-            let p=plan(a,b,w.iter().filter(|&&v|v!=0).count(),max_scratch)?;
+            let p=plan(a,b,w,max_scratch)?;
             charged=charged.checked_add(p.work)?;
             plans.push(p);
         }
@@ -175,7 +228,7 @@ mod tests{
         assert_eq!(staged.value,expected);
         assert_eq!(direct.value,expected);
         assert!(staged.plans.iter().any(|p|p.order!=TransferOrder::Direct));
-        assert!(direct.plans.iter().all(|p|p.order==TransferOrder::Direct));
+        assert!(direct.plans.iter().all(|p|p.order==TransferOrder::Direct || p.order==TransferOrder::SparsePairs && p.scratch_cells==0));
         assert!(staged.charged_work<direct.charged_work);
         assert_eq!(b.weighted_grid_inner_adaptive(&a,&weights,1024,&mut 1_000_000).unwrap().value,expected);
     }
@@ -189,6 +242,7 @@ mod tests{
             TransferPlan{order,work:0,scratch_cells,active_observations:2}).unwrap();
         assert_eq!(run(TransferOrder::Direct,0),run(TransferOrder::LeftFirst,12));
         assert_eq!(run(TransferOrder::Direct,0),run(TransferOrder::RightFirst,4));
+        assert_eq!(run(TransferOrder::Direct,0),run(TransferOrder::SparsePairs,24));
     }
     #[test]
     fn budgets_zero_axis_and_shape_are_explicit(){
@@ -201,5 +255,17 @@ mod tests{
         let mut zero=w.clone();zero[1].fill(0);
         assert_eq!(a.weighted_grid_inner_adaptive(&a,&zero,64,&mut 1_000_000).unwrap().value,0);
         assert!(a.weighted_grid_inner_adaptive(&a,&w[..2],64,&mut 1_000_000).is_none());
+    }
+
+    #[test]
+    fn sparse_separable_bonds_reduce_candidate_pairs(){
+        let a=train(12,5);let b=train(12,5);
+        let w=vec![vec![1,2,3];5];
+        let adaptive=a.weighted_grid_inner_adaptive(&b,&w,1024,&mut 10_000_000).unwrap();
+        let direct=a.weighted_grid_inner_adaptive(&b,&w,0,&mut 10_000_000).unwrap();
+        assert_eq!(adaptive.value,dense(&a,&b,&w));
+        assert_eq!(adaptive.value,direct.value);
+        assert!(adaptive.plans.iter().any(|p|p.order==TransferOrder::SparsePairs));
+        assert!(adaptive.charged_work*4<direct.charged_work);
     }
 }
