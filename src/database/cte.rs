@@ -3891,6 +3891,11 @@ impl Database{
             q.join_predicates.iter().any(|(_,p)|scalar(p,&name)));
         direct||q.set_ops.iter().any(|(_,rhs)|Self::qualified_parameter_capture(rhs,outer))
     }
+    fn lexical_parameter_capture(q:&Select,outer:&str)->bool{
+        Self::qualified_parameter_capture(q,outer)||
+            q.ctes.iter().any(|c|Self::lexical_parameter_capture(&c.source,outer))||
+            q.set_ops.iter().any(|(_,rhs)|Self::lexical_parameter_capture(rhs,outer))
+    }
     // Direct compound operands each have their own lexical FROM
     // scope. Inspect every branch before creating any parameter
     // classes; grouped/derived operands are still handled separately.
@@ -4144,7 +4149,7 @@ impl Database{
                             for r in &query.relations{
                                 if let Some(d)=&r.derived{
                                     let child=parse_subquery(self,&d.query)?;
-                                    capture|=Self::qualified_parameter_capture(&child,&parameter.alias);
+                                    capture|=Self::lexical_parameter_capture(&child,&parameter.alias);
                                 }
                             }
                             let (schemas,domains,mut joined)=if capture{
@@ -4260,6 +4265,11 @@ impl Database{
     }
     fn remap_lateral_inner_scoped(&self,q:&mut Select,prefix:&sql::Relation,
         aliases:&[String],schemas:&[Vec<String>],visible:&[bool],ancestor:Option<&str>)->Result<(),DatabaseError>{
+        self.remap_lateral_inner_lexical(q,prefix,aliases,schemas,visible,ancestor,&[])
+    }
+    fn remap_lateral_inner_lexical(&self,q:&mut Select,prefix:&sql::Relation,
+        aliases:&[String],schemas:&[Vec<String>],visible:&[bool],ancestor:Option<&str>,
+        inherited_ctes:&[String])->Result<(),DatabaseError>{
         if !(1..=7).contains(&q.relations.len())||q.joins.len()+1!=q.relations.len()||
             has_mark_filter(q)||has_scalar_projection_subqueries(q){
             return Err(error("unsupported chained LATERAL inner scope"));
@@ -4269,7 +4279,7 @@ impl Database{
         // never guess whether an unqualified name belongs to an
         // unknown local schema or an outer lexical coordinate.
         let deferred=q.relations.iter().map(|r|r.derived.is_some()||
-            q.ctes.iter().any(|c|c.name==r.table)).collect::<Vec<_>>();
+            inherited_ctes.contains(&r.table)||q.ctes.iter().any(|c|c.name==r.table)).collect::<Vec<_>>();
         let local_schemas=q.relations.iter().zip(&deferred).map(|(r,&defer)|{
             if r.alias==".scalar_unit"||defer{Ok(Vec::new())}else{
                 self.catalog.get(&r.table).map(|e|e.names.clone()).ok_or_else(||error("unknown chained LATERAL inner input"))
@@ -4406,10 +4416,21 @@ impl Database{
                 }
             }
         }
+        // Definitions bind in declaration order. An earlier CTE is
+        // a deferred local schema, not a column of the outer prefix.
+        // Leave uncaptured definitions to the ordinary CTE resolver.
+        let mut cte_scope=inherited_ctes.to_vec();
+        for cte in &mut q.ctes{
+            if aliases.iter().any(|a|Self::lexical_parameter_capture(&cte.source,a)){
+                if cte.recursive{return Err(error("correlated recursive chained CTE not yet supported"));}
+                self.remap_lateral_inner_lexical(&mut cte.source,prefix,aliases,schemas,visible,ancestor,&cte_scope)?;
+            }
+            if !cte_scope.contains(&cte.name){cte_scope.push(cte.name.clone());}
+        }
         // Each direct set branch sees the same outer prefix but has
         // its own local scope. Compound ORDER BY is output-bound.
         for (_,rhs) in &mut q.set_ops{
-            self.remap_lateral_inner_scoped(rhs,prefix,aliases,schemas,visible,ancestor)?;
+            self.remap_lateral_inner_lexical(rhs,prefix,aliases,schemas,visible,ancestor,&cte_scope)?;
         }
         Ok(())
     }
@@ -6755,5 +6776,39 @@ mod ancestor_lateral_capture_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
         assert_eq!(db.catalog["out"].rows,0);
         assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+#[cfg(test)]
+mod chained_captured_cte_tests{
+    use super::*;
+    #[test]
+    fn later_cte_definitions_bind_prior_aliases_and_prior_local_ctes(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (1,7),(2,9)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (WITH x AS (SELECT b.v AS v FROM b WHERE b.k=a.k), y AS (SELECT x.v+p.u AS v FROM x) SELECT y.v FROM y) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(9)],vec![Value::Integer(2),Value::Integer(12)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn ancestor_capture_in_nested_cte_definition(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(v BIGINT)",
+            "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (9)"]{db.execute(q).unwrap();}
+        let q="SELECT d.u FROM a CROSS JOIN LATERAL (SELECT p.u FROM b CROSS JOIN LATERAL (WITH x AS (SELECT a.k+b.v AS u) SELECT x.u FROM x) p) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(10)],vec![Value::Integer(11)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn local_definition_alias_does_not_capture_outer_same_name(){
+        let db=Database::default();
+        let q=parse_subquery(&db,"WITH x AS (SELECT a.k FROM b a) SELECT x.k FROM x").unwrap();
+        assert!(!Database::lexical_parameter_capture(&q,"a"));
+        let q=parse_subquery(&db,"WITH x AS (SELECT a.k AS k) SELECT x.k FROM x").unwrap();
+        assert!(Database::lexical_parameter_capture(&q,"a"));
     }
 }
