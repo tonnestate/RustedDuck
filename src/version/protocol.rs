@@ -28,6 +28,7 @@ pub enum MemoryJsonError {
     Context(ContextError),
     Merge(CheckedMergeError),
     Reason(ReasonError),
+    Merkle(MerkleSyncError),
 }
 impl From<VersionError> for MemoryJsonError {
     fn from(e:VersionError)->Self { Self::Version(e) }
@@ -43,6 +44,9 @@ impl From<CheckedMergeError> for MemoryJsonError {
 }
 impl From<ReasonError> for MemoryJsonError {
     fn from(e:ReasonError)->Self { Self::Reason(e) }
+}
+impl From<MerkleSyncError> for MemoryJsonError {
+    fn from(e:MerkleSyncError)->Self { Self::Merkle(e) }
 }
 impl MemoryJsonError {
     /// Stable coarse error codes. No user payload is echoed.
@@ -66,6 +70,9 @@ impl MemoryJsonError {
             Self::Reason(ReasonError::Version(VersionError::StaleHead{..}))=>"stale_head",
             Self::Reason(ReasonError::Overflow)=>"overflow",
             Self::Reason(_)=>"reason_error",
+            Self::Merkle(MerkleSyncError::Limit(_))=>"limit",
+            Self::Merkle(MerkleSyncError::DigestMismatch)=>"digest_mismatch",
+            Self::Merkle(_)=>"merkle_error",
         }
     }
     pub fn error_json(&self)->String {
@@ -424,6 +431,119 @@ fn graph_response(r:&GraphReceipt,rebindings:Option<&[GraphRebinding]>,max:usize
     w.raw("}")?;Ok(w.out)
 }
 
+fn merkle_limits(limits:MemoryJsonLimits)->MerkleSyncLimits{
+    let l=MerkleSyncLimits::default();
+    MerkleSyncLimits{max_key_bytes:l.max_key_bytes.min(limits.context.max_key_bytes),
+        max_payload_bytes:l.max_payload_bytes.min(limits.context.max_transfer_bytes),
+        ..l}
+}
+fn merkle_revision(n:&Node,limits:MerkleSyncLimits)->Result<Revision>{
+    let f=Fields::parse(n)?;f.allow(&["key","digest"])?;
+    let k=Fields::parse(f.required("key")?)?;k.allow(&["kind","name"])?;
+    let name=k.text("name")?;
+    if name.len()>limits.max_name_bytes{return Err(MemoryJsonError::Limit("name bytes"));}
+    if name.trim().is_empty(){return Err(MemoryJsonError::Invalid("empty key"));}
+    // Snapshot replication includes reserved versioned relation records.
+    Ok(Revision{key:ObjectKey::new(kind(k.text("kind")?)?,name),digest:digest(f.text("digest")?)?})
+}
+fn merkle_path(s:&str)->Result<Vec<bool>>{
+    if s.len()>256{return Err(MemoryJsonError::Limit("path depth"));}
+    s.bytes().map(|b|match b{b'0'=>Ok(false),b'1'=>Ok(true),
+        _=>Err(MemoryJsonError::Invalid("path bit"))}).collect()
+}
+fn merkle_bit(s:&str)->Result<u16>{
+    let i=commit_id(s)?.0;
+    if i>=256{return Err(MemoryJsonError::Invalid("branch bit"));}
+    Ok(i as u16)
+}
+fn merkle_response(p:&MerklePage,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"root\":")?;w.hex(&p.root)?;w.raw(",\"node\":")?;
+    match &p.record{
+        MerkleRecord::Empty=>w.raw("{\"type\":\"empty\"}")?,
+        MerkleRecord::Branch{bit,left,right}=>{
+            w.raw("{\"type\":\"branch\",\"bit\":")?;w.string(&bit.to_string())?;
+            w.raw(",\"left\":")?;w.hex(left)?;w.raw(",\"right\":")?;w.hex(right)?;w.raw("}")?;
+        }
+        MerkleRecord::Leaf{route,entries}=>{
+            w.raw("{\"type\":\"leaf\",\"route\":")?;w.hex(route)?;
+            w.raw(",\"entries\":[")?;
+            for(i,e)in entries.iter().enumerate(){if i>0{w.raw(",")?;}w.revision(e)?;}
+            w.raw("]}")?;
+        }
+    }
+    w.raw(",\"proof\":[")?;
+    for(i,p)in p.proof.iter().enumerate(){
+        if i>0{w.raw(",")?;}
+        w.raw("{\"bit\":")?;w.string(&p.bit.to_string())?;
+        w.raw(",\"side\":")?;w.string(if p.right{"1"}else{"0"})?;
+        w.raw(",\"sibling\":")?;w.hex(&p.sibling)?;w.raw("}")?;
+    }
+    w.raw("]}")?;Ok(w.out)
+}
+fn parse_merkle_reply(input:&str,limits:MemoryJsonLimits)->Result<Node>{
+    if input.len()>limits.max_response_bytes{return Err(MemoryJsonError::Limit("reply bytes"));}
+    json::parse(input).map_err(|e|match e{
+        json::Error::Limit=>MemoryJsonError::Limit("JSON parser"),
+        _=>MemoryJsonError::Invalid("JSON syntax"),
+    })
+}
+fn require_success(f:&Fields<'_>,input:&str)->Result<()>{
+    let n=f.required("ok")?;
+    if !matches!(&n.kind,Kind::Bool)||n.raw(input)!="true"{
+        return Err(MemoryJsonError::Invalid("unsuccessful reply"));
+    }
+    Ok(())
+}
+impl MerkleNodeCache{
+    /// Decode an untrusted JSON page, validate it against a separately
+    /// trusted root and the original request, then admit it atomically.
+    pub fn admit_json(&mut self,trusted:VersionDigest,request:&MerkleRequest,input:&str,
+        limits:MemoryJsonLimits,sync:MerkleSyncLimits)->Result<()>{
+        let node=parse_merkle_reply(input,limits)?;
+        let f=Fields::parse(&node)?;f.allow(&["ok","root","node","proof"])?;require_success(&f,input)?;
+        let root=digest(f.text("root")?)?;
+        let n=Fields::parse(f.required("node")?)?;
+        let record=match n.text("type")?{
+            "empty"=>{n.allow(&["type"])?;MerkleRecord::Empty}
+            "branch"=>{n.allow(&["type","bit","left","right"])?;
+                MerkleRecord::Branch{bit:merkle_bit(n.text("bit")?)?,
+                    left:digest(n.text("left")?)?,right:digest(n.text("right")?)?}}
+            "leaf"=>{n.allow(&["type","route","entries"])?;
+                let entries=array(n.required("entries")?,sync.max_leaf_entries)?.iter()
+                    .map(|v|merkle_revision(v,sync)).collect::<Result<Vec<_>>>()?;
+                MerkleRecord::Leaf{route:digest(n.text("route")?)?,entries}}
+            _=>return Err(MemoryJsonError::Invalid("Merkle node type")),
+        };
+        let mut proof=Vec::new();
+        for p in array(f.required("proof")?,256)?{
+            let p=Fields::parse(p)?;p.allow(&["bit","side","sibling"])?;
+            proof.push(MerkleStep{bit:merkle_bit(p.text("bit")?)?,
+                right:match p.text("side")?{"0"=>false,"1"=>true,
+                    _=>return Err(MemoryJsonError::Invalid("proof side"))},
+                sibling:digest(p.text("sibling")?)?});
+        }
+        self.admit(trusted,request,MerklePage{root,record,proof},sync)?;Ok(())
+    }
+}
+/// Decode and verify a separately fetched payload against a previously
+/// authenticated leaf revision. No authenticity is inferred from the reply.
+pub fn decode_merkle_payload_json(input:&str,expected:VersionDigest,limits:MemoryJsonLimits)
+    ->Result<Vec<u8>>{
+    let node=parse_merkle_reply(input,limits)?;
+    let f=Fields::parse(&node)?;f.allow(&["ok","content"])?;require_success(&f,input)?;
+    let content=Fields::parse(f.required("content")?)?;
+    content.allow(&["digest","encoding","payload"])?;
+    if digest(content.text("digest")?)?!=expected{
+        return Err(MerkleSyncError::DigestMismatch.into());
+    }
+    if !matches!(content.text("encoding")?,"utf8"|"hex"){
+        return Err(MemoryJsonError::Invalid("payload encoding"));
+    }
+    let bytes=payload(&content,merkle_limits(limits).max_payload_bytes)?;
+    if VersionStore::payload_digest(&bytes)!=expected{return Err(MerkleSyncError::DigestMismatch.into());}
+    Ok(bytes)
+}
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
@@ -448,6 +568,20 @@ impl VersionStore{
         }
         let max=limits.max_response_bytes;
         match op{
+            "merkle_page"=>{
+                f.allow(&["op","at","path","expected"])?;
+                let request=MerkleRequest{path:merkle_path(f.text("path")?)?,expected:digest(f.text("expected")?)?};
+                let page=self.merkle_page(f.id("at")?,&request,merkle_limits(limits))?;
+                merkle_response(&page,max)
+            }
+            "merkle_payload"=>{
+                f.allow(&["op","at","revision"])?;
+                let sync=merkle_limits(limits);
+                let revision=merkle_revision(f.required("revision")?,sync)?;
+                let bytes=self.merkle_payload(f.id("at")?,&revision,sync)?;
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"content\":")?;
+                w.payload(&revision.digest,&bytes)?;w.raw("}")?;Ok(w.out)
+            }
             "snapshot_identity"=>{
                 f.allow(&["op","at"])?;
                 let at=f.id("at")?;
@@ -760,6 +894,34 @@ mod tests{
             Some(ReasonValue::Integer(81).to_payload().as_slice()));
         let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
         assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn merkle_json_roundtrip_and_payload_integrity(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"b"},"encoding":"hex","payload":"ff00"}]}"#);
+        let at=CommitId(1);let root=s.snapshot_digest(at).unwrap();
+        let limits=MemoryJsonLimits::default();let sync=MerkleSyncLimits::default();
+        let mut cache=MerkleNodeCache::default();
+        loop{
+            let requests=cache.frontier(root,sync).unwrap();
+            if requests.is_empty(){break;}
+            for request in requests{
+                let path:String=request.path.iter().map(|r|if *r{'1'}else{'0'}).collect();
+                let mut w=Writer::new(100);w.hex(&request.expected).unwrap();
+                let query=format!(r#"{{"op":"merkle_page","at":"1","path":"{}","expected":{}}}"#,path,w.out);
+                let reply=run(&mut s,&query);
+                cache.admit_json(root,&request,&reply,limits,sync).unwrap();
+            }
+        }
+        let key=ObjectKey::new(ObjectKind::Fact,"b");
+        let MerkleLookup::Found(revision)=cache.lookup(root,&key,sync).unwrap()else{panic!("missing key");};
+        let mut w=Writer::new(1000);w.revision(&revision).unwrap();
+        let query=format!(r#"{{"op":"merkle_payload","at":"1","revision":{}}}"#,w.out);
+        let reply=run(&mut s,&query);
+        assert_eq!(decode_merkle_payload_json(&reply,revision.digest,limits).unwrap(),vec![255,0]);
+        assert!(decode_merkle_payload_json(&reply.replace("ff00","fe00"),revision.digest,limits).is_err());
+        assert_eq!(cache.materialize(root,sync).unwrap().len(),2);
     }
 
     #[test]
