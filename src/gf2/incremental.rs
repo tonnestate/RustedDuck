@@ -143,11 +143,12 @@ fn estimate(rank:usize, coordinates:usize, arities:&[usize], side:ContractionSid
     Some(BlockPlan{side,rank,coordinates,states,basis_words,estimated_cost})
 }
 
+#[derive(Clone)]
 struct PreparedBlock {
     factors:Vec<usize>,
     arities:Vec<usize>,
     plan:BlockPlan,
-    basis:Vec<BitVector>,
+    basis:std::sync::Arc<Vec<BitVector>>,
     cached:Option<u128>,
 }
 
@@ -223,6 +224,7 @@ pub struct IncrementalStats {
 /// An exact prepared plan with immutable geometry and mutable weight
 /// tables. Cache entries are only committed after successful evaluation.
 /// An update batch is validated in full before any mutation.
+#[derive(Clone)]
 pub struct PreparedNetwork {
     width:usize,
     rank:usize,
@@ -266,7 +268,7 @@ impl PreparedNetwork {
             if basis.len()!=expected{return Err(Gf2Error::NonIntegral);}
             available-=plan.basis_words;
             for &i in &g.factors{owner[i]=blocks.len();}
-            blocks.push(PreparedBlock{factors:g.factors,arities,plan,basis,cached:None});
+            blocks.push(PreparedBlock{factors:g.factors,arities,plan,basis:std::sync::Arc::new(basis),cached:None});
         }
         if owner.contains(&usize::MAX)||rank>width{return Err(Gf2Error::NonIntegral);}
         Ok(Self{width,rank,owner,blocks,
