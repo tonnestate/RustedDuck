@@ -3933,6 +3933,29 @@ impl Database{
             (r.alias!=".scalar_unit"&&r.series_source.is_some()))||
             q.set_ops.iter().any(|(_,rhs)|Self::dependent_dynamic_layout(rhs))
     }
+    // A single affine source has a statically known schema even
+    // when its cardinality depends on the parameter. Include every
+    // argument in the support proof, not just projected columns.
+    fn dependent_series_support(q:&Select,outer:&str,names:&[String])->Option<Vec<usize>>{
+        if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty(){return None;}
+        let relation=&q.relations[0];
+        if relation.alias==outer||relation.alias==".scalar_unit"{return None;}
+        let source=relation.series_source.as_ref()?;
+        let mut columns=vec![if source.inclusive{"generate_series".to_owned()}else{"range".to_owned()}];
+        if source.ordinality{columns.push("ordinality".into());}
+        if let Some(aliases)=&source.columns{
+            if aliases.len()>columns.len(){return None;}
+            for (dst,src) in columns.iter_mut().zip(aliases){*dst=src.clone();}
+        }
+        if columns.iter().collect::<BTreeSet<_>>().len()!=columns.len(){return None;}
+        let mut support=Self::lateral_support(q,outer,names,&[columns])?;
+        for n in source.input_columns.iter().flatten(){
+            if n.qualifier.as_deref()!=Some(outer){return None;}
+            support.push(names.iter().position(|v|v==&n.column)?);
+        }
+        support.sort_unstable();support.dedup();
+        Some(support)
+    }
     // Resolve only explicitly qualified enclosing series arguments.
     // The usual series codec still performs cardinality, overflow,
     // step and ordinality checks, retaining compressed affine blocks.
@@ -4187,8 +4210,9 @@ impl Database{
         let support=if compound&&!dynamic_local{
             let (rows,w,support)=self.compound_dependent_layout(&inner,&outer_alias,&left_names)?;
             local_rows=rows;local_width=w;support
-        }else if dynamic_local{None}else{Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas)};
-        let reuse_local=!compound&&support.is_some()&&inner.relations.len()>1;
+        }else if dynamic_local{Self::dependent_series_support(&inner,&outer_alias,&left_names)}
+        else{Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas)};
+        let reuse_local=!compound&&!dynamic_local&&support.is_some()&&inner.relations.len()>1;
         if support.is_none()&&left.rows>4096{return Err(error("derived LATERAL parameter row limit"));}
         let parameter_columns=support.clone().unwrap_or_else(||(0..left_types.len()).collect());
         let mut parameter_names=parameter_columns.iter().map(|&i|left_names[i].clone()).collect::<Vec<_>>();
@@ -4303,7 +4327,7 @@ impl Database{
                             for r in &query.relations{
                                 if let Some(d)=&r.derived{
                                     let child=parse_subquery(self,&d.query)?;
-                                    capture|=Self::lexical_parameter_capture(&child,&parameter.alias);
+                                    capture|=self.deep_parameter_capture(&child,&parameter.alias,0)?;
                                 }
                             }
                             let (schemas,domains,mut joined)=if capture{
@@ -4432,6 +4456,7 @@ impl Database{
         // never guess whether an unqualified name belongs to an
         // unknown local schema or an outer lexical coordinate.
         let deferred=q.relations.iter().map(|r|r.derived.is_some()||
+            (r.alias!=".scalar_unit"&&r.series_source.is_some())||
             inherited_ctes.contains(&r.table)||q.ctes.iter().any(|c|c.name==r.table)).collect::<Vec<_>>();
         let local_schemas=q.relations.iter().zip(&deferred).map(|(r,&defer)|{
             if r.alias==".scalar_unit"||defer{Ok(Vec::new())}else{
@@ -4505,6 +4530,18 @@ impl Database{
                 }
                 Item::Star|Item::Aggregate(_,None)=>{},
                 _=>return Err(error("specialized chained LATERAL projection not supported")),
+            }
+        }
+        // Series arguments must bind outside their own source. Keep
+        // unsupported sibling-source references out of this rewrite.
+        for r in &mut q.relations{
+            if let Some(series)=&mut r.series_source{
+                for n in series.input_columns.iter_mut().flatten(){
+                    if n.qualifier.is_none()||local_scope.relations.iter().any(|r|n.qualifier.as_ref()==Some(&r.alias)){
+                        return Err(error("chained dependent series requires a qualified outer argument"));
+                    }
+                    bind(n)?;
+                }
             }
         }
         // ON names have a smaller scope than the final projection:
@@ -7244,6 +7281,39 @@ mod captured_series_input_tests{
         let mut db=Database::default();
         for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (0)"]{db.execute(q).unwrap();}
         assert!(db.execute("SELECT d.v FROM a CROSS JOIN LATERAL (SELECT r.v FROM range(0,10,a.k) AS r(v)) d").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod dependent_series_quotient_tests{
+    use super::*;
+    #[test]
+    fn series_arguments_are_part_of_support_even_when_not_projected(){
+        let db=Database::default();
+        let q=parse_subquery(&db,"SELECT r.v+a.bias AS v FROM range(a.k) AS r(v)").unwrap();
+        assert_eq!(Database::dependent_series_support(&q,"a",&["k".into(),"unused".into(),"bias".into()]),Some(vec![0,2]));
+        let q=parse_subquery(&db,"SELECT COUNT(*) AS n FROM range(a.k) AS r(v)").unwrap();
+        assert_eq!(Database::dependent_series_support(&q,"a",&["unused".into(),"k".into()]),Some(vec![1]));
+    }
+    #[test]
+    fn repeated_series_parameter_class_exceeds_row_invocation_limit(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a SELECT 2 FROM range(4100)"]{db.execute(q).unwrap();}
+        let q="SELECT COUNT(*) FROM a CROSS JOIN LATERAL (SELECT r.v FROM range(a.k) AS r(v)) d";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(8200)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn later_series_uses_previous_lateral_output_as_argument(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (1),(2)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (SELECT r.v FROM range(p.u) AS r(v)) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(0)],vec![Value::Integer(1),Value::Integer(1)],
+            vec![Value::Integer(2),Value::Integer(0)],vec![Value::Integer(2),Value::Integer(1)],vec![Value::Integer(2),Value::Integer(2)]]);
         assert_eq!(db.catalog.len(),1);
     }
 }
