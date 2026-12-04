@@ -314,6 +314,48 @@ impl VersionStore{
             ids.push(id);
             bytes.push(p);
         }
+        // Validate the actual raw input lane count before any semantic
+        // lookup: equivalent matrices may have different numbers of rows.
+        // On this path only the three row-space invariant operations use
+        // canonical forms. The explicit cold replay remains independent.
+        if use_cache && matches!(op,ReasonOp::Gf2Rank|ReasonOp::Gf2Intersection|ReasonOp::Gf2SpanEqual){
+            let mut spaces=Vec::with_capacity(ids.len());
+            for (&id,&payload) in ids.iter().zip(&bytes){
+                let n=payload.len().checked_sub(24).ok_or(ReasonError::Invalid("GF2 matrix length"))?/16;
+                if n>limits.max_lanes{return Err(ReasonError::Limit("GF2 rows"));}
+                let cached=self.reason_cache.lock().ok().and_then(|mut cache|cache.normal(id));
+                let normal=match cached{
+                    Some(value)=>value,
+                    None=>{
+                        let value=Arc::new(Gf2NormalForm::from_payload(payload,limits.max_lanes)?);
+                        if let Ok(mut cache)=self.reason_cache.lock(){cache.insert_normal(id,Arc::clone(&value));}
+                        value
+                    }
+                };
+                spaces.push(normal);
+            }
+            if spaces.len()==2&&spaces[0].width()!=spaces[1].width(){
+                return Err(ReasonError::Invalid("GF2 width mismatch"));
+            }
+            let key=CacheKey::spaces(op,spaces.clone());
+            if let Ok(mut cache)=self.reason_cache.lock(){
+                if let Some(value)=cache.get(&key,limits)?{
+                    return Ok(ReasonReceipt{at,operation:op,inputs:inputs.to_vec(),value});
+                }
+            }
+            let value=match op{
+                ReasonOp::Gf2Rank=>ReasonValue::Integer(spaces[0].rank() as i128),
+                ReasonOp::Gf2SpanEqual=>ReasonValue::Boolean(spaces[0]==spaces[1]),
+                ReasonOp::Gf2Intersection=>ReasonValue::Integer(spaces[0].intersection_dimension(&spaces[1])? as i128),
+                _=>unreachable!("row-space invariant operation"),
+            };
+            let size=value_size(&value)?;
+            if size>limits.max_output_bytes{return Err(ReasonError::Limit("output bytes"));}
+            // The original lane count was checked for this request. A
+            // semantic result has no representation-dependent lane count.
+            if let Ok(mut cache)=self.reason_cache.lock(){cache.insert(key,&value,0,size);}
+            return Ok(ReasonReceipt{at,operation:op,inputs:inputs.to_vec(),value});
+        }
         let cache_key=CacheKey::new(op,ids);
         if use_cache{
             if let Ok(mut cache)=self.reason_cache.lock(){
@@ -431,6 +473,33 @@ mod tests{
         assert!(encode_gf2_rows(2,&[4]).is_err());assert!(encode_gf2_rows(129,&[]).is_err());
         assert!(decode_gf2_rows(&encode_gf2_rows(2,&[1,2]).unwrap(),1).is_err());
     }
+    #[test]
+    fn row_space_reuse_preserves_revisions_and_raw_limits(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let a=s.commit("main",root,vec![
+            Edit::Put(k("a"),encode_gf2_rows(3,&[1,2,3,0]).unwrap()),
+            Edit::Put(k("b"),encode_gf2_rows(3,&[3,1]).unwrap()),
+            Edit::Put(k("c"),encode_gf2_rows(3,&[4,1]).unwrap()),
+            Edit::Put(k("w"),encode_gf2_rows(4,&[1,2]).unwrap()),
+        ],"spaces").unwrap();
+        let x=s.revision(a,&k("a")).unwrap();let y=s.revision(a,&k("b")).unwrap();
+        let z=s.revision(a,&k("c")).unwrap();let w=s.revision(a,&k("w")).unwrap();
+        let l=ReasonLimits::default();
+        assert_ne!(x.digest,y.digest);
+        let first=s.reason(a,ReasonOp::Gf2Intersection,&[x.clone(),z.clone()],l).unwrap();
+        let second=s.reason(a,ReasonOp::Gf2Intersection,&[z.clone(),y.clone()],l).unwrap();
+        assert_eq!(first.value,ReasonValue::Integer(1));assert_eq!(first.value,second.value);
+        assert_eq!(second.inputs,vec![z.clone(),y.clone()]);
+        assert_eq!(s.reason_cache_stats().unwrap().hits,1);
+        assert_eq!(s.reason_cache_stats().unwrap().normal_hits,1);
+        assert!(s.verify_reason(&second,l).unwrap());
+        assert_eq!(s.reason(a,ReasonOp::Gf2Intersection,&[z.clone(),y.clone()],ReasonLimits{max_lanes:2,..l}).unwrap().value,first.value);
+        assert!(matches!(s.reason(a,ReasonOp::Gf2Intersection,&[x.clone(),z.clone()],ReasonLimits{max_lanes:2,..l}),Err(ReasonError::Limit(_))));
+        assert!(s.reason(a,ReasonOp::Gf2Intersection,&[y.clone(),w],l).is_err());
+        assert_eq!(s.reason(a,ReasonOp::Equal,&[x.clone(),y.clone()],l).unwrap().value,ReasonValue::Boolean(false));
+        assert_eq!(s.reason(a,ReasonOp::Gf2SpanEqual,&[x,y],l).unwrap().value,ReasonValue::Boolean(true));
+    }
+
     #[test]
     fn commit_result_and_propagate_input_change(){
         let mut s=VersionStore::new();let root=s.genesis();
