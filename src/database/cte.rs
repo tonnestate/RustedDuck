@@ -4080,6 +4080,33 @@ impl Database{
                 _=>return Err(error("specialized chained LATERAL projection not supported")),
             }
         }
+        // ON names have a smaller scope than the final projection:
+        // the current right input remains visible even for SEMI/ANTI,
+        // whereas later inputs must not bind. Outer names are rewritten
+        // to the already materialized prefix before parameter analysis.
+        let bind_on=|n:&mut sql::Name,stage:usize|->Result<(),DatabaseError>{
+            if stage==0||stage>=local_schemas.len(){return Err(error("invalid chained dependent ON stage"));}
+            let mut count=0usize;
+            let mut qualified_local=false;
+            for (side,r) in local_scope.relations.iter().enumerate(){
+                if n.qualifier.as_ref().is_some_and(|a|a!=&r.alias){continue;}
+                qualified_local|=n.qualifier.is_some();
+                if side>stage||(side<stage&&!Self::lateral_local_visible(&local_scope,side)){continue;}
+                count+=local_schemas[side].iter().filter(|c|*c==&n.column).count();
+            }
+            if count==1{return Ok(());}
+            if count>1||qualified_local{return Err(error("ambiguous or hidden chained dependent ON column"));}
+            if n.qualifier.is_none(){return Err(error("outer dependent ON references require qualification"));}
+            bind(n)
+        };
+        for (stage,p) in &mut q.join_predicates{
+            if contains_subquery(p){return Err(error("nested subquery in chained dependent ON not supported"));}
+            scalar(p,&|n|bind_on(n,*stage))?;
+        }
+        for (stage,a,_,b) in &mut q.join_expressions{
+            if contains_subquery(a)||contains_subquery(b){return Err(error("nested subquery in chained dependent ON not supported"));}
+            scalar(a,&|n|bind_on(n,*stage))?;scalar(b,&|n|bind_on(n,*stage))?;
+        }
         if let Some(c)=&mut q.filter{condition(c,&bind)?;}
         for g in &mut q.groups{bind(g)?;}
         if let Some(sets)=&mut q.grouping_sets{for set in sets{for g in set{bind(g)?;}}}
@@ -6177,5 +6204,36 @@ mod dependent_on_quotient_tests{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(4100)]]);
         assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+#[cfg(test)]
+mod chained_dependent_on_tests{
+    use super::*;
+    #[test]
+    fn later_lateral_on_can_reference_original_and_prior_derived_parameters(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(t BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (5),(10),(NULL)","INSERT INTO b VALUES (1),(2)",
+            "INSERT INTO c VALUES (1,7),(1,11),(2,3)"]{db.execute(q).unwrap();}
+        let q="SELECT a.t,p.u,d.n FROM a CROSS JOIN LATERAL (SELECT a.t+1 AS u) p CROSS JOIN LATERAL (SELECT COUNT(c.v) AS n FROM b LEFT JOIN c ON b.k=c.k AND c.v>a.t AND c.v>p.u) d ORDER BY 1 NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(5),Value::Integer(6),Value::Integer(2)],
+            vec![Value::Integer(10),Value::Integer(11),Value::Integer(0)],
+            vec![Value::Null,Value::Null,Value::Integer(0)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn chained_on_remap_respects_local_semi_scope(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT)","CREATE TABLE d(k BIGINT)"]{db.execute(q).unwrap();}
+        let prefix=sql::Relation{table:".prefix".into(),alias:".prefix".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None};
+        let aliases=vec!["a".into()];let schemas=vec![vec!["k".into()]];
+        let mut q=parse_subquery(&db,"SELECT b.k FROM b SEMI JOIN c ON b.k=c.k OR c.k=a.k LEFT JOIN d ON b.k=d.k").unwrap();
+        db.remap_lateral_inner(&mut q,&prefix,&aliases,&schemas,&[true]).unwrap();
+        assert_eq!(Database::lateral_support(&q,".prefix",&["_using_0_0".into()],&[vec!["k".into()],vec!["k".into()],vec!["k".into()]]),Some(vec![0]));
+        let mut q=parse_subquery(&db,"SELECT b.k FROM b SEMI JOIN c ON b.k=c.k LEFT JOIN d ON c.k=d.k OR d.k=a.k").unwrap();
+        assert!(db.remap_lateral_inner(&mut q,&prefix,&aliases,&schemas,&[true]).is_err());
     }
 }
