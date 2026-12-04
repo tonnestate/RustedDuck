@@ -27,6 +27,7 @@ pub enum MemoryJsonError {
     Knowledge(KnowledgeError),
     Context(ContextError),
     Merge(CheckedMergeError),
+    Reason(ReasonError),
 }
 impl From<VersionError> for MemoryJsonError {
     fn from(e:VersionError)->Self { Self::Version(e) }
@@ -39,6 +40,9 @@ impl From<ContextError> for MemoryJsonError {
 }
 impl From<CheckedMergeError> for MemoryJsonError {
     fn from(e:CheckedMergeError)->Self { Self::Merge(e) }
+}
+impl From<ReasonError> for MemoryJsonError {
+    fn from(e:ReasonError)->Self { Self::Reason(e) }
 }
 impl MemoryJsonError {
     /// Stable coarse error codes. No user payload is echoed.
@@ -56,6 +60,12 @@ impl MemoryJsonError {
             Self::Merge(CheckedMergeError::ReviewRequired(_))=>"review_required",
             Self::Merge(CheckedMergeError::Version(VersionError::StaleHead{..}))=>"stale_head",
             Self::Merge(_)=>"merge_error",
+            Self::Reason(ReasonError::Limit(_))=>"limit",
+            Self::Reason(ReasonError::StaleRevision(_))=>"stale_revision",
+            Self::Reason(ReasonError::ReviewRequired(..))=>"review_required",
+            Self::Reason(ReasonError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Reason(ReasonError::Overflow)=>"overflow",
+            Self::Reason(_)=>"reason_error",
         }
     }
     pub fn error_json(&self)->String {
@@ -146,6 +156,22 @@ fn payload(f:&Fields<'_>,max:usize)->Result<Vec<u8>>{
             if s.len()>max{return Err(MemoryJsonError::Limit("payload"));}
             Ok(s.as_bytes().to_vec())}
         "hex"=>unhex(f.text("payload")?,max),
+        "i64_vector"=>{
+            if max<16{return Err(MemoryJsonError::Limit("vector payload"));}
+            let values=array(f.required("payload")?,((max-16)/8).min(1_000_000))?.iter()
+                .map(|v|text(v)?.parse::<i64>().map_err(|_|MemoryJsonError::Invalid("i64 lane")))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(encode_i64_vector(&values))
+        }
+        "gf2_rows"=>{
+            let p=Fields::parse(f.required("payload")?)?;p.allow(&["width","rows"])?;
+            let width=p.text("width")?.parse::<usize>().map_err(|_|MemoryJsonError::Invalid("GF2 width"))?;
+            if max<24{return Err(MemoryJsonError::Limit("GF2 payload"));}
+            let rows=array(p.required("rows")?,((max-24)/16).min(1_000_000))?.iter()
+                .map(|v|text(v)?.parse::<u128>().map_err(|_|MemoryJsonError::Invalid("GF2 row")))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(encode_gf2_rows(width,&rows)?)
+        }
         _=>Err(MemoryJsonError::Invalid("encoding")),
     }
 }
@@ -298,6 +324,42 @@ impl Writer{
         self.raw(",\"transfer_payload_bytes\":")?;self.raw(&p.transfer_payload_bytes().to_string())
     }
 }
+fn reason_op(name:&str)->Result<ReasonOp>{
+    Ok(match name{
+        "sum"=>ReasonOp::Sum,"dot"=>ReasonOp::Dot,"add"=>ReasonOp::Add,"equal"=>ReasonOp::Equal,
+        "gf2_rank"=>ReasonOp::Gf2Rank,"gf2_intersection"=>ReasonOp::Gf2Intersection,
+        "gf2_span_equal"=>ReasonOp::Gf2SpanEqual,
+        _=>return Err(MemoryJsonError::Invalid("reason operation")),
+    })
+}
+fn reason_inputs(f:&Fields<'_>)->Result<Vec<Revision>>{
+    array(f.required("inputs")?,2)?.iter().map(revision).collect()
+}
+fn reason_limits(limits:MemoryJsonLimits)->ReasonLimits{
+    ReasonLimits{max_input_bytes:limits.context.max_logical_payload_bytes,
+        max_output_bytes:limits.context.max_logical_payload_bytes,
+        knowledge:limits.context.knowledge,..ReasonLimits::default()}
+}
+fn reason_response(r:&ReasonReceipt,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&r.at.0.to_string())?;
+    w.raw(",\"operation\":")?;w.string(r.operation.name())?;
+    w.raw(",\"inputs\":[")?;
+    for(i,input)in r.inputs.iter().enumerate(){if i>0{w.raw(",")?;}w.revision(input)?;}
+    w.raw("],\"digest\":")?;w.hex(&r.digest())?;
+    w.raw(",\"value\":")?;
+    match &r.value{
+        ReasonValue::Integer(v)=>{w.raw("{\"type\":\"i128\",\"data\":")?;w.string(&v.to_string())?;w.raw("}")?;}
+        ReasonValue::Boolean(v)=>{w.raw("{\"type\":\"bool\",\"data\":")?;w.raw(if *v{"true"}else{"false"})?;w.raw("}")?;}
+        ReasonValue::Vector(v)=>{
+            w.raw("{\"type\":\"i64_vector\",\"data\":[")?;
+            for(i,v)in v.iter().enumerate(){if i>0{w.raw(",")?;}w.string(&v.to_string())?;}
+            w.raw("]}")?;
+        }
+    }
+    w.raw("}")?;Ok(w.out)
+}
+
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
@@ -317,7 +379,7 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
@@ -400,6 +462,23 @@ impl VersionStore{
                 w.raw(",\"payloads\":")?;w.payloads(&next)?;w.transfer_stats(&next)?;
                 w.raw("}")?;Ok(w.out)
             }
+            "reason"=>{
+                f.allow(&["op","at","operation","inputs"])?;
+                let result=self.reason(f.id("at")?,reason_op(f.text("operation")?)?,&reason_inputs(&f)?,reason_limits(limits))?;
+                reason_response(&result,max)
+            }
+            "reason_store"=>{
+                f.allow(&["op","branch","expected","operation","inputs","output","message"])?;
+                let result=self.reason_commit(f.text("branch")?,f.id("expected")?,reason_op(f.text("operation")?)?,
+                    &reason_inputs(&f)?,key(f.required("output")?)?,f.text("message")?,reason_limits(limits))?;
+                acknowledgement(result,max)
+            }
+            "verify_reason"=>{
+                f.allow(&["op","at","output"])?;
+                let verified=self.verify_stored_reason(f.id("at")?,&key(f.required("output")?)?,reason_limits(limits))?;
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"reproduced\":")?;
+                w.raw(if verified{"true"}else{"false"})?;w.raw("}")?;Ok(w.out)
+            }
             _=>Err(MemoryJsonError::Invalid("operation")),
         }
     }
@@ -475,6 +554,35 @@ mod tests{
         assert!(delta.contains(r#""changed":["#));assert!(delta.contains("needs_review"));
         assert!(s.execute_memory_json(r#"{"op":"recall","at":"3","roots":[{"kind":"theorem","name":"b"}]}"#,MemoryJsonLimits::default()).is_err());
     }
+    #[test]
+    fn exact_reason_json_and_persistent_replay(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"vectors","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","-3","4"]}]}"#);
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let r=s.revision(CommitId(1),&x).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
+        let input=format!(r#"{{"key":{{"kind":"state","name":"x"}},"digest":{}}}"#,w.out);
+        let q=format!(r#"{{"op":"reason","at":"1","operation":"dot","inputs":[{0},{0}]}}"#,input);
+        let reply=run(&mut s,&q);
+        assert!(reply.contains(r#""value":{"type":"i128","data":"29"}"#));
+        let q=format!(r#"{{"op":"reason_store","branch":"main","expected":"1","operation":"sum","inputs":[{}],"output":{{"kind":"state","name":"sum"}},"message":"derive"}}"#,input);
+        let limits=MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()};
+        assert!(s.execute_memory_json(&q,limits).is_err());assert_eq!(s.commit_count(),2);
+        run(&mut s,&q);
+        assert_eq!(run(&mut s,r#"{"op":"verify_reason","at":"2","output":{"kind":"state","name":"sum"}}"#),
+            r#"{"ok":true,"reproduced":true}"#);
+        assert!(s.execute_memory_json(&q,MemoryJsonLimits::default()).is_err());
+    }
+    #[test]
+    fn explicit_gf2_json_matrix(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"gf2","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["1","2","3"]}}]}"#);
+        let m=ObjectKey::new(ObjectKind::State,"m");
+        let r=s.revision(CommitId(1),&m).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
+        let q=format!(r#"{{"op":"reason","at":"1","operation":"gf2_rank","inputs":[{{"key":{{"kind":"state","name":"m"}},"digest":{}}}]}}"#,w.out);
+        assert!(run(&mut s,&q).contains(r#""value":{"type":"i128","data":"2"}"#));
+        assert!(s.execute_memory_json(r#"{"op":"identify","encoding":"gf2_rows","payload":{"width":"2","rows":["4"]}}"#,MemoryJsonLimits::default()).is_err());
+    }
+
     #[test]
     fn binary_and_output_bounds(){
         let mut s=VersionStore::new();
