@@ -32,6 +32,7 @@ pub enum MemoryJsonError {
     Replica(ReplicaError),
     Gf2Merge(Gf2MergeError),
     Impact(ImpactError),
+    ReviewCertificate(ReviewCertificateError),
     Refresh(RefreshError),
 }
 impl From<VersionError> for MemoryJsonError {
@@ -60,6 +61,9 @@ impl From<Gf2MergeError> for MemoryJsonError {
 }
 impl From<ImpactError> for MemoryJsonError {fn from(e:ImpactError)->Self{Self::Impact(e)}}
 impl From<RefreshError> for MemoryJsonError {fn from(e:RefreshError)->Self{Self::Refresh(e)}}
+impl From<ReviewCertificateError> for MemoryJsonError {
+    fn from(e:ReviewCertificateError)->Self{Self::ReviewCertificate(e)}
+}
 impl MemoryJsonError {
     /// Stable coarse error codes. No user payload is echoed.
     pub fn code(&self)->&'static str {
@@ -102,6 +106,10 @@ impl MemoryJsonError {
             Self::Refresh(RefreshError::Version(VersionError::StaleHead{..}))=>"stale_head",
             Self::Refresh(RefreshError::Changed(_))=>"refresh_conflict",
             Self::Impact(_)=>"impact_error",
+            Self::ReviewCertificate(ReviewCertificateError::Limit(_))=>"limit",
+            Self::ReviewCertificate(ReviewCertificateError::Impact(ImpactError::Limit(_)))=>"limit",
+            Self::ReviewCertificate(ReviewCertificateError::SnapshotMismatch)=>"snapshot_mismatch",
+            Self::ReviewCertificate(_)=>"review_certificate_error",
             Self::Refresh(_)=>"refresh_error",
         }
     }
@@ -624,10 +632,28 @@ impl VersionStore{
         }
         let max=limits.max_response_bytes;
         match op{
-            "knowledge_review_delta"=>{
-                f.allow(&["op","before","after"])?;
-                let mut index=self.review_index(f.id("before")?,ReviewLimits{
+            "review_certificate"=>{
+                f.allow(&["op","at"])?;
+                let at=f.id("at")?;
+                let index=self.review_index(at,ReviewLimits{
                     knowledge:limits.context.knowledge,impact:impact_limits(limits),..ReviewLimits::default()})?;
+                let c=ReviewCertificateLimits::default();
+                let c=ReviewCertificateLimits{max_bytes:c.max_bytes.min(max.saturating_sub(256)/2),..c};
+                let cert=index.to_certificate(self,c)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"snapshot_digest\":")?;w.hex(&self.snapshot_digest(at)?)?;
+                w.raw(",\"certificate\":")?;w.hex(&cert)?;w.raw("}")?;Ok(w.out)
+            }
+            "knowledge_review_delta"=>{
+                f.allow(&["op","before","after","certificate"])?;
+                let before=f.id("before")?;
+                let review=ReviewLimits{knowledge:limits.context.knowledge,impact:impact_limits(limits),..ReviewLimits::default()};
+                let mut index=if let Some(value)=f.optional("certificate"){
+                    let c=ReviewCertificateLimits::default();
+                    let c=ReviewCertificateLimits{max_bytes:c.max_bytes.min(limits.max_request_bytes/2),..c};
+                    let bytes=unhex(text(value)?,c.max_bytes)?;
+                    self.review_from_certificate(before,&bytes,review,c)?
+                }else{self.review_index(before,review)?};
                 let delta=index.advance(self,f.id("after")?)?;
                 let mut w=Writer::new(max);
                 w.raw("{\"ok\":true,\"commit\":")?;w.string(&index.at().0.to_string())?;
@@ -1070,6 +1096,28 @@ mod tests{
             Some(ReasonValue::Integer(81).to_payload().as_slice()));
         let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
         assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn portable_review_certificate_json_is_checked_before_advancing(){
+        let mut s=VersionStore::new();
+        let k=|name:&str|ObjectKey::new(ObjectKind::State,name);
+        let a=s.commit("main",s.genesis(),vec![Edit::Put(k("x"),b"x".to_vec()),
+            Edit::Put(k("y"),b"y".to_vec())],"base").unwrap();
+        let edge=s.derivation_edit(a,&k("y"),&[k("x")]).unwrap();
+        let b=s.commit("main",a,vec![edge],"derive").unwrap();
+        let c=s.commit("main",b,vec![Edit::Put(k("x"),b"new".to_vec())],"change").unwrap();
+        let q=format!(r#"{{"op":"review_certificate","at":"{}"}}"#,b.0);
+        let response=run(&mut s,&q);
+        let parsed=json::parse(&response).unwrap();let f=Fields::parse(&parsed).unwrap();
+        let certificate=f.text("certificate").unwrap();
+        let request=format!(r#"{{"op":"knowledge_review_delta","before":"{}","after":"{}","certificate":"{}"}}"#,b.0,c.0,certificate);
+        let full=format!(r#"{{"op":"knowledge_review_delta","before":"{}","after":"{}"}}"#,b.0,c.0);
+        assert_eq!(run(&mut s,&request),run(&mut s,&full));
+        let bad=format!(r#"{{"op":"knowledge_review_delta","before":"{}","after":"{}","certificate":"{}"}}"#,a.0,c.0,certificate);
+        assert!(matches!(s.execute_memory_json(&bad,MemoryJsonLimits::default()),
+            Err(MemoryJsonError::ReviewCertificate(ReviewCertificateError::SnapshotMismatch))));
+        assert_eq!(s.commit_count(),4);
     }
 
     #[test]
