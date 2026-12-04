@@ -16,6 +16,8 @@ mod protocol;
 mod reason;
 mod reason_cache;
 mod normal;
+mod reason_graph;
+pub use reason_graph::{GraphOp, GraphNode, ReasonGraph, GraphLimits, GraphStats, GraphOutput, GraphReceipt};
 pub use normal::Gf2NormalForm;
 pub use reason_cache::{ReasonCacheLimits, ReasonCacheStats};
 pub use reason::{ReasonOp, ReasonLimits, ReasonError, ReasonValue, ReasonReceipt,
