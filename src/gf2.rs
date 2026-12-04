@@ -7,6 +7,7 @@ pub mod mobius;
 pub mod phase;
 pub mod recursive;
 pub mod branch;
+pub mod dynamic;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gf2Error {
