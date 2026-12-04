@@ -3658,8 +3658,10 @@ impl Database{
     fn lateral_support(query:&Select,outer:&str,outer_names:&[String],local_schemas:&[Vec<String>])
         ->Option<Vec<usize>>{
         use sql::{Condition as C,Scalar as S};
-        if query.grouping_sets.is_some()||query.having.is_some()||query.qualify.is_some()||
-            !query.groups.is_empty()||query.distinct.as_ref().is_some_and(|v|!v.is_empty()){
+        // Grouping coordinates and HAVING are analyzed below. Keep
+        // QUALIFY, DISTINCT ON and unclassified expression calls out
+        // of the deterministic support proof.
+        if query.qualify.is_some()||query.distinct.as_ref().is_some_and(|v|!v.is_empty()){
             return None;
         }
         if !Self::local_on_is_deterministic(query,local_schemas){return None;}
@@ -3678,6 +3680,10 @@ impl Database{
                 S::Binary(_,a,b)|S::Logic(_,a,b)|S::TemporalDiff(_,a,b,_)=>{
                     scalar(a,visit)?;scalar(b,visit)
                 }
+                S::ListCall(crate::list::Function::Comparison(_),args) if args.len()==2=>{
+                    scalar(&args[0],visit)?;scalar(&args[1],visit)
+                }
+                S::ListCall(crate::list::Function::IsNull(_),args) if args.len()==1=>scalar(&args[0],visit),
                 _=>None,
             }
         }
@@ -3701,6 +3707,28 @@ impl Database{
             }
         }
         if let Some(c)=&query.filter{condition(c,&mut name)?;}
+        for g in &query.groups{name(g)?;}
+        if let Some(sets)=&query.grouping_sets{
+            for set in sets{for g in set{name(g)?;}}
+        }
+        if let Some(h)=&query.having{
+            // Hidden aggregates may depend on outer columns not used
+            // by the SELECT list. Include their operands before
+            // resolving references to projected and aggregate aliases.
+            for (_,item,_) in &h.aggregates{
+                match item{
+                    Item::Aggregate(_,Some(n))=>name(n)?,
+                    Item::Aggregate(_,None)=>{},
+                    Item::AggregateExpression(_,e)=>scalar(e,&mut name)?,
+                    _=>return None,
+                }
+            }
+            condition(&h.predicate,&mut |n|{
+                if n.qualifier.is_none()&&(query.aliases.iter().any(|a|a.as_ref()==Some(&n.column))||
+                    h.aggregates.iter().any(|(a,_,_)|a==&n.column)){Some(())}
+                else{name(n)}
+            })?;
+        }
         for order in &query.order{
             if let sql::OrderKey::Column(n)=&order.key{
                 if n.qualifier.is_none()&&query.aliases.iter().any(|a|a.as_ref()==Some(&n.column)){continue;}
@@ -6000,5 +6028,32 @@ mod deterministic_local_on_tests{
         outer.join_predicates.push((2,sql::Scalar::Column(sql::Name{qualifier:Some("a".into()),column:"k".into()})));
         assert!(!Database::local_on_is_deterministic(&outer,&schemas));
         assert_eq!(Database::lateral_support(&outer,"a",&["k".into()],&schemas),None);
+    }
+}
+
+
+#[cfg(test)]
+mod grouped_lateral_support_tests{
+    use super::*;
+    #[test]
+    fn hidden_having_aggregate_adds_its_outer_parameter_to_support(){
+        let db=Database::default();
+        let outer=vec!["k".into(),"threshold".into(),"unused".into()];
+        let schemas=vec![vec!["k".into(),"v".into()]];
+        let q=parse_subquery(&db,"SELECT b.k,COUNT(*) AS n FROM b WHERE b.k=a.k GROUP BY b.k HAVING SUM(a.threshold)>0").unwrap();
+        assert_eq!(Database::lateral_support(&q,"a",&outer,&schemas),Some(vec![0,1]));
+        let q=parse_subquery(&db,"SELECT a.k AS k, a.threshold IS NULL AS missing FROM b").unwrap();
+        assert_eq!(Database::lateral_support(&q,"a",&outer,&schemas),Some(vec![0,1]));
+    }
+    #[test]
+    fn grouped_lateral_preserves_parameter_specific_having_and_outer_duplicates(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT,threshold BIGINT,unused BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1,1,7),(1,1,8),(1,-1,9),(2,1,0)","INSERT INTO b VALUES (1,10),(1,20),(2,30)"]{db.execute(q).unwrap();}
+        let q="SELECT a.unused,d.n FROM a LEFT JOIN LATERAL (SELECT b.k,COUNT(*) AS n FROM b WHERE b.k=a.k GROUP BY b.k HAVING SUM(a.threshold)>0) d ON TRUE ORDER BY a.unused";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(0),Value::Count(1)],vec![Value::Integer(7),Value::Count(2)],
+            vec![Value::Integer(8),Value::Count(2)],vec![Value::Integer(9),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
     }
 }
