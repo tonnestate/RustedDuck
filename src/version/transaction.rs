@@ -193,6 +193,22 @@ mod tests{
         assert_eq!(s.get(CommitId(1),&key()).unwrap(),Some(&b"second"[..]));
     }
     #[test]
+    fn rollback_cannot_reuse_provisional_reason_cache_results(){
+        let mut s=VersionStore::new();let l=BatchLimits::default();
+        let write=|lanes:&str|format!(r#"{{"op":"remember","branch":"main","expected":"0","message":"vector","edits":[{{"action":"put","key":{{"kind":"state","name":"v"}},"encoding":"i64_vector","payload":{lanes}}}]}}"#);
+        let reason=|lanes:&[i64]|{
+            let d=VersionStore::payload_digest(&encode_i64_vector(lanes));
+            let hex:String=d.iter().map(|b|format!("{b:02x}")).collect();
+            format!(r#"{{"op":"reason","at":"1","operation":"sum","inputs":[{{"key":{{"kind":"state","name":"v"}},"digest":"{hex}"}}]}}"#)
+        };
+        let a=write(r#"["2","3"]"#);let ra=reason(&[2,3]);
+        assert!(s.execute_batch_json(&[&a,&ra,r#"{"op":"unknown"}"#],l).is_err());
+        assert_eq!(s.reason_cache_stats().unwrap().entries,0);
+        let b=write(r#"["4","5"]"#);let rb=reason(&[4,5]);
+        let result=s.execute_batch_json(&[&b,&rb],l).unwrap();
+        assert!(result[1].contains(r#""value":{"type":"i128","data":"9"}"#));
+    }
+    #[test]
     fn aggregate_limits_restore_history_and_branch_refs(){
         let mut s=VersionStore::new();let l=BatchLimits::default();
         let a=remember(0,"one");
