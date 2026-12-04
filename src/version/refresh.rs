@@ -42,6 +42,7 @@ pub struct GraphRefreshEntry{
     pub commit:CommitId,
     pub changed_value:bool,
     pub stats:GraphStats,
+    pub review:ReviewStats,
 }
 #[derive(Debug)]
 pub struct RefreshReceipt{
@@ -49,6 +50,7 @@ pub struct RefreshReceipt{
     pub before:CommitId,
     pub commit:CommitId,
     pub impact:ImpactStats,
+    pub initial_review:Option<ReviewStats>,
     pub refreshed:Vec<GraphRefreshEntry>,
 }
 fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<(),RefreshError>{
@@ -75,7 +77,8 @@ impl VersionStore{
     /// Refresh the intersection of the declared impact closure and the
     /// caller's explicit allowlist. Baseline must be an ancestor of HEAD.
     /// Unsupported or blocked dependencies are never silently re-pinned.
-    /// Freshness checks still use the authoritative full knowledge audit.
+    /// Start with a full baseline audit, then maintain exact freshness
+    /// incrementally across the staged revisions.
     pub fn refresh_affected_graphs(&mut self,branch:&str,expected:CommitId,baseline:CommitId,
         allowed:&BTreeSet<ObjectKey>,limits:RefreshLimits)->Result<RefreshReceipt,RefreshError>{
         self.check_head(branch,expected)?;
@@ -111,6 +114,12 @@ impl VersionStore{
         }
         impact.stats.affected_keys=impact.delta.affected.len();
         let selected:BTreeSet<_>=allowed.intersection(&impact.delta.affected).cloned().collect();
+        if selected.is_empty(){
+            return Ok(RefreshReceipt{baseline,before:expected,commit:expected,impact:impact.stats,
+                initial_review:None,refreshed:Vec::new()});
+        }
+        let mut review=self.review_index(baseline,ReviewLimits{impact:limits.impact,
+            knowledge:limits.graph.reason.knowledge,..ReviewLimits::default()})?;
         let mut graphs=BTreeMap::<ObjectKey,ReasonGraph>::new();
         let mut owners=BTreeMap::<ObjectKey,ObjectKey>::new();
         let mut nodes=0;let mut recipe_bytes=0;
@@ -139,7 +148,7 @@ impl VersionStore{
             if self.get(baseline,&meta)?!=Some(edge.as_slice()){
                 return Err(RefreshError::Changed(meta));
             }
-            if !self.verify_stored_graph(baseline,key,limits.graph)?{
+            if !self.verify_stored_graph_indexed(baseline,key,&review,limits.graph)?{
                 return Err(RefreshError::Invalid("baseline replay mismatch"));
             }
             owners.insert(key.clone(),key.clone());
@@ -172,6 +181,7 @@ impl VersionStore{
             order.push(key);
         }
         if order.len()!=graphs.len(){return Err(RefreshError::Cycle);}
+        let initial_review=review.advance(self,expected)?.stats;
         let point=self.savepoint();
         let result=(||->Result<RefreshReceipt,RefreshError>{
             let mut head=expected;let mut refreshed=Vec::new();let mut result_bytes=0;let mut new_recipe_bytes=0;
@@ -181,7 +191,7 @@ impl VersionStore{
                 let (next,_)=self.rebind_graph(baseline,head,graph,limits.graph)?;
                 let encoded=next.encode_recipe(limits.graph)?;
                 charge(&mut new_recipe_bytes,encoded.len(),limits.max_total_recipe_bytes,"refreshed recipes")?;
-                let run=self.reason_graph(head,&next,limits.graph)?;
+                let run=self.reason_graph_indexed(head,&next,&review,limits.graph)?;
                 let payload=run.outputs[0].payload.as_ref();
                 charge(&mut result_bytes,payload.len(),limits.max_total_output_bytes,"refreshed outputs")?;
                 let edge=derivation(&next,&key,payload,&recipe,&encoded)?;
@@ -193,26 +203,25 @@ impl VersionStore{
                     if self.get(head,&k)?!=Some(v.as_slice()){edits.push(Edit::Put(k,v));}
                 }
                 if !edits.is_empty(){head=self.commit(branch,head,edits,format!("refresh graph {}",key.name))?;}
-                let audit=self.audit_knowledge(head,limits.graph.reason.knowledge)?;
-                let state=audit.states.get(&key).copied().unwrap_or(ReviewState::Missing);
+                let review_stats=review.advance(self,head)?.stats;
+                let state=review.state(&key).unwrap_or(ReviewState::Missing);
                 if state!=ReviewState::Current{
                     return Err(ReasonError::ReviewRequired(key,state).into());
                 }
-                refreshed.push(GraphRefreshEntry{key,commit:head,changed_value,stats:run.stats});
+                refreshed.push(GraphRefreshEntry{key,commit:head,changed_value,stats:run.stats,review:review_stats});
             }
             // Later recipe updates can invalidate indirect prerequisites
             // of an earlier graph. Check the entire selected set against
             // the final state before exposing any of the staged commits.
             if !refreshed.is_empty(){
-                let audit=self.audit_knowledge(head,limits.graph.reason.knowledge)?;
                 for entry in &refreshed{
-                    let state=audit.states.get(&entry.key).copied().unwrap_or(ReviewState::Missing);
+                    let state=review.state(&entry.key).unwrap_or(ReviewState::Missing);
                     if state!=ReviewState::Current{
                         return Err(ReasonError::ReviewRequired(entry.key.clone(),state).into());
                     }
                 }
             }
-            Ok(RefreshReceipt{baseline,before:expected,commit:head,impact:impact.stats,refreshed})
+            Ok(RefreshReceipt{baseline,before:expected,commit:head,impact:impact.stats,initial_review:Some(initial_review),refreshed})
         })();
         if result.is_err(){self.rollback_to(point);}
         result
@@ -242,6 +251,8 @@ mod tests{
         assert_eq!(s.get(r.commit,&k("a")).unwrap(),Some(ReasonValue::Integer(15).to_payload().as_slice()));
         assert!(s.verify_stored_graph(r.commit,&k("a"),l.graph).unwrap());
         assert!(s.verify_stored_graph(r.commit,&k("z"),l.graph).unwrap());
+        assert!(r.initial_review.is_some());
+        assert!(r.refreshed.iter().any(|entry|entry.review.reused_keys>0));
         assert!(s.verify_stored_graph(b,&k("a"),l.graph).unwrap());
     }
     #[test]
