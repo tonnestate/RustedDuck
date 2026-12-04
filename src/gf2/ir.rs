@@ -8,6 +8,7 @@ use super::dynamic::{self, BitVector, DynamicBasis, DynamicWeight};
 use super::mobius::{self, AffineSpace};
 use super::phase::{self, QuadraticPhase};
 use super::branch::{self, BranchBudget};
+use super::canonical::{self, CanonicalCount};
 use std::collections::BTreeMap;
 use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget,
     fusion::{FusedExpression,FusionBudget}}};
@@ -85,6 +86,7 @@ impl LocalFactor {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Node {
     Constant(u128),
+    CanonicalCount(CanonicalCount),
     Sum(Vec<NodeId>),
     Product(Vec<NodeId>),
     BinaryCount {width:usize, factors:Vec<LocalFactor>},
@@ -96,14 +98,29 @@ enum Node {
 
 /// IDs belong to one program. All dependencies precede their parent;
 /// immutable nodes cannot create cycles. Identical keys share a node.
-#[derive(Default)]
 pub struct Program {
     nodes:Vec<Node>,
     interned:BTreeMap<Node,NodeId>,
+    normalization_work:usize,
+}
+
+impl Default for Program {
+    fn default()->Self {Self::with_normalization_budget(65_536)}
 }
 
 impl Program {
     pub fn new()->Self {Self::default()}
+    /// Per-expression allowance for optional exact orbit normalization.
+    /// Zero disables this extra path, retaining the original evaluator.
+    /// The allowance is an operation proxy, not a latency or byte cap.
+    pub fn with_normalization_budget(normalization_work:usize)->Self{
+        Self{nodes:Vec::new(),interned:BTreeMap::new(),normalization_work}
+    }
+
+    fn certified_count(&mut self,certificate:CanonicalCount)->NodeId{
+        if certificate.is_zero(){self.constant(0)}
+        else{self.intern(Node::CanonicalCount(certificate))}
+    }
     pub fn len(&self)->usize {self.nodes.len()}
     pub fn is_empty(&self)->bool {self.nodes.is_empty()}
 
@@ -209,6 +226,18 @@ impl Program {
             active=normalized;
             if active.len()==previous{break;}
         }
+        // Normalization is optional and bounded. Equal certificates
+        // encode equal counts by exact factorization and affine bijection,
+        // not by comparing sampled values or already computed totals.
+        if self.normalization_work!=0{
+            let blocks:Vec<_>=active.iter().map(|f|
+                DynamicWeight{forms:&f.forms,weights:&f.weights}).collect();
+            if let Some(key)=canonical::canonicalize(width,&blocks,self.normalization_work)?{
+                if let Some(key)=key.scaled(constant){
+                    return Ok(self.certified_count(key));
+                }
+            }
+        }
         let id=self.intern(Node::BinaryCount{width,factors:active});
         if constant==1{Ok(id)}else{
             let scalar=self.constant(constant);
@@ -229,6 +258,11 @@ impl Program {
         }
         clipped.sort();
         clipped.dedup();
+        if self.normalization_work!=0{
+            if let Some(key)=canonical::from_affine_cover(&base,&clipped,self.normalization_work)?{
+                return Ok(self.certified_count(key));
+            }
+        }
         Ok(self.intern(Node::AffineCount{base,forbidden:clipped}))
     }
 
@@ -259,6 +293,11 @@ impl Program {
         if phases.iter().any(|p|p.width()!=base.width()){return Err(Gf2Error::InvalidShape);}
         phases.sort();
         phases.dedup();
+        if self.normalization_work!=0{
+            if let Some(key)=canonical::from_phases(&base,&phases,self.normalization_work)?{
+                return Ok(self.certified_count(key));
+            }
+        }
         Ok(self.intern(Node::PhaseCount{base,phases}))
     }
 }
@@ -279,6 +318,7 @@ pub struct IrBudget {
 pub struct IrStats {
     pub evaluated:usize,
     pub reused:usize,
+    pub canonical:usize,
     pub fixed_binary:usize,
     pub dynamic_binary:usize,
     pub affine:usize,
@@ -323,6 +363,10 @@ impl<'a> Evaluator<'a> {
             self.stats.evaluated+=1;
             let value=match node{
                 Node::Constant(v)=>*v,
+                Node::CanonicalCount(key)=>{
+                    self.stats.canonical+=1;
+                    key.value()?
+                }
                 Node::Sum(children)=>children.iter().try_fold(0u128,|a,id|
                     a.checked_add(self.cache[id]).ok_or(Gf2Error::Overflow))?,
                 Node::Product(children)=>{
@@ -414,7 +458,12 @@ pub struct Session {
 
 impl Session {
     pub fn new(budget:IrBudget)->Self{
-        Self{program:Program::new(),budget,cache:BTreeMap::new(),stats:IrStats::default()}
+        Self::with_normalization_budget(budget,65_536)
+    }
+
+    pub fn with_normalization_budget(budget:IrBudget,normalization_work:usize)->Self{
+        Self{program:Program::with_normalization_budget(normalization_work),
+            budget,cache:BTreeMap::new(),stats:IrStats::default()}
     }
 
     pub fn program(&self)->&Program{&self.program}
@@ -501,7 +550,7 @@ mod tests{
     fn fused_indicator_is_idempotent_and_interned(){
         let forms=[v(3,&[0]),v(3,&[1])];
         let f=DynamicWeight{forms:&forms,weights:&[1,1,1,0]};
-        let mut p=Program::new();
+        let mut p=Program::with_normalization_budget(0);
         let a=p.binary_count(3,&[f.clone()]).unwrap();
         let b=p.binary_count(3,&[f.clone(),f]).unwrap();
         assert_eq!(a,b);
@@ -516,7 +565,7 @@ mod tests{
 
     #[test]
     fn mixed_representations_and_arithmetic_share_exact_results(){
-        let mut p=Program::new();
+        let mut p=Program::with_normalization_budget(0);
         let base=AffineSpace::full(3).unwrap();
         let defect=AffineSpace::from_equations(3,&[(1,true),(2,true)]).unwrap().unwrap();
         let a=p.affine_count(base.clone(),vec![defect.clone(),defect]).unwrap();
@@ -582,7 +631,7 @@ mod tests{
 
     #[test]
     fn session_retains_exact_subresults_across_new_roots(){
-        let mut session=Session::new(budget());
+        let mut session=Session::with_normalization_budget(budget(),0);
         let forms=[v(3,&[0]),v(3,&[1])];
         let a=session.binary_count(3,&[DynamicWeight{forms:&forms,weights:&[1,1,1,0]}]).unwrap();
         assert_eq!(session.evaluate(a),Ok(6));
@@ -600,7 +649,7 @@ mod tests{
     #[test]
     fn session_retains_only_completed_nodes_on_budget_exhaustion(){
         let mut b=budget();b.nodes=1;
-        let mut session=Session::new(b);
+        let mut session=Session::with_normalization_budget(b,0);
         let forms=[v(2,&[0])];
         let a=session.binary_count(2,&[DynamicWeight{forms:&forms,weights:&[1,0]}]).unwrap();
         let root=session.sum(&[a,a]).unwrap();
@@ -659,5 +708,39 @@ mod tests{
         let sum=session.sum(&[root,root]).unwrap();
         assert_eq!(session.evaluate(sum),Ok(20));
         assert_eq!(session.stats().fused,1);
+    }
+
+    #[test]
+    fn exact_cross_representation_normalization_reuses_one_node(){
+        let mut session=Session::new(budget());
+        let forms=[v(3,&[0,2]),v(3,&[1,2])];
+        let binary=session.binary_count(3,&[DynamicWeight{forms:&forms,weights:&[1,0,1,1]}]).unwrap();
+        let base=AffineSpace::full(3).unwrap();
+        let defect=AffineSpace::from_equations(3,&[(1,true),(2,true)]).unwrap().unwrap();
+        let affine=session.affine_count(base.clone(),vec![defect]).unwrap();
+        let mut q=QuadraticPhase::new(3).unwrap();
+        q.add_product(1,false,2,false).unwrap();
+        let phase=session.phase_count(base,vec![q]).unwrap();
+        assert_eq!(binary,affine);
+        assert_eq!(affine,phase);
+        let root=session.sum(&[binary,affine,phase]).unwrap();
+        assert_eq!(session.evaluate(root),Ok(18));
+        assert_eq!(session.stats().canonical,1);
+        assert_eq!(session.cached_nodes(),2);
+    }
+
+    #[test]
+    fn canonical_cache_preserves_free_multiplicity_and_weights(){
+        let mut p=Program::new();
+        let a=[v(2,&[0])];
+        let b=[v(1,&[0])];
+        let x=p.binary_count(2,&[DynamicWeight{forms:&a,weights:&[3,5]}]).unwrap();
+        let y=p.binary_count(1,&[DynamicWeight{forms:&b,weights:&[10,6]}]).unwrap();
+        assert_eq!(x,y);
+        let other=p.binary_count(1,&[DynamicWeight{forms:&b,weights:&[9,7]}]).unwrap();
+        assert_ne!(x,other);
+        let mut e=Evaluator::new(&p,budget());
+        assert_eq!(e.evaluate(x),Ok(16));
+        assert_eq!(e.evaluate(other),Ok(16));
     }
 }
