@@ -962,7 +962,7 @@ impl PredicateBlock {
 /// operations are total deterministic integer predicates and Kleene logic.
 /// No block-dependent state or cache ownership is stored in this program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Instruction {
+pub(crate) enum Instruction {
     Atom(Atom),
     Membership(usize,usize),
     And(usize, usize),
@@ -1301,8 +1301,16 @@ impl FilterProgram {
         let words = n / 64 + (n % 64 != 0) as usize;
         let mut yes = vec![0u64; words].into_boxed_slice();
         let mut no = vec![0u64; words].into_boxed_slice();
-        let mut registers = vec![(0u64, 0u64); self.instructions.len()];
-        for word in 0..words {
+        // The same topological DAG is lowered to pairs of native bit
+        // vectors. A tile contains four words on AVX2. No row expansion
+        // and no materialization of intermediate predicate bitmaps.
+        #[cfg(feature = "explicit-simd")]
+        let start = crate::simd::filter_masks(&self.instructions, self.root,
+            &atoms, &mut yes, &mut no);
+        #[cfg(not(feature = "explicit-simd"))]
+        let start = 0;
+        let mut registers = vec![(0u64, 0u64); if start==words {0}else{self.instructions.len()}];
+        for word in start..words {
             for (i, &inst) in self.instructions.iter().enumerate() {
                 let result = match inst {
                     Instruction::Atom(_)|Instruction::Membership(..) => {
@@ -1329,5 +1337,33 @@ impl FilterProgram {
             (yes[word], no[word]) = registers[self.root];
         }
         Ok(Arc::new(TruthMask { row_count: n, yes, no }))
+    }
+}
+
+
+#[cfg(test)]
+mod native_mask_tests {
+    use super::*;
+    #[test]
+    fn native_tiles_preserve_kleene_logic_and_partial_words() {
+        let v = [Some(0),Some(1),None];
+        for n in [0,1,63,64,255,256,257,511,512,513,2048] {
+            let a=(0..n).map(|i|v[(i/3)%3]).collect();
+            let b=(0..n).map(|i|v[i%3]).collect();
+            let mut block=PredicateBlock::new(n,vec![a,b],
+                CacheLimit{entries:8,bitmap_bytes:32768}).unwrap();
+            let p=Predicate::Atom(Atom::Compare{column:0,op:Compare::Eq,value:Some(1)});
+            let q=Predicate::Membership{column:1,values:vec![1i64].into()};
+            let and=Predicate::And(Box::new(p.clone()),Box::new(q.clone()));
+            let or=Predicate::Or(Box::new(p.clone()),Box::new(q.clone()));
+            let not=Predicate::Not(Box::new(and.clone()));
+            let mixed=Predicate::Or(Box::new(and.clone()),Box::new(Predicate::Not(Box::new(or.clone()))));
+            for tree in [and,or,not,mixed] {
+                let reference=block.evaluate(&tree).unwrap();
+                let lowered=FilterProgram::compile(2,&tree).unwrap().evaluate(&mut block).unwrap();
+                assert_eq!(reference.as_ref(),lowered.as_ref(),"length {n}");
+                assert_eq!(lowered.true_count()+lowered.false_count()+lowered.unknown_count(),n);
+            }
+        }
     }
 }
