@@ -3,6 +3,7 @@
 //! assignment table. All arithmetic is checked; unsupported work declines.
 pub mod fusion;
 pub mod streaming;
+pub mod frontier;
 
 use super::{Core, TensorTrain, ExactLinearSolution};
 use crate::gf2::{Gf2Error, dynamic::{BitVector, DynamicBasis}};
@@ -205,7 +206,100 @@ impl TensorTrain{
 
 /// A common transfer engine for complete trains and scalar stages.
 /// Every adjacent bond is checked before performing arithmetic.
+/// Optional rank discovery is charged to the same arithmetic budget.
+/// The default allowance is deliberately small; explicit callers can
+/// disable it or request separate rank telemetry.
 fn contract_stages(width:usize,stages:&[(&Core,&AxisBinding)],budget:ParityBudget)
+    ->Result<ParityContraction,Gf2Error>
+{
+    let policy=frontier::FrontierRankPolicy{
+        max_rows:128,scratch_cells:16_384,discovery_work:(budget.work/8).min(65_536),
+    };
+    contract_stages_ranked(width,stages,budget,policy,&mut frontier::FrontierRankStats::default())
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct RankedParityContraction{
+    pub result:ParityContraction,
+    pub rank_stats:frontier::FrontierRankStats,
+}
+
+impl TensorTrain{
+    /// Exact Fourier execution with explicit runtime rank policy and
+    /// telemetry. The original observation and bond geometry are immutable.
+    pub fn contract_parity_ranked(&self,width:usize,axes:&[AxisBinding],
+        budget:ParityBudget,policy:frontier::FrontierRankPolicy)
+        ->Result<RankedParityContraction,Gf2Error>
+    {
+        validate_axes(self,width,axes)?;
+        let stages:Vec<_>=self.cores.iter().zip(axes).collect();
+        let mut rank_stats=frontier::FrontierRankStats::default();
+        let result=contract_stages_ranked(width,&stages,budget,policy,&mut rank_stats)?;
+        Ok(RankedParityContraction{result,rank_stats})
+    }
+}
+
+fn transfer_frontier(live:&Spectrum,spectrum:&Spectrum,left:usize,right:usize,
+    suffix:&crate::gf2::streaming::SuffixBasis,first:usize,support:usize,work:&mut usize,
+    peak:&mut usize)->Result<Spectrum,Gf2Error>
+{
+    let mut next=Spectrum::new();
+    let cells=checked_size(left,right)?;
+    for (f,state) in live{
+        if state.len()!=left{return Err(Gf2Error::NonIntegral);}
+        for (g,matrix) in spectrum{
+            if matrix.len()!=cells{return Err(Gf2Error::NonIntegral);}
+            charge(work,1)?;
+            let mut frequency=f.clone();
+            frequency.xor_assign(g)?;
+            if !suffix.contains(first,frequency.clone()).map_err(|e|match e{
+                crate::gf2::streaming::StreamingError::Math(e)=>e,
+                _=>Gf2Error::NonIntegral,
+            })?{continue;}
+            charge(work,checked_size(cells,2)?)?;
+            let mut contribution=vec![0i128;right];
+            for l in 0..left{for r in 0..right{
+                let term=state[l].checked_mul(matrix[l*right+r]).ok_or(Gf2Error::Overflow)?;
+                contribution[r]=contribution[r].checked_add(term).ok_or(Gf2Error::Overflow)?;
+            }}
+            if contribution.iter().all(|&v|v==0){continue;}
+            if !next.contains_key(&frequency)&&next.len()>=support{
+                return Err(Gf2Error::StateBudget);
+            }
+            let entry=next.entry(frequency.clone()).or_insert_with(||vec![0;right]);
+            charge(work,right)?;
+            for (a,b) in entry.iter_mut().zip(contribution){
+                *a=a.checked_add(b).ok_or(Gf2Error::Overflow)?;
+            }
+            if entry.iter().all(|&v|v==0){next.remove(&frequency);}
+            *peak=(*peak).max(next.len());
+        }
+    }
+    Ok(next)
+}
+
+/// Candidate-pair count is an extra rank-planning pass. It must fit the
+/// optional allowance and leave the complete original stage funded.
+fn count_admitted(live:&Spectrum,spectrum:&Spectrum,left:usize,right:usize,
+    suffix:&crate::gf2::streaming::SuffixBasis,first:usize,remaining:&mut usize,work:&mut usize)
+    ->Option<usize>
+{
+    let pairs=live.len().checked_mul(spectrum.len())?;
+    let unit=left.checked_mul(right)?.checked_mul(2)?.checked_add(right)?.checked_add(1)?;
+    let reserve=pairs.checked_mul(unit)?;
+    if pairs>*remaining||pairs>work.checked_sub(reserve)?{return None;}
+    charge(work,pairs).ok()?;
+    *remaining=remaining.checked_sub(pairs)?;
+    let mut accepted=0usize;
+    for f in live.keys(){for g in spectrum.keys(){
+        let mut key=f.clone();key.xor_assign(g).ok()?;
+        if suffix.contains(first,key).ok()?{accepted=accepted.checked_add(1)?;}
+    }}
+    Some(accepted)
+}
+
+fn contract_stages_ranked(width:usize,stages:&[(&Core,&AxisBinding)],budget:ParityBudget,
+    policy:frontier::FrontierRankPolicy,stats:&mut frontier::FrontierRankStats)
     ->Result<ParityContraction,Gf2Error>
 {
     let mut bond=1;
@@ -234,43 +328,63 @@ fn contract_stages(width:usize,stages:&[(&Core,&AxisBinding)],budget:ParityBudge
         extracted=extracted.checked_add(extract_twos(&mut s)).ok_or(Gf2Error::Overflow)?;
         spectra.push(s);
     }
-    let mut suffix=vec![DynamicBasis::new(width);spectra.len()+1];
+    // One stamped suffix basis replaces cloned bases. The pivots
+    // inserted at or after a cut span that suffix exactly.
+    let mut suffix=crate::gf2::streaming::SuffixBasis::new();
     for i in (0..spectra.len()).rev(){
-        let mut basis=suffix[i+1].clone();
-        for f in spectra[i].keys(){basis.insert(f.clone())?;}
-        suffix[i]=basis;
+        for f in spectra[i].keys(){suffix.insert(i,f.clone()).map_err(|e|match e{
+            crate::gf2::streaming::StreamingError::Math(e)=>e,
+            _=>Gf2Error::NonIntegral,
+        })?;}
     }
     let mut live=Spectrum::new();
     live.insert(BitVector::zero(width),vec![1]);
     result.peak_support=1;
+    let mut remaining=policy.discovery_work;
     for (i,(&(core,_),spectrum)) in stages.iter().zip(&spectra).enumerate(){
-        let mut next=Spectrum::new();
-        for (f,state) in &live{
-            if state.len()!=core.left{return Err(Gf2Error::NonIntegral);}
-            for (g,matrix) in spectrum{
-                charge(&mut work,1)?;
-                let mut frequency=f.clone();
-                frequency.xor_assign(g)?;
-                if !suffix[i+1].contains(frequency.clone())?{continue;}
-                charge(&mut work,checked_size(checked_size(core.left,core.right)?,2)?)?;
-                let mut contribution=vec![0i128;core.right];
-                for l in 0..core.left{for r in 0..core.right{
-                    let term=state[l].checked_mul(matrix[l*core.right+r]).ok_or(Gf2Error::Overflow)?;
-                    contribution[r]=contribution[r].checked_add(term).ok_or(Gf2Error::Overflow)?;
-                }}
-                if contribution.iter().all(|&v|v==0){continue;}
-                if !next.contains_key(&frequency)&&next.len()>=budget.support{
-                    return Err(Gf2Error::StateBudget);
+        let mut optimized=None;
+        if core.left>1&&live.len()>=8&&live.len()<=policy.max_rows&&remaining!=0{
+            let before=remaining;
+            let accepted=count_admitted(&live,spectrum,core.left,core.right,&suffix,i+1,
+                &mut remaining,&mut work);
+            stats.discovery_work=stats.discovery_work.checked_add(before-remaining)
+                .ok_or(Gf2Error::Overflow)?;
+            if let Some(accepted)=accepted{
+                if let Some(reduced)=frontier::attempt(&live,spectrum,core.left,core.right,
+                    accepted,policy,&mut remaining,&mut work,stats){
+                    // Reserve enough arithmetic for the unchanged transfer
+                    // before trying a representation with different overflow.
+                    let pairs=checked_size(live.len(),spectrum.len())?;
+                    let baseline=pairs.checked_add(checked_size(accepted,
+                        checked_size(checked_size(core.left,core.right)?,2)?
+                            .checked_add(core.right).ok_or(Gf2Error::Overflow)?)?)
+                        .ok_or(Gf2Error::Overflow)?;
+                    let reduced_cost=checked_size(reduced.states.len(),reduced.matrices.len())?
+                        .checked_add(checked_size(accepted,
+                            checked_size(checked_size(reduced.rank,core.right)?,2)?
+                                .checked_add(core.right).ok_or(Gf2Error::Overflow)?)?)
+                        .ok_or(Gf2Error::Overflow)?;
+                    let mut peak=result.peak_support;
+                    if baseline.checked_add(reduced_cost).map_or(false,|n|n<=work){
+                        match transfer_frontier(&reduced.states,&reduced.matrices,reduced.rank,core.right,
+                            &suffix,i+1,budget.support,&mut work,&mut peak){
+                            Ok(next)=>{result.peak_support=peak;optimized=Some(next);}
+                            Err(Gf2Error::Overflow|Gf2Error::StateBudget)=>{}
+                            Err(e)=>return Err(e),
+                        }
+                    }
+                    if optimized.is_none(){
+                        stats.compressed-=1;
+                        stats.removed_dimensions-=core.left-reduced.rank;
+                    }
                 }
-                let entry=next.entry(frequency.clone()).or_insert_with(||vec![0;core.right]);
-                charge(&mut work,core.right)?;
-                for (a,b) in entry.iter_mut().zip(contribution){
-                    *a=a.checked_add(b).ok_or(Gf2Error::Overflow)?;
-                }
-                if entry.iter().all(|&v|v==0){next.remove(&frequency);}
-                result.peak_support=result.peak_support.max(next.len());
             }
         }
+        let mut next=match optimized{
+            Some(next)=>next,
+            None=>transfer_frontier(&live,spectrum,core.left,core.right,&suffix,i+1,
+                budget.support,&mut work,&mut result.peak_support)?,
+        };
         extracted=extracted.checked_add(extract_twos(&mut next)).ok_or(Gf2Error::Overflow)?;
         live=next;
         if live.is_empty(){result.charged_work=budget.work-work;return Ok(result);}
@@ -504,5 +618,25 @@ mod tests{
             spectral:ParityBudget{work:0,support:0},primal_states:2,primal_work:10000}).unwrap();
         assert_eq!(result.route,ParityRoute::Primal);
         assert_eq!(result.result.value,t.contract_parity(3,&axes,budget()).unwrap().value);
+    }
+
+    #[test]
+    fn runtime_fourier_rank_reduction_preserves_exact_zero_frequency(){
+        let term=vec![vec![1,0,0,0,0,0,0,0];4];
+        let terms=vec![term;12];
+        let t=TensorTrain::from_separable_sum(&[1;12],&terms,&mut 100000).unwrap();
+        let left=AxisBinding::new((0..3).map(|i|v(6,&[i])).collect(),vec![1;8],1).unwrap();
+        let right=AxisBinding::new((3..6).map(|i|v(6,&[i])).collect(),vec![1;8],1).unwrap();
+        let axes=[left.clone(),right.clone(),left,right];
+        let budget=ParityBudget{work:2_000_000,support:128};
+        let policy=frontier::FrontierRankPolicy{max_rows:128,scratch_cells:16384,discovery_work:100000};
+        let ranked=t.contract_parity_ranked(6,&axes,budget,policy).unwrap();
+        let ordinary=t.contract_parity_ranked(6,&axes,budget,
+            frontier::FrontierRankPolicy{discovery_work:0,..policy}).unwrap();
+        assert_eq!(ranked.result.value.natural(),Some(12));
+        assert_eq!(ranked.result.value,ordinary.result.value);
+        assert!(ranked.rank_stats.compressed>0);
+        assert_eq!(ordinary.rank_stats.compressed,0);
+        assert!(ranked.result.charged_work<=budget.work);
     }
 }
