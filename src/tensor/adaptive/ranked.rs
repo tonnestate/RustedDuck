@@ -3,7 +3,7 @@
 //! The integer factorization certifies every entry of S. Neither the
 //! original tensor nor its physical observation space is reconstructed.
 use super::{plan,transfer,TransferPlan};
-use crate::tensor::{Core,TensorTrain,factor_uncached,kernel_charge,MAX_DIM};
+use crate::tensor::{Core,TensorTrain,rank_certificate::factor_runtime,kernel_charge,MAX_DIM};
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct RankTransferPolicy{
@@ -81,7 +81,7 @@ fn try_factor(a:&Core,b:&Core,state:&[i128],baseline:TransferPlan,
     if scratch>policy.scratch_cells{return None;}
     kernel_charge(allowance,state.len())?;
     let matrix:Vec<Vec<i128>>=state.chunks_exact(bl).map(|row|row.to_vec()).collect();
-    let (u,v,_)=factor_uncached(&matrix,al,bl,Some(allowance))?;
+    let (u,v)=factor_runtime(&matrix,policy.scratch_cells,allowance)?;
     let rank=v.len();
     if rank>=maximum{return None;}
     let work=cost(a,b,rank,baseline.active_observations)?;
