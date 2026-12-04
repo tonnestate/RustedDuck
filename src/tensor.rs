@@ -2,6 +2,7 @@
 //! No division of SQL values and no floating point. Failed arithmetic,
 //! work limits or reconstruction leave the original plan untouched.
 pub mod adaptive;
+pub mod parity;
 
 pub(crate) const MAX_DIM:usize=32;
 const MAX_WORK:usize=131_072;
@@ -367,7 +368,7 @@ const MAX_AXES:usize=8;
 const MAX_CELLS:usize=32_768;
 const MAX_CERT_WORK:usize=2_000_000;
 
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
 struct Core{
     left:usize,
     axis:usize,
@@ -381,7 +382,7 @@ impl Core{
     }
 }
 
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub struct TensorTrain{
     shape:Vec<usize>,
     cores:Vec<Core>,
