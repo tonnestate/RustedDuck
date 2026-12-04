@@ -5,7 +5,7 @@ use super::{mask, validate, reduce_support, BinaryWeight, Gf2Error};
 use super::mobius::AffineSpace;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct QuadraticPhase {
     width: usize,
     linear: u128,
