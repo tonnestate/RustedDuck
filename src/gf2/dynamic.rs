@@ -378,6 +378,124 @@ pub fn contract_compressed(width:usize,blocks:&[DynamicWeight<'_>],budget:Hybrid
     Ok(Some(CompressedContraction{value,original_width:width,rank,execution}))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DynamicBlock {
+    pub factors: Vec<usize>,
+    pub rank: usize,
+    pub coordinates: usize,
+}
+
+/// Algebraic components from fundamental row circuits, merged along
+/// complete local weight functions. Witness coordinates refer only to
+/// independent rows, not all output forms. Verify global rank additivity.
+pub fn independent_blocks(width:usize,blocks:&[DynamicWeight<'_>])
+    -> Result<Vec<DynamicBlock>,Gf2Error>
+{
+    let rows=collect_rows(width,blocks)?;
+    let global=DynamicBasis::from_rows(width,&rows)?;
+    let mut groups=super::Components::new(blocks.len());
+    let mut pivots=BTreeMap::<usize,(BitVector,BitVector)>::new();
+    let mut owners=Vec::<usize>::new();
+    for (owner,block) in blocks.iter().enumerate() {
+        for original in block.forms {
+            let mut row=original.clone();
+            let mut support=BitVector::zero(global.rank());
+            loop {
+                let Some(p)=row.highest() else {
+                    for (word_index,&word) in support.words.iter().enumerate() {
+                        let mut bits=word;
+                        while bits!=0 {
+                            let i=64*word_index+bits.trailing_zeros() as usize;
+                            groups.join(owner,*owners.get(i).ok_or(Gf2Error::NonIntegral)?);
+                            bits&=bits-1;
+                        }
+                    }
+                    break;
+                };
+                if let Some((old,source))=pivots.get(&p) {
+                    row.xor_same(old);
+                    support.xor_same(source);
+                } else {
+                    support.set(owners.len(),true)?;
+                    owners.push(owner);
+                    pivots.insert(p,(row,support));
+                    break;
+                }
+            }
+        }
+    }
+    let mut partition=BTreeMap::<usize,Vec<usize>>::new();
+    for i in 0..blocks.len(){partition.entry(groups.root(i)).or_default().push(i);}
+    let mut result=Vec::new();
+    let mut total_rank=0usize;
+    for (_,factors) in partition {
+        let mut basis=DynamicBasis::new(width);
+        let mut coordinates=0usize;
+        for &i in &factors {
+            coordinates=coordinates.checked_add(blocks[i].forms.len()).ok_or(Gf2Error::Overflow)?;
+            for row in blocks[i].forms{basis.insert(row.clone())?;}
+        }
+        total_rank=total_rank.checked_add(basis.rank()).ok_or(Gf2Error::Overflow)?;
+        result.push(DynamicBlock{factors,rank:basis.rank(),coordinates});
+    }
+    if total_rank!=global.rank() || owners.len()!=global.rank(){return Err(Gf2Error::NonIntegral);}
+    Ok(result)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DynamicBlockContraction {
+    pub value:u128,
+    pub rank:usize,
+    pub states:usize,
+    pub blocks:Vec<DynamicContraction>,
+}
+
+/// Independent block contraction in arbitrary ambient dimensions. All
+/// blocks receive reduced independent coordinates, and free-variable
+/// multiplicity is applied once at the root. The shared state budget
+/// reserves the minimum required states for not-yet-evaluated blocks.
+pub fn contract_blockwise(width:usize,blocks:&[DynamicWeight<'_>],max_states:usize)
+    -> Result<DynamicBlockContraction,Gf2Error>
+{
+    let plan=independent_blocks(width,blocks)?;
+    let rank:usize=plan.iter().map(|g|g.rank).sum();
+    let mut minimum=0usize;
+    for g in &plan {
+        let n=state_count(g.rank.min(g.coordinates-g.rank),max_states)?;
+        minimum=minimum.checked_add(n).ok_or(Gf2Error::StateBudget)?;
+        if minimum>max_states{return Err(Gf2Error::StateBudget);}
+    }
+    let mut remaining=max_states;
+    let mut result=Vec::new();
+    for g in plan {
+        let mut basis=DynamicBasis::new(width);
+        for &i in &g.factors {
+            for row in blocks[i].forms{basis.insert(row.clone())?;}
+        }
+        if basis.rank()!=g.rank{return Err(Gf2Error::NonIntegral);}
+        let mut forms=Vec::new();
+        for &i in &g.factors {
+            forms.push(blocks[i].forms.iter().map(|r|
+                basis.coordinates(r.clone())?.ok_or(Gf2Error::NonIntegral))
+                .collect::<Result<Vec<_>,_>>()?);
+        }
+        let local:Vec<_>=g.factors.iter().zip(&forms).map(|(&i,f)|
+            DynamicWeight{forms:f,weights:blocks[i].weights}).collect();
+        let n=state_count(g.rank.min(g.coordinates-g.rank),remaining)?;
+        minimum-=n;
+        let value=contract(g.rank,&local,remaining-minimum)?;
+        remaining-=value.states;
+        if value.value==0 {
+            result.push(value);
+            return Ok(DynamicBlockContraction{value:0,rank,states:max_states-remaining,blocks:result});
+        }
+        result.push(value);
+    }
+    let product=result.iter().try_fold(1u128,|p,b|p.checked_mul(b.value).ok_or(Gf2Error::Overflow))?;
+    let value=scale(product,width-rank)?;
+    Ok(DynamicBlockContraction{value,rank,states:max_states-remaining,blocks:result})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +606,49 @@ mod tests {
         let forms=[v(256,&[255])];
         let blocks=[DynamicWeight{forms:&forms,weights:&[0,0]}];
         assert_eq!(contract(256,&blocks,1).unwrap().value,0);
+    }
+
+    #[test]
+    fn large_dynamic_components_are_evaluated_independently() {
+        let forms:Vec<_>=(0..192).map(|i|[v(192,&[i]),v(192,&[i])]).collect();
+        let factors:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,0,0]}).collect();
+        assert_eq!(contract(192,&factors,384),Err(Gf2Error::StateBudget));
+        let result=contract_blockwise(192,&factors,384).unwrap();
+        assert_eq!(result.rank,192);
+        assert_eq!(result.value,1);
+        assert_eq!(result.states,384);
+        assert_eq!(result.blocks.len(),192);
+    }
+
+    #[test]
+    fn dynamic_components_merge_whole_factors_and_circuits() {
+        let a=[v(200,&[0,199]),v(200,&[64,199])];
+        let b=[v(200,&[0,64])];
+        let c=[v(200,&[130])];
+        let factors=[DynamicWeight{forms:&a,weights:&[1,1,1,0]},
+            DynamicWeight{forms:&b,weights:&[1,2]},
+            DynamicWeight{forms:&c,weights:&[1,1]}];
+        let plan=independent_blocks(200,&factors).unwrap();
+        assert_eq!(plan.len(),2);
+        assert!(plan.iter().any(|g|g.factors==vec![0,1] && g.rank==2));
+        assert!(plan.iter().any(|g|g.factors==vec![2] && g.rank==1));
+    }
+
+    #[test]
+    fn dynamic_blockwise_small_maps_match_global() {
+        for a in 0..8u64 {
+            for b in 0..8u64 {
+                for c in 0..8u64 {
+                    let forms=[BitVector::from_words(3,vec![a]).unwrap(),
+                        BitVector::from_words(3,vec![b]).unwrap()];
+                    let last=[BitVector::from_words(3,vec![c]).unwrap()];
+                    let factors=[DynamicWeight{forms:&forms,weights:&[1,0,2,4]},
+                        DynamicWeight{forms:&last,weights:&[3,1]}];
+                    assert_eq!(contract_blockwise(3,&factors,16).unwrap().value,
+                        contract(3,&factors,16).unwrap().value);
+                }
+            }
+        }
     }
 }
