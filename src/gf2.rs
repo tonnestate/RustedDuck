@@ -443,6 +443,13 @@ pub fn contract_blockwise(width: usize, blocks: &[BinaryWeight<'_>], max_states:
     -> Result<BlockwiseContraction, Gf2Error>
 {
     let plan = independent_blocks(width, blocks)?;
+    execute_block_plan(width, blocks, plan, max_states)
+}
+
+fn execute_block_plan(width: usize, blocks: &[BinaryWeight<'_>],
+    plan: Vec<IndependentBlock>, max_states: usize)
+    -> Result<BlockwiseContraction, Gf2Error>
+{
     let rank: usize = plan.iter().map(|b| b.rank).sum();
     let mut remaining = max_states;
     let mut evaluated = Vec::with_capacity(plan.len());
@@ -497,6 +504,86 @@ pub fn contract_blockwise(width: usize, blocks: &[BinaryWeight<'_>], max_states:
     Ok(BlockwiseContraction {
         value, rank, states: max_states - remaining, blocks: evaluated,
     })
+}
+
+/// Strategy selected by the adaptive GF(2) planner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BinaryPlan { Global, IndependentBlocks }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdaptiveContraction {
+    pub plan: BinaryPlan,
+    pub result: BlockwiseContraction,
+}
+
+fn estimated_work(states: usize, factors: usize) -> u128 {
+    (states as u128).saturating_mul(factors.max(1) as u128)
+}
+
+/// Compare global and independent-block enumeration before execution.
+/// Work estimates count local table evaluations, not measured CPU time.
+/// A candidate must fit the shared state allowance and the representation
+/// limits. On equal estimates prefer the global path to avoid local
+/// reparameterization. This does not claim optimality over other algorithms.
+///
+/// All returned values are exact. A declined or overflowing candidate is
+/// not silently retried here: the underlying evaluator already manages
+/// primal/dual retries under its conservative state budget.
+pub fn contract_adaptive(width: usize, blocks: &[BinaryWeight<'_>], max_states: usize)
+    -> Result<AdaptiveContraction, Gf2Error>
+{
+    let plan = independent_blocks(width, blocks)?;
+    let rank: usize = plan.iter().map(|b| b.rank).sum();
+    let coordinates = plan.iter().try_fold(0usize, |n, b|
+        n.checked_add(b.coordinates).ok_or(Gf2Error::Overflow))?;
+    let global = if coordinates <= 128 {
+        state_count(rank.min(coordinates - rank), max_states).ok()
+            .map(|states| estimated_work(states, blocks.len()))
+    } else { None };
+
+    let mut block_states = 0usize;
+    let mut block_work = 0u128;
+    let mut block_possible = !plan.is_empty();
+    for group in &plan {
+        if group.coordinates > 128 {
+            block_possible = false;
+            break;
+        }
+        let dimension = group.rank.min(group.coordinates - group.rank);
+        let states = match state_count(dimension, max_states) {
+            Ok(n) => n,
+            Err(_) => { block_possible = false; break; }
+        };
+        block_states = match block_states.checked_add(states) {
+            Some(n) if n <= max_states => n,
+            _ => { block_possible = false; break; }
+        };
+        block_work = block_work.saturating_add(estimated_work(states, group.factors.len()));
+    }
+
+    if let Some(work) = global {
+        if !block_possible || work <= block_work {
+            let value = contract(width, blocks, max_states)?;
+            return Ok(AdaptiveContraction {
+                plan: BinaryPlan::Global,
+                result: BlockwiseContraction {
+                    value: value.value, rank: value.rank, states: value.states,
+                    blocks: vec![value],
+                },
+            });
+        }
+    }
+    if block_possible {
+        return Ok(AdaptiveContraction {
+            plan: BinaryPlan::IndependentBlocks,
+            result: execute_block_plan(width, blocks, plan, max_states)?,
+        });
+    }
+    if plan.iter().any(|g| g.coordinates > 128) {
+        Err(Gf2Error::InvalidShape)
+    } else {
+        Err(Gf2Error::StateBudget)
+    }
 }
 
 #[cfg(test)]
@@ -675,5 +762,51 @@ mod tests {
         assert_eq!(contract_blockwise(128, &[], 1), Err(Gf2Error::Overflow));
         let constant = [BinaryWeight { forms: &[0], weights: &[3,7] }];
         assert_eq!(contract_blockwise(5, &constant, 1).unwrap().value, 96);
+    }
+
+    #[test]
+    fn adaptive_avoids_unnecessary_partitioning() {
+        let blocks = [
+            BinaryWeight { forms: &[1], weights: &[1,2] },
+            BinaryWeight { forms: &[2], weights: &[3,4] },
+        ];
+        let result = contract_adaptive(3, &blocks, 1).unwrap();
+        assert_eq!(result.plan, BinaryPlan::Global);
+        assert_eq!(result.result.value, 42);
+        assert_eq!(result.result.states, 1);
+    }
+
+    #[test]
+    fn adaptive_selects_factorized_execution() {
+        let forms: Vec<[u128;3]> = (0..8).map(|i| [1u128 << i; 3]).collect();
+        let blocks: Vec<_> = forms.iter().map(|f|
+            BinaryWeight { forms: f, weights: &[1,0,0,0,0,0,0,1] }).collect();
+        let result = contract_adaptive(8, &blocks, 16).unwrap();
+        assert_eq!(result.plan, BinaryPlan::IndependentBlocks);
+        assert_eq!(result.result.value, 256);
+        assert_eq!(result.result.states, 16);
+        assert_eq!(contract(8, &blocks, 256).unwrap().value, 256);
+        assert_eq!(contract_adaptive(8, &blocks, 15), Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn adaptive_compares_weighted_work_even_when_global_fits() {
+        let blocks = [
+            BinaryWeight { forms: &[1,1,1], weights: &[2,0,0,0,0,0,0,3] },
+            BinaryWeight { forms: &[2,4,8], weights: &[1,2,3,4,5,6,7,8] },
+        ];
+        let result = contract_adaptive(5, &blocks, 64).unwrap();
+        assert_eq!(result.plan, BinaryPlan::IndependentBlocks);
+        assert_eq!(result.result.value, brute(5, &blocks));
+        assert_eq!(result.result.states, 3);
+    }
+
+    #[test]
+    fn adaptive_scalar_and_oversized_connected_group() {
+        let scalar = contract_adaptive(4, &[], 1).unwrap();
+        assert_eq!(scalar.plan, BinaryPlan::Global);
+        assert_eq!(scalar.result.value, 16);
+        let blocks = vec![BinaryWeight { forms: &[1], weights: &[1,1] }; 129];
+        assert_eq!(contract_adaptive(1, &blocks, 256), Err(Gf2Error::InvalidShape));
     }
 }
