@@ -3996,6 +3996,39 @@ impl Database{
         }
         Ok(())
     }
+    // The expansion's source coordinates are observable even when
+    // absent from the SELECT list. Only direct, deterministic source
+    // arguments qualify; expression inputs remain on the fallback.
+    fn dependent_expansion_support(q:&Select,outer:&str,names:&[String],types:&[LogicalType])->Option<Vec<usize>>{
+        if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||names.len()!=types.len(){return None;}
+        let relation=&q.relations[0];
+        if relation.alias==outer{return None;}
+        let mut arguments=Vec::new();
+        let mut bind=|n:&sql::Name|->Option<LogicalType>{
+            if n.qualifier.as_deref()!=Some(outer){return None;}
+            let i=names.iter().position(|v|v==&n.column)?;
+            arguments.push(i);Some(types[i])
+        };
+        let columns=if let Some(source)=&relation.unnest_source{
+            let sql::Scalar::Column(n)=&source.input else{return None;};
+            let ty=bind(n)?;
+            let (_,_,columns,_)=from_unnest_schema(ty,false,source).ok()?;
+            columns
+        }else if let Some(source)=&relation.json_source{
+            let json=crate::nested::catalog_type(&crate::nested::NestedType::Json).ok()?;
+            for (arg,document) in [(&source.document,true),(&source.path,false)]{
+                if let sql::JsonArgument::Column(n)=arg{
+                    let ty=bind(n)?;
+                    if ty!=LogicalType::Varchar&&!(document&&ty==json){return None;}
+                }
+            }
+            ["key","value","type","atom","id","parent","fullkey","path","rowid"]
+                .into_iter().map(str::to_owned).collect()
+        }else{return None;};
+        let mut support=Self::lateral_support(q,outer,names,&[columns])?;
+        support.extend(arguments);support.sort_unstable();support.dedup();
+        Some(support)
+    }
     // Expand captured row-producing functions using the same typed
     // codecs as ordinary FROM sources. A NULL argument supplies zero
     // rows but still binds the declared element/output schema.
@@ -4274,8 +4307,10 @@ impl Database{
         let support=if compound&&!dynamic_local{
             let (rows,w,support)=self.compound_dependent_layout(&inner,&outer_alias,&left_names)?;
             local_rows=rows;local_width=w;support
-        }else if dynamic_local{Self::dependent_series_support(&inner,&outer_alias,&left_names)}
-        else{Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas)};
+        }else if dynamic_local{
+            Self::dependent_series_support(&inner,&outer_alias,&left_names).or_else(||
+                Self::dependent_expansion_support(&inner,&outer_alias,&left_names,&left_types))
+        }else{Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas)};
         let reuse_local=!compound&&!dynamic_local&&support.is_some()&&inner.relations.len()>1;
         if support.is_none()&&left.rows>4096{return Err(error("derived LATERAL parameter row limit"));}
         let parameter_columns=support.clone().unwrap_or_else(||(0..left_types.len()).collect());
@@ -7432,6 +7467,45 @@ mod captured_expansion_source_tests{
         db.execute("CREATE TABLE a(j VARCHAR)").unwrap();
         db.execute("INSERT INTO a VALUES ('invalid')").unwrap();
         assert!(db.execute("SELECT d.k FROM a CROSS JOIN LATERAL (SELECT e.key AS k FROM json_each(a.j) AS e) d").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod captured_expansion_quotient_tests{
+    use super::*;
+    #[test]
+    fn json_support_includes_document_path_and_projected_parameter(){
+        let db=Database::default();
+        let q=parse_subquery(&db,"SELECT a.k AS k,COUNT(*) AS n FROM json_each(a.j,a.p) AS e GROUP BY a.k").unwrap();
+        let names=vec!["j".into(),"unused".into(),"p".into(),"k".into()];
+        let types=vec![LogicalType::Varchar,LogicalType::BigInt,LogicalType::Varchar,LogicalType::BigInt];
+        assert_eq!(Database::dependent_expansion_support(&q,"a",&names,&types),Some(vec![0,2,3]));
+        let q=parse_subquery(&db,"SELECT COUNT(*) FROM json_each(a.j,a.p) AS e").unwrap();
+        assert_eq!(Database::dependent_expansion_support(&q,"a",&names,&types),Some(vec![0,2]));
+        let bad=vec![LogicalType::Varchar,LogicalType::BigInt,LogicalType::BigInt,LogicalType::BigInt];
+        assert_eq!(Database::dependent_expansion_support(&q,"a",&names,&bad),None);
+    }
+    #[test]
+    fn repeated_json_parameters_preserve_bag_multiplicity(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(j VARCHAR)").unwrap();
+        db.execute("INSERT INTO a SELECT '[7,9]' FROM range(4100)").unwrap();
+        let q="SELECT COUNT(*) FROM a CROSS JOIN LATERAL (SELECT e.key FROM json_each(a.j) AS e) d";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(8200)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn json_path_changes_parameter_class(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,j VARCHAR,p VARCHAR)").unwrap();
+        db.execute(r#"INSERT INTO a VALUES (1,'{"a":[1,2],"b":[3]}','$.a'),(2,'{"a":[1,2],"b":[3]}','$.b'),(3,'{"a":[1,2],"b":[3]}','$.a')"#).unwrap();
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM json_each(a.j,a.p) AS e) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(1)],
+            vec![Value::Integer(3),Value::Integer(2)]]);
         assert_eq!(db.catalog.len(),1);
     }
 }
