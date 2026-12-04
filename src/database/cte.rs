@@ -3805,6 +3805,14 @@ impl Database{
                 Value::Boolean(v)=>return Ok(S::Boolean(*v)),
                 Value::Text(v) if t==LogicalType::Varchar=>return Ok(S::TextLiteral(v.to_string())),
                 Value::Decimal(d)=>S::RealLiteral(d.to_string()),
+                Value::Date(d)=>S::TextLiteral(crate::temporal::format_date(*d)),
+                Value::Time(n)=>S::TextLiteral(crate::temporal::format_time(*n)),
+                Value::Timestamp(n)|Value::TimestampS(n)|Value::TimestampMs(n)|Value::TimestampNs(n)=>
+                    S::TextLiteral(crate::temporal::format_precise_timestamp(t,*n)),
+                Value::TimestampTz(n)=>S::TextLiteral(crate::temporal::format_timestamp_tz(*n)),
+                Value::TimeTz(n)=>S::TextLiteral(crate::temporal::format_time_tz(*n)),
+                Value::Interval(v)=>S::TextLiteral(v.format()),
+                Value::Uuid(v)=>S::TextLiteral(crate::uuid::format(*v)),
                 _=>return Err(error("unsupported dependent ON parameter type")),
             };
             Ok(S::Cast(Box::new(raw),t,false))
@@ -6235,5 +6243,23 @@ mod chained_dependent_on_tests{
         assert_eq!(Database::lateral_support(&q,".prefix",&["_using_0_0".into()],&[vec!["k".into()],vec!["k".into()],vec!["k".into()]]),Some(vec![0]));
         let mut q=parse_subquery(&db,"SELECT b.k FROM b SEMI JOIN c ON b.k=c.k LEFT JOIN d ON c.k=d.k OR d.k=a.k").unwrap();
         assert!(db.remap_lateral_inner(&mut q,&prefix,&aliases,&schemas,&[true]).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod temporal_dependent_on_tests{
+    use super::*;
+    #[test]
+    fn mixed_temporal_and_interval_constants_use_logical_comparison(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(t DATE,x INTERVAL)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT,t TIMESTAMP_MS,x INTERVAL)",
+            "INSERT INTO a VALUES ('1970-01-01','1 month'),('1970-01-02','26 days'),(NULL,NULL)",
+            "INSERT INTO b VALUES (1),(2)",
+            "INSERT INTO c VALUES (1,'1970-01-01 00:00:00.001','30 days'),(2,'1970-01-02 00:00:00.001','1 month -4 days')"]{db.execute(q).unwrap();}
+        let q="SELECT d.n FROM a CROSS JOIN LATERAL (SELECT COUNT(c.k) AS n FROM b LEFT JOIN c ON b.k=c.k AND c.t>a.t AND c.x=a.x) d ORDER BY a.t NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(1)],vec![Value::Integer(0)]]);
+        assert_eq!(db.catalog.len(),3);
     }
 }

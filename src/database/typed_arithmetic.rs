@@ -1941,6 +1941,24 @@ fn aggregate_input(e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Resul
         Ok(Bound{ty,kind:Kind::IntegerExpression(program)})
     }else{bind(e,types,resolve)}
 }
+// Bind a typed scalar literal once, outside the candidate loop.
+ // Restrict to actual constants, not arbitrary cast expressions.
+pub(super) fn constant_join_operand(e:&Scalar)->Result<Option<(Value,LogicalType)>,DatabaseError>{
+    let Scalar::Cast(input,t,_) = e else{return Ok(None);};
+    if !matches!(input.as_ref(),Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)){
+        return Ok(None);
+    }
+    if !(integer_type(*t)||numeric_type(*t)||matches!(t,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Interval)||
+        super::relational::fixed_logical_join_type(*t)){return Ok(None);}
+    if matches!(input.as_ref(),Scalar::Literal(None)){return Ok(Some((Value::Null,*t)));}
+    let bound=bind(e,&[],&|_|Err(error("column in literal JOIN operand")))?;
+    let Kind::Constant(lanes)=bound.kind else{return Ok(None);};
+    let width=wide::width(&[*t]);
+    if lanes.len()!=width||bound.ty!=*t{return Err(error("literal JOIN operand schema mismatch"));}
+    let block=PredicateBlock::from_columns(1,lanes.into_iter().map(|v|Column::constant(v,1)).collect(),cache_limit()).map_err(QueryError::from)?;
+    let value=super::wide_select::read_value_at(&block,*t,&Dictionary::default(),0,0);
+    Ok(Some((value,*t)))
+}
 pub(super) fn aggregate_expression_type(a:Agg,e:&Scalar,types:&[LogicalType],resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<LogicalType,DatabaseError>{
     aggregate_type(a,aggregate_input(e,types,resolve)?.ty)
 }
@@ -7070,5 +7088,23 @@ mod interval_typed_aggregate_tests{
         db.execute("INSERT INTO a VALUES ('00000000-0000-0000-0000-000000000001','1970-01-01 00:00:00'),('00000000-0000-0000-0000-000000000001','1970-01-01 00:00:01'),(NULL,NULL)").unwrap();
         assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT u),COUNT(DISTINCT t) FROM a"),vec![vec![Value::Count(1),Value::Count(2)]]);
         assert_eq!(rows(&mut db,"SELECT COUNT(DISTINCT u) FROM a WHERE t IS NULL"),vec![vec![Value::Count(0)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod constant_join_operand_tests{
+    use super::*;
+    #[test]
+    fn typed_constant_is_bound_once_with_original_domain(){
+        let cast=|s:Scalar,t:LogicalType|Scalar::Cast(Box::new(s),t,false);
+        assert_eq!(constant_join_operand(&cast(Scalar::Literal(Some(7)),LogicalType::BigInt)).unwrap(),Some((Value::Integer(7),LogicalType::BigInt)));
+        assert_eq!(constant_join_operand(&cast(Scalar::Literal(None),LogicalType::Varchar)).unwrap(),Some((Value::Null,LogicalType::Varchar)));
+        let v=cast(Scalar::TextLiteral("1969-12-31 23:59:59.999".into()),LogicalType::TimestampMs);
+        assert_eq!(constant_join_operand(&v).unwrap(),Some((Value::TimestampMs(-1),LogicalType::TimestampMs)));
+        let v=cast(Scalar::TextLiteral("1 month -4 days".into()),LogicalType::Interval);
+        assert_eq!(constant_join_operand(&v).unwrap(),Some((Value::Interval(crate::temporal::Interval{months:1,days:-4,micros:0}),LogicalType::Interval)));
+        let v=cast(Scalar::Column(Name{qualifier:None,column:"x".into()}),LogicalType::BigInt);
+        assert!(constant_join_operand(&v).unwrap().is_none());
     }
 }

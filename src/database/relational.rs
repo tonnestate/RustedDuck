@@ -1184,6 +1184,7 @@ impl OnTree{
             sql::Scalar::TextLiteral(v)=>Some((OnOperand::Constant(Value::Text(v.as_str().into())),Some(LogicalType::Varchar))),
             sql::Scalar::Boolean(v)=>Some((OnOperand::Constant(Value::Boolean(*v)),Some(LogicalType::Boolean))),
             sql::Scalar::Literal(None)=>Some((OnOperand::Constant(Value::Null),None)),
+            sql::Scalar::Cast(..)=>typed_arithmetic::constant_join_operand(e)?.map(|(v,t)|(OnOperand::Constant(v),Some(t))),
             _=>None,
         })
     }
