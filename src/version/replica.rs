@@ -243,6 +243,20 @@ impl VersionStore{
             let base=if parent.0<base_commits{&self.commits[parent.0].snapshot}
                 else{&staged[parent.0-base_commits].snapshot};
             let mut snapshot=Arc::clone(base);
+            // Bound the prospective logical expansion before path copying.
+            let mut key_bytes=0usize;
+            if !record.edits.is_empty(){
+                if base.len()>limits.max_snapshot_entries.saturating_sub(logical_entries){
+                    return Err(ReplicaError::Limit("snapshot entries"));
+                }
+                for k in base.keys(){
+                    charge(&mut key_bytes,k.name.len(),limits.max_snapshot_key_bytes,"snapshot key bytes")?;
+                }
+                if key_bytes>limits.max_snapshot_key_bytes.saturating_sub(logical_keys){
+                    return Err(ReplicaError::Limit("snapshot key bytes"));
+                }
+            }
+            let mut peak_entries=base.len();let mut peak_keys=key_bytes;
             let mut previous:Option<&ObjectKey>=None;
             for edit in &record.edits{
                 if edit.key.name.trim().is_empty()||previous.map_or(false,|p|p>=&edit.key){
@@ -254,20 +268,29 @@ impl VersionStore{
                     Some(digest)=>{
                         let id=*index.contents.get(&digest).ok_or(ReplicaError::MissingContent(digest))?;
                         if before==Some(id){return Err(ReplicaError::Invalid("redundant edit"));}
+                        if before.is_none(){
+                            charge(&mut key_bytes,edit.key.name.len(),limits.max_snapshot_key_bytes,"snapshot key bytes")?;
+                            peak_keys=peak_keys.max(key_bytes);
+                            let next=snapshot.len().checked_add(1).ok_or(ReplicaError::Limit("snapshot entries"))?;
+                            peak_entries=peak_entries.max(next);
+                            if peak_entries>limits.max_snapshot_entries.saturating_sub(logical_entries)||
+                                peak_keys>limits.max_snapshot_key_bytes.saturating_sub(logical_keys){
+                                return Err(ReplicaError::Limit("snapshot expansion"));
+                            }
+                        }
                         if id.0>=base_contents{used.insert(id);}
                         Arc::make_mut(&mut snapshot).insert(edit.key.clone(),id,digest);
                     }
                     None=>{
                         if before.is_none(){return Err(ReplicaError::Invalid("absent deletion"));}
+                        key_bytes-=edit.key.name.len();
                         Arc::make_mut(&mut snapshot).remove(&edit.key);
                     }
                 }
             }
             if !record.edits.is_empty(){
-                charge(&mut logical_entries,snapshot.len().max(base.len()),limits.max_snapshot_entries,"snapshot entries")?;
-                let mut key_bytes=0;
-                for k in snapshot.keys(){charge(&mut key_bytes,k.name.len(),limits.max_snapshot_key_bytes,"snapshot key bytes")?;}
-                charge(&mut logical_keys,key_bytes,limits.max_snapshot_key_bytes,"snapshot key bytes")?;
+                charge(&mut logical_entries,peak_entries,limits.max_snapshot_entries,"snapshot entries")?;
+                charge(&mut logical_keys,peak_keys,limits.max_snapshot_key_bytes,"snapshot key bytes")?;
             }
             let id=CommitId(base_commits.checked_add(staged.len()).ok_or(ReplicaError::Limit("commit ids"))?);
             staged.push(Commit{parents,message:record.message.clone(),snapshot});
@@ -286,11 +309,9 @@ impl VersionStore{
             return Err(ReplicaError::Invalid("unreachable imported commit"));
         }
         if let Some(expected)=expected{
-            // Fast-forward by logical identity as well as local event ID.
-            let expected_digest=index.records[expected.0].digest;
-            if !ancestors.iter().any(|id|index.records[id.0].digest==expected_digest){
-                return Err(ReplicaError::Diverged);
-            }
+            // Preserve actual local ancestry; identical logical event
+            // aliases are not permission to move a branch sideways.
+            if !ancestors.contains(&expected){return Err(ReplicaError::Diverged);}
         }
         // All fallible logical checks are complete. Preserve existing caches
         // and numeric IDs; only append exact new objects and commits.
