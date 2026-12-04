@@ -1,0 +1,465 @@
+//! Single-owner durable MVC store on Unix.
+//! Journal records contain physical append-only logical deltas, not commands.
+//! Acknowledgement follows fsync. After an uncertain write the handle is
+//! poisoned and must be reopened. Checkpoint publication precedes WAL rotation.
+use super::*;
+use std::fs::{File,OpenOptions};
+use std::io::{Seek,SeekFrom,Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+const CHECKPOINT:&[u8;8]=b"RDMVCP01";
+const WAL:&[u8;8]=b"RDMVCW01";
+const FRAME:&[u8;8]=b"RDMVCF01";
+const HEADER:usize=96; // magic + id + sequence + chain + checksum
+const FRAME_HEADER:usize=88; // magic + sequence + length + previous + checksum
+const FOOTER:usize=32;
+
+#[derive(Clone,Copy,Debug)]
+pub struct DurableVersionLimits{
+    pub archive:ArchiveLimits,
+    pub json:MemoryJsonLimits,
+    pub max_wal_bytes:usize,
+    pub max_frame_bytes:usize,
+    /// Rotate before the next request after this many journal bytes.
+    /// Zero disables automatic checkpoints.
+    pub checkpoint_bytes:usize,
+}
+impl Default for DurableVersionLimits{
+    fn default()->Self{
+        Self{archive:ArchiveLimits::default(),json:MemoryJsonLimits::default(),
+            max_wal_bytes:256*1024*1024,max_frame_bytes:64*1024*1024,
+            checkpoint_bytes:32*1024*1024}
+    }
+}
+#[derive(Debug)]
+pub enum DurableVersionError{
+    Archive(ArchiveError),
+    Json(MemoryJsonError),
+    Io(io::Error),
+    Invalid(&'static str),
+    Limit(&'static str),
+    Locked,
+    Poisoned,
+    /// The caller did not receive an acknowledgement. Reopen to determine
+    /// whether a complete, synced transaction was published.
+    PublicationUncertain,
+}
+impl From<ArchiveError> for DurableVersionError{fn from(e:ArchiveError)->Self{Self::Archive(e)}}
+impl From<MemoryJsonError> for DurableVersionError{fn from(e:MemoryJsonError)->Self{Self::Json(e)}}
+impl From<io::Error> for DurableVersionError{fn from(e:io::Error)->Self{Self::Io(e)}}
+type Result<T>=std::result::Result<T,DurableVersionError>;
+fn add(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
+    let next=total.checked_add(n).ok_or(DurableVersionError::Limit(label))?;
+    if next>max{return Err(DurableVersionError::Limit(label));}
+    *total=next;Ok(())
+}
+fn u64_at(bytes:&[u8])->u64{u64::from_le_bytes(bytes.try_into().expect("u64 field"))}
+fn checkpoint_hash(bytes:&[u8])->VersionDigest{hash(b"RustedDuck/MVC/checkpoint/v1\0",bytes)}
+fn header_hash(bytes:&[u8])->VersionDigest{hash(b"RustedDuck/MVC/wal-header/v1\0",bytes)}
+fn frame_header_hash(bytes:&[u8])->VersionDigest{hash(b"RustedDuck/MVC/wal-frame-header/v1\0",bytes)}
+fn frame_hash(bytes:&[u8])->VersionDigest{hash(b"RustedDuck/MVC/wal-frame/v1\0",bytes)}
+fn genesis_chain(id:&[u8;16])->VersionDigest{hash(b"RustedDuck/MVC/wal-genesis/v1\0",id)}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct Position{id:[u8;16],sequence:u64,chain:VersionDigest}
+fn wal_header(p:Position)->Vec<u8>{
+    let mut out=WAL.to_vec();out.extend_from_slice(&p.id);out.extend_from_slice(&p.sequence.to_le_bytes());
+    out.extend_from_slice(&p.chain);let h=header_hash(&out);out.extend_from_slice(&h);out
+}
+fn read_header(bytes:&[u8])->Result<Position>{
+    if bytes.len()<HEADER||&bytes[..8]!=WAL||header_hash(&bytes[..64]).as_slice()!=&bytes[64..96]{
+        return Err(DurableVersionError::Invalid("journal header"));
+    }
+    let p=Position{id:bytes[8..24].try_into().expect("id"),sequence:u64_at(&bytes[24..32]),
+        chain:bytes[32..64].try_into().expect("chain")};
+    if p.sequence==0&&p.chain!=genesis_chain(&p.id){return Err(DurableVersionError::Invalid("genesis chain"));}
+    Ok(p)
+}
+fn checkpoint_bytes(store:&VersionStore,p:Position,l:DurableVersionLimits)->Result<Vec<u8>>{
+    // V1 is used as the deterministic, conservatively budgeted checkpoint.
+    // The existing V2/V3 standalone archive APIs remain unchanged.
+    let archive=store.to_archive()?;
+    if archive.len()>l.archive.max_file_bytes{return Err(DurableVersionError::Limit("checkpoint archive"));}
+    let mut out=CHECKPOINT.to_vec();out.extend_from_slice(&p.id);out.extend_from_slice(&p.sequence.to_le_bytes());
+    out.extend_from_slice(&p.chain);bytes(&mut out,&archive);
+    let digest=checkpoint_hash(&out);out.extend_from_slice(&digest);Ok(out)
+}
+fn read_checkpoint(input:&[u8],l:DurableVersionLimits)->Result<(VersionStore,Position)>{
+    if input.len()<104||&input[..8]!=CHECKPOINT{return Err(DurableVersionError::Invalid("checkpoint header"));}
+    let end=input.len()-32;
+    if checkpoint_hash(&input[..end]).as_slice()!=&input[end..]{return Err(DurableVersionError::Invalid("checkpoint checksum"));}
+    let size=usize::try_from(u64_at(&input[64..72])).map_err(|_|DurableVersionError::Limit("checkpoint size"))?;
+    if size>l.archive.max_file_bytes||size!=end-72{return Err(DurableVersionError::Invalid("checkpoint size"));}
+    let p=Position{id:input[8..24].try_into().expect("id"),sequence:u64_at(&input[24..32]),
+        chain:input[32..64].try_into().expect("chain")};
+    if p.sequence==0&&p.chain!=genesis_chain(&p.id){return Err(DurableVersionError::Invalid("checkpoint genesis"));}
+    Ok((VersionStore::from_archive(&input[72..end],l.archive)?,p))
+}
+fn read_bounded(path:&Path,max:usize)->Result<Vec<u8>>{
+    let file=File::open(path)?;
+    if !file.metadata()?.is_file(){return Err(DurableVersionError::Invalid("regular file required"));}
+    let mut data=Vec::new();file.take((max as u64).saturating_add(1)).read_to_end(&mut data)?;
+    if data.len()>max{return Err(DurableVersionError::Limit("file bytes"));}
+    Ok(data)
+}
+fn open_wal(path:&Path)->Result<File>{
+    let f=OpenOptions::new().read(true).write(true).open(path)?;
+    if !f.metadata()?.is_file(){return Err(DurableVersionError::Invalid("journal file"));}
+    Ok(f)
+}
+/// Tracks conservative V1 archive admission without reserializing history.
+/// Also ensures recovery and checkpoint use the same cumulative limits.
+#[derive(Debug,Default)]
+struct Budget{
+    payload_bytes:usize,
+    entry_bytes:usize,
+    key_bytes:usize,
+    entries:usize,
+    snapshot_keys:Vec<usize>,
+    contents:usize,
+    digests:BTreeSet<VersionDigest>,
+    archive_records_bytes:usize,
+}
+impl Budget{
+    fn extend(&mut self,store:&VersionStore,l:ArchiveLimits)->Result<()>{
+        if store.content.len()>l.max_records||store.commits.len()>l.max_records||store.branches.len()>l.max_records{
+            return Err(DurableVersionError::Limit("archive records"));
+        }
+        for i in self.contents..store.content.len(){
+            let p=&store.content[i];
+            if p.len()>l.max_payload_bytes{return Err(DurableVersionError::Limit("payload bytes"));}
+            add(&mut self.payload_bytes,p.len(),l.max_decoded_payload_bytes,"decoded payload bytes")?;
+            if !self.digests.insert(store.content_digest(ContentId(i)).expect("content digest")){
+                return Err(DurableVersionError::Invalid("duplicate content digest"));
+            }
+            add(&mut self.archive_records_bytes,40,l.max_file_bytes,"archive bytes")?;
+            add(&mut self.archive_records_bytes,p.len(),l.max_file_bytes,"archive bytes")?;
+            self.contents+=1;
+        }
+        for i in self.snapshot_keys.len()..store.commits.len(){
+            let c=&store.commits[i];
+            if c.message.len()>l.max_string_bytes{return Err(DurableVersionError::Limit("message bytes"));}
+            let delta=store.commit_delta(CommitId(i))?;
+            if delta.len()>l.max_records{return Err(DurableVersionError::Limit("delta records"));}
+            let base=c.parents.first().map(|p|&store.commits[p.0].snapshot);
+            let base_keys=c.parents.first().map_or(0,|p|self.snapshot_keys[p.0]);
+            let mut keys=base_keys;let mut delta_keys=0;
+            add(&mut self.archive_records_bytes,49+8*c.parents.len(),l.max_file_bytes,"archive bytes")?;
+            add(&mut self.archive_records_bytes,c.message.len(),l.max_file_bytes,"archive bytes")?;
+            for e in &delta{
+                if e.key.name.len()>l.max_string_bytes{return Err(DurableVersionError::Limit("key name bytes"));}
+                add(&mut delta_keys,e.key.name.len(),l.max_snapshot_key_bytes,"delta key bytes")?;
+                match (e.before,e.after){
+                    (None,Some(_))=>add(&mut keys,e.key.name.len(),l.max_snapshot_key_bytes,"snapshot key bytes")?,
+                    (Some(_),None)=>keys-=e.key.name.len(),
+                    _=>{},
+                }
+                add(&mut self.archive_records_bytes,10+if e.after.is_some(){8}else{0},l.max_file_bytes,"archive bytes")?;
+                add(&mut self.archive_records_bytes,e.key.name.len(),l.max_file_bytes,"archive bytes")?;
+            }
+            if !delta.is_empty(){
+                add(&mut self.entries,base.map_or(0,|s|s.len()).max(c.snapshot.len()),l.max_snapshot_entries,"snapshot entries")?;
+                add(&mut self.key_bytes,keys.max(base_keys),l.max_snapshot_key_bytes,"snapshot key bytes")?;
+            }
+            self.snapshot_keys.push(keys);
+        }
+        let mut bytes=64usize;
+        add(&mut bytes,self.archive_records_bytes,l.max_file_bytes,"archive bytes")?;
+        for name in store.branches.keys(){
+            if name.len()>l.max_string_bytes{return Err(DurableVersionError::Limit("branch name bytes"));}
+            add(&mut bytes,16,l.max_file_bytes,"archive bytes")?;
+            add(&mut bytes,name.len(),l.max_file_bytes,"archive bytes")?;
+        }
+        self.entry_bytes=bytes;Ok(())
+    }
+}
+#[derive(Debug)]
+struct DeltaWriter{data:Vec<u8>,max:usize}
+impl DeltaWriter{
+    fn put(&mut self,p:&[u8])->Result<()>{
+        if p.len()>self.max.saturating_sub(self.data.len()){return Err(DurableVersionError::Limit("frame bytes"));}
+        self.data.extend_from_slice(p);Ok(())
+    }
+    fn number(&mut self,n:usize)->Result<()>{self.put(&(n as u64).to_le_bytes())}
+    fn blob(&mut self,p:&[u8])->Result<()>{self.number(p.len())?;self.put(p)}
+}
+fn encode_delta(store:&VersionStore,contents:usize,commits:usize,
+    old_branches:&BTreeMap<String,CommitId>,max:usize)->Result<Vec<u8>>{
+    let mut w=DeltaWriter{data:Vec::new(),max};
+    w.number(contents)?;w.number(commits)?;
+    w.number(store.content.len()-contents)?;
+    for i in contents..store.content.len(){
+        w.put(&store.content_digest(ContentId(i)).expect("content digest"))?;
+        w.blob(&store.content[i])?;
+    }
+    w.number(store.commits.len()-commits)?;
+    for i in commits..store.commits.len(){
+        let c=&store.commits[i];w.put(&c.snapshot.merkle_digest())?;
+        w.put(&[c.parents.len() as u8])?;
+        for p in &c.parents{w.number(p.0)?;}
+        w.blob(c.message.as_bytes())?;
+        let delta=store.commit_delta(CommitId(i))?;w.number(delta.len())?;
+        for e in delta{
+            w.put(&[tag(e.key.kind)])?;w.blob(e.key.name.as_bytes())?;
+            match e.after{None=>w.put(&[0])?,Some(id)=>{w.put(&[1])?;w.number(id.0)?;}}
+        }
+    }
+    // Current public operations never remove branches.
+    if old_branches.keys().any(|k|!store.branches.contains_key(k)){
+        return Err(DurableVersionError::Invalid("branch deletion not supported"));
+    }
+    let changed=store.branches.iter().filter(|(k,v)|old_branches.get(*k)!=Some(*v)).count();
+    w.number(changed)?;
+    for (name,id) in &store.branches{
+        if old_branches.get(name)!=Some(id){w.blob(name.as_bytes())?;w.number(id.0)?;}
+    }
+    Ok(w.data)
+}
+/// Recovery is private until all records validate. The append-only IDs
+/// preserve even duplicate logical commit events and ordered merge parents.
+fn apply_delta(store:&mut VersionStore,input:&[u8],budget:&mut Budget,l:DurableVersionLimits)->Result<()>{
+    let mut r=Reader{remaining:input,limits:l.archive};
+    if r.number()?!=store.content.len()||r.number()?!=store.commits.len(){
+        return Err(DurableVersionError::Invalid("delta base counts"));
+    }
+    let n=r.count(40)?;
+    if n>l.archive.max_records.saturating_sub(store.content.len()){return Err(DurableVersionError::Limit("content records"));}
+    let mut decoded=budget.payload_bytes;
+    for _ in 0..n{
+        let d=r.digest()?;let payload=r.blob(l.archive.max_payload_bytes)?;
+        add(&mut decoded,payload.len(),l.archive.max_decoded_payload_bytes,"decoded payload bytes")?;
+        if VersionStore::payload_digest(payload)!=d||budget.digests.contains(&d)||store.interned.contains_key(payload){
+            return Err(DurableVersionError::Invalid("delta payload"));
+        }
+        let id=store.intern(payload.to_vec());
+        store.content_hashes[id.0].set(d).expect("new digest slot");
+    }
+    // Index payloads and detect duplicate digests within the same frame
+    // before constructing its commit snapshots.
+    budget.extend(store,l.archive)?;
+    let n=r.count(49)?;
+    if n>l.archive.max_records.saturating_sub(store.commits.len()){return Err(DurableVersionError::Limit("commit records"));}
+    for _ in 0..n{
+        let root=r.digest()?;let count=r.byte()? as usize;
+        if !(1..=2).contains(&count){return Err(DurableVersionError::Invalid("delta parents"));}
+        let mut parents=Vec::with_capacity(count);
+        for _ in 0..count{
+            let p=CommitId(r.number()?);
+            if p.0>=store.commits.len()||parents.contains(&p){return Err(DurableVersionError::Invalid("delta parent order"));}
+            parents.push(p);
+        }
+        let message=r.string()?;
+        let mut snapshot=Arc::clone(&store.commits[parents[0].0].snapshot);
+        let edits=r.count(10)?;
+        let base_len=snapshot.len();let base_keys=budget.snapshot_keys[parents[0].0];
+        let mut next_keys=base_keys;let mut peak=base_len;let mut peak_keys=base_keys;
+        let mut previous:Option<ObjectKey>=None;
+        let mut delta_keys=0;
+        for _ in 0..edits{
+            let key=ObjectKey{kind:kind(r.byte()?)?,name:r.string()?};
+            if key.name.trim().is_empty()||previous.as_ref().map_or(false,|p|p>=&key){
+                return Err(DurableVersionError::Invalid("delta key order"));
+            }
+            add(&mut delta_keys,key.name.len(),l.archive.max_snapshot_key_bytes,"delta keys")?;
+            let old=snapshot.get(&key).copied();
+            let after=match r.byte()?{
+                0=>None,
+                1=>{let id=ContentId(r.number()?);
+                    if id.0>=store.content.len(){return Err(DurableVersionError::Invalid("delta content id"));}
+                    Some(id)}
+                _=>return Err(DurableVersionError::Invalid("delta opcode")),
+            };
+            if old==after{return Err(DurableVersionError::Invalid("redundant delta"));}
+            if old.is_none(){
+                add(&mut next_keys,key.name.len(),l.archive.max_snapshot_key_bytes,"snapshot keys")?;
+                peak=peak.max(snapshot.len().checked_add(1).ok_or(DurableVersionError::Limit("snapshot entries"))?);
+                peak_keys=peak_keys.max(next_keys);
+            }else if after.is_none(){next_keys-=key.name.len();}
+            if peak>l.archive.max_snapshot_entries||peak_keys>l.archive.max_snapshot_key_bytes{
+                return Err(DurableVersionError::Limit("snapshot expansion"));
+            }
+            match after{
+                Some(id)=>{Arc::make_mut(&mut snapshot).insert(key.clone(),id,store.content_digest(id).expect("content digest"));}
+                None=>{Arc::make_mut(&mut snapshot).remove(&key);}
+            }
+            previous=Some(key);
+        }
+        if snapshot.merkle_digest()!=root{return Err(DurableVersionError::Invalid("snapshot root"));}
+        store.commits.push(Commit{parents,message,snapshot});
+        budget.extend(store,l.archive)?;
+    }
+    let n=r.count(16)?;let mut previous:Option<String>=None;
+    for _ in 0..n{
+        let name=r.string()?;let id=CommitId(r.number()?);
+        if name.trim().is_empty()||id.0>=store.commits.len()||previous.as_ref().map_or(false,|p|p>=&name)||
+            store.branches.get(&name)==Some(&id){
+            return Err(DurableVersionError::Invalid("delta branch"));
+        }
+        previous=Some(name.clone());store.branches.insert(name,id);
+    }
+    if !r.remaining.is_empty(){return Err(DurableVersionError::Invalid("delta trailing bytes"));}
+    budget.extend(store,l.archive)?;Ok(())
+}
+fn frame(p:Position,body:&[u8],l:DurableVersionLimits)->Result<(Vec<u8>,Position)>{
+    if body.len()>l.max_frame_bytes{return Err(DurableVersionError::Limit("frame bytes"));}
+    let sequence=p.sequence.checked_add(1).ok_or(DurableVersionError::Limit("sequence"))?;
+    let mut out=FRAME.to_vec();out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());out.extend_from_slice(&p.chain);
+    let h=frame_header_hash(&out);out.extend_from_slice(&h);out.extend_from_slice(body);
+    let chain=frame_hash(&out);out.extend_from_slice(&chain);
+    Ok((out,Position{id:p.id,sequence,chain}))
+}
+/// Scan the entire log, including the prefix already covered by a
+/// checkpoint. A complete invalid frame is corruption, never a torn tail.
+fn recover(store:&mut VersionStore,checkpoint:Position,log:&[u8],budget:&mut Budget,
+    l:DurableVersionLimits)->Result<(Position,usize)>{
+    let mut p=read_header(log)?;
+    if p.id!=checkpoint.id||p.sequence>checkpoint.sequence||
+        p.sequence==checkpoint.sequence&&p.chain!=checkpoint.chain{
+        return Err(DurableVersionError::Invalid("journal/checkpoint mismatch"));
+    }
+    let mut offset=HEADER;
+    while offset<log.len(){
+        let remaining=&log[offset..];
+        if remaining.len()<FRAME_HEADER{break;}
+        let h=&remaining[..FRAME_HEADER];
+        if &h[..8]!=FRAME||frame_header_hash(&h[..56]).as_slice()!=&h[56..88]||
+            h[24..56]!=p.chain||Some(u64_at(&h[8..16]))!=p.sequence.checked_add(1){
+            return Err(DurableVersionError::Invalid("frame header"));
+        }
+        let len=usize::try_from(u64_at(&h[16..24])).map_err(|_|DurableVersionError::Limit("frame size"))?;
+        if len>l.max_frame_bytes{return Err(DurableVersionError::Limit("frame size"));}
+        let end=FRAME_HEADER.checked_add(len).and_then(|n|n.checked_add(FOOTER))
+            .ok_or(DurableVersionError::Limit("frame size"))?;
+        if remaining.len()<end{break;}
+        let chain=frame_hash(&remaining[..end-FOOTER]);
+        if chain.as_slice()!=&remaining[end-FOOTER..end]{return Err(DurableVersionError::Invalid("frame checksum"));}
+        p=Position{id:p.id,sequence:u64_at(&h[8..16]),chain};
+        if p.sequence==checkpoint.sequence&&p.chain!=checkpoint.chain{
+            return Err(DurableVersionError::Invalid("checkpoint chain"));
+        }
+        if p.sequence>checkpoint.sequence{
+            apply_delta(store,&remaining[FRAME_HEADER..end-FOOTER],budget,l)?;
+        }
+        offset+=end;
+    }
+    if p.sequence<checkpoint.sequence{return Err(DurableVersionError::Invalid("journal ends before checkpoint"));}
+    Ok((p,offset))
+}
+
+#[derive(Debug)]
+pub struct DurableVersionStore{
+    store:VersionStore,
+    _owner:File,
+    journal:File,
+    directory:PathBuf,
+    position:Position,
+    journal_bytes:usize,
+    budget:Budget,
+    limits:DurableVersionLimits,
+    poisoned:bool,
+}
+impl DurableVersionStore{
+    /// Directory must exist and be private to the application. The stable
+    /// lock file must not be deleted or replaced while any handle is open.
+    /// Uses the standard-library file lock (Rust 1.89 or newer).
+    pub fn open(directory:impl AsRef<Path>,limits:DurableVersionLimits)->Result<Self>{
+        let directory=directory.as_ref().to_owned();
+        if limits.max_wal_bytes<HEADER||limits.max_frame_bytes==0{
+            return Err(DurableVersionError::Limit("journal configuration"));
+        }
+        let owner=OpenOptions::new().read(true).write(true).create(true).mode(0o600).open(directory.join("owner.lock"))?;
+        owner.try_lock().map_err(|_|DurableVersionError::Locked)?;
+        let checkpoint_path=directory.join("checkpoint.mvc");
+        let wal_path=directory.join("journal.mvc");
+        let checkpoint_exists=checkpoint_path.try_exists()?;
+        let wal_exists=wal_path.try_exists()?;
+        if checkpoint_exists&&!wal_exists{return Err(DurableVersionError::Invalid("missing journal"));}
+        if !wal_exists{
+            let store=VersionStore::new();let mut id=[0;16];
+            getrandom::getrandom(&mut id).map_err(|_|DurableVersionError::Invalid("store identity entropy"))?;
+            let p=Position{id,sequence:0,chain:genesis_chain(&id)};
+            store.save_encoded_archive(&wal_path,wal_header(p))?;
+        }
+        let log=read_bounded(&wal_path,limits.max_wal_bytes)?;
+        let header=read_header(&log)?;
+        let (mut store,checkpoint)=if checkpoint_exists{
+            let max=limits.archive.max_file_bytes.checked_add(104).ok_or(DurableVersionError::Limit("checkpoint bytes"))?;
+            read_checkpoint(&read_bounded(&checkpoint_path,max)?,limits)?
+        }else{
+            if header.sequence!=0{return Err(DurableVersionError::Invalid("missing checkpoint"));}
+            (VersionStore::new(),header)
+        };
+        let mut budget=Budget::default();budget.extend(&store,limits.archive)?;
+        let (position,valid)=recover(&mut store,checkpoint,&log,&mut budget,limits)?;
+        let mut journal=open_wal(&wal_path)?;
+        if valid!=log.len(){
+            journal.set_len(valid as u64)?;journal.sync_all()?;
+        }
+        journal.seek(SeekFrom::Start(valid as u64))?;
+        Ok(Self{store,_owner:owner,journal,directory,position,journal_bytes:valid,budget,limits,poisoned:false})
+    }
+    pub fn sequence(&self)->u64{self.position.sequence}
+    pub fn journal_bytes(&self)->usize{self.journal_bytes}
+    pub fn is_poisoned(&self)->bool{self.poisoned}
+    /// Read-only access is withheld after uncertain publication.
+    pub fn store(&self)->Result<&VersionStore>{
+        if self.poisoned{return Err(DurableVersionError::Poisoned);}Ok(&self.store)
+    }
+    /// Run one existing JSON operation. Only actual logical changes are
+    /// journaled. Response construction finishes before durable publication.
+    /// No mutable access to the underlying store is exposed.
+    pub fn execute_json(&mut self,input:&str)->Result<String>{
+        if self.poisoned{return Err(DurableVersionError::Poisoned);}
+        if self.limits.checkpoint_bytes!=0&&self.journal_bytes.saturating_sub(HEADER)>=self.limits.checkpoint_bytes{
+            self.checkpoint()?;
+        }
+        let contents=self.store.content.len();let commits=self.store.commits.len();
+        let branches=self.store.branches.clone();
+        let response=self.store.execute_memory_json(input,self.limits.json);
+        let changed=contents!=self.store.content.len()||commits!=self.store.commits.len()||branches!=self.store.branches;
+        let response=match response{
+            Ok(response)=>response,
+            Err(e)=>{
+                if changed{self.poisoned=true;return Err(DurableVersionError::PublicationUncertain);}
+                return Err(e.into());
+            }
+        };
+        if !changed{return Ok(response);}
+        // Any subsequent error leaves the in-memory state private. A
+        // successful frame is the sole durable publication boundary.
+        let result=(||->Result<()>{
+            self.budget.extend(&self.store,self.limits.archive)?;
+            let body=encode_delta(&self.store,contents,commits,&branches,self.limits.max_frame_bytes)?;
+            let (bytes,next)=frame(self.position,&body,self.limits)?;
+            if bytes.len()>self.limits.max_wal_bytes.saturating_sub(HEADER){
+                return Err(DurableVersionError::Limit("transaction exceeds journal capacity"));
+            }
+            if bytes.len()>self.limits.max_wal_bytes.saturating_sub(self.journal_bytes){
+                // Cannot checkpoint the unacknowledged state. Reopen and
+                // checkpoint the old state before retrying this operation.
+                return Err(DurableVersionError::Limit("journal capacity"));
+            }
+            self.journal.write_all(&bytes).and_then(|_|self.journal.sync_all())
+                .map_err(|_|DurableVersionError::PublicationUncertain)?;
+            self.position=next;self.journal_bytes+=bytes.len();Ok(())
+        })();
+        if let Err(e)=result{self.poisoned=true;return Err(e);}
+        Ok(response)
+    }
+    /// Publish checkpoint first, then replace the WAL with its new base.
+    /// Recovery accepts the old log if the crash occurs between these steps.
+    pub fn checkpoint(&mut self)->Result<()>{
+        if self.poisoned{return Err(DurableVersionError::Poisoned);}
+        let data=checkpoint_bytes(&self.store,self.position,self.limits)?;
+        let result=(||->Result<()>{
+            self.store.save_encoded_archive(&self.directory.join("checkpoint.mvc"),data)?;
+            let wal=self.directory.join("journal.mvc");
+            self.store.save_encoded_archive(&wal,wal_header(self.position))?;
+            let mut journal=open_wal(&wal)?;journal.seek(SeekFrom::Start(HEADER as u64))?;
+            self.journal=journal;self.journal_bytes=HEADER;Ok(())
+        })();
+        if let Err(e)=result{self.poisoned=true;return Err(e);}
+        Ok(())
+    }
+}
