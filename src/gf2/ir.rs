@@ -9,7 +9,8 @@ use super::mobius::{self, AffineSpace};
 use super::phase::{self, QuadraticPhase};
 use super::branch::{self, BranchBudget};
 use std::collections::BTreeMap;
-use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget}};
+use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget,
+    fusion::{FusedExpression,FusionBudget}}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NodeId(usize);
@@ -90,6 +91,7 @@ enum Node {
     AffineCount {base:AffineSpace, forbidden:Vec<AffineSpace>},
     PhaseCount {base:AffineSpace, phases:Vec<QuadraticPhase>},
     TensorParityCount {width:usize, tensor:TensorTrain, axes:Vec<AxisBinding>},
+    FusedCount(FusedExpression),
 }
 
 /// IDs belong to one program. All dependencies precede their parent;
@@ -245,6 +247,12 @@ impl Program {
         Ok(self.intern(Node::TensorParityCount{width,tensor,axes}))
     }
 
+    /// Sum a pointwise product on a common domain. In contrast,
+    /// product() multiplies already-contracted scalar results.
+    pub fn fused_count(&mut self,expression:FusedExpression)->NodeId{
+        self.intern(Node::FusedCount(expression))
+    }
+
     pub fn phase_count(&mut self,base:AffineSpace,mut phases:Vec<QuadraticPhase>)
         ->Result<NodeId,Gf2Error>
     {
@@ -276,6 +284,7 @@ pub struct IrStats {
     pub affine:usize,
     pub phase:usize,
     pub tensor_parity:usize,
+    pub fused:usize,
 }
 
 /// Memoized execution of an immutable program. Only successful exact
@@ -363,6 +372,17 @@ impl<'a> Evaluator<'a> {
                     self.stats.phase+=1;
                     phase::count_phases(base,phases,self.budget.hybrid.phase_sums)?.value
                 }
+                Node::FusedCount(expression)=>{
+                    self.stats.fused+=1;
+                    let budget=FusionBudget{preparation:self.budget.hybrid.spectral_products,
+                        execution:AdaptiveParityBudget{
+                            spectral:ParityBudget{work:self.budget.hybrid.spectral_products,
+                                support:self.budget.dynamic_states},
+                            primal_states:self.budget.dynamic_states,
+                            primal_work:self.budget.hybrid.spectral_products,
+                        }};
+                    expression.contract(budget)?.result.value.natural().ok_or(Gf2Error::NonIntegral)?
+                }
                 Node::TensorParityCount{width,tensor,axes}=>{
                     self.stats.tensor_parity+=1;
                     let budget=AdaptiveParityBudget{
@@ -431,6 +451,9 @@ impl Session {
         ->Result<NodeId,Gf2Error>
     {
         self.program.tensor_parity_count(width,tensor,axes)
+    }
+    pub fn fused_count(&mut self,expression:FusedExpression)->NodeId{
+        self.program.fused_count(expression)
     }
 
     /// Keep completed exact subresults even if a later node declines.
@@ -615,5 +638,26 @@ mod tests{
         let root=session.tensor_parity_count(1,t,vec![a,b]).unwrap();
         assert_eq!(session.evaluate(root),Err(Gf2Error::NonIntegral));
         assert_eq!(session.cached_nodes(),0);
+    }
+
+    #[test]
+    fn fused_pointwise_counts_are_interned_without_scalar_multiplication(){
+        use crate::tensor::parity::fusion::TensorOperand;
+        let t=TensorTrain::from_separable_sum(&[1],
+            &[vec![vec![2,3],vec![1,2]]],&mut 1000).unwrap();
+        let a=AxisBinding::new(vec![v(2,&[0])],vec![1,1],1).unwrap();
+        let b=AxisBinding::new(vec![v(2,&[1])],vec![1,1],1).unwrap();
+        let operand=TensorOperand::new(t,vec![a,b]).unwrap();
+        let f=AxisBinding::new(vec![v(2,&[0])],vec![1,0],1).unwrap();
+        let g=AxisBinding::new(vec![v(2,&[1])],vec![1,2],1).unwrap();
+        let expr=FusedExpression::new(2,vec![operand.clone()],vec![f.clone(),g.clone()],None).unwrap();
+        let same=FusedExpression::new(2,vec![operand],vec![g,f],None).unwrap();
+        let mut session=Session::new(budget());
+        let root=session.fused_count(expr);
+        assert_eq!(session.fused_count(same),root);
+        assert_eq!(session.evaluate(root),Ok(10));
+        let sum=session.sum(&[root,root]).unwrap();
+        assert_eq!(session.evaluate(sum),Ok(20));
+        assert_eq!(session.stats().fused,1);
     }
 }
