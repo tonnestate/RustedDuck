@@ -52,6 +52,16 @@ pub struct FusedContraction{
     pub preparation_work:usize,
 }
 
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct FusedMemoryContraction{
+    pub contraction:super::streaming::MemoryAdaptiveContraction,
+    pub original_width:usize,
+    pub restricted_width:usize,
+    pub absorbed_factors:usize,
+    pub removed_local_coordinates:usize,
+    pub preparation_work:usize,
+}
+
 struct AffineMap{
     offset:u128,
     directions:Vec<u128>,
@@ -294,6 +304,31 @@ impl FusedExpression{
             budget.execution.primal_work)?;
         Ok(wrap(ParityRoute::Primal,result))
     }
+
+    /// Prepare the affine quotient and absorbed scalar factors once,
+    /// then try memory-adaptive execution on those exact same stages.
+    pub fn contract_memory_adaptive(&self,budget:FusionBudget,
+        policy:&super::streaming::TensorStreamingPolicy)
+        ->Result<FusedMemoryContraction,Gf2Error>
+    {
+        let p=self.prepare(budget.preparation)?;
+        let refs:Vec<_>=p.stages.iter().map(|(c,a)|(c,a)).collect();
+        let forms:Vec<_>=refs.iter().flat_map(|(_,a)|a.forms().iter().cloned()).collect();
+        let rank=DynamicBasis::from_rows(p.width,&forms)?.rank();
+        let contraction=super::streaming::adaptive_execute(
+            ||if rank==forms.len(){
+                direct(&p,&forms,rank,true,budget.execution.primal_states,
+                    budget.execution.primal_work).map(Some)
+            }else{Ok(None)},
+            ||contract_stages(p.width,&refs,budget.execution.spectral),
+            ||super::streaming::contract_stages_streamed(p.width,&refs,policy),
+            ||direct(&p,&forms,rank,false,budget.execution.primal_states,
+                budget.execution.primal_work))?;
+        Ok(FusedMemoryContraction{contraction,original_width:self.width,
+            restricted_width:p.width,absorbed_factors:p.absorbed,
+            removed_local_coordinates:p.removed,preparation_work:p.work})
+    }
+
 }
 
 fn direct(p:&Prepared,forms:&[BitVector],rank:usize,independent:bool,
@@ -455,5 +490,31 @@ mod tests{
         let (c,b)=quotient_stage(&constant,&axis,1,&mut 1000).unwrap().unwrap();
         assert_eq!(c.values,vec![1,-2]);
         assert_eq!(b.forms().len(),0);
+    }
+
+    #[test]
+    fn fused_affine_restrictions_and_weights_survive_disk_transfer(){
+        use super::super::streaming::{TensorStreamingPolicy,MemoryRoute};
+        use crate::gf2::streaming::StreamingBudget;
+        let x=a(3,&[0],&[1,2],1);
+        let y=a(3,&[1],&[1,1],1);
+        let t=TensorOperand::new(train(&[2,3],&[4,5]),vec![x,y]).unwrap();
+        let f=a(3,&[0],&[3,7],1);
+        let base=AffineSpace::from_equations(3,&[(3,true),(4,true)]).unwrap().unwrap();
+        let expr=FusedExpression::new(3,vec![t],vec![f],Some(base)).unwrap();
+        let mut b=budget();b.execution.spectral.support=0;
+        let mut policy=TensorStreamingPolicy{directory:std::env::temp_dir(),
+            budget:StreamingBudget{products:1024,buffer_terms:1,disk_bytes:65536,io_records:1024},
+            work:10000};
+        let r=expr.contract_memory_adaptive(b,&policy).unwrap();
+        assert_eq!(r.contraction.route,MemoryRoute::DiskFourier);
+        assert_eq!(r.contraction.result.value.natural(),Some(198));
+        assert_eq!(r.restricted_width,1);
+        assert_eq!(r.absorbed_factors,1);
+        policy.budget.disk_bytes=0;
+        let fallback=expr.contract_memory_adaptive(b,&policy).unwrap();
+        assert_eq!(fallback.contraction.route,MemoryRoute::Primal);
+        assert_eq!(fallback.contraction.result.value,r.contraction.result.value);
+        assert!(fallback.contraction.streaming_declined);
     }
 }
