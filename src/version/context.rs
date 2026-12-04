@@ -4,6 +4,7 @@
 use super::*;
 use super::knowledge::{self, Record};
 use std::collections::VecDeque;
+use sha2::{Digest,Sha256};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ContextLimits {
@@ -38,6 +39,8 @@ pub enum ContextError {
     MissingPayload(VersionDigest),
     DigestMismatch(VersionDigest),
     HashCollision(VersionDigest),
+    StaleManifest { expected:VersionDigest, actual:VersionDigest },
+    InvalidPatch,
 }
 impl From<VersionError> for ContextError {
     fn from(e:VersionError)->Self { Self::Version(e) }
@@ -65,6 +68,42 @@ impl ContextManifest {
     pub fn commit(&self)->CommitId { self.commit }
     pub fn roots(&self)->&BTreeSet<ObjectKey> { &self.roots }
     pub fn entries(&self)->&BTreeMap<ObjectKey,ContextEntry> { &self.entries }
+
+    /// Deterministic session-state digest, including local commit identity.
+    /// This is a stale-update guard, not a proof of membership in a global
+    /// commit or an authenticated signature.
+    pub fn fingerprint(&self)->VersionDigest {
+        let mut h=Sha256::new();
+        h.update(b"RustedDuck/MVC/context/v1\0");
+        h.update((self.commit.0 as u64).to_le_bytes());
+        h.update((self.roots.len() as u64).to_le_bytes());
+        for key in &self.roots { hash_key(&mut h,key); }
+        h.update((self.entries.len() as u64).to_le_bytes());
+        for (key,entry) in &self.entries {
+            hash_key(&mut h,key);
+            h.update([match entry.state {
+                ReviewState::Untracked=>0,ReviewState::Current=>1,
+                ReviewState::NeedsReview=>2,ReviewState::DeclaredRefuted=>3,ReviewState::Missing=>4,
+            }]);
+            match entry.digest {
+                Some(d)=>{h.update([1]);h.update(d);}
+                None=>h.update([0]),
+            }
+            match &entry.derivation {
+                Some(d)=>{
+                    h.update([1]);hash_revision(&mut h,&d.target);
+                    h.update((d.premises.len() as u64).to_le_bytes());
+                    for p in &d.premises {hash_revision(&mut h,p);}
+                }
+                None=>h.update([0]),
+            }
+            match &entry.refutation {
+                Some(r)=>{h.update([1]);hash_revision(&mut h,&r.target);hash_revision(&mut h,&r.evidence);}
+                None=>h.update([0]),
+            }
+        }
+        h.finalize().into()
+    }
     /// Compare complete scoped manifests, including metadata and state changes
     /// without content changes. Caller selects the intended session/scope.
     pub fn delta(&self,next:&Self)->ContextDelta {
@@ -94,6 +133,20 @@ impl ContextPackage {
     pub fn logical_payload_bytes(&self)->usize { self.logical_bytes }
     /// Distinct payload bytes sent, excluding manifest and wire framing.
     pub fn transfer_payload_bytes(&self)->usize { self.transfer_bytes }
+}
+
+fn hash_key(h:&mut Sha256,key:&ObjectKey){
+    h.update([match key.kind {
+        ObjectKind::Fact=>0,ObjectKind::Rule=>1,ObjectKind::Theorem=>2,
+        ObjectKind::Proof=>3,ObjectKind::Witness=>4,ObjectKind::Constraint=>5,
+        ObjectKind::Procedure=>6,ObjectKind::State=>7,ObjectKind::Obligation=>8,
+        ObjectKind::Source=>9,ObjectKind::Relation=>10,
+    }]);
+    h.update((key.name.len() as u64).to_le_bytes());
+    h.update(key.name.as_bytes());
+}
+fn hash_revision(h:&mut Sha256,r:&Revision){
+    hash_key(h,&r.key); h.update(r.digest);
 }
 
 fn charge(total:&mut usize,n:usize,limit:usize,label:&'static str)->Result<(),ContextError>{
@@ -232,6 +285,85 @@ impl ContextCache {
     }
 }
 
+/// Incremental logical transfer: changed manifest entries, removed keys,
+/// target roots and only the payloads selected by the sender's inventory.
+/// This is an in-process representation, not a serialized wire format.
+#[derive(Debug)]
+pub struct ContextPatch {
+    base:VersionDigest,
+    target:VersionDigest,
+    commit:CommitId,
+    roots:BTreeSet<ObjectKey>,
+    delta:ContextDelta,
+    payloads:BTreeMap<VersionDigest,Arc<[u8]>>,
+    logical_bytes:usize,
+    transfer_bytes:usize,
+}
+impl ContextPatch {
+    pub fn between(base:&ContextManifest,next:ContextPackage)->Self {
+        let target=next.manifest.fingerprint();
+        let delta=base.delta(&next.manifest);
+        Self {base:base.fingerprint(),target,commit:next.manifest.commit,
+            roots:next.manifest.roots,delta,payloads:next.payloads,
+            logical_bytes:next.logical_bytes,transfer_bytes:next.transfer_bytes}
+    }
+    pub fn base(&self)->VersionDigest{self.base}
+    pub fn target(&self)->VersionDigest{self.target}
+    pub fn delta(&self)->&ContextDelta{&self.delta}
+    pub fn transfer_payload_bytes(&self)->usize{self.transfer_bytes}
+}
+
+/// A single consumer context with compare-and-set patch application.
+/// Full replacement is explicit; patches must match the current manifest.
+#[derive(Debug)]
+pub struct ContextSession {
+    manifest:ContextManifest,
+    cache:ContextCache,
+}
+impl ContextSession {
+    pub fn open(package:ContextPackage,max_bytes:usize,max_objects:usize)
+        ->Result<Self,ContextError>{
+        if package.manifest.entries.len()>max_objects{return Err(ContextError::Limit("manifest objects"));}
+        let mut cache=ContextCache::default();
+        cache.apply(&package,max_bytes,max_objects)?;
+        Ok(Self{manifest:package.manifest,cache})
+    }
+    pub fn manifest(&self)->&ContextManifest{&self.manifest}
+    pub fn cache(&self)->&ContextCache{&self.cache}
+    pub fn prune_cache(&mut self){self.cache.retain_manifest(&self.manifest);}
+    /// Validate the complete candidate and all payload references before
+    /// changing either the manifest or cache. No partial patch publication.
+    pub fn apply_patch(&mut self,patch:ContextPatch,max_bytes:usize,max_objects:usize)
+        ->Result<(),ContextError>{
+        let actual=self.manifest.fingerprint();
+        if patch.base!=actual{
+            return Err(ContextError::StaleManifest{expected:patch.base,actual});
+        }
+        let mut entries=self.manifest.entries.clone();
+        if patch.delta.roots_changed!=(self.manifest.roots!=patch.roots){
+            return Err(ContextError::InvalidPatch);
+        }
+        for key in &patch.delta.removed{
+            if patch.delta.changed.contains_key(key)||entries.remove(key).is_none(){
+                return Err(ContextError::InvalidPatch);
+            }
+        }
+        for (key,entry) in patch.delta.changed{
+            if entries.get(&key)==Some(&entry){return Err(ContextError::InvalidPatch);}
+            entries.insert(key,entry);
+        }
+        let manifest=ContextManifest{commit:patch.commit,roots:patch.roots,entries};
+        if manifest.fingerprint()!=patch.target{return Err(ContextError::InvalidPatch);}
+        // Bound manifest entry count as well as payload-cache entry count.
+        if manifest.entries.len()>max_objects{return Err(ContextError::Limit("manifest objects"));}
+        let package=ContextPackage{manifest,payloads:patch.payloads,
+            logical_bytes:patch.logical_bytes,transfer_bytes:patch.transfer_bytes};
+        self.cache.apply(&package,max_bytes,max_objects)?;
+        self.manifest=package.manifest;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -307,6 +439,58 @@ mod tests{
         assert!(p.manifest.entries.contains_key(&k("outside")));
         assert_eq!(p.manifest.entries.len(),5);
     }
+    #[test]
+    fn session_patches_are_incremental_and_compare_and_set(){
+        let(mut s,b)=fixture();
+        let p=s.recall_context(b,&[k("c")],&BTreeSet::new(),ContextPolicy::CurrentOnly,
+            ContextLimits::default()).unwrap();
+        let mut session=ContextSession::open(p,100,10).unwrap();
+        let old=session.manifest().clone();
+        let c=s.commit("main",b,vec![put("a",b"new")],"edit").unwrap();
+        let next=s.recall_context(c,&[k("c")],&session.cache().inventory(),ContextPolicy::Diagnostic,
+            ContextLimits::default()).unwrap();
+        let target=next.manifest().clone();
+        let patch=ContextPatch::between(&old,next);
+        assert_eq!(patch.delta.changed.len(),3);
+        assert_eq!(patch.transfer_payload_bytes(),3);
+        let duplicate=ContextPatch::between(&old,s.recall_context(c,&[k("c")],
+            &session.cache().inventory(),ContextPolicy::Diagnostic,ContextLimits::default()).unwrap());
+        session.apply_patch(patch,100,10).unwrap();
+        assert_eq!(session.manifest(),&target);
+        assert!(matches!(session.apply_patch(duplicate,100,10),Err(ContextError::StaleManifest{..})));
+        let smaller=s.recall_context(c,&[k("a")],&session.cache().inventory(),ContextPolicy::Diagnostic,
+            ContextLimits::default()).unwrap();
+        let patch=ContextPatch::between(session.manifest(),smaller);
+        assert_eq!(patch.delta.removed.len(),2);
+        assert_eq!(patch.transfer_payload_bytes(),0);
+        session.apply_patch(patch,100,10).unwrap();
+        session.prune_cache();
+        assert_eq!(session.cache().bytes(),3);
+    }
+    #[test]
+    fn bad_patch_never_advances_session(){
+        let(mut s,b)=fixture();
+        let p=s.recall_context(b,&[k("c")],&BTreeSet::new(),ContextPolicy::CurrentOnly,
+            ContextLimits::default()).unwrap();
+        let mut session=ContextSession::open(p,100,10).unwrap();
+        let old=session.manifest().clone();
+        let c=s.commit("main",b,vec![put("a",b"new")],"edit").unwrap();
+        let next=s.recall_context(c,&[k("c")],&session.cache().inventory(),ContextPolicy::Diagnostic,
+            ContextLimits::default()).unwrap();
+        let mut patch=ContextPatch::between(&old,next);
+        patch.target[0]^=1;
+        assert!(matches!(session.apply_patch(patch,100,10),Err(ContextError::InvalidPatch)));
+        assert_eq!(session.manifest(),&old);
+        assert_eq!(session.cache().bytes(),10);
+        let next=s.recall_context(c,&[k("c")],&session.cache().inventory(),ContextPolicy::Diagnostic,
+            ContextLimits::default()).unwrap();
+        let mut patch=ContextPatch::between(&old,next);
+        patch.payloads.clear();
+        assert!(matches!(session.apply_patch(patch,100,10),Err(ContextError::MissingPayload(_))));
+        assert_eq!(session.manifest(),&old);
+        assert_eq!(session.cache().bytes(),10);
+    }
+
     #[test]
     fn budget_rejection_and_cache_atomicity(){
         let(s,b)=fixture();
