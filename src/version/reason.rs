@@ -22,7 +22,7 @@ impl ReasonOp {
             Self::Gf2SpanEqual=>"gf2_span_equal",
         }
     }
-    fn arity(self)->usize{
+    pub(super) fn arity(self)->usize{
         match self {Self::Sum|Self::Gf2Rank=>1,_=>2}
     }
 }
@@ -135,7 +135,7 @@ fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<(),Reas
     if *total>max{return Err(ReasonError::Limit(label));}
     Ok(())
 }
-fn calculate(op:ReasonOp,inputs:&[&[u8]],limits:ReasonLimits)->Result<ReasonValue,ReasonError>{
+pub(super) fn calculate(op:ReasonOp,inputs:&[&[u8]],limits:ReasonLimits)->Result<ReasonValue,ReasonError>{
     if inputs.len()!=op.arity(){return Err(ReasonError::Invalid("operation arity"));}
     let v=match op{
         ReasonOp::Equal=>ReasonValue::Boolean(inputs[0]==inputs[1]),
