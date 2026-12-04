@@ -314,6 +314,41 @@ impl DeltaPlan{
         State::product(zeros,nonzero)
     }
 
+    /// Evaluate replacement expressions with the ordinary exact Session
+    /// evaluator, then propagate their certified scalar values as one
+    /// atomic batch. Source IDs refer to this prepared view; replacement
+    /// IDs refer to the supplied Session (which may be a different
+    /// program). No cached result is transplanted between programs.
+    ///
+    /// The Session's cumulative evaluation budget is separate from the
+    /// update budget. Completed exact replacement evaluations can remain
+    /// cached even if another replacement or the subsequent delta fails.
+    /// The prepared view itself is unchanged on any error.
+    pub fn apply_certified(&mut self,session:&mut Session,replacements:&[(NodeId,NodeId)],
+        budget:UpdateBudget)->Result<UpdateStats,Gf2Error>
+    {
+        if replacements.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
+        let mut seen=BTreeSet::new();
+        // Validate the entire batch before performing expensive kernels.
+        for &(source,replacement) in replacements{
+            let i=*self.index.get(&source).ok_or(Gf2Error::InvalidShape)?;
+            if !matches!(self.slots[i].op,Op::Input)||!seen.insert(i){
+                return Err(Gf2Error::InvalidShape);
+            }
+            session.program.check(replacement)?;
+        }
+        let mut values=BTreeMap::new();
+        let mut edits=Vec::with_capacity(replacements.len());
+        for &(source,replacement) in replacements{
+            let value=if let Some(&v)=values.get(&replacement){v}else{
+                let v=session.evaluate(replacement)?;
+                values.insert(replacement,v);v
+            };
+            edits.push((source,value));
+        }
+        self.apply(&edits,budget)
+    }
+
     /// All changes are atomic, including the hidden nonzero-product
     /// metadata. Dirty nodes are processed in dependency order; an
     /// unchanged output cuts off propagation even when metadata changes.
@@ -480,5 +515,56 @@ mod tests{
             p.apply(&[(a,x),(b,y),(c,z)],update()).unwrap();
             assert_eq!(p.value(root),Some((x+y)*(x+y)+y*z*z+x));
         }
+    }
+
+    #[test]
+    fn certified_replacements_are_evaluated_once_and_do_not_mutate_original_ir(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.product(&[a,b]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let replacement=leaf(&mut s,7);
+        let before=s.stats().evaluated;
+        let stats=p.apply_certified(&mut s,&[(a,replacement),(b,replacement)],update()).unwrap();
+        assert_eq!(p.value(root),Some(49));
+        assert_eq!(stats.changed_inputs,2);
+        assert_eq!(s.stats().evaluated,before+1);
+        assert_eq!(s.evaluate(root),Ok(6));
+    }
+
+    #[test]
+    fn invalid_or_overflowing_certified_batch_leaves_prepared_graph_unchanged(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.sum(&[a,b]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let max=s.constant(u128::MAX);
+        let one=s.constant(1);
+        let before=s.stats().evaluated;
+        assert_eq!(p.apply_certified(&mut s,&[(a,max),(root,one)],update()),
+            Err(Gf2Error::InvalidShape));
+        assert_eq!(s.stats().evaluated,before);
+        assert_eq!(p.apply_certified(&mut s,&[(a,max),(b,one)],update()),
+            Err(Gf2Error::Overflow));
+        assert_eq!(p.value(root),Some(5));
+        assert_eq!(p.value(a),Some(2));
+        assert_eq!(p.value(b),Some(3));
+    }
+
+    #[test]
+    fn certified_tensor_replacement_can_come_from_an_independent_program(){
+        use crate::tensor::{TensorTrain,parity::AxisBinding};
+        use crate::gf2::dynamic::BitVector;
+        let mut original=session();
+        let a=leaf(&mut original,2);let b=leaf(&mut original,3);
+        let root=original.product(&[a,b]).unwrap();
+        let mut p=original.prepare_delta(&[root],&[a],plan()).unwrap();
+        let mut replacement_program=session();
+        let tensor=TensorTrain::from_separable_sum(&[1],
+            &[vec![vec![2,3],vec![1,2]]],&mut 1000).unwrap();
+        let axis=AxisBinding::new(vec![BitVector::from_indices(1,&[0]).unwrap()],vec![1,1],1).unwrap();
+        let replacement=replacement_program.tensor_parity_count(1,tensor,vec![axis.clone(),axis]).unwrap();
+        p.apply_certified(&mut replacement_program,&[(a,replacement)],update()).unwrap();
+        assert_eq!(p.value(a),Some(8));
+        assert_eq!(p.value(root),Some(24));
+        assert_eq!(original.evaluate(root),Ok(6));
     }
 }
