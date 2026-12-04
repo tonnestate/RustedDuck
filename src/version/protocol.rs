@@ -462,12 +462,27 @@ impl VersionStore{
                 w.raw(",\"payloads\":")?;w.payloads(&next)?;w.transfer_stats(&next)?;
                 w.raw("}")?;Ok(w.out)
             }
+            "normalize_gf2"=>{
+                f.allow(&["op","at","input"])?;
+                let at=f.id("at")?;
+                let input=revision(f.required("input")?)?;
+                let normal=self.normalize_gf2(at,&input,reason_limits(limits))?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"input\":")?;w.revision(&input)?;
+                w.raw(",\"semantic_digest\":")?;w.hex(&normal.semantic_digest())?;
+                w.raw(",\"normal\":{\"width\":")?;w.string(&normal.width().to_string())?;
+                w.raw(",\"rows\":[")?;
+                for(i,row)in normal.rows().iter().enumerate(){if i>0{w.raw(",")?;}w.string(&row.to_string())?;}
+                w.raw("]}}")?;Ok(w.out)
+            }
             "reason_cache_stats"=>{
                 f.allow(&["op"])?;
                 let stats=self.reason_cache_stats().ok_or(MemoryJsonError::Invalid("cache unavailable"))?;
                 let mut w=Writer::new(max);
-                w.raw(&format!(r#"{{"ok":true,"hits":"{}","misses":"{}","evictions":"{}","skipped":"{}","entries":"{}","result_bytes":"{}"}}"#,
-                    stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.result_bytes))?;
+                w.raw(&format!(r#"{{"ok":true,"hits":"{}","misses":"{}","evictions":"{}","skipped":"{}","entries":"{}","result_bytes":"{}","normal_hits":"{}","normal_misses":"{}","normal_entries":"{}","normal_bytes":"{}"}}"#,
+                    stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.result_bytes,
+                    stats.normal_hits,stats.normal_misses,stats.normal_entries,stats.normal_bytes))?;
                 Ok(w.out)
             }
             "reason"=>{
@@ -584,13 +599,27 @@ mod tests{
     fn reason_cache_stats_json(){
         let mut s=VersionStore::new();
         assert_eq!(run(&mut s,r#"{"op":"reason_cache_stats"}"#),
-            r#"{"ok":true,"hits":"0","misses":"0","evictions":"0","skipped":"0","entries":"0","result_bytes":"0"}"#);
+            r#"{"ok":true,"hits":"0","misses":"0","evictions":"0","skipped":"0","entries":"0","result_bytes":"0","normal_hits":"0","normal_misses":"0","normal_entries":"0","normal_bytes":"0"}"#);
         run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"vectors","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","3"]}]}"#);
         let x=ObjectKey::new(ObjectKind::State,"x");
         let r=s.revision(CommitId(1),&x).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
         let q=format!(r#"{{"op":"reason","at":"1","operation":"sum","inputs":[{{"key":{{"kind":"state","name":"x"}},"digest":{}}}]}}"#,w.out);
         run(&mut s,&q);run(&mut s,&q);
         assert!(run(&mut s,r#"{"op":"reason_cache_stats"}"#).contains(r#""hits":"1","misses":"1""#));
+    }
+
+    #[test]
+    fn gf2_normal_json_keeps_original_revision(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"gf2","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["3","2","1"]}}]}"#);
+        let m=ObjectKey::new(ObjectKind::State,"m");
+        let r=s.revision(CommitId(1),&m).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
+        let q=format!(r#"{{"op":"normalize_gf2","at":"1","input":{{"key":{{"kind":"state","name":"m"}},"digest":{}}}}}"#,w.out);
+        let answer=run(&mut s,&q);
+        assert!(answer.contains(r#""normal":{"width":"3","rows":["1","2"]}"#));
+        assert!(answer.contains(r#""semantic_digest":"#));
+        assert_eq!(s.revision(CommitId(1),&m).unwrap(),r);
+        assert_eq!(s.commit_count(),2);
     }
 
     #[test]
