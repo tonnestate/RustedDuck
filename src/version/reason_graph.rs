@@ -27,7 +27,8 @@ impl GraphOp {
     }
     fn commutative(self)->bool{
         match self{
-            Self::Kernel(op)=>op.arity()==2,
+            Self::Kernel(ReasonOp::Dot|ReasonOp::Add|ReasonOp::Equal|ReasonOp::Gf2Intersection|ReasonOp::Gf2SpanEqual)=>true,
+            Self::Kernel(ReasonOp::Sum|ReasonOp::Gf2Rank)=>false,
             Self::IntegerAdd|Self::IntegerMultiply|Self::BooleanAnd|Self::BooleanOr=>true,
             Self::IntegerSubtract|Self::BooleanNot=>false,
         }
