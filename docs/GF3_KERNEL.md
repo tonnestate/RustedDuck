@@ -1,0 +1,73 @@
+# Ternary execution kernel (GF(3))
+
+Source: PNP-001 T258, especially Theorems 258.1 and 258.3, retained in the
+research branch `cc/additive-growth-stabilizer` at
+`prototypes/additive_growth/THEORY-T258.md`.
+
+The public Rust module `gf3` implements exact Boolean-column reachability:
+given columns a_i and target b in F3^m, decide whether sum_i x_i a_i = b
+with x_i in {0,1}. This is an existence computation; it does not preserve
+multiplicities of witnesses or implement a general SQL predicate optimizer.
+
+## Mathematical reductions
+
+* Two bitplanes represent up to 128 ternary coordinates. Coordinate-wise
+  addition is exact, with no carry between coordinates.
+* Two nonzero collinear columns a and c*a (c in {1,2}) saturate their line.
+  For c=1, the sums include 0,a,2a; for c=2, they include 0,a,2a as well.
+  Therefore the pair can be removed after quotienting every remaining
+  column and the target by that line. Choose a normalized pivot vector w,
+  with w[p]=1, and apply Q(v)=v-v[p]*w. Its kernel is precisely the line.
+  The quotient can expose additional collinear pairs.
+* In reverse quotient order, reconstruct binary choices by testing the
+  four possible pair sums in the projected pivot coordinate. All later
+  choices are already fixed. Verify the resulting witness in the original
+  coordinates, independently of the quotient representation.
+* Connected components of the residual column/coordinate incidence graph
+  are direct summands. A target is reachable iff each component's target
+  is reachable and its uncovered coordinates are zero. Process components
+  separately; the state tables need not coexist.
+* Gaussian elimination over F3 rejects inconsistent linear targets. For
+  independent columns the solution is unique, so any coefficient 2
+  excludes a Boolean witness. No subset enumeration is needed in this case.
+* Remaining dependent components use bounded exact union growth
+  R_{i+1}=R_i union (R_i+a_i), recording one predecessor per new state.
+  Old state count is frozen at each step; a column cannot be used twice.
+  A resource cap returns an error, never a false infeasibility result.
+
+## API
+
+- `TritVector::from_planes`, `from_trits`, `add`, `sub`, `neg`.
+- `reach_boolean(width, columns, target, limits)` returns a Boolean witness
+  or exact infeasibility, with rank, quotient and state-table diagnostics.
+- `verify_boolean` independently checks a positive witness.
+- `solve_exact_one(variables, clauses, limits)` converts positive clauses of
+  exactly three variable occurrences (including repetitions) into incidence
+  columns. On Boolean assignments the integer clause sum is in {0,1,2,3};
+  equality to one is equivalent to congruence to one modulo three.
+  It also checks the returned witness against the original integer clauses.
+
+The default caps are 65,536 columns, 1,000,000 residual states per component,
+and 50,000,000 charged work units. These are admission and operation-count
+bounds, not precise allocator or runtime measurements.
+
+## Structural consequences and validation scope
+
+A family of 16 disjoint two-coordinate blocks, each with columns e1,e2,e1+e2,
+has seven reachable states per block and 7^16 reachable states globally.
+The factorized algorithm retains at most seven states in a single block
+when exploring these complete local reachable sets, rather than a global
+Cartesian product. This is a mathematical state-space comparison, not a
+timing or memory benchmark. A basis of 128 saturated lines requires no
+residual state table at all, even though its reachable set has 3^128 points.
+
+Regression fixtures cover ternary bitplane addition, all 6,561 combinations
+of three columns and target in F3^2, quotient-induced new pairs, independent
+and dependent residuals, disjoint components, positive Exact-One multisets,
+K4 inconsistency, budget exhaustion and 128-coordinate saturation.
+The fixtures have been written but not executed in the current environment.
+
+This is a restricted exact optimization. It does not characterize all
+stabilizers, establish a polynomial bound for arbitrary dependent inputs,
+or establish P=NP or P!=NP. The GF(2) kernel and existing SQL execution
+semantics are unchanged.
