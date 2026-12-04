@@ -70,13 +70,18 @@ impl BitVector {
 
     fn xor_same(&mut self, rhs: &Self) {
         debug_assert_eq!(self.width,rhs.width);
+        #[cfg(feature="explicit-simd")]
+        if crate::simd::xor_packed(&mut self.words,&rhs.words){return;}
         for (a,b) in self.words.iter_mut().zip(&rhs.words) { *a ^= *b; }
     }
 
     pub fn dot(&self, rhs: &Self) -> Result<bool, Gf2Error> {
         if self.width != rhs.width { return Err(Gf2Error::InvalidShape); }
-        Ok(self.words.iter().zip(&rhs.words)
-            .fold(0u32, |p,(&a,&b)| p ^ ((a&b).count_ones()&1)) != 0)
+        #[cfg(feature="explicit-simd")]
+        if let Some(value)=crate::simd::parity_packed(&self.words,&rhs.words){return Ok(value);}
+        // XOR-reduce words before popcount: parity is linear over GF(2).
+        let folded=self.words.iter().zip(&rhs.words).fold(0u64,|p,(&a,&b)|p^(a&b));
+        Ok(folded.count_ones()&1!=0)
     }
 }
 
@@ -650,5 +655,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_packed_vectors_preserve_parity_and_tail_bits(){
+        let width=4099;
+        let a=v(width,&[0,63,64,127,128,1024,2048,4098]);
+        let b=v(width,&[0,64,129,1024,2049,4098]);
+        assert_eq!(a.dot(&b),Ok(false));
+        let mut c=a.clone();
+        c.xor_assign(&b).unwrap();
+        assert_eq!(c,v(width,&[63,127,128,129,2048,2049]));
+        assert_eq!(c.dot(&b),Ok(false));
+        assert_eq!(c.highest(),Some(2049));
     }
 }
