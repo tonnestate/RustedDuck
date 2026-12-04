@@ -1418,14 +1418,27 @@ impl Database{
         let unit=self.build_cte(vec!["_unit".into()],vec![LogicalType::BigInt],vec![vec![Value::Integer(1)]])?;
         let name=temporary_relation_name(&self.catalog,backups.len(),"from_unnest_unit")?;
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
+        let relation=sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None};
+        self.unnest_input_relation(source,relation,false,cells)
+    }
+    // A dependent schema-only invocation has no row, but still exposes
+    // the argument's declared result type.
+    fn unnest_input_relation(&mut self,source:sql::UnnestSource,relation:sql::Relation,allow_empty:bool,cells:&mut usize)->Result<Entry,DatabaseError>{
         let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
-            items:vec![Item::Expression(source.input.clone())],relations:vec![sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}],
+            items:vec![Item::Expression(source.input.clone())],relations:vec![relation],
             equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
         let ResultSet::Rows{mut rows,..}=result else{return Err(error("UNNEST input must return rows"));};
-        let value=rows.pop().and_then(|mut r|r.pop()).ok_or_else(||error("missing UNNEST argument"))?;
-        let ty=*types.first().ok_or_else(||error("missing UNNEST input type"))?;
+        if rows.len()>1||types.len()!=1{return Err(error("UNNEST argument must be a scalar coordinate"));}
+        let ty=types[0];
         let (child,child_ty,names,types)=from_unnest_schema(ty,matches!(&source.input,sql::Scalar::Literal(None)),&source)?;
+        let Some(mut row)=rows.pop()else{
+            if !allow_empty{return Err(error("missing UNNEST argument"));}
+            charge(cells,1,wide::width(&types))?;
+            return self.build_cte(names,types,Vec::new());
+        };
+        if row.len()!=1{return Err(error("UNNEST argument width mismatch"));}
+        let value=row.pop().ok_or_else(||error("missing UNNEST argument"))?;
         let nested=super::typed_arithmetic::unnest_input_value(ty,&value)?;
         let mut dictionary=super::Dictionary::default();
         let rows=from_unnest_rows(nested,&child,child_ty,source.ordinality,&mut dictionary,&mut 0,&mut 0,self.limits.max_table_rows)?;
@@ -3905,6 +3918,30 @@ impl Database{
             q.ctes.iter().any(|c|Self::lexical_parameter_capture(&c.source,outer))||
             q.set_ops.iter().any(|(_,rhs)|Self::lexical_parameter_capture(rhs,outer))
     }
+    // FROM-function arguments cannot see the function's own output.
+    fn visit_expansion_columns(e:&mut sql::Scalar,visit:&mut impl FnMut(&mut sql::Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+        use sql::Scalar::*;
+        match e{
+            Column(n)=>visit(n)?,
+            BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>for a in args{Self::visit_expansion_columns(a,visit)?;},
+            Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>Self::visit_expansion_columns(a,visit)?,
+            Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>{
+                Self::visit_expansion_columns(a,visit)?;Self::visit_expansion_columns(b,visit)?;
+            }
+            Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>{},
+        }
+        Ok(())
+    }
+    fn expansion_has_capture(e:&sql::Scalar,outer:&str,sole:bool)->bool{
+        use sql::Scalar::*;
+        match e{
+            Column(n)=>Self::dependent_source_argument(n,outer,sole),
+            BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>args.iter().any(|a|Self::expansion_has_capture(a,outer,sole)),
+            Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>Self::expansion_has_capture(a,outer,sole),
+            Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>Self::expansion_has_capture(a,outer,sole)||Self::expansion_has_capture(b,outer,sole),
+            Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>false,
+        }
+    }
     // Parenthesized operands retain their own AST and ordering
     // boundary. Inspect ordinary derived scopes without treating
     // nested LATERAL sibling bindings as captures of this parameter.
@@ -3922,7 +3959,7 @@ impl Database{
             for r in &q.relations{
                 if r.series_source.as_ref().is_some_and(|s|s.input_columns.iter().flatten()
                     .any(&argument)){return Ok(true);}
-                if r.unnest_source.as_ref().is_some_and(|s|matches!(&s.input,sql::Scalar::Column(n) if argument(n)))||
+                if r.unnest_source.as_ref().is_some_and(|s|Self::expansion_has_capture(&s.input,outer,q.relations.len()==1))||
                     r.json_source.as_ref().is_some_and(|s|[&s.document,&s.path].iter().any(|a|
                         matches!(a,sql::JsonArgument::Column(n) if argument(n)))){
                     return Ok(true);
@@ -4054,7 +4091,7 @@ impl Database{
             Ok((ty,value))
         };
         for relation in &mut q.relations{
-            let entry=if let Some(source)=relation.unnest_source.take(){
+            let entry=if let Some(mut source)=relation.unnest_source.take(){
                 if let sql::Scalar::Column(n)=&source.input{
                     let (ty,value)=bind(n)?;
                     let (child,child_ty,names,types)=from_unnest_schema(ty,false,&source)?;
@@ -4064,7 +4101,18 @@ impl Database{
                         &mut 0,&mut 0,self.limits.max_table_rows)?;
                     charge(cells,rows.len().max(1),wide::width(&types))?;
                     self.build_cte(names,types,rows)?
-                }else{self.constant_from_unnest(source,cells,scope)?}
+                }else{
+                    let mut captured=false;
+                    Self::visit_expansion_columns(&mut source.input,&mut |n|{
+                        bind(n)?;
+                        captured=true;
+                        n.qualifier=Some(parameter.alias.clone());
+                        Ok(())
+                    })?;
+                    if captured{
+                        self.unnest_input_relation(source,parameter.clone(),true,cells)?
+                    }else{self.constant_from_unnest(source,cells,scope)?}
+                }
             }else if let Some(mut source)=relation.json_source.take(){
                 let json=crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|error("invalid JSON type"))?;
                 let read=|arg:sql::JsonArgument,document:bool|->Result<sql::JsonArgument,DatabaseError>{
@@ -4672,7 +4720,7 @@ impl Database{
                 for n in series.input_columns.iter_mut().flatten(){bind_arg(n)?;}
             }
             if let Some(source)=&mut r.unnest_source{
-                if let sql::Scalar::Column(n)=&mut source.input{bind_arg(n)?;}
+                Self::visit_expansion_columns(&mut source.input,&mut |n|bind_arg(n))?;
             }
             if let Some(source)=&mut r.json_source{
                 for arg in [&mut source.document,&mut source.path]{
@@ -7561,6 +7609,47 @@ mod sole_dependent_function_binding_tests{
         let q="SELECT d.n FROM a CROSS JOIN LATERAL (WITH x AS (SELECT e.key FROM json_each(j) AS e) SELECT COUNT(*) AS n FROM x) d";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(2)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod computed_dependent_unnest_tests{
+    use super::*;
+    #[test]
+    fn computed_list_argument_uses_enclosing_coordinates(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (2),(4),(NULL)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v,d.o FROM a CROSS JOIN LATERAL (SELECT u.v,u.o FROM unnest(list_value(a.k,a.k+1)) WITH ORDINALITY AS u(v,o)) d ORDER BY 1 NULLS LAST,3";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows,vec![vec![i(2),i(2),i(1)],vec![i(2),i(3),i(2)],vec![i(4),i(4),i(1)],vec![i(4),i(5),i(2)],
+            vec![z.clone(),z.clone(),i(1)],vec![z.clone(),z,i(2)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn computed_argument_in_nested_cte_and_empty_outer_binds_type(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        let q="CREATE TABLE out AS SELECT d.v FROM a CROSS JOIN LATERAL (WITH x AS (SELECT u.v FROM unnest(list_value(a.k,a.k+1)) AS u(v)) SELECT x.v FROM x) d";
+        db.execute(q).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
+        assert_eq!(db.catalog["out"].rows,0);
+        db.execute("INSERT INTO a VALUES (2)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT d.v FROM a CROSS JOIN LATERAL (WITH x AS (SELECT u.v FROM unnest(list_value(a.k,a.k+1)) AS u(v)) SELECT x.v FROM x) d ORDER BY 1").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(3)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn computed_argument_in_later_stage_uses_prefix_not_output_alias(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (2)"]{db.execute(q).unwrap();}
+        let q="SELECT d.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS p) b CROSS JOIN LATERAL (SELECT u.v FROM unnest(list_value(a.k,b.p)) AS u(v)) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(3)]]);
+        assert_eq!(db.catalog.len(),1);
+        assert!(db.execute("SELECT d.v FROM a CROSS JOIN LATERAL (SELECT u.v FROM unnest(list_value(a.k,missing.k)) AS u(v)) d").is_err());
         assert_eq!(db.catalog.len(),1);
     }
 }
