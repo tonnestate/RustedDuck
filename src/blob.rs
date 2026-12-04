@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,CharLength,TextBitLength,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType),Window(crate::sql::WindowSpec)}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,CharLength,TextBitLength,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Prefix,Suffix,Contains,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType),Window(crate::sql::WindowSpec)}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -76,6 +76,7 @@ impl Function{
             "lpad"=>Self::Lpad,"rpad"=>Self::Rpad,"repeat"=>Self::Repeat,"reverse"=>Self::Reverse,
             "concat"=>Self::ConcatMany,"concat_ws"=>Self::ConcatWs,
             "instr"|"strpos"=>Self::Instr,
+            "prefix"|"starts_with"=>Self::Prefix,"suffix"|"ends_with"=>Self::Suffix,"contains"=>Self::Contains,
             "string_split"|"str_split"|"split"|"string_to_array"=>Self::Split,
             "split_part"=>Self::SplitPart,"chr"=>Self::Chr,
             "levenshtein"|"editdist3"=>Self::Levenshtein,"damerau_levenshtein"=>Self::Damerau,
@@ -101,7 +102,7 @@ impl Function{
         Self::Upper=>"upper",Self::Lower=>"lower",Self::Replace=>"replace",Self::Translate=>"translate",
         Self::Substring=>"substring",Self::Left=>"left",Self::Right=>"right",Self::Lpad=>"lpad",
         Self::Rpad=>"rpad",Self::Repeat=>"repeat",Self::Reverse=>"reverse",Self::ConcatMany=>"concat",
-        Self::ConcatWs=>"concat_ws",Self::Instr=>"instr",Self::Split=>"string_split",
+        Self::ConcatWs=>"concat_ws",Self::Instr=>"instr",Self::Prefix=>"prefix",Self::Suffix=>"suffix",Self::Contains=>"contains",Self::Split=>"string_split",
         Self::SplitPart=>"split_part",Self::Chr=>"chr",
         Self::Levenshtein=>"levenshtein",Self::Damerau=>"damerau_levenshtein",Self::Hamming=>"hamming",
         Self::Jaccard=>"jaccard",Self::Jaro=>"jaro_similarity",Self::JaroWinkler=>"jaro_winkler_similarity",
@@ -133,7 +134,7 @@ impl Function{
             Self::Trim|Self::LTrim|Self::RTrim=>(1..=2).contains(&n),
             Self::Substring|Self::SubstringGrapheme=>(2..=3).contains(&n),
             Self::Replace|Self::Translate|Self::Lpad|Self::Rpad|Self::SplitPart=>n==3,
-            Self::Left|Self::Right|Self::LeftGrapheme|Self::RightGrapheme|Self::Repeat|Self::Instr|Self::Split|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard=>n==2,
+            Self::Left|Self::Right|Self::LeftGrapheme|Self::RightGrapheme|Self::Repeat|Self::Instr|Self::Prefix|Self::Suffix|Self::Contains|Self::Split|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard=>n==2,
             Self::Jaro|Self::JaroWinkler=>(2..=3).contains(&n),
             Self::ConcatMany=>(1..=32).contains(&n),Self::ConcatWs=>(2..=32).contains(&n),
             _=>n==self.arity(),
@@ -145,7 +146,7 @@ impl Function{
     pub(crate) fn string_kernel(self)->bool{
         matches!(self,Self::Upper|Self::Lower|Self::Replace|Self::Translate|Self::Substring|
             Self::Left|Self::Right|Self::Lpad|Self::Rpad|Self::Repeat|Self::Reverse|
-            Self::ConcatMany|Self::ConcatWs|Self::Instr|Self::Split|Self::SplitPart|Self::Chr|
+            Self::ConcatMany|Self::ConcatWs|Self::Instr|Self::Prefix|Self::Suffix|Self::Contains|Self::Split|Self::SplitPart|Self::Chr|
             Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard|Self::Jaro|Self::JaroWinkler|Self::UrlEncode|Self::UrlDecode|
             Self::NfcNormalize|Self::StripAccents|Self::LengthGrapheme|Self::SubstringGrapheme|
             Self::LeftGrapheme|Self::RightGrapheme|Self::RegexpEscape)
@@ -188,7 +189,7 @@ impl Function{
                 else if self.numeric_arg(i){!matches!(t,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger)}
                 else{t!=Varchar}
             }){return None;}
-            return Some(match self{Self::Instr|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::LengthGrapheme=>BigInt,Self::Jaccard|Self::Jaro|Self::JaroWinkler=>Double,Self::Split=>TextList,_=>Varchar});
+            return Some(match self{Self::Prefix|Self::Suffix|Self::Contains=>Boolean,Self::Instr|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::LengthGrapheme=>BigInt,Self::Jaccard|Self::Jaro|Self::JaroWinkler=>Double,Self::Split=>TextList,_=>Varchar});
         }
         match (self,types){
             (Self::Hex,[Blob|Varchar])|(Self::ToBase64,[Blob])|(Self::Decode,[Blob])=>Some(Varchar),
@@ -675,6 +676,15 @@ impl Function{
                 if count>crate::text::MAX_BYTES/s.len(){return Err("string output limit".into());}
                 out=s.repeat(count);
             }
+            Self::Prefix|Self::Suffix|Self::Contains=>{
+                let needle=text(1)?;
+                let matches=match self{
+                    Self::Prefix=>s.starts_with(needle),
+                    Self::Suffix=>s.ends_with(needle),
+                    _=>s.contains(needle),
+                };
+                return Ok(Some(Output::Length(i64::from(matches))));
+            }
             Self::Instr=>{
                 let needle=text(1)?;
                 let pos=s.find(needle).map_or(0,|i|s[..i].chars().count()+1);
@@ -983,5 +993,19 @@ mod text_length_compatibility_tests{
         assert!(matches!(Function::TextBitLength.apply(text.as_bytes(),None),Ok(Output::Length(80))));
         assert!(matches!(Function::CharLength.apply(b"",None),Ok(Output::Length(0))));
         assert!(Function::CharLength.apply(&[0xff],None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod scalar_text_predicate_tests{
+    use super::*;
+    use StringArg::*;
+    #[test]
+    fn exact_text_predicates_and_null_propagation(){
+        for (f,needle,want) in [(Function::Prefix,"ä",1),(Function::Suffix,"x",1),(Function::Contains,"🦆",1),(Function::Contains,"z",0),(Function::Prefix,"",1),(Function::Suffix,"",1)]{
+            assert!(matches!(f.apply_string(&[Text("ä🦆x"),Text(needle)]),Ok(Some(Output::Length(n))) if n==want));
+            assert!(matches!(f.apply_string(&[Text("ä🦆x"),Null]),Ok(None)));
+            assert_eq!(f.result_type(&[LogicalType::Varchar,LogicalType::Varchar]),Some(LogicalType::Boolean));
+        }
     }
 }
