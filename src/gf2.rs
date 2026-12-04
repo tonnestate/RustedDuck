@@ -6,6 +6,7 @@
 pub mod mobius;
 pub mod phase;
 pub mod recursive;
+pub mod branch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gf2Error {
@@ -996,6 +997,7 @@ pub struct HybridBudget {
 pub enum HybridContraction {
     Effective(EffectiveContraction),
     Phase(phase::PhaseContraction),
+    RankBranch(branch::RankBranchContraction),
     Mobius(mobius::MobiusContraction),
     Recursive(recursive::RecursiveContraction),
 }
@@ -1005,6 +1007,7 @@ impl HybridContraction {
         match self {
             Self::Effective(v) => v.value(),
             Self::Phase(v) => v.value,
+            Self::RankBranch(v) => v.value,
             Self::Mobius(v) => v.value,
             Self::Recursive(v) => v.value,
         }
@@ -1017,6 +1020,24 @@ impl HybridContraction {
 /// policy, not a claim of globally minimal runtime.
 /// NonIntegral indicates an internal invariant failure and stops evaluation.
 pub fn contract_hybrid(width: usize, blocks: &[BinaryWeight<'_>], budget: HybridBudget)
+    -> Result<HybridContraction, Gf2Error>
+{
+    hybrid_impl(width, blocks, budget, None)
+}
+
+/// Same hybrid policy with an explicit additional rank-branching budget.
+/// The existing HybridBudget structure and original entry point are preserved.
+/// Try admitted codimension-two branching after the phase route and before
+/// the potentially larger affine expansion and recursive interface search.
+pub fn contract_hybrid_ranked(width: usize, blocks: &[BinaryWeight<'_>],
+    budget: HybridBudget, branching: branch::BranchBudget)
+    -> Result<HybridContraction, Gf2Error>
+{
+    hybrid_impl(width, blocks, budget, Some(branching))
+}
+
+fn hybrid_impl(width: usize, blocks: &[BinaryWeight<'_>], budget: HybridBudget,
+    branching: Option<branch::BranchBudget>)
     -> Result<HybridContraction, Gf2Error>
 {
     validate(width, &[])?;
@@ -1036,6 +1057,13 @@ pub fn contract_hybrid(width: usize, blocks: &[BinaryWeight<'_>], budget: Hybrid
         Ok(Some(v)) => return Ok(HybridContraction::Phase(v)),
         Err(Gf2Error::NonIntegral) => return Err(Gf2Error::NonIntegral),
         _ => {}
+    }
+    if let Some(branching) = branching {
+        match branch::contract_rank_branch(width,blocks,branching) {
+            Ok(Some(v)) => return Ok(HybridContraction::RankBranch(v)),
+            Err(Gf2Error::NonIntegral) => return Err(Gf2Error::NonIntegral),
+            _ => {}
+        }
     }
     match mobius::contract_mobius(width,blocks,budget.mobius) {
         Ok(v) => return Ok(HybridContraction::Mobius(v)),
@@ -1460,5 +1488,18 @@ mod tests {
         let result=contract_hybrid(3,&factors,budget).unwrap();
         assert!(matches!(result,HybridContraction::Recursive(_)));
         assert_eq!(result.value(),brute(3,&factors));
+    }
+
+    #[test]
+    fn hybrid_ranked_selects_branching_after_phase_budget_declines() {
+        let factors = [BinaryWeight {forms:&[1,2],weights:&[1,1,1,0]},
+            BinaryWeight {forms:&[2,4],weights:&[1,1,1,0]}];
+        let budget = HybridBudget {states:0,spectral_products:0,phase_sums:0,
+            mobius:mobius::MobiusBudget{intersections:0,terms:0},
+            recursive:recursive::RecursiveBudget{nodes:0,interfaces:0}};
+        let result=contract_hybrid_ranked(3,&factors,budget,
+            branch::BranchBudget{nodes:16,intersections:64}).unwrap();
+        assert!(matches!(result,HybridContraction::RankBranch(_)));
+        assert_eq!(result.value(),5);
     }
 }
