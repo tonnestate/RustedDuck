@@ -14,6 +14,8 @@ mod knowledge;
 mod context;
 mod protocol;
 mod reason;
+mod reason_cache;
+pub use reason_cache::{ReasonCacheLimits, ReasonCacheStats};
 pub use reason::{ReasonOp, ReasonLimits, ReasonError, ReasonValue, ReasonReceipt,
     encode_gf2_rows, decode_gf2_rows};
 pub use protocol::{MemoryJsonLimits, MemoryJsonError};
@@ -119,6 +121,7 @@ pub struct VersionStore {
     interned: BTreeMap<Arc<[u8]>, ContentId>,
     commits: Vec<Commit>,
     branches: BTreeMap<String, CommitId>,
+    reason_cache: std::sync::Mutex<reason_cache::ReasonCache>,
 }
 
 impl Default for VersionStore {
@@ -137,6 +140,7 @@ impl VersionStore {
             interned: BTreeMap::new(),
             commits: vec![root],
             branches: BTreeMap::from([(String::from("main"), CommitId(0))]),
+            reason_cache: std::sync::Mutex::new(reason_cache::ReasonCache::default()),
         }
     }
 
