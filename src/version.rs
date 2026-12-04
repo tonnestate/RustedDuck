@@ -10,8 +10,11 @@
 
 mod codec;
 mod persistence;
+mod knowledge;
 pub use codec::{decode_i64_vector, encode_i64_vector};
 pub use persistence::{ArchiveError, ArchiveLimits, VersionDigest};
+pub use knowledge::{Derivation, Refutation, Revision, KnowledgeAudit, KnowledgeError,
+    KnowledgeLimits, ReviewIssue, ReviewState, CheckedMergeError};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -93,6 +96,11 @@ impl Commit {
     pub fn parents(&self) -> &[CommitId] { &self.parents }
     pub fn message(&self) -> &str { &self.message }
     pub fn snapshot(&self) -> &Snapshot { &self.snapshot }
+}
+
+enum MergePlan {
+    Existing(CommitId),
+    New(Arc<Snapshot>),
 }
 
 /// All mutations require exclusive Rust access. Rejected logical operations
@@ -281,19 +289,14 @@ impl VersionStore {
         maximal.into_iter().next().ok_or(VersionError::AmbiguousMergeBase)
     }
 
-    /// Exact three-way merge at typed object granularity. Conflicts are
-    /// returned without a commit or branch change. The caller must implement
-    /// semantic/constraint validation before treating any merge as verified.
-    pub fn merge(&mut self, branch: &str, expected: CommitId, source: CommitId,
-        message: impl Into<String>) -> Result<CommitId, VersionError>
+    /// Prepare a three-way merge without publishing any changes.
+    fn prepare_merge(&self, branch: &str, expected: CommitId, source: CommitId)
+        -> Result<MergePlan, VersionError>
     {
         self.check_head(branch, expected)?;
         let base_id = self.merge_base(expected, source)?;
-        if base_id == source { return Ok(expected); }
-        if base_id == expected {
-            *self.branches.get_mut(branch).expect("validated branch") = source;
-            return Ok(source);
-        }
+        if base_id == source { return Ok(MergePlan::Existing(expected)); }
+        if base_id == expected { return Ok(MergePlan::Existing(source)); }
         let base = self.get_commit(base_id)?.snapshot();
         let target = self.get_commit(expected)?.snapshot();
         let other = self.get_commit(source)?.snapshot();
@@ -313,7 +316,29 @@ impl VersionStore {
             if let Some(id) = value { merged.insert(key.clone(), id); }
         }
         if !conflicts.is_empty() { return Err(VersionError::MergeConflict(conflicts)); }
-        Ok(self.publish(branch, vec![expected, source], message.into(), Arc::new(merged)))
+        Ok(MergePlan::New(Arc::new(merged)))
+    }
+
+    fn apply_merge(&mut self, branch: &str, expected: CommitId, source: CommitId,
+        message: String, plan: MergePlan) -> CommitId
+    {
+        match plan {
+            MergePlan::Existing(id) => {
+                *self.branches.get_mut(branch).expect("validated branch") = id;
+                id
+            }
+            MergePlan::New(snapshot) => self.publish(branch, vec![expected,source],message,snapshot),
+        }
+    }
+
+    /// Exact three-way merge at typed object granularity. Conflicts are
+    /// returned without a commit or branch change. This unchecked path
+    /// does not establish semantic validity; see merge_knowledge_checked.
+    pub fn merge(&mut self, branch: &str, expected: CommitId, source: CommitId,
+        message: impl Into<String>) -> Result<CommitId, VersionError>
+    {
+        let plan = self.prepare_merge(branch,expected,source)?;
+        Ok(self.apply_merge(branch,expected,source,message.into(),plan))
     }
 }
 
