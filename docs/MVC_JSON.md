@@ -36,6 +36,8 @@ The embedded Rust API is `VersionStore::execute_memory_json(input, MemoryJsonLim
 | graph_cache_stats | | | Read store-local cross-graph cache counters and charged bytes |
 | snapshot_identity | at | | Canonical Merkle root digest, object count and logical trie node count |
 | snapshot_diff | before, after | | Exact changed object revisions and shared-subtree statistics |
+| merkle_page | at, path, expected | | Fetch one Merkle node and its root-to-node proof |
+| merkle_payload | at, revision | | Fetch exact bytes for a committed object revision |
 
 `known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. Exact algebraic reasoning is restricted to the explicitly defined operations below; no universal reasoning or proof solver is implemented.
 
@@ -135,6 +137,16 @@ Snapshots now use immutable path-copied compressed binary Merkle tries. Domain-s
 snapshot_identity returns snapshot_digest, objects and nodes. snapshot_diff returns ordered changed keys with before/after content digests or null and compared_subtrees, shared_subtrees and skipped_entries counters. The diff skips shared pointers, never unverified hash equality. Three-way merge applies only source-side changes relative to the merge base, preserving conflict detection and target subtree sharing.
 
 The Rust Snapshot type is now an immutable-root struct instead of a BTreeMap alias. Read access via get, contains_key, len, is_empty, indexing, keys and iter remains available. Sorted iteration materializes temporary sorted references; it no longer has the BTreeMap iterator type. Existing callers relying on arbitrary BTreeMap mutation or concrete map types must adapt. Trie updates are internal to VersionStore. V1/V2/V3 archives retain their existing logical encoding and reconstruct shared Merkle roots on load; conservative cumulative logical snapshot limits remain in place. The archive is not yet a standalone content-addressed node database or a partial-replication protocol. Merkle digests are commitments, not authentication signatures.
+
+## Selective Merkle synchronization
+
+A receiver starts with a separately trusted snapshot_digest. The source's local commit ID selects the historical snapshot but does not confer trust. MerkleRequest contains a positional path (a JSON string of zeroes and ones, empty for root) and the expected node digest. merkle_page returns root, node and proof. Branch nodes contain bit (decimal string), left and right child digests; leaf nodes contain route and sorted entries of exact key/digest revisions; the empty root has type empty. Proof steps are ordered root to node with bit, side ("0" or "1") and sibling digest.
+
+MerkleNodeCache verifies every admitted page against the trusted root and the original request, then caches exact records by digest. A conflicting record for the same digest is rejected. frontier requests missing nodes only, while lookup follows a single object's route and returns a missing page request, an exact revision, or absence. materialize requires the complete reachable index and checks its canonical root by reconstruction. Partial lookup assumes a canonical trusted snapshot. No local ContentIds are sent.
+
+Native clients can use admit_json to decode and verify page responses. The merkle_payload command fetches a leaf revision from the same historical snapshot, including internal relation records. decode_merkle_payload_json checks the returned payload bytes against the expected leaf digest. A caller supplies the actual transport and decides which payloads to fetch. A cache can be reused across immutable roots, so unmodified subtrees need not be transmitted again.
+
+The default native receiver bounds are 65,536 node records, 32 MiB key-name bytes, 1,024 entries per leaf, 64 KiB per name, 4,096 missing requests per frontier and 32 MiB per payload. JSON transport has its additional request, response and context byte limits. Cache accounting excludes container overhead. Limits fail explicitly, and there is no automatic eviction. The trusted embedded API exposes all committed object types; deployments must enforce authorization, including protection of internal metadata, before serving pages. Proofs establish hash commitments, not truth, authorship, authorization or history authenticity. This is snapshot-index synchronization and selective payload retrieval, not remote branch installation, commit-history replication or a network server.
 
 ## Structural history archive V3
 
