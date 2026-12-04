@@ -288,6 +288,217 @@ pub fn contract(width: usize, blocks: &[BinaryWeight<'_>], max_states: usize)
     Err(failure)
 }
 
+/// A certified independent group of complete local weight functions.
+/// The union of the group's row spaces is a direct sum across groups.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndependentBlock {
+    pub factors: Vec<usize>,
+    pub rank: usize,
+    pub coordinates: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockwiseContraction {
+    pub value: u128,
+    pub rank: usize,
+    pub states: usize,
+    pub blocks: Vec<BinaryContraction>,
+}
+
+struct Components {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+}
+
+impl Components {
+    fn new(n: usize) -> Self {
+        Self { parent: (0..n).collect(), size: vec![1; n] }
+    }
+
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            let p = self.parent[i];
+            self.parent[i] = self.parent[p];
+            i = self.parent[i];
+        }
+        i
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (mut a, mut b) = (self.root(a), self.root(b));
+        if a == b { return; }
+        if self.size[a] < self.size[b] { std::mem::swap(&mut a, &mut b); }
+        self.parent[b] = a;
+        self.size[a] += self.size[b];
+    }
+}
+
+/// Find row-matroid components, merged by complete weight functions (T271.3).
+/// A fundamental circuit joins its dependent row to the independent rows
+/// that span it. Each row is owned by its entire local factor, so different
+/// forms of one factor cannot accidentally be separated. Zero forms need
+/// no circuit. Unlike a coordinate-overlap graph, this handles shared input
+/// coordinates that are nevertheless algebraically independent.
+///
+/// Construction uses at most 128 independent rows, but the total number of
+/// output forms is not capped here. Each evaluation group has its own cap.
+pub fn independent_blocks(width: usize, blocks: &[BinaryWeight<'_>])
+    -> Result<Vec<IndependentBlock>, Gf2Error>
+{
+    validate(width, &[])?;
+    let mut components = Components::new(blocks.len());
+    let mut pivots = [0u128; 128];
+    let mut witnesses = [0u128; 128];
+    let mut owners = Vec::new();
+
+    for (owner, block) in blocks.iter().enumerate() {
+        let n = block.forms.len();
+        if !(1..=3).contains(&n) || block.weights.len() != 1usize << n {
+            return Err(Gf2Error::InvalidShape);
+        }
+        validate(width, block.forms)?;
+        for &original in block.forms {
+            let mut row = original;
+            let mut support = 0u128;
+            while row != 0 {
+                let p = (127 - row.leading_zeros()) as usize;
+                if pivots[p] == 0 { break; }
+                row ^= pivots[p];
+                support ^= witnesses[p];
+            }
+            if row == 0 {
+                while support != 0 {
+                    let i = support.trailing_zeros() as usize;
+                    components.join(owner, owners[i]);
+                    support &= support - 1;
+                }
+            } else {
+                // The new original row is independent. Its reduced pivot
+                // is that row XOR the previously used independent rows.
+                let i = owners.len();
+                debug_assert!(i < width);
+                owners.push(owner);
+                let p = (127 - row.leading_zeros()) as usize;
+                pivots[p] = row;
+                witnesses[p] = support | (1u128 << i);
+            }
+        }
+    }
+
+    let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for i in 0..blocks.len() {
+        groups.entry(components.root(i)).or_default().push(i);
+    }
+
+    // Independently certify the direct-sum condition by exact ranks.
+    let mut global = BinaryBasis::new(width)?;
+    let mut total_rank = 0usize;
+    let mut result = Vec::with_capacity(groups.len());
+    for (_, factors) in groups {
+        let mut basis = BinaryBasis::new(width)?;
+        let mut coordinates = 0usize;
+        for &i in &factors {
+            coordinates = coordinates.checked_add(blocks[i].forms.len())
+                .ok_or(Gf2Error::Overflow)?;
+            for &row in blocks[i].forms {
+                basis.insert(row)?;
+                global.insert(row)?;
+            }
+        }
+        total_rank = total_rank.checked_add(basis.rank())
+            .ok_or(Gf2Error::Overflow)?;
+        result.push(IndependentBlock { factors, rank: basis.rank(), coordinates });
+    }
+    if total_rank != global.rank() || global.rank() != owners.len() {
+        return Err(Gf2Error::NonIntegral);
+    }
+    Ok(result)
+}
+
+/// Re-express a group's forms in exactly rank(L) independent coordinates.
+/// The column vectors of a basis for im(L) parameterize every output once.
+/// Transposing those basis vectors gives a full-column-rank linear map
+/// into the original local table coordinates, without changing any weights.
+fn reduced_forms(width: usize, rows: &[u128]) -> Result<(usize, Vec<u128>), Gf2Error> {
+    let image = image_basis(width, rows)?;
+    let basis = image.vectors();
+    let mut forms = vec![0u128; rows.len()];
+    for (j, column) in basis.into_iter().enumerate() {
+        let mut bits = column;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            forms[i] |= 1u128 << j;
+            bits &= bits - 1;
+        }
+    }
+    Ok((image.rank(), forms))
+}
+
+/// Exact direct-sum contraction, with a separate primal/dual choice per group.
+/// Z = 2^(width - sum rank_i) * product_i Z_i, where Z_i sums over im(L_i).
+/// The free-coordinate multiplier is applied only once, globally.
+/// max_states is a shared conservative enumeration allowance across groups.
+/// A connected group with more than 128 forms declines explicitly.
+pub fn contract_blockwise(width: usize, blocks: &[BinaryWeight<'_>], max_states: usize)
+    -> Result<BlockwiseContraction, Gf2Error>
+{
+    let plan = independent_blocks(width, blocks)?;
+    let rank: usize = plan.iter().map(|b| b.rank).sum();
+    let mut remaining = max_states;
+    let mut evaluated = Vec::with_capacity(plan.len());
+
+    if plan.is_empty() {
+        let scalar = contract(width, blocks, max_states)?;
+        return Ok(BlockwiseContraction {
+            value: scalar.value, rank: 0, states: scalar.states, blocks: vec![scalar],
+        });
+    }
+
+    // Preflight all groups before any exponential work.
+    let mut minimum = 0usize;
+    for group in &plan {
+        if group.coordinates > 128 { return Err(Gf2Error::InvalidShape); }
+        let dimension = group.rank.min(group.coordinates - group.rank);
+        let states = state_count(dimension, max_states)?;
+        minimum = minimum.checked_add(states).ok_or(Gf2Error::StateBudget)?;
+        if minimum > max_states { return Err(Gf2Error::StateBudget); }
+    }
+
+    for group in plan {
+        let rows: Vec<u128> = group.factors.iter()
+            .flat_map(|&i| blocks[i].forms.iter().copied()).collect();
+        let (local_rank, forms) = reduced_forms(width, &rows)?;
+        if local_rank != group.rank { return Err(Gf2Error::NonIntegral); }
+        let mut local = Vec::with_capacity(group.factors.len());
+        let mut offset = 0;
+        for i in group.factors {
+            let b = &blocks[i];
+            let end = offset + b.forms.len();
+            local.push(BinaryWeight { forms: &forms[offset..end], weights: b.weights });
+            offset = end;
+        }
+        // Reserve the minimum allowance for the remaining groups; fallback
+        // inside this group may consume only its own share plus spare states.
+        let local_min = state_count(group.rank.min(group.coordinates - group.rank), remaining)?;
+        minimum -= local_min;
+        let allowance = remaining.checked_sub(minimum).ok_or(Gf2Error::StateBudget)?;
+        let value = contract(local_rank, &local, allowance)?;
+        remaining -= value.states;
+        evaluated.push(value);
+    }
+
+    let value = if evaluated.iter().any(|b| b.value == 0) {
+        0
+    } else {
+        let product = evaluated.iter().try_fold(1u128, |v, b|
+            v.checked_mul(b.value).ok_or(Gf2Error::Overflow))?;
+        scale(product, width - rank)?
+    };
+    Ok(BlockwiseContraction {
+        value, rank, states: max_states - remaining, blocks: evaluated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +583,97 @@ mod tests {
         assert_eq!(result.value, u128::MAX);
         assert_eq!(result.side, ContractionSide::Primal);
         assert_eq!(result.states, 3);
+    }
+
+    #[test]
+    fn blockwise_uses_algebraic_not_coordinate_overlap() {
+        let independent = [
+            BinaryWeight { forms: &[3], weights: &[1,2] },
+            BinaryWeight { forms: &[5], weights: &[3,4] },
+        ];
+        let plan = independent_blocks(3, &independent).unwrap();
+        assert_eq!(plan.len(), 2);
+        let result = contract_blockwise(3, &independent, 2).unwrap();
+        assert_eq!(result.value, 42);
+        assert_eq!(result.states, 2);
+        assert_eq!(result.rank, 2);
+        let dependent = [
+            independent[0].clone(), independent[1].clone(),
+            BinaryWeight { forms: &[6], weights: &[2,1] },
+        ];
+        assert_eq!(independent_blocks(3, &dependent).unwrap().len(), 1);
+        assert_eq!(contract_blockwise(3, &dependent, 4).unwrap().value,
+                   brute(3, &dependent));
+    }
+
+    #[test]
+    fn complete_weight_factors_merge_matroid_components() {
+        let blocks = [
+            BinaryWeight { forms: &[1,2], weights: &[1,1,1,0] },
+            BinaryWeight { forms: &[1], weights: &[2,3] },
+            BinaryWeight { forms: &[2], weights: &[3,4] },
+        ];
+        let plan = independent_blocks(2, &blocks).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].rank, 2);
+        assert_eq!(contract_blockwise(2, &blocks, 4).unwrap().value,
+                   brute(2, &blocks));
+    }
+
+    #[test]
+    fn mixed_primal_dual_groups_and_global_budget() {
+        let blocks = [
+            BinaryWeight { forms: &[1,1,1], weights: &[2,0,0,0,0,0,0,3] },
+            BinaryWeight { forms: &[2,4,8], weights: &[1,2,3,4,5,6,7,8] },
+        ];
+        let value = contract_blockwise(5, &blocks, 3).unwrap();
+        assert_eq!(value.value, 360);
+        assert_eq!(value.value, brute(5, &blocks));
+        assert_eq!(value.blocks.len(), 2);
+        assert_eq!(value.blocks[0].side, ContractionSide::Primal);
+        assert_eq!(value.blocks[1].side, ContractionSide::Dual);
+        assert_eq!(value.states, 3);
+        assert_eq!(contract_blockwise(5, &blocks, 2), Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn blockwise_exceeds_global_output_coordinate_limit() {
+        let forms: Vec<[u128;3]> = (0..64).map(|i| [1u128 << i; 3]).collect();
+        let blocks: Vec<_> = forms.iter().map(|f|
+            BinaryWeight { forms: f, weights: &[1,0,0,0,0,0,0,0] }).collect();
+        assert_eq!(contract(64, &blocks, 128), Err(Gf2Error::InvalidShape));
+        let result = contract_blockwise(64, &blocks, 128).unwrap();
+        assert_eq!(result.value, 1);
+        assert_eq!(result.rank, 64);
+        assert_eq!(result.blocks.len(), 64);
+        assert_eq!(result.states, 128);
+    }
+
+    #[test]
+    fn blockwise_exhaustive_small_maps_match_brute_force() {
+        for a in 0..8 {
+            for b in 0..8 {
+                for c in 0..8 {
+                    let forms = [a,b];
+                    let last = [c];
+                    let blocks = [
+                        BinaryWeight { forms: &forms, weights: &[1,2,0,3] },
+                        BinaryWeight { forms: &last, weights: &[4,1] },
+                    ];
+                    let result = contract_blockwise(3, &blocks, 16).unwrap();
+                    assert_eq!(result.value, brute(3, &blocks));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blockwise_free_coordinates_zero_and_empty() {
+        let zero = [BinaryWeight { forms: &[0], weights: &[0,7] }];
+        assert_eq!(contract_blockwise(128, &zero, 1).unwrap().value, 0);
+        assert_eq!(contract_blockwise(7, &[], 1).unwrap().value, 128);
+        assert_eq!(contract_blockwise(128, &[], 1), Err(Gf2Error::Overflow));
+        let constant = [BinaryWeight { forms: &[0], weights: &[3,7] }];
+        assert_eq!(contract_blockwise(5, &constant, 1).unwrap().value, 96);
     }
 }
