@@ -802,6 +802,38 @@ mod tests {
     }
 
     #[test]
+    fn v3_replays_real_graph_recipes_after_reopening(){
+        let mut s=VersionStore::new();
+        let k=ObjectKey::new(ObjectKind::State,"input");
+        let root=s.genesis();
+        let mut head=root;
+        let limits=GraphLimits::default();
+        for i in 1..=8i128{
+            head=s.commit("main",head,vec![Edit::Put(k.clone(),ReasonValue::Integer(i).to_payload())],"input").unwrap();
+            let input=s.revision(head,&k).unwrap();
+            let mut nodes=vec![GraphNode::Input(input),GraphNode::Integer(1)];
+            let mut previous=0;
+            for _ in 0..128{
+                nodes.push(GraphNode::Apply{operation:GraphOp::IntegerAdd,operands:vec![previous,1]});
+                previous=nodes.len()-1;
+            }
+            let graph=ReasonGraph{nodes,outputs:vec![previous]};
+            let output=ObjectKey::new(ObjectKind::State,format!("result-{i}"));
+            head=s.reason_graph_commit("main",head,&graph,output,"derive",limits).unwrap();
+        }
+        let v2=s.to_compact_archive().unwrap();
+        let v3=s.to_structural_archive().unwrap();
+        assert!(v3.len()<v2.len());
+        let reopened=VersionStore::from_archive(&v3,ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.to_archive().unwrap(),s.to_archive().unwrap());
+        for i in 1..=8usize{
+            let at=CommitId(i*2);
+            let output=ObjectKey::new(ObjectKind::State,format!("result-{i}"));
+            assert!(reopened.verify_stored_graph(at,&output,limits).unwrap());
+        }
+    }
+
+    #[test]
     fn v3_omits_unprofitable_dictionary_and_preserves_old_readers(){
         let mut s=VersionStore::new();
         s.commit("main",s.genesis(),vec![put("a",b"plain")],"one").unwrap();
