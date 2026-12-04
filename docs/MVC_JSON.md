@@ -38,6 +38,9 @@ The embedded Rust API is `VersionStore::execute_memory_json(input, MemoryJsonLim
 | snapshot_diff | before, after | | Exact changed object revisions and shared-subtree statistics |
 | merkle_page | at, path, expected | | Fetch one Merkle node and its root-to-node proof |
 | merkle_payload | at, revision | | Fetch exact bytes for a committed object revision |
+| replica_inventory | | | Advertise locally present commit and content digests |
+| replica_export | at | known | Export missing ancestor commits and required content in a binary bundle encoded as hex |
+| replica_import | branch, trusted_tip, bundle | expected | Atomically create a tracking branch or fast-forward an expected existing branch |
 
 `known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. Exact algebraic reasoning is restricted to the explicitly defined operations below; no universal reasoning or proof solver is implemented.
 
@@ -147,6 +150,16 @@ MerkleNodeCache verifies every admitted page against the trusted root and the or
 Native clients can use admit_json to decode and verify page responses. The merkle_payload command fetches a leaf revision from the same historical snapshot, including internal relation records. decode_merkle_payload_json checks the returned payload bytes against the expected leaf digest. A caller supplies the actual transport and decides which payloads to fetch. A cache can be reused across immutable roots, so unmodified subtrees need not be transmitted again.
 
 The default native receiver bounds are 65,536 node records, 32 MiB key-name bytes, 1,024 entries per leaf, 64 KiB per name, 4,096 missing requests per frontier and 32 MiB per payload. JSON transport has its additional request, response and context byte limits. Cache accounting excludes container overhead. Limits fail explicitly, and there is no automatic eviction. The trusted embedded API exposes all committed object types; deployments must enforce authorization, including protection of internal metadata, before serving pages. Proofs establish hash commitments, not truth, authorship, authorization or history authenticity. This is snapshot-index synchronization and selective payload retrieval, not remote branch installation, commit-history replication or a network server.
+
+## Distributed logical commit replication
+
+ReplicaInventory contains sorted sets of complete locally available commit and content digests. The JSON inventory object has commits and contents arrays of 64-digit hexadecimal digests. replica_export accepts that object as known (omit it for a full ancestor closure). The resulting tip is the existing V1 logical commit digest, not a local ID or snapshot root. Each missing commit includes ordered parent digests, its message and a sorted first-parent delta of typed keys with new content digests or deletion. Required payloads are deduplicated and omitted if advertised as present. A missing advertised dependency fails import.
+
+The portable binary bundle RDRPL001 includes the tip, ordered commits, digest-sorted payloads and a domain-separated SHA-256 integrity footer. Local numeric IDs are never serialized. Rust clients can use ReplicaBundle::to_bytes and from_bytes; JSON wraps the bytes as a hexadecimal string in bundle. The response includes tip and bundle. Hex encoding doubles wire payload size; native binary transport avoids this overhead.
+
+replica_import requires an independently trusted_tip, the target branch name and the exported bundle string. Supply expected as the existing branch's local commit ID (decimal string) for compare-and-set fast-forward. Omit expected only when creating a new branch. The receiver verifies payloads, parent closure, canonical deltas, logical commit digests, the trusted tip, reachability and resource limits before appending staged objects/commits or moving any branch. Divergence returns diverged without publication; use a separate tracking branch and the existing explicit merge operation. Fast-forward requires actual local ancestry. Equal logical commit events are coalesced by identity; histories containing indistinguishable merge parents are rejected rather than silently changing topology. A logical digest is not a globally unique event ID.
+
+Default native limits include 4,096 exported/imported commits, 1,000,000 total delta edits, 64 MiB conservative metadata, 128 MiB total payload bytes and 192 MiB encoded bundle bytes. Existing local history indexing also has record and byte budgets; the current implementation builds a full local digest index per operation, not a persistent index. JSON request and response budgets impose smaller bundle limits. Large transfers may require incremental batches using ancestor tips. No automatic batching, network listener, authentication, authorization, remote branch discovery or background synchronization is provided. Import verifies structure and content integrity, not mathematical truth. Publication is atomic within the in-memory store; durability requires an explicit archive checkpoint.
 
 ## Structural history archive V3
 
