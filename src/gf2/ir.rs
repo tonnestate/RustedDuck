@@ -8,6 +8,7 @@ use super::dynamic::{self, BitVector, DynamicBasis, DynamicWeight};
 use super::mobius::{self, AffineSpace};
 use super::phase::{self, QuadraticPhase};
 use super::branch::{self, BranchBudget};
+use super::parallel::{self,ParallelPolicy};
 use super::canonical::{self, CanonicalCount};
 use std::collections::BTreeMap;
 use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget,
@@ -348,6 +349,7 @@ pub struct IrStats {
     pub evaluated:usize,
     pub reused:usize,
     pub canonical:usize,
+    pub parallel_binary:usize,
     pub fixed_binary:usize,
     pub dynamic_binary:usize,
     pub affine:usize,
@@ -362,15 +364,17 @@ pub struct IrStats {
 pub struct Evaluator<'a> {
     program:&'a Program,
     budget:IrBudget,
+    parallel_policy:Option<ParallelPolicy>,
     cache:BTreeMap<NodeId,u128>,
     stats:IrStats,
 }
 
 impl<'a> Evaluator<'a> {
     pub fn new(program:&'a Program,budget:IrBudget)->Self {
-        Self{program,budget,cache:BTreeMap::new(),stats:IrStats::default()}
+        Self{program,budget,parallel_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
     }
     pub fn stats(&self)->IrStats {self.stats}
+    pub fn set_parallel_policy(&mut self,policy:Option<ParallelPolicy>){self.parallel_policy=policy;}
 
     pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
         self.program.check(root)?;
@@ -407,7 +411,18 @@ impl<'a> Evaluator<'a> {
                 Node::BinaryCount{width,factors}=>{
                     let blocks:Vec<_>=factors.iter().map(|f|DynamicWeight{
                         forms:&f.forms,weights:&f.weights}).collect();
-                    if *width<=128 {
+                    let parallel_result=if let Some(policy)=self.parallel_policy{
+                        match parallel::try_contract(*width,&blocks,policy){
+                            Ok(result)=>result,
+                            Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
+                            Err(Gf2Error::InvalidShape)=>return Err(Gf2Error::InvalidShape),
+                            Err(_)=>None,
+                        }
+                    }else{None};
+                    if let Some(result)=parallel_result{
+                        self.stats.parallel_binary+=1;
+                        result.value
+                    }else if *width<=128 {
                         let forms:Vec<Vec<u128>>=factors.iter().map(|f|f.forms.iter().map(|v|{
                             let lo=v.words().first().copied().unwrap_or(0) as u128;
                             let hi=v.words().get(1).copied().unwrap_or(0) as u128;
@@ -486,6 +501,7 @@ impl<'a> Evaluator<'a> {
 pub struct Session {
     program:Program,
     budget:IrBudget,
+    parallel_policy:Option<ParallelPolicy>,
     cache:BTreeMap<NodeId,u128>,
     stats:IrStats,
 }
@@ -497,7 +513,7 @@ impl Session {
 
     pub fn with_normalization_budget(budget:IrBudget,normalization_work:usize)->Self{
         Self{program:Program::with_normalization_budget(normalization_work),
-            budget,cache:BTreeMap::new(),stats:IrStats::default()}
+            budget,parallel_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
     }
 
     pub fn program(&self)->&Program{&self.program}
@@ -507,6 +523,8 @@ impl Session {
     /// Budget changes do not invalidate exact cached results. The node
     /// allowance applies cumulatively to newly attempted nodes.
     pub fn set_budget(&mut self,budget:IrBudget){self.budget=budget;}
+    /// Explicit opt-in; previously cached exact values remain valid.
+    pub fn set_parallel_policy(&mut self,policy:Option<ParallelPolicy>){self.parallel_policy=policy;}
 
     pub fn constant(&mut self,value:u128)->NodeId{self.program.constant(value)}
     pub fn sum(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error>{
@@ -543,7 +561,7 @@ impl Session {
     /// No approximate, failed, or unfinished computation enters the cache.
     pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
         let mut eval=Evaluator{
-            program:&self.program,budget:self.budget,
+            program:&self.program,budget:self.budget,parallel_policy:self.parallel_policy,
             cache:std::mem::take(&mut self.cache),stats:self.stats,
         };
         let value=eval.evaluate(root);
@@ -825,5 +843,25 @@ mod tests{
         let expected=(0..n).fold((1u128,1u128),|(a,b)|(a+b,a)).0;
         let mut e=Evaluator::new(&p,b);
         assert_eq!(e.evaluate(root),Ok(expected));
+    }
+
+    #[test]
+    fn ir_parallel_policy_is_explicit_and_cache_preserving(){
+        use crate::gf2::{parallel::{ParallelBudget,ParallelPolicy},
+            incremental::{PrepareBudget,CostProfile}};
+        let mut session=Session::with_normalization_budget(budget(),0);
+        let forms:Vec<_>=(0..8).map(|i|[v(8,&[i])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|DynamicWeight{forms:f,weights:&[1,2]}).collect();
+        let root=session.binary_count(8,&blocks).unwrap();
+        session.set_parallel_policy(Some(ParallelPolicy{
+            execution:ParallelBudget{workers:4,states:16,scratch_words:64},
+            preparation:PrepareBudget{basis_words:128,states_per_block:16},
+            profile:CostProfile::default(),minimum_jobs:2,minimum_estimated_work:0,
+        }));
+        assert_eq!(session.evaluate(root),Ok(3u128.pow(8)));
+        assert_eq!(session.stats().parallel_binary,1);
+        session.set_parallel_policy(None);
+        assert_eq!(session.evaluate(root),Ok(3u128.pow(8)));
+        assert_eq!(session.stats().parallel_binary,1);
     }
 }
