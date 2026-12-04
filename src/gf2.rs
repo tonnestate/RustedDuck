@@ -1,0 +1,376 @@
+//! Exact GF(2) execution primitives and rank-adaptive weighted contraction.
+//! PNP-001 T270/T271: Fourier cancellation is evaluated over a signed ring,
+//! never in the Boolean or natural-number semiring. All arithmetic is checked.
+//! Coordinates are explicitly binary; this API does not infer parity from SQL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gf2Error {
+    InvalidShape,
+    StateBudget,
+    Overflow,
+    NonIntegral,
+}
+
+fn mask(width: usize) -> u128 {
+    if width == 128 { u128::MAX } else { (1u128 << width) - 1 }
+}
+
+fn validate(width: usize, rows: &[u128]) -> Result<(), Gf2Error> {
+    if width > 128 || rows.iter().any(|r| r & !mask(width) != 0) {
+        return Err(Gf2Error::InvalidShape);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct BinaryBasis {
+    width: usize,
+    pivots: [u128; 128],
+    rank: usize,
+}
+
+impl BinaryBasis {
+    pub fn new(width: usize) -> Result<Self, Gf2Error> {
+        validate(width, &[])?;
+        Ok(Self { width, pivots: [0; 128], rank: 0 })
+    }
+
+    pub fn from_rows(width: usize, rows: &[u128]) -> Result<Self, Gf2Error> {
+        let mut basis = Self::new(width)?;
+        for &row in rows { basis.insert(row)?; }
+        Ok(basis)
+    }
+
+    pub fn rank(&self) -> usize { self.rank }
+
+    pub fn insert(&mut self, mut row: u128) -> Result<bool, Gf2Error> {
+        validate(self.width, &[row])?;
+        while row != 0 {
+            let p = (127 - row.leading_zeros()) as usize;
+            if self.pivots[p] == 0 {
+                self.pivots[p] = row;
+                self.rank += 1;
+                return Ok(true);
+            }
+            row ^= self.pivots[p];
+        }
+        Ok(false)
+    }
+
+    pub fn contains(&self, mut row: u128) -> Result<bool, Gf2Error> {
+        validate(self.width, &[row])?;
+        while row != 0 {
+            let p = (127 - row.leading_zeros()) as usize;
+            if self.pivots[p] == 0 { return Ok(false); }
+            row ^= self.pivots[p];
+        }
+        Ok(true)
+    }
+
+    pub fn vectors(&self) -> Vec<u128> {
+        self.pivots.iter().copied().filter(|v| *v != 0).collect()
+    }
+}
+
+/// Intrinsic interface dimension, independent of the chosen row bases (T271.4).
+pub fn interface_dimension(width: usize, left: &[u128], right: &[u128])
+    -> Result<usize, Gf2Error>
+{
+    let mut a = BinaryBasis::from_rows(width, left)?;
+    let b = BinaryBasis::from_rows(width, right)?;
+    let sum = a.rank() + b.rank();
+    for row in b.vectors() { a.insert(row)?; }
+    Ok(sum - a.rank())
+}
+
+/// Returns a basis of dependencies among rows: ker(L^T).
+/// Every dependent row produces a relation with a unique highest row index.
+pub fn left_kernel(width: usize, rows: &[u128]) -> Result<Vec<u128>, Gf2Error> {
+    validate(width, rows)?;
+    if rows.len() > 128 { return Err(Gf2Error::InvalidShape); }
+    let mut pivots = [0u128; 128];
+    let mut witnesses = [0u128; 128];
+    let mut kernel = Vec::new();
+    for (i, &original) in rows.iter().enumerate() {
+        let mut row = original;
+        let mut witness = 1u128 << i;
+        loop {
+            if row == 0 {
+                kernel.push(witness);
+                break;
+            }
+            let p = (127 - row.leading_zeros()) as usize;
+            if pivots[p] == 0 {
+                pivots[p] = row;
+                witnesses[p] = witness;
+                break;
+            }
+            row ^= pivots[p];
+            witness ^= witnesses[p];
+        }
+    }
+    Ok(kernel)
+}
+
+/// Image of a linear map L, encoded in its output coordinates.
+pub fn image_basis(width: usize, rows: &[u128]) -> Result<BinaryBasis, Gf2Error> {
+    validate(width, rows)?;
+    let mut basis = BinaryBasis::new(rows.len())?;
+    for j in 0..width {
+        let mut column = 0u128;
+        for (i, &row) in rows.iter().enumerate() {
+            if (row >> j) & 1 != 0 { column |= 1u128 << i; }
+        }
+        basis.insert(column)?;
+    }
+    Ok(basis)
+}
+
+/// Local nonnegative integer function of one to three binary linear forms.
+/// The table index uses the first form as the least significant bit.
+/// Affine offsets can be represented by permuting the local table.
+#[derive(Clone, Debug)]
+pub struct BinaryWeight<'a> {
+    pub forms: &'a [u128],
+    pub weights: &'a [u128],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContractionSide { Primal, Dual }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BinaryContraction {
+    pub value: u128,
+    pub rank: usize,
+    pub dual_dimension: usize,
+    pub side: ContractionSide,
+    pub states: usize,
+}
+
+fn state_count(dimension: usize, limit: usize) -> Result<usize, Gf2Error> {
+    let count = if dimension < usize::BITS as usize {
+        1usize << dimension
+    } else { return Err(Gf2Error::StateBudget); };
+    if count > limit { Err(Gf2Error::StateBudget) } else { Ok(count) }
+}
+
+fn scale(value: u128, exponent: usize) -> Result<u128, Gf2Error> {
+    if value == 0 { return Ok(0); }
+    if exponent >= 128 || value > (u128::MAX >> exponent) {
+        return Err(Gf2Error::Overflow);
+    }
+    Ok(value << exponent)
+}
+
+fn normalize(value: i128, d: usize, k: usize) -> Result<u128, Gf2Error> {
+    let value = u128::try_from(value).map_err(|_| Gf2Error::NonIntegral)?;
+    if d >= k { return scale(value, d - k); }
+    let shift = k - d;
+    if value == 0 { return Ok(0); }
+    if shift >= 128 || value & mask(shift) != 0 {
+        return Err(Gf2Error::NonIntegral);
+    }
+    Ok(value >> shift)
+}
+
+fn walsh(table: &[u128]) -> Result<Vec<i128>, Gf2Error> {
+    let mut values: Vec<i128> = table.iter().map(|&v| {
+        i128::try_from(v).map_err(|_| Gf2Error::Overflow)
+    }).collect::<Result<_, _>>()?;
+    let mut h = 1;
+    while h < values.len() {
+        for start in (0..values.len()).step_by(2 * h) {
+            for j in start..start + h {
+                let (a, b) = (values[j], values[j+h]);
+                values[j] = a.checked_add(b).ok_or(Gf2Error::Overflow)?;
+                values[j+h] = a.checked_sub(b).ok_or(Gf2Error::Overflow)?;
+            }
+        }
+        h *= 2;
+    }
+    Ok(values)
+}
+
+fn primal(width: usize, rank: usize, rows: &[u128], blocks: &[BinaryWeight<'_>],
+    states: usize) -> Result<u128, Gf2Error>
+{
+    let basis = image_basis(width, rows)?.vectors();
+    let mut u = 0u128;
+    let mut sum = 0u128;
+    for i in 0..states {
+        if i != 0 { u ^= basis[i.trailing_zeros() as usize]; }
+        let mut product = 1u128;
+        let mut offset = 0;
+        for block in blocks {
+            let bits = block.forms.len();
+            let index = ((u >> offset) & mask(bits)) as usize;
+            product = product.checked_mul(block.weights[index]).ok_or(Gf2Error::Overflow)?;
+            if product == 0 { break; }
+            offset += bits;
+        }
+        sum = sum.checked_add(product).ok_or(Gf2Error::Overflow)?;
+    }
+    scale(sum, width - rank)
+}
+
+fn dual(width: usize, k: usize, basis: &[u128], blocks: &[BinaryWeight<'_>],
+    states: usize) -> Result<u128, Gf2Error>
+{
+    let spectra = blocks.iter().map(|b| walsh(b.weights)).collect::<Result<Vec<_>, _>>()?;
+    let mut lambda = 0u128;
+    let mut sum = 0i128;
+    for i in 0..states {
+        if i != 0 { lambda ^= basis[i.trailing_zeros() as usize]; }
+        let mut product = 1i128;
+        let mut offset = 0;
+        for (block, spectrum) in blocks.iter().zip(&spectra) {
+            let bits = block.forms.len();
+            let index = ((lambda >> offset) & mask(bits)) as usize;
+            product = product.checked_mul(spectrum[index]).ok_or(Gf2Error::Overflow)?;
+            if product == 0 { break; }
+            offset += bits;
+        }
+        sum = sum.checked_add(product).ok_or(Gf2Error::Overflow)?;
+    }
+    normalize(sum, width, k)
+}
+
+/// Compute sum_z product_j g_j(L_j z), exactly, choosing the smaller of
+/// im(L) and ker(L^T). The state budget is shared by both attempts, not a
+/// wall-clock limit; each state evaluates at most blocks.len() local functions.
+/// Construction is bounded by the fixed 128-bit input/output dimensions.
+/// If the preferred side overflows, the other side may be attempted only
+/// within the remaining state budget. No modular count is reported as exact.
+pub fn contract(width: usize, blocks: &[BinaryWeight<'_>], max_states: usize)
+    -> Result<BinaryContraction, Gf2Error>
+{
+    validate(width, &[])?;
+    let mut rows = Vec::new();
+    for block in blocks {
+        let n = block.forms.len();
+        if !(1..=3).contains(&n) || block.weights.len() != 1usize << n
+            || rows.len() + n > 128
+        {
+            return Err(Gf2Error::InvalidShape);
+        }
+        validate(width, block.forms)?;
+        rows.extend_from_slice(block.forms);
+    }
+    let k = rows.len();
+    let kernel = left_kernel(width, &rows)?;
+    let nullity = kernel.len();
+    let rank = k - nullity;
+    let order = if rank <= nullity {
+        [ContractionSide::Primal, ContractionSide::Dual]
+    } else { [ContractionSide::Dual, ContractionSide::Primal] };
+    let mut remaining = max_states;
+    let mut failure = Gf2Error::StateBudget;
+    for side in order {
+        let dimension = match side {
+            ContractionSide::Primal => rank,
+            ContractionSide::Dual => nullity,
+        };
+        let states = match state_count(dimension, remaining) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        remaining -= states;
+        let result = match side {
+            ContractionSide::Primal => primal(width, rank, &rows, blocks, states),
+            ContractionSide::Dual => dual(width, k, &kernel, blocks, states),
+        };
+        match result {
+            Ok(value) => return Ok(BinaryContraction {
+                value, rank, dual_dimension: nullity, side, states: max_states - remaining,
+            }),
+            Err(e) => failure = e,
+        }
+    }
+    Err(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute(width: usize, blocks: &[BinaryWeight<'_>]) -> u128 {
+        (0..1u128 << width).map(|z| {
+            blocks.iter().map(|b| {
+                let index = b.forms.iter().enumerate().fold(0usize, |a, (i, f)| {
+                    a | ((((z & f).count_ones() & 1) as usize) << i)
+                });
+                b.weights[index]
+            }).product::<u128>()
+        }).sum()
+    }
+
+    #[test]
+    fn intrinsic_interface_rank() {
+        assert_eq!(interface_dimension(4, &[1,2,3], &[3,4,7]), Ok(1));
+        assert_eq!(interface_dimension(4, &[3,2], &[7,4]), Ok(1));
+        assert_eq!(interface_dimension(128, &[1 << 127], &[1 << 127]), Ok(1));
+    }
+
+    #[test]
+    fn kernel_relations_and_image_rank() {
+        let rows = [1,2,3,0,1];
+        let kernel = left_kernel(2, &rows).unwrap();
+        assert_eq!(kernel.len(), 3);
+        assert_eq!(image_basis(2, &rows).unwrap().rank(), 2);
+        for relation in kernel {
+            let sum = rows.iter().enumerate().fold(0, |a,(i,r)| {
+                if relation & (1 << i) != 0 { a ^ r } else { a }
+            });
+            assert_eq!(sum, 0);
+        }
+    }
+
+    #[test]
+    fn dual_independent_blocks_and_free_dimensions() {
+        let blocks = [
+            BinaryWeight { forms: &[1,2], weights: &[1,1,1,0] },
+            BinaryWeight { forms: &[4], weights: &[2,3] },
+        ];
+        let result = contract(5, &blocks, 1).unwrap();
+        assert_eq!(result.value, 60);
+        assert_eq!(result.side, ContractionSide::Dual);
+        assert_eq!(result.states, 1);
+    }
+
+    #[test]
+    fn all_small_maps_match_direct_enumeration() {
+        for a in 0..8 {
+            for b in 0..8 {
+                for c in 0..8 {
+                    let forms = [a,b];
+                    let last = [c];
+                    let blocks = [
+                        BinaryWeight { forms: &forms, weights: &[0,2,3,1] },
+                        BinaryWeight { forms: &last, weights: &[1,4] },
+                    ];
+                    let result = contract(3, &blocks, 16).unwrap();
+                    assert_eq!(result.value, brute(3, &blocks));
+                    assert_eq!(result.rank + result.dual_dimension, 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn budget_and_shape_are_explicit() {
+        let blocks = [BinaryWeight { forms: &[1,1], weights: &[1,2,3,4] }];
+        assert_eq!(contract(1, &blocks, 1), Err(Gf2Error::StateBudget));
+        assert_eq!(contract(0, &blocks, 8), Err(Gf2Error::InvalidShape));
+        assert_eq!(contract(129, &[], 8), Err(Gf2Error::InvalidShape));
+        assert_eq!(contract(128, &[], 1), Err(Gf2Error::Overflow));
+    }
+
+    #[test]
+    fn signed_overflow_falls_back_to_primal_if_budget_allows() {
+        let blocks = [BinaryWeight { forms: &[1], weights: &[u128::MAX,0] }];
+        assert_eq!(contract(1, &blocks, 1), Err(Gf2Error::Overflow));
+        let result = contract(1, &blocks, 3).unwrap();
+        assert_eq!(result.value, u128::MAX);
+        assert_eq!(result.side, ContractionSide::Primal);
+        assert_eq!(result.states, 3);
+    }
+}
