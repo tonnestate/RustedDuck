@@ -241,8 +241,35 @@ impl VersionStore {
     fn reason_graph_impl(&self,at:CommitId,graph:&ReasonGraph,limits:GraphLimits,reuse:bool)
         ->Result<GraphReceipt,ReasonError>{
         graph.validate(limits)?;
-        let snapshot=self.get_commit(at)?.snapshot();
         let audit=self.audit_knowledge(at,limits.reason.knowledge)?;
+        self.reason_graph_with_states(at,graph,limits,reuse,&audit.states)
+    }
+    fn check_review_index(&self,at:CommitId,index:&ReviewIndex,limits:KnowledgeLimits)
+        ->Result<(),ReasonError>{
+        index.check_at(self,at).map_err(|e|match e{
+            ImpactError::Version(e)=>ReasonError::Version(e),
+            _=>ReasonError::Invalid("review snapshot mismatch"),
+        })?;
+        let cap=index.limits().knowledge;
+        if cap.max_objects>limits.max_objects||cap.max_edges>limits.max_edges||
+            cap.max_metadata_bytes>limits.max_metadata_bytes||
+            cap.max_hashed_payload_bytes>limits.max_hashed_payload_bytes{
+            return Err(ReasonError::Limit("review index admission exceeds graph limits"));
+        }
+        Ok(())
+    }
+    /// Indexed reasoning uses a separately admitted, immutable-snapshot
+    /// freshness index. Revision-byte budgets are per review advance,
+    /// not a repeated full-snapshot audit. Every input pin is still checked.
+    pub fn reason_graph_indexed(&self,at:CommitId,graph:&ReasonGraph,index:&ReviewIndex,limits:GraphLimits)
+        ->Result<GraphReceipt,ReasonError>{
+        self.check_review_index(at,index,limits.reason.knowledge)?;
+        self.reason_graph_with_states(at,graph,limits,true,index.states())
+    }
+    fn reason_graph_with_states(&self,at:CommitId,graph:&ReasonGraph,limits:GraphLimits,reuse:bool,
+        states:&BTreeMap<ObjectKey,ReviewState>)->Result<GraphReceipt,ReasonError>{
+        graph.validate(limits)?;
+        let snapshot=self.get_commit(at)?.snapshot();
         let mut keys=BTreeMap::<NodeKey,usize>::new();
         let mut aliases=Vec::<usize>::with_capacity(graph.nodes.len());
         let mut values=Vec::<Evaluated>::new();
@@ -253,7 +280,7 @@ impl VersionStore {
             let key=match node{
                 GraphNode::Input(r)=>{
                     knowledge::check_key(&r.key)?;
-                    let state=audit.states.get(&r.key).copied().unwrap_or(ReviewState::Missing);
+                    let state=states.get(&r.key).copied().unwrap_or(ReviewState::Missing);
                     if !matches!(state,ReviewState::Current|ReviewState::Untracked){
                         return Err(ReasonError::ReviewRequired(r.key.clone(),state));
                     }
@@ -491,12 +518,23 @@ impl VersionStore{
     /// Independent replay from the stored graph and exact historical inputs.
     pub fn verify_stored_graph(&self,at:CommitId,output:&ObjectKey,limits:GraphLimits)
         ->Result<bool,ReasonError>{
+        let audit=self.audit_knowledge(at,limits.reason.knowledge)?;
+        self.verify_graph_with_states(at,output,limits,&audit.states)
+    }
+    /// Independently replay the computation without expression caches,
+    /// reusing only the exact snapshot-bound freshness review.
+    pub fn verify_stored_graph_indexed(&self,at:CommitId,output:&ObjectKey,index:&ReviewIndex,limits:GraphLimits)
+        ->Result<bool,ReasonError>{
+        self.check_review_index(at,index,limits.reason.knowledge)?;
+        self.verify_graph_with_states(at,output,limits,index.states())
+    }
+    fn verify_graph_with_states(&self,at:CommitId,output:&ObjectKey,limits:GraphLimits,
+        states:&BTreeMap<ObjectKey,ReviewState>)->Result<bool,ReasonError>{
         knowledge::check_key(output)?;
         if output.kind!=ObjectKind::State{return Err(ReasonError::Invalid("output kind must be state"));}
         let recipe=graph_recipe_key(output);knowledge::check_key(&recipe)?;
-        let audit=self.audit_knowledge(at,limits.reason.knowledge)?;
         for key in [output,&recipe]{
-            let state=audit.states.get(key).copied().unwrap_or(ReviewState::Missing);
+            let state=states.get(key).copied().unwrap_or(ReviewState::Missing);
             if !matches!(state,ReviewState::Current|ReviewState::Untracked){
                 return Err(ReasonError::ReviewRequired(key.clone(),state));
             }
@@ -507,8 +545,35 @@ impl VersionStore{
         if stored.len()>limits.reason.max_output_bytes||stored.len()>limits.max_result_bytes{
             return Err(ReasonError::Limit("graph result bytes"));
         }
-        let replay=self.reason_graph_uncached(at,&graph,limits)?;
+        let replay=self.reason_graph_with_states(at,&graph,limits,false,states)?;
         Ok(stored==replay.outputs[0].payload.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod indexed_tests{
+    use super::*;
+    #[test]
+    fn indexed_reasoning_preserves_revision_and_freshness_gates(){
+        let mut s=VersionStore::new();let l=GraphLimits::default();
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let y=ObjectKey::new(ObjectKind::State,"y");
+        let a=s.commit("main",s.genesis(),vec![Edit::Put(x.clone(),ReasonValue::Integer(3).to_payload())],"input").unwrap();
+        let graph=ReasonGraph{nodes:vec![GraphNode::Input(s.revision(a,&x).unwrap()),
+            GraphNode::Integer(2),GraphNode::Apply{operation:GraphOp::IntegerAdd,operands:vec![0,1]}],outputs:vec![2]};
+        let b=s.reason_graph_commit("main",a,&graph,y.clone(),"result",l).unwrap();
+        let mut index=s.review_index(b,ReviewLimits::default()).unwrap();
+        assert_eq!(s.reason_graph_indexed(b,&graph,&index,l).unwrap().outputs,s.reason_graph(b,&graph,l).unwrap().outputs);
+        assert!(s.verify_stored_graph_indexed(b,&y,&index,l).unwrap());
+        let c=s.commit("main",b,vec![Edit::Put(x.clone(),ReasonValue::Integer(9).to_payload())],"edit").unwrap();
+        assert!(s.reason_graph_indexed(c,&graph,&index,l).is_err());
+        index.advance(&s,c).unwrap();
+        assert!(matches!(s.reason_graph_indexed(c,&graph,&index,l),Err(ReasonError::StaleRevision(_))));
+        assert!(matches!(s.verify_stored_graph_indexed(c,&y,&index,l),Err(ReasonError::ReviewRequired(..))));
+        let (next,_)=s.rebind_graph(b,c,&graph,l).unwrap();
+        assert_eq!(s.reason_graph_indexed(c,&next,&index,l).unwrap().outputs,s.reason_graph(c,&next,l).unwrap().outputs);
+        let reopened=VersionStore::from_archive(&s.to_archive().unwrap(),ArchiveLimits::default()).unwrap();
+        assert!(reopened.reason_graph_indexed(c,&next,&index,l).is_err());
     }
 }
 
