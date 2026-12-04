@@ -41,6 +41,8 @@ pub struct EvolutionBudget{
 pub struct EvolutionStats{
     pub changed_factors:usize,
     pub partition_recomputed:bool,
+    pub global_partition_recomputed:bool,
+    pub repartitioned_factors:usize,
     pub retained_plans:usize,
     pub rebuilt_plans:usize,
     pub retired_plans:usize,
@@ -236,43 +238,87 @@ impl EvolvingNetwork{
     pub fn component_count(&self)->usize{self.components.len()}
     pub fn history_count(&self)->usize{self.history.items.len()}
 
-    fn repartition(&self,factors:&BTreeMap<FactorId,LocalFactor>)
-        ->Result<Vec<(Vec<FactorId>,usize)>,Gf2Error>
+    fn partition_subset(&self,ids:&[FactorId],factors:&BTreeMap<FactorId,LocalFactor>,
+        remaining:&mut usize)->Result<Vec<(Vec<FactorId>,usize)>,Gf2Error>
     {
-        let active:Vec<_>=factors.iter().filter(|(_,f)|!f.forms().is_empty()).collect();
+        let active:Vec<_>=ids.iter().filter_map(|id|factors.get(id)
+            .filter(|f|!f.forms().is_empty()).map(|f|(*id,f))).collect();
         let coordinates=active.iter().try_fold(0usize,|s,(_,f)|
             s.checked_add(f.forms().len()).ok_or(Gf2Error::Overflow))?;
         let words=self.width/64+usize::from(self.width%64!=0);
         let work=coordinates.saturating_mul(coordinates.saturating_add(1))
             .saturating_mul(words.max(1));
-        if work>self.budget.partition_work{return Err(Gf2Error::StateBudget);}
+        *remaining=remaining.checked_sub(work).ok_or(Gf2Error::StateBudget)?;
         let blocks:Vec<_>=active.iter().map(|(_,f)|
             DynamicWeight{forms:f.forms(),weights:f.weights()}).collect();
         let partition=dynamic::independent_blocks(self.width,&blocks)?;
         Ok(partition.into_iter().map(|g|
-            (g.factors.into_iter().map(|i|*active[i].0).collect(),g.rank)).collect())
+            (g.factors.into_iter().map(|i|active[i].0).collect(),g.rank)).collect())
+    }
+
+    /// The previous component row spans form a direct sum. Replacing
+    /// any factor's span by a subspace or deleting it cannot introduce
+    /// cross-component dependencies. Only touched old blocks can split.
+    /// Expanding or adding a nonconstant span requires a global check.
+    fn partition_after_edits(&self,factors:&BTreeMap<FactorId,LocalFactor>,
+        changed_geometry:&BTreeSet<FactorId>,localized:bool)
+        ->Result<(Vec<(Vec<FactorId>,usize)>,usize),Gf2Error>
+    {
+        let mut work=self.budget.partition_work;
+        if !localized{
+            let ids:Vec<_>=factors.keys().copied().collect();
+            let count=ids.iter().filter(|id|!factors[*id].forms().is_empty()).count();
+            return Ok((self.partition_subset(&ids,factors,&mut work)?,count));
+        }
+        let mut partition=Vec::new();
+        let mut count=0usize;
+        for (ids,old) in &self.components{
+            if ids.iter().any(|id|changed_geometry.contains(id)){
+                let local=self.partition_subset(ids,factors,&mut work)?;
+                let rank=local.iter().map(|(_,r)|*r).sum::<usize>();
+                if rank>old.geometry.rank{return Err(Gf2Error::NonIntegral);}
+                count=count.checked_add(ids.iter().filter(|id|factors.get(*id)
+                    .map_or(false,|f|!f.forms().is_empty())).count()).ok_or(Gf2Error::Overflow)?;
+                partition.extend(local);
+            }else{
+                partition.push((ids.clone(),old.geometry.rank));
+            }
+        }
+        Ok((partition,count))
     }
 
     pub fn apply(&mut self,edits:&[Edit])->Result<EvolutionStats,Gf2Error>{
         let mut candidate=self.factors.clone();
         let mut seen=BTreeSet::new();
         let mut changed=0usize;
-        let mut structural=false;
+        let mut changed_geometry=BTreeSet::new();
+        let mut localized=true;
         for edit in edits{
             let id=edit.id();
             if !seen.insert(id){return Err(Gf2Error::InvalidShape);}
             match edit{
                 Edit::Remove{..}=>{
                     let old=candidate.remove(&id).ok_or(Gf2Error::InvalidShape)?;
-                    structural|=!old.forms().is_empty();
+                    if !old.forms().is_empty(){changed_geometry.insert(id);}
                     changed+=1;
                 }
                 Edit::Upsert{forms,weights,..}=>{
                     let next=LocalFactor::new(self.width,forms,weights)?;
                     if let Some(old)=candidate.get(&id){
                         if old==&next{continue;}
-                        structural|=old.forms()!=next.forms();
-                    }else{structural|=!next.forms().is_empty();}
+                        if old.forms()!=next.forms(){
+                            changed_geometry.insert(id);
+                            if localized && !next.forms().is_empty(){
+                                let span=DynamicBasis::from_rows(self.width,old.forms())?;
+                                for row in next.forms(){
+                                    if !span.contains(row.clone())?{localized=false;break;}
+                                }
+                            }
+                        }
+                    }else if !next.forms().is_empty(){
+                        changed_geometry.insert(id);
+                        localized=false;
+                    }
                     candidate.insert(id,next);
                     changed+=1;
                 }
@@ -284,10 +330,13 @@ impl EvolvingNetwork{
                 retained_results:self.components.values().filter(|c|c.value.is_some()).count(),
                 rank:self.rank,components:self.components.len(),..Default::default()});
         }
-        let partition=if structural{self.repartition(&candidate)?}
-            else{self.components.iter().map(|(ids,c)|(ids.clone(),c.geometry.rank)).collect()};
+        let structural=!changed_geometry.is_empty();
+        let (partition,repartitioned_factors)=if structural{
+            self.partition_after_edits(&candidate,&changed_geometry,localized)?
+        }else{(self.components.iter().map(|(ids,c)|(ids.clone(),c.geometry.rank)).collect(),0)};
         let mut pending=BTreeMap::new();
         let mut stats=EvolutionStats{changed_factors:changed,partition_recomputed:structural,
+            global_partition_recomputed:structural&&!localized,repartitioned_factors,
             ..Default::default()};
         let mut available=self.budget.preparation.basis_words;
         for (ids,rank) in partition{
@@ -400,9 +449,12 @@ mod tests{
         assert_eq!(n.evaluate(16).unwrap().0,60);
         let stats=n.apply(&[put(4,vec![v(3,&[0,1])],&[1,0])]).unwrap();
         assert_eq!((stats.components,stats.retained_plans,stats.rebuilt_plans),(2,1,1));
+        assert!(stats.global_partition_recomputed);
         assert_eq!(n.evaluate(32).unwrap().0,32);
         let stats=n.apply(&[Edit::Remove{id:4}]).unwrap();
         assert_eq!((stats.components,stats.retained_plans,stats.rebuilt_plans),(3,1,2));
+        assert!(!stats.global_partition_recomputed);
+        assert_eq!(stats.repartitioned_factors,2);
         let (value,stats)=n.evaluate(0).unwrap();
         assert_eq!(value,60);
         assert_eq!(stats.historical_hits,2);
@@ -476,5 +528,36 @@ mod tests{
             let expected=dynamic::contract(3,&blocks,32).unwrap().value;
             assert_eq!(n.evaluate(32).unwrap().0,expected);
         }
+    }
+
+    #[test]
+    fn large_independent_graph_restricts_only_one_component(){
+        let mut n=network(64);
+        let edits:Vec<_>=(0..64).map(|i|put(i as u64,vec![v(64,&[i])],&[1,0])).collect();
+        let initial=n.apply(&edits).unwrap();
+        assert_eq!(initial.components,64);
+        assert!(initial.global_partition_recomputed);
+        assert_eq!(n.evaluate(64).unwrap().0,1);
+        let stats=n.apply(&[put(17,vec![v(64,&[17])],&[1,1])]).unwrap();
+        assert!(stats.partition_recomputed);
+        assert!(!stats.global_partition_recomputed);
+        assert_eq!(stats.repartitioned_factors,0);
+        assert_eq!(stats.retained_plans,63);
+        assert_eq!(stats.rank,63);
+        assert_eq!(n.evaluate(0).unwrap().0,2);
+    }
+
+    #[test]
+    fn narrowing_a_multiform_factor_repartitions_its_old_block_only(){
+        let mut n=network(4);
+        let a=v(4,&[0]);let b=v(4,&[1]);
+        n.apply(&[put(1,vec![a.clone(),b.clone()],&[1,2,3,4]),
+            put(2,vec![v(4,&[2])],&[1,0]),put(3,vec![v(4,&[3])],&[1,0])]).unwrap();
+        assert_eq!(n.evaluate(32).unwrap().0,10);
+        let stats=n.apply(&[put(1,vec![a,b],&[1,2,1,2])]).unwrap();
+        assert!(!stats.global_partition_recomputed);
+        assert_eq!(stats.repartitioned_factors,1);
+        assert_eq!(stats.retained_plans,2);
+        assert_eq!(n.evaluate(32).unwrap().0,6);
     }
 }
