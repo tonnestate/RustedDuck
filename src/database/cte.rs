@@ -3921,6 +3921,11 @@ impl Database{
             for r in &q.relations{
                 if r.series_source.as_ref().is_some_and(|s|s.input_columns.iter().flatten()
                     .any(|n|n.qualifier.as_deref()==Some(outer))){return Ok(true);}
+                if r.unnest_source.as_ref().is_some_and(|s|matches!(&s.input,sql::Scalar::Column(n) if n.qualifier.as_deref()==Some(outer)))||
+                    r.json_source.as_ref().is_some_and(|s|[&s.document,&s.path].iter().any(|a|
+                        matches!(a,sql::JsonArgument::Column(n) if n.qualifier.as_deref()==Some(outer)))){
+                    return Ok(true);
+                }
                 if let Some(d)=&r.derived{
                     if !d.lateral&&self.deep_parameter_capture(&parse_subquery(self,&d.query)?,outer,depth+1)?{return Ok(true);}
                 }
@@ -3930,7 +3935,7 @@ impl Database{
     }
     fn dependent_dynamic_layout(q:&Select)->bool{
         !q.ctes.is_empty()||q.relations.iter().any(|r|r.derived.is_some()||
-            (r.alias!=".scalar_unit"&&r.series_source.is_some()))||
+            (r.alias!=".scalar_unit"&&r.series_source.is_some())||r.unnest_source.is_some()||r.json_source.is_some())||
             q.set_ops.iter().any(|(_,rhs)|Self::dependent_dynamic_layout(rhs))
     }
     // A single affine source has a statically known schema even
@@ -3991,11 +3996,69 @@ impl Database{
         }
         Ok(())
     }
+    // Expand captured row-producing functions using the same typed
+    // codecs as ordinary FROM sources. A NULL argument supplies zero
+    // rows but still binds the declared element/output schema.
+    fn materialize_dependent_expansions(&mut self,q:&mut Select,capture:DependentBinding<'_>,
+        cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let (parameter,names,types,row)=capture;
+        let shadowed=q.relations.iter().any(|r|r.alias==parameter.alias);
+        let bind=|n:&sql::Name|->Result<(LogicalType,&Value),DatabaseError>{
+            if shadowed||n.qualifier.as_deref()!=Some(parameter.alias.as_str()){
+                return Err(error("dependent expansion requires qualified enclosing parameter"));
+            }
+            let i=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown dependent expansion parameter"))?;
+            let ty=*types.get(i).ok_or_else(||error("dependent expansion schema mismatch"))?;
+            let value=match row{Some(r)=>r.get(i).ok_or_else(||error("dependent expansion row mismatch"))?,None=>&Value::Null};
+            Ok((ty,value))
+        };
+        for relation in &mut q.relations{
+            let entry=if let Some(source)=relation.unnest_source.take(){
+                if let sql::Scalar::Column(n)=&source.input{
+                    let (ty,value)=bind(n)?;
+                    let (child,child_ty,names,types)=from_unnest_schema(ty,false,&source)?;
+                    let nested=super::typed_arithmetic::unnest_input_value(ty,value)?;
+                    let mut dictionary=super::Dictionary::default();
+                    let rows=from_unnest_rows(nested,&child,child_ty,source.ordinality,&mut dictionary,
+                        &mut 0,&mut 0,self.limits.max_table_rows)?;
+                    charge(cells,rows.len().max(1),wide::width(&types))?;
+                    self.build_cte(names,types,rows)?
+                }else{self.constant_from_unnest(source,cells,scope)?}
+            }else if let Some(mut source)=relation.json_source.take(){
+                let json=crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|error("invalid JSON type"))?;
+                let read=|arg:sql::JsonArgument,document:bool|->Result<sql::JsonArgument,DatabaseError>{
+                    let sql::JsonArgument::Column(n)=arg else{return Ok(arg);};
+                    let (ty,value)=bind(&n)?;
+                    if ty!=LogicalType::Varchar&&!(document&&ty==json){
+                        return Err(error("dependent JSON requires JSON or VARCHAR document and VARCHAR path"));
+                    }
+                    let value=match value{
+                        Value::Null=>None,
+                        Value::Text(v) if ty==LogicalType::Varchar=>Some(v.to_string()),
+                        Value::Nested(_,bytes) if ty==json=>match crate::nested::NestedType::Json.decode_value(bytes)
+                            .map_err(|_|error("invalid dependent JSON payload"))?{
+                            crate::nested::NestedValue::Json(v)=>Some(v),
+                            _=>return Err(error("invalid dependent JSON value")),
+                        },
+                        _=>return Err(error("invalid dependent JSON argument")),
+                    };
+                    Ok(sql::JsonArgument::Literal(value))
+                };
+                source.document=read(source.document,true)?;
+                source.path=read(source.path,false)?;
+                self.json_relation(source,cells)?
+            }else{continue;};
+            let name=temporary_relation_name(&self.catalog,scope.len(),"dependent_expansion")?;
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();scope.push((name,None));
+        }
+        Ok(())
+    }
     fn materialize_dependent_set_inputs(&mut self,q:&mut Select,capture:DependentBinding<'_>,
         cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         if !q.ctes.is_empty(){return Err(error("branch-local WITH requires a parenthesized set operand"));}
         self.materialize_ordinary_derived_sources_scoped(q,cells,scope,Some(capture))?;
         self.materialize_dependent_series(q,capture,cells,scope)?;
+        self.materialize_dependent_expansions(q,capture,cells,scope)?;
         for (_,rhs) in &mut q.set_ops{
             self.materialize_dependent_set_inputs(rhs,capture,cells,scope)?;
         }
@@ -4175,7 +4238,7 @@ impl Database{
         let inner=if let Some(inner)=bound_inner{inner}else{parse_subquery(self,&source.query)?};
         if !(1..=7).contains(&inner.relations.len())||inner.joins.len()+1!=inner.relations.len()||
             inner.using_join.is_some()||inner.asof||inner.positional||
-            inner.relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some())||
+            inner.relations.iter().any(|r|r.ppr_source.is_some())||
             has_scalar_projection_subqueries(&inner)||has_mark_filter(&inner){
             return Err(error("derived LATERAL requires a scalar SELECT or up to seven supported inner inputs"));
         }
@@ -4194,7 +4257,8 @@ impl Database{
                 if relation.alias==outer_alias||!aliases.insert(relation.alias.as_str()){
                     return Err(error("unsupported inner source, duplicate or shadowed LATERAL alias"));
                 }
-                if relation.derived.is_some()||relation.series_source.is_some()||inner.ctes.iter().any(|c|c.name==relation.table){
+                if relation.derived.is_some()||relation.series_source.is_some()||relation.unnest_source.is_some()||
+                    relation.json_source.is_some()||inner.ctes.iter().any(|c|c.name==relation.table){
                     local_schemas.push(Vec::new());continue;
                 }
                 let e=self.catalog.get(&relation.table).ok_or_else(||error("unknown LATERAL inner table"))?;
@@ -4321,6 +4385,8 @@ impl Database{
                         self.materialize_ordinary_derived_sources_scoped(&mut query,cells,&mut local_scope,
                             Some((&parameter,&parameter_names,&parameter_types,parameter_row.as_deref())))?;
                         self.materialize_dependent_series(&mut query,(&parameter,&parameter_names,&parameter_types,
+                            parameter_row.as_deref()),cells,&mut local_scope)?;
+                        self.materialize_dependent_expansions(&mut query,(&parameter,&parameter_names,&parameter_types,
                             parameter_row.as_deref()),cells,&mut local_scope)?;
                         if query.relations.iter().any(|r|r.derived.is_some()){
                             let mut capture=false;
@@ -4456,7 +4522,7 @@ impl Database{
         // never guess whether an unqualified name belongs to an
         // unknown local schema or an outer lexical coordinate.
         let deferred=q.relations.iter().map(|r|r.derived.is_some()||
-            (r.alias!=".scalar_unit"&&r.series_source.is_some())||
+            (r.alias!=".scalar_unit"&&r.series_source.is_some())||r.unnest_source.is_some()||r.json_source.is_some()||
             inherited_ctes.contains(&r.table)||q.ctes.iter().any(|c|c.name==r.table)).collect::<Vec<_>>();
         let local_schemas=q.relations.iter().zip(&deferred).map(|(r,&defer)|{
             if r.alias==".scalar_unit"||defer{Ok(Vec::new())}else{
@@ -4541,6 +4607,22 @@ impl Database{
                         return Err(error("chained dependent series requires a qualified outer argument"));
                     }
                     bind(n)?;
+                }
+            }
+        }
+        for r in &mut q.relations{
+            let bind_arg=|n:&mut sql::Name|->Result<(),DatabaseError>{
+                if n.qualifier.is_none()||local_scope.relations.iter().any(|r|n.qualifier.as_ref()==Some(&r.alias)){
+                    return Err(error("chained dependent expansion requires qualified outer argument"));
+                }
+                bind(n)
+            };
+            if let Some(source)=&mut r.unnest_source{
+                if let sql::Scalar::Column(n)=&mut source.input{bind_arg(n)?;}
+            }
+            if let Some(source)=&mut r.json_source{
+                for arg in [&mut source.document,&mut source.path]{
+                    if let sql::JsonArgument::Column(n)=arg{bind_arg(n)?;}
                 }
             }
         }
@@ -7314,6 +7396,42 @@ mod dependent_series_quotient_tests{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(0)],vec![Value::Integer(1),Value::Integer(1)],
             vec![Value::Integer(2),Value::Integer(0)],vec![Value::Integer(2),Value::Integer(1)],vec![Value::Integer(2),Value::Integer(2)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod captured_expansion_source_tests{
+    use super::*;
+    #[test]
+    fn captured_unnest_preserves_null_elements_and_ordinality(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT,x BIGINT[])","INSERT INTO a VALUES (1,[7,NULL,9]),(2,[]),(3,NULL)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v,d.o FROM a LEFT JOIN LATERAL (SELECT u.v,u.o FROM unnest(a.x) WITH ORDINALITY AS u(v,o)) d ON TRUE ORDER BY 1,3";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows,vec![vec![i(1),i(7),i(1)],vec![i(1),z.clone(),i(2)],vec![i(1),i(9),i(3)],
+            vec![i(2),z.clone(),z.clone()],vec![i(3),z.clone(),z]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn captured_json_document_and_path_in_cte(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,j VARCHAR,p VARCHAR)").unwrap();
+        db.execute(r#"INSERT INTO a VALUES (1,'{"a":[1,2]}','$.a'),(2,'{"a":[]}','$.a'),(3,NULL,'$')"#).unwrap();
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (WITH x AS (SELECT e.key FROM json_each(a.j,a.p) AS e) SELECT COUNT(*) AS n FROM x) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(0)],
+            vec![Value::Integer(3),Value::Integer(0)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn captured_invalid_json_restores_private_scope(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(j VARCHAR)").unwrap();
+        db.execute("INSERT INTO a VALUES ('invalid')").unwrap();
+        assert!(db.execute("SELECT d.k FROM a CROSS JOIN LATERAL (SELECT e.key AS k FROM json_each(a.j) AS e) d").is_err());
         assert_eq!(db.catalog.len(),1);
     }
 }
