@@ -219,14 +219,40 @@ impl VersionStore {
     pub fn diff(&self, from: CommitId, to: CommitId)
         -> Result<Vec<Change>, VersionError>
     {
-        let a = self.get_commit(from)?.snapshot();
-        let b = self.get_commit(to)?.snapshot();
-        let keys: BTreeSet<_> = a.keys().chain(b.keys()).collect();
-        Ok(keys.into_iter().filter_map(|key| {
-            let before = a.get(key).copied();
-            let after = b.get(key).copied();
-            (before != after).then(|| Change { key: key.clone(), before, after })
-        }).collect())
+        let a = &self.get_commit(from)?.snapshot;
+        let b = &self.get_commit(to)?.snapshot;
+        if Arc::ptr_eq(a, b) { return Ok(Vec::new()); }
+        // Both maps are canonically ordered. Merge their iterators rather
+        // than allocating a key union and performing repeated tree lookups.
+        let mut left = a.iter().peekable();
+        let mut right = b.iter().peekable();
+        let mut result = Vec::new();
+        loop {
+            let order = match (left.peek(), right.peek()) {
+                (Some((l, _)), Some((r, _))) => l.cmp(r),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => break,
+            };
+            match order {
+                std::cmp::Ordering::Less => {
+                    let (key, value) = left.next().expect("peeked entry");
+                    result.push(Change { key: key.clone(), before: Some(*value), after: None });
+                }
+                std::cmp::Ordering::Greater => {
+                    let (key, value) = right.next().expect("peeked entry");
+                    result.push(Change { key: key.clone(), before: None, after: Some(*value) });
+                }
+                std::cmp::Ordering::Equal => {
+                    let (key, before) = left.next().expect("peeked entry");
+                    let (_, after) = right.next().expect("peeked entry");
+                    if before != after {
+                        result.push(Change { key: key.clone(), before: Some(*before), after: Some(*after) });
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 
     fn ancestors(&self, id: CommitId) -> Result<BTreeSet<CommitId>, VersionError> {
@@ -309,6 +335,28 @@ mod tests {
         assert_eq!(store.diff(a, b).unwrap().len(), 1);
         assert_eq!(store.diff(root, b).unwrap().len(), 2);
         assert_eq!(store.get_commit(b).unwrap().parents(), &[a]);
+    }
+
+    #[test]
+    fn streaming_diff_matches_key_union_and_reverse() {
+        let mut store = VersionStore::new();
+        let root = store.genesis();
+        let a = store.commit("main", root, vec![put("a", b"x"), put("c", b"y"), put("e", b"z")], "a").unwrap();
+        let b = store.commit("main", a, vec![Edit::Remove(key("a")), put("b", b"x"), put("c", b"z"), put("f", b"y")], "b").unwrap();
+        let empty = store.commit("main", b, vec![], "note").unwrap();
+        let l = store.get_commit(a).unwrap().snapshot();
+        let r = store.get_commit(b).unwrap().snapshot();
+        let keys: BTreeSet<_> = l.keys().chain(r.keys()).collect();
+        let expected: Vec<_> = keys.into_iter().filter_map(|k| {
+            let before = l.get(k).copied();
+            let after = r.get(k).copied();
+            (before != after).then(|| Change { key:k.clone(), before, after })
+        }).collect();
+        assert_eq!(store.diff(a,b).unwrap(), expected);
+        let reverse: Vec<_> = expected.into_iter().map(|c| Change { key:c.key, before:c.after, after:c.before }).collect();
+        assert_eq!(store.diff(b,a).unwrap(), reverse);
+        assert!(store.diff(b,empty).unwrap().is_empty());
+        assert!(store.diff(b,b).unwrap().is_empty());
     }
 
     #[test]
