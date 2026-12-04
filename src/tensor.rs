@@ -1,6 +1,8 @@
 //! Exact bounded integer matrix factorization by unimodular row operations.
 //! No division of SQL values and no floating point. Failed arithmetic,
 //! work limits or reconstruction leave the original plan untouched.
+pub mod adaptive;
+
 pub(crate) const MAX_DIM:usize=32;
 const MAX_WORK:usize=131_072;
 type Matrix=Vec<Vec<i128>>;
@@ -2650,6 +2652,16 @@ impl TensorTrain{
     /// Only paired bond states are retained between consecutive modes.
     /// The supplied trains define the grid values by construction.
     pub fn weighted_grid_inner(&self,rhs:&Self,weights:&[Vec<u64>],
+        work:&mut usize)->Option<i128>{
+        if let Some(result)=self.weighted_grid_inner_adaptive(rhs,weights,MAX_DIM*MAX_DIM,work){
+            return Some(result.value);
+        }
+        // Checked intermediate growth may differ by association. Retry
+        // the original order only within the still-available allowance.
+        self.weighted_grid_inner_direct(rhs,weights,work)
+    }
+
+    fn weighted_grid_inner_direct(&self,rhs:&Self,weights:&[Vec<u64>],
         work:&mut usize)->Option<i128>{
         if self.shape!=rhs.shape||weights.len()!=self.shape.len()||
             weights.iter().zip(&self.shape).any(|(w,&n)|w.len()!=n){return None;}
