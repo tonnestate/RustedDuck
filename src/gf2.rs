@@ -2,6 +2,9 @@
 //! PNP-001 T270/T271: Fourier cancellation is evaluated over a signed ring,
 //! never in the Boolean or natural-number semiring. All arithmetic is checked.
 //! Coordinates are explicitly binary; this API does not infer parity from SQL.
+
+pub mod mobius;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gf2Error {
     InvalidShape,
