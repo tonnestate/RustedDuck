@@ -307,6 +307,53 @@ mod tests{
             ReviewCertificateLimits{max_edge_visits:0,..ReviewCertificateLimits::default()}).is_err());
     }
     #[test]
+    fn certificate_is_independent_of_local_commit_and_content_ids(){
+        let (source,at)=fixture();
+        let l=ReviewLimits::default();let c=ReviewCertificateLimits::default();
+        let cert=source.review_index(at,l).unwrap().to_certificate(&source,c).unwrap();
+        let mut target=VersionStore::new();
+        target.commit("main",target.genesis(),vec![Edit::Put(k("local"),b"unrelated".to_vec())],"local").unwrap();
+        let r=ReplicaLimits::default();
+        let bundle=source.export_replica(at,&target.replica_inventory(r).unwrap(),r).unwrap();
+        let tip=bundle.tip;
+        let imported=target.import_replica("remote",None,tip,bundle,r).unwrap();
+        assert_ne!(at,imported);
+        assert_eq!(source.snapshot_digest(at).unwrap(),target.snapshot_digest(imported).unwrap());
+        let index=verify(&target,imported,&cert).unwrap();
+        assert_eq!(index.states(),&source.audit_knowledge(at,l.knowledge).unwrap().states);
+        assert_eq!(index.to_certificate(&target,c).unwrap(),cert);
+    }
+
+    #[test]
+    fn all_three_vertex_dependency_topologies_match_full_audit(){
+        // Includes self loops, multiple cyclic components, empty premises,
+        // disconnected nodes and cycle descendants; stale targets vary.
+        let l=ReviewLimits::default();let c=ReviewCertificateLimits::default();
+        let keys=[k("a"),k("b"),k("c")];
+        for mask in 0..512usize{
+            let mut s=VersionStore::new();
+            let a=s.commit("main",s.genesis(),keys.iter().map(|key|Edit::Put(key.clone(),key.name.as_bytes().to_vec())).collect(),"base").unwrap();
+            let mut edits=Vec::new();
+            for v in 0..3{
+                let target=if mask&(1<<(v*3+v))!=0{
+                    Revision::from_payload(keys[v].clone(),b"older").unwrap()
+                }else{s.revision(a,&keys[v]).unwrap()};
+                let premises=(0..3).filter(|u|mask&(1<<(u*3+v))!=0)
+                    .map(|u|s.revision(a,&keys[u]).unwrap()).collect();
+                edits.push(Derivation{target,premises}.into_edit().unwrap());
+            }
+            if mask&1!=0{edits.push(s.refutation_edit(a,&keys[1],&keys[2]).unwrap());}
+            let b=s.commit("main",a,edits,"graph").unwrap();
+            let expected=s.audit_knowledge(b,l.knowledge).unwrap();
+            let original=s.review_index(b,l).unwrap();
+            let cert=original.to_certificate(&s,c).unwrap();
+            let restored=verify(&s,b,&cert).unwrap();
+            assert_eq!(restored.states(),&expected.states,"topology {mask}");
+            assert_eq!(restored.all_issues().collect::<Vec<_>>(),original.all_issues().collect::<Vec<_>>(),"topology {mask}");
+        }
+    }
+
+    #[test]
     fn empty_snapshot_and_global_admission_limits(){
         let (s,b)=fixture();let c=ReviewCertificateLimits::default();let l=ReviewLimits::default();
         let g=s.genesis();
