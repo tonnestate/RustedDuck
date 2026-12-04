@@ -13,6 +13,7 @@ pub mod incremental;
 pub mod canonical;
 pub mod evolution;
 pub mod dynamic_recursive;
+pub mod parallel;
 pub(crate) mod relational;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
