@@ -60,6 +60,8 @@ fn transfer(a:&Core,b:&Core,state:&[i128],weights:&[u64],plan:TransferPlan)->Opt
     let (al,ar,bl,br)=(a.left,a.right,b.left,b.right);
     if state.len()!=al.checked_mul(bl)?||a.axis!=b.axis||weights.len()!=a.axis{return None;}
     let mut next=vec![0i128;ar.checked_mul(br)?];
+    let active:Vec<_>=weights.iter().enumerate().filter(|&(_,w)|*w!=0).collect();
+    if active.len()!=plan.active_observations{return None;}
     match plan.order{
         TransferOrder::Direct=>{
             for l in 0..al{for m in 0..bl{
@@ -67,7 +69,7 @@ fn transfer(a:&Core,b:&Core,state:&[i128],weights:&[u64],plan:TransferPlan)->Opt
                 if old==0{continue;}
                 for r in 0..ar{for n in 0..br{
                     let mut local=0i128;
-                    for (i,&w) in weights.iter().enumerate(){
+                    for &(i,&w) in &active{
                         weighted(&mut local,a.at(l,i,r),b.at(m,i,n),i128::from(w))?;
                     }
                     accumulate(&mut next[r*br+n],old,local)?;
@@ -77,8 +79,7 @@ fn transfer(a:&Core,b:&Core,state:&[i128],weights:&[u64],plan:TransferPlan)->Opt
         TransferOrder::LeftFirst=>{
             // tmp[r,m] = sum_l A[l,i,r] S[l,m].
             let mut tmp=vec![0i128;plan.scratch_cells];
-            for (i,&w) in weights.iter().enumerate(){
-                if w==0{continue;}
+            for &(i,&w) in &active{
                 tmp.fill(0);
                 for l in 0..al{for r in 0..ar{
                     let x=a.at(l,i,r);
@@ -97,8 +98,7 @@ fn transfer(a:&Core,b:&Core,state:&[i128],weights:&[u64],plan:TransferPlan)->Opt
         TransferOrder::RightFirst=>{
             // tmp[l,n] = sum_m S[l,m] B[m,i,n].
             let mut tmp=vec![0i128;plan.scratch_cells];
-            for (i,&w) in weights.iter().enumerate(){
-                if w==0{continue;}
+            for &(i,&w) in &active{
                 tmp.fill(0);
                 for l in 0..al{for m in 0..bl{
                     let x=state[l*bl+m];
