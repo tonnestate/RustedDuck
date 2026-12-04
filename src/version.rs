@@ -21,6 +21,8 @@ mod semantic_merge;
 pub use semantic_merge::{Gf2MergeLimits, Gf2Resolution, Gf2MergeReceipt, Gf2MergeError};
 pub use replica::{PortableEdit, PortableCommit, ReplicaInventory, ReplicaBundle, ReplicaLimits, ReplicaError, ReplicaIndexStats};
 mod knowledge;
+mod knowledge_index;
+pub use knowledge_index::{KnowledgeIndex, KnowledgeImpact, ImpactLimits, ImpactStats, ImpactError};
 mod context;
 mod protocol;
 mod transaction;
