@@ -11,6 +11,7 @@ pub mod dynamic;
 pub mod ir;
 pub mod incremental;
 pub mod canonical;
+pub mod evolution;
 pub(crate) mod relational;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
