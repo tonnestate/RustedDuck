@@ -326,6 +326,13 @@ impl VersionStore{
                 f.allow(&["op","branch"])?;
                 acknowledgement(self.head(f.text("branch")?)?,max)
             }
+            "identify"=>{
+                f.allow(&["op","encoding","payload"])?;
+                let bytes=payload(&f,limits.context.max_logical_payload_bytes)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"digest\":")?;
+                w.hex(&Self::payload_digest(&bytes))?;w.raw("}")?;Ok(w.out)
+            }
             "branch"=>{
                 f.allow(&["op","name","at"])?;
                 let at=f.id("at")?;
@@ -418,6 +425,22 @@ mod tests{
         assert!(reply.contains(r#""encoding":"utf8""#));
         let reply=run(&mut s,&format!(r#"{{"op":"recall","at":"1","roots":[{{"kind":"fact","name":"a"}}],"known":[{}]}}"#,w.out));
         assert!(reply.contains(r#""payloads":[],"logical_payload_bytes":12,"transfer_payload_bytes":0"#));
+    }
+    #[test]
+    fn identify_and_atomic_revision_pinning(){
+        let mut s=VersionStore::new();
+        let reply=run(&mut s,r#"{"op":"identify","encoding":"utf8","payload":"premise"}"#);
+        let id=VersionStore::payload_digest(b"premise");
+        let mut w=Writer::new(100);w.hex(&id).unwrap();
+        assert_eq!(reply,format!(r#"{{"ok":true,"digest":{}}}"#,w.out));
+        let target=VersionStore::payload_digest(b"result");
+        let mut t=Writer::new(100);t.hex(&target).unwrap();
+        let request=format!(r#"{{"op":"remember","branch":"main","expected":"0","message":"atomic","edits":[{{"action":"put","key":{{"kind":"fact","name":"a"}},"encoding":"utf8","payload":"premise"}},{{"action":"put","key":{{"kind":"theorem","name":"b"}},"encoding":"utf8","payload":"result"}},{{"action":"derive","target":{{"key":{{"kind":"theorem","name":"b"}},"digest":{}}},"premises":[{{"key":{{"kind":"fact","name":"a"}},"digest":{}}}]}}]}}"#,t.out,w.out);
+        run(&mut s,&request);
+        let response=run(&mut s,r#"{"op":"verify","at":"1","roots":[{"kind":"theorem","name":"b"}]}"#);
+        assert!(response.contains(r#""state":"current""#));
+        assert!(!response.contains("needs_review"));
+        assert_eq!(s.commit_count(),2);
     }
     #[test]
     fn strict_schema_stale_and_mutation_budget(){
