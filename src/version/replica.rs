@@ -51,6 +51,7 @@ pub struct ReplicaBundle{
 #[derive(Clone,Copy,Debug)]
 pub struct ReplicaLimits{
     pub max_index_records:usize,
+    pub max_bundle_bytes:usize,
     pub max_index_bytes:usize,
     pub max_commits:usize,
     pub max_edits:usize,
@@ -64,7 +65,7 @@ pub struct ReplicaLimits{
 }
 impl Default for ReplicaLimits{
     fn default()->Self{
-        Self{max_index_records:1_000_000,max_index_bytes:512*1024*1024,
+        Self{max_index_records:1_000_000,max_bundle_bytes:192*1024*1024,max_index_bytes:512*1024*1024,
             max_commits:4096,max_edits:1_000_000,max_metadata_bytes:64*1024*1024,
             max_payloads:65536,max_payload_bytes:32*1024*1024,
             max_total_payload_bytes:128*1024*1024,max_snapshot_entries:8_000_000,
@@ -101,6 +102,127 @@ fn metadata_cost(c:&PortableCommit)->Result<usize>{
         charge(&mut n,e.key.name.len(),usize::MAX,"metadata")?;
     }
     Ok(n)
+}
+const MAGIC:&[u8;8]=b"RDRPL001";
+fn checksum(bytes:&[u8])->VersionDigest{
+    let mut h=Sha256::new();h.update(b"RustedDuck/MVC/replica-bundle/v1\0");h.update(bytes);
+    h.finalize().into()
+}
+struct BundleWriter{bytes:Vec<u8>,max:usize}
+impl BundleWriter{
+    fn put(&mut self,bytes:&[u8])->Result<()>{
+        if bytes.len()>self.max.saturating_sub(self.bytes.len()){return Err(ReplicaError::Limit("bundle bytes"));}
+        self.bytes.extend_from_slice(bytes);Ok(())
+    }
+    fn number(&mut self,n:usize)->Result<()>{self.put(&(n as u64).to_le_bytes())}
+    fn blob(&mut self,bytes:&[u8])->Result<()>{self.number(bytes.len())?;self.put(bytes)}
+}
+struct BundleReader<'a>{bytes:&'a [u8]}
+impl<'a> BundleReader<'a>{
+    fn take(&mut self,n:usize)->Result<&'a [u8]>{
+        if n>self.bytes.len(){return Err(ReplicaError::Invalid("truncated bundle"));}
+        let (a,b)=self.bytes.split_at(n);self.bytes=b;Ok(a)
+    }
+    fn byte(&mut self)->Result<u8>{Ok(self.take(1)?[0])}
+    fn digest(&mut self)->Result<VersionDigest>{Ok(self.take(32)?.try_into().expect("digest width"))}
+    fn number(&mut self)->Result<usize>{
+        usize::try_from(u64::from_le_bytes(self.take(8)?.try_into().expect("integer width")))
+            .map_err(|_|ReplicaError::Limit("integer width"))
+    }
+    fn count(&mut self,max:usize,min:usize)->Result<usize>{
+        let n=self.number()?;
+        if n>max{return Err(ReplicaError::Limit("bundle records"));}
+        if n>self.bytes.len()/min{return Err(ReplicaError::Invalid("record count exceeds input"));}
+        Ok(n)
+    }
+    fn blob(&mut self,max:usize)->Result<&'a [u8]>{
+        let n=self.number()?;
+        if n>max{return Err(ReplicaError::Limit("bundle blob"));}
+        self.take(n)
+    }
+    fn string(&mut self,max:usize)->Result<String>{
+        Ok(std::str::from_utf8(self.blob(max)?).map_err(|_|ReplicaError::Invalid("UTF-8"))?.to_owned())
+    }
+}
+impl ReplicaBundle{
+    /// Bounded canonical transport encoding. The footer detects corruption,
+    /// not authorship. import_replica still checks the trusted tip and DAG.
+    pub fn to_bytes(&self,l:ReplicaLimits)->Result<Vec<u8>>{
+        if self.commits.len()>l.max_commits||self.payloads.len()>l.max_payloads{
+            return Err(ReplicaError::Limit("bundle records"));
+        }
+        let mut w=BundleWriter{bytes:Vec::new(),max:l.max_bundle_bytes};
+        w.put(MAGIC)?;w.put(&self.tip)?;w.number(self.commits.len())?;
+        let mut edits=0;let mut metadata=0;
+        for c in &self.commits{
+            charge(&mut edits,c.edits.len(),l.max_edits,"bundle edits")?;
+            charge(&mut metadata,metadata_cost(c)?,l.max_metadata_bytes,"bundle metadata")?;
+            if c.parents.len()>2{return Err(ReplicaError::Invalid("commit parents"));}
+            if c.calculated_digest()!=c.digest{return Err(ReplicaError::DigestMismatch);}
+            w.put(&c.digest)?;w.put(&[c.parents.len() as u8])?;
+            for p in &c.parents{w.put(p)?;}
+            w.blob(c.message.as_bytes())?;w.number(c.edits.len())?;
+            for e in &c.edits{
+                w.put(&[reason::key_tag(e.key.kind)])?;w.blob(e.key.name.as_bytes())?;
+                match e.after{None=>w.put(&[0])?,Some(d)=>{w.put(&[1])?;w.put(&d)?;}}
+            }
+        }
+        w.number(self.payloads.len())?;let mut bytes=0;
+        for (d,p) in &self.payloads{
+            if p.len()>l.max_payload_bytes{return Err(ReplicaError::Limit("payload bytes"));}
+            charge(&mut bytes,p.len(),l.max_total_payload_bytes,"bundle payload bytes")?;
+            if VersionStore::payload_digest(p)!=*d{return Err(ReplicaError::DigestMismatch);}
+            w.put(d)?;w.blob(p)?;
+        }
+        let digest=checksum(&w.bytes);w.put(&digest)?;Ok(w.bytes)
+    }
+    /// Decode within explicit expansion limits; no state is installed.
+    pub fn from_bytes(input:&[u8],l:ReplicaLimits)->Result<Self>{
+        if input.len()>l.max_bundle_bytes{return Err(ReplicaError::Limit("bundle bytes"));}
+        let end=input.len().checked_sub(32).ok_or(ReplicaError::Invalid("short bundle"))?;
+        let (body,footer)=input.split_at(end);
+        if checksum(body).as_slice()!=footer{return Err(ReplicaError::DigestMismatch);}
+        let mut r=BundleReader{bytes:body};
+        if r.take(8)?!=MAGIC{return Err(ReplicaError::Invalid("bundle version"));}
+        let tip=r.digest()?;let n=r.count(l.max_commits,49)?;
+        let mut commits=Vec::with_capacity(n);let mut edits_total=0;let mut metadata=0;
+        for _ in 0..n{
+            let digest=r.digest()?;let p=r.byte()? as usize;
+            if p>2{return Err(ReplicaError::Invalid("commit parents"));}
+            let mut parents=Vec::with_capacity(p);
+            for _ in 0..p{parents.push(r.digest()?);}
+            charge(&mut metadata,48+32*p,l.max_metadata_bytes,"bundle metadata")?;
+            let message=r.string(l.max_metadata_bytes.saturating_sub(metadata))?;
+            charge(&mut metadata,message.len(),l.max_metadata_bytes,"bundle metadata")?;
+            let n=r.count(l.max_edits.saturating_sub(edits_total),10)?;
+            charge(&mut edits_total,n,l.max_edits,"bundle edits")?;
+            let mut edits=Vec::with_capacity(n.min(l.max_metadata_bytes.saturating_sub(metadata)/42));
+            for _ in 0..n{
+                charge(&mut metadata,42,l.max_metadata_bytes,"bundle metadata")?;
+                let kind=reason::key_kind(r.byte()?).map_err(|_|ReplicaError::Invalid("object kind"))?;
+                let name=r.string(l.max_metadata_bytes.saturating_sub(metadata))?;
+                charge(&mut metadata,name.len(),l.max_metadata_bytes,"bundle metadata")?;
+                let after=match r.byte()?{0=>None,1=>Some(r.digest()?),_=>return Err(ReplicaError::Invalid("edit opcode"))};
+                edits.push(PortableEdit{key:ObjectKey::new(kind,name),after});
+            }
+            let c=PortableCommit{digest,parents,message,edits};
+            if c.calculated_digest()!=digest{return Err(ReplicaError::DigestMismatch);}
+            commits.push(c);
+        }
+        let n=r.count(l.max_payloads,40)?;let mut payloads=BTreeMap::new();let mut bytes=0;
+        for _ in 0..n{
+            let digest=r.digest()?;
+            if payloads.keys().next_back().map_or(false,|p|p>=&digest){
+                return Err(ReplicaError::Invalid("noncanonical payload order"));
+            }
+            let payload=r.blob(l.max_payload_bytes.min(l.max_total_payload_bytes.saturating_sub(bytes)))?;
+            charge(&mut bytes,payload.len(),l.max_total_payload_bytes,"bundle payload bytes")?;
+            if VersionStore::payload_digest(payload)!=digest{return Err(ReplicaError::DigestMismatch);}
+            payloads.insert(digest,Arc::from(payload));
+        }
+        if !r.bytes.is_empty(){return Err(ReplicaError::Invalid("trailing bundle bytes"));}
+        Ok(Self{tip,commits,payloads})
+    }
 }
 struct Index{
     contents:BTreeMap<VersionDigest,ContentId>,
@@ -367,6 +489,25 @@ mod tests{
         assert_eq!(b.get_commit(r).unwrap().parents().len(),2);
         let merged=b.merge("main",local,r,"local merge").unwrap();
         assert_eq!(b.get_commit(merged).unwrap().snapshot().len(),3);
+    }
+    #[test]
+    fn bounded_transport_roundtrip_and_corruption(){
+        let l=ReplicaLimits::default();let mut a=VersionStore::new();
+        let x=a.commit("main",a.genesis(),vec![put("a",b"data")],"test").unwrap();
+        let bundle=a.export_replica(x,&ReplicaInventory::default(),l).unwrap();
+        let bytes=bundle.to_bytes(l).unwrap();
+        assert_eq!(ReplicaBundle::from_bytes(&bytes,l).unwrap(),bundle);
+        for i in [0,7,40,bytes.len()-1]{
+            let mut bad=bytes.clone();bad[i]^=1;
+            assert!(ReplicaBundle::from_bytes(&bad,l).is_err());
+        }
+        assert!(ReplicaBundle::from_bytes(&bytes,ReplicaLimits{max_bundle_bytes:10,..l}).is_err());
+        assert!(ReplicaBundle::from_bytes(&bytes,ReplicaLimits{max_payload_bytes:1,..l}).is_err());
+        let mut b=VersionStore::new();let root=b.genesis();
+        let decoded=ReplicaBundle::from_bytes(&bytes,l).unwrap();
+        let tip=decoded.tip;
+        let y=b.import_replica("main",Some(root),tip,decoded,l).unwrap();
+        assert_eq!(b.get(y,&k("a")).unwrap(),Some(&b"data"[..]));
     }
     #[test]
     fn bad_bundle_never_publishes_any_state(){
