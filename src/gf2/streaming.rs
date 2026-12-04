@@ -34,7 +34,7 @@ impl std::error::Error for StreamingError{
         match self{Self::Io(e)=>Some(e),Self::Math(_)=>None}
     }
 }
-type Result<T>=std::result::Result<T,StreamingError>;
+pub(crate) type Result<T>=std::result::Result<T,StreamingError>;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct StreamingBudget{
@@ -75,7 +75,7 @@ pub struct StreamingContraction{
 static NEXT_DIRECTORY:AtomicU64=AtomicU64::new(0);
 const IO_BUFFER:usize=4096;
 
-struct Store{
+pub(crate) struct Store{
     path:PathBuf,
     width:usize,
     words:usize,
@@ -88,23 +88,23 @@ struct Store{
 }
 
 #[derive(Debug)]
-struct Run{
+pub(crate) struct Run{
     path:PathBuf,
-    count:usize,
-    shift:u32,
+    pub(crate) count:usize,
+    pub(crate) shift:u32,
 }
 
 struct Writer{
     run:Run,
     file:BufWriter<File>,
 }
-struct Reader{
+pub(crate) struct Reader{
     file:BufReader<File>,
     remaining:usize,
 }
 
 impl Store{
-    fn new(parent:&Path,width:usize,budget:StreamingBudget)->Result<Self>{
+    pub(crate) fn new(parent:&Path,width:usize,budget:StreamingBudget)->Result<Self>{
         let words=width/64+usize::from(width%64!=0);
         let record_bytes=words.checked_mul(8).and_then(|n|n.checked_add(16))
             .ok_or(Gf2Error::Overflow)?;
@@ -135,7 +135,7 @@ impl Store{
         Ok(Writer{run:Run{path,count:0,shift:127},file:BufWriter::with_capacity(IO_BUFFER,file)})
     }
 
-    fn reader(&self,run:&Run)->Result<Reader>{
+    pub(crate) fn reader(&self,run:&Run)->Result<Reader>{
         let file=File::open(&run.path)?;
         let bytes=run.count.checked_mul(self.record_bytes).ok_or(Gf2Error::Overflow)?;
         if file.metadata()?.len()!=u64::try_from(bytes).map_err(|_|Gf2Error::Overflow)?{
@@ -149,7 +149,7 @@ impl Store{
         self.stats.io_records+=1;Ok(())
     }
 
-    fn product(&mut self)->Result<()>{
+    pub(crate) fn product(&mut self)->Result<()>{
         if self.stats.products>=self.budget.products{return Err(Gf2Error::StateBudget.into());}
         self.stats.products+=1;Ok(())
     }
@@ -168,7 +168,7 @@ impl Store{
         Ok(())
     }
 
-    fn read(&mut self,reader:&mut Reader)->Result<Option<(BitVector,i128)>>{
+    pub(crate) fn read(&mut self,reader:&mut Reader)->Result<Option<(BitVector,i128)>>{
         if reader.remaining==0{return Ok(None);}
         self.io()?;
         let mut words=Vec::with_capacity(self.words);
@@ -181,16 +181,20 @@ impl Store{
         Ok(Some((BitVector::from_words(self.width,words)?,value)))
     }
 
+    pub(crate) fn note_stage(&mut self,count:usize){
+        self.stats.peak_stage_support=self.stats.peak_stage_support.max(count);
+    }
+
     /// On successful contraction require removal of the empty scratch
     /// directory. Error paths still use best-effort RAII cleanup.
-    fn complete(mut self)->Result<StreamingStats>{
+    pub(crate) fn complete(mut self)->Result<StreamingStats>{
         if self.live_bytes!=0{return Err(Gf2Error::NonIntegral.into());}
         fs::remove_dir(&self.path)?;
         self.completed=true;
         Ok(self.stats)
     }
 
-    fn remove(&mut self,run:Run)->Result<()>{
+    pub(crate) fn remove(&mut self,run:Run)->Result<()>{
         fs::remove_file(run.path)?;
         self.live_bytes=self.live_bytes.checked_sub(run.count.checked_mul(self.record_bytes)
             .ok_or(Gf2Error::Overflow)?).ok_or(Gf2Error::NonIntegral)?;
@@ -237,14 +241,16 @@ fn merge(store:&mut Store,left:Run,right:Run)->Result<Run>{
     Ok(out)
 }
 
-struct Accumulator{
+pub(crate) struct Accumulator{
     buffer:BTreeMap<BitVector,i128>,
     levels:Vec<Option<Run>>,
 }
 impl Accumulator{
-    fn new()->Self{Self{buffer:BTreeMap::new(),levels:Vec::new()}}
-    fn add(&mut self,store:&mut Store,key:BitVector,value:i128)->Result<()>{
+    pub(crate) fn new()->Self{Self{buffer:BTreeMap::new(),levels:Vec::new()}}
+    pub(crate) fn add(&mut self,store:&mut Store,key:BitVector,value:i128)->Result<()>{
         if value==0{return Ok(());}
+        if store.budget.buffer_terms==0{return Err(Gf2Error::StateBudget.into());}
+        if key.width()!=store.width{return Err(Gf2Error::InvalidShape.into());}
         if let Some(old)=self.buffer.get_mut(&key){
             *old=old.checked_add(value).ok_or(Gf2Error::Overflow)?;
             if *old==0{self.buffer.remove(&key);}
@@ -271,7 +277,7 @@ impl Accumulator{
             }
         }
     }
-    fn finish(mut self,store:&mut Store)->Result<Option<Run>>{
+    pub(crate) fn finish(mut self,store:&mut Store)->Result<Option<Run>>{
         self.flush(store)?;
         let mut out=None;
         for run in self.levels.into_iter().flatten(){
@@ -285,19 +291,19 @@ impl Accumulator{
 /// the first suffix in which it was introduced. Existing pivots never
 /// change, so the pivots stamped >= first span exactly that suffix.
 /// This replaces a full cloned basis at every stage with one basis.
-struct SuffixBasis{
+pub(crate) struct SuffixBasis{
     pivots:BTreeMap<usize,(usize,BitVector)>,
 }
 impl SuffixBasis{
-    fn new()->Self{Self{pivots:BTreeMap::new()}}
-    fn insert(&mut self,stage:usize,mut row:BitVector)->Result<()>{
+    pub(crate) fn new()->Self{Self{pivots:BTreeMap::new()}}
+    pub(crate) fn insert(&mut self,stage:usize,mut row:BitVector)->Result<()>{
         while let Some(p)=row.highest(){
             if let Some((_,old))=self.pivots.get(&p){row.xor_assign(old)?;}
             else{self.pivots.insert(p,(stage,row));break;}
         }
         Ok(())
     }
-    fn contains(&self,first:usize,mut row:BitVector)->Result<bool>{
+    pub(crate) fn contains(&self,first:usize,mut row:BitVector)->Result<bool>{
         while let Some(p)=row.highest(){
             match self.pivots.get(&p){
                 Some((stage,old)) if *stage>=first=>row.xor_assign(old)?,
