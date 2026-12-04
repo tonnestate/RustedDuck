@@ -3918,12 +3918,13 @@ impl Database{
             if self.deep_parameter_capture(rhs,outer,depth+1)?{return Ok(true);}
         }
         if !q.relations.iter().any(|r|r.alias==outer){
+            let argument=|n:&sql::Name|Self::dependent_source_argument(n,outer,q.relations.len()==1);
             for r in &q.relations{
                 if r.series_source.as_ref().is_some_and(|s|s.input_columns.iter().flatten()
-                    .any(|n|n.qualifier.as_deref()==Some(outer))){return Ok(true);}
-                if r.unnest_source.as_ref().is_some_and(|s|matches!(&s.input,sql::Scalar::Column(n) if n.qualifier.as_deref()==Some(outer)))||
+                    .any(&argument)){return Ok(true);}
+                if r.unnest_source.as_ref().is_some_and(|s|matches!(&s.input,sql::Scalar::Column(n) if argument(n)))||
                     r.json_source.as_ref().is_some_and(|s|[&s.document,&s.path].iter().any(|a|
-                        matches!(a,sql::JsonArgument::Column(n) if n.qualifier.as_deref()==Some(outer)))){
+                        matches!(a,sql::JsonArgument::Column(n) if argument(n)))){
                     return Ok(true);
                 }
                 if let Some(d)=&r.derived{
@@ -3937,6 +3938,11 @@ impl Database{
         !q.ctes.is_empty()||q.relations.iter().any(|r|r.derived.is_some()||
             (r.alias!=".scalar_unit"&&r.series_source.is_some())||r.unnest_source.is_some()||r.json_source.is_some())||
             q.set_ops.iter().any(|(_,rhs)|Self::dependent_dynamic_layout(rhs))
+    }
+    // Arguments are bound before a table function creates its output.
+    // In a sole FROM source no local preceding binding exists.
+    fn dependent_source_argument(n:&sql::Name,outer:&str,sole:bool)->bool{
+        match n.qualifier.as_deref(){Some(q)=>q==outer,None=>sole}
     }
     // A single affine source has a statically known schema even
     // when its cardinality depends on the parameter. Include every
@@ -3955,7 +3961,7 @@ impl Database{
         if columns.iter().collect::<BTreeSet<_>>().len()!=columns.len(){return None;}
         let mut support=Self::lateral_support(q,outer,names,&[columns])?;
         for n in source.input_columns.iter().flatten(){
-            if n.qualifier.as_deref()!=Some(outer){return None;}
+            if !Self::dependent_source_argument(n,outer,true){return None;}
             support.push(names.iter().position(|v|v==&n.column)?);
         }
         support.sort_unstable();support.dedup();
@@ -3968,14 +3974,15 @@ impl Database{
         cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         let (parameter,names,types,row)=capture;
         let shadowed=q.relations.iter().any(|r|r.alias==parameter.alias);
+        let sole=q.relations.len()==1;
         for relation in &mut q.relations{
             if relation.alias==".scalar_unit"{continue;}
             let Some(mut source)=relation.series_source.take()else{continue;};
             if source.args.len()!=source.input_columns.len(){return Err(error("dependent series argument width mismatch"));}
             for (arg,binding) in source.args.iter_mut().zip(&mut source.input_columns){
                 let Some(n)=binding.take()else{continue;};
-                if shadowed||n.qualifier.as_deref()!=Some(parameter.alias.as_str()){
-                    return Err(error("dependent series arguments require qualified enclosing parameters"));
+                if shadowed||!Self::dependent_source_argument(&n,&parameter.alias,sole){
+                    return Err(error("ambiguous dependent series argument or unknown qualifier"));
                 }
                 let i=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown dependent series parameter"))?;
                 let t=*types.get(i).ok_or_else(||error("dependent series schema mismatch"))?;
@@ -4005,7 +4012,7 @@ impl Database{
         if relation.alias==outer{return None;}
         let mut arguments=Vec::new();
         let mut bind=|n:&sql::Name|->Option<LogicalType>{
-            if n.qualifier.as_deref()!=Some(outer){return None;}
+            if !Self::dependent_source_argument(n,outer,true){return None;}
             let i=names.iter().position(|v|v==&n.column)?;
             arguments.push(i);Some(types[i])
         };
@@ -4036,9 +4043,10 @@ impl Database{
         cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         let (parameter,names,types,row)=capture;
         let shadowed=q.relations.iter().any(|r|r.alias==parameter.alias);
+        let sole=q.relations.len()==1;
         let bind=|n:&sql::Name|->Result<(LogicalType,&Value),DatabaseError>{
-            if shadowed||n.qualifier.as_deref()!=Some(parameter.alias.as_str()){
-                return Err(error("dependent expansion requires qualified enclosing parameter"));
+            if shadowed||!Self::dependent_source_argument(n,&parameter.alias,sole){
+                return Err(error("ambiguous dependent expansion argument or unknown qualifier"));
             }
             let i=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown dependent expansion parameter"))?;
             let ty=*types.get(i).ok_or_else(||error("dependent expansion schema mismatch"))?;
@@ -4633,25 +4641,36 @@ impl Database{
                 _=>return Err(error("specialized chained LATERAL projection not supported")),
             }
         }
-        // Series arguments must bind outside their own source. Keep
-        // unsupported sibling-source references out of this rewrite.
-        for r in &mut q.relations{
-            if let Some(series)=&mut r.series_source{
-                for n in series.input_columns.iter_mut().flatten(){
-                    if n.qualifier.is_none()||local_scope.relations.iter().any(|r|n.qualifier.as_ref()==Some(&r.alias)){
-                        return Err(error("chained dependent series requires a qualified outer argument"));
+        // FROM-function arguments precede their own output schema.
+        // Resolve sole-source unqualified names in the enclosing
+        // prefix, with immediate lexical scope ahead of the ancestor.
+        let bind_arg=|n:&mut sql::Name|->Result<(),DatabaseError>{
+            if n.qualifier.is_some(){
+                if local_scope.relations.iter().any(|r|n.qualifier.as_ref()==Some(&r.alias)){
+                    return Err(error("local sibling table-function arguments not yet supported"));
+                }
+                return bind(n);
+            }
+            if local_scope.relations.len()!=1{return Err(error("ambiguous chained table-function argument"));}
+            let mut found=None;let mut inherited=None;
+            for (side,columns) in schemas.iter().enumerate(){
+                if !visible[side]{continue;}
+                let target=if ancestor==Some(aliases[side].as_str()){&mut inherited}else{&mut found};
+                for (col,name) in columns.iter().enumerate(){
+                    if name==&n.column{
+                        if target.is_some(){return Err(error("ambiguous enclosing table-function argument"));}
+                        *target=Some((side,col));
                     }
-                    bind(n)?;
                 }
             }
-        }
+            let (side,col)=found.or(inherited).ok_or_else(||error("unknown enclosing table-function argument"))?;
+            n.qualifier=Some(prefix.alias.clone());n.column=format!("_using_{side}_{col}");
+            Ok(())
+        };
         for r in &mut q.relations{
-            let bind_arg=|n:&mut sql::Name|->Result<(),DatabaseError>{
-                if n.qualifier.is_none()||local_scope.relations.iter().any(|r|n.qualifier.as_ref()==Some(&r.alias)){
-                    return Err(error("chained dependent expansion requires qualified outer argument"));
-                }
-                bind(n)
-            };
+            if let Some(series)=&mut r.series_source{
+                for n in series.input_columns.iter_mut().flatten(){bind_arg(n)?;}
+            }
             if let Some(source)=&mut r.unnest_source{
                 if let sql::Scalar::Column(n)=&mut source.input{bind_arg(n)?;}
             }
@@ -7506,6 +7525,42 @@ mod captured_expansion_quotient_tests{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(1)],
             vec![Value::Integer(3),Value::Integer(2)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod sole_dependent_function_binding_tests{
+    use super::*;
+    #[test]
+    fn sole_range_argument_binds_before_same_named_output(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (2),(3)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.k FROM a CROSS JOIN LATERAL (SELECT r.k FROM range(k) AS r(k)) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(2),i(0)],vec![i(2),i(1)],vec![i(3),i(0)],vec![i(3),i(1)],vec![i(3),i(2)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn chained_unqualified_argument_resolves_only_visible_prefix(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (1),(2)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (SELECT r.v FROM range(u) AS r(v)) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(1),i(0)],vec![i(1),i(1)],vec![i(2),i(0)],vec![i(2),i(1)],vec![i(2),i(2)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn unqualified_json_capture_in_local_definition(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(j VARCHAR)").unwrap();
+        db.execute("INSERT INTO a VALUES ('[1,2]')").unwrap();
+        let q="SELECT d.n FROM a CROSS JOIN LATERAL (WITH x AS (SELECT e.key FROM json_each(j) AS e) SELECT COUNT(*) AS n FROM x) d";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2)]]);
         assert_eq!(db.catalog.len(),1);
     }
 }
