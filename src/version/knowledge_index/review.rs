@@ -23,6 +23,7 @@ pub struct ReviewStats{
     pub reused_keys:usize,
     pub rechecked_edges:usize,
     pub revision_bytes:usize,
+    pub closure_edges:usize,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ReviewTransition{
@@ -111,7 +112,7 @@ fn prepare_review(store:&VersionStore,index:&KnowledgeIndex,snapshot:&Snapshot,o
     // can be no edge from the region to a vertex outside it afterwards.
     let mut work=impact.stats.traversed_edges;
     let region=closure(&index.reverse,Some(overlay),&seeds,l.impact,&mut work)?;
-    let mut stats=ReviewStats{rechecked_keys:region.len(),..ReviewStats::default()};
+    let mut stats=ReviewStats{rechecked_keys:region.len(),closure_edges:work-impact.stats.traversed_edges,..ReviewStats::default()};
     let mut local=BTreeMap::<ObjectKey,Local>::new();let mut seen=BTreeSet::new();
     for key in &region{
         let d=declaration(index,updates,0,key);
@@ -306,6 +307,37 @@ mod tests{
         assert_eq!(index.state(&k("x")),None);assert!(index.is_clear());
         index.advance(&s,b).unwrap();check(&s,&index);
     }
+    #[test]
+    fn mixed_revision_edits_match_full_audit_across_history(){
+        let mut s=VersionStore::new();let mut head=s.genesis();
+        let mut index=s.review_index(head,ReviewLimits::default()).unwrap();
+        let mut seed=17u64;
+        for i in 0..240usize{
+            seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let name=format!("v{}",(seed>>32)%8);
+            let other=format!("v{}",(seed>>40)%8);
+            let key=k(&name);let p=k(&other);
+            let revision=|key:&ObjectKey|{
+                Revision::from_payload(key.clone(),s.get(head,key).unwrap().unwrap_or(b"missing")).unwrap()
+            };
+            let edits=match i%7{
+                0|1=>vec![Edit::Put(key,seed.to_le_bytes().to_vec())],
+                2 if s.get(head,&key).unwrap().is_some()=>vec![Edit::Remove(key)],
+                3=>vec![Derivation{target:revision(&key),premises:vec![revision(&p)]}.into_edit().unwrap()],
+                4 if key!=p=>vec![Refutation{target:revision(&key),evidence:revision(&p)}.into_edit().unwrap()],
+                5 if s.get(head,&knowledge::metadata_key(0,&key)).unwrap().is_some()=>vec![Derivation::removal(&key)],
+                6 if s.get(head,&knowledge::metadata_key(1,&key)).unwrap().is_some()=>vec![Refutation::removal(&key)],
+                _=>Vec::new(),
+            };
+            head=s.commit("main",head,edits,"mixed edits").unwrap();
+            index.advance(&s,head).unwrap();check(&s,&index);
+            if i%19==0{
+                index.advance(&s,s.genesis()).unwrap();check(&s,&index);
+                index.advance(&s,head).unwrap();check(&s,&index);
+            }
+        }
+    }
+
     #[test]
     fn advance_failure_does_not_change_review_or_dependency_index(){
         let mut s=VersionStore::new();
