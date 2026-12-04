@@ -2655,7 +2655,13 @@ impl TensorTrain{
     /// The supplied trains define the grid values by construction.
     pub fn weighted_grid_inner(&self,rhs:&Self,weights:&[Vec<u64>],
         work:&mut usize)->Option<i128>{
-        if let Some(result)=self.weighted_grid_inner_adaptive(rhs,weights,MAX_DIM*MAX_DIM,work){
+        // Reserve the ordinary adaptive transfer budget before spending
+        // optional work on exact environment-rank discovery.
+        let policy=adaptive::ranked::RankTransferPolicy{
+            scratch_cells:8*MAX_DIM*MAX_DIM,
+            discovery_work:(*work/8).min(65_536),
+        };
+        if let Some(result)=self.weighted_grid_inner_ranked(rhs,weights,MAX_DIM*MAX_DIM,policy,work){
             return Some(result.value);
         }
         // Checked intermediate growth may differ by association. Retry
