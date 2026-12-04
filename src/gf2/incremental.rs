@@ -363,6 +363,24 @@ impl PreparedNetwork {
         Ok(job)
     }
 
+    /// Evaluate an admitted network without modifying its internal cache.
+    /// Used by an outer component scheduler; never spawns nested workers.
+    pub(crate) fn evaluate_readonly(&self,max_states:usize)->Result<u128,Gf2Error>{
+        let job=self.pending_job()?;
+        if job.states>max_states{return Err(Gf2Error::StateBudget);}
+        let mut values=Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks{
+            let value=match block.cached{
+                Some(v)=>v,None=>block.evaluate(&self.weights)?,
+            };
+            if value==0{return Ok(0);}
+            values.push(value);
+        }
+        let product=values.into_iter().try_fold(1u128,|a,b|
+            a.checked_mul(b).ok_or(Gf2Error::Overflow))?;
+        scale(product,self.width-self.rank)
+    }
+
     /// Explicit parallel execution of independent, uncached blocks.
     /// Admission covers all pending states and concurrent scratch words.
     /// No new cache entries are published unless the entire root value
