@@ -71,6 +71,9 @@ pub struct ReachStats{
     /// Rank of residual components examined before termination.
     pub residual_rank:usize,
     pub residual_components:usize,
+    pub residual_nullity:usize,
+    pub free_search_components:usize,
+    pub free_assignments:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -96,50 +99,109 @@ struct Line{
 #[derive(Clone,Copy)]
 struct BasisRow{value:TritVector,coeff:TritVector}
 
-/// If the residual columns are independent, their linear solution is
-/// unique. A coefficient 2 makes the Boolean-column problem infeasible.
-/// For dependent columns, only the linear consistency filter is used.
+/// Coordinates in a selected column basis, with at most 128 basis
+/// slots even when the number of original columns is greater than 128.
+struct AffineSystem{
+    pivot_columns:Vec<usize>,
+    free_columns:Vec<(usize,TritVector)>,
+    target:TritVector,
+}
+fn decompose(mut v:TritVector,basis:&[Option<BasisRow>;128],
+    stats:&mut ReachStats,l:ReachLimits)->Result<(TritVector,TritVector),Gf3Error>{
+    let mut coordinates=TritVector::ZERO;
+    while let Some(p)=v.pivot(){
+        tick(stats,l,1)?;
+        let Some(row)=basis[p]else{break;};
+        let k=v.coordinate(p);
+        v=v.quotient(row.value,p);
+        coordinates=coordinates.add(row.coeff.scaled(k));
+    }
+    Ok((v,coordinates))
+}
 fn linear(columns:&[Column],target:TritVector,stats:&mut ReachStats,l:ReachLimits)
-    ->Result<(bool,Option<TritVector>),Gf3Error>{
-    let track=columns.len()<=128;
+    ->Result<Option<AffineSystem>,Gf3Error>{
     let mut basis:[Option<BasisRow>;128]=[None;128];
-    let mut rank=0usize;
-    for (i,c) in columns.iter().enumerate(){
-        let mut v=c.value;
-        let mut coeff=if track{TritVector{ones:1u128<<i,twos:0}}else{TritVector::ZERO};
-        while let Some(p)=v.pivot(){
-            tick(stats,l,1)?;
-            if let Some(b)=basis[p]{
-                let k=v.coordinate(p);v=v.quotient(b.value,p);coeff=coeff.sub(b.coeff.scaled(k));
-            }else{
-                let k=v.coordinate(p);
-                basis[p]=Some(BasisRow{value:v.scaled(k),coeff:coeff.scaled(k)});
-                rank+=1;stats.residual_rank+=1;break;
-            }
+    let mut pivot_columns=Vec::new();
+    let mut free_columns=Vec::new();
+    for c in columns{
+        tick(stats,l,1)?;
+        let (residual,coordinates)=decompose(c.value,&basis,stats,l)?;
+        if let Some(p)=residual.pivot(){
+            let slot=pivot_columns.len();
+            // The new original column equals residual plus coordinates
+            // in the previous basis. Normalize the residual and its
+            // expression in the original independent columns together.
+            let k=residual.coordinate(p);
+            let unit=TritVector{ones:1u128<<slot,twos:0};
+            basis[p]=Some(BasisRow{value:residual.scaled(k),
+                coeff:unit.sub(coordinates).scaled(k)});
+            pivot_columns.push(c.index);
+        }else{
+            free_columns.push((c.index,coordinates));
         }
     }
-    let mut residual=target;let mut solution=TritVector::ZERO;
-    while let Some(p)=residual.pivot(){
-        tick(stats,l,1)?;
-        let Some(row)=basis[p]else{return Ok((false,None));};
-        let k=residual.coordinate(p);
-        residual=residual.quotient(row.value,p);solution=solution.add(row.coeff.scaled(k));
-    }
-    if rank==columns.len(){
-        Ok((solution.twos==0,Some(solution)))
-    }else{stats.independent_residual=false;Ok((true,None))}
+    stats.residual_rank+=pivot_columns.len();
+    stats.residual_nullity+=free_columns.len();
+    if !free_columns.is_empty(){stats.independent_residual=false;}
+    let (residual,target)=decompose(target,&basis,stats,l)?;
+    if residual!=TritVector::ZERO{return Ok(None);}
+    Ok(Some(AffineSystem{pivot_columns,free_columns,target}))
 }
 
+fn install_pivots(system:&AffineSystem,coordinates:TritVector,selected:&mut [bool]){
+    for (i,&index) in system.pivot_columns.iter().enumerate(){
+        selected[index]=coordinates.coordinate(i)==1;
+    }
+}
+/// Enumerate only Boolean free coordinates. Each pivot assignment is
+/// uniquely determined by the residual target in the independent basis.
+/// The binary carry loop changes the current residual incrementally,
+/// using O(nullity) bits rather than retaining a reachable-state table.
+fn search_free(system:&AffineSystem,selected:&mut [bool],stats:&mut ReachStats,l:ReachLimits)
+    ->Result<bool,Gf3Error>{
+    let mut bits=vec![false;system.free_columns.len()];
+    let mut residual=system.target;
+    stats.free_search_components+=1;
+    loop{
+        tick(stats,l,1)?;
+        stats.free_assignments=stats.free_assignments.checked_add(1).ok_or(Gf3Error::WorkBudget)?;
+        if residual.twos==0{
+            install_pivots(system,residual,selected);
+            for (i,&(index,_)) in system.free_columns.iter().enumerate(){selected[index]=bits[i];}
+            return Ok(true);
+        }
+        let mut i=0;
+        while i<bits.len()&&bits[i]{
+            tick(stats,l,1)?;
+            bits[i]=false;residual=residual.add(system.free_columns[i].1);i+=1;
+        }
+        if i==bits.len(){return Ok(false);}
+        tick(stats,l,1)?;
+        bits[i]=true;residual=residual.sub(system.free_columns[i].1);
+    }
+}
 #[derive(Clone,Copy)]
 struct Trace{value:TritVector,previous:usize,column:usize}
 fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
-    let (consistent,unique)=linear(columns,target,stats,l)?;
-    if !consistent{return Ok(false);}
-    if let Some(solution)=unique{
-        for (i,c) in columns.iter().enumerate(){selected[c.index]=solution.coordinate(i)==1;}
+    let Some(system)=linear(columns,target,stats,l)?else{return Ok(false);};
+    if system.target.twos==0{
+        install_pivots(&system,system.target,selected);
         return Ok(true);
     }
+    if system.free_columns.is_empty(){return Ok(false);}
+    let nullity=system.free_columns.len();
+    let rank=system.pivot_columns.len();
+    let assignments=u32::try_from(nullity).ok().and_then(|d|1usize.checked_shl(d));
+    let state_bound=3usize.saturating_pow(rank as u32);
+    // Fewer than three charged steps per complete free assignment on
+    // average, including the final binary carry. Only select the full
+    // enumeration when its conservative work bound fits the budget.
+    let use_free=assignments.map_or(false,|n|{
+        n.checked_mul(3).map_or(false,|w|w<=l.max_work.saturating_sub(stats.work))&&
+            (n<=state_bound||state_bound>l.max_states)
+    });
+    if use_free{return search_free(&system,selected,stats,l);}
     if l.max_states==0{return Err(Gf3Error::StateBudget);}
     let mut states=BTreeMap::from([(TritVector::ZERO,0usize)]);
     let mut trace=vec![Trace{value:TritVector::ZERO,previous:0,column:usize::MAX}];
@@ -370,7 +432,7 @@ mod tests{
     #[test]
     fn dependent_residual_is_bounded_and_not_silently_rejected(){
         let columns=[v(1,2),v(3,2),v(4,2)];
-        assert_eq!(reach_boolean(2,&columns,v(8,2),ReachLimits{max_states:1,..ReachLimits::default()}),Err(Gf3Error::StateBudget));
+        assert!(reach_boolean(2,&columns,v(8,2),ReachLimits{max_states:0,..ReachLimits::default()}).unwrap().witness.is_some());
         let r=reach_boolean(2,&columns,v(8,2),ReachLimits::default()).unwrap();
         assert!(verify_boolean(2,&columns,v(8,2),&r.witness.unwrap()));
         assert_eq!(reach_boolean(2,&columns,v(8,2),ReachLimits{max_work:0,..ReachLimits::default()}),Err(Gf3Error::WorkBudget));
@@ -403,6 +465,59 @@ mod tests{
         assert_eq!(solve_exact_one(0,&[],l).unwrap().witness,Some(vec![]));
         assert_eq!(solve_exact_one(1,&[[0,0,1]],l),Err(Gf3Error::InvalidShape));
     }
+    #[test]
+    fn affine_search_uses_nullity_instead_of_rank_state_space(){
+        // All 96 basis coordinates belong to one support component.
+        // The extra column has all coordinates one. Target all twos
+        // needs that free column plus all original basis columns.
+        let mut columns=Vec::new();
+        for i in 0..96{columns.push(TritVector{ones:1u128<<i,twos:0});}
+        let mask=(1u128<<96)-1;
+        columns.push(TritVector{ones:mask,twos:0});
+        let target=TritVector{ones:0,twos:mask};
+        let r=reach_boolean(96,&columns,target,ReachLimits{max_states:0,..ReachLimits::default()}).unwrap();
+        assert_eq!(r.stats.residual_rank,96);
+        assert_eq!(r.stats.residual_nullity,1);
+        assert_eq!(r.stats.free_assignments,2);
+        assert_eq!(r.stats.retained_states,0);
+        assert!(r.witness.unwrap().iter().all(|&x|x));
+    }
+    #[test]
+    fn affine_coordinates_match_brute_force_for_nontrivial_basis(){
+        // Call the residual kernel directly to exercise basis changes
+        // even in cases that the outer saturation would eliminate.
+        for a in 0..9{for b in 0..9{for c in 0..9{for d in 0..9{
+            let original=[v(a,2),v(b,2),v(c,2),v(d,2)];
+            let columns:Vec<_>=original.iter().copied().enumerate()
+                .map(|(index,value)|Column{index,value}).collect();
+            for t in 0..9{
+                let target=v(t,2);let mut stats=ReachStats{independent_residual:true,..ReachStats::default()};
+                let mut selected=vec![false;4];
+                let l=ReachLimits{max_states:0,..ReachLimits::default()};
+                let actual=residual_search(&columns,target,&mut selected,&mut stats,l).unwrap();
+                assert_eq!(actual,brute(&original,target));
+                if actual{assert!(verify_boolean(2,&original,target,&selected));}
+            }
+        }}}}
+    }
+    #[test]
+    fn large_nullity_preserves_bounded_state_fallback(){
+        let mut columns=vec![v(1,3),v(3,3),v(9,3)];
+        for i in 1..27{
+            let x=v(i,3);
+            if x.coordinate(x.pivot().unwrap())==1&&!columns.contains(&x){columns.push(x);}
+        }
+        // Thirteen distinct projective lines, rank three, nullity ten.
+        let residual:Vec<_>=columns.iter().copied().enumerate().map(|(index,value)|Column{index,value}).collect();
+        let mut stats=ReachStats{independent_residual:true,..ReachStats::default()};
+        let mut selected=vec![false;columns.len()];
+        let l=ReachLimits{max_states:1,max_work:1000,..ReachLimits::default()};
+        assert_eq!(residual_search(&residual,v(2,3),&mut selected,&mut stats,l),Err(Gf3Error::StateBudget));
+        let r=reach_boolean(3,&columns,v(2,3),ReachLimits::default()).unwrap();
+        assert!(verify_boolean(3,&columns,v(2,3),&r.witness.unwrap()));
+        assert_eq!(r.stats.free_search_components,0);
+    }
+
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
         let mut columns=Vec::new();let mut target=TritVector::ZERO;
