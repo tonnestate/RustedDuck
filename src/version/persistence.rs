@@ -426,12 +426,27 @@ impl VersionStore {
                 None => Arc::new(Snapshot::new()),
             };
             let mut delta: Vec<Change> = Vec::with_capacity(edits);
+            let mut delta_key_bytes=0usize;
             let mut next_len = base.len();
             let base_key_bytes = parents.first().map_or(0, |p| snapshot_key_bytes[p.0]);
             let mut next_key_bytes = base_key_bytes;
             for _ in 0..edits {
-                let key = if dictionary.is_empty(){ObjectKey { kind: kind(r.byte()?)?, name: r.string()? }}
-                    else{dictionary.get(r.number()?).ok_or(ArchiveError::Invalid("key dictionary reference"))?.clone()};
+                // Dictionary references can expand a short archive into
+                // many large owned names before snapshot validation. Bound
+                // the temporary delta names before cloning dictionary keys.
+                let key = if dictionary.is_empty(){
+                    let key=ObjectKey { kind:kind(r.byte()?)?,name:r.string()? };
+                    delta_key_bytes=delta_key_bytes.checked_add(key.name.len())
+                        .ok_or(ArchiveError::Limit("delta key bytes"))?;
+                    if delta_key_bytes>limits.max_snapshot_key_bytes{return Err(ArchiveError::Limit("delta key bytes"));}
+                    key
+                }else{
+                    let key=dictionary.get(r.number()?).ok_or(ArchiveError::Invalid("key dictionary reference"))?;
+                    delta_key_bytes=delta_key_bytes.checked_add(key.name.len())
+                        .ok_or(ArchiveError::Limit("delta key bytes"))?;
+                    if delta_key_bytes>limits.max_snapshot_key_bytes{return Err(ArchiveError::Limit("delta key bytes"));}
+                    key.clone()
+                };
                 if key.name.trim().is_empty() {
                     return Err(ArchiveError::Invalid("empty object name"));
                 }
