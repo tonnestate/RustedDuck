@@ -21,6 +21,19 @@ impl From<Gf2Error> for StreamingError{
 impl From<io::Error> for StreamingError{
     fn from(e:io::Error)->Self{Self::Io(e)}
 }
+impl std::fmt::Display for StreamingError{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match self{
+            Self::Math(e)=>write!(f,"exact streaming contraction: {e:?}"),
+            Self::Io(e)=>write!(f,"temporary Fourier run: {e}"),
+        }
+    }
+}
+impl std::error::Error for StreamingError{
+    fn source(&self)->Option<&(dyn std::error::Error+'static)>{
+        match self{Self::Io(e)=>Some(e),Self::Math(_)=>None}
+    }
+}
 type Result<T>=std::result::Result<T,StreamingError>;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -69,6 +82,7 @@ struct Store{
     record_bytes:usize,
     next_run:usize,
     live_bytes:usize,
+    completed:bool,
     budget:StreamingBudget,
     stats:StreamingStats,
 }
@@ -105,7 +119,7 @@ impl Store{
             }
             match builder.create(&path){
                 Ok(())=>return Ok(Self{path,width,words,record_bytes,next_run:0,
-                    live_bytes:0,budget,stats:StreamingStats::default()}),
+                    live_bytes:0,completed:false,budget,stats:StreamingStats::default()}),
                 Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,
                 Err(e)=>return Err(e.into()),
             }
@@ -167,6 +181,15 @@ impl Store{
         Ok(Some((BitVector::from_words(self.width,words)?,value)))
     }
 
+    /// On successful contraction require removal of the empty scratch
+    /// directory. Error paths still use best-effort RAII cleanup.
+    fn complete(mut self)->Result<StreamingStats>{
+        if self.live_bytes!=0{return Err(Gf2Error::NonIntegral.into());}
+        fs::remove_dir(&self.path)?;
+        self.completed=true;
+        Ok(self.stats)
+    }
+
     fn remove(&mut self,run:Run)->Result<()>{
         fs::remove_file(run.path)?;
         self.live_bytes=self.live_bytes.checked_sub(run.count.checked_mul(self.record_bytes)
@@ -175,7 +198,7 @@ impl Store{
     }
 }
 impl Drop for Store{
-    fn drop(&mut self){let _=fs::remove_dir_all(&self.path);}
+    fn drop(&mut self){if !self.completed{let _=fs::remove_dir_all(&self.path);}}
 }
 impl Writer{
     fn finish(mut self)->Result<Run>{
@@ -361,10 +384,10 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],directory:&Path,
         drop(reader);
         store.remove(live)?;
         let Some(run)=next.finish(&mut store)? else{
-            result.stats=store.stats;return Ok(result);
+            result.stats=store.complete()?;return Ok(result);
         };
         if run.count==0{
-            store.remove(run)?;result.stats=store.stats;return Ok(result);
+            store.remove(run)?;result.stats=store.complete()?;return Ok(result);
         }
         extracted=extracted.checked_add(run.shift as usize).ok_or(Gf2Error::Overflow)?;
         store.stats.peak_stage_support=store.stats.peak_stage_support.max(run.count);
@@ -378,8 +401,7 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],directory:&Path,
     let value=normalize(value>>live.shift,width.checked_add(extracted).ok_or(Gf2Error::Overflow)?,
         denominator)?.checked_mul(constant).ok_or(Gf2Error::Overflow)?;
     store.remove(live)?;
-    if store.live_bytes!=0{return Err(Gf2Error::NonIntegral.into());}
-    result.value=value;result.stats=store.stats;
+    result.value=value;result.stats=store.complete()?;
     Ok(result)
 }
 
@@ -477,5 +499,30 @@ mod tests{
         assert_eq!(r.rank,2);
         assert_eq!(r.record_bytes,24);
         assert_eq!(r.value,12u128<<98);
+    }
+
+    #[test]
+    fn contradictory_pins_cancel_in_the_external_merge(){
+        let root=root();
+        let a=[v(1,&[0])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[1,0]},
+            DynamicWeight{forms:&a,weights:&[0,1]}];
+        let result=contract(1,&blocks,&root.path,budget()).unwrap();
+        assert_eq!(result.value,0);
+        assert!(result.stats.products>0);
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(),0);
+    }
+
+    #[test]
+    fn truncated_run_is_an_io_failure_not_an_exact_zero(){
+        let root=root();
+        let mut store=Store::new(&root.path,2,budget()).unwrap();
+        let mut writer=store.writer().unwrap();
+        store.write(&mut writer,&v(2,&[1]),7).unwrap();
+        let run=writer.finish().unwrap();
+        OpenOptions::new().write(true).open(&run.path).unwrap().set_len(0).unwrap();
+        assert!(matches!(store.reader(&run),Err(StreamingError::Io(_))));
+        drop(store);
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(),0);
     }
 }
