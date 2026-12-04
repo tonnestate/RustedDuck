@@ -446,4 +446,29 @@ mod tests{
         assert_eq!(p.prefix,old);
         assert_eq!(p.evaluate(&mut 0).unwrap().0,expected);
     }
+
+    #[test]
+    fn unrepresentable_signed_difference_uses_exact_full_transfer(){
+        let a=Core{left:1,axis:1,right:1,values:vec![1]};
+        let b=a.clone();
+        let old=[i128::MIN];let new=[i128::MAX];let weights=[1];
+        assert!(difference(&new,&old).is_none());
+        let mut stats=DeltaStats::default();let mut remaining=10000;
+        let actual=apply_step(&a,&b,&old,&new,&old,&weights,&weights,64,
+            policy(),&mut remaining,&mut 100000,&mut stats).unwrap();
+        assert_eq!(actual,new);
+        assert_eq!(stats.full_transfers,1);
+        assert_eq!(stats.delta_transfers,0);
+    }
+
+    #[test]
+    fn signed_weight_delta_handles_full_unsigned_weight_range(){
+        let a=Core{left:1,axis:2,right:1,values:vec![1,1]};
+        let b=a.clone();let state=[1];
+        let w=[u64::MAX,0];let next=[0,u64::MAX];
+        let prior=[i128::from(u64::MAX)];
+        let actual=delta_candidate(&a,&b,&state,&state,&prior,&w,&next,
+            100000,policy(),&mut 100000).unwrap();
+        assert_eq!(actual,prior);
+    }
 }
