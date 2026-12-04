@@ -96,15 +96,16 @@ impl VersionStore{
         for key in allowed.intersection(&impact.delta.affected){
             queue.push_back(graph_recipe_key(key));
         }
+        let mut visited=BTreeSet::new();
         while let Some(key)=queue.pop_front(){
-            if impact.delta.affected.contains(&key){continue;}
-            if impact.delta.affected.len()>=limits.impact.max_affected{
+            if !visited.insert(key.clone()){continue;}
+            if !impact.delta.affected.contains(&key)&&impact.delta.affected.len()>=limits.impact.max_affected{
                 return Err(RefreshError::Limit("refresh impact keys"));
             }
             if allowed.contains(&key){queue.push_back(graph_recipe_key(&key));}
             for child in index.direct_dependents(&key){
                 charge(&mut impact.stats.traversed_edges,1,limits.impact.max_traversed_edges,"refresh impact edges")?;
-                if !impact.delta.affected.contains(child){queue.push_back(child.clone());}
+                if !visited.contains(child){queue.push_back(child.clone());}
             }
             impact.delta.affected.insert(key);
         }
@@ -198,6 +199,18 @@ impl VersionStore{
                     return Err(ReasonError::ReviewRequired(key,state).into());
                 }
                 refreshed.push(GraphRefreshEntry{key,commit:head,changed_value,stats:run.stats});
+            }
+            // Later recipe updates can invalidate indirect prerequisites
+            // of an earlier graph. Check the entire selected set against
+            // the final state before exposing any of the staged commits.
+            if !refreshed.is_empty(){
+                let audit=self.audit_knowledge(head,limits.graph.reason.knowledge)?;
+                for entry in &refreshed{
+                    let state=audit.states.get(&entry.key).copied().unwrap_or(ReviewState::Missing);
+                    if state!=ReviewState::Current{
+                        return Err(ReasonError::ReviewRequired(entry.key.clone(),state).into());
+                    }
+                }
             }
             Ok(RefreshReceipt{baseline,before:expected,commit:head,impact:impact.stats,refreshed})
         })();
