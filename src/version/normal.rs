@@ -97,6 +97,40 @@ impl Gf2NormalForm {
     pub(super) fn encoded_size(&self)->usize{24+16*self.rank()}
 }
 
+impl VersionStore {
+    /// Retrieve a canonical row space for an exact, currently admissible
+    /// historical revision. This does not rewrite the original object.
+    pub fn normalize_gf2(&self,at:CommitId,input:&Revision,limits:ReasonLimits)
+        ->Result<Gf2NormalForm,ReasonError>{
+        knowledge::check_key(&input.key)?;
+        let audit=self.audit_knowledge(at,limits.knowledge)?;
+        let state=audit.states.get(&input.key).copied().unwrap_or(ReviewState::Missing);
+        if !matches!(state,ReviewState::Current|ReviewState::Untracked){
+            return Err(ReasonError::ReviewRequired(input.key.clone(),state));
+        }
+        let id=*self.get_commit(at)?.snapshot().get(&input.key)
+            .ok_or_else(||ReasonError::StaleRevision(input.key.clone()))?;
+        let bytes=self.content(id).expect("snapshot content reference");
+        if bytes.len()>limits.max_input_bytes{return Err(ReasonError::Limit("input bytes"));}
+        if self.content_digest(id)!=Some(input.digest){
+            return Err(ReasonError::StaleRevision(input.key.clone()));
+        }
+        let n=bytes.len().checked_sub(24).ok_or(ReasonError::Invalid("GF2 matrix length"))?/16;
+        if n>limits.max_lanes{return Err(ReasonError::Limit("GF2 rows"));}
+        let cached=self.reason_cache.lock().ok().and_then(|mut cache|cache.normal(id));
+        let form=match cached{
+            Some(value)=>value,
+            None=>{
+                let value=Arc::new(Gf2NormalForm::from_payload(bytes,limits.max_lanes)?);
+                if let Ok(mut cache)=self.reason_cache.lock(){cache.insert_normal(id,Arc::clone(&value));}
+                value
+            }
+        };
+        if form.encoded_size()>limits.max_output_bytes{return Err(ReasonError::Limit("output bytes"));}
+        Ok(form.as_ref().clone())
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -150,6 +184,20 @@ mod tests{
                 assert_eq!(x.orthogonal().unwrap().orthogonal().unwrap(),*x);
             }
         }
+    }
+    #[test]
+    fn normalize_checks_revision_and_limits(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let k=ObjectKey::new(ObjectKind::State,"matrix");
+        let a=s.commit("main",root,vec![Edit::Put(k.clone(),encode_gf2_rows(3,&[1,2,3]).unwrap())],"input").unwrap();
+        let r=s.revision(a,&k).unwrap();let l=ReasonLimits::default();
+        let form=s.normalize_gf2(a,&r,l).unwrap();
+        assert_eq!(form.rows(),&[1,2]);
+        assert_eq!(s.normalize_gf2(a,&r,l).unwrap(),form);
+        assert!(matches!(s.normalize_gf2(a,&r,ReasonLimits{max_lanes:2,..l}),Err(ReasonError::Limit(_))));
+        assert!(matches!(s.normalize_gf2(a,&r,ReasonLimits{max_output_bytes:55,..l}),Err(ReasonError::Limit(_))));
+        let b=s.commit("main",a,vec![Edit::Put(k,encode_gf2_rows(3,&[2,1]).unwrap())],"equivalent").unwrap();
+        assert!(matches!(s.normalize_gf2(b,&r,l),Err(ReasonError::StaleRevision(_))));
     }
     #[test]
     fn width_and_high_bit_are_part_of_identity(){
