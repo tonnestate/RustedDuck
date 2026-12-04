@@ -742,6 +742,83 @@ mod tests {
     }
 
     #[test]
+    fn v3_structural_history_roundtrip_and_smaller_archive(){
+        let mut s=VersionStore::new();
+        let name="a-long-repeated-knowledge-object-key-for-graph-history";
+        let mut payload=b"RDGRAPH1".to_vec();
+        payload.extend((0..4000).map(|i|(i%251) as u8));
+        let root=s.genesis();
+        let mut head=s.commit("main",root,vec![put(name,&payload)],"initial").unwrap();
+        for i in 0..20 {
+            payload[100+i]^=1;payload[3000+i]^=2;
+            head=s.commit("main",head,vec![put(name,&payload)],"revision").unwrap();
+        }
+        let v1=s.to_archive().unwrap();
+        let v2=s.to_compact_archive().unwrap();
+        let v3=s.to_structural_archive().unwrap();
+        assert!(v3.len()<v2.len()/5);
+        assert!(v3.len()<v1.len()/5);
+        let reopened=VersionStore::from_archive(&v3,ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.to_archive().unwrap(),v1);
+        assert_eq!(reopened.to_structural_archive().unwrap(),v3);
+        assert_eq!(reopened.commit_digest(head).unwrap(),s.commit_digest(head).unwrap());
+        assert_eq!(reopened.get(head,&key(name)).unwrap(),Some(payload.as_slice()));
+        let mut r=Reader{remaining:&v3[8..v3.len()-32],limits:ArchiveLimits::default()};
+        let n=r.number().unwrap();
+        let mut prior=VersionStore::new();let mut total=0;
+        for i in 0..n{
+            r.digest().unwrap();
+            let decoded=read_compact_payload(&mut r,&prior,&mut total,3).unwrap();
+            assert_eq!(prior.intern(decoded),ContentId(i));
+        }
+        assert_eq!(r.byte().unwrap(),1);
+        assert_eq!(r.number().unwrap(),1);
+    }
+
+    #[test]
+    fn v3_splice_and_run_decoding_rejects_bad_references_and_expansion(){
+        let mut prior=VersionStore::new();
+        let base=b"RDGRAPH1abcdefghijklmnop".to_vec();
+        prior.intern(base.clone());
+        let limits=ArchiveLimits::default();
+        let mut patch=vec![4];number(&mut patch,0);number(&mut patch,10);
+        number(&mut patch,10);bytes(&mut patch,b"xyz");
+        let mut r=Reader{remaining:&patch,limits};let mut total=0;
+        let result=read_compact_payload(&mut r,&prior,&mut total,3).unwrap();
+        assert_eq!(result,structural_codec::splice(&base,10,10,b"xyz").unwrap());
+        assert_eq!(total,result.len());
+        let mut r=Reader{remaining:&patch,limits:ArchiveLimits{max_decoded_payload_bytes:1,..limits}};
+        assert!(matches!(read_compact_payload(&mut r,&prior,&mut 0,3),Err(ArchiveError::Limit(_))));
+        let mut r=Reader{remaining:&patch,limits};
+        assert!(read_compact_payload(&mut r,&prior,&mut 0,2).is_err());
+        let mut bad=patch.clone();bad[1..9].copy_from_slice(&99u64.to_le_bytes());
+        let mut r=Reader{remaining:&bad,limits};
+        assert!(read_compact_payload(&mut r,&prior,&mut 0,3).is_err());
+        let mut bad=vec![5];number(&mut bad,0);number(&mut bad,2);
+        number(&mut bad,10);bytes(&mut bad,b"xx");
+        number(&mut bad,11);bytes(&mut bad,b"y");
+        let mut r=Reader{remaining:&bad,limits};
+        assert!(read_compact_payload(&mut r,&prior,&mut 0,3).is_err());
+    }
+
+    #[test]
+    fn v3_omits_unprofitable_dictionary_and_preserves_old_readers(){
+        let mut s=VersionStore::new();
+        s.commit("main",s.genesis(),vec![put("a",b"plain")],"one").unwrap();
+        let v3=s.to_structural_archive().unwrap();
+        let mut r=Reader{remaining:&v3[8..v3.len()-32],limits:ArchiveLimits::default()};
+        assert_eq!(r.number().unwrap(),1);
+        r.digest().unwrap();
+        let prior=VersionStore::new();
+        assert_eq!(read_compact_payload(&mut r,&prior,&mut 0,3).unwrap(),b"plain");
+        assert_eq!(r.byte().unwrap(),0);
+        for bytes in [s.to_archive().unwrap(),s.to_compact_archive().unwrap(),v3]{
+            let reopened=VersionStore::from_archive(&bytes,ArchiveLimits::default()).unwrap();
+            assert_eq!(reopened.to_archive().unwrap(),s.to_archive().unwrap());
+        }
+    }
+
+    #[test]
     fn stable_identity_excludes_local_ids() {
         let mut a = VersionStore::new();
         let mut b = VersionStore::new();
