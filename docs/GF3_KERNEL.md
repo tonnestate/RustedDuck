@@ -27,10 +27,31 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   are direct summands. A target is reachable iff each component's target
   is reachable and its uncovered coordinates are zero. Process components
   separately; the state tables need not coexist.
-* Gaussian elimination over F3 rejects inconsistent linear targets. For
-  independent columns the solution is unique, so any coefficient 2
-  excludes a Boolean witness. No subset enumeration is needed in this case.
-* Remaining dependent components use bounded exact union growth
+* Gaussian elimination over F3 rejects inconsistent linear targets. Choose
+  r independent columns B and represent the remaining d=n-r columns as
+  B*C, and the target as B*y. The exact Boolean feasibility condition is
+  y-C*z in {0,1}^r for some z in {0,1}^d. The pivot assignment is unique
+  given z. Independent columns and targets with a Boolean basis
+  representation need no subset enumeration. Basis-coordinate bitplanes
+  use r slots rather than original column indices, including for n>128.
+* In the basis-coordinate system, connect coordinates when a free column
+  has nonzero coefficients in both. Each connected component contains
+  all the coordinates of each incident free column. Because pivot
+  variables are unit coordinate vectors, separate components share no
+  variables and feasibility factors exactly. This can expose direct
+  summands hidden by the original coordinate representation.
+* For each affine component, compare the free assignment bound 2^d
+  with the reachable-state upper bound 3^r. When the conservative
+  enumeration work bound fits the remaining work budget and the free
+  search is favored (or the state cap is smaller than the upper bound),
+  enumerate free Boolean choices with an incremental binary counter.
+  A residual is accepted exactly when it has no coefficient two.
+  At most 2^d assignments and fewer than 3*2^d charged enumeration
+  steps are needed; the working state is O(d+r) rather than a table
+  of all states. The planning bound excludes basis construction and
+  subsequent witness replay. It is not a guarantee of total runtime.
+* Otherwise dependent components use bounded exact union growth in
+  the independent basis coordinates
   R_{i+1}=R_i union (R_i+a_i), recording one predecessor per new state.
   Old state count is frozen at each step; a column cannot be used twice.
   A resource cap returns an error, never a false infeasibility result.
@@ -48,10 +69,28 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   It also checks the returned witness against the original integer clauses.
 
 The default caps are 65,536 columns, 1,000,000 residual states per component,
-and 50,000,000 charged work units. These are admission and operation-count
+and 50,000,000 charged work units. A zero table-state cap permits the affine
+search when its enumeration bound fits; it forbids the table fallback. These are admission and operation-count
 bounds, not precise allocator or runtime measurements.
 
 ## Structural consequences and validation scope
+
+For a connected family of 96 independent basis columns and one free
+column equal to their sum, the nullity is one. The target consisting of
+all coefficients two is decided after two free assignments, without a
+state table. This is a deterministic analytical fixture, not a measured
+benchmark. Another fixture uses 16 pairs of independent basis columns
+sharing an ambient coordinate, each with a third column equal to its
+pair's sum. The ambient support graph has one component; the affine
+support graph has 16. The solver examines two assignments per component
+for the selected target, rather than a Cartesian product of free choices.
+
+Additional fixtures cover 59,049 combinations of four columns and targets
+in F3^2 directly in the residual kernel, reconstruction with original
+column indices beyond 128, hidden direct summands, nullity-one search,
+and state-table fallback under large nullity. No native test execution
+is claimed.
+
 
 A family of 16 disjoint two-coordinate blocks, each with columns e1,e2,e1+e2,
 has seven reachable states per block and 7^16 reachable states globally.
