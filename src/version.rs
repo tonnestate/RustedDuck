@@ -118,6 +118,7 @@ enum MergePlan {
 #[derive(Debug)]
 pub struct VersionStore {
     content: Vec<Arc<[u8]>>,
+    content_hashes: Vec<std::sync::OnceLock<VersionDigest>>,
     interned: BTreeMap<Arc<[u8]>, ContentId>,
     commits: Vec<Commit>,
     branches: BTreeMap<String, CommitId>,
@@ -137,6 +138,7 @@ impl VersionStore {
         };
         Self {
             content: Vec::new(),
+            content_hashes: Vec::new(),
             interned: BTreeMap::new(),
             commits: vec![root],
             branches: BTreeMap::from([(String::from("main"), CommitId(0))]),
@@ -191,6 +193,7 @@ impl VersionStore {
         let bytes: Arc<[u8]> = bytes.into();
         let id = ContentId(self.content.len());
         self.content.push(Arc::clone(&bytes));
+        self.content_hashes.push(std::sync::OnceLock::new());
         self.interned.insert(bytes, id);
         id
     }
