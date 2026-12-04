@@ -175,7 +175,7 @@ fn is_metadata(key: &ObjectKey) -> bool {
     key.kind == ObjectKind::Relation && key.name.starts_with(PREFIX)
 }
 
-fn check_key(key: &ObjectKey) -> Result<(), KnowledgeError> {
+pub(super) fn check_key(key: &ObjectKey) -> Result<(), KnowledgeError> {
     if key.name.len() > MAX_NAME { return Err(KnowledgeError::Limit("key bytes")); }
     if key.name.trim().is_empty() || is_metadata(key) {
         return Err(KnowledgeError::InvalidRecord("invalid knowledge key"));
@@ -183,7 +183,7 @@ fn check_key(key: &ObjectKey) -> Result<(), KnowledgeError> {
     Ok(())
 }
 
-fn metadata_key(mode: u8, key: &ObjectKey) -> ObjectKey {
+pub(super) fn metadata_key(mode: u8, key: &ObjectKey) -> ObjectKey {
     ObjectKey::new(ObjectKind::Relation,
         format!("{PREFIX}{mode}:{}:{}", tag(key.kind), key.name))
 }
@@ -237,7 +237,7 @@ impl Refutation {
     pub fn removal(target: &ObjectKey) -> Edit { Edit::Remove(metadata_key(1, target)) }
 }
 
-enum Record { Derivation(Derivation), Refutation(Refutation) }
+pub(super) enum Record { Derivation(Derivation), Refutation(Refutation) }
 
 struct Reader<'a> { rest: &'a [u8] }
 impl<'a> Reader<'a> {
@@ -264,7 +264,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn decode(key: &ObjectKey, bytes: &[u8]) -> Result<Record, KnowledgeError> {
+pub(super) fn decode(key: &ObjectKey, bytes: &[u8]) -> Result<Record, KnowledgeError> {
     if bytes.len() > MAX_RECORD_BYTES { return Err(KnowledgeError::Limit("record bytes")); }
     let mut r = Reader { rest: bytes };
     if r.take(8)? != MAGIC { return Err(KnowledgeError::InvalidRecord("metadata version")); }
