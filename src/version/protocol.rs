@@ -26,6 +26,7 @@ pub enum MemoryJsonError {
     Version(VersionError),
     Knowledge(KnowledgeError),
     Context(ContextError),
+    ContextPlan(ContextPlanError),
     Merge(CheckedMergeError),
     Reason(ReasonError),
     Merkle(MerkleSyncError),
@@ -64,6 +65,7 @@ impl From<RefreshError> for MemoryJsonError {fn from(e:RefreshError)->Self{Self:
 impl From<ReviewCertificateError> for MemoryJsonError {
     fn from(e:ReviewCertificateError)->Self{Self::ReviewCertificate(e)}
 }
+impl From<ContextPlanError> for MemoryJsonError {fn from(e:ContextPlanError)->Self{Self::ContextPlan(e)}}
 impl MemoryJsonError {
     /// Stable coarse error codes. No user payload is echoed.
     pub fn code(&self)->&'static str {
@@ -77,6 +79,10 @@ impl MemoryJsonError {
             Self::Context(ContextError::ReviewRequired(..))=>"review_required",
             Self::Context(ContextError::Limit(_))=>"limit",
             Self::Context(_)=>"context_error",
+            Self::ContextPlan(ContextPlanError::WorkLimit(_))|Self::ContextPlan(ContextPlanError::Context(ContextError::Limit(_)))=>"limit",
+            Self::ContextPlan(ContextPlanError::Context(ContextError::ReviewRequired(..)))=>"review_required",
+            Self::ContextPlan(ContextPlanError::Invalid(_))=>"invalid_request",
+            Self::ContextPlan(_)=>"context_plan_error",
             Self::Merge(CheckedMergeError::ReviewRequired(_))=>"review_required",
             Self::Merge(CheckedMergeError::Version(VersionError::StaleHead{..}))=>"stale_head",
             Self::Merge(_)=>"merge_error",
@@ -846,6 +852,79 @@ impl VersionStore{
                     f.text("message")?,limits.context.knowledge)?;
                 acknowledgement(id,max)
             }
+            "plan_context"=>{
+                f.allow(&["op","at","roots","optional","known","policy","budget","certificate"])?;
+                let mut context=limits.context;
+                if let Some(n)=f.optional("budget"){
+                    let b=Fields::parse(n)?;
+                    b.allow(&["objects","edges","key_bytes","logical_payload_bytes","transfer_bytes"])?;
+                    for (field,cap) in [
+                        ("objects",&mut context.max_objects),("edges",&mut context.max_edges),
+                        ("key_bytes",&mut context.max_key_bytes),
+                        ("logical_payload_bytes",&mut context.max_logical_payload_bytes),
+                        ("transfer_bytes",&mut context.max_transfer_bytes)]{
+                        if let Some(value)=b.optional(field){
+                            let value=commit_id(text(value)?)?.0;
+                            *cap=(*cap).min(value);
+                        }
+                    }
+                }
+                let d=ContextPlanLimits::default();
+                let l=ContextPlanLimits{context,max_candidates:d.max_candidates.min(limits.max_edits),..d};
+                let mut optional=Vec::new();
+                for n in array(f.required("optional")?,l.max_candidates)?{
+                    let c=Fields::parse(n)?;c.allow(&["key","priority"])?;
+                    let raw=c.text("priority")?;
+                    if raw.is_empty()||!raw.bytes().all(|b|b.is_ascii_digit()){
+                        return Err(MemoryJsonError::Invalid("candidate priority"));
+                    }
+                    let priority=raw.parse::<u64>().map_err(|_|MemoryJsonError::Invalid("candidate priority"))?;
+                    optional.push(ContextCandidate{key:key(c.required("key")?)?,priority});
+                }
+                let at=f.id("at")?;let roots=roots(&f,context)?;let known=inventory(&f,context)?;
+                let policy=policy(&f)?;
+                let plan=if let Some(value)=f.optional("certificate"){
+                    let c=ReviewCertificateLimits::default();
+                    let c=ReviewCertificateLimits{max_bytes:c.max_bytes.min(limits.max_request_bytes/2),..c};
+                    let bytes=unhex(text(value)?,c.max_bytes)?;
+                    let index=self.review_from_certificate(at,&bytes,ReviewLimits{
+                        knowledge:context.knowledge,impact:impact_limits(limits),..ReviewLimits::default()},c)?;
+                    self.plan_context_indexed(at,&roots,&optional,&known,policy,l,&index)?
+                }else{self.plan_context(at,&roots,&optional,&known,policy,l)?};
+                let p=&plan.package;let mut w=Writer::new(max);
+                w.manifest_header(p.manifest())?;
+                w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
+                w.raw(",\"payloads\":")?;w.payloads(p)?;w.transfer_stats(p)?;
+                w.raw(",\"decisions\":[")?;
+                for (i,d) in plan.decisions.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"key\":")?;w.key(&d.key)?;
+                    w.raw(",\"priority\":")?;w.string(&d.priority.to_string())?;
+                    w.raw(&format!(r#","marginal_objects":{},"marginal_logical_bytes":{},"marginal_transfer_bytes":{},"omission":"#,
+                        d.marginal_objects,d.marginal_logical_bytes,d.marginal_transfer_bytes))?;
+                    match &d.omission{
+                        None=>w.raw("null")?,
+                        Some(ContextOmission::Budget(label))=>{
+                            w.raw("{\"type\":\"budget\",\"limit\":")?;w.string(label)?;w.raw("}")?;
+                        }
+                        Some(ContextOmission::Review{key,state})=>{
+                            w.raw("{\"type\":\"review\",\"key\":")?;w.key(key)?;
+                            w.raw(",\"state\":")?;
+                            w.string(match state{
+                                ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+                                ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+                                ReviewState::Missing=>"missing",
+                            })?;w.raw("}")?;
+                        }
+                    }
+                    w.raw("}")?;
+                }
+                let s=plan.stats;
+                w.raw(&format!(r#"],"plan_stats":{{"work_objects":{},"work_edges":{},"work_bytes":{},"expanded_payload_bytes":{},"distinct_payload_bytes":{},"inventory_saved_bytes":{},"alias_saved_bytes":{},"metadata_and_key_bytes":{}}}}}"#,
+                    s.work_objects,s.work_edges,s.work_bytes,s.expanded_payload_bytes,s.distinct_payload_bytes,
+                    s.inventory_saved_bytes,s.alias_saved_bytes,s.metadata_and_key_bytes))?;
+                Ok(w.out)
+            }
             "recall"|"verify"=>{
                 if op=="recall"{f.allow(&["op","at","roots","known","policy"])?;}
                 else{f.allow(&["op","at","roots"])?;}
@@ -984,6 +1063,23 @@ mod tests{
         let output=s.execute_memory_json(input,MemoryJsonLimits::default()).unwrap();
         assert!(json::parse(&output).is_ok());output
     }
+    #[test]
+    fn context_plan_reports_exact_optional_omissions_and_inventory_savings(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"b"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"c"},"encoding":"utf8","payload":"larger"}]}"#);
+        let q=r#"{"op":"plan_context","at":"1","roots":[{"kind":"fact","name":"a"}],"optional":[{"key":{"kind":"fact","name":"c"},"priority":"9"},{"key":{"kind":"fact","name":"b"},"priority":"1"}],"budget":{"logical_payload_bytes":"3"}}"#;
+        let reply=run(&mut s,q);
+        assert!(reply.contains(r#""alias_saved_bytes":3"#));
+        assert!(reply.contains(r#""omission":{"type":"budget","limit":"logical payload bytes"}"#));
+        assert!(reply.contains(r#""marginal_objects":1,"marginal_logical_bytes":0,"marginal_transfer_bytes":0,"omission":null"#));
+        let parsed=json::parse(&reply).unwrap();let f=Fields::parse(&parsed).unwrap();
+        assert_eq!(array(f.required("roots").unwrap(),10).unwrap().len(),2);
+        let certificate=run(&mut s,r#"{"op":"review_certificate","at":"1"}"#);
+        let parsed=json::parse(&certificate).unwrap();let f=Fields::parse(&parsed).unwrap();
+        let indexed=format!("{},\"certificate\":\"{}\"}}",&q[..q.len()-1],f.text("certificate").unwrap());
+        assert_eq!(run(&mut s,&indexed),reply);
+    }
+
     #[test]
     fn remember_recall_expand_and_inventory(){
         let mut s=VersionStore::new();
