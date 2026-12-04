@@ -3322,8 +3322,18 @@ impl Database{
                 // local lexical scope, not an ordinary sibling of
                 // its outer parameter binding.
                 if local_precedence{
-                    if let Some(i)=schemas[0].iter().position(|v|v==&n.column){
-                        n.column=format!("_using_0_{i}");n.qualifier=Some(private.clone());return Ok(());
+                    let mut local=None;
+                    for side in 0..schemas.len()-1{
+                        if !visible[side]{continue;}
+                        for (i,column) in schemas[side].iter().enumerate(){
+                            if column==&n.column{
+                                if local.is_some(){return Err(error("ambiguous local dependent column"));}
+                                local=Some((side,i));
+                            }
+                        }
+                    }
+                    if let Some((side,i))=local{
+                        n.column=format!("_using_{side}_{i}");n.qualifier=Some(private.clone());return Ok(());
                     }
                 }
                 if let Some(columns)=&chain_columns{
@@ -3574,20 +3584,39 @@ impl Database{
     // Prove the parameter support for a conservative deterministic
     // subset. Unknown expression forms fail closed: per-row evaluation
     // is retained for volatile calls, windows, and other operators.
-    fn lateral_support(query:&Select,outer:&str,outer_names:&[String],local_names:&[String])
+    fn lateral_local_visible(query:&Select,side:usize)->bool{
+        side==0||!query.joins[side-1].existence()
+    }
+    // Local scope has lexical priority. A hidden or unknown qualified
+    // local column must not accidentally resolve in the outer scope.
+    fn lateral_local_name(query:&Select,schemas:&[Vec<String>],name:&sql::Name)->Result<bool,DatabaseError>{
+        let mut count=0usize;
+        let mut qualified=false;
+        for (side,relation) in query.relations.iter().enumerate(){
+            if let Some(alias)=&name.qualifier{
+                if alias!=&relation.alias{continue;}
+                qualified=true;
+            }
+            if !Self::lateral_local_visible(query,side){continue;}
+            count+=schemas[side].iter().filter(|n|*n==&name.column).count();
+        }
+        if count>1{return Err(error("ambiguous local LATERAL column"));}
+        if count==0&&qualified{return Err(error("unknown or hidden local LATERAL column"));}
+        Ok(count==1)
+    }
+    fn lateral_support(query:&Select,outer:&str,outer_names:&[String],local_schemas:&[Vec<String>])
         ->Option<Vec<usize>>{
         use sql::{Condition as C,Scalar as S};
         if query.grouping_sets.is_some()||query.having.is_some()||query.qualify.is_some()||
             !query.groups.is_empty()||query.distinct.as_ref().is_some_and(|v|!v.is_empty()){
             return None;
         }
-        let local=&query.relations[0].alias;
+        // Only plain local comparisons are admitted for quotienting.
+        // Computed/Boolean ON expressions may contain volatile calls.
+        if !query.join_expressions.is_empty()||!query.join_predicates.is_empty(){return None;}
         let mut support=BTreeSet::new();
         let mut name=|n:&sql::Name|->Option<()>{
-            if n.qualifier.as_ref().is_some_and(|q|q==local)||
-                (n.qualifier.is_none()&&local_names.contains(&n.column)){
-                return local_names.contains(&n.column).then_some(());
-            }
+            if Self::lateral_local_name(query,local_schemas,n).ok()?{return Some(());}
             if n.qualifier.as_deref().is_some_and(|q|q!=outer){return None;}
             support.insert(outer_names.iter().position(|v|v==&n.column)?);
             Some(())
@@ -3615,7 +3644,7 @@ impl Database{
         }
         for item in &query.items{
             match item{
-                Item::Star if !local_names.is_empty()=>{},
+                Item::Star if local_schemas.iter().enumerate().any(|(i,n)|Self::lateral_local_visible(query,i)&&!n.is_empty())=>{},
                 Item::Column(n)|Item::Aggregate(_,Some(n))=>name(n)?,
                 Item::Aggregate(_,None)=>{},
                 Item::Expression(e)|Item::AggregateExpression(_,e)=>scalar(e,&mut name)?,
@@ -3646,26 +3675,32 @@ impl Database{
         let outer_alias=s.relations[0].alias.clone();
         if outer_alias==s.relations[1].alias{return Err(error("duplicate LATERAL alias"));}
         let inner=if let Some(inner)=bound_inner{inner}else{parse_subquery(self,&source.query)?};
-        if inner.relations.len()!=1||!inner.ctes.is_empty()||!inner.set_ops.is_empty()||
-            !inner.joins.is_empty()||inner.using_join.is_some()||inner.asof||inner.positional||
-            inner.relations[0].derived.is_some()||inner.relations[0].json_source.is_some()||
-            inner.relations[0].unnest_source.is_some()||inner.relations[0].ppr_source.is_some()||
+        if !(1..=7).contains(&inner.relations.len())||inner.joins.len()+1!=inner.relations.len()||
+            !inner.ctes.is_empty()||!inner.set_ops.is_empty()||inner.using_join.is_some()||inner.asof||inner.positional||
+            inner.relations.iter().any(|r|r.derived.is_some()||r.json_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some())||
             has_scalar_projection_subqueries(&inner)||has_mark_filter(&inner){
-            return Err(error("derived LATERAL currently requires a scalar SELECT or one ordinary inner input"));
+            return Err(error("derived LATERAL requires a scalar SELECT or up to seven ordinary inner inputs"));
         }
-        let scalar=inner.relations[0].alias==".scalar_unit";
-        if !scalar&&(inner.relations[0].series_source.is_some()||inner.relations[0].alias==outer_alias){
-            return Err(error("unsupported derived LATERAL inner source or shadowed outer alias"));
+        let scalar=inner.relations.len()==1&&inner.relations[0].alias==".scalar_unit";
+        let mut local_schemas=Vec::new();let mut local_rows=0usize;let mut local_width=0usize;
+        if scalar{local_schemas.push(Vec::new());local_rows=1;}
+        else{
+            let mut aliases=BTreeSet::new();
+            for relation in &inner.relations{
+                if relation.series_source.is_some()||relation.alias==outer_alias||!aliases.insert(relation.alias.as_str()){
+                    return Err(error("unsupported inner source, duplicate or shadowed LATERAL alias"));
+                }
+                let e=self.catalog.get(&relation.table).ok_or_else(||error("unknown LATERAL inner table"))?;
+                local_schemas.push(e.names.clone());
+                local_rows=local_rows.checked_add(e.rows.max(1)).ok_or_else(||error("LATERAL scan count overflow"))?;
+                local_width=local_width.checked_add(wide::width(&e.types)).ok_or_else(||error("LATERAL schema width overflow"))?;
+            }
         }
-        let (local_names,local_rows,local_width)=if scalar{(Vec::new(),1,0)}else{
-            let e=self.catalog.get(&inner.relations[0].table).ok_or_else(||error("unknown LATERAL inner table"))?;
-            (e.names.clone(),e.rows,wide::width(&e.types))
-        };
         let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown LATERAL outer input"))?;
         let left_names=left.names.clone();let left_types=left.types.clone();
         let width=wide::width(&left_types);
         if width>=256{return Err(error("derived LATERAL outer physical width limit"));}
-        let support=Self::lateral_support(&inner,&outer_alias,&left_names,&local_names);
+        let support=Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas);
         if support.is_none()&&left.rows>4096{return Err(error("derived LATERAL parameter row limit"));}
         let parameter_columns=support.clone().unwrap_or_else(||(0..left_types.len()).collect());
         let mut parameter_names=parameter_columns.iter().map(|&i|left_names[i].clone()).collect::<Vec<_>>();
@@ -3740,14 +3775,16 @@ impl Database{
                 else{
                     // A plain star belongs to the inner table, not to
                     // the additional parameter binding.
-                    let alias=query.relations[0].alias.clone();
                     let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
                     for ((item,heading),d) in std::mem::take(&mut query.items).into_iter()
                         .zip(std::mem::take(&mut query.aliases)).zip(std::mem::take(&mut query.distinct_args)){
                         if matches!(item,Item::Star){
-                            for col in &local_names{
-                                items.push(Item::Column(sql::Name{qualifier:Some(alias.clone()),column:col.clone()}));
-                                aliases.push(None);distinct.push(false);
+                            for (side,columns) in local_schemas.iter().enumerate(){
+                                if !Self::lateral_local_visible(&query,side){continue;}
+                                for col in columns{
+                                    items.push(Item::Column(sql::Name{qualifier:Some(query.relations[side].alias.clone()),column:col.clone()}));
+                                    aliases.push(None);distinct.push(false);
+                                }
                             }
                         }else{items.push(item);aliases.push(heading);distinct.push(d);}
                     }
@@ -3791,21 +3828,20 @@ impl Database{
     // projection headings before replacing the physical coordinates.
     fn remap_lateral_inner(&self,q:&mut Select,prefix:&sql::Relation,
         aliases:&[String],schemas:&[Vec<String>],visible:&[bool])->Result<(),DatabaseError>{
-        if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
-            !q.joins.is_empty()||has_mark_filter(q)||has_scalar_projection_subqueries(q){
-            return Err(error("chained LATERAL inner scope currently requires a single-input SELECT without nested subqueries"));
+        if !(1..=7).contains(&q.relations.len())||q.joins.len()+1!=q.relations.len()||
+            !q.ctes.is_empty()||!q.set_ops.is_empty()||has_mark_filter(q)||has_scalar_projection_subqueries(q){
+            return Err(error("chained LATERAL inner scope requires ordinary local inputs without nested subqueries"));
         }
-        let local=&q.relations[0];
-        let local_names=if local.alias==".scalar_unit"{Vec::new()}else{
-            self.catalog.get(&local.table).ok_or_else(||error("unknown chained LATERAL inner input"))?.names.clone()
-        };
-        let local_alias=local.alias.clone();
-        let bind=|n:&mut sql::Name|->Result<(),DatabaseError>{
-            if n.qualifier.as_ref()==Some(&local_alias)||
-                (n.qualifier.is_none()&&local_names.contains(&n.column)){
-                if !local_names.contains(&n.column){return Err(error("unknown local LATERAL column"));}
-                return Ok(());
+        let local_schemas=q.relations.iter().map(|r|{
+            if r.alias==".scalar_unit"{Ok(Vec::new())}else{
+                self.catalog.get(&r.table).map(|e|e.names.clone()).ok_or_else(||error("unknown chained LATERAL inner input"))
             }
+        }).collect::<Result<Vec<_>,DatabaseError>>()?;
+        // Snapshot only the lexical scope; the mutable projection and
+        // predicates below are rewritten against this immutable copy.
+        let local_scope=q.clone();
+        let bind=|n:&mut sql::Name|->Result<(),DatabaseError>{
+            if Self::lateral_local_name(&local_scope,&local_schemas,n)?{return Ok(());}
             let mut found=None;
             for (side,columns) in schemas.iter().enumerate(){
                 if !visible[side]||n.qualifier.as_ref().is_some_and(|a|a!=&aliases[side]){continue;}
@@ -5521,11 +5557,11 @@ mod lateral_support_quotient_tests{
         let outer=vec!["k".into(),"id".into(),"threshold".into()];
         let local=vec!["k".into(),"v".into()];
         let q=parse_subquery(&db,"SELECT v AS result FROM b WHERE k=a.k AND v>a.threshold ORDER BY result LIMIT 1").unwrap();
-        assert_eq!(Database::lateral_support(&q,"a",&outer,&local),Some(vec![0,2]));
+        assert_eq!(Database::lateral_support(&q,"a",&outer,&[local]),Some(vec![0,2]));
         let q=parse_subquery(&db,"SELECT a.k+1 AS v").unwrap();
-        assert_eq!(Database::lateral_support(&q,"a",&outer,&[]),Some(vec![0]));
+        assert_eq!(Database::lateral_support(&q,"a",&outer,&[Vec::new()]),Some(vec![0]));
         let q=parse_subquery(&db,"SELECT random() AS v").unwrap();
-        assert_eq!(Database::lateral_support(&q,"a",&outer,&[]),None);
+        assert_eq!(Database::lateral_support(&q,"a",&outer,&[Vec::new()]),None);
     }
     #[test]
     fn quotient_preserves_outer_bag_and_post_invocation_filter(){
@@ -5762,5 +5798,43 @@ mod lateral_chain_analytical_scope_tests{
         assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(2)]]);
         assert!(db.execute("SELECT * FROM a SEMI JOIN b ON a.k=b.k CROSS JOIN LATERAL (SELECT b.k AS v) d").is_err());
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod lateral_multi_inner_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn local_join_then_parameter_filter_and_top_one(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,j BIGINT)","CREATE TABLE c(j BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2),(3)","INSERT INTO b VALUES (1,10),(1,20),(2,30)",
+            "INSERT INTO c VALUES (10,5),(20,9),(30,7)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a LEFT JOIN LATERAL (SELECT c.v FROM b JOIN c ON b.j=c.j WHERE b.k=a.k ORDER BY c.v DESC LIMIT 1) d ON TRUE ORDER BY a.k";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(9)],vec![Value::Integer(2),Value::Integer(7)],vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn local_outer_join_and_shadowing_preserve_nulls(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT,v BIGINT)","CREATE TABLE b(k BIGINT,j BIGINT)","CREATE TABLE c(j BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1,100),(2,200)","INSERT INTO b VALUES (1,10),(2,20)","INSERT INTO c VALUES (10,7)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT v FROM b LEFT JOIN c ON b.j=c.j WHERE b.k=a.k) d ORDER BY a.k";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(2),Value::Null]]);
+        assert!(db.execute("SELECT * FROM a CROSS JOIN LATERAL (SELECT j FROM b JOIN c ON b.j=c.j) d").is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn later_stage_with_multiple_local_inputs(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,j BIGINT)","CREATE TABLE c(j BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (2,10),(3,20)","INSERT INTO c VALUES (10,7),(20,9)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,e.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS k) d CROSS JOIN LATERAL (SELECT c.v FROM b JOIN c ON b.j=c.j WHERE b.k=d.k) e ORDER BY a.k";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(2),Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),3);
     }
 }
