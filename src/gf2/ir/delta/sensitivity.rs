@@ -680,6 +680,12 @@ impl DeltaPlan{
         if !self.roots.contains(&root_slot){return Err(Gf2Error::InvalidShape);}
         let mut m=Meter{budget,stats:SensitivityStats::default()};
         let s=supports(self,root_slot,&mut m)?;
+        self.groups_from_support(root,root_slot,&s,&mut m)
+    }
+
+    fn groups_from_support(&self,root:NodeId,root_slot:usize,s:&Supports,m:&mut Meter)
+        ->Result<InteractionGroups,Gf2Error>
+    {
         let mut components=Components::new(self.inputs.len());
         let mut live=vec![false;self.slots.len()];
         live[root_slot]=true;
@@ -710,7 +716,7 @@ impl DeltaPlan{
                     let j=w*64+bits.trailing_zeros() as usize;
                     bits&=bits-1;
                     if j>=self.inputs.len(){return Err(Gf2Error::NonIntegral);}
-                    if let Some(a)=anchor{components.merge(a,j,&mut m)?;}
+                    if let Some(a)=anchor{components.merge(a,j,m)?;}
                     else{anchor=Some(j);}
                 }
             }
@@ -721,7 +727,7 @@ impl DeltaPlan{
             m.words(1)?;
             let id=self.slots[slot].id;
             if bit(&s.global[root_slot],j){
-                groups.entry(components.root(j,&mut m)?).or_default().push(id);
+                groups.entry(components.root(j,m)?).or_default().push(id);
             }else{inactive_inputs.push(id);}
         }
         let mut groups:Vec<_>=groups.into_values().collect();
@@ -729,6 +735,390 @@ impl DeltaPlan{
         groups.sort();
         inactive_inputs.sort_unstable();
         Ok(InteractionGroups{root,groups,inactive_inputs,stats:m.stats})
+    }
+}
+
+
+/// Retained storage is capped across ALL independent plans, including
+/// copied fixed leaves and repeated dependency edges. Analysis budgets
+/// are shared with the interaction-partition pass.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DecompositionBudget{
+    pub analysis:SensitivityBudget,
+    pub retained_nodes:usize,
+    pub retained_edges:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct DecompositionStats{
+    pub analysis:SensitivityStats,
+    pub groups:usize,
+    pub retained_nodes:usize,
+    pub retained_edges:usize,
+    pub frontier_terms:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct DecompositionUpdateStats{
+    pub update:super::UpdateStats,
+    pub visited_groups:usize,
+    pub changed_groups:usize,
+    pub reused_groups:usize,
+    pub inactive_edits:usize,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum Owner{Constant,Single(usize),Mixed,Outside}
+
+fn owners(plan:&DeltaPlan,s:&Supports,groups:&[Vec<NodeId>],m:&mut Meter)
+    ->Result<Vec<Owner>,Gf2Error>
+{
+    let mut group_by_id=BTreeMap::new();
+    for (g,ids) in groups.iter().enumerate(){
+        for &id in ids{
+            m.words(1)?;
+            if group_by_id.insert(id,g).is_some(){return Err(Gf2Error::NonIntegral);}
+        }
+    }
+    let input_groups:Vec<_>=plan.inputs.iter().map(|&i|
+        group_by_id.get(&plan.slots[i].id).copied()).collect();
+    let mut out=vec![Owner::Constant;plan.slots.len()];
+    for (i,mask) in s.global.iter().enumerate(){
+        if !s.reachable[i]{continue;}
+        let mut owner=Owner::Constant;
+        for (w,&bits) in mask.iter().enumerate(){
+            m.words(1)?;
+            let mut bits=bits;
+            while bits!=0{
+                m.words(1)?;
+                let j=w*64+bits.trailing_zeros() as usize;
+                bits&=bits-1;
+                let g=*input_groups.get(j).ok_or(Gf2Error::NonIntegral)?;
+                owner=match (owner,g){
+                    (Owner::Outside,_)|(_,None)=>Owner::Outside,
+                    (Owner::Constant,Some(g))=>Owner::Single(g),
+                    (Owner::Single(a),Some(b)) if a==b=>Owner::Single(a),
+                    _=>Owner::Mixed,
+                };
+            }
+        }
+        out[i]=owner;
+    }
+    Ok(out)
+}
+
+type Frontier=Vec<(usize,Magnitude)>;
+
+/// Expand only additive boundaries crossing group ownership. A mixed
+/// product necessarily has exactly one dependent factor occurrence:
+/// otherwise the partition would have joined all its variables. Its
+/// other factors are fixed nonnegative scalars. Accumulate shared paths
+/// once in reverse topological order instead of expanding monomials.
+fn additive_frontiers(plan:&DeltaPlan,root:usize,owners:&[Owner],groups:usize,m:&mut Meter)
+    ->Result<(u128,Vec<Frontier>),Gf2Error>
+{
+    let mut weights=vec![Magnitude::Exact(0);plan.slots.len()];
+    weights[root]=Magnitude::Exact(1);
+    let mut constant=Magnitude::Exact(0);
+    let mut terms=vec![Frontier::new();groups];
+    for i in (0..=root).rev(){
+        m.words(1)?;
+        let w=weights[i];
+        if w.zero(){continue;}
+        let slot=&plan.slots[i];
+        match owners[i]{
+            Owner::Constant=>{
+                let term=w.mul(Magnitude::Exact(slot.state.value),m)?;
+                constant=constant.add(term,m)?;
+            }
+            Owner::Single(g)=>terms[g].push((i,w)),
+            Owner::Outside=>return Err(Gf2Error::NonIntegral),
+            Owner::Mixed=>match &slot.op{
+                Op::Sum(c)=>{
+                    m.edges(c.len())?;
+                    for e in c{
+                        let scaled=w.mul(Magnitude::Exact(e.multiplicity as u128),m)?;
+                        weights[e.slot]=weights[e.slot].add(scaled,m)?;
+                    }
+                }
+                Op::Product(c)=>{
+                    m.edges(c.len())?;
+                    let mut dependent=None;
+                    let mut scalar=w;
+                    for e in c{
+                        if owners[e.slot]==Owner::Constant{
+                            let p=Magnitude::Exact(plan.slots[e.slot].state.value)
+                                .pow(e.multiplicity,m)?;
+                            scalar=scalar.mul(p,m)?;
+                        }else{
+                            if e.multiplicity!=1||dependent.replace(e.slot).is_some(){
+                                return Err(Gf2Error::NonIntegral);
+                            }
+                        }
+                    }
+                    let child=dependent.ok_or(Gf2Error::NonIntegral)?;
+                    if owners[child]!=Owner::Mixed{return Err(Gf2Error::NonIntegral);}
+                    weights[child]=weights[child].add(scalar,m)?;
+                }
+                _=>return Err(Gf2Error::NonIntegral),
+            },
+        }
+    }
+    for t in &mut terms{t.sort_by_key(|&(i,_)|i);}
+    match constant{
+        Magnitude::Exact(v)=>Ok((v,terms)),
+        Magnitude::AboveU128=>Err(Gf2Error::Overflow),
+    }
+}
+
+struct GroupPlan{
+    inputs:Vec<NodeId>,
+    plan:DeltaPlan,
+    terms:Frontier,
+    value:u128,
+}
+
+fn keep_edge(plan:&DeltaPlan,owners:&[Owner],sum:bool,e:&Edge)->bool{
+    !(sum&&owners[e.slot]==Owner::Constant&&plan.slots[e.slot].state.value==0)
+}
+
+fn copy_group(plan:&DeltaPlan,owners:&[Owner],g:usize,ids:&[NodeId],terms:&Frontier,
+    budget:DecompositionBudget,stats:&mut DecompositionStats,m:&mut Meter)
+    ->Result<GroupPlan,Gf2Error>
+{
+    if terms.is_empty(){return Err(Gf2Error::NonIntegral);}
+    let mut seen=BTreeSet::new();
+    let mut pending:Vec<_>=terms.iter().map(|&(i,_)|i).collect();
+    let mut original_edges=0usize;
+    while let Some(i)=pending.pop(){
+        if !seen.insert(i){continue;}
+        Meter::add(&mut stats.retained_nodes,1,budget.retained_nodes)?;
+        match owners[i]{
+            Owner::Constant=>continue,
+            Owner::Single(owner) if owner==g=>{},
+            _=>return Err(Gf2Error::NonIntegral),
+        }
+        let op=&plan.slots[i].op;
+        let c=children(&plan.slots[i]);
+        let sum=matches!(op,Op::Sum(_));
+        m.edges(c.len())?;
+        for e in c{
+            if !keep_edge(plan,owners,sum,e){continue;}
+            Meter::add(&mut stats.retained_edges,e.multiplicity,budget.retained_edges)?;
+            original_edges=original_edges.checked_add(e.multiplicity).ok_or(Gf2Error::StateBudget)?;
+            pending.push(e.slot);
+        }
+    }
+    let mut remap=BTreeMap::new();
+    let mut index=BTreeMap::new();
+    let mut slots:Vec<Slot>=Vec::with_capacity(seen.len());
+    let mut inputs=Vec::new();
+    for i in seen{
+        let old=&plan.slots[i];
+        let op=if owners[i]==Owner::Constant{Op::Fixed}else{
+            match &old.op{
+                Op::Input=>Op::Input,
+                Op::Sum(c)|Op::Product(c)=>{
+                    let sum=matches!(&old.op,Op::Sum(_));
+                    m.edges(c.len())?;
+                    let mut edges=Vec::new();
+                    for e in c{
+                        if !keep_edge(plan,owners,sum,e){continue;}
+                        let slot=*remap.get(&e.slot).ok_or(Gf2Error::NonIntegral)?;
+                        edges.push(Edge{slot,multiplicity:e.multiplicity});
+                    }
+                    if sum{Op::Sum(edges)}else{Op::Product(edges)}
+                }
+                Op::Fixed=>return Err(Gf2Error::NonIntegral),
+            }
+        };
+        let slot=slots.len();
+        if matches!(&op,Op::Input){inputs.push(slot);}
+        if let Op::Sum(c)|Op::Product(c)=&op{
+            for e in c{slots[e.slot].parents.push(Edge{slot,multiplicity:e.multiplicity});}
+        }
+        let state=if owners[i]==Owner::Constant{State::scalar(old.state.value)}else{old.state};
+        slots.push(Slot{id:old.id,op,state,parents:Vec::new()});
+        remap.insert(i,slot);index.insert(old.id,slot);
+    }
+    if inputs.iter().map(|&i|slots[i].id).ne(ids.iter().copied()){
+        return Err(Gf2Error::NonIntegral);
+    }
+    let local:Frontier=terms.iter().map(|&(i,w)|
+        Ok((*remap.get(&i).ok_or(Gf2Error::NonIntegral)?,w))).collect::<Result<_,Gf2Error>>()?;
+    let mut value=Magnitude::Exact(0);
+    for &(i,w) in &local{
+        let term=w.mul(Magnitude::Exact(slots[i].state.value),m)?;
+        value=value.add(term,m)?;
+    }
+    let value=match value{Magnitude::Exact(v)=>v,Magnitude::AboveU128=>return Err(Gf2Error::Overflow)};
+    let roots=local.iter().map(|&(i,_)|i).collect();
+    stats.frontier_terms=stats.frontier_terms.checked_add(local.len()).ok_or(Gf2Error::StateBudget)?;
+    Ok(GroupPlan{inputs:ids.to_vec(),plan:DeltaPlan{slots,index,roots,inputs,original_edges},
+        terms:local,value})
+}
+
+/// Exact root polynomial F = constant + sum_g F_g. Each group owns
+/// disjoint mutable inputs. Fixed coefficients may be shared or copied,
+/// with all copies charged at preparation. Mixed additive nodes are
+/// absent from the mutable plans. This is a root-only polynomial
+/// execution view: discarded intermediate overflow constraints need
+/// not match the original graph's execution limits.
+pub struct DecomposedPlan{
+    root:NodeId,
+    constant:u128,
+    value:u128,
+    groups:Vec<GroupPlan>,
+    input_group:BTreeMap<NodeId,usize>,
+    inactive:BTreeMap<NodeId,u128>,
+}
+
+impl DeltaPlan{
+    /// Construct independent executable plans from the exact mixed
+    /// derivative partition. The original plan is never modified.
+    pub fn decompose_additive(&self,root:NodeId,budget:DecompositionBudget)
+        ->Result<(DecomposedPlan,DecompositionStats),Gf2Error>
+    {
+        let root_slot=*self.index.get(&root).ok_or(Gf2Error::InvalidShape)?;
+        if !self.roots.contains(&root_slot){return Err(Gf2Error::InvalidShape);}
+        let mut m=Meter{budget:budget.analysis,stats:SensitivityStats::default()};
+        let s=supports(self,root_slot,&mut m)?;
+        let partition=self.groups_from_support(root,root_slot,&s,&mut m)?;
+        let ownership=owners(self,&s,&partition.groups,&mut m)?;
+        let (constant,terms)=additive_frontiers(self,root_slot,&ownership,partition.groups.len(),&mut m)?;
+        // Full support masks are no longer needed during retained-plan
+        // construction. Do not retain them in the executable result.
+        drop(s);
+        let mut stats=DecompositionStats{groups:partition.groups.len(),..Default::default()};
+        let mut groups=Vec::with_capacity(partition.groups.len());
+        let mut input_group=BTreeMap::new();
+        let mut value=Magnitude::Exact(constant);
+        for (g,(ids,terms)) in partition.groups.iter().zip(&terms).enumerate(){
+            let group=copy_group(self,&ownership,g,ids,terms,budget,&mut stats,&mut m)?;
+            for &id in ids{input_group.insert(id,g);}
+            value=value.add(Magnitude::Exact(group.value),&mut m)?;
+            groups.push(group);
+        }
+        let value=match value{Magnitude::Exact(v)=>v,Magnitude::AboveU128=>return Err(Gf2Error::Overflow)};
+        if value!=self.slots[root_slot].state.value{return Err(Gf2Error::NonIntegral);}
+        let inactive=partition.inactive_inputs.into_iter().map(|id|
+            Ok((id,self.value(id).ok_or(Gf2Error::NonIntegral)?))).collect::<Result<_,Gf2Error>>()?;
+        stats.analysis=m.stats;
+        Ok((DecomposedPlan{root,constant,value,groups,input_group,inactive},stats))
+    }
+}
+
+type Journal=BTreeMap<usize,State>;
+
+/// Run the original exact delta rules against an immutable group plan.
+/// Return only changed states, not a clone of the entire graph. The
+/// caller commits all groups together after the aggregate is checked.
+fn preview_group(group:&GroupPlan,edits:&[(NodeId,u128)],m:&mut super::Meter)
+    ->Result<(Journal,u128),Gf2Error>
+{
+    let plan=&group.plan;
+    let mut journal=Journal::new();
+    let mut dirty=BTreeMap::<usize,Vec<Edge>>::new();
+    for &(id,value) in edits{
+        let i=*plan.index.get(&id).ok_or(Gf2Error::NonIntegral)?;
+        if !matches!(&plan.slots[i].op,Op::Input){return Err(Gf2Error::NonIntegral);}
+        m.node()?;
+        if plan.slots[i].state.value==value{continue;}
+        journal.insert(i,State::scalar(value));
+        m.stats.changed_inputs+=1;
+        m.stats.changed_nodes+=1;
+        plan.notify(i,&mut dirty,m)?;
+    }
+    while let Some((i,changes))=dirty.pop_first(){
+        m.node()?;
+        m.edges(changes.len())?;
+        let old=plan.slots[i].state;
+        let next=match &plan.slots[i].op{
+            Op::Sum(_)=>plan.sum_delta(old.value,&changes,&journal,m)?,
+            Op::Product(c)=>plan.product_delta(old.product.ok_or(Gf2Error::NonIntegral)?,
+                c,&changes,&journal,m)?,
+            _=>return Err(Gf2Error::NonIntegral),
+        };
+        if next!=old{journal.insert(i,next);}
+        if next.value!=old.value{
+            m.stats.changed_nodes+=1;
+            plan.notify(i,&mut dirty,m)?;
+        }else{m.stats.cutoff_nodes+=1;}
+    }
+    if journal.is_empty(){return Ok((journal,group.value));}
+    let mut value=0u128;
+    m.edges(group.terms.len())?;
+    for &(slot,weight) in &group.terms{
+        let v=plan.current(slot,&journal);
+        if v==0{continue;}
+        let w=match weight{Magnitude::Exact(w)=>w,Magnitude::AboveU128=>return Err(Gf2Error::Overflow)};
+        let term=super::mul(v,w,m)?;
+        value=super::add(value,term,m)?;
+    }
+    Ok((journal,value))
+}
+
+impl DecomposedPlan{
+    pub fn root(&self)->NodeId{self.root}
+    pub fn value(&self)->u128{self.value}
+    pub fn constant(&self)->u128{self.constant}
+    pub fn groups(&self)->impl Iterator<Item=(&[NodeId],u128)>+'_{
+        self.groups.iter().map(|g|(g.inputs.as_slice(),g.value))
+    }
+    pub fn input_value(&self,id:NodeId)->Option<u128>{
+        if let Some(&g)=self.input_group.get(&id){self.groups[g].plan.value(id)}
+        else{self.inactive.get(&id).copied()}
+    }
+
+    /// One shared node/edge/arithmetic budget across changed groups
+    /// and final aggregation. Unchanged groups need no graph traversal.
+    /// Globally inactive input edits retain their assigned value but
+    /// require no mathematical transfer. All edits are atomic, including
+    /// product metadata and the aggregate root.
+    pub fn apply(&mut self,edits:&[(NodeId,u128)],budget:super::UpdateBudget)
+        ->Result<DecompositionUpdateStats,Gf2Error>
+    {
+        if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
+        let mut m=super::Meter{budget,stats:super::UpdateStats::default()};
+        let mut seen=BTreeSet::new();
+        let mut grouped=BTreeMap::<usize,Vec<(NodeId,u128)>>::new();
+        let mut inactive=Vec::new();
+        for &(id,value) in edits{
+            if !seen.insert(id){return Err(Gf2Error::InvalidShape);}
+            if let Some(&g)=self.input_group.get(&id){
+                grouped.entry(g).or_default().push((id,value));
+            }else if let Some(&old)=self.inactive.get(&id){
+                m.node()?;
+                if old!=value{inactive.push((id,value));m.stats.changed_inputs+=1;}
+            }else{return Err(Gf2Error::InvalidShape);}
+        }
+        let mut stats=DecompositionUpdateStats{visited_groups:grouped.len(),
+            reused_groups:self.groups.len()-grouped.len(),inactive_edits:inactive.len(),..Default::default()};
+        let mut pending=Vec::new();
+        for (g,edits) in grouped{
+            let (journal,value)=preview_group(&self.groups[g],&edits,&mut m)?;
+            if value!=self.groups[g].value{stats.changed_groups+=1;}
+            pending.push((g,journal,value));
+        }
+        let mut value=self.value;
+        // Remove all changed old group contributions before adding
+        // the new ones. A simultaneous rise/fall cannot overflow just
+        // because the groups happened to be processed in this order.
+        for (g,_,new) in &pending{
+            if *new!=self.groups[*g].value{value=super::sub(value,self.groups[*g].value,&mut m)?;}
+        }
+        for (g,_,new) in &pending{
+            if *new!=self.groups[*g].value{value=super::add(value,*new,&mut m)?;}
+        }
+        for (g,journal,new) in pending{
+            let group=&mut self.groups[g];
+            for (i,state) in journal{group.plan.slots[i].state=state;}
+            group.value=new;
+        }
+        for (id,new) in inactive{self.inactive.insert(id,new);}
+        self.value=value;
+        stats.update=m.stats;
+        Ok(stats)
     }
 }
 
@@ -1020,5 +1410,136 @@ mod tests{
         assert_eq!(g.groups,vec![vec![x],vec![z]]);
         assert_eq!(g.inactive_inputs,vec![y]);
         assert!(!p.higher_order(root,&[(x,1),(y,1)],jet_budget()).unwrap().global);
+    }
+
+    fn decomposition_budget()->DecompositionBudget{
+        DecompositionBudget{analysis:budget(),retained_nodes:10000,retained_edges:10000}
+    }
+
+    #[test]
+    fn additive_decomposition_executes_only_affected_groups(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let z=leaf(&mut s,4);let w=leaf(&mut s,5);
+        let xy=s.product(&[x,y]).unwrap();
+        let z2=s.product(&[z,z]).unwrap();
+        let sum=s.sum(&[xy,z2,xy,w]).unwrap();
+        let scale=s.constant(7);
+        let weighted=s.product(&[scale,sum]).unwrap();
+        let c=s.constant(11);
+        let root=s.sum(&[weighted,c]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[x,y,z,w],plan()).unwrap();
+        let (mut d,stats)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        assert_eq!(stats.groups,3);
+        assert_eq!(d.constant(),11);
+        assert_eq!(d.groups().map(|(ids,v)|(ids.to_vec(),v)).collect::<Vec<_>>(),
+            vec![(vec![x,y],84),(vec![z],112),(vec![w],35)]);
+        assert_eq!(d.value(),242);
+        let edits=[(z,6)];
+        let r=d.apply(&edits,update()).unwrap();
+        p.apply(&edits,update()).unwrap();
+        assert_eq!(d.value(),p.value(root).unwrap());
+        assert_eq!((r.visited_groups,r.changed_groups,r.reused_groups),(1,1,2));
+        assert_eq!(d.input_value(z),Some(6));
+        let edits=[(x,7),(y,8),(w,2)];
+        d.apply(&edits,update()).unwrap();p.apply(&edits,update()).unwrap();
+        assert_eq!(d.value(),p.value(root).unwrap());
+    }
+
+    #[test]
+    fn shared_mixed_additive_nodes_propagate_multiplicity_once(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let z=leaf(&mut s,4);
+        let shared=s.sum(&[x,y]).unwrap();
+        let scale=s.constant(3);
+        let scaled=s.product(&[shared,scale]).unwrap();
+        let root=s.sum(&[scaled,shared,scaled,z]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[x,y,z],plan()).unwrap();
+        let (mut d,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        assert_eq!(d.value(),39);
+        d.apply(&[(x,5),(y,1)],update()).unwrap();
+        p.apply(&[(x,5),(y,1)],update()).unwrap();
+        assert_eq!(d.value(),46);
+        assert_eq!(d.value(),p.value(root).unwrap());
+    }
+
+    #[test]
+    fn decomposed_batch_uses_one_budget_and_is_atomic_on_root_overflow(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let root=s.sum(&[x,y]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y],plan()).unwrap();
+        let (mut d,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        assert_eq!(d.apply(&[(x,7),(y,8)],super::super::UpdateBudget{nodes:1,..update()}),
+            Err(Gf2Error::StateBudget));
+        assert_eq!(d.value(),5);assert_eq!(d.input_value(x),Some(2));
+        assert_eq!(d.apply(&[(x,u128::MAX),(y,1)],update()),Err(Gf2Error::Overflow));
+        assert_eq!(d.value(),5);assert_eq!(d.input_value(y),Some(3));
+        d.apply(&[(x,u128::MAX),(y,0)],update()).unwrap();
+        d.apply(&[(x,0),(y,u128::MAX)],update()).unwrap();
+        assert_eq!(d.value(),u128::MAX);
+        assert_eq!(d.apply(&[(x,3),(x,4)],update()),Err(Gf2Error::InvalidShape));
+    }
+
+    #[test]
+    fn dead_inputs_are_retained_without_graph_execution(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        use crate::gf2::mobius::AffineSpace;
+        let base=AffineSpace::full(1).unwrap();
+        let a=AffineSpace::from_equations(1,&[(1,false)]).unwrap().unwrap();
+        let b=AffineSpace::from_equations(1,&[(1,true)]).unwrap().unwrap();
+        let zero=s.affine_count(base,vec![a,b]).unwrap();
+        let dead=s.product(&[x,zero]).unwrap();
+        let root=s.sum(&[dead,y]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y],plan()).unwrap();
+        let (mut d,stats)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        assert_eq!(stats.groups,1);
+        assert!(stats.retained_nodes<p.node_count());
+        let u=d.apply(&[(x,100)],super::super::UpdateBudget{nodes:1,edges:0,arithmetic:0}).unwrap();
+        assert_eq!((u.visited_groups,u.inactive_edits),(0,1));
+        assert_eq!(d.input_value(x),Some(100));assert_eq!(d.value(),3);
+        d.apply(&[(y,9)],update()).unwrap();assert_eq!(d.value(),9);
+    }
+
+    #[test]
+    fn decomposition_bounds_total_copies_and_never_mutates_source(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let c=s.constant(5);
+        let a=s.product(&[c,x]).unwrap();let b=s.product(&[c,y]).unwrap();
+        let root=s.sum(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y],plan()).unwrap();
+        let (_,stats)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        assert_eq!(stats.retained_nodes,6); // fixed coefficient copied twice
+        assert_eq!(stats.retained_edges,4);
+        for budget in [DecompositionBudget{retained_nodes:5,..decomposition_budget()},
+            DecompositionBudget{retained_edges:3,..decomposition_budget()}]{
+            assert!(matches!(p.decompose_additive(root,budget),Err(Gf2Error::StateBudget)));
+        }
+        assert_eq!(p.value(root),Some(25));
+    }
+
+    #[test]
+    fn independent_group_updates_preserve_hidden_zero_product_metadata(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let z=leaf(&mut s,4);let w=leaf(&mut s,5);
+        let product=s.product(&[x,y,z]).unwrap();
+        let root=s.sum(&[product,w]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y,z,w],plan()).unwrap();
+        let (mut d,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        d.apply(&[(x,0),(y,u128::MAX),(z,2)],update()).unwrap();
+        assert_eq!(d.value(),5);
+        assert_eq!(d.apply(&[(x,1),(w,0)],update()),Err(Gf2Error::Overflow));
+        assert_eq!(d.input_value(w),Some(5));
+        let r=d.apply(&[(x,1),(y,7),(w,0)],update()).unwrap();
+        assert_eq!(d.value(),14);assert_eq!(r.update.rebuilt_products,1);
+    }
+
+    #[test]
+    fn constant_root_has_no_mutable_group(){
+        let mut s=session();let c=s.constant(17);
+        let p=s.prepare_delta(&[c],&[],plan()).unwrap();
+        let (mut d,stats)=p.decompose_additive(c,decomposition_budget()).unwrap();
+        assert_eq!(stats.groups,0);assert_eq!(stats.retained_nodes,0);
+        assert_eq!(d.constant(),17);assert_eq!(d.value(),17);
+        assert_eq!(d.apply(&[],super::super::UpdateBudget{nodes:0,edges:0,arithmetic:0}),
+            Ok(DecompositionUpdateStats::default()));
     }
 }
