@@ -3616,6 +3616,45 @@ impl Database{
         if count==0&&qualified{return Err(error("unknown or hidden local LATERAL column"));}
         Ok(count==1)
     }
+    // A reusable local prefix must be independent of outer parameters
+    // and deterministic. Check each ON expression in its own lexical
+    // stage, including the current SEMI/ANTI right input, but excluding
+    // hidden right inputs of preceding existence joins.
+    fn local_on_is_deterministic(query:&Select,schemas:&[Vec<String>])->bool{
+        use sql::Scalar as S;
+        if schemas.len()!=query.relations.len()||query.joins.len()+1!=schemas.len(){return false;}
+        let local=|n:&sql::Name,stage:usize|->bool{
+            if stage==0||stage>=schemas.len(){return false;}
+            let mut count=0usize;
+            for side in 0..=stage{
+                if side<stage&&!Self::lateral_local_visible(query,side){continue;}
+                if n.qualifier.as_ref().is_some_and(|a|a!=&query.relations[side].alias){continue;}
+                count+=schemas[side].iter().filter(|c|*c==&n.column).count();
+            }
+            count==1
+        };
+        fn deterministic(e:&S,local:&impl Fn(&sql::Name)->bool)->bool{
+            match e{
+                S::Column(n)=>local(n),
+                S::Literal(_)|S::WideLiteral(_)|S::RealLiteral(_)|S::TextLiteral(_)|S::Boolean(_)=>true,
+                S::Cast(a,..)|S::Not(a)|S::TemporalPart(_,a,_)=>deterministic(a,local),
+                S::Binary(_,a,b)|S::Logic(_,a,b)|S::TemporalDiff(_,a,b,_)=>deterministic(a,local)&&deterministic(b,local),
+                S::ListCall(crate::list::Function::Comparison(_),args) if args.len()==2=>args.iter().all(|a|deterministic(a,local)),
+                S::ListCall(crate::list::Function::IsNull(_),args) if args.len()==1=>args.iter().all(|a|deterministic(a,local)),
+                _=>false,
+            }
+        }
+        let side=|n:&sql::Name|query.relations.iter().position(|r|n.qualifier.as_ref()==Some(&r.alias));
+        let pair=|a:&sql::Name,b:&sql::Name|match(side(a),side(b)){
+            (Some(l),Some(r)) if l!=r=>local(a,l.max(r))&&local(b,l.max(r)),
+            _=>false,
+        };
+        query.equalities.iter().all(|(a,b)|pair(a,b))&&
+            query.range_comparisons.iter().all(|(a,_,b)|pair(a,b))&&
+            query.join_expressions.iter().all(|(stage,a,_,b)|*stage>0&&*stage<schemas.len()&&
+                deterministic(a,&|n|local(n,*stage))&&deterministic(b,&|n|local(n,*stage)))&&
+            query.join_predicates.iter().all(|(stage,e)|*stage>0&&*stage<schemas.len()&&deterministic(e,&|n|local(n,*stage)))
+    }
     fn lateral_support(query:&Select,outer:&str,outer_names:&[String],local_schemas:&[Vec<String>])
         ->Option<Vec<usize>>{
         use sql::{Condition as C,Scalar as S};
@@ -3623,9 +3662,7 @@ impl Database{
             !query.groups.is_empty()||query.distinct.as_ref().is_some_and(|v|!v.is_empty()){
             return None;
         }
-        // Only plain local comparisons are admitted for quotienting.
-        // Computed/Boolean ON expressions may contain volatile calls.
-        if !query.join_expressions.is_empty()||!query.join_predicates.is_empty(){return None;}
+        if !Self::local_on_is_deterministic(query,local_schemas){return None;}
         let mut support=BTreeSet::new();
         let mut name=|n:&sql::Name|->Option<()>{
             if Self::lateral_local_name(query,local_schemas,n).ok()?{return Some(());}
@@ -3674,18 +3711,13 @@ impl Database{
         Some(support.into_iter().collect())
     }
     // Materialize the parameter-independent local JOIN only once.
-    // Admission deliberately excludes every computed/residual ON
-    // expression, and every comparison must bind solely to a local
-    // input. The consumer keeps its original lexical schema.
+    // Admission proves stage-local binding and deterministic ON
+    // expressions. The consumer keeps its original lexical schema.
     fn dependent_local_prefix(&mut self,inner:&Select,cells:&mut usize)->Result<Option<Entry>,DatabaseError>{
-        if inner.relations.len()<2||!inner.join_expressions.is_empty()||!inner.join_predicates.is_empty()||
-            inner.using_join.is_some()||inner.asof||inner.positional{return Ok(None);}
-        let aliases=inner.relations.iter().map(|r|r.alias.as_str()).collect::<Vec<_>>();
-        let is_local=|n:&sql::Name|n.qualifier.as_deref().is_some_and(|a|aliases.contains(&a));
-        if inner.equalities.iter().any(|(a,b)|!is_local(a)||!is_local(b))||
-            inner.range_comparisons.iter().any(|(a,_,b)|!is_local(a)||!is_local(b)){return Ok(None);}
+        if inner.relations.len()<2||inner.using_join.is_some()||inner.asof||inner.positional{return Ok(None);}
         let schemas=inner.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
             .ok_or_else(||error("unknown local prefix input"))).collect::<Result<Vec<_>,_>>()?;
+        if !Self::local_on_is_deterministic(inner,&schemas){return Ok(None);}
         let domains=inner.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
         let mut q=inner.clone();
         q.items.clear();q.aliases.clear();q.distinct_args.clear();
@@ -5917,7 +5949,9 @@ mod dependent_local_prefix_tests{
         assert_eq!(e.names,vec!["_using_0_0","_using_0_1","_using_1_0","_using_1_1"]);
         assert_eq!(db.catalog.len(),2);
         let q=parse_subquery(&db,"SELECT c.v FROM b JOIN c ON b.j=c.j OR b.k=2").unwrap();
-        assert!(db.dependent_local_prefix(&q,&mut 0).unwrap().is_none());
+        let e=db.dependent_local_prefix(&q,&mut 0).unwrap().unwrap();
+        assert_eq!(e.rows,4);
+        assert_eq!(db.catalog.len(),2);
     }
     #[test]
     fn shared_prefix_with_multiple_parameter_classes_and_duplicate_outer_rows(){
@@ -5930,5 +5964,41 @@ mod dependent_local_prefix_tests{
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(1),Value::Integer(2)],
             vec![Value::Integer(2),Value::Integer(0)],vec![Value::Integer(3),Value::Integer(0)]]);
         assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+#[cfg(test)]
+mod deterministic_local_on_tests{
+    use super::*;
+    #[test]
+    fn computed_and_boolean_local_on_share_prefix(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,j BIGINT)","CREATE TABLE c(j BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(1),(2),(3)","INSERT INTO b VALUES (1,9),(2,20)",
+            "INSERT INTO c VALUES (10,7),(10,8)"]{db.execute(q).unwrap();}
+        let inner=parse_subquery(&db,"SELECT COUNT(c.v) AS n FROM b LEFT JOIN c ON b.j+1=c.j OR b.j IS NULL WHERE b.k=a.k").unwrap();
+        let schemas=vec![vec!["k".into(),"j".into()],vec!["j".into(),"v".into()]];
+        assert_eq!(Database::lateral_support(&inner,"a",&["k".into()],&schemas),Some(vec![0]));
+        let e=db.dependent_local_prefix(&inner,&mut 0).unwrap().unwrap();
+        assert_eq!(e.rows,3);
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (SELECT COUNT(c.v) AS n FROM b LEFT JOIN c ON b.j+1=c.j OR b.j IS NULL WHERE b.k=a.k) d ORDER BY a.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(1),Value::Integer(2)],
+            vec![Value::Integer(2),Value::Integer(0)],vec![Value::Integer(3),Value::Integer(0)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn stage_scope_rejects_outer_and_hidden_inputs(){
+        let db=Database::default();
+        let schemas=vec![vec!["k".into()],vec!["k".into()],vec!["k".into()]];
+        let good=parse_subquery(&db,"SELECT b.k FROM b SEMI JOIN c ON b.k=c.k LEFT JOIN d ON b.k=d.k OR d.k IS NULL").unwrap();
+        assert!(Database::local_on_is_deterministic(&good,&schemas));
+        let hidden=parse_subquery(&db,"SELECT b.k FROM b SEMI JOIN c ON b.k=c.k LEFT JOIN d ON c.k=d.k OR d.k IS NULL").unwrap();
+        assert!(!Database::local_on_is_deterministic(&hidden,&schemas));
+        let mut outer=good.clone();
+        outer.join_predicates.push((2,sql::Scalar::Column(sql::Name{qualifier:Some("a".into()),column:"k".into()})));
+        assert!(!Database::local_on_is_deterministic(&outer,&schemas));
+        assert_eq!(Database::lateral_support(&outer,"a",&["k".into()],&schemas),None);
     }
 }
