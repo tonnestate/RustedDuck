@@ -4113,9 +4113,10 @@ impl Database{
                     let name=cte.name.clone();
                     let entry=if Self::qualified_parameter_capture(&cte.source,&parameter.alias){
                         if cte.recursive{return Err(error("correlated recursive CTE definition not yet supported"));}
-                        let (_,w,_)=self.compound_dependent_layout(&cte.source,&parameter.alias,&parameter_names)?;
+                        let (scans,w,_)=self.compound_dependent_layout(&cte.source,&parameter.alias,&parameter_names)?;
                         let w=w.checked_add(parameter_width).ok_or_else(||error("dependent CTE width overflow"))?;
                         if w>256{return Err(error("dependent CTE physical width limit"));}
+                        charge(cells,scans.max(1),w.max(1))?;
                         let mut definition_scope=Vec::new();
                         let result=(||{
                             self.prepare_dependent_compound(&mut cte.source,&parameter,&parameter_names,&parameter_types,
@@ -4139,18 +4140,50 @@ impl Database{
                     let resolved_schemas=if dynamic_local{
                         self.materialize_ordinary_derived_sources(&mut query,cells,&mut local_scope)?;
                         if query.relations.iter().any(|r|r.derived.is_some()){
-                            // These LATERALs bind to the local preceding
-                            // inputs. A grandparent reference is not
-                            // silently captured by this lowering.
-                            let (schemas,domains,mut joined)=self.derived_lateral_chain(&query,cells,&mut local_scope)?;
+                            let mut capture=false;
+                            for r in &query.relations{
+                                if let Some(d)=&r.derived{
+                                    let child=parse_subquery(self,&d.query)?;
+                                    capture|=Self::qualified_parameter_capture(&child,&parameter.alias);
+                                }
+                            }
+                            let (schemas,domains,mut joined)=if capture{
+                                // Carry the immutable enclosing parameter
+                                // through left-preserving local stages.
+                                // RIGHT/FULL can null-extend that coordinate
+                                // and require a separate captured environment.
+                                if query.relations.len()>=8||query.joins.iter().any(|j|matches!(j,sql::JoinType::Right|sql::JoinType::Full)){
+                                    return Err(error("ancestor LATERAL capture requires left-preserving stages"));
+                                }
+                                let mut chain=query.clone();
+                                chain.relations.insert(0,parameter.clone());
+                                chain.joins.insert(0,sql::JoinType::Inner);
+                                for (stage,_,_,_) in &mut chain.join_expressions{*stage+=1;}
+                                for (stage,_) in &mut chain.join_predicates{*stage+=1;}
+                                let (mut schemas,mut domains,mut rows)=self.derived_lateral_chain_scoped(
+                                    &chain,Some(parameter.alias.as_str()),cells,&mut local_scope)?;
+                                if schemas.first()!=Some(&parameter_names)||domains.first()!=Some(&parameter_types){
+                                    return Err(error("ancestor LATERAL parameter schema mismatch"));
+                                }
+                                schemas.remove(0);domains.remove(0);
+                                for row in &mut rows{
+                                    if row.len()<parameter_names.len(){return Err(error("ancestor LATERAL row width mismatch"));}
+                                    row.rotate_left(parameter_names.len());
+                                }
+                                (schemas,domains,rows)
+                            }else{
+                                self.derived_lateral_chain(&query,cells,&mut local_scope)?
+                            };
                             let local_width=domains.iter().enumerate().filter(|(side,_)|
                                 Self::lateral_local_visible(&query,*side)).map(|(_,d)|wide::width(d)).sum::<usize>();
                             let width=local_width.checked_add(parameter_width).ok_or_else(||error("nested dependent width overflow"))?;
                             if width>256{return Err(error("nested dependent schema width limit"));}
                             charge(cells,joined.len().max(1),width)?;
-                            if let Some(row)=&parameter_row{
-                                for r in &mut joined{r.extend(row.iter().cloned());}
-                            }else{joined.clear();}
+                            if !capture{
+                                if let Some(row)=&parameter_row{
+                                    for r in &mut joined{r.extend(row.iter().cloned());}
+                                }else{joined.clear();}
+                            }
                             let mut all_schemas=schemas.clone();all_schemas.push(parameter_names.clone());
                             let mut all_domains=domains;all_domains.push(parameter_types.clone());
                             prepared=Some((all_schemas,all_domains,joined));
@@ -4223,6 +4256,10 @@ impl Database{
     // projection headings before replacing the physical coordinates.
     fn remap_lateral_inner(&self,q:&mut Select,prefix:&sql::Relation,
         aliases:&[String],schemas:&[Vec<String>],visible:&[bool])->Result<(),DatabaseError>{
+        self.remap_lateral_inner_scoped(q,prefix,aliases,schemas,visible,None)
+    }
+    fn remap_lateral_inner_scoped(&self,q:&mut Select,prefix:&sql::Relation,
+        aliases:&[String],schemas:&[Vec<String>],visible:&[bool],ancestor:Option<&str>)->Result<(),DatabaseError>{
         if !(1..=7).contains(&q.relations.len())||q.joins.len()+1!=q.relations.len()||
             has_mark_filter(q)||has_scalar_projection_subqueries(q){
             return Err(error("unsupported chained LATERAL inner scope"));
@@ -4253,17 +4290,20 @@ impl Database{
                 return Err(error("chained LATERAL with deferred local schemas requires qualified column references"));
             }
             if Self::lateral_local_name(&local_scope,&local_schemas,n)?{return Ok(());}
-            let mut found=None;
+            let mut found=None;let mut inherited=None;
             for (side,columns) in schemas.iter().enumerate(){
                 if !visible[side]||n.qualifier.as_ref().is_some_and(|a|a!=&aliases[side]){continue;}
+                let target=if n.qualifier.is_none()&&ancestor==Some(aliases[side].as_str()){
+                    &mut inherited
+                }else{&mut found};
                 for (col,name) in columns.iter().enumerate(){
                     if name==&n.column{
-                        if found.is_some(){return Err(error("ambiguous outer LATERAL column"));}
-                        found=Some((side,col));
+                        if target.is_some(){return Err(error("ambiguous outer LATERAL column"));}
+                        *target=Some((side,col));
                     }
                 }
             }
-            let (side,col)=found.ok_or_else(||error(format!("unknown outer LATERAL column {}",n.column)))?;
+            let (side,col)=found.or(inherited).ok_or_else(||error(format!("unknown outer LATERAL column {}",n.column)))?;
             n.qualifier=Some(prefix.alias.clone());n.column=format!("_using_{side}_{col}");Ok(())
         };
         fn scalar(e:&mut sql::Scalar,bind:&impl Fn(&mut sql::Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
@@ -4369,11 +4409,15 @@ impl Database{
         // Each direct set branch sees the same outer prefix but has
         // its own local scope. Compound ORDER BY is output-bound.
         for (_,rhs) in &mut q.set_ops{
-            self.remap_lateral_inner(rhs,prefix,aliases,schemas,visible)?;
+            self.remap_lateral_inner_scoped(rhs,prefix,aliases,schemas,visible,ancestor)?;
         }
         Ok(())
     }
     fn derived_lateral_chain(&mut self,q:&Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)
+        ->Result<(Vec<Vec<String>>,Vec<Vec<LogicalType>>,Vec<Vec<Value>>),DatabaseError>{
+        self.derived_lateral_chain_scoped(q,None,cells,backups)
+    }
+    fn derived_lateral_chain_scoped(&mut self,q:&Select,ancestor:Option<&str>,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)
         ->Result<(Vec<Vec<String>>,Vec<Vec<LogicalType>>,Vec<Vec<Value>>),DatabaseError>{
         use sql::{Name,Scalar,JoinType};
         use crate::predicate::Compare;
@@ -4404,7 +4448,7 @@ impl Database{
             let mut inner=if let Some(d)=&source{
                 if !d.lateral{return Err(error("unmaterialized derived JOIN input"));}
                 let mut inner=parse_subquery(self,&d.query)?;
-                if stage>1{self.remap_lateral_inner(&mut inner,&prefix,&aliases,&schemas,&visible)?;}
+                if stage>1{self.remap_lateral_inner_scoped(&mut inner,&prefix,&aliases,&schemas,&visible,ancestor)?;}
                 Some(inner)
             }else{None};
             // Lower the dependent right side before binding its ON
@@ -6675,5 +6719,41 @@ mod captured_cte_definition_tests{
         let ResultSet::Rows{rows,..}=db.execute("TABLE b").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(9)]]);
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod ancestor_lateral_capture_tests{
+    use super::*;
+    #[test]
+    fn nested_lateral_reads_immediate_and_enclosing_parameters(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2),(3)","INSERT INTO b VALUES (1,7),(1,9),(2,3)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.u FROM a LEFT JOIN LATERAL (SELECT p.u FROM b CROSS JOIN LATERAL (SELECT b.v+a.k AS u) p WHERE b.k=a.k ORDER BY p.u DESC LIMIT 1) d ON TRUE ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(5)],vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn immediate_scope_wins_over_same_named_ancestor_column(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)",
+            "INSERT INTO a VALUES (1)","INSERT INTO b VALUES (9)"]{db.execute(q).unwrap();}
+        let q="SELECT d.u FROM a CROSS JOIN LATERAL (SELECT p.u FROM b CROSS JOIN LATERAL (SELECT k+a.k AS u) p) d";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(10)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn empty_outer_capture_binds_without_leaking_parameter_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(v BIGINT)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT d.v,d.u FROM a CROSS JOIN LATERAL (SELECT * FROM b CROSS JOIN LATERAL (SELECT b.v+a.k AS u) p) d").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert_eq!(db.catalog["out"].rows,0);
+        assert_eq!(db.catalog.len(),3);
     }
 }
