@@ -77,6 +77,8 @@ impl Function{
             "concat"=>Self::ConcatMany,"concat_ws"=>Self::ConcatWs,
             "instr"|"strpos"=>Self::Instr,
             "prefix"|"starts_with"=>Self::Prefix,"suffix"|"ends_with"=>Self::Suffix,"contains"=>Self::Contains,
+            "like_escape"=>Self::LikeMatch(false,false),"ilike_escape"=>Self::LikeMatch(true,false),
+            "not_like_escape"=>Self::LikeMatch(false,true),"not_ilike_escape"=>Self::LikeMatch(true,true),
             "string_split"|"str_split"|"split"|"string_to_array"=>Self::Split,
             "split_part"=>Self::SplitPart,"chr"=>Self::Chr,
             "levenshtein"|"editdist3"=>Self::Levenshtein,"damerau_levenshtein"=>Self::Damerau,
