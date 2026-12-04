@@ -362,7 +362,7 @@ impl VersionStore {
 }
 
 const GRAPH_MAGIC:&[u8;8]=b"RDGRAPH1";
-fn graph_recipe_key(output:&ObjectKey)->ObjectKey{
+pub(super) fn graph_recipe_key(output:&ObjectKey)->ObjectKey{
     ObjectKey::new(ObjectKind::Procedure,format!("mvc:graph:v1:{}",output.name))
 }
 fn put_recipe(out:&mut Vec<u8>,bytes:&[u8],max:usize)->Result<(),ReasonError>{
@@ -390,7 +390,7 @@ fn graph_op_from_tag(tag:u8)->Result<GraphOp,ReasonError>{
 impl ReasonGraph{
     /// Exact graph recipe independent of local content IDs. Only one
     /// output is stored as a single derived knowledge object.
-    fn encode_recipe(&self,limits:GraphLimits)->Result<Vec<u8>,ReasonError>{
+    pub(super) fn encode_recipe(&self,limits:GraphLimits)->Result<Vec<u8>,ReasonError>{
         self.validate(limits)?;
         if self.outputs.len()!=1{return Err(ReasonError::Invalid("stored graph requires one output"));}
         let max=limits.reason.max_output_bytes.min(limits.reason.max_input_bytes);
@@ -419,7 +419,7 @@ impl ReasonGraph{
         }
         Ok(out)
     }
-    fn decode_recipe(mut bytes:&[u8],limits:GraphLimits)->Result<Self,ReasonError>{
+    pub(super) fn decode_recipe(mut bytes:&[u8],limits:GraphLimits)->Result<Self,ReasonError>{
         if bytes.len()>limits.reason.max_input_bytes{return Err(ReasonError::Limit("graph recipe bytes"));}
         if reason::take(&mut bytes,8)?!=GRAPH_MAGIC{return Err(ReasonError::Invalid("graph recipe format"));}
         fn index(bytes:&mut &[u8])->Result<usize,ReasonError>{
