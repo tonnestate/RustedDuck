@@ -4,6 +4,9 @@
 //! Branch depth is at most 256, independent of insertion order.
 use super::*;
 use sha2::{Digest,Sha256};
+mod sync;
+pub use sync::{MerkleRecord, MerkleStep, MerklePage, MerkleRequest, MerkleSyncLimits,
+    MerkleSyncError, MerkleNodeCache, MerkleLookup};
 
 type Link=Option<Arc<Node>>;
 #[derive(Clone,Debug)]
