@@ -40,7 +40,23 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   variables are unit coordinate vectors, separate components share no
   variables and feasibility factors exactly. This can expose direct
   summands hidden by the original coordinate representation.
-* For each affine component, compare the free assignment bound 2^d
+* Before residual search, propagate rows with at most two free variables.
+  A row with constant t and free-column sum s admits exactly those
+  choices for which t-s is 0 or 1 modulo three. With zero free variables
+  a forbidden residual is an exact contradiction. With one free variable,
+  if just one Boolean value is allowed, substitute it throughout the
+  system. With two free variables, contract only when the exact allowed
+  relation is equality or disequality. Equality substitutes z_b=z_a,
+  replacing columns c_a,c_b by c_a+c_b. Disequality substitutes
+  z_b=1-z_a, replacing the pair by c_a-c_b and the target by y-c_b.
+  These transformations preserve feasibility in both directions. Each
+  removes one free representative; revisiting affected low-degree rows
+  reaches a fixed point without recursion. Union-by-size parity links
+  reconstruct every original Boolean value, including complemented
+  representatives. A remaining zero column may be assigned false.
+  Other two-variable relations are not contracted. The final witness
+  is still independently checked in the original coordinates.
+* For each reduced affine component, compare the remaining free assignment bound 2^d
   with the reachable-state upper bound 3^r. When the conservative
   enumeration work bound fits the remaining work budget and the free
   search is favored (or the state cap is smaller than the upper bound),
@@ -49,7 +65,7 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   At most 2^d assignments and fewer than 3*2^d charged enumeration
   steps are needed; the working state is O(d+r) rather than a table
   of all states. The planning bound excludes basis construction and
-  subsequent witness replay. It is not a guarantee of total runtime.
+  propagation and subsequent witness replay. It is not a guarantee of total runtime.
 * Otherwise dependent components use bounded exact union growth in
   the independent basis coordinates
   R_{i+1}=R_i union (R_i+a_i), recording one predecessor per new state.
@@ -77,18 +93,23 @@ bounds, not precise allocator or runtime measurements.
 
 For a connected family of 96 independent basis columns and one free
 column equal to their sum, the nullity is one. The target consisting of
-all coefficients two is decided after two free assignments, without a
-state table. This is a deterministic analytical fixture, not a measured
+all coefficients two forces the single free variable to one in each
+row. No free assignment enumeration or state table is necessary. This is a deterministic analytical fixture, not a measured
 benchmark. Another fixture uses 16 pairs of independent basis columns
 sharing an ambient coordinate, each with a third column equal to its
 pair's sum. The ambient support graph has one component; the affine
-support graph has 16. The solver examines two assignments per component
-for the selected target, rather than a Cartesian product of free choices.
+support graph has 16. The selected target forces one free variable per
+component, so all 16 components are solved without free enumeration.
 
 Additional fixtures cover 59,049 combinations of four columns and targets
 in F3^2 directly in the residual kernel, reconstruction with original
 column indices beyond 128, hidden direct summands, nullity-one search,
-and state-table fallback under large nullity. No native test execution
+and state-table fallback under large nullity. New propagation fixtures
+cover 6,561 combinations of three free columns and targets in two basis
+coordinates, forced contradictions, equality/disequality contraction,
+and lifting through a representative swap. ReachStats separately counts
+forced_free_variables, contracted_free_variables, propagation_rows and
+propagation_conflicts. No native test execution
 is claimed.
 
 
