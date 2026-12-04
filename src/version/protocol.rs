@@ -360,6 +360,59 @@ fn reason_response(r:&ReasonReceipt,max:usize)->Result<String>{
     w.raw("}")?;Ok(w.out)
 }
 
+fn graph_operation(name:&str)->Result<GraphOp>{
+    Ok(match name{
+        "integer_add"=>GraphOp::IntegerAdd,"integer_subtract"=>GraphOp::IntegerSubtract,
+        "integer_multiply"=>GraphOp::IntegerMultiply,"boolean_and"=>GraphOp::BooleanAnd,
+        "boolean_or"=>GraphOp::BooleanOr,"boolean_not"=>GraphOp::BooleanNot,
+        name=>GraphOp::Kernel(reason_op(name)?),
+    })
+}
+fn graph_limits(limits:MemoryJsonLimits)->GraphLimits{
+    GraphLimits{max_nodes:limits.max_edits,reason:reason_limits(limits),..GraphLimits::default()}
+}
+fn graph_index(n:&Node)->Result<usize>{Ok(commit_id(text(n)?)?.0)}
+fn graph_request(n:&Node,source:&str,limits:GraphLimits)->Result<ReasonGraph>{
+    let f=Fields::parse(n)?;f.allow(&["nodes","outputs"])?;
+    let mut nodes=Vec::new();
+    for n in array(f.required("nodes")?,limits.max_nodes)?{
+        let f=Fields::parse(n)?;
+        let node=match f.text("type")?{
+            "input"=>{f.allow(&["type","revision"])?;GraphNode::Input(revision(f.required("revision")?)?)}
+            "integer"=>{f.allow(&["type","value"])?;
+                GraphNode::Integer(f.text("value")?.parse::<i128>().map_err(|_|MemoryJsonError::Invalid("i128 literal"))?)}
+            "boolean"=>{f.allow(&["type","value"])?;
+                let n=f.required("value")?;
+                if !matches!(&n.kind,Kind::Bool){return Err(MemoryJsonError::Invalid("boolean literal"));}
+                GraphNode::Boolean(match n.raw(source){
+                    "true"=>true,"false"=>false,_=>return Err(MemoryJsonError::Invalid("boolean literal")),
+                })}
+            "apply"=>{f.allow(&["type","operation","operands"])?;
+                GraphNode::Apply{operation:graph_operation(f.text("operation")?)?,
+                    operands:array(f.required("operands")?,2)?.iter().map(graph_index).collect::<Result<Vec<_>>>()?}}
+            _=>return Err(MemoryJsonError::Invalid("graph node type")),
+        };
+        nodes.push(node);
+    }
+    let outputs=array(f.required("outputs")?,limits.max_outputs)?.iter().map(graph_index).collect::<Result<Vec<_>>>()?;
+    Ok(ReasonGraph{nodes,outputs})
+}
+fn graph_response(r:&GraphReceipt,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&r.at.0.to_string())?;
+    w.raw(",\"outputs\":[")?;
+    for(i,output)in r.outputs.iter().enumerate(){
+        if i>0{w.raw(",")?;}
+        w.raw("{\"node\":")?;w.string(&output.node.to_string())?;
+        w.raw(",\"expression\":")?;w.hex(&output.expression)?;
+        w.raw(",\"content\":")?;w.payload(&output.digest,output.payload.as_ref())?;w.raw("}")?;
+    }
+    let s=r.stats;
+    w.raw(&format!(r#"],"stats":{{"submitted_nodes":{},"unique_nodes":{},"reused_nodes":{},"executed_operations":{},"retained_bytes":{},"work_bytes":{}}}}}"#,
+        s.submitted_nodes,s.unique_nodes,s.reused_nodes,s.executed_operations,s.retained_bytes,s.work_bytes))?;
+    Ok(w.out)
+}
+
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
@@ -379,7 +432,7 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge"|"reason_store")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
@@ -484,6 +537,27 @@ impl VersionStore{
                     stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.result_bytes,
                     stats.normal_hits,stats.normal_misses,stats.normal_entries,stats.normal_bytes))?;
                 Ok(w.out)
+            }
+            "reason_graph"=>{
+                f.allow(&["op","at","graph"])?;
+                let l=graph_limits(limits);
+                let graph=graph_request(f.required("graph")?,input,l)?;
+                let receipt=self.reason_graph(f.id("at")?,&graph,l)?;
+                graph_response(&receipt,max)
+            }
+            "reason_graph_store"=>{
+                f.allow(&["op","branch","expected","graph","output","message"])?;
+                let l=graph_limits(limits);
+                let graph=graph_request(f.required("graph")?,input,l)?;
+                let id=self.reason_graph_commit(f.text("branch")?,f.id("expected")?,&graph,
+                    key(f.required("output")?)?,f.text("message")?,l)?;
+                acknowledgement(id,max)
+            }
+            "verify_graph"=>{
+                f.allow(&["op","at","output"])?;
+                let reproduced=self.verify_stored_graph(f.id("at")?,&key(f.required("output")?)?,graph_limits(limits))?;
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"reproduced\":")?;
+                w.raw(if reproduced{"true"}else{"false"})?;w.raw("}")?;Ok(w.out)
             }
             "reason"=>{
                 f.allow(&["op","at","operation","inputs"])?;
@@ -606,6 +680,26 @@ mod tests{
         let q=format!(r#"{{"op":"reason","at":"1","operation":"sum","inputs":[{{"key":{{"kind":"state","name":"x"}},"digest":{}}}]}}"#,w.out);
         run(&mut s,&q);run(&mut s,&q);
         assert!(run(&mut s,r#"{"op":"reason_cache_stats"}"#).contains(r#""hits":"1","misses":"1""#));
+    }
+
+    #[test]
+    fn expression_graph_json_and_stored_replay(){
+        let mut s=VersionStore::new();
+        let graph=r#"{"nodes":[{"type":"integer","value":"7"},{"type":"integer","value":"2"},{"type":"apply","operation":"integer_add","operands":["0","1"]},{"type":"apply","operation":"integer_add","operands":["1","0"]},{"type":"apply","operation":"integer_multiply","operands":["2","3"]}],"outputs":["4"]}"#;
+        let q=format!(r#"{{"op":"reason_graph","at":"0","graph":{}}}"#,graph);
+        let answer=run(&mut s,&q);
+        assert!(answer.contains(r#""reused_nodes":1"#));
+        assert!(answer.contains(r#""executed_operations":2"#));
+        let q=format!(r#"{{"op":"reason_graph_store","branch":"main","expected":"0","graph":{},"output":{{"kind":"state","name":"result"}},"message":"graph"}}"#,graph);
+        assert!(s.execute_memory_json(&q,MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()}).is_err());
+        assert_eq!(s.commit_count(),1);
+        run(&mut s,&q);
+        assert_eq!(run(&mut s,r#"{"op":"verify_graph","at":"1","output":{"kind":"state","name":"result"}}"#),
+            r#"{"ok":true,"reproduced":true}"#);
+        assert_eq!(s.get(CommitId(1),&ObjectKey::new(ObjectKind::State,"result")).unwrap(),
+            Some(ReasonValue::Integer(81).to_payload().as_slice()));
+        let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
+        assert!(b.contains(r#""executed_operations":1"#));
     }
 
     #[test]
