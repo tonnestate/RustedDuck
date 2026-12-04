@@ -14,7 +14,7 @@ use super::streaming::{self,StreamingPolicy,StreamingError};
 use super::canonical::{self, CanonicalCount};
 use std::collections::BTreeMap;
 use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget,
-    fusion::{FusedExpression,FusionBudget}}};
+    fusion::{FusedExpression,FusionBudget},streaming::{TensorStreamingPolicy,MemoryRoute}}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NodeId(usize);
@@ -354,6 +354,8 @@ pub struct IrStats {
     pub parallel_binary:usize,
     pub parallel_separator:usize,
     pub streamed_binary:usize,
+    pub streamed_tensor:usize,
+    pub tensor_streaming_declined:usize,
     pub streaming_declined:usize,
     pub fixed_binary:usize,
     pub dynamic_binary:usize,
@@ -372,13 +374,14 @@ pub struct Evaluator<'a> {
     parallel_policy:Option<ParallelPolicy>,
     separator_policy:Option<SeparatorParallelOptions>,
     streaming_policy:Option<StreamingPolicy>,
+    tensor_streaming_policy:Option<TensorStreamingPolicy>,
     cache:BTreeMap<NodeId,u128>,
     stats:IrStats,
 }
 
 impl<'a> Evaluator<'a> {
     pub fn new(program:&'a Program,budget:IrBudget)->Self {
-        Self{program,budget,parallel_policy:None,separator_policy:None,streaming_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
+        Self{program,budget,parallel_policy:None,separator_policy:None,streaming_policy:None,tensor_streaming_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
     }
     pub fn stats(&self)->IrStats {self.stats}
     pub fn set_parallel_policy(&mut self,policy:Option<ParallelPolicy>){self.parallel_policy=policy;}
@@ -386,6 +389,8 @@ impl<'a> Evaluator<'a> {
     /// Best-effort opt-in route. Its budgets constrain only streaming,
     /// not subsequent serial or parallel fallback attempts.
     pub fn set_streaming_policy(&mut self,policy:Option<StreamingPolicy>){self.streaming_policy=policy;}
+    /// Allow tensor spill after the exact in-memory path declines.
+    pub fn set_tensor_streaming_policy(&mut self,policy:Option<TensorStreamingPolicy>){self.tensor_streaming_policy=policy;}
 
     pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
         self.program.check(root)?;
@@ -512,7 +517,13 @@ impl<'a> Evaluator<'a> {
                             primal_states:self.budget.dynamic_states,
                             primal_work:self.budget.hybrid.spectral_products,
                         }};
-                    expression.contract(budget)?.result.value.natural().ok_or(Gf2Error::NonIntegral)?
+                    let value=if let Some(policy)=&self.tensor_streaming_policy{
+                        let r=expression.contract_memory_adaptive(budget,policy)?.contraction;
+                        self.stats.streamed_tensor+=usize::from(r.route==MemoryRoute::DiskFourier);
+                        self.stats.tensor_streaming_declined+=usize::from(r.streaming_declined);
+                        r.result.value
+                    }else{expression.contract(budget)?.result.value};
+                    value.natural().ok_or(Gf2Error::NonIntegral)?
                 }
                 Node::TensorParityCount{width,tensor,axes}=>{
                     self.stats.tensor_parity+=1;
@@ -522,8 +533,13 @@ impl<'a> Evaluator<'a> {
                         primal_states:self.budget.dynamic_states,
                         primal_work:self.budget.hybrid.spectral_products,
                     };
-                    tensor.contract_parity_adaptive(*width,axes,budget)?
-                        .result.value.natural().ok_or(Gf2Error::NonIntegral)?
+                    let value=if let Some(policy)=&self.tensor_streaming_policy{
+                        let r=tensor.contract_parity_memory_adaptive(*width,axes,budget,policy)?;
+                        self.stats.streamed_tensor+=usize::from(r.route==MemoryRoute::DiskFourier);
+                        self.stats.tensor_streaming_declined+=usize::from(r.streaming_declined);
+                        r.result.value
+                    }else{tensor.contract_parity_adaptive(*width,axes,budget)?.result.value};
+                    value.natural().ok_or(Gf2Error::NonIntegral)?
                 }
             };
             self.cache.insert(id,value);
@@ -542,6 +558,7 @@ pub struct Session {
     parallel_policy:Option<ParallelPolicy>,
     separator_policy:Option<SeparatorParallelOptions>,
     streaming_policy:Option<StreamingPolicy>,
+    tensor_streaming_policy:Option<TensorStreamingPolicy>,
     cache:BTreeMap<NodeId,u128>,
     stats:IrStats,
 }
@@ -553,7 +570,7 @@ impl Session {
 
     pub fn with_normalization_budget(budget:IrBudget,normalization_work:usize)->Self{
         Self{program:Program::with_normalization_budget(normalization_work),
-            budget,parallel_policy:None,separator_policy:None,streaming_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
+            budget,parallel_policy:None,separator_policy:None,streaming_policy:None,tensor_streaming_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
     }
 
     pub fn program(&self)->&Program{&self.program}
@@ -569,6 +586,8 @@ impl Session {
     /// Best-effort opt-in route. Its budgets constrain only streaming,
     /// not subsequent serial or parallel fallback attempts.
     pub fn set_streaming_policy(&mut self,policy:Option<StreamingPolicy>){self.streaming_policy=policy;}
+    /// Allow tensor spill after the exact in-memory path declines.
+    pub fn set_tensor_streaming_policy(&mut self,policy:Option<TensorStreamingPolicy>){self.tensor_streaming_policy=policy;}
 
     pub fn constant(&mut self,value:u128)->NodeId{self.program.constant(value)}
     pub fn sum(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error>{
@@ -607,6 +626,7 @@ impl Session {
         let mut eval=Evaluator{
             program:&self.program,budget:self.budget,parallel_policy:self.parallel_policy,
             separator_policy:self.separator_policy,streaming_policy:self.streaming_policy.clone(),
+            tensor_streaming_policy:self.tensor_streaming_policy.clone(),
             cache:std::mem::take(&mut self.cache),stats:self.stats,
         };
         let value=eval.evaluate(root);
@@ -959,5 +979,47 @@ mod tests{
         assert_eq!(session.evaluate(root),Ok(22));
         assert_eq!(session.stats().streaming_declined,1);
         assert_eq!(session.stats().streamed_binary,0);
+    }
+
+    #[test]
+    fn ir_tensor_spill_is_automatic_after_ram_support_decline(){
+        use crate::gf2::streaming::StreamingBudget;
+        let t=TensorTrain::from_separable_sum(&[1],
+            &[vec![vec![2,3],vec![1,2]]],&mut 1000).unwrap();
+        let a=AxisBinding::new(vec![v(2,&[0])],vec![1,1],1).unwrap();
+        let mut b=budget();b.dynamic_states=0;
+        let mut session=Session::with_normalization_budget(b,0);
+        let root=session.tensor_parity_count(2,t,vec![a.clone(),a]).unwrap();
+        session.set_tensor_streaming_policy(Some(TensorStreamingPolicy{
+            directory:std::env::temp_dir(),
+            budget:StreamingBudget{products:1024,buffer_terms:1,disk_bytes:65536,io_records:1024},
+            work:10000,
+        }));
+        assert_eq!(session.evaluate(root),Ok(16));
+        assert_eq!(session.stats().streamed_tensor,1);
+        session.set_tensor_streaming_policy(None);
+        assert_eq!(session.evaluate(root),Ok(16));
+        assert_eq!(session.stats().streamed_tensor,1);
+    }
+
+    #[test]
+    fn ir_fused_tensor_spill_preserves_pointwise_product(){
+        use crate::tensor::parity::fusion::TensorOperand;
+        use crate::gf2::streaming::StreamingBudget;
+        let t=TensorTrain::from_separable_sum(&[1],
+            &[vec![vec![2,3],vec![1,2]]],&mut 1000).unwrap();
+        let a=AxisBinding::new(vec![v(2,&[0])],vec![1,1],1).unwrap();
+        let operand=TensorOperand::new(t,vec![a.clone(),a]).unwrap();
+        let expr=FusedExpression::new(2,vec![operand],vec![],None).unwrap();
+        let mut b=budget();b.dynamic_states=0;
+        let mut session=Session::with_normalization_budget(b,0);
+        let root=session.fused_count(expr);
+        session.set_tensor_streaming_policy(Some(TensorStreamingPolicy{
+            directory:std::env::temp_dir(),
+            budget:StreamingBudget{products:1024,buffer_terms:1,disk_bytes:65536,io_records:1024},
+            work:10000,
+        }));
+        assert_eq!(session.evaluate(root),Ok(16));
+        assert_eq!(session.stats().streamed_tensor,1);
     }
 }
