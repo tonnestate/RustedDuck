@@ -1,0 +1,437 @@
+//! Typed mathematical count IR. Immutable hash-consed (ordered-map interned)
+//! expressions share exact scalar subresults. Binary factor products, affine
+//! complements and quadratic phase equations use their respective exact
+//! kernels. This is a count IR, not yet a general SQL or tensor IR.
+use super::{self as gf2, Gf2Error, HybridBudget, BinaryWeight};
+use super::dynamic::{self, BitVector, DynamicBasis, DynamicWeight};
+use super::mobius::{self, AffineSpace};
+use super::phase::{self, QuadraticPhase};
+use super::branch::{self, BranchBudget};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct NodeId(usize);
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct LocalFactor {
+    forms: Vec<BitVector>,
+    weights: Vec<u128>,
+}
+
+impl LocalFactor {
+    pub fn forms(&self) -> &[BitVector] { &self.forms }
+    pub fn weights(&self) -> &[u128] { &self.weights }
+
+    /// Canonical local coordinates: use RREF of the original row span,
+    /// not the order of the supplied forms, and remove every translation
+    /// symmetry of the reachable table using the existing support quotient.
+    pub fn new(width: usize, forms: &[BitVector], weights: &[u128])
+        -> Result<Self,Gf2Error>
+    {
+        if !(1..=3).contains(&forms.len()) || weights.len()!=1usize<<forms.len()
+            || forms.iter().any(|f| f.width()!=width)
+        {return Err(Gf2Error::InvalidShape);}
+        let basis=DynamicBasis::from_rows(width,forms)?;
+        let mut canonical:Vec<_>=basis.vectors().cloned().collect();
+        // Clear lower pivots from higher rows, obtaining unique RREF.
+        for i in 0..canonical.len() {
+            let (low,high)=canonical.split_at_mut(i+1);
+            let row=&low[i];
+            let pivot=row.highest().ok_or(Gf2Error::NonIntegral)?;
+            for other in high {
+                if other.get(pivot)==Some(true) {other.xor_assign(row)?;}
+            }
+        }
+        let coords=DynamicBasis::from_rows(width,&canonical)?;
+        let small:Vec<u128>=forms.iter().map(|f| {
+            let v=coords.coordinates(f.clone())?.ok_or(Gf2Error::NonIntegral)?;
+            Ok(v.words().first().copied().unwrap_or(0) as u128)
+        }).collect::<Result<_,Gf2Error>>()?;
+        let reduced=gf2::reduce_local(canonical.len(),&BinaryWeight{forms:&small,weights})?;
+        let mut lifted=Vec::new();
+        for row in reduced.forms {
+            let mut v=BitVector::zero(width);
+            for (i,b) in canonical.iter().enumerate() {
+                if row>>i&1!=0 {v.xor_assign(b)?;}
+            }
+            lifted.push(v);
+        }
+        // Canonicalize the effective subspace itself, not just the input
+        // span: different redundant presentations must have the same key.
+        let mut effective:Vec<_>=DynamicBasis::from_rows(width,&lifted)?.vectors().cloned().collect();
+        for i in 0..effective.len() {
+            let (low,high)=effective.split_at_mut(i+1);
+            let row=&low[i];
+            let pivot=row.highest().ok_or(Gf2Error::NonIntegral)?;
+            for other in high {
+                if other.get(pivot)==Some(true) {other.xor_assign(row)?;}
+            }
+        }
+        let basis=DynamicBasis::from_rows(width,&effective)?;
+        let mut map=Vec::new();
+        for row in lifted {
+            let c=basis.coordinates(row)?.ok_or(Gf2Error::NonIntegral)?;
+            map.push(c.words().first().copied().unwrap_or(0) as u128);
+        }
+        let table=(0..1usize<<effective.len()).map(|x|
+            reduced.weights[gf2::parity_index(&map,x as u128)]).collect();
+        Ok(Self{forms:effective,weights:table})
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Node {
+    Constant(u128),
+    Sum(Vec<NodeId>),
+    Product(Vec<NodeId>),
+    BinaryCount {width:usize, factors:Vec<LocalFactor>},
+    AffineCount {base:AffineSpace, forbidden:Vec<AffineSpace>},
+    PhaseCount {base:AffineSpace, phases:Vec<QuadraticPhase>},
+}
+
+/// IDs belong to one program. All dependencies precede their parent;
+/// immutable nodes cannot create cycles. Identical keys share a node.
+#[derive(Default)]
+pub struct Program {
+    nodes:Vec<Node>,
+    interned:BTreeMap<Node,NodeId>,
+}
+
+impl Program {
+    pub fn new()->Self {Self::default()}
+    pub fn len(&self)->usize {self.nodes.len()}
+    pub fn is_empty(&self)->bool {self.nodes.is_empty()}
+
+    fn intern(&mut self,node:Node)->NodeId {
+        if let Some(&id)=self.interned.get(&node){return id;}
+        let id=NodeId(self.nodes.len());
+        self.nodes.push(node.clone());
+        self.interned.insert(node,id);
+        id
+    }
+
+    pub fn constant(&mut self,value:u128)->NodeId {self.intern(Node::Constant(value))}
+
+    fn check(&self,id:NodeId)->Result<(),Gf2Error> {
+        if id.0<self.nodes.len(){Ok(())}else{Err(Gf2Error::InvalidShape)}
+    }
+
+    pub fn sum(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error> {
+        for &id in children {self.check(id)?;}
+        let mut nodes=Vec::new();
+        let mut constant=0u128;
+        for &id in children {
+            match &self.nodes[id.0] {
+                Node::Constant(v)=>constant=constant.checked_add(*v).ok_or(Gf2Error::Overflow)?,
+                _=>nodes.push(id),
+            }
+        }
+        if constant!=0{nodes.push(self.constant(constant));}
+        nodes.sort_unstable();
+        Ok(match nodes.as_slice(){
+            []=>self.constant(0),[a]=>*a,_=>self.intern(Node::Sum(nodes)),
+        })
+    }
+
+    pub fn product(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error> {
+        for &id in children {self.check(id)?;}
+        if children.iter().any(|id|self.nodes[id.0]==Node::Constant(0)){
+            return Ok(self.constant(0));
+        }
+        let mut nodes=Vec::new();
+        let mut constant=1u128;
+        for &id in children {
+            match &self.nodes[id.0] {
+                Node::Constant(v)=>constant=constant.checked_mul(*v).ok_or(Gf2Error::Overflow)?,
+                _=>nodes.push(id),
+            }
+        }
+        if constant!=1{nodes.push(self.constant(constant));}
+        nodes.sort_unstable();
+        Ok(match nodes.as_slice(){
+            []=>self.constant(1),[a]=>*a,_=>self.intern(Node::Product(nodes)),
+        })
+    }
+
+    /// Pointwise factor fusion. Equal effective scopes have identical
+    /// coordinate order, so table multiplication preserves semantics.
+    /// If fusion would overflow, retain both factors instead.
+    pub fn binary_count(&mut self,width:usize,blocks:&[DynamicWeight<'_>])
+        ->Result<NodeId,Gf2Error>
+    {
+        let mut factors=Vec::new();
+        for b in blocks {factors.push(LocalFactor::new(width,b.forms,b.weights)?);}
+        if factors.iter().any(|f|f.weights.iter().all(|&w|w==0)){
+            return Ok(self.constant(0));
+        }
+        let mut constant=1u128;
+        let mut active=Vec::new();
+        for f in factors {
+            if f.forms.is_empty(){
+                constant=constant.checked_mul(f.weights[0]).ok_or(Gf2Error::Overflow)?;
+            }else{active.push(f);}
+        }
+        active.sort();
+        let mut fused:Vec<LocalFactor>=Vec::new();
+        for f in active {
+            if let Some(last)=fused.last_mut(){
+                if last.forms==f.forms {
+                    if let Some(weights)=last.weights.iter().zip(&f.weights)
+                        .map(|(&a,&b)|a.checked_mul(b)).collect::<Option<Vec<_>>>()
+                    {
+                        last.weights=weights;
+                        continue;
+                    }
+                }
+            }
+            fused.push(f);
+        }
+        if fused.iter().any(|f|f.weights.iter().all(|&w|w==0)){
+            return Ok(self.constant(0));
+        }
+        // A fusion can itself create new translation symmetries.
+        let mut normalized=Vec::new();
+        for f in fused {
+            let f=LocalFactor::new(width,&f.forms,&f.weights)?;
+            if f.forms.is_empty(){
+                constant=constant.checked_mul(f.weights[0]).ok_or(Gf2Error::Overflow)?;
+            }else{normalized.push(f);}
+        }
+        normalized.sort();
+        let id=self.intern(Node::BinaryCount{width,factors:normalized});
+        if constant==1{Ok(id)}else{
+            let scalar=self.constant(constant);
+            self.product(&[id,scalar])
+        }
+    }
+
+    pub fn affine_count(&mut self,base:AffineSpace,mut forbidden:Vec<AffineSpace>)
+        ->Result<NodeId,Gf2Error>
+    {
+        if forbidden.iter().any(|s|s.width()!=base.width()){return Err(Gf2Error::InvalidShape);}
+        let mut clipped=Vec::new();
+        for s in forbidden.drain(..){
+            if let Some(s)=base.intersect(&s)?{
+                if s==base{return Ok(self.constant(0));}
+                clipped.push(s);
+            }
+        }
+        clipped.sort();
+        clipped.dedup();
+        Ok(self.intern(Node::AffineCount{base,forbidden:clipped}))
+    }
+
+    pub fn phase_count(&mut self,base:AffineSpace,mut phases:Vec<QuadraticPhase>)
+        ->Result<NodeId,Gf2Error>
+    {
+        if phases.iter().any(|p|p.width()!=base.width()){return Err(Gf2Error::InvalidShape);}
+        phases.sort();
+        phases.dedup();
+        Ok(self.intern(Node::PhaseCount{base,phases}))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IrBudget {
+    /// Maximum distinct newly evaluated DAG nodes in a session.
+    pub nodes:usize,
+    /// Independent per-contraction allowances, not a global operation cap.
+    pub hybrid:HybridBudget,
+    pub branching:BranchBudget,
+    pub dynamic_states:usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IrStats {
+    pub evaluated:usize,
+    pub reused:usize,
+    pub fixed_binary:usize,
+    pub dynamic_binary:usize,
+    pub affine:usize,
+    pub phase:usize,
+}
+
+/// Memoized execution of an immutable program. Only successful exact
+/// results enter the cache. An iterative dependency walk avoids recursion
+/// on deep scalar DAGs; a node is charged before its computation.
+pub struct Evaluator<'a> {
+    program:&'a Program,
+    budget:IrBudget,
+    cache:BTreeMap<NodeId,u128>,
+    stats:IrStats,
+}
+
+impl<'a> Evaluator<'a> {
+    pub fn new(program:&'a Program,budget:IrBudget)->Self {
+        Self{program,budget,cache:BTreeMap::new(),stats:IrStats::default()}
+    }
+    pub fn stats(&self)->IrStats {self.stats}
+
+    pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
+        self.program.check(root)?;
+        let mut stack=vec![(root,false)];
+        while let Some((id,ready))=stack.pop(){
+            if self.cache.contains_key(&id){
+                self.stats.reused=self.stats.reused.saturating_add(1);
+                continue;
+            }
+            let node=&self.program.nodes[id.0];
+            if !ready {
+                stack.push((id,true));
+                if let Node::Sum(children)|Node::Product(children)=node {
+                    for &child in children.iter().rev(){stack.push((child,false));}
+                }
+                continue;
+            }
+            if self.stats.evaluated>=self.budget.nodes{return Err(Gf2Error::StateBudget);}
+            self.stats.evaluated+=1;
+            let value=match node{
+                Node::Constant(v)=>*v,
+                Node::Sum(children)=>children.iter().try_fold(0u128,|a,id|
+                    a.checked_add(self.cache[id]).ok_or(Gf2Error::Overflow))?,
+                Node::Product(children)=>{
+                    if children.iter().any(|id|self.cache[id]==0){0}else{
+                        children.iter().try_fold(1u128,|a,id|
+                            a.checked_mul(self.cache[id]).ok_or(Gf2Error::Overflow))?
+                    }
+                }
+                Node::BinaryCount{width,factors}=>{
+                    let blocks:Vec<_>=factors.iter().map(|f|DynamicWeight{
+                        forms:&f.forms,weights:&f.weights}).collect();
+                    if *width<=128 {
+                        let forms:Vec<Vec<u128>>=factors.iter().map(|f|f.forms.iter().map(|v|{
+                            let lo=v.words().first().copied().unwrap_or(0) as u128;
+                            let hi=v.words().get(1).copied().unwrap_or(0) as u128;
+                            lo|(hi<<64)
+                        }).collect()).collect();
+                        let fixed:Vec<_>=factors.iter().zip(&forms).map(|(f,forms)|
+                            BinaryWeight{forms,weights:&f.weights}).collect();
+                        self.stats.fixed_binary+=1;
+                        gf2::contract_hybrid_ranked(*width,&fixed,self.budget.hybrid,
+                            self.budget.branching)?.value()
+                    }else{
+                        self.stats.dynamic_binary+=1;
+                        match dynamic::contract_compressed(*width,&blocks,self.budget.hybrid){
+                            Ok(Some(r))=>r.value,
+                            Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
+                            _=>match dynamic::contract(*width,&blocks,self.budget.dynamic_states){
+                                Ok(r)=>r.value,
+                                Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
+                                Err(_)=>dynamic::contract_blockwise(*width,&blocks,
+                                    self.budget.dynamic_states)?.value,
+                            },
+                        }
+                    }
+                }
+                Node::AffineCount{base,forbidden}=>{
+                    self.stats.affine+=1;
+                    match branch::count_cover(base,forbidden,self.budget.branching){
+                        Ok(Some(r))=>r.value,
+                        Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
+                        _=>mobius::count_excluding_propagated(base,forbidden,
+                            self.budget.hybrid.mobius)?.value,
+                    }
+                }
+                Node::PhaseCount{base,phases}=>{
+                    self.stats.phase+=1;
+                    phase::count_phases(base,phases,self.budget.hybrid.phase_sums)?.value
+                }
+            };
+            self.cache.insert(id,value);
+        }
+        self.cache.get(&root).copied().ok_or(Gf2Error::NonIntegral)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn v(width:usize,indices:&[usize])->BitVector{
+        BitVector::from_indices(width,indices).unwrap()
+    }
+    fn budget()->IrBudget{
+        IrBudget{nodes:1024,dynamic_states:1024,
+            hybrid:HybridBudget{states:1024,spectral_products:1024,phase_sums:1024,
+                mobius:mobius::MobiusBudget{intersections:1024,terms:128},
+                recursive:gf2::recursive::RecursiveBudget{nodes:1024,interfaces:1024}},
+            branching:BranchBudget{nodes:1024,intersections:1024}}
+    }
+
+    #[test]
+    fn canonical_local_factor_ignores_port_order_and_redundant_forms(){
+        let a=v(4,&[0]);
+        let b=v(4,&[1]);
+        let c=v(4,&[0,1]);
+        let f=LocalFactor::new(4,&[a.clone(),b.clone()],&[1,2,3,4]).unwrap();
+        let g=LocalFactor::new(4,&[b.clone(),a.clone()],&[1,3,2,4]).unwrap();
+        assert_eq!(f,g);
+        let h=LocalFactor::new(4,&[a,b],&[5,7,7,5]).unwrap();
+        let j=LocalFactor::new(4,&[c],&[5,7]).unwrap();
+        assert_eq!(h,j);
+    }
+
+    #[test]
+    fn fused_indicator_is_idempotent_and_interned(){
+        let forms=[v(3,&[0]),v(3,&[1])];
+        let f=DynamicWeight{forms:&forms,weights:&[1,1,1,0]};
+        let mut p=Program::new();
+        let a=p.binary_count(3,&[f.clone()]).unwrap();
+        let b=p.binary_count(3,&[f.clone(),f]).unwrap();
+        assert_eq!(a,b);
+        let sum=p.sum(&[a,b]).unwrap();
+        let mut e=Evaluator::new(&p,budget());
+        assert_eq!(e.evaluate(sum),Ok(12));
+        assert_eq!(e.stats().fixed_binary,1);
+        assert!(e.stats().reused>=1);
+        assert_eq!(e.evaluate(a),Ok(6));
+        assert_eq!(e.stats().fixed_binary,1);
+    }
+
+    #[test]
+    fn mixed_representations_and_arithmetic_share_exact_results(){
+        let mut p=Program::new();
+        let base=AffineSpace::full(3).unwrap();
+        let defect=AffineSpace::from_equations(3,&[(1,true),(2,true)]).unwrap().unwrap();
+        let a=p.affine_count(base.clone(),vec![defect.clone(),defect]).unwrap();
+        let mut q=QuadraticPhase::new(3).unwrap();
+        q.add_product(1,false,2,false).unwrap();
+        let b=p.phase_count(base,vec![q.clone(),q]).unwrap();
+        let c=p.product(&[a,b]).unwrap();
+        assert_eq!(p.product(&[b,a]).unwrap(),c);
+        let mut e=Evaluator::new(&p,budget());
+        assert_eq!(e.evaluate(c),Ok(36));
+        assert_eq!(e.stats().affine,1);
+        assert_eq!(e.stats().phase,1);
+    }
+
+    #[test]
+    fn large_dynamic_program_reuses_the_existing_kernel(){
+        let forms:Vec<_>=(0..256).map(|i|[v(256,&[i])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|DynamicWeight{forms:f,weights:&[1,0]}).collect();
+        let mut p=Program::new();
+        let root=p.binary_count(256,&blocks).unwrap();
+        let mut e=Evaluator::new(&p,budget());
+        assert_eq!(e.evaluate(root),Ok(1));
+        assert_eq!(e.stats().dynamic_binary,1);
+    }
+
+    #[test]
+    fn zero_annihilation_precedes_scalar_overflow(){
+        let mut p=Program::new();
+        let zero=p.constant(0);
+        let large=p.constant(u128::MAX);
+        assert_eq!(p.product(&[large,large,zero]),Ok(zero));
+        assert_eq!(p.sum(&[large,large]),Err(Gf2Error::Overflow));
+    }
+
+    #[test]
+    fn budget_declines_without_caching_a_false_answer(){
+        let mut p=Program::new();
+        let forms=[v(2,&[0])];
+        let root=p.binary_count(2,&[DynamicWeight{forms:&forms,weights:&[1,0]}]).unwrap();
+        let mut b=budget();b.nodes=0;
+        let mut e=Evaluator::new(&p,b);
+        assert_eq!(e.evaluate(root),Err(Gf2Error::StateBudget));
+        assert_eq!(e.stats().evaluated,0);
+    }
+}
