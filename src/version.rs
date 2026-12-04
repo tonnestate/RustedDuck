@@ -24,6 +24,8 @@ mod knowledge;
 mod context;
 mod protocol;
 mod transaction;
+mod object_tx;
+pub use object_tx::{ObjectTransaction, ObjectTxLimits, ObjectTxError, ObjectTxConflict, ObjectTxReceipt};
 pub use transaction::{BatchLimits, BatchError, ReadView, ReadViewLimits, ReadViewError};
 mod reason;
 mod reason_cache;
