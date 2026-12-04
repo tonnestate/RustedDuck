@@ -20,6 +20,24 @@ pub struct Revision {
     pub digest: VersionDigest,
 }
 
+impl Revision {
+    /// Pin bytes before a transaction commits them. This permits an object
+    /// and its exact derivation metadata to be installed in one commit.
+    pub fn from_payload(key: ObjectKey, payload: &[u8]) -> Result<Self, KnowledgeError> {
+        check_key(&key)?;
+        Ok(Self { key, digest: VersionStore::payload_digest(payload) })
+    }
+}
+
+/// Dependency impact between two immutable commits. The closure is the
+/// union of the old and new graph closures, not a proof of semantic change.
+#[derive(Debug)]
+pub struct KnowledgeDelta {
+    pub changed_objects: BTreeSet<ObjectKey>,
+    pub changed_metadata_targets: BTreeSet<ObjectKey>,
+    pub affected: BTreeSet<ObjectKey>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Derivation {
     pub target: Revision,
@@ -63,12 +81,14 @@ pub struct KnowledgeLimits {
     pub max_objects: usize,
     pub max_edges: usize,
     pub max_metadata_bytes: usize,
+    /// Total logical bytes hashed during one audit (deduplicated by ContentId).
+    pub max_hashed_payload_bytes: usize,
 }
 
 impl Default for KnowledgeLimits {
     fn default() -> Self {
         Self { max_objects: 1_000_000, max_edges: 2_000_000,
-            max_metadata_bytes: 64 * 1024 * 1024 }
+            max_metadata_bytes: 64 * 1024 * 1024, max_hashed_payload_bytes: 256 * 1024 * 1024 }
     }
 }
 
@@ -328,6 +348,36 @@ impl VersionStore {
         self.audit_snapshot(self.get_commit(at)?.snapshot(), limits)
     }
 
+    /// Compute the impacted knowledge set for an agent moving between two
+    /// commits. Metadata changes seed their logical target. Both graphs
+    /// are traversed so deleted and newly introduced dependencies count.
+    pub fn knowledge_delta(&self, before: CommitId, after: CommitId, limits: KnowledgeLimits)
+        -> Result<KnowledgeDelta, KnowledgeError>
+    {
+        let old = self.audit_knowledge(before,limits)?;
+        let new = self.audit_knowledge(after,limits)?;
+        let mut changed_objects = BTreeSet::new();
+        let mut changed_metadata_targets = BTreeSet::new();
+        for change in self.diff(before,after)? {
+            if !is_metadata(&change.key) {
+                changed_objects.insert(change.key);
+                continue;
+            }
+            for id in [change.before,change.after].into_iter().flatten() {
+                let payload = self.content(id).expect("snapshot content reference");
+                let target = match decode(&change.key,payload)? {
+                    Record::Derivation(d) => d.target.key,
+                    Record::Refutation(r) => r.target.key,
+                };
+                changed_metadata_targets.insert(target);
+            }
+        }
+        let seeds: BTreeSet<_> = changed_objects.union(&changed_metadata_targets).cloned().collect();
+        let mut affected = old.affected_by(seeds.iter().cloned());
+        affected.extend(new.affected_by(seeds));
+        Ok(KnowledgeDelta { changed_objects, changed_metadata_targets, affected })
+    }
+
     /// Exact graph review of a prospective or historical snapshot. All
     /// metadata is interpreted against this snapshot, not against HEAD.
     pub(super) fn audit_snapshot(&self, snapshot: &Snapshot, limits: KnowledgeLimits)
@@ -346,11 +396,22 @@ impl VersionStore {
             indegree.insert(key.clone(), 0);
         }
 
-        let mut matches = |revision: &Revision| -> bool {
-            let Some(id) = snapshot.get(&revision.key) else { return false; };
-            let digest = hashes.entry(*id).or_insert_with(|| self.content_digest(*id)
-                .expect("snapshot content reference"));
-            *digest == revision.digest
+        let mut hashed_bytes = 0usize;
+        let mut matches = |revision: &Revision| -> Result<bool, KnowledgeError> {
+            let Some(id) = snapshot.get(&revision.key) else { return Ok(false); };
+            let digest = match hashes.entry(*id) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let bytes = self.content(*id).expect("snapshot content reference");
+                    hashed_bytes = hashed_bytes.checked_add(bytes.len())
+                        .ok_or(KnowledgeError::Limit("hashed payload bytes"))?;
+                    if hashed_bytes > limits.max_hashed_payload_bytes {
+                        return Err(KnowledgeError::Limit("hashed payload bytes"));
+                    }
+                    *entry.insert(VersionStore::payload_digest(bytes))
+                }
+            };
+            Ok(digest == revision.digest)
         };
 
         // Preserve declarations of refutation even if a derivation is
@@ -367,14 +428,14 @@ impl VersionStore {
                 Record::Derivation(d) => {
                     let target = d.target.key.clone();
                     add_node(&target, snapshot, &mut states, &mut indegree, limits)?;
-                    if !matches(&d.target) {
+                    if !matches(&d.target)? {
                         mark_review(&mut states,&target);
                         issues.push(ReviewIssue::TargetChanged(target.clone()));
                     } else { states.insert(target.clone(), ReviewState::Current); }
                     for p in d.premises {
                         add_node(&p.key,snapshot,&mut states,&mut indegree,limits)?;
                         add_edge(&p.key,&target,&mut reverse,&mut indegree,&mut edge_count,limits)?;
-                        if !matches(&p) {
+                        if !matches(&p)? {
                             mark_review(&mut states,&target);
                             issues.push(ReviewIssue::PremiseChanged { target:target.clone(), premise:p.key });
                         }
@@ -391,10 +452,10 @@ impl VersionStore {
         for r in refutations {
             // A declaration is about a particular target revision, not
             // every future version. Outdated declarations need review.
-            if !matches(&r.target) {
+            if !matches(&r.target)? {
                 mark_review(&mut states,&r.target.key);
                 issues.push(ReviewIssue::TargetChanged(r.target.key));
-            } else if !matches(&r.evidence) {
+            } else if !matches(&r.evidence)? {
                 mark_review(&mut states,&r.target.key);
                 issues.push(ReviewIssue::EvidenceChanged { target:r.target.key,evidence:r.evidence.key });
             } else {
@@ -602,6 +663,29 @@ mod tests {
     }
 
     #[test]
+    fn prospective_revision_can_be_installed_atomically() {
+        let (mut s,a)=base();
+        let target=Revision::from_payload(k("new"),b"new theorem").unwrap();
+        let premise=Revision::from_payload(k("a"),b"new premise").unwrap();
+        let edit=Derivation {target,premises:vec![premise]}.into_edit().unwrap();
+        let b=s.commit("main",a,vec![put("new",b"new theorem"),put("a",b"new premise"),edit],"atomic").unwrap();
+        assert_eq!(s.audit_knowledge(b,KnowledgeLimits::default()).unwrap().states[&k("new")],ReviewState::Current);
+    }
+
+    #[test]
+    fn knowledge_delta_covers_removed_and_added_edges() {
+        let (mut s,a)=base();
+        let b=chain(&mut s,a);
+        let c=s.commit("main",b,vec![put("a",b"changed"),Derivation::removal(&k("b"))],"change").unwrap();
+        let delta=s.knowledge_delta(b,c,KnowledgeLimits::default()).unwrap();
+        assert_eq!(delta.changed_objects,BTreeSet::from([k("a")]));
+        assert_eq!(delta.changed_metadata_targets,BTreeSet::from([k("b")]));
+        assert_eq!(delta.affected,BTreeSet::from([k("a"),k("b"),k("c")]));
+        assert_eq!(s.knowledge_delta(c,b,KnowledgeLimits::default()).unwrap().affected,delta.affected);
+        assert!(s.knowledge_delta(b,b,KnowledgeLimits::default()).unwrap().affected.is_empty());
+    }
+
+    #[test]
     fn graph_limits_fail_explicitly() {
         let (mut s,a)=base();
         let b=chain(&mut s,a);
@@ -609,6 +693,7 @@ mod tests {
             KnowledgeLimits {max_objects:1,..KnowledgeLimits::default()},
             KnowledgeLimits {max_edges:1,..KnowledgeLimits::default()},
             KnowledgeLimits {max_metadata_bytes:1,..KnowledgeLimits::default()},
+            KnowledgeLimits {max_hashed_payload_bytes:1,..KnowledgeLimits::default()},
         ] { assert!(matches!(s.audit_knowledge(b,limits),Err(KnowledgeError::Limit(_)))); }
     }
 }
