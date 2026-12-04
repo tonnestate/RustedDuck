@@ -198,7 +198,7 @@ impl VersionStore {
                     let bytes=&self.content[id.0];
                     charge(&mut logical_bytes,bytes.len(),limits.max_logical_payload_bytes,
                         "logical payload bytes")?;
-                    let digest=Self::payload_digest(bytes.as_ref());
+                    let digest=self.content_digest(id).expect("snapshot content reference");
                     if let Some(old)=distinct.insert(digest,id){
                         if old!=id{return Err(ContextError::HashCollision(digest));}
                     }
