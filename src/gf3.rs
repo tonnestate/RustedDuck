@@ -68,7 +68,10 @@ pub struct ReachStats{
     pub saturated_dimensions:usize,
     pub zero_columns:usize,
     pub residual_columns:usize,
+    /// Rank of residual components examined before termination.
     pub residual_rank:usize,
+    pub residual_components:usize,
+    /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
     pub work:usize,
@@ -100,6 +103,7 @@ fn linear(columns:&[Column],target:TritVector,stats:&mut ReachStats,l:ReachLimit
     ->Result<(bool,Option<TritVector>),Gf3Error>{
     let track=columns.len()<=128;
     let mut basis:[Option<BasisRow>;128]=[None;128];
+    let mut rank=0usize;
     for (i,c) in columns.iter().enumerate(){
         let mut v=c.value;
         let mut coeff=if track{TritVector{ones:1u128<<i,twos:0}}else{TritVector::ZERO};
@@ -110,7 +114,7 @@ fn linear(columns:&[Column],target:TritVector,stats:&mut ReachStats,l:ReachLimit
             }else{
                 let k=v.coordinate(p);
                 basis[p]=Some(BasisRow{value:v.scaled(k),coeff:coeff.scaled(k)});
-                stats.residual_rank+=1;break;
+                rank+=1;stats.residual_rank+=1;break;
             }
         }
     }
@@ -121,10 +125,9 @@ fn linear(columns:&[Column],target:TritVector,stats:&mut ReachStats,l:ReachLimit
         let k=residual.coordinate(p);
         residual=residual.quotient(row.value,p);solution=solution.add(row.coeff.scaled(k));
     }
-    if stats.residual_rank==columns.len(){
-        stats.independent_residual=true;
+    if rank==columns.len(){
         Ok((solution.twos==0,Some(solution)))
-    }else{Ok((true,None))}
+    }else{stats.independent_residual=false;Ok((true,None))}
 }
 
 #[derive(Clone,Copy)]
@@ -153,12 +156,53 @@ fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
             if value==target{break;}
         }
     }
-    stats.retained_states=trace.len();
+    stats.retained_states=stats.retained_states.max(trace.len());
     let Some(&mut_index)=states.get(&target)else{return Ok(false);};
     let mut index=mut_index;
     while index!=0{
         tick(stats,l,1)?;
         let t=trace[index];selected[t.column]=true;index=t.previous;
+    }
+    Ok(true)
+}
+
+fn find(parent:&mut [usize;128],mut i:usize)->usize{
+    while parent[i]!=i{
+        parent[i]=parent[parent[i]];i=parent[i];
+    }
+    i
+}
+fn solve_components(columns:&[Column],target:TritVector,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    // Every nonzero column lies in one connected coordinate component.
+    // Components are independent direct summands, so their Boolean
+    // witnesses concatenate and their state tables need not coexist.
+    let mut parent=std::array::from_fn::<_,128,_>(|i|i);
+    let mut covered=0u128;
+    for c in columns{
+        let mut bits=c.value.ones|c.value.twos;
+        covered|=bits;
+        let first=bits.trailing_zeros() as usize;
+        while bits!=0{
+            tick(stats,l,1)?;
+            let i=bits.trailing_zeros() as usize;bits&=bits-1;
+            let a=find(&mut parent,first);let b=find(&mut parent,i);
+            if a!=b{parent[a]=b;}
+        }
+    }
+    if (target.ones|target.twos)&!covered!=0{return Ok(false);}
+    let mut groups=BTreeMap::<usize,(u128,Vec<Column>)>::new();
+    for &c in columns{
+        tick(stats,l,1)?;
+        let bits=c.value.ones|c.value.twos;
+        let p=find(&mut parent,bits.trailing_zeros() as usize);
+        let entry=groups.entry(p).or_default();
+        entry.0|=bits;entry.1.push(c);
+    }
+    stats.residual_components=groups.len();stats.independent_residual=true;
+    for (_, (mask,columns)) in groups{
+        let target=TritVector{ones:target.ones&mask,twos:target.twos&mask};
+        if !residual_search(&columns,target,selected,stats,l)?{return Ok(false);}
     }
     Ok(true)
 }
@@ -199,7 +243,7 @@ pub fn reach_boolean(width:usize,columns:&[TritVector],target:TritVector,l:Reach
     }
     stats.residual_columns=active.len();
     let mut selected=vec![false;columns.len()];
-    if !residual_search(&active,residual,&mut selected,&mut stats,l)?{
+    if !solve_components(&active,residual,&mut selected,&mut stats,l)?{
         return Ok(ReachResult{witness:None,stats});
     }
     // Replay the chosen residual columns in original coordinates.
@@ -302,6 +346,22 @@ mod tests{
         assert_eq!(reach_boolean(2,&columns,v(8,2),ReachLimits{max_work:0,..ReachLimits::default()}),Err(Gf3Error::WorkBudget));
         assert_eq!(reach_boolean(1,&columns,v(0,2),ReachLimits::default()),Err(Gf3Error::InvalidShape));
     }
+    #[test]
+    fn disjoint_dependent_components_do_not_multiply_state_tables(){
+        let mut columns=Vec::new();let mut target=TritVector::ZERO;
+        for i in 0..16{
+            let a=TritVector::from_planes(1u128<<(2*i),0).unwrap();
+            let b=TritVector::from_planes(1u128<<(2*i+1),0).unwrap();
+            columns.extend([a,b,a.add(b)]);target=target.add(a.neg()).add(b.neg());
+        }
+        let r=reach_boolean(32,&columns,target,ReachLimits{max_states:8,..ReachLimits::default()}).unwrap();
+        assert_eq!(r.stats.saturated_dimensions,0);
+        assert_eq!(r.stats.residual_components,16);
+        assert_eq!(r.stats.residual_rank,32);
+        assert!(r.stats.retained_states<=8);
+        assert!(verify_boolean(32,&columns,target,&r.witness.unwrap()));
+    }
+
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
         let mut columns=Vec::new();let mut target=TritVector::ZERO;
