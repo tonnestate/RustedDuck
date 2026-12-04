@@ -34,6 +34,8 @@ The embedded Rust API is `VersionStore::execute_memory_json(input, MemoryJsonLim
 | verify_graph | at, output | | Independently replay the stored graph and compare the result |
 | reason_graph_refresh | before, after, graph | | Explicitly rebind graph inputs at a new snapshot and evaluate incrementally |
 | graph_cache_stats | | | Read store-local cross-graph cache counters and charged bytes |
+| snapshot_identity | at | | Canonical Merkle root digest, object count and logical trie node count |
+| snapshot_diff | before, after | | Exact changed object revisions and shared-subtree statistics |
 
 `known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. Exact algebraic reasoning is restricted to the explicitly defined operations below; no universal reasoning or proof solver is implemented.
 
@@ -125,6 +127,14 @@ Graph evaluation statistics additionally include cache_hits, cache_misses and re
 Keep the complete previous manifest and a digest-indexed cache. After obtaining a new commit, request delta with the previous and current commit IDs and the same roots (or explicitly provide previous_roots). Compare the returned base fingerprint to the retained manifest, apply changed entries and removals, replace roots and verify the resulting target manifest fingerprint. Validate every supplied payload against its digest and ensure all referenced known digests are present before publishing the new consumer state. The native ContextSession API implements logical patch validation in Rust; a separate network client/decoder is still required.
 
 Payload byte counters exclude JSON framing, manifest overhead and model tokenization. No token reduction or runtime benchmark is claimed.
+
+## Persistent Merkle snapshots
+
+Snapshots now use immutable path-copied compressed binary Merkle tries. Domain-separated SHA-256 object-key hashes determine the routing bits, with sorted exact-key collision buckets. Branch depth is bounded by 256. Updating a key replaces only its path; unaffected subtrees and payloads are shared through Arc. Deletion collapses unary branches. At equal object-key/content-digest mappings the root is canonical across edit order and local content IDs. Snapshot identity is distinct from commit identity: commits with different histories can share a snapshot digest.
+
+snapshot_identity returns snapshot_digest, objects and nodes. snapshot_diff returns ordered changed keys with before/after content digests or null and compared_subtrees, shared_subtrees and skipped_entries counters. The diff skips shared pointers, never unverified hash equality. Three-way merge applies only source-side changes relative to the merge base, preserving conflict detection and target subtree sharing.
+
+The Rust Snapshot type is now an immutable-root struct instead of a BTreeMap alias. Read access via get, contains_key, len, is_empty, indexing, keys and iter remains available. Sorted iteration materializes temporary sorted references; it no longer has the BTreeMap iterator type. Existing callers relying on arbitrary BTreeMap mutation or concrete map types must adapt. Trie updates are internal to VersionStore. V1/V2/V3 archives retain their existing logical encoding and reconstruct shared Merkle roots on load; conservative cumulative logical snapshot limits remain in place. The archive is not yet a standalone content-addressed node database or a partial-replication protocol. Merkle digests are commitments, not authentication signatures.
 
 ## Structural history archive V3
 
