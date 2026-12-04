@@ -125,9 +125,62 @@ fn bit(mask:&[u64],i:usize)->bool{
     mask.get(i/64).is_some_and(|&w|w>>(i%64)&1!=0)
 }
 
+/// Reachable slots in this root's dependency closure. The preparation
+/// already guarantees acyclicity and topological slot numbering.
+fn reachable(plan:&DeltaPlan,root:usize,m:&mut Meter)->Result<Vec<bool>,Gf2Error>{
+    let n=plan.slots.len();
+    if n>m.budget.nodes{return Err(Gf2Error::StateBudget);}
+    m.stats.nodes=n;
+    let mut seen=vec![false;n];
+    let mut pending=vec![root];
+    while let Some(i)=pending.pop(){
+        if seen[i]{continue;}
+        seen[i]=true;
+        let c=children(&plan.slots[i]);
+        m.edges(c.len())?;
+        pending.extend(c.iter().map(|e|e.slot));
+    }
+    Ok(seen)
+}
+
+#[derive(Clone,Copy,Debug,Default)]
+struct ProjectionFlag{
+    viable:bool,
+    dependent:bool,
+}
+
+/// To collapse constant subgraphs, individual input masks are unnecessary.
+/// Nonnegative coefficients give exact zero and dependence certificates
+/// with two booleans per node. A nonzero product of nonzero polynomials
+/// depends on the union of their variables; no terms can cancel.
+fn projection_flags(plan:&DeltaPlan,root:usize,m:&mut Meter)
+    ->Result<Vec<ProjectionFlag>,Gf2Error>
+{
+    let reachable=reachable(plan,root,m)?;
+    let mut flags=vec![ProjectionFlag::default();plan.slots.len()];
+    for (i,s) in plan.slots.iter().enumerate(){
+        if !reachable[i]{continue;}
+        let flag=match &s.op{
+            Op::Input=>ProjectionFlag{viable:true,dependent:true},
+            Op::Fixed=>ProjectionFlag{viable:s.state.value!=0,dependent:false},
+            Op::Sum(c)=>{
+                m.edges(c.len())?;
+                ProjectionFlag{viable:c.iter().any(|e|flags[e.slot].viable),
+                    dependent:c.iter().any(|e|flags[e.slot].dependent)}
+            }
+            Op::Product(c)=>{
+                m.edges(c.len())?;
+                let viable=c.iter().all(|e|flags[e.slot].viable);
+                ProjectionFlag{viable,dependent:viable&&c.iter().any(|e|flags[e.slot].dependent)}
+            }
+        };
+        flags[i]=flag;
+    }
+    Ok(flags)
+}
+
 struct Supports{
     reachable:Vec<bool>,
-    viable:Vec<bool>,
     global:Vec<Vec<u64>>,
     local:Vec<Vec<u64>>,
 }
@@ -143,15 +196,7 @@ fn supports(plan:&DeltaPlan,root:usize,m:&mut Meter)->Result<Supports,Gf2Error>{
     m.stats.nodes=n;m.stats.mask_words=payload;
     // Count initialization as word operations as well.
     m.words(payload)?;
-    let mut reachable=vec![false;n];
-    let mut pending=vec![root];
-    while let Some(i)=pending.pop(){
-        if reachable[i]{continue;}
-        reachable[i]=true;
-        let c=children(&plan.slots[i]);
-        m.edges(c.len())?;
-        pending.extend(c.iter().map(|e|e.slot));
-    }
+    let reachable=reachable(plan,root,m)?;
     let mut viable=vec![false;n];
     let mut global=vec![vec![0u64;words];n];
     let mut local=vec![vec![0u64;words];n];
@@ -171,7 +216,8 @@ fn supports(plan:&DeltaPlan,root:usize,m:&mut Meter)->Result<Supports,Gf2Error>{
             Op::Sum(c)=>{
                 m.edges(c.len())?;
                 for e in c{
-                    viable[i]|=viable[e.slot];
+                    let child_viable=viable[e.slot];
+                    viable[i]|=child_viable;
                     union(&mut g,&global[e.slot],m)?;
                     union(&mut l,&local[e.slot],m)?;
                 }
@@ -200,7 +246,7 @@ fn supports(plan:&DeltaPlan,root:usize,m:&mut Meter)->Result<Supports,Gf2Error>{
         }
         global[i]=g;local[i]=l;
     }
-    Ok(Supports{reachable,viable,global,local})
+    Ok(Supports{reachable,global,local})
 }
 
 /// Local derivative of the product with respect to one distinct child.
@@ -273,6 +319,7 @@ impl DeltaPlan{
         let mut m=Meter{budget,stats:SensitivityStats::default()};
         let s=supports(self,root_slot,&mut m)?;
         let a=adjoints(self,root_slot,&s,&mut m)?;
+        m.words(self.inputs.len().checked_mul(2).ok_or(Gf2Error::StateBudget)?)?;
         let inputs=self.inputs.iter().enumerate().map(|(i,&slot)|InputSensitivity{
             input:self.slots[slot].id,global:bit(&s.global[root_slot],i),
             single_input:bit(&s.local[root_slot],i),derivative:a[slot],
@@ -290,13 +337,9 @@ impl DeltaPlan{
         let root_slot=*self.index.get(&root).ok_or(Gf2Error::InvalidShape)?;
         if !self.roots.contains(&root_slot){return Err(Gf2Error::InvalidShape);}
         let mut m=Meter{budget,stats:SensitivityStats::default()};
-        let s=supports(self,root_slot,&mut m)?;
-        let mut fixed=vec![false;self.slots.len()];
-        for (i,mask) in s.global.iter().enumerate(){
-            if !s.reachable[i]{continue;}
-            m.words(mask.len())?;
-            fixed[i]=mask.iter().all(|&v|v==0);
-        }
+        // Projection does not need per-input masks or derivatives.
+        let flags=projection_flags(self,root_slot,&mut m)?;
+        let fixed:Vec<_>=flags.iter().map(|f|!f.dependent).collect();
         let mut seen=BTreeSet::new();
         let mut pending=vec![root_slot];
         while let Some(i)=pending.pop(){
@@ -305,7 +348,7 @@ impl DeltaPlan{
             let c=children(&self.slots[i]);
             m.edges(c.len())?;
             for e in c{
-                if matches!(op,Op::Sum(_))&&!s.viable[e.slot]{continue;}
+                if matches!(op,Op::Sum(_))&&!flags[e.slot].viable{continue;}
                 pending.push(e.slot);
             }
         }
@@ -323,7 +366,7 @@ impl DeltaPlan{
                         let sum=matches!(&old.op,Op::Sum(_));
                         let mut edges=Vec::new();
                         for e in c{
-                            if sum&&!s.viable[e.slot]{continue;}
+                            if sum&&!flags[e.slot].viable{continue;}
                             let slot=*remap.get(&e.slot).ok_or(Gf2Error::NonIntegral)?;
                             edges.push(Edge{slot,multiplicity:e.multiplicity});
                             original_edges=original_edges.checked_add(e.multiplicity)
@@ -486,5 +529,39 @@ mod tests{
             assert_eq!(p.sensitivity(root,b),Err(Gf2Error::StateBudget));
         }
         assert_eq!(p.value(root),Some(6));
+    }
+
+    #[test]
+    fn projection_needs_no_input_masks_or_derivative_arithmetic(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let root=s.product(&[x,y]).unwrap();
+        let other=s.sum(&[x,y]).unwrap();
+        let p=s.prepare_delta(&[root,other],&[x,y],plan()).unwrap();
+        let (mut q,stats)=p.project_root(root,SensitivityBudget{
+            mask_words:0,word_ops:0,arithmetic:0,..budget()}).unwrap();
+        assert_eq!(stats.mask_words,0);
+        assert_eq!(q.value(other),None);
+        q.apply(&[(x,5)],update()).unwrap();
+        assert_eq!(q.value(root),Some(15));
+        assert_eq!(p.value(root),Some(6));
+    }
+
+    #[test]
+    fn packed_masks_cover_multiple_words_and_exclude_other_roots(){
+        let mut s=session();
+        let ids:Vec<_>=(1..=70u128).map(|v|leaf(&mut s,v)).collect();
+        let root=s.sum(&ids[..65]).unwrap();
+        let other=s.sum(&ids[65..]).unwrap();
+        let p=s.prepare_delta(&[root,other],&ids,plan()).unwrap();
+        let a=p.sensitivity(root,budget()).unwrap();
+        assert_eq!(a.value,2145);
+        for (i,item) in a.inputs.iter().enumerate(){
+            assert_eq!(item.global,i<65);
+            assert_eq!(item.single_input,i<65);
+            assert_eq!(item.derivative,Magnitude::Exact(u128::from(i<65)));
+        }
+        let (q,_)=p.project_root(root,budget()).unwrap();
+        assert_eq!(q.inputs().count(),65);
+        assert_eq!(q.value(root),Some(2145));
     }
 }
