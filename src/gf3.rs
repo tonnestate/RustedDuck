@@ -72,6 +72,8 @@ pub struct ReachStats{
     pub residual_rank:usize,
     pub residual_components:usize,
     pub residual_nullity:usize,
+    /// Independent components exposed in column-basis coordinates.
+    pub affine_components:usize,
     pub free_search_components:usize,
     pub free_assignments:usize,
     /// Peak number of states retained in any one residual component.
@@ -102,7 +104,7 @@ struct BasisRow{value:TritVector,coeff:TritVector}
 /// Coordinates in a selected column basis, with at most 128 basis
 /// slots even when the number of original columns is greater than 128.
 struct AffineSystem{
-    pivot_columns:Vec<usize>,
+    pivot_columns:Vec<(usize,usize)>, // (basis coordinate, original column index)
     free_columns:Vec<(usize,TritVector)>,
     target:TritVector,
 }
@@ -135,7 +137,7 @@ fn linear(columns:&[Column],target:TritVector,stats:&mut ReachStats,l:ReachLimit
             let unit=TritVector{ones:1u128<<slot,twos:0};
             basis[p]=Some(BasisRow{value:residual.scaled(k),
                 coeff:unit.sub(coordinates).scaled(k)});
-            pivot_columns.push(c.index);
+            pivot_columns.push((slot,c.index));
         }else{
             free_columns.push((c.index,coordinates));
         }
@@ -149,7 +151,7 @@ fn linear(columns:&[Column],target:TritVector,stats:&mut ReachStats,l:ReachLimit
 }
 
 fn install_pivots(system:&AffineSystem,coordinates:TritVector,selected:&mut [bool]){
-    for (i,&index) in system.pivot_columns.iter().enumerate(){
+    for &(i,index) in &system.pivot_columns{
         selected[index]=coordinates.coordinate(i)==1;
     }
 }
@@ -182,11 +184,10 @@ fn search_free(system:&AffineSystem,selected:&mut [bool],stats:&mut ReachStats,l
 }
 #[derive(Clone,Copy)]
 struct Trace{value:TritVector,previous:usize,column:usize}
-fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
+fn solve_affine_component(system:&AffineSystem,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
-    let Some(system)=linear(columns,target,stats,l)?else{return Ok(false);};
     if system.target.twos==0{
-        install_pivots(&system,system.target,selected);
+        install_pivots(system,system.target,selected);
         return Ok(true);
     }
     if system.free_columns.is_empty(){return Ok(false);}
@@ -201,12 +202,23 @@ fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
         n.checked_mul(3).map_or(false,|w|w<=l.max_work.saturating_sub(stats.work))&&
             (n<=state_bound||state_bound>l.max_states)
     });
-    if use_free{return search_free(&system,selected,stats,l);}
+    if use_free{return search_free(system,selected,stats,l);}
     if l.max_states==0{return Err(Gf3Error::StateBudget);}
+    // The fallback works in the same independent coordinates rather
+    // than rebuilding an ambient-space table.
+    let mut columns=Vec::with_capacity(system.pivot_columns.len()+system.free_columns.len());
+    for &(slot,index) in &system.pivot_columns{
+        tick(stats,l,1)?;
+        columns.push(Column{index,value:TritVector{ones:1u128<<slot,twos:0}});
+    }
+    for &(index,value) in &system.free_columns{
+        tick(stats,l,1)?;
+        columns.push(Column{index,value});
+    }
     let mut states=BTreeMap::from([(TritVector::ZERO,0usize)]);
     let mut trace=vec![Trace{value:TritVector::ZERO,previous:0,column:usize::MAX}];
-    for c in columns{
-        if states.contains_key(&target){break;}
+    for c in &columns{
+        if states.contains_key(&system.target){break;}
         // Freeze the old length: a column may be selected at most once.
         let old_len=trace.len();
         for previous in 0..old_len{
@@ -215,15 +227,64 @@ fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
             if states.contains_key(&value){continue;}
             if trace.len()>=l.max_states{return Err(Gf3Error::StateBudget);}
             states.insert(value,trace.len());trace.push(Trace{value,previous,column:c.index});
-            if value==target{break;}
+            if value==system.target{break;}
         }
     }
     stats.retained_states=stats.retained_states.max(trace.len());
-    let Some(&mut_index)=states.get(&target)else{return Ok(false);};
+    let Some(&mut_index)=states.get(&system.target)else{return Ok(false);};
     let mut index=mut_index;
     while index!=0{
         tick(stats,l,1)?;
         let t=trace[index];selected[t.column]=true;index=t.previous;
+    }
+    Ok(true)
+}
+
+fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    let Some(system)=linear(columns,target,stats,l)?else{return Ok(false);};
+    if system.target.twos==0{
+        install_pivots(&system,system.target,selected);
+        return Ok(true);
+    }
+    if system.free_columns.is_empty(){return Ok(false);}
+    // In the independent column basis, each pivot variable appears
+    // only in its own coordinate. A free column joins exactly the
+    // coordinates in its fundamental circuit. Disjoint coordinate
+    // groups define independent affine Boolean feasibility problems.
+    let mut parent:[usize;128]=std::array::from_fn(|i|i);
+    for &(_,value) in &system.free_columns{
+        let mut bits=value.ones|value.twos;
+        if bits==0{continue;}
+        let first=bits.trailing_zeros() as usize;
+        while bits!=0{
+            tick(stats,l,1)?;
+            let i=bits.trailing_zeros() as usize;bits&=bits-1;
+            let a=find(&mut parent,first);let b=find(&mut parent,i);
+            if a!=b{parent[a]=b;}
+        }
+    }
+    let mut groups=BTreeMap::<usize,AffineSystem>::new();
+    for &(slot,index) in &system.pivot_columns{
+        tick(stats,l,1)?;
+        let p=find(&mut parent,slot);
+        let entry=groups.entry(p).or_insert_with(||AffineSystem{
+            pivot_columns:Vec::new(),free_columns:Vec::new(),target:TritVector::ZERO});
+        entry.pivot_columns.push((slot,index));
+        let bit=1u128<<slot;
+        entry.target.ones|=system.target.ones&bit;
+        entry.target.twos|=system.target.twos&bit;
+    }
+    for &(index,value) in &system.free_columns{
+        tick(stats,l,1)?;
+        let bits=value.ones|value.twos;
+        if bits==0{continue;} // This free column can always remain false.
+        let p=find(&mut parent,bits.trailing_zeros() as usize);
+        groups.get_mut(&p).ok_or(Gf3Error::Invariant)?.free_columns.push((index,value));
+    }
+    stats.affine_components+=groups.len();
+    for group in groups.values(){
+        if !solve_affine_component(group,selected,stats,l)?{return Ok(false);}
     }
     Ok(true)
 }
@@ -500,6 +561,28 @@ mod tests{
             }
         }}}}
     }
+    #[test]
+    fn hidden_direct_summands_are_exposed_by_affine_basis(){
+        let mut columns=Vec::new();let mut target=TritVector::ZERO;
+        // Every basis column shares coordinate zero in the ambient
+        // space. In column coordinates there are 16 separate pairs.
+        for i in 0..16{
+            let a=TritVector{ones:1|(1u128<<(2*i+1)),twos:0};
+            let b=TritVector{ones:1|(1u128<<(2*i+2)),twos:0};
+            columns.extend([a,b,a.add(b)]);
+            target=target.add(a.neg()).add(b.neg());
+        }
+        let r=reach_boolean(33,&columns,target,ReachLimits{max_states:0,..ReachLimits::default()}).unwrap();
+        assert_eq!(r.stats.saturated_dimensions,0);
+        assert_eq!(r.stats.residual_components,1);
+        assert_eq!(r.stats.affine_components,16);
+        assert_eq!(r.stats.residual_rank,32);
+        assert_eq!(r.stats.residual_nullity,16);
+        assert_eq!(r.stats.free_assignments,32);
+        assert_eq!(r.stats.retained_states,0);
+        assert!(verify_boolean(33,&columns,target,&r.witness.unwrap()));
+    }
+
     #[test]
     fn large_nullity_preserves_bounded_state_fallback(){
         let mut columns=vec![v(1,3),v(3,3),v(9,3)];
