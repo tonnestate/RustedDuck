@@ -36,6 +36,10 @@ impl Default for DurableVersionLimits{
 pub enum DurableVersionError{
     Archive(ArchiveError),
     Json(MemoryJsonError),
+    Batch(BatchError),
+    ReadView(ReadViewError),
+    StaleRevision,
+    LockPoisoned,
     Io(io::Error),
     Invalid(&'static str),
     Limit(&'static str),
@@ -47,6 +51,8 @@ pub enum DurableVersionError{
 }
 impl From<ArchiveError> for DurableVersionError{fn from(e:ArchiveError)->Self{Self::Archive(e)}}
 impl From<MemoryJsonError> for DurableVersionError{fn from(e:MemoryJsonError)->Self{Self::Json(e)}}
+impl From<BatchError> for DurableVersionError{fn from(e:BatchError)->Self{Self::Batch(e)}}
+impl From<ReadViewError> for DurableVersionError{fn from(e:ReadViewError)->Self{Self::ReadView(e)}}
 impl From<io::Error> for DurableVersionError{fn from(e:io::Error)->Self{Self::Io(e)}}
 type Result<T>=std::result::Result<T,DurableVersionError>;
 fn add(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
@@ -452,6 +458,65 @@ impl DurableVersionStore{
         if let Err(e)=result{self.poisoned=true;return Err(e);}
         Ok(response)
     }
+    /// One batch, one durable publication frame. Commands observe earlier
+    /// writes in the same batch. Before an append begins, a rejected batch
+    /// restores the previous logical state and archive admission counters.
+    pub fn execute_batch(&mut self,commands:&[&str],mut limits:BatchLimits)->Result<Vec<String>>{
+        if self.poisoned{return Err(DurableVersionError::Poisoned);}
+        if self.limits.checkpoint_bytes!=0&&self.journal_bytes.saturating_sub(HEADER)>=self.limits.checkpoint_bytes{
+            self.checkpoint()?;
+        }
+        // The store's configured per-command bounds are authoritative.
+        limits.json.max_request_bytes=limits.json.max_request_bytes.min(self.limits.json.max_request_bytes);
+        limits.json.max_response_bytes=limits.json.max_response_bytes.min(self.limits.json.max_response_bytes);
+        limits.json.max_edits=limits.json.max_edits.min(self.limits.json.max_edits);
+        // Use the configured context limits, not arbitrary caller-supplied
+        // larger context budgets.
+        limits.json.context=self.limits.json.context;
+        let point=self.store.savepoint();
+        let replies=self.store.execute_batch_json(commands,limits)?;
+        if !point.changed(&self.store){return Ok(replies);}
+        let prepare=(||->Result<(Vec<u8>,Position)>{
+            self.budget.extend(&self.store,self.limits.archive)?;
+            let body=encode_delta(&self.store,point.contents,point.commits,&point.branches,self.limits.max_frame_bytes)?;
+            let (bytes,next)=frame(self.position,&body,self.limits)?;
+            if bytes.len()>self.limits.max_wal_bytes.saturating_sub(self.journal_bytes){
+                return Err(DurableVersionError::Limit("journal capacity"));
+            }
+            Ok((bytes,next))
+        })();
+        let (bytes,next)=match prepare{
+            Ok(v)=>v,
+            Err(e)=>{
+                self.store.rollback_to(point);
+                let mut budget=Budget::default();
+                if budget.extend(&self.store,self.limits.archive).is_err(){
+                    self.poisoned=true;return Err(DurableVersionError::Poisoned);
+                }
+                self.budget=budget;
+                return Err(e);
+            }
+        };
+        // After append starts, the durable outcome may be uncertain.
+        // Never expose either an unacknowledged state or provisional replies.
+        if self.journal.write_all(&bytes).and_then(|_|self.journal.sync_all()).is_err(){
+            self.poisoned=true;return Err(DurableVersionError::PublicationUncertain);
+        }
+        self.position=next;self.journal_bytes+=bytes.len();
+        Ok(replies)
+    }
+
+    pub fn revision_token(&self)->Result<DurableRevision>{
+        self.store()?;Ok(DurableRevision(self.position))
+    }
+
+    /// Optimistic, whole-store compare-and-set. The token binds both
+    /// store identity and the exact durable publication chain position.
+    pub fn execute_batch_if(&mut self,expected:DurableRevision,commands:&[&str],limits:BatchLimits)->Result<Vec<String>>{
+        if self.revision_token()?!=expected{return Err(DurableVersionError::StaleRevision);}
+        self.execute_batch(commands,limits)
+    }
+
     /// Publish checkpoint first, then replace the WAL with its new base.
     /// Recovery accepts the old log if the crash occurs between these steps.
     pub fn checkpoint(&mut self)->Result<()>{
@@ -466,6 +531,48 @@ impl DurableVersionStore{
         })();
         if let Err(e)=result{self.poisoned=true;return Err(e);}
         Ok(())
+    }
+}
+
+/// Opaque token for optimistic transactions. Not an authentication token.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DurableRevision(Position);
+impl DurableRevision{
+    pub fn sequence(&self)->u64{self.0.sequence}
+}
+
+#[derive(Clone,Debug)]
+pub struct AgentReadView{
+    pub revision:DurableRevision,
+    pub view:ReadView,
+}
+
+/// Share one durable owner across threads. Writers are serialized; a
+/// captured immutable read view can be used after the owner lock is
+/// released, including while another thread commits or checkpoints.
+#[derive(Clone,Debug)]
+pub struct SharedDurableVersionStore{
+    inner:Arc<std::sync::Mutex<DurableVersionStore>>,
+}
+impl SharedDurableVersionStore{
+    pub fn new(store:DurableVersionStore)->Self{
+        Self{inner:Arc::new(std::sync::Mutex::new(store))}
+    }
+    fn lock(&self)->Result<std::sync::MutexGuard<'_,DurableVersionStore>>{
+        self.inner.lock().map_err(|_|DurableVersionError::LockPoisoned)
+    }
+    pub fn read_branch(&self,branch:&str,limits:ReadViewLimits)->Result<AgentReadView>{
+        let db=self.lock()?;
+        let revision=db.revision_token()?;
+        let store=db.store()?;
+        let at=store.head(branch).map_err(ReadViewError::from)?;
+        Ok(AgentReadView{revision,view:store.read_view(at,limits)?})
+    }
+    pub fn execute_batch_if(&self,expected:DurableRevision,commands:&[&str],limits:BatchLimits)->Result<Vec<String>>{
+        self.lock()?.execute_batch_if(expected,commands,limits)
+    }
+    pub fn checkpoint(&self)->Result<()>{
+        self.lock()?.checkpoint()
     }
 }
 
@@ -566,6 +673,60 @@ mod tests{
         assert_eq!(db.sequence(),0);
         assert!(db.store().unwrap().head("agent").is_err());
     }
+    #[test]
+    fn multi_command_transaction_has_one_frame_and_no_partial_publication(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        let a=r#"{"op":"remember","branch":"main","expected":"0","message":"one","edits":[{"action":"put","key":{"kind":"fact","name":"x"},"encoding":"utf8","payload":"one"}]}"#;
+        let b=r#"{"op":"remember","branch":"main","expected":"1","message":"two","edits":[{"action":"put","key":{"kind":"fact","name":"x"},"encoding":"utf8","payload":"two"}]}"#;
+        let initial=db.store().unwrap().to_archive().unwrap();
+        assert!(db.execute_batch(&[a,b,r#"{"op":"unknown"}"#],BatchLimits::default()).is_err());
+        assert_eq!(db.store().unwrap().to_archive().unwrap(),initial);
+        assert_eq!(db.journal_bytes(),HEADER);assert_eq!(db.sequence(),0);
+        let replies=db.execute_batch(&[a,b],BatchLimits::default()).unwrap();
+        assert_eq!(replies.len(),2);assert_eq!(db.sequence(),1);
+        assert_eq!(db.store().unwrap().commit_count(),3);
+        let archive=db.store().unwrap().to_archive().unwrap();drop(db);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.sequence(),1);assert_eq!(db.store().unwrap().to_archive().unwrap(),archive);
+    }
+
+    #[test]
+    fn batch_prepublication_limits_allow_retry_without_poison(){
+        let d=Directory::new();let l=DurableVersionLimits{max_frame_bytes:16,..DurableVersionLimits::default()};
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        let token=db.revision_token().unwrap();
+        let branch=r#"{"op":"branch","name":"agent","at":"0"}"#;
+        assert!(matches!(db.execute_batch(&[branch],BatchLimits::default()),Err(DurableVersionError::Limit(_))));
+        assert!(!db.is_poisoned());assert_eq!(db.revision_token().unwrap(),token);
+        assert!(db.store().unwrap().head("agent").is_err());
+        assert_eq!(db.execute_batch(&[r#"{"op":"head","branch":"main"}"#],BatchLimits::default()).unwrap().len(),1);
+    }
+
+    #[test]
+    fn parallel_agents_have_detached_views_and_exact_optimistic_tokens(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        write_fact(&mut db,0,"old");
+        let shared=SharedDurableVersionStore::new(db);
+        let a=shared.read_branch("main",ReadViewLimits::default()).unwrap();
+        let b=shared.read_branch("main",ReadViewLimits::default()).unwrap();
+        assert_eq!(a.revision,b.revision);
+        let writer=shared.clone();
+        let thread=std::thread::spawn(move||{
+            writer.execute_batch_if(a.revision,&[r#"{"op":"remember","branch":"main","expected":"1","message":"new","edits":[{"action":"put","key":{"kind":"fact","name":"x"},"encoding":"utf8","payload":"new"}]}"#],BatchLimits::default()).unwrap()
+        });
+        thread.join().unwrap();
+        let key=ObjectKey::new(ObjectKind::Fact,"x");
+        assert_eq!(b.view.get(&key),Some(&b"old"[..]));
+        assert!(matches!(shared.execute_batch_if(b.revision,&[r#"{"op":"branch","name":"stale","at":"1"}"#],BatchLimits::default()),Err(DurableVersionError::StaleRevision)));
+        let current=shared.read_branch("main",ReadViewLimits::default()).unwrap();
+        assert_eq!(current.view.get(&key),Some(&b"new"[..]));
+        assert_eq!(current.revision.sequence(),2);
+        shared.checkpoint().unwrap();
+        assert_eq!(shared.read_branch("main",ReadViewLimits::default()).unwrap().revision,current.revision);
+    }
+
     #[test]
     fn graph_result_recovery_does_not_execute_recipe(){
         let d=Directory::new();let l=DurableVersionLimits::default();
