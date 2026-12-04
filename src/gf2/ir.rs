@@ -349,6 +349,67 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+/// An append-only program and its persistent exact scalar cache.
+/// Node identities remain stable when new expressions are constructed.
+/// No mutable Program reference is exposed, preventing stale identities
+/// from being reused for unrelated expressions.
+pub struct Session {
+    program:Program,
+    budget:IrBudget,
+    cache:BTreeMap<NodeId,u128>,
+    stats:IrStats,
+}
+
+impl Session {
+    pub fn new(budget:IrBudget)->Self{
+        Self{program:Program::new(),budget,cache:BTreeMap::new(),stats:IrStats::default()}
+    }
+
+    pub fn program(&self)->&Program{&self.program}
+    pub fn stats(&self)->IrStats{self.stats}
+    pub fn cached_nodes(&self)->usize{self.cache.len()}
+
+    /// Budget changes do not invalidate exact cached results. The node
+    /// allowance applies cumulatively to newly attempted nodes.
+    pub fn set_budget(&mut self,budget:IrBudget){self.budget=budget;}
+
+    pub fn constant(&mut self,value:u128)->NodeId{self.program.constant(value)}
+    pub fn sum(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error>{
+        self.program.sum(children)
+    }
+    pub fn product(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error>{
+        self.program.product(children)
+    }
+    pub fn binary_count(&mut self,width:usize,blocks:&[DynamicWeight<'_>])
+        ->Result<NodeId,Gf2Error>
+    {
+        self.program.binary_count(width,blocks)
+    }
+    pub fn affine_count(&mut self,base:AffineSpace,forbidden:Vec<AffineSpace>)
+        ->Result<NodeId,Gf2Error>
+    {
+        self.program.affine_count(base,forbidden)
+    }
+    pub fn phase_count(&mut self,base:AffineSpace,phases:Vec<QuadraticPhase>)
+        ->Result<NodeId,Gf2Error>
+    {
+        self.program.phase_count(base,phases)
+    }
+
+    /// Keep completed exact subresults even if a later node declines.
+    /// No approximate, failed, or unfinished computation enters the cache.
+    pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
+        let mut eval=Evaluator{
+            program:&self.program,budget:self.budget,
+            cache:std::mem::take(&mut self.cache),stats:self.stats,
+        };
+        let value=eval.evaluate(root);
+        self.cache=eval.cache;
+        self.stats=eval.stats;
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -457,5 +518,38 @@ mod tests{
         assert_eq!(expanded,compact);
         let mut e=Evaluator::new(&p,budget());
         assert_eq!(e.evaluate(expanded),Ok(62));
+    }
+
+    #[test]
+    fn session_retains_exact_subresults_across_new_roots(){
+        let mut session=Session::new(budget());
+        let forms=[v(3,&[0]),v(3,&[1])];
+        let a=session.binary_count(3,&[DynamicWeight{forms:&forms,weights:&[1,1,1,0]}]).unwrap();
+        assert_eq!(session.evaluate(a),Ok(6));
+        let b=session.binary_count(3,&[DynamicWeight{forms:&forms,weights:&[1,0,0,0]}]).unwrap();
+        let root=session.sum(&[a,b]).unwrap();
+        assert_eq!(session.evaluate(root),Ok(8));
+        assert_eq!(session.stats().fixed_binary,2);
+        let same=session.sum(&[b,a]).unwrap();
+        assert_eq!(same,root);
+        assert_eq!(session.evaluate(same),Ok(8));
+        assert_eq!(session.stats().fixed_binary,2);
+        assert_eq!(session.cached_nodes(),3);
+    }
+
+    #[test]
+    fn session_retains_only_completed_nodes_on_budget_exhaustion(){
+        let mut b=budget();b.nodes=1;
+        let mut session=Session::new(b);
+        let forms=[v(2,&[0])];
+        let a=session.binary_count(2,&[DynamicWeight{forms:&forms,weights:&[1,0]}]).unwrap();
+        let root=session.sum(&[a,a]).unwrap();
+        assert_eq!(session.evaluate(root),Err(Gf2Error::StateBudget));
+        assert_eq!(session.cached_nodes(),1);
+        assert_eq!(session.evaluate(a),Ok(2));
+        b.nodes=2;
+        session.set_budget(b);
+        assert_eq!(session.evaluate(root),Ok(4));
+        assert_eq!(session.stats().fixed_binary,1);
     }
 }
