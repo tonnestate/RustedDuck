@@ -14,7 +14,7 @@ use std::path::Path;
 mod durable;
 #[cfg(unix)]
 pub use durable::{DurableVersionStore, DurableVersionLimits, DurableVersionError,
-    DurableRevision, AgentReadView, SharedDurableVersionStore};
+    DurableRevision, AgentReadView, SharedDurableVersionStore, DurableObjectTransaction};
 
 const MAGIC: &[u8; 8] = b"RDMVC001";
 const COMPACT_MAGIC: &[u8; 8] = b"RDMVC002";
