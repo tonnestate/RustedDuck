@@ -156,7 +156,7 @@ pub struct BinaryContraction {
     pub states: usize,
 }
 
-fn state_count(dimension: usize, limit: usize) -> Result<usize, Gf2Error> {
+pub(crate) fn state_count(dimension: usize, limit: usize) -> Result<usize, Gf2Error> {
     let count = if dimension < usize::BITS as usize {
         1usize << dimension
     } else { return Err(Gf2Error::StateBudget); };
