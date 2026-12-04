@@ -4,7 +4,8 @@
 use super::*;
 use std::collections::VecDeque;
 mod review;
-pub use review::{ReviewIndex, ReviewLimits, ReviewAdvance, ReviewTransition, ReviewStats};
+pub use review::{ReviewIndex, ReviewLimits, ReviewAdvance, ReviewTransition, ReviewStats,
+    ReviewCertificateLimits, ReviewCertificateError};
 
 #[derive(Clone,Copy,Debug)]
 pub struct ImpactLimits{
