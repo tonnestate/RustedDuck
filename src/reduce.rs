@@ -118,6 +118,15 @@ pub fn evaluate_projected<S: Semiring>(
         }
     }
 
+    // Admit the affine fast path only for full scalar projection. It
+    // certifies all supports and natural weights; every decline retains
+    // the original execution path.
+    if retained.is_empty() {
+        if let Some(result) = crate::gf2::relational::try_scalar(&factors) {
+            return Ok(result);
+        }
+    }
+
     let mut support_pruned = false;
     loop {
         let mut occurrences: BTreeMap<Var, usize> = BTreeMap::new();
