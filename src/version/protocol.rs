@@ -650,8 +650,8 @@ impl VersionStore{
                     w.raw("}")?;
                 }
                 let s=delta.stats;
-                w.raw(&format!(r#"],"stats":{{"rechecked_keys":{},"reused_keys":{},"rechecked_edges":{},"revision_bytes":{},"closure_edges":{}}}}}"#,
-                    s.rechecked_keys,s.reused_keys,s.rechecked_edges,s.revision_bytes,s.closure_edges))?;
+                w.raw(&format!(r#"],"stats":{{"rechecked_keys":{},"reused_keys":{},"rechecked_edges":{},"revision_bytes":{},"closure_edges":{},"logical_revision_bytes":{}}}}}"#,
+                    s.rechecked_keys,s.reused_keys,s.rechecked_edges,s.revision_bytes,s.closure_edges,s.logical_revision_bytes))?;
                 Ok(w.out)
             }
             "knowledge_impact"=>{
