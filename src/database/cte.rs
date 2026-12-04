@@ -3216,6 +3216,49 @@ impl Database{
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         self.materialize_join_consumer(s,keys,None,false,cells,backups)
     }
+    // The local input crossed with a singleton parameter is a
+    // broadcast, not a row-producing join. Fixed-width parameters
+    // have no dictionary coordinates to rebase. Keep the local
+    // dictionary and immutable column encodings, including disk blocks.
+    fn dependent_overlay(&self,q:&Select,names:&[String],types:&[LogicalType],cells:&mut usize)
+        ->Result<Option<Entry>,DatabaseError>{
+        if q.relations.len()!=2||q.joins.as_slice()!=[sql::JoinType::Inner]||
+            q.asof||q.positional||!q.equalities.is_empty()||!q.range_comparisons.is_empty()||
+            !q.join_expressions.is_empty()||!q.join_predicates.is_empty(){return Ok(None);}
+        let local=&self.catalog[&q.relations[0].table];
+        let parameter=&self.catalog[&q.relations[1].table];
+        if parameter.rows>1||parameter.types.iter().any(|&t|
+            !(t.signed()||t.unsigned()||t.is_float()||t.is_decimal()||t.is_temporal()||
+              matches!(t,LogicalType::Boolean|LogicalType::HugeInt|LogicalType::UHugeInt|LogicalType::Uuid))){
+            return Ok(None);
+        }
+        let lw=wide::width(&local.types);let pw=wide::width(&parameter.types);
+        let width=lw.checked_add(pw).ok_or_else(||error("dependent overlay width overflow"))?;
+        if width>256||wide::width(types)!=width||names.len()!=types.len(){return Err(error("dependent overlay schema mismatch"));}
+        let mut blocks=Vec::new();let mut rows=0usize;
+        if parameter.rows==1{
+            let mut values=None;
+            for b in 0..parameter.table.block_count(){
+                let block=parameter.table.block_at(b)?;
+                if block.row_count()==0{continue;}
+                if block.row_count()!=1||values.is_some(){return Err(error("dependent singleton invariant"));}
+                values=Some((0..pw).map(|i|block.column(i).expect("bound parameter lane").get(0)).collect::<Vec<_>>());
+            }
+            let values=values.ok_or_else(||error("missing dependent singleton row"))?;
+            charge(cells,local.table.block_count().max(1),width)?;
+            for b in 0..local.table.block_count(){
+                let block=local.table.block_at(b)?;let n=block.row_count();
+                let mut columns=(0..lw).map(|i|block.column(i).expect("bound local lane").clone()).collect::<Vec<_>>();
+                columns.extend(values.iter().map(|&v|crate::predicate::Column::constant(v,n)));
+                blocks.push(PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?);
+                rows=rows.checked_add(n).ok_or_else(||error("dependent overlay row overflow"))?;
+            }
+            if rows!=local.rows{return Err(error("dependent overlay row count mismatch"));}
+        }else{charge(cells,1,width)?;}
+        Ok(Some(Entry{names:names.to_vec(),types:types.to_vec(),
+            table:crate::query::Table::new(width,blocks)?,rows,dictionary:local.dictionary.clone(),
+            defaults:vec![None;width],not_null:vec![false;types.len()],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()}))
+    }
     fn materialize_join_consumer(&mut self,s:&mut Select,keys:&[String],stages:Option<&[(usize,Vec<String>)]>,local_precedence:bool,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         let schemas=s.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
@@ -3385,6 +3428,10 @@ impl Database{
                 if n.qualifier.is_some()||!out_aliases.iter().any(|a|a.as_ref()==Some(&n.column)){remap(n)?;}
             }
         }
+        let overlay=if local_precedence&&keys.is_empty()&&stages.is_none(){
+            self.dependent_overlay(&q,&physical_names,&types,cells)?
+        }else{None};
+        let entry=if let Some(entry)=overlay{entry}else{
         let mut rows=if let Some(rows)=chain_rows{
             charge(cells,rows.len().max(1),wide::width(&types))?;
             rows
@@ -3430,7 +3477,8 @@ impl Database{
                 row.push(if source==target{v}else{Self::normalize_using_value(v,target)?});
             }
         }
-        let entry=self.build_cte(physical_names,types,rows)?;
+        self.build_cte(physical_names,types,rows)?
+        };
         self.catalog.insert(private.clone(),entry);backups.push((private.clone(),None));
         s.relations=vec![sql::Relation{table:private.clone(),alias:private,json_source:None,series_source:None,
             unnest_source:None,ppr_source:None,derived:None}];
@@ -5272,6 +5320,54 @@ mod lateral_parameter_projection_tests{
         let q="SELECT a.c129,d.v FROM a CROSS JOIN LATERAL (SELECT b.c0 AS v FROM b WHERE b.c1=a.c1) d";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(129),Value::Integer(0)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod dependent_overlay_tests{
+    use super::*;
+    #[test]
+    fn singleton_overlay_reuses_local_encodings_and_dictionary(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE b(k BIGINT,v VARCHAR)","CREATE TABLE p(x BIGINT,y BIGINT)",
+            "INSERT INTO b SELECT range,'payload' FROM range(64)","INSERT INTO p VALUES (17,NULL)"]{db.execute(q).unwrap();}
+        let q=parse_subquery(&db,"SELECT * FROM b CROSS JOIN p").unwrap();
+        let names=vec!["k".into(),"v".into(),"x".into(),"y".into()];
+        let types=vec![LogicalType::BigInt,LogicalType::Varchar,LogicalType::BigInt,LogicalType::BigInt];
+        let mut cells=0;
+        let e=db.dependent_overlay(&q,&names,&types,&mut cells).unwrap().unwrap();
+        assert_eq!(e.rows,64);
+        let a=db.catalog["b"].table.block_at(0).unwrap();
+        let z=e.table.block_at(0).unwrap();
+        assert_eq!(a.column(0).unwrap().encoding(),z.column(0).unwrap().encoding());
+        assert_eq!(z.column(2).unwrap().encoding(),crate::predicate::Encoding::Constant);
+        assert_eq!(z.column(2).unwrap().get(63),Some(17));
+        assert_eq!(z.column(3).unwrap().get(63),None);
+        assert_eq!(super::super::wide_select::read_value_at(&z,LogicalType::Varchar,&e.dictionary,1,63),Value::Text("payload".into()));
+        assert!(cells<64*4);
+    }
+    #[test]
+    fn empty_parameter_has_empty_typed_overlay_and_text_uses_fallback(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE b(k BIGINT)","CREATE TABLE p(x BIGINT)","CREATE TABLE t(x VARCHAR)",
+            "INSERT INTO b VALUES (1),(2)","INSERT INTO t VALUES ('a')"]{db.execute(q).unwrap();}
+        let names=vec!["k".into(),"x".into()];
+        let q=parse_subquery(&db,"SELECT * FROM b CROSS JOIN p").unwrap();
+        let e=db.dependent_overlay(&q,&names,&[LogicalType::BigInt;2],&mut 0).unwrap().unwrap();
+        assert_eq!(e.rows,0);assert_eq!(e.table.column_count(),2);
+        let q=parse_subquery(&db,"SELECT * FROM b CROSS JOIN t").unwrap();
+        assert!(db.dependent_overlay(&q,&names,&[LogicalType::BigInt,LogicalType::Varchar],&mut 0).unwrap().is_none());
+    }
+    #[test]
+    fn dependent_overlay_preserves_inner_local_limit_and_empty_count(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v VARCHAR)",
+            "INSERT INTO a VALUES (1),(3)","INSERT INTO b VALUES (1,'a'),(1,'b'),(2,'c')"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.k=a.k ORDER BY b.v DESC LIMIT 1) d ON TRUE ORDER BY a.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("b".into())],vec![Value::Integer(3),Value::Null]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
