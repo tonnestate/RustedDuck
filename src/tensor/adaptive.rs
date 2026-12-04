@@ -2,6 +2,8 @@
 //! Reassociate each paired-bond transfer as A_i^T S B_i, avoiding the
 //! four-bond Cartesian intermediate. Signed arithmetic remains checked.
 use super::{Core, TensorTrain};
+pub mod ranked;
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransferOrder { Direct, LeftFirst, RightFirst, SparsePairs }
