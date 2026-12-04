@@ -10,6 +10,7 @@ use super::phase::{self, QuadraticPhase};
 use super::branch::{self, BranchBudget};
 use super::parallel::{self,ParallelPolicy};
 use super::dynamic_recursive::{self,SeparatorParallelOptions};
+use super::streaming::{self,StreamingPolicy,StreamingError};
 use super::canonical::{self, CanonicalCount};
 use std::collections::BTreeMap;
 use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget,
@@ -352,6 +353,8 @@ pub struct IrStats {
     pub canonical:usize,
     pub parallel_binary:usize,
     pub parallel_separator:usize,
+    pub streamed_binary:usize,
+    pub streaming_declined:usize,
     pub fixed_binary:usize,
     pub dynamic_binary:usize,
     pub affine:usize,
@@ -368,17 +371,21 @@ pub struct Evaluator<'a> {
     budget:IrBudget,
     parallel_policy:Option<ParallelPolicy>,
     separator_policy:Option<SeparatorParallelOptions>,
+    streaming_policy:Option<StreamingPolicy>,
     cache:BTreeMap<NodeId,u128>,
     stats:IrStats,
 }
 
 impl<'a> Evaluator<'a> {
     pub fn new(program:&'a Program,budget:IrBudget)->Self {
-        Self{program,budget,parallel_policy:None,separator_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
+        Self{program,budget,parallel_policy:None,separator_policy:None,streaming_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
     }
     pub fn stats(&self)->IrStats {self.stats}
     pub fn set_parallel_policy(&mut self,policy:Option<ParallelPolicy>){self.parallel_policy=policy;}
     pub fn set_separator_policy(&mut self,policy:Option<SeparatorParallelOptions>){self.separator_policy=policy;}
+    /// Best-effort opt-in route. Its budgets constrain only streaming,
+    /// not subsequent serial or parallel fallback attempts.
+    pub fn set_streaming_policy(&mut self,policy:Option<StreamingPolicy>){self.streaming_policy=policy;}
 
     pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
         self.program.check(root)?;
@@ -415,7 +422,18 @@ impl<'a> Evaluator<'a> {
                 Node::BinaryCount{width,factors}=>{
                     let blocks:Vec<_>=factors.iter().map(|f|DynamicWeight{
                         forms:&f.forms,weights:&f.weights}).collect();
-                    let parallel_result=if let Some(policy)=self.parallel_policy{
+                    let streaming_result=if let Some(policy)=&self.streaming_policy{
+                        match streaming::contract(*width,&blocks,&policy.directory,policy.budget){
+                            Ok(result)=>Some(result),
+                            Err(StreamingError::Math(e @ (Gf2Error::InvalidShape|Gf2Error::NonIntegral)))=>return Err(e),
+                            Err(_)=>{
+                                self.stats.streaming_declined+=1;
+                                None
+                            }
+                        }
+                    }else{None};
+                    let parallel_result=if streaming_result.is_some(){None}
+                    else if let Some(policy)=self.parallel_policy{
                         match parallel::try_contract(*width,&blocks,policy){
                             Ok(result)=>result,
                             Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
@@ -423,7 +441,7 @@ impl<'a> Evaluator<'a> {
                             Err(_)=>None,
                         }
                     }else{None};
-                    let separator_result=if parallel_result.is_none(){
+                    let separator_result=if streaming_result.is_none()&&parallel_result.is_none(){
                         if let Some(policy)=self.separator_policy{
                             let budget=self.budget.hybrid.recursive;
                             let options=gf2::recursive::RecursiveOptions{
@@ -433,7 +451,10 @@ impl<'a> Evaluator<'a> {
                             dynamic_recursive::try_parallel_separator(*width,&blocks,budget,options,policy)?
                         }else{None}
                     }else{None};
-                    if let Some(result)=parallel_result{
+                    if let Some(result)=streaming_result{
+                        self.stats.streamed_binary+=1;
+                        result.value
+                    }else if let Some(result)=parallel_result{
                         self.stats.parallel_binary+=1;
                         result.value
                     }else if let Some(result)=separator_result{
@@ -520,6 +541,7 @@ pub struct Session {
     budget:IrBudget,
     parallel_policy:Option<ParallelPolicy>,
     separator_policy:Option<SeparatorParallelOptions>,
+    streaming_policy:Option<StreamingPolicy>,
     cache:BTreeMap<NodeId,u128>,
     stats:IrStats,
 }
@@ -531,7 +553,7 @@ impl Session {
 
     pub fn with_normalization_budget(budget:IrBudget,normalization_work:usize)->Self{
         Self{program:Program::with_normalization_budget(normalization_work),
-            budget,parallel_policy:None,separator_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
+            budget,parallel_policy:None,separator_policy:None,streaming_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
     }
 
     pub fn program(&self)->&Program{&self.program}
@@ -544,6 +566,9 @@ impl Session {
     /// Explicit opt-in; previously cached exact values remain valid.
     pub fn set_parallel_policy(&mut self,policy:Option<ParallelPolicy>){self.parallel_policy=policy;}
     pub fn set_separator_policy(&mut self,policy:Option<SeparatorParallelOptions>){self.separator_policy=policy;}
+    /// Best-effort opt-in route. Its budgets constrain only streaming,
+    /// not subsequent serial or parallel fallback attempts.
+    pub fn set_streaming_policy(&mut self,policy:Option<StreamingPolicy>){self.streaming_policy=policy;}
 
     pub fn constant(&mut self,value:u128)->NodeId{self.program.constant(value)}
     pub fn sum(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error>{
@@ -581,7 +606,7 @@ impl Session {
     pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
         let mut eval=Evaluator{
             program:&self.program,budget:self.budget,parallel_policy:self.parallel_policy,
-            separator_policy:self.separator_policy,
+            separator_policy:self.separator_policy,streaming_policy:self.streaming_policy.clone(),
             cache:std::mem::take(&mut self.cache),stats:self.stats,
         };
         let value=eval.evaluate(root);
@@ -903,5 +928,36 @@ mod tests{
         session.set_separator_policy(None);
         assert_eq!(session.evaluate(root),Ok(expected));
         assert_eq!(session.stats().parallel_separator,1);
+    }
+
+    #[test]
+    fn ir_streaming_policy_is_explicit_and_cache_preserving(){
+        use crate::gf2::streaming::{StreamingBudget,StreamingPolicy};
+        let mut session=Session::with_normalization_budget(budget(),0);
+        let f=[v(3,&[0]),v(3,&[1])];let g=[v(3,&[1]),v(3,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,2,3,5]},DynamicWeight{forms:&g,weights:&[1,2,3,5]}];
+        let root=session.binary_count(3,&blocks).unwrap();
+        session.set_streaming_policy(Some(StreamingPolicy{directory:std::env::temp_dir(),
+            budget:StreamingBudget{products:1024,buffer_terms:1,disk_bytes:65536,io_records:1024}}));
+        let expected=dynamic::contract(3,&blocks,32).unwrap().value;
+        assert_eq!(session.evaluate(root),Ok(expected));
+        assert_eq!(session.stats().streamed_binary,1);
+        session.set_streaming_policy(None);
+        assert_eq!(session.evaluate(root),Ok(expected));
+        assert_eq!(session.stats().streamed_binary,1);
+    }
+
+    #[test]
+    fn ir_streaming_budget_decline_keeps_exact_fallback(){
+        use crate::gf2::streaming::{StreamingBudget,StreamingPolicy};
+        let mut session=Session::with_normalization_budget(budget(),0);
+        let f=[v(3,&[0]),v(3,&[1])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,2,3,5]}];
+        let root=session.binary_count(3,&blocks).unwrap();
+        session.set_streaming_policy(Some(StreamingPolicy{directory:std::env::temp_dir(),
+            budget:StreamingBudget{products:0,buffer_terms:1,disk_bytes:0,io_records:0}}));
+        assert_eq!(session.evaluate(root),Ok(22));
+        assert_eq!(session.stats().streaming_declined,1);
+        assert_eq!(session.stats().streamed_binary,0);
     }
 }
