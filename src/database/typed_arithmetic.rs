@@ -226,6 +226,12 @@ fn bind_list_stage_0(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalT
     // The local closure preserves all existing early return/error paths.
     let mut matched=true;
     let result=(||->Result<Bound,DatabaseError>{
+            if *f==Function::BitLength && !matches!(&args[0],Scalar::Literal(None)){
+                let b=bind(&args[0],types,resolve)?;
+                if b.ty==LogicalType::Varchar{
+                    return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::BinaryCall(crate::blob::Function::TextBitLength,vec![b])});
+                }
+            }
             if crate::bitstring::scalar_function(*f){
                 let mut bound=Vec::new();
                 for (i,e) in args.iter().enumerate(){
@@ -296,6 +302,9 @@ fn bind_list_stage_0(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalT
             if *f==Function::Length{
                 let b=bind(&args[0],types,resolve)?;
                 if b.ty==LogicalType::BitString{return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::BitScalar(Function::BitLength,vec![b])});}
+                if b.ty==LogicalType::Varchar{
+                    return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::BinaryCall(crate::blob::Function::CharLength,vec![b])});
+                }
             }
         matched=false;
         Err(QueryError::InvalidBindings.into())
