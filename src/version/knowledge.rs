@@ -408,7 +408,7 @@ impl VersionStore {
                     if hashed_bytes > limits.max_hashed_payload_bytes {
                         return Err(KnowledgeError::Limit("hashed payload bytes"));
                     }
-                    *entry.insert(VersionStore::payload_digest(bytes))
+                    *entry.insert(self.content_digest(*id).expect("snapshot content reference"))
                 }
             };
             Ok(digest == revision.digest)
