@@ -30,6 +30,7 @@ pub enum MemoryJsonError {
     Reason(ReasonError),
     Merkle(MerkleSyncError),
     Replica(ReplicaError),
+    Gf2Merge(Gf2MergeError),
 }
 impl From<VersionError> for MemoryJsonError {
     fn from(e:VersionError)->Self { Self::Version(e) }
@@ -51,6 +52,9 @@ impl From<MerkleSyncError> for MemoryJsonError {
 }
 impl From<ReplicaError> for MemoryJsonError {
     fn from(e:ReplicaError)->Self { Self::Replica(e) }
+}
+impl From<Gf2MergeError> for MemoryJsonError {
+    fn from(e:Gf2MergeError)->Self { Self::Gf2Merge(e) }
 }
 impl MemoryJsonError {
     /// Stable coarse error codes. No user payload is echoed.
@@ -84,6 +88,11 @@ impl MemoryJsonError {
             Self::Replica(ReplicaError::MissingCommit(_))=>"missing_commit",
             Self::Replica(ReplicaError::MissingContent(_))=>"missing_content",
             Self::Replica(_)=>"replica_error",
+            Self::Gf2Merge(Gf2MergeError::Limit(_))=>"limit",
+            Self::Gf2Merge(Gf2MergeError::ReviewRequired(_))=>"review_required",
+            Self::Gf2Merge(Gf2MergeError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Gf2Merge(Gf2MergeError::Version(VersionError::MergeConflict(_)))=>"merge_conflict",
+            Self::Gf2Merge(_)=>"gf2_merge_error",
         }
     }
     pub fn error_json(&self)->String {
@@ -592,11 +601,39 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
         match op{
+            "replica_index_stats"=>{
+                f.allow(&["op"])?;
+                let stats=self.replica_index_stats(ReplicaLimits::default())?;
+                let mut w=Writer::new(max);
+                w.raw(&format!(r#"{{"ok":true,"contents":"{}","commits":"{}","distinct_commits":"{}","indexed_bytes":"{}"}}"#,
+                    stats.contents,stats.commits,stats.distinct_commits,stats.indexed_bytes))?;
+                Ok(w.out)
+            }
+            "replica_resolve"=>{
+                f.allow(&["op","digest"])?;
+                let resolved=self.resolve_replica_commit(digest(f.text("digest")?)?,ReplicaLimits::default())?;
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"commit\":")?;
+                match resolved{Some(id)=>w.string(&id.0.to_string())?,None=>w.raw("null")?,}
+                w.raw("}")?;Ok(w.out)
+            }
+            "merge_gf2"=>{
+                f.allow(&["op","branch","expected","source","message","allowed"])?;
+                let l=Gf2MergeLimits{max_allowed_keys:limits.max_edits,
+                    max_input_bytes:limits.context.max_logical_payload_bytes,
+                    knowledge:limits.context.knowledge,..Gf2MergeLimits::default()};
+                let mut allowed=BTreeSet::new();
+                for n in array(f.required("allowed")?,l.max_allowed_keys)?{
+                    if !allowed.insert(key(n)?){return Err(MemoryJsonError::Invalid("duplicate allowed key"));}
+                }
+                let receipt=self.merge_gf2_checked(f.text("branch")?,f.id("expected")?,f.id("source")?,
+                    &allowed,f.text("message")?,l)?;
+                acknowledgement(receipt.commit,max)
+            }
             "replica_inventory"=>{
                 f.allow(&["op"])?;
                 let inventory=self.replica_inventory(ReplicaLimits::default())?;
@@ -957,6 +994,24 @@ mod tests{
             Some(ReasonValue::Integer(81).to_payload().as_slice()));
         let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
         assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn gf2_merge_json_and_portable_index_resolution(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["1"]}}]}"#);
+        run(&mut s,r#"{"op":"branch","name":"agent","at":"1"}"#);
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"1","message":"target","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["1","2","3"]}}]}"#);
+        run(&mut s,r#"{"op":"remember","branch":"agent","expected":"1","message":"source","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["3","1"]}}]}"#);
+        let q=r#"{"op":"merge_gf2","branch":"main","expected":"2","source":"3","message":"merge","allowed":[{"kind":"state","name":"m"}]}"#;
+        assert!(s.execute_memory_json(q,MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()}).is_err());
+        assert_eq!(s.commit_count(),4);
+        assert_eq!(run(&mut s,q),r#"{"ok":true,"commit":"4"}"#);
+        let d=s.commit_digest(CommitId(4)).unwrap();
+        let mut w=Writer::new(100);w.hex(&d).unwrap();
+        let query=format!(r#"{{"op":"replica_resolve","digest":{}}}"#,w.out);
+        assert_eq!(run(&mut s,&query),r#"{"ok":true,"commit":"4"}"#);
+        assert!(run(&mut s,r#"{"op":"replica_index_stats"}"#).contains(r#""commits":"5""#));
     }
 
     #[test]
