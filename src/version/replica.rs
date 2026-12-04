@@ -224,30 +224,44 @@ impl ReplicaBundle{
         Ok(Self{tip,commits,payloads})
     }
 }
-struct Index{
+/// Append-only, store-local digest index. Reconstructed lazily after
+/// reopening an archive; no trusted index bytes are imported from disk.
+/// Exact records remain the authority for collision checks.
+#[derive(Debug,Default)]
+pub(super) struct Index{
     contents:BTreeMap<VersionDigest,ContentId>,
     records:Vec<PortableCommit>,
     commits:BTreeMap<VersionDigest,CommitId>,
+    content_bytes:usize,
+    metadata_bytes:usize,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ReplicaIndexStats{
+    pub contents:usize,
+    pub commits:usize,
+    pub distinct_commits:usize,
+    pub indexed_bytes:usize,
 }
 impl VersionStore{
-    fn replica_index(&self,limits:ReplicaLimits)->Result<Index>{
+    fn replica_index(&self,limits:ReplicaLimits)->Result<std::sync::MutexGuard<'_,Index>>{
         if self.content.len()>limits.max_index_records||self.commits.len()>limits.max_index_records{
             return Err(ReplicaError::Limit("local index records"));
         }
-        let mut bytes=0;
-        let mut contents=BTreeMap::new();
-        for i in 0..self.content.len(){
-            let id=ContentId(i);
-            charge(&mut bytes,self.content[i].len(),limits.max_index_bytes,"local index bytes")?;
+        let mut index=self.replica_index.lock().map_err(|_|ReplicaError::Invalid("replica index poisoned"))?;
+        let mut bytes=index.content_bytes.checked_add(index.metadata_bytes)
+            .ok_or(ReplicaError::Limit("local index bytes"))?;
+        if bytes>limits.max_index_bytes{return Err(ReplicaError::Limit("local index bytes"));}
+        for i in index.contents.len()..self.content.len(){
+            let id=ContentId(i);let size=self.content[i].len();
+            charge(&mut bytes,size,limits.max_index_bytes,"local index bytes")?;
             let digest=self.content_digest(id).expect("content reference");
-            if contents.insert(digest,id).is_some(){return Err(ReplicaError::Collision);}
+            if index.contents.contains_key(&digest){return Err(ReplicaError::Collision);}
+            index.contents.insert(digest,id);index.content_bytes+=size;
         }
-        let mut records:Vec<PortableCommit>=Vec::with_capacity(self.commits.len());
-        let mut commits=BTreeMap::<VersionDigest,CommitId>::new();
-        for (i,c) in self.commits.iter().enumerate(){
-            let parents:Vec<_>=c.parents.iter().map(|p|records[p.0].digest).collect();
+        for i in index.records.len()..self.commits.len(){
+            let c=&self.commits[i];
+            let parents:Vec<_>=c.parents.iter().map(|p|index.records[p.0].digest).collect();
             // The archive identifies logical commits, not event UUIDs.
-            // Two indistinguishable parents cannot be represented portably.
             if parents.len()==2&&parents[0]==parents[1]{
                 return Err(ReplicaError::Invalid("indistinguishable merge parents"));
             }
@@ -259,17 +273,33 @@ impl VersionStore{
             };
             let mut record=PortableCommit{digest:[0;32],parents,message:c.message.clone(),edits};
             record.digest=record.calculated_digest();
-            charge(&mut bytes,metadata_cost(&record)?,limits.max_index_bytes,"local index bytes")?;
-            if let Some(old)=commits.get(&record.digest){
-                if records[old.0]!=record{return Err(ReplicaError::Collision);}
-            }else{commits.insert(record.digest,CommitId(i));}
-            records.push(record);
+            let size=metadata_cost(&record)?;
+            charge(&mut bytes,size,limits.max_index_bytes,"local index bytes")?;
+            if let Some(old)=index.commits.get(&record.digest){
+                if index.records[old.0]!=record{return Err(ReplicaError::Collision);}
+            }else{index.commits.insert(record.digest,CommitId(i));}
+            index.records.push(record);index.metadata_bytes+=size;
         }
-        Ok(Index{contents,records,commits})
+        Ok(index)
+    }
+
+    /// Resolve a portable commit identity to its earliest local representative.
+    /// This does not authenticate the commit or authorize branch movement.
+    pub fn resolve_replica_commit(&self,digest:VersionDigest,limits:ReplicaLimits)->Result<Option<CommitId>>{
+        Ok(self.replica_index(limits)?.commits.get(&digest).copied())
+    }
+    pub fn portable_commit(&self,id:CommitId,limits:ReplicaLimits)->Result<PortableCommit>{
+        self.get_commit(id)?;
+        Ok(self.replica_index(limits)?.records[id.0].clone())
+    }
+    pub fn replica_index_stats(&self,limits:ReplicaLimits)->Result<ReplicaIndexStats>{
+        let index=self.replica_index(limits)?;
+        Ok(ReplicaIndexStats{contents:index.contents.len(),commits:index.records.len(),
+            distinct_commits:index.commits.len(),indexed_bytes:index.content_bytes+index.metadata_bytes})
     }
     pub fn replica_inventory(&self,limits:ReplicaLimits)->Result<ReplicaInventory>{
         let index=self.replica_index(limits)?;
-        Ok(ReplicaInventory{commits:index.commits.into_keys().collect(),contents:index.contents.into_keys().collect()})
+        Ok(ReplicaInventory{commits:index.commits.keys().copied().collect(),contents:index.contents.keys().copied().collect()})
     }
     /// Export the ancestor closure of tip, stopping only at advertised
     /// known commits. Inventories are promises of complete local history;
@@ -329,7 +359,10 @@ impl VersionStore{
         if bundle.commits.len()>limits.max_commits||bundle.payloads.len()>limits.max_payloads{
             return Err(ReplicaError::Limit("bundle records"));
         }
-        let mut index=self.replica_index(limits)?;
+        let index=self.replica_index(limits)?;
+        let mut new_contents=BTreeMap::<VersionDigest,ContentId>::new();
+        let mut new_commits=BTreeMap::<VersionDigest,CommitId>::new();
+        let mut new_records=Vec::<PortableCommit>::new();
         let base_contents=self.content.len();let base_commits=self.commits.len();
         let mut staged_payloads=Vec::new();let mut bytes=0usize;
         for (digest,payload) in bundle.payloads{
@@ -342,7 +375,7 @@ impl VersionStore{
                 continue;
             }
             let id=ContentId(base_contents.checked_add(staged_payloads.len()).ok_or(ReplicaError::Limit("content ids"))?);
-            index.contents.insert(digest,id);staged_payloads.push((digest,payload));
+            new_contents.insert(digest,id);staged_payloads.push((digest,payload));
         }
         let mut staged=Vec::<Commit>::new();
         let mut edits=0;let mut metadata=0;let mut logical_entries=0;let mut logical_keys=0;
@@ -354,12 +387,13 @@ impl VersionStore{
                 return Err(ReplicaError::Invalid("commit parents"));
             }
             if record.calculated_digest()!=record.digest{return Err(ReplicaError::DigestMismatch);}
-            if let Some(id)=index.commits.get(&record.digest){
-                if index.records[id.0]!=record{return Err(ReplicaError::Collision);}
+            if let Some(id)=index.commits.get(&record.digest).or_else(||new_commits.get(&record.digest)){
+                let old=if id.0<base_commits{&index.records[id.0]}else{&new_records[id.0-base_commits]};
+                if old!=&record{return Err(ReplicaError::Collision);}
                 continue;
             }
             if record.parents.is_empty(){return Err(ReplicaError::Invalid("foreign genesis"));}
-            let parents=record.parents.iter().map(|d|index.commits.get(d).copied()
+            let parents=record.parents.iter().map(|d|index.commits.get(d).or_else(||new_commits.get(d)).copied()
                 .ok_or(ReplicaError::MissingCommit(*d))).collect::<Result<Vec<_>>>()?;
             let parent=parents[0];
             let base=if parent.0<base_commits{&self.commits[parent.0].snapshot}
@@ -388,7 +422,7 @@ impl VersionStore{
                 let before=snapshot.get(&edit.key).copied();
                 match edit.after{
                     Some(digest)=>{
-                        let id=*index.contents.get(&digest).ok_or(ReplicaError::MissingContent(digest))?;
+                        let id=*index.contents.get(&digest).or_else(||new_contents.get(&digest)).ok_or(ReplicaError::MissingContent(digest))?;
                         if before==Some(id){return Err(ReplicaError::Invalid("redundant edit"));}
                         if before.is_none(){
                             charge(&mut key_bytes,edit.key.name.len(),limits.max_snapshot_key_bytes,"snapshot key bytes")?;
@@ -416,10 +450,10 @@ impl VersionStore{
             }
             let id=CommitId(base_commits.checked_add(staged.len()).ok_or(ReplicaError::Limit("commit ids"))?);
             staged.push(Commit{parents,message:record.message.clone(),snapshot});
-            index.commits.insert(record.digest,id);index.records.push(record);
+            new_commits.insert(record.digest,id);new_records.push(record);
         }
         if used.len()!=staged_payloads.len(){return Err(ReplicaError::Invalid("unreferenced payload"));}
-        let tip=*index.commits.get(&trusted_tip).ok_or(ReplicaError::MissingCommit(trusted_tip))?;
+        let tip=*index.commits.get(&trusted_tip).or_else(||new_commits.get(&trusted_tip)).ok_or(ReplicaError::MissingCommit(trusted_tip))?;
         let mut ancestors=BTreeSet::new();let mut stack=vec![tip];
         while let Some(id)=stack.pop(){
             if !ancestors.insert(id){continue;}
@@ -437,6 +471,7 @@ impl VersionStore{
         }
         // All fallible logical checks are complete. Preserve existing caches
         // and numeric IDs; only append exact new objects and commits.
+        drop(index);
         for (i,(digest,payload)) in staged_payloads.into_iter().enumerate(){
             let id=ContentId(base_contents+i);
             assert_eq!(self.intern(payload.to_vec()),id,"validated replica content");
@@ -490,6 +525,28 @@ mod tests{
         let merged=b.merge("main",local,r,"local merge").unwrap();
         assert_eq!(b.get_commit(merged).unwrap().snapshot().len(),3);
     }
+    #[test]
+    fn index_extends_only_new_records_and_rebuilds_after_reopen(){
+        let l=ReplicaLimits::default();let mut s=VersionStore::new();
+        let initial=s.replica_index_stats(l).unwrap();
+        assert_eq!(initial.commits,1);assert_eq!(initial.contents,0);
+        let a=s.commit("main",s.genesis(),vec![put("a",b"one")],"base").unwrap();
+        let record=s.portable_commit(a,l).unwrap();
+        assert_eq!(record.digest,s.commit_digest(a).unwrap());
+        assert_eq!(s.resolve_replica_commit(record.digest,l).unwrap(),Some(a));
+        let stats=s.replica_index_stats(l).unwrap();
+        assert_eq!(stats.commits,2);assert_eq!(stats.contents,1);
+        assert!(s.replica_inventory(ReplicaLimits{max_index_bytes:stats.indexed_bytes-1,..l}).is_err());
+        let b=s.commit("main",a,vec![put("b",b"one")],"alias").unwrap();
+        let next=s.replica_index_stats(l).unwrap();
+        assert_eq!(next.commits,3);assert_eq!(next.contents,1);
+        assert_eq!(s.portable_commit(a,l).unwrap(),record);
+        assert_eq!(s.portable_commit(b,l).unwrap().digest,s.commit_digest(b).unwrap());
+        let reopened=VersionStore::from_archive(&s.to_structural_archive().unwrap(),ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.replica_index_stats(l).unwrap(),next);
+        assert_eq!(reopened.resolve_replica_commit(record.digest,l).unwrap(),Some(a));
+    }
+
     #[test]
     fn bounded_transport_roundtrip_and_corruption(){
         let l=ReplicaLimits::default();let mut a=VersionStore::new();
