@@ -193,7 +193,7 @@ fn value_size(value:&ReasonValue)->Result<usize,ReasonError>{
 
 /// All inputs passed calculate successfully. Extract only the admitted
 /// dimensions, so cache hits cannot bypass a later tighter lane limit.
-fn admitted_lanes(op:ReasonOp,inputs:&[&[u8]])->usize{
+pub(super) fn admitted_lanes(op:ReasonOp,inputs:&[&[u8]])->usize{
     match op{
         ReasonOp::Equal=>0,
         ReasonOp::Sum|ReasonOp::Dot|ReasonOp::Add=>inputs.iter()
