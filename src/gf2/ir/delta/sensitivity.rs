@@ -392,6 +392,346 @@ impl DeltaPlan{
     }
 }
 
+/// Separate limits for the truncated Taylor algebra. No full symbolic
+/// polynomial is expanded. All requested exponents are bounded by the
+/// rectangular coefficient table; the product of (order+1) is charged
+/// before allocating any table. Limits apply cumulatively to both
+/// evaluation points, except the peak coefficient-cell allowance.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct HigherOrderBudget{
+    pub nodes:usize,
+    pub edges:usize,
+    pub coefficient_cells:usize,
+    pub candidate_pairs:usize,
+    pub index_ops:usize,
+    pub arithmetic:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct HigherOrderStats{
+    pub nodes:usize,
+    pub edges:usize,
+    pub coefficient_cells:usize,
+    pub candidate_pairs:usize,
+    pub index_ops:usize,
+    pub arithmetic:usize,
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct HigherOrderSensitivity{
+    pub root:NodeId,
+    /// Multi-index in the caller's requested variable order.
+    pub orders:Vec<(NodeId,usize)>,
+    /// Coefficient of the requested monomial in F(current + t).
+    pub coefficient:Magnitude,
+    /// coefficient * product of the requested factorials.
+    pub derivative:Magnitude,
+    /// The mixed derivative polynomial is not identically zero.
+    /// Positivity makes evaluation at the all-ones input decisive.
+    pub global:bool,
+    pub stats:HigherOrderStats,
+}
+
+struct JetLayout{
+    radices:Vec<usize>,
+    strides:Vec<usize>,
+    cells:usize,
+}
+impl JetLayout{
+    fn new(orders:&[(NodeId,usize)],limit:usize)->Result<Self,Gf2Error>{
+        if orders.is_empty(){return Err(Gf2Error::InvalidShape);}
+        let mut radices=Vec::new();
+        let mut strides=Vec::new();
+        let mut cells=1usize;
+        for &(_,order) in orders{
+            if order==0{return Err(Gf2Error::InvalidShape);}
+            let radix=order.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+            strides.push(cells);
+            cells=cells.checked_mul(radix).ok_or(Gf2Error::StateBudget)?;
+            if cells>limit{return Err(Gf2Error::StateBudget);}
+            radices.push(radix);
+        }
+        Ok(Self{radices,strides,cells})
+    }
+    fn scalar(&self,value:Magnitude)->Vec<Magnitude>{
+        let mut jet=vec![Magnitude::Exact(0);self.cells];
+        jet[0]=value;jet
+    }
+    fn combined(&self,a:usize,b:usize,m:&mut JetMeter)->Result<Option<usize>,Gf2Error>{
+        for (&radix,&stride) in self.radices.iter().zip(&self.strides){
+            m.index(1)?;
+            let x=(a/stride)%radix;
+            let y=(b/stride)%radix;
+            // Do not permit a carry between Taylor variables.
+            if x>=radix-y{return Ok(None);}
+        }
+        let i=a.checked_add(b).ok_or(Gf2Error::NonIntegral)?;
+        if i>=self.cells{return Err(Gf2Error::NonIntegral);}
+        Ok(Some(i))
+    }
+}
+struct JetMeter{
+    arithmetic:Meter,
+    budget:HigherOrderBudget,
+    pairs:usize,
+    index_ops:usize,
+    cells:usize,
+}
+impl JetMeter{
+    fn new(budget:HigherOrderBudget)->Self{
+        Self{arithmetic:Meter{budget:SensitivityBudget{nodes:budget.nodes,
+            edges:budget.edges,mask_words:0,word_ops:0,arithmetic:budget.arithmetic},
+            stats:SensitivityStats::default()},budget,pairs:0,index_ops:0,cells:0}
+    }
+    fn pairs(&mut self,n:usize)->Result<(),Gf2Error>{
+        Meter::add(&mut self.pairs,n,self.budget.candidate_pairs)
+    }
+    fn index(&mut self,n:usize)->Result<(),Gf2Error>{
+        Meter::add(&mut self.index_ops,n,self.budget.index_ops)
+    }
+    fn stats(&self)->HigherOrderStats{
+        HigherOrderStats{nodes:self.arithmetic.stats.nodes,edges:self.arithmetic.stats.edges,
+            coefficient_cells:self.cells,candidate_pairs:self.pairs,index_ops:self.index_ops,
+            arithmetic:self.arithmetic.stats.arithmetic}
+    }
+}
+type Jet=Vec<Magnitude>;
+
+fn jet_mul(a:&Jet,b:&Jet,layout:&JetLayout,m:&mut JetMeter)->Result<Jet,Gf2Error>{
+    let mut out=layout.scalar(Magnitude::Exact(0));
+    // Charge outer scans even if the entire first jet is zero. Charge
+    // every inner candidate, including those rejected by truncation.
+    m.index(layout.cells)?;
+    for (i,&x) in a.iter().enumerate(){
+        if x.zero(){continue;}
+        m.pairs(b.len())?;
+        for (j,&y) in b.iter().enumerate(){
+            if y.zero(){continue;}
+            if let Some(k)=layout.combined(i,j,m)?{
+                let term=x.mul(y,&mut m.arithmetic)?;
+                out[k]=out[k].add(term,&mut m.arithmetic)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn jet_pow(jet:&Jet,mut order:usize,layout:&JetLayout,m:&mut JetMeter)
+    ->Result<Jet,Gf2Error>
+{
+    if order==1{m.index(layout.cells)?;return Ok(jet.clone());}
+    let mut out=layout.scalar(Magnitude::Exact(1));
+    let mut base=jet.clone();
+    m.index(layout.cells)?;
+    while order!=0{
+        if order&1!=0{out=jet_mul(&out,&base,layout,m)?;}
+        order>>=1;
+        if order!=0{base=jet_mul(&base,&base,layout,m)?;}
+    }
+    Ok(out)
+}
+
+/// Evaluate F(point+t) modulo t_i^(order_i+1). The positive coefficient
+/// semiring distinguishes exact zero from values above u128::MAX.
+/// Thus a large intermediate can be annihilated by a later zero
+/// without being mistaken for an exact finite coefficient.
+fn evaluate_jet(plan:&DeltaPlan,root:usize,reachable:&[bool],
+    positions:&BTreeMap<usize,usize>,layout:&JetLayout,ones:bool,m:&mut JetMeter)
+    ->Result<Magnitude,Gf2Error>
+{
+    let mut values:Vec<Option<Jet>>=(0..plan.slots.len()).map(|_|None).collect();
+    for (i,slot) in plan.slots.iter().enumerate(){
+        if !reachable[i]{continue;}
+        m.index(layout.cells)?;
+        let jet=match &slot.op{
+            Op::Input=>{
+                let mut jet=layout.scalar(Magnitude::Exact(if ones{1}else{slot.state.value}));
+                if let Some(&j)=positions.get(&i){jet[layout.strides[j]]=Magnitude::Exact(1);}
+                jet
+            }
+            Op::Fixed=>layout.scalar(Magnitude::Exact(slot.state.value)),
+            Op::Sum(edges)=>{
+                m.arithmetic.edges(edges.len())?;
+                let mut jet=layout.scalar(Magnitude::Exact(0));
+                for e in edges{
+                    let child=values[e.slot].as_ref().ok_or(Gf2Error::NonIntegral)?;
+                    for (dst,&v) in jet.iter_mut().zip(child){
+                        if v.zero(){m.index(1)?;continue;}
+                        let term=v.mul(Magnitude::Exact(e.multiplicity as u128),&mut m.arithmetic)?;
+                        *dst=dst.add(term,&mut m.arithmetic)?;
+                    }
+                }
+                jet
+            }
+            Op::Product(edges)=>{
+                m.arithmetic.edges(edges.len())?;
+                let mut jet=layout.scalar(Magnitude::Exact(1));
+                for e in edges{
+                    let child=values[e.slot].as_ref().ok_or(Gf2Error::NonIntegral)?;
+                    let power=jet_pow(child,e.multiplicity,layout,m)?;
+                    jet=jet_mul(&jet,&power,layout,m)?;
+                }
+                jet
+            }
+        };
+        if !ones&&jet[0]!=Magnitude::Exact(slot.state.value){
+            return Err(Gf2Error::NonIntegral);
+        }
+        values[i]=Some(jet);
+    }
+    values[root].as_ref().and_then(|v|v.last()).copied().ok_or(Gf2Error::NonIntegral)
+}
+
+impl DeltaPlan{
+    /// Exact mixed partial of arbitrary requested positive orders
+    /// subject to the supplied rectangular jet budget. Repeated
+    /// variables must be supplied as one (input,order) entry. Fixed
+    /// leaves are not differentiated. This analysis never changes the
+    /// prepared view, even when its arithmetic or storage budget fails.
+    pub fn higher_order(&self,root:NodeId,orders:&[(NodeId,usize)],budget:HigherOrderBudget)
+        ->Result<HigherOrderSensitivity,Gf2Error>
+    {
+        let root_slot=*self.index.get(&root).ok_or(Gf2Error::InvalidShape)?;
+        if !self.roots.contains(&root_slot){return Err(Gf2Error::InvalidShape);}
+        if self.slots.len()>budget.nodes||orders.len()>self.inputs.len(){
+            return Err(Gf2Error::StateBudget);
+        }
+        let mut positions=BTreeMap::new();
+        for (j,&(id,order)) in orders.iter().enumerate(){
+            let slot=*self.index.get(&id).ok_or(Gf2Error::InvalidShape)?;
+            if order==0||!matches!(&self.slots[slot].op,Op::Input)
+                ||positions.insert(slot,j).is_some(){return Err(Gf2Error::InvalidShape);}
+        }
+        let layout=JetLayout::new(orders,budget.coefficient_cells)?;
+        let mut m=JetMeter::new(budget);
+        let reachable=reachable(self,root_slot,&mut m.arithmetic)?;
+        // Stored jets plus six full scratch jets for multiplication,
+        // exponentiation and construction. Metadata is excluded.
+        let cells=reachable.iter().filter(|&&b|b).count().checked_add(6)
+            .and_then(|n|n.checked_mul(layout.cells)).ok_or(Gf2Error::StateBudget)?;
+        if cells>budget.coefficient_cells{return Err(Gf2Error::StateBudget);}
+        m.cells=cells;
+        let coefficient=evaluate_jet(self,root_slot,&reachable,&positions,&layout,false,&mut m)?;
+        let global=if coefficient.zero(){
+            !evaluate_jet(self,root_slot,&reachable,&positions,&layout,true,&mut m)?.zero()
+        }else{true};
+        let mut derivative=coefficient;
+        if !derivative.zero(){
+            for &(_,order) in orders{
+                for k in 2..=order{
+                    derivative=derivative.mul(Magnitude::Exact(k as u128),&mut m.arithmetic)?;
+                    // Once positive overflow is established, further
+                    // positive factors cannot restore representability.
+                    if derivative==Magnitude::AboveU128{break;}
+                }
+            }
+        }
+        Ok(HigherOrderSensitivity{root,orders:orders.to_vec(),coefficient,derivative,global,stats:m.stats()})
+    }
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct InteractionGroups{
+    pub root:NodeId,
+    /// Exact connected components of the graph with edge (x,y) iff
+    /// x != y and the mixed partial d_x d_y F is not identically zero.
+    /// Isolated but globally live inputs are retained as singleton groups.
+    pub groups:Vec<Vec<NodeId>>,
+    pub inactive_inputs:Vec<NodeId>,
+    pub stats:SensitivityStats,
+}
+
+struct Components{parent:Vec<usize>,size:Vec<usize>}
+impl Components{
+    fn new(n:usize)->Self{Self{parent:(0..n).collect(),size:vec![1;n]}}
+    fn root(&mut self,mut x:usize,m:&mut Meter)->Result<usize,Gf2Error>{
+        loop{
+            m.words(1)?;
+            let p=self.parent[x];
+            if p==x{return Ok(x);}
+            self.parent[x]=self.parent[p];
+            x=self.parent[x];
+        }
+    }
+    fn merge(&mut self,a:usize,b:usize,m:&mut Meter)->Result<(),Gf2Error>{
+        let mut a=self.root(a,m)?;let mut b=self.root(b,m)?;
+        if a==b{return Ok(());}
+        if self.size[a]<self.size[b]{std::mem::swap(&mut a,&mut b);}
+        self.parent[b]=a;
+        self.size[a]=self.size[a].checked_add(self.size[b]).ok_or(Gf2Error::StateBudget)?;
+        Ok(())
+    }
+}
+
+impl DeltaPlan{
+    /// Discover additive interaction components without enumerating
+    /// input pairs. At every live product with at least two dependent
+    /// factor occurrences, the cross-factor interaction graph connects
+    /// the union of their supports. Repeated factors count as multiple
+    /// occurrences. Sums introduce no new cross-factor interactions.
+    ///
+    /// The resulting partition is the finest additive partition of the
+    /// nonconstant input support, not a factorization of arbitrary SQL
+    /// or a claim that the original execution graph has been split.
+    pub fn interaction_groups(&self,root:NodeId,budget:SensitivityBudget)
+        ->Result<InteractionGroups,Gf2Error>
+    {
+        let root_slot=*self.index.get(&root).ok_or(Gf2Error::InvalidShape)?;
+        if !self.roots.contains(&root_slot){return Err(Gf2Error::InvalidShape);}
+        let mut m=Meter{budget,stats:SensitivityStats::default()};
+        let s=supports(self,root_slot,&mut m)?;
+        let mut components=Components::new(self.inputs.len());
+        let mut live=vec![false;self.slots.len()];
+        live[root_slot]=true;
+        for i in (0..=root_slot).rev(){
+            if !live[i]{continue;}
+            m.words(s.global[i].len())?;
+            if !s.global[i].iter().any(|&v|v!=0){continue;}
+            let slot=&self.slots[i];
+            let children=children(slot);
+            m.edges(children.len())?;
+            let mut occurrences=0usize;
+            for e in children{
+                m.words(s.global[e.slot].len())?;
+                if !s.global[e.slot].iter().any(|&v|v!=0){continue;}
+                live[e.slot]=true;
+                occurrences=occurrences.saturating_add(e.multiplicity);
+            }
+            if !matches!(&slot.op,Op::Product(_))||occurrences<2{continue;}
+            // Every variable belongs to at least one of the dependent
+            // factors. With two such occurrences, cross edges connect
+            // the union, even if the occurrences share variables.
+            let mut anchor=None;
+            for (w,&bits) in s.global[i].iter().enumerate(){
+                m.words(1)?;
+                let mut bits=bits;
+                while bits!=0{
+                    m.words(1)?;
+                    let j=w*64+bits.trailing_zeros() as usize;
+                    bits&=bits-1;
+                    if j>=self.inputs.len(){return Err(Gf2Error::NonIntegral);}
+                    if let Some(a)=anchor{components.merge(a,j,&mut m)?;}
+                    else{anchor=Some(j);}
+                }
+            }
+        }
+        let mut groups=BTreeMap::<usize,Vec<NodeId>>::new();
+        let mut inactive_inputs=Vec::new();
+        for (j,&slot) in self.inputs.iter().enumerate(){
+            m.words(1)?;
+            let id=self.slots[slot].id;
+            if bit(&s.global[root_slot],j){
+                groups.entry(components.root(j,&mut m)?).or_default().push(id);
+            }else{inactive_inputs.push(id);}
+        }
+        let mut groups:Vec<_>=groups.into_values().collect();
+        for g in &mut groups{g.sort_unstable();}
+        groups.sort();
+        inactive_inputs.sort_unstable();
+        Ok(InteractionGroups{root,groups,inactive_inputs,stats:m.stats})
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -563,5 +903,122 @@ mod tests{
         let (q,_)=p.project_root(root,budget()).unwrap();
         assert_eq!(q.inputs().count(),65);
         assert_eq!(q.value(root),Some(2145));
+    }
+
+    fn jet_budget()->HigherOrderBudget{
+        HigherOrderBudget{nodes:10000,edges:100000,coefficient_cells:100000,
+            candidate_pairs:1000000,index_ops:1000000,arithmetic:1000000}
+    }
+
+    #[test]
+    fn mixed_taylor_coefficients_preserve_repeated_shared_factors(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let xy=s.product(&[x,y]).unwrap();
+        let root=s.product(&[xy,xy,xy]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y],plan()).unwrap();
+        // x^3 y^3: coefficient(t_x^2 t_y) = 3*x * 3*y^2.
+        let r=p.higher_order(root,&[(x,2),(y,1)],jet_budget()).unwrap();
+        assert_eq!(r.coefficient,Magnitude::Exact(162));
+        assert_eq!(r.derivative,Magnitude::Exact(324));
+        assert!(r.global);
+        let reverse=p.higher_order(root,&[(y,1),(x,2)],jet_budget()).unwrap();
+        assert_eq!(r.derivative,reverse.derivative);
+        assert!(!p.higher_order(root,&[(x,4)],jet_budget()).unwrap().global);
+    }
+
+    #[test]
+    fn zero_first_derivative_can_hide_higher_order_interaction(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let root=s.product(&[x,x,y,y]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[x,y],plan()).unwrap();
+        p.apply(&[(x,0),(y,0)],update()).unwrap();
+        let lower=p.higher_order(root,&[(x,1),(y,1)],jet_budget()).unwrap();
+        assert_eq!(lower.derivative,Magnitude::Exact(0));assert!(lower.global);
+        let higher=p.higher_order(root,&[(x,2),(y,2)],jet_budget()).unwrap();
+        assert_eq!(higher.coefficient,Magnitude::Exact(1));
+        assert_eq!(higher.derivative,Magnitude::Exact(4));
+        assert!(higher.global);
+        assert_eq!(p.value(root),Some(0));
+    }
+
+    #[test]
+    fn truncation_does_not_carry_exponents_into_another_variable(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let square=s.product(&[x,x]).unwrap();
+        let root=s.sum(&[square,y]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y],plan()).unwrap();
+        let r=p.higher_order(root,&[(x,1),(y,1)],jet_budget()).unwrap();
+        assert_eq!(r.coefficient,Magnitude::Exact(0));assert!(!r.global);
+        let r=p.higher_order(root,&[(x,1)],jet_budget()).unwrap();
+        assert_eq!(r.derivative,Magnitude::Exact(4));
+    }
+
+    #[test]
+    fn overflowed_coefficient_can_be_annihilated_by_exact_zero(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);let z=leaf(&mut s,4);
+        let root=s.product(&[x,y,z]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[x,y,z],plan()).unwrap();
+        p.apply(&[(x,0),(y,u128::MAX),(z,2)],update()).unwrap();
+        let r=p.higher_order(root,&[(x,1)],jet_budget()).unwrap();
+        assert_eq!(r.derivative,Magnitude::AboveU128);
+        p.apply(&[(z,0)],update()).unwrap();
+        let r=p.higher_order(root,&[(x,1)],jet_budget()).unwrap();
+        assert_eq!(r.derivative,Magnitude::Exact(0));assert!(r.global);
+    }
+
+    #[test]
+    fn higher_order_budgets_and_duplicate_inputs_decline_without_mutation(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);
+        let root=s.product(&[x,y]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y],plan()).unwrap();
+        for b in [HigherOrderBudget{nodes:1,..jet_budget()},
+            HigherOrderBudget{edges:0,..jet_budget()},
+            HigherOrderBudget{coefficient_cells:1,..jet_budget()},
+            HigherOrderBudget{candidate_pairs:0,..jet_budget()},
+            HigherOrderBudget{index_ops:0,..jet_budget()},
+            HigherOrderBudget{arithmetic:0,..jet_budget()}]{
+            assert_eq!(p.higher_order(root,&[(x,1)],b),Err(Gf2Error::StateBudget));
+        }
+        assert_eq!(p.higher_order(root,&[(x,1),(x,1)],jet_budget()),Err(Gf2Error::InvalidShape));
+        assert_eq!(p.value(root),Some(6));
+    }
+
+    #[test]
+    fn interaction_components_detect_independent_additive_groups(){
+        let mut s=session();
+        let x=leaf(&mut s,2);let y=leaf(&mut s,3);let z=leaf(&mut s,4);
+        let w=leaf(&mut s,5);let q=leaf(&mut s,6);
+        let xy=s.product(&[x,y]).unwrap();
+        let zw=s.sum(&[z,w]).unwrap();
+        let squared=s.product(&[zw,zw]).unwrap();
+        let root=s.sum(&[xy,squared,q]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y,z,w,q],plan()).unwrap();
+        let g=p.interaction_groups(root,budget()).unwrap();
+        assert_eq!(g.groups,vec![vec![x,y],vec![z,w],vec![q]]);
+        assert!(g.inactive_inputs.is_empty());
+        // Independently verify the partition against every pair of
+        // formal mixed partials in this small example.
+        let ids=[x,y,z,w,q];
+        for i in 0..ids.len(){for j in i+1..ids.len(){
+            let r=p.higher_order(root,&[(ids[i],1),(ids[j],1)],jet_budget()).unwrap();
+            assert_eq!(r.global,g.groups.iter().any(|g|g.contains(&ids[i])&&g.contains(&ids[j])));
+        }}
+    }
+
+    #[test]
+    fn interaction_groups_do_not_connect_permanently_annihilated_products(){
+        let mut s=session();let x=leaf(&mut s,2);let y=leaf(&mut s,3);let z=leaf(&mut s,4);
+        use crate::gf2::mobius::AffineSpace;
+        let base=AffineSpace::full(1).unwrap();
+        let a=AffineSpace::from_equations(1,&[(1,false)]).unwrap().unwrap();
+        let b=AffineSpace::from_equations(1,&[(1,true)]).unwrap().unwrap();
+        let zero=s.affine_count(base,vec![a,b]).unwrap();
+        let dead=s.product(&[x,y,zero]).unwrap();
+        let root=s.sum(&[dead,x,z]).unwrap();
+        let p=s.prepare_delta(&[root],&[x,y,z],plan()).unwrap();
+        let g=p.interaction_groups(root,budget()).unwrap();
+        assert_eq!(g.groups,vec![vec![x],vec![z]]);
+        assert_eq!(g.inactive_inputs,vec![y]);
+        assert!(!p.higher_order(root,&[(x,1),(y,1)],jet_budget()).unwrap().global);
     }
 }
