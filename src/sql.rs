@@ -1016,6 +1016,46 @@ impl Parser<'_> {
             let binary=match self.peek(){Some(Token::Word(w))=>crate::blob::Function::parse(w),_=>None};
             if let Some(function)=binary{
                 self.next();self.expect(Token::L)?;
+                use crate::blob::Function as F;
+                // Lower SQL-standard text syntax to the same native
+                // functions as the existing comma-delimited calls.
+                if function==F::Substring{
+                    let input=self.scalar(depth+1)?;
+                    let mut args=vec![input];
+                    if self.eat("from"){
+                        args.push(self.scalar(depth+1)?);
+                        if self.eat("for"){args.push(self.scalar(depth+1)?);}
+                    }else if self.eat("for"){
+                        args.push(Scalar::Literal(Some(1)));
+                        args.push(self.scalar(depth+1)?);
+                    }else{
+                        while self.take(Token::Comma){
+                            if args.len()>=3{return Err("invalid SUBSTRING arity".into());}
+                            args.push(self.scalar(depth+1)?);
+                        }
+                    }
+                    self.expect(Token::R)?;
+                    if !function.accepts_arity(args.len()){return Err("invalid SUBSTRING arity".into());}
+                    return Ok(Scalar::BinaryCall(function,args));
+                }
+                if function==F::Trim{
+                    let directional=!matches!(self.tokens.get(self.at+1),Some(Token::Comma|Token::R|Token::Dot));
+                    let trim=if directional&&self.eat("leading"){F::LTrim}
+                        else if directional&&self.eat("trailing"){F::RTrim}
+                        else {if directional{self.eat("both");} F::Trim};
+                    let args=if self.eat("from"){
+                        vec![self.scalar(depth+1)?]
+                    }else{
+                        let first=self.scalar(depth+1)?;
+                        if self.eat("from"){
+                            vec![self.scalar(depth+1)?,first]
+                        }else if self.take(Token::Comma){
+                            vec![first,self.scalar(depth+1)?]
+                        }else{vec![first]}
+                    };
+                    self.expect(Token::R)?;
+                    return Ok(Scalar::BinaryCall(trim,args));
+                }
                 let mut args=Vec::new();
                 if !self.take(Token::R){
                     loop{
@@ -4132,5 +4172,39 @@ mod position_compatibility_tests{
         for sql in ["SELECT position('x')","SELECT position('x','y','z')","SELECT position('x' IN)"]{
             assert!(db.execute(sql).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod standard_text_syntax_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        rows
+    }
+    #[test]
+    fn substring_keyword_forms_share_native_execution(){
+        let mut db=Database::default();
+        assert_eq!(
+            rows(&mut db,"SELECT substring('ä🦆xyz' FROM 2 FOR 2),substring('abcdef' FROM 4),substring('abcdef' FOR 3),substring('abc' FROM NULL)"),
+            rows(&mut db,"SELECT substring('ä🦆xyz',2,2),substring('abcdef',4),substring('abcdef',1,3),substring('abc',NULL)")
+        );
+        assert!(db.execute("SELECT substring('abc' FROM 1 FOR)").is_err());
+        assert!(db.execute("SELECT substring('abc',1,2,3)").is_err());
+    }
+    #[test]
+    fn directional_trim_and_column_arguments(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE trim_test (s VARCHAR)").unwrap();
+        db.execute("INSERT INTO trim_test VALUES ('xxabxx'),(NULL)").unwrap();
+        assert_eq!(
+            rows(&mut db,"SELECT trim(LEADING 'x' FROM s),trim(TRAILING 'x' FROM s),trim(BOTH 'x' FROM s),trim('x' FROM s) FROM trim_test"),
+            rows(&mut db,"SELECT ltrim(s,'x'),rtrim(s,'x'),trim(s,'x'),trim(s,'x') FROM trim_test")
+        );
+        assert_eq!(
+            rows(&mut db,"SELECT trim(LEADING FROM '  ab  '),trim(TRAILING FROM '  ab  '),trim(BOTH FROM '  ab  ')"),
+            rows(&mut db,"SELECT ltrim('  ab  '),rtrim('  ab  '),trim('  ab  ')")
+        );
+        assert!(db.execute("SELECT trim(LEADING 'x' FROM)").is_err());
     }
 }
