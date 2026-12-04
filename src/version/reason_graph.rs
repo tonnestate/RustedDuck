@@ -6,6 +6,7 @@
 
 use super::*;
 use sha2::{Digest,Sha256};
+use super::graph_cache::{GraphCache,GraphCacheKey,Operand};
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub enum GraphOp {
@@ -25,7 +26,7 @@ impl GraphOp {
     fn arity(self)->usize{
         match self{Self::Kernel(op)=>op.arity(),Self::BooleanNot=>1,_=>2}
     }
-    fn commutative(self)->bool{
+    pub(super) fn commutative(self)->bool{
         match self{
             Self::Kernel(ReasonOp::Dot|ReasonOp::Add|ReasonOp::Equal|ReasonOp::Gf2Intersection|ReasonOp::Gf2SpanEqual)=>true,
             Self::Kernel(ReasonOp::Sum|ReasonOp::Gf2Rank)=>false,
@@ -72,6 +73,10 @@ pub struct GraphStats {
     pub unique_nodes:usize,
     pub reused_nodes:usize,
     pub executed_operations:usize,
+    pub cache_hits:usize,
+    pub cache_misses:usize,
+    /// Operand bytes of operations satisfied by the cross-graph cache.
+    pub reused_work_bytes:usize,
     pub retained_bytes:usize,
     pub work_bytes:usize,
 }
@@ -87,6 +92,12 @@ pub struct GraphReceipt {
     pub at:CommitId,
     pub outputs:Vec<GraphOutput>,
     pub stats:GraphStats,
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct GraphRebinding {
+    pub node:usize,
+    pub before:Revision,
+    pub after:Revision,
 }
 #[derive(Clone,Debug,Eq,PartialEq,Ord,PartialOrd)]
 enum NodeKey {
@@ -183,6 +194,39 @@ impl VersionStore {
         ->Result<GraphReceipt,ReasonError>{
         self.reason_graph_impl(at,graph,limits,true)
     }
+    pub fn graph_cache_stats(&self)->Option<GraphCacheStats>{
+        self.graph_cache.lock().ok().map(|cache|cache.stats())
+    }
+
+    /// Clear all graph operation results and set new independent bounds.
+    pub fn reset_graph_cache(&mut self,limits:GraphCacheLimits){
+        self.graph_cache=std::sync::Mutex::new(GraphCache::new(limits));
+    }
+
+    /// Explicitly rebind the same named inputs to their revisions at a
+    /// different snapshot. Check every original pin at the source snapshot
+    /// first. Freshness of destination inputs is checked during evaluation.
+    /// No implicit rebinding is performed by reason_graph or verification.
+    pub fn rebind_graph(&self,before:CommitId,after:CommitId,graph:&ReasonGraph,limits:GraphLimits)
+        ->Result<(ReasonGraph,Vec<GraphRebinding>),ReasonError>{
+        graph.validate(limits)?;
+        self.get_commit(before)?;self.get_commit(after)?;
+        let mut next=graph.clone();
+        let mut changes=Vec::new();
+        for (index,node) in next.nodes.iter_mut().enumerate(){
+            if let GraphNode::Input(input)=node{
+                let original=self.revision(before,&input.key)?;
+                if original!=*input{return Err(ReasonError::StaleRevision(input.key.clone()));}
+                let updated=self.revision(after,&input.key)?;
+                if updated!=*input{
+                    changes.push(GraphRebinding{node:index,before:input.clone(),after:updated.clone()});
+                    *input=updated;
+                }
+            }
+        }
+        Ok((next,changes))
+    }
+
     /// Independent execution with no common-subexpression reuse. A cold
     /// replay may need a larger explicit resource budget.
     pub fn reason_graph_uncached(&self,at:CommitId,graph:&ReasonGraph,limits:GraphLimits)
@@ -255,16 +299,49 @@ impl VersionStore {
                     for p in &args{
                         charge(&mut operation_bytes,p.len(),limits.reason.max_input_bytes,"operation input bytes")?;
                     }
-                    charge(&mut stats.work_bytes,operation_bytes,limits.max_work_bytes,"graph work bytes")?;
                     let mut local=limits.reason;
                     local.max_output_bytes=local.max_output_bytes.min(
                         limits.max_retained_bytes.saturating_sub(stats.retained_bytes));
-                    let value=execute(*op,&args,local)?;
-                    let payload:Arc<[u8]>=value.to_payload().into();
-                    if payload.len()>local.max_output_bytes{return Err(ReasonError::Limit("graph intermediate bytes"));}
-                    let digest=Self::payload_digest(payload.as_ref());
                     let expression=apply_expression(*op,children.iter().map(|&i|values[i].expression).collect());
-                    stats.executed_operations+=1;
+                    // Key equality includes complete operand bytes, not just
+                    // expression or content digests. Provenance is recomputed.
+                    let cache_key=if reuse{
+                        Some(GraphCacheKey::new(*op,children.iter().map(|&i|
+                            Operand::new(values[i].digest,Arc::clone(&values[i].payload))).collect()))
+                    }else{None};
+                    let mut cached=None;
+                    if let Some(key)=&cache_key{
+                        if let Ok(mut cache)=self.graph_cache.lock(){
+                            cached=cache.get(key,local)?;
+                        }
+                        if cached.is_none(){stats.cache_misses+=1;}
+                    }
+                    let (payload,digest)=match cached{
+                        Some((payload,digest))=>{
+                            stats.cache_hits+=1;
+                            stats.reused_work_bytes=stats.reused_work_bytes.checked_add(operation_bytes)
+                                .ok_or(ReasonError::Limit("graph reused work bytes"))?;
+                            (payload,digest)
+                        }
+                        None=>{
+                            charge(&mut stats.work_bytes,operation_bytes,limits.max_work_bytes,"graph work bytes")?;
+                            let value=execute(*op,&args,local)?;
+                            let payload:Arc<[u8]>=value.to_payload().into();
+                            if payload.len()>local.max_output_bytes{return Err(ReasonError::Limit("graph intermediate bytes"));}
+                            let digest=Self::payload_digest(payload.as_ref());
+                            stats.executed_operations+=1;
+                            if let Some(key)=cache_key{
+                                let lanes=match op{
+                                    GraphOp::Kernel(op)=>reason::admitted_lanes(*op,&args),
+                                    _=>0,
+                                };
+                                if let Ok(mut cache)=self.graph_cache.lock(){
+                                    cache.insert(key,Arc::clone(&payload),digest,lanes);
+                                }
+                            }
+                            (payload,digest)
+                        }
+                    };
                     Evaluated{payload,digest,expression}
                 }
             };
@@ -473,6 +550,69 @@ mod tests{
         assert_eq!(integer(&r.outputs[1].payload).unwrap(),-5);
         assert_ne!(r.outputs[0].expression,r.outputs[1].expression);
     }
+    #[test]
+    fn incremental_graph_rebind_only_recomputes_affected_operations(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let a=s.commit("main",root,vec![Edit::Put(k("x"),encode_i64_vector(&[2,3])),
+            Edit::Put(k("y"),encode_i64_vector(&[5,7]))],"inputs").unwrap();
+        let x=s.revision(a,&k("x")).unwrap();let y=s.revision(a,&k("y")).unwrap();
+        let graph=ReasonGraph{nodes:vec![GraphNode::Input(x),GraphNode::Input(y),
+            op(GraphOp::Kernel(ReasonOp::Sum),&[0]),op(GraphOp::Kernel(ReasonOp::Sum),&[1]),
+            op(GraphOp::IntegerMultiply,&[2,3])],outputs:vec![4]};
+        let l=GraphLimits::default();
+        let first=s.reason_graph(a,&graph,l).unwrap();
+        assert_eq!(first.stats.executed_operations,3);
+        assert_eq!(first.stats.cache_hits,0);
+        let same=s.reason_graph(a,&graph,GraphLimits{max_work_bytes:0,..l}).unwrap();
+        assert_eq!(same.stats.executed_operations,0);assert_eq!(same.stats.cache_hits,3);
+        assert_eq!(same.outputs,first.outputs);
+        let b=s.commit("main",a,vec![Edit::Put(k("x"),encode_i64_vector(&[2,4]))],"change").unwrap();
+        assert!(matches!(s.reason_graph(b,&graph,l),Err(ReasonError::StaleRevision(_))));
+        let (next,changes)=s.rebind_graph(a,b,&graph,l).unwrap();
+        assert_eq!(changes.len(),1);assert_eq!(changes[0].node,0);
+        let r=s.reason_graph(b,&next,l).unwrap();
+        assert_eq!(r.stats.executed_operations,2);assert_eq!(r.stats.cache_hits,1);
+        assert_eq!(integer(&r.outputs[0].payload).unwrap(),72);
+        assert!(s.verify_reason_graph(&next,&r,l).unwrap());
+        assert!(s.rebind_graph(b,b,&graph,l).is_err());
+        let reopened=VersionStore::from_archive(&s.to_archive().unwrap(),ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.graph_cache_stats().unwrap(),GraphCacheStats::default());
+    }
+
+    #[test]
+    fn graph_cache_reuses_equal_values_without_losing_expression_identity(){
+        let s=VersionStore::new();let a=s.genesis();let l=GraphLimits::default();
+        let first=ReasonGraph{nodes:vec![GraphNode::Integer(3),GraphNode::Integer(4),
+            op(GraphOp::IntegerMultiply,&[0,1])],outputs:vec![2]};
+        let r=s.reason_graph(a,&first,l).unwrap();
+        let second=ReasonGraph{nodes:vec![GraphNode::Integer(1),GraphNode::Integer(2),
+            op(GraphOp::IntegerAdd,&[0,1]),GraphNode::Integer(4),
+            op(GraphOp::IntegerMultiply,&[2,3])],outputs:vec![4]};
+        let t=s.reason_graph(a,&second,l).unwrap();
+        assert_eq!(r.outputs[0].payload,t.outputs[0].payload);
+        assert_ne!(r.outputs[0].expression,t.outputs[0].expression);
+        assert_eq!(t.stats.cache_hits,1);assert_eq!(t.stats.executed_operations,1);
+        assert!(s.verify_reason_graph(&second,&t,l).unwrap());
+    }
+
+    #[test]
+    fn warm_graph_cache_does_not_weaken_raw_limits(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let a=s.commit("main",root,vec![Edit::Put(k("x"),encode_i64_vector(&[1,2,3]))],"input").unwrap();
+        let graph=ReasonGraph{nodes:vec![GraphNode::Input(s.revision(a,&k("x")).unwrap()),
+            op(GraphOp::Kernel(ReasonOp::Sum),&[0])],outputs:vec![1]};
+        let l=GraphLimits::default();
+        s.reason_graph(a,&graph,l).unwrap();
+        for reason in [ReasonLimits{max_lanes:2,..l.reason},ReasonLimits{max_input_bytes:39,..l.reason},
+            ReasonLimits{max_output_bytes:23,..l.reason}]{
+            assert!(matches!(s.reason_graph(a,&graph,GraphLimits{reason,..l}),Err(ReasonError::Limit(_))));
+        }
+        assert!(matches!(s.reason_graph(a,&graph,GraphLimits{max_retained_bytes:63,..l}),Err(ReasonError::Limit(_))));
+        assert_eq!(s.graph_cache_stats().unwrap().hits,0);
+        s.reset_graph_cache(GraphCacheLimits{max_entries:0,max_bytes:0});
+        s.reason_graph(a,&graph,l).unwrap();assert_eq!(s.graph_cache_stats().unwrap().entries,0);
+    }
+
     #[test]
     fn graph_shapes_and_resource_limits(){
         let s=VersionStore::new();let a=s.genesis();let l=GraphLimits::default();
