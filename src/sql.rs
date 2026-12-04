@@ -629,8 +629,8 @@ impl Parser<'_> {
     }
     fn pattern_function(&mut self)->Result<Option<PatternSpec>,String>{
         if self.tokens.get(self.at+1)!=Some(&Token::L){return Ok(None);}
-        let kind=if self.eat("starts_with"){PatternKind::Prefix}
-            else if self.eat("ends_with"){PatternKind::Suffix}
+        let kind=if self.eat("starts_with")||self.eat("prefix"){PatternKind::Prefix}
+            else if self.eat("ends_with")||self.eat("suffix"){PatternKind::Suffix}
             else if self.eat("contains"){PatternKind::Contains}
             else{return Ok(None);};
         self.expect(Token::L)?;let column=self.name()?;self.expect(Token::Comma)?;
@@ -1675,7 +1675,16 @@ impl Parser<'_> {
         if self.take(Token::Star){return Ok(Item::Star);}
         if let Some(spec)=self.regex_function()?{return Ok(Item::Regex(spec));}
         if let Some(spec)=self.text_transform()?{return Ok(Item::TextTransform(spec));}
-        if let Some(spec)=self.pattern_function()?{return Ok(Item::Pattern(spec));}
+        // Keep the dictionary fast path for standalone column/literal
+        // predicates. Other arguments and composed expressions use Scalar.
+        let pattern_start=self.at;
+        if let Ok(Some(spec))=self.pattern_function(){
+            if matches!(self.peek(),None|Some(Token::Comma|Token::R|Token::Semi))||
+                matches!(self.peek(),Some(Token::Word(w)) if matches!(w.as_str(),"as"|"from"|"where"|"group"|"having"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except")){
+                return Ok(Item::Pattern(spec));
+            }
+        }
+        self.at=pattern_start;
         // Simple named-column pattern projections use the same binder
         // as WHERE. Leave every other scalar expression untouched.
         let saved=self.at;
@@ -4206,5 +4215,30 @@ mod standard_text_syntax_tests{
             rows(&mut db,"SELECT ltrim('  ab  '),rtrim('  ab  '),trim('  ab  ')")
         );
         assert!(db.execute("SELECT trim(LEADING 'x' FROM)").is_err());
+    }
+}
+
+#[cfg(test)]
+mod scalar_text_predicate_compatibility_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        rows
+    }
+    #[test]
+    fn scalar_text_predicates_accept_literals_and_expressions(){
+        let mut db=Database::default();
+        assert_eq!(rows(&mut db,"SELECT prefix('ä🦆x','ä'),suffix('ä🦆x','x'),contains(concat('ab','c'),'bc'),prefix('abc','z'),suffix('abc',NULL)"),
+            vec![vec![Value::Boolean(true),Value::Boolean(true),Value::Boolean(true),Value::Boolean(false),Value::Null]]);
+        assert_eq!(rows(&mut db,"SELECT prefix('abc','a') AND NOT suffix('abc','z')"),vec![vec![Value::Boolean(true)]]);
+    }
+    #[test]
+    fn column_patterns_preserve_fast_path_and_aliases(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE prefix_test (id BIGINT, s VARCHAR, needle VARCHAR)").unwrap();
+        db.execute("INSERT INTO prefix_test VALUES (1,'abc','ab'),(2,'xyz','ab'),(3,NULL,'ab')").unwrap();
+        assert_eq!(rows(&mut db,"SELECT prefix(s,needle),starts_with(s,'a'),ends_with(s,'c') FROM prefix_test ORDER BY id"),
+            vec![vec![Value::Boolean(true);3],vec![Value::Boolean(false);3],vec![Value::Null;3]]);
+        assert_eq!(rows(&mut db,"SELECT id FROM prefix_test WHERE prefix(s,'a') AND suffix(s,'c')"),vec![vec![Value::Integer(1)]]);
     }
 }
