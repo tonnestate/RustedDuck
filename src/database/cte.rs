@@ -4008,14 +4008,17 @@ impl Database{
     fn with_dependent_query<T>(&mut self,mut q:Select,capture:Option<DependentBinding<'_>>,
         cells:&mut usize,run:impl FnOnce(&mut Self,Select,&mut usize)->Result<T,DatabaseError>)->Result<T,DatabaseError>{
         let Some((parameter,names,types,row))=capture else{return run(self,q,cells);};
-        if !Self::qualified_parameter_capture(&q,&parameter.alias){return run(self,q,cells);}
-        let (scans,w,_)=self.compound_dependent_layout_scoped(&q,&parameter.alias,names,true)?;
-        let w=w.checked_add(wide::width(types)).ok_or_else(||error("dependent query width overflow"))?;
-        if w>256{return Err(error("dependent query physical width limit"));}
-        charge(cells,scans.max(1),w.max(1))?;
+        if !Self::lexical_parameter_capture(&q,&parameter.alias){return run(self,q,cells);}
         let mut scope=Vec::new();
         let result=(||{
-            self.prepare_dependent_compound_scoped(&mut q,parameter,names,types,row,cells,&mut scope,true)?;
+            self.install_dependent_ctes(&mut q,(parameter,names,types,row),cells,&mut scope)?;
+            if Self::qualified_parameter_capture(&q,&parameter.alias){
+                let (scans,w,_)=self.compound_dependent_layout_scoped(&q,&parameter.alias,names,true)?;
+                let w=w.checked_add(wide::width(types)).ok_or_else(||error("dependent query width overflow"))?;
+                if w>256{return Err(error("dependent query physical width limit"));}
+                charge(cells,scans.max(1),w.max(1))?;
+                self.prepare_dependent_compound_scoped(&mut q,parameter,names,types,row,cells,&mut scope,true)?;
+            }
             run(self,q,cells)
         })();
         for (name,old) in scope.into_iter().rev(){
@@ -4023,11 +4026,28 @@ impl Database{
         }
         result
     }
+    // Root WITH definitions are visible for the complete dependent
+    // body, including all direct set operands. Each nested definition
+    // gets its own child scope and releases it before the next sibling.
+    fn install_dependent_ctes(&mut self,q:&mut Select,capture:DependentBinding<'_>,cells:&mut usize,
+        scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let (parameter,names,types,row)=capture;
+        for cte in std::mem::take(&mut q.ctes){
+            let name=cte.name.clone();
+            let entry=if Self::lexical_parameter_capture(&cte.source,&parameter.alias){
+                self.captured_definition_entry(cte,parameter,names,types,row,cells)?
+            }else{self.cte_entry(cte,cells)?};
+            let old=self.catalog.insert(name.clone(),entry);
+            scope.push((name,old));
+        }
+        Ok(())
+    }
     // Materialize a directly captured definition while the parameter
     // entry is alive. All consumer relations belong to this definition,
     // not to the subsequent sibling definitions or the public catalog.
     fn captured_definition_entry(&mut self,cte:Cte,parameter:&sql::Relation,
         names:&[String],types:&[LogicalType],row:Option<&[Value]>,cells:&mut usize)->Result<Entry,DatabaseError>{
+        let _depth=SubqueryDepth::enter()?;
         let capture=Some((parameter,names,types,row));
         if cte.recursive&&(cte.key.is_some()||references(self,&cte.source,&cte.name,0)?!=0||
             references(self,&cte.source,&format!("recurring.{}",cte.name),0)?!=0){
@@ -4085,7 +4105,7 @@ impl Database{
         let left_names=left.names.clone();let left_types=left.types.clone();
         let width=wide::width(&left_types);
         if width>=256{return Err(error("derived LATERAL outer physical width limit"));}
-        let support=if compound{
+        let support=if compound&&!dynamic_local{
             let (rows,w,support)=self.compound_dependent_layout(&inner,&outer_alias,&left_names)?;
             local_rows=rows;local_width=w;support
         }else if dynamic_local{None}else{Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas)};
@@ -4175,19 +4195,18 @@ impl Database{
             let result=(||{
                 let parameter=sql::Relation{table:param_name,alias:outer_alias.clone(),json_source:None,
                     series_source:None,unnest_source:None,ppr_source:None,derived:None};
-                // A directly qualified outer reference in a nonrecursive
-                // CTE uses the same typed parameter as the body. Ordinary
-                // definitions and shadowing retain their original semantics.
-                for cte in std::mem::take(&mut query.ctes){
-                    let name=cte.name.clone();
-                    let entry=if Self::qualified_parameter_capture(&cte.source,&parameter.alias){
-                        self.captured_definition_entry(cte,&parameter,&parameter_names,&parameter_types,
-                            parameter_row.as_deref(),cells)?
-                    }else{self.cte_entry(cte,cells)?};
-                    let old=self.catalog.insert(name.clone(),entry);
-                    local_scope.push((name,old));
-                }
+                self.install_dependent_ctes(&mut query,(&parameter,&parameter_names,&parameter_types,
+                    parameter_row.as_deref()),cells,&mut local_scope)?;
                 if compound{
+                    // The declared local CTEs did not exist during
+                    // outer parameter classification. Check actual
+                    // operand widths and charge their scans now.
+                    if dynamic_local{
+                        let (scans,w,_)=self.compound_dependent_layout(&query,&parameter.alias,&parameter_names)?;
+                        let w=w.checked_add(parameter_width).ok_or_else(||error("dependent compound width overflow"))?;
+                        if w>256{return Err(error("dependent compound physical width limit"));}
+                        charge(cells,scans.max(1),w.max(1))?;
+                    }
                     self.prepare_dependent_compound(&mut query,&parameter,&parameter_names,&parameter_types,
                         parameter_row.as_deref(),cells,&mut local_scope)?;
                 }else if scalar{query.relations=vec![parameter];}
@@ -4642,7 +4661,7 @@ impl Database{
             let query=parse_subquery(self,&source.query)?;
             // The identity CTE path shares compressed blocks; computed
             // relations use the existing bounded typed builder.
-            let captured=capture.filter(|(parameter,_,_,_)|Self::qualified_parameter_capture(&query,&parameter.alias));
+            let captured=capture.filter(|(parameter,_,_,_)|Self::lexical_parameter_capture(&query,&parameter.alias));
             let entry=if let Some((parameter,names,types,row))=captured{
                 if relation.alias==".set_operand"{
                     return Err(error("captured parenthesized set operand requires positional binding"));
@@ -6973,13 +6992,48 @@ mod captured_compound_scope_tests{
         let mut db=Database::default();
         for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE seed(n BIGINT)",
             "INSERT INTO a VALUES (2),(4)","INSERT INTO seed VALUES (9)"]{db.execute(q).unwrap();}
-        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT a.k AS n UNION ALL SELECT seed.n FROM seed UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.k+1) SELECT seq.n FROM seq) d ORDER BY 1,2";
-        // Use the supported column-to-column termination form instead
-        // of requiring arithmetic in a compact WHERE comparison.
-        let q=q.replace("seq.n<a.k+1","seq.n<a.k");
-        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("rows");};
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT a.k AS n UNION ALL SELECT seed.n FROM seed UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.k) SELECT seq.n FROM seq) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(9)],
             vec![Value::Integer(4),Value::Integer(4)],vec![Value::Integer(4),Value::Integer(9)]]);
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod nested_captured_with_tests{
+    use super::*;
+    #[test]
+    fn captured_nested_definition_uses_lexical_parameter_in_child_only(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (1,7),(2,9)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (WITH x AS (WITH y AS (SELECT b.v+a.k AS v FROM b WHERE b.k=a.k) SELECT y.v FROM y) SELECT x.v FROM x) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(8)],vec![Value::Integer(2),Value::Integer(11)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn local_with_is_visible_in_all_direct_set_operands(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (1),(2)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (WITH x AS (SELECT a.k+10 AS v) SELECT x.v FROM x UNION ALL SELECT x.v+1 AS v FROM x ORDER BY v DESC LIMIT 1) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(12)],vec![Value::Integer(2),Value::Integer(13)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn nested_captured_definition_failure_restores_every_shadow(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE x(v BIGINT)","CREATE TABLE y(v BIGINT)",
+            "INSERT INTO a VALUES (1)","INSERT INTO x VALUES (77)","INSERT INTO y VALUES (88)"]{db.execute(q).unwrap();}
+        let q="SELECT d.v FROM a CROSS JOIN LATERAL (WITH x AS (WITH y AS (SELECT a.k AS v), z AS (SELECT a.missing AS v FROM y) SELECT z.v FROM z) SELECT x.v FROM x) d";
+        assert!(db.execute(q).is_err());
+        for (table,v) in [("x",77),("y",88)]{
+            let ResultSet::Rows{rows,..}=db.execute(&format!("TABLE {table}")).unwrap()else{panic!("rows");};
+            assert_eq!(rows,vec![vec![Value::Integer(v)]]);
+        }
+        assert_eq!(db.catalog.len(),3);
     }
 }
