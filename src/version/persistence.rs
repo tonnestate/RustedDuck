@@ -47,9 +47,9 @@ pub struct ArchiveLimits {
     /// Total logical bytes across distinct reconstructed payloads, including V2 expansion.
     pub max_decoded_payload_bytes: usize,
     pub max_string_bytes: usize,
-    /// Cumulative entries in reconstructed, distinct snapshot maps.
+    /// Conservative cumulative logical entries across changed snapshots.
     pub max_snapshot_entries: usize,
-    /// Cumulative owned key-name bytes in distinct snapshot maps.
+    /// Conservative cumulative logical key bytes across changed snapshots.
     pub max_snapshot_key_bytes: usize,
 }
 
@@ -366,6 +366,8 @@ impl VersionStore {
             if store.intern(payload) != ContentId(i) {
                 return Err(ArchiveError::Invalid("duplicate payload"));
             }
+            // The archive loader already validated this digest from exact bytes.
+            store.content_hashes[i].set(expected).expect("new content digest slot");
             contents.push(expected);
         }
 
@@ -421,7 +423,7 @@ impl VersionStore {
             }
             let base = match parents.first() {
                 Some(p) => Arc::clone(&store.commits[p.0].snapshot),
-                None => Arc::new(BTreeMap::new()),
+                None => Arc::new(Snapshot::new()),
             };
             let mut delta: Vec<Change> = Vec::with_capacity(edits);
             let mut next_len = base.len();
@@ -471,8 +473,8 @@ impl VersionStore {
                 return Err(ArchiveError::DigestMismatch);
             }
 
-            // Arc::make_mut temporarily clones the entire parent map even
-            // when the result deletes most of its keys. Charge that cost too.
+            // Preserve the conservative logical expansion limits of V1-V3.
+            // Actual snapshot updates now copy only Merkle trie paths.
             let snapshot = if delta.is_empty() { base } else {
                 let peak_entries = base.len().max(next_len);
                 allocated_entries = allocated_entries.checked_add(peak_entries)
@@ -494,7 +496,7 @@ impl VersionStore {
                 }
                 for change in delta {
                     if let Some(id) = change.after {
-                        Arc::make_mut(&mut next).insert(change.key, id);
+                        Arc::make_mut(&mut next).insert(change.key, id, contents[id.0]);
                     }
                 }
                 next
