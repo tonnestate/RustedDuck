@@ -3974,6 +3974,26 @@ impl Database{
         q.set_ops=ops;
         Ok(())
     }
+    // Materialize a directly captured definition while the parameter
+    // entry is alive. All consumer relations belong to this definition,
+    // not to the subsequent sibling definitions or the public catalog.
+    fn captured_definition_entry(&mut self,mut cte:Cte,parameter:&sql::Relation,
+        names:&[String],types:&[LogicalType],row:Option<&[Value]>,cells:&mut usize)->Result<Entry,DatabaseError>{
+        if cte.recursive{return Err(error("correlated recursive CTE definition not yet supported"));}
+        let (scans,w,_)=self.compound_dependent_layout(&cte.source,&parameter.alias,names)?;
+        let w=w.checked_add(wide::width(types)).ok_or_else(||error("dependent definition width overflow"))?;
+        if w>256{return Err(error("dependent definition physical width limit"));}
+        charge(cells,scans.max(1),w.max(1))?;
+        let mut scope=Vec::new();
+        let result=(||{
+            self.prepare_dependent_compound(&mut cte.source,parameter,names,types,row,cells,&mut scope)?;
+            self.cte_entry(cte,cells)
+        })();
+        for (name,old) in scope.into_iter().rev(){
+            self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
+        }
+        result
+    }
     // A dependent SELECT uses typed parameter relations. Deterministic
     // invocations can share an exact support coordinate; arbitrary
     // SELECTs retain individual row identities. Raw physical lanes
@@ -4114,24 +4134,11 @@ impl Database{
                 // A directly qualified outer reference in a nonrecursive
                 // CTE uses the same typed parameter as the body. Ordinary
                 // definitions and shadowing retain their original semantics.
-                for mut cte in std::mem::take(&mut query.ctes){
+                for cte in std::mem::take(&mut query.ctes){
                     let name=cte.name.clone();
                     let entry=if Self::qualified_parameter_capture(&cte.source,&parameter.alias){
-                        if cte.recursive{return Err(error("correlated recursive CTE definition not yet supported"));}
-                        let (scans,w,_)=self.compound_dependent_layout(&cte.source,&parameter.alias,&parameter_names)?;
-                        let w=w.checked_add(parameter_width).ok_or_else(||error("dependent CTE width overflow"))?;
-                        if w>256{return Err(error("dependent CTE physical width limit"));}
-                        charge(cells,scans.max(1),w.max(1))?;
-                        let mut definition_scope=Vec::new();
-                        let result=(||{
-                            self.prepare_dependent_compound(&mut cte.source,&parameter,&parameter_names,&parameter_types,
-                                parameter_row.as_deref(),cells,&mut definition_scope)?;
-                            self.cte_entry(cte,cells)
-                        })();
-                        for (name,old) in definition_scope.into_iter().rev(){
-                            self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
-                        }
-                        result?
+                        self.captured_definition_entry(cte,&parameter,&parameter_names,&parameter_types,
+                            parameter_row.as_deref(),cells)?
                     }else{self.cte_entry(cte,cells)?};
                     let old=self.catalog.insert(name.clone(),entry);
                     local_scope.push((name,old));
@@ -4143,7 +4150,8 @@ impl Database{
                 else{
                     let mut prepared=None;
                     let resolved_schemas=if dynamic_local{
-                        self.materialize_ordinary_derived_sources(&mut query,cells,&mut local_scope)?;
+                        self.materialize_ordinary_derived_sources_scoped(&mut query,cells,&mut local_scope,
+                            Some((&parameter,&parameter_names,&parameter_types,parameter_row.as_deref())))?;
                         if query.relations.iter().any(|r|r.derived.is_some()){
                             let mut capture=false;
                             for r in &query.relations{
@@ -4575,6 +4583,10 @@ impl Database{
         unreachable!("nonempty LATERAL chain")
     }
     fn materialize_ordinary_derived_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        self.materialize_ordinary_derived_sources_scoped(s,cells,backups,None)
+    }
+    fn materialize_ordinary_derived_sources_scoped(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>,
+        capture:Option<(&sql::Relation,&[String],&[LogicalType],Option<&[Value]>)>)->Result<(),DatabaseError>{
         for relation in &mut s.relations{
             if relation.derived.as_ref().is_some_and(|d|d.lateral){continue;}
             let Some(source)=relation.derived.take()else{continue;};
@@ -4582,7 +4594,14 @@ impl Database{
             let query=parse_subquery(self,&source.query)?;
             // The identity CTE path shares compressed blocks; computed
             // relations use the existing bounded typed builder.
-            let entry=if relation.alias==".set_operand"{
+            let captured=capture.filter(|(parameter,_,_,_)|Self::qualified_parameter_capture(&query,&parameter.alias));
+            let entry=if let Some((parameter,names,types,row))=captured{
+                if relation.alias==".set_operand"{
+                    return Err(error("captured parenthesized set operand requires positional binding"));
+                }
+                self.captured_definition_entry(sql::Cte{name:relation.alias.clone(),columns:source.columns,
+                    source:query,recursive:false,key:None,payload:Vec::new()},parameter,names,types,row,cells)?
+            }else if relation.alias==".set_operand"{
                 // This is a private positional bag, not a user-named
                 // derived table. Preserve arbitrary output headings
                 // (including repeated names or expression labels)
@@ -6810,5 +6829,41 @@ mod chained_captured_cte_tests{
         assert!(!Database::lexical_parameter_capture(&q,"a"));
         let q=parse_subquery(&db,"WITH x AS (SELECT a.k AS k) SELECT x.k FROM x").unwrap();
         assert!(Database::lexical_parameter_capture(&q,"a"));
+    }
+}
+
+
+#[cfg(test)]
+mod captured_ordinary_derived_tests{
+    use super::*;
+    #[test]
+    fn ordinary_derived_select_captures_enclosing_parameter_before_filter_and_limit(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2),(3)","INSERT INTO b VALUES (1,7),(1,9),(2,3)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a LEFT JOIN LATERAL (SELECT q.v FROM (SELECT b.v+a.k AS v FROM b WHERE b.k=a.k ORDER BY v DESC LIMIT 1) q) d ON TRUE ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(5)],
+            vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn captured_derived_compound_respects_column_aliases_and_bag(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT q.v FROM (SELECT a.k AS x UNION ALL SELECT a.k AS x) q(v)) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(1)],vec![Value::Integer(1),Value::Integer(1)],
+            vec![Value::Integer(2),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(2)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn failed_captured_derived_binding_releases_parameter_and_consumer_scope(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1)").unwrap();
+        assert!(db.execute("SELECT d.v FROM a CROSS JOIN LATERAL (SELECT q.v FROM (SELECT a.missing AS v) q) d").is_err());
+        assert_eq!(db.catalog.len(),1);
     }
 }
