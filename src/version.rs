@@ -14,7 +14,7 @@ mod knowledge;
 pub use codec::{decode_i64_vector, encode_i64_vector};
 pub use persistence::{ArchiveError, ArchiveLimits, VersionDigest};
 pub use knowledge::{Derivation, Refutation, Revision, KnowledgeAudit, KnowledgeError,
-    KnowledgeLimits, ReviewIssue, ReviewState, CheckedMergeError};
+    KnowledgeLimits, KnowledgeDelta, ReviewIssue, ReviewState, CheckedMergeError};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
