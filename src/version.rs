@@ -11,6 +11,9 @@
 mod codec;
 mod persistence;
 mod knowledge;
+mod context;
+pub use context::{ContextLimits, ContextPolicy, ContextError, ContextEntry,
+    ContextManifest, ContextDelta, ContextPackage, ContextCache};
 pub use codec::{decode_i64_vector, encode_i64_vector};
 pub use persistence::{ArchiveError, ArchiveLimits, VersionDigest};
 pub use knowledge::{Derivation, Refutation, Revision, KnowledgeAudit, KnowledgeError,
