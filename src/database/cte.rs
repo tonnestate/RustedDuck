@@ -3621,6 +3621,9 @@ impl Database{
     // stage, including the current SEMI/ANTI right input, but excluding
     // hidden right inputs of preceding existence joins.
     fn local_on_is_deterministic(query:&Select,schemas:&[Vec<String>])->bool{
+        Self::deterministic_on_dependencies(query,schemas,|_|false)
+    }
+    fn deterministic_on_dependencies(query:&Select,schemas:&[Vec<String>],mut outer:impl FnMut(&sql::Name)->bool)->bool{
         use sql::Scalar as S;
         if schemas.len()!=query.relations.len()||query.joins.len()+1!=schemas.len(){return false;}
         let local=|n:&sql::Name,stage:usize|->bool{
@@ -3633,7 +3636,7 @@ impl Database{
             }
             count==1
         };
-        fn deterministic(e:&S,local:&impl Fn(&sql::Name)->bool)->bool{
+        fn deterministic(e:&S,local:&mut impl FnMut(&sql::Name)->bool)->bool{
             match e{
                 S::Column(n)=>local(n),
                 S::Literal(_)|S::WideLiteral(_)|S::RealLiteral(_)|S::TextLiteral(_)|S::Boolean(_)=>true,
@@ -3641,6 +3644,7 @@ impl Database{
                 S::Binary(_,a,b)|S::Logic(_,a,b)|S::TemporalDiff(_,a,b,_)=>deterministic(a,local)&&deterministic(b,local),
                 S::ListCall(crate::list::Function::Comparison(_),args) if args.len()==2=>args.iter().all(|a|deterministic(a,local)),
                 S::ListCall(crate::list::Function::IsNull(_),args) if args.len()==1=>args.iter().all(|a|deterministic(a,local)),
+                S::BinaryCall(crate::blob::Function::DistinctFrom(_),args) if args.len()==2=>args.iter().all(|a|deterministic(a,local)),
                 _=>false,
             }
         }
@@ -3649,11 +3653,20 @@ impl Database{
             (Some(l),Some(r)) if l!=r=>local(a,l.max(r))&&local(b,l.max(r)),
             _=>false,
         };
-        query.equalities.iter().all(|(a,b)|pair(a,b))&&
-            query.range_comparisons.iter().all(|(a,_,b)|pair(a,b))&&
-            query.join_expressions.iter().all(|(stage,a,_,b)|*stage>0&&*stage<schemas.len()&&
-                deterministic(a,&|n|local(n,*stage))&&deterministic(b,&|n|local(n,*stage)))&&
-            query.join_predicates.iter().all(|(stage,e)|*stage>0&&*stage<schemas.len()&&deterministic(e,&|n|local(n,*stage)))
+        if !query.equalities.iter().all(|(a,b)|pair(a,b))||
+            !query.range_comparisons.iter().all(|(a,_,b)|pair(a,b)){return false;}
+        // Only explicitly qualified outer references are admitted
+        // in ON; never resolve a hidden or later local alias as outer.
+        let mut bind=|n:&sql::Name,stage:usize|local(n,stage)||
+            (n.qualifier.as_ref().is_some_and(|q|!query.relations.iter().any(|r|&r.alias==q))&&outer(n));
+        for (stage,a,_,b) in &query.join_expressions{
+            if *stage==0||*stage>=schemas.len()||
+                !deterministic(a,&mut |n|bind(n,*stage))||!deterministic(b,&mut |n|bind(n,*stage)){return false;}
+        }
+        for (stage,e) in &query.join_predicates{
+            if *stage==0||*stage>=schemas.len()||!deterministic(e,&mut |n|bind(n,*stage)){return false;}
+        }
+        true
     }
     fn lateral_support(query:&Select,outer:&str,outer_names:&[String],local_schemas:&[Vec<String>])
         ->Option<Vec<usize>>{
@@ -3664,8 +3677,11 @@ impl Database{
         if query.qualify.is_some()||query.distinct.as_ref().is_some_and(|v|!v.is_empty()){
             return None;
         }
-        if !Self::local_on_is_deterministic(query,local_schemas){return None;}
         let mut support=BTreeSet::new();
+        if !Self::deterministic_on_dependencies(query,local_schemas,|n|{
+            if n.qualifier.as_deref()!=Some(outer){return false;}
+            if let Some(i)=outer_names.iter().position(|v|v==&n.column){support.insert(i);true}else{false}
+        }){return None;}
         let mut name=|n:&sql::Name|->Option<()>{
             if Self::lateral_local_name(query,local_schemas,n).ok()?{return Some(());}
             if n.qualifier.as_deref().is_some_and(|q|q!=outer){return None;}
@@ -6075,7 +6091,7 @@ mod deterministic_local_on_tests{
         let mut outer=good.clone();
         outer.join_predicates.push((2,sql::Scalar::Column(sql::Name{qualifier:Some("a".into()),column:"k".into()})));
         assert!(!Database::local_on_is_deterministic(&outer,&schemas));
-        assert_eq!(Database::lateral_support(&outer,"a",&["k".into()],&schemas),None);
+        assert_eq!(Database::lateral_support(&outer,"a",&["k".into()],&schemas),Some(vec![0]));
     }
 }
 
@@ -6135,5 +6151,31 @@ mod dependent_on_parameter_tests{
         Database::bind_dependent_on(&mut q,"a",&["t".into()],&[t],None).unwrap();
         let sql::Scalar::ListCall(_,args)=&q.join_predicates[0].1 else{panic!("comparison");};
         assert!(matches!(&args[1],sql::Scalar::Cast(v,ty,false) if *ty==t&&matches!(v.as_ref(),sql::Scalar::Literal(None))));
+    }
+}
+
+
+#[cfg(test)]
+mod dependent_on_quotient_tests{
+    use super::*;
+    #[test]
+    fn only_observed_outer_on_coordinates_form_parameter_classes(){
+        let db=Database::default();
+        let q=parse_subquery(&db,"SELECT COUNT(*) FROM b FULL JOIN c ON b.k=c.k AND c.v>a.t").unwrap();
+        let schemas=vec![vec!["k".into()],vec!["k".into(),"v".into()]];
+        assert_eq!(Database::lateral_support(&q,"a",&["unused".into(),"t".into()],&schemas),Some(vec![1]));
+        assert!(!Database::local_on_is_deterministic(&q,&schemas));
+        assert_eq!(Database::lateral_support(&q,"a",&["unused".into()],&schemas),None);
+    }
+    #[test]
+    fn duplicate_outer_classes_above_original_invocation_limit(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(t BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT,v BIGINT)",
+            "INSERT INTO a SELECT 5 FROM range(4100)",
+            "INSERT INTO b VALUES (1),(2)","INSERT INTO c VALUES (1,7),(1,11),(2,3)"]{db.execute(q).unwrap();}
+        let q="SELECT COUNT(*) FROM a CROSS JOIN LATERAL (SELECT COUNT(c.v) AS n FROM b LEFT JOIN c ON b.k=c.k AND c.v>a.t) d WHERE d.n=2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(4100)]]);
+        assert_eq!(db.catalog.len(),3);
     }
 }
