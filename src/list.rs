@@ -74,7 +74,7 @@ pub(crate) enum Function{Statistical(crate::statistics::Statistic),Length,Extrac
 pub(crate) enum Output{Scalar(Option<i64>),List(Option<Vec<u8>>),Wide(Option<i128>)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{Some(match s{
-        "length"|"len"|"array_length"|"list_length"=>Self::Length,
+        "length"|"len"|"char_length"|"character_length"|"array_length"|"list_length"=>Self::Length,
         "list_extract"|"array_extract"|"list_element"|"array_element"=>Self::Extract,
         "list_contains"|"list_has"|"array_contains"|"array_has"=>Self::Contains,
         "list_position"|"list_indexof"|"array_position"|"array_indexof"=>Self::Position,
@@ -3040,5 +3040,28 @@ mod unsigned_sequence_tests{
         assert!(matches!(unsigned_apply(Function::Min,Some(&b),None),Ok(Output::Scalar(Some(i64::MIN)))));
         let vals=[Some(0),Some(1),Some((1u64<<63)-1),Some(1u64<<63),Some(u64::MAX),None];
         for a in vals{for b in vals{assert_eq!(unsigned_compare(&[a],&[b]),unsigned_encode(&[a]).cmp(&unsigned_encode(&[b])));}}
+    }
+}
+
+#[cfg(test)]
+mod length_overload_sql_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn text_lengths_and_sequence_lengths_remain_distinct(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute(
+            "SELECT length('ä🦆'),len('ä🦆'),char_length('ä🦆'),character_length('ä🦆'),strlen('ä🦆'),bit_length('ä🦆'),length([1,2,3]),length('101'::BIT),bit_length('101'::BIT)"
+        ).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![2,2,2,2,6,48,3,3,3].into_iter().map(Value::Integer).collect::<Vec<_>>()]);
+    }
+    #[test]
+    fn text_length_overloads_on_nullable_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE len_test(id BIGINT, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO len_test VALUES (1,'ä🦆'),(2,NULL),(3,'')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(
+            "SELECT length(s),char_length(s),bit_length(s) FROM len_test ORDER BY id"
+        ).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(2),Value::Integer(48)],vec![Value::Null;3],vec![Value::Integer(0);3]]);
     }
 }
