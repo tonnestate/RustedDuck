@@ -426,8 +426,13 @@ impl<'a> Evaluator<'a> {
                             _=>match dynamic::contract(*width,&blocks,self.budget.dynamic_states){
                                 Ok(r)=>r.value,
                                 Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
-                                Err(_)=>dynamic::contract_blockwise(*width,&blocks,
-                                    self.budget.dynamic_states)?.value,
+                                Err(_)=>match dynamic::contract_blockwise(*width,&blocks,
+                                    self.budget.dynamic_states){
+                                    Ok(r)=>r.value,
+                                    Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
+                                    Err(_)=>gf2::dynamic_recursive::contract(*width,&blocks,
+                                        self.budget.hybrid.recursive)?.value,
+                                },
                             },
                         }
                     }
@@ -806,5 +811,19 @@ mod tests{
         else{panic!("expected a compact sum");}
         let mut e=Evaluator::new(&p,budget());
         assert_eq!(e.evaluate(root),Ok(1<<20));
+    }
+
+    #[test]
+    fn dynamic_ir_uses_separators_above_fixed_rank_limit(){
+        let n=130usize;
+        let forms:Vec<_>=(0..n-1).map(|i|[v(n,&[i]),v(n,&[i+1])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
+        let mut p=Program::with_normalization_budget(0);
+        let root=p.binary_count(n,&blocks).unwrap();
+        let mut b=budget();b.dynamic_states=4;
+        b.hybrid.recursive=gf2::recursive::RecursiveBudget{nodes:20000,interfaces:20000};
+        let expected=(0..n).fold((1u128,1u128),|(a,b)|(a+b,a)).0;
+        let mut e=Evaluator::new(&p,b);
+        assert_eq!(e.evaluate(root),Ok(expected));
     }
 }
