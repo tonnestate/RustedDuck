@@ -73,6 +73,7 @@ struct Work{
     memo:BTreeMap<Key,u128>,
     shared:Option<Arc<SharedAllowance>>,
     parallel:Option<SeparatorParallelOptions>,
+    require_parallel:bool,
     parallel_stats:SeparatorParallelStats,
 }
 impl Work{
@@ -306,7 +307,7 @@ fn parallel_frontier(left:&Side,right:&Side,states:usize,factors:usize,
     let (results,scheduling)=parallel::execute(&jobs,policy.execution,|i|{
         let mut local=Work{budget:remaining,options,nodes:0,states:0,max_rank:0,
             telemetry:RecursiveTelemetry::default(),memo:BTreeMap::new(),
-            shared:Some(Arc::clone(&shared)),parallel:None,
+            shared:Some(Arc::clone(&shared)),parallel:None,require_parallel:false,
             parallel_stats:SeparatorParallelStats::default()};
         let mut subtotal=0u128;
         for z in ranges[i].clone(){
@@ -349,6 +350,7 @@ fn parallel_frontier(left:&Side,right:&Side,states:usize,factors:usize,
 }
 
 fn active(width:usize,factors:&[LocalFactor],work:&mut Work,depth:usize)->Result<u128,Gf2Error>{
+    if depth==0&&work.require_parallel&&factors.len()<2{return Err(Gf2Error::StateBudget);}
     if factors.is_empty(){return scale(1,width);}
     if factors.len()==1{
         let f=&factors[0];
@@ -358,6 +360,7 @@ fn active(width:usize,factors:&[LocalFactor],work:&mut Work,depth:usize)->Result
     let blocks:Vec<_>=factors.iter().map(|f|DynamicWeight{forms:f.forms(),weights:f.weights()}).collect();
     let groups=dynamic::independent_blocks(width,&blocks)?;
     if groups.len()>1{
+        if depth==0&&work.require_parallel{return Err(Gf2Error::StateBudget);}
         work.telemetry.independent_splits=work.telemetry.independent_splits.saturating_add(1);
         work.interface(0)?;
         let mut values=Vec::new();let mut rank=0usize;
@@ -384,6 +387,7 @@ fn active(width:usize,factors:&[LocalFactor],work:&mut Work,depth:usize)->Result
                 return Ok(value);
             }
         }
+        if work.require_parallel{return Err(Gf2Error::StateBudget);}
     }
     let mut value=0u128;
     for z in 0..states{
@@ -428,7 +432,7 @@ pub fn contract_planned(width:usize,blocks:&[DynamicWeight<'_>],budget:Recursive
         .collect::<Result<Vec<_>,_>>()?;
     let mut work=Work{budget,options,nodes:0,states:0,max_rank:0,
         telemetry:RecursiveTelemetry::default(),memo:BTreeMap::new(),shared:None,
-        parallel:None,parallel_stats:SeparatorParallelStats::default()};
+        parallel:None,require_parallel:false,parallel_stats:SeparatorParallelStats::default()};
     let value=eval(width,factors,&mut work,0)?;
     Ok(PlannedContraction{result:RecursiveContraction{value,nodes:work.nodes,
         interface_states:work.states,maximum_interface_rank:work.max_rank},telemetry:work.telemetry})
@@ -453,7 +457,7 @@ pub fn contract_parallel_planned(width:usize,blocks:&[DynamicWeight<'_>],
         .collect::<Result<Vec<_>,_>>()?;
     let mut work=Work{budget,options,nodes:0,states:0,max_rank:0,
         telemetry:RecursiveTelemetry::default(),memo:BTreeMap::new(),shared:None,
-        parallel:Some(policy),parallel_stats:SeparatorParallelStats::default()};
+        parallel:Some(policy),require_parallel:false,parallel_stats:SeparatorParallelStats::default()};
     let value=eval(width,factors,&mut work,0)?;
     Ok(ParallelSeparatorContraction{
         contraction:PlannedContraction{result:RecursiveContraction{value,nodes:work.nodes,
@@ -461,6 +465,35 @@ pub fn contract_parallel_planned(width:usize,blocks:&[DynamicWeight<'_>],
             telemetry:work.telemetry},
         parallel:work.parallel_stats,
     })
+}
+
+/// An optional coupled parallel route. Reject ineligible frontiers
+/// before evaluating their serial subtrees; exact budget failures decline
+/// to the caller's independent serial allowance. Invariant errors remain
+/// errors. The minimum-factor threshold also avoids unnecessary planning.
+pub fn try_parallel_separator(width:usize,blocks:&[DynamicWeight<'_>],
+    budget:RecursiveBudget,options:RecursiveOptions,policy:SeparatorParallelOptions)
+    ->Result<Option<ParallelSeparatorContraction>,Gf2Error>
+{
+    if policy.execution.workers<2||policy.max_chunks<2
+        ||blocks.len()<policy.minimum_factors.max(2){return Ok(None);}
+    let factors=blocks.iter().map(|b|LocalFactor::new(width,b.forms,b.weights))
+        .collect::<Result<Vec<_>,_>>()?;
+    let mut work=Work{budget,options,nodes:0,states:0,max_rank:0,
+        telemetry:RecursiveTelemetry::default(),memo:BTreeMap::new(),shared:None,
+        parallel:Some(policy),require_parallel:true,parallel_stats:SeparatorParallelStats::default()};
+    let value=match eval(width,factors,&mut work,0){
+        Ok(value)=>value,
+        Err(Gf2Error::StateBudget|Gf2Error::Overflow)=>return Ok(None),
+        Err(e)=>return Err(e),
+    };
+    if work.parallel_stats.scheduling.jobs==0{return Ok(None);}
+    Ok(Some(ParallelSeparatorContraction{
+        contraction:PlannedContraction{result:RecursiveContraction{value,nodes:work.nodes,
+            interface_states:work.states,maximum_interface_rank:work.max_rank},
+            telemetry:work.telemetry},
+        parallel:work.parallel_stats,
+    }))
 }
 
 #[cfg(test)]
@@ -569,5 +602,18 @@ mod tests{
             RecursiveOptions{memo_entries:0,memo_words:0,..opts},p).unwrap();
         assert_eq!(result.contraction.result.value,no_cache.contraction.result.value);
         assert_eq!(no_cache.parallel.worker_memo_entries,0);
+    }
+
+    #[test]
+    fn optional_parallel_route_declines_without_serial_subtree_execution(){
+        let a=[v(3,&[0])];let b=[v(3,&[1])];
+        let independent=[DynamicWeight{forms:&a,weights:&[1,2]},
+            DynamicWeight{forms:&b,weights:&[1,3]}];
+        assert_eq!(try_parallel_separator(3,&independent,budget(),parallel_options(),policy()),Ok(None));
+        let f=[v(3,&[0]),v(3,&[1])];let g=[v(3,&[1]),v(3,&[2])];
+        let coupled=[DynamicWeight{forms:&f,weights:&[1,2,3,5]},DynamicWeight{forms:&g,weights:&[1,2,3,5]}];
+        assert!(try_parallel_separator(3,&coupled,budget(),parallel_options(),policy()).unwrap().is_some());
+        assert_eq!(try_parallel_separator(3,&coupled,RecursiveBudget{nodes:1,interfaces:64},
+            parallel_options(),policy()),Ok(None));
     }
 }
