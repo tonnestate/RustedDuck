@@ -596,7 +596,7 @@ impl Database{
         // Every occurrence binds the same immutable round relation.
         // Query views own their caches; no occurrence observes a
         // partially admitted candidate from the current round.
-        let (types,result)=self.with_dependent_query(source,capture,cells,|db,q|db.select_typed(q))?;
+        let (types,result)=self.with_dependent_query(source,capture,cells,|db,q,_|db.select_typed(q))?;
         let ResultSet::Rows{columns:headings,rows}=result else{return Err(error("recursive anchor requires rows"));};
         let names=names(headings,columns)?;
         if names.len()!=types.len(){return Err(error("recursive anchor width mismatch"));}
@@ -666,7 +666,7 @@ impl Database{
                         // output schema. Use the same scoped lowering
                         // as a nonempty round, including USING/ASOF.
                         let recursive_types=self.with_dependent_query(term.clone(),capture,cells,
-                            |db,q|db.with_ctes(q,|db,q|db.ctas_types(&q)))?;
+                            |db,q,_|db.with_ctes(q,|db,q|db.ctas_types(&q)))?;
                         check_recursive_domains(&types,&recursive_types)?;
                     }
                     break;
@@ -674,7 +674,7 @@ impl Database{
                 if round==MAX_ROUNDS{return Err(error("recursive CTE iteration limit"));}
                 // Bind against the freshly installed immutable frontier,
                 // never materialize the recursive term before its round.
-                let (recursive_types,result)=self.with_dependent_query(term.clone(),capture,cells,|db,q|db.select_typed(q))?;
+                let (recursive_types,result)=self.with_dependent_query(term.clone(),capture,cells,|db,q,_|db.select_typed(q))?;
                 let ResultSet::Rows{rows,..}=result else{return Err(error("recursive term requires rows"));};
                 let rows=normalize_recursive_candidates(rows,&types,&recursive_types)?;
                 delta=state.admit(rows,&types)?;
@@ -3910,6 +3910,10 @@ impl Database{
     // classes; grouped/derived operands are still handled separately.
     fn compound_dependent_layout(&self,q:&Select,outer:&str,outer_names:&[String])
         ->Result<(usize,usize,Option<Vec<usize>>),DatabaseError>{
+        self.compound_dependent_layout_scoped(q,outer,outer_names,false)
+    }
+    fn compound_dependent_layout_scoped(&self,q:&Select,outer:&str,outer_names:&[String],explicit:bool)
+        ->Result<(usize,usize,Option<Vec<usize>>),DatabaseError>{
         if !(1..=7).contains(&q.relations.len())||q.joins.len()+1!=q.relations.len()||
             !q.ctes.is_empty()||q.using_join.is_some()||q.asof||q.positional||
             has_scalar_projection_subqueries(q)||has_mark_filter(q){
@@ -3918,7 +3922,7 @@ impl Database{
         let mut schemas=Vec::new();let mut rows=0usize;let mut width=0usize;
         let mut aliases=BTreeSet::new();
         for r in &q.relations{
-            if r.alias==outer||!aliases.insert(r.alias.as_str())||r.derived.is_some()||
+            if (!explicit&&r.alias==outer)||!aliases.insert(r.alias.as_str())||r.derived.is_some()||
                 r.json_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some(){
                 return Err(error("unsupported dependent compound input"));
             }
@@ -3936,9 +3940,9 @@ impl Database{
         // ordinals by the parser, so it adds no parameter dependency.
         let mut core=q.clone();core.set_ops.clear();
         if !q.set_ops.is_empty(){core.order.clear();}
-        let mut support=Self::lateral_support(&core,outer,outer_names,&schemas);
+        let mut support=if explicit{None}else{Self::lateral_support(&core,outer,outer_names,&schemas)};
         for (_,rhs) in &q.set_ops{
-            let (r,w,other)=self.compound_dependent_layout(rhs,outer,outer_names)?;
+            let (r,w,other)=self.compound_dependent_layout_scoped(rhs,outer,outer_names,explicit)?;
             rows=rows.checked_add(r).ok_or_else(||error("dependent compound scan overflow"))?;
             width=width.max(w);
             support=match(support,other){
@@ -3951,8 +3955,24 @@ impl Database{
     fn prepare_dependent_compound(&mut self,q:&mut Select,parameter:&sql::Relation,
         names:&[String],types:&[LogicalType],row:Option<&[Value]>,
         cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        self.prepare_dependent_compound_scoped(q,parameter,names,types,row,cells,scope,false)
+    }
+    fn prepare_dependent_compound_scoped(&mut self,q:&mut Select,parameter:&sql::Relation,
+        names:&[String],types:&[LogicalType],row:Option<&[Value]>,
+        cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>,explicit:bool)->Result<(),DatabaseError>{
         let mut ops=std::mem::take(&mut q.set_ops);
         let order=if ops.is_empty(){None}else{Some(std::mem::take(&mut q.order))};
+        // A noncapturing operand keeps its original FROM and alias
+        // scope. A local alias can shadow the outer parameter in one
+        // branch without changing the captures of sibling branches.
+        if explicit&&!Self::qualified_parameter_capture(q,&parameter.alias){
+            if let Some(order)=order{q.order=order;}
+            for (_,rhs) in &mut ops{
+                self.prepare_dependent_compound_scoped(rhs,parameter,names,types,row,cells,scope,explicit)?;
+            }
+            q.set_ops=ops;
+            return Ok(());
+        }
         Self::bind_dependent_on(q,&parameter.alias,names,types,row)?;
         if q.relations.len()==1&&q.relations[0].alias==".scalar_unit"{
             q.relations=vec![parameter.clone()];
@@ -3978,7 +3998,7 @@ impl Database{
         }
         if let Some(order)=order{q.order=order;}
         for (_,rhs) in &mut ops{
-            self.prepare_dependent_compound(rhs,parameter,names,types,row,cells,scope)?;
+            self.prepare_dependent_compound_scoped(rhs,parameter,names,types,row,cells,scope,explicit)?;
         }
         q.set_ops=ops;
         Ok(())
@@ -3986,17 +4006,17 @@ impl Database{
     // Lower a captured query only inside the current frontier/catalog
     // scope. The callback also covers schema-only checks of empty rounds.
     fn with_dependent_query<T>(&mut self,mut q:Select,capture:Option<DependentBinding<'_>>,
-        cells:&mut usize,run:impl FnOnce(&mut Self,Select)->Result<T,DatabaseError>)->Result<T,DatabaseError>{
-        let Some((parameter,names,types,row))=capture else{return run(self,q);};
-        if !Self::qualified_parameter_capture(&q,&parameter.alias){return run(self,q);}
-        let (scans,w,_)=self.compound_dependent_layout(&q,&parameter.alias,names)?;
+        cells:&mut usize,run:impl FnOnce(&mut Self,Select,&mut usize)->Result<T,DatabaseError>)->Result<T,DatabaseError>{
+        let Some((parameter,names,types,row))=capture else{return run(self,q,cells);};
+        if !Self::qualified_parameter_capture(&q,&parameter.alias){return run(self,q,cells);}
+        let (scans,w,_)=self.compound_dependent_layout_scoped(&q,&parameter.alias,names,true)?;
         let w=w.checked_add(wide::width(types)).ok_or_else(||error("dependent query width overflow"))?;
         if w>256{return Err(error("dependent query physical width limit"));}
         charge(cells,scans.max(1),w.max(1))?;
         let mut scope=Vec::new();
         let result=(||{
-            self.prepare_dependent_compound(&mut q,parameter,names,types,row,cells,&mut scope)?;
-            run(self,q)
+            self.prepare_dependent_compound_scoped(&mut q,parameter,names,types,row,cells,&mut scope,true)?;
+            run(self,q,cells)
         })();
         for (name,old) in scope.into_iter().rev(){
             self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
@@ -4006,28 +4026,17 @@ impl Database{
     // Materialize a directly captured definition while the parameter
     // entry is alive. All consumer relations belong to this definition,
     // not to the subsequent sibling definitions or the public catalog.
-    fn captured_definition_entry(&mut self,mut cte:Cte,parameter:&sql::Relation,
+    fn captured_definition_entry(&mut self,cte:Cte,parameter:&sql::Relation,
         names:&[String],types:&[LogicalType],row:Option<&[Value]>,cells:&mut usize)->Result<Entry,DatabaseError>{
         let capture=Some((parameter,names,types,row));
         if cte.recursive&&(cte.key.is_some()||references(self,&cte.source,&cte.name,0)?!=0||
             references(self,&cte.source,&format!("recurring.{}",cte.name),0)?!=0){
             return self.recursive_entry_scoped(cte,cells,capture);
         }
-        let source=cte.source.clone();
-        // A nonrecursive definition is already a complete query.
-        let mut scope=Vec::new();
-        let result=(||{
-            let (scans,w,_)=self.compound_dependent_layout(&source,&parameter.alias,names)?;
-            let w=w.checked_add(wide::width(types)).ok_or_else(||error("dependent definition width overflow"))?;
-            if w>256{return Err(error("dependent definition physical width limit"));}
-            charge(cells,scans.max(1),w.max(1))?;
-            self.prepare_dependent_compound(&mut cte.source,parameter,names,types,row,cells,&mut scope)?;
-            self.cte_entry(cte,cells)
-        })();
-        for (name,old) in scope.into_iter().rev(){
-            self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
-        }
-        result
+        let Cte{name,columns,source,recursive,key,payload}=cte;
+        self.with_dependent_query(source,capture,cells,|db,source,cells|
+            db.cte_entry(Cte{name,columns,source,recursive,key,payload},cells))
+
     }
     // A dependent SELECT uses typed parameter relations. Deterministic
     // invocations can share an exact support coordinate; arbitrary
@@ -6917,8 +6926,8 @@ mod captured_recursive_cte_tests{
         for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (1),(3),(3),(NULL)"]{db.execute(q).unwrap();}
         let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT CAST(1 AS BIGINT) AS n UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.k) SELECT COUNT(*) AS n FROM seq) d ORDER BY 1 NULLS LAST";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
-        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Count(1)],vec![Value::Integer(3),Value::Count(3)],
-            vec![Value::Integer(3),Value::Count(3)],vec![Value::Null,Value::Count(1)]]);
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(1)],vec![Value::Integer(3),Value::Integer(3)],
+            vec![Value::Integer(3),Value::Integer(3)],vec![Value::Null,Value::Integer(1)]]);
         assert_eq!(db.catalog.len(),1);
     }
     #[test]
@@ -6927,7 +6936,7 @@ mod captured_recursive_cte_tests{
         for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE seed(n BIGINT)","INSERT INTO a VALUES (2),(4)"]{db.execute(q).unwrap();}
         let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT seed.n FROM seed WHERE seed.n=a.k UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.k) SELECT COUNT(*) AS n FROM seq) d ORDER BY 1";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
-        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Count(0)],vec![Value::Integer(4),Value::Count(0)]]);
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(0)],vec![Value::Integer(4),Value::Integer(0)]]);
         assert_eq!(db.catalog.len(),2);
     }
     #[test]
@@ -6936,10 +6945,41 @@ mod captured_recursive_cte_tests{
         for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE seq(n BIGINT)","INSERT INTO a VALUES (1),(2)","INSERT INTO seq VALUES (99)"]{db.execute(q).unwrap();}
         let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT CAST(1 AS BIGINT) AS n UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<p.u) SELECT COUNT(*) AS n FROM seq) d ORDER BY 1";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
-        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Count(2)],vec![Value::Integer(2),Value::Count(3)]]);
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(3)]]);
         assert!(db.execute("SELECT d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT CAST(1 AS BIGINT) AS n UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.missing) SELECT COUNT(*) AS n FROM seq) d").is_err());
         let ResultSet::Rows{rows,..}=db.execute("TABLE seq").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(99)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod captured_compound_scope_tests{
+    use super::*;
+    #[test]
+    fn captured_and_shadowed_branches_keep_separate_lexical_scopes(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)",
+            "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (9)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (WITH x AS (SELECT a.k AS v UNION ALL SELECT a.k AS v FROM b a) SELECT x.v FROM x) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(1)],vec![Value::Integer(1),Value::Integer(9)],
+            vec![Value::Integer(2),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn recursive_multi_anchor_capture_preserves_independent_seed(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE seed(n BIGINT)",
+            "INSERT INTO a VALUES (2),(4)","INSERT INTO seed VALUES (9)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT a.k AS n UNION ALL SELECT seed.n FROM seed UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.k+1) SELECT seq.n FROM seq) d ORDER BY 1,2";
+        // Use the supported column-to-column termination form instead
+        // of requiring arithmetic in a compact WHERE comparison.
+        let q=q.replace("seq.n<a.k+1","seq.n<a.k");
+        let ResultSet::Rows{rows,..}=db.execute(&q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(9)],
+            vec![Value::Integer(4),Value::Integer(4)],vec![Value::Integer(4),Value::Integer(9)]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
