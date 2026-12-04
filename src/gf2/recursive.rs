@@ -2,7 +2,6 @@
 //! Factor scopes are split by row-space intersection, not coordinate names.
 use super::{BinaryBasis, BinaryWeight, Gf2Error, ReducedBinaryWeight,
     reduce_support, scale, validate, state_count};
-use super::mobius::AffineSpace;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,65 +148,65 @@ fn coordinates(mut form:u128, basis:&[u128]) -> Result<u128,Gf2Error> {
     if form != 0 { Err(Gf2Error::NonIntegral) } else { Ok(result) }
 }
 
-struct Side {
+/// A fixed-width affine port certificate, independent of the interface
+/// assignment. Elimination is performed once; subsequent assignments
+/// only permute local tables.
+struct PortTable{
+    forms:Vec<u128>,
+    offsets:Vec<usize>,
+    weights:Vec<u128>,
+}
+struct Side{
     width:usize,
-    factors:Vec<ReducedBinaryWeight>,
-    interface:Vec<u128>,
+    tables:Vec<PortTable>,
 }
 
-fn side(factors:&[ReducedBinaryWeight], basis:&[u128], shared:&[u128]) -> Result<Side,Gf2Error> {
-    let mut local = Vec::with_capacity(factors.len());
-    for factor in factors {
-        let forms = factor.forms.iter().map(|&r| coordinates(r,basis))
-            .collect::<Result<Vec<_>,_>>()?;
-        local.push(ReducedBinaryWeight {forms, weights:factor.weights.clone()});
-    }
-    let interface = shared.iter().map(|&r| coordinates(r,basis))
-        .collect::<Result<Vec<_>,_>>()?;
-    Ok(Side { width:basis.len(), factors:local, interface })
-}
-
-fn affine_coordinates(space:&AffineSpace) -> (u128,Vec<u128>) {
-    let mut pivots = 0;
-    let mut offset = 0;
-    for &(row,rhs) in space.equations() {
-        let bit = 1u128<<(127-row.leading_zeros());
-        pivots |= bit;
-        if rhs { offset |= bit; }
-    }
-    let mut free = Vec::new();
-    for i in 0..space.width() {
-        let bit = 1u128<<i;
-        if pivots & bit != 0 { continue; }
-        let mut vector = bit;
-        for &(row,_) in space.equations() {
-            if row & bit != 0 { vector |= 1u128<<(127-row.leading_zeros()); }
+fn side(factors:&[ReducedBinaryWeight],basis:&[u128],shared:&[u128])
+    ->Result<Side,Gf2Error>
+{
+    if shared.len()>=usize::BITS as usize{return Err(Gf2Error::StateBudget);}
+    let mut pivots=[0u128;128];
+    let mut rhs=[0usize;128];
+    for (i,&f) in shared.iter().enumerate(){
+        let mut row=coordinates(f,basis)?;
+        let mut mask=1usize<<i;
+        loop{
+            if row==0{return Err(Gf2Error::NonIntegral);}
+            let p=(127-row.leading_zeros()) as usize;
+            if pivots[p]==0{pivots[p]=row;rhs[p]=mask;break;}
+            row^=pivots[p];mask^=rhs[p];
         }
-        free.push(vector);
     }
-    (offset,free)
+    let free:Vec<_>=(0..basis.len()).filter(|&p|pivots[p]==0).collect();
+    let mut tables=Vec::with_capacity(factors.len());
+    for factor in factors{
+        let mut forms=Vec::with_capacity(factor.forms.len());
+        let mut offsets=Vec::with_capacity(factor.forms.len());
+        for &f in &factor.forms{
+            let mut row=coordinates(f,basis)?;
+            let mut mask=0usize;
+            for p in (0..basis.len()).rev(){
+                if pivots[p]!=0 && row>>p&1!=0{
+                    row^=pivots[p];mask^=rhs[p];
+                }
+            }
+            let packed=free.iter().enumerate().fold(0u128,|m,(j,&p)|
+                m|(((row>>p)&1)<<j));
+            forms.push(packed);offsets.push(mask);
+        }
+        tables.push(PortTable{forms,offsets,weights:factor.weights.clone()});
+    }
+    Ok(Side{width:free.len(),tables})
 }
 
-/// Restrict one side to a shared interface assignment. Substitution
-/// preserves local table weights, including their affine offsets.
-fn condition(side:&Side, assignment:usize) -> Result<(usize,Vec<ReducedBinaryWeight>),Gf2Error> {
-    let equations:Vec<_> = side.interface.iter().enumerate()
-        .map(|(i,&r)| (r, assignment>>i & 1 != 0)).collect();
-    let space = AffineSpace::from_equations(side.width,&equations)?
-        .ok_or(Gf2Error::NonIntegral)?;
-    let (offset,basis) = affine_coordinates(&space);
-    let mut factors = Vec::with_capacity(side.factors.len());
-    for factor in &side.factors {
-        let shift = super::parity_index(&factor.forms,offset);
-        let forms = factor.forms.iter().map(|&r| {
-            basis.iter().enumerate().fold(0u128,|m,(i,&v)| {
-                if (r&v).count_ones() & 1 != 0 {m | (1u128<<i)} else {m}
-            })
-        }).collect();
-        let weights = (0..factor.weights.len()).map(|i| factor.weights[i^shift]).collect();
-        factors.push(ReducedBinaryWeight {forms,weights});
-    }
-    Ok((basis.len(),factors))
+fn condition(side:&Side,assignment:usize)->(usize,Vec<ReducedBinaryWeight>){
+    let factors=side.tables.iter().map(|t|{
+        let shift=t.offsets.iter().enumerate().fold(0usize,|s,(i,&mask)|
+            s|((((mask&assignment).count_ones()&1) as usize)<<i));
+        ReducedBinaryWeight{forms:t.forms.clone(),
+            weights:(0..t.weights.len()).map(|i|t.weights[i^shift]).collect()}
+    }).collect();
+    (side.width,factors)
 }
 
 /// Express each port in the ordered first-independent-original-row basis.
@@ -358,7 +357,7 @@ fn choose_cut(width:usize,factors:&[ReducedBinaryWeight],work:&mut Work)
     Ok(best)
 }
 
-fn eval_active(width:usize,factors:&[ReducedBinaryWeight],work:&mut Work)
+fn eval_active(width:usize,factors:&[ReducedBinaryWeight],work:&mut Work,depth:usize)
     ->Result<u128,Gf2Error>
 {
     match factors.len(){
@@ -383,7 +382,7 @@ fn eval_active(width:usize,factors:&[ReducedBinaryWeight],work:&mut Work)
             let (rank,local)=quotient(width,&local)?;
             if rank!=g.rank{return Err(Gf2Error::NonIntegral);}
             total_rank=total_rank.checked_add(rank).ok_or(Gf2Error::Overflow)?;
-            let value=eval(rank,&local,work)?;
+            let value=eval(rank,&local,work,depth+1)?;
             if value==0{return Ok(0);}
             values.push(value);
         }
@@ -396,23 +395,24 @@ fn eval_active(width:usize,factors:&[ReducedBinaryWeight],work:&mut Work)
     if union!=width{return Err(Gf2Error::NonIntegral);}
     let left_factors:Vec<_>=best.left.iter().map(|&i|factors[i].clone()).collect();
     let right_factors:Vec<_>=best.right.iter().map(|&i|factors[i].clone()).collect();
+    let states=work.interface(best.shared.len())?;
     let left=side(&left_factors,&best.l,&best.shared)?;
     let right=side(&right_factors,&best.r,&best.shared)?;
-    let states=work.interface(best.shared.len())?;
     let mut sum=0u128;
     for w in 0..states{
-        let (d,a)=condition(&left,w)?;
-        let av=eval(d,&a,work)?;
+        let (d,a)=condition(&left,w);
+        let av=eval(d,&a,work,depth+1)?;
         if av==0{continue;}
-        let (d,b)=condition(&right,w)?;
-        let bv=eval(d,&b,work)?;
+        let (d,b)=condition(&right,w);
+        let bv=eval(d,&b,work,depth+1)?;
         sum=sum.checked_add(av.checked_mul(bv).ok_or(Gf2Error::Overflow)?)
             .ok_or(Gf2Error::Overflow)?;
     }
     Ok(sum)
 }
 
-fn eval(width:usize,factors:&[ReducedBinaryWeight],work:&mut Work)->Result<u128,Gf2Error>{
+fn eval(width:usize,factors:&[ReducedBinaryWeight],work:&mut Work,depth:usize)->Result<u128,Gf2Error>{
+    if depth>256{return Err(Gf2Error::StateBudget);}
     // Every visit, including a cache hit, consumes a node allowance.
     work.node()?;
     let blocks:Vec<_>=factors.iter().map(|f|BinaryWeight{forms:&f.forms,weights:&f.weights}).collect();
@@ -425,7 +425,7 @@ fn eval(width:usize,factors:&[ReducedBinaryWeight],work:&mut Work)->Result<u128,
         work.telemetry.memo_hits=work.telemetry.memo_hits.saturating_add(1);
         value
     }else{
-        let value=eval_active(rank,&active,work)?;
+        let value=eval_active(rank,&active,work,depth)?;
         if let Some((key,words))=key{work.remember(key,words,value);}
         value
     };
@@ -445,7 +445,7 @@ pub fn contract_recursive_planned(width:usize,factors:&[BinaryWeight<'_>],
     }).collect();
     let mut work=Work{budget,options,telemetry:RecursiveTelemetry::default(),
         memo:BTreeMap::new(),nodes:0,interfaces:0,maximum_rank:0};
-    let value=eval(width,&factors,&mut work)?;
+    let value=eval(width,&factors,&mut work,0)?;
     Ok(PlannedContraction{result:RecursiveContraction{value,nodes:work.nodes,
         interface_states:work.interfaces,maximum_interface_rank:work.maximum_rank},
         telemetry:work.telemetry})
@@ -572,5 +572,23 @@ mod tests {
         assert!(r.telemetry.memo_words<=16);
         assert_eq!(contract_recursive_planned(3,&blocks,RecursiveBudget{nodes:1,interfaces:2},options),
             Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn affine_port_certificate_reuses_geometry_for_all_shared_assignments(){
+        let f=ReducedBinaryWeight{forms:vec![1,2,4],weights:(0..8).collect()};
+        let prepared=side(&[f.clone()],&[1,2,4],&[3,6]).unwrap();
+        assert_eq!(prepared.width,1);
+        for w in 0..4{
+            let (d,conditioned)=condition(&prepared,w);
+            let actual=(0..1u128<<d).map(|z|
+                conditioned[0].weights[super::super::parity_index(&conditioned[0].forms,z)])
+                .collect::<Vec<_>>();
+            let expected=(0..8u128).filter(|&z|
+                super::super::parity_index(&[3,6],z)==w).map(|z|f.weights[z as usize]).collect::<Vec<_>>();
+            let mut actual=actual;let mut expected=expected;
+            actual.sort();expected.sort();
+            assert_eq!(actual,expected);
+        }
     }
 }
