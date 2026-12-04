@@ -54,6 +54,8 @@ pub struct StreamingStats{
 pub struct StreamingContraction{
     pub value:u128,
     pub rank:usize,
+    /// Packed frequency record width after the exact global rank quotient.
+    pub record_bytes:usize,
     pub stats:StreamingStats,
 }
 
@@ -256,6 +258,33 @@ impl Accumulator{
     }
 }
 
+/// Insert spectra in reverse stage order. Each echelon pivot keeps
+/// the first suffix in which it was introduced. Existing pivots never
+/// change, so the pivots stamped >= first span exactly that suffix.
+/// This replaces a full cloned basis at every stage with one basis.
+struct SuffixBasis{
+    pivots:BTreeMap<usize,(usize,BitVector)>,
+}
+impl SuffixBasis{
+    fn new()->Self{Self{pivots:BTreeMap::new()}}
+    fn insert(&mut self,stage:usize,mut row:BitVector)->Result<()>{
+        while let Some(p)=row.highest(){
+            if let Some((_,old))=self.pivots.get(&p){row.xor_assign(old)?;}
+            else{self.pivots.insert(p,(stage,row));break;}
+        }
+        Ok(())
+    }
+    fn contains(&self,first:usize,mut row:BitVector)->Result<bool>{
+        while let Some(p)=row.highest(){
+            match self.pivots.get(&p){
+                Some((stage,old)) if *stage>=first=>row.xor_assign(old)?,
+                _=>return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+}
+
 type Spectrum=Vec<(BitVector,i128)>;
 
 /// Exact spectral contraction with spill-to-disk. The supplied directory
@@ -270,7 +299,11 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],directory:&Path,
         .collect::<std::result::Result<Vec<_>,_>>()?;
     let mut rank=DynamicBasis::new(width);
     for f in &factors{for row in f.forms(){rank.insert(row.clone())?;}}
-    let mut result=StreamingContraction{value:0,rank:rank.rank(),stats:StreamingStats::default()};
+    let reduced_width=rank.rank();
+    let record_bytes=(reduced_width/64+usize::from(reduced_width%64!=0))
+        .checked_mul(8).and_then(|n|n.checked_add(16)).ok_or(Gf2Error::Overflow)?;
+    let mut result=StreamingContraction{value:0,rank:reduced_width,record_bytes,
+        stats:StreamingStats::default()};
     if factors.iter().any(|f|f.weights().iter().all(|&x|x==0)){return Ok(result);}
     let mut constant=1u128;
     let mut spectra=Vec::<Spectrum>::new();
@@ -285,11 +318,16 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],directory:&Path,
             .min().unwrap_or(0);
         extracted=extracted.checked_add(shift as usize).ok_or(Gf2Error::Overflow)?;
         denominator=denominator.checked_add(f.forms().len()).ok_or(Gf2Error::Overflow)?;
+        // Express characters in a basis of the global row span. This
+        // linear bijection preserves XOR and the distinguished zero mode.
+        let forms=f.forms().iter().map(|row|
+            rank.coordinates(row.clone())?.ok_or(Gf2Error::NonIntegral))
+            .collect::<std::result::Result<Vec<_>,_>>()?;
         let mut terms=Vec::new();
         for (i,w) in local.into_iter().enumerate(){
             if w==0{continue;}
-            let mut frequency=BitVector::zero(width);
-            for (j,f) in f.forms().iter().enumerate(){if i>>j&1!=0{frequency.xor_assign(f)?;}}
+            let mut frequency=BitVector::zero(reduced_width);
+            for (j,f) in forms.iter().enumerate(){if i>>j&1!=0{frequency.xor_assign(f)?;}}
             terms.push((frequency,w>>shift));
         }
         spectra.push(terms);
@@ -297,15 +335,14 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],directory:&Path,
     if spectra.is_empty(){result.value=scale(constant,width)?;return Ok(result);}
     if budget.buffer_terms==0{return Err(Gf2Error::StateBudget.into());}
     spectra.sort_by_key(Vec::len);
-    let mut suffix=vec![DynamicBasis::new(width);spectra.len()+1];
+    let mut suffix=SuffixBasis::new();
     for i in (0..spectra.len()).rev(){
-        let mut basis=suffix[i+1].clone();
-        for (f,_) in &spectra[i]{basis.insert(f.clone())?;}
-        suffix[i]=basis;
+        for (f,_) in &spectra[i]{suffix.insert(i,f.clone())?;}
     }
-    let mut store=Store::new(directory,width,budget)?;
+    if suffix.pivots.len()>reduced_width{return Err(Gf2Error::NonIntegral.into());}
+    let mut store=Store::new(directory,reduced_width,budget)?;
     let mut first=store.writer()?;
-    store.write(&mut first,&BitVector::zero(width),1)?;
+    store.write(&mut first,&BitVector::zero(reduced_width),1)?;
     let mut live=first.finish()?;
     store.stats.peak_stage_support=1;
     for (i,spectrum) in spectra.iter().enumerate(){
@@ -316,7 +353,7 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],directory:&Path,
             for (g,w) in spectrum{
                 store.product()?;
                 let mut key=f.clone();key.xor_assign(g)?;
-                if !suffix[i+1].contains(key.clone())?{continue;}
+                if !suffix.contains(i+1,key.clone())?{continue;}
                 let value=v.checked_mul(*w).ok_or(Gf2Error::Overflow)?;
                 next.add(&mut store,key,value)?;
             }
@@ -411,5 +448,34 @@ mod tests{
         assert_eq!(contract(1,&[DynamicWeight{forms:&a,weights:&[0,0]}],&missing,budget()).unwrap().value,0);
         assert!(matches!(contract(1,&[DynamicWeight{forms:&a,weights:&[1,0]}],&missing,budget()),
             Err(StreamingError::Io(_))));
+    }
+
+    #[test]
+    fn stamped_suffix_basis_matches_every_suffix_rank_membership(){
+        let stages=[vec![v(4,&[0,1]),v(4,&[1,2])],
+            vec![v(4,&[0,2]),v(4,&[3])],vec![v(4,&[0,3])]];
+        let mut suffix=SuffixBasis::new();
+        for (i,rows) in stages.iter().enumerate().rev(){
+            for row in rows{suffix.insert(i,row.clone()).unwrap();}
+        }
+        for i in 0..=stages.len(){
+            let rows:Vec<_>=stages[i..].iter().flatten().cloned().collect();
+            let reference=DynamicBasis::from_rows(4,&rows).unwrap();
+            for z in 0..16u64{
+                let point=BitVector::from_words(4,vec![z]).unwrap();
+                assert_eq!(suffix.contains(i,point.clone()).unwrap(),reference.contains(point).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn global_quotient_minimizes_disk_record_width_without_losing_multiplicity(){
+        let root=root();
+        let a=[v(100,&[0,99])];let b=[v(100,&[32,98])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[1,2]},DynamicWeight{forms:&b,weights:&[1,3]}];
+        let r=contract(100,&blocks,&root.path,budget()).unwrap();
+        assert_eq!(r.rank,2);
+        assert_eq!(r.record_bytes,24);
+        assert_eq!(r.value,12u128<<98);
     }
 }
