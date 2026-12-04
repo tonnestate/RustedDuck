@@ -2823,7 +2823,7 @@ impl Database{
         }
         if let Some(mut stages)=s.using_join.take(){
             if s.relations.len()>2{
-                self.materialize_join_consumer(s,&[],Some(&stages),false,None,cells,backups)?;
+                self.materialize_join_consumer(s,&[],Some(&stages),false,None,None,cells,backups)?;
             }else{
             let (stage,mut keys)=stages.pop().ok_or_else(||error("missing USING stage"))?;
             if stage!=1||!stages.is_empty(){return Err(error("invalid USING stage"));}
@@ -3214,7 +3214,7 @@ impl Database{
     }
     fn materialize_full_using(&mut self,s:&mut Select,keys:&[String],cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        self.materialize_join_consumer(s,keys,None,false,None,cells,backups)
+        self.materialize_join_consumer(s,keys,None,false,None,None,cells,backups)
     }
     // The local input crossed with a singleton parameter is a
     // broadcast, not a row-producing join. Keep immutable local
@@ -3227,6 +3227,10 @@ impl Database{
             !q.join_expressions.is_empty()||!q.join_predicates.is_empty(){return Ok(None);}
         let local=&self.catalog[&q.relations[0].table];
         let parameter=&self.catalog[&q.relations[1].table];
+        Self::dependent_overlay_entries(local,parameter,names,types,cells)
+    }
+    fn dependent_overlay_entries(local:&Entry,parameter:&Entry,names:&[String],types:&[LogicalType],cells:&mut usize)
+        ->Result<Option<Entry>,DatabaseError>{
         if parameter.rows>1{return Ok(None);}
         let lw=wide::width(&local.types);let pw=wide::width(&parameter.types);
         let width=lw.checked_add(pw).ok_or_else(||error("dependent overlay width overflow"))?;
@@ -3275,7 +3279,7 @@ impl Database{
             defaults:vec![None;width],not_null:vec![false;types.len()],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()}))
     }
     fn materialize_join_consumer(&mut self,s:&mut Select,keys:&[String],stages:Option<&[(usize,Vec<String>)]>,local_precedence:bool,
-        prepared:Option<(Vec<Vec<String>>,Vec<Vec<LogicalType>>,Vec<Vec<Value>>)>,cells:&mut usize,
+        prepared:Option<(Vec<Vec<String>>,Vec<Vec<LogicalType>>,Vec<Vec<Value>>)>,local_prefix:Option<&Entry>,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         let (schemas,domains,prepared_rows)=if let Some((schemas,domains,rows))=prepared{
             (schemas,domains,Some(rows))
@@ -3460,7 +3464,15 @@ impl Database{
             }
         }
         let overlay=if local_precedence&&keys.is_empty()&&stages.is_none(){
-            self.dependent_overlay(&q,&physical_names,&types,cells)?
+            if let Some(prefix)=local_prefix{
+                let parameter=self.catalog.get(&q.relations.last().ok_or_else(||error("missing dependent parameter"))?.table)
+                    .ok_or_else(||error("missing dependent parameter entry"))?;
+                if physical_names.get(..prefix.names.len())!=Some(prefix.names.as_slice())||
+                    types.get(..prefix.types.len())!=Some(prefix.types.as_slice()){
+                    return Err(error("dependent prefix schema mismatch"));
+                }
+                Self::dependent_overlay_entries(prefix,parameter,&physical_names,&types,cells)?
+            }else{self.dependent_overlay(&q,&physical_names,&types,cells)?}
         }else{None};
         let entry=if let Some(entry)=overlay{entry}else{
         let mut rows=if let Some(rows)=chain_rows{
@@ -3661,6 +3673,46 @@ impl Database{
         drop(name);
         Some(support.into_iter().collect())
     }
+    // Materialize the parameter-independent local JOIN only once.
+    // Admission deliberately excludes every computed/residual ON
+    // expression, and every comparison must bind solely to a local
+    // input. The consumer keeps its original lexical schema.
+    fn dependent_local_prefix(&mut self,inner:&Select,cells:&mut usize)->Result<Option<Entry>,DatabaseError>{
+        if inner.relations.len()<2||!inner.join_expressions.is_empty()||!inner.join_predicates.is_empty()||
+            inner.using_join.is_some()||inner.asof||inner.positional{return Ok(None);}
+        let aliases=inner.relations.iter().map(|r|r.alias.as_str()).collect::<Vec<_>>();
+        let is_local=|n:&sql::Name|n.qualifier.as_deref().is_some_and(|a|aliases.contains(&a));
+        if inner.equalities.iter().any(|(a,b)|!is_local(a)||!is_local(b))||
+            inner.range_comparisons.iter().any(|(a,_,b)|!is_local(a)||!is_local(b)){return Ok(None);}
+        let schemas=inner.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
+            .ok_or_else(||error("unknown local prefix input"))).collect::<Result<Vec<_>,_>>()?;
+        let domains=inner.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
+        let mut q=inner.clone();
+        q.items.clear();q.aliases.clear();q.distinct_args.clear();
+        q.filter=None;q.groups.clear();q.grouping_sets=None;q.having=None;q.qualify=None;
+        q.distinct=None;q.order.clear();q.limit=None;q.offset=0;q.set_ops.clear();q.ctes.clear();
+        let mut names=Vec::new();let mut types=Vec::new();
+        for (side,columns) in schemas.iter().enumerate(){
+            if !Self::lateral_local_visible(inner,side){continue;}
+            for (col,name) in columns.iter().enumerate(){
+                let physical=format!("_using_{side}_{col}");
+                q.items.push(Item::Column(sql::Name{qualifier:Some(inner.relations[side].alias.clone()),column:name.clone()}));
+                q.aliases.push(Some(physical.clone()));q.distinct_args.push(false);
+                names.push(physical);types.push(domains[side][col]);
+            }
+        }
+        let mut scope=Vec::new();
+        let result=if q.relations.len()>2{self.outer_chain_rows(q,&schemas,&domains,cells,&mut scope)}
+            else{self.select(q).and_then(|r|match r{
+                ResultSet::Rows{rows,..}=>Ok(rows),_=>Err(error("dependent prefix requires rows"))
+            })};
+        for (name,old) in scope.into_iter().rev(){
+            self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
+        }
+        let rows=result?;
+        charge(cells,rows.len().max(1),wide::width(&types))?;
+        self.build_cte(names,types,rows).map(Some)
+    }
     // A dependent SELECT uses typed parameter relations. Deterministic
     // invocations can share an exact support coordinate; arbitrary
     // SELECTs retain individual row identities. Raw physical lanes
@@ -3701,6 +3753,7 @@ impl Database{
         let width=wide::width(&left_types);
         if width>=256{return Err(error("derived LATERAL outer physical width limit"));}
         let support=Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas);
+        let reuse_local=support.is_some()&&inner.relations.len()>1;
         if support.is_none()&&left.rows>4096{return Err(error("derived LATERAL parameter row limit"));}
         let parameter_columns=support.clone().unwrap_or_else(||(0..left_types.len()).collect());
         let mut parameter_names=parameter_columns.iter().map(|&i|left_names[i].clone()).collect::<Vec<_>>();
@@ -3759,6 +3812,16 @@ impl Database{
             checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
         let mut output:Option<(Vec<String>,Vec<LogicalType>)>=None;let mut result_rows=Vec::new();
         let empty=parameters.is_empty();
+        let local_prefix=if reuse_local&&parameters.len()>1{
+            let prefix=self.dependent_local_prefix(&inner,cells)?;
+            if let Some(entry)=&prefix{
+                // Count all subsequent scans of the shared prefix.
+                // Reusing its storage does not eliminate filtering.
+                charge(cells,parameters.len().checked_mul(entry.rows.max(1)).ok_or_else(||error("dependent prefix work overflow"))?,
+                    wide::width(&entry.types).saturating_add(parameter_width))?;
+            }
+            prefix
+        }else{None};
         // An empty outer input still binds the declared right schema.
         // LIMIT 0 in the schema probe prevents emitting a right row.
         let invocations=if empty{vec![Vec::new()]}else{parameters.into_iter().map(|r|vec![r]).collect()};
@@ -3790,7 +3853,7 @@ impl Database{
                     }
                     query.items=items;query.aliases=aliases;query.distinct_args=distinct;
                     query.relations.push(parameter);query.joins.push(sql::JoinType::Inner);
-                    self.materialize_join_consumer(&mut query,&[],None,true,None,cells,&mut local_scope)?;
+                    self.materialize_join_consumer(&mut query,&[],None,true,None,local_prefix.as_ref(),cells,&mut local_scope)?;
                 }
                 if empty{query.limit=Some(0);}
                 self.select_typed(query)
@@ -4094,7 +4157,7 @@ impl Database{
         if s.relations.iter().any(|r|r.derived.as_ref().is_some_and(|d|d.lateral)){
             if s.relations.len()>2{
                 let prepared=self.derived_lateral_chain(s,cells,backups)?;
-                self.materialize_join_consumer(s,&[],None,false,Some(prepared),cells,backups)?;
+                self.materialize_join_consumer(s,&[],None,false,Some(prepared),None,cells,backups)?;
             }else{
                 if s.relations.len()!=2||!s.relations[1].derived.as_ref().is_some_and(|d|d.lateral){
                     return Err(error("invalid derived LATERAL stage"));
@@ -5835,6 +5898,37 @@ mod lateral_multi_inner_tests{
             "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (2,10),(3,20)","INSERT INTO c VALUES (10,7),(20,9)"]{db.execute(q).unwrap();}
         let q="SELECT a.k,e.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS k) d CROSS JOIN LATERAL (SELECT c.v FROM b JOIN c ON b.j=c.j WHERE b.k=d.k) e ORDER BY a.k";
         assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(2),Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),3);
+    }
+}
+
+
+#[cfg(test)]
+mod dependent_local_prefix_tests{
+    use super::*;
+    #[test]
+    fn local_prefix_preserves_left_join_bag_and_original_names(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE b(k BIGINT,j BIGINT)","CREATE TABLE c(j BIGINT,v BIGINT)",
+            "INSERT INTO b VALUES (1,10),(2,20)","INSERT INTO c VALUES (10,7),(10,8)"]{db.execute(q).unwrap();}
+        let q=parse_subquery(&db,"SELECT c.v FROM b LEFT JOIN c ON b.j=c.j").unwrap();
+        let e=db.dependent_local_prefix(&q,&mut 0).unwrap().unwrap();
+        assert_eq!(e.rows,3);
+        assert_eq!(e.names,vec!["_using_0_0","_using_0_1","_using_1_0","_using_1_1"]);
+        assert_eq!(db.catalog.len(),2);
+        let q=parse_subquery(&db,"SELECT c.v FROM b JOIN c ON b.j=c.j OR b.k=2").unwrap();
+        assert!(db.dependent_local_prefix(&q,&mut 0).unwrap().is_none());
+    }
+    #[test]
+    fn shared_prefix_with_multiple_parameter_classes_and_duplicate_outer_rows(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,j BIGINT)","CREATE TABLE c(j BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(1),(2),(3)","INSERT INTO b VALUES (1,10),(2,20)",
+            "INSERT INTO c VALUES (10,7),(10,8)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (SELECT COUNT(c.v) AS n FROM b LEFT JOIN c ON b.j=c.j WHERE b.k=a.k) d ORDER BY a.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(1),Value::Integer(2)],
+            vec![Value::Integer(2),Value::Integer(0)],vec![Value::Integer(3),Value::Integer(0)]]);
         assert_eq!(db.catalog.len(),3);
     }
 }
