@@ -2,7 +2,8 @@
 //!
 //! Local IDs intern exact bytes. Canonical SHA-256 digests identify content
 //! and logical commits across stores. V1/V2/V3 archives support bounded recovery
-//! and single-owner atomic Unix checkpoints, not automatic WAL durability.
+//! and single-owner atomic Unix checkpoints. DurableVersionStore adds a
+//! separate Unix WAL for JSON mutations.
 //! V2 optionally compresses explicitly tagged numerical vectors using
 //! verified Newton-polynomial differences or sparse replacements.
 //! V3 adds exact structural record deltas and a cost-selected key dictionary.
@@ -38,6 +39,8 @@ pub use context::{ContextLimits, ContextPolicy, ContextError, ContextEntry,
     ContextManifest, ContextDelta, ContextPackage, ContextCache, ContextPatch, ContextSession};
 pub use codec::{decode_i64_vector, encode_i64_vector};
 pub use persistence::{ArchiveError, ArchiveLimits, VersionDigest};
+#[cfg(unix)]
+pub use persistence::{DurableVersionStore, DurableVersionLimits, DurableVersionError};
 pub use knowledge::{Derivation, Refutation, Revision, KnowledgeAudit, KnowledgeError,
     KnowledgeLimits, KnowledgeDelta, ReviewIssue, ReviewState, CheckedMergeError};
 
