@@ -9,6 +9,8 @@ pub mod recursive;
 pub mod branch;
 pub mod dynamic;
 pub mod ir;
+pub mod incremental;
+pub(crate) mod relational;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gf2Error {
