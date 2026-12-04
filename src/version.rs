@@ -16,7 +16,7 @@ pub use merkle::{Snapshot, SnapshotDiffStats, MerkleRecord, MerkleStep, MerklePa
     MerkleRequest, MerkleSyncLimits, MerkleSyncError, MerkleNodeCache, MerkleLookup};
 mod persistence;
 mod replica;
-pub use replica::{PortableEdit, PortableCommit, ReplicaInventory, ReplicaBundle, ReplicaLimits, ReplicaError};
+pub use replica::{PortableEdit, PortableCommit, ReplicaInventory, ReplicaBundle, ReplicaLimits, ReplicaError, ReplicaIndexStats};
 mod knowledge;
 mod context;
 mod protocol;
@@ -135,6 +135,7 @@ pub struct VersionStore {
     branches: BTreeMap<String, CommitId>,
     reason_cache: std::sync::Mutex<reason_cache::ReasonCache>,
     graph_cache: std::sync::Mutex<graph_cache::GraphCache>,
+    replica_index: std::sync::Mutex<replica::Index>,
 }
 
 impl Default for VersionStore {
@@ -156,6 +157,7 @@ impl VersionStore {
             branches: BTreeMap::from([(String::from("main"), CommitId(0))]),
             reason_cache: std::sync::Mutex::new(reason_cache::ReasonCache::default()),
             graph_cache: std::sync::Mutex::new(graph_cache::GraphCache::default()),
+            replica_index: std::sync::Mutex::new(replica::Index::default()),
         }
     }
 
