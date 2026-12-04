@@ -3,7 +3,7 @@
 //! not establish that the input facts are true or solve arbitrary proofs.
 
 use super::*;
-use crate::gf2::{self, BinaryBasis, Gf2Error};
+use crate::gf2::{BinaryBasis, Gf2Error};
 
 const GF2_MAGIC: &[u8;8]=b"RDGF2M01";
 const SCALAR_MAGIC: &[u8;8]=b"RDI12801";
@@ -185,6 +185,73 @@ fn calculate(op:ReasonOp,inputs:&[&[u8]],limits:ReasonLimits)->Result<ReasonValu
     Ok(v)
 }
 
+const RECIPE_MAGIC:&[u8;8]=b"RDREAS01";
+fn recipe_key(output:&ObjectKey)->ObjectKey{
+    ObjectKey::new(ObjectKind::Procedure,format!("mvc:reason:v1:{}",output.name))
+}
+fn op_tag(op:ReasonOp)->u8{
+    match op{
+        ReasonOp::Sum=>0,ReasonOp::Dot=>1,ReasonOp::Add=>2,ReasonOp::Equal=>3,
+        ReasonOp::Gf2Rank=>4,ReasonOp::Gf2Intersection=>5,ReasonOp::Gf2SpanEqual=>6,
+    }
+}
+fn op_from_tag(tag:u8)->Result<ReasonOp,ReasonError>{
+    Ok(match tag{
+        0=>ReasonOp::Sum,1=>ReasonOp::Dot,2=>ReasonOp::Add,3=>ReasonOp::Equal,
+        4=>ReasonOp::Gf2Rank,5=>ReasonOp::Gf2Intersection,6=>ReasonOp::Gf2SpanEqual,
+        _=>return Err(ReasonError::Invalid("recipe operation")),
+    })
+}
+fn key_tag(k:ObjectKind)->u8{
+    match k{
+        ObjectKind::Fact=>0,ObjectKind::Rule=>1,ObjectKind::Theorem=>2,
+        ObjectKind::Proof=>3,ObjectKind::Witness=>4,ObjectKind::Constraint=>5,
+        ObjectKind::Procedure=>6,ObjectKind::State=>7,ObjectKind::Obligation=>8,
+        ObjectKind::Source=>9,ObjectKind::Relation=>10,
+    }
+}
+fn key_kind(tag:u8)->Result<ObjectKind,ReasonError>{
+    Ok(match tag{
+        0=>ObjectKind::Fact,1=>ObjectKind::Rule,2=>ObjectKind::Theorem,
+        3=>ObjectKind::Proof,4=>ObjectKind::Witness,5=>ObjectKind::Constraint,
+        6=>ObjectKind::Procedure,7=>ObjectKind::State,8=>ObjectKind::Obligation,
+        9=>ObjectKind::Source,10=>ObjectKind::Relation,
+        _=>return Err(ReasonError::Invalid("recipe object kind")),
+    })
+}
+fn encode_recipe(op:ReasonOp,inputs:&[Revision])->Result<Vec<u8>,ReasonError>{
+    if inputs.len()!=op.arity(){return Err(ReasonError::Invalid("recipe arity"));}
+    let mut out=RECIPE_MAGIC.to_vec();out.push(op_tag(op));
+    for r in inputs{
+        knowledge::check_key(&r.key)?;
+        out.push(key_tag(r.key.kind));
+        out.extend_from_slice(&(r.key.name.len() as u32).to_le_bytes());
+        out.extend_from_slice(r.key.name.as_bytes());out.extend_from_slice(&r.digest);
+    }
+    Ok(out)
+}
+fn take<'a>(rest:&mut &'a [u8],n:usize)->Result<&'a [u8],ReasonError>{
+    if n>rest.len(){return Err(ReasonError::Invalid("truncated recipe"));}
+    let (a,b)=rest.split_at(n);*rest=b;Ok(a)
+}
+fn decode_recipe(mut bytes:&[u8])->Result<(ReasonOp,Vec<Revision>),ReasonError>{
+    if take(&mut bytes,8)?!=RECIPE_MAGIC{return Err(ReasonError::Invalid("recipe format"));}
+    let op=op_from_tag(take(&mut bytes,1)?[0])?;
+    let mut inputs=Vec::with_capacity(op.arity());
+    for _ in 0..op.arity(){
+        let kind=key_kind(take(&mut bytes,1)?[0])?;
+        let n=u32::from_le_bytes(take(&mut bytes,4)?.try_into().expect("length")) as usize;
+        if n>64*1024{return Err(ReasonError::Limit("recipe key bytes"));}
+        let name=std::str::from_utf8(take(&mut bytes,n)?)
+            .map_err(|_|ReasonError::Invalid("recipe UTF-8"))?;
+        let key=ObjectKey::new(kind,name);knowledge::check_key(&key)?;
+        let digest=take(&mut bytes,32)?.try_into().expect("digest");
+        inputs.push(Revision{key,digest});
+    }
+    if !bytes.is_empty(){return Err(ReasonError::Invalid("trailing recipe bytes"));}
+    Ok((op,inputs))
+}
+
 impl VersionStore{
     /// Evaluate only exact current revisions at an immutable snapshot.
     /// Untracked input facts are admitted, never declared mathematically true.
@@ -226,16 +293,49 @@ impl VersionStore{
         if output.kind!=ObjectKind::State{return Err(ReasonError::Invalid("output kind must be state"));}
         let audit=self.audit_knowledge(expected,limits.knowledge)?;
         if audit.states.contains_key(&output){return Err(ReasonError::OutputExists(output));}
+        let recipe=recipe_key(&output);
+        knowledge::check_key(&recipe)?;
+        if audit.states.contains_key(&recipe){return Err(ReasonError::OutputExists(recipe));}
         let result=self.reason(expected,op,inputs,limits)?;
         let bytes=result.value.to_payload();
         let target=Revision::from_payload(output.clone(),&bytes)?;
+        let recipe_bytes=encode_recipe(op,inputs)?;
+        if recipe_bytes.len()>limits.max_output_bytes{
+            return Err(ReasonError::Limit("recipe bytes"));
+        }
+        let recipe_revision=Revision::from_payload(recipe.clone(),&recipe_bytes)?;
         let mut premises=inputs.to_vec();
+        premises.push(recipe_revision);
         // Ordered operands are preserved in ReasonReceipt, but dependency
         // metadata is a set. Dot(x,x) has only one prerequisite.
         premises.sort_by(|a,b|a.key.cmp(&b.key));
         premises.dedup_by(|a,b|a.key==b.key);
         let edge=Derivation{target,premises}.into_edit()?;
-        Ok(self.commit(branch,expected,vec![Edit::Put(output,bytes),edge],message)?)
+        Ok(self.commit(branch,expected,vec![Edit::Put(output,bytes),Edit::Put(recipe,recipe_bytes),edge],message)?)
+    }
+
+    /// Replay the stored ordered recipe against the selected historical
+    /// snapshot and compare the exact result. A forged recipe is not proof
+    /// of authorship, but it must reproduce the selected result.
+    pub fn verify_stored_reason(&self,at:CommitId,output:&ObjectKey,limits:ReasonLimits)
+        ->Result<bool,ReasonError>{
+        knowledge::check_key(output)?;
+        if output.kind!=ObjectKind::State{return Err(ReasonError::Invalid("output kind must be state"));}
+        let audit=self.audit_knowledge(at,limits.knowledge)?;
+        let recipe=recipe_key(output);knowledge::check_key(&recipe)?;
+        for key in [output,&recipe]{
+            let state=audit.states.get(key).copied().unwrap_or(ReviewState::Missing);
+            if !matches!(state,ReviewState::Current|ReviewState::Untracked){
+                return Err(ReasonError::ReviewRequired(key.clone(),state));
+            }
+        }
+        let recipe_bytes=self.get(at,&recipe)?.ok_or(ReasonError::Invalid("missing recipe"))?;
+        if recipe_bytes.len()>limits.max_input_bytes{return Err(ReasonError::Limit("recipe bytes"));}
+        let (op,inputs)=decode_recipe(recipe_bytes)?;
+        let result=self.reason(at,op,&inputs,limits)?;
+        let stored=self.get(at,output)?.ok_or(ReasonError::Invalid("missing result"))?;
+        if stored.len()>limits.max_output_bytes{return Err(ReasonError::Limit("output bytes"));}
+        Ok(stored==result.value.to_payload().as_slice())
     }
 }
 
@@ -280,6 +380,10 @@ mod tests{
         let b=s.reason_commit("main",a,ReasonOp::Dot,&[r.clone(),r.clone()],k("answer"),"compute",l).unwrap();
         assert_eq!(s.get(b,&k("answer")).unwrap(),Some(ReasonValue::Integer(13).to_payload().as_slice()));
         assert_eq!(s.audit_knowledge(b,l.knowledge).unwrap().states[&k("answer")],ReviewState::Current);
+        assert!(s.verify_stored_reason(b,&k("answer"),l).unwrap());
+        let archived=s.to_compact_archive().unwrap();
+        let reopened=VersionStore::from_archive(&archived,ArchiveLimits::default()).unwrap();
+        assert!(reopened.verify_stored_reason(b,&k("answer"),l).unwrap());
         assert!(matches!(s.reason_commit("main",b,ReasonOp::Sum,&[r.clone()],k("a"),"overwrite",l),Err(ReasonError::OutputExists(_))));
         let c=s.commit("main",b,vec![put("a",&[2,4])],"change").unwrap();
         assert_eq!(s.audit_knowledge(c,l.knowledge).unwrap().states[&k("answer")],ReviewState::NeedsReview);
