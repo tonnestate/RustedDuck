@@ -1065,6 +1065,9 @@ impl Parser<'_> {
                         self.expect(Token::Comma)?;
                     }
                 }
+                if matches!(function,F::LikeMatch(..))&&args.len()!=3{
+                    return Err("LIKE escape function requires three arguments".into());
+                }
                 if !function.accepts_arity(args.len()){return Err("invalid binary function arity".into());}
                 return Ok(Scalar::BinaryCall(function,args));
             }
@@ -4240,5 +4243,20 @@ mod scalar_text_predicate_compatibility_tests{
         assert_eq!(rows(&mut db,"SELECT prefix(s,needle),starts_with(s,'a'),ends_with(s,'c') FROM prefix_test ORDER BY id"),
             vec![vec![Value::Boolean(true);3],vec![Value::Boolean(false);3],vec![Value::Null;3]]);
         assert_eq!(rows(&mut db,"SELECT id FROM prefix_test WHERE prefix(s,'a') AND suffix(s,'c')"),vec![vec![Value::Integer(1)]]);
+    }
+}
+
+#[cfg(test)]
+mod explicit_like_escape_compatibility_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn escape_functions_share_exact_pattern_execution(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute(
+            "SELECT like_escape('a_b','a!_b','!'),ilike_escape('AbC','a%c','!'),not_like_escape('abc','a!_c','!'),not_ilike_escape('AbC','a%c','!'),like_escape('x',NULL,'!')"
+        ).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Boolean(true),Value::Boolean(true),Value::Boolean(true),Value::Boolean(false),Value::Null]]);
+        assert!(db.execute("SELECT like_escape('x','x')").is_err());
+        assert!(db.execute("SELECT ilike_escape('x','x','!!')").is_err());
     }
 }
