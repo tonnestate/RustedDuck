@@ -19,6 +19,86 @@ impl Default for CostProfile {
     fn default() -> Self { Self {word:1,factor:4,butterfly:4} }
 }
 
+/// Measured local primitive costs. Calibration is explicit, never invoked
+/// from a SQL query or a kernel evaluation. The result is a scheduling
+/// heuristic for the current host, not a measured end-to-end speedup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Calibration {
+    pub profile:CostProfile,
+    pub word_ns:u128,
+    pub factor_ns:u128,
+    pub butterfly_ns:u128,
+    pub operations_per_sample:usize,
+}
+
+fn profile_from_times(word:u128,factor:u128,butterfly:u128)->CostProfile{
+    let base=word.max(1);
+    let units=|n:u128| n.max(1).saturating_mul(64).checked_div(base)
+        .unwrap_or(u128::MAX).max(1).min(u64::MAX as u128) as u64;
+    CostProfile{word:64,factor:units(factor),butterfly:units(butterfly)}
+}
+
+/// Seven samples per primitive with a warmup. Each sample performs the
+/// same number of operations. Medians reduce sensitivity to interruptions.
+/// A bounded explicit rounds parameter prevents accidental long calibration.
+pub fn calibrate(rounds:usize)->Result<Calibration,Gf2Error>{
+    use std::hint::black_box;
+    use std::time::Instant;
+    if !(1..=8192).contains(&rounds){return Err(Gf2Error::InvalidShape);}
+    const N:usize=256;
+    let operations=rounds*N;
+    let mut word_times=[0u128;7];
+    let mut factor_times=[0u128;7];
+    let mut butterfly_times=[0u128;7];
+    for sample in 0..8{
+        let mut lhs=[0xa5a5a5a5a5a5a5a5u64;N];
+        let rhs=[0x123456789abcdef0u64;N];
+        let start=Instant::now();
+        for _ in 0..rounds{
+            for (a,b) in black_box(&mut lhs).iter_mut().zip(black_box(&rhs)){
+                *a^=*b;
+            }
+        }
+        let word_time=start.elapsed().as_nanos();
+        black_box(lhs);
+
+        let table=[1u128,2,3,4,1,2,3,4];
+        let mut accumulator=0u128;
+        let start=Instant::now();
+        for j in 0..operations{
+            let value=black_box(&table)[black_box(j)&7];
+            let product=black_box(value).checked_mul(black_box(3)).ok_or(Gf2Error::Overflow)?;
+            accumulator=accumulator.wrapping_add(product);
+        }
+        let factor_time=start.elapsed().as_nanos();
+        black_box(accumulator);
+
+        let mut accumulator=0i128;
+        let start=Instant::now();
+        for j in 0..operations{
+            let a=black_box((j&31) as i128);
+            let b=black_box(7i128);
+            let sum=a.checked_add(b).ok_or(Gf2Error::Overflow)?;
+            let difference=a.checked_sub(b).ok_or(Gf2Error::Overflow)?;
+            accumulator=accumulator.wrapping_add(black_box(sum^difference));
+        }
+        let butterfly_time=start.elapsed().as_nanos();
+        black_box(accumulator);
+
+        if sample!=0{
+            word_times[sample-1]=word_time;
+            factor_times[sample-1]=factor_time;
+            butterfly_times[sample-1]=butterfly_time;
+        }
+    }
+    word_times.sort_unstable();
+    factor_times.sort_unstable();
+    butterfly_times.sort_unstable();
+    let (word_ns,factor_ns,butterfly_ns)=(word_times[3],factor_times[3],butterfly_times[3]);
+    Ok(Calibration{profile:profile_from_times(word_ns,factor_ns,butterfly_ns),
+        word_ns,factor_ns,butterfly_ns,operations_per_sample:operations})
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PrepareBudget {
     /// Upper bound on packed words in the selected output bases.
@@ -79,17 +159,18 @@ impl PreparedBlock {
         match self.plan.side{
             ContractionSide::Primal=>{
                 let mut total=0u128;
+                let mut selected=Vec::with_capacity(self.factors.len());
                 for i in 0..self.plan.states{
                     if i!=0{state.xor_assign(&self.basis[i.trailing_zeros() as usize])?;}
                     let mut offset=0;
                     let mut product=1u128;
-                    let mut selected=Vec::with_capacity(self.factors.len());
+                    selected.clear();
                     for (&f,&n) in self.factors.iter().zip(&self.arities){
                         selected.push(weights[f][table_index(&state,offset,n)]);
                         offset+=n;
                     }
                     if selected.contains(&0){continue;}
-                    for w in selected{product=product.checked_mul(w).ok_or(Gf2Error::Overflow)?;}
+                    for &w in &selected{product=product.checked_mul(w).ok_or(Gf2Error::Overflow)?;}
                     total=total.checked_add(product).ok_or(Gf2Error::Overflow)?;
                 }
                 Ok(total)
@@ -106,16 +187,17 @@ impl PreparedBlock {
                     spectra.push(spectrum);
                 }
                 let mut total=0i128;
+                let mut selected=Vec::with_capacity(self.factors.len());
                 for i in 0..self.plan.states{
                     if i!=0{state.xor_assign(&self.basis[i.trailing_zeros() as usize])?;}
                     let mut offset=0;
-                    let mut selected=Vec::with_capacity(self.factors.len());
+                    selected.clear();
                     for (s,&n) in spectra.iter().zip(&self.arities){
                         selected.push(s[table_index(&state,offset,n)]);
                         offset+=n;
                     }
                     if selected.contains(&0){continue;}
-                    let product=selected.into_iter().try_fold(1i128,|a,b|
+                    let product=selected.iter().copied().try_fold(1i128,|a,b|
                         a.checked_mul(b).ok_or(Gf2Error::Overflow))?;
                     total=total.checked_add(product).ok_or(Gf2Error::Overflow)?;
                 }
@@ -323,5 +405,13 @@ mod tests{
         let factors=[DynamicWeight{forms:&a,weights:&[1,2,3,4]}];
         assert!(matches!(PreparedNetwork::prepare(2,&factors,CostProfile::default(),
             PrepareBudget{basis_words:0,states_per_block:8}),Err(Gf2Error::StateBudget)));
+    }
+
+    #[test]
+    fn calibration_weights_are_positive_and_bounded(){
+        assert_eq!(profile_from_times(10,20,30),CostProfile{word:64,factor:128,butterfly:192});
+        assert_eq!(profile_from_times(0,0,0),CostProfile{word:64,factor:64,butterfly:64});
+        assert_eq!(calibrate(0),Err(Gf2Error::InvalidShape));
+        assert_eq!(calibrate(8193),Err(Gf2Error::InvalidShape));
     }
 }
