@@ -470,9 +470,20 @@ impl DurableVersionStore{
         limits.json.max_request_bytes=limits.json.max_request_bytes.min(self.limits.json.max_request_bytes);
         limits.json.max_response_bytes=limits.json.max_response_bytes.min(self.limits.json.max_response_bytes);
         limits.json.max_edits=limits.json.max_edits.min(self.limits.json.max_edits);
-        // Use the configured context limits, not arbitrary caller-supplied
-        // larger context budgets.
-        limits.json.context=self.limits.json.context;
+        // Intersect every nested limit; callers may tighten but not
+        // enlarge the durable owner's configured resource budgets.
+        let cap=self.limits.json.context;
+        let c=&mut limits.json.context;
+        c.max_objects=c.max_objects.min(cap.max_objects);
+        c.max_edges=c.max_edges.min(cap.max_edges);
+        c.max_key_bytes=c.max_key_bytes.min(cap.max_key_bytes);
+        c.max_logical_payload_bytes=c.max_logical_payload_bytes.min(cap.max_logical_payload_bytes);
+        c.max_transfer_bytes=c.max_transfer_bytes.min(cap.max_transfer_bytes);
+        c.max_inventory=c.max_inventory.min(cap.max_inventory);
+        c.knowledge.max_objects=c.knowledge.max_objects.min(cap.knowledge.max_objects);
+        c.knowledge.max_edges=c.knowledge.max_edges.min(cap.knowledge.max_edges);
+        c.knowledge.max_metadata_bytes=c.knowledge.max_metadata_bytes.min(cap.knowledge.max_metadata_bytes);
+        c.knowledge.max_hashed_payload_bytes=c.knowledge.max_hashed_payload_bytes.min(cap.knowledge.max_hashed_payload_bytes);
         let point=self.store.savepoint();
         let replies=self.store.execute_batch_json(commands,limits)?;
         if !point.changed(&self.store){return Ok(replies);}
@@ -701,6 +712,18 @@ mod tests{
         assert!(!db.is_poisoned());assert_eq!(db.revision_token().unwrap(),token);
         assert!(db.store().unwrap().head("agent").is_err());
         assert_eq!(db.execute_batch(&[r#"{"op":"head","branch":"main"}"#],BatchLimits::default()).unwrap().len(),1);
+    }
+
+    #[test]
+    fn optimistic_tokens_are_scoped_to_store_identity(){
+        let a=Directory::new();let b=Directory::new();let l=DurableVersionLimits::default();
+        let db=DurableVersionStore::open(&a.0,l).unwrap();
+        let mut other=DurableVersionStore::open(&b.0,l).unwrap();
+        assert_eq!(db.sequence(),other.sequence());
+        assert!(matches!(other.execute_batch_if(db.revision_token().unwrap(),
+            &[r#"{"op":"branch","name":"wrong","at":"0"}"#],BatchLimits::default()),
+            Err(DurableVersionError::StaleRevision)));
+        assert_eq!(other.sequence(),0);
     }
 
     #[test]
