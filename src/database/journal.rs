@@ -21,8 +21,129 @@ const MAX_JOURNAL:u64=256*1024*1024;
 fn journal_path(path:&Path)->PathBuf {
     let mut name=path.as_os_str().to_os_string();name.push(".wal");PathBuf::from(name)
 }
+// Query INSERTs are lowered to literal VALUES before admission. This
+// is a bounded writer: no expanded query result can create an oversized
+// journal string or bypass the existing SQL replay grammar.
+struct JournalSql(String);
+impl std::fmt::Write for JournalSql{
+    fn write_str(&mut self,s:&str)->std::fmt::Result{
+        if s.len()>MAX_RECORD.saturating_sub(self.0.len()){return Err(std::fmt::Error);}
+        self.0.push_str(s);Ok(())
+    }
+}
+fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
+    use std::fmt::Write;
+    let Statement::Insert(name,columns,rows,conflict)=stmt else{return Err(error("expected materialized INSERT"));};
+    let mut out=JournalSql(String::new());
+    let result=(||->std::fmt::Result{
+        if matches!(conflict,sql::ConflictAction::Replace){write!(&mut out,"INSERT OR REPLACE INTO {name}")?;}
+        else{write!(&mut out,"INSERT INTO {name}")?;}
+        if let Some(columns)=columns{
+            out.write_char('(')?;
+            for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
+            out.write_char(')')?;
+        }
+        out.write_str(" VALUES ")?;
+        for (i,row) in rows.iter().enumerate(){
+            if i>0{out.write_char(',')?;}
+            out.write_char('(')?;
+            for (j,value) in row.iter().enumerate(){
+                if j>0{out.write_char(',')?;}
+                match value{
+                    sql::InsertCell::Default=>out.write_str("DEFAULT")?,
+                    sql::InsertCell::Value(None)=>out.write_str("NULL")?,
+                    sql::InsertCell::Value(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
+                    sql::InsertCell::Value(Some(sql::Input::Real(n)))=>write!(&mut out,"{n}")?,
+                    sql::InsertCell::Value(Some(sql::Input::Text(s)))=>{
+                        out.write_char('\'')?;
+                        for part in s.split_inclusive('\''){
+                            out.write_str(part)?;
+                            if part.ends_with('\''){out.write_char('\'')?;}
+                        }
+                        out.write_char('\'')?;
+                    }
+                }
+            }
+            out.write_char(')')?;
+        }
+        let target=match conflict{
+            sql::ConflictAction::Ignore(target)|sql::ConflictAction::Update(target,_)=>Some(target),
+            _=>None,
+        };
+        if let Some(target)=target{
+            out.write_str(" ON CONFLICT")?;
+            if let Some(columns)=target{
+                out.write_char('(')?;
+                for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
+                out.write_char(')')?;
+            }
+            match conflict{
+                sql::ConflictAction::Ignore(_)=>out.write_str(" DO NOTHING")?,
+                sql::ConflictAction::Update(_,assignments)=>{
+                    out.write_str(" DO UPDATE SET ")?;
+                    for (i,(name,value)) in assignments.iter().enumerate(){
+                        if i>0{out.write_char(',')?;}
+                        write!(&mut out,"{name}=")?;
+                        match value{
+                            sql::UpsertValue::Excluded(name)=>write!(&mut out,"EXCLUDED.{name}")?,
+                            sql::UpsertValue::Default=>out.write_str("DEFAULT")?,
+                            sql::UpsertValue::Literal(None)=>out.write_str("NULL")?,
+                            sql::UpsertValue::Literal(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
+                            sql::UpsertValue::Literal(Some(sql::Input::Real(n)))=>write!(&mut out,"{n}")?,
+                            sql::UpsertValue::Literal(Some(sql::Input::Text(s)))=>{
+                                out.write_char('\'')?;
+                                for part in s.split_inclusive('\''){
+                                    out.write_str(part)?;
+                                    if part.ends_with('\''){out.write_char('\'')?;}
+                                }
+                                out.write_char('\'')?;
+                            }
+                        }
+                    }
+                }
+                _=>return Err(std::fmt::Error),
+            }
+        }
+        Ok(())
+    })();
+    result.map_err(|_|invalid("materialized INSERT exceeds journal record limit"))?;
+    Ok(out.0)
+}
+fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
+    use std::fmt::Write;
+    let Statement::Create(name,columns,checks,keys,foreign)=stmt else{return Err(error("expected materialized CREATE"));};
+    if !checks.is_empty()||!keys.is_empty()||!foreign.is_empty(){return Err(error("CTAS must not copy constraints"));}
+    let mut out=JournalSql(String::new());
+    let result=(||->std::fmt::Result{
+        write!(&mut out,"CREATE TABLE {name} (")?;
+        for (i,(name,ty,default,required)) in columns.iter().enumerate(){
+            // CTAS deliberately copies only names and types.
+            if default.is_some()||*required{return Err(std::fmt::Error);}
+            if i!=0{out.write_char(',')?;}
+            if ty.is_nested()||ty.is_map(){
+                write!(&mut out,"{name} {}",crate::nested::catalog_sql_type(*ty).map_err(|_|std::fmt::Error)?)?;
+            }else if let super::LogicalType::Decimal(d)=ty{
+                write!(&mut out,"{name} DECIMAL({},{})",d.width(),d.scale())?;
+            }else if let crate::types::LogicalType::DecimalList(d)=ty{write!(&mut out,"{name} DECIMAL({},{})[]",d.width(),d.scale())?;
+            }else if let crate::types::LogicalType::DecimalArray(d,n)=ty{write!(&mut out,"{name} DECIMAL({},{})[{n}]",d.width(),d.scale())?;
+            }else if let crate::types::LogicalType::FloatArray(n)=ty{write!(&mut out,"{name} FLOAT[{n}]")?;
+            }else if let crate::types::LogicalType::DoubleArray(n)=ty{write!(&mut out,"{name} DOUBLE[{n}]")?;
+            }else if let crate::types::LogicalType::BoolArray(n)=ty{write!(&mut out,"{name} BOOLEAN[{n}]")?;
+            }else if let crate::types::LogicalType::TextArray(n)=ty{write!(&mut out,"{name} VARCHAR[{n}]")?;
+            }else if let crate::types::LogicalType::UBigIntArray(n)=ty{write!(&mut out,"{name} UBIGINT[{n}]")?;
+            }else if let crate::types::LogicalType::BigIntArray(n)=ty{write!(&mut out,"{name} BIGINT[{n}]")?;
+            }else if let Some(spelling)=match ty{crate::types::LogicalType::TimestampS=>Some("TIMESTAMP_S"),crate::types::LogicalType::TimestampMs=>Some("TIMESTAMP_MS"),crate::types::LogicalType::TimestampNs=>Some("TIMESTAMP_NS"),crate::types::LogicalType::TimestampTz=>Some("TIMESTAMPTZ"),crate::types::LogicalType::TimeTz=>Some("TIMETZ"),crate::types::LogicalType::BigIntList=>Some("BIGINT[]"),crate::types::LogicalType::UBigIntList=>Some("UBIGINT[]"),crate::types::LogicalType::TextList=>Some("VARCHAR[]"),crate::types::LogicalType::BoolList=>Some("BOOLEAN[]"),crate::types::LogicalType::FloatList=>Some("FLOAT[]"),crate::types::LogicalType::DoubleList=>Some("DOUBLE[]"),_=>None}{write!(&mut out,"{name} {spelling}")?;}else{write!(&mut out,"{name} {ty:?}")?;}
+        }
+        out.write_char(')')
+    })();
+    result.map_err(|_|invalid("materialized CREATE exceeds journal record limit"))?;
+    Ok(out.0)
+}
 fn mutation(s:&Statement)->bool {
-    matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..))
+    match s{
+        Statement::Returning(inner,_)|Statement::ConditionalDdl(inner)=>mutation(inner),
+        _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::CreateType(..)|Statement::DropType(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
+    }
 }
 fn u64_at(bytes:&[u8])->u64 {
     u64::from_le_bytes(bytes.try_into().expect("fixed u64 field"))
@@ -51,12 +172,14 @@ fn new_identity()->io::Result<[u8;16]> {
 }
 
 /// Decode a single legacy SQL mutation or a complete transaction frame.
-/// All member statements are parsed before any member is replayed.
-fn decode_mutation(bytes:&[u8])->Result<Statement,DatabaseError>{
+/// Validate member frame lengths first; parse in replay order because
+/// CREATE TYPE may introduce aliases used by subsequent members.
+fn decode_mutation(db:&Database,bytes:&[u8])->Result<Statement,DatabaseError>{
     let text=std::str::from_utf8(bytes).map_err(|_|invalid("journal statement UTF-8"))?;
-    let stmt=sql::parse(text).map_err(|_|invalid("journal statement cannot be parsed"))?;
+    let stmt=sql::parse_with_types(text,&db.type_aliases).map_err(|_|invalid("journal statement cannot be parsed"))?;
     if !mutation(&stmt){return Err(invalid("non-mutation journal record").into());}
-    Ok(stmt)
+    // Projection and its client result budget are not durable state.
+    Ok(match stmt{Statement::Returning(inner,_)=>*inner,stmt=>stmt})
 }
 fn replay(db:&mut Database,bytes:&[u8])->Result<(),DatabaseError>{
     if let Some(mut rest)=bytes.strip_prefix(BATCH_MAGIC){
@@ -66,14 +189,14 @@ fn replay(db:&mut Database,bytes:&[u8])->Result<(),DatabaseError>{
             let n=u32_at(&rest[..4]) as usize;
             rest=&rest[4..];
             if n==0 || n>rest.len(){return Err(invalid("invalid transaction member length").into());}
-            statements.push(decode_mutation(&rest[..n])?);
+            statements.push(&rest[..n]);
             rest=&rest[n..];
         }
         if statements.is_empty(){return Err(invalid("empty transaction frame").into());}
         // Recovery is private until the entire log has validated. If
         // a member fails, open fails and the partial catalog is dropped.
-        for stmt in statements{db.execute_statement(stmt)?;}
-    }else{db.execute_statement(decode_mutation(bytes)?)?;}
+        for member in statements{let stmt=decode_mutation(db,member)?;db.execute_statement(stmt)?;}
+    }else{let stmt=decode_mutation(db,bytes)?;db.execute_statement(stmt)?;}
     Ok(())
 }
 
@@ -200,7 +323,39 @@ impl DurableDatabase {
     /// remain pending until COMMIT or ROLLBACK.
     pub fn execute(&mut self,sql_text:&str)->Result<ResultSet,DatabaseError> {
         self.healthy()?;
-        let stmt=sql::parse(sql_text).map_err(DatabaseError::Sql)?;
+        let stmt=sql::parse_with_types(sql_text,&self.db.type_aliases).map_err(DatabaseError::Sql)?;
+        let Some(stmt)=self.db.resolve_conditional_ddl(stmt)? else{return Ok(ResultSet::Affected(0));};
+        let stmt=match stmt{
+            Statement::CreateAs(name,source)=>return self.execute_ctas(name,source),
+            other=>other,
+        };
+        let (stmt,returning)=match stmt{
+            Statement::Returning(inner,items)=>(*inner,Some(items)),
+            stmt=>(stmt,None),
+        };
+        // Persist the selected values, not the query: recovery never
+        // re-runs a SELECT with potentially different row ordering.
+        let materialized;
+        let (stmt,sql_text)=match stmt{
+            Statement::InsertSelect(name,columns,by_name,source,conflict)=>{
+                let lowered=self.db.prepare_insert_select(name,columns,by_name,source,conflict)?;
+                if matches!(&lowered,Statement::Insert(_,_,rows,_) if rows.is_empty()){
+                    // Bind RETURNING even on an empty source; nothing
+                    // needs to be journaled or serialized as VALUES.
+                    return self.db.execute_with_returning(lowered,returning);
+                }
+                materialized=materialized_insert(&lowered)?;
+                // Check token/statement limits before mutation. Replay
+                // consumes exactly this already validated literal SQL.
+                let stmt=sql::parse(&materialized).map_err(DatabaseError::Sql)?;
+                (stmt,materialized.as_str())
+            }
+            stmt=>(stmt,sql_text),
+        };
+        let stmt=match returning{
+            Some(items)=>Statement::Returning(Box::new(stmt),items),
+            None=>stmt,
+        };
         match stmt {
             Statement::Begin=>{
                 self.db.begin()?;
@@ -244,6 +399,39 @@ impl DurableDatabase {
                 Ok(result)
             }
         }
+    }
+
+    fn execute_ctas(&mut self,name:String,source:sql::Select)->Result<ResultSet,DatabaseError>{
+        let (create,insert)=self.db.prepare_ctas(name,source)?;
+        let schema=materialized_create(&create)?;
+        sql::parse(&schema).map_err(DatabaseError::Sql)?;
+        let mut records=vec![schema];
+        if matches!(&insert,Statement::Insert(_,_,rows,_) if !rows.is_empty()){
+            let data=materialized_insert(&insert)?;
+            sql::parse(&data).map_err(DatabaseError::Sql)?;
+            records.push(data);
+        }
+        // A CTAS is one atomic WAL frame in autocommit, or two ordinary
+        // members of the enclosing transaction. No new WAL format.
+        let base=self.pending.as_ref().map_or(BATCH_MAGIC.len(),Vec::len);
+        let length=records.iter().try_fold(base,|n,s|n.checked_add(4)?.checked_add(s.len()))
+            .ok_or_else(||invalid("CTAS journal length overflow"))?;
+        self.admit(length)?;
+        let result=self.db.install_ctas(create,insert)?;
+        if let Some(batch)=&mut self.pending{
+            for record in records{
+                batch.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                batch.extend_from_slice(record.as_bytes());
+            }
+        }else{
+            let mut batch=Vec::with_capacity(length);batch.extend_from_slice(BATCH_MAGIC);
+            for record in records{
+                batch.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                batch.extend_from_slice(record.as_bytes());
+            }
+            self.append(&batch)?;
+        }
+        Ok(result)
     }
 
     fn admit(&self,len:usize)->Result<(u64,u64),DatabaseError>{
@@ -335,6 +523,459 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+    #[test]
+    fn named_types_survive_wal_checkpoint_and_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TYPE mood AS ENUM('z','a')").unwrap();
+        db.execute("CREATE TABLE t(id BIGINT,m mood)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'a')").unwrap();
+        db.execute("COMMIT").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE copied AS SELECT CAST('z' AS mood) AS m FROM t").unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE another(m mood)").unwrap();
+        db.compact().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(m AS VARCHAR) FROM copied").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text("z".into())]]);
+        assert!(db.execute("DROP TYPE mood").is_err());
+        for table in ["t","copied","another"]{db.execute(&format!("DROP TABLE {table}")).unwrap();}
+        db.execute("DROP TYPE mood").unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("CREATE TABLE t(m mood)").is_err());
+    }
+    #[test]
+    fn named_type_standalone_snapshot(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=Database::default();
+        db.execute("CREATE TYPE mood AS ENUM('z','a')").unwrap();
+        db.checkpoint(&path).unwrap();
+        drop(db);
+        let mut db=Database::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t(m mood)").unwrap();
+        db.execute("INSERT INTO t VALUES ('a')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(m AS VARCHAR) FROM t").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Text("a".into())]]);
+    }
+    #[test]
+    fn conditional_ddl_recovery_and_noop_journal(){
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        let before=fs::metadata(&wal).unwrap().len();
+        db.execute("CREATE TABLE IF NOT EXISTS t (other VARCHAR)").unwrap();
+        db.execute("DROP TABLE IF EXISTS missing").unwrap();
+        assert_eq!(fs::metadata(&wal).unwrap().len(),before);
+        db.execute("CREATE TABLE IF NOT EXISTS copied AS SELECT x FROM t").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("DROP TABLE IF EXISTS t").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS gone (x BIGINT)").unwrap();
+        db.execute("DROP TABLE IF EXISTS gone").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        for table in ["t","copied"]{
+            let ResultSet::Rows{rows,..}=db.execute(&format!("SELECT x FROM {table}")).unwrap()else{panic!("rows")};
+            assert_eq!(rows,vec![vec![Value::Integer(1)]]);
+        }
+        assert!(db.execute("SELECT x FROM gone").is_err());
+    }
+    #[test]
+    fn keys_survive_recovery_checkpoint_and_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name VARCHAR UNIQUE)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'x'),(2,NULL),(3,NULL)").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (4,'x')").is_err());
+        assert!(db.execute("UPDATE t SET id=1 WHERE id=2").is_err());
+        db.execute("INSERT INTO t VALUES (4,'y')").unwrap();
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (4,'z')").is_err());
+        assert!(db.execute("INSERT INTO t VALUES (5,'y')").is_err());
+        assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn cte_sources_lower_to_durable_values_without_leaking_relations(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE source (id BIGINT, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO source VALUES (1,'a'),(2,'b')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE t AS WITH q AS (SELECT * FROM source WHERE id=1) SELECT * FROM q").unwrap();
+        db.execute("INSERT INTO t WITH q AS (SELECT * FROM source WHERE id=2) SELECT * FROM q").unwrap();
+        assert!(db.execute("SELECT * FROM q").is_err());
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t WITH q AS (SELECT * FROM source) SELECT * FROM q").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,s FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("a".into())],
+            vec![Value::Integer(2),Value::Text("b".into())]]);
+        assert!(db.execute("SELECT * FROM q").is_err());
+        db.checkpoint().unwrap();db.compact().unwrap();
+    }
+    #[test]
+    fn decimal_catalog_parameters_and_materialized_replay(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE src (k BIGINT, a DECIMAL(12,2), b DECIMAL(38,6) DEFAULT 1.125000)").unwrap();
+        db.execute("INSERT INTO src(k,a) VALUES (1,12.345),(2,-9.995)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE dest AS SELECT * FROM src").unwrap();
+        db.execute("INSERT INTO dest SELECT * FROM src WHERE k=1").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        use crate::numeric::{Decimal,DecimalType};
+        let narrow=DecimalType::new(12,2).unwrap();
+        let wide=DecimalType::new(38,6).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a,b FROM dest ORDER BY k").unwrap()else{panic!("expected rows")};
+        let row=|a:&str|vec![Value::Decimal(Decimal::parse_exact(narrow,a).unwrap()),
+            Value::Decimal(Decimal::parse_exact(wide,"1.125000").unwrap())];
+        assert_eq!(rows,vec![row("12.35"),row("12.35"),row("-10.00")]);
+        db.checkpoint().unwrap();db.compact().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a,b FROM dest ORDER BY k").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![row("12.35"),row("12.35"),row("-10.00")]);
+    }
+    #[test]
+    fn interval_catalog_and_recovery(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t(v INTERVAL DEFAULT '1 month -2 days 3 microseconds')").unwrap();
+        db.execute("INSERT INTO t VALUES (DEFAULT),(NULL)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE out AS SELECT v FROM t").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT v FROM out ORDER BY v").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Interval(crate::temporal::Interval{months:1,days:-2,micros:3})],vec![Value::Null]]);
+    }
+    #[test]
+    fn time_timestamp_checkpoint_and_wal_roundtrip(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t(a TIME,b TIMESTAMP)").unwrap();
+        db.execute("INSERT INTO t VALUES ('00:00:00','1969-12-31 23:59:59.999999')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE out AS SELECT a,b FROM t").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a,b FROM out").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Time(0),Value::Timestamp(-1)]]);
+    }
+    #[test]
+    fn date_catalog_and_wal_roundtrip(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t(d DATE DEFAULT '1970-01-01')").unwrap();
+        db.execute("INSERT INTO t VALUES ('2000-02-29'),(NULL)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT d FROM t").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[crate::types::LogicalType::Date][..]));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT d FROM out ORDER BY d").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Date(11016)],vec![Value::Null]]);
+    }
+    #[test]
+    fn floating_catalog_values_and_materialized_wal_roundtrip(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE src (f FLOAT,d DOUBLE)").unwrap();
+        db.execute("INSERT INTO src VALUES (0.1,1e-300),(1.5,'NaN'),(NULL,'-inf')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE t AS SELECT * FROM src").unwrap();
+        db.execute("INSERT INTO t SELECT * FROM src WHERE f=1.5").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT f,d FROM t ORDER BY d").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Null,Value::float(f64::NEG_INFINITY)],
+            vec![Value::float(f64::from(0.1f32)),Value::float(1e-300)],
+            vec![Value::float(1.5),Value::float(f64::NAN)],vec![Value::float(1.5),Value::float(f64::NAN)]]);
+        db.checkpoint().unwrap();db.compact().unwrap();
+    }
+    #[test]
+    fn returning_replay_ignores_client_result_budget(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY,s VARCHAR)").unwrap();
+        db.execute("CREATE TABLE source (id BIGINT,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO source VALUES (1,'a'),(2,'b')").unwrap();
+        db.checkpoint().unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("INSERT INTO t SELECT * FROM source ORDER BY id RETURNING id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
+        db.execute("UPDATE t SET s='changed' RETURNING id").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("DELETE FROM t RETURNING *").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut limits=Limits::default();limits.max_result_rows=1;
+        let mut db=DurableDatabase::open(&path,limits).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM t WHERE s='changed'").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Count(2)]]);
+        let ResultSet::Rows{rows,..}=db.execute("INSERT INTO t SELECT * FROM source WHERE id=9 RETURNING id").unwrap()else{panic!("expected rows")};
+        assert!(rows.is_empty());
+        assert!(db.execute("DELETE FROM t RETURNING id").is_err());
+        assert_eq!(count(&mut db),2);
+    }
+    #[test]
+    fn upsert_select_replays_against_persistent_blocks(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'old'),(2,'keep')").unwrap();
+        db.execute("CREATE TABLE source AS SELECT * FROM t LIMIT 0").unwrap();
+        db.execute("INSERT INTO source VALUES (1,'changed'),(3,'new')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("INSERT INTO t SELECT * FROM source ORDER BY id ON CONFLICT(id) DO UPDATE SET s='O''Brien'").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT OR REPLACE INTO t VALUES (1,'rolled')").unwrap();
+        db.execute("ROLLBACK").unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,s FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("O'Brien".into())],
+            vec![Value::Integer(2),Value::Text("keep".into())],vec![Value::Integer(3),Value::Text("new".into())]]);
+        db.checkpoint().unwrap();db.compact().unwrap();
+    }
+    #[test]
+    fn conflict_ignore_materialized_select_replays_and_rolls_back(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,7)").unwrap();
+        db.execute("CREATE TABLE s AS SELECT * FROM t").unwrap();
+        db.execute("INSERT INTO s VALUES (2,8)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("INSERT INTO t SELECT * FROM s ORDER BY id ON CONFLICT DO NOTHING").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT OR IGNORE INTO t VALUES (1,9),(3,9)").unwrap();
+        db.execute("ROLLBACK").unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,n FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(7)],vec![Value::Integer(2),Value::Integer(8)]]);
+    }
+    #[test]
+    fn foreign_keys_survive_replay_checkpoint_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE p (id BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE t (id BIGINT REFERENCES p(id))").unwrap();
+        db.execute("INSERT INTO p VALUES (1),(2)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(NULL)").unwrap();
+        assert!(db.execute("DELETE FROM p WHERE id=1").is_err());
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (3)").is_err());
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("UPDATE p SET id=3 WHERE id=1").is_err());
+        db.execute("INSERT INTO t VALUES (2)").unwrap();
+        assert_eq!(count(&mut db),3);
+    }
+    #[test]
+    fn check_constraints_survive_wal_checkpoint_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT CHECK (x >= 0), s VARCHAR CHECK (s <> 'O''Brien'))").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'first'),(NULL,NULL)").unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (-1,'bad')").is_err());
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("UPDATE t SET s='O''Brien' WHERE x=1").is_err());
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (-1,NULL)").is_err());
+        assert!(db.execute("INSERT INTO t VALUES (1,'O''Brien')").is_err());
+        db.execute("INSERT INTO t VALUES (2,'safe')").unwrap();
+        assert_eq!(count(&mut db),3);
+    }
+    #[test]
+    fn not_null_survives_replay_checkpoint_and_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x BIGINT, y HUGEINT DEFAULT 9)").unwrap();
+        db.execute("INSERT INTO t (x) VALUES (1),(2)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("ALTER TABLE t ALTER x SET NOT NULL").unwrap();
+        db.execute("ALTER TABLE t ALTER y SET NOT NULL").unwrap();
+        assert!(db.execute("UPDATE t SET y=NULL").is_err());
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t (x) VALUES (NULL)").is_err());
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("INSERT INTO t VALUES (3,NULL)").is_err());
+        db.execute("INSERT INTO t (x) VALUES (3)").unwrap();
+        assert_eq!(count(&mut db),3);
+        db.execute("ALTER TABLE t ALTER x DROP NOT NULL").unwrap();
+        db.execute("ALTER TABLE t ALTER y DROP NOT NULL").unwrap();
+        db.execute("INSERT INTO t VALUES (NULL,NULL)").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),4);
+    }
+    #[test]
+    fn column_defaults_survive_wal_checkpoint_compaction_and_reopen(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("ALTER TABLE t ADD name VARCHAR DEFAULT 'first'").unwrap();
+        db.execute("ALTER TABLE t ADD wide HUGEINT DEFAULT 170141183460469231731687303715884105727").unwrap();
+        db.execute("ALTER TABLE t ALTER name SET DEFAULT 'later'").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (2)").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.checkpoint().unwrap();
+        db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("INSERT INTO t (id,name) VALUES (3,NULL)").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (4)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name,wide FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        let w=Value::Integer(i128::MAX);
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("first".into()),w.clone()],
+            vec![Value::Integer(2),Value::Text("later".into()),w.clone()],
+            vec![Value::Integer(3),Value::Null,w.clone()],
+            vec![Value::Integer(4),Value::Text("later".into()),w]]);
+    }
+    #[test]
+    fn alter_type_replays_checked_coordinate_transport(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (x UBIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (18446744073709551615),(NULL)").unwrap();
+        db.checkpoint().unwrap();
+        assert!(db.execute("ALTER TABLE t ALTER x TYPE BIGINT").is_err());
+        db.execute("ALTER TABLE t ALTER x TYPE UHUGEINT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE t ALTER x TYPE VARCHAR").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.column_types("t"),Some([super::super::LogicalType::UHugeInt].as_slice()));
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x FROM t ORDER BY x").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Unsigned(u64::MAX as u128)],vec![Value::Null]]);
+    }
+    #[test]
+    fn alter_table_replays_disk_schema_and_preserves_rename_pages(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT, name VARCHAR, wide HUGEINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'first',10),(2,NULL,20)").unwrap();
+        db.checkpoint().unwrap();
+        let pages=db.db.catalog["t"].table.disk_count();
+        assert!(pages>0);
+        db.execute("ALTER TABLE t RENAME COLUMN name TO label").unwrap();
+        db.execute("ALTER TABLE t RENAME TO renamed").unwrap();
+        assert_eq!(db.db.catalog["renamed"].table.disk_count(),pages);
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE renamed ADD COLUMN extra UHUGEINT").unwrap();
+        db.execute("ALTER TABLE renamed DROP COLUMN wide").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE renamed DROP COLUMN label").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.column_types("t").is_none());
+        assert_eq!(db.column_types("renamed"),Some([super::super::LogicalType::BigInt,super::super::LogicalType::Varchar,super::super::LogicalType::UHugeInt].as_slice()));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,label,extra FROM renamed ORDER BY id").unwrap()else{panic!("expected rows")};
+        let expected=vec![vec![Value::Integer(1),Value::Text("first".into()),Value::Null],
+            vec![Value::Integer(2),Value::Null,Value::Null]];
+        assert_eq!(rows,expected);
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,label,extra FROM renamed ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,expected);
+    }
+    #[test]
+    fn ctas_journal_replays_schema_and_values_atomically(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE s (id BIGINT,name VARCHAR)").unwrap();
+        db.execute("INSERT INTO s VALUES (1,'O''Brien'),(2,NULL)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE t AS SELECT * FROM s").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TABLE empty AS SELECT * FROM s LIMIT 0").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TABLE gone AS SELECT * FROM s").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let bytes=fs::read(journal_path(&path)).unwrap();
+        assert!(!bytes.windows(b"SELECT".len()).any(|w|w==b"SELECT"));
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        assert!(db.column_types("gone").is_none());
+        assert_eq!(db.column_types("empty"),db.column_types("s"));
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("O'Brien".into())],vec![Value::Integer(2),Value::Null]]);
+    }
+    #[test]
+    fn query_insert_recovery_records_values_not_select(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT,name VARCHAR)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'O''Brien')").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t BY NAME SELECT name,id FROM t LIMIT 1").unwrap();
+        db.execute("COMMIT").unwrap();
+        let bytes=fs::read(journal_path(&path)).unwrap();
+        assert!(!bytes.windows(b"SELECT".len()).any(|w|w==b"SELECT"));
+        assert!(bytes.windows(b"O''Brien".len()).any(|w|w==b"O''Brien"));
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t SELECT id,name FROM t").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("O'Brien".into())];2]);
+    }
+    #[test]
+    fn named_insert_replays_and_rolls_back_without_storage_changes(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE t (id BIGINT,name VARCHAR,wide HUGEINT)").unwrap();
+        db.execute("INSERT INTO t (name,id) VALUES ('first',1)").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t (id,wide) VALUES (2,DEFAULT)").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t (id) VALUES (3)").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),2);
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,name,wide FROM t ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,vec![
+            vec![Value::Integer(1),Value::Text("first".into()),Value::Null],
+            vec![Value::Integer(2),Value::Null,Value::Null],
+        ]);
     }
     #[test]
     fn replay_and_checkpoint_watermark() {
@@ -1249,6 +1890,103 @@ mod tests {
         assert!(db.execute("SELECT SUM(a.x*a.x) FROM a JOIN b ON a.k=b.k").is_err());
     }
     #[test]
+    fn symbolic_join_moments_preserve_local_correlations_and_joint_null_masks(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2,3),(1,4,5),(1,100,NULL),(1,NULL,6),(2,9,10)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,7,11),(1,13,17),(1,NULL,19),(1,23,NULL),(3,4,5)").unwrap();
+        let i=Value::Integer;let c=Value::Count;let n=Value::Null;
+        for (sql,expected) in [
+            ("SELECT COUNT(*),COUNT(a.x*b.y+a.z*b.w),SUM(a.x*b.y+a.z*b.w),SUM((a.x*b.y)*(a.z*b.w)),SUM((a.x*b.y)*(a.x*b.y)),SUM((a.x+1)*b.y),SUM((a.x*b.y-a.x*b.y)+(a.z*b.w-a.z*b.w)) FROM a JOIN b ON a.k=b.k",
+                vec![vec![c(16),c(4),i(344),i(7748),i(7484940),i(4687),i(0)]]),
+            ("SELECT a.k,COUNT(a.x*b.y+a.z*b.w),SUM(a.x*b.y+a.z*b.w) FROM a LEFT JOIN b ON a.k=b.k GROUP BY a.k ORDER BY a.k",
+                vec![vec![i(1),c(4),i(344)],vec![i(2),c(0),n.clone()]]),
+            ("SELECT SUM(a.x*b.y+a.z*b.w) FROM a JOIN b ON a.k=b.k WHERE a.x=100",
+                vec![vec![n.clone()]]),
+        ]{match db.execute(sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,expected,"{sql}"),_=>panic!("expected rows"),
+        }}
+        db.execute("CREATE TABLE p (k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE q (k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO p VALUES (1,9223372036854775807)").unwrap();
+        db.execute("INSERT INTO q VALUES (1,2)").unwrap();
+        // Algebraic cancellation cannot hide an overflowing child.
+        assert!(db.execute("SELECT SUM((p.x*q.y)-(p.x*q.y)) FROM p JOIN q ON p.k=q.k").is_err());
+        assert!(db.execute("SELECT COUNT((p.x*q.y)-(p.x*q.y)) FROM p JOIN q ON p.k=q.k").is_err());
+    }
+    #[test]
+    fn separated_join_dag_keeps_local_polynomials_and_high_degree_products(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,1),(1,2,1),(1,1,NULL),(2,1,1)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1,0),(1,1,1),(1,1,NULL)").unwrap();
+        // Two local degree-8 expressions, combined degree 16.
+        let a="((a.x+a.z)*(a.x+a.z))";
+        let a=format!("({a}*{a})");let a=format!("({a}*{a})");
+        let b="((b.y+b.w)*(b.y+b.w))";
+        let b=format!("({b}*{b})");let b=format!("({b}*{b})");
+        let sql=format!("SELECT SUM({a}*{b}),COUNT({a}*{b}) FROM a JOIN b ON a.k=b.k");
+        match db.execute(&sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(6817*257),Value::Count(4)]]),
+            _=>panic!("expected rows"),
+        }
+        // A shared opposite factor permits a local, nonexpanded sum.
+        match db.execute("SELECT SUM(a.x*b.y+a.z*b.y) FROM a JOIN b ON a.k=b.k").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(15)]]),
+            _=>panic!("expected rows"),
+        }
+        // A mixed product of sums can use structural contraction.
+        match db.execute("SELECT SUM((a.x+b.y)*(a.z+b.w)) FROM a JOIN b ON a.k=b.k").unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(15)]]),
+            _=>panic!("expected rows"),
+        }
+        // Shared factors cannot erase an original overflowing child.
+        db.execute("INSERT INTO a VALUES (3,9223372036854775807,0)").unwrap();
+        db.execute("INSERT INTO b VALUES (3,2,0)").unwrap();
+        assert!(db.execute("SELECT SUM(a.x*b.y-a.x*b.y) FROM a JOIN b ON a.k=b.k").is_err());
+    }
+    #[test]
+    fn recursive_mixed_join_products_exceed_polynomial_degree_cap(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2,3),(1,-1,4),(1,2,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,1,2),(1,2,-1),(1,NULL,3)").unwrap();
+        let mut x="a.x".to_owned();
+        for _ in 0..4{x=format!("({x}*{x})");}
+        let term=format!("({x}*b.y-a.z*b.w)");
+        let sql=format!("SELECT SUM({term}*{term}),COUNT({term}*{term}) FROM a JOIN b ON a.k=b.k");
+        let expected:i128=[(2i128,3i128),(-1,4)].iter().flat_map(|&(x,z)|
+            [(1i128,2i128),(2,-1)].into_iter().map(move |(y,w)|{
+                let v=x.pow(16)*y-z*w;v*v
+            })).sum();
+        match db.execute(&sql).unwrap(){
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(expected),Value::Count(4)]]),
+            _=>panic!("expected rows"),
+        }
+    }
+    #[test]
+    fn adaptive_integer_rank_join_retains_joint_validity(){
+        let mut db=Database::new(Limits{max_factor_rows:8,..Limits::default()});
+        db.execute("CREATE TABLE a (k BIGINT,x BIGINT,z BIGINT)").unwrap();
+        db.execute("CREATE TABLE b (k BIGINT,y BIGINT,w BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,1,2),(1,3,4),(1,9,NULL)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,5,6),(1,7,8),(1,NULL,10)").unwrap();
+        let e="(a.x*b.y+a.z*b.w)+(a.x+a.z)*(b.y+b.w)";
+        let zero="(a.x*b.y+a.z*b.y)-(a.x+a.z)*b.y";
+        let sql=format!("SELECT SUM({e}),COUNT({e}),SUM({zero}),COUNT({zero}) FROM a JOIN b ON a.k=b.k");
+        match db.execute(&sql).unwrap(){
+            // zero references no b.w: three right rows, but only two y values.
+            ResultSet::Rows{rows,..}=>assert_eq!(rows,vec![vec![Value::Integer(392),Value::Count(4),Value::Integer(0),Value::Count(4)]]),
+            _=>panic!("expected rows"),
+        }
+        db.execute("INSERT INTO a VALUES (2,9223372036854775807,0)").unwrap();
+        db.execute("INSERT INTO b VALUES (2,2,0)").unwrap();
+        assert!(db.execute("SELECT SUM((a.x*b.y+a.z*b.y)-(a.x+a.z)*b.y) FROM a JOIN b ON a.k=b.k").is_err());
+    }
+    #[test]
     fn incomplete_tail_and_failed_statement() {
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
@@ -1261,5 +1999,81 @@ mod tests {
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         assert_eq!(count(&mut db),0);
         assert_eq!(fs::metadata(&wal).unwrap().len(),before);
+    }
+}
+
+#[cfg(all(test,unix))]
+mod native_binary_recovery_tests{
+    use super::*;
+    #[test]
+    fn raw_binary_snapshot_checkpoint_and_wal(){
+        let path=std::env::temp_dir().join(format!("rustedduck-binary-{}-{}.db",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(b BLOB)").unwrap();
+            db.execute(r"INSERT INTO t VALUES ('abcdefghijklmnop\x00'),('abcdefghijklmnop\xFF'),(''),(NULL)").unwrap();
+            db.checkpoint().unwrap();
+            db.execute("CREATE TABLE out AS SELECT b FROM t").unwrap();
+        }
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            let ResultSet::Rows{rows,..}=db.execute("SELECT b FROM out ORDER BY b").unwrap()else{panic!("rows")};
+            let mut a=b"abcdefghijklmnop".to_vec();a.push(0);
+            let mut b=b"abcdefghijklmnop".to_vec();b.push(255);
+            assert_eq!(rows,vec![vec![super::super::Value::Blob(Vec::<u8>::new().into())],vec![super::super::Value::Blob(a.into())],vec![super::super::Value::Blob(b.into())],vec![super::super::Value::Null]]);
+            db.compact().unwrap();
+        }
+        let _=std::fs::remove_file(&path);
+        for suffix in [".wal",".pages",".pages.alt",".lock"]{let _=std::fs::remove_file(format!("{}{suffix}",path.display()));}
+    }
+}
+
+#[cfg(all(test,unix))]
+mod list_recovery_tests{
+    use super::*;
+    #[test]
+    fn list_wal_and_checkpoint(){
+        let path=std::env::temp_dir().join(format!("rustedduck-list-{}-{}.db",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(l BIGINT[])").unwrap();
+            db.execute("INSERT INTO t VALUES ([1,NULL]),([]),(NULL)").unwrap();
+            db.checkpoint().unwrap();
+            db.execute("CREATE TABLE out AS SELECT l FROM t").unwrap();
+        }
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            let ResultSet::Rows{rows,..}=db.execute("SELECT l FROM out ORDER BY l NULLS LAST").unwrap()else{panic!("rows")};
+            assert_eq!(rows,vec![vec![super::super::Value::BigIntList(Vec::<Option<i64>>::new().into())],vec![super::super::Value::BigIntList(vec![Some(1),None].into())],vec![super::super::Value::Null]]);
+        }
+        let _=std::fs::remove_file(&path);
+        for suffix in [".wal",".pages",".pages.alt",".lock"]{let _=std::fs::remove_file(format!("{}{suffix}",path.display()));}
+    }
+}
+
+#[cfg(all(test,unix))]
+mod fixed_array_recovery_tests{
+    use super::*;
+    #[test]
+    fn dimension_persists_through_checkpoint_and_ctas(){
+        let path=std::env::temp_dir().join(format!("rustedduck-array-{}-{}.db",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(a BIGINT[2])").unwrap();
+            db.execute("INSERT INTO t VALUES ([1,NULL]),(NULL)").unwrap();
+            db.checkpoint().unwrap();
+            db.execute("CREATE TABLE out AS SELECT a FROM t").unwrap();
+        }
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            assert_eq!(db.column_types("out"),Some(&[crate::types::LogicalType::BigIntArray(2)][..]));
+            assert!(db.execute("INSERT INTO out VALUES ([1])").is_err());
+            db.compact().unwrap();
+        }
+        let _=std::fs::remove_file(&path);
+        for suffix in [".wal",".pages",".pages.alt",".lock"]{let _=std::fs::remove_file(format!("{}{suffix}",path.display()));}
     }
 }

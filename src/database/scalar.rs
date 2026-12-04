@@ -8,16 +8,18 @@ use crate::query::{Aggregate,QueryError};
 use crate::sql::{Agg,Item,Name,Scalar,Select};
 use std::collections::BTreeMap;
 
-fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
+pub(super) fn bind_scalar(e:&Scalar,types:&[LogicalType],bind:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)
     ->Result<(Expression,LogicalType),DatabaseError>
 {
+    if types.iter().any(|t|t.is_float()||t.is_decimal()){return Err(error("scalar expressions on FLOAT/DOUBLE/DECIMAL schemas not yet supported"));}
     Ok(match e{
         Scalar::Column(n)=>{let c=bind(n)?.column;(Expression::Column(c),types[c])},
         Scalar::Literal(v)=>(Expression::Literal(*v),LogicalType::BigInt),
         Scalar::WideLiteral(_)=>return Err(error("wide integer literal requires explicit supported CAST")),
+        Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)|Scalar::ListCall(..)=>return Err(error("literal or temporal function requires typed arithmetic binding")),
         Scalar::Boolean(v)=>(Expression::Literal(Some(if *v{1}else{0})),LogicalType::Boolean),
         Scalar::Cast(e,t,try_cast)=>{
-            if t.is_wide()||*t==LogicalType::Varchar{return Err(error("wide CAST requires wide expression binding (not yet implemented)"));}
+            if t.is_wide()||t.is_float()||t.is_decimal()||*t==LogicalType::Varchar{return Err(error("wide CAST requires wide expression binding (not yet implemented)"));}
             if let Scalar::WideLiteral(v)=e.as_ref(){
                 let physical=match crate::wide::encode_value(*t,Some(*v)).map(|lanes|lanes[0]){
                     Some(v)=>v,None if *try_cast=>None,None=>return Err(error("integer cast out of range")),
@@ -80,7 +82,7 @@ fn aggregate(a:Agg,c:Option<usize>)->Result<Aggregate,DatabaseError>{
     })
 }
 fn agg_label(a:Agg,arg:&str)->String{
-    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max"};
+    let name=match a{Agg::Count=>"count",Agg::Sum=>"sum",Agg::Min=>"min",Agg::Max=>"max",Agg::Avg=>"avg"};
     format!("{name}({arg})")
 }
 fn column(expressions:&mut Vec<Expression>,slots:&mut BTreeMap<usize,usize>,c:usize)->usize{

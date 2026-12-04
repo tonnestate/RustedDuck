@@ -1,0 +1,1433 @@
+//! Bounded JSON command interface for the native MVC knowledge store.
+//! Local commit IDs are decimal strings, content digests are hex strings.
+//! This is an embedded trusted-caller API, not an authenticated server.
+use super::*;
+use super::knowledge;
+use crate::json::{self, Kind, Node};
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryJsonLimits {
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+    pub max_edits: usize,
+    pub context: ContextLimits,
+}
+impl Default for MemoryJsonLimits {
+    fn default() -> Self {
+        Self { max_request_bytes: 8*1024*1024, max_response_bytes: 32*1024*1024,
+            max_edits: 4096, context: ContextLimits::default() }
+    }
+}
+
+#[derive(Debug)]
+pub enum MemoryJsonError {
+    Invalid(&'static str),
+    Limit(&'static str),
+    Version(VersionError),
+    Knowledge(KnowledgeError),
+    Context(ContextError),
+    ContextPlan(ContextPlanError),
+    Merge(CheckedMergeError),
+    Reason(ReasonError),
+    Merkle(MerkleSyncError),
+    Replica(ReplicaError),
+    Gf2Merge(Gf2MergeError),
+    Impact(ImpactError),
+    ReviewCertificate(ReviewCertificateError),
+    Refresh(RefreshError),
+}
+impl From<VersionError> for MemoryJsonError {
+    fn from(e:VersionError)->Self { Self::Version(e) }
+}
+impl From<KnowledgeError> for MemoryJsonError {
+    fn from(e:KnowledgeError)->Self { Self::Knowledge(e) }
+}
+impl From<ContextError> for MemoryJsonError {
+    fn from(e:ContextError)->Self { Self::Context(e) }
+}
+impl From<CheckedMergeError> for MemoryJsonError {
+    fn from(e:CheckedMergeError)->Self { Self::Merge(e) }
+}
+impl From<ReasonError> for MemoryJsonError {
+    fn from(e:ReasonError)->Self { Self::Reason(e) }
+}
+impl From<MerkleSyncError> for MemoryJsonError {
+    fn from(e:MerkleSyncError)->Self { Self::Merkle(e) }
+}
+impl From<ReplicaError> for MemoryJsonError {
+    fn from(e:ReplicaError)->Self { Self::Replica(e) }
+}
+impl From<Gf2MergeError> for MemoryJsonError {
+    fn from(e:Gf2MergeError)->Self { Self::Gf2Merge(e) }
+}
+impl From<ImpactError> for MemoryJsonError {fn from(e:ImpactError)->Self{Self::Impact(e)}}
+impl From<RefreshError> for MemoryJsonError {fn from(e:RefreshError)->Self{Self::Refresh(e)}}
+impl From<ReviewCertificateError> for MemoryJsonError {
+    fn from(e:ReviewCertificateError)->Self{Self::ReviewCertificate(e)}
+}
+impl From<ContextPlanError> for MemoryJsonError {fn from(e:ContextPlanError)->Self{Self::ContextPlan(e)}}
+impl MemoryJsonError {
+    /// Stable coarse error codes. No user payload is echoed.
+    pub fn code(&self)->&'static str {
+        match self {
+            Self::Invalid(_)=>"invalid_request",
+            Self::Limit(_)=>"limit",
+            Self::Version(VersionError::StaleHead{..})=> "stale_head",
+            Self::Version(_)=>"version_error",
+            Self::Knowledge(KnowledgeError::Limit(_))=>"limit",
+            Self::Knowledge(_)=>"knowledge_error",
+            Self::Context(ContextError::ReviewRequired(..))=>"review_required",
+            Self::Context(ContextError::Limit(_))=>"limit",
+            Self::Context(_)=>"context_error",
+            Self::ContextPlan(ContextPlanError::WorkLimit(_))|Self::ContextPlan(ContextPlanError::Context(ContextError::Limit(_)))=>"limit",
+            Self::ContextPlan(ContextPlanError::Context(ContextError::ReviewRequired(..)))=>"review_required",
+            Self::ContextPlan(ContextPlanError::Invalid(_))=>"invalid_request",
+            Self::ContextPlan(_)=>"context_plan_error",
+            Self::Merge(CheckedMergeError::ReviewRequired(_))=>"review_required",
+            Self::Merge(CheckedMergeError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Merge(_)=>"merge_error",
+            Self::Reason(ReasonError::Limit(_))=>"limit",
+            Self::Reason(ReasonError::StaleRevision(_))=>"stale_revision",
+            Self::Reason(ReasonError::ReviewRequired(..))=>"review_required",
+            Self::Reason(ReasonError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Reason(ReasonError::Overflow)=>"overflow",
+            Self::Reason(_)=>"reason_error",
+            Self::Merkle(MerkleSyncError::Limit(_))=>"limit",
+            Self::Merkle(MerkleSyncError::DigestMismatch)=>"digest_mismatch",
+            Self::Merkle(_)=>"merkle_error",
+            Self::Replica(ReplicaError::Limit(_))=>"limit",
+            Self::Replica(ReplicaError::DigestMismatch)=>"digest_mismatch",
+            Self::Replica(ReplicaError::Diverged)=>"diverged",
+            Self::Replica(ReplicaError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Replica(ReplicaError::MissingCommit(_))=>"missing_commit",
+            Self::Replica(ReplicaError::MissingContent(_))=>"missing_content",
+            Self::Replica(_)=>"replica_error",
+            Self::Gf2Merge(Gf2MergeError::Limit(_))=>"limit",
+            Self::Gf2Merge(Gf2MergeError::ReviewRequired(_))=>"review_required",
+            Self::Gf2Merge(Gf2MergeError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Gf2Merge(Gf2MergeError::Version(VersionError::MergeConflict(_)))=>"merge_conflict",
+            Self::Gf2Merge(_)=>"gf2_merge_error",
+            Self::Impact(ImpactError::Limit(_))|Self::Refresh(RefreshError::Limit(_))=>"limit",
+            Self::Refresh(RefreshError::Reason(ReasonError::ReviewRequired(..)))|Self::Refresh(RefreshError::Refutation(_))=>"review_required",
+            Self::Refresh(RefreshError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Refresh(RefreshError::Changed(_))=>"refresh_conflict",
+            Self::Impact(_)=>"impact_error",
+            Self::ReviewCertificate(ReviewCertificateError::Limit(_))=>"limit",
+            Self::ReviewCertificate(ReviewCertificateError::Impact(ImpactError::Limit(_)))=>"limit",
+            Self::ReviewCertificate(ReviewCertificateError::SnapshotMismatch)=>"snapshot_mismatch",
+            Self::ReviewCertificate(_)=>"review_certificate_error",
+            Self::Refresh(_)=>"refresh_error",
+        }
+    }
+    pub fn error_json(&self)->String {
+        format!(r#"{{"ok":false,"error":"{}"}}"#,self.code())
+    }
+}
+type Result<T> = std::result::Result<T,MemoryJsonError>;
+
+struct Fields<'a>(BTreeMap<&'a str,&'a Node>);
+impl<'a> Fields<'a> {
+    fn parse(node:&'a Node)->Result<Self> {
+        let Kind::Object(items)=&node.kind else{return Err(MemoryJsonError::Invalid("object"));};
+        let mut map=BTreeMap::new();
+        for (k,v) in items {
+            if map.insert(k.as_str(),v).is_some(){return Err(MemoryJsonError::Invalid("duplicate field"));}
+        }
+        Ok(Self(map))
+    }
+    fn allow(&self,allowed:&[&str])->Result<()> {
+        if self.0.keys().any(|k|!allowed.contains(k)){return Err(MemoryJsonError::Invalid("unknown field"));}
+        Ok(())
+    }
+    fn required(&self,k:&str)->Result<&'a Node> {
+        self.0.get(k).copied().ok_or(MemoryJsonError::Invalid("missing field"))
+    }
+    fn optional(&self,k:&str)->Option<&'a Node>{self.0.get(k).copied()}
+    fn text(&self,k:&str)->Result<&'a str>{text(self.required(k)?)}
+    fn id(&self,k:&str)->Result<CommitId>{commit_id(self.text(k)?)}
+}
+fn text(n:&Node)->Result<&str>{
+    if let Kind::String(s)=&n.kind{Ok(s)}else{Err(MemoryJsonError::Invalid("string"))}
+}
+fn array(n:&Node,max:usize)->Result<&[Node]>{
+    let Kind::Array(v)=&n.kind else{return Err(MemoryJsonError::Invalid("array"));};
+    if v.len()>max{return Err(MemoryJsonError::Limit("array entries"));}
+    Ok(v)
+}
+fn commit_id(s:&str)->Result<CommitId>{
+    if s.is_empty()||(s.len()>1&&s.starts_with('0'))||!s.bytes().all(|b|b.is_ascii_digit()){
+        return Err(MemoryJsonError::Invalid("commit id"));
+    }
+    Ok(CommitId(s.parse().map_err(|_|MemoryJsonError::Invalid("commit id"))?))
+}
+fn kind(s:&str)->Result<ObjectKind>{
+    Ok(match s{
+        "fact"=>ObjectKind::Fact,"rule"=>ObjectKind::Rule,"theorem"=>ObjectKind::Theorem,
+        "proof"=>ObjectKind::Proof,"witness"=>ObjectKind::Witness,"constraint"=>ObjectKind::Constraint,
+        "procedure"=>ObjectKind::Procedure,"state"=>ObjectKind::State,"obligation"=>ObjectKind::Obligation,
+        "source"=>ObjectKind::Source,"relation"=>ObjectKind::Relation,
+        _=>return Err(MemoryJsonError::Invalid("object kind")),
+    })
+}
+fn kind_name(k:ObjectKind)->&'static str{
+    match k{
+        ObjectKind::Fact=>"fact",ObjectKind::Rule=>"rule",ObjectKind::Theorem=>"theorem",
+        ObjectKind::Proof=>"proof",ObjectKind::Witness=>"witness",ObjectKind::Constraint=>"constraint",
+        ObjectKind::Procedure=>"procedure",ObjectKind::State=>"state",ObjectKind::Obligation=>"obligation",
+        ObjectKind::Source=>"source",ObjectKind::Relation=>"relation",
+    }
+}
+fn key(n:&Node)->Result<ObjectKey>{
+    let f=Fields::parse(n)?;f.allow(&["kind","name"])?;
+    let k=ObjectKey::new(kind(f.text("kind")?)?,f.text("name")?);
+    knowledge::check_key(&k)?;Ok(k)
+}
+fn hex_digit(b:u8)->Result<u8>{
+    match b{
+        b'0'..=b'9'=>Ok(b-b'0'),b'a'..=b'f'=>Ok(b-b'a'+10),
+        b'A'..=b'F'=>Ok(b-b'A'+10),_=>Err(MemoryJsonError::Invalid("hex")),
+    }
+}
+fn unhex(s:&str,max:usize)->Result<Vec<u8>>{
+    if s.len()%2!=0{return Err(MemoryJsonError::Invalid("hex length"));}
+    if s.len()/2>max{return Err(MemoryJsonError::Limit("hex payload"));}
+    s.as_bytes().chunks_exact(2).map(|p|Ok(hex_digit(p[0])?*16+hex_digit(p[1])?)).collect()
+}
+fn digest(s:&str)->Result<VersionDigest>{
+    if s.len()!=64{return Err(MemoryJsonError::Invalid("digest length"));}
+    unhex(s,32)?.try_into().map_err(|_|MemoryJsonError::Invalid("digest"))
+}
+fn revision(n:&Node)->Result<Revision>{
+    let f=Fields::parse(n)?;f.allow(&["key","digest"])?;
+    Ok(Revision{key:key(f.required("key")?)?,digest:digest(f.text("digest")?)?})
+}
+fn payload(f:&Fields<'_>,max:usize)->Result<Vec<u8>>{
+    match f.text("encoding")?{
+        "utf8"=>{let s=f.text("payload")?;
+            if s.len()>max{return Err(MemoryJsonError::Limit("payload"));}
+            Ok(s.as_bytes().to_vec())}
+        "hex"=>unhex(f.text("payload")?,max),
+        "i64_vector"=>{
+            if max<16{return Err(MemoryJsonError::Limit("vector payload"));}
+            let values=array(f.required("payload")?,((max-16)/8).min(1_000_000))?.iter()
+                .map(|v|text(v)?.parse::<i64>().map_err(|_|MemoryJsonError::Invalid("i64 lane")))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(encode_i64_vector(&values))
+        }
+        "gf2_rows"=>{
+            let p=Fields::parse(f.required("payload")?)?;p.allow(&["width","rows"])?;
+            let width=p.text("width")?.parse::<usize>().map_err(|_|MemoryJsonError::Invalid("GF2 width"))?;
+            if max<24{return Err(MemoryJsonError::Limit("GF2 payload"));}
+            let rows=array(p.required("rows")?,((max-24)/16).min(1_000_000))?.iter()
+                .map(|v|text(v)?.parse::<u128>().map_err(|_|MemoryJsonError::Invalid("GF2 row")))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(encode_gf2_rows(width,&rows)?)
+        }
+        _=>Err(MemoryJsonError::Invalid("encoding")),
+    }
+}
+fn edits(n:&Node,limits:MemoryJsonLimits)->Result<Vec<Edit>>{
+    let mut out=Vec::new();let mut total=0usize;
+    for n in array(n,limits.max_edits)?{
+        let f=Fields::parse(n)?;
+        let edit=match f.text("action")?{
+            "put"=>{
+                f.allow(&["action","key","encoding","payload"])?;
+                Edit::Put(key(f.required("key")?)?,payload(&f,limits.context.max_logical_payload_bytes)?)
+            }
+            "remove"=>{f.allow(&["action","key"])?;Edit::Remove(key(f.required("key")?)?)}
+            "derive"=>{
+                f.allow(&["action","target","premises"])?;
+                let target=revision(f.required("target")?)?;
+                let premises=array(f.required("premises")?,limits.context.max_edges)?
+                    .iter().map(revision).collect::<Result<Vec<_>>>()?;
+                Derivation{target,premises}.into_edit()?
+            }
+            "refute"=>{
+                f.allow(&["action","target","evidence"])?;
+                Refutation{target:revision(f.required("target")?)?,
+                    evidence:revision(f.required("evidence")?)?}.into_edit()?
+            }
+            "underive"=>{f.allow(&["action","key"])?;Derivation::removal(&key(f.required("key")?)?)}
+            "unrefute"=>{f.allow(&["action","key"])?;Refutation::removal(&key(f.required("key")?)?)}
+            _=>return Err(MemoryJsonError::Invalid("edit action")),
+        };
+        if let Edit::Put(_,b)=&edit{
+            total=total.checked_add(b.len()).ok_or(MemoryJsonError::Limit("edit bytes"))?;
+            if total>limits.context.max_logical_payload_bytes{return Err(MemoryJsonError::Limit("edit bytes"));}
+        }
+        out.push(edit);
+    }
+    Ok(out)
+}
+
+fn roots(f:&Fields<'_>,limits:ContextLimits)->Result<Vec<ObjectKey>>{
+    array(f.required("roots")?,limits.max_objects)?.iter().map(key).collect()
+}
+fn inventory(f:&Fields<'_>,limits:ContextLimits)->Result<BTreeSet<VersionDigest>>{
+    match f.optional("known"){
+        None=>Ok(BTreeSet::new()),
+        Some(n)=>array(n,limits.max_inventory)?.iter().map(|n|digest(text(n)?)).collect(),
+    }
+}
+fn policy(f:&Fields<'_>)->Result<ContextPolicy>{
+    match f.optional("policy").map(text).transpose()?{
+        None|Some("current")=>Ok(ContextPolicy::CurrentOnly),
+        Some("diagnostic")=>Ok(ContextPolicy::Diagnostic),
+        _=>Err(MemoryJsonError::Invalid("policy")),
+    }
+}
+
+// Bounded streaming JSON writer. No temporary hex string proportional to
+// payload size. UTF-8 is preserved; JSON control characters are escaped.
+struct Writer{out:String,max:usize}
+impl Writer{
+    fn new(max:usize)->Self{Self{out:String::new(),max}}
+    fn raw(&mut self,s:&str)->Result<()>{
+        if s.len()>self.max.saturating_sub(self.out.len()){
+            return Err(MemoryJsonError::Limit("response bytes"));
+        }
+        self.out.push_str(s);Ok(())
+    }
+    fn string(&mut self,s:&str)->Result<()>{
+        self.raw("\"")?;
+        for c in s.chars(){
+            match c{
+                '"'=>self.raw("\\\"")?,'\\'=>self.raw("\\\\")?,
+                '\n'=>self.raw("\\n")?,'\r'=>self.raw("\\r")?,'\t'=>self.raw("\\t")?,
+                c if c<'\u{20}'=>self.raw(&format!("\\u{:04x}",c as u32))?,
+                c=>{let mut buf=[0;4];self.raw(c.encode_utf8(&mut buf))?;}
+            }
+        }
+        self.raw("\"")
+    }
+    fn hex(&mut self,b:&[u8])->Result<()>{
+        const HEX:&[u8;16]=b"0123456789abcdef";
+        self.raw("\"")?;
+        if b.len()>self.max.saturating_sub(self.out.len())/2{
+            return Err(MemoryJsonError::Limit("response bytes"));
+        }
+        for &v in b{
+            self.out.push(HEX[(v>>4)as usize] as char);
+            self.out.push(HEX[(v&15)as usize] as char);
+        }
+        self.raw("\"")
+    }
+    fn key(&mut self,k:&ObjectKey)->Result<()>{
+        self.raw("{\"kind\":")?;self.string(kind_name(k.kind))?;
+        self.raw(",\"name\":")?;self.string(&k.name)?;self.raw("}")
+    }
+    fn revision(&mut self,r:&Revision)->Result<()>{
+        self.raw("{\"key\":")?;self.key(&r.key)?;self.raw(",\"digest\":")?;
+        self.hex(&r.digest)?;self.raw("}")
+    }
+    fn keys<'a>(&mut self,keys:impl IntoIterator<Item=&'a ObjectKey>)->Result<()>{
+        self.raw("[")?;
+        for(i,k)in keys.into_iter().enumerate(){if i>0{self.raw(",")?;}self.key(k)?;}
+        self.raw("]")
+    }
+    fn entry(&mut self,k:&ObjectKey,e:&ContextEntry)->Result<()>{
+        self.raw("{\"key\":")?;self.key(k)?;self.raw(",\"state\":")?;
+        self.string(match e.state{
+            ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+            ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+            ReviewState::Missing=>"missing",
+        })?;
+        self.raw(",\"digest\":")?;
+        match e.digest{Some(d)=>self.hex(&d)?,None=>self.raw("null")?,}
+        if let Some(d)=&e.derivation{
+            self.raw(",\"derivation\":{\"target\":")?;self.revision(&d.target)?;
+            self.raw(",\"premises\":[")?;
+            for(i,p)in d.premises.iter().enumerate(){if i>0{self.raw(",")?;}self.revision(p)?;}
+            self.raw("]}")?;
+        }
+        if let Some(r)=&e.refutation{
+            self.raw(",\"refutation\":{\"target\":")?;self.revision(&r.target)?;
+            self.raw(",\"evidence\":")?;self.revision(&r.evidence)?;self.raw("}")?;
+        }
+        self.raw("}")
+    }
+    fn entries(&mut self,entries:&BTreeMap<ObjectKey,ContextEntry>)->Result<()>{
+        self.raw("[")?;
+        for(i,(k,e))in entries.iter().enumerate(){if i>0{self.raw(",")?;}self.entry(k,e)?;}
+        self.raw("]")
+    }
+    fn payload(&mut self,d:&VersionDigest,b:&[u8])->Result<()>{
+        self.raw("{\"digest\":")?;self.hex(d)?;
+        match std::str::from_utf8(b){
+            Ok(s)=>{self.raw(",\"encoding\":\"utf8\",\"payload\":")?;self.string(s)?;}
+            Err(_)=>{self.raw(",\"encoding\":\"hex\",\"payload\":")?;self.hex(b)?;}
+        }
+        self.raw("}")
+    }
+    fn payloads(&mut self,p:&ContextPackage)->Result<()>{
+        self.raw("[")?;
+        for(i,(d,b))in p.payloads().iter().enumerate(){if i>0{self.raw(",")?;}self.payload(d,b.as_ref())?;}
+        self.raw("]")
+    }
+    fn manifest_header(&mut self,m:&ContextManifest)->Result<()>{
+        self.raw("{\"ok\":true,\"commit\":")?;self.string(&m.commit().0.to_string())?;
+        self.raw(",\"manifest\":")?;self.hex(&m.fingerprint())?;
+        self.raw(",\"roots\":")?;self.keys(m.roots())
+    }
+    fn transfer_stats(&mut self,p:&ContextPackage)->Result<()>{
+        self.raw(",\"logical_payload_bytes\":")?;self.raw(&p.logical_payload_bytes().to_string())?;
+        self.raw(",\"transfer_payload_bytes\":")?;self.raw(&p.transfer_payload_bytes().to_string())
+    }
+}
+fn reason_op(name:&str)->Result<ReasonOp>{
+    Ok(match name{
+        "sum"=>ReasonOp::Sum,"dot"=>ReasonOp::Dot,"add"=>ReasonOp::Add,"equal"=>ReasonOp::Equal,
+        "gf2_rank"=>ReasonOp::Gf2Rank,"gf2_intersection"=>ReasonOp::Gf2Intersection,
+        "gf2_span_equal"=>ReasonOp::Gf2SpanEqual,
+        _=>return Err(MemoryJsonError::Invalid("reason operation")),
+    })
+}
+fn reason_inputs(f:&Fields<'_>)->Result<Vec<Revision>>{
+    array(f.required("inputs")?,2)?.iter().map(revision).collect()
+}
+fn reason_limits(limits:MemoryJsonLimits)->ReasonLimits{
+    ReasonLimits{max_input_bytes:limits.context.max_logical_payload_bytes,
+        max_output_bytes:limits.context.max_logical_payload_bytes,
+        knowledge:limits.context.knowledge,..ReasonLimits::default()}
+}
+fn reason_response(r:&ReasonReceipt,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&r.at.0.to_string())?;
+    w.raw(",\"operation\":")?;w.string(r.operation.name())?;
+    w.raw(",\"inputs\":[")?;
+    for(i,input)in r.inputs.iter().enumerate(){if i>0{w.raw(",")?;}w.revision(input)?;}
+    w.raw("],\"digest\":")?;w.hex(&r.digest())?;
+    w.raw(",\"value\":")?;
+    match &r.value{
+        ReasonValue::Integer(v)=>{w.raw("{\"type\":\"i128\",\"data\":")?;w.string(&v.to_string())?;w.raw("}")?;}
+        ReasonValue::Boolean(v)=>{w.raw("{\"type\":\"bool\",\"data\":")?;w.raw(if *v{"true"}else{"false"})?;w.raw("}")?;}
+        ReasonValue::Vector(v)=>{
+            w.raw("{\"type\":\"i64_vector\",\"data\":[")?;
+            for(i,v)in v.iter().enumerate(){if i>0{w.raw(",")?;}w.string(&v.to_string())?;}
+            w.raw("]}")?;
+        }
+    }
+    w.raw("}")?;Ok(w.out)
+}
+
+fn graph_operation(name:&str)->Result<GraphOp>{
+    Ok(match name{
+        "integer_add"=>GraphOp::IntegerAdd,"integer_subtract"=>GraphOp::IntegerSubtract,
+        "integer_multiply"=>GraphOp::IntegerMultiply,"boolean_and"=>GraphOp::BooleanAnd,
+        "boolean_or"=>GraphOp::BooleanOr,"boolean_not"=>GraphOp::BooleanNot,
+        name=>GraphOp::Kernel(reason_op(name)?),
+    })
+}
+fn impact_limits(limits:MemoryJsonLimits)->ImpactLimits{
+    let k=limits.context.knowledge;
+    let d=ImpactLimits::default();
+    ImpactLimits{max_objects:k.max_objects.min(d.max_objects),max_records:k.max_objects.min(d.max_records),
+        max_edges:k.max_edges.min(d.max_edges),max_metadata_bytes:k.max_metadata_bytes.min(d.max_metadata_bytes),
+        max_changes:k.max_objects.min(d.max_changes),max_affected:limits.context.max_objects.min(d.max_affected),
+        max_traversed_edges:d.max_traversed_edges.min(k.max_edges.saturating_mul(2))}
+}
+fn graph_limits(limits:MemoryJsonLimits)->GraphLimits{
+    GraphLimits{max_nodes:limits.max_edits,reason:reason_limits(limits),..GraphLimits::default()}
+}
+fn graph_index(n:&Node)->Result<usize>{Ok(commit_id(text(n)?)?.0)}
+fn graph_request(n:&Node,source:&str,limits:GraphLimits)->Result<ReasonGraph>{
+    let f=Fields::parse(n)?;f.allow(&["nodes","outputs"])?;
+    let mut nodes=Vec::new();
+    for n in array(f.required("nodes")?,limits.max_nodes)?{
+        let f=Fields::parse(n)?;
+        let node=match f.text("type")?{
+            "input"=>{f.allow(&["type","revision"])?;GraphNode::Input(revision(f.required("revision")?)?)}
+            "integer"=>{f.allow(&["type","value"])?;
+                GraphNode::Integer(f.text("value")?.parse::<i128>().map_err(|_|MemoryJsonError::Invalid("i128 literal"))?)}
+            "boolean"=>{f.allow(&["type","value"])?;
+                let n=f.required("value")?;
+                if !matches!(&n.kind,Kind::Bool){return Err(MemoryJsonError::Invalid("boolean literal"));}
+                GraphNode::Boolean(match n.raw(source){
+                    "true"=>true,"false"=>false,_=>return Err(MemoryJsonError::Invalid("boolean literal")),
+                })}
+            "apply"=>{f.allow(&["type","operation","operands"])?;
+                GraphNode::Apply{operation:graph_operation(f.text("operation")?)?,
+                    operands:array(f.required("operands")?,2)?.iter().map(graph_index).collect::<Result<Vec<_>>>()?}}
+            _=>return Err(MemoryJsonError::Invalid("graph node type")),
+        };
+        nodes.push(node);
+    }
+    let outputs=array(f.required("outputs")?,limits.max_outputs)?.iter().map(graph_index).collect::<Result<Vec<_>>>()?;
+    Ok(ReasonGraph{nodes,outputs})
+}
+fn graph_response(r:&GraphReceipt,rebindings:Option<&[GraphRebinding]>,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&r.at.0.to_string())?;
+    w.raw(",\"outputs\":[")?;
+    for(i,output)in r.outputs.iter().enumerate(){
+        if i>0{w.raw(",")?;}
+        w.raw("{\"node\":")?;w.string(&output.node.to_string())?;
+        w.raw(",\"expression\":")?;w.hex(&output.expression)?;
+        w.raw(",\"content\":")?;w.payload(&output.digest,output.payload.as_ref())?;w.raw("}")?;
+    }
+    let s=r.stats;
+    w.raw(&format!(r#"],"stats":{{"submitted_nodes":{},"unique_nodes":{},"reused_nodes":{},"executed_operations":{},"retained_bytes":{},"work_bytes":{},"cache_hits":{},"cache_misses":{},"reused_work_bytes":{}}}"#,
+        s.submitted_nodes,s.unique_nodes,s.reused_nodes,s.executed_operations,s.retained_bytes,s.work_bytes,
+        s.cache_hits,s.cache_misses,s.reused_work_bytes))?;
+    if let Some(changes)=rebindings{
+        w.raw(",\"rebindings\":[")?;
+        for(i,change)in changes.iter().enumerate(){
+            if i>0{w.raw(",")?;}
+            w.raw("{\"node\":")?;w.string(&change.node.to_string())?;
+            w.raw(",\"before\":")?;w.revision(&change.before)?;
+            w.raw(",\"after\":")?;w.revision(&change.after)?;w.raw("}")?;
+        }
+        w.raw("]")?;
+    }
+    w.raw("}")?;Ok(w.out)
+}
+
+fn merkle_limits(limits:MemoryJsonLimits)->MerkleSyncLimits{
+    let l=MerkleSyncLimits::default();
+    MerkleSyncLimits{max_key_bytes:l.max_key_bytes.min(limits.context.max_key_bytes),
+        max_payload_bytes:l.max_payload_bytes.min(limits.context.max_transfer_bytes),
+        ..l}
+}
+fn merkle_revision(n:&Node,limits:MerkleSyncLimits)->Result<Revision>{
+    let f=Fields::parse(n)?;f.allow(&["key","digest"])?;
+    let k=Fields::parse(f.required("key")?)?;k.allow(&["kind","name"])?;
+    let name=k.text("name")?;
+    if name.len()>limits.max_name_bytes{return Err(MemoryJsonError::Limit("name bytes"));}
+    if name.trim().is_empty(){return Err(MemoryJsonError::Invalid("empty key"));}
+    // Snapshot replication includes reserved versioned relation records.
+    Ok(Revision{key:ObjectKey::new(kind(k.text("kind")?)?,name),digest:digest(f.text("digest")?)?})
+}
+fn merkle_path(s:&str)->Result<Vec<bool>>{
+    if s.len()>256{return Err(MemoryJsonError::Limit("path depth"));}
+    s.bytes().map(|b|match b{b'0'=>Ok(false),b'1'=>Ok(true),
+        _=>Err(MemoryJsonError::Invalid("path bit"))}).collect()
+}
+fn merkle_bit(s:&str)->Result<u16>{
+    let i=commit_id(s)?.0;
+    if i>=256{return Err(MemoryJsonError::Invalid("branch bit"));}
+    Ok(i as u16)
+}
+fn merkle_response(p:&MerklePage,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"root\":")?;w.hex(&p.root)?;w.raw(",\"node\":")?;
+    match &p.record{
+        MerkleRecord::Empty=>w.raw("{\"type\":\"empty\"}")?,
+        MerkleRecord::Branch{bit,left,right}=>{
+            w.raw("{\"type\":\"branch\",\"bit\":")?;w.string(&bit.to_string())?;
+            w.raw(",\"left\":")?;w.hex(left)?;w.raw(",\"right\":")?;w.hex(right)?;w.raw("}")?;
+        }
+        MerkleRecord::Leaf{route,entries}=>{
+            w.raw("{\"type\":\"leaf\",\"route\":")?;w.hex(route)?;
+            w.raw(",\"entries\":[")?;
+            for(i,e)in entries.iter().enumerate(){if i>0{w.raw(",")?;}w.revision(e)?;}
+            w.raw("]}")?;
+        }
+    }
+    w.raw(",\"proof\":[")?;
+    for(i,p)in p.proof.iter().enumerate(){
+        if i>0{w.raw(",")?;}
+        w.raw("{\"bit\":")?;w.string(&p.bit.to_string())?;
+        w.raw(",\"side\":")?;w.string(if p.right{"1"}else{"0"})?;
+        w.raw(",\"sibling\":")?;w.hex(&p.sibling)?;w.raw("}")?;
+    }
+    w.raw("]}")?;Ok(w.out)
+}
+fn parse_merkle_reply(input:&str,limits:MemoryJsonLimits)->Result<Node>{
+    if input.len()>limits.max_response_bytes{return Err(MemoryJsonError::Limit("reply bytes"));}
+    json::parse(input).map_err(|e|match e{
+        json::Error::Limit=>MemoryJsonError::Limit("JSON parser"),
+        _=>MemoryJsonError::Invalid("JSON syntax"),
+    })
+}
+fn require_success(f:&Fields<'_>,input:&str)->Result<()>{
+    let n=f.required("ok")?;
+    if !matches!(&n.kind,Kind::Bool)||n.raw(input)!="true"{
+        return Err(MemoryJsonError::Invalid("unsuccessful reply"));
+    }
+    Ok(())
+}
+impl MerkleNodeCache{
+    /// Decode an untrusted JSON page, validate it against a separately
+    /// trusted root and the original request, then admit it atomically.
+    pub fn admit_json(&mut self,trusted:VersionDigest,request:&MerkleRequest,input:&str,
+        limits:MemoryJsonLimits,sync:MerkleSyncLimits)->Result<()>{
+        let node=parse_merkle_reply(input,limits)?;
+        let f=Fields::parse(&node)?;f.allow(&["ok","root","node","proof"])?;require_success(&f,input)?;
+        let root=digest(f.text("root")?)?;
+        let n=Fields::parse(f.required("node")?)?;
+        let record=match n.text("type")?{
+            "empty"=>{n.allow(&["type"])?;MerkleRecord::Empty}
+            "branch"=>{n.allow(&["type","bit","left","right"])?;
+                MerkleRecord::Branch{bit:merkle_bit(n.text("bit")?)?,
+                    left:digest(n.text("left")?)?,right:digest(n.text("right")?)?}}
+            "leaf"=>{n.allow(&["type","route","entries"])?;
+                let entries=array(n.required("entries")?,sync.max_leaf_entries)?.iter()
+                    .map(|v|merkle_revision(v,sync)).collect::<Result<Vec<_>>>()?;
+                MerkleRecord::Leaf{route:digest(n.text("route")?)?,entries}}
+            _=>return Err(MemoryJsonError::Invalid("Merkle node type")),
+        };
+        let mut proof=Vec::new();
+        for p in array(f.required("proof")?,256)?{
+            let p=Fields::parse(p)?;p.allow(&["bit","side","sibling"])?;
+            proof.push(MerkleStep{bit:merkle_bit(p.text("bit")?)?,
+                right:match p.text("side")?{"0"=>false,"1"=>true,
+                    _=>return Err(MemoryJsonError::Invalid("proof side"))},
+                sibling:digest(p.text("sibling")?)?});
+        }
+        self.admit(trusted,request,MerklePage{root,record,proof},sync)?;Ok(())
+    }
+}
+/// Decode and verify a separately fetched payload against a previously
+/// authenticated leaf revision. No authenticity is inferred from the reply.
+pub fn decode_merkle_payload_json(input:&str,expected:VersionDigest,limits:MemoryJsonLimits)
+    ->Result<Vec<u8>>{
+    let node=parse_merkle_reply(input,limits)?;
+    let f=Fields::parse(&node)?;f.allow(&["ok","content"])?;require_success(&f,input)?;
+    let content=Fields::parse(f.required("content")?)?;
+    content.allow(&["digest","encoding","payload"])?;
+    if digest(content.text("digest")?)?!=expected{
+        return Err(MerkleSyncError::DigestMismatch.into());
+    }
+    if !matches!(content.text("encoding")?,"utf8"|"hex"){
+        return Err(MemoryJsonError::Invalid("payload encoding"));
+    }
+    let bytes=payload(&content,merkle_limits(limits).max_payload_bytes)?;
+    if VersionStore::payload_digest(&bytes)!=expected{return Err(MerkleSyncError::DigestMismatch.into());}
+    Ok(bytes)
+}
+fn replica_inventory_field(n:&Node,limits:ReplicaLimits)->Result<ReplicaInventory>{
+    let f=Fields::parse(n)?;f.allow(&["commits","contents"])?;
+    let parse=|n:&Node|->Result<BTreeSet<VersionDigest>>{
+        let mut set=BTreeSet::new();
+        for v in array(n,limits.max_index_records)?{
+            if !set.insert(digest(text(v)?)?){return Err(MemoryJsonError::Invalid("duplicate inventory digest"));}
+        }
+        Ok(set)
+    };
+    Ok(ReplicaInventory{commits:parse(f.required("commits")?)?,contents:parse(f.required("contents")?)?})
+}
+fn write_inventory(w:&mut Writer,inventory:&ReplicaInventory)->Result<()>{
+    w.raw("{\"commits\":[")?;
+    for (i,d) in inventory.commits.iter().enumerate(){if i>0{w.raw(",")?;}w.hex(d)?;}
+    w.raw("],\"contents\":[")?;
+    for (i,d) in inventory.contents.iter().enumerate(){if i>0{w.raw(",")?;}w.hex(d)?;}
+    w.raw("]}")
+}
+fn acknowledgement(id:CommitId,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
+    Ok(w.out)
+}
+
+impl VersionStore{
+    /// Execute one strict JSON command. Read responses are bounded. Mutating
+    /// commands reserve enough response space before mutation, so an output
+    /// limit cannot cause a successful write to be reported as a failure.
+    /// No implicit disk checkpoint; caller owns durability and authorization.
+    pub fn execute_memory_json(&mut self,input:&str,limits:MemoryJsonLimits)->Result<String>{
+        if input.len()>limits.max_request_bytes{return Err(MemoryJsonError::Limit("request bytes"));}
+        let node=json::parse(input).map_err(|e|match e{
+            json::Error::Limit=>MemoryJsonError::Limit("JSON parser"),
+            _=>MemoryJsonError::Invalid("JSON syntax"),
+        })?;
+        let f=Fields::parse(&node)?;
+        let op=f.text("op")?;
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs")&&limits.max_response_bytes<128{
+            return Err(MemoryJsonError::Limit("mutation response reservation"));
+        }
+        let max=limits.max_response_bytes;
+        match op{
+            "review_certificate"=>{
+                f.allow(&["op","at"])?;
+                let at=f.id("at")?;
+                let index=self.review_index(at,ReviewLimits{
+                    knowledge:limits.context.knowledge,impact:impact_limits(limits),..ReviewLimits::default()})?;
+                let c=ReviewCertificateLimits::default();
+                let c=ReviewCertificateLimits{max_bytes:c.max_bytes.min(max.saturating_sub(256)/2),..c};
+                let cert=index.to_certificate(self,c)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"snapshot_digest\":")?;w.hex(&self.snapshot_digest(at)?)?;
+                w.raw(",\"certificate\":")?;w.hex(&cert)?;w.raw("}")?;Ok(w.out)
+            }
+            "knowledge_review_delta"=>{
+                f.allow(&["op","before","after","certificate"])?;
+                let before=f.id("before")?;
+                let review=ReviewLimits{knowledge:limits.context.knowledge,impact:impact_limits(limits),..ReviewLimits::default()};
+                let mut index=if let Some(value)=f.optional("certificate"){
+                    let c=ReviewCertificateLimits::default();
+                    let c=ReviewCertificateLimits{max_bytes:c.max_bytes.min(limits.max_request_bytes/2),..c};
+                    let bytes=unhex(text(value)?,c.max_bytes)?;
+                    self.review_from_certificate(before,&bytes,review,c)?
+                }else{self.review_index(before,review)?};
+                let delta=index.advance(self,f.id("after")?)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&index.at().0.to_string())?;
+                w.raw(",\"clear\":")?;w.raw(if index.is_clear(){"true"}else{"false"})?;
+                w.raw(",\"transitions\":[")?;
+                for (i,t) in delta.transitions.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"key\":")?;w.key(&t.key)?;
+                    for (field,state) in [(",\"before\":",t.before),(",\"after\":",t.after)]{
+                        w.raw(field)?;
+                        match state{
+                            None=>w.raw("null")?,
+                            Some(s)=>w.string(match s{
+                                ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+                                ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+                                ReviewState::Missing=>"missing",
+                            })?,
+                        }
+                    }
+                    w.raw("}")?;
+                }
+                let s=delta.stats;
+                w.raw(&format!(r#"],"stats":{{"rechecked_keys":{},"reused_keys":{},"rechecked_edges":{},"revision_bytes":{},"closure_edges":{},"logical_revision_bytes":{}}}}}"#,
+                    s.rechecked_keys,s.reused_keys,s.rechecked_edges,s.revision_bytes,s.closure_edges,s.logical_revision_bytes))?;
+                Ok(w.out)
+            }
+            "knowledge_impact"=>{
+                f.allow(&["op","before","after"])?;
+                let mut index=self.knowledge_index(f.id("before")?,impact_limits(limits))?;
+                let impact=index.advance(self,f.id("after")?)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"changed_objects\":")?;w.keys(&impact.delta.changed_objects)?;
+                w.raw(",\"changed_metadata_targets\":")?;w.keys(&impact.delta.changed_metadata_targets)?;
+                w.raw(",\"affected\":")?;w.keys(&impact.delta.affected)?;
+                let s=impact.stats;
+                w.raw(&format!(r#","stats":{{"changed_snapshot_keys":{},"decoded_records":{},"affected_keys":{},"traversed_edges":{},"skipped_snapshot_entries":{}}}}}"#,
+                    s.changed_snapshot_keys,s.decoded_records,s.affected_keys,s.traversed_edges,s.skipped_snapshot_entries))?;
+                Ok(w.out)
+            }
+            "refresh_graphs"=>{
+                f.allow(&["op","branch","expected","baseline","allowed"])?;
+                let d=RefreshLimits::default();
+                let l=RefreshLimits{max_graphs:d.max_graphs.min(limits.max_edits),
+                    max_total_nodes:d.max_total_nodes.min(limits.max_edits),
+                    max_total_recipe_bytes:d.max_total_recipe_bytes.min(limits.context.max_logical_payload_bytes),
+                    max_total_output_bytes:d.max_total_output_bytes.min(limits.context.max_logical_payload_bytes),
+                    impact:impact_limits(limits),graph:graph_limits(limits)};
+                let mut allowed=BTreeSet::new();
+                for n in array(f.required("allowed")?,l.max_graphs)?{
+                    if !allowed.insert(key(n)?){return Err(MemoryJsonError::Invalid("duplicate allowed graph"));}
+                }
+                let r=self.refresh_affected_graphs(f.text("branch")?,f.id("expected")?,f.id("baseline")?,&allowed,l)?;
+                acknowledgement(r.commit,max)
+            }
+            "replica_index_stats"=>{
+                f.allow(&["op"])?;
+                let stats=self.replica_index_stats(ReplicaLimits::default())?;
+                let mut w=Writer::new(max);
+                w.raw(&format!(r#"{{"ok":true,"contents":"{}","commits":"{}","distinct_commits":"{}","indexed_bytes":"{}"}}"#,
+                    stats.contents,stats.commits,stats.distinct_commits,stats.indexed_bytes))?;
+                Ok(w.out)
+            }
+            "replica_resolve"=>{
+                f.allow(&["op","digest"])?;
+                let resolved=self.resolve_replica_commit(digest(f.text("digest")?)?,ReplicaLimits::default())?;
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"commit\":")?;
+                match resolved{Some(id)=>w.string(&id.0.to_string())?,None=>w.raw("null")?,}
+                w.raw("}")?;Ok(w.out)
+            }
+            "merge_gf2"=>{
+                f.allow(&["op","branch","expected","source","message","allowed"])?;
+                let l=Gf2MergeLimits{max_allowed_keys:limits.max_edits,
+                    max_input_bytes:limits.context.max_logical_payload_bytes,
+                    knowledge:limits.context.knowledge,..Gf2MergeLimits::default()};
+                let mut allowed=BTreeSet::new();
+                for n in array(f.required("allowed")?,l.max_allowed_keys)?{
+                    if !allowed.insert(key(n)?){return Err(MemoryJsonError::Invalid("duplicate allowed key"));}
+                }
+                let receipt=self.merge_gf2_checked(f.text("branch")?,f.id("expected")?,f.id("source")?,
+                    &allowed,f.text("message")?,l)?;
+                acknowledgement(receipt.commit,max)
+            }
+            "replica_inventory"=>{
+                f.allow(&["op"])?;
+                let inventory=self.replica_inventory(ReplicaLimits::default())?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"inventory\":")?;write_inventory(&mut w,&inventory)?;
+                w.raw("}")?;Ok(w.out)
+            }
+            "replica_export"=>{
+                f.allow(&["op","at","known"])?;
+                let mut l=ReplicaLimits::default();
+                l.max_bundle_bytes=l.max_bundle_bytes.min(max.saturating_sub(256)/2);
+                l.max_total_payload_bytes=l.max_total_payload_bytes.min(l.max_bundle_bytes);
+                l.max_metadata_bytes=l.max_metadata_bytes.min(l.max_bundle_bytes);
+                let known=match f.optional("known"){
+                    Some(n)=>replica_inventory_field(n,l)?,None=>ReplicaInventory::default(),
+                };
+                let bundle=self.export_replica(f.id("at")?,&known,l)?;
+                let bytes=bundle.to_bytes(l)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"tip\":")?;w.hex(&bundle.tip)?;
+                w.raw(",\"bundle\":")?;w.hex(&bytes)?;w.raw("}")?;Ok(w.out)
+            }
+            "replica_import"=>{
+                f.allow(&["op","branch","expected","trusted_tip","bundle"])?;
+                let mut l=ReplicaLimits::default();
+                l.max_bundle_bytes=l.max_bundle_bytes.min(limits.max_request_bytes/2);
+                l.max_total_payload_bytes=l.max_total_payload_bytes.min(l.max_bundle_bytes);
+                l.max_metadata_bytes=l.max_metadata_bytes.min(l.max_bundle_bytes);
+                let bytes=unhex(f.text("bundle")?,l.max_bundle_bytes)?;
+                let bundle=ReplicaBundle::from_bytes(&bytes,l)?;
+                let expected=f.optional("expected").map(|n|commit_id(text(n)?)).transpose()?;
+                let id=self.import_replica(f.text("branch")?,expected,digest(f.text("trusted_tip")?)?,bundle,l)?;
+                acknowledgement(id,max)
+            }
+            "merkle_page"=>{
+                f.allow(&["op","at","path","expected"])?;
+                let request=MerkleRequest{path:merkle_path(f.text("path")?)?,expected:digest(f.text("expected")?)?};
+                let page=self.merkle_page(f.id("at")?,&request,merkle_limits(limits))?;
+                merkle_response(&page,max)
+            }
+            "merkle_payload"=>{
+                f.allow(&["op","at","revision"])?;
+                let sync=merkle_limits(limits);
+                let revision=merkle_revision(f.required("revision")?,sync)?;
+                let bytes=self.merkle_payload(f.id("at")?,&revision,sync)?;
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"content\":")?;
+                w.payload(&revision.digest,&bytes)?;w.raw("}")?;Ok(w.out)
+            }
+            "snapshot_identity"=>{
+                f.allow(&["op","at"])?;
+                let at=f.id("at")?;
+                let snapshot=self.get_commit(at)?.snapshot();
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"snapshot_digest\":")?;w.hex(&snapshot.merkle_digest())?;
+                w.raw(",\"objects\":")?;w.raw(&snapshot.len().to_string())?;
+                w.raw(",\"nodes\":")?;w.raw(&snapshot.node_count().to_string())?;
+                w.raw("}")?;Ok(w.out)
+            }
+            "snapshot_diff"=>{
+                f.allow(&["op","before","after"])?;
+                let (changes,stats)=self.diff_with_stats(f.id("before")?,f.id("after")?)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"changes\":[")?;
+                for(i,change)in changes.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"key\":")?;w.key(&change.key)?;
+                    for (field,id) in [(",\"before\":",change.before),(",\"after\":",change.after)]{
+                        w.raw(field)?;
+                        match id{
+                            Some(id)=>w.hex(&self.content_digest(id).expect("snapshot content"))?,
+                            None=>w.raw("null")?,
+                        }
+                    }
+                    w.raw("}")?;
+                }
+                w.raw(&format!(r#"],"stats":{{"compared_subtrees":{},"shared_subtrees":{},"skipped_entries":{}}}}}"#,
+                    stats.compared_subtrees,stats.shared_subtrees,stats.skipped_entries))?;
+                Ok(w.out)
+            }
+            "head"=>{
+                f.allow(&["op","branch"])?;
+                acknowledgement(self.head(f.text("branch")?)?,max)
+            }
+            "identify"=>{
+                f.allow(&["op","encoding","payload"])?;
+                let bytes=payload(&f,limits.context.max_logical_payload_bytes)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"digest\":")?;
+                w.hex(&Self::payload_digest(&bytes))?;w.raw("}")?;Ok(w.out)
+            }
+            "branch"=>{
+                f.allow(&["op","name","at"])?;
+                let at=f.id("at")?;
+                let response=acknowledgement(at,max)?;
+                self.create_branch(f.text("name")?,at)?;Ok(response)
+            }
+            "remember"=>{
+                f.allow(&["op","branch","expected","message","edits"])?;
+                let branch=f.text("branch")?;let expected=f.id("expected")?;
+                let edits=edits(f.required("edits")?,limits)?;
+                let id=self.commit(branch,expected,edits,f.text("message")?)?;
+                acknowledgement(id,max)
+            }
+            "merge"=>{
+                f.allow(&["op","branch","expected","source","message"])?;
+                let id=self.merge_knowledge_checked(f.text("branch")?,f.id("expected")?,f.id("source")?,
+                    f.text("message")?,limits.context.knowledge)?;
+                acknowledgement(id,max)
+            }
+            "plan_context"=>{
+                f.allow(&["op","at","roots","optional","known","policy","budget","certificate","previous"])?;
+                let mut context=limits.context;
+                if let Some(n)=f.optional("budget"){
+                    let b=Fields::parse(n)?;
+                    b.allow(&["objects","edges","key_bytes","logical_payload_bytes","transfer_bytes"])?;
+                    for (field,cap) in [
+                        ("objects",&mut context.max_objects),("edges",&mut context.max_edges),
+                        ("key_bytes",&mut context.max_key_bytes),
+                        ("logical_payload_bytes",&mut context.max_logical_payload_bytes),
+                        ("transfer_bytes",&mut context.max_transfer_bytes)]{
+                        if let Some(value)=b.optional(field){
+                            let value=commit_id(text(value)?)?.0;
+                            *cap=(*cap).min(value);
+                        }
+                    }
+                }
+                let d=ContextPlanLimits::default();
+                let l=ContextPlanLimits{context,max_candidates:d.max_candidates.min(limits.max_edits),..d};
+                let mut optional=Vec::new();
+                for n in array(f.required("optional")?,l.max_candidates)?{
+                    let c=Fields::parse(n)?;c.allow(&["key","priority"])?;
+                    let raw=c.text("priority")?;
+                    if raw.is_empty()||!raw.bytes().all(|b|b.is_ascii_digit()){
+                        return Err(MemoryJsonError::Invalid("candidate priority"));
+                    }
+                    let priority=raw.parse::<u64>().map_err(|_|MemoryJsonError::Invalid("candidate priority"))?;
+                    optional.push(ContextCandidate{key:key(c.required("key")?)?,priority});
+                }
+                let at=f.id("at")?;let roots=roots(&f,context)?;let known=inventory(&f,context)?;
+                let policy=policy(&f)?;
+                let plan=if let Some(value)=f.optional("certificate"){
+                    let c=ReviewCertificateLimits::default();
+                    let c=ReviewCertificateLimits{max_bytes:c.max_bytes.min(limits.max_request_bytes/2),..c};
+                    let bytes=unhex(text(value)?,c.max_bytes)?;
+                    let index=self.review_from_certificate(at,&bytes,ReviewLimits{
+                        knowledge:context.knowledge,impact:impact_limits(limits),..ReviewLimits::default()},c)?;
+                    self.plan_context_indexed(at,&roots,&optional,&known,policy,l,&index)?
+                }else{self.plan_context(at,&roots,&optional,&known,policy,l)?};
+                let p=&plan.package;let mut w=Writer::new(max);
+                w.manifest_header(p.manifest())?;
+                if let Some(n)=f.optional("previous"){
+                    let previous=Fields::parse(n)?;
+                    previous.allow(&["at","roots","manifest"])?;
+                    // Old scope is governed by the server's caps, not by
+                    // the newly tightened selection budget.
+                    let mut old_limits=limits.context;
+                    old_limits.max_transfer_bytes=old_limits.max_logical_payload_bytes;
+                    let previous_roots=array(previous.required("roots")?,old_limits.max_objects)?
+                        .iter().map(key).collect::<Result<Vec<_>>>()?;
+                    let old=self.recall_context(previous.id("at")?,&previous_roots,&BTreeSet::new(),
+                        ContextPolicy::Diagnostic,old_limits)?;
+                    let expected=digest(previous.text("manifest")?)?;
+                    if old.manifest().fingerprint()!=expected{
+                        return Err(ContextError::StaleManifest{expected,actual:old.manifest().fingerprint()}.into());
+                    }
+                    let delta=old.manifest().delta(p.manifest());
+                    w.raw(",\"base\":")?;w.hex(&expected)?;
+                    w.raw(",\"changed\":")?;w.entries(&delta.changed)?;
+                    w.raw(",\"removed\":")?;w.keys(&delta.removed)?;
+                    w.raw(",\"roots_changed\":")?;w.raw(if delta.roots_changed{"true"}else{"false"})?;
+                }else{
+                    w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
+                }
+                w.raw(",\"payloads\":")?;w.payloads(p)?;w.transfer_stats(p)?;
+                w.raw(",\"decisions\":[")?;
+                for (i,d) in plan.decisions.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"key\":")?;w.key(&d.key)?;
+                    w.raw(",\"priority\":")?;w.string(&d.priority.to_string())?;
+                    w.raw(&format!(r#","marginal_objects":{},"marginal_logical_bytes":{},"marginal_transfer_bytes":{},"omission":"#,
+                        d.marginal_objects,d.marginal_logical_bytes,d.marginal_transfer_bytes))?;
+                    match &d.omission{
+                        None=>w.raw("null")?,
+                        Some(ContextOmission::Budget(label))=>{
+                            w.raw("{\"type\":\"budget\",\"limit\":")?;w.string(label)?;w.raw("}")?;
+                        }
+                        Some(ContextOmission::Review{key,state})=>{
+                            w.raw("{\"type\":\"review\",\"key\":")?;w.key(key)?;
+                            w.raw(",\"state\":")?;
+                            w.string(match state{
+                                ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+                                ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+                                ReviewState::Missing=>"missing",
+                            })?;w.raw("}")?;
+                        }
+                    }
+                    w.raw("}")?;
+                }
+                let s=plan.stats;
+                w.raw(&format!(r#"],"plan_stats":{{"work_objects":{},"work_edges":{},"work_bytes":{},"expanded_payload_bytes":{},"distinct_payload_bytes":{},"inventory_saved_bytes":{},"alias_saved_bytes":{},"metadata_and_key_bytes":{}}}}}"#,
+                    s.work_objects,s.work_edges,s.work_bytes,s.expanded_payload_bytes,s.distinct_payload_bytes,
+                    s.inventory_saved_bytes,s.alias_saved_bytes,s.metadata_and_key_bytes))?;
+                Ok(w.out)
+            }
+            "recall"|"verify"=>{
+                if op=="recall"{f.allow(&["op","at","roots","known","policy"])?;}
+                else{f.allow(&["op","at","roots"])?;}
+                let mut context=limits.context;
+                // Verification returns the manifest only, so no transmission
+                // cap applies to payloads that are never written to JSON.
+                if op=="verify"{context.max_transfer_bytes=context.max_logical_payload_bytes;}
+                let p=self.recall_context(f.id("at")?,&roots(&f,context)?,
+                    &inventory(&f,context)?,if op=="verify"{ContextPolicy::Diagnostic}else{policy(&f)?},context)?;
+                let mut w=Writer::new(max);
+                w.manifest_header(p.manifest())?;
+                w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
+                if op=="recall"{w.raw(",\"payloads\":")?;w.payloads(&p)?;w.transfer_stats(&p)?;}
+                w.raw("}")?;Ok(w.out)
+            }
+            "expand"=>{
+                f.allow(&["op","at","key","digest"])?;
+                let at=f.id("at")?;let k=key(f.required("key")?)?;
+                let bytes=self.get(at,&k)?.ok_or_else(||MemoryJsonError::Knowledge(KnowledgeError::MissingObject(k)))?;
+                if bytes.len()>limits.context.max_logical_payload_bytes||bytes.len()>limits.context.max_transfer_bytes{
+                    return Err(MemoryJsonError::Limit("payload bytes"));
+                }
+                let actual=Self::payload_digest(bytes);
+                if digest(f.text("digest")?)?!=actual{return Err(MemoryJsonError::Invalid("revision mismatch"));}
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"content\":")?;
+                w.payload(&actual,bytes)?;w.raw("}")?;Ok(w.out)
+            }
+            "delta"=>{
+                f.allow(&["op","before","after","roots","previous_roots","known","policy"])?;
+                let context=limits.context;let current_roots=roots(&f,context)?;
+                let previous_roots=match f.optional("previous_roots"){
+                    Some(n)=>array(n,context.max_objects)?.iter().map(key).collect::<Result<Vec<_>>>()?,
+                    None=>current_roots.clone(),
+                };
+                let mut old_limits=context;old_limits.max_transfer_bytes=old_limits.max_logical_payload_bytes;
+                let old=self.recall_context(f.id("before")?,&previous_roots,&BTreeSet::new(),
+                    ContextPolicy::Diagnostic,old_limits)?;
+                let next=self.recall_context(f.id("after")?,&current_roots,&inventory(&f,context)?,
+                    policy(&f)?,context)?;
+                let delta=old.manifest().delta(next.manifest());
+                let mut w=Writer::new(max);w.manifest_header(next.manifest())?;
+                w.raw(",\"base\":")?;w.hex(&old.manifest().fingerprint())?;
+                w.raw(",\"changed\":")?;w.entries(&delta.changed)?;
+                w.raw(",\"removed\":")?;w.keys(&delta.removed)?;
+                w.raw(",\"roots_changed\":")?;w.raw(if delta.roots_changed{"true"}else{"false"})?;
+                w.raw(",\"payloads\":")?;w.payloads(&next)?;w.transfer_stats(&next)?;
+                w.raw("}")?;Ok(w.out)
+            }
+            "normalize_gf2"=>{
+                f.allow(&["op","at","input"])?;
+                let at=f.id("at")?;
+                let input=revision(f.required("input")?)?;
+                let normal=self.normalize_gf2(at,&input,reason_limits(limits))?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"input\":")?;w.revision(&input)?;
+                w.raw(",\"semantic_digest\":")?;w.hex(&normal.semantic_digest())?;
+                w.raw(",\"normal\":{\"width\":")?;w.string(&normal.width().to_string())?;
+                w.raw(",\"rows\":[")?;
+                for(i,row)in normal.rows().iter().enumerate(){if i>0{w.raw(",")?;}w.string(&row.to_string())?;}
+                w.raw("]}}")?;Ok(w.out)
+            }
+            "reason_cache_stats"=>{
+                f.allow(&["op"])?;
+                let stats=self.reason_cache_stats().ok_or(MemoryJsonError::Invalid("cache unavailable"))?;
+                let mut w=Writer::new(max);
+                w.raw(&format!(r#"{{"ok":true,"hits":"{}","misses":"{}","evictions":"{}","skipped":"{}","entries":"{}","result_bytes":"{}","normal_hits":"{}","normal_misses":"{}","normal_entries":"{}","normal_bytes":"{}"}}"#,
+                    stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.result_bytes,
+                    stats.normal_hits,stats.normal_misses,stats.normal_entries,stats.normal_bytes))?;
+                Ok(w.out)
+            }
+            "reason_graph"=>{
+                f.allow(&["op","at","graph"])?;
+                let l=graph_limits(limits);
+                let graph=graph_request(f.required("graph")?,input,l)?;
+                let receipt=self.reason_graph(f.id("at")?,&graph,l)?;
+                graph_response(&receipt,None,max)
+            }
+            "reason_graph_refresh"=>{
+                f.allow(&["op","before","after","graph"])?;
+                let l=graph_limits(limits);
+                let graph=graph_request(f.required("graph")?,input,l)?;
+                let before=f.id("before")?;let after=f.id("after")?;
+                let (next,changes)=self.rebind_graph(before,after,&graph,l)?;
+                let receipt=self.reason_graph(after,&next,l)?;
+                graph_response(&receipt,Some(&changes),max)
+            }
+            "graph_cache_stats"=>{
+                f.allow(&["op"])?;
+                let stats=self.graph_cache_stats().ok_or(MemoryJsonError::Invalid("cache unavailable"))?;
+                let mut w=Writer::new(max);
+                w.raw(&format!(r#"{{"ok":true,"hits":"{}","misses":"{}","evictions":"{}","skipped":"{}","entries":"{}","bytes":"{}"}}"#,
+                    stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.bytes))?;
+                Ok(w.out)
+            }
+            "reason_graph_store"=>{
+                f.allow(&["op","branch","expected","graph","output","message"])?;
+                let l=graph_limits(limits);
+                let graph=graph_request(f.required("graph")?,input,l)?;
+                let id=self.reason_graph_commit(f.text("branch")?,f.id("expected")?,&graph,
+                    key(f.required("output")?)?,f.text("message")?,l)?;
+                acknowledgement(id,max)
+            }
+            "verify_graph"=>{
+                f.allow(&["op","at","output"])?;
+                let reproduced=self.verify_stored_graph(f.id("at")?,&key(f.required("output")?)?,graph_limits(limits))?;
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"reproduced\":")?;
+                w.raw(if reproduced{"true"}else{"false"})?;w.raw("}")?;Ok(w.out)
+            }
+            "reason"=>{
+                f.allow(&["op","at","operation","inputs"])?;
+                let result=self.reason(f.id("at")?,reason_op(f.text("operation")?)?,&reason_inputs(&f)?,reason_limits(limits))?;
+                reason_response(&result,max)
+            }
+            "reason_store"=>{
+                f.allow(&["op","branch","expected","operation","inputs","output","message"])?;
+                let result=self.reason_commit(f.text("branch")?,f.id("expected")?,reason_op(f.text("operation")?)?,
+                    &reason_inputs(&f)?,key(f.required("output")?)?,f.text("message")?,reason_limits(limits))?;
+                acknowledgement(result,max)
+            }
+            "verify_reason"=>{
+                f.allow(&["op","at","output"])?;
+                let verified=self.verify_stored_reason(f.id("at")?,&key(f.required("output")?)?,reason_limits(limits))?;
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"reproduced\":")?;
+                w.raw(if verified{"true"}else{"false"})?;w.raw("}")?;Ok(w.out)
+            }
+            _=>Err(MemoryJsonError::Invalid("operation")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn run(s:&mut VersionStore,input:&str)->String{
+        let output=s.execute_memory_json(input,MemoryJsonLimits::default()).unwrap();
+        assert!(json::parse(&output).is_ok());output
+    }
+    #[test]
+    fn planned_context_delta_checks_previous_manifest_and_omits_unchanged_entries(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"b"},"encoding":"utf8","payload":"two"}]}"#);
+        let before=run(&mut s,r#"{"op":"plan_context","at":"1","roots":[{"kind":"fact","name":"a"},{"kind":"fact","name":"b"}],"optional":[]}"#);
+        let parsed=json::parse(&before).unwrap();let f=Fields::parse(&parsed).unwrap();
+        let fingerprint=f.text("manifest").unwrap();
+        let mut w=Writer::new(100);w.hex(&VersionStore::payload_digest(b"two")).unwrap();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"1","message":"update","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"new"}]}"#);
+        let q=format!(r#"{{"op":"plan_context","at":"2","roots":[{{"kind":"fact","name":"a"}},{{"kind":"fact","name":"b"}}],"optional":[],"known":[{}],"previous":{{"at":"1","roots":[{{"kind":"fact","name":"a"}},{{"kind":"fact","name":"b"}}],"manifest":"{}"}}}}"#,w.out,fingerprint);
+        let response=run(&mut s,&q);
+        let parsed=json::parse(&response).unwrap();let f=Fields::parse(&parsed).unwrap();
+        assert!(f.optional("entries").is_none());
+        assert_eq!(array(f.required("changed").unwrap(),10).unwrap().len(),1);
+        assert!(response.contains(r#""transfer_payload_bytes":3"#));
+        let bad=q.replace(fingerprint,&"00".repeat(32));
+        assert!(matches!(s.execute_memory_json(&bad,MemoryJsonLimits::default()),
+            Err(MemoryJsonError::Context(ContextError::StaleManifest{..}))));
+    }
+
+    #[test]
+    fn context_plan_reports_exact_optional_omissions_and_inventory_savings(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"b"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"c"},"encoding":"utf8","payload":"larger"}]}"#);
+        let q=r#"{"op":"plan_context","at":"1","roots":[{"kind":"fact","name":"a"}],"optional":[{"key":{"kind":"fact","name":"c"},"priority":"9"},{"key":{"kind":"fact","name":"b"},"priority":"1"}],"budget":{"logical_payload_bytes":"3"}}"#;
+        let reply=run(&mut s,q);
+        assert!(reply.contains(r#""alias_saved_bytes":3"#));
+        assert!(reply.contains(r#""omission":{"type":"budget","limit":"logical payload bytes"}"#));
+        assert!(reply.contains(r#""marginal_objects":1,"marginal_logical_bytes":0,"marginal_transfer_bytes":0,"omission":null"#));
+        let parsed=json::parse(&reply).unwrap();let f=Fields::parse(&parsed).unwrap();
+        assert_eq!(array(f.required("roots").unwrap(),10).unwrap().len(),2);
+        let certificate=run(&mut s,r#"{"op":"review_certificate","at":"1"}"#);
+        let parsed=json::parse(&certificate).unwrap();let f=Fields::parse(&parsed).unwrap();
+        let indexed=format!("{},\"certificate\":\"{}\"}}",&q[..q.len()-1],f.text("certificate").unwrap());
+        assert_eq!(run(&mut s,&indexed),reply);
+    }
+
+    #[test]
+    fn remember_recall_expand_and_inventory(){
+        let mut s=VersionStore::new();
+        let reply=run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"fact","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"hello\n世界"}]}"#);
+        assert_eq!(reply,r#"{"ok":true,"commit":"1"}"#);
+        let reply=run(&mut s,r#"{"op":"recall","at":"1","roots":[{"kind":"fact","name":"a"}]}"#);
+        assert!(reply.contains(r#""payload":"hello\n世界""#));
+        let id=s.revision(CommitId(1),&ObjectKey::new(ObjectKind::Fact,"a")).unwrap().digest;
+        let mut w=Writer::new(100);w.hex(&id).unwrap();
+        let reply=run(&mut s,&format!(r#"{{"op":"expand","at":"1","key":{{"kind":"fact","name":"a"}},"digest":{}}}"#,w.out));
+        assert!(reply.contains(r#""encoding":"utf8""#));
+        let reply=run(&mut s,&format!(r#"{{"op":"recall","at":"1","roots":[{{"kind":"fact","name":"a"}}],"known":[{}]}}"#,w.out));
+        assert!(reply.contains(r#""payloads":[],"logical_payload_bytes":12,"transfer_payload_bytes":0"#));
+    }
+    #[test]
+    fn identify_and_atomic_revision_pinning(){
+        let mut s=VersionStore::new();
+        let reply=run(&mut s,r#"{"op":"identify","encoding":"utf8","payload":"premise"}"#);
+        let id=VersionStore::payload_digest(b"premise");
+        let mut w=Writer::new(100);w.hex(&id).unwrap();
+        assert_eq!(reply,format!(r#"{{"ok":true,"digest":{}}}"#,w.out));
+        let target=VersionStore::payload_digest(b"result");
+        let mut t=Writer::new(100);t.hex(&target).unwrap();
+        let request=format!(r#"{{"op":"remember","branch":"main","expected":"0","message":"atomic","edits":[{{"action":"put","key":{{"kind":"fact","name":"a"}},"encoding":"utf8","payload":"premise"}},{{"action":"put","key":{{"kind":"theorem","name":"b"}},"encoding":"utf8","payload":"result"}},{{"action":"derive","target":{{"key":{{"kind":"theorem","name":"b"}},"digest":{}}},"premises":[{{"key":{{"kind":"fact","name":"a"}},"digest":{}}}]}}]}}"#,t.out,w.out);
+        run(&mut s,&request);
+        let response=run(&mut s,r#"{"op":"verify","at":"1","roots":[{"kind":"theorem","name":"b"}]}"#);
+        assert!(response.contains(r#""state":"current""#));
+        assert!(!response.contains("needs_review"));
+        assert_eq!(s.commit_count(),2);
+    }
+    #[test]
+    fn strict_schema_stale_and_mutation_budget(){
+        let mut s=VersionStore::new();
+        for input in [
+            r#"{"op":"head","branch":"main","branch":"main"}"#,
+            r#"{"op":"head","branch":"main","extra":0}"#,
+            r#"{"op":"remember","branch":"main","expected":"00","message":"","edits":[]}"#,
+            r#"{"op":"remember","branch":"main","expected":"0","message":"","edits":[{"action":"put","key":{"kind":"relation","name":"mvc:knowledge:v1:bad"},"encoding":"utf8","payload":"x"}]}"#,
+        ]{assert!(s.execute_memory_json(input,MemoryJsonLimits::default()).is_err());}
+        let input=r#"{"op":"remember","branch":"main","expected":"0","message":"","edits":[]}"#;
+        let limits=MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()};
+        assert!(s.execute_memory_json(input,limits).is_err());
+        assert_eq!(s.commit_count(),1);
+        run(&mut s,input);
+        assert_eq!(s.execute_memory_json(input,MemoryJsonLimits::default()).unwrap_err().code(),"stale_head");
+        assert_eq!(s.commit_count(),2);
+    }
+    #[test]
+    fn verify_and_delta_preserve_review_status(){
+        let mut s=VersionStore::new();
+        let a=ObjectKey::new(ObjectKind::Fact,"a");
+        let b=ObjectKey::new(ObjectKind::Theorem,"b");
+        let base=s.commit("main",s.genesis(),vec![Edit::Put(a.clone(),b"a".to_vec()),
+            Edit::Put(b.clone(),b"b".to_vec())],"base").unwrap();
+        let d=s.derivation_edit(base,&b,&[a.clone()]).unwrap();
+        let old=s.commit("main",base,vec![d],"derive").unwrap();
+        s.commit("main",old,vec![Edit::Put(a,b"x".to_vec())],"change").unwrap();
+        let verify=run(&mut s,r#"{"op":"verify","at":"3","roots":[{"kind":"theorem","name":"b"}]}"#);
+        assert!(verify.contains("needs_review"));assert!(!verify.contains(r#""payloads""#));
+        let delta=run(&mut s,r#"{"op":"delta","before":"2","after":"3","roots":[{"kind":"theorem","name":"b"}],"policy":"diagnostic"}"#);
+        assert!(delta.contains(r#""changed":["#));assert!(delta.contains("needs_review"));
+        assert!(s.execute_memory_json(r#"{"op":"recall","at":"3","roots":[{"kind":"theorem","name":"b"}]}"#,MemoryJsonLimits::default()).is_err());
+    }
+    #[test]
+    fn exact_reason_json_and_persistent_replay(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"vectors","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","-3","4"]}]}"#);
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let r=s.revision(CommitId(1),&x).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
+        let input=format!(r#"{{"key":{{"kind":"state","name":"x"}},"digest":{}}}"#,w.out);
+        let q=format!(r#"{{"op":"reason","at":"1","operation":"dot","inputs":[{0},{0}]}}"#,input);
+        let reply=run(&mut s,&q);
+        assert!(reply.contains(r#""value":{"type":"i128","data":"29"}"#));
+        let q=format!(r#"{{"op":"reason_store","branch":"main","expected":"1","operation":"sum","inputs":[{}],"output":{{"kind":"state","name":"sum"}},"message":"derive"}}"#,input);
+        let limits=MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()};
+        assert!(s.execute_memory_json(&q,limits).is_err());assert_eq!(s.commit_count(),2);
+        run(&mut s,&q);
+        assert_eq!(run(&mut s,r#"{"op":"verify_reason","at":"2","output":{"kind":"state","name":"sum"}}"#),
+            r#"{"ok":true,"reproduced":true}"#);
+        assert!(s.execute_memory_json(&q,MemoryJsonLimits::default()).is_err());
+    }
+    #[test]
+    fn reason_cache_stats_json(){
+        let mut s=VersionStore::new();
+        assert_eq!(run(&mut s,r#"{"op":"reason_cache_stats"}"#),
+            r#"{"ok":true,"hits":"0","misses":"0","evictions":"0","skipped":"0","entries":"0","result_bytes":"0","normal_hits":"0","normal_misses":"0","normal_entries":"0","normal_bytes":"0"}"#);
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"vectors","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","3"]}]}"#);
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let r=s.revision(CommitId(1),&x).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
+        let q=format!(r#"{{"op":"reason","at":"1","operation":"sum","inputs":[{{"key":{{"kind":"state","name":"x"}},"digest":{}}}]}}"#,w.out);
+        run(&mut s,&q);run(&mut s,&q);
+        assert!(run(&mut s,r#"{"op":"reason_cache_stats"}"#).contains(r#""hits":"1","misses":"1""#));
+    }
+
+    #[test]
+    fn expression_graph_json_and_stored_replay(){
+        let mut s=VersionStore::new();
+        let graph=r#"{"nodes":[{"type":"integer","value":"7"},{"type":"integer","value":"2"},{"type":"apply","operation":"integer_add","operands":["0","1"]},{"type":"apply","operation":"integer_add","operands":["1","0"]},{"type":"apply","operation":"integer_multiply","operands":["2","3"]}],"outputs":["4"]}"#;
+        let q=format!(r#"{{"op":"reason_graph","at":"0","graph":{}}}"#,graph);
+        let answer=run(&mut s,&q);
+        assert!(answer.contains(r#""reused_nodes":1"#));
+        assert!(answer.contains(r#""executed_operations":2"#));
+        let q=format!(r#"{{"op":"reason_graph_store","branch":"main","expected":"0","graph":{},"output":{{"kind":"state","name":"result"}},"message":"graph"}}"#,graph);
+        assert!(s.execute_memory_json(&q,MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()}).is_err());
+        assert_eq!(s.commit_count(),1);
+        run(&mut s,&q);
+        assert_eq!(run(&mut s,r#"{"op":"verify_graph","at":"1","output":{"kind":"state","name":"result"}}"#),
+            r#"{"ok":true,"reproduced":true}"#);
+        assert_eq!(s.get(CommitId(1),&ObjectKey::new(ObjectKind::State,"result")).unwrap(),
+            Some(ReasonValue::Integer(81).to_payload().as_slice()));
+        let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
+        assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn portable_review_certificate_json_is_checked_before_advancing(){
+        let mut s=VersionStore::new();
+        let k=|name:&str|ObjectKey::new(ObjectKind::State,name);
+        let a=s.commit("main",s.genesis(),vec![Edit::Put(k("x"),b"x".to_vec()),
+            Edit::Put(k("y"),b"y".to_vec())],"base").unwrap();
+        let edge=s.derivation_edit(a,&k("y"),&[k("x")]).unwrap();
+        let b=s.commit("main",a,vec![edge],"derive").unwrap();
+        let c=s.commit("main",b,vec![Edit::Put(k("x"),b"new".to_vec())],"change").unwrap();
+        let q=format!(r#"{{"op":"review_certificate","at":"{}"}}"#,b.0);
+        let response=run(&mut s,&q);
+        let parsed=json::parse(&response).unwrap();let f=Fields::parse(&parsed).unwrap();
+        let certificate=f.text("certificate").unwrap();
+        let request=format!(r#"{{"op":"knowledge_review_delta","before":"{}","after":"{}","certificate":"{}"}}"#,b.0,c.0,certificate);
+        let full=format!(r#"{{"op":"knowledge_review_delta","before":"{}","after":"{}"}}"#,b.0,c.0);
+        assert_eq!(run(&mut s,&request),run(&mut s,&full));
+        let bad=format!(r#"{{"op":"knowledge_review_delta","before":"{}","after":"{}","certificate":"{}"}}"#,a.0,c.0,certificate);
+        assert!(matches!(s.execute_memory_json(&bad,MemoryJsonLimits::default()),
+            Err(MemoryJsonError::ReviewCertificate(ReviewCertificateError::SnapshotMismatch))));
+        assert_eq!(s.commit_count(),4);
+    }
+
+    #[test]
+    fn incremental_review_json_reports_changed_freshness(){
+        let mut s=VersionStore::new();
+        let k=|name:&str|ObjectKey::new(ObjectKind::State,name);
+        let a=s.commit("main",s.genesis(),vec![Edit::Put(k("x"),b"x".to_vec()),
+            Edit::Put(k("y"),b"y".to_vec()),Edit::Put(k("untouched"),b"u".to_vec())],"base").unwrap();
+        let edge=s.derivation_edit(a,&k("y"),&[k("x")]).unwrap();
+        let b=s.commit("main",a,vec![edge],"derive").unwrap();
+        let c=s.commit("main",b,vec![Edit::Put(k("x"),b"new".to_vec())],"change").unwrap();
+        let q=format!(r#"{{"op":"knowledge_review_delta","before":"{}","after":"{}"}}"#,b.0,c.0);
+        let response=run(&mut s,&q);
+        assert!(response.contains(r#""clear":false"#));
+        assert!(response.contains(r#""before":"current","after":"needs_review""#));
+        assert!(response.contains(r#""rechecked_keys":2,"reused_keys":1"#));
+        assert!(!response.contains("untouched"));
+    }
+
+    #[test]
+    fn incremental_impact_and_graph_refresh_json(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["1","2"]}]}"#);
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let revision=s.revision(CommitId(1),&x).unwrap();
+        let mut w=Writer::new(1024);w.revision(&revision).unwrap();
+        let command=format!(r#"{{"op":"reason_graph_store","branch":"main","expected":"1","graph":{{"nodes":[{{"type":"input","revision":{}}},{{"type":"apply","operation":"sum","operands":["0"]}}],"outputs":["1"]}},"output":{{"kind":"state","name":"sum"}},"message":"derive"}}"#,w.out);
+        run(&mut s,&command);
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"2","message":"change","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["4","5"]}]}"#);
+        let impact=run(&mut s,r#"{"op":"knowledge_impact","before":"2","after":"3"}"#);
+        assert!(impact.contains(r#""decoded_records":0"#));assert!(impact.contains(r#""name":"sum""#));
+        let refresh=r#"{"op":"refresh_graphs","branch":"main","expected":"3","baseline":"2","allowed":[{"kind":"state","name":"sum"}]}"#;
+        assert!(s.execute_memory_json(refresh,MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()}).is_err());
+        assert_eq!(s.commit_count(),4);
+        assert_eq!(run(&mut s,refresh),r#"{"ok":true,"commit":"4"}"#);
+        let result=ObjectKey::new(ObjectKind::State,"sum");
+        assert_eq!(s.get(CommitId(4),&result).unwrap(),Some(ReasonValue::Integer(9).to_payload().as_slice()));
+        assert!(s.verify_stored_graph(CommitId(4),&result,GraphLimits::default()).unwrap());
+    }
+
+    #[test]
+    fn gf2_merge_json_and_portable_index_resolution(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["1"]}}]}"#);
+        run(&mut s,r#"{"op":"branch","name":"agent","at":"1"}"#);
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"1","message":"target","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["1","2","3"]}}]}"#);
+        run(&mut s,r#"{"op":"remember","branch":"agent","expected":"1","message":"source","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["3","1"]}}]}"#);
+        let q=r#"{"op":"merge_gf2","branch":"main","expected":"2","source":"3","message":"merge","allowed":[{"kind":"state","name":"m"}]}"#;
+        assert!(s.execute_memory_json(q,MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()}).is_err());
+        assert_eq!(s.commit_count(),4);
+        assert_eq!(run(&mut s,q),r#"{"ok":true,"commit":"4"}"#);
+        let d=s.commit_digest(CommitId(4)).unwrap();
+        let mut w=Writer::new(100);w.hex(&d).unwrap();
+        let query=format!(r#"{{"op":"replica_resolve","digest":{}}}"#,w.out);
+        assert_eq!(run(&mut s,&query),r#"{"ok":true,"commit":"4"}"#);
+        assert!(run(&mut s,r#"{"op":"replica_index_stats"}"#).contains(r#""commits":"5""#));
+    }
+
+    #[test]
+    fn replica_json_incremental_roundtrip_and_atomic_import(){
+        let mut a=VersionStore::new();let mut b=VersionStore::new();
+        run(&mut a,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"}]}"#);
+        let inventory=run(&mut b,r#"{"op":"replica_inventory"}"#);
+        let parsed=json::parse(&inventory).unwrap();let fields=Fields::parse(&parsed).unwrap();
+        let known=fields.required("inventory").unwrap().raw(&inventory);
+        let request=format!(r#"{{"op":"replica_export","at":"1","known":{}}}"#,known);
+        let reply=run(&mut a,&request);
+        let parsed=json::parse(&reply).unwrap();let fields=Fields::parse(&parsed).unwrap();
+        let tip=fields.text("tip").unwrap();let bundle=fields.text("bundle").unwrap();
+        let command=format!(r#"{{"op":"replica_import","branch":"main","expected":"0","trusted_tip":"{}","bundle":"{}"}}"#,tip,bundle);
+        assert!(b.execute_memory_json(&command,MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()}).is_err());
+        assert_eq!(b.commit_count(),1);
+        assert_eq!(run(&mut b,&command),r#"{"ok":true,"commit":"1"}"#);
+        assert_eq!(b.commit_digest(CommitId(1)).unwrap(),a.commit_digest(CommitId(1)).unwrap());
+        assert!(b.execute_memory_json(&command,MemoryJsonLimits::default()).is_err());
+        assert_eq!(b.commit_count(),2);
+    }
+
+    #[test]
+    fn merkle_json_roundtrip_and_payload_integrity(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"b"},"encoding":"hex","payload":"ff00"}]}"#);
+        let at=CommitId(1);let root=s.snapshot_digest(at).unwrap();
+        let limits=MemoryJsonLimits::default();let sync=MerkleSyncLimits::default();
+        let mut cache=MerkleNodeCache::default();
+        loop{
+            let requests=cache.frontier(root,sync).unwrap();
+            if requests.is_empty(){break;}
+            for request in requests{
+                let path:String=request.path.iter().map(|r|if *r{'1'}else{'0'}).collect();
+                let mut w=Writer::new(100);w.hex(&request.expected).unwrap();
+                let query=format!(r#"{{"op":"merkle_page","at":"1","path":"{}","expected":{}}}"#,path,w.out);
+                let reply=run(&mut s,&query);
+                cache.admit_json(root,&request,&reply,limits,sync).unwrap();
+            }
+        }
+        let key=ObjectKey::new(ObjectKind::Fact,"b");
+        let MerkleLookup::Found(revision)=cache.lookup(root,&key,sync).unwrap()else{panic!("missing key");};
+        let mut w=Writer::new(1000);w.revision(&revision).unwrap();
+        let query=format!(r#"{{"op":"merkle_payload","at":"1","revision":{}}}"#,w.out);
+        let reply=run(&mut s,&query);
+        assert_eq!(decode_merkle_payload_json(&reply,revision.digest,limits).unwrap(),vec![255,0]);
+        assert!(decode_merkle_payload_json(&reply.replace("ff00","fe00"),revision.digest,limits).is_err());
+        assert_eq!(cache.materialize(root,sync).unwrap().len(),2);
+    }
+
+    #[test]
+    fn snapshot_identity_and_structural_diff_json(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"b"},"encoding":"utf8","payload":"two"}]}"#);
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"1","message":"edit","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"three"}]}"#);
+        let identity=run(&mut s,r#"{"op":"snapshot_identity","at":"2"}"#);
+        assert!(identity.contains(r#""objects":2,"nodes":3"#));
+        let diff=run(&mut s,r#"{"op":"snapshot_diff","before":"1","after":"2"}"#);
+        assert!(diff.contains(r#""skipped_entries":1"#));
+        assert!(diff.contains(r#""name":"a""#));
+        assert!(!diff.contains(r#""name":"b""#));
+        assert!(run(&mut s,r#"{"op":"snapshot_diff","before":"2","after":"2"}"#).contains(r#""changes":[]"#));
+    }
+
+    #[test]
+    fn graph_json_refresh_and_cross_request_reuse(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"inputs","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","3"]}]}"#);
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let revision=s.revision(CommitId(1),&x).unwrap();
+        let mut w=Writer::new(1000);w.revision(&revision).unwrap();
+        let graph=format!(r#"{{"nodes":[{{"type":"input","revision":{}}},{{"type":"apply","operation":"sum","operands":["0"]}},{{"type":"integer","value":"7"}},{{"type":"integer","value":"2"}},{{"type":"apply","operation":"integer_add","operands":["2","3"]}},{{"type":"apply","operation":"integer_multiply","operands":["1","4"]}}],"outputs":["5"]}}"#,w.out);
+        let request=format!(r#"{{"op":"reason_graph","at":"1","graph":{}}}"#,graph);
+        assert!(run(&mut s,&request).contains(r#""executed_operations":3"#));
+        assert!(run(&mut s,&request).contains(r#""cache_hits":3"#));
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"1","message":"changed","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","4"]}]}"#);
+        let refresh=format!(r#"{{"op":"reason_graph_refresh","before":"1","after":"2","graph":{}}}"#,graph);
+        let reply=run(&mut s,&refresh);
+        assert!(reply.contains(r#""cache_hits":1"#));assert!(reply.contains(r#""executed_operations":2"#));
+        assert!(reply.contains(r#""rebindings":[{"node":"0","before":"#));
+        assert!(run(&mut s,r#"{"op":"graph_cache_stats"}"#).contains(r#""hits":"4""#));
+    }
+
+    #[test]
+    fn gf2_normal_json_keeps_original_revision(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"gf2","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["3","2","1"]}}]}"#);
+        let m=ObjectKey::new(ObjectKind::State,"m");
+        let r=s.revision(CommitId(1),&m).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
+        let q=format!(r#"{{"op":"normalize_gf2","at":"1","input":{{"key":{{"kind":"state","name":"m"}},"digest":{}}}}}"#,w.out);
+        let answer=run(&mut s,&q);
+        assert!(answer.contains(r#""normal":{"width":"3","rows":["1","2"]}"#));
+        assert!(answer.contains(r#""semantic_digest":"#));
+        assert_eq!(s.revision(CommitId(1),&m).unwrap(),r);
+        assert_eq!(s.commit_count(),2);
+    }
+
+    #[test]
+    fn explicit_gf2_json_matrix(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"gf2","edits":[{"action":"put","key":{"kind":"state","name":"m"},"encoding":"gf2_rows","payload":{"width":"3","rows":["1","2","3"]}}]}"#);
+        let m=ObjectKey::new(ObjectKind::State,"m");
+        let r=s.revision(CommitId(1),&m).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
+        let q=format!(r#"{{"op":"reason","at":"1","operation":"gf2_rank","inputs":[{{"key":{{"kind":"state","name":"m"}},"digest":{}}}]}}"#,w.out);
+        assert!(run(&mut s,&q).contains(r#""value":{"type":"i128","data":"2"}"#));
+        assert!(s.execute_memory_json(r#"{"op":"identify","encoding":"gf2_rows","payload":{"width":"2","rows":["4"]}}"#,MemoryJsonLimits::default()).is_err());
+    }
+
+    #[test]
+    fn binary_and_output_bounds(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"","edits":[{"action":"put","key":{"kind":"fact","name":"bin"},"encoding":"hex","payload":"ff0080"}]}"#);
+        let q=r#"{"op":"recall","at":"1","roots":[{"kind":"fact","name":"bin"}]}"#;
+        assert!(run(&mut s,q).contains(r#""encoding":"hex","payload":"ff0080""#));
+        let limits=MemoryJsonLimits{max_response_bytes:20,..MemoryJsonLimits::default()};
+        assert!(matches!(s.execute_memory_json(q,limits),Err(MemoryJsonError::Limit(_))));
+        assert_eq!(s.commit_count(),2);
+    }
+}
