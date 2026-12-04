@@ -223,6 +223,20 @@ impl FusedExpression{
 
     pub fn width(&self)->usize{self.width}
 
+    /// Compact each stored operand without changing its observation
+    /// bindings. The work allowance is shared across the expression.
+    /// Resort after an exact change to preserve structural interning.
+    pub(crate) fn compact_storage(mut self,max_scratch_cells:usize,work:&mut usize)->Self{
+        for operand in &mut self.tensors{
+            if operand.tensor.ranks().iter().all(|&r|r==1){continue;}
+            if let Some(tensor)=operand.tensor.compact_for_storage(max_scratch_cells,work){
+                operand.tensor=tensor;
+            }
+        }
+        self.tensors.sort();
+        self
+    }
+
     fn prepare(&self,budget:usize)->Result<Prepared,Gf2Error>{
         let mut work=budget;
         let map=if let Some(base)=&self.base{
@@ -516,5 +530,20 @@ mod tests{
         assert_eq!(fallback.contraction.route,MemoryRoute::Primal);
         assert_eq!(fallback.contraction.result.value,r.contraction.result.value);
         assert!(fallback.contraction.streaming_declined);
+    }
+
+    #[test]
+    fn fused_storage_compacts_operands_without_changing_shared_bindings(){
+        let term=vec![vec![2,3],vec![1,2]];
+        let tensor=TensorTrain::from_separable_sum(&[1,2,3],
+            &[term.clone(),term.clone(),term],&mut 10000).unwrap();
+        let x=a(2,&[0],&[1,1],1);
+        let operand=TensorOperand::new(tensor,vec![x.clone(),x]).unwrap();
+        let original=FusedExpression::new(2,vec![operand],vec![],None).unwrap();
+        let compact=original.clone().compact_storage(65536,&mut 100000);
+        assert_eq!(compact.tensors[0].tensor.ranks(),vec![1,1,1]);
+        assert_eq!(compact.tensors[0].axes,original.tensors[0].axes);
+        assert_eq!(compact.contract(budget()).unwrap().result.value,
+            original.contract(budget()).unwrap().result.value);
     }
 }
