@@ -3913,8 +3913,18 @@ impl Database{
             q.join_predicates.iter().any(|(_,p)|scalar(p,&name)));
         direct||q.set_ops.iter().any(|(_,rhs)|Self::qualified_parameter_capture(rhs,outer))
     }
+    fn source_parameter_capture(q:&Select,outer:&str)->bool{
+        if q.relations.iter().any(|r|r.alias==outer){return false;}
+        let sole=q.relations.len()==1;
+        let argument=|n:&sql::Name|Self::dependent_source_argument(n,outer,sole);
+        q.relations.iter().any(|r|
+            r.series_source.as_ref().is_some_and(|s|s.input_columns.iter().flatten().any(&argument))||
+            r.unnest_source.as_ref().is_some_and(|s|Self::expansion_has_capture(&s.input,outer,sole))||
+            r.json_source.as_ref().is_some_and(|s|[&s.document,&s.path].iter().any(|a|
+                matches!(a,sql::JsonArgument::Column(n) if argument(n)))))
+    }
     fn lexical_parameter_capture(q:&Select,outer:&str)->bool{
-        Self::qualified_parameter_capture(q,outer)||
+        Self::qualified_parameter_capture(q,outer)||Self::source_parameter_capture(q,outer)||
             q.ctes.iter().any(|c|Self::lexical_parameter_capture(&c.source,outer))||
             q.set_ops.iter().any(|(_,rhs)|Self::lexical_parameter_capture(rhs,outer))
     }
@@ -3955,15 +3965,7 @@ impl Database{
             if self.deep_parameter_capture(rhs,outer,depth+1)?{return Ok(true);}
         }
         if !q.relations.iter().any(|r|r.alias==outer){
-            let argument=|n:&sql::Name|Self::dependent_source_argument(n,outer,q.relations.len()==1);
             for r in &q.relations{
-                if r.series_source.as_ref().is_some_and(|s|s.input_columns.iter().flatten()
-                    .any(&argument)){return Ok(true);}
-                if r.unnest_source.as_ref().is_some_and(|s|Self::expansion_has_capture(&s.input,outer,q.relations.len()==1))||
-                    r.json_source.as_ref().is_some_and(|s|[&s.document,&s.path].iter().any(|a|
-                        matches!(a,sql::JsonArgument::Column(n) if argument(n)))){
-                    return Ok(true);
-                }
                 if let Some(d)=&r.derived{
                     if !d.lateral&&self.deep_parameter_capture(&parse_subquery(self,&d.query)?,outer,depth+1)?{return Ok(true);}
                 }
@@ -7701,6 +7703,35 @@ mod computed_expansion_support_tests{
         let q="SELECT COUNT(*) FROM a CROSS JOIN LATERAL (SELECT u.v FROM unnest(list_value(a.k,a.k+1)) AS u(v)) d";
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(8200)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod chained_function_definition_capture_tests{
+    use super::*;
+    #[test]
+    fn lexical_capture_includes_only_source_arguments(){
+        let db=Database::default();
+        for sql in [
+            "WITH x AS (SELECT u.v FROM unnest(list_value(a.k,a.k+1)) AS u(v)) SELECT x.v FROM x",
+            "WITH x AS (SELECT r.v FROM range(a.k) AS r(v)) SELECT x.v FROM x",
+            "WITH x AS (SELECT e.key FROM json_each(a.j) AS e) SELECT x.key FROM x",
+        ]{
+            let q=parse_subquery(&db,sql).unwrap();
+            assert!(Database::lexical_parameter_capture(&q,"a"));
+            assert!(!Database::lexical_parameter_capture(&q,"unknown"));
+        }
+    }
+    #[test]
+    fn later_cte_function_argument_rewrites_prior_aliases(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (2),(4)"]{db.execute(q).unwrap();}
+        let sql="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (WITH x AS (SELECT r.v FROM unnest(list_value(a.k,p.u)) AS r(v)) SELECT x.v FROM x) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        let i=Value::Integer;
+        assert_eq!(rows,vec![vec![i(2),i(2)],vec![i(2),i(3)],vec![i(4),i(4)],vec![i(4),i(5)]]);
         assert_eq!(db.catalog.len(),1);
     }
 }
