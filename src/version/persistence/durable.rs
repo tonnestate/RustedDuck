@@ -112,7 +112,6 @@ fn open_wal(path:&Path)->Result<File>{
 #[derive(Debug,Default)]
 struct Budget{
     payload_bytes:usize,
-    entry_bytes:usize,
     key_bytes:usize,
     entries:usize,
     snapshot_keys:Vec<usize>,
@@ -170,7 +169,7 @@ impl Budget{
             add(&mut bytes,16,l.max_file_bytes,"archive bytes")?;
             add(&mut bytes,name.len(),l.max_file_bytes,"archive bytes")?;
         }
-        self.entry_bytes=bytes;Ok(())
+        Ok(())
     }
 }
 #[derive(Debug)]
@@ -252,12 +251,12 @@ fn apply_delta(store:&mut VersionStore,input:&[u8],budget:&mut Budget,l:DurableV
         let mut snapshot=Arc::clone(&store.commits[parents[0].0].snapshot);
         let edits=r.count(10)?;
         let base_len=snapshot.len();let base_keys=budget.snapshot_keys[parents[0].0];
-        let mut next_keys=base_keys;let mut peak=base_len;let mut peak_keys=base_keys;
-        let mut previous:Option<ObjectKey>=None;
+        let mut next_len=base_len;let mut next_keys=base_keys;
+        let mut delta:Vec<Change>=Vec::with_capacity(edits.min(4096));
         let mut delta_keys=0;
         for _ in 0..edits{
             let key=ObjectKey{kind:kind(r.byte()?)?,name:r.string()?};
-            if key.name.trim().is_empty()||previous.as_ref().map_or(false,|p|p>=&key){
+            if key.name.trim().is_empty()||delta.last().map_or(false,|p|p.key>=key){
                 return Err(DurableVersionError::Invalid("delta key order"));
             }
             add(&mut delta_keys,key.name.len(),l.archive.max_snapshot_key_bytes,"delta keys")?;
@@ -272,17 +271,23 @@ fn apply_delta(store:&mut VersionStore,input:&[u8],budget:&mut Budget,l:DurableV
             if old==after{return Err(DurableVersionError::Invalid("redundant delta"));}
             if old.is_none(){
                 add(&mut next_keys,key.name.len(),l.archive.max_snapshot_key_bytes,"snapshot keys")?;
-                peak=peak.max(snapshot.len().checked_add(1).ok_or(DurableVersionError::Limit("snapshot entries"))?);
-                peak_keys=peak_keys.max(next_keys);
-            }else if after.is_none(){next_keys-=key.name.len();}
-            if peak>l.archive.max_snapshot_entries||peak_keys>l.archive.max_snapshot_key_bytes{
-                return Err(DurableVersionError::Limit("snapshot expansion"));
+                next_len=next_len.checked_add(1).ok_or(DurableVersionError::Limit("snapshot entries"))?;
+            }else if after.is_none(){next_len-=1;next_keys-=key.name.len();}
+            delta.push(Change{key,before:old,after});
+        }
+        if !delta.is_empty()&&(base_len.max(next_len)>l.archive.max_snapshot_entries.saturating_sub(budget.entries)||
+            base_keys.max(next_keys)>l.archive.max_snapshot_key_bytes.saturating_sub(budget.key_bytes)){
+            return Err(DurableVersionError::Limit("snapshot expansion"));
+        }
+        // As with archive recovery, delete first so intermediate paths do
+        // not exceed the admitted logical snapshot sizes.
+        for change in &delta{
+            if change.after.is_none(){Arc::make_mut(&mut snapshot).remove(&change.key);}
+        }
+        for change in delta{
+            if let Some(id)=change.after{
+                Arc::make_mut(&mut snapshot).insert(change.key,id,store.content_digest(id).expect("content digest"));
             }
-            match after{
-                Some(id)=>{Arc::make_mut(&mut snapshot).insert(key.clone(),id,store.content_digest(id).expect("content digest"));}
-                None=>{Arc::make_mut(&mut snapshot).remove(&key);}
-            }
-            previous=Some(key);
         }
         if snapshot.merkle_digest()!=root{return Err(DurableVersionError::Invalid("snapshot root"));}
         store.commits.push(Commit{parents,message,snapshot});
@@ -461,5 +466,115 @@ impl DurableVersionStore{
         })();
         if let Err(e)=result{self.poisoned=true;return Err(e);}
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    struct Directory(PathBuf);
+    impl Directory{
+        fn new()->Self{
+            let p=std::env::temp_dir().join(format!("rd-mvc-wal-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+            std::fs::create_dir(&p).unwrap();Self(p)
+        }
+    }
+    impl Drop for Directory{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    fn write_fact(db:&mut DurableVersionStore,expected:usize,value:&str)->String{
+        db.execute_json(&format!(r#"{{"op":"remember","branch":"main","expected":"{expected}","message":"write","edits":[{{"action":"put","key":{{"kind":"fact","name":"x"}},"encoding":"utf8","payload":"{value}"}}]}}"#)).unwrap()
+    }
+    fn value(db:&DurableVersionStore)->Vec<u8>{
+        let s=db.store().unwrap();s.get(s.head("main").unwrap(),&ObjectKey::new(ObjectKind::Fact,"x")).unwrap().unwrap().to_vec()
+    }
+    #[test]
+    fn durable_replay_preserves_ids_branches_and_exact_history(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(write_fact(&mut db,0,"one"),r#"{"ok":true,"commit":"1"}"#);
+        db.execute_json(r#"{"op":"branch","name":"agent","at":"1"}"#).unwrap();
+        write_fact(&mut db,1,"two");
+        assert_eq!(db.sequence(),3);
+        let archive=db.store().unwrap().to_archive().unwrap();
+        assert!(matches!(DurableVersionStore::open(&d.0,l),Err(DurableVersionError::Locked)));
+        drop(db);
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.store().unwrap().to_archive().unwrap(),archive);
+        assert_eq!(db.sequence(),3);assert_eq!(value(&db),b"two");
+        db.checkpoint().unwrap();assert_eq!(db.journal_bytes(),HEADER);
+        drop(db);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.store().unwrap().to_archive().unwrap(),archive);
+        assert_eq!(db.sequence(),3);
+    }
+    #[test]
+    fn checkpoint_ahead_of_unrotated_journal_recovers(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        write_fact(&mut db,0,"one");
+        let archive=db.store.to_archive().unwrap();
+        // Simulate interruption after the checkpoint rename and before WAL rotation.
+        let checkpoint=checkpoint_bytes(&db.store,db.position,l).unwrap();
+        db.store.save_encoded_archive(&d.0.join("checkpoint.mvc"),checkpoint).unwrap();
+        drop(db);
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.store.to_archive().unwrap(),archive);
+        write_fact(&mut db,1,"two");drop(db);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.sequence(),2);assert_eq!(value(&db),b"two");
+    }
+    #[test]
+    fn incomplete_tail_is_truncated_but_complete_corruption_is_rejected(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        write_fact(&mut db,0,"one");
+        let good=db.journal_bytes();
+        let (next,_)=frame(db.position,b"not a complete transaction",l).unwrap();
+        drop(db);
+        let path=d.0.join("journal.mvc");
+        for cut in [1,FRAME_HEADER-1,FRAME_HEADER+1,next.len()-1]{
+            let mut f=OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&next[..cut]).unwrap();f.sync_all().unwrap();drop(f);
+            let db=DurableVersionStore::open(&d.0,l).unwrap();
+            assert_eq!(db.sequence(),1);assert_eq!(db.journal_bytes(),good);
+            assert_eq!(value(&db),b"one");drop(db);
+        }
+        let mut bytes=std::fs::read(&path).unwrap();
+        let end=bytes.len()-1;bytes[end]^=1;std::fs::write(&path,bytes).unwrap();
+        assert!(DurableVersionStore::open(&d.0,l).is_err());
+    }
+    #[test]
+    fn automatic_checkpoint_and_read_only_requests(){
+        let d=Directory::new();let l=DurableVersionLimits{checkpoint_bytes:1,..DurableVersionLimits::default()};
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        write_fact(&mut db,0,"one");
+        let response=db.execute_json(r#"{"op":"head","branch":"main"}"#).unwrap();
+        assert_eq!(response,r#"{"ok":true,"commit":"1"}"#);
+        assert_eq!(db.sequence(),1);assert_eq!(db.journal_bytes(),HEADER);
+        assert!(db.execute_json(r#"{"op":"remember","branch":"main","expected":"0","message":"stale","edits":[]}"#).is_err());
+        assert!(!db.is_poisoned());assert_eq!(db.sequence(),1);
+    }
+    #[test]
+    fn unpublishable_mutation_poisoned_and_not_recovered(){
+        let d=Directory::new();let l=DurableVersionLimits{max_frame_bytes:16,..DurableVersionLimits::default()};
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        let result=db.execute_json(r#"{"op":"branch","name":"agent","at":"0"}"#);
+        assert!(matches!(result,Err(DurableVersionError::Limit(_))));
+        assert!(db.is_poisoned());assert!(db.store().is_err());drop(db);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.sequence(),0);
+        assert!(db.store().unwrap().head("agent").is_err());
+    }
+    #[test]
+    fn graph_result_recovery_does_not_execute_recipe(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        db.execute_json(r#"{"op":"reason_graph_store","branch":"main","expected":"0","graph":{"nodes":[{"type":"integer","value":"7"},{"type":"integer","value":"9"},{"type":"apply","operation":"integer_multiply","operands":["0","1"]}],"outputs":["2"]},"output":{"kind":"state","name":"result"},"message":"derive"}"#).unwrap();
+        let expected=db.store.to_archive().unwrap();drop(db);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.store.to_archive().unwrap(),expected);
+        assert_eq!(db.store.graph_cache_stats().unwrap(),GraphCacheStats::default());
+        assert!(db.store.verify_stored_graph(CommitId(1),&ObjectKey::new(ObjectKind::State,"result"),GraphLimits::default()).unwrap());
     }
 }
