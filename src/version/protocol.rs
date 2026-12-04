@@ -624,6 +624,36 @@ impl VersionStore{
         }
         let max=limits.max_response_bytes;
         match op{
+            "knowledge_review_delta"=>{
+                f.allow(&["op","before","after"])?;
+                let mut index=self.review_index(f.id("before")?,ReviewLimits{
+                    knowledge:limits.context.knowledge,impact:impact_limits(limits),..ReviewLimits::default()})?;
+                let delta=index.advance(self,f.id("after")?)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&index.at().0.to_string())?;
+                w.raw(",\"clear\":")?;w.raw(if index.is_clear(){"true"}else{"false"})?;
+                w.raw(",\"transitions\":[")?;
+                for (i,t) in delta.transitions.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"key\":")?;w.key(&t.key)?;
+                    for (field,state) in [(",\"before\":",t.before),(",\"after\":",t.after)]{
+                        w.raw(field)?;
+                        match state{
+                            None=>w.raw("null")?,
+                            Some(s)=>w.string(match s{
+                                ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+                                ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+                                ReviewState::Missing=>"missing",
+                            })?,
+                        }
+                    }
+                    w.raw("}")?;
+                }
+                let s=delta.stats;
+                w.raw(&format!(r#"],"stats":{{"rechecked_keys":{},"reused_keys":{},"rechecked_edges":{},"revision_bytes":{},"closure_edges":{}}}}}"#,
+                    s.rechecked_keys,s.reused_keys,s.rechecked_edges,s.revision_bytes,s.closure_edges))?;
+                Ok(w.out)
+            }
             "knowledge_impact"=>{
                 f.allow(&["op","before","after"])?;
                 let mut index=self.knowledge_index(f.id("before")?,impact_limits(limits))?;
@@ -1040,6 +1070,23 @@ mod tests{
             Some(ReasonValue::Integer(81).to_payload().as_slice()));
         let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
         assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn incremental_review_json_reports_changed_freshness(){
+        let mut s=VersionStore::new();
+        let k=|name:&str|ObjectKey::new(ObjectKind::State,name);
+        let a=s.commit("main",s.genesis(),vec![Edit::Put(k("x"),b"x".to_vec()),
+            Edit::Put(k("y"),b"y".to_vec()),Edit::Put(k("untouched"),b"u".to_vec())],"base").unwrap();
+        let edge=s.derivation_edit(a,&k("y"),&[k("x")]).unwrap();
+        let b=s.commit("main",a,vec![edge],"derive").unwrap();
+        let c=s.commit("main",b,vec![Edit::Put(k("x"),b"new".to_vec())],"change").unwrap();
+        let q=format!(r#"{{"op":"knowledge_review_delta","before":"{}","after":"{}"}}"#,b.0,c.0);
+        let response=run(&mut s,&q);
+        assert!(response.contains(r#""clear":false"#));
+        assert!(response.contains(r#""before":"current","after":"needs_review""#));
+        assert!(response.contains(r#""rechecked_keys":2,"reused_keys":1"#));
+        assert!(!response.contains("untouched"));
     }
 
     #[test]
