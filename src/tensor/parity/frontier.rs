@@ -4,7 +4,7 @@
 //! keep their original keys, so suffix pruning and exact cancellation
 //! are unchanged. Only the current incoming bond is compressed.
 use super::{Spectrum,charge,checked_size};
-use crate::tensor::{factor_uncached,MAX_DIM};
+use crate::tensor::{rank_certificate::factor_runtime,MAX_DIM};
 use crate::gf2::{Gf2Error,dynamic::BitVector};
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -67,14 +67,14 @@ pub(super) fn attempt(live:&Spectrum,spectrum:&Spectrum,left:usize,right:usize,
         // A = S^T = U V, hence S = V^T U^T.
         let mut matrix=vec![vec![0i128;rows];left];
         for (i,v) in live.values().enumerate(){for j in 0..left{matrix[j][i]=v[j];}}
-        factor_uncached(&matrix,left,rows,Some(&mut trial))
+        factor_runtime(&matrix,policy.scratch_cells,&mut trial)
     })();
     let spent=cap-trial;
     charge(work,spent).ok()?;
     *remaining=remaining.checked_sub(spent)?;
     stats.discovery_work=stats.discovery_work.checked_add(spent)?;
     if spent!=0{stats.attempted+=1;}
-    let (u,v,_)=factor?;
+    let (u,v)=factor?;
     let rank=v.len();
     if rank==0||rank>=left{return None;}
     let transform=spectrum.len().checked_mul(left)?.checked_mul(rank)?.checked_mul(right)?
