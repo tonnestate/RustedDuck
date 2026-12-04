@@ -23,6 +23,8 @@ pub use replica::{PortableEdit, PortableCommit, ReplicaInventory, ReplicaBundle,
 mod knowledge;
 mod context;
 mod protocol;
+mod transaction;
+pub use transaction::{BatchLimits, BatchError, ReadView, ReadViewLimits, ReadViewError};
 mod reason;
 mod reason_cache;
 mod normal;
