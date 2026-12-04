@@ -52,6 +52,48 @@ impl Gf2NormalForm {
         for &row in &other.rows{union.insert(row)?;}
         Ok(self.rank()+other.rank()-union.rank())
     }
+    /// Membership by exact elimination against the canonical pivots.
+    pub fn contains(&self,mut row:u128)->Result<bool,ReasonError>{
+        if self.width<128&&row>>self.width!=0{return Err(ReasonError::Invalid("GF2 row outside width"));}
+        for &basis in self.rows.iter().rev(){
+            let pivot=127-basis.leading_zeros();
+            if (row>>pivot)&1!=0{row^=basis;}
+        }
+        Ok(row==0)
+    }
+    pub fn is_subspace_of(&self,other:&Self)->Result<bool,ReasonError>{
+        if self.width!=other.width{return Err(ReasonError::Invalid("GF2 width mismatch"));}
+        for &row in &self.rows{if !other.contains(row)?{return Ok(false);}}
+        Ok(true)
+    }
+    /// Canonical sum of the two row spaces.
+    pub fn sum_space(&self,other:&Self)->Result<Self,ReasonError>{
+        if self.width!=other.width{return Err(ReasonError::Invalid("GF2 width mismatch"));}
+        let mut rows=self.rows.clone();rows.extend_from_slice(&other.rows);
+        Self::from_rows(self.width,&rows)
+    }
+    /// Nullspace of the row matrix with the standard binary dot product.
+    /// Each free coordinate determines one basis vector, since reduced
+    /// pivot columns are unit columns.
+    pub fn orthogonal(&self)->Result<Self,ReasonError>{
+        let mut pivots=0u128;
+        for &row in &self.rows{pivots|=1u128<<(127-row.leading_zeros());}
+        let mut rows=Vec::with_capacity(self.width-self.rank());
+        for i in 0..self.width{
+            let free=1u128<<i;
+            if pivots&free!=0{continue;}
+            let mut row=free;
+            for &basis in &self.rows{
+                if basis&free!=0{row|=1u128<<(127-basis.leading_zeros());}
+            }
+            rows.push(row);
+        }
+        Self::from_rows(self.width,&rows)
+    }
+    /// (U intersection V) = (U^perp + V^perp)^perp.
+    pub fn intersection_space(&self,other:&Self)->Result<Self,ReasonError>{
+        self.orthogonal()?.sum_space(&other.orthogonal()?)?.orthogonal()
+    }
     pub(super) fn encoded_size(&self)->usize{24+16*self.rank()}
 }
 
@@ -90,6 +132,22 @@ mod tests{
             for (b,y) in &classes{
                 let size=(a&b).count_ones();
                 assert_eq!(x.intersection_dimension(y).unwrap(),size.trailing_zeros() as usize);
+                assert_eq!(span(x.intersection_space(y).unwrap().rows()),a&b);
+                assert_eq!(x.is_subspace_of(y).unwrap(),a&b==*a);
+                let mut sum=0u16;
+                for i in 0..8{for j in 0..8{
+                    if a&(1<<i)!=0&&b&(1<<j)!=0{sum|=1<<(i^j);}
+                }}
+                assert_eq!(span(x.sum_space(y).unwrap().rows()),sum);
+                let mut orth=0u16;
+                for i in 0u32..8{
+                    if (0u32..8).all(|j|a&(1<<j)==0||(i&j).count_ones()%2==0){
+                        orth|=1<<i;
+                    }
+                    assert_eq!(x.contains(i as u128).unwrap(),a&(1<<i)!=0);
+                }
+                assert_eq!(span(x.orthogonal().unwrap().rows()),orth);
+                assert_eq!(x.orthogonal().unwrap().orthogonal().unwrap(),*x);
             }
         }
     }
