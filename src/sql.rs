@@ -916,6 +916,20 @@ impl Parser<'_> {
             self.word("end")?;
             return Ok(Scalar::BinaryCall(if simple{crate::blob::Function::CaseValue}else{crate::blob::Function::CaseWhen},args));
         }
+        // DuckDB supports both POSITION(needle IN haystack) and the
+        // comma form POSITION(haystack, needle). Lower to the existing
+        // character-aware INSTR kernel; IN is a delimiter, not a predicate.
+        if matches!(self.peek(),Some(Token::Word(w)) if w=="position") &&
+            self.tokens.get(self.at+1)==Some(&Token::L){
+            self.next();self.expect(Token::L)?;
+            let first=self.scalar_concat(depth+1)?;
+            let in_form=self.eat("in");
+            if !in_form{self.expect(Token::Comma)?;}
+            let second=self.scalar(depth+1)?;
+            self.expect(Token::R)?;
+            let args=if in_form{vec![second,first]}else{vec![first,second]};
+            return Ok(Scalar::BinaryCall(crate::blob::Function::Instr,args));
+        }
         if self.eat("extract"){
             self.expect(Token::L)?;let part=self.ident()?;self.word("from")?;
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;
@@ -1637,7 +1651,7 @@ impl Parser<'_> {
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"position"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             if let Some(stat)=crate::statistics::Statistic::parse(&word){
@@ -4090,5 +4104,33 @@ mod values_independent_budget_tests{
         assert!(db.execute(&format!("VALUES {data}")).is_err());
         let sql=vec!["SELECT 1";34].join(" UNION ALL ");
         assert!(db.execute(&sql).is_err());
+    }
+}
+
+#[cfg(test)]
+mod position_compatibility_tests{
+    use crate::database::{Database,ResultSet,Value};
+
+    #[test]
+    fn both_position_forms_reuse_instr_character_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE position_test (id BIGINT, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO position_test VALUES (1,'ä🦆x'),(2,'abc'),(3,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(
+            "SELECT position('x' IN s),position(s,'x'),instr(s,'x') FROM position_test ORDER BY id"
+        ).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(3);3],vec![Value::Integer(0);3],vec![Value::Null;3]]);
+    }
+
+    #[test]
+    fn position_literals_nested_calls_and_arity(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute(
+            "SELECT position('x' IN concat('ab','x')),position('abc',''),position('z' IN 'abc')"
+        ).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(1),Value::Integer(0)]]);
+        for sql in ["SELECT position('x')","SELECT position('x','y','z')","SELECT position('x' IN)"]{
+            assert!(db.execute(sql).is_err());
+        }
     }
 }
