@@ -1,0 +1,597 @@
+//! Canonical SHA-256 identities and bounded version archive V1.
+//! Archive entries store payloads once and commits as first-parent deltas.
+//! The complete archive is checkpointed atomically on Unix, not appended
+//! transactionally. The checksum is not an authentication signature.
+
+use super::*;
+use sha2::{Digest, Sha256};
+use std::io::{self, Read};
+use std::path::Path;
+
+const MAGIC: &[u8; 8] = b"RDMVC001";
+const CONTENT_DOMAIN: &[u8] = b"RustedDuck/MVC/content/v1\0";
+const COMMIT_DOMAIN: &[u8] = b"RustedDuck/MVC/commit/v1\0";
+const ARCHIVE_DOMAIN: &[u8] = b"RustedDuck/MVC/archive/v1\0";
+
+pub type VersionDigest = [u8; 32];
+
+#[derive(Debug)]
+pub enum ArchiveError {
+    Invalid(&'static str),
+    Limit(&'static str),
+    DigestMismatch,
+    HashCollision,
+    Version(VersionError),
+    Io(io::Error),
+    /// Rename succeeded but directory synchronization failed.
+    PublicationUncertain(io::Error),
+}
+
+impl From<VersionError> for ArchiveError {
+    fn from(error: VersionError) -> Self { Self::Version(error) }
+}
+impl From<io::Error> for ArchiveError {
+    fn from(error: io::Error) -> Self { Self::Io(error) }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ArchiveLimits {
+    pub max_file_bytes: usize,
+    /// Independent cap for payloads, commits, branches and each delta.
+    pub max_records: usize,
+    pub max_payload_bytes: usize,
+    pub max_string_bytes: usize,
+    /// Cumulative entries in reconstructed, distinct snapshot maps.
+    pub max_snapshot_entries: usize,
+}
+
+impl Default for ArchiveLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 256 * 1024 * 1024,
+            max_records: 1_000_000,
+            max_payload_bytes: 32 * 1024 * 1024,
+            max_string_bytes: 64 * 1024,
+            max_snapshot_entries: 8_000_000,
+        }
+    }
+}
+
+fn hash(domain: &[u8], data: &[u8]) -> VersionDigest {
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(data);
+    h.finalize().into()
+}
+
+fn tag(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Fact => 0, ObjectKind::Rule => 1,
+        ObjectKind::Theorem => 2, ObjectKind::Proof => 3,
+        ObjectKind::Witness => 4, ObjectKind::Constraint => 5,
+        ObjectKind::Procedure => 6, ObjectKind::State => 7,
+        ObjectKind::Obligation => 8, ObjectKind::Source => 9,
+        ObjectKind::Relation => 10,
+    }
+}
+
+fn kind(tag: u8) -> Result<ObjectKind, ArchiveError> {
+    Ok(match tag {
+        0 => ObjectKind::Fact, 1 => ObjectKind::Rule,
+        2 => ObjectKind::Theorem, 3 => ObjectKind::Proof,
+        4 => ObjectKind::Witness, 5 => ObjectKind::Constraint,
+        6 => ObjectKind::Procedure, 7 => ObjectKind::State,
+        8 => ObjectKind::Obligation, 9 => ObjectKind::Source,
+        10 => ObjectKind::Relation,
+        _ => return Err(ArchiveError::Invalid("object kind")),
+    })
+}
+
+fn number(out: &mut Vec<u8>, value: usize) {
+    out.extend_from_slice(&(value as u64).to_le_bytes());
+}
+fn bytes(out: &mut Vec<u8>, value: &[u8]) {
+    number(out, value.len());
+    out.extend_from_slice(value);
+}
+fn key_bytes(out: &mut Vec<u8>, key: &ObjectKey) {
+    out.push(tag(key.kind));
+    bytes(out, key.name.as_bytes());
+}
+
+/// Hash only the canonical logical delta, message and ordered parent hashes.
+/// Local numeric identifiers and branch names are deliberately excluded.
+fn hash_commit(parents: &[VersionDigest], message: &str,
+    delta: &[Change], contents: &[VersionDigest]) -> VersionDigest
+{
+    let mut h = Sha256::new();
+    h.update(COMMIT_DOMAIN);
+    h.update([parents.len() as u8]);
+    for parent in parents { h.update(parent); }
+    h.update((message.len() as u64).to_le_bytes());
+    h.update(message.as_bytes());
+    h.update((delta.len() as u64).to_le_bytes());
+    for change in delta {
+        h.update([tag(change.key.kind)]);
+        h.update((change.key.name.len() as u64).to_le_bytes());
+        h.update(change.key.name.as_bytes());
+        match change.after {
+            None => h.update([0]),
+            Some(id) => {
+                h.update([1]);
+                h.update(contents[id.0]);
+            }
+        }
+    }
+    h.finalize().into()
+}
+
+impl VersionStore {
+    /// Domain-separated content hash, independent of local ContentId.
+    /// The exact-byte interner remains the authority for local equality.
+    pub fn content_digest(&self, id: ContentId) -> Option<VersionDigest> {
+        self.content(id).map(|p| hash(CONTENT_DOMAIN, p))
+    }
+
+    fn content_digests(&self) -> Result<Vec<VersionDigest>, ArchiveError> {
+        let mut digests = Vec::with_capacity(self.content.len());
+        let mut seen = BTreeSet::new();
+        for payload in &self.content {
+            let digest = hash(CONTENT_DOMAIN, payload.as_ref());
+            if !seen.insert(digest) { return Err(ArchiveError::HashCollision); }
+            digests.push(digest);
+        }
+        Ok(digests)
+    }
+
+    fn commit_delta(&self, id: CommitId) -> Result<Vec<Change>, ArchiveError> {
+        let commit = self.get_commit(id)?;
+        match commit.parents.first() {
+            Some(parent) => Ok(self.diff(*parent, id)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Stable commit digest for the logical history, even if equivalent
+    /// archives assign different local IDs. Identical commit events may
+    /// have the same digest; this is not an event UUID or signature.
+    pub fn commit_digest(&self, id: CommitId) -> Result<VersionDigest, ArchiveError> {
+        self.get_commit(id)?;
+        let contents = self.content_digests()?;
+        let mut commits = Vec::with_capacity(id.0 + 1);
+        for i in 0..=id.0 {
+            let commit = &self.commits[i];
+            let parents: Vec<_> = commit.parents.iter().map(|p| commits[p.0]).collect();
+            let delta = self.commit_delta(CommitId(i))?;
+            commits.push(hash_commit(&parents, &commit.message, &delta, &contents));
+        }
+        Ok(commits[id.0])
+    }
+
+    /// Complete checkpoint encoded as deduplicated payloads and object deltas.
+    /// This currently constructs a contiguous buffer; it is not an append WAL.
+    pub fn to_archive(&self) -> Result<Vec<u8>, ArchiveError> {
+        let contents = self.content_digests()?;
+        let mut out = MAGIC.to_vec();
+        number(&mut out, self.content.len());
+        for (payload, digest) in self.content.iter().zip(&contents) {
+            out.extend_from_slice(digest);
+            bytes(&mut out, payload.as_ref());
+        }
+        number(&mut out, self.commits.len());
+        let mut digests: Vec<VersionDigest> = Vec::with_capacity(self.commits.len());
+        for (i, commit) in self.commits.iter().enumerate() {
+            let parents: Vec<_> = commit.parents.iter().map(|p| digests[p.0]).collect();
+            let delta = self.commit_delta(CommitId(i))?;
+            let digest = hash_commit(&parents, &commit.message, &delta, &contents);
+            digests.push(digest);
+            out.extend_from_slice(&digest);
+            out.push(commit.parents.len() as u8);
+            for p in &commit.parents { number(&mut out, p.0); }
+            bytes(&mut out, commit.message.as_bytes());
+            number(&mut out, delta.len());
+            for change in delta {
+                key_bytes(&mut out, &change.key);
+                match change.after {
+                    None => out.push(0),
+                    Some(id) => { out.push(1); number(&mut out, id.0); }
+                }
+            }
+        }
+        number(&mut out, self.branches.len());
+        for (name, id) in &self.branches {
+            bytes(&mut out, name.as_bytes());
+            number(&mut out, id.0);
+        }
+        let checksum = hash(ARCHIVE_DOMAIN, &out);
+        out.extend_from_slice(&checksum);
+        Ok(out)
+    }
+
+    /// Validate every payload and commit, then reconstruct the complete store.
+    /// No partially validated state escapes. Limits also bound snapshot
+    /// expansion from compact histories; allocator overhead is not measured.
+    pub fn from_archive(input: &[u8], limits: ArchiveLimits)
+        -> Result<Self, ArchiveError>
+    {
+        if input.len() > limits.max_file_bytes {
+            return Err(ArchiveError::Limit("file bytes"));
+        }
+        let body_len = input.len().checked_sub(32)
+            .ok_or(ArchiveError::Invalid("short archive"))?;
+        let (body, footer) = input.split_at(body_len);
+        if hash(ARCHIVE_DOMAIN, body).as_slice() != footer {
+            return Err(ArchiveError::DigestMismatch);
+        }
+        let mut r = Reader { remaining: body, limits };
+        if r.take(MAGIC.len())? != MAGIC.as_slice() {
+            return Err(ArchiveError::Invalid("archive version"));
+        }
+
+        let mut store = VersionStore::new();
+        store.commits.clear();
+        store.branches.clear();
+        let n = r.count(40)?;
+        let mut contents = Vec::with_capacity(n);
+        let mut seen = BTreeSet::new();
+        for i in 0..n {
+            let expected = r.digest()?;
+            let payload = r.blob(limits.max_payload_bytes)?;
+            if hash(CONTENT_DOMAIN, payload) != expected {
+                return Err(ArchiveError::DigestMismatch);
+            }
+            if !seen.insert(expected) {
+                if store.interned.contains_key(payload) {
+                    return Err(ArchiveError::Invalid("duplicate payload"));
+                }
+                return Err(ArchiveError::HashCollision);
+            }
+            if store.intern(payload.to_vec()) != ContentId(i) {
+                return Err(ArchiveError::Invalid("duplicate payload"));
+            }
+            contents.push(expected);
+        }
+
+        let n = r.count(49)?;
+        if n == 0 { return Err(ArchiveError::Invalid("missing genesis")); }
+        let mut digests: Vec<VersionDigest> = Vec::with_capacity(n);
+        let mut allocated_entries = 0usize;
+        for i in 0..n {
+            let expected = r.digest()?;
+            let parent_count = r.byte()? as usize;
+            if (i == 0 && parent_count != 0) || (i != 0 && !(1..=2).contains(&parent_count)) {
+                return Err(ArchiveError::Invalid("parent count"));
+            }
+            let mut parents = Vec::with_capacity(parent_count);
+            for _ in 0..parent_count {
+                let p = CommitId(r.number()?);
+                if p.0 >= i || parents.contains(&p) {
+                    return Err(ArchiveError::Invalid("parent order"));
+                }
+                parents.push(p);
+            }
+            let message = r.string()?;
+            let edits = r.count(10)?;
+            if i == 0 && (message != "genesis" || edits != 0) {
+                return Err(ArchiveError::Invalid("genesis"));
+            }
+            let base = match parents.first() {
+                Some(p) => Arc::clone(&store.commits[p.0].snapshot),
+                None => Arc::new(BTreeMap::new()),
+            };
+            let mut delta: Vec<Change> = Vec::with_capacity(edits);
+            let mut next_len = base.len();
+            for _ in 0..edits {
+                let key = ObjectKey { kind: kind(r.byte()?)?, name: r.string()? };
+                if key.name.trim().is_empty() {
+                    return Err(ArchiveError::Invalid("empty object name"));
+                }
+                if delta.last().map_or(false, |prev| prev.key >= key) {
+                    return Err(ArchiveError::Invalid("noncanonical delta"));
+                }
+                let before = base.get(&key).copied();
+                let after = match r.byte()? {
+                    0 => None,
+                    1 => {
+                        let id = ContentId(r.number()?);
+                        if id.0 >= contents.len() {
+                            return Err(ArchiveError::Invalid("content reference"));
+                        }
+                        Some(id)
+                    }
+                    _ => return Err(ArchiveError::Invalid("delta opcode")),
+                };
+                if before == after {
+                    return Err(ArchiveError::Invalid("redundant delta"));
+                }
+                match (before, after) {
+                    (None, Some(_)) => {
+                        next_len = next_len.checked_add(1)
+                            .ok_or(ArchiveError::Limit("snapshot entries"))?;
+                    }
+                    (Some(_), None) => next_len -= 1,
+                    _ => {}
+                }
+                delta.push(Change { key, before, after });
+            }
+            let parent_hashes: Vec<_> = parents.iter().map(|p| digests[p.0]).collect();
+            if hash_commit(&parent_hashes, &message, &delta, &contents) != expected {
+                return Err(ArchiveError::DigestMismatch);
+            }
+
+            // Arc::make_mut temporarily clones the entire parent map even
+            // when the result deletes most of its keys. Charge that cost too.
+            let snapshot = if delta.is_empty() { base } else {
+                let peak_entries = base.len().max(next_len);
+                allocated_entries = allocated_entries.checked_add(peak_entries)
+                    .ok_or(ArchiveError::Limit("snapshot entries"))?;
+                if allocated_entries > limits.max_snapshot_entries {
+                    return Err(ArchiveError::Limit("snapshot entries"));
+                }
+                let mut next = base;
+                // Delete first so temporary entry count never exceeds max.
+                for change in &delta {
+                    if change.after.is_none() {
+                        Arc::make_mut(&mut next).remove(&change.key);
+                    }
+                }
+                for change in delta {
+                    if let Some(id) = change.after {
+                        Arc::make_mut(&mut next).insert(change.key, id);
+                    }
+                }
+                next
+            };
+            digests.push(expected);
+            store.commits.push(Commit { parents, message, snapshot });
+        }
+
+        let n = r.count(16)?;
+        for _ in 0..n {
+            let name = r.string()?;
+            let id = CommitId(r.number()?);
+            if name.trim().is_empty() || id.0 >= store.commits.len()
+                || store.branches.keys().next_back().map_or(false, |prev| prev >= &name)
+            {
+                return Err(ArchiveError::Invalid("branch reference"));
+            }
+            store.branches.insert(name, id);
+        }
+        if !store.branches.contains_key("main") || !r.remaining.is_empty() {
+            return Err(ArchiveError::Invalid("branch table or trailing data"));
+        }
+        Ok(store)
+    }
+
+    /// Read at most max_file_bytes + 1 bytes, including concurrent growth.
+    pub fn load_archive(path: impl AsRef<Path>, limits: ArchiveLimits)
+        -> Result<Self, ArchiveError>
+    {
+        let file = std::fs::File::open(path)?;
+        let mut reader = file.take((limits.max_file_bytes as u64).saturating_add(1));
+        let mut input = Vec::new();
+        reader.read_to_end(&mut input)?;
+        Self::from_archive(&input, limits)
+    }
+
+    /// Single-owner Unix checkpoint: write a fresh temporary sibling, sync
+    /// file, atomically rename, sync the directory. No concurrent-writer
+    /// arbitration or compare-and-set across processes is provided.
+    #[cfg(unix)]
+    pub fn save_archive_atomic(&self, path: impl AsRef<Path>)
+        -> Result<(), ArchiveError>
+    {
+        use std::fs::{File, OpenOptions};
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let input = self.to_archive()?;
+        let path = path.as_ref();
+        let name = path.file_name().ok_or(ArchiveError::Invalid("archive path"))?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = File::open(parent)?;
+        let mut opened = None;
+        for _ in 0..64 {
+            let mut temp = std::ffi::OsString::from(".");
+            temp.push(name);
+            temp.push(format!(".mvc-{}-{}.tmp", std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)));
+            let temp = parent.join(temp);
+            match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp) {
+                Ok(file) => { opened = Some((temp, file)); break; }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let (temp, mut file) = opened.ok_or_else(|| io::Error::new(
+            io::ErrorKind::AlreadyExists, "temporary checkpoint names exhausted"))?;
+        let write_result = file.write_all(&input).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&temp, path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.into());
+        }
+        directory.sync_all().map_err(ArchiveError::PublicationUncertain)
+    }
+}
+
+struct Reader<'a> {
+    remaining: &'a [u8],
+    limits: ArchiveLimits,
+}
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ArchiveError> {
+        if n > self.remaining.len() {
+            return Err(ArchiveError::Invalid("truncated record"));
+        }
+        let (value, rest) = self.remaining.split_at(n);
+        self.remaining = rest;
+        Ok(value)
+    }
+    fn byte(&mut self) -> Result<u8, ArchiveError> { Ok(self.take(1)?[0]) }
+    fn digest(&mut self) -> Result<VersionDigest, ArchiveError> {
+        Ok(self.take(32)?.try_into().expect("fixed-size digest"))
+    }
+    fn number(&mut self) -> Result<usize, ArchiveError> {
+        let n = u64::from_le_bytes(self.take(8)?.try_into().expect("fixed-size integer"));
+        usize::try_from(n).map_err(|_| ArchiveError::Limit("integer width"))
+    }
+    fn count(&mut self, min_record_bytes: usize) -> Result<usize, ArchiveError> {
+        let n = self.number()?;
+        if n > self.limits.max_records {
+            return Err(ArchiveError::Limit("record count"));
+        }
+        if n > self.remaining.len() / min_record_bytes {
+            return Err(ArchiveError::Invalid("record count exceeds input"));
+        }
+        Ok(n)
+    }
+    fn blob(&mut self, max: usize) -> Result<&'a [u8], ArchiveError> {
+        let n = self.number()?;
+        if n > max { return Err(ArchiveError::Limit("blob length")); }
+        self.take(n)
+    }
+    fn string(&mut self) -> Result<String, ArchiveError> {
+        let max = self.limits.max_string_bytes;
+        let s = std::str::from_utf8(self.blob(max)?)
+            .map_err(|_| ArchiveError::Invalid("invalid UTF-8"))?;
+        Ok(s.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(name: &str) -> ObjectKey { ObjectKey::new(ObjectKind::Fact, name) }
+    fn put(name: &str, value: &[u8]) -> Edit { Edit::Put(key(name), value.to_vec()) }
+    fn resign(bytes: &mut Vec<u8>) {
+        bytes.truncate(bytes.len() - 32);
+        let digest = hash(ARCHIVE_DOMAIN, bytes);
+        bytes.extend_from_slice(&digest);
+    }
+
+    #[test]
+    fn stable_identity_excludes_local_ids() {
+        let mut a = VersionStore::new();
+        let mut b = VersionStore::new();
+        let root = a.genesis();
+        let c1 = a.commit("main", root, vec![put("a", b"one"), put("b", b"two")], "same").unwrap();
+        let c2 = b.commit("main", root, vec![put("b", b"two"), put("a", b"one")], "same").unwrap();
+        let id1 = a.get_commit(c1).unwrap().snapshot()[&key("a")];
+        let id2 = b.get_commit(c2).unwrap().snapshot()[&key("a")];
+        assert_ne!(id1, id2);
+        assert_eq!(a.content_digest(id1), b.content_digest(id2));
+        assert_eq!(a.commit_digest(c1).unwrap(), b.commit_digest(c2).unwrap());
+    }
+
+    #[test]
+    fn archive_roundtrip_preserves_history_branches_and_merge() {
+        let mut s = VersionStore::new();
+        let root = s.genesis();
+        let base = s.commit("main", root, vec![put("x", b"a"), put("y", b"a")], "base").unwrap();
+        s.create_branch("agent", base).unwrap();
+        let l = s.commit("main", base, vec![Edit::Remove(key("x"))], "left").unwrap();
+        let r = s.commit("agent", base, vec![put("z", b"b")], "right").unwrap();
+        let m = s.merge("main", l, r, "merge").unwrap();
+        let empty = s.commit("main", m, vec![], "note").unwrap();
+        let encoded = s.to_archive().unwrap();
+        let t = VersionStore::from_archive(&encoded, ArchiveLimits::default()).unwrap();
+        assert_eq!(t.to_archive().unwrap(), encoded);
+        assert_eq!(t.head("main").unwrap(), empty);
+        assert_eq!(t.head("agent").unwrap(), r);
+        assert_eq!(t.get_commit(m).unwrap().parents(), &[l, r]);
+        assert_eq!(t.get(base, &key("x")).unwrap(), Some(&b"a"[..]));
+        assert_eq!(t.get(m, &key("x")).unwrap(), None);
+        assert_eq!(t.get(m, &key("z")).unwrap(), Some(&b"b"[..]));
+        assert_eq!(t.content_count(), 2);
+        assert_eq!(t.commit_digest(empty).unwrap(), s.commit_digest(empty).unwrap());
+        assert!(Arc::ptr_eq(&t.commits[m.0].snapshot, &t.commits[empty.0].snapshot));
+    }
+
+    #[test]
+    fn archive_and_inner_digest_tampering_rejected() {
+        let mut s = VersionStore::new();
+        s.commit("main", s.genesis(), vec![put("x", b"abc")], "entry").unwrap();
+        let bytes = s.to_archive().unwrap();
+        let mut corrupt = bytes.clone();
+        // first content payload: magic, count, digest, length
+        corrupt[8 + 8 + 32 + 8] ^= 1;
+        assert!(matches!(VersionStore::from_archive(&corrupt, ArchiveLimits::default()),
+            Err(ArchiveError::DigestMismatch)));
+        resign(&mut corrupt);
+        assert!(matches!(VersionStore::from_archive(&corrupt, ArchiveLimits::default()),
+            Err(ArchiveError::DigestMismatch)));
+        for i in [0, 8, 32, bytes.len() - 1] {
+            assert!(VersionStore::from_archive(&bytes[..i], ArchiveLimits::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_genesis_rejected_even_with_recomputed_footer() {
+        let mut bytes = VersionStore::new().to_archive().unwrap();
+        // magic, zero content count, commit count, genesis digest
+        bytes[8 + 8 + 8 + 32] = 1;
+        resign(&mut bytes);
+        assert!(matches!(VersionStore::from_archive(&bytes, ArchiveLimits::default()),
+            Err(ArchiveError::Invalid("parent count"))));
+    }
+
+    #[test]
+    fn bounded_reconstruction_and_record_limits() {
+        let mut s = VersionStore::new();
+        let a = s.commit("main", s.genesis(), vec![put("a", b"x"), put("b", b"x")], "a").unwrap();
+        s.commit("main", a, vec![put("a", b"y")], "b").unwrap();
+        let bytes = s.to_archive().unwrap();
+        for limits in [
+            ArchiveLimits { max_file_bytes: bytes.len() - 1, ..ArchiveLimits::default() },
+            ArchiveLimits { max_records: 1, ..ArchiveLimits::default() },
+            ArchiveLimits { max_snapshot_entries: 3, ..ArchiveLimits::default() },
+            ArchiveLimits { max_payload_bytes: 0, ..ArchiveLimits::default() },
+            ArchiveLimits { max_string_bytes: 0, ..ArchiveLimits::default() },
+        ] {
+            assert!(matches!(VersionStore::from_archive(&bytes, limits), Err(ArchiveError::Limit(_))));
+        }
+    }
+
+    #[test]
+    fn one_payload_and_one_delta_per_revision() {
+        let mut s = VersionStore::new();
+        let initial: Vec<_> = (0..1000).map(|i| put(&format!("obj-{i:04}"), b"same")).collect();
+        let mut head = s.commit("main", s.genesis(), initial, "base").unwrap();
+        let base_size = s.to_archive().unwrap().len();
+        for i in 0..100 {
+            head = s.commit("main", head, vec![put("obj-0000", if i % 2 == 0 { b"new" } else { b"same" })], "delta").unwrap();
+        }
+        let archive = s.to_archive().unwrap();
+        assert_eq!(s.content_count(), 2);
+        assert!(archive.len() - base_size < 12_000);
+        let restored = VersionStore::from_archive(&archive, ArchiveLimits::default()).unwrap();
+        assert_eq!(restored.head("main").unwrap(), head);
+        assert_eq!(restored.get(head, &key("obj-0000")).unwrap(), Some(&b"same"[..]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_checkpoint_replaces_complete_archive() {
+        let dir = std::env::temp_dir().join(format!("rd-mvc-test-{}", std::process::id()));
+        // This fixture is unique within this test binary.
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("history.mvc");
+        let mut s = VersionStore::new();
+        s.save_archive_atomic(&path).unwrap();
+        let head = s.commit("main", s.genesis(), vec![put("x", b"new")], "next").unwrap();
+        s.save_archive_atomic(&path).unwrap();
+        let reopened = VersionStore::load_archive(&path, ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.head("main").unwrap(), head);
+        assert_eq!(reopened.get(head, &key("x")).unwrap(), Some(&b"new"[..]));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
