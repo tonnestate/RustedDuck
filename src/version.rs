@@ -42,7 +42,8 @@ pub use context::{ContextLimits, ContextPolicy, ContextError, ContextEntry,
 pub use codec::{decode_i64_vector, encode_i64_vector};
 pub use persistence::{ArchiveError, ArchiveLimits, VersionDigest};
 #[cfg(unix)]
-pub use persistence::{DurableVersionStore, DurableVersionLimits, DurableVersionError};
+pub use persistence::{DurableVersionStore, DurableVersionLimits, DurableVersionError,
+    DurableRevision, AgentReadView, SharedDurableVersionStore};
 pub use knowledge::{Derivation, Refutation, Revision, KnowledgeAudit, KnowledgeError,
     KnowledgeLimits, KnowledgeDelta, ReviewIssue, ReviewState, CheckedMergeError};
 
