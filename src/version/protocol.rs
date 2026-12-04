@@ -462,6 +462,14 @@ impl VersionStore{
                 w.raw(",\"payloads\":")?;w.payloads(&next)?;w.transfer_stats(&next)?;
                 w.raw("}")?;Ok(w.out)
             }
+            "reason_cache_stats"=>{
+                f.allow(&["op"])?;
+                let stats=self.reason_cache_stats().ok_or(MemoryJsonError::Invalid("cache unavailable"))?;
+                let mut w=Writer::new(max);
+                w.raw(&format!(r#"{{"ok":true,"hits":"{}","misses":"{}","evictions":"{}","skipped":"{}","entries":"{}","result_bytes":"{}"}}"#,
+                    stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.result_bytes))?;
+                Ok(w.out)
+            }
             "reason"=>{
                 f.allow(&["op","at","operation","inputs"])?;
                 let result=self.reason(f.id("at")?,reason_op(f.text("operation")?)?,&reason_inputs(&f)?,reason_limits(limits))?;
@@ -572,6 +580,19 @@ mod tests{
             r#"{"ok":true,"reproduced":true}"#);
         assert!(s.execute_memory_json(&q,MemoryJsonLimits::default()).is_err());
     }
+    #[test]
+    fn reason_cache_stats_json(){
+        let mut s=VersionStore::new();
+        assert_eq!(run(&mut s,r#"{"op":"reason_cache_stats"}"#),
+            r#"{"ok":true,"hits":"0","misses":"0","evictions":"0","skipped":"0","entries":"0","result_bytes":"0"}"#);
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"vectors","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","3"]}]}"#);
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let r=s.revision(CommitId(1),&x).unwrap();let mut w=Writer::new(100);w.hex(&r.digest).unwrap();
+        let q=format!(r#"{{"op":"reason","at":"1","operation":"sum","inputs":[{{"key":{{"kind":"state","name":"x"}},"digest":{}}}]}}"#,w.out);
+        run(&mut s,&q);run(&mut s,&q);
+        assert!(run(&mut s,r#"{"op":"reason_cache_stats"}"#).contains(r#""hits":"1","misses":"1""#));
+    }
+
     #[test]
     fn explicit_gf2_json_matrix(){
         let mut s=VersionStore::new();
