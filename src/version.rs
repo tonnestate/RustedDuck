@@ -6,11 +6,13 @@
 //! V2 optionally compresses explicitly tagged numerical vectors using
 //! verified Newton-polynomial differences or sparse replacements.
 //! V3 adds exact structural record deltas and a cost-selected key dictionary.
-//! Snapshots share immutable payloads but currently copy their ordered map.
+//! Snapshots share immutable payloads and compressed Merkle trie subtrees.
 //! No SQL integration, semantic equivalence or concurrent writer protocol.
 
 mod codec;
 mod structural_codec;
+mod merkle;
+pub use merkle::{Snapshot, SnapshotDiffStats};
 mod persistence;
 mod knowledge;
 mod context;
@@ -60,8 +62,6 @@ pub struct ContentId(usize);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct CommitId(usize);
-
-pub type Snapshot = BTreeMap<ObjectKey, ContentId>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Edit {
@@ -143,7 +143,7 @@ impl VersionStore {
         let root = Commit {
             parents: Vec::new(),
             message: String::from("genesis"),
-            snapshot: Arc::new(BTreeMap::new()),
+            snapshot: Arc::new(Snapshot::new()),
         };
         Self {
             content: Vec::new(),
@@ -239,7 +239,10 @@ impl VersionStore {
             match edit {
                 Edit::Put(key, bytes) => {
                     let id = self.intern(bytes);
-                    if next.get(&key) != Some(&id) { Arc::make_mut(&mut next).insert(key, id); }
+                    if next.get(&key) != Some(&id) {
+                        let digest = self.content_digest(id).expect("interned content");
+                        Arc::make_mut(&mut next).insert(key, id, digest);
+                    }
                 }
                 Edit::Remove(key) => { Arc::make_mut(&mut next).remove(&key); }
             }
@@ -252,40 +255,20 @@ impl VersionStore {
     pub fn diff(&self, from: CommitId, to: CommitId)
         -> Result<Vec<Change>, VersionError>
     {
-        let a = &self.get_commit(from)?.snapshot;
-        let b = &self.get_commit(to)?.snapshot;
-        if Arc::ptr_eq(a, b) { return Ok(Vec::new()); }
-        // Both maps are canonically ordered. Merge their iterators rather
-        // than allocating a key union and performing repeated tree lookups.
-        let mut left = a.iter().peekable();
-        let mut right = b.iter().peekable();
-        let mut result = Vec::new();
-        loop {
-            let order = match (left.peek(), right.peek()) {
-                (Some((l, _)), Some((r, _))) => l.cmp(r),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => break,
-            };
-            match order {
-                std::cmp::Ordering::Less => {
-                    let (key, value) = left.next().expect("peeked entry");
-                    result.push(Change { key: key.clone(), before: Some(*value), after: None });
-                }
-                std::cmp::Ordering::Greater => {
-                    let (key, value) = right.next().expect("peeked entry");
-                    result.push(Change { key: key.clone(), before: None, after: Some(*value) });
-                }
-                std::cmp::Ordering::Equal => {
-                    let (key, before) = left.next().expect("peeked entry");
-                    let (_, after) = right.next().expect("peeked entry");
-                    if before != after {
-                        result.push(Change { key: key.clone(), before: Some(*before), after: Some(*after) });
-                    }
-                }
-            }
-        }
-        Ok(result)
+        Ok(self.diff_with_stats(from,to)?.0)
+    }
+
+    /// Exact diff with structural sharing diagnostics. Identical pointers
+    /// skip complete subtrees; equal digests alone never skip comparison.
+    pub fn diff_with_stats(&self,from:CommitId,to:CommitId)
+        ->Result<(Vec<Change>,SnapshotDiffStats),VersionError>{
+        let a=self.get_commit(from)?.snapshot();
+        let b=self.get_commit(to)?.snapshot();
+        Ok(a.changes(b))
+    }
+
+    pub fn snapshot_digest(&self,at:CommitId)->Result<VersionDigest,VersionError>{
+        Ok(self.get_commit(at)?.snapshot().merkle_digest())
     }
 
     fn ancestors(&self, id: CommitId) -> Result<BTreeSet<CommitId>, VersionError> {
@@ -322,26 +305,30 @@ impl VersionStore {
         let base_id = self.merge_base(expected, source)?;
         if base_id == source { return Ok(MergePlan::Existing(expected)); }
         if base_id == expected { return Ok(MergePlan::Existing(source)); }
-        let base = self.get_commit(base_id)?.snapshot();
-        let target = self.get_commit(expected)?.snapshot();
-        let other = self.get_commit(source)?.snapshot();
-        let keys: BTreeSet<_> = base.keys().chain(target.keys()).chain(other.keys()).collect();
-        let mut merged = BTreeMap::new();
+        let target = &self.get_commit(expected)?.snapshot;
+        let mut merged = Arc::clone(target);
         let mut conflicts = Vec::new();
-        for key in keys {
-            let b = base.get(key).copied();
-            let t = target.get(key).copied();
-            let s = other.get(key).copied();
-            let value = if t == s || s == b { t }
-                else if t == b { s }
-                else {
-                    conflicts.push(Conflict { key: key.clone(), base: b, target: t, source: s });
-                    continue;
-                };
-            if let Some(id) = value { merged.insert(key.clone(), id); }
+        // Only source-side changes can modify the target or cause conflicts.
+        // The trie diff skips shared source/base subtrees.
+        for change in self.diff(base_id,source)? {
+            let b=change.before;
+            let t=target.get(&change.key).copied();
+            let s=change.after;
+            if t==s{continue;}
+            if t!=b{
+                conflicts.push(Conflict{key:change.key,base:b,target:t,source:s});
+                continue;
+            }
+            match s{
+                Some(id)=>{
+                    let digest=self.content_digest(id).expect("snapshot content");
+                    Arc::make_mut(&mut merged).insert(change.key,id,digest);
+                }
+                None=>{Arc::make_mut(&mut merged).remove(&change.key);}
+            }
         }
-        if !conflicts.is_empty() { return Err(VersionError::MergeConflict(conflicts)); }
-        Ok(MergePlan::New(Arc::new(merged)))
+        if !conflicts.is_empty(){return Err(VersionError::MergeConflict(conflicts));}
+        Ok(MergePlan::New(merged))
     }
 
     fn apply_merge(&mut self, branch: &str, expected: CommitId, source: CommitId,
@@ -407,6 +394,29 @@ mod tests {
         assert_eq!(store.diff(b,a).unwrap(), reverse);
         assert!(store.diff(b,empty).unwrap().is_empty());
         assert!(store.diff(b,b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn merkle_snapshot_sharing_and_merge_history(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let edits=(0..1024).map(|i|put(&format!("object-{i:04}"),b"base")).collect();
+        let a=s.commit("main",root,edits,"base").unwrap();
+        s.create_branch("agent",a).unwrap();
+        let b=s.commit("main",a,vec![put("object-0042",b"main")],"main").unwrap();
+        let c=s.commit("agent",a,vec![put("object-0111",b"agent")],"agent").unwrap();
+        let m=s.merge("main",b,c,"merge").unwrap();
+        let (diff,stats)=s.diff_with_stats(b,m).unwrap();
+        assert_eq!(diff.len(),1);assert_eq!(stats.skipped_entries,1023);
+        assert_eq!(s.get(m,&key("object-0042")).unwrap(),Some(&b"main"[..]));
+        assert_eq!(s.get(m,&key("object-0111")).unwrap(),Some(&b"agent"[..]));
+        let empty=s.commit("main",m,vec![],"empty").unwrap();
+        assert_eq!(s.snapshot_digest(m).unwrap(),s.snapshot_digest(empty).unwrap());
+        assert_eq!(s.diff_with_stats(m,empty).unwrap().1.skipped_entries,1024);
+        let bytes=s.to_structural_archive().unwrap();
+        let reopened=VersionStore::from_archive(&bytes,ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.snapshot_digest(m).unwrap(),s.snapshot_digest(m).unwrap());
+        assert_eq!(reopened.commit_digest(m).unwrap(),s.commit_digest(m).unwrap());
+        assert_eq!(reopened.diff_with_stats(b,m).unwrap().1.skipped_entries,1023);
     }
 
     #[test]
