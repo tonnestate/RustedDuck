@@ -207,20 +207,20 @@ const RECIPE_MAGIC:&[u8;8]=b"RDREAS01";
 fn recipe_key(output:&ObjectKey)->ObjectKey{
     ObjectKey::new(ObjectKind::Procedure,format!("mvc:reason:v1:{}",output.name))
 }
-fn op_tag(op:ReasonOp)->u8{
+pub(super) fn op_tag(op:ReasonOp)->u8{
     match op{
         ReasonOp::Sum=>0,ReasonOp::Dot=>1,ReasonOp::Add=>2,ReasonOp::Equal=>3,
         ReasonOp::Gf2Rank=>4,ReasonOp::Gf2Intersection=>5,ReasonOp::Gf2SpanEqual=>6,
     }
 }
-fn op_from_tag(tag:u8)->Result<ReasonOp,ReasonError>{
+pub(super) fn op_from_tag(tag:u8)->Result<ReasonOp,ReasonError>{
     Ok(match tag{
         0=>ReasonOp::Sum,1=>ReasonOp::Dot,2=>ReasonOp::Add,3=>ReasonOp::Equal,
         4=>ReasonOp::Gf2Rank,5=>ReasonOp::Gf2Intersection,6=>ReasonOp::Gf2SpanEqual,
         _=>return Err(ReasonError::Invalid("recipe operation")),
     })
 }
-fn key_tag(k:ObjectKind)->u8{
+pub(super) fn key_tag(k:ObjectKind)->u8{
     match k{
         ObjectKind::Fact=>0,ObjectKind::Rule=>1,ObjectKind::Theorem=>2,
         ObjectKind::Proof=>3,ObjectKind::Witness=>4,ObjectKind::Constraint=>5,
@@ -228,7 +228,7 @@ fn key_tag(k:ObjectKind)->u8{
         ObjectKind::Source=>9,ObjectKind::Relation=>10,
     }
 }
-fn key_kind(tag:u8)->Result<ObjectKind,ReasonError>{
+pub(super) fn key_kind(tag:u8)->Result<ObjectKind,ReasonError>{
     Ok(match tag{
         0=>ObjectKind::Fact,1=>ObjectKind::Rule,2=>ObjectKind::Theorem,
         3=>ObjectKind::Proof,4=>ObjectKind::Witness,5=>ObjectKind::Constraint,
@@ -248,7 +248,7 @@ fn encode_recipe(op:ReasonOp,inputs:&[Revision])->Result<Vec<u8>,ReasonError>{
     }
     Ok(out)
 }
-fn take<'a>(rest:&mut &'a [u8],n:usize)->Result<&'a [u8],ReasonError>{
+pub(super) fn take<'a>(rest:&mut &'a [u8],n:usize)->Result<&'a [u8],ReasonError>{
     if n>rest.len(){return Err(ReasonError::Invalid("truncated recipe"));}
     let (a,b)=rest.split_at(n);*rest=b;Ok(a)
 }
