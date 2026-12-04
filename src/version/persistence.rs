@@ -10,6 +10,11 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
 
+#[cfg(unix)]
+mod durable;
+#[cfg(unix)]
+pub use durable::{DurableVersionStore, DurableVersionLimits, DurableVersionError};
+
 const MAGIC: &[u8; 8] = b"RDMVC001";
 const COMPACT_MAGIC: &[u8; 8] = b"RDMVC002";
 const STRUCTURAL_MAGIC: &[u8; 8] = b"RDMVC003";
