@@ -1,0 +1,465 @@
+//! Bounded JSON command interface for the native MVC knowledge store.
+//! Local commit IDs are decimal strings, content digests are hex strings.
+//! This is an embedded trusted-caller API, not an authenticated server.
+use super::*;
+use super::knowledge;
+use crate::json::{self, Kind, Node};
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryJsonLimits {
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+    pub max_edits: usize,
+    pub context: ContextLimits,
+}
+impl Default for MemoryJsonLimits {
+    fn default() -> Self {
+        Self { max_request_bytes: 8*1024*1024, max_response_bytes: 32*1024*1024,
+            max_edits: 4096, context: ContextLimits::default() }
+    }
+}
+
+#[derive(Debug)]
+pub enum MemoryJsonError {
+    Invalid(&'static str),
+    Limit(&'static str),
+    Version(VersionError),
+    Knowledge(KnowledgeError),
+    Context(ContextError),
+    Merge(CheckedMergeError),
+}
+impl From<VersionError> for MemoryJsonError {
+    fn from(e:VersionError)->Self { Self::Version(e) }
+}
+impl From<KnowledgeError> for MemoryJsonError {
+    fn from(e:KnowledgeError)->Self { Self::Knowledge(e) }
+}
+impl From<ContextError> for MemoryJsonError {
+    fn from(e:ContextError)->Self { Self::Context(e) }
+}
+impl From<CheckedMergeError> for MemoryJsonError {
+    fn from(e:CheckedMergeError)->Self { Self::Merge(e) }
+}
+impl MemoryJsonError {
+    /// Stable coarse error codes. No user payload is echoed.
+    pub fn code(&self)->&'static str {
+        match self {
+            Self::Invalid(_)=>"invalid_request",
+            Self::Limit(_)=>"limit",
+            Self::Version(VersionError::StaleHead{..})=> "stale_head",
+            Self::Version(_)=>"version_error",
+            Self::Knowledge(KnowledgeError::Limit(_))=>"limit",
+            Self::Knowledge(_)=>"knowledge_error",
+            Self::Context(ContextError::ReviewRequired(..))=>"review_required",
+            Self::Context(ContextError::Limit(_))=>"limit",
+            Self::Context(_)=>"context_error",
+            Self::Merge(CheckedMergeError::ReviewRequired(_))=>"review_required",
+            Self::Merge(CheckedMergeError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Merge(_)=>"merge_error",
+        }
+    }
+    pub fn error_json(&self)->String {
+        format!(r#"{{"ok":false,"error":"{}"}}"#,self.code())
+    }
+}
+type Result<T> = std::result::Result<T,MemoryJsonError>;
+
+struct Fields<'a>(BTreeMap<&'a str,&'a Node>);
+impl<'a> Fields<'a> {
+    fn parse(node:&'a Node)->Result<Self> {
+        let Kind::Object(items)=&node.kind else{return Err(MemoryJsonError::Invalid("object"));};
+        let mut map=BTreeMap::new();
+        for (k,v) in items {
+            if map.insert(k.as_str(),v).is_some(){return Err(MemoryJsonError::Invalid("duplicate field"));}
+        }
+        Ok(Self(map))
+    }
+    fn allow(&self,allowed:&[&str])->Result<()> {
+        if self.0.keys().any(|k|!allowed.contains(k)){return Err(MemoryJsonError::Invalid("unknown field"));}
+        Ok(())
+    }
+    fn required(&self,k:&str)->Result<&'a Node> {
+        self.0.get(k).copied().ok_or(MemoryJsonError::Invalid("missing field"))
+    }
+    fn optional(&self,k:&str)->Option<&'a Node>{self.0.get(k).copied()}
+    fn text(&self,k:&str)->Result<&'a str>{text(self.required(k)?)}
+    fn id(&self,k:&str)->Result<CommitId>{commit_id(self.text(k)?)}
+}
+fn text(n:&Node)->Result<&str>{
+    if let Kind::String(s)=&n.kind{Ok(s)}else{Err(MemoryJsonError::Invalid("string"))}
+}
+fn array(n:&Node,max:usize)->Result<&[Node]>{
+    let Kind::Array(v)=&n.kind else{return Err(MemoryJsonError::Invalid("array"));};
+    if v.len()>max{return Err(MemoryJsonError::Limit("array entries"));}
+    Ok(v)
+}
+fn commit_id(s:&str)->Result<CommitId>{
+    if s.is_empty()||(s.len()>1&&s.starts_with('0'))||!s.bytes().all(|b|b.is_ascii_digit()){
+        return Err(MemoryJsonError::Invalid("commit id"));
+    }
+    Ok(CommitId(s.parse().map_err(|_|MemoryJsonError::Invalid("commit id"))?))
+}
+fn kind(s:&str)->Result<ObjectKind>{
+    Ok(match s{
+        "fact"=>ObjectKind::Fact,"rule"=>ObjectKind::Rule,"theorem"=>ObjectKind::Theorem,
+        "proof"=>ObjectKind::Proof,"witness"=>ObjectKind::Witness,"constraint"=>ObjectKind::Constraint,
+        "procedure"=>ObjectKind::Procedure,"state"=>ObjectKind::State,"obligation"=>ObjectKind::Obligation,
+        "source"=>ObjectKind::Source,"relation"=>ObjectKind::Relation,
+        _=>return Err(MemoryJsonError::Invalid("object kind")),
+    })
+}
+fn kind_name(k:ObjectKind)->&'static str{
+    match k{
+        ObjectKind::Fact=>"fact",ObjectKind::Rule=>"rule",ObjectKind::Theorem=>"theorem",
+        ObjectKind::Proof=>"proof",ObjectKind::Witness=>"witness",ObjectKind::Constraint=>"constraint",
+        ObjectKind::Procedure=>"procedure",ObjectKind::State=>"state",ObjectKind::Obligation=>"obligation",
+        ObjectKind::Source=>"source",ObjectKind::Relation=>"relation",
+    }
+}
+fn key(n:&Node)->Result<ObjectKey>{
+    let f=Fields::parse(n)?;f.allow(&["kind","name"])?;
+    let k=ObjectKey::new(kind(f.text("kind")?)?,f.text("name")?);
+    knowledge::check_key(&k)?;Ok(k)
+}
+fn hex_digit(b:u8)->Result<u8>{
+    match b{
+        b'0'..=b'9'=>Ok(b-b'0'),b'a'..=b'f'=>Ok(b-b'a'+10),
+        b'A'..=b'F'=>Ok(b-b'A'+10),_=>Err(MemoryJsonError::Invalid("hex")),
+    }
+}
+fn unhex(s:&str,max:usize)->Result<Vec<u8>>{
+    if s.len()%2!=0{return Err(MemoryJsonError::Invalid("hex length"));}
+    if s.len()/2>max{return Err(MemoryJsonError::Limit("hex payload"));}
+    s.as_bytes().chunks_exact(2).map(|p|Ok(hex_digit(p[0])?*16+hex_digit(p[1])?)).collect()
+}
+fn digest(s:&str)->Result<VersionDigest>{
+    if s.len()!=64{return Err(MemoryJsonError::Invalid("digest length"));}
+    unhex(s,32)?.try_into().map_err(|_|MemoryJsonError::Invalid("digest"))
+}
+fn revision(n:&Node)->Result<Revision>{
+    let f=Fields::parse(n)?;f.allow(&["key","digest"])?;
+    Ok(Revision{key:key(f.required("key")?)?,digest:digest(f.text("digest")?)?})
+}
+fn payload(f:&Fields<'_>,max:usize)->Result<Vec<u8>>{
+    match f.text("encoding")?{
+        "utf8"=>{let s=f.text("payload")?;
+            if s.len()>max{return Err(MemoryJsonError::Limit("payload"));}
+            Ok(s.as_bytes().to_vec())}
+        "hex"=>unhex(f.text("payload")?,max),
+        _=>Err(MemoryJsonError::Invalid("encoding")),
+    }
+}
+fn edits(n:&Node,limits:MemoryJsonLimits)->Result<Vec<Edit>>{
+    let mut out=Vec::new();let mut total=0usize;
+    for n in array(n,limits.max_edits)?{
+        let f=Fields::parse(n)?;
+        let edit=match f.text("action")?{
+            "put"=>{
+                f.allow(&["action","key","encoding","payload"])?;
+                Edit::Put(key(f.required("key")?)?,payload(&f,limits.context.max_logical_payload_bytes)?)
+            }
+            "remove"=>{f.allow(&["action","key"])?;Edit::Remove(key(f.required("key")?)?)}
+            "derive"=>{
+                f.allow(&["action","target","premises"])?;
+                let target=revision(f.required("target")?)?;
+                let premises=array(f.required("premises")?,limits.context.max_edges)?
+                    .iter().map(revision).collect::<Result<Vec<_>>>()?;
+                Derivation{target,premises}.into_edit()?
+            }
+            "refute"=>{
+                f.allow(&["action","target","evidence"])?;
+                Refutation{target:revision(f.required("target")?)?,
+                    evidence:revision(f.required("evidence")?)?}.into_edit()?
+            }
+            "underive"=>{f.allow(&["action","key"])?;Derivation::removal(&key(f.required("key")?)?)}
+            "unrefute"=>{f.allow(&["action","key"])?;Refutation::removal(&key(f.required("key")?)?)}
+            _=>return Err(MemoryJsonError::Invalid("edit action")),
+        };
+        if let Edit::Put(_,b)=&edit{
+            total=total.checked_add(b.len()).ok_or(MemoryJsonError::Limit("edit bytes"))?;
+            if total>limits.context.max_logical_payload_bytes{return Err(MemoryJsonError::Limit("edit bytes"));}
+        }
+        out.push(edit);
+    }
+    Ok(out)
+}
+
+fn roots(f:&Fields<'_>,limits:ContextLimits)->Result<Vec<ObjectKey>>{
+    array(f.required("roots")?,limits.max_objects)?.iter().map(key).collect()
+}
+fn inventory(f:&Fields<'_>,limits:ContextLimits)->Result<BTreeSet<VersionDigest>>{
+    match f.optional("known"){
+        None=>Ok(BTreeSet::new()),
+        Some(n)=>array(n,limits.max_inventory)?.iter().map(|n|digest(text(n)?)).collect(),
+    }
+}
+fn policy(f:&Fields<'_>)->Result<ContextPolicy>{
+    match f.optional("policy").map(text).transpose()?{
+        None|Some("current")=>Ok(ContextPolicy::CurrentOnly),
+        Some("diagnostic")=>Ok(ContextPolicy::Diagnostic),
+        _=>Err(MemoryJsonError::Invalid("policy")),
+    }
+}
+
+// Bounded streaming JSON writer. No temporary hex string proportional to
+// payload size. UTF-8 is preserved; JSON control characters are escaped.
+struct Writer{out:String,max:usize}
+impl Writer{
+    fn new(max:usize)->Self{Self{out:String::new(),max}}
+    fn raw(&mut self,s:&str)->Result<()>{
+        if s.len()>self.max.saturating_sub(self.out.len()){
+            return Err(MemoryJsonError::Limit("response bytes"));
+        }
+        self.out.push_str(s);Ok(())
+    }
+    fn string(&mut self,s:&str)->Result<()>{
+        self.raw("\"")?;
+        for c in s.chars(){
+            match c{
+                '"'=>self.raw("\\\"")?,'\\'=>self.raw("\\\\")?,
+                '\n'=>self.raw("\\n")?,'\r'=>self.raw("\\r")?,'\t'=>self.raw("\\t")?,
+                c if c<'\u{20}'=>self.raw(&format!("\\u{:04x}",c as u32))?,
+                c=>{let mut buf=[0;4];self.raw(c.encode_utf8(&mut buf))?;}
+            }
+        }
+        self.raw("\"")
+    }
+    fn hex(&mut self,b:&[u8])->Result<()>{
+        const HEX:&[u8;16]=b"0123456789abcdef";
+        self.raw("\"")?;
+        if b.len()>self.max.saturating_sub(self.out.len())/2{
+            return Err(MemoryJsonError::Limit("response bytes"));
+        }
+        for &v in b{
+            self.out.push(HEX[(v>>4)as usize] as char);
+            self.out.push(HEX[(v&15)as usize] as char);
+        }
+        self.raw("\"")
+    }
+    fn key(&mut self,k:&ObjectKey)->Result<()>{
+        self.raw("{\"kind\":")?;self.string(kind_name(k.kind))?;
+        self.raw(",\"name\":")?;self.string(&k.name)?;self.raw("}")
+    }
+    fn revision(&mut self,r:&Revision)->Result<()>{
+        self.raw("{\"key\":")?;self.key(&r.key)?;self.raw(",\"digest\":")?;
+        self.hex(&r.digest)?;self.raw("}")
+    }
+    fn keys<'a>(&mut self,keys:impl IntoIterator<Item=&'a ObjectKey>)->Result<()>{
+        self.raw("[")?;
+        for(i,k)in keys.into_iter().enumerate(){if i>0{self.raw(",")?;}self.key(k)?;}
+        self.raw("]")
+    }
+    fn entry(&mut self,k:&ObjectKey,e:&ContextEntry)->Result<()>{
+        self.raw("{\"key\":")?;self.key(k)?;self.raw(",\"state\":")?;
+        self.string(match e.state{
+            ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+            ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+            ReviewState::Missing=>"missing",
+        })?;
+        self.raw(",\"digest\":")?;
+        match e.digest{Some(d)=>self.hex(&d)?,None=>self.raw("null")?,}
+        if let Some(d)=&e.derivation{
+            self.raw(",\"derivation\":{\"target\":")?;self.revision(&d.target)?;
+            self.raw(",\"premises\":[")?;
+            for(i,p)in d.premises.iter().enumerate(){if i>0{self.raw(",")?;}self.revision(p)?;}
+            self.raw("]}")?;
+        }
+        if let Some(r)=&e.refutation{
+            self.raw(",\"refutation\":{\"target\":")?;self.revision(&r.target)?;
+            self.raw(",\"evidence\":")?;self.revision(&r.evidence)?;self.raw("}")?;
+        }
+        self.raw("}")
+    }
+    fn entries(&mut self,entries:&BTreeMap<ObjectKey,ContextEntry>)->Result<()>{
+        self.raw("[")?;
+        for(i,(k,e))in entries.iter().enumerate(){if i>0{self.raw(",")?;}self.entry(k,e)?;}
+        self.raw("]")
+    }
+    fn payload(&mut self,d:&VersionDigest,b:&[u8])->Result<()>{
+        self.raw("{\"digest\":")?;self.hex(d)?;
+        match std::str::from_utf8(b){
+            Ok(s)=>{self.raw(",\"encoding\":\"utf8\",\"payload\":")?;self.string(s)?;}
+            Err(_)=>{self.raw(",\"encoding\":\"hex\",\"payload\":")?;self.hex(b)?;}
+        }
+        self.raw("}")
+    }
+    fn payloads(&mut self,p:&ContextPackage)->Result<()>{
+        self.raw("[")?;
+        for(i,(d,b))in p.payloads().iter().enumerate(){if i>0{self.raw(",")?;}self.payload(d,b.as_ref())?;}
+        self.raw("]")
+    }
+    fn manifest_header(&mut self,m:&ContextManifest)->Result<()>{
+        self.raw("{\"ok\":true,\"commit\":")?;self.string(&m.commit().0.to_string())?;
+        self.raw(",\"manifest\":")?;self.hex(&m.fingerprint())?;
+        self.raw(",\"roots\":")?;self.keys(m.roots())
+    }
+    fn transfer_stats(&mut self,p:&ContextPackage)->Result<()>{
+        self.raw(",\"logical_payload_bytes\":")?;self.raw(&p.logical_payload_bytes().to_string())?;
+        self.raw(",\"transfer_payload_bytes\":")?;self.raw(&p.transfer_payload_bytes().to_string())
+    }
+}
+fn acknowledgement(id:CommitId,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
+    Ok(w.out)
+}
+
+impl VersionStore{
+    /// Execute one strict JSON command. Read responses are bounded. Mutating
+    /// commands reserve enough response space before mutation, so an output
+    /// limit cannot cause a successful write to be reported as a failure.
+    /// No implicit disk checkpoint; caller owns durability and authorization.
+    pub fn execute_memory_json(&mut self,input:&str,limits:MemoryJsonLimits)->Result<String>{
+        if input.len()>limits.max_request_bytes{return Err(MemoryJsonError::Limit("request bytes"));}
+        let node=json::parse(input).map_err(|e|match e{
+            json::Error::Limit=>MemoryJsonError::Limit("JSON parser"),
+            _=>MemoryJsonError::Invalid("JSON syntax"),
+        })?;
+        let f=Fields::parse(&node)?;
+        let op=f.text("op")?;
+        if matches!(op,"remember"|"branch"|"merge")&&limits.max_response_bytes<128{
+            return Err(MemoryJsonError::Limit("mutation response reservation"));
+        }
+        let max=limits.max_response_bytes;
+        match op{
+            "head"=>{
+                f.allow(&["op","branch"])?;
+                acknowledgement(self.head(f.text("branch")?)?,max)
+            }
+            "branch"=>{
+                f.allow(&["op","name","at"])?;
+                let at=f.id("at")?;
+                let response=acknowledgement(at,max)?;
+                self.create_branch(f.text("name")?,at)?;Ok(response)
+            }
+            "remember"=>{
+                f.allow(&["op","branch","expected","message","edits"])?;
+                let branch=f.text("branch")?;let expected=f.id("expected")?;
+                let edits=edits(f.required("edits")?,limits)?;
+                let id=self.commit(branch,expected,edits,f.text("message")?)?;
+                acknowledgement(id,max)
+            }
+            "merge"=>{
+                f.allow(&["op","branch","expected","source","message"])?;
+                let id=self.merge_knowledge_checked(f.text("branch")?,f.id("expected")?,f.id("source")?,
+                    f.text("message")?,limits.context.knowledge)?;
+                acknowledgement(id,max)
+            }
+            "recall"|"verify"=>{
+                if op=="recall"{f.allow(&["op","at","roots","known","policy"])?;}
+                else{f.allow(&["op","at","roots"])?;}
+                let mut context=limits.context;
+                // Verification returns the manifest only, so no transmission
+                // cap applies to payloads that are never written to JSON.
+                if op=="verify"{context.max_transfer_bytes=context.max_logical_payload_bytes;}
+                let p=self.recall_context(f.id("at")?,&roots(&f,context)?,
+                    &inventory(&f,context)?,if op=="verify"{ContextPolicy::Diagnostic}else{policy(&f)?},context)?;
+                let mut w=Writer::new(max);
+                w.manifest_header(p.manifest())?;
+                w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
+                if op=="recall"{w.raw(",\"payloads\":")?;w.payloads(&p)?;w.transfer_stats(&p)?;}
+                w.raw("}")?;Ok(w.out)
+            }
+            "expand"=>{
+                f.allow(&["op","at","key","digest"])?;
+                let at=f.id("at")?;let k=key(f.required("key")?)?;
+                let bytes=self.get(at,&k)?.ok_or_else(||MemoryJsonError::Knowledge(KnowledgeError::MissingObject(k)))?;
+                if bytes.len()>limits.context.max_logical_payload_bytes||bytes.len()>limits.context.max_transfer_bytes{
+                    return Err(MemoryJsonError::Limit("payload bytes"));
+                }
+                let actual=Self::payload_digest(bytes);
+                if digest(f.text("digest")?)?!=actual{return Err(MemoryJsonError::Invalid("revision mismatch"));}
+                let mut w=Writer::new(max);w.raw("{\"ok\":true,\"content\":")?;
+                w.payload(&actual,bytes)?;w.raw("}")?;Ok(w.out)
+            }
+            "delta"=>{
+                f.allow(&["op","before","after","roots","previous_roots","known","policy"])?;
+                let context=limits.context;let current_roots=roots(&f,context)?;
+                let previous_roots=match f.optional("previous_roots"){
+                    Some(n)=>array(n,context.max_objects)?.iter().map(key).collect::<Result<Vec<_>>>()?,
+                    None=>current_roots.clone(),
+                };
+                let mut old_limits=context;old_limits.max_transfer_bytes=old_limits.max_logical_payload_bytes;
+                let old=self.recall_context(f.id("before")?,&previous_roots,&BTreeSet::new(),
+                    ContextPolicy::Diagnostic,old_limits)?;
+                let next=self.recall_context(f.id("after")?,&current_roots,&inventory(&f,context)?,
+                    policy(&f)?,context)?;
+                let delta=old.manifest().delta(next.manifest());
+                let mut w=Writer::new(max);w.manifest_header(next.manifest())?;
+                w.raw(",\"base\":")?;w.hex(&old.manifest().fingerprint())?;
+                w.raw(",\"changed\":")?;w.entries(&delta.changed)?;
+                w.raw(",\"removed\":")?;w.keys(&delta.removed)?;
+                w.raw(",\"roots_changed\":")?;w.raw(if delta.roots_changed{"true"}else{"false"})?;
+                w.raw(",\"payloads\":")?;w.payloads(&next)?;w.transfer_stats(&next)?;
+                w.raw("}")?;Ok(w.out)
+            }
+            _=>Err(MemoryJsonError::Invalid("operation")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn run(s:&mut VersionStore,input:&str)->String{
+        let output=s.execute_memory_json(input,MemoryJsonLimits::default()).unwrap();
+        assert!(json::parse(&output).is_ok());output
+    }
+    #[test]
+    fn remember_recall_expand_and_inventory(){
+        let mut s=VersionStore::new();
+        let reply=run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"fact","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"hello\n世界"}]}"#);
+        assert_eq!(reply,r#"{"ok":true,"commit":"1"}"#);
+        let reply=run(&mut s,r#"{"op":"recall","at":"1","roots":[{"kind":"fact","name":"a"}]}"#);
+        assert!(reply.contains(r#""payload":"hello\n世界""#));
+        let id=s.revision(CommitId(1),&ObjectKey::new(ObjectKind::Fact,"a")).unwrap().digest;
+        let mut w=Writer::new(100);w.hex(&id).unwrap();
+        let reply=run(&mut s,&format!(r#"{{"op":"expand","at":"1","key":{{"kind":"fact","name":"a"}},"digest":{}}}"#,w.out));
+        assert!(reply.contains(r#""encoding":"utf8""#));
+        let reply=run(&mut s,&format!(r#"{{"op":"recall","at":"1","roots":[{{"kind":"fact","name":"a"}}],"known":[{}]}}"#,w.out));
+        assert!(reply.contains(r#""payloads":[],"logical_payload_bytes":12,"transfer_payload_bytes":0"#));
+    }
+    #[test]
+    fn strict_schema_stale_and_mutation_budget(){
+        let mut s=VersionStore::new();
+        for input in [
+            r#"{"op":"head","branch":"main","branch":"main"}"#,
+            r#"{"op":"head","branch":"main","extra":0}"#,
+            r#"{"op":"remember","branch":"main","expected":"00","message":"","edits":[]}"#,
+            r#"{"op":"remember","branch":"main","expected":"0","message":"","edits":[{"action":"put","key":{"kind":"relation","name":"mvc:knowledge:v1:bad"},"encoding":"utf8","payload":"x"}]}"#,
+        ]{assert!(s.execute_memory_json(input,MemoryJsonLimits::default()).is_err());}
+        let input=r#"{"op":"remember","branch":"main","expected":"0","message":"","edits":[]}"#;
+        let limits=MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()};
+        assert!(s.execute_memory_json(input,limits).is_err());
+        assert_eq!(s.commit_count(),1);
+        run(&mut s,input);
+        assert_eq!(s.execute_memory_json(input,MemoryJsonLimits::default()).unwrap_err().code(),"stale_head");
+        assert_eq!(s.commit_count(),2);
+    }
+    #[test]
+    fn verify_and_delta_preserve_review_status(){
+        let mut s=VersionStore::new();
+        let a=ObjectKey::new(ObjectKind::Fact,"a");
+        let b=ObjectKey::new(ObjectKind::Theorem,"b");
+        let base=s.commit("main",s.genesis(),vec![Edit::Put(a.clone(),b"a".to_vec()),
+            Edit::Put(b.clone(),b"b".to_vec())],"base").unwrap();
+        let d=s.derivation_edit(base,&b,&[a.clone()]).unwrap();
+        let old=s.commit("main",base,vec![d],"derive").unwrap();
+        s.commit("main",old,vec![Edit::Put(a,b"x".to_vec())],"change").unwrap();
+        let verify=run(&mut s,r#"{"op":"verify","at":"3","roots":[{"kind":"theorem","name":"b"}]}"#);
+        assert!(verify.contains("needs_review"));assert!(!verify.contains(r#""payloads""#));
+        let delta=run(&mut s,r#"{"op":"delta","before":"2","after":"3","roots":[{"kind":"theorem","name":"b"}],"policy":"diagnostic"}"#);
+        assert!(delta.contains(r#""changed":["#));assert!(delta.contains("needs_review"));
+        assert!(s.execute_memory_json(r#"{"op":"recall","at":"3","roots":[{"kind":"theorem","name":"b"}]}"#,MemoryJsonLimits::default()).is_err());
+    }
+    #[test]
+    fn binary_and_output_bounds(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"","edits":[{"action":"put","key":{"kind":"fact","name":"bin"},"encoding":"hex","payload":"ff0080"}]}"#);
+        let q=r#"{"op":"recall","at":"1","roots":[{"kind":"fact","name":"bin"}]}"#;
+        assert!(run(&mut s,q).contains(r#""encoding":"hex","payload":"ff0080""#));
+        let limits=MemoryJsonLimits{max_response_bytes:20,..MemoryJsonLimits::default()};
+        assert!(matches!(s.execute_memory_json(q,limits),Err(MemoryJsonError::Limit(_))));
+        assert_eq!(s.commit_count(),2);
+    }
+}
