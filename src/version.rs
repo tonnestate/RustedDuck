@@ -15,6 +15,8 @@ mod context;
 mod protocol;
 mod reason;
 mod reason_cache;
+mod normal;
+pub use normal::Gf2NormalForm;
 pub use reason_cache::{ReasonCacheLimits, ReasonCacheStats};
 pub use reason::{ReasonOp, ReasonLimits, ReasonError, ReasonValue, ReasonReceipt,
     encode_gf2_rows, decode_gf2_rows};
