@@ -15,6 +15,8 @@ mod merkle;
 pub use merkle::{Snapshot, SnapshotDiffStats, MerkleRecord, MerkleStep, MerklePage,
     MerkleRequest, MerkleSyncLimits, MerkleSyncError, MerkleNodeCache, MerkleLookup};
 mod persistence;
+mod replica;
+pub use replica::{PortableEdit, PortableCommit, ReplicaInventory, ReplicaBundle, ReplicaLimits, ReplicaError};
 mod knowledge;
 mod context;
 mod protocol;
