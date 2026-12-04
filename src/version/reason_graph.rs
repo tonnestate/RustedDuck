@@ -283,6 +283,157 @@ impl VersionStore {
     }
 }
 
+const GRAPH_MAGIC:&[u8;8]=b"RDGRAPH1";
+fn graph_recipe_key(output:&ObjectKey)->ObjectKey{
+    ObjectKey::new(ObjectKind::Procedure,format!("mvc:graph:v1:{}",output.name))
+}
+fn put_recipe(out:&mut Vec<u8>,bytes:&[u8],max:usize)->Result<(),ReasonError>{
+    if bytes.len()>max.saturating_sub(out.len()){return Err(ReasonError::Limit("graph recipe bytes"));}
+    out.extend_from_slice(bytes);Ok(())
+}
+fn put_index(out:&mut Vec<u8>,value:usize,max:usize)->Result<(),ReasonError>{
+    let value=u32::try_from(value).map_err(|_|ReasonError::Limit("graph recipe index"))?;
+    put_recipe(out,&value.to_le_bytes(),max)
+}
+fn graph_op_tag(op:GraphOp)->u8{
+    match op{
+        GraphOp::Kernel(op)=>reason::op_tag(op),
+        GraphOp::IntegerAdd=>128,GraphOp::IntegerSubtract=>129,GraphOp::IntegerMultiply=>130,
+        GraphOp::BooleanAnd=>131,GraphOp::BooleanOr=>132,GraphOp::BooleanNot=>133,
+    }
+}
+fn graph_op_from_tag(tag:u8)->Result<GraphOp,ReasonError>{
+    Ok(match tag{
+        128=>GraphOp::IntegerAdd,129=>GraphOp::IntegerSubtract,130=>GraphOp::IntegerMultiply,
+        131=>GraphOp::BooleanAnd,132=>GraphOp::BooleanOr,133=>GraphOp::BooleanNot,
+        tag=>GraphOp::Kernel(reason::op_from_tag(tag)?),
+    })
+}
+impl ReasonGraph{
+    /// Exact graph recipe independent of local content IDs. Only one
+    /// output is stored as a single derived knowledge object.
+    fn encode_recipe(&self,limits:GraphLimits)->Result<Vec<u8>,ReasonError>{
+        self.validate(limits)?;
+        if self.outputs.len()!=1{return Err(ReasonError::Invalid("stored graph requires one output"));}
+        let max=limits.reason.max_output_bytes.min(limits.reason.max_input_bytes);
+        let mut out=Vec::new();
+        put_recipe(&mut out,GRAPH_MAGIC,max)?;
+        put_index(&mut out,self.nodes.len(),max)?;
+        put_index(&mut out,self.outputs[0],max)?;
+        for node in &self.nodes{
+            match node{
+                GraphNode::Input(r)=>{
+                    knowledge::check_key(&r.key)?;
+                    put_recipe(&mut out,&[0,reason::key_tag(r.key.kind)],max)?;
+                    put_index(&mut out,r.key.name.len(),max)?;
+                    put_recipe(&mut out,r.key.name.as_bytes(),max)?;
+                    put_recipe(&mut out,&r.digest,max)?;
+                }
+                GraphNode::Integer(v)=>{
+                    put_recipe(&mut out,&[1],max)?;put_recipe(&mut out,&v.to_le_bytes(),max)?;
+                }
+                GraphNode::Boolean(v)=>put_recipe(&mut out,&[2,u8::from(*v)],max)?,
+                GraphNode::Apply{operation,operands}=>{
+                    put_recipe(&mut out,&[3,graph_op_tag(*operation)],max)?;
+                    for &index in operands{put_index(&mut out,index,max)?;}
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn decode_recipe(mut bytes:&[u8],limits:GraphLimits)->Result<Self,ReasonError>{
+        if bytes.len()>limits.reason.max_input_bytes{return Err(ReasonError::Limit("graph recipe bytes"));}
+        if reason::take(&mut bytes,8)?!=GRAPH_MAGIC{return Err(ReasonError::Invalid("graph recipe format"));}
+        fn index(bytes:&mut &[u8])->Result<usize,ReasonError>{
+            let v=u32::from_le_bytes(reason::take(bytes,4)?.try_into().expect("index"));
+            usize::try_from(v).map_err(|_|ReasonError::Limit("graph recipe index"))
+        }
+        let count=index(&mut bytes)?;
+        if count>limits.max_nodes{return Err(ReasonError::Limit("graph nodes"));}
+        let output=index(&mut bytes)?;
+        if count==0||count>bytes.len()/2{return Err(ReasonError::Invalid("graph recipe count"));}
+        let mut nodes=Vec::with_capacity(count);
+        for _ in 0..count{
+            let node=match reason::take(&mut bytes,1)?[0]{
+                0=>{
+                    let kind=reason::key_kind(reason::take(&mut bytes,1)?[0])?;
+                    let n=index(&mut bytes)?;
+                    if n>64*1024{return Err(ReasonError::Limit("recipe key bytes"));}
+                    let name=std::str::from_utf8(reason::take(&mut bytes,n)?)
+                        .map_err(|_|ReasonError::Invalid("graph recipe UTF-8"))?;
+                    let key=ObjectKey::new(kind,name);knowledge::check_key(&key)?;
+                    let digest=reason::take(&mut bytes,32)?.try_into().expect("digest");
+                    GraphNode::Input(Revision{key,digest})
+                }
+                1=>GraphNode::Integer(i128::from_le_bytes(reason::take(&mut bytes,16)?.try_into().expect("integer"))),
+                2=>GraphNode::Boolean(match reason::take(&mut bytes,1)?[0]{
+                    0=>false,1=>true,_=>return Err(ReasonError::Invalid("graph boolean")),
+                }),
+                3=>{
+                    let operation=graph_op_from_tag(reason::take(&mut bytes,1)?[0])?;
+                    let mut operands=Vec::with_capacity(operation.arity());
+                    for _ in 0..operation.arity(){operands.push(index(&mut bytes)?);}
+                    GraphNode::Apply{operation,operands}
+                }
+                _=>return Err(ReasonError::Invalid("graph node tag")),
+            };
+            nodes.push(node);
+        }
+        if !bytes.is_empty(){return Err(ReasonError::Invalid("trailing graph recipe bytes"));}
+        let graph=Self{nodes,outputs:vec![output]};graph.validate(limits)?;Ok(graph)
+    }
+}
+
+impl VersionStore{
+    /// Commit one derived state, the complete graph recipe and the exact
+    /// set of input revisions in a single compare-and-set transaction.
+    pub fn reason_graph_commit(&mut self,branch:&str,expected:CommitId,graph:&ReasonGraph,
+        output:ObjectKey,message:impl Into<String>,limits:GraphLimits)->Result<CommitId,ReasonError>{
+        self.check_head(branch,expected)?;
+        knowledge::check_key(&output)?;
+        if output.kind!=ObjectKind::State{return Err(ReasonError::Invalid("output kind must be state"));}
+        let recipe=graph_recipe_key(&output);knowledge::check_key(&recipe)?;
+        let audit=self.audit_knowledge(expected,limits.reason.knowledge)?;
+        for key in [&output,&recipe]{
+            if audit.states.contains_key(key){return Err(ReasonError::OutputExists(key.clone()));}
+        }
+        let encoded=graph.encode_recipe(limits)?;
+        let result=self.reason_graph(expected,graph,limits)?;
+        let payload=result.outputs[0].payload.to_vec();
+        let target=Revision::from_payload(output.clone(),&payload)?;
+        let mut premises:BTreeMap<ObjectKey,Revision>=BTreeMap::new();
+        for node in &graph.nodes{
+            if let GraphNode::Input(r)=node{premises.insert(r.key.clone(),r.clone());}
+        }
+        premises.insert(recipe.clone(),Revision::from_payload(recipe.clone(),&encoded)?);
+        let edge=Derivation{target,premises:premises.into_values().collect()}.into_edit()?;
+        Ok(self.commit(branch,expected,vec![Edit::Put(output,payload),Edit::Put(recipe,encoded),edge],message)?)
+    }
+
+    /// Independent replay from the stored graph and exact historical inputs.
+    pub fn verify_stored_graph(&self,at:CommitId,output:&ObjectKey,limits:GraphLimits)
+        ->Result<bool,ReasonError>{
+        knowledge::check_key(output)?;
+        if output.kind!=ObjectKind::State{return Err(ReasonError::Invalid("output kind must be state"));}
+        let recipe=graph_recipe_key(output);knowledge::check_key(&recipe)?;
+        let audit=self.audit_knowledge(at,limits.reason.knowledge)?;
+        for key in [output,&recipe]{
+            let state=audit.states.get(key).copied().unwrap_or(ReviewState::Missing);
+            if !matches!(state,ReviewState::Current|ReviewState::Untracked){
+                return Err(ReasonError::ReviewRequired(key.clone(),state));
+            }
+        }
+        let encoded=self.get(at,&recipe)?.ok_or(ReasonError::Invalid("missing graph recipe"))?;
+        let graph=ReasonGraph::decode_recipe(encoded,limits)?;
+        let stored=self.get(at,output)?.ok_or(ReasonError::Invalid("missing graph result"))?;
+        if stored.len()>limits.reason.max_output_bytes||stored.len()>limits.max_result_bytes{
+            return Err(ReasonError::Limit("graph result bytes"));
+        }
+        let replay=self.reason_graph_uncached(at,&graph,limits)?;
+        Ok(stored==replay.outputs[0].payload.as_ref())
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -335,6 +486,38 @@ mod tests{
         assert!(s.reason_graph(a,&unused,l).is_err());
         let cycle=ReasonGraph{nodes:vec![op(GraphOp::BooleanNot,&[0])],outputs:vec![0]};
         assert!(s.reason_graph(a,&cycle,l).is_err());
+    }
+    #[test]
+    fn stored_graph_replays_after_archive_and_invalidates_on_change(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let a=s.commit("main",root,vec![Edit::Put(k("x"),encode_i64_vector(&[2,3]))],"input").unwrap();
+        let x=s.revision(a,&k("x")).unwrap();
+        let graph=ReasonGraph{nodes:vec![GraphNode::Input(x),op(GraphOp::Kernel(ReasonOp::Sum),&[0]),
+            GraphNode::Integer(3),op(GraphOp::IntegerMultiply,&[1,2])],outputs:vec![3]};
+        let l=GraphLimits::default();
+        let b=s.reason_graph_commit("main",a,&graph,k("answer"),"derive",l).unwrap();
+        assert_eq!(integer(s.get(b,&k("answer")).unwrap().unwrap()).unwrap(),15);
+        assert!(s.verify_stored_graph(b,&k("answer"),l).unwrap());
+        let archive=s.to_compact_archive().unwrap();
+        let reopened=VersionStore::from_archive(&archive,ArchiveLimits::default()).unwrap();
+        assert!(reopened.verify_stored_graph(b,&k("answer"),l).unwrap());
+        let c=s.commit("main",b,vec![Edit::Put(k("x"),encode_i64_vector(&[3,3]))],"change").unwrap();
+        assert!(matches!(s.verify_stored_graph(c,&k("answer"),l),Err(ReasonError::ReviewRequired(..))));
+        assert!(s.verify_stored_graph(b,&k("answer"),l).unwrap());
+    }
+    #[test]
+    fn graph_recipe_is_bounded_and_rejects_malformed_records(){
+        let l=GraphLimits::default();
+        let graph=ReasonGraph{nodes:vec![GraphNode::Integer(7),GraphNode::Boolean(true)],outputs:vec![0,1]};
+        assert!(graph.encode_recipe(l).is_err());
+        let graph=ReasonGraph{nodes:vec![GraphNode::Integer(7),GraphNode::Integer(2),
+            op(GraphOp::IntegerSubtract,&[0,1])],outputs:vec![2]};
+        let encoded=graph.encode_recipe(l).unwrap();
+        assert_eq!(ReasonGraph::decode_recipe(&encoded,l).unwrap(),graph);
+        for i in 0..encoded.len(){assert!(ReasonGraph::decode_recipe(&encoded[..i],l).is_err());}
+        assert!(ReasonGraph::decode_recipe(&encoded,GraphLimits{max_nodes:1,..l}).is_err());
+        let mut extra=encoded.clone();extra.push(0);
+        assert!(ReasonGraph::decode_recipe(&extra,l).is_err());
     }
     #[test]
     fn freshness_is_checked_even_for_identical_payload_aliases(){
