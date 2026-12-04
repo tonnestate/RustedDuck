@@ -48,6 +48,7 @@ pub struct FusedContraction{
     pub original_width:usize,
     pub restricted_width:usize,
     pub absorbed_factors:usize,
+    pub removed_local_coordinates:usize,
     pub preparation_work:usize,
 }
 
@@ -116,10 +117,82 @@ fn fuse_weights(a:&AxisBinding,b:&AxisBinding)->Option<AxisBinding>{
     AxisBinding::new(a.forms().to_vec(),numerator,denominator).ok()
 }
 
+/// Reduce a matrix-valued local table to its reachable image and then
+/// quotient its complete translation stabilizer. Every matrix entry is
+/// checked: support equivalence is pointwise, not an equality of sums.
+/// An optional reduction declines on overflow or insufficient work.
+fn quotient_stage(core:&Core,axis:&AxisBinding,width:usize,work:&mut usize)
+    ->Result<Option<(Core,AxisBinding)>,Gf2Error>
+{
+    let n=axis.forms().len();
+    if n==0{return Ok(None);}
+    let basis=DynamicBasis::from_rows(width,axis.forms())?;
+    let r=basis.rank();
+    let directions:Vec<_>=basis.vectors().cloned().collect();
+    let size=1usize<<r;
+    let cells=checked_size(core.left,core.right)?;
+    let cost=checked_size(checked_size(size,cells)?,size.checked_add(5)
+        .ok_or(Gf2Error::Overflow)?)?;
+    if cost>*work{return Ok(None);}
+    charge(work,cost)?;
+    let forms:Vec<u64>=axis.forms().iter().map(|f|
+        basis.coordinates(f.clone())?.ok_or(Gf2Error::NonIntegral)
+            .map(|c|c.words().first().copied().unwrap_or(0)))
+        .collect::<Result<_,_>>()?;
+    let parity=|rows:&[u64],z:usize|rows.iter().enumerate().fold(0usize,|v,(j,&f)|
+        v | ((((f & z as u64).count_ones()&1) as usize)<<j));
+    let mut reachable=Vec::with_capacity(size);
+    for z in 0..size{
+        let i=parity(&forms,z);
+        let mut matrix=Vec::with_capacity(cells);
+        for l in 0..core.left{for b in 0..core.right{
+            let Some(v)=core.at(l,i,b).checked_mul(axis.numerators()[i])
+                else{return Ok(None);};
+            matrix.push(v);
+        }}
+        reachable.push(matrix);
+    }
+    let periods:Vec<_>=(0..size).filter(|&t|
+        (0..size).all(|z|reachable[z]==reachable[z^t])).collect();
+    let mut chars=DynamicBasis::new(r);
+    let mut selected=Vec::<u64>::new();
+    for v in 1..size{
+        if periods.iter().any(|&t|(v&t).count_ones()&1!=0){continue;}
+        let indices:Vec<_>=(0..r).filter(|&j|v>>j&1!=0).collect();
+        if chars.insert(BitVector::from_indices(r,&indices)?)?{selected.push(v as u64);}
+    }
+    let k=selected.len();
+    if k==n{return Ok(None);}
+    let out_size=1usize<<k;
+    let mut table=vec![None;out_size];
+    for (z,matrix) in reachable.iter().enumerate(){
+        let i=parity(&selected,z);
+        if let Some(old)=table[i]{
+            if old!=matrix{return Err(Gf2Error::NonIntegral);}
+        }else{table[i]=Some(matrix);}
+    }
+    let mut values=vec![0i128;checked_size(cells,out_size)?];
+    for (i,matrix) in table.into_iter().enumerate(){
+        let matrix=matrix.ok_or(Gf2Error::NonIntegral)?;
+        for l in 0..core.left{for b in 0..core.right{
+            values[(l*out_size+i)*core.right+b]=matrix[l*core.right+b];
+        }}
+    }
+    let mut output_forms=Vec::new();
+    for v in selected{
+        let mut f=BitVector::zero(width);
+        for (i,b) in directions.iter().enumerate(){if v>>i&1!=0{f.xor_assign(b)?;}}
+        output_forms.push(f);
+    }
+    let axis=AxisBinding::new(output_forms,vec![1;out_size],axis.denominator())?;
+    Ok(Some((Core{left:core.left,axis:out_size,right:core.right,values},axis)))
+}
+
 struct Prepared{
     width:usize,
     stages:Vec<(Core,AxisBinding)>,
     absorbed:usize,
+    removed:usize,
     work:usize,
 }
 
@@ -183,7 +256,15 @@ impl FusedExpression{
                 stages.push((Core{left:1,axis,right:1,values:vec![1;axis]},factor));
             }
         }
-        Ok(Prepared{width,stages,absorbed,work:budget-work})
+        let mut removed=0usize;
+        for (core,axis) in &mut stages{
+            if let Some((next_core,next_axis))=quotient_stage(core,axis,width,&mut work)?{
+                removed=removed.checked_add(axis.forms().len()-next_axis.forms().len())
+                    .ok_or(Gf2Error::Overflow)?;
+                *core=next_core;*axis=next_axis;
+            }
+        }
+        Ok(Prepared{width,stages,absorbed,removed,work:budget-work})
     }
 
     pub fn contract(&self,budget:FusionBudget)->Result<FusedContraction,Gf2Error>{
@@ -192,7 +273,8 @@ impl FusedExpression{
         let forms:Vec<_>=refs.iter().flat_map(|(_,a)|a.forms().iter().cloned()).collect();
         let rank=DynamicBasis::from_rows(p.width,&forms)?.rank();
         let wrap=|route,result|FusedContraction{route,result,original_width:self.width,
-            restricted_width:p.width,absorbed_factors:p.absorbed,preparation_work:p.work};
+            restricted_width:p.width,absorbed_factors:p.absorbed,
+            removed_local_coordinates:p.removed,preparation_work:p.work};
         // The entire fused image, not each tensor separately, must
         // be Cartesian before the independent shortcut is admitted.
         if rank==forms.len(){
@@ -346,5 +428,32 @@ mod tests{
         let f=FusedExpression::new(1,vec![],vec![a(1,&[0],&[1,2],1)],None).unwrap();
         let mut b=budget();b.preparation=0;
         assert_eq!(f.contract(b),Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn matrix_slice_quotient_discards_unreachable_and_constant_coordinates(){
+        let t=train(&[2,99,77,3],&[4,4]);
+        let x=AxisBinding::new(vec![v(3,&[0]),v(3,&[0])],vec![1;4],1).unwrap();
+        let y=a(3,&[1],&[1,1],1);
+        let operand=TensorOperand::new(t,vec![x,y]).unwrap();
+        let e=FusedExpression::new(3,vec![operand],vec![],None).unwrap();
+        let result=e.contract(budget()).unwrap();
+        assert_eq!(result.removed_local_coordinates,2);
+        assert_eq!(result.result.rank,1);
+        assert_eq!(result.route,ParityRoute::Independent);
+        assert_eq!(result.result.value.natural(),Some(80));
+    }
+
+    #[test]
+    fn matrix_slice_quotient_respects_each_bond_coefficient(){
+        // Two independent internal states; equal scalar row sums
+        // alone would be insufficient to remove the first coordinate.
+        let core=Core{left:1,axis:2,right:2,values:vec![1,0,0,1]};
+        let axis=a(1,&[0],&[1,1],1);
+        assert!(quotient_stage(&core,&axis,1,&mut 1000).unwrap().is_none());
+        let constant=Core{left:1,axis:2,right:2,values:vec![1,-2,1,-2]};
+        let (c,b)=quotient_stage(&constant,&axis,1,&mut 1000).unwrap().unwrap();
+        assert_eq!(c.values,vec![1,-2]);
+        assert_eq!(b.forms().len(),0);
     }
 }
