@@ -3792,9 +3792,8 @@ impl Database{
     fn remap_lateral_inner(&self,q:&mut Select,prefix:&sql::Relation,
         aliases:&[String],schemas:&[Vec<String>],visible:&[bool])->Result<(),DatabaseError>{
         if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
-            !q.joins.is_empty()||q.having.is_some()||q.qualify.is_some()||
-            super::window::has_window(q)||has_mark_filter(q)||has_scalar_projection_subqueries(q){
-            return Err(error("chained LATERAL inner scope currently requires a simple SELECT"));
+            !q.joins.is_empty()||has_mark_filter(q)||has_scalar_projection_subqueries(q){
+            return Err(error("chained LATERAL inner scope currently requires a single-input SELECT without nested subqueries"));
         }
         let local=&q.relations[0];
         let local_names=if local.alias==".scalar_unit"{Vec::new()}else{
@@ -3862,6 +3861,26 @@ impl Database{
         for g in &mut q.groups{bind(g)?;}
         if let Some(sets)=&mut q.grouping_sets{for set in sets{for g in set{bind(g)?;}}}
         if let Some(on)=&mut q.distinct{for n in on{bind(n)?;}}
+        if let Some(h)=&mut q.having{
+            let aggregate_names=h.aggregates.iter().map(|(n,_,_)|n.clone()).collect::<Vec<_>>();
+            for (_,item,_) in &mut h.aggregates{
+                match item{
+                    Item::Aggregate(_,Some(n))=>bind(n)?,
+                    Item::Aggregate(_,None)=>{},
+                    Item::AggregateExpression(_,e) if !contains_subquery(e)=>scalar(e,&bind)?,
+                    _=>return Err(error("unsupported chained LATERAL HAVING aggregate")),
+                }
+            }
+            let having_name=|n:&mut sql::Name|->Result<(),DatabaseError>{
+                if n.qualifier.is_none()&&(aggregate_names.contains(&n.column)||
+                    q.aliases.iter().any(|a|a.as_ref()==Some(&n.column))){return Ok(());}
+                bind(n)
+            };
+            condition(&mut h.predicate,&having_name)?;
+        }
+        // Window partition/order/filter coordinates live in the
+        // scalar arguments already traversed above. QUALIFY binds
+        // projected headings, so must not be rewritten as base names.
         for o in &mut q.order{
             if let sql::OrderKey::Column(n)=&mut o.key{
                 if n.qualifier.is_some()||!q.aliases.iter().any(|a|a.as_ref()==Some(&n.column)){bind(n)?;}
@@ -3915,7 +3934,15 @@ impl Database{
             let result=(||{
                 if let Some(source)=source{self.derived_lateral(&mut s,source,inner.take(),cells,&mut stage_scope)?;}
                 let entry=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown LATERAL chain right input"))?;
-                let count=entry.names.len()-usize::from(!stage_scope.is_empty());
+                let hidden=if stage_scope.is_empty(){0}else{
+                    if entry.names.last().map(String::as_str)!=Some(".json_correlation")||
+                        entry.types.last()!=Some(&LogicalType::BigInt){
+                        return Err(error("missing LATERAL chain correlation coordinate"));
+                    }
+                    1
+                };
+                let count=entry.names.len().checked_sub(hidden).ok_or_else(||error("LATERAL chain schema underflow"))?;
+                if count==0||entry.names.len()!=entry.types.len(){return Err(error("invalid LATERAL chain right schema"));}
                 schemas.push(entry.names[..count].to_vec());domains.push(entry.types[..count].to_vec());
                 let bind=|name:&Name|->Result<Name,DatabaseError>{
                     let mut found=None;
@@ -5692,6 +5719,48 @@ mod derived_lateral_chain_tests{
         db.execute("CREATE TABLE out AS SELECT e.w FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS v) d CROSS JOIN LATERAL (SELECT d.v+1 AS w) e").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
         assert!(rows(&mut db,"TABLE out").is_empty());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod lateral_chain_analytical_scope_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn later_parameter_scope_supports_window_and_qualify(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2),(3)","INSERT INTO b VALUES (2,10),(2,20),(3,30)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,e.v,e.rn FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS k) d LEFT JOIN LATERAL (SELECT b.v AS v,ROW_NUMBER() OVER (PARTITION BY b.k ORDER BY b.v DESC) AS rn FROM b WHERE b.k=d.k QUALIFY rn=1) e ON TRUE ORDER BY a.k";
+        let result=rows(&mut db,q);
+        assert_eq!(result.len(),3);
+        assert_eq!(&result[0][..2],&[Value::Integer(1),Value::Integer(20)]);
+        assert_eq!(&result[1][..2],&[Value::Integer(2),Value::Integer(30)]);
+        assert_eq!(result[2],vec![Value::Integer(3),Value::Null,Value::Null]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn later_parameter_scope_supports_having_and_grouping(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2),(3)","INSERT INTO b VALUES (2,10),(2,20),(3,30)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,e.n FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS k) d LEFT JOIN LATERAL (SELECT COUNT(*) AS n FROM b WHERE b.k=d.k GROUP BY b.k HAVING COUNT(*)>1) e ON TRUE ORDER BY a.k";
+        let result=rows(&mut db,q);
+        assert_eq!(result,vec![vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Null],vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn semi_stage_hides_right_columns_from_later_parameters(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)",
+            "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (1),(1)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a SEMI JOIN b ON a.k=b.k CROSS JOIN LATERAL (SELECT a.k+1 AS v) d";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(2)]]);
+        assert!(db.execute("SELECT * FROM a SEMI JOIN b ON a.k=b.k CROSS JOIN LATERAL (SELECT b.k AS v) d").is_err());
         assert_eq!(db.catalog.len(),2);
     }
 }
