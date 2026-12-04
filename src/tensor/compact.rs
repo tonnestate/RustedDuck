@@ -48,6 +48,48 @@ fn admit(m:usize,n:usize,adjacent:usize,limit:usize,work:&mut usize)->Option<()>
     kernel_charge(work,matrix)
 }
 
+/// A nonzero coefficient can use only a path reachable from the
+/// initial bond and capable of reaching the terminal bond. Dropping
+/// all other states is exact even when signed terms cancel.
+fn prune_paths(t:&TensorTrain,work:&mut usize)->Option<TensorTrain>{
+    let n=t.cores.len();
+    kernel_charge(work,t.coefficient_count().checked_mul(3)?.checked_add(n)?)?;
+    let mut forward=vec![vec![true]];
+    for c in &t.cores{
+        let mut next=vec![false;c.right];
+        let previous=forward.last()?;
+        for l in 0..c.left{
+            if !previous[l]{continue;}
+            for i in 0..c.axis{for r in 0..c.right{
+                next[r]|=c.at(l,i,r)!=0;
+            }}
+        }
+        forward.push(next);
+    }
+    if !forward[n][0]{return Some(zero(&t.shape));}
+    let mut backward=vec![Vec::<bool>::new();n+1];
+    backward[n]=vec![true];
+    for j in (0..n).rev(){
+        let c=&t.cores[j];
+        let mut previous=vec![false;c.left];
+        for l in 0..c.left{for i in 0..c.axis{for r in 0..c.right{
+            previous[l]|=backward[j+1][r]&&c.at(l,i,r)!=0;
+        }}}
+        backward[j]=previous;
+    }
+    let keep:Vec<Vec<usize>>=forward.iter().zip(&backward).map(|(a,b)|
+        a.iter().zip(b).enumerate().filter_map(|(i,(&x,&y))|(x&&y).then_some(i)).collect()).collect();
+    let mut cores=Vec::with_capacity(n);
+    for (j,c) in t.cores.iter().enumerate(){
+        let l=&keep[j];let r=&keep[j+1];
+        if l.is_empty()||r.is_empty(){return None;}
+        let mut values=Vec::with_capacity(l.len().checked_mul(c.axis)?.checked_mul(r.len())?);
+        for &a in l{for i in 0..c.axis{for &b in r{values.push(c.at(a,i,b));}}}
+        cores.push(Core{left:l.len(),axis:c.axis,right:r.len(),values});
+    }
+    Some(TensorTrain{shape:t.shape.clone(),cores})
+}
+
 enum Step{Unchanged,Reduced,Zero}
 
 /// Right unfolding A[left,(physical,right)] = U V. Replace the
@@ -126,7 +168,7 @@ impl TensorTrain{
         let original_cells=self.coefficient_count();
         kernel_charge(work,original_cells.checked_add(self.shape.len())?)?;
         let original_ranks=self.ranks();
-        let mut tensor=self.clone();
+        let mut tensor=prune_paths(self,work)?;
         let mut is_zero=tensor.cores.iter().any(|c|c.values.iter().all(|&x|x==0));
         if !is_zero{
             for i in (1..tensor.cores.len()).rev(){
@@ -160,6 +202,29 @@ impl TensorTrain{
             stored_cells,charged_work:before-*work,zero_tensor:is_zero})
     }
 
+    /// Cheap structural path pruning; may leave algebraically dependent
+    /// states. Does not claim minimal rank. Useful even if a full sweep
+    /// would overflow or exceed its scratch allowance.
+    pub fn prune_inactive_bonds(&self,work:&mut usize)->Option<Self>{
+        valid(self)?;
+        prune_paths(self,work)
+    }
+
+    /// Optional storage optimization. Preserve the input on a decline;
+    /// try structural pruning within a separate portion of the budget
+    /// if full rank minimization fails. No intermediate is published.
+    pub fn compact_for_storage(&self,max_scratch_cells:usize,work:&mut usize)->Option<Self>{
+        let allowance=*work/2;
+        let mut trial=allowance;
+        let result=self.compact_bonds(max_scratch_cells,&mut trial);
+        *work-=allowance-trial;
+        if let Some(result)=result{
+            return (result.stored_cells<result.original_cells).then_some(result.tensor);
+        }
+        let candidate=self.prune_inactive_bonds(work)?;
+        (candidate.coefficient_count()<self.coefficient_count()).then_some(candidate)
+    }
+
     /// Build a separable train and automatically admit exact compression
     /// only when it reduces coefficient storage. Keep the uncompressed
     /// train on any decline; both representations encode the same tensor.
@@ -170,12 +235,9 @@ impl TensorTrain{
         let train=Self::from_separable_sum(coefficients,terms,work)?;
         let allowance=*work/2;
         let mut trial=allowance;
-        let compressed=train.compact_bonds(max_scratch_cells,&mut trial);
+        let compressed=train.compact_for_storage(max_scratch_cells,&mut trial);
         *work-=allowance-trial;
-        match compressed{
-            Some(result) if result.stored_cells<result.original_cells=>Some(result.tensor),
-            _=>Some(train),
-        }
+        Some(compressed.unwrap_or(train))
     }
 }
 
@@ -266,6 +328,27 @@ mod tests{
             vec![vec![1,2],vec![1,2]],vec![vec![1,2],vec![1,2]]]);
         let result=original.compact_bonds(65536,&mut 100000).unwrap();
         assert_eq!(result.minimal_ranks,vec![1,1,1]);
+        check(&original,&result.tensor);
+    }
+
+    #[test]
+    fn dead_paths_are_removed_without_matrix_factorization(){
+        let term=vec![vec![1,2],vec![3,4],vec![5,6]];
+        let original=build(&[1,0,2],&[term.clone(),term.clone(),term]);
+        let result=original.prune_inactive_bonds(&mut 10000).unwrap();
+        assert_eq!(result.ranks(),vec![1,2,2,1]);
+        check(&original,&result);
+        let fallback=original.compact_for_storage(0,&mut 100000).unwrap();
+        assert_eq!(fallback,result);
+    }
+
+    #[test]
+    fn structurally_zero_tensor_has_unit_storage_bonds(){
+        let term=vec![vec![1,2];3];
+        let original=build(&[0,0],&[term.clone(),term]);
+        let result=original.compact_bonds(0,&mut 100000).unwrap();
+        assert!(result.zero_tensor);
+        assert_eq!(result.stored_cells,6);
         check(&original,&result.tensor);
     }
 }
