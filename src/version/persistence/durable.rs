@@ -39,6 +39,8 @@ pub enum DurableVersionError{
     Batch(BatchError),
     ReadView(ReadViewError),
     ObjectTx(ObjectTxError),
+    ReviewCertificate(ReviewCertificateError),
+    ReviewImpact(ImpactError),
     StaleRevision,
     LockPoisoned,
     Io(io::Error),
@@ -55,6 +57,8 @@ impl From<MemoryJsonError> for DurableVersionError{fn from(e:MemoryJsonError)->S
 impl From<BatchError> for DurableVersionError{fn from(e:BatchError)->Self{Self::Batch(e)}}
 impl From<ReadViewError> for DurableVersionError{fn from(e:ReadViewError)->Self{Self::ReadView(e)}}
 impl From<ObjectTxError> for DurableVersionError{fn from(e:ObjectTxError)->Self{Self::ObjectTx(e)}}
+impl From<ReviewCertificateError> for DurableVersionError{fn from(e:ReviewCertificateError)->Self{Self::ReviewCertificate(e)}}
+impl From<ImpactError> for DurableVersionError{fn from(e:ImpactError)->Self{Self::ReviewImpact(e)}}
 impl From<io::Error> for DurableVersionError{fn from(e:io::Error)->Self{Self::Io(e)}}
 type Result<T>=std::result::Result<T,DurableVersionError>;
 fn add(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
@@ -419,6 +423,42 @@ impl DurableVersionStore{
     pub fn store(&self)->Result<&VersionStore>{
         if self.poisoned{return Err(DurableVersionError::Poisoned);}Ok(&self.store)
     }
+    /// Persist a verified review witness for any available historical
+    /// revision. This cache is separate from the authoritative WAL.
+    /// Failure cannot invalidate or advance the durable transaction chain.
+    pub fn save_review_checkpoint(&self,index:&ReviewIndex,limits:ReviewCertificateLimits)->Result<()>{
+        let store=self.store()?;
+        let witness=index.to_certificate(store,limits)?;
+        let mut bytes=b"RDMVCR01".to_vec();
+        bytes.extend_from_slice(&self.position.id);
+        bytes.extend_from_slice(&(index.at().0 as u64).to_le_bytes());
+        bytes.extend_from_slice(&witness);
+        store.save_encoded_archive(&self.directory.join("review.mvc"),bytes)?;
+        Ok(())
+    }
+
+    /// Restore the persisted witness against the exact recovered snapshot,
+    /// then incrementally advance to the requested branch head. Missing
+    /// cache files return None; malformed or foreign caches fail explicitly.
+    /// No cached state is allowed to bypass rank or revision validation.
+    pub fn restore_review_checkpoint(&self,branch:&str,limits:ReviewLimits,cert:ReviewCertificateLimits)
+        ->Result<Option<(ReviewIndex,Option<ReviewAdvance>)>>{
+        let store=self.store()?;
+        let head=store.head(branch).map_err(ImpactError::from)?;
+        let path=self.directory.join("review.mvc");
+        if !path.try_exists()?{return Ok(None);}
+        let max=cert.max_bytes.checked_add(32).ok_or(DurableVersionError::Limit("review checkpoint bytes"))?;
+        let bytes=read_bounded(&path,max)?;
+        if bytes.len()<32||&bytes[..8]!=b"RDMVCR01"||bytes[8..24]!=self.position.id{
+            return Err(DurableVersionError::Invalid("review checkpoint identity"));
+        }
+        let at=CommitId(usize::try_from(u64_at(&bytes[24..32]))
+            .map_err(|_|DurableVersionError::Limit("review checkpoint commit"))?);
+        let mut index=store.review_from_certificate(at,&bytes[32..],limits,cert)?;
+        let advance=if at==head{None}else{Some(index.advance(store,head)?)};
+        Ok(Some((index,advance)))
+    }
+
     /// Run one existing JSON operation. Only actual logical changes are
     /// journaled. Response construction finishes before durable publication.
     /// No mutable access to the underlying store is exposed.
@@ -862,6 +902,34 @@ mod tests{
         assert!(matches!(db.commit_object_transaction(c,"too large",cap),Err(DurableVersionError::Limit(_))));
         assert!(!db.is_poisoned());assert_eq!(db.revision_token().unwrap(),token);
         assert_eq!(db.store().unwrap().to_archive().unwrap(),archive);
+    }
+
+    #[test]
+    fn review_checkpoint_restores_across_wal_replay_and_rotation(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let review=ReviewLimits::default();let cert=ReviewCertificateLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert!(db.restore_review_checkpoint("main",review,cert).unwrap().is_none());
+        write_fact(&mut db,0,"old");
+        let index=db.store().unwrap().review_index(CommitId(1),review).unwrap();
+        db.save_review_checkpoint(&index,cert).unwrap();
+        assert_eq!(db.sequence(),1);
+        write_fact(&mut db,1,"new");
+        let seq=db.sequence();db.checkpoint().unwrap();drop(db);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        let (index,advance)=db.restore_review_checkpoint("main",review,cert).unwrap().unwrap();
+        assert_eq!(index.at(),CommitId(2));assert!(advance.is_some());
+        assert_eq!(index.states(),&db.store().unwrap().audit_knowledge(CommitId(2),review.knowledge).unwrap().states);
+        db.save_review_checkpoint(&index,cert).unwrap();
+        assert!(db.restore_review_checkpoint("main",review,cert).unwrap().unwrap().1.is_none());
+        assert_eq!(db.sequence(),seq);
+        let path=d.0.join("review.mvc");
+        let mut bytes=std::fs::read(&path).unwrap();bytes[8]^=1;std::fs::write(&path,bytes).unwrap();
+        assert!(db.restore_review_checkpoint("main",review,cert).is_err());
+        assert_eq!(db.sequence(),seq);assert_eq!(value(&db),b"new");
+        drop(db);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(value(&db),b"new");
     }
 
     #[test]
