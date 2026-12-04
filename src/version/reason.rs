@@ -310,7 +310,7 @@ impl VersionStore{
             let id=*snapshot.get(&r.key).ok_or_else(||ReasonError::StaleRevision(r.key.clone()))?;
             let p=self.content(id).expect("snapshot content reference");
             charge(&mut total,p.len(),limits.max_input_bytes,"input bytes")?;
-            if Self::payload_digest(p)!=r.digest{return Err(ReasonError::StaleRevision(r.key.clone()));}
+            if self.content_digest(id)!=Some(r.digest){return Err(ReasonError::StaleRevision(r.key.clone()));}
             ids.push(id);
             bytes.push(p);
         }
