@@ -116,6 +116,46 @@ pub(crate) fn execute<T:Send,F:Fn(usize)->Result<T,Gf2Error>+Sync>(
     Ok((values,ParallelStats{workers,jobs:jobs.len(),states:total,peak_scratch_words:q.peak}))
 }
 
+/// Explicit policy for independent-factor parallelization. The minimum
+/// estimated work is a heuristic threshold, not a measured latency bound.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ParallelPolicy{
+    pub execution:ParallelBudget,
+    pub preparation:super::incremental::PrepareBudget,
+    pub profile:super::incremental::CostProfile,
+    pub minimum_jobs:usize,
+    pub minimum_estimated_work:u128,
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ParallelContraction{
+    pub value:u128,
+    pub rank:usize,
+    pub stats:ParallelStats,
+}
+
+/// Admit an independent prepared contraction only when enough distinct
+/// components and estimated work justify threads. Declines may use the
+/// caller's existing serial exact route. The preparation allowance does
+/// not cap all temporary elimination memory.
+pub fn try_contract(width:usize,blocks:&[super::dynamic::DynamicWeight<'_>],
+    policy:ParallelPolicy)->Result<Option<ParallelContraction>,Gf2Error>
+{
+    let minimum=policy.minimum_jobs.max(2);
+    if policy.execution.workers<2||blocks.len()<minimum{return Ok(None);}
+    let preparation=super::incremental::PrepareBudget{
+        states_per_block:policy.preparation.states_per_block.min(policy.execution.states),
+        ..policy.preparation
+    };
+    let mut plan=super::incremental::PreparedNetwork::prepare(width,blocks,
+        policy.profile,preparation)?;
+    let count=plan.plans().count();
+    let cost=plan.plans().fold(0u128,|a,p|a.saturating_add(p.estimated_cost));
+    if count<minimum||cost<policy.minimum_estimated_work{return Ok(None);}
+    let (value,_,stats)=plan.evaluate_parallel(policy.execution)?;
+    Ok(Some(ParallelContraction{value,rank:plan.rank(),stats}))
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -167,5 +207,25 @@ mod tests{
         });
         assert_eq!(result,Err(Gf2Error::NonIntegral));
         assert_eq!(calls.load(Ordering::SeqCst),4);
+    }
+
+    #[test]
+    fn policy_declines_small_or_coupled_jobs_and_admits_independent_work(){
+        use crate::gf2::{dynamic::{BitVector,DynamicWeight},incremental::{CostProfile,PrepareBudget}};
+        let forms:Vec<_>=(0..4).map(|i|[BitVector::from_indices(4,&[i]).unwrap()]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|DynamicWeight{forms:f,weights:&[1,2]}).collect();
+        let policy=ParallelPolicy{
+            execution:ParallelBudget{workers:4,states:16,scratch_words:64},
+            preparation:PrepareBudget{basis_words:128,states_per_block:16},
+            profile:CostProfile::default(),minimum_jobs:2,minimum_estimated_work:0,
+        };
+        let r=try_contract(4,&blocks,policy).unwrap().unwrap();
+        assert_eq!(r.value,81);
+        assert_eq!(r.stats.jobs,4);
+        assert_eq!(try_contract(4,&blocks[..1],policy),Ok(None));
+        assert_eq!(try_contract(4,&blocks,ParallelPolicy{minimum_estimated_work:u128::MAX,..policy}),Ok(None));
+        let coupled=[DynamicWeight{forms:&forms[0],weights:&[1,2]},
+            DynamicWeight{forms:&forms[0],weights:&[2,1]}];
+        assert_eq!(try_contract(4,&coupled,policy),Ok(None));
     }
 }
