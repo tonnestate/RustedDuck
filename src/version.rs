@@ -29,7 +29,7 @@ pub use normal::Gf2NormalForm;
 pub use reason_cache::{ReasonCacheLimits, ReasonCacheStats};
 pub use reason::{ReasonOp, ReasonLimits, ReasonError, ReasonValue, ReasonReceipt,
     encode_gf2_rows, decode_gf2_rows};
-pub use protocol::{MemoryJsonLimits, MemoryJsonError};
+pub use protocol::{MemoryJsonLimits, MemoryJsonError, decode_merkle_payload_json};
 pub use context::{ContextLimits, ContextPolicy, ContextError, ContextEntry,
     ContextManifest, ContextDelta, ContextPackage, ContextCache, ContextPatch, ContextSession};
 pub use codec::{decode_i64_vector, encode_i64_vector};
