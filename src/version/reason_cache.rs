@@ -75,6 +75,7 @@ impl Default for ReasonCache {
     fn default()->Self{Self::new(ReasonCacheLimits::default())}
 }
 impl ReasonCache {
+    pub(super) fn clear(&mut self){*self=Self::new(self.limits);}
     pub(super) fn new(limits:ReasonCacheLimits)->Self {
         Self{limits,stats:ReasonCacheStats::default(),entries:BTreeMap::new(),fifo:VecDeque::new(),
             normals:BTreeMap::new(),normal_fifo:VecDeque::new()}
