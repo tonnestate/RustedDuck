@@ -714,19 +714,266 @@ pub fn contract_reduced(width: usize, blocks: &[BinaryWeight<'_>], max_states: u
     -> Result<ReducedContraction, Gf2Error>
 {
     let reduced = reduce_support(width, blocks)?;
-    let execution = if reduced.constant == 0 { None } else {
-        let factors: Vec<_> = reduced.factors.iter().map(|f|
-            BinaryWeight { forms: &f.forms, weights: &f.weights }).collect();
-        Some(contract_adaptive(width, &factors, max_states)?)
+    let factors: Vec<_> = reduced.factors.iter().map(|f|
+        BinaryWeight { forms: &f.forms, weights: &f.weights }).collect();
+    reduced_execute(width, &reduced, &factors, max_states)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpectralContraction {
+    pub value: u128,
+    /// Number of candidate frequency products charged to the work budget.
+    pub products: usize,
+    /// Maximum number of live nonzero coefficients after a merge.
+    pub peak_support: usize,
+    pub original_coordinates: usize,
+    pub reduced_coordinates: usize,
+}
+
+type Spectrum = Vec<(u128, i128)>;
+
+fn sparse_spectra(factors: &[ReducedBinaryWeight])
+    -> Result<(Vec<Spectrum>, usize), Gf2Error>
+{
+    let mut spectra = Vec::with_capacity(factors.len());
+    let mut exponent = 0usize;
+    for factor in factors {
+        let local = walsh(&factor.weights)?;
+        exponent = exponent.checked_add(factor.forms.len()).ok_or(Gf2Error::Overflow)?;
+        let terms = local.into_iter().enumerate().filter(|&(_, w)| w != 0)
+            .map(|(i, w)| (xor_subset(&factor.forms, i), w)).collect();
+        spectra.push(terms);
+    }
+    Ok((spectra, exponent))
+}
+
+fn add_coefficient(out: &mut std::collections::BTreeMap<u128, i128>,
+    frequency: u128, weight: i128) -> Result<(), Gf2Error>
+{
+    let combined = out.get(&frequency).copied().unwrap_or(0)
+        .checked_add(weight).ok_or(Gf2Error::Overflow)?;
+    if combined == 0 { out.remove(&frequency); }
+    else { out.insert(frequency, combined); }
+    Ok(())
+}
+
+/// Remove a common power of two from every live coefficient. The exponent
+/// is carried separately until the final exact normalization, preventing
+/// artificial growth caused by repeated unnormalized transforms.
+fn extract_twos(values: &mut std::collections::BTreeMap<u128, i128>,
+    extracted: &mut usize) -> Result<(), Gf2Error>
+{
+    if let Some(shift) = values.values().map(|v| v.unsigned_abs().trailing_zeros()).min() {
+        *extracted = extracted.checked_add(shift as usize).ok_or(Gf2Error::Overflow)?;
+        if shift > 0 {
+            for value in values.values_mut() { *value >>= shift; }
+        }
+    }
+    Ok(())
+}
+
+/// Sparse character convolution in the original input coordinates.
+/// A frequency that is outside the span of every remaining local spectrum
+/// cannot reach zero in the final product. Such terms are safely discarded.
+/// Equal frequencies are merged immediately, including exact cancellation.
+fn spectral_execute(width: usize, reduced: &SupportReduction, max_products: usize)
+    -> Result<SpectralContraction, Gf2Error>
+{
+    let mut result = SpectralContraction {
+        value: 0, products: 0, peak_support: 0,
+        original_coordinates: reduced.original_coordinates,
+        reduced_coordinates: reduced.reduced_coordinates,
     };
+    if reduced.constant == 0 { return Ok(result); }
+    if reduced.factors.len() > max_products { return Err(Gf2Error::StateBudget); }
+    let (mut spectra, denominator) = sparse_spectra(&reduced.factors)?;
+
+    // Short supports first; deterministic ordering preserves exactness.
+    spectra.sort_by_key(|s| s.len());
+    let mut suffix = vec![BinaryBasis::new(width)?; spectra.len() + 1];
+    for i in (0..spectra.len()).rev() {
+        let mut basis = suffix[i+1].clone();
+        for &(frequency, _) in &spectra[i] { basis.insert(frequency)?; }
+        suffix[i] = basis;
+    }
+
+    let mut live = std::collections::BTreeMap::new();
+    live.insert(0u128, 1i128);
+    result.peak_support = 1;
+    let mut extracted = 0usize;
+    for (i, spectrum) in spectra.iter().enumerate() {
+        // Normalize the local spectrum before multiplying, as well as
+        // the accumulated spectrum after merging.
+        let shift = spectrum.iter().map(|&(_, v)| v.unsigned_abs().trailing_zeros())
+            .min().unwrap_or(0);
+        extracted = extracted.checked_add(shift as usize).ok_or(Gf2Error::Overflow)?;
+        let mut next = std::collections::BTreeMap::new();
+        for (&left_frequency, &left_value) in &live {
+            for &(right_frequency, right_value) in spectrum {
+                if result.products == max_products { return Err(Gf2Error::StateBudget); }
+                result.products += 1;
+                let frequency = left_frequency ^ right_frequency;
+                if !suffix[i+1].contains(frequency)? { continue; }
+                let value = left_value.checked_mul(right_value >> shift)
+                    .ok_or(Gf2Error::Overflow)?;
+                add_coefficient(&mut next, frequency, value)?;
+            }
+        }
+        extract_twos(&mut next, &mut extracted)?;
+        result.peak_support = result.peak_support.max(next.len());
+        live = next;
+        if live.is_empty() { return Ok(result); }
+    }
+
+    let numerator = live.get(&0).copied().unwrap_or(0);
+    let exponent = width.checked_add(extracted).ok_or(Gf2Error::Overflow)?;
+    result.value = normalize(numerator, exponent, denominator)?
+        .checked_mul(reduced.constant).ok_or(Gf2Error::Overflow)?;
+    Ok(result)
+}
+
+/// Direct effective-support contraction (T270): compute the zero Fourier
+/// coefficient of the product, rather than enumerating all primal or dual
+/// states. The budget counts candidate products, including rejected terms.
+/// Preprocessing, local transforms and suffix bases cost additional work
+/// linear in the number of bounded-arity factors for fixed input width.
+pub fn contract_spectral(width: usize, blocks: &[BinaryWeight<'_>], max_products: usize)
+    -> Result<SpectralContraction, Gf2Error>
+{
+    spectral_execute(width, &reduce_support(width, blocks)?, max_products)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EffectiveContraction {
+    Reduced(ReducedContraction),
+    Spectral(SpectralContraction),
+}
+
+impl EffectiveContraction {
+    pub fn value(&self) -> u128 {
+        match self {
+            Self::Reduced(r) => r.value,
+            Self::Spectral(r) => r.value,
+        }
+    }
+}
+
+/// Estimate candidate products for the sparse route. Before merging stage
+/// i, the live support lies in the span of both the prefix and the suffix;
+/// its size is also at most the product of the preceding support sizes.
+/// This is an upper bound on candidate products, not a CPU-time estimate.
+fn spectral_bound(width: usize, spectra: &mut [Spectrum]) -> Result<u128, Gf2Error> {
+    spectra.sort_by_key(|s| s.len());
+    let mut suffix = vec![BinaryBasis::new(width)?; spectra.len() + 1];
+    for i in (0..spectra.len()).rev() {
+        let mut basis = suffix[i+1].clone();
+        for &(frequency, _) in &spectra[i] { basis.insert(frequency)?; }
+        suffix[i] = basis;
+    }
+    let mut prefix = BinaryBasis::new(width)?;
+    let mut live = 1u128;
+    let mut cost = 0u128;
+    for (i, spectrum) in spectra.iter().enumerate() {
+        let products = live.saturating_mul(spectrum.len() as u128);
+        cost = cost.saturating_add(products);
+        for &(frequency, _) in spectrum { prefix.insert(frequency)?; }
+        let mut union = prefix.clone();
+        for row in suffix[i+1].vectors() { union.insert(row)?; }
+        let dim = prefix.rank() + suffix[i+1].rank() - union.rank();
+        let bound = if dim == 128 { u128::MAX } else { 1u128 << dim };
+        live = products.min(bound);
+    }
+    Ok(cost)
+}
+
+fn adaptive_bound(width: usize, factors: &[BinaryWeight<'_>], max_states: usize)
+    -> Result<Option<u128>, Gf2Error>
+{
+    let plan = independent_blocks(width, factors)?;
+    let rank: usize = plan.iter().map(|g| g.rank).sum();
+    let coordinates = plan.iter().try_fold(0usize, |n, g|
+        n.checked_add(g.coordinates).ok_or(Gf2Error::Overflow))?;
+    let global = if coordinates <= 128 {
+        state_count(rank.min(coordinates - rank), max_states).ok()
+            .map(|n| estimated_work(n, factors.len()))
+    } else { None };
+    let mut states = 0usize;
+    let mut work = 0u128;
+    for g in &plan {
+        if g.coordinates > 128 { return Ok(global); }
+        let n = match state_count(g.rank.min(g.coordinates - g.rank), max_states) {
+            Ok(n) => n,
+            Err(_) => return Ok(global),
+        };
+        states = match states.checked_add(n) {
+            Some(s) if s <= max_states => s,
+            _ => return Ok(global),
+        };
+        work = work.saturating_add(estimated_work(n, g.factors.len()));
+    }
+    if plan.is_empty() { return Ok(global); }
+    Ok(Some(global.map_or(work, |g| g.min(work))))
+}
+
+fn reduced_execute(width: usize, reduction: &SupportReduction,
+    factors: &[BinaryWeight<'_>], max_states: usize)
+    -> Result<ReducedContraction, Gf2Error>
+{
+    let execution = if reduction.constant == 0 { None }
+        else { Some(contract_adaptive(width, factors, max_states)?) };
     let value = match &execution {
-        Some(e) => e.result.value.checked_mul(reduced.constant).ok_or(Gf2Error::Overflow)?,
+        Some(e) => e.result.value.checked_mul(reduction.constant).ok_or(Gf2Error::Overflow)?,
         None => 0,
     };
     Ok(ReducedContraction {
-        value, original_coordinates: reduced.original_coordinates,
-        reduced_coordinates: reduced.reduced_coordinates, execution,
+        value, original_coordinates: reduction.original_coordinates,
+        reduced_coordinates: reduction.reduced_coordinates, execution,
     })
+}
+
+/// Select between the reduced rank-adaptive route and sparse Fourier
+/// convolution using conservative candidate-operation estimates. State
+/// and spectral-product budgets are distinct; either route can decline
+/// and the other may then be tried within its own original budget.
+/// Estimates are heuristic cross-route comparisons, not timing guarantees.
+pub fn contract_effective(width: usize, blocks: &[BinaryWeight<'_>],
+    max_states: usize, max_products: usize) -> Result<EffectiveContraction, Gf2Error>
+{
+    let reduced = reduce_support(width, blocks)?;
+    let factors: Vec<_> = reduced.factors.iter().map(|f|
+        BinaryWeight { forms: &f.forms, weights: &f.weights }).collect();
+    if reduced.constant == 0 {
+        return reduced_execute(width, &reduced, &factors, max_states)
+            .map(EffectiveContraction::Reduced);
+    }
+    let direct = adaptive_bound(width, &factors, max_states)?;
+    let spectral = if factors.len() <= max_products {
+        sparse_spectra(&reduced.factors).ok().and_then(|(mut spectra, _)|
+            spectral_bound(width, &mut spectra).ok())
+    } else { None };
+    let prefer_spectral = match (direct, spectral) {
+        (None, Some(_)) => true,
+        (Some(d), Some(s)) => s < d && s <= max_products as u128,
+        _ => false,
+    };
+    if prefer_spectral {
+        match spectral_execute(width, &reduced, max_products) {
+            Ok(value) => return Ok(EffectiveContraction::Spectral(value)),
+            Err(e) if direct.is_none() => return Err(e),
+            Err(_) => {}
+        }
+        reduced_execute(width, &reduced, &factors, max_states)
+            .map(EffectiveContraction::Reduced)
+    } else {
+        match reduced_execute(width, &reduced, &factors, max_states) {
+            Ok(value) => Ok(EffectiveContraction::Reduced(value)),
+            Err(e) => match spectral_execute(width, &reduced, max_products) {
+                Ok(value) => Ok(EffectiveContraction::Spectral(value)),
+                Err(Gf2Error::StateBudget) => Err(e),
+                Err(other) => Err(other),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1018,5 +1265,107 @@ mod tests {
         assert_eq!(result.value, 2);
         assert_eq!(result.original_coordinates, 256);
         assert_eq!(result.reduced_coordinates, 0);
+    }
+
+    #[test]
+    fn spectral_contraction_matches_all_small_weighted_maps() {
+        for a in 0..8 {
+            for b in 0..8 {
+                for c in 0..8 {
+                    let forms = [a,b];
+                    let last = [c];
+                    let blocks = [
+                        BinaryWeight { forms: &forms, weights: &[1,0,2,4] },
+                        BinaryWeight { forms: &last, weights: &[3,1] },
+                    ];
+                    let result = contract_spectral(3, &blocks, 64).unwrap();
+                    assert_eq!(result.value, brute(3, &blocks));
+                    assert_eq!(contract_effective(3, &blocks, 16, 64).unwrap().value(),
+                               result.value);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spectral_exact_cancellation_and_suffix_pruning() {
+        let blocks = [
+            BinaryWeight { forms: &[1], weights: &[1,0] },
+            BinaryWeight { forms: &[1], weights: &[0,1] },
+        ];
+        let result = contract_spectral(1, &blocks, 6).unwrap();
+        assert_eq!(result.value, 0);
+        assert_eq!(result.products, 6);
+        assert_eq!(result.peak_support, 2);
+        assert_eq!(contract_spectral(1, &blocks, 5), Err(Gf2Error::StateBudget));
+
+        let independent = [
+            BinaryWeight { forms: &[1], weights: &[1,2] },
+            BinaryWeight { forms: &[2], weights: &[3,4] },
+        ];
+        let result = contract_spectral(2, &independent, 4).unwrap();
+        assert_eq!(result.value, 21);
+        assert_eq!(result.peak_support, 1);
+        assert_eq!(result.products, 4);
+    }
+
+    #[test]
+    fn spectral_coupled_component_beyond_128_forms() {
+        let blocks = vec![BinaryWeight { forms: &[1], weights: &[1,0] }; 256];
+        assert_eq!(contract_reduced(1, &blocks, 2), Err(Gf2Error::InvalidShape));
+        let result = contract_effective(1, &blocks, 2, 1022).unwrap();
+        match result {
+            EffectiveContraction::Spectral(s) => {
+                assert_eq!(s.value, 1);
+                assert_eq!(s.reduced_coordinates, 256);
+                assert_eq!(s.peak_support, 2);
+                assert_eq!(s.products, 1022);
+            }
+            _ => panic!("expected sparse spectral route"),
+        }
+    }
+
+    #[test]
+    fn spectral_planner_prefers_cheap_direct_path() {
+        let blocks = [
+            BinaryWeight { forms: &[1], weights: &[1,2] },
+            BinaryWeight { forms: &[2], weights: &[3,4] },
+        ];
+        let result = contract_effective(3, &blocks, 1, 16).unwrap();
+        assert!(matches!(result, EffectiveContraction::Reduced(_)));
+        assert_eq!(result.value(), 42);
+    }
+
+    #[test]
+    fn spectral_planner_recovers_when_enumeration_is_disallowed() {
+        let blocks = [
+            BinaryWeight { forms: &[1], weights: &[1,2] },
+            BinaryWeight { forms: &[2], weights: &[3,4] },
+        ];
+        let result = contract_effective(3, &blocks, 0, 4).unwrap();
+        assert!(matches!(result, EffectiveContraction::Spectral(_)));
+        assert_eq!(result.value(), 42);
+        assert_eq!(contract_effective(3, &blocks, 0, 3), Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn spectral_bound_covers_actual_products() {
+        for a in 0..8 {
+            for b in 0..8 {
+                for c in 0..8 {
+                    let forms = [a,b];
+                    let last = [c];
+                    let blocks = [
+                        BinaryWeight { forms: &forms, weights: &[1,3,2,0] },
+                        BinaryWeight { forms: &last, weights: &[2,1] },
+                    ];
+                    let reduced = reduce_support(3, &blocks).unwrap();
+                    let (mut spectra, _) = sparse_spectra(&reduced.factors).unwrap();
+                    let bound = spectral_bound(3, &mut spectra).unwrap();
+                    let value = spectral_execute(3, &reduced, 64).unwrap();
+                    assert!(value.products as u128 <= bound);
+                }
+            }
+        }
     }
 }
