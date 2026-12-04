@@ -139,7 +139,7 @@ impl Accumulator {
     /// The identity 1_A 1_B = 1_(A intersect B) supplies the composition law.
     fn multiply(&mut self, factor: &[(AffineSpace, i128)]) -> Result<(), Gf2Error> {
         let mut next = Terms::new();
-        // Keep the old map intact until the new map is complete.
+        // Consume the old map; an error aborts the private accumulator.
         for (space, coefficient) in std::mem::take(&mut self.terms) {
             for (other, weight) in factor {
                 if *weight == 0 { continue; }
@@ -207,15 +207,108 @@ pub fn count_excluding(base: &AffineSpace, forbidden: &[AffineSpace], budget: Mo
             distinct.insert(clipped);
         }
     }
+    expand_cover(acc, base.width, distinct.into_iter().collect())
+}
+
+fn expand_cover(mut acc: Accumulator, width: usize, mut defects: Vec<AffineSpace>)
+    -> Result<MobiusContraction, Gf2Error>
+{
     // A lower-rank affine restriction covers at least as many points.
-    let mut defects: Vec<_> = distinct.into_iter().collect();
     defects.sort_by_key(|space| space.rank());
-    let full = AffineSpace::full(base.width)?;
+    let full = AffineSpace::full(width)?;
     for defect in defects {
         acc.multiply(&[(full.clone(), 1), (defect, -1)])?;
         if acc.terms.is_empty() { break; }
     }
     acc.finish(1)
+}
+
+/// Exact recursive affine defect elimination (T271.1).
+/// A forbidden codimension-one subspace is half of the current base.
+/// Its complement within that base is another affine subspace. Restrict
+/// the base to this complement, then re-evaluate all remaining defects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AffineCoverReduction {
+    pub base: Option<AffineSpace>,
+    pub residual: Vec<AffineSpace>,
+    pub forced_equations: usize,
+    pub intersections: usize,
+}
+
+pub fn reduce_cover(base: &AffineSpace, forbidden: &[AffineSpace], max_intersections: usize)
+    -> Result<AffineCoverReduction, Gf2Error>
+{
+    if forbidden.iter().any(|space| space.width != base.width) {
+        return Err(Gf2Error::InvalidShape);
+    }
+    let mut current = base.clone();
+    let mut pending: Vec<_> = forbidden.iter().cloned().collect::<BTreeSet<_>>()
+        .into_iter().collect();
+    let mut intersections = 0usize;
+    let mut forced_equations = 0usize;
+
+    loop {
+        let mut distinct = BTreeSet::new();
+        let mut forced = None;
+        for defect in pending {
+            if intersections == max_intersections { return Err(Gf2Error::StateBudget); }
+            intersections += 1;
+            let Some(clipped) = current.intersect(&defect)? else { continue; };
+            if clipped == current {
+                return Ok(AffineCoverReduction {
+                    base: None, residual: Vec::new(), forced_equations, intersections,
+                });
+            }
+            if forced.is_none() && clipped.rank() == current.rank() + 1 {
+                forced = Some(clipped.clone());
+            }
+            distinct.insert(clipped);
+        }
+        let Some(defect) = forced else {
+            return Ok(AffineCoverReduction {
+                base: Some(current), residual: distinct.into_iter().collect(),
+                forced_equations, intersections,
+            });
+        };
+
+        // Find an equation of the clipped defect independent of the base.
+        // On the base, its opposite cuts out precisely the other half.
+        let mut opposite = None;
+        for &(row, rhs) in defect.equations() {
+            let mut probe = current.clone();
+            if !probe.insert(row, rhs) { return Err(Gf2Error::NonIntegral); }
+            if probe.rank() > current.rank() {
+                opposite = Some((row, !rhs));
+                break;
+            }
+        }
+        let (row, rhs) = opposite.ok_or(Gf2Error::NonIntegral)?;
+        let rank_before = current.rank();
+        if !current.insert(row, rhs) || current.rank() != rank_before + 1 {
+            return Err(Gf2Error::NonIntegral);
+        }
+        forced_equations += 1;
+        distinct.remove(&defect);
+        pending = distinct.into_iter().collect();
+    }
+}
+
+/// Apply affine defect propagation before Möbius expansion. Both stages
+/// share one intersection allowance. The final count uses the restricted
+/// ambient dimension, retaining all remaining free-coordinate multiplicity.
+pub fn count_excluding_propagated(base: &AffineSpace, forbidden: &[AffineSpace],
+    budget: MobiusBudget) -> Result<MobiusContraction, Gf2Error>
+{
+    let reduced = reduce_cover(base, forbidden, budget.intersections)?;
+    let Some(base) = reduced.base else {
+        return Ok(MobiusContraction {
+            value: 0, intersections: reduced.intersections, peak_terms: 0, final_terms: 0,
+        });
+    };
+    let width = base.width;
+    let mut acc = Accumulator::new(base, budget)?;
+    acc.intersections = reduced.intersections;
+    expand_cover(acc, width, reduced.residual)
 }
 
 fn signed_difference(value: u128, base: u128) -> Result<i128, Gf2Error> {
@@ -243,6 +336,24 @@ pub fn contract_mobius(width: usize, blocks: &[BinaryWeight<'_>], budget: Mobius
         });
     }
     let full = AffineSpace::full(width)?;
+    // Indicator factors admit stronger propagation than general signed
+    // weighted expansions: exclude their zero-valued affine fibres first.
+    if reduced.factors.iter().all(|f| f.weights.iter().all(|&w| w <= 1)) {
+        let mut forbidden = Vec::new();
+        for factor in &reduced.factors {
+            for (u, &weight) in factor.weights.iter().enumerate() {
+                if weight != 0 { continue; }
+                let equations: Vec<_> = factor.forms.iter().enumerate()
+                    .map(|(i, &row)| (row, (u >> i) & 1 != 0)).collect();
+                if let Some(space) = AffineSpace::from_equations(width, &equations)? {
+                    forbidden.push(space);
+                }
+            }
+        }
+        let mut result = count_excluding_propagated(&full, &forbidden, budget)?;
+        result.value = result.value.checked_mul(reduced.constant).ok_or(Gf2Error::Overflow)?;
+        return Ok(result);
+    }
     let mut acc = Accumulator::new(full.clone(), budget)?;
     for factor in &reduced.factors {
         let base = factor.weights.iter().copied()
@@ -401,5 +512,76 @@ mod tests {
         let result = contract_extended(3, &factors, 0, 0, budget()).unwrap();
         assert!(matches!(result, ExtendedContraction::Mobius(_)));
         assert_eq!(result.value(), 6);
+    }
+
+    #[test]
+    fn codimension_one_propagation_reveals_further_forced_forms() {
+        let base = space(4, &[]);
+        let defects = [
+            space(4, &[(1, true)]),
+            space(4, &[(1, false), (2, true)]),
+            space(4, &[(2, false), (4, true)]),
+        ];
+        let reduced = reduce_cover(&base, &defects, 6).unwrap();
+        assert_eq!(reduced.base.unwrap(), space(4, &[(1,false),(2,false),(4,false)]));
+        assert_eq!(reduced.forced_equations, 3);
+        assert!(reduced.residual.is_empty());
+        assert_eq!(reduced.intersections, 6);
+        let result = count_excluding_propagated(&base, &defects,
+            MobiusBudget { intersections: 6, terms: 1 }).unwrap();
+        assert_eq!(result.value, 2);
+        assert_eq!(result.peak_terms, 1);
+        assert_eq!(count_excluding_propagated(&base, &defects,
+            MobiusBudget { intersections: 5, terms: 1 }), Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn propagation_detects_contradictory_forbidden_halves() {
+        let base = space(128, &[]);
+        let defects = [space(128, &[(1,true)]), space(128, &[(1,false)])];
+        let result = count_excluding_propagated(&base, &defects,
+            MobiusBudget { intersections: 3, terms: 0 }).unwrap();
+        assert_eq!(result.value, 0);
+        assert_eq!(result.final_terms, 0);
+    }
+
+    #[test]
+    fn indicator_contraction_uses_affine_propagation() {
+        let forms: Vec<[u128;1]> = (0..128).map(|i| [1u128 << i]).collect();
+        let blocks: Vec<_> = forms.iter().map(|f|
+            BinaryWeight { forms: f, weights: &[1,0] }).collect();
+        let result = contract_mobius(128, &blocks,
+            MobiusBudget { intersections: 8256, terms: 1 }).unwrap();
+        assert_eq!(result.value, 1);
+        assert_eq!(result.peak_terms, 1);
+        assert_eq!(result.intersections, 8256);
+    }
+
+    #[test]
+    fn propagated_cover_matches_direct_count_on_all_small_pairs() {
+        let base = space(3, &[]);
+        let mut defects = Vec::new();
+        for a in 0..8 {
+            for b in 0..8 {
+                for rhs in 0..4 {
+                    if let Some(s) = AffineSpace::from_equations(3,
+                        &[(a,rhs & 1 != 0),(b,rhs & 2 != 0)]).unwrap()
+                    {
+                        defects.push(s);
+                    }
+                }
+            }
+        }
+        defects.sort();
+        defects.dedup();
+        for a in &defects {
+            for b in &defects {
+                let expected = (0..8).filter(|&z|
+                    !a.contains(z).unwrap() && !b.contains(z).unwrap()).count() as u128;
+                let forbidden = [a.clone(), b.clone()];
+                assert_eq!(count_excluding_propagated(&base, &forbidden, budget()).unwrap().value,
+                           expected);
+            }
+        }
     }
 }
