@@ -237,6 +237,7 @@ impl Refutation {
     pub fn removal(target: &ObjectKey) -> Edit { Edit::Remove(metadata_key(1, target)) }
 }
 
+#[derive(Debug)]
 pub(super) enum Record { Derivation(Derivation), Refutation(Refutation) }
 
 struct Reader<'a> { rest: &'a [u8] }
