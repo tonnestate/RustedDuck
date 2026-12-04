@@ -4,6 +4,7 @@
 pub mod adaptive;
 pub mod parity;
 pub mod compact;
+pub mod rank_certificate;
 
 pub(crate) const MAX_DIM:usize=32;
 const MAX_WORK:usize=131_072;
