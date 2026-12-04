@@ -200,6 +200,136 @@ impl TensorTrain{
     }
 }
 
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct GridReuseStats{
+    pub transfers:usize,
+    pub reused_prefix_axes:usize,
+    pub reused_suffix_axes:usize,
+    pub charged_work:usize,
+    pub cached_result:bool,
+}
+
+fn transposed_core(core:&Core)->Option<Core>{
+    let mut values=vec![0i128;core.values.len()];
+    for l in 0..core.left{for i in 0..core.axis{for r in 0..core.right{
+        values[(r*core.axis+i)*core.left+l]=core.at(l,i,r);
+    }}}
+    Some(Core{left:core.right,axis:core.axis,right:core.left,values})
+}
+
+/// A reusable exact grid contraction for immutable trains and changing
+/// axis weights. Prefix and suffix environments are certified by their
+/// complete dependency intervals. An update invalidates only intervals
+/// containing a changed axis. Cache entries are never approximate.
+pub struct PreparedGridInner<'a>{
+    left:&'a TensorTrain,
+    right:&'a TensorTrain,
+    reversed_left:Vec<Core>,
+    reversed_right:Vec<Core>,
+    weights:Vec<Vec<u64>>,
+    prefix:Vec<Option<Vec<i128>>>,
+    suffix:Vec<Option<Vec<i128>>>,
+    max_scratch:usize,
+    cached:Option<i128>,
+}
+
+impl<'a> PreparedGridInner<'a>{
+    pub fn new(left:&'a TensorTrain,right:&'a TensorTrain,weights:&[Vec<u64>],
+        max_scratch:usize,work:&mut usize)->Option<Self>
+    {
+        if left.shape!=right.shape||weights.len()!=left.shape.len()
+            ||weights.iter().zip(&left.shape).any(|(w,&n)|w.len()!=n){return None;}
+        let axes=weights.len();
+        let cost=left.coefficient_count().checked_add(right.coefficient_count())?
+            .checked_add(weights.iter().map(Vec::len).sum::<usize>())?
+            .checked_add(axes.checked_mul(2)?.checked_add(2)?)?;
+        super::kernel_charge(work,cost)?;
+        let reversed_left=left.cores.iter().map(transposed_core).collect::<Option<Vec<_>>>()?;
+        let reversed_right=right.cores.iter().map(transposed_core).collect::<Option<Vec<_>>>()?;
+        let mut prefix=vec![None;axes+1];
+        let mut suffix=vec![None;axes+1];
+        prefix[0]=Some(vec![1]);suffix[axes]=Some(vec![1]);
+        Some(Self{left,right,reversed_left,reversed_right,weights:weights.to_vec(),
+            prefix,suffix,max_scratch,cached:None})
+    }
+
+    /// Validate the complete edit batch before mutating any weight or
+    /// cached environment. Return the number of actually changed axes.
+    pub fn update_weights(&mut self,edits:&[(usize,Vec<u64>)])->Option<usize>{
+        let mut seen=std::collections::BTreeSet::new();
+        for (i,w) in edits{
+            if w.len()!=self.weights.get(*i)?.len()||!seen.insert(*i){return None;}
+        }
+        let mut first=self.weights.len();
+        let mut last=0;
+        let mut changed=0usize;
+        for (i,w) in edits{
+            if self.weights[*i]!=*w{
+                self.weights[*i].clone_from(w);
+                first=first.min(*i);last=last.max(*i);changed+=1;
+            }
+        }
+        if changed!=0{
+            for p in &mut self.prefix[first+1..]{*p=None;}
+            for p in &mut self.suffix[..=last]{*p=None;}
+            self.cached=None;
+        }
+        Some(changed)
+    }
+
+    /// Explicitly materialize reverse environments for future local
+    /// updates. This optional preparation costs another reverse pass,
+    /// but allows a one-axis change to require only one forward transfer.
+    pub fn warm_suffix(&mut self,work:&mut usize)->Option<GridReuseStats>{
+        let axes=self.weights.len();
+        let start=self.suffix.iter().position(Option::is_some)?;
+        let before=*work;
+        let mut state=self.suffix[start].as_ref()?.clone();
+        let mut pending=Vec::new();
+        for i in (0..start).rev(){
+            let a=&self.reversed_left[i];let b=&self.reversed_right[i];
+            let p=plan(a,b,&self.weights[i],self.max_scratch)?;
+            super::kernel_charge(work,p.work)?;
+            state=transfer(a,b,&state,&self.weights[i],p)?;
+            pending.push((i,state.clone()));
+        }
+        for (i,value) in pending{self.suffix[i]=Some(value);}
+        Some(GridReuseStats{transfers:start,reused_suffix_axes:axes-start,
+            charged_work:before-*work,..Default::default()})
+    }
+
+    /// Evaluate only between the latest valid prefix and the earliest
+    /// compatible valid suffix. The final dot product is the exact sum
+    /// over the paired bond. Failed attempts do not publish partial caches.
+    pub fn evaluate(&mut self,work:&mut usize)->Option<(i128,GridReuseStats)>{
+        if let Some(value)=self.cached{
+            return Some((value,GridReuseStats{cached_result:true,..Default::default()}));
+        }
+        let start=self.prefix.iter().rposition(Option::is_some)?;
+        let end=(start..self.suffix.len()).find(|&i|self.suffix[i].is_some())?;
+        let before=*work;
+        let mut state=self.prefix[start].as_ref()?.clone();
+        let mut pending=Vec::new();
+        for i in start..end{
+            let a=&self.left.cores[i];let b=&self.right.cores[i];
+            let p=plan(a,b,&self.weights[i],self.max_scratch)?;
+            super::kernel_charge(work,p.work)?;
+            state=transfer(a,b,&state,&self.weights[i],p)?;
+            pending.push((i+1,state.clone()));
+        }
+        let right=self.suffix[end].as_ref()?;
+        if state.len()!=right.len(){return None;}
+        super::kernel_charge(work,state.len().checked_mul(2)?)?;
+        let mut value=0i128;
+        for (&a,&b) in state.iter().zip(right){accumulate(&mut value,a,b)?;}
+        for (i,state) in pending{self.prefix[i]=Some(state);}
+        self.cached=Some(value);
+        Some((value,GridReuseStats{transfers:end-start,reused_prefix_axes:start,
+            reused_suffix_axes:self.weights.len()-end,charged_work:before-*work,
+            cached_result:false}))
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -267,5 +397,60 @@ mod tests{
         assert_eq!(adaptive.value,direct.value);
         assert!(adaptive.plans.iter().any(|p|p.order==TransferOrder::SparsePairs));
         assert!(adaptive.charged_work*4<direct.charged_work);
+    }
+
+    #[test]
+    fn prepared_grid_updates_only_changed_bond_interval(){
+        let a=train(4,5);let b=train(3,5);
+        let mut weights=vec![vec![1,2,3];5];
+        let mut work=10_000_000;
+        let mut prepared=PreparedGridInner::new(&a,&b,&weights,1024,&mut work).unwrap();
+        let (initial,stats)=prepared.evaluate(&mut work).unwrap();
+        assert_eq!(initial,dense(&a,&b,&weights));
+        assert_eq!(stats.transfers,5);
+        assert_eq!(prepared.warm_suffix(&mut work).unwrap().transfers,5);
+        weights[2]=vec![2,0,1];
+        assert_eq!(prepared.update_weights(&[(2,weights[2].clone())]),Some(1));
+        let (value,stats)=prepared.evaluate(&mut work).unwrap();
+        assert_eq!(value,dense(&a,&b,&weights));
+        assert_eq!((stats.transfers,stats.reused_prefix_axes,stats.reused_suffix_axes),(1,2,2));
+        assert_eq!(prepared.evaluate(&mut 0).unwrap().0,value);
+        assert!(prepared.evaluate(&mut 0).unwrap().1.cached_result);
+    }
+    #[test]
+    fn prepared_grid_edits_and_budget_failure_are_transactional(){
+        let a=train(2,4);let b=train(3,4);
+        let mut weights=vec![vec![1,1,1];4];
+        let mut work=10_000_000;
+        let mut prepared=PreparedGridInner::new(&a,&b,&weights,1024,&mut work).unwrap();
+        let initial=prepared.evaluate(&mut work).unwrap().0;
+        prepared.warm_suffix(&mut work).unwrap();
+        assert_eq!(prepared.update_weights(&[(0,vec![2,1,1]),(3,vec![1])]),None);
+        assert_eq!(prepared.evaluate(&mut 0).unwrap().0,initial);
+        assert_eq!(prepared.update_weights(&[(1,vec![1,1,1])]),Some(0));
+        assert_eq!(prepared.update_weights(&[(1,vec![2,1,1]),(1,vec![3,1,1])]),None);
+        weights[1]=vec![0,2,1];
+        weights[2]=vec![2,1,0];
+        assert_eq!(prepared.update_weights(&[(1,weights[1].clone()),(2,weights[2].clone())]),Some(2));
+        assert!(prepared.evaluate(&mut 0).is_none());
+        let (value,stats)=prepared.evaluate(&mut work).unwrap();
+        assert_eq!(value,dense(&a,&b,&weights));
+        assert_eq!(stats.transfers,2);
+    }
+    #[test]
+    fn prepared_grid_rewarms_suffix_after_successive_edits(){
+        let a=train(3,4);let b=train(2,4);
+        let mut weights=vec![vec![1,2,3];4];
+        let mut work=10_000_000;
+        let mut prepared=PreparedGridInner::new(&a,&b,&weights,1024,&mut work).unwrap();
+        prepared.evaluate(&mut work).unwrap();
+        prepared.warm_suffix(&mut work).unwrap();
+        for i in [3usize,0,2,1]{
+            weights[i]=vec![2,0,4];
+            prepared.update_weights(&[(i,weights[i].clone())]).unwrap();
+            let (value,_)=prepared.evaluate(&mut work).unwrap();
+            assert_eq!(value,dense(&a,&b,&weights));
+            prepared.warm_suffix(&mut work).unwrap();
+        }
     }
 }
