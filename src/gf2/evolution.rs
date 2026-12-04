@@ -7,6 +7,7 @@ use super::{Gf2Error, scale, canonical::{self,CanonicalCount},
     incremental::{CostProfile,PrepareBudget,PreparedNetwork},
     ir::LocalFactor};
 use std::collections::{BTreeMap,BTreeSet,VecDeque};
+use super::parallel::{self,ParallelBudget,ParallelStats};
 
 pub type FactorId=u64;
 
@@ -59,7 +60,15 @@ pub struct EvaluationStats{
     pub states:usize,
 }
 
-#[derive(Clone,Debug,Eq,PartialEq)]
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct ParallelEvolutionStats{
+    pub evaluation:EvaluationStats,
+    pub parallel:ParallelStats,
+    /// Identical exact keys among uncached components in this batch.
+    pub coalesced_components:usize,
+}
+
+#[derive(Clone,Debug,Eq,PartialEq,Ord,PartialOrd)]
 struct Geometry{
     rank:usize,
     forms:Vec<Vec<BitVector>>,
@@ -108,7 +117,7 @@ fn geometry(width:usize,ids:&[FactorId],factors:&BTreeMap<FactorId,LocalFactor>,
     Ok(Geometry{rank,forms})
 }
 
-#[derive(Clone,Debug,Eq,PartialEq)]
+#[derive(Clone,Debug,Eq,PartialEq,Ord,PartialOrd)]
 enum ResultKey{
     Canonical(CanonicalCount),
     Ordered{geometry:Geometry,weights:Vec<Vec<u128>>},
@@ -128,6 +137,7 @@ impl ResultKey{
     }
 }
 
+#[derive(Clone)]
 struct History{
     items:VecDeque<(ResultKey,u128)>,
     entries:usize,
@@ -408,6 +418,58 @@ impl EvolvingNetwork{
             a.checked_mul(b).ok_or(Gf2Error::Overflow))?;
         Ok((scale(product,self.width-self.rank)?,stats))
     }
+
+    /// Parallel version evaluation. Coalesce identical exact component
+    /// keys before scheduling. Historical cache updates and new component
+    /// results are published only after successful root arithmetic.
+    /// No worker changes graph structure or starts nested workers.
+    pub fn evaluate_parallel(&mut self,budget:ParallelBudget)
+        ->Result<(u128,ParallelEvolutionStats),Gf2Error>
+    {
+        let constants:Vec<_>=self.factors.values().filter(|f|f.forms().is_empty())
+            .map(|f|f.weights()[0]).collect();
+        if constants.contains(&0){return Ok((0,ParallelEvolutionStats::default()));}
+        let mut history=self.history.clone();
+        let mut stats=ParallelEvolutionStats::default();
+        let mut pending=BTreeMap::<Vec<FactorId>,u128>::new();
+        let mut groups=BTreeMap::<ResultKey,Vec<Vec<FactorId>>>::new();
+        for (ids,c) in &self.components{
+            if let Some(value)=c.value{
+                stats.evaluation.retained_results+=1;
+                pending.insert(ids.clone(),value);
+            }else if let Some(value)=history.get(&c.key){
+                stats.evaluation.historical_hits+=1;
+                pending.insert(ids.clone(),value);
+            }else{
+                groups.entry(c.key.clone()).or_default().push(ids.clone());
+            }
+        }
+        let groups:Vec<_>=groups.into_iter().collect();
+        let representatives:Vec<_>=groups.iter().map(|(_,ids)|&self.components[&ids[0]]).collect();
+        let jobs=representatives.iter().map(|c|c.plan.pending_job()).collect::<Result<Vec<_>,_>>()?;
+        let (values,execution)=parallel::execute(&jobs,budget,|i|
+            representatives[i].plan.evaluate_readonly(jobs[i].states))?;
+        stats.parallel=execution;
+        stats.evaluation.states=execution.states;
+        stats.evaluation.evaluated_components=groups.len();
+        for ((key,ids),value) in groups.into_iter().zip(values){
+            stats.coalesced_components=stats.coalesced_components.saturating_add(ids.len()-1);
+            history.insert(key,value);
+            for id in ids{pending.insert(id,value);}
+        }
+        if pending.len()!=self.components.len(){return Err(Gf2Error::NonIntegral);}
+        let value=if pending.values().any(|&v|v==0){0}else{
+            let product=constants.into_iter().chain(pending.values().copied())
+                .try_fold(1u128,|a,b|a.checked_mul(b).ok_or(Gf2Error::Overflow))?;
+            scale(product,self.width-self.rank)?
+        };
+        for (id,value) in pending{
+            self.components.get_mut(&id).ok_or(Gf2Error::NonIntegral)?.value=Some(value);
+        }
+        self.history=history;
+        Ok((value,stats))
+    }
+
 }
 
 #[cfg(test)]
@@ -559,5 +621,38 @@ mod tests{
         assert_eq!(stats.repartitioned_factors,1);
         assert_eq!(stats.retained_plans,2);
         assert_eq!(n.evaluate(32).unwrap().0,6);
+    }
+
+    #[test]
+    fn parallel_evolution_coalesces_equivalent_components(){
+        let mut n=network(64);
+        let edits:Vec<_>=(0..64).map(|i|put(i as u64,vec![v(64,&[i])],&[1,0])).collect();
+        n.apply(&edits).unwrap();
+        let b=ParallelBudget{workers:4,states:1,scratch_words:8};
+        let (value,stats)=n.evaluate_parallel(b).unwrap();
+        assert_eq!(value,1);
+        assert_eq!(stats.parallel.jobs,1);
+        assert_eq!(stats.coalesced_components,63);
+        n.apply(&[put(17,vec![v(64,&[17])],&[2,0])]).unwrap();
+        let (value,stats)=n.evaluate_parallel(b).unwrap();
+        assert_eq!(value,2);
+        assert_eq!(stats.evaluation.retained_results,63);
+        assert_eq!(stats.parallel.jobs,1);
+    }
+
+    #[test]
+    fn parallel_evolution_cache_is_transactional_and_matches_serial(){
+        let edits=[put(1,vec![v(3,&[0])],&[1,2]),put(2,vec![v(3,&[1])],&[2,3]),
+            put(3,vec![v(3,&[2])],&[1,4])];
+        let mut n=network(3);let mut serial=network(3);
+        n.apply(&edits).unwrap();serial.apply(&edits).unwrap();
+        let b=ParallelBudget{workers:3,states:0,scratch_words:64};
+        assert_eq!(n.evaluate_parallel(b),Err(Gf2Error::StateBudget));
+        assert_eq!(n.history_count(),0);
+        let (value,stats)=n.evaluate_parallel(ParallelBudget{states:16,..b}).unwrap();
+        assert_eq!(value,serial.evaluate(16).unwrap().0);
+        assert_eq!(stats.evaluation.retained_results,0);
+        assert_eq!(stats.parallel.jobs,3);
+        assert_eq!(n.evaluate_parallel(b).unwrap().0,value);
     }
 }
