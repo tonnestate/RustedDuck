@@ -102,7 +102,7 @@ fn power_scale(value:u128,shift:usize)->Result<u128,Gf2Error>{
 
 /// Normalize the Fourier denominator and rational local denominators
 /// before multiplication. Cancel powers of two symbolically.
-fn finish(n:i128,positive:usize,negative:usize,axes:&[AxisBinding])
+fn finish<'a>(n:i128,positive:usize,negative:usize,axes:impl IntoIterator<Item=&'a AxisBinding>)
     ->Result<ExactRatio,Gf2Error>
 {
     if n==0{return Ok(ExactRatio{numerator:0,denominator:1});}
@@ -195,71 +195,89 @@ impl TensorTrain{
         if axes.len()!=self.shape.len() || axes.iter().zip(&self.shape).any(|(a,&n)|
             a.numerators.len()!=n || a.forms.iter().any(|f|f.width()!=width))
         {return Err(Gf2Error::InvalidShape);}
-        let mut work=budget.work;
-        let mut rank=DynamicBasis::new(width);
-        for axis in axes{for f in &axis.forms{rank.insert(f.clone())?;}}
-        let mut result=ParityContraction{value:ExactRatio{numerator:0,denominator:1},
-            rank:rank.rank(),peak_support:0,charged_work:0};
-        if axes.iter().any(|a|a.numerators.iter().all(|&x|x==0)){return Ok(result);}
-        if budget.support==0{return Err(Gf2Error::StateBudget);}
-        let mut spectra=Vec::with_capacity(axes.len());
-        let mut denominator_power=0usize;
-        let mut extracted=0usize;
-        for (core,axis) in self.cores.iter().zip(axes){
-            let mut s=local_spectrum(width,core,axis,&mut work)?;
-            if s.is_empty(){result.charged_work=budget.work-work;return Ok(result);}
-            denominator_power=denominator_power.checked_add(axis.forms.len()).ok_or(Gf2Error::Overflow)?;
-            extracted=extracted.checked_add(extract_twos(&mut s)).ok_or(Gf2Error::Overflow)?;
-            spectra.push(s);
-        }
-        let mut suffix=vec![DynamicBasis::new(width);spectra.len()+1];
-        for i in (0..spectra.len()).rev(){
-            let mut basis=suffix[i+1].clone();
-            for f in spectra[i].keys(){basis.insert(f.clone())?;}
-            suffix[i]=basis;
-        }
-        let mut live=Spectrum::new();
-        live.insert(BitVector::zero(width),vec![1]);
-        result.peak_support=1;
-        for (i,(core,spectrum)) in self.cores.iter().zip(&spectra).enumerate(){
-            let mut next=Spectrum::new();
-            for (f,state) in &live{
-                if state.len()!=core.left{return Err(Gf2Error::NonIntegral);}
-                for (g,matrix) in spectrum{
-                    charge(&mut work,1)?;
-                    let mut frequency=f.clone();
-                    frequency.xor_assign(g)?;
-                    if !suffix[i+1].contains(frequency.clone())?{continue;}
-                    charge(&mut work,checked_size(checked_size(core.left,core.right)?,2)?)?;
-                    let mut contribution=vec![0i128;core.right];
-                    for l in 0..core.left{for r in 0..core.right{
-                        let term=state[l].checked_mul(matrix[l*core.right+r]).ok_or(Gf2Error::Overflow)?;
-                        contribution[r]=contribution[r].checked_add(term).ok_or(Gf2Error::Overflow)?;
-                    }}
-                    if contribution.iter().all(|&v|v==0){continue;}
-                    if !next.contains_key(&frequency)&&next.len()>=budget.support{
-                        return Err(Gf2Error::StateBudget);
-                    }
-                    let entry=next.entry(frequency.clone()).or_insert_with(||vec![0;core.right]);
-                    charge(&mut work,core.right)?;
-                    for (a,b) in entry.iter_mut().zip(contribution){
-                        *a=a.checked_add(b).ok_or(Gf2Error::Overflow)?;
-                    }
-                    if entry.iter().all(|&v|v==0){next.remove(&frequency);}
-                    result.peak_support=result.peak_support.max(next.len());
-                }
-            }
-            extracted=extracted.checked_add(extract_twos(&mut next)).ok_or(Gf2Error::Overflow)?;
-            live=next;
-            if live.is_empty(){result.charged_work=budget.work-work;return Ok(result);}
-        }
-        let n=live.get(&BitVector::zero(width)).ok_or(Gf2Error::NonIntegral)?;
-        if n.len()!=1||live.len()!=1{return Err(Gf2Error::NonIntegral);}
-        result.value=finish(n[0],width.checked_add(extracted).ok_or(Gf2Error::Overflow)?,
-            denominator_power,axes)?;
-        result.charged_work=budget.work-work;
-        Ok(result)
+        let stages:Vec<_>=self.cores.iter().zip(axes).collect();
+        contract_stages(width,&stages,budget)
     }
+}
+
+/// A common transfer engine for complete trains and scalar stages.
+/// Every adjacent bond is checked before performing arithmetic.
+fn contract_stages(width:usize,stages:&[(&Core,&AxisBinding)],budget:ParityBudget)
+    ->Result<ParityContraction,Gf2Error>
+{
+    let mut bond=1;
+    for &(core,axis) in stages{
+        if core.left!=bond||core.axis!=axis.numerators.len()
+            ||axis.forms.iter().any(|f|f.width()!=width){
+            return Err(Gf2Error::InvalidShape);
+        }
+        bond=core.right;
+    }
+    if bond!=1{return Err(Gf2Error::InvalidShape);}
+    let mut work=budget.work;
+    let mut rank=DynamicBasis::new(width);
+    for &(_,axis) in stages{for f in &axis.forms{rank.insert(f.clone())?;}}
+    let mut result=ParityContraction{value:ExactRatio{numerator:0,denominator:1},
+        rank:rank.rank(),peak_support:0,charged_work:0};
+    if stages.iter().any(|(_,a)|a.numerators.iter().all(|&x|x==0)){return Ok(result);}
+    if budget.support==0{return Err(Gf2Error::StateBudget);}
+    let mut spectra=Vec::with_capacity(stages.len());
+    let mut denominator_power=0usize;
+    let mut extracted=0usize;
+    for &(core,axis) in stages{
+        let mut s=local_spectrum(width,core,axis,&mut work)?;
+        if s.is_empty(){result.charged_work=budget.work-work;return Ok(result);}
+        denominator_power=denominator_power.checked_add(axis.forms.len()).ok_or(Gf2Error::Overflow)?;
+        extracted=extracted.checked_add(extract_twos(&mut s)).ok_or(Gf2Error::Overflow)?;
+        spectra.push(s);
+    }
+    let mut suffix=vec![DynamicBasis::new(width);spectra.len()+1];
+    for i in (0..spectra.len()).rev(){
+        let mut basis=suffix[i+1].clone();
+        for f in spectra[i].keys(){basis.insert(f.clone())?;}
+        suffix[i]=basis;
+    }
+    let mut live=Spectrum::new();
+    live.insert(BitVector::zero(width),vec![1]);
+    result.peak_support=1;
+    for (i,(&(core,_),spectrum)) in stages.iter().zip(&spectra).enumerate(){
+        let mut next=Spectrum::new();
+        for (f,state) in &live{
+            if state.len()!=core.left{return Err(Gf2Error::NonIntegral);}
+            for (g,matrix) in spectrum{
+                charge(&mut work,1)?;
+                let mut frequency=f.clone();
+                frequency.xor_assign(g)?;
+                if !suffix[i+1].contains(frequency.clone())?{continue;}
+                charge(&mut work,checked_size(checked_size(core.left,core.right)?,2)?)?;
+                let mut contribution=vec![0i128;core.right];
+                for l in 0..core.left{for r in 0..core.right{
+                    let term=state[l].checked_mul(matrix[l*core.right+r]).ok_or(Gf2Error::Overflow)?;
+                    contribution[r]=contribution[r].checked_add(term).ok_or(Gf2Error::Overflow)?;
+                }}
+                if contribution.iter().all(|&v|v==0){continue;}
+                if !next.contains_key(&frequency)&&next.len()>=budget.support{
+                    return Err(Gf2Error::StateBudget);
+                }
+                let entry=next.entry(frequency.clone()).or_insert_with(||vec![0;core.right]);
+                charge(&mut work,core.right)?;
+                for (a,b) in entry.iter_mut().zip(contribution){
+                    *a=a.checked_add(b).ok_or(Gf2Error::Overflow)?;
+                }
+                if entry.iter().all(|&v|v==0){next.remove(&frequency);}
+                result.peak_support=result.peak_support.max(next.len());
+            }
+        }
+        extracted=extracted.checked_add(extract_twos(&mut next)).ok_or(Gf2Error::Overflow)?;
+        live=next;
+        if live.is_empty(){result.charged_work=budget.work-work;return Ok(result);}
+    }
+    let n=live.get(&BitVector::zero(width)).ok_or(Gf2Error::NonIntegral)?;
+    if n.len()!=1||live.len()!=1{return Err(Gf2Error::NonIntegral);}
+    result.value=finish(n[0],width.checked_add(extracted).ok_or(Gf2Error::Overflow)?,
+        denominator_power,stages.iter().map(|&(_,a)|a))?;
+    result.charged_work=budget.work-work;
+    Ok(result)
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
