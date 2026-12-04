@@ -1,14 +1,16 @@
-//! Canonical SHA-256 identities and bounded version archive V1.
+//! Canonical SHA-256 identities and bounded version archives V1/V2.
 //! Archive entries store payloads once and commits as first-parent deltas.
 //! The complete archive is checkpointed atomically on Unix, not appended
 //! transactionally. The checksum is not an authentication signature.
 
 use super::*;
+use super::codec::{self, Codec, Vector};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"RDMVC001";
+const COMPACT_MAGIC: &[u8; 8] = b"RDMVC002";
 const CONTENT_DOMAIN: &[u8] = b"RustedDuck/MVC/content/v1\0";
 const COMMIT_DOMAIN: &[u8] = b"RustedDuck/MVC/commit/v1\0";
 const ARCHIVE_DOMAIN: &[u8] = b"RustedDuck/MVC/archive/v1\0";
@@ -40,6 +42,8 @@ pub struct ArchiveLimits {
     /// Independent cap for payloads, commits, branches and each delta.
     pub max_records: usize,
     pub max_payload_bytes: usize,
+    /// Total logical bytes across distinct reconstructed payloads, including V2 expansion.
+    pub max_decoded_payload_bytes: usize,
     pub max_string_bytes: usize,
     /// Cumulative entries in reconstructed, distinct snapshot maps.
     pub max_snapshot_entries: usize,
@@ -53,6 +57,7 @@ impl Default for ArchiveLimits {
             max_file_bytes: 256 * 1024 * 1024,
             max_records: 1_000_000,
             max_payload_bytes: 32 * 1024 * 1024,
+            max_decoded_payload_bytes: 256 * 1024 * 1024,
             max_string_bytes: 64 * 1024,
             max_snapshot_entries: 8_000_000,
             max_snapshot_key_bytes: 256 * 1024 * 1024,
@@ -174,12 +179,52 @@ impl VersionStore {
     /// Complete checkpoint encoded as deduplicated payloads and object deltas.
     /// This currently constructs a contiguous buffer; it is not an append WAL.
     pub fn to_archive(&self) -> Result<Vec<u8>, ArchiveError> {
+        self.encode_archive(false)
+    }
+
+    /// V2: exact numerical codecs, with V1 commit identities unchanged.
+    /// Non-numeric payloads and unprofitable candidates remain raw.
+    pub fn to_compact_archive(&self) -> Result<Vec<u8>, ArchiveError> {
+        self.encode_archive(true)
+    }
+
+    fn encode_archive(&self, compact: bool) -> Result<Vec<u8>, ArchiveError> {
         let contents = self.content_digests()?;
-        let mut out = MAGIC.to_vec();
+        let mut out = if compact { COMPACT_MAGIC.to_vec() } else { MAGIC.to_vec() };
         number(&mut out, self.content.len());
-        for (payload, digest) in self.content.iter().zip(&contents) {
+        let mut previous: BTreeMap<usize, usize> = BTreeMap::new();
+        for (i, (payload, digest)) in self.content.iter().zip(&contents).enumerate() {
             out.extend_from_slice(digest);
-            bytes(&mut out, payload.as_ref());
+            if !compact {
+                bytes(&mut out, payload.as_ref());
+                continue;
+            }
+            let vector = Vector::parse(payload.as_ref());
+            let base = vector.and_then(|v| previous.get(&v.len()))
+                .and_then(|&id| Vector::parse(self.content[id].as_ref()).map(|b| (id, b)));
+            match codec::choose(payload.as_ref(), base) {
+                Codec::Raw => { out.push(0); bytes(&mut out, payload.as_ref()); }
+                Codec::Polynomial { count, coefficients } => {
+                    out.push(1);
+                    number(&mut out, count);
+                    for c in coefficients { out.extend_from_slice(&c.to_le_bytes()); }
+                }
+                Codec::Relative { base, coefficients } => {
+                    out.push(2);
+                    number(&mut out, base);
+                    for c in coefficients { out.extend_from_slice(&c.to_le_bytes()); }
+                }
+                Codec::Sparse { base, edits } => {
+                    out.push(3);
+                    number(&mut out, base);
+                    number(&mut out, edits.len());
+                    for (index, value) in edits {
+                        number(&mut out, index);
+                        out.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            if let Some(v) = vector { previous.insert(v.len(), i); }
         }
         number(&mut out, self.commits.len());
         let mut digests: Vec<VersionDigest> = Vec::with_capacity(self.commits.len());
@@ -227,29 +272,37 @@ impl VersionStore {
             return Err(ArchiveError::DigestMismatch);
         }
         let mut r = Reader { remaining: body, limits };
-        if r.take(MAGIC.len())? != MAGIC.as_slice() {
-            return Err(ArchiveError::Invalid("archive version"));
-        }
+        let magic = r.take(MAGIC.len())?;
+        let compact = if magic == MAGIC.as_slice() { false }
+            else if magic == COMPACT_MAGIC.as_slice() { true }
+            else { return Err(ArchiveError::Invalid("archive version")); };
 
         let mut store = VersionStore::new();
         store.commits.clear();
         store.branches.clear();
-        let n = r.count(40)?;
+        let n = r.count(if compact { 41 } else { 40 })?;
         let mut contents = Vec::with_capacity(n);
         let mut seen = BTreeSet::new();
+        let mut decoded_bytes = 0usize;
         for i in 0..n {
             let expected = r.digest()?;
-            let payload = r.blob(limits.max_payload_bytes)?;
-            if hash(CONTENT_DOMAIN, payload) != expected {
+            let payload = if compact {
+                read_compact_payload(&mut r, &store, &mut decoded_bytes)?
+            } else {
+                let raw = r.blob(limits.max_payload_bytes)?;
+                charge_payload(raw.len(), &mut decoded_bytes, limits)?;
+                raw.to_vec()
+            };
+            if hash(CONTENT_DOMAIN, &payload) != expected {
                 return Err(ArchiveError::DigestMismatch);
             }
             if !seen.insert(expected) {
-                if store.interned.contains_key(payload) {
+                if store.interned.contains_key(payload.as_slice()) {
                     return Err(ArchiveError::Invalid("duplicate payload"));
                 }
                 return Err(ArchiveError::HashCollision);
             }
-            if store.intern(payload.to_vec()) != ContentId(i) {
+            if store.intern(payload) != ContentId(i) {
                 return Err(ArchiveError::Invalid("duplicate payload"));
             }
             contents.push(expected);
@@ -399,14 +452,27 @@ impl VersionStore {
     pub fn save_archive_atomic(&self, path: impl AsRef<Path>)
         -> Result<(), ArchiveError>
     {
+        self.save_encoded_archive(path.as_ref(), self.to_archive()?)
+    }
+
+    /// Atomic Unix checkpoint using the V2 numerical codecs.
+    #[cfg(unix)]
+    pub fn save_compact_archive_atomic(&self, path: impl AsRef<Path>)
+        -> Result<(), ArchiveError>
+    {
+        self.save_encoded_archive(path.as_ref(), self.to_compact_archive()?)
+    }
+
+    #[cfg(unix)]
+    fn save_encoded_archive(&self, path: &Path, input: Vec<u8>)
+        -> Result<(), ArchiveError>
+    {
         use std::fs::{File, OpenOptions};
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
-        let input = self.to_archive()?;
-        let path = path.as_ref();
         let name = path.file_name().ok_or(ArchiveError::Invalid("archive path"))?;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
@@ -440,6 +506,64 @@ impl VersionStore {
     }
 }
 
+fn charge_payload(size: usize, total: &mut usize, limits: ArchiveLimits)
+    -> Result<(), ArchiveError>
+{
+    if size > limits.max_payload_bytes {
+        return Err(ArchiveError::Limit("payload bytes"));
+    }
+    let next = total.checked_add(size).ok_or(ArchiveError::Limit("decoded payload bytes"))?;
+    if next > limits.max_decoded_payload_bytes {
+        return Err(ArchiveError::Limit("decoded payload bytes"));
+    }
+    *total = next;
+    Ok(())
+}
+
+fn read_compact_payload(r: &mut Reader<'_>, store: &VersionStore, total: &mut usize)
+    -> Result<Vec<u8>, ArchiveError>
+{
+    let limits = r.limits;
+    let mode = r.byte()?;
+    if mode == 0 {
+        let raw = r.blob(limits.max_payload_bytes)?;
+        charge_payload(raw.len(), total, limits)?;
+        return Ok(raw.to_vec());
+    }
+    if mode == 1 {
+        let n = r.number()?;
+        if n < 3 { return Err(ArchiveError::Invalid("short polynomial")); }
+        let size = codec::encoded_len(n).ok_or(ArchiveError::Limit("payload bytes"))?;
+        charge_payload(size, total, limits)?;
+        return codec::reconstruct(n, r.coefficients()?, None)
+            .ok_or(ArchiveError::Invalid("polynomial payload"));
+    }
+    if mode != 2 && mode != 3 {
+        return Err(ArchiveError::Invalid("payload codec"));
+    }
+    // Only earlier fully validated contents exist in store.
+    let id = ContentId(r.number()?);
+    let base = store.content(id).and_then(Vector::parse)
+        .ok_or(ArchiveError::Invalid("numeric base reference"))?;
+    let size = codec::encoded_len(base.len()).ok_or(ArchiveError::Limit("payload bytes"))?;
+    charge_payload(size, total, limits)?;
+    if mode == 2 {
+        if base.len() < 3 { return Err(ArchiveError::Invalid("short relative polynomial")); }
+        codec::reconstruct(base.len(), r.coefficients()?, Some(base))
+            .ok_or(ArchiveError::Invalid("relative polynomial payload"))
+    } else {
+        let n = r.count(16)?;
+        if n == 0 || n > base.len() { return Err(ArchiveError::Invalid("sparse edit count")); }
+        let mut edits = Vec::with_capacity(n);
+        for _ in 0..n {
+            let index = r.number()?;
+            let value = i64::from_le_bytes(r.take(8)?.try_into().expect("fixed-size lane"));
+            edits.push((index, value));
+        }
+        codec::reconstruct_sparse(base, &edits).ok_or(ArchiveError::Invalid("sparse payload"))
+    }
+}
+
 struct Reader<'a> {
     remaining: &'a [u8],
     limits: ArchiveLimits,
@@ -456,6 +580,13 @@ impl<'a> Reader<'a> {
     fn byte(&mut self) -> Result<u8, ArchiveError> { Ok(self.take(1)?[0]) }
     fn digest(&mut self) -> Result<VersionDigest, ArchiveError> {
         Ok(self.take(32)?.try_into().expect("fixed-size digest"))
+    }
+    fn coefficients(&mut self) -> Result<[i128; 3], ArchiveError> {
+        let mut result = [0; 3];
+        for value in &mut result {
+            *value = i128::from_le_bytes(self.take(16)?.try_into().expect("fixed-size coefficient"));
+        }
+        Ok(result)
     }
     fn number(&mut self) -> Result<usize, ArchiveError> {
         let n = u64::from_le_bytes(self.take(8)?.try_into().expect("fixed-size integer"));
@@ -594,6 +725,50 @@ mod tests {
         let restored = VersionStore::from_archive(&archive, ArchiveLimits::default()).unwrap();
         assert_eq!(restored.head("main").unwrap(), head);
         assert_eq!(restored.get(head, &key("obj-0000")).unwrap(), Some(&b"same"[..]));
+    }
+
+    #[test]
+    fn compact_archive_roundtrip_and_identical_commit_digests() {
+        let mut s = VersionStore::new();
+        let mut head = s.genesis();
+        let mut values: Vec<i64> = (0..4096).map(|i| i*i*i + i%3).collect();
+        head = s.commit("main", head, vec![Edit::Put(key("vector"), codec::encode_i64_vector(&values))], "base").unwrap();
+        for i in 0..8 {
+            for (j, v) in values.iter_mut().enumerate() { *v += i + j as i64; }
+            head = s.commit("main", head, vec![Edit::Put(key("vector"), codec::encode_i64_vector(&values))], "delta").unwrap();
+        }
+        values[100] = i64::MIN;
+        head = s.commit("main", head, vec![Edit::Put(key("vector"), codec::encode_i64_vector(&values))], "sparse").unwrap();
+        let direct: Vec<i64> = (0..4096).map(|i| 5 + i*i).collect();
+        head = s.commit("main", head, vec![Edit::Put(key("direct"), codec::encode_i64_vector(&direct))], "polynomial").unwrap();
+        let raw = s.to_archive().unwrap();
+        let compressed = s.to_compact_archive().unwrap();
+        assert!(compressed.len() < raw.len() / 4);
+        let reopened = VersionStore::from_archive(&compressed, ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.to_archive().unwrap(), raw);
+        assert_eq!(reopened.to_compact_archive().unwrap(), compressed);
+        assert_eq!(reopened.commit_digest(head).unwrap(), s.commit_digest(head).unwrap());
+        assert_eq!(codec::decode_i64_vector(reopened.get(head, &key("vector")).unwrap().unwrap()), Some(values));
+        assert_eq!(codec::decode_i64_vector(reopened.get(head, &key("direct")).unwrap().unwrap()), Some(direct));
+    }
+
+    #[test]
+    fn compact_archive_rejects_amplification_and_malformed_payload() {
+        let mut s = VersionStore::new();
+        let values = vec![7; 4096];
+        s.commit("main", s.genesis(), vec![Edit::Put(key("vector"), codec::encode_i64_vector(&values))], "vector").unwrap();
+        let mut archive = s.to_compact_archive().unwrap();
+        let limits = ArchiveLimits { max_decoded_payload_bytes: 1024, ..ArchiveLimits::default() };
+        assert!(matches!(VersionStore::from_archive(&archive, limits), Err(ArchiveError::Limit("decoded payload bytes"))));
+        let limits = ArchiveLimits { max_payload_bytes: 1024, ..ArchiveLimits::default() };
+        assert!(matches!(VersionStore::from_archive(&archive, limits), Err(ArchiveError::Limit("payload bytes"))));
+        // Change constant polynomial coefficient; outer checksum alone
+        // does not authenticate the reconstructed payload.
+        let mode = 8 + 8 + 32;
+        assert_eq!(archive[mode], 1);
+        archive[mode + 1 + 8] ^= 1;
+        resign(&mut archive);
+        assert!(matches!(VersionStore::from_archive(&archive, ArchiveLimits::default()), Err(ArchiveError::DigestMismatch)));
     }
 
     #[cfg(unix)]
