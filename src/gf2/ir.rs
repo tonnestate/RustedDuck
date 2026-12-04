@@ -171,34 +171,40 @@ impl Program {
                 constant=constant.checked_mul(f.weights[0]).ok_or(Gf2Error::Overflow)?;
             }else{active.push(f);}
         }
-        active.sort();
-        let mut fused:Vec<LocalFactor>=Vec::new();
-        for f in active {
-            if let Some(last)=fused.last_mut(){
-                if last.forms==f.forms {
-                    if let Some(weights)=last.weights.iter().zip(&f.weights)
-                        .map(|(&a,&b)|a.checked_mul(b)).collect::<Option<Vec<_>>>()
-                    {
-                        last.weights=weights;
-                        continue;
+        // Every successful fusion removes a factor. Renormalization may
+        // expose new equal effective scopes; iterate to a fixed point.
+        loop {
+            let previous=active.len();
+            active.sort();
+            let mut fused:Vec<LocalFactor>=Vec::new();
+            for f in active {
+                if let Some(last)=fused.last_mut(){
+                    if last.forms==f.forms {
+                        if let Some(weights)=last.weights.iter().zip(&f.weights)
+                            .map(|(&a,&b)|a.checked_mul(b)).collect::<Option<Vec<_>>>()
+                        {
+                            last.weights=weights;
+                            continue;
+                        }
                     }
                 }
+                fused.push(f);
             }
-            fused.push(f);
+            if fused.iter().any(|f|f.weights.iter().all(|&w|w==0)){
+                return Ok(self.constant(0));
+            }
+            let mut normalized=Vec::new();
+            for f in fused {
+                let f=LocalFactor::new(width,&f.forms,&f.weights)?;
+                if f.forms.is_empty(){
+                    constant=constant.checked_mul(f.weights[0]).ok_or(Gf2Error::Overflow)?;
+                }else{normalized.push(f);}
+            }
+            normalized.sort();
+            active=normalized;
+            if active.len()==previous{break;}
         }
-        if fused.iter().any(|f|f.weights.iter().all(|&w|w==0)){
-            return Ok(self.constant(0));
-        }
-        // A fusion can itself create new translation symmetries.
-        let mut normalized=Vec::new();
-        for f in fused {
-            let f=LocalFactor::new(width,&f.forms,&f.weights)?;
-            if f.forms.is_empty(){
-                constant=constant.checked_mul(f.weights[0]).ok_or(Gf2Error::Overflow)?;
-            }else{normalized.push(f);}
-        }
-        normalized.sort();
-        let id=self.intern(Node::BinaryCount{width,factors:normalized});
+        let id=self.intern(Node::BinaryCount{width,factors:active});
         if constant==1{Ok(id)}else{
             let scalar=self.constant(constant);
             self.product(&[id,scalar])
@@ -433,5 +439,23 @@ mod tests{
         let mut e=Evaluator::new(&p,b);
         assert_eq!(e.evaluate(root),Err(Gf2Error::StateBudget));
         assert_eq!(e.stats().evaluated,0);
+    }
+
+    #[test]
+    fn fusion_reduces_again_until_effective_scopes_stabilize(){
+        let ab=[v(2,&[0]),v(2,&[1])];
+        let parity=[v(2,&[0,1])];
+        let mut p=Program::new();
+        let expanded=p.binary_count(2,&[
+            DynamicWeight{forms:&ab,weights:&[1,1,3,2]},
+            DynamicWeight{forms:&ab,weights:&[2,3,1,1]},
+            DynamicWeight{forms:&parity,weights:&[5,7]},
+        ]).unwrap();
+        let compact=p.binary_count(2,&[
+            DynamicWeight{forms:&parity,weights:&[10,21]},
+        ]).unwrap();
+        assert_eq!(expanded,compact);
+        let mut e=Evaluator::new(&p,budget());
+        assert_eq!(e.evaluate(expanded),Ok(62));
     }
 }
