@@ -282,6 +282,36 @@ pub fn verify_boolean(width:usize,columns:&[TritVector],target:TritVector,witnes
     columns.iter().zip(witness).fold(TritVector::ZERO,|sum,(&c,&x)|if x{sum.add(c)}else{sum})==target
 }
 
+/// Positive Exact-One constraints: each clause is a multiset of three
+/// variable indices, and its integer sum must equal one. On Boolean
+/// assignments the possible sums are 0,1,2,3, so congruence to one in F3
+/// is equivalent to exact satisfaction, including repeated variables.
+/// The interface is explicit; general SQL predicates are not reinterpreted.
+pub fn solve_exact_one(variables:usize,clauses:&[[usize;3]],limits:ReachLimits)
+    ->Result<ReachResult,Gf3Error>{
+    if clauses.len()>128||clauses.iter().flatten().any(|&v|v>=variables){
+        return Err(Gf3Error::InvalidShape);
+    }
+    if variables>limits.max_columns{return Err(Gf3Error::WorkBudget);}
+    let setup=variables.checked_add(clauses.len()*3).ok_or(Gf3Error::WorkBudget)?;
+    let remaining=limits.max_work.checked_sub(setup).ok_or(Gf3Error::WorkBudget)?;
+    let mut columns=vec![TritVector::ZERO;variables];
+    for (i,clause) in clauses.iter().enumerate(){
+        let basis=TritVector{ones:1u128<<i,twos:0};
+        for &v in clause{columns[v]=columns[v].add(basis);}
+    }
+    let mask=if clauses.len()==128{u128::MAX}else{(1u128<<clauses.len())-1};
+    let mut result=reach_boolean(clauses.len(),&columns,TritVector{ones:mask,twos:0},
+        ReachLimits{max_work:remaining,..limits})?;
+    result.stats.work+=setup;
+    if let Some(w)=&result.witness{
+        if clauses.iter().any(|c|c.iter().filter(|&&v|w[v]).count()!=1){
+            return Err(Gf3Error::Invariant);
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -362,6 +392,17 @@ mod tests{
         assert!(verify_boolean(32,&columns,target,&r.witness.unwrap()));
     }
 
+    #[test]
+    fn exact_one_multisets_and_k4_obstruction(){
+        let l=ReachLimits::default();
+        let k4=[[0,1,2],[0,1,3],[0,2,3],[1,2,3]];
+        assert!(solve_exact_one(4,&k4,ReachLimits{max_states:0,..l}).unwrap().witness.is_none());
+        let r=solve_exact_one(2,&[[0,0,1]],l).unwrap();
+        assert_eq!(r.witness,Some(vec![false,true]));
+        assert!(solve_exact_one(1,&[[0,0,0]],l).unwrap().witness.is_none());
+        assert_eq!(solve_exact_one(0,&[],l).unwrap().witness,Some(vec![]));
+        assert_eq!(solve_exact_one(1,&[[0,0,1]],l),Err(Gf3Error::InvalidShape));
+    }
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
         let mut columns=Vec::new();let mut target=TritVector::ZERO;
