@@ -1,16 +1,18 @@
-//! Canonical SHA-256 identities and bounded version archives V1/V2.
+//! Canonical SHA-256 identities and bounded version archives V1/V2/V3.
 //! Archive entries store payloads once and commits as first-parent deltas.
 //! The complete archive is checkpointed atomically on Unix, not appended
 //! transactionally. The checksum is not an authentication signature.
 
 use super::*;
 use super::codec::{self, Codec, Vector};
+use super::structural_codec::{self, Patch};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"RDMVC001";
 const COMPACT_MAGIC: &[u8; 8] = b"RDMVC002";
+const STRUCTURAL_MAGIC: &[u8; 8] = b"RDMVC003";
 const CONTENT_DOMAIN: &[u8] = b"RustedDuck/MVC/content/v1\0";
 const COMMIT_DOMAIN: &[u8] = b"RustedDuck/MVC/commit/v1\0";
 const ARCHIVE_DOMAIN: &[u8] = b"RustedDuck/MVC/archive/v1\0";
@@ -186,25 +188,53 @@ impl VersionStore {
     /// Complete checkpoint encoded as deduplicated payloads and object deltas.
     /// This currently constructs a contiguous buffer; it is not an append WAL.
     pub fn to_archive(&self) -> Result<Vec<u8>, ArchiveError> {
-        self.encode_archive(false)
+        self.encode_archive(1)
     }
 
     /// V2: exact numerical codecs, with V1 commit identities unchanged.
     /// Non-numeric payloads and unprofitable candidates remain raw.
     pub fn to_compact_archive(&self) -> Result<Vec<u8>, ArchiveError> {
-        self.encode_archive(true)
+        self.encode_archive(2)
     }
 
-    fn encode_archive(&self, compact: bool) -> Result<Vec<u8>, ArchiveError> {
+    /// V3: numerical codecs, structural record deltas and optional exact
+    /// object-key dictionary. Logical payload and commit digests are unchanged.
+    pub fn to_structural_archive(&self) -> Result<Vec<u8>, ArchiveError> {
+        self.encode_archive(3)
+    }
+
+    fn encode_archive(&self, version: u8) -> Result<Vec<u8>, ArchiveError> {
         let contents = self.content_digests()?;
-        let mut out = if compact { COMPACT_MAGIC.to_vec() } else { MAGIC.to_vec() };
+        let mut out = match version { 1=>MAGIC.to_vec(),2=>COMPACT_MAGIC.to_vec(),
+            3=>STRUCTURAL_MAGIC.to_vec(),_=>unreachable!() };
         number(&mut out, self.content.len());
         let mut previous: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut structures = BTreeMap::<[u8;8],usize>::new();
         for (i, (payload, digest)) in self.content.iter().zip(&contents).enumerate() {
             out.extend_from_slice(digest);
-            if !compact {
+            if version == 1 {
                 bytes(&mut out, payload.as_ref());
                 continue;
+            }
+            if version == 3 {
+                if let Some(family)=structural_codec::family(payload) {
+                    let prior=structures.insert(family,i);
+                    if let Some(base)=prior {
+                        if let Some(patch)=structural_codec::choose(&self.content[base],payload) {
+                            match patch {
+                                Patch::Splice{prefix,suffix,middle}=>{
+                                    out.push(4);number(&mut out,base);
+                                    number(&mut out,prefix);number(&mut out,suffix);bytes(&mut out,middle);
+                                }
+                                Patch::Runs(runs)=>{
+                                    out.push(5);number(&mut out,base);number(&mut out,runs.len());
+                                    for (offset,run) in runs {number(&mut out,offset);bytes(&mut out,run);}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
             let vector = Vector::parse(payload.as_ref());
             let base = vector.and_then(|v| previous.get(&v.len()))
@@ -233,6 +263,27 @@ impl VersionStore {
             }
             if let Some(v) = vector { previous.insert(v.len(), i); }
         }
+        // Count actual delta key occurrences. Use the dictionary only
+        // when its complete encoding is smaller than repeated raw keys.
+        let mut key_ids=BTreeMap::<ObjectKey,usize>::new();
+        if version==3 {
+            let mut raw_cost=0u128;
+            let mut indexed_cost=8u128;
+            for i in 0..self.commits.len(){
+                for change in self.commit_delta(CommitId(i))?{
+                    let cost=9u128+change.key.name.len() as u128;
+                    raw_cost+=cost;
+                    indexed_cost+=8;
+                    if !key_ids.contains_key(&change.key){
+                        indexed_cost+=cost;key_ids.insert(change.key,0);
+                    }
+                }
+            }
+            if indexed_cost<raw_cost{
+                out.push(1);number(&mut out,key_ids.len());
+                for (i,(key,id)) in key_ids.iter_mut().enumerate(){*id=i;key_bytes(&mut out,key);}
+            }else{out.push(0);key_ids.clear();}
+        }
         number(&mut out, self.commits.len());
         let mut digests: Vec<VersionDigest> = Vec::with_capacity(self.commits.len());
         for (i, commit) in self.commits.iter().enumerate() {
@@ -246,7 +297,8 @@ impl VersionStore {
             bytes(&mut out, commit.message.as_bytes());
             number(&mut out, delta.len());
             for change in delta {
-                key_bytes(&mut out, &change.key);
+                if key_ids.is_empty(){key_bytes(&mut out,&change.key);}
+                else{number(&mut out,key_ids[&change.key]);}
                 match change.after {
                     None => out.push(0),
                     Some(id) => { out.push(1); number(&mut out, id.0); }
@@ -280,9 +332,11 @@ impl VersionStore {
         }
         let mut r = Reader { remaining: body, limits };
         let magic = r.take(MAGIC.len())?;
-        let compact = if magic == MAGIC.as_slice() { false }
-            else if magic == COMPACT_MAGIC.as_slice() { true }
+        let version = if magic == MAGIC.as_slice() { 1 }
+            else if magic == COMPACT_MAGIC.as_slice() { 2 }
+            else if magic == STRUCTURAL_MAGIC.as_slice() { 3 }
             else { return Err(ArchiveError::Invalid("archive version")); };
+        let compact=version>=2;
 
         let mut store = VersionStore::new();
         store.commits.clear();
@@ -294,7 +348,7 @@ impl VersionStore {
         for i in 0..n {
             let expected = r.digest()?;
             let payload = if compact {
-                read_compact_payload(&mut r, &store, &mut decoded_bytes)?
+                read_compact_payload(&mut r, &store, &mut decoded_bytes,version)?
             } else {
                 let raw = r.blob(limits.max_payload_bytes)?;
                 charge_payload(raw.len(), &mut decoded_bytes, limits)?;
@@ -315,11 +369,36 @@ impl VersionStore {
             contents.push(expected);
         }
 
+        let mut dictionary=Vec::<ObjectKey>::new();
+        let mut dictionary_bytes=0usize;
+        if version==3 {
+            match r.byte()? {
+                0=>{},
+                1=>{
+                    let n=r.count(9)?;
+                    if n==0{return Err(ArchiveError::Invalid("empty key dictionary"));}
+                    dictionary.reserve(n);
+                    for _ in 0..n{
+                        let key=ObjectKey{kind:kind(r.byte()?)?,name:r.string()?};
+                        if key.name.trim().is_empty()||dictionary.last().map_or(false,|p|p>=&key){
+                            return Err(ArchiveError::Invalid("noncanonical key dictionary"));
+                        }
+                        dictionary_bytes=dictionary_bytes.checked_add(key.name.len())
+                            .ok_or(ArchiveError::Limit("snapshot key bytes"))?;
+                        if dictionary_bytes>limits.max_snapshot_key_bytes{
+                            return Err(ArchiveError::Limit("snapshot key bytes"));
+                        }
+                        dictionary.push(key);
+                    }
+                }
+                _=>return Err(ArchiveError::Invalid("key dictionary mode")),
+            }
+        }
         let n = r.count(49)?;
         if n == 0 { return Err(ArchiveError::Invalid("missing genesis")); }
         let mut digests: Vec<VersionDigest> = Vec::with_capacity(n);
         let mut allocated_entries = 0usize;
-        let mut allocated_key_bytes = 0usize;
+        let mut allocated_key_bytes = dictionary_bytes;
         let mut snapshot_key_bytes: Vec<usize> = Vec::with_capacity(n);
         for i in 0..n {
             let expected = r.digest()?;
@@ -336,7 +415,7 @@ impl VersionStore {
                 parents.push(p);
             }
             let message = r.string()?;
-            let edits = r.count(10)?;
+            let edits = r.count(if dictionary.is_empty(){10}else{9})?;
             if i == 0 && (message != "genesis" || edits != 0) {
                 return Err(ArchiveError::Invalid("genesis"));
             }
@@ -349,7 +428,8 @@ impl VersionStore {
             let base_key_bytes = parents.first().map_or(0, |p| snapshot_key_bytes[p.0]);
             let mut next_key_bytes = base_key_bytes;
             for _ in 0..edits {
-                let key = ObjectKey { kind: kind(r.byte()?)?, name: r.string()? };
+                let key = if dictionary.is_empty(){ObjectKey { kind: kind(r.byte()?)?, name: r.string()? }}
+                    else{dictionary.get(r.number()?).ok_or(ArchiveError::Invalid("key dictionary reference"))?.clone()};
                 if key.name.trim().is_empty() {
                     return Err(ArchiveError::Invalid("empty object name"));
                 }
@@ -470,6 +550,12 @@ impl VersionStore {
         self.save_encoded_archive(path.as_ref(), self.to_compact_archive()?)
     }
 
+    /// Atomic Unix checkpoint using V3 structural codecs.
+    #[cfg(unix)]
+    pub fn save_structural_archive_atomic(&self,path:impl AsRef<Path>)->Result<(),ArchiveError>{
+        self.save_encoded_archive(path.as_ref(),self.to_structural_archive()?)
+    }
+
     #[cfg(unix)]
     fn save_encoded_archive(&self, path: &Path, input: Vec<u8>)
         -> Result<(), ArchiveError>
@@ -527,7 +613,7 @@ fn charge_payload(size: usize, total: &mut usize, limits: ArchiveLimits)
     Ok(())
 }
 
-fn read_compact_payload(r: &mut Reader<'_>, store: &VersionStore, total: &mut usize)
+fn read_compact_payload(r: &mut Reader<'_>, store: &VersionStore, total: &mut usize,version:u8)
     -> Result<Vec<u8>, ArchiveError>
 {
     let limits = r.limits;
@@ -544,6 +630,28 @@ fn read_compact_payload(r: &mut Reader<'_>, store: &VersionStore, total: &mut us
         charge_payload(size, total, limits)?;
         return codec::reconstruct(n, r.coefficients()?, None)
             .ok_or(ArchiveError::Invalid("polynomial payload"));
+    }
+    if version==3 && (mode==4||mode==5){
+        let base=store.content(ContentId(r.number()?))
+            .ok_or(ArchiveError::Invalid("structural base reference"))?;
+        if structural_codec::family(base).is_none(){
+            return Err(ArchiveError::Invalid("structural base family"));
+        }
+        if mode==4{
+            let prefix=r.number()?;let suffix=r.number()?;
+            let middle=r.blob(limits.max_payload_bytes)?;
+            let size=structural_codec::splice_len(base.len(),prefix,suffix,middle.len())
+                .ok_or(ArchiveError::Invalid("structural splice bounds"))?;
+            charge_payload(size,total,limits)?;
+            return structural_codec::splice(base,prefix,suffix,middle)
+                .ok_or(ArchiveError::Invalid("structural splice"));
+        }
+        charge_payload(base.len(),total,limits)?;
+        let n=r.count(17)?;
+        if n==0||n>base.len(){return Err(ArchiveError::Invalid("structural run count"));}
+        let mut runs=Vec::with_capacity(n);
+        for _ in 0..n{let offset=r.number()?;let run=r.blob(limits.max_payload_bytes)?;runs.push((offset,run));}
+        return structural_codec::apply_runs(base,&runs).ok_or(ArchiveError::Invalid("structural runs"));
     }
     if mode != 2 && mode != 3 {
         return Err(ArchiveError::Invalid("payload codec"));
