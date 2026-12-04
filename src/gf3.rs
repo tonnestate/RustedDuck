@@ -2,7 +2,7 @@
 //! T258.3: two nonzero collinear columns saturate their common line.
 //! Quotient that line, repeat, and reconstruct binary choices backwards.
 //! This is an existence solver, not a count-preserving bag contraction.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,BTreeSet,VecDeque};
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Gf3Error{InvalidShape,WorkBudget,StateBudget,Invariant}
@@ -77,6 +77,10 @@ pub struct ReachStats{
     pub affine_components:usize,
     pub free_search_components:usize,
     pub free_assignments:usize,
+    pub forced_free_variables:usize,
+    pub contracted_free_variables:usize,
+    pub propagation_rows:usize,
+    pub propagation_conflicts:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -185,7 +189,154 @@ fn search_free(system:&AffineSystem,selected:&mut [bool],stats:&mut ReachStats,l
 }
 #[derive(Clone,Copy)]
 struct Trace{value:TritVector,previous:usize,column:usize}
+/// A free-column contraction keeps an exact lifting map. Each original
+/// free choice equals its representative XOR the accumulated edge parity.
+/// Fixed representatives and zero columns need no residual search.
+struct Propagation{
+    system:AffineSystem,
+    parent:Vec<usize>,
+    parity:Vec<bool>,
+    fixed:Vec<Option<bool>>,
+}
+fn support(v:TritVector)->u128{v.ones|v.twos}
+fn support_positions(mut bits:u128)->impl Iterator<Item=usize>{
+    std::iter::from_fn(move||{
+        if bits==0{return None;}
+        let i=bits.trailing_zeros() as usize;bits&=bits-1;Some(i)
+    })
+}
+fn allowed_pivot(target:u8,sum:u8)->bool{(target+3-sum)%3!=2}
+
+fn propagate(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
+    ->Result<Option<Propagation>,Gf3Error>{
+    let n=system.free_columns.len();
+    let mut active:Vec<_>=system.free_columns.iter().map(|&(_,v)|Some(v)).collect();
+    let mut parent:Vec<_>=(0..n).collect();
+    let mut sizes=vec![1usize;n];let mut parity=vec![false;n];
+    let mut fixed=vec![None;n];
+    let mut rows:[BTreeSet<usize>;128]=std::array::from_fn(|_|BTreeSet::new());
+    let mut target=system.target;
+    for (i,&(_,v)) in system.free_columns.iter().enumerate(){
+        tick(stats,l,1)?;
+        for p in support_positions(support(v)){tick(stats,l,1)?;rows[p].insert(i);}
+    }
+    let mut queue=VecDeque::new();let mut queued=[false;128];
+    for &(p,_) in &system.pivot_columns{
+        if rows[p].len()<=2{queue.push_back(p);queued[p]=true;}
+    }
+    while let Some(p)=queue.pop_front(){
+        queued[p]=false;
+        tick(stats,l,1)?;stats.propagation_rows+=1;
+        let t=target.coordinate(p);
+        let mut touched=0u128;
+        match rows[p].len(){
+            0=>{
+                if t==2{stats.propagation_conflicts+=1;return Ok(None);}
+            }
+            1=>{
+                let i=*rows[p].iter().next().expect("singleton row");
+                let v=active[i].ok_or(Gf3Error::Invariant)?;
+                let a=allowed_pivot(t,0);let b=allowed_pivot(t,v.coordinate(p));
+                if !a&&!b{stats.propagation_conflicts+=1;return Ok(None);}
+                if a==b{continue;}
+                let take=b;
+                active[i]=None;fixed[i]=Some(take);
+                stats.forced_free_variables+=1;
+                if take{target=target.sub(v);}
+                touched=support(v);
+                for q in support_positions(touched){
+                    tick(stats,l,1)?;
+                    if !rows[q].remove(&i){return Err(Gf3Error::Invariant);}
+                }
+            }
+            2=>{
+                let mut it=rows[p].iter().copied();
+                let mut a=it.next().expect("pair");let mut b=it.next().expect("pair");
+                let va=active[a].ok_or(Gf3Error::Invariant)?;
+                let vb=active[b].ok_or(Gf3Error::Invariant)?;
+                let ca=va.coordinate(p);let cb=vb.coordinate(p);
+                // Bit order 00, 01, 10, 11. Contract only if the
+                // exact allowed relation is equality or disequality.
+                let allowed=[0,cb,ca,(ca+cb)%3].map(|sum|allowed_pivot(t,sum));
+                let flip=match allowed{
+                    [true,false,false,true]=>false,
+                    [false,true,true,false]=>true,
+                    [false,false,false,false]=>{stats.propagation_conflicts+=1;return Ok(None);}
+                    _=>continue,
+                };
+                // Union by size bounds the lifting depth logarithmically.
+                // The two parity relations are symmetric.
+                if sizes[a]<sizes[b]{std::mem::swap(&mut a,&mut b);}
+                let va=active[a].ok_or(Gf3Error::Invariant)?;
+                let vb=active[b].ok_or(Gf3Error::Invariant)?;
+                touched=support(va)|support(vb);
+                for q in support_positions(support(va)){
+                    tick(stats,l,1)?;
+                    if !rows[q].remove(&a){return Err(Gf3Error::Invariant);}
+                }
+                for q in support_positions(support(vb)){
+                    tick(stats,l,1)?;
+                    if !rows[q].remove(&b){return Err(Gf3Error::Invariant);}
+                }
+                // Substitute z_b=z_a or z_b=1-z_a in B coordinates.
+                // In the latter case the affine constant must move too.
+                let combined=if flip{target=target.sub(vb);va.sub(vb)}else{va.add(vb)};
+                active[a]=Some(combined);active[b]=None;
+                parent[b]=a;parity[b]=flip;sizes[a]+=sizes[b];
+                stats.contracted_free_variables+=1;
+                for q in support_positions(support(combined)){
+                    tick(stats,l,1)?;rows[q].insert(a);
+                }
+            }
+            _=>continue,
+        }
+        // All affected rows must be revisited even if their degree did
+        // not change, since the constant or a coefficient may differ.
+        for q in support_positions(touched){
+            tick(stats,l,1)?;
+            if rows[q].len()<=2&&!queued[q]{queue.push_back(q);queued[q]=true;}
+        }
+    }
+    let mut free_columns=Vec::new();
+    for (i,&value) in active.iter().enumerate(){
+        tick(stats,l,1)?;
+        if let Some(v)=value{
+            if v==TritVector::ZERO{fixed[i]=Some(false);}
+            else{free_columns.push((system.free_columns[i].0,v));}
+        }
+    }
+    Ok(Some(Propagation{system:AffineSystem{pivot_columns:system.pivot_columns.clone(),free_columns,target},
+        parent,parity,fixed}))
+}
+impl Propagation{
+    fn lift(&self,original:&AffineSystem,selected:&mut [bool],stats:&mut ReachStats,l:ReachLimits)
+        ->Result<(),Gf3Error>{
+        for i in 0..self.parent.len(){
+            tick(stats,l,1)?;
+            let mut root=i;let mut flip=false;
+            while self.parent[root]!=root{
+                tick(stats,l,1)?;
+                flip^=self.parity[root];root=self.parent[root];
+            }
+            let value=self.fixed[root].unwrap_or(selected[original.free_columns[root].0]);
+            selected[original.free_columns[i].0]=value^flip;
+        }
+        Ok(())
+    }
+}
 fn solve_affine_component(system:&AffineSystem,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    if system.target.twos==0{
+        install_pivots(system,system.target,selected);
+        return Ok(true);
+    }
+    if system.free_columns.is_empty(){return Ok(false);}
+    let Some(reduced)=propagate(system,stats,l)?else{return Ok(false);};
+    if !solve_reduced_component(&reduced.system,selected,stats,l)?{return Ok(false);}
+    reduced.lift(system,selected,stats,l)?;
+    Ok(true)
+}
+fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
     if system.target.twos==0{
         install_pivots(system,system.target,selected);
@@ -540,7 +691,8 @@ mod tests{
         let r=reach_boolean(96,&columns,target,ReachLimits{max_states:0,..ReachLimits::default()}).unwrap();
         assert_eq!(r.stats.residual_rank,96);
         assert_eq!(r.stats.residual_nullity,1);
-        assert_eq!(r.stats.free_assignments,2);
+        assert_eq!(r.stats.free_assignments,0);
+        assert_eq!(r.stats.forced_free_variables,1);
         assert_eq!(r.stats.retained_states,0);
         assert!(r.witness.unwrap().iter().all(|&x|x));
     }
@@ -579,7 +731,8 @@ mod tests{
         assert_eq!(r.stats.affine_components,16);
         assert_eq!(r.stats.residual_rank,32);
         assert_eq!(r.stats.residual_nullity,16);
-        assert_eq!(r.stats.free_assignments,32);
+        assert_eq!(r.stats.free_assignments,0);
+        assert_eq!(r.stats.forced_free_variables,16);
         assert_eq!(r.stats.retained_states,0);
         assert!(verify_boolean(33,&columns,target,&r.witness.unwrap()));
     }
@@ -618,6 +771,48 @@ mod tests{
         assert!(verify_boolean(2,&original,v(3,2),&selected));
     }
 
+    #[test]
+    fn equality_and_disequality_contract_then_lift_forced_values(){
+        let original=[v(1,3),v(3,3),v(9,3),v(10,3),v(4,3),v(6,3)];
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2)],
+            free_columns:vec![(3,original[3]),(4,original[4]),(5,original[5])],target:v(24,3)};
+        let mut selected=vec![false;6];let mut stats=ReachStats::default();
+        assert!(solve_affine_component(&system,&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.contracted_free_variables,2);
+        assert_eq!(stats.forced_free_variables,1);
+        assert_eq!(stats.free_assignments,0);
+        assert_eq!(&selected[3..],&[true,true,false]);
+        assert!(verify_boolean(3,&original,system.target,&selected));
+    }
+    #[test]
+    fn contradictory_propagation_is_not_budget_exhaustion(){
+        // Same relations as above, plus an incompatible forced c=1.
+        let original=[v(1,4),v(3,4),v(9,4),v(27,4),v(10,4),v(4,4),v(33,4)];
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2),(3,3)],
+            free_columns:vec![(4,original[4]),(5,original[5]),(6,original[6])],target:v(78,4)};
+        let mut selected=vec![false;7];let mut stats=ReachStats::default();
+        assert!(!solve_affine_component(&system,&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.propagation_conflicts,1);
+        assert!(!brute(&original,system.target));
+    }
+    #[test]
+    fn exhaustive_low_degree_propagation_matches_boolean_enumeration(){
+        let l=ReachLimits{max_states:0,..ReachLimits::default()};
+        for a in 0..9{for b in 0..9{for c in 0..9{
+            let original=[v(1,2),v(3,2),v(a,2),v(b,2),v(c,2)];
+            for t in 0..9{
+                let target=v(t,2);
+                let system=AffineSystem{pivot_columns:vec![(0,0),(1,1)],
+                    free_columns:vec![(2,original[2]),(3,original[3]),(4,original[4])],target};
+                let mut selected=vec![false;5];let mut stats=ReachStats::default();
+                let actual=solve_affine_component(&system,&mut selected,&mut stats,l).unwrap();
+                assert_eq!(actual,brute(&original,target));
+                if actual{assert!(verify_boolean(2,&original,target,&selected));}
+            }
+        }}}
+    }
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
         let mut columns=Vec::new();let mut target=TritVector::ZERO;
