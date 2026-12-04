@@ -397,7 +397,7 @@ fn graph_request(n:&Node,source:&str,limits:GraphLimits)->Result<ReasonGraph>{
     let outputs=array(f.required("outputs")?,limits.max_outputs)?.iter().map(graph_index).collect::<Result<Vec<_>>>()?;
     Ok(ReasonGraph{nodes,outputs})
 }
-fn graph_response(r:&GraphReceipt,max:usize)->Result<String>{
+fn graph_response(r:&GraphReceipt,rebindings:Option<&[GraphRebinding]>,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&r.at.0.to_string())?;
     w.raw(",\"outputs\":[")?;
@@ -408,9 +408,20 @@ fn graph_response(r:&GraphReceipt,max:usize)->Result<String>{
         w.raw(",\"content\":")?;w.payload(&output.digest,output.payload.as_ref())?;w.raw("}")?;
     }
     let s=r.stats;
-    w.raw(&format!(r#"],"stats":{{"submitted_nodes":{},"unique_nodes":{},"reused_nodes":{},"executed_operations":{},"retained_bytes":{},"work_bytes":{}}}}}"#,
-        s.submitted_nodes,s.unique_nodes,s.reused_nodes,s.executed_operations,s.retained_bytes,s.work_bytes))?;
-    Ok(w.out)
+    w.raw(&format!(r#"],"stats":{{"submitted_nodes":{},"unique_nodes":{},"reused_nodes":{},"executed_operations":{},"retained_bytes":{},"work_bytes":{},"cache_hits":{},"cache_misses":{},"reused_work_bytes":{}}}"#,
+        s.submitted_nodes,s.unique_nodes,s.reused_nodes,s.executed_operations,s.retained_bytes,s.work_bytes,
+        s.cache_hits,s.cache_misses,s.reused_work_bytes))?;
+    if let Some(changes)=rebindings{
+        w.raw(",\"rebindings\":[")?;
+        for(i,change)in changes.iter().enumerate(){
+            if i>0{w.raw(",")?;}
+            w.raw("{\"node\":")?;w.string(&change.node.to_string())?;
+            w.raw(",\"before\":")?;w.revision(&change.before)?;
+            w.raw(",\"after\":")?;w.revision(&change.after)?;w.raw("}")?;
+        }
+        w.raw("]")?;
+    }
+    w.raw("}")?;Ok(w.out)
 }
 
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
@@ -543,7 +554,24 @@ impl VersionStore{
                 let l=graph_limits(limits);
                 let graph=graph_request(f.required("graph")?,input,l)?;
                 let receipt=self.reason_graph(f.id("at")?,&graph,l)?;
-                graph_response(&receipt,max)
+                graph_response(&receipt,None,max)
+            }
+            "reason_graph_refresh"=>{
+                f.allow(&["op","before","after","graph"])?;
+                let l=graph_limits(limits);
+                let graph=graph_request(f.required("graph")?,input,l)?;
+                let before=f.id("before")?;let after=f.id("after")?;
+                let (next,changes)=self.rebind_graph(before,after,&graph,l)?;
+                let receipt=self.reason_graph(after,&next,l)?;
+                graph_response(&receipt,Some(&changes),max)
+            }
+            "graph_cache_stats"=>{
+                f.allow(&["op"])?;
+                let stats=self.graph_cache_stats().ok_or(MemoryJsonError::Invalid("cache unavailable"))?;
+                let mut w=Writer::new(max);
+                w.raw(&format!(r#"{{"ok":true,"hits":"{}","misses":"{}","evictions":"{}","skipped":"{}","entries":"{}","bytes":"{}"}}"#,
+                    stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.bytes))?;
+                Ok(w.out)
             }
             "reason_graph_store"=>{
                 f.allow(&["op","branch","expected","graph","output","message"])?;
@@ -700,6 +728,25 @@ mod tests{
             Some(ReasonValue::Integer(81).to_payload().as_slice()));
         let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
         assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn graph_json_refresh_and_cross_request_reuse(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"inputs","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","3"]}]}"#);
+        let x=ObjectKey::new(ObjectKind::State,"x");
+        let revision=s.revision(CommitId(1),&x).unwrap();
+        let mut w=Writer::new(1000);w.revision(&revision).unwrap();
+        let graph=format!(r#"{{"nodes":[{{"type":"input","revision":{}}},{{"type":"apply","operation":"sum","operands":["0"]}},{{"type":"integer","value":"7"}},{{"type":"integer","value":"2"}},{{"type":"apply","operation":"integer_add","operands":["2","3"]}},{{"type":"apply","operation":"integer_multiply","operands":["1","4"]}}],"outputs":["5"]}}"#,w.out);
+        let request=format!(r#"{{"op":"reason_graph","at":"1","graph":{}}}"#,graph);
+        assert!(run(&mut s,&request).contains(r#""executed_operations":3"#));
+        assert!(run(&mut s,&request).contains(r#""cache_hits":3"#));
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"1","message":"changed","edits":[{"action":"put","key":{"kind":"state","name":"x"},"encoding":"i64_vector","payload":["2","4"]}]}"#);
+        let refresh=format!(r#"{{"op":"reason_graph_refresh","before":"1","after":"2","graph":{}}}"#,graph);
+        let reply=run(&mut s,&refresh);
+        assert!(reply.contains(r#""cache_hits":1"#));assert!(reply.contains(r#""executed_operations":2"#));
+        assert!(reply.contains(r#""rebindings":[{"node":"0","before":"#));
+        assert!(run(&mut s,r#"{"op":"graph_cache_stats"}"#).contains(r#""hits":"4""#));
     }
 
     #[test]
