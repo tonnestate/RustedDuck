@@ -24,8 +24,11 @@ The embedded Rust API is `VersionStore::execute_memory_json(input, MemoryJsonLim
 | verify | at, roots | | Diagnostic review manifest only |
 | expand | at, key, digest | | Retrieve exact payload of specified revision |
 | delta | before, after, roots | previous_roots, known, policy | Changed entries, removed keys, target roots and missing payloads |
+| reason | at, operation, inputs | | Read-only exact calculation at pinned revisions |
+| reason_store | branch, expected, operation, inputs, output, message | | Commit a fresh computed state, recipe and dependency metadata |
+| verify_reason | at, output | | Replay the saved recipe and compare the exact result |
 
-`known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. No universal reason operation is implemented.
+`known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. Exact algebraic reasoning is restricted to the explicitly defined operations below; no universal reasoning or proof solver is implemented.
 
 ## Mutations
 
@@ -48,6 +51,24 @@ Example requests (one per call, starting from an empty store):
 ```json
 {"op":"recall","at":"1","roots":[{"kind":"fact","name":"example"}],"policy":"diagnostic"}
 ```
+
+## Exact reasoning
+
+Inputs are ordered revision objects with exact content digests. Both input identity and the declared knowledge freshness are checked; untracked inputs remain unverified facts. Supported operations:
+
+| Operation | Input | Result |
+|---|---|---|
+| sum | One i64 vector | Checked i128 sum |
+| dot | Two equal-length i64 vectors | Checked i128 dot product |
+| add | Two equal-length i64 vectors | Checked i64 vector |
+| equal | Two arbitrary payloads | Exact byte equality |
+| gf2_rank | One GF(2) matrix | Row-space rank |
+| gf2_intersection | Two GF(2) matrices of equal width | Dimension of row-space intersection |
+| gf2_span_equal | Two GF(2) matrices of equal width | Row-space equality |
+
+In addition to utf8 and hex, identify and put accept encoding i64_vector with an array of decimal-string i64 lanes, or gf2_rows with a payload object containing width (decimal string, 0 to 128) and rows (array of decimal-string u128 bitmasks, within the width). These encode explicitly tagged binary payloads; ordinary text is never interpreted as an algebraic vector.
+
+The reason response includes operation, ordered inputs, canonical output digest, and a typed value. Integer results are decimal strings, vector results are arrays of decimal strings, and Boolean results are JSON Booleans. Arithmetic rejects overflow rather than silently rounding. reason_store accepts a fresh state output key, stores the ordered recipe under the procedure key mvc:reason:v1:<output-name>, and commits the result, recipe and revision-pinned dependencies together. A changed input or recipe invalidates dependent results. verify_reason recomputes from the stored recipe in the specified historical snapshot. A matching result establishes only the corresponding calculation, not authenticity or the mathematical truth of input assertions.
 
 ## Context synchronization
 
