@@ -3843,6 +3843,84 @@ impl Database{
         for (_,a,_,b) in &mut query.join_expressions{rewrite(a,&bind)?;rewrite(b,&bind)?;}
         Ok(())
     }
+    // Direct compound operands each have their own lexical FROM
+    // scope. Inspect every branch before creating any parameter
+    // classes; grouped/derived operands are still handled separately.
+    fn compound_dependent_layout(&self,q:&Select,outer:&str,outer_names:&[String])
+        ->Result<(usize,usize,Option<Vec<usize>>),DatabaseError>{
+        if !(1..=7).contains(&q.relations.len())||q.joins.len()+1!=q.relations.len()||
+            !q.ctes.is_empty()||q.using_join.is_some()||q.asof||q.positional||
+            has_scalar_projection_subqueries(q)||has_mark_filter(q){
+            return Err(error("unsupported dependent compound operand"));
+        }
+        let mut schemas=Vec::new();let mut rows=0usize;let mut width=0usize;
+        let mut aliases=BTreeSet::new();
+        for r in &q.relations{
+            if r.alias==outer||!aliases.insert(r.alias.as_str())||r.derived.is_some()||
+                r.json_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some(){
+                return Err(error("unsupported dependent compound input"));
+            }
+            if r.alias==".scalar_unit"&&q.relations.len()==1{
+                schemas.push(Vec::new());rows=1;continue;
+            }
+            if r.series_source.is_some(){return Err(error("dependent compound series not yet supported"));}
+            let e=self.catalog.get(&r.table).ok_or_else(||error("unknown dependent compound table"))?;
+            schemas.push(e.names.clone());
+            rows=rows.checked_add(e.rows.max(1)).ok_or_else(||error("dependent compound scan overflow"))?;
+            width=width.checked_add(wide::width(&e.types)).ok_or_else(||error("dependent compound width overflow"))?;
+        }
+        // The compound ORDER BY binds output headings, not FROM
+        // coordinates. Its expression forms are limited to names and
+        // ordinals by the parser, so it adds no parameter dependency.
+        let mut core=q.clone();core.set_ops.clear();
+        if !q.set_ops.is_empty(){core.order.clear();}
+        let mut support=Self::lateral_support(&core,outer,outer_names);
+        for (_,rhs) in &q.set_ops{
+            let (r,w,other)=self.compound_dependent_layout(rhs,outer,outer_names)?;
+            rows=rows.checked_add(r).ok_or_else(||error("dependent compound scan overflow"))?;
+            width=width.max(w);
+            support=match(support,other){
+                (Some(mut a),Some(b))=>{a.extend(b);a.sort_unstable();a.dedup();Some(a)}
+                _=>None,
+            };
+        }
+        Ok((rows,width,support))
+    }
+    fn prepare_dependent_compound(&mut self,q:&mut Select,parameter:&sql::Relation,
+        names:&[String],types:&[LogicalType],row:Option<&[Value]>,
+        cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let mut ops=std::mem::take(&mut q.set_ops);
+        let order=if ops.is_empty(){None}else{Some(std::mem::take(&mut q.order))};
+        Self::bind_dependent_on(q,&parameter.alias,names,types,row)?;
+        if q.relations.len()==1&&q.relations[0].alias==".scalar_unit"{
+            q.relations=vec![parameter.clone()];
+        }else{
+            let schemas=q.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
+                .ok_or_else(||error("unknown dependent compound input"))).collect::<Result<Vec<_>,_>>()?;
+            let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+            for ((item,heading),d) in std::mem::take(&mut q.items).into_iter()
+                .zip(std::mem::take(&mut q.aliases)).zip(std::mem::take(&mut q.distinct_args)){
+                if matches!(item,Item::Star){
+                    for (side,columns) in schemas.iter().enumerate(){
+                        if !Self::lateral_local_visible(q,side){continue;}
+                        for col in columns{
+                            items.push(Item::Column(sql::Name{qualifier:Some(q.relations[side].alias.clone()),column:col.clone()}));
+                            aliases.push(None);distinct.push(false);
+                        }
+                    }
+                }else{items.push(item);aliases.push(heading);distinct.push(d);}
+            }
+            q.items=items;q.aliases=aliases;q.distinct_args=distinct;
+            q.relations.push(parameter.clone());q.joins.push(sql::JoinType::Inner);
+            self.materialize_join_consumer(q,&[],None,true,None,None,cells,scope)?;
+        }
+        if let Some(order)=order{q.order=order;}
+        for (_,rhs) in &mut ops{
+            self.prepare_dependent_compound(rhs,parameter,names,types,row,cells,scope)?;
+        }
+        q.set_ops=ops;
+        Ok(())
+    }
     // A dependent SELECT uses typed parameter relations. Deterministic
     // invocations can share an exact support coordinate; arbitrary
     // SELECTs retain individual row identities. Raw physical lanes
@@ -3858,7 +3936,7 @@ impl Database{
         if outer_alias==s.relations[1].alias{return Err(error("duplicate LATERAL alias"));}
         let inner=if let Some(inner)=bound_inner{inner}else{parse_subquery(self,&source.query)?};
         if !(1..=7).contains(&inner.relations.len())||inner.joins.len()+1!=inner.relations.len()||
-            !inner.ctes.is_empty()||!inner.set_ops.is_empty()||inner.using_join.is_some()||inner.asof||inner.positional||
+            !inner.ctes.is_empty()||inner.using_join.is_some()||inner.asof||inner.positional||
             inner.relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some())||
             has_scalar_projection_subqueries(&inner)||has_mark_filter(&inner){
             return Err(error("derived LATERAL requires a scalar SELECT or up to seven supported inner inputs"));
@@ -3867,6 +3945,7 @@ impl Database{
         // private scope. No quotient is assumed for opaque nested
         // definitions: they may have effects or hidden dependencies.
         let dynamic_local=inner.relations.iter().any(|r|r.derived.is_some());
+        let compound=!inner.set_ops.is_empty();
         let scalar=inner.relations.len()==1&&inner.relations[0].alias==".scalar_unit";
         let mut local_schemas=Vec::new();let mut local_rows=0usize;let mut local_width=0usize;
         if scalar{local_schemas.push(Vec::new());local_rows=1;}
@@ -3887,8 +3966,11 @@ impl Database{
         let left_names=left.names.clone();let left_types=left.types.clone();
         let width=wide::width(&left_types);
         if width>=256{return Err(error("derived LATERAL outer physical width limit"));}
-        let support=if dynamic_local{None}else{Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas)};
-        let reuse_local=support.is_some()&&inner.relations.len()>1;
+        let support=if compound{
+            let (rows,w,support)=self.compound_dependent_layout(&inner,&outer_alias,&left_names)?;
+            local_rows=rows;local_width=w;support
+        }else if dynamic_local{None}else{Self::lateral_support(&inner,&outer_alias,&left_names,&local_schemas)};
+        let reuse_local=!compound&&support.is_some()&&inner.relations.len()>1;
         if support.is_none()&&left.rows>4096{return Err(error("derived LATERAL parameter row limit"));}
         let parameter_columns=support.clone().unwrap_or_else(||(0..left_types.len()).collect());
         let mut parameter_names=parameter_columns.iter().map(|&i|left_names[i].clone()).collect::<Vec<_>>();
@@ -3962,9 +4044,11 @@ impl Database{
         let invocations=if empty{vec![Vec::new()]}else{parameters.into_iter().map(|r|vec![r]).collect()};
         for (id,rows) in invocations.into_iter().enumerate(){
             let mut query=inner.clone();
-            Self::bind_dependent_on(&mut query,&outer_alias,&parameter_names,&parameter_types,
-                rows.first().map(Vec::as_slice))?;
-            let parameter_row=if dynamic_local{rows.first().cloned()}else{None};
+            if !compound{
+                Self::bind_dependent_on(&mut query,&outer_alias,&parameter_names,&parameter_types,
+                    rows.first().map(Vec::as_slice))?;
+            }
+            let parameter_row=if dynamic_local||compound{rows.first().cloned()}else{None};
             let param=self.build_cte(parameter_names.clone(),parameter_types.clone(),rows)?;
             let param_name=temporary_relation_name(&self.catalog,backups.len(),"lateral_param")?;
             self.catalog.insert(param_name.clone(),param);
@@ -3972,7 +4056,10 @@ impl Database{
             let result=(||{
                 let parameter=sql::Relation{table:param_name,alias:outer_alias.clone(),json_source:None,
                     series_source:None,unnest_source:None,ppr_source:None,derived:None};
-                if scalar{query.relations=vec![parameter];}
+                if compound{
+                    self.prepare_dependent_compound(&mut query,&parameter,&parameter_names,&parameter_types,
+                        parameter_row.as_deref(),cells,&mut local_scope)?;
+                }else if scalar{query.relations=vec![parameter];}
                 else{
                     let mut prepared=None;
                     let resolved_schemas=if dynamic_local{
@@ -6342,6 +6429,53 @@ mod nested_lateral_local_input_tests{
         let mut db=Database::default();
         for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","INSERT INTO a VALUES (1)","INSERT INTO b VALUES (1)"]{db.execute(q).unwrap();}
         assert!(db.execute("SELECT d.x FROM a CROSS JOIN LATERAL (SELECT p.x FROM (SELECT k FROM b) q CROSS JOIN LATERAL (SELECT missing.k AS x) p) d").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod compound_dependent_tests{
+    use super::*;
+    #[test]
+    fn union_all_and_intersect_are_parameter_local(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(1),(2),(3)","INSERT INTO b VALUES (1,7),(1,9),(2,3)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT b.v AS v FROM b WHERE b.k=a.k UNION ALL SELECT a.k AS v ORDER BY v DESC LIMIT 1) d ORDER BY a.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(9)],vec![Value::Integer(1),Value::Integer(9)],
+            vec![Value::Integer(2),Value::Integer(3)],vec![Value::Integer(3),Value::Integer(3)]]);
+        let q="SELECT a.k,d.v FROM a LEFT JOIN LATERAL (SELECT a.k AS v INTERSECT SELECT b.k AS v FROM b WHERE b.k=a.k) d ON TRUE ORDER BY a.k";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(1)],vec![Value::Integer(1),Value::Integer(1)],
+            vec![Value::Integer(2),Value::Integer(2)],vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn branch_dependencies_are_unioned_and_compound_order_is_output_bound(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE b(k BIGINT)").unwrap();
+        let q=parse_subquery(&db,"SELECT a.x AS x UNION ALL BY NAME SELECT a.y AS y FROM b ORDER BY y NULLS LAST").unwrap();
+        let (_,_,support)=db.compound_dependent_layout(&q,"a",&["x".into(),"unused".into(),"y".into()]).unwrap();
+        assert_eq!(support,Some(vec![0,2]));
+        db.execute("CREATE TABLE a(x BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2)").unwrap();
+        db.execute("INSERT INTO b VALUES (9)").unwrap();
+        let q="SELECT d.x,d.y FROM a CROSS JOIN LATERAL (SELECT a.x AS x UNION ALL BY NAME SELECT a.y AS y FROM b ORDER BY y NULLS LAST) d";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows.len(),2);
+        assert!(rows.contains(&vec![Value::Integer(1),Value::Null]));
+        assert!(rows.contains(&vec![Value::Null,Value::Integer(2)]));
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn empty_outer_compound_binds_common_schema(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT d.v FROM a CROSS JOIN LATERAL (SELECT a.x AS v UNION ALL SELECT CAST(a.x AS DECIMAL(21,2)) AS v) d").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::Decimal(crate::numeric::DecimalType::new(21,2).unwrap())][..]));
+        assert_eq!(db.catalog["out"].rows,0);
         assert_eq!(db.catalog.len(),2);
     }
 }
