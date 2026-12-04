@@ -2023,9 +2023,10 @@ impl Parser<'_> {
                 let lateral=self.eat("lateral");
                 let mut relation=self.relation()?;
                 if lateral&&relation.derived.is_some(){
-                    if relations.len()!=1{return Err("derived LATERAL requires one preceding input".into());}
                     relation.derived.as_mut().expect("derived input").lateral=true;
-                    relations.push(relation);joins.push(JoinType::Inner);break;
+                    relations.push(relation);joins.push(JoinType::Inner);
+                    if relations.len()>8{return Err("derived LATERAL chain input limit".into());}
+                    continue;
                 }
                 let expansion=relation.json_source.is_some()||relation.unnest_source.is_some()||relation.series_source.is_some();
                 if lateral||expansion{
@@ -2082,8 +2083,8 @@ impl Parser<'_> {
             }
             self.word("on")?;
             if lateral{
-                if relations.len()==2&&!this_asof&&matches!(joins[0],JoinType::Inner|JoinType::Left)&&relations[1].derived.is_some(){
-                    relations[1].derived.as_mut().expect("derived input").lateral=true;
+                if !this_asof&&matches!(joins.last(),Some(JoinType::Inner|JoinType::Left))&&relations.last().is_some_and(|r|r.derived.is_some()){
+                    relations.last_mut().expect("right input").derived.as_mut().expect("derived input").lateral=true;
                     // The ordinary ON parser below binds the right
                     // output, not the inner SELECT's private columns.
                 }else{
@@ -2136,8 +2137,10 @@ impl Parser<'_> {
                 if join_predicates.len()>32||join_expressions.len()>32{return Err("JOIN condition limit".into());}
             }
         }
-        if relations.len()>2&&relations.iter().any(|r|r.derived.as_ref().is_some_and(|d|d.lateral)){
-            return Err("derived LATERAL currently requires exactly two inputs".into());
+        if relations.len()>2&&relations.iter().any(|r|r.derived.as_ref().is_some_and(|d|d.lateral))&&
+            (relations.len()>8||asof||positional||using_join.is_some()||
+             relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("derived LATERAL chains require up to eight ordinary or derived inputs with ON or CROSS".into());
         }
         if relations.len()>2&&joins.iter().any(|j|*j!=JoinType::Inner){
             if relations.len()>8||asof||positional||

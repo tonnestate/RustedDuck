@@ -2823,7 +2823,7 @@ impl Database{
         }
         if let Some(mut stages)=s.using_join.take(){
             if s.relations.len()>2{
-                self.materialize_join_consumer(s,&[],Some(&stages),false,cells,backups)?;
+                self.materialize_join_consumer(s,&[],Some(&stages),false,None,cells,backups)?;
             }else{
             let (stage,mut keys)=stages.pop().ok_or_else(||error("missing USING stage"))?;
             if stage!=1||!stages.is_empty(){return Err(error("invalid USING stage"));}
@@ -3214,7 +3214,7 @@ impl Database{
     }
     fn materialize_full_using(&mut self,s:&mut Select,keys:&[String],cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        self.materialize_join_consumer(s,keys,None,false,cells,backups)
+        self.materialize_join_consumer(s,keys,None,false,None,cells,backups)
     }
     // The local input crossed with a singleton parameter is a
     // broadcast, not a row-producing join. Keep immutable local
@@ -3274,11 +3274,17 @@ impl Database{
             table:crate::query::Table::new(width,blocks)?,rows,dictionary,
             defaults:vec![None;width],not_null:vec![false;types.len()],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()}))
     }
-    fn materialize_join_consumer(&mut self,s:&mut Select,keys:&[String],stages:Option<&[(usize,Vec<String>)]>,local_precedence:bool,cells:&mut usize,
+    fn materialize_join_consumer(&mut self,s:&mut Select,keys:&[String],stages:Option<&[(usize,Vec<String>)]>,local_precedence:bool,
+        prepared:Option<(Vec<Vec<String>>,Vec<Vec<LogicalType>>,Vec<Vec<Value>>)>,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        let schemas=s.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
-            .ok_or_else(||error("unknown materialized JOIN input"))).collect::<Result<Vec<_>,_>>()?;
-        let domains=s.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
+        let (schemas,domains,prepared_rows)=if let Some((schemas,domains,rows))=prepared{
+            (schemas,domains,Some(rows))
+        }else{
+            let schemas=s.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
+                .ok_or_else(||error("unknown materialized JOIN input"))).collect::<Result<Vec<_>,_>>()?;
+            let domains=s.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
+            (schemas,domains,None)
+        };
         let aliases=s.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
         let visible=(0..schemas.len()).map(|i|schemas.len()==2||i==0||!s.joins[i-1].existence()).collect::<Vec<_>>();
         let mut physical_names=Vec::new();let mut types=Vec::new();
@@ -3307,7 +3313,7 @@ impl Database{
             let (names,domains,columns,rows)=self.using_chain_rows(&q,&schemas,&domains,stages,cells,backups)?;
             physical_names=names;types=domains;
             (Some(columns),Some(rows))
-        }else{(None,None)};
+        }else{(None,prepared_rows)};
         if wide::width(&types)>256{return Err(error("FULL USING physical schema width limit"));}
         let private=temporary_relation_name(&self.catalog,backups.len(),"full_using")?;
         let remap=|n:&mut sql::Name|->Result<(),DatabaseError>{
@@ -3630,7 +3636,7 @@ impl Database{
     // invocations can share an exact support coordinate; arbitrary
     // SELECTs retain individual row identities. Raw physical lanes
     // deliberately distinguish calendar payloads with equal SQL keys.
-    fn derived_lateral(&mut self,s:&mut Select,source:sql::DerivedSource,cells:&mut usize,
+    fn derived_lateral(&mut self,s:&mut Select,source:sql::DerivedSource,bound_inner:Option<Select>,cells:&mut usize,
         backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         if s.relations.len()!=2||s.joins.len()!=1||!matches!(s.joins[0],sql::JoinType::Inner|sql::JoinType::Left)||
             s.asof||s.positional||s.using_join.is_some(){
@@ -3639,7 +3645,7 @@ impl Database{
         let _depth=SubqueryDepth::enter()?;
         let outer_alias=s.relations[0].alias.clone();
         if outer_alias==s.relations[1].alias{return Err(error("duplicate LATERAL alias"));}
-        let inner=parse_subquery(self,&source.query)?;
+        let inner=if let Some(inner)=bound_inner{inner}else{parse_subquery(self,&source.query)?};
         if inner.relations.len()!=1||!inner.ctes.is_empty()||!inner.set_ops.is_empty()||
             !inner.joins.is_empty()||inner.using_join.is_some()||inner.asof||inner.positional||
             inner.relations[0].derived.is_some()||inner.relations[0].json_source.is_some()||
@@ -3747,7 +3753,7 @@ impl Database{
                     }
                     query.items=items;query.aliases=aliases;query.distinct_args=distinct;
                     query.relations.push(parameter);query.joins.push(sql::JoinType::Inner);
-                    self.materialize_join_consumer(&mut query,&[],None,true,cells,&mut local_scope)?;
+                    self.materialize_join_consumer(&mut query,&[],None,true,None,cells,&mut local_scope)?;
                 }
                 if empty{query.limit=Some(0);}
                 self.select_typed(query)
@@ -3779,6 +3785,216 @@ impl Database{
         let mut right=self.build_cte(physical,types,result_rows)?;
         *right.names.last_mut().ok_or_else(||error("missing LATERAL correlation column"))?=".json_correlation".into();
         self.install_correlated_sources(s,left_entry,right,left_names,right_names,cells,backups)
+    }
+    // Map original lexical names to the flattened, null-extended
+    // prefix. The local inner relation shadows outer names. Preserve
+    // projection headings before replacing the physical coordinates.
+    fn remap_lateral_inner(&self,q:&mut Select,prefix:&sql::Relation,
+        aliases:&[String],schemas:&[Vec<String>],visible:&[bool])->Result<(),DatabaseError>{
+        if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
+            !q.joins.is_empty()||q.having.is_some()||q.qualify.is_some()||
+            super::window::has_window(q)||has_mark_filter(q)||has_scalar_projection_subqueries(q){
+            return Err(error("chained LATERAL inner scope currently requires a simple SELECT"));
+        }
+        let local=&q.relations[0];
+        let local_names=if local.alias==".scalar_unit"{Vec::new()}else{
+            self.catalog.get(&local.table).ok_or_else(||error("unknown chained LATERAL inner input"))?.names.clone()
+        };
+        let local_alias=local.alias.clone();
+        let bind=|n:&mut sql::Name|->Result<(),DatabaseError>{
+            if n.qualifier.as_ref()==Some(&local_alias)||
+                (n.qualifier.is_none()&&local_names.contains(&n.column)){
+                if !local_names.contains(&n.column){return Err(error("unknown local LATERAL column"));}
+                return Ok(());
+            }
+            let mut found=None;
+            for (side,columns) in schemas.iter().enumerate(){
+                if !visible[side]||n.qualifier.as_ref().is_some_and(|a|a!=&aliases[side]){continue;}
+                for (col,name) in columns.iter().enumerate(){
+                    if name==&n.column{
+                        if found.is_some(){return Err(error("ambiguous outer LATERAL column"));}
+                        found=Some((side,col));
+                    }
+                }
+            }
+            let (side,col)=found.ok_or_else(||error(format!("unknown outer LATERAL column {}",n.column)))?;
+            n.qualifier=Some(prefix.alias.clone());n.column=format!("_using_{side}_{col}");Ok(())
+        };
+        fn scalar(e:&mut sql::Scalar,bind:&impl Fn(&mut sql::Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+            use sql::Scalar::*;
+            match e{
+                Column(n)=>bind(n)?,
+                BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>for a in args{scalar(a,bind)?;},
+                Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar(a,bind)?,
+                Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>{scalar(a,bind)?;scalar(b,bind)?;},
+                Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>{},
+            }
+            Ok(())
+        }
+        fn condition(c:&mut sql::Condition,bind:&impl Fn(&mut sql::Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+            use sql::Condition::*;
+            match c{
+                Compare(n,..)|RealCompare(n,..)|TextCompare(n,..)|IsNull(n)|Truth(n)=>bind(n)?,
+                Regex(r)=>bind(&mut r.column)?,Pattern(p)=>bind(&mut p.column)?,
+                ColumnCompare(a,_,b)=>{bind(a)?;bind(b)?;},
+                And(a,b)|Or(a,b)=>{condition(a,bind)?;condition(b,bind)?;},
+                Not(a)=>condition(a,bind)?,Constant(_)=>{},
+                SubqueryExists(_)|SubqueryCompare(..)=>return Err(error("nested LATERAL filter subquery not supported")),
+            }
+            Ok(())
+        }
+        for (i,item) in q.items.iter_mut().enumerate(){
+            match item{
+                Item::Column(n)=>{
+                    if q.aliases[i].is_none(){q.aliases[i]=Some(n.column.clone());}
+                    bind(n)?;
+                }
+                Item::Aggregate(_,Some(n))=>bind(n)?,
+                Item::Expression(e)|Item::AggregateExpression(_,e)=>{
+                    if contains_subquery(e){return Err(error("nested LATERAL projection subquery not supported"));}
+                    scalar(e,&bind)?;
+                }
+                Item::Star|Item::Aggregate(_,None)=>{},
+                _=>return Err(error("specialized chained LATERAL projection not supported")),
+            }
+        }
+        if let Some(c)=&mut q.filter{condition(c,&bind)?;}
+        for g in &mut q.groups{bind(g)?;}
+        if let Some(sets)=&mut q.grouping_sets{for set in sets{for g in set{bind(g)?;}}}
+        if let Some(on)=&mut q.distinct{for n in on{bind(n)?;}}
+        for o in &mut q.order{
+            if let sql::OrderKey::Column(n)=&mut o.key{
+                if n.qualifier.is_some()||!q.aliases.iter().any(|a|a.as_ref()==Some(&n.column)){bind(n)?;}
+            }
+        }
+        Ok(())
+    }
+    fn derived_lateral_chain(&mut self,q:&Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)
+        ->Result<(Vec<Vec<String>>,Vec<Vec<LogicalType>>,Vec<Vec<Value>>),DatabaseError>{
+        use sql::{Name,Scalar,JoinType};
+        use crate::predicate::Compare;
+        let n=q.relations.len();
+        if !(3..=8).contains(&n)||q.joins.len()!=n-1||q.asof||q.positional||q.using_join.is_some(){
+            return Err(error("unsupported derived LATERAL chain"));
+        }
+        let aliases=q.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
+        if aliases.iter().enumerate().any(|(i,a)|aliases[..i].contains(a)){return Err(error("duplicate LATERAL relation alias"));}
+        let visible=(0..n).map(|i|i==0||!q.joins[i-1].existence()).collect::<Vec<_>>();
+        let mut conditions=vec![Vec::<(Name,Compare,Name)>::new();n];
+        for (a,op,b) in q.equalities.iter().map(|(a,b)|(a,Compare::Eq,b))
+            .chain(q.range_comparisons.iter().map(|(a,op,b)|(a,*op,b))){
+            let side=|name:&Name|aliases.iter().position(|v|Some(v)==name.qualifier.as_ref())
+                .ok_or_else(||error("unknown LATERAL JOIN qualifier"));
+            let (l,r)=(side(a)?,side(b)?);
+            if l==r{return Err(error("invalid LATERAL chain comparison"));}
+            conditions[l.max(r)].push((a.clone(),op,b.clone()));
+        }
+        let first=self.catalog.get(&q.relations[0].table).ok_or_else(||error("unknown first LATERAL input"))?;
+        let mut schemas=vec![first.names.clone()];let mut domains=vec![first.types.clone()];
+        let mut prefix=q.relations[0].clone();
+        for stage in 1..n{
+            let kind=q.joins[stage-1];
+            let mut right=q.relations[stage].clone();
+            let source=right.derived.take();
+            let mut inner=if let Some(d)=&source{
+                if !d.lateral{return Err(error("unmaterialized derived JOIN input"));}
+                let mut inner=parse_subquery(self,&d.query)?;
+                if stage>1{self.remap_lateral_inner(&mut inner,&prefix,&aliases,&schemas,&visible)?;}
+                Some(inner)
+            }else{None};
+            // Lower the dependent right side before binding its ON
+            // predicates, because its schema is discovered by binding
+            // the parameterized SELECT, including on an empty prefix.
+            let mut s=q.clone();
+            s.relations=vec![prefix.clone(),right];s.joins=vec![kind];
+            s.ctes.clear();s.set_ops.clear();s.items.clear();s.aliases.clear();s.distinct_args.clear();
+            s.equalities.clear();s.range_comparisons.clear();s.join_predicates.clear();s.join_expressions.clear();
+            s.filter=None;s.groups.clear();s.grouping_sets=None;s.having=None;s.qualify=None;
+            s.distinct=None;s.order.clear();s.limit=None;s.offset=0;s.using_columns.clear();
+            let mut stage_scope=Vec::new();
+            let result=(||{
+                if let Some(source)=source{self.derived_lateral(&mut s,source,inner.take(),cells,&mut stage_scope)?;}
+                let entry=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown LATERAL chain right input"))?;
+                let count=entry.names.len()-usize::from(!stage_scope.is_empty());
+                schemas.push(entry.names[..count].to_vec());domains.push(entry.types[..count].to_vec());
+                let bind=|name:&Name|->Result<Name,DatabaseError>{
+                    let mut found=None;
+                    for side in 0..=stage{
+                        if side<stage&&!visible[side]{continue;}
+                        if name.qualifier.as_ref().is_some_and(|a|a!=&aliases[side]){continue;}
+                        for (col,c) in schemas[side].iter().enumerate(){
+                            if c==&name.column{
+                                if found.is_some(){return Err(error("ambiguous stage-local LATERAL JOIN column"));}
+                                found=Some((side,col));
+                            }
+                        }
+                    }
+                    let (side,col)=found.ok_or_else(||error("unknown stage-local LATERAL JOIN column"))?;
+                    Ok(if side==stage||stage==1{Name{qualifier:Some(aliases[side].clone()),column:schemas[side][col].clone()}}
+                        else{Name{qualifier:Some(prefix.alias.clone()),column:format!("_using_{side}_{col}")}})
+                };
+                fn operand(e:&mut Scalar,bind:&impl Fn(&Name)->Result<Name,DatabaseError>)->Result<(),DatabaseError>{
+                    match e{
+                        Scalar::Column(n)=>*n=bind(n)?,
+                        Scalar::Cast(a,..)|Scalar::Not(a)|Scalar::TemporalPart(_,a,_)=>operand(a,bind)?,
+                        Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)|Scalar::TemporalDiff(_,a,b,_)=>{operand(a,bind)?;operand(b,bind)?;},
+                        Scalar::BinaryCall(crate::blob::Function::Window(_),_)=>return Err(error("window in LATERAL ON")),
+                        Scalar::BinaryCall(_,args)|Scalar::ListCall(_,args)|Scalar::TemporalCall(_,args)=>for a in args{operand(a,bind)?;},
+                        Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
+                    }
+                    Ok(())
+                }
+                for (a,op,b) in &conditions[stage]{
+                    let (a,b)=(bind(a)?,bind(b)?);
+                    if *op==Compare::Eq{s.equalities.push((a,b));}else{s.range_comparisons.push((a,*op,b));}
+                }
+                for (_,p) in q.join_predicates.iter().filter(|(i,_)|*i==stage){
+                    if contains_subquery(p){return Err(error("subquery in LATERAL ON not supported"));}
+                    let mut p=p.clone();operand(&mut p,&bind)?;s.join_predicates.push((1,p));
+                }
+                for (_,a,op,b) in q.join_expressions.iter().filter(|(i,..)|*i==stage){
+                    let (mut a,mut b)=(a.clone(),b.clone());
+                    if contains_subquery(&a)||contains_subquery(&b){return Err(error("subquery in LATERAL ON not supported"));}
+                    if let (Scalar::Boolean(a),Scalar::Boolean(b))=(&a,&b){
+                        if *op==Compare::Eq{s.join_predicates.push((1,Scalar::Boolean(a==b)));continue;}
+                    }
+                    operand(&mut a,&bind)?;operand(&mut b,&bind)?;s.join_expressions.push((1,a,*op,b));
+                }
+                if s.equalities.is_empty()&&s.range_comparisons.is_empty()&&s.join_predicates.is_empty()&&s.join_expressions.is_empty()&&kind!=JoinType::Inner{
+                    s.join_predicates.push((1,Scalar::Boolean(true)));
+                }
+                let mut names=Vec::new();let mut types=Vec::new();
+                for side in 0..=stage{
+                    if !visible[side]{continue;}
+                    for (col,name) in schemas[side].iter().enumerate(){
+                        let physical=format!("_using_{side}_{col}");
+                        s.items.push(Item::Column(bind(&Name{qualifier:Some(aliases[side].clone()),column:name.clone()})?));
+                        s.aliases.push(Some(physical.clone()));s.distinct_args.push(false);
+                        names.push(physical);types.push(domains[side][col]);
+                    }
+                }
+                if wide::width(&types)>256{return Err(error("LATERAL chain physical schema limit"));}
+                let ResultSet::Rows{rows,..}=self.select(s)?else{return Err(error("LATERAL JOIN stage requires rows"));};
+                Ok::<_,DatabaseError>((names,types,rows))
+            })();
+            for (name,old) in stage_scope.into_iter().rev(){
+                self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
+            }
+            let (names,types,rows)=result?;
+            if stage>1{
+                let (name,old)=backups.pop().ok_or_else(||error("missing LATERAL prefix scope"))?;
+                if name!=prefix.table||old.is_some(){return Err(error("invalid LATERAL prefix scope"));}
+                self.catalog.remove(&name);
+            }
+            if stage==n-1{return Ok((schemas,domains,rows));}
+            charge(cells,rows.len().max(1),wide::width(&types))?;
+            let entry=self.build_cte(names,types,rows)?;
+            let name=temporary_relation_name(&self.catalog,backups.len(),"lateral_prefix")?;
+            self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
+            prefix=sql::Relation{table:name.clone(),alias:name,json_source:None,series_source:None,
+                unnest_source:None,ppr_source:None,derived:None};
+        }
+        unreachable!("nonempty LATERAL chain")
     }
     fn materialize_derived_sources(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         for relation in &mut s.relations{
@@ -3813,11 +4029,16 @@ impl Database{
             relation.table=name.clone();backups.push((name,None));
         }
         if s.relations.iter().any(|r|r.derived.as_ref().is_some_and(|d|d.lateral)){
-            if s.relations.len()!=2||!s.relations[1].derived.as_ref().is_some_and(|d|d.lateral){
-                return Err(error("invalid derived LATERAL stage"));
+            if s.relations.len()>2{
+                let prepared=self.derived_lateral_chain(s,cells,backups)?;
+                self.materialize_join_consumer(s,&[],None,false,Some(prepared),cells,backups)?;
+            }else{
+                if s.relations.len()!=2||!s.relations[1].derived.as_ref().is_some_and(|d|d.lateral){
+                    return Err(error("invalid derived LATERAL stage"));
+                }
+                let source=s.relations[1].derived.take().expect("checked LATERAL source");
+                self.derived_lateral(s,source,None,cells,backups)?;
             }
-            let source=s.relations[1].derived.take().expect("checked LATERAL source");
-            self.derived_lateral(s,source,cells,backups)?;
         }
         for (_,rhs) in &mut s.set_ops{self.materialize_derived_sources(rhs,cells,backups)?;}
         Ok(())
@@ -5422,6 +5643,55 @@ mod dependent_dictionary_overlay_tests{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(5)],vec![Value::Integer(2),Value::Integer(2)],
             vec![Value::Integer(3),Value::Null],vec![Value::Integer(4),Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod derived_lateral_chain_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn chained_lateral_references_original_and_prior_derived_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (2),(2),(NULL)").unwrap();
+        let q="SELECT a.k,d.v,e.w FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS v) d CROSS JOIN LATERAL (SELECT d.v+a.k AS w) e ORDER BY 1 NULLS LAST";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(2),Value::Integer(3),Value::Integer(5)];2]
+            .into_iter().chain([vec![Value::Null,Value::Null,Value::Null]]).collect::<Vec<_>>());
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn chain_retains_null_extended_prefix_and_stage_local_limits(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2),(3)","INSERT INTO b VALUES (1,5),(1,8),(2,9)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v,e.w FROM a LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.k=a.k ORDER BY b.v DESC LIMIT 1) d ON d.v<9 CROSS JOIN LATERAL (SELECT d.v+1 AS w) e ORDER BY 1";
+        assert_eq!(rows(&mut db,q),vec![vec![Value::Integer(1),Value::Integer(8),Value::Integer(9)],
+            vec![Value::Integer(2),Value::Null,Value::Null],vec![Value::Integer(3),Value::Null,Value::Null]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn ordinary_stage_and_lateral_chain_ctas_and_error_cleanup(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","INSERT INTO a VALUES (1),(2)",
+            "INSERT INTO b VALUES (1),(1)"]{db.execute(q).unwrap();}
+        db.execute("CREATE TABLE out AS SELECT a.k,d.v FROM a LEFT JOIN b ON a.k=b.k CROSS JOIN LATERAL (SELECT b.k+a.k AS v) d").unwrap();
+        assert_eq!(rows(&mut db,"TABLE out ORDER BY 1"),vec![vec![Value::Integer(1),Value::Integer(2)],
+            vec![Value::Integer(1),Value::Integer(2)],vec![Value::Integer(2),Value::Null]]);
+        assert!(db.execute("SELECT * FROM a JOIN b ON a.k=b.k CROSS JOIN LATERAL (SELECT k+1 AS v) d").is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+    #[test]
+    fn empty_prefix_still_binds_chain_schema(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT)").unwrap();
+        db.execute("CREATE TABLE out AS SELECT e.w FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS v) d CROSS JOIN LATERAL (SELECT d.v+1 AS w) e").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
+        assert!(rows(&mut db,"TABLE out").is_empty());
         assert_eq!(db.catalog.len(),2);
     }
 }
