@@ -3,6 +3,8 @@
 //! not freshness or truth; full audit_knowledge remains authoritative.
 use super::*;
 use std::collections::VecDeque;
+mod review;
+pub use review::{ReviewIndex, ReviewLimits, ReviewAdvance, ReviewTransition, ReviewStats};
 
 #[derive(Clone,Copy,Debug)]
 pub struct ImpactLimits{
@@ -50,16 +52,18 @@ fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<(),Impa
 }
 #[derive(Debug)]
 struct IndexedRecord{
+    declaration:knowledge::Record,
     target:ObjectKey,
     inputs:Vec<ObjectKey>,
     bytes:usize,
 }
 fn record(key:&ObjectKey,bytes:&[u8])->Result<IndexedRecord,ImpactError>{
-    let (target,inputs)=match knowledge::decode(key,bytes)?{
-        knowledge::Record::Derivation(d)=>(d.target.key,d.premises.into_iter().map(|p|p.key).collect()),
-        knowledge::Record::Refutation(r)=>(r.target.key,vec![r.evidence.key]),
+    let declaration=knowledge::decode(key,bytes)?;
+    let (target,inputs)=match &declaration{
+        knowledge::Record::Derivation(d)=>(d.target.key.clone(),d.premises.iter().map(|p|p.key.clone()).collect()),
+        knowledge::Record::Refutation(r)=>(r.target.key.clone(),vec![r.evidence.key.clone()]),
     };
-    Ok(IndexedRecord{target,inputs,bytes:bytes.len()})
+    Ok(IndexedRecord{declaration,target,inputs,bytes:bytes.len()})
 }
 type Children=BTreeMap<ObjectKey,usize>;
 type Reverse=BTreeMap<ObjectKey,Children>;
@@ -94,6 +98,13 @@ impl KnowledgeIndex{
     /// and compute both old and new downstream closures before publication.
     /// On any error the entire index remains at its original revision.
     pub fn advance(&mut self,store:&VersionStore,after:CommitId)->Result<KnowledgeImpact,ImpactError>{
+        self.advance_checked(store,after,|_,_,_,_,_|Ok(())).map(|(impact,())|impact)
+    }
+    // Stage both the adjacency and declaration edits before consulting
+    // the incremental reviewer. A failed review cannot advance the index.
+    fn advance_checked<T>(&mut self,store:&VersionStore,after:CommitId,
+        check:impl FnOnce(&Self,&Snapshot,&Reverse,&BTreeMap<ObjectKey,Option<IndexedRecord>>,&mut KnowledgeImpact)
+            ->Result<T,ImpactError>)->Result<(KnowledgeImpact,T),ImpactError>{
         self.check_base(store)?;
         let snapshot=Arc::clone(&store.get_commit(after)?.snapshot);
         let l=self.limits;
@@ -154,6 +165,8 @@ impl KnowledgeIndex{
             affected.insert(key);
         }
         stats.affected_keys=affected.len();
+        let mut impact=KnowledgeImpact{delta:KnowledgeDelta{changed_objects,changed_metadata_targets,affected},stats};
+        let checked=check(self,&snapshot,&overlay,&updates,&mut impact)?;
         // No fallible logical checks after this boundary.
         for (key,next) in updates{
             match next{Some(r)=>{self.records.insert(key,r);},None=>{self.records.remove(&key);}}
@@ -163,7 +176,7 @@ impl KnowledgeIndex{
             else{self.reverse.insert(key,children);}
         }
         self.at=after;self.snapshot=snapshot;self.metadata_bytes=bytes;self.edges=edges;
-        Ok(KnowledgeImpact{delta:KnowledgeDelta{changed_objects,changed_metadata_targets,affected},stats})
+        Ok((impact,checked))
     }
 }
 fn closure(reverse:&Reverse,overlay:Option<&Reverse>,seeds:&BTreeSet<ObjectKey>,
