@@ -4040,9 +4040,31 @@ impl Database{
         }
         Ok(())
     }
-    // The expansion's source coordinates are observable even when
-    // absent from the SELECT list. Only direct, deterministic source
-    // arguments qualify; expression inputs remain on the fallback.
+    // Deterministic list construction may be quotiented by its input
+    // coordinates. Restrict calls to explicitly classified pure
+    // operations; unclassified functions remain on the fallback.
+    fn deterministic_expansion_input(e:&sql::Scalar,bind:&mut impl FnMut(&sql::Name)->Option<LogicalType>)->Option<()>{
+        use sql::Scalar as S;
+        use crate::list::Function as F;
+        match e{
+            S::Column(n)=>{bind(n)?;},
+            S::Literal(_)|S::WideLiteral(_)|S::RealLiteral(_)|S::TextLiteral(_)|S::Boolean(_)=>{},
+            S::Cast(a,..)|S::Not(a)=>Self::deterministic_expansion_input(a,bind)?,
+            S::Binary(_,a,b)|S::Logic(_,a,b)=>{
+                Self::deterministic_expansion_input(a,bind)?;
+                Self::deterministic_expansion_input(b,bind)?;
+            }
+            S::ListCall(f,args) if matches!(f,F::ListValue|F::ArrayValue|F::Append|F::Prepend|
+                F::Concat|F::StrictConcat|F::Slice|F::Range|F::GenerateSeries|F::Comparison(_)|F::IsNull(_))=>{
+                for a in args{Self::deterministic_expansion_input(a,bind)?;}
+            }
+            _=>return None,
+        }
+        Some(())
+    }
+    // Include all observable argument coordinates, even those not
+    // projected by the consumer. Infer the element schema without
+    // evaluating a parameter row.
     fn dependent_expansion_support(q:&Select,outer:&str,names:&[String],types:&[LogicalType])->Option<Vec<usize>>{
         if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||names.len()!=types.len(){return None;}
         let relation=&q.relations[0];
@@ -4054,9 +4076,13 @@ impl Database{
             arguments.push(i);Some(types[i])
         };
         let columns=if let Some(source)=&relation.unnest_source{
-            let sql::Scalar::Column(n)=&source.input else{return None;};
-            let ty=bind(n)?;
-            let (_,_,columns,_)=from_unnest_schema(ty,false,source).ok()?;
+            Self::deterministic_expansion_input(&source.input,&mut bind)?;
+            let ty=super::typed_arithmetic::output_type(&source.input,types,&|n|{
+                if !Self::dependent_source_argument(n,outer,true){return Err(error("unknown expansion type qualifier"));}
+                let column=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown expansion type column"))?;
+                Ok(crate::optimizer::ColumnRef{relation:0,column})
+            }).ok()?;
+            let (_,_,columns,_)=from_unnest_schema(ty,matches!(&source.input,sql::Scalar::Literal(None)),source).ok()?;
             columns
         }else if let Some(source)=&relation.json_source{
             let json=crate::nested::catalog_type(&crate::nested::NestedType::Json).ok()?;
@@ -7650,6 +7676,31 @@ mod computed_dependent_unnest_tests{
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(3)]]);
         assert_eq!(db.catalog.len(),1);
         assert!(db.execute("SELECT d.v FROM a CROSS JOIN LATERAL (SELECT u.v FROM unnest(list_value(a.k,missing.k)) AS u(v)) d").is_err());
+        assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod computed_expansion_support_tests{
+    use super::*;
+    #[test]
+    fn list_constructor_support_includes_all_arguments_and_consumer_columns(){
+        let db=Database::default();
+        let q=parse_subquery(&db,"SELECT u.v+a.bias AS v FROM unnest(list_value(a.k,a.k+1)) AS u(v)").unwrap();
+        let names=vec!["k".into(),"unused".into(),"bias".into()];
+        let types=vec![LogicalType::BigInt;3];
+        assert_eq!(Database::dependent_expansion_support(&q,"a",&names,&types),Some(vec![0,2]));
+        let q=parse_subquery(&db,"SELECT u.v FROM unnest(list_value(a.k,missing.k)) AS u(v)").unwrap();
+        assert_eq!(Database::dependent_expansion_support(&q,"a",&names,&types),None);
+    }
+    #[test]
+    fn repeated_computed_list_parameters_preserve_bag(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a SELECT 2 FROM range(4100)"]{db.execute(q).unwrap();}
+        let q="SELECT COUNT(*) FROM a CROSS JOIN LATERAL (SELECT u.v FROM unnest(list_value(a.k,a.k+1)) AS u(v)) d";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(8200)]]);
         assert_eq!(db.catalog.len(),1);
     }
 }
