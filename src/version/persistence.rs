@@ -138,7 +138,9 @@ impl VersionStore {
     /// Domain-separated content hash, independent of local ContentId.
     /// The exact-byte interner remains the authority for local equality.
     pub fn content_digest(&self, id: ContentId) -> Option<VersionDigest> {
-        self.content(id).map(Self::payload_digest)
+        let payload = self.content(id)?;
+        let slot = self.content_hashes.get(id.0).expect("aligned content digest slots");
+        Some(*slot.get_or_init(|| Self::payload_digest(payload)))
     }
 
     /// The same stable identity for a payload not yet committed.
@@ -149,8 +151,8 @@ impl VersionStore {
     fn content_digests(&self) -> Result<Vec<VersionDigest>, ArchiveError> {
         let mut digests = Vec::with_capacity(self.content.len());
         let mut seen = BTreeSet::new();
-        for payload in &self.content {
-            let digest = hash(CONTENT_DOMAIN, payload.as_ref());
+        for i in 0..self.content.len() {
+            let digest = self.content_digest(ContentId(i)).expect("content reference");
             if !seen.insert(digest) { return Err(ArchiveError::HashCollision); }
             digests.push(digest);
         }
