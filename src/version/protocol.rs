@@ -29,6 +29,7 @@ pub enum MemoryJsonError {
     Merge(CheckedMergeError),
     Reason(ReasonError),
     Merkle(MerkleSyncError),
+    Replica(ReplicaError),
 }
 impl From<VersionError> for MemoryJsonError {
     fn from(e:VersionError)->Self { Self::Version(e) }
@@ -47,6 +48,9 @@ impl From<ReasonError> for MemoryJsonError {
 }
 impl From<MerkleSyncError> for MemoryJsonError {
     fn from(e:MerkleSyncError)->Self { Self::Merkle(e) }
+}
+impl From<ReplicaError> for MemoryJsonError {
+    fn from(e:ReplicaError)->Self { Self::Replica(e) }
 }
 impl MemoryJsonError {
     /// Stable coarse error codes. No user payload is echoed.
@@ -73,6 +77,13 @@ impl MemoryJsonError {
             Self::Merkle(MerkleSyncError::Limit(_))=>"limit",
             Self::Merkle(MerkleSyncError::DigestMismatch)=>"digest_mismatch",
             Self::Merkle(_)=>"merkle_error",
+            Self::Replica(ReplicaError::Limit(_))=>"limit",
+            Self::Replica(ReplicaError::DigestMismatch)=>"digest_mismatch",
+            Self::Replica(ReplicaError::Diverged)=>"diverged",
+            Self::Replica(ReplicaError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::Replica(ReplicaError::MissingCommit(_))=>"missing_commit",
+            Self::Replica(ReplicaError::MissingContent(_))=>"missing_content",
+            Self::Replica(_)=>"replica_error",
         }
     }
     pub fn error_json(&self)->String {
@@ -544,6 +555,24 @@ pub fn decode_merkle_payload_json(input:&str,expected:VersionDigest,limits:Memor
     if VersionStore::payload_digest(&bytes)!=expected{return Err(MerkleSyncError::DigestMismatch.into());}
     Ok(bytes)
 }
+fn replica_inventory_field(n:&Node,limits:ReplicaLimits)->Result<ReplicaInventory>{
+    let f=Fields::parse(n)?;f.allow(&["commits","contents"])?;
+    let parse=|n:&Node|->Result<BTreeSet<VersionDigest>>{
+        let mut set=BTreeSet::new();
+        for v in array(n,limits.max_index_records)?{
+            if !set.insert(digest(text(v)?)?){return Err(MemoryJsonError::Invalid("duplicate inventory digest"));}
+        }
+        Ok(set)
+    };
+    Ok(ReplicaInventory{commits:parse(f.required("commits")?)?,contents:parse(f.required("contents")?)?})
+}
+fn write_inventory(w:&mut Writer,inventory:&ReplicaInventory)->Result<()>{
+    w.raw("{\"commits\":[")?;
+    for (i,d) in inventory.commits.iter().enumerate(){if i>0{w.raw(",")?;}w.hex(d)?;}
+    w.raw("],\"contents\":[")?;
+    for (i,d) in inventory.contents.iter().enumerate(){if i>0{w.raw(",")?;}w.hex(d)?;}
+    w.raw("]}")
+}
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
@@ -563,11 +592,45 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
         match op{
+            "replica_inventory"=>{
+                f.allow(&["op"])?;
+                let inventory=self.replica_inventory(ReplicaLimits::default())?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"inventory\":")?;write_inventory(&mut w,&inventory)?;
+                w.raw("}")?;Ok(w.out)
+            }
+            "replica_export"=>{
+                f.allow(&["op","at","known"])?;
+                let mut l=ReplicaLimits::default();
+                l.max_bundle_bytes=l.max_bundle_bytes.min(max.saturating_sub(256)/2);
+                l.max_total_payload_bytes=l.max_total_payload_bytes.min(l.max_bundle_bytes);
+                l.max_metadata_bytes=l.max_metadata_bytes.min(l.max_bundle_bytes);
+                let known=match f.optional("known"){
+                    Some(n)=>replica_inventory_field(n,l)?,None=>ReplicaInventory::default(),
+                };
+                let bundle=self.export_replica(f.id("at")?,&known,l)?;
+                let bytes=bundle.to_bytes(l)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"tip\":")?;w.hex(&bundle.tip)?;
+                w.raw(",\"bundle\":")?;w.hex(&bytes)?;w.raw("}")?;Ok(w.out)
+            }
+            "replica_import"=>{
+                f.allow(&["op","branch","expected","trusted_tip","bundle"])?;
+                let mut l=ReplicaLimits::default();
+                l.max_bundle_bytes=l.max_bundle_bytes.min(limits.max_request_bytes/2);
+                l.max_total_payload_bytes=l.max_total_payload_bytes.min(l.max_bundle_bytes);
+                l.max_metadata_bytes=l.max_metadata_bytes.min(l.max_bundle_bytes);
+                let bytes=unhex(f.text("bundle")?,l.max_bundle_bytes)?;
+                let bundle=ReplicaBundle::from_bytes(&bytes,l)?;
+                let expected=f.optional("expected").map(|n|commit_id(text(n)?)).transpose()?;
+                let id=self.import_replica(f.text("branch")?,expected,digest(f.text("trusted_tip")?)?,bundle,l)?;
+                acknowledgement(id,max)
+            }
             "merkle_page"=>{
                 f.allow(&["op","at","path","expected"])?;
                 let request=MerkleRequest{path:merkle_path(f.text("path")?)?,expected:digest(f.text("expected")?)?};
@@ -894,6 +957,26 @@ mod tests{
             Some(ReasonValue::Integer(81).to_payload().as_slice()));
         let b=run(&mut s,r#"{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"boolean","value":true},{"type":"apply","operation":"boolean_not","operands":["0"]}],"outputs":["1"]}}"#);
         assert!(b.contains(r#""executed_operations":1"#));
+    }
+
+    #[test]
+    fn replica_json_incremental_roundtrip_and_atomic_import(){
+        let mut a=VersionStore::new();let mut b=VersionStore::new();
+        run(&mut a,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"}]}"#);
+        let inventory=run(&mut b,r#"{"op":"replica_inventory"}"#);
+        let parsed=json::parse(&inventory).unwrap();let fields=Fields::parse(&parsed).unwrap();
+        let known=fields.required("inventory").unwrap().raw(&inventory);
+        let request=format!(r#"{{"op":"replica_export","at":"1","known":{}}}"#,known);
+        let reply=run(&mut a,&request);
+        let parsed=json::parse(&reply).unwrap();let fields=Fields::parse(&parsed).unwrap();
+        let tip=fields.text("tip").unwrap();let bundle=fields.text("bundle").unwrap();
+        let command=format!(r#"{{"op":"replica_import","branch":"main","expected":"0","trusted_tip":"{}","bundle":"{}"}}"#,tip,bundle);
+        assert!(b.execute_memory_json(&command,MemoryJsonLimits{max_response_bytes:1,..MemoryJsonLimits::default()}).is_err());
+        assert_eq!(b.commit_count(),1);
+        assert_eq!(run(&mut b,&command),r#"{"ok":true,"commit":"1"}"#);
+        assert_eq!(b.commit_digest(CommitId(1)).unwrap(),a.commit_digest(CommitId(1)).unwrap());
+        assert!(b.execute_memory_json(&command,MemoryJsonLimits::default()).is_err());
+        assert_eq!(b.commit_count(),2);
     }
 
     #[test]
