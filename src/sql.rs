@@ -2106,12 +2106,12 @@ impl Parser<'_> {
                         let mut args=args.into_iter();let a=args.next().unwrap();let b=args.next().unwrap();
                         let la=join_operand_alias(&a);let ra=join_operand_alias(&b);
                         if let (Ok(la),Ok(ra))=(la,ra){
-                            for alias in [la,ra].into_iter().flatten(){
-                                if !relations.iter().any(|r|r.alias==alias){
-                                    return Err("JOIN ON requires qualified columns of current inputs".into());
-                                }
-                            }
-                            let separable=match (la,ra){
+                            // A qualified reference outside the local FROM
+                            // scope may be an enclosing LATERAL parameter.
+                            // Keep it in its original stage predicate; the
+                            // ordinary binder still rejects unknown aliases.
+                            let local=[la,ra].into_iter().flatten().all(|alias|relations.iter().any(|r|r.alias==alias));
+                            let separable=local&&match (la,ra){
                                 (Some(l),Some(r))=>l!=r&&(relations[stage].alias==l||relations[stage].alias==r),
                                 _=>true,
                             };

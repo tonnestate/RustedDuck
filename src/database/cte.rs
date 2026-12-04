@@ -3773,6 +3773,52 @@ impl Database{
         charge(cells,rows.len().max(1),wide::width(&types))?;
         self.build_cte(names,types,rows).map(Some)
     }
+    // Substitute explicitly qualified outer parameters into the inner
+    // ON tree before joining the local relations. A constant is not
+    // subject to RIGHT/FULL null extension of any local relation.
+    // The stored logical type is retained, including typed NULL.
+    fn bind_dependent_on(query:&mut Select,outer:&str,names:&[String],types:&[LogicalType],
+        values:Option<&[Value]>)->Result<(),DatabaseError>{
+        use sql::Scalar as S;
+        fn literal(v:&Value,t:LogicalType)->Result<S,DatabaseError>{
+            let raw=match v{
+                Value::Null=>S::Literal(None),
+                Value::Integer(n)=>if let Ok(n)=i64::try_from(*n){S::Literal(Some(n))}
+                    else{S::WideLiteral(wide::Integer::Signed(*n))},
+                Value::Unsigned(n)|Value::Count(n)=>S::WideLiteral(wide::Integer::Unsigned(*n)),
+                Value::Boolean(v)=>return Ok(S::Boolean(*v)),
+                Value::Text(v) if t==LogicalType::Varchar=>return Ok(S::TextLiteral(v.to_string())),
+                Value::Decimal(d)=>S::RealLiteral(d.to_string()),
+                _=>return Err(error("unsupported dependent ON parameter type")),
+            };
+            Ok(S::Cast(Box::new(raw),t,false))
+        }
+        fn rewrite(e:&mut S,bind:&impl Fn(&sql::Name)->Result<Option<S>,DatabaseError>)->Result<(),DatabaseError>{
+            match e{
+                S::Column(n)=>{if let Some(v)=bind(n)?{*e=v;}},
+                S::Cast(a,..)|S::Not(a)|S::TemporalPart(_,a,_)=>rewrite(a,bind)?,
+                S::Binary(_,a,b)|S::Logic(_,a,b)|S::TemporalDiff(_,a,b,_)=>{rewrite(a,bind)?;rewrite(b,bind)?;},
+                S::BinaryCall(_,args)|S::ListCall(_,args)|S::TemporalCall(_,args)=>{
+                    for a in args{rewrite(a,bind)?;}
+                }
+                _=>{},
+            }
+            Ok(())
+        }
+        let bind=|n:&sql::Name|->Result<Option<S>,DatabaseError>{
+            if n.qualifier.as_deref()!=Some(outer){return Ok(None);}
+            let i=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown dependent ON parameter"))?;
+            let ty=*types.get(i).ok_or_else(||error("dependent ON schema mismatch"))?;
+            let v=if let Some(values)=values{values.get(i).ok_or_else(||error("dependent ON row mismatch"))?}else{&Value::Null};
+            literal(v,ty).map(Some)
+        };
+        for (_,e) in &mut query.join_predicates{
+            if contains_subquery(e){return Err(error("subquery in dependent JOIN ON not yet supported"));}
+            rewrite(e,&bind)?;
+        }
+        for (_,a,_,b) in &mut query.join_expressions{rewrite(a,&bind)?;rewrite(b,&bind)?;}
+        Ok(())
+    }
     // A dependent SELECT uses typed parameter relations. Deterministic
     // invocations can share an exact support coordinate; arbitrary
     // SELECTs retain individual row identities. Raw physical lanes
@@ -3886,6 +3932,9 @@ impl Database{
         // LIMIT 0 in the schema probe prevents emitting a right row.
         let invocations=if empty{vec![Vec::new()]}else{parameters.into_iter().map(|r|vec![r]).collect()};
         for (id,rows) in invocations.into_iter().enumerate(){
+            let mut query=inner.clone();
+            Self::bind_dependent_on(&mut query,&outer_alias,&parameter_names,&parameter_types,
+                rows.first().map(Vec::as_slice))?;
             let param=self.build_cte(parameter_names.clone(),parameter_types.clone(),rows)?;
             let param_name=temporary_relation_name(&self.catalog,backups.len(),"lateral_param")?;
             self.catalog.insert(param_name.clone(),param);
@@ -3893,7 +3942,6 @@ impl Database{
             let result=(||{
                 let parameter=sql::Relation{table:param_name,alias:outer_alias.clone(),json_source:None,
                     series_source:None,unnest_source:None,ppr_source:None,derived:None};
-                let mut query=inner.clone();
                 if scalar{query.relations=vec![parameter];}
                 else{
                     // A plain star belongs to the inner table, not to
@@ -6055,5 +6103,37 @@ mod grouped_lateral_support_tests{
         assert_eq!(rows,vec![vec![Value::Integer(0),Value::Count(1)],vec![Value::Integer(7),Value::Count(2)],
             vec![Value::Integer(8),Value::Count(2)],vec![Value::Integer(9),Value::Null]]);
         assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod dependent_on_parameter_tests{
+    use super::*;
+    #[test]
+    fn correlated_on_is_evaluated_before_local_null_extension(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(t BIGINT)","CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (5),(10),(NULL)","INSERT INTO b VALUES (1),(2)",
+            "INSERT INTO c VALUES (1,7),(1,11),(2,3)"]{db.execute(q).unwrap();}
+        let q="SELECT a.t,d.n FROM a CROSS JOIN LATERAL (SELECT COUNT(c.v) AS n FROM b LEFT JOIN c ON b.k=c.k AND c.v>a.t) d ORDER BY 1 NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(5),Value::Integer(2)],vec![Value::Integer(10),Value::Integer(1)],
+            vec![Value::Null,Value::Integer(0)]]);
+        let q="SELECT a.t,d.n FROM a CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM b FULL JOIN c ON b.k=c.k AND c.v>a.t) d ORDER BY 1 NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(5),Value::Integer(4)],vec![Value::Integer(10),Value::Integer(4)],
+            vec![Value::Null,Value::Integer(5)]]);
+        assert_eq!(db.catalog.len(),3);
+        assert!(db.execute("SELECT b.k FROM b JOIN c ON c.v>missing.t").is_err());
+    }
+    #[test]
+    fn dependent_on_null_and_decimal_constants_keep_declared_domain(){
+        let db=Database::default();
+        let mut q=parse_subquery(&db,"SELECT b.k FROM b JOIN c ON c.v>a.t").unwrap();
+        let t=LogicalType::Decimal(crate::numeric::DecimalType::new(8,2).unwrap());
+        Database::bind_dependent_on(&mut q,"a",&["t".into()],&[t],None).unwrap();
+        let sql::Scalar::ListCall(_,args)=&q.join_predicates[0].1 else{panic!("comparison");};
+        assert!(matches!(&args[1],sql::Scalar::Cast(v,ty,false) if *ty==t&&matches!(v.as_ref(),sql::Scalar::Literal(None))));
     }
 }
