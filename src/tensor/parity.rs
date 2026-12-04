@@ -2,6 +2,7 @@
 //! Fourier transfer uses the original linear-form frequencies, not a dense
 //! assignment table. All arithmetic is checked; unsupported work declines.
 pub mod fusion;
+pub mod streaming;
 
 use super::{Core, TensorTrain, ExactLinearSolution};
 use crate::gf2::{Gf2Error, dynamic::{BitVector, DynamicBasis}};
