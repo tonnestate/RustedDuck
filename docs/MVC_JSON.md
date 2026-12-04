@@ -29,6 +29,9 @@ The embedded Rust API is `VersionStore::execute_memory_json(input, MemoryJsonLim
 | verify_reason | at, output | | Replay the saved recipe and compare the exact result |
 | reason_cache_stats | | | Read local result-cache counters and encoded result bytes |
 | normalize_gf2 | at, input | | Return the canonical row space and its separate semantic digest |
+| reason_graph | at, graph | | Evaluate a bounded DAG and return requested outputs and reuse statistics |
+| reason_graph_store | branch, expected, graph, output, message | | Commit one computed state with its full graph recipe and input revisions |
+| verify_graph | at, output | | Independently replay the stored graph and compare the result |
 
 `known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. Exact algebraic reasoning is restricted to the explicitly defined operations below; no universal reasoning or proof solver is implemented.
 
@@ -87,6 +90,29 @@ The rank, intersection dimension and span-equality operations reuse results keye
 Rust callers also have exact membership, subspace inclusion, space sum, orthogonal complement and intersection operations through Gf2NormalForm. These operate only on GF(2) subspaces, not arbitrary mathematical expressions.
 
 The bounded input-normalization FIFO uses the same configured entry and encoded-byte limits independently of the result cache. Result keys can retain at most two additional canonical forms per result entry, each no larger than 2072 encoded bytes. Allocator overhead is excluded. JSON cache diagnostics additionally report normal_hits, normal_misses, normal_entries and normal_bytes. No runtime or token savings have been measured.
+
+## Exact expression graphs
+
+A graph contains a topologically ordered nodes array and a nonempty outputs array of decimal-string zero-based node indices. Every node must be reachable from an output. A node is one of:
+
+- input: type and revision (the exact object key and digest).
+- integer: type and value (decimal-string i128 literal).
+- boolean: type and value (JSON Boolean).
+- apply: type, operation and operands (one or two prior node indices as decimal strings).
+
+All seven reason operations are available, plus integer_add, integer_subtract, integer_multiply, boolean_and, boolean_or and boolean_not. Scalar operations consume canonical scalar payloads; the other operations use their existing explicit typed payload contracts. Boolean operators are strict, not short-circuiting. Checked arithmetic rejects intermediate overflow; reassociation, cancellation and distributive expansion are not applied.
+
+Example:
+
+```json
+{"op":"reason_graph","at":"0","graph":{"nodes":[{"type":"integer","value":"7"},{"type":"integer","value":"2"},{"type":"apply","operation":"integer_add","operands":["0","1"]},{"type":"apply","operation":"integer_add","operands":["1","0"]},{"type":"apply","operation":"integer_multiply","operands":["2","3"]}],"outputs":["4"]}}
+```
+
+The two addition nodes have identical structural meaning and are evaluated once. Exact local common-subexpression keys use interned input identities and canonical child indices; expression fingerprints are domain-separated SHA-256 commitments to the expression structure, not the authority for local equality or mathematical equivalence in general. Input revision checks are not deduplicated across different object keys. Original provenance and operand order are retained in the stored recipe.
+
+Responses contain requested node indices, expression fingerprints and exact content payloads (UTF-8 or hex), plus submitted_nodes, unique_nodes, reused_nodes, executed_operations, retained_bytes and work_bytes. The last two counters measure logical retained payload bytes and operand bytes of executed operations, not wall-clock or total allocated memory. Default native graph bounds are 4096 nodes, 256 outputs, 64 MiB retained payloads, 256 MiB operand work and 16 MiB requested output payloads; per-operation ReasonLimits also apply. JSON applies its request, response and edit-count bounds.
+
+reason_graph_store requires exactly one output and a fresh state key. The complete graph recipe is stored as a procedure under mvc:graph:v1:<output-name>, along with the exact dependency revisions, in one commit. verify_graph independently replays the original graph without structural reuse; replay can need a larger explicit native resource budget. It establishes reproduction of the calculation, not authenticity or the truth of source assertions. Graph reuse is currently within an evaluation, not a persistent cross-graph expression cache.
 
 ## Context synchronization
 
