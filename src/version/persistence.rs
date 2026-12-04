@@ -13,7 +13,8 @@ use std::path::Path;
 #[cfg(unix)]
 mod durable;
 #[cfg(unix)]
-pub use durable::{DurableVersionStore, DurableVersionLimits, DurableVersionError};
+pub use durable::{DurableVersionStore, DurableVersionLimits, DurableVersionError,
+    DurableRevision, AgentReadView, SharedDurableVersionStore};
 
 const MAGIC: &[u8; 8] = b"RDMVC001";
 const COMPACT_MAGIC: &[u8; 8] = b"RDMVC002";
