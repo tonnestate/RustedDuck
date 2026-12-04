@@ -1,14 +1,16 @@
 //! Experimental native version store for typed knowledge objects.
 //!
 //! Local IDs intern exact bytes. Canonical SHA-256 digests identify content
-//! and logical commits across stores. V1/V2 archives support bounded recovery
+//! and logical commits across stores. V1/V2/V3 archives support bounded recovery
 //! and single-owner atomic Unix checkpoints, not automatic WAL durability.
 //! V2 optionally compresses explicitly tagged numerical vectors using
 //! verified Newton-polynomial differences or sparse replacements.
+//! V3 adds exact structural record deltas and a cost-selected key dictionary.
 //! Snapshots share immutable payloads but currently copy their ordered map.
 //! No SQL integration, semantic equivalence or concurrent writer protocol.
 
 mod codec;
+mod structural_codec;
 mod persistence;
 mod knowledge;
 mod context;
