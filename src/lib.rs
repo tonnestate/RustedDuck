@@ -28,6 +28,7 @@ pub mod gf2;
 pub mod join;
 pub mod optimizer;
 pub mod database;
+pub mod version;
 mod sql;
 mod forest;
 mod join_tree;
