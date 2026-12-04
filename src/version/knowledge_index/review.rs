@@ -221,8 +221,9 @@ impl ReviewIndex{
     pub fn all_issues(&self)->impl Iterator<Item=&ReviewIssue>{self.issues.values().flatten()}
     pub fn is_clear(&self)->bool{self.blocked==0}
     pub fn blocker_count(&self)->usize{self.blocked}
+    pub fn limits(&self)->ReviewLimits{self.limits}
     /// The view is valid only for the exact immutable local snapshot.
-    pub(super) fn check_at(&self,store:&VersionStore,at:CommitId)->Result<(),ImpactError>{
+    pub(in crate::version) fn check_at(&self,store:&VersionStore,at:CommitId)->Result<(),ImpactError>{
         if at!=self.at(){return Err(ImpactError::ForeignSnapshot);}
         self.index.check_base(store)
     }
