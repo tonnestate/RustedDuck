@@ -157,6 +157,21 @@ fn table_index(state:&BitVector,offset:usize,n:usize)->usize {
 }
 
 impl PreparedBlock {
+    // Count concurrently live numeric scratch payload: packed state,
+    // selected coefficients and (for dual evaluation) local spectra.
+    // The immutable basis and vector/container metadata are excluded.
+    fn job(&self)->Result<super::parallel::Job,Gf2Error>{
+        let words=self.plan.coordinates/64+usize::from(self.plan.coordinates%64!=0);
+        let selected=self.factors.len().checked_mul(2).ok_or(Gf2Error::Overflow)?;
+        let spectra=if self.plan.side==ContractionSide::Dual{
+            self.arities.iter().try_fold(0usize,|s,&n|
+                s.checked_add(2usize<<n).ok_or(Gf2Error::Overflow))?
+        }else{0};
+        let scratch_words=words.checked_add(selected).and_then(|v|v.checked_add(spectra))
+            .ok_or(Gf2Error::Overflow)?;
+        Ok(super::parallel::Job{states:self.plan.states,scratch_words,
+            estimated_cost:self.plan.estimated_cost})
+    }
     fn evaluate(&self,weights:&[Vec<u128>])->Result<u128,Gf2Error>{
         let mut state=BitVector::zero(self.plan.coordinates);
         // Detect an annihilating factor before checked multiplication.
@@ -334,6 +349,49 @@ impl PreparedNetwork {
         self.invalidated=0;
         Ok((value,stats))
     }
+
+    /// Requirements for currently uncached blocks, aggregated for an
+    /// outer scheduler that executes this network serially as one job.
+    pub(crate) fn pending_job(&self)->Result<super::parallel::Job,Gf2Error>{
+        let mut job=super::parallel::Job{states:0,scratch_words:0,estimated_cost:0};
+        for block in self.blocks.iter().filter(|b|b.cached.is_none()){
+            let local=block.job()?;
+            job.states=job.states.checked_add(local.states).ok_or(Gf2Error::StateBudget)?;
+            job.scratch_words=job.scratch_words.max(local.scratch_words);
+            job.estimated_cost=job.estimated_cost.saturating_add(local.estimated_cost);
+        }
+        Ok(job)
+    }
+
+    /// Explicit parallel execution of independent, uncached blocks.
+    /// Admission covers all pending states and concurrent scratch words.
+    /// No new cache entries are published unless the entire root value
+    /// (including its free-variable multiplicity) is representable.
+    pub fn evaluate_parallel(&mut self,budget:super::parallel::ParallelBudget)
+        ->Result<(u128,IncrementalStats,super::parallel::ParallelStats),Gf2Error>
+    {
+        let ids:Vec<_>=self.blocks.iter().enumerate().filter_map(|(i,b)|
+            b.cached.is_none().then_some(i)).collect();
+        let jobs=ids.iter().map(|&i|self.blocks[i].job()).collect::<Result<Vec<_>,_>>()?;
+        let (values,parallel)=super::parallel::execute(&jobs,budget,|i|
+            self.blocks[ids[i]].evaluate(&self.weights))?;
+        let pending:std::collections::BTreeMap<_,_>=ids.iter().copied().zip(values).collect();
+        let all:Vec<_>=self.blocks.iter().enumerate().map(|(i,b)|
+            b.cached.or_else(||pending.get(&i).copied()).ok_or(Gf2Error::NonIntegral))
+            .collect::<Result<Vec<_>,_>>()?;
+        let value=if all.contains(&0){0}else{
+            let product=all.into_iter().try_fold(1u128,|a,b|
+                a.checked_mul(b).ok_or(Gf2Error::Overflow))?;
+            scale(product,self.width-self.rank)?
+        };
+        let stats=IncrementalStats{evaluated_blocks:ids.len(),
+            reused_blocks:self.blocks.len()-ids.len(),states:parallel.states,
+            invalidated_blocks:self.invalidated};
+        for (i,value) in pending{self.blocks[i].cached=Some(value);}
+        self.invalidated=0;
+        Ok((value,stats,parallel))
+    }
+
 }
 
 #[cfg(test)]
@@ -419,5 +477,44 @@ mod tests{
         assert_eq!(profile_from_times(0,0,0),CostProfile{word:64,factor:64,butterfly:64});
         assert_eq!(calibrate(0),Err(Gf2Error::InvalidShape));
         assert_eq!(calibrate(8193),Err(Gf2Error::InvalidShape));
+    }
+
+    #[test]
+    fn parallel_prepared_network_reuses_unchanged_blocks(){
+        use crate::gf2::parallel::ParallelBudget;
+        let forms:Vec<_>=(0..32).map(|i|[v(32,&[i])]).collect();
+        let factors:Vec<_>=forms.iter().map(|f|DynamicWeight{forms:f,weights:&[1,0]}).collect();
+        let mut p=PreparedNetwork::prepare(32,&factors,CostProfile::default(),budget()).unwrap();
+        let b=ParallelBudget{workers:4,states:32,scratch_words:20};
+        let (value,stats,parallel)=p.evaluate_parallel(b).unwrap();
+        assert_eq!(value,1);
+        assert_eq!((stats.evaluated_blocks,parallel.jobs),(32,32));
+        assert!(parallel.peak_scratch_words<=20);
+        p.update(&[(4,&[2,0]),(9,&[3,0])]).unwrap();
+        let (value,stats,parallel)=p.evaluate_parallel(ParallelBudget{states:2,..b}).unwrap();
+        assert_eq!(value,6);
+        assert_eq!((stats.evaluated_blocks,stats.reused_blocks,parallel.states),(2,30,2));
+        let (_,stats,parallel)=p.evaluate_parallel(ParallelBudget{states:0,scratch_words:0,..b}).unwrap();
+        assert_eq!(stats.reused_blocks,32);
+        assert_eq!(parallel.jobs,0);
+    }
+
+    #[test]
+    fn parallel_admission_and_root_failure_do_not_publish_cache(){
+        use crate::gf2::parallel::ParallelBudget;
+        let a=[v(2,&[0])];let b=[v(2,&[1])];
+        let factors=[DynamicWeight{forms:&a,weights:&[1,0]},DynamicWeight{forms:&b,weights:&[1,0]}];
+        let mut p=PreparedNetwork::prepare(2,&factors,CostProfile::default(),budget()).unwrap();
+        let allowance=ParallelBudget{workers:2,states:1,scratch_words:64};
+        assert_eq!(p.evaluate_parallel(allowance),Err(Gf2Error::StateBudget));
+        assert_eq!(p.pending_job().unwrap().states,2);
+        let (_,stats,_)=p.evaluate_parallel(ParallelBudget{states:2,..allowance}).unwrap();
+        assert_eq!(stats.evaluated_blocks,2);
+        let primal=CostProfile{word:1,factor:1,butterfly:1000};
+        let factors=[DynamicWeight{forms:&a,weights:&[u128::MAX,0]},
+            DynamicWeight{forms:&b,weights:&[2,0]}];
+        let mut p=PreparedNetwork::prepare(2,&factors,primal,budget()).unwrap();
+        assert_eq!(p.evaluate_parallel(ParallelBudget{states:4,..allowance}),Err(Gf2Error::Overflow));
+        assert_eq!(p.pending_job().unwrap().states,4);
     }
 }
