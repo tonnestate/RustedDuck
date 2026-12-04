@@ -141,6 +141,25 @@ impl ReadView{
         Some(Revision{key:key.clone(),digest:*digest})
     }
     pub fn keys(&self)->impl Iterator<Item=&ObjectKey>{self.snapshot.keys()}
+    /// Fast exact same-store comparison via shared root ownership. A
+    /// separately built snapshot is compared byte-for-byte, never by
+    /// accepting the Merkle digest alone.
+    pub(super) fn matches_store_snapshot(&self,store:&VersionStore,at:CommitId,max_bytes:usize)
+        ->Result<bool,ObjectTxError>{
+        let snapshot=&store.get_commit(at)?.snapshot;
+        if Arc::ptr_eq(&self.snapshot,snapshot){return Ok(true);}
+        if self.len()!=snapshot.len()||self.digest()!=snapshot.merkle_digest(){return Ok(false);}
+        let mut bytes=0usize;
+        for key in self.keys(){
+            let expected=self.get(key).expect("view key");
+            let Some(actual)=store.get(at,key)?else{return Ok(false);};
+            bytes=bytes.checked_add(expected.len()).and_then(|n|n.checked_add(actual.len()))
+                .ok_or(ObjectTxError::Limit("snapshot validation bytes"))?;
+            if bytes>max_bytes{return Err(ObjectTxError::Limit("snapshot validation bytes"));}
+            if expected!=actual{return Ok(false);}
+        }
+        Ok(true)
+    }
 }
 impl VersionStore{
     pub fn read_view(&self,at:CommitId,limits:ReadViewLimits)->Result<ReadView,ReadViewError>{
