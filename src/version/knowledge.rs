@@ -171,7 +171,7 @@ fn kind(tag: u8) -> Result<ObjectKind, KnowledgeError> {
     })
 }
 
-fn is_metadata(key: &ObjectKey) -> bool {
+pub(super) fn is_metadata(key: &ObjectKey) -> bool {
     key.kind == ObjectKind::Relation && key.name.starts_with(PREFIX)
 }
 
