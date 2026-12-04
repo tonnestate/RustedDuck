@@ -3,6 +3,7 @@
 //! work limits or reconstruction leave the original plan untouched.
 pub mod adaptive;
 pub mod parity;
+pub mod compact;
 
 pub(crate) const MAX_DIM:usize=32;
 const MAX_WORK:usize=131_072;
