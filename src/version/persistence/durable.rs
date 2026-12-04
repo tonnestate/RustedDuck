@@ -588,8 +588,24 @@ impl std::ops::Deref for DurableObjectTransaction{
     type Target=ObjectTransaction;
     fn deref(&self)->&ObjectTransaction{&self.inner}
 }
-impl std::ops::DerefMut for DurableObjectTransaction{
-    fn deref_mut(&mut self)->&mut ObjectTransaction{&mut self.inner}
+impl DurableObjectTransaction{
+    pub fn get(&mut self,key:&ObjectKey)->std::result::Result<Option<&[u8]>,ObjectTxError>{
+        self.inner.get(key)
+    }
+    pub fn put(&mut self,key:ObjectKey,value:Vec<u8>)->std::result::Result<(),ObjectTxError>{
+        self.inner.put(key,value)
+    }
+    pub fn remove(&mut self,key:ObjectKey)->std::result::Result<(),ObjectTxError>{
+        self.inner.remove(key)
+    }
+    pub fn guard_snapshot(&mut self){self.inner.guard_snapshot();}
+    pub fn keys(&mut self,max:usize)->std::result::Result<Vec<ObjectKey>,ObjectTxError>{
+        self.inner.keys(max)
+    }
+    pub fn keys_with_prefix(&mut self,kind:ObjectKind,prefix:&str,max:usize)
+        ->std::result::Result<Vec<ObjectKey>,ObjectTxError>{
+        self.inner.keys_with_prefix(kind,prefix,max)
+    }
 }
 
 /// Opaque token for optimistic transactions. Not an authentication token.
