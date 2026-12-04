@@ -3595,9 +3595,19 @@ impl Database{
         let left=self.catalog.get(&s.relations[0].table).ok_or_else(||error("unknown LATERAL outer input"))?;
         let left_names=left.names.clone();let left_types=left.types.clone();
         let width=wide::width(&left_types);
-        if width>=256||width.saturating_add(local_width)>256{return Err(error("derived LATERAL physical width limit"));}
+        if width>=256{return Err(error("derived LATERAL outer physical width limit"));}
         let support=Self::lateral_support(&inner,&outer_alias,&left_names,&local_names);
         if support.is_none()&&left.rows>4096{return Err(error("derived LATERAL parameter row limit"));}
+        let parameter_columns=support.clone().unwrap_or_else(||(0..left_types.len()).collect());
+        let mut parameter_names=parameter_columns.iter().map(|&i|left_names[i].clone()).collect::<Vec<_>>();
+        let mut parameter_types=parameter_columns.iter().map(|&i|left_types[i]).collect::<Vec<_>>();
+        // A zero-dimensional parameter has exactly one possible
+        // binding. The physical engine still needs a nonempty schema.
+        if parameter_columns.is_empty(){
+            parameter_names.push("_rd_lateral_unit".into());parameter_types.push(LogicalType::BigInt);
+        }
+        let parameter_width=wide::width(&parameter_types);
+        if parameter_width.saturating_add(local_width)>256{return Err(error("derived LATERAL inner physical width limit"));}
         let lanes=support.map(|cols|cols.into_iter().flat_map(|i|{
             let start=wide::start(&left_types,i);start..start+wide::width(&[left_types[i]])
         }).collect::<Vec<_>>());
@@ -3622,8 +3632,12 @@ impl Database{
                     charge(cells,1,key.len().max(1))?;
                     directory.insert(key,id);
                 }
-                parameters.push(left_types.iter().enumerate().map(|(i,&t)|
-                    super::wide_select::read_value_at(&block,t,&left.dictionary,wide::start(&left_types,i),row)).collect::<Vec<_>>());
+                let values=if parameter_columns.is_empty(){vec![Value::Integer(0)]}else{
+                    parameter_columns.iter().map(|&i|super::wide_select::read_value_at(
+                        &block,left_types[i],&left.dictionary,wide::start(&left_types,i),row)).collect::<Vec<_>>()
+                };
+                charge(cells,1,parameter_width)?;
+                parameters.push(values);
             }
             let mut columns=(0..width).map(|i|block.column(i).expect("bound LATERAL column").clone()).collect::<Vec<_>>();
             columns.push(crate::representation::choose(ids));
@@ -3633,7 +3647,7 @@ impl Database{
         // Meter the number of actual invocations, including scans that
         // produce no rows. The final join still meters bag expansion.
         charge(cells,parameters.len().max(1).checked_mul(local_rows.max(1)).ok_or_else(||error("LATERAL work overflow"))?,
-            width.saturating_add(local_width).max(1))?;
+            parameter_width.saturating_add(local_width).max(1))?;
         let mut ln=left_names.clone();ln.push(".json_correlation".into());
         let mut lt=left_types.clone();lt.push(LogicalType::BigInt);
         let left_entry=Entry{names:ln,types:lt,table:crate::query::Table::new(width+1,blocks)?,rows:left.rows,
@@ -3645,7 +3659,7 @@ impl Database{
         // LIMIT 0 in the schema probe prevents emitting a right row.
         let invocations=if empty{vec![Vec::new()]}else{parameters.into_iter().map(|r|vec![r]).collect()};
         for (id,rows) in invocations.into_iter().enumerate(){
-            let param=self.build_cte(left_names.clone(),left_types.clone(),rows)?;
+            let param=self.build_cte(parameter_names.clone(),parameter_types.clone(),rows)?;
             let param_name=temporary_relation_name(&self.catalog,backups.len(),"lateral_param")?;
             self.catalog.insert(param_name.clone(),param);
             let mut local_scope=vec![(param_name.clone(),None)];
@@ -5223,5 +5237,41 @@ mod lateral_support_quotient_tests{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(4097)]]);
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod lateral_parameter_projection_tests{
+    use super::*;
+    #[test]
+    fn zero_support_reuses_constant_bag_and_keeps_outer_columns(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(id BIGINT,unused VARCHAR)","CREATE TABLE b(v BIGINT)",
+            "INSERT INTO a VALUES (1,'a'),(2,'b'),(3,NULL)","INSERT INTO b VALUES (4),(4),(5)"]{db.execute(q).unwrap();}
+        let q="SELECT a.id,a.unused,d.v FROM a CROSS JOIN LATERAL (SELECT v FROM b ORDER BY v LIMIT 2) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        let expected=[(1,Value::Text("a".into())),(2,Value::Text("b".into())),(3,Value::Null)].into_iter()
+            .flat_map(|(id,v)|vec![vec![Value::Integer(id),v.clone(),Value::Integer(4)],vec![Value::Integer(id),v,Value::Integer(4)]])
+            .collect::<Vec<_>>();
+        assert_eq!(rows,expected);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn projection_admits_wide_inputs_when_only_one_parameter_is_used(){
+        let mut db=Database::default();
+        let columns=(0..130).map(|i|format!("c{i} BIGINT")).collect::<Vec<_>>().join(",");
+        let values=(0..130).map(|i|i.to_string()).collect::<Vec<_>>().join(",");
+        db.execute(&format!("CREATE TABLE a({columns})")).unwrap();
+        db.execute(&format!("CREATE TABLE b({columns})")).unwrap();
+        db.execute(&format!("INSERT INTO a VALUES ({values})")).unwrap();
+        db.execute(&format!("INSERT INTO b VALUES ({values})")).unwrap();
+        // Inspect the dependent stage with a narrow consumer, without
+        // requiring a physical 260-column materialization of the
+        // original outer and inner inputs.
+        let q="SELECT a.c129,d.v FROM a CROSS JOIN LATERAL (SELECT b.c0 AS v FROM b WHERE b.c1=a.c1) d";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(129),Value::Integer(0)]]);
+        assert_eq!(db.catalog.len(),2);
     }
 }
