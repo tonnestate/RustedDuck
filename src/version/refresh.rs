@@ -88,7 +88,27 @@ impl VersionStore{
             if output.kind!=ObjectKind::State{return Err(RefreshError::Invalid("graph output must be state"));}
         }
         let mut index=self.knowledge_index(baseline,limits.impact)?;
-        let impact=index.advance(self,expected)?;
+        let mut impact=index.advance(self,expected)?;
+        // Refresh also replaces the recipe's revision. Other graphs may
+        // explicitly consume that procedure object rather than its result.
+        // Conservatively close the impact set over these prospective edits.
+        let mut queue=std::collections::VecDeque::new();
+        for key in allowed.intersection(&impact.delta.affected){
+            queue.push_back(graph_recipe_key(key));
+        }
+        while let Some(key)=queue.pop_front(){
+            if impact.delta.affected.contains(&key){continue;}
+            if impact.delta.affected.len()>=limits.impact.max_affected{
+                return Err(RefreshError::Limit("refresh impact keys"));
+            }
+            if allowed.contains(&key){queue.push_back(graph_recipe_key(&key));}
+            for child in index.direct_dependents(&key){
+                charge(&mut impact.stats.traversed_edges,1,limits.impact.max_traversed_edges,"refresh impact edges")?;
+                if !impact.delta.affected.contains(child){queue.push_back(child.clone());}
+            }
+            impact.delta.affected.insert(key);
+        }
+        impact.stats.affected_keys=impact.delta.affected.len();
         let selected:BTreeSet<_>=allowed.intersection(&impact.delta.affected).cloned().collect();
         let mut graphs=BTreeMap::<ObjectKey,ReasonGraph>::new();
         let mut owners=BTreeMap::<ObjectKey,ObjectKey>::new();
@@ -210,6 +230,19 @@ mod tests{
         assert!(s.verify_stored_graph(r.commit,&k("a"),l.graph).unwrap());
         assert!(s.verify_stored_graph(r.commit,&k("z"),l.graph).unwrap());
         assert!(s.verify_stored_graph(b,&k("a"),l.graph).unwrap());
+    }
+    #[test]
+    fn recipe_consumers_are_included_in_prospective_impact(){
+        let (mut s,b)=fixture();let l=RefreshLimits::default();
+        let recipe=graph_recipe_key(&k("z"));
+        let r=s.revision(b,&recipe).unwrap();
+        let graph=ReasonGraph{nodes:vec![GraphNode::Input(r),
+            GraphNode::Apply{operation:GraphOp::Kernel(ReasonOp::Equal),operands:vec![0,0]}],outputs:vec![1]};
+        let p=s.reason_graph_commit("main",b,&graph,k("recipe-consumer"),"reader",l.graph).unwrap();
+        let c=s.commit("main",p,vec![Edit::Put(k("x"),ReasonValue::Integer(10).to_payload())],"change").unwrap();
+        let receipt=s.refresh_affected_graphs("main",c,p,&BTreeSet::from([k("z"),k("a"),k("recipe-consumer")]),l).unwrap();
+        assert_eq!(receipt.refreshed.len(),3);
+        assert!(s.verify_stored_graph(receipt.commit,&k("recipe-consumer"),l.graph).unwrap());
     }
     #[test]
     fn blocked_input_and_expansion_failure_do_not_publish_partial_refresh(){
