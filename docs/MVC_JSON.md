@@ -1,0 +1,60 @@
+# Native MVC knowledge JSON protocol (experimental V1)
+
+The embedded Rust API is `VersionStore::execute_memory_json(input, MemoryJsonLimits::default())`. It reuses RustedDuck's bounded JSON parser. It accepts a single JSON object per call and returns a JSON success object or a typed Rust error; `MemoryJsonError::error_json()` provides a coarse machine-readable error response. There is no network listener, authentication, user isolation or automatic persistence.
+
+## Identity and transport
+
+- Commit IDs are decimal strings local to the originating store, not Git SHA or globally unique event IDs.
+- Object keys have the shape `{"kind":"fact","name":"example"}`. Kinds are fact, rule, theorem, proof, witness, constraint, procedure, state, obligation, source and relation.
+- A revision is `{"key":<object key>,"digest":"<64 hex digits>"}`. The digest is SHA-256 over the bytes of the domain prefix "RustedDuck/MVC/content/v1" followed by one NUL byte, then the original payload.
+- Payloads use `"encoding":"utf8"` with a JSON string or `"encoding":"hex"` with an even number of hexadecimal digits. Text is preserved exactly, not normalized.
+- Unknown or duplicate protocol fields are rejected. Numeric JSON values are not accepted as commit IDs.
+- The manifest fingerprint protects against accidentally applying a delta to the wrong context state; it is not an authenticated proof of membership.
+
+## Commands
+
+| op | Required fields | Optional fields | Effect |
+|---|---|---|---|
+| head | branch | | Read current local commit ID |
+| identify | encoding, payload | | Calculate digest without committing |
+| branch | name, at | | Create branch at immutable commit |
+| remember | branch, expected, message, edits | | Atomic compare-and-set commit |
+| merge | branch, expected, source, message | | Three-way merge with revision-freshness gate |
+| recall | at, roots | known, policy | Complete dependency-closed manifest and missing payloads |
+| verify | at, roots | | Diagnostic review manifest only |
+| expand | at, key, digest | | Retrieve exact payload of specified revision |
+| delta | before, after, roots | previous_roots, known, policy | Changed entries, removed keys, target roots and missing payloads |
+
+`known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. No universal reason operation is implemented.
+
+## Mutations
+
+A remember command accepts an array of edits:
+
+- put: action, key, encoding, payload.
+- remove: action, key.
+- derive: action, target (revision), premises (array of revisions).
+- refute: action, target (revision), evidence (revision).
+- underive / unrefute: action, key.
+
+The reserved knowledge metadata namespace is accessible only through typed edits. Use identify to calculate a new payload's digest before submitting both the object and its derivation in the same commit. Remember may intentionally install stale or refuted knowledge; use verify before relying on it. Merge rejects a candidate with unresolved revision-freshness issues, but does not check the truth of untracked objects.
+
+Example requests (one per call, starting from an empty store):
+
+```json
+{"op":"remember","branch":"main","expected":"0","message":"initial fact","edits":[{"action":"put","key":{"kind":"fact","name":"example"},"encoding":"utf8","payload":"A fact"}]}
+```
+
+```json
+{"op":"recall","at":"1","roots":[{"kind":"fact","name":"example"}],"policy":"diagnostic"}
+```
+
+## Context synchronization
+
+Keep the complete previous manifest and a digest-indexed cache. After obtaining a new commit, request delta with the previous and current commit IDs and the same roots (or explicitly provide previous_roots). Compare the returned base fingerprint to the retained manifest, apply changed entries and removals, replace roots and verify the resulting target manifest fingerprint. Validate every supplied payload against its digest and ensure all referenced known digests are present before publishing the new consumer state. The native ContextSession API implements logical patch validation in Rust; a separate network client/decoder is still required.
+
+Payload byte counters exclude JSON framing, manifest overhead and model tokenization. No token reduction or runtime benchmark is claimed.
+
+## Boundaries
+
+Request and response sizes, edit counts, context graph sizes, payload hashing and transfer sizes are limited. Output budget failures cannot publish a mutation. The underlying store is still in memory; explicit V1/V2 archive checkpoints are available through the Rust API. External ownership, authentication, transport, permission checks, distributed commit ID resolution, WAL and proof checking remain separate work. Native compilation and execution of regression fixtures have not been verified.
