@@ -13,6 +13,9 @@ use super::set_ops::SetRowKey;
 use crate::sql::{Agg,SetKind};
 use std::cmp::Ordering;
 
+// Immutable parameter binding owned by the enclosing invocation.
+type DependentBinding<'a>=(&'a sql::Relation,&'a [String],&'a [LogicalType],Option<&'a [Value]>);
+
 const MAX_CTE_CELLS:usize=8_388_608;
 const MAX_ROUNDS:usize=1024;
 const MAX_RECURSIVE_CANDIDATE_CELLS:usize=8_388_608;
@@ -569,6 +572,9 @@ impl Database{
     // the current frontier only; recurring.<name> is the accumulated
     // snapshot at the start of the round, never a partial update.
     fn recursive_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
+        self.recursive_entry_scoped(cte,cells,None)
+    }
+    fn recursive_entry_scoped(&mut self,cte:Cte,cells:&mut usize,capture:Option<DependentBinding<'_>>)->Result<Entry,DatabaseError>{
         let Cte{name,columns,mut source,key,payload,..}=cte;
         let recurring=format!("recurring.{name}");
         if source.set_ops.is_empty()||!source.order.is_empty()||source.limit.is_some()||source.offset!=0{
@@ -590,7 +596,7 @@ impl Database{
         // Every occurrence binds the same immutable round relation.
         // Query views own their caches; no occurrence observes a
         // partially admitted candidate from the current round.
-        let (types,result)=self.select_typed(source)?;
+        let (types,result)=self.with_dependent_query(source,capture,cells,|db,q|db.select_typed(q))?;
         let ResultSet::Rows{columns:headings,rows}=result else{return Err(error("recursive anchor requires rows"));};
         let names=names(headings,columns)?;
         if names.len()!=types.len(){return Err(error("recursive anchor width mismatch"));}
@@ -659,13 +665,16 @@ impl Database{
                         // Even an empty anchor must bind the recursive
                         // output schema. Use the same scoped lowering
                         // as a nonempty round, including USING/ASOF.
-                        let recursive_types=self.with_ctes(term.clone(),|db,q|db.ctas_types(&q))?;
+                        let recursive_types=self.with_dependent_query(term.clone(),capture,cells,
+                            |db,q|db.with_ctes(q,|db,q|db.ctas_types(&q)))?;
                         check_recursive_domains(&types,&recursive_types)?;
                     }
                     break;
                 }
                 if round==MAX_ROUNDS{return Err(error("recursive CTE iteration limit"));}
-                let (recursive_types,result)=self.select_typed(term.clone())?;
+                // Bind against the freshly installed immutable frontier,
+                // never materialize the recursive term before its round.
+                let (recursive_types,result)=self.with_dependent_query(term.clone(),capture,cells,|db,q|db.select_typed(q))?;
                 let ResultSet::Rows{rows,..}=result else{return Err(error("recursive term requires rows"));};
                 let rows=normalize_recursive_candidates(rows,&types,&recursive_types)?;
                 delta=state.admit(rows,&types)?;
@@ -3974,18 +3983,44 @@ impl Database{
         q.set_ops=ops;
         Ok(())
     }
+    // Lower a captured query only inside the current frontier/catalog
+    // scope. The callback also covers schema-only checks of empty rounds.
+    fn with_dependent_query<T>(&mut self,mut q:Select,capture:Option<DependentBinding<'_>>,
+        cells:&mut usize,run:impl FnOnce(&mut Self,Select)->Result<T,DatabaseError>)->Result<T,DatabaseError>{
+        let Some((parameter,names,types,row))=capture else{return run(self,q);};
+        if !Self::qualified_parameter_capture(&q,&parameter.alias){return run(self,q);}
+        let (scans,w,_)=self.compound_dependent_layout(&q,&parameter.alias,names)?;
+        let w=w.checked_add(wide::width(types)).ok_or_else(||error("dependent query width overflow"))?;
+        if w>256{return Err(error("dependent query physical width limit"));}
+        charge(cells,scans.max(1),w.max(1))?;
+        let mut scope=Vec::new();
+        let result=(||{
+            self.prepare_dependent_compound(&mut q,parameter,names,types,row,cells,&mut scope)?;
+            run(self,q)
+        })();
+        for (name,old) in scope.into_iter().rev(){
+            self.catalog.remove(&name);if let Some(old)=old{self.catalog.insert(name,old);}
+        }
+        result
+    }
     // Materialize a directly captured definition while the parameter
     // entry is alive. All consumer relations belong to this definition,
     // not to the subsequent sibling definitions or the public catalog.
     fn captured_definition_entry(&mut self,mut cte:Cte,parameter:&sql::Relation,
         names:&[String],types:&[LogicalType],row:Option<&[Value]>,cells:&mut usize)->Result<Entry,DatabaseError>{
-        if cte.recursive{return Err(error("correlated recursive CTE definition not yet supported"));}
-        let (scans,w,_)=self.compound_dependent_layout(&cte.source,&parameter.alias,names)?;
-        let w=w.checked_add(wide::width(types)).ok_or_else(||error("dependent definition width overflow"))?;
-        if w>256{return Err(error("dependent definition physical width limit"));}
-        charge(cells,scans.max(1),w.max(1))?;
+        let capture=Some((parameter,names,types,row));
+        if cte.recursive&&(cte.key.is_some()||references(self,&cte.source,&cte.name,0)?!=0||
+            references(self,&cte.source,&format!("recurring.{}",cte.name),0)?!=0){
+            return self.recursive_entry_scoped(cte,cells,capture);
+        }
+        let source=cte.source.clone();
+        // A nonrecursive definition is already a complete query.
         let mut scope=Vec::new();
         let result=(||{
+            let (scans,w,_)=self.compound_dependent_layout(&source,&parameter.alias,names)?;
+            let w=w.checked_add(wide::width(types)).ok_or_else(||error("dependent definition width overflow"))?;
+            if w>256{return Err(error("dependent definition physical width limit"));}
+            charge(cells,scans.max(1),w.max(1))?;
             self.prepare_dependent_compound(&mut cte.source,parameter,names,types,row,cells,&mut scope)?;
             self.cte_entry(cte,cells)
         })();
@@ -4430,8 +4465,12 @@ impl Database{
         let mut cte_scope=inherited_ctes.to_vec();
         for cte in &mut q.ctes{
             if aliases.iter().any(|a|Self::lexical_parameter_capture(&cte.source,a)){
-                if cte.recursive{return Err(error("correlated recursive chained CTE not yet supported"));}
-                self.remap_lateral_inner_lexical(&mut cte.source,prefix,aliases,schemas,visible,ancestor,&cte_scope)?;
+                let mut definition_scope=cte_scope.clone();
+                if cte.recursive{
+                    definition_scope.push(cte.name.clone());
+                    definition_scope.push(format!("recurring.{}",cte.name));
+                }
+                self.remap_lateral_inner_lexical(&mut cte.source,prefix,aliases,schemas,visible,ancestor,&definition_scope)?;
             }
             if !cte_scope.contains(&cte.name){cte_scope.push(cte.name.clone());}
         }
@@ -6865,5 +6904,42 @@ mod captured_ordinary_derived_tests{
         db.execute("INSERT INTO a VALUES (1)").unwrap();
         assert!(db.execute("SELECT d.v FROM a CROSS JOIN LATERAL (SELECT q.v FROM (SELECT a.missing AS v) q) d").is_err());
         assert_eq!(db.catalog.len(),1);
+    }
+}
+
+
+#[cfg(test)]
+mod captured_recursive_cte_tests{
+    use super::*;
+    #[test]
+    fn recursive_frontier_uses_fixed_outer_limit_and_preserves_outer_bag(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (1),(3),(3),(NULL)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT CAST(1 AS BIGINT) AS n UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.k) SELECT COUNT(*) AS n FROM seq) d ORDER BY 1 NULLS LAST";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Count(1)],vec![Value::Integer(3),Value::Count(3)],
+            vec![Value::Integer(3),Value::Count(3)],vec![Value::Null,Value::Count(1)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn captured_anchor_and_empty_recursive_probe(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE seed(n BIGINT)","INSERT INTO a VALUES (2),(4)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT seed.n FROM seed WHERE seed.n=a.k UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.k) SELECT COUNT(*) AS n FROM seq) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Count(0)],vec![Value::Integer(4),Value::Count(0)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn chained_recursive_capture_and_failure_restore_catalog(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE seq(n BIGINT)","INSERT INTO a VALUES (1),(2)","INSERT INTO seq VALUES (99)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.n FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT CAST(1 AS BIGINT) AS n UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<p.u) SELECT COUNT(*) AS n FROM seq) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Count(2)],vec![Value::Integer(2),Value::Count(3)]]);
+        assert!(db.execute("SELECT d.n FROM a CROSS JOIN LATERAL (WITH RECURSIVE seq(n) AS (SELECT CAST(1 AS BIGINT) AS n UNION ALL SELECT CAST(seq.n+1 AS BIGINT) FROM seq WHERE seq.n<a.missing) SELECT COUNT(*) AS n FROM seq) d").is_err());
+        let ResultSet::Rows{rows,..}=db.execute("TABLE seq").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(99)]]);
+        assert_eq!(db.catalog.len(),2);
     }
 }
