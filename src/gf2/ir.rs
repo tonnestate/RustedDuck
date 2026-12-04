@@ -9,6 +9,7 @@ use super::mobius::{self, AffineSpace};
 use super::phase::{self, QuadraticPhase};
 use super::branch::{self, BranchBudget};
 use super::parallel::{self,ParallelPolicy};
+use super::dynamic_recursive::{self,SeparatorParallelOptions};
 use super::canonical::{self, CanonicalCount};
 use std::collections::BTreeMap;
 use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget,
@@ -350,6 +351,7 @@ pub struct IrStats {
     pub reused:usize,
     pub canonical:usize,
     pub parallel_binary:usize,
+    pub parallel_separator:usize,
     pub fixed_binary:usize,
     pub dynamic_binary:usize,
     pub affine:usize,
@@ -365,16 +367,18 @@ pub struct Evaluator<'a> {
     program:&'a Program,
     budget:IrBudget,
     parallel_policy:Option<ParallelPolicy>,
+    separator_policy:Option<SeparatorParallelOptions>,
     cache:BTreeMap<NodeId,u128>,
     stats:IrStats,
 }
 
 impl<'a> Evaluator<'a> {
     pub fn new(program:&'a Program,budget:IrBudget)->Self {
-        Self{program,budget,parallel_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
+        Self{program,budget,parallel_policy:None,separator_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
     }
     pub fn stats(&self)->IrStats {self.stats}
     pub fn set_parallel_policy(&mut self,policy:Option<ParallelPolicy>){self.parallel_policy=policy;}
+    pub fn set_separator_policy(&mut self,policy:Option<SeparatorParallelOptions>){self.separator_policy=policy;}
 
     pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
         self.program.check(root)?;
@@ -419,9 +423,22 @@ impl<'a> Evaluator<'a> {
                             Err(_)=>None,
                         }
                     }else{None};
+                    let separator_result=if parallel_result.is_none(){
+                        if let Some(policy)=self.separator_policy{
+                            let budget=self.budget.hybrid.recursive;
+                            let options=gf2::recursive::RecursiveOptions{
+                                extra_cut_checks:budget.nodes.saturating_mul(16).min(65536),
+                                memo_entries:budget.nodes.min(1024),memo_words:65536,
+                            };
+                            dynamic_recursive::try_parallel_separator(*width,&blocks,budget,options,policy)?
+                        }else{None}
+                    }else{None};
                     if let Some(result)=parallel_result{
                         self.stats.parallel_binary+=1;
                         result.value
+                    }else if let Some(result)=separator_result{
+                        self.stats.parallel_separator+=1;
+                        result.contraction.result.value
                     }else if *width<=128 {
                         let forms:Vec<Vec<u128>>=factors.iter().map(|f|f.forms.iter().map(|v|{
                             let lo=v.words().first().copied().unwrap_or(0) as u128;
@@ -502,6 +519,7 @@ pub struct Session {
     program:Program,
     budget:IrBudget,
     parallel_policy:Option<ParallelPolicy>,
+    separator_policy:Option<SeparatorParallelOptions>,
     cache:BTreeMap<NodeId,u128>,
     stats:IrStats,
 }
@@ -513,7 +531,7 @@ impl Session {
 
     pub fn with_normalization_budget(budget:IrBudget,normalization_work:usize)->Self{
         Self{program:Program::with_normalization_budget(normalization_work),
-            budget,parallel_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
+            budget,parallel_policy:None,separator_policy:None,cache:BTreeMap::new(),stats:IrStats::default()}
     }
 
     pub fn program(&self)->&Program{&self.program}
@@ -525,6 +543,7 @@ impl Session {
     pub fn set_budget(&mut self,budget:IrBudget){self.budget=budget;}
     /// Explicit opt-in; previously cached exact values remain valid.
     pub fn set_parallel_policy(&mut self,policy:Option<ParallelPolicy>){self.parallel_policy=policy;}
+    pub fn set_separator_policy(&mut self,policy:Option<SeparatorParallelOptions>){self.separator_policy=policy;}
 
     pub fn constant(&mut self,value:u128)->NodeId{self.program.constant(value)}
     pub fn sum(&mut self,children:&[NodeId])->Result<NodeId,Gf2Error>{
@@ -562,6 +581,7 @@ impl Session {
     pub fn evaluate(&mut self,root:NodeId)->Result<u128,Gf2Error>{
         let mut eval=Evaluator{
             program:&self.program,budget:self.budget,parallel_policy:self.parallel_policy,
+            separator_policy:self.separator_policy,
             cache:std::mem::take(&mut self.cache),stats:self.stats,
         };
         let value=eval.evaluate(root);
@@ -863,5 +883,25 @@ mod tests{
         session.set_parallel_policy(None);
         assert_eq!(session.evaluate(root),Ok(3u128.pow(8)));
         assert_eq!(session.stats().parallel_binary,1);
+    }
+
+    #[test]
+    fn ir_coupled_parallel_route_is_opt_in_and_preserves_cache(){
+        use crate::gf2::{parallel::ParallelBudget,dynamic_recursive::SeparatorParallelOptions};
+        let mut session=Session::with_normalization_budget(budget(),0);
+        let f=[v(3,&[0]),v(3,&[1])];
+        let g=[v(3,&[1]),v(3,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,2,3,5]},DynamicWeight{forms:&g,weights:&[1,2,3,5]}];
+        let root=session.binary_count(3,&blocks).unwrap();
+        session.set_separator_policy(Some(SeparatorParallelOptions{
+            execution:ParallelBudget{workers:4,states:64,scratch_words:1024},
+            minimum_factors:2,minimum_interface_states:2,max_chunks:8,
+        }));
+        let expected=dynamic::contract(3,&blocks,32).unwrap().value;
+        assert_eq!(session.evaluate(root),Ok(expected));
+        assert_eq!(session.stats().parallel_separator,1);
+        session.set_separator_policy(None);
+        assert_eq!(session.evaluate(root),Ok(expected));
+        assert_eq!(session.stats().parallel_separator,1);
     }
 }
