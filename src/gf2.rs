@@ -4,6 +4,8 @@
 //! Coordinates are explicitly binary; this API does not infer parity from SQL.
 
 pub mod mobius;
+pub mod phase;
+pub mod recursive;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gf2Error {
@@ -979,6 +981,71 @@ pub fn contract_effective(width: usize, blocks: &[BinaryWeight<'_>],
     }
 }
 
+/// Explicit independent allowances for each exact hybrid strategy.
+/// Exhaustion of a route never becomes a negative or approximate result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HybridBudget {
+    pub states: usize,
+    pub spectral_products: usize,
+    pub phase_sums: usize,
+    pub mobius: mobius::MobiusBudget,
+    pub recursive: recursive::RecursiveBudget,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HybridContraction {
+    Effective(EffectiveContraction),
+    Phase(phase::PhaseContraction),
+    Mobius(mobius::MobiusContraction),
+    Recursive(recursive::RecursiveContraction),
+}
+
+impl HybridContraction {
+    pub fn value(&self) -> u128 {
+        match self {
+            Self::Effective(v) => v.value(),
+            Self::Phase(v) => v.value,
+            Self::Mobius(v) => v.value,
+            Self::Recursive(v) => v.value,
+        }
+    }
+}
+
+/// One exact entry point for the existing adaptive direct/spectral planner,
+/// quadratic phase sums, canonical affine compensation and recursive rank
+/// separators. Routes have separate budgets; the order is a bounded fallback
+/// policy, not a claim of globally minimal runtime.
+/// NonIntegral indicates an internal invariant failure and stops evaluation.
+pub fn contract_hybrid(width: usize, blocks: &[BinaryWeight<'_>], budget: HybridBudget)
+    -> Result<HybridContraction, Gf2Error>
+{
+    validate(width, &[])?;
+    for b in blocks {
+        let n = b.forms.len();
+        if !(1..=3).contains(&n) || b.weights.len() != 1usize << n {
+            return Err(Gf2Error::InvalidShape);
+        }
+        validate(width,b.forms)?;
+    }
+    match contract_effective(width,blocks,budget.states,budget.spectral_products) {
+        Ok(v) => return Ok(HybridContraction::Effective(v)),
+        Err(Gf2Error::NonIntegral) => return Err(Gf2Error::NonIntegral),
+        Err(_) => {}
+    }
+    match phase::contract_phases(width,blocks,budget.phase_sums) {
+        Ok(Some(v)) => return Ok(HybridContraction::Phase(v)),
+        Err(Gf2Error::NonIntegral) => return Err(Gf2Error::NonIntegral),
+        _ => {}
+    }
+    match mobius::contract_mobius(width,blocks,budget.mobius) {
+        Ok(v) => return Ok(HybridContraction::Mobius(v)),
+        Err(Gf2Error::NonIntegral) => return Err(Gf2Error::NonIntegral),
+        Err(_) => {}
+    }
+    recursive::contract_recursive(width,blocks,budget.recursive)
+        .map(HybridContraction::Recursive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1370,5 +1437,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hybrid_selects_exact_phase_after_other_routes_decline() {
+        let factors = [BinaryWeight {forms:&[1,2],weights:&[1,1,1,0]}];
+        let budget = HybridBudget {states:0,spectral_products:0,phase_sums:2,
+            mobius:mobius::MobiusBudget{intersections:0,terms:0},
+            recursive:recursive::RecursiveBudget{nodes:0,interfaces:0}};
+        let result=contract_hybrid(3,&factors,budget).unwrap();
+        assert!(matches!(result,HybridContraction::Phase(_)));
+        assert_eq!(result.value(),6);
+    }
+
+    #[test]
+    fn hybrid_recursive_fallback_supports_weighted_tables() {
+        let factors = [BinaryWeight {forms:&[1,2],weights:&[1,3,2,4]},
+            BinaryWeight {forms:&[2,4],weights:&[2,1,5,3]}];
+        let budget = HybridBudget {states:0,spectral_products:0,phase_sums:0,
+            mobius:mobius::MobiusBudget{intersections:0,terms:0},
+            recursive:recursive::RecursiveBudget{nodes:32,interfaces:8}};
+        let result=contract_hybrid(3,&factors,budget).unwrap();
+        assert!(matches!(result,HybridContraction::Recursive(_)));
+        assert_eq!(result.value(),brute(3,&factors));
     }
 }
