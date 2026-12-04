@@ -586,6 +586,149 @@ pub fn contract_adaptive(width: usize, blocks: &[BinaryWeight<'_>], max_states: 
     }
 }
 
+/// An owned local factor after exact support reduction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReducedBinaryWeight {
+    pub forms: Vec<u128>,
+    pub weights: Vec<u128>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SupportReduction {
+    pub constant: u128,
+    pub factors: Vec<ReducedBinaryWeight>,
+    pub original_coordinates: usize,
+    pub reduced_coordinates: usize,
+}
+
+fn parity_index(forms: &[u128], input: u128) -> usize {
+    forms.iter().enumerate().fold(0usize, |index, (j, &form)| {
+        index | ((((form & input).count_ones() & 1) as usize) << j)
+    })
+}
+
+fn xor_subset(forms: &[u128], subset: usize) -> u128 {
+    forms.iter().enumerate().fold(0u128, |value, (j, &form)| {
+        if (subset >> j) & 1 == 0 { value } else { value ^ form }
+    })
+}
+
+/// Restrict each local table to its reachable image, then quotient by its
+/// entire translation stabilizer. If g(u+t)=g(u) for all u, t is a period.
+/// The orthogonal complement of the period space spans exactly the linear
+/// characters needed to represent g. This identifies the span of the
+/// nonzero Walsh support without signed arithmetic or a Fourier transform.
+/// Every local table has at most eight entries, so all checks are exhaustive.
+fn reduce_local(width: usize, factor: &BinaryWeight<'_>)
+    -> Result<ReducedBinaryWeight, Gf2Error>
+{
+    let n = factor.forms.len();
+    if !(1..=3).contains(&n) || factor.weights.len() != 1usize << n {
+        return Err(Gf2Error::InvalidShape);
+    }
+    validate(width, factor.forms)?;
+    let mut basis = BinaryBasis::new(width)?;
+    let mut independent = Vec::new();
+    for &form in factor.forms {
+        if basis.insert(form)? { independent.push(form); }
+    }
+    let r = independent.len();
+    let size = 1usize << r;
+    let mut coordinates = Vec::with_capacity(n);
+    for &form in factor.forms {
+        let c = (0..size).find(|&v| xor_subset(&independent, v) == form)
+            .ok_or(Gf2Error::NonIntegral)?;
+        coordinates.push(c as u128);
+    }
+    let reachable: Vec<u128> = (0..size).map(|u|
+        factor.weights[parity_index(&coordinates, u as u128)]).collect();
+
+    let periods: Vec<usize> = (0..size).filter(|&t|
+        (0..size).all(|u| reachable[u] == reachable[u ^ t])).collect();
+    let mut characters = Vec::new();
+    let mut span = BinaryBasis::new(r)?;
+    for v in 1..size {
+        if periods.iter().all(|&t| (v & t).count_ones() & 1 == 0)
+            && span.insert(v as u128)?
+        {
+            characters.push(v as u128);
+        }
+    }
+
+    // Character values uniquely identify cosets of the stabilizer.
+    let mut table = vec![None; 1usize << characters.len()];
+    for (u, &weight) in reachable.iter().enumerate() {
+        let i = parity_index(&characters, u as u128);
+        if let Some(old) = table[i] {
+            if old != weight { return Err(Gf2Error::NonIntegral); }
+        }
+        table[i] = Some(weight);
+    }
+    let weights = table.into_iter().collect::<Option<Vec<_>>>()
+        .ok_or(Gf2Error::NonIntegral)?;
+    let forms = characters.iter().map(|&v| xor_subset(&independent, v as usize))
+        .collect();
+    Ok(ReducedBinaryWeight { forms, weights })
+}
+
+/// Exact preprocessing, preserving the pointwise product on every original
+/// input, not merely its sum. Removed coordinates never reduce the original
+/// summation domain; the downstream evaluator still receives width.
+/// Constant zero is detected before multiplying other constant weights.
+pub fn reduce_support(width: usize, blocks: &[BinaryWeight<'_>])
+    -> Result<SupportReduction, Gf2Error>
+{
+    validate(width, &[])?;
+    let mut constants = Vec::new();
+    let mut factors = Vec::new();
+    let mut original_coordinates = 0usize;
+    let mut reduced_coordinates = 0usize;
+    for block in blocks {
+        let local = reduce_local(width, block)?;
+        original_coordinates = original_coordinates.checked_add(block.forms.len())
+            .ok_or(Gf2Error::Overflow)?;
+        reduced_coordinates = reduced_coordinates.checked_add(local.forms.len())
+            .ok_or(Gf2Error::Overflow)?;
+        if local.forms.is_empty() { constants.push(local.weights[0]); }
+        else { factors.push(local); }
+    }
+    let constant = if constants.contains(&0) { 0 } else {
+        constants.into_iter().try_fold(1u128, |a, b|
+            a.checked_mul(b).ok_or(Gf2Error::Overflow))?
+    };
+    Ok(SupportReduction { constant, factors, original_coordinates, reduced_coordinates })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReducedContraction {
+    pub value: u128,
+    pub original_coordinates: usize,
+    pub reduced_coordinates: usize,
+    pub execution: Option<AdaptiveContraction>,
+}
+
+/// Reduce all local supports before applying the existing rank-adaptive
+/// planner. A certified zero constant closes the computation without
+/// enumeration. An overflowing constant product declines explicitly.
+pub fn contract_reduced(width: usize, blocks: &[BinaryWeight<'_>], max_states: usize)
+    -> Result<ReducedContraction, Gf2Error>
+{
+    let reduced = reduce_support(width, blocks)?;
+    let execution = if reduced.constant == 0 { None } else {
+        let factors: Vec<_> = reduced.factors.iter().map(|f|
+            BinaryWeight { forms: &f.forms, weights: &f.weights }).collect();
+        Some(contract_adaptive(width, &factors, max_states)?)
+    };
+    let value = match &execution {
+        Some(e) => e.result.value.checked_mul(reduced.constant).ok_or(Gf2Error::Overflow)?,
+        None => 0,
+    };
+    Ok(ReducedContraction {
+        value, original_coordinates: reduced.original_coordinates,
+        reduced_coordinates: reduced.reduced_coordinates, execution,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,5 +951,72 @@ mod tests {
         assert_eq!(scalar.result.value, 16);
         let blocks = vec![BinaryWeight { forms: &[1], weights: &[1,1] }; 129];
         assert_eq!(contract_adaptive(1, &blocks, 256), Err(Gf2Error::InvalidShape));
+    }
+
+    #[test]
+    fn support_reduction_removes_unreachable_and_periodic_coordinates() {
+        let blocks = [
+            BinaryWeight { forms: &[1,1,0], weights: &[2,91,92,3,94,95,96,97] },
+            BinaryWeight { forms: &[2,4], weights: &[5,7,7,5] },
+            BinaryWeight { forms: &[8], weights: &[3,3] },
+        ];
+        let reduced = reduce_support(4, &blocks).unwrap();
+        assert_eq!(reduced.original_coordinates, 6);
+        assert_eq!(reduced.reduced_coordinates, 2);
+        assert_eq!(reduced.constant, 3);
+        assert_eq!(reduced.factors[0].forms, vec![1]);
+        assert_eq!(reduced.factors[0].weights, vec![2,3]);
+        assert_eq!(reduced.factors[1].forms, vec![6]);
+        assert_eq!(reduced.factors[1].weights, vec![5,7]);
+        let result = contract_reduced(4, &blocks, 1).unwrap();
+        assert_eq!(result.value, 720);
+        assert_eq!(result.value, brute(4, &blocks));
+    }
+
+    #[test]
+    fn support_reduction_preserves_each_reachable_weight() {
+        // Every Boolean truth table on three ports and every map from
+        // three binary variables: 256 * 512 local transformations.
+        for truth in 0u16..256 {
+            let weights: Vec<u128> = (0..8).map(|i| ((truth >> i) & 1) as u128).collect();
+            for a in 0..8 {
+                for b in 0..8 {
+                    for c in 0..8 {
+                        let forms = [a,b,c];
+                        let local = reduce_local(3, &BinaryWeight {
+                            forms: &forms, weights: &weights,
+                        }).unwrap();
+                        for z in 0..8 {
+                            assert_eq!(weights[parity_index(&forms,z)],
+                                local.weights[parity_index(&local.forms,z)]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn support_zero_and_unsigned_weights_need_no_signed_transform() {
+        let blocks = [
+            BinaryWeight { forms: &[1], weights: &[u128::MAX,u128::MAX] },
+            BinaryWeight { forms: &[1], weights: &[2,2] },
+            BinaryWeight { forms: &[0], weights: &[0,9] },
+        ];
+        let result = contract_reduced(128, &blocks, 0).unwrap();
+        assert_eq!(result.value, 0);
+        assert!(result.execution.is_none());
+        let large = [BinaryWeight { forms: &[1], weights: &[u128::MAX,0] }];
+        assert_eq!(contract_reduced(1, &large, 3).unwrap().value, u128::MAX);
+    }
+
+    #[test]
+    fn support_reduction_recovers_oversized_connected_component() {
+        let blocks = vec![BinaryWeight { forms: &[1], weights: &[1,1] }; 256];
+        assert_eq!(contract_adaptive(1, &blocks, 1), Err(Gf2Error::InvalidShape));
+        let result = contract_reduced(1, &blocks, 1).unwrap();
+        assert_eq!(result.value, 2);
+        assert_eq!(result.original_coordinates, 256);
+        assert_eq!(result.reduced_coordinates, 0);
     }
 }
