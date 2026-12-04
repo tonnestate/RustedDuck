@@ -262,6 +262,131 @@ impl TensorTrain{
     }
 }
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum ParityRoute{Independent,Primal,Fourier}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct AdaptiveParityBudget{
+    /// Separate allowances for each strategy, including failed attempts.
+    pub spectral:ParityBudget,
+    pub primal_states:usize,
+    pub primal_work:usize,
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct AdaptiveParityContraction{
+    pub route:ParityRoute,
+    pub result:ParityContraction,
+}
+
+fn validate_axes(train:&TensorTrain,width:usize,axes:&[AxisBinding])->Result<(),Gf2Error>{
+    if axes.len()!=train.shape.len() || axes.iter().zip(&train.shape).any(|(a,&n)|
+        a.numerators.len()!=n || a.forms.iter().any(|f|f.width()!=width))
+    {return Err(Gf2Error::InvalidShape);}
+    Ok(())
+}
+
+fn count_rank(width:usize,axes:&[AxisBinding])->Result<(usize,Vec<BitVector>),Gf2Error>{
+    let forms:Vec<_>=axes.iter().flat_map(|a|a.forms.iter().cloned()).collect();
+    let rank=DynamicBasis::from_rows(width,&forms)?.rank();
+    Ok((rank,forms))
+}
+
+fn entry_cost(train:&TensorTrain)->Result<usize,Gf2Error>{
+    train.cores.iter().try_fold(0usize,|s,c|
+        s.checked_add(checked_size(checked_size(c.left,c.right)?,2)?)
+            .and_then(|v|v.checked_add(c.right)).ok_or(Gf2Error::Overflow))
+}
+
+impl TensorTrain{
+    /// For independent physical forms the GF(2) image is the full
+    /// Cartesian product. Reuse the ordinary tensor contraction directly.
+    /// No exponential rank enumeration or Fourier support is needed.
+    pub fn contract_parity_independent(&self,width:usize,axes:&[AxisBinding],max_work:usize)
+        ->Result<Option<ParityContraction>,Gf2Error>
+    {
+        validate_axes(self,width,axes)?;
+        let (rank,forms)=count_rank(width,axes)?;
+        if rank!=forms.len(){return Ok(None);}
+        let cost=self.cores.iter().try_fold(0usize,|s,c|{
+            let cells=checked_size(c.left,c.right)?;
+            let units=checked_size(c.axis,2)?.checked_add(2).ok_or(Gf2Error::Overflow)?;
+            s.checked_add(checked_size(cells,units)?).ok_or(Gf2Error::Overflow)
+        })?;
+        let mut work=max_work;
+        charge(&mut work,cost)?;
+        let obs:Vec<&[i128]>=axes.iter().map(|a|a.numerators.as_slice()).collect();
+        let value=if obs.iter().any(|a|a.iter().all(|&x|x==0)){0}
+            else{self.contract(&obs).ok_or(Gf2Error::Overflow)?};
+        Ok(Some(ParityContraction{value:finish(value,width-rank,0,axes)?,
+            rank,peak_support:0,charged_work:cost}))
+    }
+
+    /// Enumerate the image rather than the ambient input domain.
+    /// The physical output state is a dynamic bitvector; Gray-code
+    /// increments update only one basis direction at a time.
+    pub fn contract_parity_primal(&self,width:usize,axes:&[AxisBinding],
+        max_states:usize,max_work:usize)->Result<ParityContraction,Gf2Error>
+    {
+        validate_axes(self,width,axes)?;
+        let (rank,forms)=count_rank(width,axes)?;
+        let states=crate::gf2::state_count(rank,max_states)?;
+        let per=entry_cost(self)?.checked_add(axes.len().checked_mul(2)
+            .ok_or(Gf2Error::Overflow)?).and_then(|n|n.checked_add(forms.len()))
+            .ok_or(Gf2Error::Overflow)?;
+        let cost=checked_size(states,per)?;
+        let mut work=max_work;
+        charge(&mut work,cost)?;
+        let basis=crate::gf2::dynamic::image_basis(width,&forms)?;
+        let vectors:Vec<_>=basis.vectors().collect();
+        let mut point=BitVector::zero(forms.len());
+        let mut index=vec![0usize;axes.len()];
+        let mut total=0i128;
+        for i in 0..states{
+            if i!=0{point.xor_assign(vectors[i.trailing_zeros() as usize])?;}
+            let mut offset=0;
+            let mut zero=false;
+            for (j,a) in axes.iter().enumerate(){
+                let n=a.forms.len();
+                index[j]=(0..n).fold(0usize,|v,k|
+                    v | (usize::from(point.get(offset+k)==Some(true))<<k));
+                offset+=n;
+                zero|=a.numerators[index[j]]==0;
+            }
+            if zero{continue;}
+            let entry=self.entry(&index).ok_or(Gf2Error::Overflow)?;
+            if entry==0{continue;}
+            let term=axes.iter().zip(&index).try_fold(entry,|v,(a,&k)|
+                v.checked_mul(a.numerators[k]).ok_or(Gf2Error::Overflow))?;
+            total=total.checked_add(term).ok_or(Gf2Error::Overflow)?;
+        }
+        Ok(ParityContraction{value:finish(total,width-rank,0,axes)?,
+            rank,peak_support:0,charged_work:cost})
+    }
+
+    /// Use the Cartesian shortcut whenever certified. Otherwise admit
+    /// sparse Fourier transfer before rank enumeration. All failed paths
+    /// retain exact error semantics; the allowances are per route.
+    pub fn contract_parity_adaptive(&self,width:usize,axes:&[AxisBinding],
+        budget:AdaptiveParityBudget)->Result<AdaptiveParityContraction,Gf2Error>
+    {
+        match self.contract_parity_independent(width,axes,budget.primal_work){
+            Ok(Some(result))=>return Ok(AdaptiveParityContraction{route:ParityRoute::Independent,result}),
+            Err(Gf2Error::InvalidShape)=>return Err(Gf2Error::InvalidShape),
+            Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
+            _=>{}
+        }
+        match self.contract_parity(width,axes,budget.spectral){
+            Ok(result)=>return Ok(AdaptiveParityContraction{route:ParityRoute::Fourier,result}),
+            Err(Gf2Error::InvalidShape)=>return Err(Gf2Error::InvalidShape),
+            Err(Gf2Error::NonIntegral)=>return Err(Gf2Error::NonIntegral),
+            _=>{}
+        }
+        let result=self.contract_parity_primal(width,axes,budget.primal_states,budget.primal_work)?;
+        Ok(AdaptiveParityContraction{route:ParityRoute::Primal,result})
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -329,5 +454,34 @@ mod tests{
         let b=AxisBinding::new(vec![],vec![1],10).unwrap();
         assert_eq!(finish(-15,5,0,&[a,b]),Ok(ExactRatio{numerator:-4,denominator:1}));
         assert_eq!(finish(-1,127,0,&[]),Ok(ExactRatio{numerator:i128::MIN,denominator:1}));
+    }
+
+    #[test]
+    fn three_exact_routes_agree_and_independent_avoids_enumeration(){
+        let t=train();
+        let axes=[
+            AxisBinding::new(vec![v(4,&[0])],vec![1,2],3).unwrap(),
+            AxisBinding::new(vec![v(4,&[1])],vec![3,4],5).unwrap(),
+            AxisBinding::new(vec![v(4,&[2])],vec![2,-1],7).unwrap(),
+        ];
+        let independent=t.contract_parity_independent(4,&axes,10000).unwrap().unwrap();
+        let primal=t.contract_parity_primal(4,&axes,8,10000).unwrap();
+        let spectral=t.contract_parity(4,&axes,budget()).unwrap();
+        assert_eq!(independent.value,primal.value);
+        assert_eq!(primal.value,spectral.value);
+        let adaptive=t.contract_parity_adaptive(4,&axes,AdaptiveParityBudget{
+            spectral:ParityBudget{work:0,support:0},primal_states:0,primal_work:10000}).unwrap();
+        assert_eq!(adaptive.route,ParityRoute::Independent);
+    }
+    #[test]
+    fn adaptive_uses_rank_enumeration_if_fourier_is_disabled(){
+        let t=train();
+        let a=AxisBinding::new(vec![v(3,&[0,2])],vec![1,2],1).unwrap();
+        let axes=[a.clone(),a.clone(),a];
+        assert_eq!(t.contract_parity_independent(3,&axes,10000),Ok(None));
+        let result=t.contract_parity_adaptive(3,&axes,AdaptiveParityBudget{
+            spectral:ParityBudget{work:0,support:0},primal_states:2,primal_work:10000}).unwrap();
+        assert_eq!(result.route,ParityRoute::Primal);
+        assert_eq!(result.result.value,t.contract_parity(3,&axes,budget()).unwrap().value);
     }
 }
