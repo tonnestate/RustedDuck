@@ -3919,6 +3919,8 @@ impl Database{
         }
         if !q.relations.iter().any(|r|r.alias==outer){
             for r in &q.relations{
+                if r.series_source.as_ref().is_some_and(|s|s.input_columns.iter().flatten()
+                    .any(|n|n.qualifier.as_deref()==Some(outer))){return Ok(true);}
                 if let Some(d)=&r.derived{
                     if !d.lateral&&self.deep_parameter_capture(&parse_subquery(self,&d.query)?,outer,depth+1)?{return Ok(true);}
                 }
@@ -3927,13 +3929,50 @@ impl Database{
         Ok(false)
     }
     fn dependent_dynamic_layout(q:&Select)->bool{
-        !q.ctes.is_empty()||q.relations.iter().any(|r|r.derived.is_some())||
+        !q.ctes.is_empty()||q.relations.iter().any(|r|r.derived.is_some()||
+            (r.alias!=".scalar_unit"&&r.series_source.is_some()))||
             q.set_ops.iter().any(|(_,rhs)|Self::dependent_dynamic_layout(rhs))
+    }
+    // Resolve only explicitly qualified enclosing series arguments.
+    // The usual series codec still performs cardinality, overflow,
+    // step and ordinality checks, retaining compressed affine blocks.
+    fn materialize_dependent_series(&mut self,q:&mut Select,capture:DependentBinding<'_>,
+        cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        let (parameter,names,types,row)=capture;
+        let shadowed=q.relations.iter().any(|r|r.alias==parameter.alias);
+        for relation in &mut q.relations{
+            if relation.alias==".scalar_unit"{continue;}
+            let Some(mut source)=relation.series_source.take()else{continue;};
+            if source.args.len()!=source.input_columns.len(){return Err(error("dependent series argument width mismatch"));}
+            for (arg,binding) in source.args.iter_mut().zip(&mut source.input_columns){
+                let Some(n)=binding.take()else{continue;};
+                if shadowed||n.qualifier.as_deref()!=Some(parameter.alias.as_str()){
+                    return Err(error("dependent series arguments require qualified enclosing parameters"));
+                }
+                let i=names.iter().position(|v|v==&n.column).ok_or_else(||error("unknown dependent series parameter"))?;
+                let t=*types.get(i).ok_or_else(||error("dependent series schema mismatch"))?;
+                if !matches!(t,LogicalType::TinyInt|LogicalType::SmallInt|LogicalType::Integer|LogicalType::BigInt|
+                    LogicalType::UTinyInt|LogicalType::USmallInt|LogicalType::UInteger|LogicalType::UBigInt){
+                    return Err(error("dependent series argument requires integer type"));
+                }
+                *arg=match row.and_then(|r|r.get(i)){
+                    None|Some(Value::Null)=>None,
+                    Some(Value::Integer(v))=>Some(i64::try_from(*v).map_err(|_|error("dependent series BIGINT overflow"))?),
+                    Some(Value::Unsigned(v))=>Some(i64::try_from(*v).map_err(|_|error("dependent series BIGINT overflow"))?),
+                    _=>return Err(error("invalid dependent series parameter value")),
+                };
+            }
+            let entry=self.series_relation(source,cells)?;
+            let name=temporary_relation_name(&self.catalog,scope.len(),"dependent_series")?;
+            self.catalog.insert(name.clone(),entry);relation.table=name.clone();scope.push((name,None));
+        }
+        Ok(())
     }
     fn materialize_dependent_set_inputs(&mut self,q:&mut Select,capture:DependentBinding<'_>,
         cells:&mut usize,scope:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
         if !q.ctes.is_empty(){return Err(error("branch-local WITH requires a parenthesized set operand"));}
         self.materialize_ordinary_derived_sources_scoped(q,cells,scope,Some(capture))?;
+        self.materialize_dependent_series(q,capture,cells,scope)?;
         for (_,rhs) in &mut q.set_ops{
             self.materialize_dependent_set_inputs(rhs,capture,cells,scope)?;
         }
@@ -4129,10 +4168,10 @@ impl Database{
         else{
             let mut aliases=BTreeSet::new();
             for relation in &inner.relations{
-                if relation.series_source.is_some()||relation.alias==outer_alias||!aliases.insert(relation.alias.as_str()){
+                if relation.alias==outer_alias||!aliases.insert(relation.alias.as_str()){
                     return Err(error("unsupported inner source, duplicate or shadowed LATERAL alias"));
                 }
-                if relation.derived.is_some()||inner.ctes.iter().any(|c|c.name==relation.table){
+                if relation.derived.is_some()||relation.series_source.is_some()||inner.ctes.iter().any(|c|c.name==relation.table){
                     local_schemas.push(Vec::new());continue;
                 }
                 let e=self.catalog.get(&relation.table).ok_or_else(||error("unknown LATERAL inner table"))?;
@@ -4257,6 +4296,8 @@ impl Database{
                     let resolved_schemas=if dynamic_local{
                         self.materialize_ordinary_derived_sources_scoped(&mut query,cells,&mut local_scope,
                             Some((&parameter,&parameter_names,&parameter_types,parameter_row.as_deref())))?;
+                        self.materialize_dependent_series(&mut query,(&parameter,&parameter_names,&parameter_types,
+                            parameter_row.as_deref()),cells,&mut local_scope)?;
                         if query.relations.iter().any(|r|r.derived.is_some()){
                             let mut capture=false;
                             for r in &query.relations{
@@ -7170,5 +7211,39 @@ mod immutable_ancestor_outer_join_tests{
         assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt][..]));
         assert_eq!(db.catalog["out"].rows,0);
         assert_eq!(db.catalog.len(),4);
+    }
+}
+
+
+#[cfg(test)]
+mod captured_series_input_tests{
+    use super::*;
+    #[test]
+    fn captured_range_preserves_ordinality_and_outer_null_extension(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (3),(0),(NULL)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v,d.o FROM a LEFT JOIN LATERAL (SELECT r.v,r.o FROM range(a.k) WITH ORDINALITY AS r(v,o)) d ON TRUE ORDER BY 1 NULLS LAST,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        let i=Value::Integer;let z=Value::Null;
+        assert_eq!(rows,vec![vec![i(0),z.clone(),z.clone()],vec![i(3),i(0),i(1)],vec![i(3),i(1),i(2)],vec![i(3),i(2),i(3)],
+            vec![z.clone(),z.clone(),z]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn captured_series_in_cte_and_compound_branch(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (2),(4)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (WITH x AS (SELECT r.v FROM generate_series(0,a.k,2) AS r(v)) SELECT MAX(x.v) AS v FROM x UNION ALL SELECT a.k AS v) d ORDER BY 1,2";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(2)],vec![Value::Integer(2),Value::Integer(2)],
+            vec![Value::Integer(4),Value::Integer(4)],vec![Value::Integer(4),Value::Integer(4)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn invalid_series_parameter_restores_scope(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (0)"]{db.execute(q).unwrap();}
+        assert!(db.execute("SELECT d.v FROM a CROSS JOIN LATERAL (SELECT r.v FROM range(0,10,a.k) AS r(v)) d").is_err());
+        assert_eq!(db.catalog.len(),1);
     }
 }
