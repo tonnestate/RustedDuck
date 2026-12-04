@@ -28,6 +28,7 @@ The embedded Rust API is `VersionStore::execute_memory_json(input, MemoryJsonLim
 | reason_store | branch, expected, operation, inputs, output, message | | Commit a fresh computed state, recipe and dependency metadata |
 | verify_reason | at, output | | Replay the saved recipe and compare the exact result |
 | reason_cache_stats | | | Read local result-cache counters and encoded result bytes |
+| normalize_gf2 | at, input | | Return the canonical row space and its separate semantic digest |
 
 `known` is an array of digests actually available to the receiver. `policy` is "current" (default, blocks stale/missing/refuted dependencies) or "diagnostic" (returns explicit review states). "untracked" and "current" are not assertions of mathematical truth. Verification checks revision freshness and declared dependency structure, not the contents of proofs. Exact algebraic reasoning is restricted to the explicitly defined operations below; no universal reasoning or proof solver is implemented.
 
@@ -73,9 +74,19 @@ The reason response includes operation, ordered inputs, canonical output digest,
 
 ## Exact calculation reuse
 
-The local computation cache uses immutable interned content identifiers, not names, branch IDs or SHA-256 equality, as its authority for exact reuse. Only explicitly symmetric operations canonicalize operand order. Every request still checks revision identities, dependency freshness and current resource limits. Receipts retain the requested operand order. Explicit replay through verify_reason bypasses the computation cache.
+The local computation cache uses immutable interned content identifiers or complete canonical GF(2) row spaces, not names, branch IDs or SHA-256 equality alone, as its authority for exact reuse. Only explicitly symmetric operations canonicalize operand order. Every request still checks revision identities, dependency freshness and current resource limits. Receipts retain the requested operand order. Explicit replay through verify_reason bypasses the computation cache.
 
 The default cache holds at most 256 results and 16 MiB of canonical encoded result payloads, with FIFO eviction; these bounds exclude allocator overhead. Rust callers can reset the cache and set lower limits using ReasonCacheLimits. Results are not trusted from archives; reopening starts with an empty computation cache. The JSON reason_cache_stats response reports decimal-string hits, misses, evictions, skipped, entries and result_bytes. These counters measure logical cache activity, not elapsed time or model tokens.
+
+## GF(2) semantic identities
+
+For explicitly typed binary matrices, the reduced row-space normal form is unique at a fixed width. Row permutations, duplicate or zero rows and invertible row operations produce the same normal form. Width remains part of the identity. The separate semantic digest uses the domain prefix "RustedDuck/MVC/gf2-row-space/v1" followed by one NUL byte and the canonical matrix payload. Original payload digests, revision dependencies and historical states are unchanged.
+
+The rank, intersection dimension and span-equality operations reuse results keyed by complete canonical row spaces. Ordinary byte equality and all other operations retain exact content keys. Raw input size, row count, revision freshness and output limits are checked per request, including cache hits. Explicit verification uses the original uncached computation. normalize_gf2 returns the original input revision, semantic_digest, and normal with width and decimal-string rows.
+
+Rust callers also have exact membership, subspace inclusion, space sum, orthogonal complement and intersection operations through Gf2NormalForm. These operate only on GF(2) subspaces, not arbitrary mathematical expressions.
+
+The bounded input-normalization FIFO uses the same configured entry and encoded-byte limits independently of the result cache. Result keys can retain at most two additional canonical forms per result entry, each no larger than 2072 encoded bytes. Allocator overhead is excluded. JSON cache diagnostics additionally report normal_hits, normal_misses, normal_entries and normal_bytes. No runtime or token savings have been measured.
 
 ## Context synchronization
 
