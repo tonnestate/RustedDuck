@@ -126,6 +126,18 @@ Keep the complete previous manifest and a digest-indexed cache. After obtaining 
 
 Payload byte counters exclude JSON framing, manifest overhead and model tokenization. No token reduction or runtime benchmark is claimed.
 
+## Structural history archive V3
+
+Native Rust callers can select to_structural_archive or, on Unix, save_structural_archive_atomic. V1 and V2 encoders remain available; from_archive and load_archive recognize all three formats.
+
+V3 retains all V2 numerical codecs and additionally tries exact structural patches for the explicitly tagged RDGRAPH1, RDKNOW01, RDREAS01 and RDGF2M01 record families. It compares with the most recent earlier payload of the same family. A splice preserves an exact common prefix and suffix and replaces the middle. Equal-length records can instead use ordered nonoverlapping replacement runs. Candidates are admitted only when smaller than the raw payload encoding. This is a byte-exact structural compression, not a proof of semantic equivalence, and it does not change object content digests or graph provenance.
+
+V3 also optionally encodes repeated commit-delta object keys through a sorted exact key dictionary when the full dictionary plus references costs fewer bytes than the raw keys. The V3 format adds a dictionary-mode byte even when the dictionary is omitted. Therefore an arbitrary V3 archive need not be smaller than V2.
+
+Decoding checks earlier base references, patch bounds, decoded payload budgets, key dictionary ordering and references, all original content digests, commit digests and the archive checksum. Snapshot reconstruction retains the existing entry and key-byte bounds; dictionary key bytes count toward the latter. Archives do not persist trusted computation cache results. The writer still constructs a complete checkpoint in memory rather than appending a WAL.
+
+Regression fixtures cover structural edits, dictionary selection, historical reconstruction and replay of actual stored expression graphs. Compression ratios in those fixtures are assertions awaiting native execution, not measured performance results.
+
 ## Boundaries
 
-Request and response sizes, edit counts, context graph sizes, payload hashing and transfer sizes are limited. Output budget failures cannot publish a mutation. The underlying store is still in memory; explicit V1/V2 archive checkpoints are available through the Rust API. External ownership, authentication, transport, permission checks, distributed commit ID resolution, WAL and proof checking remain separate work. Native compilation and execution of regression fixtures have not been verified.
+Request and response sizes, edit counts, context graph sizes, payload hashing and transfer sizes are limited. Output budget failures cannot publish a mutation. The underlying store is still in memory; explicit V1/V2/V3 archive checkpoints are available through the Rust API. External ownership, authentication, transport, permission checks, distributed commit ID resolution, WAL and proof checking remain separate work. Native compilation and execution of regression fixtures have not been verified.
