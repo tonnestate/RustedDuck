@@ -3874,7 +3874,7 @@ impl Database{
         // ordinals by the parser, so it adds no parameter dependency.
         let mut core=q.clone();core.set_ops.clear();
         if !q.set_ops.is_empty(){core.order.clear();}
-        let mut support=Self::lateral_support(&core,outer,outer_names);
+        let mut support=Self::lateral_support(&core,outer,outer_names,&schemas);
         for (_,rhs) in &q.set_ops{
             let (r,w,other)=self.compound_dependent_layout(rhs,outer,outer_names)?;
             rows=rows.checked_add(r).ok_or_else(||error("dependent compound scan overflow"))?;
@@ -3936,7 +3936,7 @@ impl Database{
         if outer_alias==s.relations[1].alias{return Err(error("duplicate LATERAL alias"));}
         let inner=if let Some(inner)=bound_inner{inner}else{parse_subquery(self,&source.query)?};
         if !(1..=7).contains(&inner.relations.len())||inner.joins.len()+1!=inner.relations.len()||
-            !inner.ctes.is_empty()||inner.using_join.is_some()||inner.asof||inner.positional||
+            inner.using_join.is_some()||inner.asof||inner.positional||
             inner.relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some())||
             has_scalar_projection_subqueries(&inner)||has_mark_filter(&inner){
             return Err(error("derived LATERAL requires a scalar SELECT or up to seven supported inner inputs"));
@@ -3944,7 +3944,7 @@ impl Database{
         // Derived definitions are evaluated in each invocation's
         // private scope. No quotient is assumed for opaque nested
         // definitions: they may have effects or hidden dependencies.
-        let dynamic_local=inner.relations.iter().any(|r|r.derived.is_some());
+        let dynamic_local=!inner.ctes.is_empty()||inner.relations.iter().any(|r|r.derived.is_some());
         let compound=!inner.set_ops.is_empty();
         let scalar=inner.relations.len()==1&&inner.relations[0].alias==".scalar_unit";
         let mut local_schemas=Vec::new();let mut local_rows=0usize;let mut local_width=0usize;
@@ -3955,7 +3955,9 @@ impl Database{
                 if relation.series_source.is_some()||relation.alias==outer_alias||!aliases.insert(relation.alias.as_str()){
                     return Err(error("unsupported inner source, duplicate or shadowed LATERAL alias"));
                 }
-                if relation.derived.is_some(){local_schemas.push(Vec::new());continue;}
+                if relation.derived.is_some()||inner.ctes.iter().any(|c|c.name==relation.table){
+                    local_schemas.push(Vec::new());continue;
+                }
                 let e=self.catalog.get(&relation.table).ok_or_else(||error("unknown LATERAL inner table"))?;
                 local_schemas.push(e.names.clone());
                 local_rows=local_rows.checked_add(e.rows.max(1)).ok_or_else(||error("LATERAL scan count overflow"))?;
@@ -4056,6 +4058,17 @@ impl Database{
             let result=(||{
                 let parameter=sql::Relation{table:param_name,alias:outer_alias.clone(),json_source:None,
                     series_source:None,unnest_source:None,ppr_source:None,derived:None};
+                // CTE definitions use the ordinary lexical catalog.
+                // Keep all definitions alive through typed execution,
+                // including shadowed base tables, and restore in reverse
+                // order on success or failure. They are not implicitly
+                // correlated to the synthetic parameter relation.
+                for cte in std::mem::take(&mut query.ctes){
+                    let name=cte.name.clone();
+                    let entry=self.cte_entry(cte,cells)?;
+                    let old=self.catalog.insert(name.clone(),entry);
+                    local_scope.push((name,old));
+                }
                 if compound{
                     self.prepare_dependent_compound(&mut query,&parameter,&parameter_names,&parameter_types,
                         parameter_row.as_deref(),cells,&mut local_scope)?;
@@ -6476,6 +6489,34 @@ mod compound_dependent_tests{
         db.execute("CREATE TABLE out AS SELECT d.v FROM a CROSS JOIN LATERAL (SELECT a.x AS v UNION ALL SELECT CAST(a.x AS DECIMAL(21,2)) AS v) d").unwrap();
         assert_eq!(db.column_types("out"),Some(&[LogicalType::Decimal(crate::numeric::DecimalType::new(21,2).unwrap())][..]));
         assert_eq!(db.catalog["out"].rows,0);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod local_cte_dependent_tests{
+    use super::*;
+    #[test]
+    fn local_ctes_shadow_and_restore_base_table_for_each_invocation(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2),(3)","INSERT INTO b VALUES (1,7),(1,9),(2,3)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a LEFT JOIN LATERAL (WITH a AS (SELECT k,v FROM b), q AS (SELECT k,v FROM a WHERE v>3) SELECT q.v FROM q WHERE q.k=a.k ORDER BY q.v DESC LIMIT 1) d ON TRUE ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(9)],vec![Value::Integer(2),Value::Null],vec![Value::Integer(3),Value::Null]]);
+        assert_eq!(db.column_types("a"),Some(&[LogicalType::BigInt][..]));
+        assert_eq!(db.catalog["a"].rows,3);
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn cte_failure_restores_shadowed_catalog_entries(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT)","INSERT INTO a VALUES (1)","INSERT INTO b VALUES (9)"]{db.execute(q).unwrap();}
+        let q="SELECT d.v FROM a CROSS JOIN LATERAL (WITH b AS (SELECT k+1 AS k FROM a), q AS (SELECT missing FROM b) SELECT q.missing AS v FROM q) d";
+        assert!(db.execute(q).is_err());
+        let ResultSet::Rows{rows,..}=db.execute("TABLE b").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9)]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
