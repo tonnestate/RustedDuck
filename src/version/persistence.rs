@@ -43,6 +43,8 @@ pub struct ArchiveLimits {
     pub max_string_bytes: usize,
     /// Cumulative entries in reconstructed, distinct snapshot maps.
     pub max_snapshot_entries: usize,
+    /// Cumulative owned key-name bytes in distinct snapshot maps.
+    pub max_snapshot_key_bytes: usize,
 }
 
 impl Default for ArchiveLimits {
@@ -53,6 +55,7 @@ impl Default for ArchiveLimits {
             max_payload_bytes: 32 * 1024 * 1024,
             max_string_bytes: 64 * 1024,
             max_snapshot_entries: 8_000_000,
+            max_snapshot_key_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -256,6 +259,8 @@ impl VersionStore {
         if n == 0 { return Err(ArchiveError::Invalid("missing genesis")); }
         let mut digests: Vec<VersionDigest> = Vec::with_capacity(n);
         let mut allocated_entries = 0usize;
+        let mut allocated_key_bytes = 0usize;
+        let mut snapshot_key_bytes: Vec<usize> = Vec::with_capacity(n);
         for i in 0..n {
             let expected = r.digest()?;
             let parent_count = r.byte()? as usize;
@@ -281,6 +286,8 @@ impl VersionStore {
             };
             let mut delta: Vec<Change> = Vec::with_capacity(edits);
             let mut next_len = base.len();
+            let base_key_bytes = parents.first().map_or(0, |p| snapshot_key_bytes[p.0]);
+            let mut next_key_bytes = base_key_bytes;
             for _ in 0..edits {
                 let key = ObjectKey { kind: kind(r.byte()?)?, name: r.string()? };
                 if key.name.trim().is_empty() {
@@ -308,8 +315,13 @@ impl VersionStore {
                     (None, Some(_)) => {
                         next_len = next_len.checked_add(1)
                             .ok_or(ArchiveError::Limit("snapshot entries"))?;
+                        next_key_bytes = next_key_bytes.checked_add(key.name.len())
+                            .ok_or(ArchiveError::Limit("snapshot key bytes"))?;
                     }
-                    (Some(_), None) => next_len -= 1,
+                    (Some(_), None) => {
+                        next_len -= 1;
+                        next_key_bytes -= key.name.len();
+                    }
                     _ => {}
                 }
                 delta.push(Change { key, before, after });
@@ -328,6 +340,11 @@ impl VersionStore {
                 if allocated_entries > limits.max_snapshot_entries {
                     return Err(ArchiveError::Limit("snapshot entries"));
                 }
+                allocated_key_bytes = allocated_key_bytes.checked_add(base_key_bytes.max(next_key_bytes))
+                    .ok_or(ArchiveError::Limit("snapshot key bytes"))?;
+                if allocated_key_bytes > limits.max_snapshot_key_bytes {
+                    return Err(ArchiveError::Limit("snapshot key bytes"));
+                }
                 let mut next = base;
                 // Delete first so temporary entry count never exceeds max.
                 for change in &delta {
@@ -343,6 +360,7 @@ impl VersionStore {
                 next
             };
             digests.push(expected);
+            snapshot_key_bytes.push(next_key_bytes);
             store.commits.push(Commit { parents, message, snapshot });
         }
 
@@ -553,6 +571,7 @@ mod tests {
             ArchiveLimits { max_file_bytes: bytes.len() - 1, ..ArchiveLimits::default() },
             ArchiveLimits { max_records: 1, ..ArchiveLimits::default() },
             ArchiveLimits { max_snapshot_entries: 3, ..ArchiveLimits::default() },
+            ArchiveLimits { max_snapshot_key_bytes: 3, ..ArchiveLimits::default() },
             ArchiveLimits { max_payload_bytes: 0, ..ArchiveLimits::default() },
             ArchiveLimits { max_string_bytes: 0, ..ArchiveLimits::default() },
         ] {
