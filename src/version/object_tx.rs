@@ -110,17 +110,19 @@ impl ObjectTransaction{
     /// phantoms. The returned list is limited independently of point reads.
     pub fn keys(&mut self,max:usize)->Result<Vec<ObjectKey>,ObjectTxError>{
         self.predicate=true;
-        let mut keys=BTreeSet::new();
+        let mut keys=BTreeSet::new();let mut bytes=0;
         // Insert only visible keys so a staged deletion cannot enlarge
-        // the transient index. Fail before exceeding the caller's cap.
+        // the transient index. Fail before exceeding either cap.
         for key in self.base.keys(){
             if matches!(self.writes.get(key),Some(None)){continue;}
-            if keys.len()>=max{return Err(ObjectTxError::Limit("scan keys"));}
+            if keys.len()>=max.min(self.limits.max_keys){return Err(ObjectTxError::Limit("scan keys"));}
+            charge(&mut bytes,key.name.len(),self.limits.max_key_bytes,"scan key bytes")?;
             keys.insert(key.clone());
         }
         for (key,value) in &self.writes{
             if value.is_some()&&!keys.contains(key){
-                if keys.len()>=max{return Err(ObjectTxError::Limit("scan keys"));}
+                if keys.len()>=max.min(self.limits.max_keys){return Err(ObjectTxError::Limit("scan keys"));}
+                charge(&mut bytes,key.name.len(),self.limits.max_key_bytes,"scan key bytes")?;
                 keys.insert(key.clone());
             }
         }
