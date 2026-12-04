@@ -259,8 +259,8 @@ impl VersionStore {
         Ok(())
     }
     /// Indexed reasoning uses a separately admitted, immutable-snapshot
-    /// freshness index. Revision-byte budgets are per review advance,
-    /// not a repeated full-snapshot audit. Every input pin is still checked.
+    /// freshness index. Global distinct revision-byte limits remain
+    /// enforced by its incremental accounting. Every input pin is checked.
     pub fn reason_graph_indexed(&self,at:CommitId,graph:&ReasonGraph,index:&ReviewIndex,limits:GraphLimits)
         ->Result<GraphReceipt,ReasonError>{
         self.check_review_index(at,index,limits.reason.knowledge)?;
