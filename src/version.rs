@@ -16,6 +16,8 @@ pub use merkle::{Snapshot, SnapshotDiffStats, MerkleRecord, MerkleStep, MerklePa
     MerkleRequest, MerkleSyncLimits, MerkleSyncError, MerkleNodeCache, MerkleLookup};
 mod persistence;
 mod replica;
+mod semantic_merge;
+pub use semantic_merge::{Gf2MergeLimits, Gf2Resolution, Gf2MergeReceipt, Gf2MergeError};
 pub use replica::{PortableEdit, PortableCommit, ReplicaInventory, ReplicaBundle, ReplicaLimits, ReplicaError, ReplicaIndexStats};
 mod knowledge;
 mod context;
