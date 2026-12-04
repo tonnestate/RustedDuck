@@ -38,6 +38,7 @@ pub enum DurableVersionError{
     Json(MemoryJsonError),
     Batch(BatchError),
     ReadView(ReadViewError),
+    ObjectTx(ObjectTxError),
     StaleRevision,
     LockPoisoned,
     Io(io::Error),
@@ -53,6 +54,7 @@ impl From<ArchiveError> for DurableVersionError{fn from(e:ArchiveError)->Self{Se
 impl From<MemoryJsonError> for DurableVersionError{fn from(e:MemoryJsonError)->Self{Self::Json(e)}}
 impl From<BatchError> for DurableVersionError{fn from(e:BatchError)->Self{Self::Batch(e)}}
 impl From<ReadViewError> for DurableVersionError{fn from(e:ReadViewError)->Self{Self::ReadView(e)}}
+impl From<ObjectTxError> for DurableVersionError{fn from(e:ObjectTxError)->Self{Self::ObjectTx(e)}}
 impl From<io::Error> for DurableVersionError{fn from(e:io::Error)->Self{Self::Io(e)}}
 type Result<T>=std::result::Result<T,DurableVersionError>;
 fn add(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
@@ -487,6 +489,39 @@ impl DurableVersionStore{
         let point=self.store.savepoint();
         let replies=self.store.execute_batch_json(commands,limits)?;
         if !point.changed(&self.store){return Ok(replies);}
+        self.publish_prepared(point)?;
+        Ok(replies)
+    }
+
+    /// Capture a branch for independent point-read/write preparation.
+    pub fn begin_object_transaction(&self,branch:&str,view:ReadViewLimits,limits:ObjectTxLimits)
+        ->Result<DurableObjectTransaction>{
+        let db=self.store()?;
+        Ok(DurableObjectTransaction{owner:self.position.id,inner:db.begin_object_transaction(branch,view,limits)?})
+    }
+
+    /// Validate only the recorded dependencies against the current branch.
+    /// No whole-store sequence equality is required. Publication uses one
+    /// synced journal frame; failures before append restore the old state.
+    pub fn commit_object_transaction(&mut self,tx:DurableObjectTransaction,
+        message:impl Into<String>,mut cap:ObjectTxLimits)->Result<ObjectTxReceipt>{
+        if self.poisoned{return Err(DurableVersionError::Poisoned);}
+        if tx.owner!=self.position.id{return Err(ObjectTxError::ForeignSnapshot.into());}
+        if self.limits.checkpoint_bytes!=0&&self.journal_bytes.saturating_sub(HEADER)>=self.limits.checkpoint_bytes{
+            self.checkpoint()?;
+        }
+        cap.max_keys=cap.max_keys.min(self.limits.json.max_edits);
+        cap.max_message_bytes=cap.max_message_bytes.min(self.limits.archive.max_string_bytes);
+        cap.max_key_bytes=cap.max_key_bytes.min(self.limits.archive.max_snapshot_key_bytes);
+        cap.max_write_bytes=cap.max_write_bytes.min(self.limits.archive.max_decoded_payload_bytes);
+        let point=self.store.savepoint();
+        let receipt=self.store.commit_object_transaction(tx.inner,message,cap)?;
+        if !point.changed(&self.store){return Ok(receipt);}
+        self.publish_prepared(point)?;
+        Ok(receipt)
+    }
+
+    fn publish_prepared(&mut self,point:super::super::transaction::Savepoint)->Result<()>{
         let prepare=(||->Result<(Vec<u8>,Position)>{
             self.budget.extend(&self.store,self.limits.archive)?;
             let body=encode_delta(&self.store,point.contents,point.commits,&point.branches,self.limits.max_frame_bytes)?;
@@ -508,13 +543,10 @@ impl DurableVersionStore{
                 return Err(e);
             }
         };
-        // After append starts, the durable outcome may be uncertain.
-        // Never expose either an unacknowledged state or provisional replies.
         if self.journal.write_all(&bytes).and_then(|_|self.journal.sync_all()).is_err(){
             self.poisoned=true;return Err(DurableVersionError::PublicationUncertain);
         }
-        self.position=next;self.journal_bytes+=bytes.len();
-        Ok(replies)
+        self.position=next;self.journal_bytes+=bytes.len();Ok(())
     }
 
     pub fn revision_token(&self)->Result<DurableRevision>{
@@ -543,6 +575,21 @@ impl DurableVersionStore{
         if let Err(e)=result{self.poisoned=true;return Err(e);}
         Ok(())
     }
+}
+
+/// Prepared transaction bound to the identity of its durable owner.
+/// Dereferencing exposes only the staged object transaction, not the store.
+#[derive(Debug)]
+pub struct DurableObjectTransaction{
+    owner:[u8;16],
+    inner:ObjectTransaction,
+}
+impl std::ops::Deref for DurableObjectTransaction{
+    type Target=ObjectTransaction;
+    fn deref(&self)->&ObjectTransaction{&self.inner}
+}
+impl std::ops::DerefMut for DurableObjectTransaction{
+    fn deref_mut(&mut self)->&mut ObjectTransaction{&mut self.inner}
 }
 
 /// Opaque token for optimistic transactions. Not an authentication token.
@@ -578,6 +625,14 @@ impl SharedDurableVersionStore{
         let store=db.store()?;
         let at=store.head(branch).map_err(ReadViewError::from)?;
         Ok(AgentReadView{revision,view:store.read_view(at,limits)?})
+    }
+    pub fn begin_object_transaction(&self,branch:&str,view:ReadViewLimits,limits:ObjectTxLimits)
+        ->Result<DurableObjectTransaction>{
+        self.lock()?.begin_object_transaction(branch,view,limits)
+    }
+    pub fn commit_object_transaction(&self,tx:DurableObjectTransaction,message:impl Into<String>,limits:ObjectTxLimits)
+        ->Result<ObjectTxReceipt>{
+        self.lock()?.commit_object_transaction(tx,message,limits)
     }
     pub fn execute_batch_if(&self,expected:DurableRevision,commands:&[&str],limits:BatchLimits)->Result<Vec<String>>{
         self.lock()?.execute_batch_if(expected,commands,limits)
@@ -748,6 +803,49 @@ mod tests{
         assert_eq!(current.revision.sequence(),2);
         shared.checkpoint().unwrap();
         assert_eq!(shared.read_branch("main",ReadViewLimits::default()).unwrap().revision,current.revision);
+    }
+
+    #[test]
+    fn disjoint_agent_transactions_rebase_and_recover(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let shared=SharedDurableVersionStore::new(DurableVersionStore::open(&d.0,l).unwrap());
+        let limits=ObjectTxLimits::default();
+        let mut a=shared.begin_object_transaction("main",ReadViewLimits::default(),limits).unwrap();
+        let mut b=shared.begin_object_transaction("main",ReadViewLimits::default(),limits).unwrap();
+        a.put(ObjectKey::new(ObjectKind::Fact,"a"),b"one".to_vec()).unwrap();
+        b.put(ObjectKey::new(ObjectKind::Fact,"b"),b"two".to_vec()).unwrap();
+        let writer=shared.clone();
+        let thread=std::thread::spawn(move||writer.commit_object_transaction(a,"a",limits).unwrap());
+        let first=thread.join().unwrap();
+        let second=shared.commit_object_transaction(b,"b",limits).unwrap();
+        assert!(second.rebased);assert_eq!(second.parent,first.commit);
+        let current=shared.read_branch("main",ReadViewLimits::default()).unwrap();
+        assert_eq!(current.revision.sequence(),2);
+        let digest=current.view.digest();drop(shared);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.store().unwrap().snapshot_digest(second.commit).unwrap(),digest);
+        assert_eq!(db.store().unwrap().get(second.commit,&ObjectKey::new(ObjectKind::Fact,"b")).unwrap(),Some(&b"two"[..]));
+    }
+    #[test]
+    fn object_transaction_conflicts_and_wal_limits_do_not_publish(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        let cap=ObjectTxLimits::default();let v=ReadViewLimits::default();
+        let mut a=db.begin_object_transaction("main",v,cap).unwrap();
+        let mut b=db.begin_object_transaction("main",v,cap).unwrap();
+        let key=ObjectKey::new(ObjectKind::Fact,"x");
+        assert!(b.get(&key).unwrap().is_none());
+        a.put(key.clone(),b"a".to_vec()).unwrap();
+        db.commit_object_transaction(a,"a",cap).unwrap();
+        assert!(matches!(db.commit_object_transaction(b,"stale",cap),
+            Err(DurableVersionError::ObjectTx(ObjectTxError::Conflicts(_)))));
+        let token=db.revision_token().unwrap();let archive=db.store().unwrap().to_archive().unwrap();
+        let mut c=db.begin_object_transaction("main",v,cap).unwrap();
+        c.put(key,b"b".to_vec()).unwrap();
+        db.limits.max_frame_bytes=16;
+        assert!(matches!(db.commit_object_transaction(c,"too large",cap),Err(DurableVersionError::Limit(_))));
+        assert!(!db.is_poisoned());assert_eq!(db.revision_token().unwrap(),token);
+        assert_eq!(db.store().unwrap().to_archive().unwrap(),archive);
     }
 
     #[test]
