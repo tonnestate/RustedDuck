@@ -12,7 +12,8 @@
 mod codec;
 mod structural_codec;
 mod merkle;
-pub use merkle::{Snapshot, SnapshotDiffStats};
+pub use merkle::{Snapshot, SnapshotDiffStats, MerkleRecord, MerkleStep, MerklePage,
+    MerkleRequest, MerkleSyncLimits, MerkleSyncError, MerkleNodeCache, MerkleLookup};
 mod persistence;
 mod knowledge;
 mod context;
