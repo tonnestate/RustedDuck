@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType),Window(crate::sql::WindowSpec)}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,CharLength,TextBitLength,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType),Window(crate::sql::WindowSpec)}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -67,7 +67,7 @@ impl Function{
             "base64"|"to_base64"=>Self::ToBase64,"from_base64"=>Self::FromBase64,
             "octet_length"=>Self::OctetLength,"encode"=>Self::Encode,"decode"=>Self::Decode,
             "md5"=>Self::Md5,"sha1"=>Self::Sha1,"sha256"=>Self::Sha256,
-            "strlen"=>Self::Strlen,"unicode"|"ord"=>Self::Unicode,"ascii"=>Self::Ascii,
+            "strlen"=>Self::Strlen,"char_length"|"character_length"=>Self::CharLength,"unicode"|"ord"=>Self::Unicode,"ascii"=>Self::Ascii,
             "bin"|"to_binary"=>Self::Bin,"unbin"|"from_binary"=>Self::Unbin,
             "trim"=>Self::Trim,"ltrim"=>Self::LTrim,"rtrim"=>Self::RTrim,
             "upper"|"ucase"=>Self::Upper,"lower"|"lcase"=>Self::Lower,
@@ -95,7 +95,7 @@ impl Function{
     pub(crate) fn name(self)->&'static str{match self{
         Self::Hex=>"hex",Self::Unhex=>"unhex",Self::ToBase64=>"to_base64",Self::FromBase64=>"from_base64",
         Self::OctetLength=>"octet_length",Self::Encode=>"encode",Self::Decode=>"decode",Self::Concat=>"concat",
-        Self::Md5=>"md5",Self::Sha1=>"sha1",Self::Sha256=>"sha256",Self::Strlen=>"strlen",
+        Self::Md5=>"md5",Self::Sha1=>"sha1",Self::Sha256=>"sha256",Self::Strlen=>"strlen",Self::CharLength=>"length",Self::TextBitLength=>"bit_length",
         Self::Unicode=>"unicode",Self::Ascii=>"ascii",Self::Bin=>"bin",Self::Unbin=>"unbin",
         Self::Trim=>"trim",Self::LTrim=>"ltrim",Self::RTrim=>"rtrim",Self::TextConcat=>"concat",
         Self::Upper=>"upper",Self::Lower=>"lower",Self::Replace=>"replace",Self::Translate=>"translate",
@@ -194,7 +194,7 @@ impl Function{
             (Self::Hex,[Blob|Varchar])|(Self::ToBase64,[Blob])|(Self::Decode,[Blob])=>Some(Varchar),
             (Self::Unhex|Self::FromBase64|Self::Encode|Self::Unbin,[Varchar])=>Some(Blob),
             (Self::Md5|Self::Sha1|Self::Sha256|Self::Bin,[Blob|Varchar])=>Some(Varchar),
-            (Self::Strlen,[Varchar])=>Some(BigInt),
+            (Self::Strlen|Self::CharLength|Self::TextBitLength,[Varchar])=>Some(BigInt),
             (Self::Unicode|Self::Ascii,[Varchar])=>Some(Integer),
             (Self::OctetLength,[Blob])=>Some(BigInt),
             (Self::Concat,[Blob,Blob])=>Some(Blob),
@@ -210,6 +210,14 @@ impl Function{
             Self::Sha1=>Ok(Output::Text(key(&sha1(left)))),
             Self::Sha256=>Ok(Output::Text(key(&sha256(left)))),
             Self::Strlen=>Ok(Output::Length(i64::try_from(left.len()).map_err(|_|"text length overflow")?)),
+            Self::CharLength=>{
+                let text=std::str::from_utf8(left).map_err(|_|"invalid UTF-8")?;
+                Ok(Output::Length(i64::try_from(text.chars().count()).map_err(|_|"text length overflow")?))
+            }
+            Self::TextBitLength=>{
+                let bits=left.len().checked_mul(8).ok_or("text bit length overflow")?;
+                Ok(Output::Length(i64::try_from(bits).map_err(|_|"text bit length overflow")?))
+            }
             Self::Unicode|Self::Ascii=>{
                 let text=std::str::from_utf8(left).map_err(|_|"invalid UTF-8 input")?;
                 Ok(Output::Length(text.chars().next().map_or(-1,|c|i64::from(u32::from(c)))))
@@ -961,5 +969,19 @@ mod unicode_port_tests{
         assert_eq!(regexp_escape("ä🦆_"),Ok("ä🦆_".into()));
         assert_eq!(Function::NfcNormalize.similarity_work(&[Text("abc")]),Some(13));
         assert_eq!(Function::LengthGrapheme.similarity_work(&[Null]),Some(0));
+    }
+}
+
+#[cfg(test)]
+mod text_length_compatibility_tests{
+    use super::*;
+    #[test]
+    fn bytes_characters_and_bits_are_distinct(){
+        let text="aé🦆e\u{301}";
+        assert!(matches!(Function::Strlen.apply(text.as_bytes(),None),Ok(Output::Length(10))));
+        assert!(matches!(Function::CharLength.apply(text.as_bytes(),None),Ok(Output::Length(5))));
+        assert!(matches!(Function::TextBitLength.apply(text.as_bytes(),None),Ok(Output::Length(80))));
+        assert!(matches!(Function::CharLength.apply(b"",None),Ok(Output::Length(0))));
+        assert!(Function::CharLength.apply(&[0xff],None).is_err());
     }
 }
