@@ -1,6 +1,8 @@
 //! Exact tensor contraction on GF(2) linear images, with rational axis weights.
 //! Fourier transfer uses the original linear-form frequencies, not a dense
 //! assignment table. All arithmetic is checked; unsupported work declines.
+pub mod fusion;
+
 use super::{Core, TensorTrain, ExactLinearSolution};
 use crate::gf2::{Gf2Error, dynamic::{BitVector, DynamicBasis}};
 use std::collections::BTreeMap;
