@@ -9,11 +9,11 @@ use super::recursive::{RecursiveBudget,RecursiveOptions,RecursiveContraction,
 use std::collections::BTreeMap;
 
 use super::parallel::{self,ParallelBudget,ParallelStats,Job};
-use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
 
 /// Parallelism at one coupled separator frontier, with serial subtrees.
-/// execution.states caps frontier assignments, scratch_words reserves
-/// worker memo-key payload only (not stack or elimination allocations).
+/// execution.states caps frontier assignments, scratch_words caps the
+/// shared worker memo-key payload (not stack or elimination allocations).
 /// Recursion and planning allowances are shared across all chunks.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct SeparatorParallelOptions{
@@ -26,6 +26,7 @@ pub struct SeparatorParallelOptions{
 #[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
 pub struct SeparatorParallelStats{
     pub scheduling:ParallelStats,
+    /// Shared cache payload retained until the frontier is complete.
     pub worker_memo_words:usize,
     pub worker_memo_entries:usize,
 }
@@ -36,15 +37,24 @@ pub struct ParallelSeparatorContraction{
     pub parallel:SeparatorParallelStats,
 }
 
+struct SharedMemo{
+    values:BTreeMap<Key,u128>,
+    words:usize,
+    max_words:usize,
+    max_entries:usize,
+}
+
 struct SharedAllowance{
     nodes:AtomicUsize,
     interfaces:AtomicUsize,
     extra:AtomicUsize,
+    memo:Mutex<SharedMemo>,
 }
 impl SharedAllowance{
-    fn new(nodes:usize,interfaces:usize,extra:usize)->Self{
+    fn new(nodes:usize,interfaces:usize,extra:usize,words:usize,entries:usize)->Self{
         Self{nodes:AtomicUsize::new(nodes),interfaces:AtomicUsize::new(interfaces),
-            extra:AtomicUsize::new(extra)}
+            extra:AtomicUsize::new(extra),memo:Mutex::new(SharedMemo{values:BTreeMap::new(),
+                words:0,max_words:words,max_entries:entries})}
     }
     fn take(counter:&AtomicUsize,n:usize)->bool{
         counter.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_sub(n)).is_ok()
@@ -97,7 +107,20 @@ impl Work{
         let mut canonical=factors.to_vec();canonical.sort();
         Some(((rank,canonical),words))
     }
+    fn lookup(&self,key:&Key)->Option<u128>{
+        if let Some(shared)=&self.shared{
+            shared.memo.lock().unwrap_or_else(|e|e.into_inner()).values.get(key).copied()
+        }else{self.memo.get(key).copied()}
+    }
     fn remember(&mut self,key:Key,words:usize,value:u128){
+        if let Some(shared)=&self.shared{
+            let mut memo=shared.memo.lock().unwrap_or_else(|e|e.into_inner());
+            if memo.values.contains_key(&key)||memo.values.len()>=memo.max_entries{return;}
+            let Some(total)=memo.words.checked_add(words) else{return;};
+            if total>memo.max_words{return;}
+            memo.values.insert(key,value);memo.words=total;
+            return;
+        }
         if self.memo.len()>=self.options.memo_entries||self.memo.contains_key(&key){return;}
         let Some(total)=self.telemetry.memo_words.checked_add(words) else{return;};
         if total>self.options.memo_words{return;}
@@ -232,8 +255,8 @@ impl Side{
     }
 }
 
-/// A worker returns only its exact subtotal and counters. Memo maps are
-/// dropped inside the worker so scheduling results retain no cache keys.
+/// A worker returns only its exact subtotal and counters. Workers share
+/// one bounded memo map; the scheduler results retain no cache keys.
 struct ChunkResult{
     value:u128,
     nodes:usize,
@@ -256,12 +279,13 @@ fn parallel_frontier(left:&Side,right:&Side,states:usize,factors:usize,
         interfaces:work.budget.interfaces-work.states,
     };
     let extra=work.options.extra_cut_checks-work.telemetry.extra_checks;
-    let shared=Arc::new(SharedAllowance::new(remaining.nodes,remaining.interfaces,extra));
-    // Reserve cache space conservatively over ALL chunks, even if some
-    // are not concurrent. The parent cache remains live during execution.
+    // A single shared cache eliminates per-chunk duplicated keys and
+    // permits cross-worker reuse. No lock is held during recursion.
+    // The parent cache remains live; subtract its exact retained payload.
     let words=(work.options.memo_words-work.telemetry.memo_words)
-        .min(policy.execution.scratch_words)/chunks;
-    let entries=(work.options.memo_entries-work.telemetry.memo_entries)/chunks;
+        .min(policy.execution.scratch_words);
+    let entries=work.options.memo_entries-work.telemetry.memo_entries;
+    let shared=Arc::new(SharedAllowance::new(remaining.nodes,remaining.interfaces,extra,words,entries));
     let options=RecursiveOptions{extra_cut_checks:extra,memo_entries:entries,memo_words:words};
     // Quotient/remainder partition avoids multiplication overflow for
     // large admitted interfaces. All assignments appear exactly once.
@@ -274,7 +298,8 @@ fn parallel_frontier(left:&Side,right:&Side,states:usize,factors:usize,
         let n=base+usize::from(i<rem);
         let end=cursor.checked_add(n).ok_or(Gf2Error::Overflow)?;
         ranges.push(cursor..end);cursor=end;
-        jobs.push(Job{states:n,scratch_words:words,
+        // Memo storage is reserved globally, not separately per job.
+        jobs.push(Job{states:n,scratch_words:0,
             estimated_cost:(n as u128).saturating_mul(factors as u128)});
     }
     if cursor!=states{return Err(Gf2Error::NonIntegral);}
@@ -308,8 +333,11 @@ fn parallel_frontier(left:&Side,right:&Side,states:usize,factors:usize,
         work.telemetry.improved_cuts=work.telemetry.improved_cuts.saturating_add(t.improved_cuts);
         work.telemetry.independent_splits=work.telemetry.independent_splits.saturating_add(t.independent_splits);
         work.telemetry.memo_hits=work.telemetry.memo_hits.saturating_add(t.memo_hits);
-        stats.worker_memo_words=stats.worker_memo_words.checked_add(t.memo_words).ok_or(Gf2Error::Overflow)?;
-        stats.worker_memo_entries=stats.worker_memo_entries.checked_add(t.memo_entries).ok_or(Gf2Error::Overflow)?;
+    }
+    {
+        let memo=shared.memo.lock().unwrap_or_else(|e|e.into_inner());
+        stats.worker_memo_words=memo.words;
+        stats.worker_memo_entries=memo.values.len();
     }
     if work.nodes>work.budget.nodes||work.states>work.budget.interfaces
         ||work.telemetry.extra_checks>work.options.extra_cut_checks
@@ -379,7 +407,7 @@ fn eval(width:usize,factors:Vec<LocalFactor>,work:&mut Work,depth:usize)->Result
     }
     let (rank,factors)=quotient(width,&nonconstant)?;
     let key=work.memo_key(rank,&factors);
-    let hit=key.as_ref().and_then(|(k,_)|work.memo.get(k).copied());
+    let hit=key.as_ref().and_then(|(k,_)|work.lookup(k));
     let value=if let Some(value)=hit{
         work.telemetry.memo_hits=work.telemetry.memo_hits.saturating_add(1);value
     }else{
@@ -415,7 +443,7 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
 }
 
 /// Explicit parallel root-frontier evaluation. A single shared atomic
-/// allowance admits recursive work; memo keys are bounded per chunk.
+/// allowance admits recursive work; memo keys share a single bounded store.
 /// Ineligible frontiers retain serial execution with the same budgets.
 pub fn contract_parallel_planned(width:usize,blocks:&[DynamicWeight<'_>],
     budget:RecursiveBudget,options:RecursiveOptions,policy:SeparatorParallelOptions)
@@ -522,5 +550,24 @@ mod tests{
         assert_eq!(contract_parallel_planned(8,&blocks,
             RecursiveBudget{nodes:20000,interfaces:2},options,policy()),Err(Gf2Error::StateBudget));
         assert_eq!(r.contraction.result.value,dynamic::contract(8,&blocks,256).unwrap().value);
+    }
+
+    #[test]
+    fn frontier_shares_one_exact_cache_under_global_payload_limit(){
+        let f=[v(3,&[0]),v(3,&[1])];
+        let g=[v(3,&[2]),v(3,&[1])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,2,3,5]},
+            DynamicWeight{forms:&g,weights:&[3,5,1,2]}];
+        let opts=RecursiveOptions{extra_cut_checks:0,memo_entries:2,memo_words:64};
+        let p=SeparatorParallelOptions{execution:ParallelBudget{scratch_words:32,..policy().execution},..policy()};
+        let result=contract_parallel_planned(3,&blocks,budget(),opts,p).unwrap();
+        assert_eq!(result.contraction.result.value,48);
+        assert!(result.parallel.worker_memo_entries<=2);
+        assert!(result.parallel.worker_memo_words<=32);
+        assert_eq!(result.parallel.scheduling.jobs,2);
+        let no_cache=contract_parallel_planned(3,&blocks,budget(),
+            RecursiveOptions{memo_entries:0,memo_words:0,..opts},p).unwrap();
+        assert_eq!(result.contraction.result.value,no_cache.contraction.result.value);
+        assert_eq!(no_cache.parallel.worker_memo_entries,0);
     }
 }
