@@ -25,6 +25,7 @@ mod knowledge_index;
 mod refresh;
 pub use refresh::{RefreshLimits, RefreshError, GraphRefreshEntry, RefreshReceipt};
 pub use knowledge_index::{KnowledgeIndex, KnowledgeImpact, ImpactLimits, ImpactStats, ImpactError};
+pub use knowledge_index::{ReviewIndex, ReviewLimits, ReviewAdvance, ReviewTransition, ReviewStats};
 mod context;
 mod protocol;
 mod transaction;
