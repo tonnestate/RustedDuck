@@ -24,6 +24,7 @@ mod simd;
 pub mod query;
 pub mod graph;
 pub mod tensor;
+pub mod gf2;
 pub mod join;
 pub mod optimizer;
 pub mod database;
