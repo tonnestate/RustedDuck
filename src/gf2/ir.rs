@@ -16,6 +16,9 @@ use std::collections::BTreeMap;
 use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget,
     fusion::{FusedExpression,FusionBudget},streaming::{TensorStreamingPolicy,MemoryRoute}}};
 
+// Optional rank normalization shares the existing per-expression work allowance.
+const TENSOR_NORMALIZATION_SCRATCH:usize=65_536;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NodeId(usize);
 
@@ -310,12 +313,20 @@ impl Program {
         if axes.iter().any(|a|a.numerators().iter().all(|&x|x==0)){
             return Ok(self.constant(0));
         }
+        let tensor=if self.normalization_work!=0&&tensor.ranks().iter().any(|&r|r>1){
+            let mut work=self.normalization_work;
+            tensor.compact_for_storage(TENSOR_NORMALIZATION_SCRATCH,&mut work).unwrap_or(tensor)
+        }else{tensor};
         Ok(self.intern(Node::TensorParityCount{width,tensor,axes}))
     }
 
     /// Sum a pointwise product on a common domain. In contrast,
     /// product() multiplies already-contracted scalar results.
     pub fn fused_count(&mut self,expression:FusedExpression)->NodeId{
+        let expression=if self.normalization_work!=0{
+            let mut work=self.normalization_work;
+            expression.compact_storage(TENSOR_NORMALIZATION_SCRATCH,&mut work)
+        }else{expression};
         self.intern(Node::FusedCount(expression))
     }
 
@@ -1021,5 +1032,31 @@ mod tests{
         }));
         assert_eq!(session.evaluate(root),Ok(16));
         assert_eq!(session.stats().streamed_tensor,1);
+    }
+
+    #[test]
+    fn tensor_ir_admits_only_storage_reducing_rank_normalization(){
+        let term=vec![vec![2,3],vec![1,2]];
+        let tensor=TensorTrain::from_separable_sum(&[1,2,3],
+            &[term.clone(),term.clone(),term],&mut 10000).unwrap();
+        let a=AxisBinding::new(vec![v(2,&[0])],vec![1,1],1).unwrap();
+        let axes=vec![a.clone(),a];
+        let mut p=Program::with_normalization_budget(100000);
+        let id=p.tensor_parity_count(2,tensor.clone(),axes.clone()).unwrap();
+        match &p.nodes[id.0]{
+            Node::TensorParityCount{tensor:stored,..}=>{
+                assert_eq!(stored.ranks(),vec![1,1,1]);
+                assert!(stored.coefficient_count()<tensor.coefficient_count());
+            }
+            _=>panic!("expected tensor node"),
+        }
+        let mut original=Program::with_normalization_budget(0);
+        let raw=original.tensor_parity_count(2,tensor.clone(),axes).unwrap();
+        match &original.nodes[raw.0]{
+            Node::TensorParityCount{tensor:stored,..}=>assert_eq!(stored,&tensor),
+            _=>panic!("expected tensor node"),
+        }
+        assert_eq!(Evaluator::new(&p,budget()).evaluate(id),Ok(96));
+        assert_eq!(Evaluator::new(&original,budget()).evaluate(raw),Ok(96));
     }
 }
