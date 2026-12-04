@@ -4163,11 +4163,17 @@ impl Database{
     fn remap_lateral_inner(&self,q:&mut Select,prefix:&sql::Relation,
         aliases:&[String],schemas:&[Vec<String>],visible:&[bool])->Result<(),DatabaseError>{
         if !(1..=7).contains(&q.relations.len())||q.joins.len()+1!=q.relations.len()||
-            !q.ctes.is_empty()||!q.set_ops.is_empty()||has_mark_filter(q)||has_scalar_projection_subqueries(q){
-            return Err(error("chained LATERAL inner scope requires ordinary local inputs without nested subqueries"));
+            has_mark_filter(q)||has_scalar_projection_subqueries(q){
+            return Err(error("unsupported chained LATERAL inner scope"));
         }
-        let local_schemas=q.relations.iter().map(|r|{
-            if r.alias==".scalar_unit"{Ok(Vec::new())}else{
+        // A derived or local CTE source discovers its schema inside
+        // the invocation. Qualified names can be kept for that binder;
+        // never guess whether an unqualified name belongs to an
+        // unknown local schema or an outer lexical coordinate.
+        let deferred=q.relations.iter().map(|r|r.derived.is_some()||
+            q.ctes.iter().any(|c|c.name==r.table)).collect::<Vec<_>>();
+        let local_schemas=q.relations.iter().zip(&deferred).map(|(r,&defer)|{
+            if r.alias==".scalar_unit"||defer{Ok(Vec::new())}else{
                 self.catalog.get(&r.table).map(|e|e.names.clone()).ok_or_else(||error("unknown chained LATERAL inner input"))
             }
         }).collect::<Result<Vec<_>,DatabaseError>>()?;
@@ -4175,6 +4181,16 @@ impl Database{
         // predicates below are rewritten against this immutable copy.
         let local_scope=q.clone();
         let bind=|n:&mut sql::Name|->Result<(),DatabaseError>{
+            if let Some(alias)=&n.qualifier{
+                if let Some(side)=local_scope.relations.iter().position(|r|&r.alias==alias){
+                    if deferred[side]{
+                        if !Self::lateral_local_visible(&local_scope,side){return Err(error("hidden deferred LATERAL input"));}
+                        return Ok(());
+                    }
+                }
+            }else if deferred.iter().enumerate().any(|(side,&d)|d&&Self::lateral_local_visible(&local_scope,side)){
+                return Err(error("chained LATERAL with deferred local schemas requires qualified column references"));
+            }
             if Self::lateral_local_name(&local_scope,&local_schemas,n)?{return Ok(());}
             let mut found=None;
             for (side,columns) in schemas.iter().enumerate(){
@@ -4239,6 +4255,10 @@ impl Database{
                 if n.qualifier.as_ref().is_some_and(|a|a!=&r.alias){continue;}
                 qualified_local|=n.qualifier.is_some();
                 if side>stage||(side<stage&&!Self::lateral_local_visible(&local_scope,side)){continue;}
+                if deferred[side]{
+                    if n.qualifier.is_some(){return Ok(());}
+                    return Err(error("deferred chained LATERAL ON requires qualified columns"));
+                }
                 count+=local_schemas[side].iter().filter(|c|*c==&n.column).count();
             }
             if count==1{return Ok(());}
@@ -4278,10 +4298,17 @@ impl Database{
         // Window partition/order/filter coordinates live in the
         // scalar arguments already traversed above. QUALIFY binds
         // projected headings, so must not be rewritten as base names.
-        for o in &mut q.order{
-            if let sql::OrderKey::Column(n)=&mut o.key{
-                if n.qualifier.is_some()||!q.aliases.iter().any(|a|a.as_ref()==Some(&n.column)){bind(n)?;}
+        if q.set_ops.is_empty(){
+            for o in &mut q.order{
+                if let sql::OrderKey::Column(n)=&mut o.key{
+                    if n.qualifier.is_some()||!q.aliases.iter().any(|a|a.as_ref()==Some(&n.column)){bind(n)?;}
+                }
             }
+        }
+        // Each direct set branch sees the same outer prefix but has
+        // its own local scope. Compound ORDER BY is output-bound.
+        for (_,rhs) in &mut q.set_ops{
+            self.remap_lateral_inner(rhs,prefix,aliases,schemas,visible)?;
         }
         Ok(())
     }
@@ -6517,6 +6544,35 @@ mod local_cte_dependent_tests{
         assert!(db.execute(q).is_err());
         let ResultSet::Rows{rows,..}=db.execute("TABLE b").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(9)]]);
+        assert_eq!(db.catalog.len(),2);
+    }
+}
+
+
+#[cfg(test)]
+mod chained_compound_and_deferred_tests{
+    use super::*;
+    #[test]
+    fn later_compound_lateral_binds_previous_derived_and_base_aliases(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","INSERT INTO a VALUES (1),(2)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT a.k+10 AS u) p CROSS JOIN LATERAL (SELECT a.k AS v UNION ALL SELECT p.u AS v ORDER BY v DESC LIMIT 1) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(11)],vec![Value::Integer(2),Value::Integer(12)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn deferred_local_schema_keeps_qualified_names_until_invocation(){
+        let mut db=Database::default();
+        for q in ["CREATE TABLE a(k BIGINT)","CREATE TABLE b(k BIGINT,v BIGINT)",
+            "INSERT INTO a VALUES (1),(2)","INSERT INTO b VALUES (1,7),(2,9)"]{db.execute(q).unwrap();}
+        let q="SELECT a.k,d.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (WITH x AS (SELECT k,v FROM b) SELECT x.v+p.u AS v FROM x WHERE x.k=a.k) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(9)],vec![Value::Integer(2),Value::Integer(12)]]);
+        assert_eq!(db.catalog.len(),2);
+        let q="SELECT d.v FROM a CROSS JOIN LATERAL (SELECT a.k+1 AS u) p CROSS JOIN LATERAL (SELECT q.v AS v FROM (SELECT k,v FROM b) q WHERE q.k=a.k) d ORDER BY 1";
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(7)],vec![Value::Integer(9)]]);
         assert_eq!(db.catalog.len(),2);
     }
 }
