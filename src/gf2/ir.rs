@@ -13,6 +13,7 @@ use super::dynamic_recursive::{self,SeparatorParallelOptions};
 use super::streaming::{self,StreamingPolicy,StreamingError};
 use super::canonical::{self, CanonicalCount};
 use std::collections::BTreeMap;
+pub mod delta;
 use crate::tensor::{TensorTrain, parity::{AxisBinding, ParityBudget, AdaptiveParityBudget,
     fusion::{FusedExpression,FusionBudget},streaming::{TensorStreamingPolicy,MemoryRoute}}};
 
