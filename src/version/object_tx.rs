@@ -33,6 +33,7 @@ pub enum ObjectTxError{
     Limit(&'static str),
     ForeignSnapshot,
     PredicateChanged,
+    PrefixChanged{kind:ObjectKind,prefix:String},
     Conflicts(Vec<ObjectTxConflict>),
 }
 impl From<VersionError> for ObjectTxError{fn from(e:VersionError)->Self{Self::Version(e)}}
@@ -62,6 +63,7 @@ pub struct ObjectTransaction{
     key_bytes:usize,
     write_bytes:usize,
     predicate:bool,
+    prefixes:BTreeSet<(ObjectKind,String)>,
     limits:ObjectTxLimits,
 }
 impl ObjectTransaction{
@@ -70,14 +72,14 @@ impl ObjectTransaction{
         if branch.trim().is_empty(){return Err(ObjectTxError::Invalid("branch name"));}
         if branch.len()>limits.max_key_bytes{return Err(ObjectTxError::Limit("branch bytes"));}
         Ok(Self{branch,base,reads:BTreeSet::new(),writes:BTreeMap::new(),observed:BTreeSet::new(),
-            key_bytes:0,write_bytes:0,predicate:false,limits})
+            key_bytes:0,write_bytes:0,predicate:false,prefixes:BTreeSet::new(),limits})
     }
     pub fn branch(&self)->&str{&self.branch}
     pub fn base(&self)->CommitId{self.base.at()}
     fn observe(&mut self,key:&ObjectKey)->Result<(),ObjectTxError>{
         if key.name.trim().is_empty(){return Err(ObjectTxError::Invalid("object key"));}
         if !self.observed.contains(key){
-            if self.observed.len()>=self.limits.max_keys{return Err(ObjectTxError::Limit("transaction keys"));}
+            if self.observed.len().saturating_add(self.prefixes.len())>=self.limits.max_keys{return Err(ObjectTxError::Limit("transaction keys"));}
             charge(&mut self.key_bytes,key.name.len(),self.limits.max_key_bytes,"transaction key bytes")?;
             self.observed.insert(key.clone());
         }
@@ -125,13 +127,46 @@ impl ObjectTransaction{
         Ok(keys.into_iter().collect())
     }
 
+    /// Typed prefix scan, including staged edits. The complete matching
+    /// range (keys and exact values) is validated at publication.
+    /// This protects absence and phantoms without guarding unrelated keys.
+    pub fn keys_with_prefix(&mut self,kind:ObjectKind,prefix:&str,max:usize)
+        ->Result<Vec<ObjectKey>,ObjectTxError>{
+        if prefix.len()>self.limits.max_key_bytes{return Err(ObjectTxError::Limit("prefix bytes"));}
+        let matches=|key:&ObjectKey|key.kind==kind&&key.name.starts_with(prefix);
+        let mut keys=BTreeSet::new();let mut bytes=0;
+        for key in self.base.keys().filter(|key|matches(key)){
+            if matches!(self.writes.get(key),Some(None)){continue;}
+            if keys.len()>=max.min(self.limits.max_keys){return Err(ObjectTxError::Limit("scan keys"));}
+            charge(&mut bytes,key.name.len(),self.limits.max_key_bytes,"scan key bytes")?;
+            keys.insert(key.clone());
+        }
+        for (key,value) in &self.writes{
+            if matches(key)&&value.is_some()&&!keys.contains(key){
+                if keys.len()>=max.min(self.limits.max_keys){return Err(ObjectTxError::Limit("scan keys"));}
+                charge(&mut bytes,key.name.len(),self.limits.max_key_bytes,"scan key bytes")?;
+                keys.insert(key.clone());
+            }
+        }
+        let guard=(kind,prefix.to_owned());
+        if !self.prefixes.contains(&guard){
+            if self.observed.len().saturating_add(self.prefixes.len())>=self.limits.max_keys{
+                return Err(ObjectTxError::Limit("transaction predicates"));
+            }
+            charge(&mut self.key_bytes,prefix.len(),self.limits.max_key_bytes,"transaction key bytes")?;
+            self.prefixes.insert(guard);
+        }
+        Ok(keys.into_iter().collect())
+    }
+
     /// Validate the detached base and touched values against the current
     /// branch head. The same bytes restored after intermediate revisions
     /// are acceptable for state-value semantics, not event-sensitive reads.
-    pub(super) fn prepare(&self,store:&VersionStore,cap:ObjectTxLimits)
+    pub(super) fn prepare(&self,store:&VersionStore,mut cap:ObjectTxLimits)
         ->Result<(CommitId,Vec<Edit>),ObjectTxError>{
         let current=store.head(&self.branch)?;
-        if self.observed.len()>cap.max_keys||self.key_bytes>cap.max_key_bytes||
+        cap.max_validation_bytes=cap.max_validation_bytes.min(self.limits.max_validation_bytes);
+        if self.observed.len().saturating_add(self.prefixes.len())>cap.max_keys||self.key_bytes>cap.max_key_bytes||
             self.write_bytes>cap.max_write_bytes||self.branch.len()>cap.max_key_bytes{
             return Err(ObjectTxError::Limit("transaction admission"));
         }
@@ -149,6 +184,20 @@ impl ObjectTransaction{
             return Err(ObjectTxError::PredicateChanged);
         }
         let mut conflicts=Vec::new();let mut bytes=0;
+        if current!=self.base.at()&&!self.prefixes.is_empty(){
+            // The exact structural diff skips shared Merkle subtrees.
+            // Compare matching changed keys against the base view rather
+            // than treating a global head change as a phantom.
+            let (changes,_)=store.diff_with_stats(self.base.at(),current)?;
+            for change in changes{
+                for (kind,prefix) in &self.prefixes{
+                    charge(&mut bytes,change.key.name.len(),cap.max_validation_bytes,"predicate validation bytes")?;
+                    if change.key.kind==*kind&&change.key.name.starts_with(prefix.as_str()){
+                        return Err(ObjectTxError::PrefixChanged{kind:*kind,prefix:prefix.clone()});
+                    }
+                }
+            }
+        }
         for key in &self.observed{
             let expected=self.base.get(key);let actual=store.get(current,key)?;
             charge(&mut bytes,expected.map_or(0,<[u8]>::len),cap.max_validation_bytes,"validation bytes")?;
@@ -247,6 +296,24 @@ mod tests{
         let mut a=begin(&s);a.remove(k("missing")).unwrap();
         let r=s.commit_object_transaction(a,"noop",l).unwrap();
         assert_eq!(r.commit,r.parent);assert_eq!(s.commit_count(),2);
+    }
+    #[test]
+    fn typed_prefix_guards_rebase_unrelated_updates_and_detect_phantoms(){
+        let mut s=VersionStore::new();let l=ObjectTxLimits::default();
+        let mut initial=begin(&s);
+        initial.put(k("research/a"),b"one".to_vec()).unwrap();
+        s.commit_object_transaction(initial,"seed",l).unwrap();
+        let mut reader=begin(&s);let mut writer=begin(&s);
+        assert_eq!(reader.keys_with_prefix(ObjectKind::Fact,"research/",4).unwrap(),vec![k("research/a")]);
+        reader.put(k("summary"),b"result".to_vec()).unwrap();
+        writer.put(k("other/a"),b"other".to_vec()).unwrap();
+        s.commit_object_transaction(writer,"unrelated",l).unwrap();
+        assert!(s.commit_object_transaction(reader,"summary",l).unwrap().rebased);
+        let mut reader=begin(&s);let mut writer=begin(&s);
+        reader.keys_with_prefix(ObjectKind::Fact,"research/",4).unwrap();
+        writer.put(k("research/b"),b"new".to_vec()).unwrap();
+        s.commit_object_transaction(writer,"phantom",l).unwrap();
+        assert!(matches!(s.commit_object_transaction(reader,"blocked",l),Err(ObjectTxError::PrefixChanged{..})));
     }
     #[test]
     fn foreign_base_and_resource_limits_fail_without_publication(){
