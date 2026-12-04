@@ -228,7 +228,7 @@ fn propagate(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
         queued[p]=false;
         tick(stats,l,1)?;stats.propagation_rows+=1;
         let t=target.coordinate(p);
-        let mut touched=0u128;
+        let touched;
         match rows[p].len(){
             0=>{
                 if t==2{stats.propagation_conflicts+=1;return Ok(None);}
@@ -784,6 +784,23 @@ mod tests{
         assert_eq!(stats.free_assignments,0);
         assert_eq!(&selected[3..],&[true,true,false]);
         assert!(verify_boolean(3,&original,system.target,&selected));
+    }
+    #[test]
+    fn complemented_lifting_survives_union_by_size_representative_swap(){
+        // First merge b=c, then a=1-c. The larger representative is
+        // b even though the next pair is encountered in order a,b.
+        // Force a=0, hence b=c=1, and verify all original equations.
+        // Row 0: b=c. Row 1: a!=c. Row 2: a=0.
+        let columns=[v(1,3),v(3,3),v(9,3),v(12,3),v(1,3),v(7,3)];
+        let target=v(6,3);
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2)],
+            free_columns:vec![(3,columns[3]),(4,columns[4]),(5,columns[5])],target};
+        let mut selected=vec![false;6];let mut stats=ReachStats::default();
+        assert!(solve_affine_component(&system,&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.contracted_free_variables,2);
+        assert_eq!(&selected[3..],&[false,true,true]);
+        assert!(verify_boolean(3,&columns,target,&selected));
     }
     #[test]
     fn contradictory_propagation_is_not_budget_exhaustion(){
