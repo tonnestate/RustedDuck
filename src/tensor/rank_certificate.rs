@@ -3,7 +3,7 @@
 //! zero rows at the edit positions, E selects those rows, and R holds
 //! their replacements. Factor only the augmented inner dimensions.
 //! Column edits use the transposed identity. All arithmetic is checked.
-use super::{Matrix,MAX_DIM,factor_uncached,kernel_charge};
+use super::{Matrix,MAX_DIM,factor_uncached,kernel_charge,kernel_div_exact,certificate_pivots};
 use crate::execution_cache::{ExecutionCache,ExecutionCacheStats};
 use std::cell::Cell;
 
@@ -109,6 +109,45 @@ fn evolution_scratch(m:usize,n:usize,k:usize,s:usize)->Option<usize>{
         .checked_add(p.checked_mul(p)?.checked_mul(8)?)
 }
 
+/// Reuse an existing triangular integer row basis when every edited
+/// row has exact integer coordinates. The old certificate supplies
+/// all unmodified coordinates. A factorization of the small transposed
+/// coordinate matrix proves whether directions have disappeared.
+fn reuse_span(a:&Matrix,old:&Factors,edits:&[usize],work:&mut usize)->Option<Factors>{
+    let (m,n)=shape(a)?;
+    let k=old.rank();
+    if k==0||old.u.len()!=m||old.u.iter().any(|r|r.len()!=k){return None;}
+    let pivots=certificate_pivots(&old.v,n,work)?;
+    kernel_charge(work,m.checked_mul(k)?)?;
+    let mut coordinates=old.u.clone();
+    for &i in edits{
+        kernel_charge(work,n)?;
+        let mut residual=a.get(i)?.clone();
+        for (h,(&p,b)) in pivots.iter().zip(&old.v).enumerate(){
+            kernel_charge(work,n.checked_mul(3)?.checked_add(2)?)?;
+            let coefficient=kernel_div_exact(residual[p],b[p])?;
+            coordinates[i][h]=coefficient;
+            for j in 0..n{
+                residual[j]=residual[j].checked_sub(coefficient.checked_mul(b[j])?)?;
+            }
+        }
+        kernel_charge(work,n)?;
+        if residual.iter().any(|&v|v!=0){return None;}
+    }
+    let transposed=transpose(&coordinates,m,k,work)?;
+    let (d,h,_)=factor_uncached(&transposed,k,m,Some(work))?;
+    let rank=h.len();
+    if rank==k{
+        kernel_charge(work,k.checked_mul(n)?)?;
+        return Some(Factors{u:coordinates,v:old.v.clone()});
+    }
+    if rank==0{return Some(Factors{u:vec![Vec::new();m],v:Vec::new()});}
+    let u=transpose(&h,rank,m,work)?;
+    let dt=transpose(&d,k,rank,work)?;
+    let v=multiply(&dt,&old.v,n,work)?;
+    Some(Factors{u,v})
+}
+
 /// A' = X Y. First Y=C W with independent rows W, then
 /// P=X C, P^T=D H with independent rows H. Thus
 /// A'=H^T (D^T W). W has full row rank, so rank(A')=rank(P).
@@ -119,6 +158,13 @@ fn replace_rows(a:&Matrix,old:&Factors,edits:&[usize],work:&mut usize)->Option<F
     let p=k.checked_add(edits.len())?;
     if p==0||p>MAX_DIM+MAX_EDIT||old.u.len()!=m
         ||old.u.iter().any(|r|r.len()!=k)||old.v.iter().any(|r|r.len()!=n){return None;}
+    // Prefer a small coordinate-space update; reserve the majority
+    // of the evolution allowance for the augmented-basis path.
+    let allowance=*work/3;
+    let mut trial=allowance;
+    let reused=reuse_span(a,old,edits,&mut trial);
+    *work-=allowance-trial;
+    if let Some(result)=reused{return Some(result);}
     kernel_charge(work,(m.checked_add(n)?).checked_mul(p)?)?;
     let mut x=old.u.clone();
     for row in &mut x{row.resize(p,0);}
@@ -307,5 +353,23 @@ mod tests{
         let (next,d,_)=evolve(&b,&a,&factor(&a),65536,&mut 100000).unwrap();
         assert_eq!(d,Direction::Columns);assert_eq!(next.rank(),1);
         verify(&b,&next,&mut 100000).unwrap();
+    }
+
+    #[test]
+    fn in_span_edits_preserve_basis_and_remove_lost_directions(){
+        let a=vec![vec![2,4,0,0],vec![0,0,3,6],vec![4,8,0,0],vec![0,0,6,12]];
+        let old=factor(&a);
+        assert_eq!(old.rank(),2);
+        let mut b=a.clone();b[0]=vec![6,12,3,6];
+        let f=reuse_span(&b,&old,&[0],&mut 100000).unwrap();
+        assert_eq!(f.rank(),2);
+        assert_eq!(f.v,old.v);
+        verify(&b,&f,&mut 100000).unwrap();
+        let mut c=a.clone();c[1].fill(0);c[3].fill(0);
+        let f=reuse_span(&c,&old,&[1,3],&mut 100000).unwrap();
+        assert_eq!(f.rank(),1);
+        verify(&c,&f,&mut 100000).unwrap();
+        let mut outside=a.clone();outside[0][1]=5;
+        assert!(reuse_span(&outside,&old,&[0],&mut 100000).is_none());
     }
 }
