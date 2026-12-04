@@ -1,12 +1,16 @@
 //! Experimental native version store for typed knowledge objects.
 //!
 //! Local IDs intern exact bytes. Canonical SHA-256 digests identify content
-//! and logical commits across stores. V1 archives support bounded recovery
+//! and logical commits across stores. V1/V2 archives support bounded recovery
 //! and single-owner atomic Unix checkpoints, not automatic WAL durability.
+//! V2 optionally compresses explicitly tagged numerical vectors using
+//! verified Newton-polynomial differences or sparse replacements.
 //! Snapshots share immutable payloads but currently copy their ordered map.
 //! No SQL integration, semantic equivalence or concurrent writer protocol.
 
+mod codec;
 mod persistence;
+pub use codec::{decode_i64_vector, encode_i64_vector};
 pub use persistence::{ArchiveError, ArchiveLimits, VersionDigest};
 
 use std::collections::{BTreeMap, BTreeSet};
