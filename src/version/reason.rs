@@ -4,12 +4,13 @@
 
 use super::*;
 use crate::gf2::{BinaryBasis, Gf2Error};
+use super::reason_cache::{CacheKey,ReasonCache};
 
 const GF2_MAGIC: &[u8;8]=b"RDGF2M01";
 const SCALAR_MAGIC: &[u8;8]=b"RDI12801";
 const BOOL_MAGIC: &[u8;8]=b"RDBOOL01";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ReasonOp {
     Sum, Dot, Add, Equal, Gf2Rank, Gf2Intersection, Gf2SpanEqual,
 }
@@ -177,12 +178,29 @@ fn calculate(op:ReasonOp,inputs:&[&[u8]],limits:ReasonLimits)->Result<ReasonValu
             }
         }
     };
-    let size=match &v{
-        ReasonValue::Integer(_)=>24,ReasonValue::Boolean(_)=>9,
-        ReasonValue::Vector(v)=>super::codec::encoded_len(v.len()).ok_or(ReasonError::Overflow)?,
-    };
+    let size=value_size(&v)?;
     if size>limits.max_output_bytes{return Err(ReasonError::Limit("output bytes"));}
     Ok(v)
+}
+
+fn value_size(value:&ReasonValue)->Result<usize,ReasonError>{
+    match value{
+        ReasonValue::Integer(_)=>Ok(24),
+        ReasonValue::Boolean(_)=>Ok(9),
+        ReasonValue::Vector(v)=>super::codec::encoded_len(v.len()).ok_or(ReasonError::Overflow),
+    }
+}
+
+/// All inputs passed calculate successfully. Extract only the admitted
+/// dimensions, so cache hits cannot bypass a later tighter lane limit.
+fn admitted_lanes(op:ReasonOp,inputs:&[&[u8]])->usize{
+    match op{
+        ReasonOp::Equal=>0,
+        ReasonOp::Sum|ReasonOp::Dot|ReasonOp::Add=>inputs.iter()
+            .map(|p|super::codec::Vector::parse(p).expect("validated vector").len()).max().unwrap_or(0),
+        ReasonOp::Gf2Rank|ReasonOp::Gf2Intersection|ReasonOp::Gf2SpanEqual=>inputs.iter()
+            .map(|p|(p.len()-24)/16).max().unwrap_or(0),
+    }
 }
 
 const RECIPE_MAGIC:&[u8;8]=b"RDREAS01";
@@ -257,9 +275,31 @@ impl VersionStore{
     /// Untracked input facts are admitted, never declared mathematically true.
     pub fn reason(&self,at:CommitId,op:ReasonOp,inputs:&[Revision],limits:ReasonLimits)
         ->Result<ReasonReceipt,ReasonError>{
+        self.reason_impl(at,op,inputs,limits,true)
+    }
+
+    /// Explicit cold execution for independent replay and measurement.
+    pub fn reason_uncached(&self,at:CommitId,op:ReasonOp,inputs:&[Revision],limits:ReasonLimits)
+        ->Result<ReasonReceipt,ReasonError>{
+        self.reason_impl(at,op,inputs,limits,false)
+    }
+
+    pub fn reason_cache_stats(&self)->Option<ReasonCacheStats>{
+        self.reason_cache.lock().ok().map(|cache|cache.stats())
+    }
+
+    /// Clear cached results and counters; zero entry/byte budget disables admission.
+    pub fn reset_reason_cache(&mut self,limits:ReasonCacheLimits){
+        self.reason_cache=std::sync::Mutex::new(ReasonCache::new(limits));
+    }
+
+    fn reason_impl(&self,at:CommitId,op:ReasonOp,inputs:&[Revision],limits:ReasonLimits,use_cache:bool)
+        ->Result<ReasonReceipt,ReasonError>{
         if inputs.len()!=op.arity(){return Err(ReasonError::Invalid("operation arity"));}
         let audit=self.audit_knowledge(at,limits.knowledge)?;
+        let snapshot=self.get_commit(at)?.snapshot();
         let mut bytes=Vec::with_capacity(inputs.len());
+        let mut ids=Vec::with_capacity(inputs.len());
         let mut total=0usize;
         for r in inputs{
             knowledge::check_key(&r.key)?;
@@ -267,18 +307,37 @@ impl VersionStore{
             if !matches!(state,ReviewState::Current|ReviewState::Untracked){
                 return Err(ReasonError::ReviewRequired(r.key.clone(),state));
             }
-            let p=self.get(at,&r.key)?.ok_or_else(||ReasonError::StaleRevision(r.key.clone()))?;
+            let id=*snapshot.get(&r.key).ok_or_else(||ReasonError::StaleRevision(r.key.clone()))?;
+            let p=self.content(id).expect("snapshot content reference");
             charge(&mut total,p.len(),limits.max_input_bytes,"input bytes")?;
             if Self::payload_digest(p)!=r.digest{return Err(ReasonError::StaleRevision(r.key.clone()));}
+            ids.push(id);
             bytes.push(p);
         }
+        let cache_key=CacheKey::new(op,ids);
+        if use_cache{
+            if let Ok(mut cache)=self.reason_cache.lock(){
+                if let Some(value)=cache.get(&cache_key,limits)?{
+                    return Ok(ReasonReceipt{at,operation:op,inputs:inputs.to_vec(),value});
+                }
+            }
+        }
+        // No cache lock is held during arithmetic. Concurrent identical
+        // readers may compute twice, but never publish different values.
         let value=calculate(op,&bytes,limits)?;
+        if use_cache{
+            let lanes=admitted_lanes(op,&bytes);
+            let size=value_size(&value)?;
+            if let Ok(mut cache)=self.reason_cache.lock(){
+                cache.insert(cache_key,&value,lanes,size);
+            }
+        }
         Ok(ReasonReceipt{at,operation:op,inputs:inputs.to_vec(),value})
     }
 
     /// Recompute an explicit receipt from its original immutable inputs.
     pub fn verify_reason(&self,receipt:&ReasonReceipt,limits:ReasonLimits)->Result<bool,ReasonError>{
-        let replay=self.reason(receipt.at,receipt.operation,&receipt.inputs,limits)?;
+        let replay=self.reason_uncached(receipt.at,receipt.operation,&receipt.inputs,limits)?;
         Ok(replay.value==receipt.value)
     }
 
@@ -332,7 +391,7 @@ impl VersionStore{
         let recipe_bytes=self.get(at,&recipe)?.ok_or(ReasonError::Invalid("missing recipe"))?;
         if recipe_bytes.len()>limits.max_input_bytes{return Err(ReasonError::Limit("recipe bytes"));}
         let (op,inputs)=decode_recipe(recipe_bytes)?;
-        let result=self.reason(at,op,&inputs,limits)?;
+        let result=self.reason_uncached(at,op,&inputs,limits)?;
         let stored=self.get(at,output)?.ok_or(ReasonError::Invalid("missing result"))?;
         if stored.len()>limits.max_output_bytes{return Err(ReasonError::Limit("output bytes"));}
         Ok(stored==result.value.to_payload().as_slice())
@@ -390,6 +449,54 @@ mod tests{
         assert!(matches!(s.reason(c,ReasonOp::Sum,&[r],l),Err(ReasonError::StaleRevision(_))));
         assert_eq!(s.commit_count(),4);
     }
+    #[test]
+    fn exact_reuse_across_keys_commits_branches_and_operand_order(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let a=s.commit("main",root,vec![put("a",&[2,3]),put("alias",&[2,3]),put("b",&[5,7])],"base").unwrap();
+        s.create_branch("agent",a).unwrap();
+        let l=ReasonLimits::default();
+        let x=s.revision(a,&k("a")).unwrap();let y=s.revision(a,&k("b")).unwrap();
+        let first=s.reason(a,ReasonOp::Dot,&[x.clone(),y.clone()],l).unwrap();
+        assert_eq!(first.value,ReasonValue::Integer(31));
+        let b=s.commit("agent",a,vec![put("unrelated",&[10])],"other").unwrap();
+        let z=s.revision(b,&k("alias")).unwrap();
+        let second=s.reason(b,ReasonOp::Dot,&[y.clone(),z.clone()],l).unwrap();
+        assert_eq!(second.value,first.value);assert_eq!(second.inputs,vec![y,z]);
+        let stats=s.reason_cache_stats().unwrap();
+        assert_eq!(stats.hits,1);assert_eq!(stats.misses,1);
+        assert!(s.verify_reason(&second,l).unwrap());
+        assert_eq!(s.reason_cache_stats().unwrap(),stats);
+        let reopened=VersionStore::from_archive(&s.to_archive().unwrap(),ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.reason_cache_stats().unwrap(),ReasonCacheStats::default());
+    }
+
+    #[test]
+    fn cache_does_not_bypass_freshness_or_stricter_limits(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let a=s.commit("main",root,vec![put("a",&[2,3]),put("evidence",&[9])],"base").unwrap();
+        let x=s.revision(a,&k("a")).unwrap();let l=ReasonLimits::default();
+        s.reason(a,ReasonOp::Sum,&[x.clone()],l).unwrap();
+        for limits in [
+            ReasonLimits{max_lanes:1,..l},
+            ReasonLimits{max_output_bytes:23,..l},
+            ReasonLimits{max_input_bytes:1,..l},
+        ]{assert!(matches!(s.reason(a,ReasonOp::Sum,&[x.clone()],limits),Err(ReasonError::Limit(_))));}
+        let refutation=s.refutation_edit(a,&k("a"),&k("evidence")).unwrap();
+        let b=s.commit("main",a,vec![refutation],"refute").unwrap();
+        assert!(matches!(s.reason(b,ReasonOp::Sum,&[x.clone()],l),Err(ReasonError::ReviewRequired(..))));
+        assert_eq!(s.reason_cache_stats().unwrap().hits,0);
+        let c=s.commit("main",b,vec![Refutation::removal(&k("a")),put("a",&[2,4])],"change").unwrap();
+        assert!(matches!(s.reason(c,ReasonOp::Sum,&[x],l),Err(ReasonError::StaleRevision(_))));
+        let fresh=s.revision(c,&k("a")).unwrap();
+        assert_eq!(s.reason(c,ReasonOp::Sum,&[fresh],l).unwrap().value,ReasonValue::Integer(6));
+        assert_eq!(s.reason_cache_stats().unwrap().misses,2);
+        s.reset_reason_cache(ReasonCacheLimits{max_entries:0,max_result_bytes:0});
+        let fresh=s.revision(c,&k("a")).unwrap();
+        s.reason(c,ReasonOp::Sum,&[fresh],l).unwrap();
+        assert_eq!(s.reason_cache_stats().unwrap().entries,0);
+        assert_eq!(s.reason_cache_stats().unwrap().skipped,1);
+    }
+
     #[test]
     fn budgets_overflow_shape_and_stale_fail_closed(){
         let mut s=VersionStore::new();let root=s.genesis();
