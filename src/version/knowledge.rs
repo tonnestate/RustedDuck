@@ -44,6 +44,19 @@ impl From<VersionError> for KnowledgeError {
     fn from(error: VersionError) -> Self { Self::Version(error) }
 }
 
+#[derive(Debug)]
+pub enum CheckedMergeError {
+    Version(VersionError),
+    Knowledge(KnowledgeError),
+    ReviewRequired(KnowledgeAudit),
+}
+impl From<VersionError> for CheckedMergeError {
+    fn from(error: VersionError) -> Self { Self::Version(error) }
+}
+impl From<KnowledgeError> for CheckedMergeError {
+    fn from(error: KnowledgeError) -> Self { Self::Knowledge(error) }
+}
+
 /// Explicit bounds on the logical graph, independent of archive limits.
 #[derive(Clone, Copy, Debug)]
 pub struct KnowledgeLimits {
@@ -267,6 +280,22 @@ fn decode(key: &ObjectKey, bytes: &[u8]) -> Result<Record, KnowledgeError> {
 }
 
 impl VersionStore {
+    /// Prepare, audit and only then publish a merge. Also audits fast-forward
+    /// and already-merged states; rejection never moves a branch or adds a
+    /// commit. Untracked objects are allowed, not certified.
+    pub fn merge_knowledge_checked(&mut self, branch: &str, expected: CommitId,
+        source: CommitId, message: impl Into<String>, limits: KnowledgeLimits)
+        -> Result<CommitId, CheckedMergeError>
+    {
+        let plan = self.prepare_merge(branch,expected,source)?;
+        let audit = match &plan {
+            MergePlan::Existing(id) => self.audit_knowledge(*id,limits)?,
+            MergePlan::New(snapshot) => self.audit_snapshot(snapshot.as_ref(),limits)?,
+        };
+        if !audit.is_clear() { return Err(CheckedMergeError::ReviewRequired(audit)); }
+        Ok(self.apply_merge(branch,expected,source,message.into(),plan))
+    }
+
     /// Capture an exact revision from a historical state.
     pub fn revision(&self, at: CommitId, key: &ObjectKey) -> Result<Revision, KnowledgeError> {
         check_key(key)?;
@@ -533,6 +562,45 @@ mod tests {
         assert_eq!(report.states[&k("b")],ReviewState::NeedsReview);
         assert!(s.audit_knowledge(b,KnowledgeLimits::default()).unwrap().is_clear());
     }
+    #[test]
+    fn checked_merge_rejects_cross_branch_staleness_without_publication() {
+        let (mut s,a)=base();
+        s.create_branch("agent",a).unwrap();
+        let edit=s.derivation_edit(a,&k("b"),&[k("a")]).unwrap();
+        let b=s.commit("agent",a,vec![edit],"derivation").unwrap();
+        let c=s.commit("main",a,vec![put("a",b"changed")],"premise").unwrap();
+        let count=s.commit_count();
+        match s.merge_knowledge_checked("main",c,b,"blocked",KnowledgeLimits::default()) {
+            Err(CheckedMergeError::ReviewRequired(report)) =>
+                assert_eq!(report.states[&k("b")],ReviewState::NeedsReview),
+            other => panic!("unexpected merge result: {other:?}"),
+        }
+        assert_eq!(s.head("main").unwrap(),c);
+        assert_eq!(s.commit_count(),count);
+        let d=s.commit("main",c,vec![put("a",b"a")],"restore").unwrap();
+        let m=s.merge_knowledge_checked("main",d,b,"valid",KnowledgeLimits::default()).unwrap();
+        assert_eq!(s.get_commit(m).unwrap().parents(),&[d,b]);
+        assert!(s.audit_knowledge(m,KnowledgeLimits::default()).unwrap().is_clear());
+    }
+
+    #[test]
+    fn checked_merge_also_checks_fast_forward_and_malformed_metadata() {
+        let (mut s,a)=base();
+        s.create_branch("agent",a).unwrap();
+        let edit=s.derivation_edit(a,&k("b"),&[k("a")]).unwrap();
+        let b=s.commit("agent",a,vec![edit],"derivation").unwrap();
+        let c=s.commit("agent",b,vec![put("a",b"changed")],"change").unwrap();
+        assert!(matches!(s.merge_knowledge_checked("main",a,c,"blocked ff",KnowledgeLimits::default()),
+            Err(CheckedMergeError::ReviewRequired(_))));
+        assert_eq!(s.head("main").unwrap(),a);
+        assert_eq!(s.merge_knowledge_checked("main",a,b,"clear ff",KnowledgeLimits::default()).unwrap(),b);
+        let malformed=Edit::Put(metadata_key(0,&k("c")),b"broken".to_vec());
+        let d=s.commit("agent",c,vec![malformed],"bad").unwrap();
+        assert!(matches!(s.merge_knowledge_checked("main",b,d,"blocked bad",KnowledgeLimits::default()),
+            Err(CheckedMergeError::Knowledge(_))));
+        assert_eq!(s.head("main").unwrap(),b);
+    }
+
     #[test]
     fn graph_limits_fail_explicitly() {
         let (mut s,a)=base();
