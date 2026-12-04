@@ -853,7 +853,7 @@ impl VersionStore{
                 acknowledgement(id,max)
             }
             "plan_context"=>{
-                f.allow(&["op","at","roots","optional","known","policy","budget","certificate"])?;
+                f.allow(&["op","at","roots","optional","known","policy","budget","certificate","previous"])?;
                 let mut context=limits.context;
                 if let Some(n)=f.optional("budget"){
                     let b=Fields::parse(n)?;
@@ -893,7 +893,29 @@ impl VersionStore{
                 }else{self.plan_context(at,&roots,&optional,&known,policy,l)?};
                 let p=&plan.package;let mut w=Writer::new(max);
                 w.manifest_header(p.manifest())?;
-                w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
+                if let Some(n)=f.optional("previous"){
+                    let previous=Fields::parse(n)?;
+                    previous.allow(&["at","roots","manifest"])?;
+                    // Old scope is governed by the server's caps, not by
+                    // the newly tightened selection budget.
+                    let mut old_limits=limits.context;
+                    old_limits.max_transfer_bytes=old_limits.max_logical_payload_bytes;
+                    let previous_roots=array(previous.required("roots")?,old_limits.max_objects)?
+                        .iter().map(key).collect::<Result<Vec<_>>>()?;
+                    let old=self.recall_context(previous.id("at")?,&previous_roots,&BTreeSet::new(),
+                        ContextPolicy::Diagnostic,old_limits)?;
+                    let expected=digest(previous.text("manifest")?)?;
+                    if old.manifest().fingerprint()!=expected{
+                        return Err(ContextError::StaleManifest{expected,actual:old.manifest().fingerprint()}.into());
+                    }
+                    let delta=old.manifest().delta(p.manifest());
+                    w.raw(",\"base\":")?;w.hex(&expected)?;
+                    w.raw(",\"changed\":")?;w.entries(&delta.changed)?;
+                    w.raw(",\"removed\":")?;w.keys(&delta.removed)?;
+                    w.raw(",\"roots_changed\":")?;w.raw(if delta.roots_changed{"true"}else{"false"})?;
+                }else{
+                    w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
+                }
                 w.raw(",\"payloads\":")?;w.payloads(p)?;w.transfer_stats(p)?;
                 w.raw(",\"decisions\":[")?;
                 for (i,d) in plan.decisions.iter().enumerate(){
@@ -1063,6 +1085,26 @@ mod tests{
         let output=s.execute_memory_json(input,MemoryJsonLimits::default()).unwrap();
         assert!(json::parse(&output).is_ok());output
     }
+    #[test]
+    fn planned_context_delta_checks_previous_manifest_and_omits_unchanged_entries(){
+        let mut s=VersionStore::new();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"0","message":"base","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"one"},{"action":"put","key":{"kind":"fact","name":"b"},"encoding":"utf8","payload":"two"}]}"#);
+        let before=run(&mut s,r#"{"op":"plan_context","at":"1","roots":[{"kind":"fact","name":"a"},{"kind":"fact","name":"b"}],"optional":[]}"#);
+        let parsed=json::parse(&before).unwrap();let f=Fields::parse(&parsed).unwrap();
+        let fingerprint=f.text("manifest").unwrap();
+        let mut w=Writer::new(100);w.hex(&VersionStore::payload_digest(b"two")).unwrap();
+        run(&mut s,r#"{"op":"remember","branch":"main","expected":"1","message":"update","edits":[{"action":"put","key":{"kind":"fact","name":"a"},"encoding":"utf8","payload":"new"}]}"#);
+        let q=format!(r#"{{"op":"plan_context","at":"2","roots":[{{"kind":"fact","name":"a"}},{{"kind":"fact","name":"b"}}],"optional":[],"known":[{}],"previous":{{"at":"1","roots":[{{"kind":"fact","name":"a"}},{{"kind":"fact","name":"b"}}],"manifest":"{}"}}}}"#,w.out,fingerprint);
+        let response=run(&mut s,&q);
+        let parsed=json::parse(&response).unwrap();let f=Fields::parse(&parsed).unwrap();
+        assert!(f.optional("entries").is_none());
+        assert_eq!(array(f.required("changed").unwrap(),10).unwrap().len(),1);
+        assert!(response.contains(r#""transfer_payload_bytes":3"#));
+        let bad=q.replace(fingerprint,&"00".repeat(32));
+        assert!(matches!(s.execute_memory_json(&bad,MemoryJsonLimits::default()),
+            Err(MemoryJsonError::Context(ContextError::StaleManifest{..}))));
+    }
+
     #[test]
     fn context_plan_reports_exact_optional_omissions_and_inventory_savings(){
         let mut s=VersionStore::new();
