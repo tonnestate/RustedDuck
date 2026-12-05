@@ -9,7 +9,7 @@ const MAX_TUPLES:usize=1_048_576;
 const MAX_CELLS:usize=8_388_608;
 const MAX_WORK:usize=64*1024*1024;
 
-fn type_name(ty:LogicalType)->Option<&'static str>{
+pub(super) fn type_name(ty:LogicalType)->Option<&'static str>{
     Some(match ty{
         LogicalType::TinyInt=>"TINYINT",LogicalType::SmallInt=>"SMALLINT",
         LogicalType::Integer=>"INTEGER",LogicalType::BigInt=>"BIGINT",
@@ -18,7 +18,7 @@ fn type_name(ty:LogicalType)->Option<&'static str>{
         LogicalType::Boolean=>"BOOLEAN",_=>return None,
     })
 }
-fn render(e:&Scalar,bind:&mut impl FnMut(&Name)->Result<usize,DatabaseError>)
+pub(super) fn render(e:&Scalar,bind:&mut impl FnMut(&Name)->Result<usize,DatabaseError>)
     ->Result<String,DatabaseError>{
     Ok(match e{
         Scalar::Column(name)=>format!("c{}",bind(name)?),
@@ -38,6 +38,36 @@ fn render(e:&Scalar,bind:&mut impl FnMut(&Name)->Result<usize,DatabaseError>)
     })
 }
 
+// Compare fully bound expressions rather than their dependency sets.
+// Order-independent matching does not imply reassociation or algebraic
+// equivalence: checked arithmetic and casts remain observable.
+pub(super) fn target_signature(sources:&[String],names:&[String])->Result<Vec<String>,DatabaseError>{
+    let mut keys=Vec::with_capacity(sources.len());
+    for source in sources{
+        let scalar=sql::parse_index_expression(source).map_err(DatabaseError::Sql)?;
+        keys.push(render(&scalar,&mut |name|{
+            if name.qualifier.is_some(){return Err(error("qualified conflict target unsupported"));}
+            names.iter().position(|n|n==&name.column).ok_or_else(||error("unknown conflict target column"))
+        })?);
+    }
+    keys.sort();
+    if keys.windows(2).any(|p|p[0]==p[1]){return Err(error("duplicate conflict target expression"));}
+    Ok(keys)
+}
+pub(super) fn key_signature(key:&KeyConstraint)->Result<Vec<String>,DatabaseError>{
+    let mut keys=if let Some(sources)=&key.expressions{
+        sources.iter().map(|source|{
+            let scalar=sql::parse_index_expression(source).map_err(DatabaseError::Sql)?;
+            render(&scalar,&mut |name|{
+                let pos=name.column.strip_prefix('c').and_then(|n|n.parse::<usize>().ok())
+                    .filter(|&n|n<key.columns.len()).ok_or_else(||error("invalid stored conflict expression"))?;
+                Ok(key.columns[pos])
+            })
+        }).collect::<Result<Vec<_>,_>>()?
+    }else{key.columns.iter().map(|i|format!("c{i}")).collect()};
+    keys.sort();Ok(keys)
+}
+
 pub(super) fn normalize(expressions:&[Scalar],names:&[String])->Result<(Vec<usize>,Vec<String>),DatabaseError>{
     let mut columns=Vec::new();
     let mut bind=|name:&Name|{
@@ -53,7 +83,7 @@ pub(super) fn normalize(expressions:&[Scalar],names:&[String])->Result<(Vec<usiz
     Ok((columns,sources))
 }
 
-fn compile(types:&[LogicalType],key:&KeyConstraint)->Result<(Vec<usize>,ExpressionProgram),DatabaseError>{
+pub(super) fn compile(types:&[LogicalType],key:&KeyConstraint)->Result<(Vec<usize>,ExpressionProgram),DatabaseError>{
     let dep_types=key.columns.iter().map(|&i|types.get(i).copied().ok_or_else(||error("index dependency out of bounds")))
         .collect::<Result<Vec<_>,_>>()?;
     if dep_types.iter().any(|&ty|type_name(ty).is_none()){
@@ -83,7 +113,7 @@ fn compile(types:&[LogicalType],key:&KeyConstraint)->Result<(Vec<usize>,Expressi
     let lanes=key.columns.iter().map(|&i|wide::start(types,i)).collect();
     Ok((lanes,program))
 }
-fn evaluate(block:&PredicateBlock,lanes:&[usize],program:&ExpressionProgram,work:&mut usize)
+pub(super) fn evaluate(block:&PredicateBlock,lanes:&[usize],program:&ExpressionProgram,work:&mut usize)
     ->Result<Vec<Column>,DatabaseError>{
     let cost=block.row_count().saturating_mul(program.instruction_count().max(1));
     *work=work.checked_sub(cost).ok_or_else(||error("expression index work limit"))?;

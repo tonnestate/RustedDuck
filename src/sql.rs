@@ -737,7 +737,19 @@ impl Parser<'_> {
         if !self.eat("on"){return Ok(prefix);}
         if prefix.handles_conflict(){return Err("duplicate INSERT conflict action".into());}
         self.word("conflict")?;
-        let columns=if self.peek()==Some(&Token::L){Some(self.key_columns(false)?.columns)}else{None};
+        let columns=if self.take(Token::L){
+            let mut expressions=Vec::new();
+            loop{
+                if expressions.len()>=MAX_KEY_COLUMNS{return Err("conflict target expression count limit".into());}
+                let start=self.at;
+                self.scalar(0)?;
+                let source=render_tokens(&self.tokens[start..self.at]);
+                if source.len()>MAX_CHECK_BYTES{return Err("conflict target expression length limit".into());}
+                expressions.push(source);
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;Some(expressions)
+        }else{None};
         self.word("do")?;
         if self.eat("nothing"){return Ok(ConflictAction::Ignore(columns));}
         self.word("update")?;self.word("set")?;

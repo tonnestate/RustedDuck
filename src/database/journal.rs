@@ -80,7 +80,9 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
             out.write_str(" ON CONFLICT")?;
             if let Some(columns)=target{
                 out.write_char('(')?;
-                for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(&sql::delimited_identifier(c))?;}
+                // The parser captured a complete canonical scalar
+                // expression, with quoted identifiers and literals.
+                for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
                 out.write_char(')')?;
             }
             match conflict{
@@ -687,6 +689,22 @@ mod tests {
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t ORDER BY v").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
+    }
+    #[test]
+    fn expression_conflict_targets_survive_materialized_insert_replay(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(a BIGINT,b BIGINT,v BIGINT)").unwrap();
+            db.execute("CREATE UNIQUE INDEX ix ON t ((a+b))").unwrap();
+            db.execute("INSERT INTO t VALUES (1,2,0)").unwrap();
+            db.execute("CREATE TABLE source(a BIGINT,b BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO source VALUES (2,1,42)").unwrap();
+            db.execute("INSERT INTO t SELECT * FROM source ON CONFLICT ((a+b)) DO UPDATE SET v=EXCLUDED.v").unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT a,b,v FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2),Value::Integer(42)]]);
     }
     #[test]
     fn physical_composite_index_survives_checkpoint_wal_and_compaction(){

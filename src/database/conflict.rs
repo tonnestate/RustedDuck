@@ -14,32 +14,74 @@ type Tuple=Vec<i64>;
 fn charge(work:&mut usize,n:usize)->Result<(),DatabaseError>{
     *work=work.checked_sub(n).ok_or_else(||error("conflict verification work limit"))?;Ok(())
 }
-pub(super) fn targets(entry:&Entry,action:&ConflictAction)->Result<Vec<Vec<usize>>,DatabaseError>{
-    let names=match action{
+// Physical lanes retain the existing range/affine fast path. Computed
+// keys use the exact same bound expression DAG as UNIQUE validation.
+pub(super) struct Arbiter{
+    lanes:Vec<usize>,
+    program:Option<crate::expression::ExpressionProgram>,
+}
+impl Arbiter{
+    fn bind(entry:&Entry,key:&super::KeyConstraint)->Result<Self,DatabaseError>{
+        if key.expressions.is_some(){
+            let (lanes,program)=super::expression_index::compile(&entry.types,key)?;
+            Ok(Self{lanes,program:Some(program)})
+        }else{Ok(Self{lanes:key_lanes(&entry.types,key),program:None})}
+    }
+    fn width(&self)->usize{self.program.as_ref().map_or(self.lanes.len(),|p|p.output_count())}
+    fn input_keys(&self,rows:&[Row],width:usize,work:&mut usize)->Result<Vec<Option<Tuple>>,DatabaseError>{
+        charge(work,rows.len().saturating_mul(self.width()))?;
+        if let Some(program)=&self.program{
+            let mut keys=Vec::with_capacity(rows.len());
+            for chunk in rows.chunks(BLOCK_ROWS){
+                charge(work,chunk.len().saturating_mul(width))?;
+                let block=block(chunk,width)?;
+                let columns=super::expression_index::evaluate(&block,&self.lanes,program,work)?;
+                for row in 0..chunk.len(){keys.push(columns.iter().map(|column|column.get(row)).collect());}
+            }
+            Ok(keys)
+        }else{Ok(rows.iter().map(|row|tuple(row,&self.lanes)).collect())}
+    }
+    fn hits(&self,entry:&Entry,candidates:&BTreeSet<Tuple>,locate:bool,work:&mut usize)
+        ->Result<BTreeMap<Tuple,Option<(usize,usize)>>,DatabaseError>{
+        let Some(program)=&self.program else{return old_hits(entry,&self.lanes,candidates,locate,work);};
+        let mut hits=BTreeMap::new();
+        for id in 0..entry.table.block_count(){
+            if hits.len()==candidates.len(){break;}
+            let block=entry.table.block_at(id)?;
+            let columns=super::expression_index::evaluate(&block,&self.lanes,program,work)?;
+            charge(work,block.row_count().saturating_mul(self.width()))?;
+            for row in 0..block.row_count(){
+                if let Some(key)=columns.iter().map(|column|column.get(row)).collect::<Option<Tuple>>(){
+                    if candidates.contains(&key){hits.insert(key,Some((id,row)));}
+                }
+            }
+        }
+        Ok(hits)
+    }
+}
+pub(super) fn targets(entry:&Entry,action:&ConflictAction)->Result<Vec<Arbiter>,DatabaseError>{
+    let target=match action{
         ConflictAction::Error=>return Ok(Vec::new()),
-        ConflictAction::Ignore(names)|ConflictAction::Update(names,_)=>names.as_ref(),
+        ConflictAction::Ignore(target)|ConflictAction::Update(target,_)=>target.as_ref(),
         ConflictAction::Replace=>None,
     };
-    if names.is_none()&&entry.keys.iter().any(|key|key.unique&&key.expressions.is_some()){
-        return Err(error("untargeted ON CONFLICT on UNIQUE expression indexes is not yet supported"));
-    }
-    let immediate=entry.keys.iter().filter(|key|key.unique&&!key.deferred&&key.expressions.is_none()).collect::<Vec<_>>();
+    let immediate=entry.keys.iter().filter(|key|key.unique&&!key.deferred).collect::<Vec<_>>();
     if immediate.is_empty(){return Err(error("ON CONFLICT requires an immediate UNIQUE or PRIMARY KEY"));}
-    if action.updates()&&names.is_none()&&immediate.len()!=1{
-        return Err(error("UPSERT requires an explicit conflict target for multiple keys"));
+    if let Some(sources)=target{
+        let signature=super::expression_index::target_signature(sources,&entry.names)?;
+        for key in immediate{
+            if super::expression_index::key_signature(key)?==signature{
+                return Ok(vec![Arbiter::bind(entry,key)?]);
+            }
+        }
+        return Err(error("conflict target is not a unique key"));
     }
-    if let Some(names)=names{
-        let mut cols=names.iter().map(|n|entry.names.iter().position(|c|c==n)
-            .ok_or_else(||error("unknown conflict target column"))).collect::<Result<Vec<_>,_>>()?;
-        cols.sort_unstable();
-        if cols.windows(2).any(|p|p[0]==p[1]){return Err(error("duplicate conflict target column"));}
-        let key=immediate.iter().copied().find(|k|{
-            let mut ks=k.columns.clone();ks.sort_unstable();ks==cols
-        }).ok_or_else(||error("conflict target is not a unique key"))?;
-        Ok(vec![key_lanes(&entry.types,key)])
-    }else{
-        Ok(immediate.into_iter().map(|k|key_lanes(&entry.types,k)).collect())
-    }
+    // Redundant identical unique definitions describe the same
+    // arbiter and do not make an otherwise unambiguous update fail.
+    let mut distinct=BTreeMap::new();
+    for key in immediate{distinct.entry(super::expression_index::key_signature(key)?).or_insert(key);}
+    if action.updates()&&distinct.len()!=1{return Err(error("UPSERT requires an explicit conflict target for multiple keys"));}
+    distinct.into_values().map(|key|Arbiter::bind(entry,key)).collect()
 }
 pub(super) fn block(rows:&[Row],width:usize)->Result<PredicateBlock,DatabaseError>{
     let columns=(0..width).map(|i|crate::representation::choose(rows.iter().map(|r|r[i]).collect())).collect();
@@ -106,29 +148,25 @@ fn old_hits(entry:&Entry,lanes:&[usize],candidates:&BTreeSet<Tuple>,locate:bool,
     }
     Ok(hits)
 }
-pub(super) fn retain_new(entry:&Entry,arbiters:&[Vec<usize>],rows:Vec<Row>)->Result<Vec<Row>,DatabaseError>{
-    let mut work=MAX_WORK;
-    let mut cells=0usize;
-    let mut seen=Vec::new();
-    for lanes in arbiters{
-        charge(&mut work,rows.len().saturating_mul(lanes.len()))?;
-        let mut candidates=BTreeSet::new();
-        for row in &rows{
-            if let Some(k)=tuple(row,lanes){
-                if candidates.insert(k){
-                    cells=cells.checked_add(lanes.len()).ok_or_else(||error("conflict cell overflow"))?;
-                    if cells>MAX_CELLS{return Err(error("conflict candidate cell limit"));}
-                }
-            }
-        }
-        seen.push(old_hits(entry,lanes,&candidates,false,&mut work)?.into_keys().collect::<BTreeSet<_>>());
+pub(super) fn retain_new(entry:&Entry,arbiters:&[Arbiter],rows:Vec<Row>)->Result<Vec<Row>,DatabaseError>{
+    let mut work=MAX_WORK;let mut cells=0usize;
+    let mut seen=Vec::new();let mut input_keys=Vec::new();
+    // Include NULL-bearing tuples in the admission budget: their
+    // outer vector also consumes space even when no key is present.
+    for arbiter in arbiters{
+        cells=cells.checked_add(rows.len().saturating_mul(arbiter.width().max(1)))
+            .ok_or_else(||error("conflict cell overflow"))?;
+        if cells>MAX_CELLS{return Err(error("conflict candidate cell limit"));}
+        let keys=arbiter.input_keys(&rows,entry.table.column_count(),&mut work)?;
+        let candidates=keys.iter().filter_map(|key|key.clone()).collect::<BTreeSet<_>>();
+        seen.push(arbiter.hits(entry,&candidates,false,&mut work)?.into_keys().collect::<BTreeSet<_>>());
+        input_keys.push(keys.into_iter());
     }
     let mut out=Vec::new();
     for row in rows{
-        let keys=arbiters.iter().map(|lanes|tuple(&row,lanes)).collect::<Vec<_>>();
-        if keys.iter().zip(&seen).any(|(k,s)|k.as_ref().is_some_and(|k|s.contains(k))){continue;}
-        // Only accepted rows can create conflicts for subsequent rows.
-        for (k,s) in keys.into_iter().zip(&mut seen){if let Some(k)=k{s.insert(k);}}
+        let keys=input_keys.iter_mut().map(|keys|keys.next().expect("bound conflict input")).collect::<Vec<_>>();
+        if keys.iter().zip(&seen).any(|(key,set)|key.as_ref().is_some_and(|key|set.contains(key))){continue;}
+        for (key,set) in keys.into_iter().zip(&mut seen){if let Some(key)=key{set.insert(key);}}
         out.push(row);
     }
     Ok(out)
@@ -197,11 +235,11 @@ fn validate_block(block:&mut PredicateBlock,required:&[usize],checks:&[crate::pr
 /// Bind one certified arbiter against the statement's original snapshot.
 /// Deduplicate its non-NULL input keys before resolving actions (first
 /// input wins). No source row can update the same old row twice.
-pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut dictionary:Dictionary,
+pub(super) fn upsert(entry:&mut Entry,arbiters:&[Arbiter],rows:Vec<Row>,mut dictionary:Dictionary,
     action:ConflictAction,max_rows:usize,mut output:super::returning::Output,
     mut trace:Option<&mut super::mutation::MutationTrace>,defer:bool)->Result<ResultSet,DatabaseError>
 {
-    let [lanes]=arbiters else{return Err(error("UPSERT requires one conflict target"));};
+    let [arbiter]=arbiters else{return Err(error("UPSERT requires one conflict target"));};
     let width=entry.table.column_count();
     if rows.len().checked_mul(width).map_or(true,|n|n>MAX_CELLS){
         return Err(error("UPSERT candidate cell limit"));
@@ -212,14 +250,15 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
         return Ok(output.finish(0));
     }
     let mut work=MAX_WORK;
-    charge(&mut work,rows.len().saturating_mul(lanes.len()))?;
-    let candidates=rows.iter().filter_map(|row|tuple(row,lanes)).collect::<BTreeSet<_>>();
-    let hits=old_hits(entry,lanes,&candidates,true,&mut work)?;
+    if rows.len().saturating_mul(arbiter.width())>MAX_CELLS{return Err(error("UPSERT key cell limit"));}
+    let input_keys=arbiter.input_keys(&rows,width,&mut work)?;
+    let candidates=input_keys.iter().filter_map(|key|key.clone()).collect::<BTreeSet<_>>();
+    let hits=arbiter.hits(entry,&candidates,true,&mut work)?;
     let mut used=BTreeSet::new();
     let mut patches=BTreeMap::<usize,BTreeMap<usize,Row>>::new();
     let mut inserts=Vec::new();
-    for row in rows{
-        if let Some(key)=tuple(&row,lanes){
+    for (row,key) in rows.into_iter().zip(input_keys){
+        if let Some(key)=key{
             if !used.insert(key.clone()){continue;}
             if let Some(location)=hits.get(&key){
                 let (block_id,row_id)=(*location).ok_or_else(||error("missing UPSERT row location"))?;

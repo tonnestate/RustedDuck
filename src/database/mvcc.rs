@@ -1594,3 +1594,48 @@ mod expression_index_tests{
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod expression_upsert_tests{
+    use super::*;
+    use crate::database::Value;
+    fn rows(c:&mut SqlConnection,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=c.execute(q).unwrap()else{panic!("rows");};
+        rows
+    }
+    #[test]
+    fn expression_arbiter_updates_original_row_and_returns_final_values(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(a BIGINT,b BIGINT,v BIGINT)").unwrap();
+        c.execute("CREATE UNIQUE INDEX ix ON t ((a+b))").unwrap();
+        c.execute("INSERT INTO t VALUES (1,2,10)").unwrap();
+        assert_eq!(rows(&mut c,"INSERT INTO t VALUES (2,1,20) ON CONFLICT ((a+b)) DO UPDATE SET v=EXCLUDED.v RETURNING *"),
+            vec![vec![Value::Integer(1),Value::Integer(2),Value::Integer(20)]]);
+        assert!(c.execute("INSERT INTO t VALUES (2,1,99) ON CONFLICT(a,b) DO NOTHING").is_err());
+        assert_eq!(c.execute("INSERT INTO t VALUES (3,0,50),(4,0,60),(0,4,70) ON CONFLICT DO NOTHING").unwrap(),ResultSet::Affected(1));
+        assert_eq!(rows(&mut c,"SELECT v FROM t ORDER BY v"),vec![vec![Value::Integer(20)],vec![Value::Integer(60)]]);
+    }
+    #[test]
+    fn ignore_arbitrates_mixed_unique_keys_without_false_dependency_conflicts(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,a BIGINT,b BIGINT)").unwrap();
+        c.execute("CREATE UNIQUE INDEX ix ON t ((a+b))").unwrap();
+        c.execute("INSERT INTO t VALUES (1,1,2)").unwrap();
+        assert_eq!(c.execute("INSERT INTO t VALUES (1,4,5),(2,2,1),(3,4,5),(4,NULL,5),(5,NULL,5) ON CONFLICT DO NOTHING").unwrap(),ResultSet::Affected(3));
+        assert_eq!(rows(&mut c,"SELECT id FROM t ORDER BY id"),vec![vec![Value::Integer(1)],vec![Value::Integer(3)],vec![Value::Integer(4)],vec![Value::Integer(5)]]);
+    }
+    #[test]
+    fn concurrent_expression_upserts_cannot_overwrite_committed_updates(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(a BIGINT,b BIGINT,v BIGINT)").unwrap();
+        a.execute("CREATE UNIQUE INDEX ix ON t ((a+b))").unwrap();
+        a.execute("INSERT INTO t VALUES (1,2,0)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("INSERT INTO t VALUES (2,1,10) ON CONFLICT DO UPDATE SET v=EXCLUDED.v").unwrap();
+        let other=b.execute("INSERT INTO t VALUES (0,3,20) ON CONFLICT DO UPDATE SET v=EXCLUDED.v");
+        a.commit().unwrap();
+        if other.is_ok(){assert!(b.commit().is_err());}
+        b.rollback().unwrap();
+        assert_eq!(rows(&mut b,"SELECT v FROM t"),vec![vec![Value::Integer(10)]]);
+    }
+}
