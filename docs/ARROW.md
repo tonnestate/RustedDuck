@@ -1,0 +1,66 @@
+# Apache Arrow interoperability
+
+RustedDuck retains its native compressed store, SQL executor and MVCC coordinator.
+The optional Arrow adapter targets the Apache Arrow Rust crates 60.1.0; it is
+not an alternate execution engine.
+
+## Features
+
+- `arrow`: typed RecordBatch and RecordBatchReader import/export, Arrow IPC file and stream.
+- `arrow-ffi`: owned Arrow C Stream descriptors and upstream release callbacks.
+- `arrow-ipc-lz4`: optional LZ4 IPC compression with caller-supplied IpcWriteOptions.
+- Default features remain empty.
+
+## Rust access
+
+```rust
+use rustedduck::database::{Database, arrow::{ImportMode, write_arrow_stream}};
+
+let mut db = Database::default();
+db.execute("CREATE TABLE t(x BIGINT)")?;
+db.execute("INSERT INTO t VALUES (1), (NULL)")?;
+let mut bytes = Vec::new();
+write_arrow_stream(&mut bytes, db.arrow_table("main", "t")?)
+    .map_err(|e| rustedduck::database::DatabaseError::Sql(e.to_string()))?;
+db.import_arrow_stream("main", "copy", bytes.as_slice(), ImportMode::Create)?;
+let batch = db.query_arrow("SELECT x FROM copy")?;
+# Ok::<(), rustedduck::database::DatabaseError>(())
+```
+
+- Base-table readers emit one native block per record batch and preserve the
+  declared schema even for an empty table. Owned readers retain immutable
+  storage views after the connection closes.
+- Typed query export uses the native binder and existing result limits.
+- Create/append imports validate every batch and stage the entire operation.
+  No SQL text generation or external database is used.
+- DurableDatabase publishes imports through the physical WAL in autocommit;
+  use SqlConnection for explicit MVCC transactions, concurrent appends and rollback.
+- C Stream import/export transfers an owned descriptor; a full DuckDB C ABI
+  and Python/R driver integration are separate obligations.
+
+## Type scope
+
+Native signed/unsigned integers, BOOLEAN, FLOAT/DOUBLE, DECIMAL(1–38),
+UTF-8 and binary, DATE, microsecond TIME, four timestamp units, UTC
+TIMESTAMPTZ, month/day/nanosecond intervals when exactly representable in
+microseconds, canonical arrow.uuid, supported one-dimensional list and
+fixed-size list types. Full HUGEINT/UHUGEINT domains use Decimal256(39,0)
+with RustedDuck logical-type metadata. Dictionary arrays are decoded
+by their keys; dictionaries are not automatically SQL ENUM declarations.
+Large UTF-8/binary/list and UTF-8/binary view imports normalize to native
+logical types. Unsupported types and nonrepresentable values fail explicitly.
+
+## Remaining obligations
+
+General recursive STRUCT/MAP/UNION and ENUM/JSON extension mapping,
+TIMETZ, BITSTRING, alternative time-zone metadata and time units, remaining
+Arrow encodings, ZSTD IPC, SQL Arrow registration/scan interfaces,
+DuckDB-specific Arrow C API and language bindings, zero-copy-compatible
+physical lanes and cross-implementation conformance tests.
+IPC parsing uses arrow-rs; the adapter applies native resource bounds
+after decoding record batches, not as a pre-allocation sandbox.
+The code is source-level implementation only until local build and tests
+are executed; no CI is triggered by these changes.
+
+Suggested local validation:
+`cargo test --features arrow,arrow-ffi,arrow-ipc-lz4 arrow`.

@@ -78,8 +78,14 @@ fn field(name:&str,t:LogicalType,nullable:bool)->Result<Field,ArrowError>{
     };
     Ok(Field::new(name,data_type,nullable).with_metadata(metadata))
 }
-fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{
+fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{logical_type_at(f,0)}
+fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
     use LogicalType::*;
+    if depth>16{return Err(invalid("Arrow type depth limit"));}
+    if let DataType::Dictionary(_,values)=f.data_type(){
+        let plain=Field::new(f.name(),values.as_ref().clone(),f.is_nullable()).with_metadata(f.metadata().clone());
+        return logical_type_at(&plain,depth+1);
+    }
     if let Some(ext)=f.metadata().get(EXTENSION){
         if ext=="arrow.uuid"&&f.data_type()==&DataType::FixedSizeBinary(16){return Ok(Uuid);}
         return Err(invalid(format!("unsupported Arrow extension {ext}")));
@@ -97,8 +103,8 @@ fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{
         DataType::Boolean=>Boolean,DataType::Float32=>Float,DataType::Float64=>Double,
         DataType::Decimal128(p,s)=>Decimal(crate::numeric::DecimalType::new(*p,u8::try_from(*s).map_err(|_|invalid("negative decimal scale"))?)
             .map_err(|_|invalid("unsupported decimal precision/scale"))?),
-        DataType::Utf8|DataType::LargeUtf8=>Varchar,
-        DataType::Binary|DataType::LargeBinary=>Blob,
+        DataType::Utf8|DataType::LargeUtf8|DataType::Utf8View=>Varchar,
+        DataType::Binary|DataType::LargeBinary|DataType::BinaryView=>Blob,
         DataType::Date32=>Date,DataType::Time64(TimeUnit::Microsecond)=>Time,
         DataType::Timestamp(TimeUnit::Second,None)=>TimestampS,
         DataType::Timestamp(TimeUnit::Millisecond,None)=>TimestampMs,
@@ -106,8 +112,8 @@ fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{
         DataType::Timestamp(TimeUnit::Nanosecond,None)=>TimestampNs,
         DataType::Timestamp(TimeUnit::Microsecond,Some(tz)) if tz.as_ref()=="UTC"=>TimestampTz,
         DataType::Interval(IntervalUnit::MonthDayNano)=>Interval,
-        DataType::List(child)|DataType::LargeList(child)=>sequence_type(logical_type(child)?,None)?,
-        DataType::FixedSizeList(child,n)=>sequence_type(logical_type(child)?,Some(u32::try_from(*n).map_err(|_|invalid("invalid fixed list width"))?))?,
+        DataType::List(child)|DataType::LargeList(child)=>sequence_type(logical_type_at(child,depth+1)?,None)?,
+        DataType::FixedSizeList(child,n)=>sequence_type(logical_type_at(child,depth+1)?,Some(u32::try_from(*n).map_err(|_|invalid("invalid fixed list width"))?))?,
         t=>return Err(invalid(format!("unsupported Arrow type {t:?}"))),
     })
 }
@@ -152,7 +158,7 @@ fn array(t:LogicalType,values:&[Value])->Result<ArrayRef,ArrowError>{
         Float=>Arc::new(Float32Array::from(nullable_values(values,|v|v.as_float().map(|n|n as f32).ok_or_else(mismatch))?)),
         Double=>Arc::new(Float64Array::from(nullable_values(values,|v|v.as_float().ok_or_else(mismatch))?)),
         Decimal(d)=>Arc::new(Decimal128Array::from(nullable_values(values,|v|match v{
-            Value::Decimal(n) if n.ty().scale()==d.scale()=>Ok(n.coefficient()),_=>Err(mismatch())
+            Value::Decimal(n) if n.ty().scale()==d.scale()=>crate::numeric::Decimal::from_scaled(d,n.coefficient()).map(|v|v.coefficient()).map_err(|_|mismatch()),_=>Err(mismatch())
         })?).with_precision_and_scale(d.width(),d.scale() as i8)?),
         Varchar=>{let mut b=arrow_array::builder::StringBuilder::new();for v in values{match v{
             Value::Null=>b.append_null(),Value::Text(s)=>b.append_value(s.as_ref()),_=>return Err(mismatch())
@@ -203,6 +209,22 @@ fn down<A:Array+'static>(a:&dyn Array)->Result<&A,ArrowError>{a.as_any().downcas
 fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
     use LogicalType::*;
     if a.is_null(i){return Ok(Value::Null);}
+    // Decode dictionary coordinates without expanding an entire array or
+    // introducing another Arrow compute dependency.
+    if let DataType::Dictionary(keys,_)=a.data_type(){
+        macro_rules! dict {($t:ty)=>{{
+            let d=down::<DictionaryArray<$t>>(a)?;
+            let index=usize::try_from(d.keys().value(i)).map_err(|_|invalid("invalid dictionary index"))?;
+            if index>=d.values().len(){return Err(invalid("dictionary index out of bounds"));}
+            value(d.values().as_ref(),t,index)
+        }};}
+        use arrow_array::types::*;
+        return match keys.as_ref(){
+            DataType::Int8=>dict!(Int8Type),DataType::Int16=>dict!(Int16Type),DataType::Int32=>dict!(Int32Type),DataType::Int64=>dict!(Int64Type),
+            DataType::UInt8=>dict!(UInt8Type),DataType::UInt16=>dict!(UInt16Type),DataType::UInt32=>dict!(UInt32Type),DataType::UInt64=>dict!(UInt64Type),
+            _=>Err(invalid("unsupported dictionary key type")),
+        };
+    }
     macro_rules! signed {($a:ty)=>{Value::Integer(down::<$a>(a)?.value(i) as i128)};}
     macro_rules! unsigned {($a:ty)=>{Value::Unsigned(down::<$a>(a)?.value(i) as u128)};}
     macro_rules! val {($a:ty,$v:path)=>{$v(down::<$a>(a)?.value(i))};}
@@ -226,8 +248,8 @@ fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
         Float=>Value::float(down::<Float32Array>(a)?.value(i) as f64),
         Double=>Value::float(down::<Float64Array>(a)?.value(i)),
         Decimal(d)=>Value::Decimal(crate::numeric::Decimal::from_scaled(d,down::<Decimal128Array>(a)?.value(i)).map_err(|_|invalid("decimal coefficient overflow"))?),
-        Varchar=>Value::Text(match a.data_type(){DataType::LargeUtf8=>Arc::from(down::<LargeStringArray>(a)?.value(i)),_=>Arc::from(down::<StringArray>(a)?.value(i))}),
-        Blob=>Value::Blob(match a.data_type(){DataType::LargeBinary=>Arc::from(down::<LargeBinaryArray>(a)?.value(i)),_=>Arc::from(down::<BinaryArray>(a)?.value(i))}),
+        Varchar=>Value::Text(match a.data_type(){DataType::LargeUtf8=>Arc::from(down::<LargeStringArray>(a)?.value(i)),DataType::Utf8View=>Arc::from(down::<StringViewArray>(a)?.value(i)),_=>Arc::from(down::<StringArray>(a)?.value(i))}),
+        Blob=>Value::Blob(match a.data_type(){DataType::LargeBinary=>Arc::from(down::<LargeBinaryArray>(a)?.value(i)),DataType::BinaryView=>Arc::from(down::<BinaryViewArray>(a)?.value(i)),_=>Arc::from(down::<BinaryArray>(a)?.value(i))}),
         Date=>val!(Date32Array,Value::Date),
         Time=>{let n=down::<Time64MicrosecondArray>(a)?.value(i);if !(0..crate::temporal::MICROS_PER_DAY).contains(&n){return Err(invalid("invalid Arrow time"));}Value::Time(n)}
         TimestampS=>val!(TimestampSecondArray,Value::TimestampS),
@@ -332,7 +354,9 @@ impl RecordBatchReader for OwnedArrowTableReader{fn schema(&self)->SchemaRef{sel
 pub enum ImportMode{Create,Append}
 impl Database{
     pub fn arrow_table(&self,schema:&str,table:&str)->Result<ArrowTableReader<'_>,DatabaseError>{
-        let key=sql::object_key(&schema.to_ascii_lowercase(),&table.to_ascii_lowercase());
+        let schema=schema.to_ascii_lowercase();let table=table.to_ascii_lowercase();
+        if !sql::catalog_identifier(&table)||(schema!="main"&&!sql::schema_name_valid(&schema)){return Err(error("invalid Arrow export name"));}
+        let key=sql::object_key(&schema,&table);
         let entry=self.catalog.get(&key).ok_or_else(||error("unknown Arrow export table"))?;
         let nullable=entry.not_null.iter().map(|n|!*n).collect::<Vec<_>>();
         let schema=arrow_schema(&entry.names,&entry.types,&nullable).map_err(arrow_error)?;
@@ -354,6 +378,7 @@ impl Database{
     }
     pub fn import_arrow<R:RecordBatchReader>(&mut self,schema:&str,table:&str,reader:R,mode:ImportMode)->Result<usize,DatabaseError>{
         let schema=schema.to_ascii_lowercase();let table=table.to_ascii_lowercase();
+        if !sql::catalog_identifier(&table)||(schema!="main"&&!sql::schema_name_valid(&schema)){return Err(error("invalid Arrow import name"));}
         let key=sql::object_key(&schema,&table);
         self.require_object_schema(&key)?;
         let input=reader.schema();
@@ -397,6 +422,7 @@ impl Database{
                     let a=batch.column(j);
                     if !input.field(j).is_nullable()&&a.is_null(i){return Err(error("Arrow non-nullable field contains NULL"));}
                     let v=value(a.as_ref(),*t,i).map_err(arrow_error)?;
+                    if !input.field(j).is_nullable()&&v==Value::Null{return Err(error("Arrow non-nullable dictionary field contains NULL"));}
                     insert_input_from_value(v)
                 }).collect::<Result<Vec<_>,DatabaseError>>()
             }).collect::<Result<Vec<_>,_>>()?;
@@ -492,6 +518,30 @@ mod tests{
         let reader=RecordBatchIterator::new(vec![Ok(batch.clone()),Ok(batch)],schema);
         assert!(db.import_arrow("main","t",reader,ImportMode::Append).is_err());
         assert!(rows(&mut db,"SELECT * FROM t").is_empty());
+    }
+    #[test]
+    fn dictionary_indices_and_null_dictionary_values_are_decoded(){
+        use arrow_array::types::Int8Type;
+        let keys=Int8Array::from(vec![Some(1),None,Some(0),Some(2)]);
+        let values=Arc::new(StringArray::from(vec![Some("a"),Some("b"),None]));
+        let d=DictionaryArray::<Int8Type>::try_new(keys,values).unwrap();
+        let schema=Arc::new(Schema::new(vec![Field::new("x",d.data_type().clone(),true)]));
+        let b=RecordBatch::try_new(schema.clone(),vec![Arc::new(d)]).unwrap();
+        let mut db=Database::default();
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
+        assert_eq!(rows(&mut db,"SELECT x FROM t"),vec![vec![Value::Text(Arc::from("b"))],vec![Value::Null],vec![Value::Text(Arc::from("a"))],vec![Value::Null]]);
+    }
+    #[cfg(feature="arrow-ffi")]
+    #[test]
+    fn c_stream_release_owns_the_snapshot_after_database_drop(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (42)").unwrap();
+        let stream=ffi::export_stream(db.owned_arrow_table("main","t").unwrap());
+        drop(db);
+        let reader=ffi::import_stream(stream).unwrap();
+        let batches=reader.collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(),1);
     }
     #[test]
     fn empty_table_stream_and_transaction_rollback(){
