@@ -928,13 +928,26 @@ impl SqlConnection{
                 return scan.compound_tail(&tail);
             }
             if super::arrow::scan::scalar_unit(&source){return ArrowSqlScan::scalar(view,source);}
-            if let Some((probe,build))=super::arrow::scan::join_sources(&source){
-                fn entry(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,name:&str)->Result<Entry,DatabaseError>{
-                    if let Some(reg)=registered.get_mut(name){
-                        if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
-                        copy_entry(reg.entry(name,view.limits)?)
-                    }else{copy_entry(view.catalog.get(name).ok_or_else(||error("unknown Arrow JOIN table"))?)}
+            fn entry(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,name:&str)->Result<Entry,DatabaseError>{
+                if let Some(reg)=registered.get_mut(name){
+                    if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
+                    copy_entry(reg.entry(name,view.limits)?)
+                }else{copy_entry(view.catalog.get(name).ok_or_else(||error("unknown Arrow JOIN table"))?)}
+            }
+            fn provider(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,name:&str)->Result<Arc<dyn ArrowScanSource>,DatabaseError>{
+                if let Some(RegisteredArrow::Source{source,schema,..})=registered.get(name){
+                    if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
+                    if source.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow JOIN source schema changed"));}
+                    return Ok(source.clone());
                 }
+                Ok(Arc::new(NativeScanSource::new(&entry(view,registered,name)?)?))
+            }
+            if super::arrow::scan::join_chain::candidate(&source){
+                let sources=source.relations.iter().map(|r|provider(view,registered,sql::base_relation_name(&r.table)))
+                    .collect::<Result<Vec<_>,_>>()?;
+                if let Some(scan)=super::arrow::scan::join_chain::open(sources,&source,view.limits)?{return Ok(scan);}
+            }
+            if let Some((probe,build))=super::arrow::scan::join_sources(&source){
                 // Large native or repeatable external build sides use
                 // the partitioned equijoin path whenever key domains
                 // admit exact shared hashing. Unsupported comparisons
@@ -948,14 +961,6 @@ impl SqlConnection{
                     }
                 });
                 if spill{
-                    fn provider(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,name:&str)->Result<Arc<dyn ArrowScanSource>,DatabaseError>{
-                        if let Some(RegisteredArrow::Source{source,schema,..})=registered.get(name){
-                            if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
-                            if source.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow JOIN source schema changed"));}
-                            return Ok(source.clone());
-                        }
-                        Ok(Arc::new(NativeScanSource::new(&entry(view,registered,name)?)?))
-                    }
                     let left=provider(view,registered,sql::base_relation_name(&source.relations[0].table))?;
                     let right=provider(view,registered,sql::base_relation_name(&source.relations[1].table))?;
                     if let Some(scan)=ArrowSqlScan::open_partition_join(left.as_ref(),right.as_ref(),&source,view.limits)?{return Ok(scan);}
