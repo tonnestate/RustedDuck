@@ -7,7 +7,7 @@ use super::*;
 use std::fmt;
 use std::sync::Arc;
 mod sets;
-pub use sets::{AffineHull,SetOp,SetRelation,SymbolicSet};
+pub use sets::{AffineHull,SetOp,SetRelation,SymbolicSet,TranslationQuotient};
 
 const FALSE:usize=0;
 const TRUE:usize=1;
