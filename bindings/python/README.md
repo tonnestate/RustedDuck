@@ -91,3 +91,16 @@ write and connection close, and the IPC stream lifetime after
 unregister. Run them with a compatible PyArrow runtime and cargo test
 using --ignored. Compilation and execution have not been verified.
 General SQL joins, sorting and aggregation are not claimed to stream.
+
+## Repeatable IPC scans
+
+`conn.register_arrow_ipc("input", ipc_bytes)` accepts a standard Arrow
+IPC file or stream as Python bytes (at most 256 MiB). Only the schema is
+decoded when registering; scans reopen the immutable Rust-owned bytes.
+`conn.query_arrow_stream("SELECT x FROM input WHERE x > 0")` returns a
+PyArrow RecordBatchReader backed by the native block iterator. The
+result can outlive the connection and reads incrementally, with native
+residual predicates and global LIMIT/OFFSET. Unsupported streaming SQL
+shapes use ordinary execute/arrow materialization instead; the explicit
+streaming method reports them as unsupported. Unlike foreign producer
+registration, this path retains no Python-owned input buffers.
