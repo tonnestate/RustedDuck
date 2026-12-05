@@ -27,6 +27,7 @@ mod factorized_join;
 mod statistical_aggregate;
 mod window;
 mod graph;
+mod knowledge_view;
 use crate::wide;
 use crate::text::Dictionary;
 pub use journal::DurableDatabase;
