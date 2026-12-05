@@ -934,7 +934,7 @@ impl SqlConnection{
                         copy_entry(reg.entry(name,view.limits)?)
                     }else{copy_entry(view.catalog.get(name).ok_or_else(||error("unknown Arrow JOIN table"))?)}
                 }
-                let build=entry(view,registered,build)?;
+                let build=build.into_iter().map(|name|entry(view,registered,name)).collect::<Result<Vec<_>,_>>()?;
                 if let Some(RegisteredArrow::Source{source:provider,schema,..})=registered.get(probe){
                     if view.catalog.contains_key(probe){return Err(error(format!("registered Arrow name conflicts with catalog: {probe}")));}
                     if provider.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow JOIN source schema changed"));}
