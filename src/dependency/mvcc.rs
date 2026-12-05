@@ -377,6 +377,41 @@ mod tests{
         drop(store);fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn sparse_factor_transactions_recover_and_preserve_pinned_readers(){
+        let (dir,base,a,root)=setup();
+        let mut store=MathematicalStore::create(&dir,base,4096).unwrap();
+        let reader=store.reader();let old=reader.snapshot();
+        let edit=|expected,replacement|super::super::FactorRowEdit{
+            source:a,coordinate:Vec::new(),expected,replacement
+        };
+        let stats=store.apply_rows(0,vec![edit(2,7)],10000).unwrap();
+        assert_eq!(stats.changed_sources,1);
+        assert_eq!(reader.snapshot().value(root).unwrap(),&Value::scalar(21));
+        assert!(matches!(store.apply_rows(0,vec![edit(7,8)],10000),
+            Err(DependencyError::VersionConflict{expected:0,actual:1})));
+        assert!(matches!(store.apply_rows(1,vec![edit(2,8)],10000),
+            Err(DependencyError::RowWeightConflict{expected:2,actual:7,..})));
+        let v1=reader.snapshot();
+        let same=store.apply_rows(1,vec![edit(7,7)],10000).unwrap();
+        assert_eq!(same.changed_sources,0);assert_eq!(reader.snapshot().version(),1);
+        store.apply_rows(1,vec![edit(7,0)],10000).unwrap();
+        assert_eq!(reader.snapshot().value(root).unwrap(),&Value::scalar(0));
+        assert_eq!(old.value(root).unwrap(),&Value::scalar(6));
+        assert_eq!(v1.value(root).unwrap(),&Value::scalar(21));
+        drop(store);
+        let (mut store,report)=MathematicalStore::open(&dir,4096).unwrap();
+        assert_eq!(report.frames,2);assert_eq!(store.snapshot().version(),2);
+        assert_eq!(store.historical(1).unwrap().value(root).unwrap(),&Value::scalar(21));
+        store.apply_rows(2,vec![edit(0,5)],10000).unwrap();
+        store.compact().unwrap();
+        assert_eq!(store.snapshot().value(root).unwrap(),&Value::scalar(15));
+        drop(store);
+        let (store,_)=MathematicalStore::open(&dir,4096).unwrap();
+        assert_eq!(store.snapshot().version(),3);
+        assert_eq!(store.snapshot().value(root).unwrap(),&Value::scalar(15));
+        drop(store);fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn manifest_rejects_truncation_and_corruption(){
         let b=manifest_bytes(42);assert_eq!(decode_manifest(&b).unwrap(),42);
         for n in 0..b.len(){assert!(decode_manifest(&b[..n]).is_err());}
