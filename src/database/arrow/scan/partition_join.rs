@@ -133,7 +133,11 @@ fn partition(mut scan:ArrowSqlScan,indices:&[usize],types:&[T],side:u8,hasher:Ha
     }
     output.finish()
 }
-struct Buckets{left:TaggedCursor,right:TaggedCursor,l:Option<Tagged>,r:Option<Tagged>}
+struct Bucket{left:Vec<Vec<Value>>,right:Vec<Vec<Value>>,bytes:usize}
+impl Bucket{
+    fn bound(&self)->usize{self.left.len().saturating_mul(self.right.len()).saturating_add(self.left.len()).saturating_add(self.right.len())}
+}
+struct Buckets{left:TaggedCursor,right:TaggedCursor,l:Option<Tagged>,r:Option<Tagged>,pending:Option<Bucket>}
 impl Buckets{
     fn gather(cursor:&mut TaggedCursor,pending:&mut Option<Tagged>,hash:i64,limits:Limits,bytes:&mut usize)->Result<Vec<Vec<Value>>,DatabaseError>{
         let mut rows=Vec::new();
@@ -145,7 +149,8 @@ impl Buckets{
         }
         Ok(rows)
     }
-    fn next(&mut self,limits:Limits)->Result<Option<(Vec<Vec<Value>>,Vec<Vec<Value>>)>,DatabaseError>{
+    fn take_bucket(&mut self,limits:Limits)->Result<Option<Bucket>,DatabaseError>{
+        if let Some(bucket)=self.pending.take(){return Ok(Some(bucket));}
         let hash=match(&self.l,&self.r){
             (None,None)=>return Ok(None),
             (Some(l),None)=>l.hash,(None,Some(r))=>r.hash,(Some(l),Some(r))=>l.hash.min(r.hash),
@@ -153,7 +158,25 @@ impl Buckets{
         let mut bytes=0;
         let left=Self::gather(&mut self.left,&mut self.l,hash,limits,&mut bytes)?;
         let right=Self::gather(&mut self.right,&mut self.r,hash,limits,&mut bytes)?;
-        Ok(Some((left,right)))
+        Ok(Some(Bucket{left,right,bytes}))
+    }
+    fn next(&mut self,limits:Limits)->Result<Option<(Vec<Vec<Value>>,Vec<Vec<Value>>)>,DatabaseError>{
+        let Some(mut out)=self.take_bucket(limits)?else{return Ok(None);};
+        let mut bound=out.bound();
+        // Thousands of singleton hash buckets must not open thousands
+        // of native catalogs. Combine complete disjoint hash groups;
+        // different hashes cannot have matching SQL equality keys.
+        let row_cap=limits.max_table_rows.min(4096);
+        while out.left.len().saturating_add(out.right.len())<row_cap&&out.bytes<8*1024*1024&&bound<limits.max_result_rows{
+            let Some(mut next)=self.take_bucket(limits)?else{break;};
+            let rows=out.left.len().saturating_add(out.right.len()).saturating_add(next.left.len()).saturating_add(next.right.len());
+            let bytes=out.bytes.saturating_add(next.bytes);let new_bound=bound.saturating_add(next.bound());
+            if rows>row_cap||bytes>8*1024*1024||new_bound>limits.max_result_rows{
+                self.pending=Some(next);break;
+            }
+            out.left.append(&mut next.left);out.right.append(&mut next.right);out.bytes=bytes;bound=new_bound;
+        }
+        Ok(Some((out.left,out.right)))
     }
 }
 pub(super) struct PartitionJoinPlan{
@@ -173,7 +196,7 @@ impl PartitionJoinPlan{
         let mut left=partition(left,&self.keys.left,&self.keys.types,0,hasher.clone())?;
         let mut right=partition(right,&self.keys.right,&self.keys.types,1,hasher)?;
         let l=left.next()?;let r=right.next()?;
-        self.buckets=Some(Buckets{left,right,l,r});Ok(())
+        self.buckets=Some(Buckets{left,right,l,r,pending:None});Ok(())
     }
     pub(super) fn next(&mut self)->Result<Option<Vec<Vec<Value>>>,DatabaseError>{
         if self.sources.is_some(){self.prepare()?;}
