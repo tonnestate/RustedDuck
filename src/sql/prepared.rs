@@ -615,6 +615,36 @@ mod tests{
             vec![Some(T::Date),Some(T::Date),Some(T::Varchar)]);
     }
     #[test]
+    fn inferred_cte_domains_match_materialized_native_schema(){
+        use crate::database::Database;
+        use LogicalType as T;
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(id BIGINT,s VARCHAR)").unwrap();
+        db.execute("CREATE TABLE b(id INTEGER,v DATE)").unwrap();
+        let table=|name:&str|match name{
+            "a"=>Some(vec![("id".into(),T::BigInt),("s".into(),T::Varchar)]),
+            "b"=>Some(vec![("id".into(),T::Integer),("v".into(),T::Date)]),
+            _=>None,
+        };
+        for (i,(query,columns)) in [
+            ("SELECT id FROM a UNION ALL SELECT id FROM b",vec!["id"]),
+            ("SELECT id,s FROM a UNION ALL BY NAME SELECT id,v FROM b",vec!["id","s","v"]),
+            ("SELECT id+1 AS k FROM a",vec!["k"]),
+            ("SELECT SUM(id) AS k FROM a",vec!["k"]),
+            ("SELECT AVG(id) AS k FROM b",vec!["k"]),
+            ("SELECT MIN(v) AS k FROM b",vec!["k"]),
+            ("SELECT CAST(id AS DECIMAL(20,2)) AS k FROM a",vec!["k"]),
+        ].into_iter().enumerate(){
+            let name=format!("materialized_{i}");
+            db.execute(&format!("CREATE TABLE {name} AS {query}")).unwrap();
+            let expected=db.column_types(&name).unwrap().iter().copied().map(Some).collect::<Vec<_>>();
+            let filter=columns.iter().map(|n|format!("{n}=?")).collect::<Vec<_>>().join(" AND ");
+            let sql=format!("WITH q AS ({query}) SELECT * FROM q WHERE {filter}");
+            let inferred=PreparedSql::new(&sql).unwrap().infer_parameter_types(&BTreeMap::new(),table);
+            assert_eq!(inferred,expected,"{query}");
+        }
+    }
+    #[test]
     fn foreign_signature_inference_never_executes_bind_callbacks(){
         use LogicalType as T;
         use crate::bindings::foreign_scalar::{ScalarRegistry,ScalarSpec};
