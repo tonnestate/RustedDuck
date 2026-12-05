@@ -274,3 +274,54 @@ pub unsafe extern "C" fn duckdb_data_chunk_from_arrow(c:*mut DuckHandle,array:*m
         unsafe{*out=Box::into_raw(Box::new(chunk));}Ok(())
     }))
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use arrow_array::Int64Array;
+    #[test]fn legacy_arrow_result_and_converted_chunk_own_independent_buffers(){
+        unsafe{
+            let(mut db,mut conn)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut conn),0);
+            let mut r=ptr::null_mut();
+            assert_eq!(duckdb_query_arrow(conn,c"SELECT 7::BIGINT AS x UNION ALL SELECT NULL::BIGINT AS x".as_ptr(),&mut r),0);
+            assert_eq!(duckdb_arrow_row_count(r),2);assert_eq!(duckdb_arrow_column_count(r),1);
+            let mut schema=FFI_ArrowSchema::empty();let mut sp=&mut schema as *mut _;
+            assert_eq!(duckdb_query_arrow_schema(r,&mut sp),0);
+            let mut converted=ptr::null_mut();assert!(duckdb_schema_from_arrow(conn,&mut schema,&mut converted).is_null());
+            let mut array=FFI_ArrowArray::empty();let mut ap=&mut array as *mut _;
+            assert_eq!(duckdb_query_arrow_array(r,&mut ap),0);assert_eq!(array.len(),2);
+            duckdb_destroy_arrow(&mut r);assert!(r.is_null());
+            let mut chunk=ptr::null_mut();assert!(duckdb_data_chunk_from_arrow(conn,&mut array,converted,&mut chunk).is_null());
+            assert!(array.is_released());assert_eq!(duckdb_data_chunk_get_size(chunk),2);
+            duckdb_destroy_arrow_converted_schema(&mut converted);
+            let mut options=duckdb_connection_get_arrow_options(conn);assert!(!options.is_null());
+            let mut output=FFI_ArrowArray::empty();
+            assert!(duckdb_data_chunk_to_arrow(options,chunk,&mut output).is_null());
+            duckdb_destroy_data_chunk(&mut chunk);duckdb_destroy_arrow_options(&mut options);
+            duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+            let dt=DataType::try_from(&schema).unwrap();
+            let root=StructArray::from(from_ffi_and_data_type(output,dt).unwrap());
+            let values=root.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(values.value(0),7);assert!(values.is_null(1));
+        }
+    }
+    #[test]fn legacy_parameter_schema_and_error_result_are_releasable(){
+        unsafe{
+            let(mut db,mut conn,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);assert_eq!(duckdb_connect(db,&mut conn),0);
+            assert_eq!(duckdb_prepare(conn,c"SELECT ?, ?".as_ptr(),&mut stmt),0);
+            let mut schema=FFI_ArrowSchema::empty();let mut sp=&mut schema as *mut _;
+            assert_eq!(duckdb_prepared_arrow_schema(stmt,&mut sp),0);
+            let schema=Schema::try_from(&schema).unwrap();
+            assert_eq!(schema.fields().len(),2);
+            assert!(schema.fields().iter().all(|f|f.data_type()==&DataType::Null));
+            let mut r=ptr::null_mut();
+            assert_ne!(duckdb_query_arrow(conn,c"SELECT * FROM missing".as_ptr(),&mut r),0);
+            assert!(!r.is_null());assert!(!duckdb_query_arrow_error(r).is_null());
+            duckdb_destroy_arrow(&mut r);
+            duckdb_destroy_prepare(&mut stmt);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
+}
