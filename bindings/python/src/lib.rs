@@ -1,7 +1,9 @@
 //! Native CPython adapter; all SQL, storage and MVCC run in RustedDuck.
 use pyo3::prelude::*;
 use pyo3::exceptions::PyException;
-use pyo3::types::{PyAny,PyDict,PyModule,PyTuple};
+use pyo3::types::{PyAny,PyCapsule,PyDict,PyModule,PyTuple};
+use rd::database::arrow::{self,ffi,RecordBatch,RecordBatchReader};
+use arrow_array::RecordBatchIterator;
 use rd::database::{DatabaseError as EngineError,Limits,MvccDatabase,ParameterValue,PreparedSql,ResultSet,SqlConnection};
 use rd::types::LogicalType;
 use std::sync::{Arc,Mutex};
@@ -66,6 +68,42 @@ fn bind_parameters(template:&PreparedSql,parameters:&Bound<'_,PyAny>)->PyResult<
         Ok(out)
     }
 }
+// Consume a standard CPU Arrow C Stream capsule while attached to the
+// interpreter, before locking the connection. Producers may invoke Python
+// callbacks, so the stream must not run under the session mutex.
+fn arrow_input(data:&Bound<'_,PyAny>)->PyResult<impl RecordBatchReader+Send>{
+    let cap=data.call_method0("__arrow_c_stream__")?;
+    let cap=cap.cast::<PyCapsule>()?;
+    let ptr=cap.pointer_checked(Some(c"arrow_array_stream"))?.cast::<ffi::FFI_ArrowArrayStream>();
+    // SAFETY: the capsule protocol guarantees a live aligned C Stream;
+    // from_raw consumes the descriptor and marks the original released.
+    if unsafe{ptr.as_ref().release.is_none()}{return Err(DataError::new_err("Arrow stream already consumed"));}
+    let stream=unsafe{ffi::FFI_ArrowArrayStream::from_raw(ptr.as_ptr())};
+    let reader=ffi::import_stream(stream).map_err(|e|DataError::new_err(e.to_string()))?;
+    let schema=reader.schema();
+    let mut batches=Vec::new();let mut bytes=0usize;let mut rows=0usize;
+    for batch in reader{
+        let batch=batch.map_err(|e|DataError::new_err(e.to_string()))?;
+        bytes=bytes.saturating_add(batch.get_array_memory_size());
+        rows=rows.saturating_add(batch.num_rows());
+        if bytes>256*1024*1024||rows>1_000_000||batches.len()>=65_536{
+            return Err(DataError::new_err("Python Arrow registration resource limit"));
+        }
+        batches.push(Ok(batch));
+    }
+    Ok(RecordBatchIterator::new(batches,schema))
+}
+fn python_arrow_reader<'py>(py:Python<'py>,batch:RecordBatch,rows_per_batch:usize)->PyResult<Bound<'py,PyAny>>{
+    if rows_per_batch==0{return Err(ProgrammingError::new_err("rows_per_batch must be positive"));}
+    let schema=batch.schema();
+    let chunks=(0..batch.num_rows()).step_by(rows_per_batch)
+        .map(|i|Ok(batch.slice(i,rows_per_batch.min(batch.num_rows()-i))))
+        .collect::<Vec<_>>();
+    let stream=ffi::export_stream(RecordBatchIterator::new(chunks,schema));
+    let capsule=PyCapsule::new(py,stream,Some(std::ffi::CString::new("arrow_array_stream").expect("static capsule name")))?;
+    let pa=PyModule::import(py,"pyarrow")?;
+    pa.getattr("RecordBatchReader")?.call_method1("_import_from_c_capsule",(capsule,))
+}
 enum Request{Direct(String),Prepared(PreparedSql,Vec<ParameterValue>)}
 fn request(sql:&str,parameters:Option<&Bound<'_,PyAny>>)->PyResult<Request>{
     match parameters{
@@ -121,6 +159,15 @@ impl Connection{
         let req=request(sql,parameters)?;
         let result=with_connection(py,self.shared.clone(),move|c|run(c,req))?;
         let mut cursor=Cursor::new(self.shared.clone());cursor.set_result(result);Ok(cursor)
+    }
+    fn register<'py>(slf:PyRef<'py,Self>,py:Python<'py>,view_name:String,python_object:&Bound<'py,PyAny>)->PyResult<PyRef<'py,Self>>{
+        let reader=arrow_input(python_object)?;
+        with_connection(py,slf.shared.clone(),move|c|c.register_arrow(&view_name,reader).map(|_|()).map_err(engine_error))?;
+        Ok(slf)
+    }
+    fn unregister<'py>(slf:PyRef<'py,Self>,py:Python<'py>,view_name:String)->PyResult<PyRef<'py,Self>>{
+        with_connection(py,slf.shared.clone(),move|c|c.unregister_arrow(&view_name).map_err(engine_error))?;
+        Ok(slf)
     }
     fn begin(&self,py:Python<'_>)->PyResult<()>{
         with_connection(py,self.shared.clone(),|c|c.begin().map_err(engine_error))
@@ -219,6 +266,28 @@ impl Cursor{
         self.take_rows(py,size.unwrap_or(self.arraysize))
     }
     fn fetchall(&mut self,py:Python<'_>)->PyResult<Vec<Py<PyTuple>>>{self.take_rows(py,usize::MAX)}
+    #[pyo3(signature=(rows_per_batch=1_000_000))]
+    fn fetch_record_batch(&mut self,py:Python<'_>,rows_per_batch:usize)->PyResult<Py<PyAny>>{
+        self.check(py)?;
+        let Some((types,result@ResultSet::Rows{rows,..}))=&self.result else{return Err(ProgrammingError::new_err("no row result available"));};
+        let batch=arrow::result_to_arrow(types,result,self.position).map_err(engine_error)?;
+        let reader=python_arrow_reader(py,batch,rows_per_batch)?;
+        self.position=rows.len();
+        Ok(reader.unbind())
+    }
+    #[pyo3(signature=(rows_per_batch=1_000_000))]
+    fn arrow(&mut self,py:Python<'_>,rows_per_batch:usize)->PyResult<Py<PyAny>>{
+        self.fetch_record_batch(py,rows_per_batch)
+    }
+    #[pyo3(signature=(rows_per_batch=1_000_000))]
+    fn fetch_arrow_table(&mut self,py:Python<'_>,rows_per_batch:usize)->PyResult<Py<PyAny>>{
+        self.check(py)?;
+        let Some((types,result@ResultSet::Rows{rows,..}))=&self.result else{return Err(ProgrammingError::new_err("no row result available"));};
+        let batch=arrow::result_to_arrow(types,result,self.position).map_err(engine_error)?;
+        let table=python_arrow_reader(py,batch,rows_per_batch)?.call_method0("read_all")?;
+        self.position=rows.len();
+        Ok(table.unbind())
+    }
     fn __iter__(slf:PyRef<'_,Self>)->PyRef<'_,Self>{slf}
     fn __next__(&mut self,py:Python<'_>)->PyResult<Option<Py<PyTuple>>>{self.fetchone(py)}
     #[getter]
