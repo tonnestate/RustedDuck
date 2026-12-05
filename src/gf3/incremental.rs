@@ -21,6 +21,20 @@ pub enum ColumnEdit{
     Remove{ id:u64 },
     Replace{ id:u64, value:TritVector },
 }
+/// Aggregate statistics and input-order results under a single work budget.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct BatchReachResult{
+    pub witnesses:Vec<Option<Vec<u64>>>,
+    pub stats:ReachStats,
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct BatchFeasibilityResult{
+    pub reachable:Vec<bool>,
+    pub stats:ReachStats,
+}
+/// Independent hard admission caps for temporary and returned data.
+pub const MAX_BATCH_TARGETS:usize=4096;
+pub const MAX_BATCH_WITNESS_SLOTS:usize=1_048_576;
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct IndexedReachResult{
     /// Sorted IDs of the selected Boolean columns. None means exact
@@ -373,35 +387,7 @@ impl IncrementalReach{
         ->Result<IndexedReachResult,Gf3Error>{
         if !target.valid(self.width){return Err(Gf3Error::InvalidShape);}
         let l=self.limits;
-        if self.saturation_dirty||self.saturation.is_none(){
-            tick(&mut stats,l,self.len())?;
-            let ids:Vec<_>=self.index.columns.keys().copied().collect();
-            let values:Vec<_>=self.index.columns.values().map(|e|Some(e.value)).collect();
-            let mut plan=if let Some(old)=&self.saturation{
-                // Compact sorted slots after edits. Stable ID equality
-                // establishes the correspondence; value equality
-                // separately validates every retained consumed pair.
-                tick(&mut stats,l,old.ids.len().saturating_add(ids.len()))?;
-                let mut mapping=Vec::with_capacity(old.ids.len());
-                let mut j=0;
-                for &id in &old.ids{
-                    while j<ids.len()&&ids[j]<id{j+=1;}
-                    mapping.push((j<ids.len()&&ids[j]==id).then_some(j));
-                }
-                old.plan.refresh_mapped(&old.values,&values,&mapping,&mut stats,l)?
-            }else{
-                let cols=values.iter().copied().enumerate()
-                    .filter_map(|(index,v)|v.map(|value|Column{index,value})).collect();
-                let mut plan=Quotient::build(cols,&mut stats,l)?;
-                plan.prepare_lifting(&values,0,&mut stats,l)?;
-                plan
-            };
-            // Publication happens only after a complete exact refresh.
-            if let Some(old)=&mut self.saturation{plan.inherit_cache(&mut old.plan);}
-            self.saturation=Some(SaturationSnapshot{ids,values,plan});
-            self.saturation_dirty=false;
-            stats.quotient_plan_builds=1;
-        }else{stats.quotient_plan_hits=1;}
+        self.ensure_saturation(&mut stats)?;
         let snapshot=self.saturation.as_mut().ok_or(Gf3Error::Invariant)?;
         let witness=match snapshot.plan.solve(&snapshot.values,target,&mut stats,l)?{
             None=>None,
@@ -415,6 +401,90 @@ impl IncrementalReach{
             }
         };
         Ok(IndexedReachResult{witness,stats})
+    }
+    fn ensure_saturation(&mut self,stats:&mut ReachStats)->Result<(),Gf3Error>{
+        let l=self.limits;
+        if self.saturation_dirty||self.saturation.is_none(){
+            tick(stats,l,self.len())?;
+            let ids:Vec<_>=self.index.columns.keys().copied().collect();
+            let values:Vec<_>=self.index.columns.values().map(|e|Some(e.value)).collect();
+            let mut plan=if let Some(old)=&self.saturation{
+                // Compact sorted slots after edits. Stable ID equality
+                // establishes the correspondence; value equality
+                // separately validates every retained consumed pair.
+                tick(stats,l,old.ids.len().saturating_add(ids.len()))?;
+                let mut mapping=Vec::with_capacity(old.ids.len());
+                let mut j=0;
+                for &id in &old.ids{
+                    while j<ids.len()&&ids[j]<id{j+=1;}
+                    mapping.push((j<ids.len()&&ids[j]==id).then_some(j));
+                }
+                old.plan.refresh_mapped(&old.values,&values,&mapping,stats,l)?
+            }else{
+                let cols=values.iter().copied().enumerate()
+                    .filter_map(|(index,v)|v.map(|value|Column{index,value})).collect();
+                let mut plan=Quotient::build(cols,stats,l)?;
+                plan.prepare_lifting(&values,0,stats,l)?;
+                plan
+            };
+            // Publication happens only after a complete exact refresh.
+            if let Some(old)=&mut self.saturation{plan.inherit_cache(&mut old.plan);}
+            self.saturation=Some(SaturationSnapshot{ids,values,plan});
+            self.saturation_dirty=false;
+            stats.quotient_plan_builds=1;
+        }else{stats.quotient_plan_hits=1;}
+        Ok(())
+    }
+    fn admit_batch(&self,targets:&[TritVector],witnesses:bool)->Result<(),Gf3Error>{
+        if targets.len()>MAX_BATCH_TARGETS{return Err(Gf3Error::WorkBudget);}
+        if targets.iter().any(|t|!t.valid(self.width)){return Err(Gf3Error::InvalidShape);}
+        if witnesses&&targets.len().saturating_mul(self.len())>MAX_BATCH_WITNESS_SLOTS{
+            return Err(Gf3Error::WorkBudget);
+        }
+        Ok(())
+    }
+    /// Batch queries share one exact saturation plan and one work
+    /// budget. Results preserve input order, including duplicates.
+    /// On any resource error, no partial result is returned.
+    pub fn solve_many_saturated(&mut self,targets:&[TritVector])->Result<BatchReachResult,Gf3Error>{
+        self.admit_batch(targets,true)?;
+        let l=self.limits;let mut stats=ReachStats::default();
+        if targets.is_empty(){return Ok(BatchReachResult{witnesses:Vec::new(),stats});}
+        tick(&mut stats,l,targets.len())?;
+        self.ensure_saturation(&mut stats)?;
+        let snapshot=self.saturation.as_mut().ok_or(Gf3Error::Invariant)?;
+        let results=snapshot.plan.solve_many(&snapshot.values,targets,&mut stats,l)?;
+        let mut witnesses=Vec::with_capacity(targets.len());
+        for bits in results{
+            let witness=if let Some(bits)=bits{
+                tick(&mut stats,l,snapshot.ids.len())?;
+                let ids:Vec<_>=snapshot.ids.iter().copied().zip(bits)
+                    .filter_map(|(id,take)|take.then_some(id)).collect();
+                Some(ids)
+            }else{None};
+            witnesses.push(witness);
+        }
+        for (&target,witness) in targets.iter().zip(&witnesses){
+            if let Some(ids)=witness{
+                tick(&mut stats,l,ids.len())?;
+                if !self.verify(target,ids){return Err(Gf3Error::Invariant);}
+            }
+        }
+        Ok(BatchReachResult{witnesses,stats})
+    }
+    /// Exact feasibility only: quotient membership suffices because
+    /// all removed directions are saturated. No full witness output
+    /// or saturated-pair lifting is required. This is not a counting
+    /// interface and resource exhaustion remains an error.
+    pub fn check_many_saturated(&mut self,targets:&[TritVector])->Result<BatchFeasibilityResult,Gf3Error>{
+        self.admit_batch(targets,false)?;
+        let l=self.limits;let mut stats=ReachStats::default();
+        if targets.is_empty(){return Ok(BatchFeasibilityResult{reachable:Vec::new(),stats});}
+        tick(&mut stats,l,targets.len())?;
+        self.ensure_saturation(&mut stats)?;
+        let snapshot=self.saturation.as_mut().ok_or(Gf3Error::Invariant)?;
+        let reachable=snapshot.plan.check_many(snapshot.ids.len(),targets,&mut stats,l)?;
+        Ok(BatchFeasibilityResult{reachable,stats})
     }
     fn solve_uncached(&mut self,target:TritVector,mut stats:ReachStats,
         reduced:Option<(TritVector,TritVector)>)->Result<IndexedReachResult,Gf3Error>{
@@ -695,6 +765,44 @@ mod tests{
         assert_eq!(r.stats.adaptive_basis_queries,1);
     }
 
+    #[test]
+    fn public_batches_reuse_the_same_plan_and_return_stable_ids_in_input_order(){
+        let l=ReachLimits::default();let mut i=IncrementalReach::new(2,l).unwrap();
+        i.insert(90,unit(0)).unwrap();i.insert(10,unit(0)).unwrap();
+        i.insert(50,unit(1)).unwrap();
+        let targets=[v(2,1),v(1,2),v(2,1),v(0,0)];
+        let checked=i.check_many_saturated(&targets).unwrap();
+        assert_eq!(checked.reachable,vec![true,false,true,true]);
+        assert_eq!(checked.stats.quotient_plan_builds,1);
+        assert_eq!(checked.stats.batch_lift_solves,0);
+        let batch=i.solve_many_saturated(&targets).unwrap();
+        assert_eq!(batch.stats.quotient_plan_hits,1);
+        assert_eq!(batch.stats.batch_residual_solves,3);
+        assert_eq!(batch.stats.batch_lift_solves,2);
+        assert_eq!(batch.stats.batch_duplicate_targets,1);
+        assert_eq!(batch.witnesses[0],Some(vec![10,50,90]));
+        assert_eq!(batch.witnesses[0],batch.witnesses[2]);
+        assert_eq!(batch.witnesses[1],None);
+        assert_eq!(batch.witnesses[3],Some(vec![]));
+        for (&target,witness) in targets.iter().zip(batch.witnesses){
+            if let Some(ids)=witness{assert!(i.verify(target,&ids));}
+        }
+        i.remove(50).unwrap();
+        let checked=i.check_many_saturated(&targets).unwrap();
+        assert_eq!(checked.reachable,vec![false,false,false,true]);
+        assert_eq!(checked.stats.quotient_prefix_reused,1);
+    }
+    #[test]
+    fn batch_limits_and_invalid_shapes_never_return_partial_results(){
+        let l=ReachLimits{max_work:20,..ReachLimits::default()};
+        let mut i=IncrementalReach::new(1,l).unwrap();
+        i.insert(1,unit(0)).unwrap();
+        assert_eq!(i.check_many_saturated(&[]).unwrap().reachable,Vec::<bool>::new());
+        assert_eq!(i.solve_many_saturated(&[unit(0),unit(1)]),Err(Gf3Error::InvalidShape));
+        assert_eq!(i.check_many_saturated(&vec![unit(0);MAX_BATCH_TARGETS+1]),Err(Gf3Error::WorkBudget));
+        assert_eq!(i.check_many_saturated(&[unit(0);20]),Err(Gf3Error::WorkBudget));
+        assert_eq!(i.solve(unit(0)).unwrap().witness,Some(vec![1]));
+    }
     #[test]
     fn independent_append_never_recoordinates_existing_columns(){
         let mut i=IncrementalReach::new(128,ReachLimits::default()).unwrap();
