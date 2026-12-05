@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc,Condvar,Mutex,MutexGuard,atomic::{AtomicU64,AtomicUsize,Ordering}};
 mod row_merge;
 
-fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
+pub(super) fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
     Ok(Entry{names:e.names.clone(),types:e.types.clone(),rows:e.rows,
         dictionary:e.dictionary.clone(),defaults:e.defaults.clone(),not_null:e.not_null.clone(),
         checks:e.checks.clone(),keys:e.keys.clone(),foreign:e.foreign.clone(),
@@ -418,6 +418,24 @@ struct Transaction{
     failed:bool,_lease:SnapshotLease,
 }
 impl Transaction{
+    #[cfg(feature="arrow")]
+    fn import_arrow<R:super::arrow::RecordBatchReader>(&mut self,schema:&str,table:&str,reader:R,mode:super::arrow::ImportMode)->Result<usize,DatabaseError>{
+        let key=sql::object_key(&schema.to_ascii_lowercase(),&table.to_ascii_lowercase());
+        let before=self.view.catalog.get(&key).map_or(0,|e|e.rows);
+        let count=self.view.import_arrow(schema,table,reader,mode)?;
+        if mode==super::arrow::ImportMode::Create{
+            self.mark_schema(key);
+        }else if count!=0&&!self.schema_dirty(&key){
+            let after=self.view.catalog.get(&key).ok_or_else(||error("missing Arrow import table"))?.rows;
+            if after.checked_sub(before)!=Some(count){return Err(error("Arrow append row count mismatch"));}
+            let index=self.indices.get_mut(&key).ok_or_else(||error("missing Arrow import row index"))?;
+            if index.len()!=before{return Err(error("Arrow import row identity mismatch"));}
+            let ids=allocate(&self.ids,count,PENDING)?;
+            Arc::make_mut(index).extend_from_slice(&ids);
+            self.writes.entry(key).or_default().created.extend(ids.into_iter().map(|r|r.id));
+        }
+        Ok(count)
+    }
     fn schema_dirty(&self,name:&str)->bool{self.type_ddl||self.schema_writes.contains(name)}
     fn mark_schema(&mut self,name:String){
         self.writes.remove(&name);self.indices.remove(&name);self.schema_writes.insert(name);
@@ -520,6 +538,43 @@ impl Transaction{
 /// behavior). Dropping a connection discards its uncommitted snapshot.
 pub struct SqlConnection{shared:MvccDatabase,active:Option<Transaction>,random:RandomState}
 impl SqlConnection{
+    #[cfg(feature="arrow")]
+    pub fn query_arrow(&mut self,query:&str)->Result<super::arrow::RecordBatch,DatabaseError>{
+        if let Some(tx)=self.active.as_mut(){
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            let result=tx.view.query_arrow(query);
+            if result.is_err(){tx.failed=true;}
+            result
+        }else{
+            let mut tx=self.shared.start(self.random.clone())?;
+            tx.view.query_arrow(query)
+        }
+    }
+    #[cfg(feature="arrow")]
+    pub fn arrow_table(&mut self,schema:&str,table:&str)->Result<super::arrow::OwnedArrowTableReader,DatabaseError>{
+        if let Some(tx)=self.active.as_mut(){
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            let result=tx.view.owned_arrow_table(schema,table);
+            if result.is_err(){tx.failed=true;}
+            result
+        }else{
+            let tx=self.shared.start(self.random.clone())?;
+            tx.view.owned_arrow_table(schema,table)
+        }
+    }
+    #[cfg(feature="arrow")]
+    pub fn import_arrow<R:super::arrow::RecordBatchReader>(&mut self,schema:&str,table:&str,reader:R,mode:super::arrow::ImportMode)->Result<usize,DatabaseError>{
+        if let Some(tx)=self.active.as_mut(){
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            let result=tx.import_arrow(schema,table,reader,mode).and_then(|n|{self.shared.reserve(tx)?;Ok(n)});
+            if result.is_err(){tx.failed=true;}
+            result
+        }else{
+            let mut tx=self.shared.start(self.random.clone())?;
+            let n=tx.import_arrow(schema,table,reader,mode)?;
+            self.shared.reserve(&tx)?;self.shared.publish(&mut tx)?;Ok(n)
+        }
+    }
     pub fn in_transaction(&self)->bool{self.active.is_some()}
     pub fn is_aborted(&self)->bool{self.active.as_ref().is_some_and(|tx|tx.failed)}
     pub fn begin(&mut self)->Result<(),DatabaseError>{
@@ -1270,5 +1325,37 @@ mod transactional_index_tests{
         let db=MvccDatabase::open(&path,Limits::default()).unwrap();
         assert!(db.connect().execute("CREATE TABLE s.t(x BIGINT)").is_err());
         drop(db);std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+
+#[cfg(all(test,feature="arrow"))]
+mod arrow_mvcc_tests{
+    use super::*;
+    use arrow_array::{Int64Array,RecordBatch,RecordBatchIterator,RecordBatchReader};
+    use arrow_schema::{DataType,Field,Schema};
+    use crate::database::{arrow::ImportMode,Value};
+    fn batch(v:i64)->RecordBatch{
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true)]));
+        RecordBatch::try_new(schema,vec![Arc::new(Int64Array::from(vec![v]))]).unwrap()
+    }
+    fn reader(v:i64)->impl RecordBatchReader{
+        let b=batch(v);let schema=b.schema();RecordBatchIterator::new(vec![Ok(b)],schema)
+    }
+    #[test]
+    fn arrow_import_respects_snapshot_and_concurrent_appends(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.import_arrow("main","t",reader(1),ImportMode::Create).unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.import_arrow("main","t",reader(2),ImportMode::Append).unwrap();
+        b.import_arrow("main","t",reader(3),ImportMode::Append).unwrap();
+        a.commit().unwrap();b.commit().unwrap();
+        let ResultSet::Rows{rows,..}=a.execute("SELECT x FROM t ORDER BY x").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)],vec![Value::Integer(3)]]);
+        let old=a.arrow_table("main","t").unwrap();
+        b.execute("INSERT INTO t VALUES (4)").unwrap();
+        assert_eq!(old.map(|r|r.unwrap().num_rows()).sum::<usize>(),3);
+        a.begin().unwrap();a.import_arrow("main","t",reader(5),ImportMode::Append).unwrap();a.rollback().unwrap();
+        assert_eq!(a.query_arrow("SELECT x FROM t").unwrap().num_rows(),4);
     }
 }

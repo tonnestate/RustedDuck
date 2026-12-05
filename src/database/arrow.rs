@@ -265,9 +265,23 @@ fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
     })
 }
 
+fn payload_bytes(v:&Value)->usize{
+    match v{
+        Value::Text(s)=>s.len(),Value::Blob(b)=>b.len(),
+        Value::TextList(v)=>v.iter().map(|x|x.as_ref().map_or(8,|s|s.len().saturating_add(8))).fold(0usize,usize::saturating_add),
+        Value::BigIntList(v)=>v.len().saturating_mul(16),
+        Value::UBigIntList(v)=>v.len().saturating_mul(16),
+        Value::BoolList(v)=>v.len().saturating_mul(2),
+        Value::FloatList(v)=>v.len().saturating_mul(16),
+        Value::DecimalList(v)=>v.len().saturating_mul(48),
+        _=>32,
+    }
+}
 fn batch_from_rows(schema:SchemaRef,types:&[LogicalType],rows:&[Vec<Value>])->Result<RecordBatch,ArrowError>{
     if types.len()!=schema.fields().len()||rows.iter().any(|r|r.len()!=types.len())||
         rows.len().saturating_mul(types.len())>MAX_CELLS{return Err(invalid("Arrow result shape or cell limit"));}
+    let payload=rows.iter().flatten().map(payload_bytes).fold(0usize,usize::saturating_add);
+    if payload>MAX_BATCH_BYTES{return Err(invalid("Arrow batch payload limit"));}
     let mut columns=Vec::with_capacity(types.len());let mut bytes=0usize;
     for (i,t) in types.iter().enumerate(){
         let column=array(*t,&rows.iter().map(|r|r[i].clone()).collect::<Vec<_>>())?;
@@ -300,6 +314,18 @@ impl Iterator for ArrowTableReader<'_>{
 }
 impl RecordBatchReader for ArrowTableReader<'_>{fn schema(&self)->SchemaRef{self.schema.clone()}}
 
+/// An owned storage snapshot for connection-level or FFI streaming.
+pub struct OwnedArrowTableReader{entry:Entry,schema:SchemaRef,block:usize,failed:bool}
+impl Iterator for OwnedArrowTableReader{
+    type Item=Result<RecordBatch,ArrowError>;
+    fn next(&mut self)->Option<Self::Item>{
+        let mut reader=ArrowTableReader{entry:&self.entry,schema:self.schema.clone(),block:self.block,failed:self.failed};
+        let result=reader.next();
+        self.block=reader.block;self.failed=reader.failed;result
+    }
+}
+impl RecordBatchReader for OwnedArrowTableReader{fn schema(&self)->SchemaRef{self.schema.clone()}}
+
 /// The mode is explicit: CREATE never replaces a table, APPEND never
 /// changes its schema. Both are atomic over the complete reader.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -311,6 +337,10 @@ impl Database{
         let nullable=entry.not_null.iter().map(|n|!*n).collect::<Vec<_>>();
         let schema=arrow_schema(&entry.names,&entry.types,&nullable).map_err(arrow_error)?;
         Ok(ArrowTableReader{entry,schema,block:0,failed:false})
+    }
+    pub fn owned_arrow_table(&self,schema:&str,table:&str)->Result<OwnedArrowTableReader,DatabaseError>{
+        let reader=self.arrow_table(schema,table)?;
+        Ok(OwnedArrowTableReader{entry:super::mvcc::copy_entry(reader.entry)?,schema:reader.schema(),block:0,failed:false})
     }
     /// Typed SELECT, including empty/all-NULL results. Native SQL
     /// result limits still apply; use arrow_table for large base scans.
@@ -388,14 +418,34 @@ impl Database{
 
 /// Write standard Arrow IPC without accumulating all record batches.
 pub fn write_arrow_file<W:Write,R:RecordBatchReader>(output:W,reader:R)->Result<(),ArrowError>{
-    let schema=reader.schema();let mut w=arrow_ipc::writer::FileWriter::try_new(output,&schema)?;
+    write_arrow_file_with_options(output,reader,arrow_ipc::writer::IpcWriteOptions::default())
+}
+pub fn write_arrow_file_with_options<W:Write,R:RecordBatchReader>(output:W,reader:R,options:arrow_ipc::writer::IpcWriteOptions)->Result<(),ArrowError>{
+    let schema=reader.schema();let mut w=arrow_ipc::writer::FileWriter::try_new_with_options(output,&schema,options)?;
     for batch in reader{let batch=batch?;if batch.schema().as_ref()!=schema.as_ref(){return Err(invalid("Arrow reader schema changed"));}w.write(&batch)?;}
     w.finish()
 }
 pub fn write_arrow_stream<W:Write,R:RecordBatchReader>(output:W,reader:R)->Result<(),ArrowError>{
-    let schema=reader.schema();let mut w=arrow_ipc::writer::StreamWriter::try_new(output,&schema)?;
+    write_arrow_stream_with_options(output,reader,arrow_ipc::writer::IpcWriteOptions::default())
+}
+pub fn write_arrow_stream_with_options<W:Write,R:RecordBatchReader>(output:W,reader:R,options:arrow_ipc::writer::IpcWriteOptions)->Result<(),ArrowError>{
+    let schema=reader.schema();let mut w=arrow_ipc::writer::StreamWriter::try_new_with_options(output,&schema,options)?;
     for batch in reader{let batch=batch?;if batch.schema().as_ref()!=schema.as_ref(){return Err(invalid("Arrow reader schema changed"));}w.write(&batch)?;}
     w.finish()
+}
+
+#[cfg(feature="arrow-ffi")]
+pub mod ffi{
+    //! Own and transfer Arrow C Stream descriptors using upstream release
+    //! callbacks. Native SQL state is not exposed as raw C pointers.
+    pub use arrow_array::ffi_stream::{FFI_ArrowArrayStream,RecordBatchStreamReader};
+    use super::{RecordBatchReader,ArrowError};
+    pub fn export_stream<R:RecordBatchReader+Send+'static>(reader:R)->FFI_ArrowArrayStream{
+        FFI_ArrowArrayStream::new(Box::new(reader))
+    }
+    pub fn import_stream(stream:FFI_ArrowArrayStream)->Result<RecordBatchStreamReader,ArrowError>{
+        RecordBatchStreamReader::try_new(stream)
+    }
 }
 
 #[cfg(test)]

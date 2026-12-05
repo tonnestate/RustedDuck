@@ -431,6 +431,26 @@ impl DurableDatabase {
 
     pub fn in_transaction(&self)->bool{self.pending.is_some()}
     pub fn column_types(&self,name:&str)->Option<&[super::LogicalType]>{self.db.column_types(name)}
+    #[cfg(feature="arrow")]
+    pub fn arrow_table(&self,schema:&str,table:&str)->Result<super::arrow::ArrowTableReader<'_>,DatabaseError>{
+        self.healthy()?;self.db.arrow_table(schema,table)
+    }
+    #[cfg(feature="arrow")]
+    pub fn query_arrow(&mut self,query:&str)->Result<super::arrow::RecordBatch,DatabaseError>{
+        self.healthy()?;self.db.query_arrow(query)
+    }
+    /// Standalone durable imports are physical autocommit mutations.
+    /// Use SqlConnection for Arrow imports inside explicit transactions.
+    #[cfg(feature="arrow")]
+    pub fn import_arrow<R:super::arrow::RecordBatchReader>(&mut self,schema:&str,table:&str,reader:R,mode:super::arrow::ImportMode)->Result<usize,DatabaseError>{
+        let mut candidate=super::mvcc::snapshot(self.mvcc_committed()?)?;
+        let n=candidate.import_arrow(schema,table,reader,mode)?;
+        if n!=0||mode==super::arrow::ImportMode::Create{
+            let name=sql::object_key(&schema.to_ascii_lowercase(),&table.to_ascii_lowercase());
+            self.mvcc_publish(candidate,&BTreeSet::from([name]))?;
+        }
+        Ok(n)
+    }
 
     /// Explicit transactions use a single framed commit record. Failed
     /// statements do not enter the batch; successful preceding members
@@ -2394,5 +2414,29 @@ mod fixed_array_recovery_tests{
         }
         let _=std::fs::remove_file(&path);
         for suffix in [".wal",".pages",".pages.alt",".lock"]{let _=std::fs::remove_file(format!("{}{suffix}",path.display()));}
+    }
+}
+
+
+#[cfg(all(test,feature="arrow",unix))]
+mod arrow_durable_tests{
+    use super::*;
+    use arrow_array::{Int64Array,RecordBatch,RecordBatchIterator};
+    use arrow_schema::{DataType,Field,Schema};
+    use std::sync::Arc;
+    use crate::database::arrow::ImportMode;
+    #[test]
+    fn arrow_import_recovers_through_physical_wal(){
+        let root=std::env::temp_dir().join(format!("rd-arrow-wal-{}-{}",std::process::id(),super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("test.rdb");
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,false)]));
+        let batch=RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(vec![7,9]))]).unwrap();
+        {
+            let mut db=DurableDatabase::open(&path,super::super::Limits::default()).unwrap();
+            db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(batch)],schema),ImportMode::Create).unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,super::super::Limits::default()).unwrap();
+        assert_eq!(db.query_arrow("SELECT x FROM t ORDER BY x").unwrap().num_rows(),2);
+        db.checkpoint().unwrap();drop(db);std::fs::remove_dir_all(root).unwrap();
     }
 }
