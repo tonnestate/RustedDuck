@@ -3533,6 +3533,28 @@ mod tests{
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
+    #[test]fn recursive_parameter_metadata_matches_native_ctas_without_running_recursion(){
+        unsafe{
+            let(mut db,mut c,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut c),0);
+            assert_eq!(duckdb_query(c,b"CREATE TABLE seed(k BIGINT,v INTEGER)\0".as_ptr().cast(),ptr::null_mut()),0);
+            let sql=b"WITH RECURSIVE r(k,v) USING KEY(k,SUM(v)) AS (SELECT * FROM seed UNION ALL SELECT k,v FROM r WHERE v<?) SELECT v FROM r WHERE v=?\0";
+            assert_eq!(duckdb_prepare(c,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!(duckdb_param_type(stmt,1),4);assert_eq!(duckdb_param_type(stmt,2),16);
+            duckdb_destroy_prepare(&mut stmt);
+            let sql=b"WITH RECURSIVE r(k,v) AS (SELECT * FROM seed UNION ALL SELECT k,CAST(v AS BIGINT) FROM r WHERE v=?) SELECT v FROM r WHERE v=?\0";
+            assert_eq!(duckdb_prepare(c,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!((duckdb_param_type(stmt,1),duckdb_param_type(stmt,2)),(0,0));
+            duckdb_destroy_prepare(&mut stmt);
+            let sql=b"CREATE TABLE result AS WITH RECURSIVE r(k,v) USING KEY(k,SUM(v)) AS (SELECT * FROM seed UNION ALL SELECT k,v FROM r WHERE v<0) SELECT v FROM r\0";
+            assert_eq!(duckdb_query(c,sql.as_ptr().cast(),ptr::null_mut()),0);
+            let sql=b"SELECT v FROM result WHERE v=?\0";
+            assert_eq!(duckdb_prepare(c,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!(duckdb_param_type(stmt,1),16);
+            duckdb_destroy_prepare(&mut stmt);duckdb_disconnect(&mut c);duckdb_close(&mut db);
+        }
+    }
     #[test]fn parameter_metadata_preserves_cte_shadowing_and_derived_schema_aliases(){
         unsafe{
             let(mut db,mut c)=(ptr::null_mut(),ptr::null_mut());
