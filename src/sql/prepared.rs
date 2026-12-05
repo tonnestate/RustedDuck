@@ -252,6 +252,33 @@ impl PreparedSql{
                     _=>{},
                 }
             }
+            // The registration snapshot is entered by the connection.
+            // Inspect signatures only: no overload ranking, implicit
+            // conversion, bind callback, or constant folding is executed.
+            fn external(e:&Scalar,marker:&impl Fn(&str)->Option<usize>,evidence:&mut[Option<LogicalType>]){
+                match e{
+                    Scalar::BinaryCall(f,args)=>{
+                        if let crate::blob::Function::External(name)=f{
+                            let candidates=crate::bindings::foreign_scalar::candidates(name,args.len());
+                            for (i,arg) in args.iter().enumerate(){
+                                let ty=candidates.first().and_then(|spec|spec.parameter(i));
+                                if ty.is_some()&&candidates.iter().all(|spec|spec.parameter(i)==ty){
+                                    direct(arg,ty,marker,evidence);
+                                }
+                            }
+                        }
+                        for arg in args{external(arg,marker,evidence);}
+                    }
+                    Scalar::ListCall(_,args)|Scalar::TemporalCall(_,args)=>{
+                        for arg in args{external(arg,marker,evidence);}
+                    }
+                    Scalar::Cast(a,..)|Scalar::Not(a)|Scalar::TemporalPart(_,a,_)=>external(a,marker,evidence),
+                    Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)|Scalar::TemporalDiff(_,a,b,_)=>{
+                        external(a,marker,evidence);external(b,marker,evidence);
+                    }
+                    _=>{},
+                }
+            }
             // Only ordinary base relations with known schemas are
             // admitted here. USING/NATURAL and existence joins change
             // the visible column space and need their own binder.
@@ -287,6 +314,11 @@ impl PreparedSql{
                     for item in &q.items{
                         if let Item::Expression(e)=item{predicate(e,&all,marker,evidence);}
                     }
+                }
+                // The scalar unit has no catalog entry, but registered
+                // function signatures still determine direct arguments.
+                for item in &q.items{
+                    if let Item::Expression(e)|Item::AggregateExpression(_,e)=item{external(e,marker,evidence);}
                 }
                 for (_,branch) in &q.set_ops{select(branch,table,marker,evidence);}
             }
@@ -454,6 +486,29 @@ mod tests{
         assert_eq!(infer("SELECT CAST(? AS BIGINT),TRY_CAST(? AS DECIMAL(18,3)),?"),vec![Some(T::BigInt),Some(T::Decimal(crate::numeric::DecimalType::new(18,3).unwrap())),None]);
         assert_eq!(infer("SELECT id FROM t WHERE id=? UNION ALL SELECT id FROM t"),vec![Some(T::BigInt)]);
         assert_eq!(infer("SELECT CAST(?+1 AS BIGINT)"),vec![None]);
+    }
+    #[test]
+    fn foreign_signature_inference_never_executes_bind_callbacks(){
+        use LogicalType as T;
+        use crate::bindings::foreign_scalar::{ScalarRegistry,ScalarSpec};
+        let registry=ScalarRegistry::default();
+        let spec=|name:&str,parameters:Vec<T>,varargs:Option<T>|ScalarSpec{
+            name:name.into(),parameters,varargs,result:T::BigInt,
+            prepare:std::sync::Arc::new(|_,_|panic!("metadata must never invoke foreign bind callbacks")),
+        };
+        registry.register(vec![
+            spec("rd_metadata_unique",vec![T::BigInt,T::Date],None),
+            spec("rd_metadata_overloaded",vec![T::BigInt,T::Date],None),
+            spec("rd_metadata_overloaded",vec![T::BigInt,T::Varchar],None),
+            spec("rd_metadata_variadic",vec![T::Boolean],Some(T::Integer)),
+        ]).unwrap();
+        let _scope=registry.enter(1).unwrap();
+        let infer=|sql|PreparedSql::new(sql).unwrap().infer_parameter_types(&BTreeMap::new(),|_|None);
+        assert_eq!(infer("SELECT rd_metadata_unique(?,?)"),vec![Some(T::BigInt),Some(T::Date)]);
+        assert_eq!(infer("SELECT rd_metadata_overloaded(?,?)"),vec![Some(T::BigInt),None]);
+        assert_eq!(infer("SELECT rd_metadata_variadic(?,?,?)"),vec![Some(T::Boolean),Some(T::Integer),Some(T::Integer)]);
+        assert_eq!(infer("SELECT rd_metadata_unique($x,$x)"),vec![None]);
+        assert_eq!(infer("SELECT rd_metadata_unique(CAST(? AS BIGINT),?)"),vec![Some(T::BigInt),Some(T::Date)]);
     }
     #[test]
     fn inference_respects_join_branch_and_merge_visibility(){
