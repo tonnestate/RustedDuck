@@ -50,11 +50,16 @@ let batch = db.query_arrow("SELECT x FROM copy")?;
   timestamp lanes share existing signed values and validity allocations
   with Arrow, even in mixed base-table blocks. Other columns are converted
   independently. The exported batch retains the immutable owner.
-- CREATE imports whose complete batch consists of these matching signed
-  physical types retain Arrow's value allocations in native flat storage.
-  NULL validity is normalized, and constant lanes can be compressed.
-  Native range checks, row limits and NOT NULL checks still apply.
-  APPEND retains the ordinary constraint-aware conversion path.
+- CREATE and APPEND imports retain matching signed physical value
+  allocations independently in mixed batches. Other lanes use the
+  same native logical encoder as SQL INSERT. On little-endian hosts
+  whole-word aligned validity buffers can also be retained; other
+  bitmaps are rebased. Constant lanes may be compressed.
+  Native range, row, NOT NULL, CHECK, unique/expression-key and foreign
+  key checks apply before publication. Late reader failures discard the
+  whole staged import. Concurrent MVCC appends retain immutable lanes
+  where possible, translating dictionary coordinates as needed.
+  Noncontiguous row gathers or durable serialization may require copying.
 - Python exposes register/unregister, arrow, fetch_record_batch and
   fetch_arrow_table via the CPU C Stream capsule protocol; the cursor
   exports its already-executed unread rows. PyArrow is required only for
@@ -105,8 +110,8 @@ Untyped Arrow Null imports as nullable INTEGER; its original Null
 schema is not retained. Remaining gaps include other physical encodings
 and logical domains, lazy scans and complete DuckDB registration semantics,
 DuckDB-specific Arrow C ABI and remaining language-binding parity,
-zero-copy mixed-type/APPEND import, further physical export lanes and
-cross-implementation conformance tests.
+zero-copy support for additional physical types, non-aligned bitmaps,
+further physical export lanes and cross-implementation conformance tests.
 IPC parsing uses arrow-rs; the adapter applies native resource bounds
 after decoding record batches, not as a pre-allocation sandbox.
 The code is source-level implementation only until local build and tests
