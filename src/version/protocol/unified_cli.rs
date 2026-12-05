@@ -118,18 +118,20 @@ impl UnifiedDatabase{
                 if items.is_empty(){return Err(invalid("empty unified batch"));}
                 let mut commands=Vec::with_capacity(items.len());
                 for item in items{
-                    let member=Fields::parse(item)?;member.allow(&["sql","knowledge","capture_sql"])?;
-                    match (member.optional("sql"),member.optional("knowledge"),member.optional("capture_sql")){
-                        (Some(sql),None,None)=>commands.push(UnifiedCommand::Sql(super::text(sql)?)),
-                        (None,Some(knowledge),None) if matches!(&knowledge.kind,Kind::Object(_))=>
+                    let member=Fields::parse(item)?;member.allow(&["sql","knowledge","capture_sql","refresh_sql"])?;
+                    match (member.optional("sql"),member.optional("knowledge"),member.optional("capture_sql"),member.optional("refresh_sql")){
+                        (Some(sql),None,None,None)=>commands.push(UnifiedCommand::Sql(super::text(sql)?)),
+                        (None,Some(knowledge),None,None) if matches!(&knowledge.kind,Kind::Object(_))=>
                             commands.push(UnifiedCommand::Knowledge(knowledge.raw(input))),
-                        (None,None,Some(capture))=>{
+                        (None,None,None,Some(refresh)) if matches!(&refresh.kind,Kind::Object(_))=>
+                            commands.push(UnifiedCommand::RefreshSql(refresh.raw(input))),
+                        (None,None,Some(capture),None)=>{
                             let capture=Fields::parse(capture)?;
                             capture.allow(&["sql","branch","expected"])?;
                             commands.push(UnifiedCommand::CaptureSql{sql:capture.text("sql")?,
                                 branch:capture.text("branch")?,expected:capture.id("expected")?});
                         }
-                        _=>return Err(invalid("one SQL, knowledge or capture member required")),
+                        _=>return Err(invalid("one SQL, knowledge, capture or refresh member required")),
                     }
                 }
                 // 512 covers the fixed envelope, revision and byte counters
