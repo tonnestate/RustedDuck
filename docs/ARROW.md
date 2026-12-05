@@ -37,7 +37,8 @@ let batch = db.query_arrow("SELECT x FROM copy")?;
   use SqlConnection for explicit MVCC transactions, concurrent appends and rollback.
 - C Stream import/export transfers an owned descriptor. The native
   `arrow-ffi` ABI exposes `rd_arrow_query`, `rd_arrow_table`,
-  `rd_arrow_import`, `rd_arrow_register` and `rd_arrow_unregister`.
+  `rd_arrow_import`, `rd_arrow_register`, `rd_arrow_register_lazy` and
+  `rd_arrow_unregister`.
   These are RustedDuck symbols, not a DuckDB binary ABI.
 - `SqlConnection::register_arrow(name, reader)` consumes the reader into
   a session-local read-only native relation. SELECT and typed/Arrow reads
@@ -46,6 +47,18 @@ let batch = db.query_arrow("SELECT x FROM copy")?;
   name collisions fail. CTAS and INSERT SELECT resolve registered inputs
   before publishing ordinary tracked SQL writes; registered targets are
   read-only.
+- `register_arrow_lazy(name, reader)` and `rd_arrow_register_lazy` transfer
+  an owned, Send-capable reader and validate its declared schema without
+  consuming rows. Native SQL resolves referenced registrations before
+  reading them; unused sources are normally untouched (dependency
+  analysis conservatively admits a source when it cannot decide).
+  On the first read the entire source is validated and cached as a
+  session-local native snapshot. Failed or changed-schema streams
+  remain failed until unregister; unregistering an unused source drops
+  it without consuming batches. This is deferred materialization, not
+  streaming SQL execution, projection/predicate pushdown or LIMIT
+  pushdown. The Python adapter remains eager to avoid executing Python
+  producer callbacks under a native connection lock.
 - On little-endian hosts, flat BIGINT, microsecond TIME and compatible
   timestamp lanes share existing signed values and validity allocations
   with Arrow, even in mixed base-table blocks. Other columns are converted
@@ -108,7 +121,8 @@ not retained by the native UTC domain.
 
 Untyped Arrow Null imports as nullable INTEGER; its original Null
 schema is not retained. Remaining gaps include other physical encodings
-and logical domains, lazy scans and complete DuckDB registration semantics,
+and logical domains, streaming scans/pushdown after deferred registration
+and complete DuckDB registration semantics,
 DuckDB-specific Arrow C ABI and remaining language-binding parity,
 zero-copy support for additional physical types, non-aligned bitmaps,
 further physical export lanes and cross-implementation conformance tests.
