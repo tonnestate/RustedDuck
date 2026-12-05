@@ -1568,4 +1568,147 @@ mod tests{
         assert!(stats.incremental);assert_eq!(stats.reused_blocks,0);
     }
 
+
+    #[test]
+    fn incremental_join_count_reuses_unaffected_pairs_across_reopen(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let last=crate::query::BLOCK_ROWS*2;
+        let values=(0..=last).map(|i|format!("({i},{})",i%19))
+            .collect::<Vec<_>>().join(",");
+        let a=format!("INSERT INTO a VALUES {values}");
+        let b=format!("INSERT INTO b VALUES {values}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(id BIGINT, k BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE b(id BIGINT, k BIGINT)"),
+            UnifiedCommand::Sql(&a),UnifiedCommand::Sql(&b)
+        ]).unwrap();
+        let sql="SELECT COUNT(*) FROM a JOIN b ON a.k = b.k WHERE a.id >= 0";
+        let expected=db.read_sql().unwrap().execute(sql).unwrap();
+        let (actual,cold)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);
+        assert!(cold.incremental&&cold.join_pairs);
+        assert_eq!(cold.executed_blocks,9);assert_eq!(cold.reused_blocks,0);
+        let (actual,warm)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);assert_eq!(warm.reused_blocks,9);
+        let update=format!("UPDATE a SET k = NULL WHERE id = {last}");
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        drop(db);
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.revision().unwrap(),second.revision);
+        let expected=db.read_sql().unwrap().execute(sql).unwrap();
+        let (actual,partial)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);assert!(partial.join_pairs);
+        assert_eq!(partial.executed_blocks,3);assert_eq!(partial.reused_blocks,6);
+        // Right-side change exercises pair identity independently.
+        let update=format!("UPDATE b SET k = 99 WHERE id = {last}");
+        let third=db.execute(second.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        let (actual,partial)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap());
+        assert_eq!(partial.executed_blocks,3);assert_eq!(partial.reused_blocks,6);
+        // A non-key column that is not referenced does not invalidate
+        // this query. The right id is deliberately absent from its filter.
+        let fourth=db.execute(third.revision,&[UnifiedCommand::Sql("UPDATE b SET id = 12")]).unwrap();
+        let (actual,partial)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap());
+        assert!(partial.join_pairs);
+        // A structural block rewrite may conservatively lose pins.
+        assert_eq!(partial.executed_blocks+partial.reused_blocks,9);
+        assert_eq!(db.revision().unwrap(),fourth.revision);
+    }
+
+    #[test]
+    fn incremental_join_aggregates_groups_projection_and_fallback_match_native(){
+        let t=Temp::new();let mut l=UnifiedLimits::default();
+        l.sql.max_factor_rows=50_000_000;
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let last=crate::query::BLOCK_ROWS;
+        let a=(0..=last).map(|i|{
+            let x=if i%17==0{"NULL".to_owned()}else{format!("{}",i as i64-1000)};
+            let g=if i%11==0{"NULL".to_owned()}else{format!("{}",i%5)};
+            format!("({i},{x},{g})")
+        }).collect::<Vec<_>>().join(",");
+        let b=(0..=last).map(|i|{
+            let y=if i%13==0{"NULL".to_owned()}else{i.to_string()};
+            format!("({i},{y})")
+        }).collect::<Vec<_>>().join(",");
+        let a=format!("INSERT INTO a VALUES {a}");let b=format!("INSERT INTO b VALUES {b}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(id BIGINT, x BIGINT, g BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE b(id BIGINT, y BIGINT)"),
+            UnifiedCommand::Sql(&a),UnifiedCommand::Sql(&b)
+        ]).unwrap();
+        let queries=[
+            "SELECT COUNT(*),COUNT(a.x),SUM(a.x),MIN(b.y),MAX(b.y),AVG(a.x) FROM a JOIN b ON a.id=b.id",
+            "SELECT a.g,COUNT(*),SUM(b.y),AVG(a.x) FROM a JOIN b ON a.id=b.id GROUP BY a.g ORDER BY a.g NULLS FIRST",
+            "SELECT a.id,a.x,b.y FROM a JOIN b ON a.id=b.id ORDER BY a.id DESC,a.x,b.y LIMIT 15 OFFSET 3",
+            "SELECT COUNT(*),SUM(a.x),AVG(b.y) FROM a JOIN b ON a.id=b.id WHERE a.id < 0",
+        ];
+        for sql in queries{
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,expected,"{sql}");assert!(stats.incremental&&stats.join_pairs,"{sql}");
+            assert_eq!(stats.executed_blocks,4);
+            let (actual,warm)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,expected);assert_eq!(warm.reused_blocks,4);
+        }
+        let update=format!("UPDATE b SET y = -1 WHERE id = {last}");
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        for sql in queries{
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,expected,"{sql}");
+            assert!(stats.incremental&&stats.join_pairs);
+            assert!(stats.reused_blocks>=2);
+        }
+        for sql in [
+            "SELECT COUNT(*) FROM a LEFT JOIN b ON a.id=b.id",
+            "SELECT COUNT(*) FROM a JOIN a aa ON a.id=aa.id",
+            "SELECT a.id,b.y FROM a JOIN b ON a.id=b.id ORDER BY a.id LIMIT 2",
+        ]{
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,expected,"{sql}");assert!(!stats.incremental);
+        }
+        assert_eq!(db.revision().unwrap(),second.revision);
+    }
+
+    #[test]
+    fn incremental_join_composite_keys_nulls_and_capture_refresh_are_exact(){
+        let t=Temp::new();let mut db=UnifiedDatabase::open(&t.0,UnifiedLimits::default()).unwrap();
+        let sql="SELECT COUNT(*),SUM(a.x),AVG(a.x) FROM a JOIN b ON a.k=b.k AND a.q=b.q";
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(k BIGINT,q BIGINT,x BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE b(k BIGINT,q BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO a VALUES (1,1,7),(1,1,NULL),(1,2,-3),(NULL,1,9),(1,NULL,12)"),
+            UnifiedCommand::Sql("INSERT INTO b VALUES (1,1),(1,1),(1,2),(NULL,1),(1,NULL)"),
+            UnifiedCommand::CaptureSql{sql,branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let UnifiedReply::Knowledge(receipt)=&first.replies[4]else{panic!("capture reply")};
+        assert!(receipt.contains(r#""join_pairs":true"#));
+        let (baseline,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(baseline,db.read_sql().unwrap().execute(sql).unwrap());
+        assert_eq!(stats.reused_blocks,1);
+        let source=db.audit_sql_freshness(CommitId(1),10).unwrap().observations[0].source.clone();
+        let request=format!(r#"{{"branch":"main","expected":"1","sql":"{sql}","source":{{"key":{{"kind":"source","name":"{}"}},"digest":"{}"}},"targets":[]}}"#,source.key.name,hex(&source.digest));
+        assert!(db.execute(first.revision,&[
+            UnifiedCommand::Sql("DELETE FROM b WHERE k = 1"),
+            UnifiedCommand::RefreshSql(&request),
+            UnifiedCommand::Sql("INSERT INTO absent VALUES (1)")
+        ]).is_err());
+        let (after,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(after,baseline);assert_eq!(stats.reused_blocks,1);
+        let second=db.execute(first.revision,&[
+            UnifiedCommand::Sql("DELETE FROM b WHERE k = 1"),
+            UnifiedCommand::RefreshSql(&request)
+        ]).unwrap();
+        let UnifiedReply::Knowledge(receipt)=&second.replies[1]else{panic!("refresh reply")};
+        assert!(receipt.contains(r#""result_matches":false"#));
+        assert!(receipt.contains(r#""join_pairs":true"#));
+        let check=db.recheck_sql_observation(CommitId(1),&source,sql).unwrap();
+        assert!(!check.result_matches);assert!(check.result_stats.join_pairs);
+        let expected=db.read_sql().unwrap().execute(sql).unwrap();
+        assert_eq!(db.query_sql(sql).unwrap(),expected);
+    }
+
 }
