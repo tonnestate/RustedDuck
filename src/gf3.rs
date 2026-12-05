@@ -163,6 +163,9 @@ pub struct ReachStats{
     pub quotient_delta_group_hits:usize,
     pub quotient_delta_group_solves:usize,
     pub quotient_delta_group_entries:usize,
+    pub quotient_delta_projection_builds:usize,
+    pub quotient_delta_projection_hits:usize,
+    pub quotient_delta_projection_coordinates:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
