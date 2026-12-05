@@ -572,7 +572,7 @@ fn split_shell(script: &str) -> Vec<(&str, bool)> {
             content = true;
             quote = c;
         } else if c == b'.' && !content && next.is_some_and(|b| b.is_ascii_alphabetic())
-            && script[..i].rsplit('\n').next().is_some_and(|line| line.trim().is_empty()) {
+            && script[..i].rsplit(|ch| ch == '\n' || ch == '\r').next().is_some_and(|line| line.trim().is_empty()) {
             let begin = i;
             while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { i += 1; }
             result.push((&script[begin..i], true));
@@ -851,6 +851,23 @@ mod sql_cli_tests {
         assert_eq!(split_sql("SELECT \"a;b\";").len(), 1);
         assert_eq!(split_sql("/* unterminated").len(), 1);
         assert!(split_sql(" -- comment;\n ; /* ok */").is_empty());
+    }
+    #[test]
+    fn shell_dot_commands_recognize_cr_only_and_crlf_lines() {
+        for newline in ["\r", "\r\n", "\n"] {
+            let script = format!(".mode json{newline}SELECT 1 AS n;{newline}.quit{newline}SELECT 2;");
+            let parts = split_shell(&script);
+            assert_eq!(parts.len(), 4);
+            assert_eq!(parts[0], (".mode json", true));
+            assert_eq!(parts[2], (".quit", true));
+            let mut database = MvccDatabase::default();
+            let mut db = database.connect();
+            let mut state = ShellState::default();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            run_shell_script(&mut database, &mut db, &mut state, &script, &mut out, &mut err, 0).unwrap();
+            assert!(err.is_empty());
+            assert_eq!(out, b"[{\"n\":1}]\n");
+        }
     }
     #[test]
     fn csv_export_import_preserves_empty_text_and_null() {
