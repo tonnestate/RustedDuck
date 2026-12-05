@@ -783,7 +783,7 @@ impl Database{
             return Err(error("INSERT SELECT column count mismatch"));
         }
         if rows.is_empty()&&conflict.updates(){
-            conflict::validate_assignments(entry,&conflict)?;
+            conflict::validate_assignments(entry,&name,&conflict)?;
         }
         let count=entry.rows.checked_add(rows.len()).ok_or_else(||error("row count overflow"))?;
         if !conflict.handles_conflict()&&count>self.limits.max_table_rows{return Err(error("table row limit"));}
@@ -1332,7 +1332,7 @@ impl Database{
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
                 if conflict.updates(){
-                    return conflict::upsert(entry,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows,output,insert_trace,defer);
+                    return conflict::upsert(entry,&name,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows,output,insert_trace,defer);
                 }
                 // Bind text predicates after staging dictionary additions.
                 let checks=compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;

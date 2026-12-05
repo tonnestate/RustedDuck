@@ -342,7 +342,7 @@ pub(crate) enum AlterAction{
     Add(String,LogicalType,Option<Input>),Drop(String),RenameColumn(String,String),RenameTable(String),
     Type(String,LogicalType),SetDefault(String,Option<Input>),SetNotNull(String,bool),AddKey(KeySpec),
 }
-pub(crate) enum UpsertValue{Excluded(String),Literal(Option<Input>),Default}
+pub(crate) enum UpsertValue{Excluded(String),Literal(Option<Input>),Default,Expression(String)}
 pub(crate) enum ConflictAction{
     Error,Ignore(Option<Vec<String>>),
     Update(Option<Vec<String>>,Vec<(String,UpsertValue)>),Replace,
@@ -757,10 +757,25 @@ impl Parser<'_> {
         loop{
             if assignments.len()>=256{return Err("UPSERT assignment limit".into());}
             let column=self.ident()?;self.expect(Token::Op(Compare::Eq))?;
-            let value=if self.eat("excluded"){
-                self.expect(Token::Dot)?;UpsertValue::Excluded(self.ident()?)
-            }else if self.eat("default"){UpsertValue::Default}
-            else{UpsertValue::Literal(self.input()?)};
+            let start=self.at;
+            let direct=(||->Result<UpsertValue,String>{
+                Ok(if self.eat("excluded"){
+                    self.expect(Token::Dot)?;UpsertValue::Excluded(self.ident()?)
+                }else if self.eat("default"){UpsertValue::Default}
+                else{UpsertValue::Literal(self.input()?)})
+            })();
+            let boundary=|p:&Self|matches!(p.peek(),None|Some(Token::Comma|Token::Semi))||
+                matches!(p.peek(),Some(Token::Word(w)) if w=="returning");
+            let value=match direct{
+                Ok(value) if boundary(self)=>value,
+                _=>{
+                    self.at=start;
+                    self.scalar(0)?;
+                    let source=render_tokens(&self.tokens[start..self.at]);
+                    if source.len()>MAX_CHECK_BYTES{return Err("UPSERT expression length limit".into());}
+                    UpsertValue::Expression(source)
+                }
+            };
             assignments.push((column,value));
             if !self.take(Token::Comma){break;}
         }

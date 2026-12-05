@@ -95,6 +95,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
                         match value{
                             sql::UpsertValue::Excluded(name)=>write!(&mut out,"EXCLUDED.{}",sql::delimited_identifier(name))?,
                             sql::UpsertValue::Default=>out.write_str("DEFAULT")?,
+                            sql::UpsertValue::Expression(source)=>out.write_str(source)?,
                             sql::UpsertValue::Literal(None)=>out.write_str("NULL")?,
                             sql::UpsertValue::Literal(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
                             sql::UpsertValue::Literal(Some(sql::Input::Real(n)))=>write!(&mut out,"{n}")?,
@@ -700,7 +701,7 @@ mod tests {
             db.execute("INSERT INTO t VALUES (1,2,0)").unwrap();
             db.execute("CREATE TABLE source(a BIGINT,b BIGINT,v BIGINT)").unwrap();
             db.execute("INSERT INTO source VALUES (2,1,42)").unwrap();
-            db.execute("INSERT INTO t SELECT * FROM source ON CONFLICT ((a+b)) DO UPDATE SET v=EXCLUDED.v").unwrap();
+            db.execute("INSERT INTO t SELECT * FROM source ON CONFLICT ((a+b)) DO UPDATE SET v=v+EXCLUDED.v").unwrap();
         }
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT a,b,v FROM t").unwrap()else{panic!("rows");};

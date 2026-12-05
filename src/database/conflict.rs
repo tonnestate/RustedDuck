@@ -173,9 +173,82 @@ pub(super) fn retain_new(entry:&Entry,arbiters:&[Arbiter],rows:Vec<Row>)->Result
 }
 
 
-enum Source{Excluded(usize),Constant(Vec<Option<i64>>)}
+// Every RHS observes the original stored row and original EXCLUDED
+// row, including when two assignments reference each other's targets.
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum InputLane{Old(usize),Excluded(usize)}
+struct AssignmentExpression{
+    inputs:Vec<InputLane>,
+    program:crate::expression::ExpressionProgram,
+}
+enum Source{Old(usize),Excluded(usize),Constant(Vec<Option<i64>>),Expression(AssignmentExpression)}
+fn bind_expression(entry:&Entry,table:&str,source:&str,target:super::LogicalType)->Result<Source,DatabaseError>{
+    use crate::sql::Scalar;
+    use crate::expression::{Expression,ExpressionProgram};
+    let expression=crate::sql::parse_index_expression(source).map_err(DatabaseError::Sql)?;
+    let resolve=|name:&crate::sql::Name|->Result<(bool,usize),DatabaseError>{
+        let excluded=match name.qualifier.as_deref(){
+            None=>false,
+            Some("excluded")=>true,
+            Some(q) if q==crate::sql::object_leaf(table)=>false,
+            _=>return Err(error("unknown UPSERT expression qualifier")),
+        };
+        let i=entry.names.iter().position(|n|n==&name.column).ok_or_else(||error("unknown UPSERT expression column"))?;
+        Ok((excluded,i))
+    };
+    if let Scalar::Column(name)=&expression{
+        let (excluded,i)=resolve(name)?;
+        if entry.types[i]==target{
+            let lane=crate::wide::start(&entry.types,i);
+            return Ok(if excluded{Source::Excluded(lane)}else{Source::Old(lane)});
+        }
+    }
+    if super::expression_index::type_name(target).is_none(){
+        return Err(error("UPSERT arithmetic assignment requires integer or BOOLEAN target"));
+    }
+    let mut dependencies=Vec::<(bool,usize)>::new();
+    super::expression_index::render(&expression,&mut |name|{
+        let dep=resolve(name)?;
+        if let Some(i)=dependencies.iter().position(|d|*d==dep){return Ok(i);}
+        let i=dependencies.len();dependencies.push(dep);Ok(i)
+    })?;
+    let types=dependencies.iter().map(|&(_,i)|entry.types[i]).collect::<Vec<_>>();
+    if types.iter().any(|&ty|super::expression_index::type_name(ty).is_none()){
+        return Err(error("UPSERT arithmetic dependencies require integer or BOOLEAN"));
+    }
+    let (mut expression,ty)=super::scalar::bind_scalar(&expression,&types,&|name|{
+        let dep=resolve(name)?;
+        let column=dependencies.iter().position(|d|*d==dep).ok_or_else(||error("unbound UPSERT dependency"))?;
+        Ok(crate::optimizer::ColumnRef{relation:0,column})
+    })?;
+    if ty!=target{
+        expression=Expression::Recode{input:Box::new(expression),source:ty,target,try_cast:false};
+    }
+    let inputs=dependencies.into_iter().map(|(excluded,i)|{
+        let lane=crate::wide::start(&entry.types,i);
+        if excluded{InputLane::Excluded(lane)}else{InputLane::Old(lane)}
+    }).collect::<Vec<_>>();
+    let program=ExpressionProgram::compile(inputs.len().max(1),&[expression]).map_err(QueryError::from)?;
+    Ok(Source::Expression(AssignmentExpression{inputs,program}))
+}
+fn evaluate_assignment(expression:&AssignmentExpression,old:&PredicateBlock,patch:&BTreeMap<usize,Row>,
+    work:&mut usize)->Result<crate::predicate::Column,DatabaseError>{
+    let n=patch.len();
+    charge(work,n.saturating_mul(expression.program.instruction_count().saturating_add(expression.inputs.len())))?;
+    let mut columns=expression.inputs.iter().map(|source|{
+        let values=patch.iter().map(|(&i,row)|match source{
+            InputLane::Old(lane)=>old.column(*lane).expect("bound old UPSERT lane").get(i),
+            InputLane::Excluded(lane)=>row[*lane],
+        }).collect();
+        crate::representation::choose(values)
+    }).collect::<Vec<_>>();
+    if columns.is_empty(){columns.push(crate::predicate::Column::constant(None,n));}
+    let block=PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?;
+    let mut result=expression.program.execute(&block,None).map_err(QueryError::from)?;
+    result.pop().ok_or_else(||error("missing UPSERT assignment result"))
+}
 struct Assignment{start:usize,width:usize,source:Source}
-fn bind_assignments(entry:&Entry,dictionary:&mut Dictionary,action:&ConflictAction)
+fn bind_assignments(entry:&Entry,table:&str,dictionary:&mut Dictionary,action:&ConflictAction)
     ->Result<Vec<Assignment>,DatabaseError>
 {
     let mut plan=Vec::new();
@@ -204,6 +277,7 @@ fn bind_assignments(entry:&Entry,dictionary:&mut Dictionary,action:&ConflictActi
                 if entry.types[from]!=ty{return Err(error("UPSERT EXCLUDED requires matching logical types"));}
                 Source::Excluded(crate::wide::start(&entry.types,from))
             }
+            UpsertValue::Expression(source)=>bind_expression(entry,table,source,ty)?,
             UpsertValue::Default=>Source::Constant(entry.defaults[start..start+width].to_vec()),
             UpsertValue::Literal(value)=>Source::Constant(dictionary.encode(ty,value.clone()).map_err(DatabaseError::Sql)?),
         };
@@ -214,8 +288,8 @@ fn bind_assignments(entry:&Entry,dictionary:&mut Dictionary,action:&ConflictActi
 }
 // SELECT with an empty result still binds every assignment. Durable
 // execution can then elide the empty materialized statement safely.
-pub(super) fn validate_assignments(entry:&Entry,action:&ConflictAction)->Result<(),DatabaseError>{
-    bind_assignments(entry,&mut entry.dictionary.clone(),action).map(|_|())
+pub(super) fn validate_assignments(entry:&Entry,table:&str,action:&ConflictAction)->Result<(),DatabaseError>{
+    bind_assignments(entry,table,&mut entry.dictionary.clone(),action).map(|_|())
 }
 fn extend_ranges(ranges:&mut [Option<(i64,i64)>],block:&PredicateBlock){
     for (i,r) in ranges.iter_mut().enumerate(){
@@ -235,7 +309,7 @@ fn validate_block(block:&mut PredicateBlock,required:&[usize],checks:&[crate::pr
 /// Bind one certified arbiter against the statement's original snapshot.
 /// Deduplicate its non-NULL input keys before resolving actions (first
 /// input wins). No source row can update the same old row twice.
-pub(super) fn upsert(entry:&mut Entry,arbiters:&[Arbiter],rows:Vec<Row>,mut dictionary:Dictionary,
+pub(super) fn upsert(entry:&mut Entry,table:&str,arbiters:&[Arbiter],rows:Vec<Row>,mut dictionary:Dictionary,
     action:ConflictAction,max_rows:usize,mut output:super::returning::Output,
     mut trace:Option<&mut super::mutation::MutationTrace>,defer:bool)->Result<ResultSet,DatabaseError>
 {
@@ -244,7 +318,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Arbiter],rows:Vec<Row>,mut dict
     if rows.len().checked_mul(width).map_or(true,|n|n>MAX_CELLS){
         return Err(error("UPSERT candidate cell limit"));
     }
-    let plan=bind_assignments(entry,&mut dictionary,&action)?;
+    let plan=bind_assignments(entry,table,&mut dictionary,&action)?;
     if rows.is_empty(){
         if let Some(t)=trace{t.order.extend(0..entry.rows);}
         return Ok(output.finish(0));
@@ -319,14 +393,27 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Arbiter],rows:Vec<Row>,mut dict
         charge(&mut work,old.row_count().saturating_mul(width))?;
         let mut columns=(0..width).map(|i|old.column(i).expect("bound column").clone()).collect::<Vec<_>>();
         for assignment in &plan{
+            let computed=match &assignment.source{
+                Source::Expression(expression)=>Some(evaluate_assignment(expression,&old,&patch,&mut work)?),
+                _=>None,
+            };
             for j in 0..assignment.width{
                 let c=assignment.start+j;
-                let value=|row:&Row|match &assignment.source{
-                    Source::Excluded(start)=>row[*start+j],
-                    Source::Constant(values)=>values[j],
-                };
-                if patch.iter().all(|(&i,row)|columns[c].get(i)==value(row)){continue;}
-                let values=(0..old.row_count()).map(|i|patch.get(&i).map_or_else(||columns[c].get(i),|row|value(row))).collect();
+                let values=patch.iter().enumerate().map(|(pos,(&i,row))|{
+                    let value=match &assignment.source{
+                        Source::Old(start)=>old.column(*start+j).expect("bound old UPSERT lane").get(i),
+                        Source::Excluded(start)=>row[*start+j],
+                        Source::Constant(values)=>values[j],
+                        Source::Expression(_)=>computed.as_ref().expect("evaluated UPSERT assignment").get(pos),
+                    };
+                    (i,value)
+                }).collect::<Vec<_>>();
+                if values.iter().all(|&(i,value)|columns[c].get(i)==value){continue;}
+                let mut updates=values.into_iter().peekable();
+                let values=(0..old.row_count()).map(|i|{
+                    if updates.peek().is_some_and(|&(row,_)|row==i){updates.next().expect("matching row").1}
+                    else{columns[c].get(i)}
+                }).collect();
                 columns[c]=crate::representation::choose(values);
             }
         }

@@ -1639,3 +1639,40 @@ mod expression_upsert_tests{
         assert_eq!(rows(&mut b,"SELECT v FROM t"),vec![vec![Value::Integer(10)]]);
     }
 }
+
+#[cfg(test)]
+mod upsert_assignment_tests{
+    use super::*;
+    use crate::database::Value;
+    fn rows(c:&mut SqlConnection,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=c.execute(q).unwrap()else{panic!("rows");};
+        rows
+    }
+    #[test]
+    fn arithmetic_upsert_reads_old_and_excluded_values_simultaneously(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,a BIGINT,b BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,10,20)").unwrap();
+        assert_eq!(rows(&mut c,"INSERT INTO t VALUES (1,2,3) ON CONFLICT(id) DO UPDATE SET a=t.a+EXCLUDED.a,b=a+EXCLUDED.b RETURNING a,b"),
+            vec![vec![Value::Integer(12),Value::Integer(13)]]);
+        c.execute("INSERT INTO t VALUES (1,0,0) ON CONFLICT DO UPDATE SET a=b,b=a").unwrap();
+        assert_eq!(rows(&mut c,"SELECT a,b FROM t"),vec![vec![Value::Integer(13),Value::Integer(12)]]);
+    }
+    #[test]
+    fn expression_overflow_cannot_partially_publish_multirow_upsert(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,10),(2,9223372036854775807)").unwrap();
+        assert!(c.execute("INSERT INTO t VALUES (1,2),(2,1),(3,4) ON CONFLICT(id) DO UPDATE SET v=v+EXCLUDED.v").is_err());
+        assert_eq!(rows(&mut c,"SELECT id,v FROM t ORDER BY id"),vec![vec![Value::Integer(1),Value::Integer(10)],
+            vec![Value::Integer(2),Value::Integer(i64::MAX as i128)]]);
+    }
+    #[test]
+    fn upsert_assignments_preserve_nulls_and_typed_old_columns(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v INTEGER,s VARCHAR,old VARCHAR)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,5,'old','previous')").unwrap();
+        c.execute("INSERT INTO t VALUES (1,NULL,'new',NULL) ON CONFLICT DO UPDATE SET v=v+EXCLUDED.v,old=s,s=EXCLUDED.s").unwrap();
+        assert_eq!(rows(&mut c,"SELECT v,s,old FROM t"),vec![vec![Value::Null,Value::Text("new".into()),Value::Text("old".into())]]);
+    }
+}
