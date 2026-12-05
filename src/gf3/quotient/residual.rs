@@ -7,7 +7,9 @@ use super::*;
 struct Component{
     mask:u128,
     columns:Vec<Column>,
-    basis:[Option<BasisRow>;128],
+    // Only actual echelon rows are retained; disjoint rank-one
+    // components do not each allocate a full 128-slot basis.
+    basis:Vec<(usize,BasisRow)>,
     groups:Vec<AffineSystem>,
     rank:usize,
 }
@@ -20,6 +22,7 @@ pub(super) struct ResidualPlan{
 fn partition(columns:&[Column],stats:&mut ReachStats,l:ReachLimits)
     ->Result<BTreeMap<u128,Vec<Column>>,Gf3Error>{
     let mut parent:[usize;128]=std::array::from_fn(|i|i);
+    stats.quotient_residual_partition_columns+=columns.len();
     for c in columns{
         tick(stats,l,1)?;
         let bits=support(c.value);
@@ -61,6 +64,8 @@ impl Component{
         let system=AffineSystem{pivot_columns:pivots,free_columns:free,target:TritVector::ZERO};
         let groups=affine_partition(&system,stats,l)?;
         stats.quotient_residual_basis_builds+=1;
+        let basis=basis.into_iter().enumerate().rev()
+            .filter_map(|(p,row)|row.map(|row|(p,row))).collect();
         Ok(Self{mask,columns,basis,groups,rank})
     }
     /// Exact set equality in the receiving slots. A component with
@@ -94,25 +99,90 @@ impl Component{
         }
         stats.quotient_residual_basis_reused+=1;
         stats.quotient_residual_columns_reused+=columns.len();
-        Ok(Some(Self{mask:self.mask,columns:mapped,basis:self.basis,groups,rank:self.rank}))
+        tick(stats,l,self.basis.len())?;
+        Ok(Some(Self{mask:self.mask,columns:mapped,basis:self.basis.clone(),groups,rank:self.rank}))
     }
 }
 impl ResidualPlan{
     pub(super) fn build(columns:&[Column],previous:Option<(&Self,&[Option<usize>])>,
         stats:&mut ReachStats,l:ReachLimits)->Result<Self,Gf3Error>{
         let mut plan=Self::default();
-        for (mask,mut columns) in partition(columns,stats,l)?{
-            columns.sort_unstable_by_key(|c|c.index);
-            plan.covered|=mask;
-            let old=previous.and_then(|(old,mapping)|old.components.iter()
-                .find(|c|c.mask==mask).map(|c|(c,mapping)));
-            let component=if let Some((old,mapping))=old{
-                if let Some(reused)=old.remap(&columns,mapping,stats,l)?{reused}
-                else{Component::build(mask,columns,stats,l)?}
-            }else{Component::build(mask,columns,stats,l)?};
-            plan.components.push(component);
+        let mut changed=Vec::new();
+        if let Some((old,mapping))=previous{
+            // Compare complete projected vectors, not just IDs or
+            // support. A modified column dirties both old and new
+            // supports. A new column dirties its full support.
+            let mut current=BTreeMap::new();
+            for &c in columns{
+                tick(stats,l,1)?;
+                if current.insert(c.index,c).is_some(){return Err(Gf3Error::Invariant);}
+            }
+            let mut matched=BTreeSet::new();
+            let mut dirty=0u128;
+            for component in &old.components{
+                for c in &component.columns{
+                    tick(stats,l,1)?;
+                    let next=mapping.get(c.index).copied().flatten()
+                        .and_then(|i|current.get(&i));
+                    if let Some(next)=next{
+                        if !matched.insert(next.index){return Err(Gf3Error::Invariant);}
+                        if next.value!=c.value{dirty|=support(c.value)|support(next.value);}
+                    }else{dirty|=support(c.value);}
+                }
+            }
+            for c in columns{
+                tick(stats,l,1)?;
+                if !matched.contains(&c.index){dirty|=support(c.value);}
+            }
+            // Old component masks are disjoint. Closing the dirty
+            // region over them once includes all unchanged columns
+            // reachable from any changed column. Every new/changed
+            // support is already included in full, so no additional
+            // propagation through new edges can leave this region.
+            for component in &old.components{
+                tick(stats,l,1)?;
+                if component.mask&dirty!=0{dirty|=component.mask;}
+            }
+            for component in &old.components{
+                if component.mask&dirty!=0{continue;}
+                let mut same=Vec::with_capacity(component.columns.len());
+                for c in &component.columns{
+                    tick(stats,l,1)?;
+                    let i=mapping.get(c.index).copied().flatten().ok_or(Gf3Error::Invariant)?;
+                    same.push(*current.get(&i).ok_or(Gf3Error::Invariant)?);
+                }
+                same.sort_unstable_by_key(|c|c.index);
+                let retained=component.remap(&same,mapping,stats,l)?.ok_or(Gf3Error::Invariant)?;
+                plan.covered|=retained.mask;plan.components.push(retained);
+            }
+            for &c in columns{
+                tick(stats,l,1)?;
+                let bits=support(c.value);
+                if bits&dirty!=0{
+                    if bits&!dirty!=0{return Err(Gf3Error::Invariant);}
+                    changed.push(c);
+                }else if bits&!plan.covered!=0{return Err(Gf3Error::Invariant);}
+            }
+        }else{
+            tick(stats,l,columns.len())?;
+            changed.extend_from_slice(columns);
         }
+        // Only dirty coordinates enter the union-find partition.
+        // Merges and splits are both handled by fresh connectivity
+        // inside that region, never by assuming old connectivity.
+        for (mask,mut columns) in partition(&changed,stats,l)?{
+            columns.sort_unstable_by_key(|c|c.index);
+            if mask&plan.covered!=0{return Err(Gf3Error::Invariant);}
+            plan.covered|=mask;
+            plan.components.push(Component::build(mask,columns,stats,l)?);
+        }
+        plan.components.sort_unstable_by_key(|c|c.mask);
         Ok(plan)
+    }
+    pub(super) fn inherit_cache(&mut self,old:&mut Self){
+        // The entire canonical key, rather than a mutable component
+        // ID, establishes cache identity. It survives graph edits.
+        self.cache=std::mem::take(&mut old.cache);
     }
     pub(super) fn solve(&mut self,target:TritVector,selected:&mut [bool],
         stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
@@ -124,7 +194,15 @@ impl ResidualPlan{
             stats.residual_nullity+=component.columns.len()-component.rank;
             if component.columns.len()!=component.rank{stats.independent_residual=false;}
             let target=TritVector{ones:target.ones&component.mask,twos:target.twos&component.mask};
-            let (residual,coords)=decompose(target,&component.basis,stats,l)?;
+            let mut residual=target;let mut coords=TritVector::ZERO;
+            for &(p,row) in &component.basis{
+                tick(stats,l,1)?;
+                let k=residual.coordinate(p);
+                if k!=0{
+                    residual=residual.quotient(row.value,p);
+                    coords=coords.add(row.coeff.scaled(k));
+                }
+            }
             stats.quotient_residual_target_reductions+=1;
             if residual!=TritVector::ZERO{return Ok(false);}
             // The component's prepared affine groups are disjoint.
@@ -162,6 +240,7 @@ mod tests{
         let mut next=ResidualPlan::build(&current,Some((&plan,&mapping)),&mut stats,l).unwrap();
         assert_eq!(stats.quotient_residual_basis_reused,1);
         assert_eq!(stats.quotient_residual_basis_builds,1);
+        assert_eq!(stats.quotient_residual_partition_columns,3);
         let target=a.neg().add(b.neg()).add(c.neg()).add(d.neg());
         let mut selected=vec![false;6];let mut stats=ReachStats::default();
         assert!(next.solve(target,&mut selected,&mut stats,l).unwrap());
@@ -180,12 +259,40 @@ mod tests{
         let next=ResidualPlan::build(&joined,Some((&plan,&[Some(0),Some(1),Some(2)])),&mut stats,l).unwrap();
         assert_eq!(stats.quotient_residual_basis_builds,1);
         assert_eq!(stats.quotient_residual_basis_reused,1);
+        assert_eq!(stats.quotient_residual_partition_columns,3);
         let mut stats=ReachStats::default();
         let split=ResidualPlan::build(&old,Some((&next,&[Some(0),Some(1),Some(2),None])),&mut stats,l).unwrap();
         assert_eq!(stats.quotient_residual_basis_builds,2);
         assert_eq!(stats.quotient_residual_basis_reused,1);
         assert_eq!(split.components.len(),3);
+        assert_eq!(stats.quotient_residual_partition_columns,2);
     }
+    #[test]
+    fn dirty_region_includes_old_components_and_new_bridges(){
+        let l=ReachLimits::default();let a=unit(0);let b=unit(1);
+        let c=unit(2);let d=unit(3);let e=unit(4);
+        let old=cols(&[a,b,a.add(b),c,d,c.add(d),e]);
+        let plan=ResidualPlan::build(&old,None,&mut ReachStats::default(),l).unwrap();
+        // One changed support removes an old bridge and joins another
+        // component. The fifth coordinate must remain untouched.
+        let current=cols(&[a,b,b.add(c),c,d,c.add(d),e]);
+        let mapping:Vec<_>=(0..old.len()).map(Some).collect();
+        let mut stats=ReachStats::default();
+        let mut next=ResidualPlan::build(&current,Some((&plan,&mapping)),&mut stats,l).unwrap();
+        assert_eq!(stats.quotient_residual_basis_reused,1);
+        assert_eq!(stats.quotient_residual_basis_builds,2);
+        assert_eq!(stats.quotient_residual_partition_columns,6);
+        for n in 0..243usize{
+            let trits:Vec<_>=(0..5).map(|p|((n/3usize.pow(p))%3) as u8).collect();
+            let target=TritVector::from_trits(&trits).unwrap();
+            let mut selected=vec![false;current.len()];
+            let values:Vec<_>=current.iter().map(|c|c.value).collect();
+            let ok=next.solve(target,&mut selected,&mut ReachStats::default(),l).unwrap();
+            assert_eq!(ok,reach_boolean(5,&values,target,l).unwrap().witness.is_some());
+            if ok{assert!(verify_boolean(5,&values,target,&selected));}
+        }
+    }
+
     #[test]
     fn every_small_prepared_target_matches_the_cold_solver(){
         let l=ReachLimits::default();
