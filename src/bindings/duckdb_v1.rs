@@ -3320,6 +3320,28 @@ mod tests{
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
+    #[test]fn parameter_metadata_preserves_cte_shadowing_and_derived_schema_aliases(){
+        unsafe{
+            let(mut db,mut c)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut c),0);
+            assert_eq!(duckdb_query(c,b"CREATE TABLE t(id BIGINT); CREATE TABLE u(id INTEGER,v DATE)\0".as_ptr().cast(),ptr::null_mut()),0);
+            let mut stmt=ptr::null_mut();
+            let sql=b"WITH t AS (SELECT id FROM u WHERE v=?) SELECT a.id FROM t a JOIN main.t b ON a.id=b.id WHERE a.id=? AND b.id=?\0";
+            assert_eq!(duckdb_prepare(c,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!((duckdb_param_type(stmt,1),duckdb_param_type(stmt,2),duckdb_param_type(stmt,3)),(13,4,5));
+            duckdb_destroy_prepare(&mut stmt);
+            let sql=b"SELECT d.k FROM (SELECT id FROM u WHERE v=?) AS d(k) WHERE d.k=?\0";
+            assert_eq!(duckdb_prepare(c,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!((duckdb_param_type(stmt,1),duckdb_param_type(stmt,2)),(13,4));
+            duckdb_destroy_prepare(&mut stmt);
+            let sql=b"WITH t AS (SELECT missing AS id FROM u) SELECT id FROM t WHERE id=?\0";
+            assert_eq!(duckdb_prepare(c,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!(duckdb_param_type(stmt,1),0);
+            duckdb_destroy_prepare(&mut stmt);
+            duckdb_disconnect(&mut c);duckdb_close(&mut db);
+        }
+    }
     #[test]fn parameter_metadata_uses_join_scopes_and_database_local_scalar_signatures(){
         use crate::bindings::foreign_scalar::ScalarSpec;
         unsafe{
