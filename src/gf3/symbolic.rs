@@ -6,6 +6,8 @@
 use super::*;
 use std::fmt;
 use std::sync::Arc;
+mod sets;
+pub use sets::{SetOp,SymbolicSet};
 
 const FALSE:usize=0;
 const TRUE:usize=1;
