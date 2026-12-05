@@ -656,7 +656,27 @@ impl JoinPlan{
         Ok(None)
     }
 }
+pub(in crate::database) fn scalar_unit(q:&Select)->bool{
+    q.set_ops.is_empty()&&q.ctes.is_empty()&&q.relations.len()==1&&q.relations[0].alias=="\0.scalar_unit"&&
+    q.filter.is_none()&&!grouped(q)&&q.items.iter().all(|i|matches!(i,Item::Expression(e) if stream_scalar(e)))
+}
+pub(in crate::database) fn named_projection_valid(q:&Select)->bool{
+    q.items.iter().zip(&q.aliases).all(|(item,a)|matches!(item,Item::Star|Item::Column(_))||a.is_some())&&
+    q.set_ops.iter().all(|(_,rhs)|named_projection_valid(rhs))
+}
 impl ArrowSqlScan{
+    pub(in crate::database) fn scalar(view:&Database,q:Select)->Result<Self,DatabaseError>{
+        if !scalar_unit(&q){return Err(error("unsupported scalar streaming source"));}
+        let mut db=Database::new(view.limits);db.type_aliases=view.type_aliases.clone();
+        let (types,result)=db.select_typed(q.clone())?;
+        let ResultSet::Rows{columns,rows}=result else{return Err(error("scalar stream requires rows"));};
+        let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
+        let untyped=q.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
+        Ok(Self{compound:None,join:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
+            query:q,table:String::new(),limits:view.limits,output_indices:Vec::new(),distinct:None,distinct_bytes:0,
+            aggregate:None,window:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:Some(rows.into_iter()),sort_cap:0,spill:None,
+            pending:None,at:0,skip:0,remaining:None,batches:0,failed:false})
+    }
     /// Stream probe blocks through the native two-relation join kernel.
     /// The build side is an immutable bounded snapshot, never replayed
     /// from a mutable catalog. Right joins are lowered to left joins
