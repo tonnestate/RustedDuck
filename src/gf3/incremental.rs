@@ -288,19 +288,69 @@ impl IncrementalReach{
     /// canonical cache. The cold saturation-based solver is a separate
     /// API and may be preferable on saturation-heavy inputs.
     pub fn solve(&mut self,target:TritVector)->Result<IndexedReachResult,Gf3Error>{
+        self.solve_with_stats(target,ReachStats::default(),None)
+    }
+    /// Choose an exact execution path without repeating the initial
+    /// linear reduction. Cheap span decisions and cached targets
+    /// always take the basis path. A prepared nonempty quotient is
+    /// preferred for the remaining targets. Otherwise a bounded
+    /// projective-pair probe may justify quotient preparation.
+    ///
+    /// Planning and solving share one charged work budget. This is
+    /// a conservative heuristic, not a guarantee of optimal runtime.
+    pub fn solve_adaptive(&mut self,target:TritVector)->Result<IndexedReachResult,Gf3Error>{
+        if !target.valid(self.width){return Err(Gf3Error::InvalidShape);}
+        let l=self.limits;let mut stats=ReachStats::default();
+        if self.targets.contains_key(&target){
+            stats.adaptive_basis_queries=1;
+            return self.solve_with_stats(target,stats,None);
+        }
+        let (residual,coords)=decompose(target,&self.index.basis,&mut stats,l)?;
+        if residual!=TritVector::ZERO||coords.twos==0||self.nullity()==0{
+            stats.adaptive_basis_queries=1;
+            return self.solve_with_stats(target,stats,Some((residual,coords)));
+        }
+        let ready=!self.saturation_dirty&&self.saturation.is_some();
+        let prepared=ready&&self.saturation.as_ref().map_or(false,|s|s.plan.depth()>0);
+        let mut saturate=prepared;
+        if prepared{stats.adaptive_prepared_hits=1;}
+        // With small nullity, affine search already has a small
+        // parameter space. Avoid a full saturation scan unless a
+        // reusable quotient exists. The probe is capped separately
+        // within the same request's remaining work.
+        if !ready&&self.nullity()>=8&&self.len()<=l.max_work.saturating_sub(stats.work)/8{
+            let mut seen=BTreeSet::new();
+            for entry in self.index.columns.values(){
+                tick(&mut stats,l,1)?;stats.adaptive_plan_probes+=1;
+                let v=entry.coordinates;
+                if let Some(p)=v.pivot(){
+                    if !seen.insert(v.normalized(p)){saturate=true;break;}
+                }
+            }
+        }
+        if saturate{
+            stats.adaptive_saturation_queries=1;
+            self.solve_saturated_with_stats(target,stats)
+        }else{
+            stats.adaptive_basis_queries=1;
+            self.solve_with_stats(target,stats,Some((residual,coords)))
+        }
+    }
+    fn solve_with_stats(&mut self,target:TritVector,mut stats:ReachStats,
+        reduced:Option<(TritVector,TritVector)>)->Result<IndexedReachResult,Gf3Error>{
         if !target.valid(self.width){return Err(Gf3Error::InvalidShape);}
         let l=self.limits;
         if let Some(saved)=self.targets.get(&target){
-            let mut stats=ReachStats{residual_rank:self.rank(),residual_columns:self.len(),
-                residual_nullity:self.nullity(),independent_residual:self.nullity()==0,
-                indexed_target_cache_hits:1,..ReachStats::default()};
+            stats.residual_rank=self.rank();stats.residual_columns=self.len();
+            stats.residual_nullity=self.nullity();stats.independent_residual=self.nullity()==0;
+            stats.indexed_target_cache_hits=1;
             if let Some(ids)=saved{
                 tick(&mut stats,l,ids.len().saturating_mul(2))?;
                 if !self.verify(target,ids){return Err(Gf3Error::Invariant);}
             }
             return Ok(IndexedReachResult{witness:saved.clone(),stats});
         }
-        let mut result=self.solve_uncached(target)?;
+        let mut result=self.solve_uncached(target,stats,reduced)?;
         let ids=result.witness.as_ref().map_or(0,Vec::len);
         let bytes=96usize.saturating_add(ids.saturating_mul(8));
         if self.targets.len()<l.max_states.min(128)&&bytes<=128usize.saturating_mul(1024).saturating_sub(self.target_bytes)&&
@@ -317,8 +367,12 @@ impl IncrementalReach{
     /// Successful edits mark the previous plan dirty; the next call
     /// retains every still-valid prefix pair and refreshes the suffix.
     pub fn solve_saturated(&mut self,target:TritVector)->Result<IndexedReachResult,Gf3Error>{
+        self.solve_saturated_with_stats(target,ReachStats::default())
+    }
+    fn solve_saturated_with_stats(&mut self,target:TritVector,mut stats:ReachStats)
+        ->Result<IndexedReachResult,Gf3Error>{
         if !target.valid(self.width){return Err(Gf3Error::InvalidShape);}
-        let l=self.limits;let mut stats=ReachStats::default();
+        let l=self.limits;
         if self.saturation_dirty||self.saturation.is_none(){
             tick(&mut stats,l,self.len())?;
             let ids:Vec<_>=self.index.columns.keys().copied().collect();
@@ -362,9 +416,13 @@ impl IncrementalReach{
         };
         Ok(IndexedReachResult{witness,stats})
     }
-    fn solve_uncached(&mut self,target:TritVector)->Result<IndexedReachResult,Gf3Error>{
-        let l=self.limits;let mut stats=ReachStats::default();
-        let (residual,coords)=decompose(target,&self.index.basis,&mut stats,l)?;
+    fn solve_uncached(&mut self,target:TritVector,mut stats:ReachStats,
+        reduced:Option<(TritVector,TritVector)>)->Result<IndexedReachResult,Gf3Error>{
+        let l=self.limits;
+        let (residual,coords)=match reduced{
+            Some(result)=>result,
+            None=>decompose(target,&self.index.basis,&mut stats,l)?,
+        };
         stats.residual_rank=self.rank();stats.residual_columns=self.len();
         stats.residual_nullity=self.nullity();stats.independent_residual=self.nullity()==0;
         if residual!=TritVector::ZERO{return Ok(IndexedReachResult{witness:None,stats});}
@@ -576,6 +634,67 @@ mod tests{
         assert_eq!(r.stats.saturated_dimensions,2);
         assert!(i.verify(b.neg().add(c),&r.witness.unwrap()));
     }
+    #[test]
+    fn adaptive_solver_prefers_fast_span_decisions_and_cached_targets(){
+        let l=ReachLimits::default();let mut i=IncrementalReach::new(4,l).unwrap();
+        let a=unit(0);let b=unit(1);
+        i.insert(10,a).unwrap();i.insert(20,b).unwrap();
+        for id in 30..40{i.insert(id,a.add(b)).unwrap();}
+        let r=i.solve_adaptive(a).unwrap();
+        assert_eq!(r.witness,Some(vec![10]));
+        assert_eq!(r.stats.adaptive_basis_queries,1);
+        assert_eq!(r.stats.adaptive_plan_probes,0);
+        assert_eq!(i.solve_adaptive(a).unwrap().stats.indexed_target_cache_hits,1);
+        let outside=i.solve_adaptive(unit(3)).unwrap();
+        assert!(outside.witness.is_none());
+        assert_eq!(outside.stats.adaptive_basis_queries,1);
+        assert_eq!(outside.stats.adaptive_plan_probes,0);
+    }
+    #[test]
+    fn adaptive_solver_prepares_and_reuses_saturation_on_dependent_columns(){
+        let l=ReachLimits::default();let width=8;
+        let mut i=IncrementalReach::new(width,l).unwrap();
+        for p in 0..width{
+            i.insert((2*p) as u64,unit(p)).unwrap();
+            i.insert((2*p+1) as u64,unit(p)).unwrap();
+        }
+        let target=TritVector{ones:0,twos:(1u128<<width)-1};
+        let first=i.solve_adaptive(target).unwrap();
+        assert_eq!(first.stats.adaptive_saturation_queries,1);
+        assert_eq!(first.stats.adaptive_plan_probes,2);
+        assert_eq!(first.stats.quotient_plan_builds,1);
+        assert!(i.verify(target,&first.witness.unwrap()));
+        let target=target.add(unit(3));
+        let next=i.solve_adaptive(target).unwrap();
+        assert_eq!(next.stats.adaptive_prepared_hits,1);
+        assert_eq!(next.stats.quotient_plan_hits,1);
+        assert_eq!(next.stats.quotient_lift_pairs_changed,1);
+        assert!(i.verify(target,&next.witness.unwrap()));
+    }
+    #[test]
+    fn adaptive_solver_does_not_prepare_a_quotient_without_a_projective_pair(){
+        let l=ReachLimits::default();let mut i=IncrementalReach::new(4,l).unwrap();
+        let values:Vec<_>=(1..16u128).map(|ones|TritVector{ones,twos:0}).collect();
+        for (id,&value) in values.iter().enumerate(){i.insert(id as u64,value).unwrap();}
+        let target=unit(0).neg();
+        let r=i.solve_adaptive(target).unwrap();
+        assert_eq!(r.stats.adaptive_basis_queries,1);
+        assert_eq!(r.stats.adaptive_plan_probes,15);
+        assert_eq!(r.stats.quotient_plan_builds,0);
+        assert_eq!(r.witness.is_some(),reach_boolean(4,&values,target,l).unwrap().witness.is_some());
+        if let Some(ids)=r.witness{assert!(i.verify(target,&ids));}
+    }
+    #[test]
+    fn adaptive_initial_reduction_is_not_charged_twice(){
+        let l=ReachLimits{max_work:3,..ReachLimits::default()};
+        let mut i=IncrementalReach::new(1,l).unwrap();
+        i.insert(1,unit(0)).unwrap();
+        let r=i.solve_adaptive(unit(0)).unwrap();
+        assert_eq!(r.witness,Some(vec![1]));
+        assert_eq!(r.stats.work,3);
+        assert_eq!(r.stats.adaptive_basis_queries,1);
+    }
+
     #[test]
     fn independent_append_never_recoordinates_existing_columns(){
         let mut i=IncrementalReach::new(128,ReachLimits::default()).unwrap();
