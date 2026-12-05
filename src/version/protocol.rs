@@ -925,11 +925,20 @@ pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String,
 }
 
 #[cfg(unix)]
-pub(super) fn sql_observation_reply(at:CommitId,revision:&Revision,created:bool,max:usize)->Result<String>{
+fn write_result_stats(w:&mut Writer,stats:crate::database::PairedResultStats)->Result<()>{
+    w.raw(",\"incremental\":")?;w.raw(if stats.incremental{"true"}else{"false"})?;
+    w.raw(",\"executed_blocks\":")?;w.string(&stats.executed_blocks.to_string())?;
+    w.raw(",\"reused_blocks\":")?;w.string(&stats.reused_blocks.to_string())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn sql_observation_reply(at:CommitId,revision:&Revision,created:bool,stats:crate::database::PairedResultStats,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
     w.raw(",\"source\":")?;w.revision(revision)?;
     w.raw(",\"created\":")?;w.raw(if created{"true"}else{"false"})?;
+    write_result_stats(&mut w,stats)?;
     w.raw(",\"assurance\":\"captured_sql_result\"}")?;Ok(w.out)
 }
 
@@ -961,7 +970,7 @@ pub(super) fn decode_sql_refresh_request(input:&str,limits:MemoryJsonLimits)->Re
 }
 #[cfg(unix)]
 pub(super) fn sql_refresh_reply(at:CommitId,previous:&Revision,source:&Revision,
-    result_matches:bool,rebound:&[Revision],created:bool,max:usize)->Result<String>{
+    result_matches:bool,rebound:&[Revision],created:bool,stats:crate::database::PairedResultStats,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
     w.raw(",\"previous_source\":")?;w.revision(previous)?;
@@ -970,7 +979,8 @@ pub(super) fn sql_refresh_reply(at:CommitId,previous:&Revision,source:&Revision,
     w.raw(",\"created\":")?;w.raw(if created{"true"}else{"false"})?;
     w.raw(",\"rebound\":[")?;
     for (i,target) in rebound.iter().enumerate(){if i>0{w.raw(",")?;}w.revision(target)?;}
-    w.raw("],\"assurance\":\"explicit_exact_result_rebind\"}")?;Ok(w.out)
+    w.raw("]")?;write_result_stats(&mut w,stats)?;
+    w.raw(",\"assurance\":\"explicit_exact_result_rebind\"}")?;Ok(w.out)
 }
 
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
