@@ -135,6 +135,13 @@ impl Default for DuckResult{
 struct OwnedResult{
     rows:Option<Arc<ResultSet>>,types:Arc<Vec<T>>,names:Vec<CString>,error:Option<CString>,
     next_chunk:Mutex<usize>,chunk_error:OnceLock<CString>,
+    borrowed_strings:Mutex<BorrowedStrings>,
+}
+/// The deprecated C accessors expose result-owned, NUL-terminated
+/// strings. Box allocations remain stable across cache insertions.
+#[derive(Default)]
+struct BorrowedStrings{
+    entries:BTreeMap<(u64,u64),Box<[u8]>>,bytes:usize,
 }
 unsafe fn result_state<'a>(r:*const DuckResult)->Option<&'a OwnedResult>{
     if r.is_null()||!r.is_aligned(){return None;}
@@ -168,13 +175,13 @@ fn publish_result(out:*mut DuckResult,owned:OwnedResult)->u32{
     unsafe{out.write(result);}status
 }
 fn query_failure(out:*mut DuckResult,message:CString)->u32{
-    publish_result(out,OwnedResult{rows:None,types:Arc::new(Vec::new()),names:Vec::new(),error:Some(message),next_chunk:Mutex::new(0),chunk_error:OnceLock::new()})
+    publish_result(out,OwnedResult{rows:None,types:Arc::new(Vec::new()),names:Vec::new(),error:Some(message),next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())})
 }
 fn query_success(out:*mut DuckResult,id:u64)->u32{
     match consume_typed(id){
         Ok((rows,types))=>{
             let names=match rows.as_ref(){ResultSet::Rows{columns,..}=>columns.iter().map(|s|cstring(s)).collect(),_=>Vec::new()};
-            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new()})
+            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())})
         }
         Err((_,message))=>query_failure(out,cstring(&message)),
     }
@@ -814,6 +821,40 @@ pub unsafe extern "C" fn duckdb_value_string(result:*mut DuckResult,col:u64,row:
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_value_varchar(result:*mut DuckResult,col:u64,row:u64)->*mut c_char{
     unsafe{duckdb_value_string(result,col,row)}.data
+}
+/// Borrowed result-owned buffer. As in the original deprecated API,
+/// only VARCHAR-like columns qualify and size stops at the first NUL.
+/// The caller must not free the pointer; destroy_result owns the cache.
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_value_string_internal(result:*mut DuckResult,col:u64,row:u64)->DuckString{
+    let empty=DuckString{data:ptr::null_mut(),size:0};
+    let Some(state)=(unsafe{result_state(result)})else{return empty;};
+    let Ok(column)=usize::try_from(col)else{return empty;};
+    if state.types.get(column).copied().map(type_id)!=Some(17){return empty;}
+    let Some(value)=(unsafe{cell_value(result,col,row)})else{return empty;};
+    if matches!(value,Value::Null){return empty;}
+    let Ok(mut cache)=state.borrowed_strings.lock()else{return empty;};
+    let key=(col,row);
+    if !cache.entries.contains_key(&key){
+        // Use the materialized-vector allocation ceiling for auxiliary
+        // result storage, including a conservative per-entry charge.
+        let text=match value{
+            Value::Text(s)=>std::borrow::Cow::Borrowed(s.as_ref()),
+            _=>match value_text(value){Some(s)=>std::borrow::Cow::Owned(s),None=>return empty},
+        };
+        let Some(next)=cache.bytes.checked_add(text.len()).and_then(|n|n.checked_add(65))else{return empty;};
+        if next>C_VECTOR_MAX_BYTES{return empty;}
+        let mut bytes=Vec::with_capacity(text.len()+1);
+        bytes.extend_from_slice(text.as_bytes());bytes.push(0);
+        cache.entries.insert(key,bytes.into_boxed_slice());cache.bytes=next;
+    }
+    let Some(bytes)=cache.entries.get_mut(&key)else{return empty;};
+    let size=bytes.iter().position(|&b|b==0).unwrap_or(bytes.len().saturating_sub(1));
+    DuckString{data:bytes.as_mut_ptr().cast(),size:size as u64}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_value_varchar_internal(result:*mut DuckResult,col:u64,row:u64)->*mut c_char{
+    unsafe{duckdb_value_string_internal(result,col,row)}.data
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_value_blob(result:*mut DuckResult,col:u64,row:u64)->DuckBlob{
@@ -1711,7 +1752,7 @@ mod c_chunk_tests{
             ];
             let result=ResultSet::Rows{columns:vec!["id".into(),"name".into(),"items".into()],rows};
             publish_result(&mut r,OwnedResult{rows:Some(Arc::new(result)),types,names:vec![cstring("id"),cstring("name"),cstring("items")],
-                error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new()});
+                error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())});
             assert_eq!(duckdb_result_chunk_count(r),1);
             let mut chunk=duckdb_fetch_chunk(r);assert!(!chunk.is_null());
             assert!(duckdb_fetch_chunk(r).is_null());duckdb_destroy_result(&mut r);
@@ -2239,7 +2280,7 @@ impl DuckPending{
         PendingExecution::Ready(result)=>{
             let Some((rows,types))=result.take()else{return query_failure(out,cstring("pending result already consumed"));};
             let names=match rows.as_ref(){ResultSet::Rows{columns,..}=>columns.iter().map(|s|cstring(s)).collect(),_=>Vec::new()};
-            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new()})
+            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())})
         }
         PendingExecution::Failed(e)=>query_failure(out,e.clone()),
         _=>query_failure(out,cstring("pending query is not ready")),
@@ -2440,6 +2481,34 @@ mod tests{
             let null=duckdb_value_string(&mut r,2,0);
             assert!(null.data.is_null());assert_eq!(null.size,0);
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
+    #[test]fn legacy_internal_string_accessors_keep_result_owned_addresses_stable(){
+        unsafe{
+            let mut r=DuckResult::default();
+            let rows=vec![vec![Value::Text("first".into()),Value::Integer(1)],
+                vec![Value::Text("a\0b".into()),Value::Integer(2)],
+                vec![Value::Text("".into()),Value::Null],
+                vec![Value::Null,Value::Integer(3)]];
+            publish_result(&mut r,OwnedResult{rows:Some(Arc::new(ResultSet::Rows{columns:vec!["s".into(),"i".into()],rows})),
+                types:Arc::new(vec![T::Varchar,T::Integer]),names:vec![cstring("s"),cstring("i")],error:None,
+                next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())});
+            let first=duckdb_value_string_internal(&mut r,0,0);
+            assert!(!first.data.is_null());assert_eq!(first.size,5);
+            let nul=duckdb_value_string_internal(&mut r,0,1);
+            assert_eq!(nul.size,1);
+            assert_eq!(std::slice::from_raw_parts(nul.data.cast::<u8>(),4),b"a\0b\0");
+            let empty=duckdb_value_string_internal(&mut r,0,2);
+            assert!(!empty.data.is_null());assert_eq!(empty.size,0);
+            assert!(duckdb_value_varchar_internal(&mut r,0,3).is_null());
+            assert!(duckdb_value_varchar_internal(&mut r,1,0).is_null());
+            assert!(duckdb_value_varchar_internal(&mut r,0,4).is_null());
+            assert_eq!(first.data,duckdb_value_varchar_internal(&mut r,0,0));
+            assert_eq!(CStr::from_ptr(first.data).to_bytes(),b"first");
+            assert_eq!(result_state(&r).unwrap().borrowed_strings.lock().unwrap().entries.len(),3);
+            // No duckdb_free for internal pointers.
+            duckdb_destroy_result(&mut r);
+            assert!(duckdb_value_varchar_internal(&mut r,0,0).is_null());
         }
     }
     #[test]fn floating_c_conversions_distinguish_truncation_rounding_and_overflow(){
