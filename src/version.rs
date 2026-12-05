@@ -41,7 +41,8 @@ mod normal;
 mod reason_graph;
 mod graph_cache;
 pub use graph_cache::{GraphCacheLimits, GraphCacheStats};
-pub use reason_graph::{GraphOp, GraphNode, ReasonGraph, GraphLimits, GraphStats, GraphOutput, GraphReceipt, GraphRebinding};
+pub use reason_graph::{GraphOp, GraphNode, ReasonGraph, GraphLimits, GraphStats, GraphOutput, GraphReceipt, GraphRebinding,
+    MaterializedGraph, MaterializationReceipt, MaterializationStatus};
 pub use normal::Gf2NormalForm;
 pub use reason_cache::{ReasonCacheLimits, ReasonCacheStats};
 pub use reason::{ReasonOp, ReasonLimits, ReasonError, ReasonValue, ReasonReceipt,
