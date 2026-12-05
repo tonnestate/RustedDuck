@@ -238,6 +238,8 @@ impl ShellOutput {
     }
 }
 
+const SHELL_HELP:&str=".mode ascii|box|column|csv|duckbox|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|trash\n.maxrows COUNT\n.maxwidth COUNT\n.last\n.columns\n.rows\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit\n.exit [CODE]\n.help [PATTERN]\n.history [COUNT]\n.prompt MAIN [CONTINUE]\n.singleline\n.multiline\n.startup_text none|version|all";
+
 fn invalid_cli(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -246,6 +248,8 @@ const SQL_USAGE: &str = "usage: rustedduck [database-file|:memory:] [options]\n\
     -c SQL, -s SQL   Execute SQL and exit (repeatable)\n\
     -cmd SQL        Execute SQL before reading stdin\n\
     -batch          Read a semicolon-separated SQL script from stdin\n\
+    -interactive    Force interactive input\n\
+    -init FILE, -no-init  Control startup SQL\n\
     -no-stdin       Exit after command options\n\
     -bail           Stop on first SQL error\n\
     -csv, -tabs, -list, -json, -jsonlines, -trash   Output format\n\
@@ -264,7 +268,6 @@ enum ShellAction {
     Null(String),
     Bail,
 }
-#[derive(Default)]
 struct ShellState {
     output: ShellOutput,
     bail: bool,
@@ -274,15 +277,53 @@ struct ShellState {
     echo: bool,
     timer: bool,
     timer_digits: usize,
+    singleline: bool,
+    prompt: String,
+    continuation: String,
+    startup_text: String,
+    exit_code: Option<u8>,
+    interactive_history: bool,
+    history: std::collections::VecDeque<String>,
+    history_bytes: usize,
     last: Option<DuckboxResult>,
     redirected: Option<std::fs::File>,
     once: Option<std::fs::File>,
 }
 
+impl Default for ShellState{
+    fn default()->Self{
+        Self{
+            output:ShellOutput::default(),bail:false,quit:false,failed:false,path:None,
+            echo:false,timer:false,timer_digits:3,singleline:false,prompt:"D ".into(),continuation:"  ".into(),
+            startup_text:"all".into(),exit_code:None,interactive_history:false,
+            history:std::collections::VecDeque::new(),history_bytes:0,
+            last:None,redirected:None,once:None,
+        }
+    }
+}
+impl ShellState{
+    fn remember(&mut self,statement:&str){
+        const MAX_BYTES:usize=1024*1024;
+        const MAX_ENTRIES:usize=1000;
+        if !self.interactive_history{return;}
+        let statement=statement.trim();
+        if statement.is_empty()||statement.len()>MAX_BYTES{return;}
+        while self.history.len()>=MAX_ENTRIES||self.history_bytes+statement.len()>MAX_BYTES{
+            if let Some(old)=self.history.pop_front(){self.history_bytes-=old.len();}else{break;}
+        }
+        self.history_bytes+=statement.len();self.history.push_back(statement.into());
+    }
+}
+
 fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
     let mut path = None;
+    use std::io::IsTerminal;
     let mut actions = Vec::new();
+    let mut init:Option<PathBuf>=None;
+    let mut no_init=false;
     let (mut batch, mut no_stdin, mut positional) = (false, false, false);
+    let mut interactive_override=None;
+    let mut explicit_format=false;
     while let Some(arg) = args.next() {
         let flag = if positional { None } else { arg.to_str() };
         match flag {
@@ -302,20 +343,33 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
                     }
                 }
             }
-            Some("-batch") => batch = true,
+            Some("-batch") => {batch=true;interactive_override=Some(false);}
+            Some("-interactive") => {batch=false;interactive_override=Some(true);}
+            Some("-no-init") => no_init=true,
+            Some("-init") => {
+                let file=args.next().ok_or_else(||invalid_cli("missing -init file"))?;
+                init=Some(PathBuf::from(file));no_init=false;
+            },
             Some("-no-stdin") => no_stdin = true,
             Some("-bail") => actions.push(ShellAction::Bail),
             Some(mode @ ("-csv" | "-tabs" | "-list" | "-json" | "-jsonlines" | "-trash" | "-ascii" | "-line" | "-markdown" | "-html" | "-latex" | "-quote" | "-column" | "-table" | "-box" | "-duckbox")) =>
-                actions.push(ShellAction::Mode(mode[1..].into())),
+                {explicit_format=true;actions.push(ShellAction::Mode(mode[1..].into()));}
             Some("-header") => actions.push(ShellAction::Header(true)),
             Some("-noheader") => actions.push(ShellAction::Header(false)),
             Some(v) if v.starts_with('-') => return Err(invalid_cli(format!("unsupported option {v}"))),
             _ => {
-                if path.is_some() { return Err(invalid_cli("only one database path is supported")); }
-                path = Some(PathBuf::from(arg));
+                if path.is_some(){
+                    let sql=arg.into_string().map_err(|_|invalid_cli("positional SQL requires UTF-8"))?;
+                    if actions.iter().any(|a|matches!(a,ShellAction::Command(_))){
+                        return Err(invalid_cli("only one positional SQL argument is supported"));
+                    }
+                    actions.push(ShellAction::Command(sql));no_stdin=true;
+                }else{path=Some(PathBuf::from(arg));}
             }
         }
     }
+    if path.as_deref()==Some(std::path::Path::new(":memory:")){path=None;}
+    let interactive=interactive_override.unwrap_or_else(||io::stdin().is_terminal()&&io::stdout().is_terminal())&&!batch&&!no_stdin;
     let mut database = match path.as_deref() {
         Some(p) if p != std::path::Path::new(":memory:") => MvccDatabase::open(p, Limits::default())
             .map_err(|e| io::Error::other(format!("{e:?}")))?,
@@ -324,7 +378,18 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
     let mut db = database.connect();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut state = ShellState { path, timer_digits: 3, ..ShellState::default() };
+    let mut state = ShellState { path, ..ShellState::default() };
+    if interactive&&!explicit_format{state.output.set_mode("duckbox")?;}
+    // An explicit -init is always loaded; the normal startup file is optional.
+    // Machine-facing --memory and --unified bypass this SQL shell completely.
+    if !no_init{
+        let startup=init.or_else(||std::env::var_os("HOME").or_else(||std::env::var_os("USERPROFILE"))
+            .map(|home|PathBuf::from(home).join(".duckdbrc")).filter(|p|p.is_file()));
+        if let Some(file)=startup{
+            let script=read_shell_script(std::fs::File::open(file)?)?;
+            run_shell_script(&mut database,&mut db,&mut state,&script,&mut stdout,&mut stderr,0)?;
+        }
+    }
     for action in actions {
         if state.quit { break; }
         match action {
@@ -338,21 +403,54 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
         }
     }
     if !no_stdin && !state.quit {
-        let stdin = io::stdin();
-        if batch {
-            let script = read_shell_script(stdin.lock())?;
-            run_shell_script(&mut database, &mut db, &mut state, &script, &mut stdout, &mut stderr, 0)?;
-        } else {
-            // Preserve the existing one-statement-per-line protocol.
-            for line in stdin.lock().lines() {
-                let line = line?;
-                run_shell_script(&mut database, &mut db, &mut state, &line, &mut stdout, &mut stderr, 0)?;
-                if state.quit { break; }
+        let stdin=io::stdin();
+        if !interactive {
+            let script=read_shell_script(stdin.lock())?;
+            run_shell_script(&mut database,&mut db,&mut state,&script,&mut stdout,&mut stderr,0)?;
+        }else{
+            if state.startup_text!="none"{
+                writeln!(stdout,"RustedDuck {}",env!("CARGO_PKG_VERSION"))?;
+                if state.startup_text=="all"{writeln!(stdout,"Enter .help for usage hints.")?;}
             }
+            state.interactive_history=true;
+            run_interactive(&mut database,&mut db,&mut state,&mut stdin.lock(),&mut stdout,&mut stderr)?;
         }
     }
-    stdout.flush()?;
+    stdout.flush()?;stderr.flush()?;
+    if let Some(code)=state.exit_code{
+        // Drop the database and connection before returning an explicit exit code.
+        drop(state);drop(db);drop(database);drop(stdout);drop(stderr);
+        if code!=0{std::process::exit(i32::from(code));}
+        return Ok(());
+    }
     if state.failed { return Err(io::Error::other("one or more SQL statements failed")); }
+    Ok(())
+}
+
+fn run_interactive(database:&mut MvccDatabase,db:&mut rustedduck::database::SqlConnection,
+    state:&mut ShellState,input:&mut impl BufRead,out:&mut impl Write,err:&mut impl Write)->io::Result<()>{
+    const MAX_PENDING:usize=1024*1024;
+    let mut pending=String::new();
+    while !state.quit{
+        write!(out,"{}",if pending.trim().is_empty(){&state.prompt}else{&state.continuation})?;
+        out.flush()?;
+        let mut line=String::new();
+        if input.read_line(&mut line)?==0{
+            if !pending.trim().is_empty(){run_shell_script(database,db,state,&pending,out,err,0)?;}
+            break;
+        }
+        if pending.len().saturating_add(line.len())>MAX_PENDING{
+            pending.clear();state.failed=true;writeln!(err,"ERROR interactive SQL input exceeds 1 MiB")?;
+            if state.bail{return Err(invalid_cli("interactive SQL input exceeds 1 MiB"));}
+            continue;
+        }
+        pending.push_str(&line);
+        let consumed=if state.singleline{pending.len()}else{split_shell_prefix(&pending,false).1};
+        if consumed!=0{
+            run_shell_script(database,db,state,&pending[..consumed],out,err,0)?;
+            pending.drain(..consumed);
+        }
+    }
     Ok(())
 }
 
@@ -534,10 +632,52 @@ fn import_delimited(db:&mut rustedduck::database::SqlConnection,text:&str,table:
 fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnection,
     state: &mut ShellState, command: &str, out: &mut impl Write, err: &mut impl Write,
     depth: usize) -> io::Result<()> {
-    let args = dot_arguments(command)?;
+    let mut args = dot_arguments(command)?;
+    if let Some(command)=args.first_mut(){
+        if command!=".header"{
+            let candidates=SHELL_HELP.lines().filter_map(|line|line.split_whitespace().next()).collect::<Vec<_>>();
+            if !candidates.contains(&command.as_str()){
+                let mut matching=candidates.into_iter().filter(|c|c.starts_with(command.as_str()));
+                if let Some(candidate)=matching.next(){
+                    if matching.next().is_none(){*command=candidate.into();}
+                }
+            }
+        }
+    }
+    if args.first().is_some_and(|s|s==".mode")&&args.len()>=2{
+        const MODES:&[&str]=&["ascii","box","column","csv","duckbox","html","insert","json","jsonlines","latex","line","list","markdown","quote","table","tabs","trash"];
+        if !MODES.contains(&args[1].as_str()){
+            let mut matching=MODES.iter().copied().filter(|m|m.starts_with(&args[1]));
+            if let Some(mode)=matching.next(){if matching.next().is_none(){args[1]=mode.into();}}
+        }
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if !matches!(args.first().copied(),Some(".history")){
+        state.remember(command);
+    }
     match args.as_slice() {
         [".quit" | ".exit"] => state.quit = true,
+        [".exit", code] => {
+            state.exit_code=Some(code.parse::<u8>().map_err(|_|invalid_cli("exit code must be 0..255"))?);
+            state.quit=true;
+        }
+        [".singleline"] => state.singleline=true,
+        [".multiline"] => state.singleline=false,
+        [".prompt", main] | [".prompt", main, _] => {
+            state.prompt=(*main).into();
+            if let Some(continuation)=args.get(2){state.continuation=(*continuation).into();}
+        }
+        [".startup_text", mode @ ("none"|"version"|"all")] => state.startup_text=(*mode).into(),
+        [".history"] | [".history", _] => {
+            let count=if let Some(n)=args.get(1){n.parse::<usize>().map_err(|_|invalid_cli("invalid history count"))?}
+                else{state.history.len()};
+            let start=state.history.len().saturating_sub(count);
+            let mut once=state.once.take();
+            let target:&mut dyn Write=if let Some(file)=once.as_mut(){file}
+                else if let Some(file)=state.redirected.as_mut(){file}else{out};
+            for statement in state.history.iter().skip(start){writeln!(target,"{statement}")?;}
+            target.flush()?;
+        }
         [".version"] => writeln!(out, "RustedDuck {}", env!("CARGO_PKG_VERSION"))?,
         [".databases"] => writeln!(out, "main: {}", state.path.as_ref()
             .map(|p|p.to_string_lossy()).unwrap_or_else(||":memory:".into()))?,
@@ -695,7 +835,13 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
             writeln!(target, "{}", rest.join(" "))?;
             target.flush()?;
         }
-        [".help"] => writeln!(out, ".mode ascii|box|column|csv|duckbox|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|trash\n.maxrows COUNT\n.maxwidth COUNT\n.last\n.columns\n.rows\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit")?,
+        [".help"] | [".help", "-all"] => writeln!(out,"{SHELL_HELP}")?,
+        [".help", pattern] | [".help", "-all", pattern] => {
+            let pattern=pattern.trim_start_matches('.');
+            for line in SHELL_HELP.lines().filter(|line|line.trim_start_matches('.').starts_with(pattern)){
+                writeln!(out,"{line}")?;
+            }
+        },
         [".checkpoint" | ".compact"] => {
             let result = if args[0] == ".compact" { database.compact() } else { database.checkpoint() };
             result.map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -723,6 +869,7 @@ fn run_shell_script(database: &mut MvccDatabase, db: &mut rustedduck::database::
                 if state.bail { return Err(e); }
             }
         } else {
+            if depth==0{state.remember(statement);}
             if state.echo { writeln!(err, "{}", statement.trim())?; }
             let started = std::time::Instant::now();
             let mut once = state.once.take();
@@ -742,6 +889,9 @@ fn split_sql(script: &str) -> Vec<&str> {
     split_shell(script).into_iter().map(|(statement, _)| statement).collect()
 }
 fn split_shell(script: &str) -> Vec<(&str, bool)> {
+    split_shell_prefix(script,true).0
+}
+fn split_shell_prefix(script:&str,finalize:bool)->(Vec<(&str,bool)>,usize){
     let bytes = script.as_bytes();
     let (mut i, mut start, mut depth, mut quote, mut content) = (0, 0, 0usize, 0u8, false);
     let mut result = Vec::new();
@@ -783,8 +933,15 @@ fn split_shell(script: &str) -> Vec<(&str, bool)> {
     }
     // Send malformed trailing quotes/comments to the engine instead of
     // silently dropping a malformed statement.
-    if content || depth != 0 || quote != 0 { result.push((&script[start..], false)); }
-    result
+    if finalize{
+        if content || depth != 0 || quote != 0 {result.push((&script[start..],false));}
+        (result,script.len())
+    }else{
+        // Comments or whitespace that are complete need not be retained.
+        // An open quote/block comment or unterminated statement stays pending.
+        let consumed=if !content&&depth==0&&quote==0{script.len()}else{start};
+        (result,consumed)
+    }
 }
 
 fn run_sql_script(db: &mut rustedduck::database::SqlConnection, script: &str,
@@ -1267,6 +1424,31 @@ fn shell_cell(value: Value, null: &str) -> String {
 #[cfg(test)]
 mod sql_cli_tests {
     use super::*;
+    #[test]
+    fn interactive_input_preserves_multiline_sql_and_history(){
+        let mut database=MvccDatabase::default();let mut db=database.connect();
+        let mut state=ShellState::default();state.interactive_history=true;
+        state.output.set_mode("jsonlines").unwrap();
+        state.prompt.clear();state.continuation.clear();
+        let mut input=io::Cursor::new(b"SELECT\n  1 AS n;\nSELECT 'a;\nb' AS s;\n.singleline\nSELECT 3 AS n\n.history 1\n.quit\n");
+        let (mut out,mut err)=(Vec::new(),Vec::new());
+        run_interactive(&mut database,&mut db,&mut state,&mut input,&mut out,&mut err).unwrap();
+        let output=String::from_utf8(out).unwrap();
+        assert!(output.contains("{\"n\":1}"));
+        assert!(output.contains("{\"s\":\"a;\\nb\"}"));
+        assert!(output.contains("{\"n\":3}"));
+        assert!(output.contains("SELECT 3 AS n"));
+        assert!(err.is_empty());
+    }
+    #[test]
+    fn shell_prefix_does_not_execute_unterminated_sql(){
+        let s="SELECT 1; SELECT 'a;\nb";
+        let (parts,consumed)=split_shell_prefix(s,false);
+        assert_eq!(parts.len(),1);
+        assert_eq!(&s[..consumed],"SELECT 1;");
+        assert_eq!(split_shell_prefix("/* unfinished",false).1,0);
+        assert_eq!(split_shell_prefix(".mode csv\n",false).1,10);
+    }
     #[test]
     fn duckbox_limits_display_and_last_reuses_bound_result(){
         let mut database=MvccDatabase::default();
