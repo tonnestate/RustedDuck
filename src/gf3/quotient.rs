@@ -30,6 +30,15 @@ pub(super) struct Quotient{
     // witnesses and safe to retain even after an infeasible query.
     projection_transfer:Vec<TritVector>,
     last_projection:Option<(TritVector,TritVector)>,
+    trace_transfer:Vec<TritVector>,
+    last_lift:Option<LiftState>,
+}
+#[derive(Clone)]
+struct LiftState{
+    /// Exact missing original-coordinate vector before pair lifting.
+    missing:TritVector,
+    /// One Boolean choice pair per elimination step.
+    choices:Vec<(bool,bool)>,
 }
 impl Quotient{
     pub(super) fn depth(&self)->usize{self.pairs.len()}
@@ -135,9 +144,21 @@ impl Quotient{
         next.saturate(stats,l)?;
         if prefix==self.depth()&&prefix==next.depth(){
             next.last_projection=self.last_projection;
-            if self.projection_transfer.len()<=l.max_work.saturating_sub(stats.work)/8{
-                tick(stats,l,self.projection_transfer.len())?;
+            let transfer_work=self.projection_transfer.len().saturating_add(self.trace_transfer.len());
+            if transfer_work<=l.max_work.saturating_sub(stats.work)/8{
+                tick(stats,l,transfer_work)?;
                 next.projection_transfer=self.projection_transfer.clone();
+                next.trace_transfer=self.trace_transfer.clone();
+            }
+            // All consumed original columns and their projected
+            // coefficients are unchanged. The old pair witness still
+            // represents its old missing vector, even after edits to
+            // unconsumed columns.
+            if let Some(state)=&self.last_lift{
+                if state.choices.len()<=l.max_work.saturating_sub(stats.work)/8{
+                    tick(stats,l,state.choices.len())?;
+                    next.last_lift=Some(state.clone());
+                }
             }
         }
         next.prepare_lifting(current,prefix,stats,l)?;
@@ -181,11 +202,22 @@ impl Quotient{
         let cost=128usize.saturating_mul(self.depth().saturating_add(1));
         if cost>l.max_work.saturating_sub(stats.work)/8{return Ok(());}
         let mut transfer=Vec::with_capacity(128);
+        let mut traces=Vec::with_capacity(128);
         for p in 0..128{
             tick(stats,l,1)?;
-            transfer.push(self.project(TritVector{ones:1u128<<p,twos:0},stats,l)?);
+            let mut value=TritVector{ones:1u128<<p,twos:0};
+            let mut trace=TritVector::ZERO;
+            for (i,pair) in self.pairs.iter().enumerate(){
+                tick(stats,l,1)?;
+                match value.coordinate(pair.pivot){
+                    1=>trace.ones|=1u128<<i,2=>trace.twos|=1u128<<i,_=>{}
+                }
+                value=value.quotient(pair.row,pair.pivot);
+            }
+            transfer.push(value);traces.push(trace);
         }
         self.projection_transfer=transfer;
+        self.trace_transfer=traces;
         stats.quotient_delta_projection_builds+=1;
         Ok(())
     }
@@ -219,6 +251,73 @@ impl Quotient{
     /// triangular trace turns every pair contribution into one
     /// bitplane subtraction, instead of replaying earlier quotients
     /// separately for each pair and each target.
+    /// Repair a previous exact saturated witness by its missing-vector
+    /// delta. Only the highest nonzero trace coordinate needs a new
+    /// pair decision; the triangular structure cannot reintroduce
+    /// higher coordinates. Unchanged pairs retain their Boolean bits.
+    /// No state is published until the original difference is zero.
+    fn lift_delta(&mut self,original:&[Option<TritVector>],missing:TritVector,
+        selected:&mut [bool],stats:&mut ReachStats,l:ReachLimits)->Result<(),Gf3Error>{
+        let k=self.depth();
+        let mut choices=if let Some(previous)=&self.last_lift{
+            if previous.choices.len()!=k{return Err(Gf3Error::Invariant);}
+            previous.choices.clone()
+        }else{vec![(false,false);k]};
+        tick(stats,l,k)?;
+        let previous=self.last_lift.as_ref().map_or(TritVector::ZERO,|s|s.missing);
+        let mut difference=missing.sub(previous);
+        let changed=support(difference);
+        let count=changed.count_ones() as usize;
+        let mut trace=if count==0{TritVector::ZERO}
+        else if self.trace_transfer.len()==128&&count<k{
+            let mut trace=TritVector::ZERO;
+            for p in support_positions(changed){
+                tick(stats,l,1)?;
+                trace=trace.add(self.trace_transfer[p].scaled(difference.coordinate(p)));
+            }
+            stats.quotient_lift_delta_coordinates+=count;
+            trace
+        }else{
+            stats.quotient_lift_full_trace_steps+=k;
+            self.trace(difference,stats,l)?
+        };
+        let mut repaired=0usize;
+        while let Some(i)=trace.pivot(){
+            tick(stats,l,1)?;
+            let pair=*self.pairs.get(i).ok_or(Gf3Error::Invariant)?;
+            let (old_x,old_y)=choices[i];
+            let a=pair.first.value.coordinate(pair.pivot);
+            let b=pair.second.value.coordinate(pair.pivot);
+            let old=(if old_x{a}else{0})+(if old_y{b}else{0});
+            let wanted=(old+trace.coordinate(i))%3;
+            let (x,y)=[(false,false),(true,false),(false,true),(true,true)].into_iter()
+                .find(|&(x,y)|((if x{a}else{0})+(if y{b}else{0}))%3==wanted)
+                .ok_or(Gf3Error::Invariant)?;
+            for (old,take,c,contribution) in [(old_x,x,pair.first,pair.trace_first),(old_y,y,pair.second,pair.trace_second)]{
+                if old==take{continue;}
+                tick(stats,l,1)?;
+                let value=original.get(c.index).copied().flatten().ok_or(Gf3Error::Invariant)?;
+                if take{difference=difference.sub(value);trace=trace.sub(contribution);}
+                else{difference=difference.add(value);trace=trace.add(contribution);}
+            }
+            choices[i]=(x,y);repaired+=1;
+            if trace.pivot().map_or(false,|p|p>=i){return Err(Gf3Error::Invariant);}
+        }
+        if difference!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
+        // Returning a full witness still requires materializing every
+        // chosen pair. The delta bound applies to algebraic repair.
+        tick(stats,l,k)?;
+        for (pair,&(x,y)) in self.pairs.iter().zip(&choices){
+            selected[pair.first.index]=x;selected[pair.second.index]=y;
+        }
+        stats.quotient_lift_pairs_changed+=repaired;
+        if self.last_lift.is_some(){
+            stats.quotient_lift_pairs_reused+=k-repaired;
+            stats.quotient_lift_delta_hits+=1;
+        }
+        self.last_lift=Some(LiftState{missing,choices});
+        Ok(())
+    }
     pub(super) fn inherit_cache(&mut self,old:&mut Self){self.residual.inherit_cache(&mut old.residual);}
     pub(super) fn solve(&mut self,original:&[Option<TritVector>],target:TritVector,
         stats:&mut ReachStats,l:ReachLimits)->Result<Option<Vec<bool>>,Gf3Error>{
@@ -233,26 +332,7 @@ impl Quotient{
             tick(stats,l,1)?;
             if take{missing=missing.sub(original[i].ok_or(Gf3Error::Invariant)?);}
         }
-        let mut trace=self.trace(missing,stats,l)?;
-        for i in (0..self.pairs.len()).rev(){
-            let pair=self.pairs[i];
-            let wanted=trace.coordinate(i);
-            let a=pair.first.value.coordinate(pair.pivot);
-            let b=pair.second.value.coordinate(pair.pivot);
-            let (x,y)=[(false,false),(true,false),(false,true),(true,true)].into_iter()
-                .find(|&(x,y)|((if x{a}else{0})+(if y{b}else{0}))%3==wanted)
-                .ok_or(Gf3Error::Invariant)?;
-            for (take,c,contribution) in [(x,pair.first,pair.trace_first),(y,pair.second,pair.trace_second)]{
-                tick(stats,l,1)?;
-                if take{
-                    selected[c.index]=true;
-                    missing=missing.sub(original[c.index].ok_or(Gf3Error::Invariant)?);
-                    trace=trace.sub(contribution);
-                }
-            }
-        }
-        if trace!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
-        if missing!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
+        self.lift_delta(original,missing,&mut selected,stats,l)?;
         Ok(Some(selected))
     }
 }
@@ -327,6 +407,49 @@ mod tests{
             next.project(target,&mut ReachStats::default(),l).unwrap());
         assert_eq!(stats.quotient_delta_projection_hits,1);
         assert_eq!(stats.quotient_delta_projection_coordinates,0);
+    }
+
+    #[test]
+    fn delta_lifting_repairs_one_independent_direction_and_retains_the_other_pairs(){
+        let l=ReachLimits::default();let width=32;
+        let original:Vec<_>=(0..width).flat_map(|p|[Some(TritVector{ones:1u128<<p,twos:0});2]).collect();
+        let mut q=make(&original);
+        assert_eq!(q.depth(),width);
+        let target=TritVector{ones:(1u128<<width)-1,twos:0};
+        let mut stats=ReachStats::default();
+        assert!(q.solve(&original,target,&mut stats,l).unwrap().is_some());
+        assert_eq!(stats.quotient_lift_pairs_changed,width);
+        let next=target.add(TritVector{ones:1u128<<7,twos:0});
+        let mut stats=ReachStats::default();
+        let bits=q.solve(&original,next,&mut stats,l).unwrap().unwrap();
+        assert_eq!(stats.quotient_lift_pairs_changed,1);
+        assert_eq!(stats.quotient_lift_pairs_reused,31);
+        assert_eq!(stats.quotient_lift_delta_coordinates,1);
+        assert_eq!(stats.quotient_lift_full_trace_steps,0);
+        let values:Vec<_>=original.iter().flatten().copied().collect();
+        assert!(verify_boolean(width,&values,next,&bits));
+        let mut stats=ReachStats::default();
+        assert_eq!(q.solve(&original,next,&mut stats,l).unwrap(),Some(bits));
+        assert_eq!(stats.quotient_lift_pairs_changed,0);
+        assert_eq!(stats.quotient_lift_pairs_reused,width);
+    }
+    #[test]
+    fn delta_lifting_retains_state_after_failed_query_and_remaps_retained_pairs(){
+        let l=ReachLimits::default();
+        let old=[Some(v(1)),Some(v(1)),Some(v(3))];
+        let mut q=make(&old);
+        let mut stats=ReachStats::default();
+        assert!(q.solve(&old,v(4),&mut stats,l).unwrap().is_some());
+        assert!(q.solve(&old,v(7),&mut ReachStats::default(),l).unwrap().is_none());
+        let next=[Some(v(0)),old[0],old[1],old[2]];
+        let mapping=[Some(1),Some(2),Some(3)];
+        let mut q=q.refresh_mapped(&old,&next,&mapping,&mut ReachStats::default(),l).unwrap();
+        let mut stats=ReachStats::default();
+        let bits=q.solve(&next,v(4),&mut stats,l).unwrap().unwrap();
+        assert_eq!(stats.quotient_lift_pairs_changed,0);
+        assert_eq!(stats.quotient_lift_pairs_reused,1);
+        let values:Vec<_>=next.iter().flatten().copied().collect();
+        assert!(verify_boolean(2,&values,v(4),&bits));
     }
 
     #[test]
