@@ -910,6 +910,10 @@ impl SqlConnection{
             if depth>64{return Err(error("Arrow compound query nesting limit"));}
             if !source.set_ops.is_empty(){
                 if !source.ctes.is_empty(){return Err(error("streaming set CTE scope is not supported"));}
+                if source.set_ops.len()>64{return Err(error("Arrow streamed set branch limit"));}
+                if super::set_ops::has_named(&source)&&!super::arrow::scan::named_projection_valid(&source){
+                    return Err(error("UNION BY NAME expressions require AS aliases"));
+                }
                 let tail=source.clone();
                 let ops=std::mem::take(&mut source.set_ops);
                 source.order.clear();source.limit=None;source.offset=0;
@@ -920,6 +924,7 @@ impl SqlConnection{
                 }
                 return scan.compound_tail(&tail);
             }
+            if super::arrow::scan::scalar_unit(&source){return ArrowSqlScan::scalar(view,source);}
             if let Some((probe,build))=super::arrow::scan::join_sources(&source){
                 fn entry(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,name:&str)->Result<Entry,DatabaseError>{
                     if let Some(reg)=registered.get_mut(name){
