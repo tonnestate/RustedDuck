@@ -6,6 +6,8 @@ use crate::predicate::Compare;
 use crate::database::Limits;
 use sql::{Condition,Item,Name,Select};
 use crate::types::LogicalType as T;
+#[path="scan/spill.rs"]
+mod spill;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ArrowScanPredicate{
@@ -579,7 +581,7 @@ pub struct ArrowSqlScan{
     query:Select,table:String,limits:Limits,output_indices:Vec<Option<usize>>,
     distinct:Option<std::collections::HashSet<crate::database::set_ops::SetRowKey>>,distinct_bytes:usize,
     aggregate:Option<GroupPlan>,window:Option<WindowPlan>,scan_types:Vec<T>,scan_columns:Vec<String>,
-    sort:Vec<crate::database::SortKey>,sorted:Option<std::vec::IntoIter<Vec<Value>>>,sort_cap:usize,
+    sort:Vec<crate::database::SortKey>,sorted:Option<std::vec::IntoIter<Vec<Value>>>,sort_cap:usize,spill:Option<spill::SpillMerge>,
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
     batches:usize,failed:bool,
 }
@@ -648,7 +650,7 @@ impl ArrowSqlScan{
         let untyped=query.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
         Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,chunk})),untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
             query,table:JOIN_PROBE.into(),limits,output_indices:Vec::new(),distinct:q.distinct.as_ref().map(|_|HashSet::new()),distinct_bytes:0,
-            aggregate:None,window:None,scan_types:types,scan_columns:columns,sort,sorted:None,sort_cap,pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false})
+            aggregate:None,window:None,scan_types:types,scan_columns:columns,sort,sorted:None,sort_cap,spill:None,pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false})
     }
     pub(in crate::database) fn combine(left:Self,right:Self,op:sql::SetOp,limits:Limits)->Result<Self,DatabaseError>{
         let (columns,types,untyped,lmap,rmap)=crate::database::set_ops::streaming_alignment(op,
@@ -659,7 +661,7 @@ impl ArrowSqlScan{
             counts:HashMap::new(),seen:HashSet::new(),bytes:0};
         Ok(Self{compound:Some(Box::new(compound)),join:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
             query,table:String::new(),limits,output_indices:Vec::new(),distinct:None,distinct_bytes:0,
-            aggregate:None,window:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:None,sort_cap:0,
+            aggregate:None,window:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:None,sort_cap:0,spill:None,
             pending:None,at:0,skip:0,remaining:None,batches:0,failed:false})
     }
     pub(in crate::database) fn compound_tail(mut self,q:&Select)->Result<Self,DatabaseError>{
@@ -735,9 +737,10 @@ impl ArrowSqlScan{
         if untyped.len()!=types.len(){return Ok(None);}
         Ok(Some(Self{compound:None,join:None,untyped,reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
             skip:q.offset,remaining:q.limit,batches:0,failed:false,
-            distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,window,scan_types,scan_columns,sort,sorted:None,sort_cap}))
+            distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,window,scan_types,scan_columns,sort,sorted:None,sort_cap,spill:None}))
     }
     fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        if self.spill.is_some(){return self.next_spill();}
         if self.aggregate.is_some(){return self.next_aggregate();}
         if self.reader.is_none()&&self.sorted.is_some(){return self.next_group_output();}
         if !self.sort.is_empty(){return self.next_sorted();}
@@ -826,32 +829,47 @@ impl ArrowSqlScan{
         if rows.is_empty(){return Ok(None);}
         Ok(Some((rows,None)))
     }
+    fn next_spill(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        let rows=self.spill.as_mut().expect("sort merge").next_batch(&mut self.skip,&mut self.remaining)?;
+        if rows.is_none()||self.remaining==Some(0){self.spill=None;}
+        Ok(rows.map(|r|(r,None)))
+    }
     fn next_sorted(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
-        if self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
+        if self.remaining==Some(0){self.reader=None;self.pending=None;self.compound=None;self.join=None;self.spill=None;return Ok(None);}
         if self.sorted.is_none(){
             let keys=self.sort.clone();
-            // The core comparator supplies native NULL, decimal,
-            // interval and nested ordering. A bounded heap retains
-            // only the best offset+limit rows (or all rows for an
-            // unbounded sort, subject to the explicit factor limit).
+            let make_spill=||spill::SpillBuilder::new(self.output.clone(),self.types.clone(),keys.clone(),self.limits.max_factor_rows.min(65_536));
+            // Unbounded ORDER BY uses sorted runs. A small LIMIT keeps
+            // the native top-K heap until memory pressure justifies a
+            // spill. Discarded heap rows cannot re-enter the global
+            // top K, because the worst retained key only improves.
+            let mut external=if self.remaining.is_none()||self.sort_cap>65_536{Some(make_spill())}else{None};
             let mut heap=std::collections::BinaryHeap::<crate::database::RankedRow<'_>>::new();
             let mut bytes=0usize;
-            let charge=|row:&[Value]|row.iter().map(payload_bytes).fold(row.len().saturating_mul(std::mem::size_of::<Value>())+64,usize::saturating_add);
+            let charge=|row:&[Value]|row.iter().map(row_charge).fold(64usize,usize::saturating_add);
             while let Some((rows,_))=self.next_input(false,false)?{
                 for row in rows{
+                    if let Some(ext)=external.as_mut(){ext.push(row)?;continue;}
                     if heap.len()==self.sort_cap{
-                        if self.remaining.is_none(){return Err(error("Arrow sort row limit"));}
                         if heap.peek().is_some_and(|top|crate::database::compare_rows(&row,&top.values,&keys)!=std::cmp::Ordering::Less){continue;}
                         if let Some(old)=heap.pop(){bytes=bytes.saturating_sub(charge(&old.values));}
                     }
                     bytes=bytes.saturating_add(charge(&row));
-                    if bytes>MAX_BATCH_BYTES{return Err(error("Arrow sort state byte limit"));}
-                    heap.push(crate::database::RankedRow{values:row,keys:&keys});
+                    if bytes>8*1024*1024{
+                        let mut ext=spill::SpillBuilder::new(self.output.clone(),self.types.clone(),keys.clone(),self.limits.max_factor_rows.min(65_536));
+                        for old in heap.drain(){ext.push(old.values)?;}
+                        ext.push(row)?;external=Some(ext);
+                    }else{heap.push(crate::database::RankedRow{values:row,keys:&keys});}
                 }
             }
-            let rows=heap.into_sorted_vec().into_iter().map(|r|r.values).skip(self.skip)
-                .take(self.remaining.unwrap_or(usize::MAX)).collect::<Vec<_>>();
-            self.skip=0;self.sorted=Some(rows.into_iter());
+            let rows=if let Some(ext)=external{
+                match ext.finish()?{
+                    spill::SortResult::Memory(rows)=>rows,
+                    spill::SortResult::Disk(merge)=>{self.spill=Some(merge);return self.next_spill();}
+                }
+            }else{heap.into_sorted_vec().into_iter().map(|r|r.values).collect()};
+            self.sorted=Some(rows.into_iter().skip(self.skip).take(self.remaining.unwrap_or(usize::MAX)).collect::<Vec<_>>().into_iter());
+            self.skip=0;
         }
         let rows=self.sorted.as_mut().expect("sorted result").by_ref().take(crate::query::BLOCK_ROWS).collect::<Vec<_>>();
         if rows.is_empty(){return Ok(None);}
@@ -917,7 +935,7 @@ impl Iterator for ArrowSqlScan{
             Ok(Some((rows,None)))=>batch_from_rows(self.output.clone(),&self.types,&rows),
             Ok(None)=>return None,Err(e)=>Err(db_error(e)),
         };
-        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;self.compound=None;self.join=None;self.aggregate=None;self.window=None;self.sorted=None;}
+        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;self.compound=None;self.join=None;self.aggregate=None;self.window=None;self.sorted=None;self.spill=None;}
         Some(result)
     }
 }
