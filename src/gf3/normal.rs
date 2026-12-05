@@ -260,6 +260,34 @@ mod tests{
     }
 
     #[test]
+    fn exact_key_separates_equal_degree_nonisomorphic_matrices(){
+        let rows:Vec<_>=(0..4).map(|p|(p,p)).collect();
+        let a=form(&rows,&[(4,tr(3,0)),(5,tr(6,0)),(6,tr(12,0)),(7,tr(9,0))],tr(0,15));
+        let b=form(&rows,&[(4,tr(3,0)),(5,tr(3,0)),(6,tr(12,0)),(7,tr(12,0))],tr(0,15));
+        let mut stats=ReachStats::default();let l=ReachLimits::default();
+        assert_ne!(normal_form(&a,&mut stats,l).unwrap().unwrap().key,
+            normal_form(&b,&mut stats,l).unwrap().unwrap().key);
+    }
+    #[test]
+    fn all_row_and_column_permutations_of_equal_signature_cycle_match(){
+        let base=form(&[(0,0),(1,1),(2,2)],&[(3,tr(3,0)),(4,tr(6,0)),(5,tr(5,0))],tr(0,7));
+        let mut stats=ReachStats::default();let l=ReachLimits::default();
+        let key=normal_form(&base,&mut stats,l).unwrap().unwrap().key;
+        let mut row_order=[0,1,2];
+        loop{
+            let mut col_order=[0,1,2];
+            loop{
+                let b=form(&[(0,0),(1,1),(2,2)],
+                    &col_order.iter().enumerate().map(|(i,&j)|(3+i,remap(base.free_columns[j].1,&row_order))).collect::<Vec<_>>(),
+                    remap(base.target,&row_order));
+                assert_eq!(normal_form(&b,&mut stats,l).unwrap().unwrap().key,key);
+                if !next_permutation(&mut col_order){break;}
+            }
+            if !next_permutation(&mut row_order){break;}
+        }
+    }
+
+    #[test]
     fn symmetric_classes_over_cap_decline_without_false_equivalence(){
         let mask=(1u128<<8)-1;
         let a=form(&(0..8).map(|i|(i,i)).collect::<Vec<_>>(),
