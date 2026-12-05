@@ -129,6 +129,12 @@ pub struct ReachStats{
     pub normal_complemented_variables:usize,
     /// Zero-centered projective twin rows sharing one sign choice.
     pub normal_projective_twins:usize,
+    /// Completed basis-independent normal forms (rank at most four).
+    pub normal_basis_forms:usize,
+    /// Independent signed projective frames actually evaluated.
+    pub normal_basis_frames:usize,
+    /// Repeated projective occurrences not enumerated as separate frames.
+    pub normal_basis_projective_copies:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
