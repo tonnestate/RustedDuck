@@ -294,6 +294,7 @@ impl DependencyGraph{
             group.insert(edit.coordinate,(actual,edit.replacement));
         }
         let mut replacements=Vec::new();
+        let mut hints=delta::SourceHints::new();
         for (id,group) in grouped{
             if group.values().all(|(a,b)|a==b){continue;}
             let source=self.value(id)?;
@@ -304,18 +305,28 @@ impl DependencyGraph{
             for (key,(a,b)) in &group{
                 if a!=b&&*b==0{rows.remove(key);}
             }
+            let mut changes=Vec::new();
             for (key,(a,b)) in group{
-                if a==b||b==0{continue;}
-                if !rows.contains_key(&key)&&rows.len()>=MAX_ROWS{return Err(DependencyError::SizeLimit);}
-                rows.insert(key,b);
+                if a==b{continue;}
+                charge(&mut left,key.len()+4)?;
+                if b!=0{
+                    if !rows.contains_key(&key)&&rows.len()>=MAX_ROWS{return Err(DependencyError::SizeLimit);}
+                    rows.insert(key.clone(),b);
+                }
+                changes.push((key,a,b));
             }
+            hints.insert(id,changes);
             replacements.push((id,Factor{scope:source.scope().to_vec(),rows}));
         }
-        let (next,mut stats)=self.apply(replacements,left)?;
+        let (next,mut stats)=self.apply_with_hints(replacements,left,true,Some(&hints))?;
         stats.work_units=stats.work_units.checked_add(max_work-left).ok_or(DependencyError::WorkLimit)?;
         Ok((next,stats))
     }
     fn apply_impl(&self,edits:Vec<(NodeId,Value)>,max_work:usize,incremental:bool)->Result<(Self,DependencyUpdateStats)>{
+        self.apply_with_hints(edits,max_work,incremental,None)
+    }
+    fn apply_with_hints(&self,edits:Vec<(NodeId,Value)>,max_work:usize,incremental:bool,hints:Option<&delta::SourceHints>)
+        ->Result<(Self,DependencyUpdateStats)>{
         if edits.len()>MAX_NODES{return Err(DependencyError::SizeLimit);}
         let mut seen=BTreeSet::new();
         for (id,value) in &edits{
@@ -350,7 +361,7 @@ impl DependencyGraph{
             // A declined or overflowing local decomposition falls back
             // to the existing native evaluator. Probe work is charged.
             let delta=if incremental{
-                delta::try_update(op,&self.values,&next.values,id,&mut left).ok().flatten()
+                delta::try_update(op,&self.values,&next.values,id,hints,&mut left).ok().flatten()
             }else{None};
             let value=if let Some(delta)=delta{
                 stats.delta_nodes+=1;
