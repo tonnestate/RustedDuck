@@ -31,6 +31,45 @@ impl Database{
         Ok(())
     }
 
+    /// Conservative syntactic certificate for simple base-table SELECTs.
+    /// No inferred dependencies, subqueries, table functions, volatile
+    /// expressions, CTEs or computed predicates. Require an explicit
+    /// ORDER BY or a single aggregate row before narrowing the scope.
+    pub(crate) fn paired_select_tables(&self,statement:&str)->Option<BTreeSet<String>>{
+        let Statement::Select(s)=sql::parse_with_types(statement,&self.type_aliases).ok()? else{return None;};
+        if s.relations.is_empty()||!s.ctes.is_empty()||!s.set_ops.is_empty()||
+            !s.join_expressions.is_empty()||!s.join_predicates.is_empty()||
+            s.asof||s.positional||s.using_join.is_some()||!s.using_columns.is_empty()||
+            s.grouping_sets.is_some()||s.having.is_some()||s.qualify.is_some()||
+            !s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)|Item::Aggregate(..)))||
+            s.joins.iter().any(|j|*j!=sql::JoinType::Inner){
+            return None;
+        }
+        let aggregate_only=s.groups.is_empty()&&!s.items.is_empty()&&
+            s.items.iter().all(|i|matches!(i,Item::Aggregate(..)));
+        if s.order.is_empty()&&!aggregate_only{return None;}
+        fn simple(c:&Condition,depth:usize)->bool{
+            if depth>64{return false;}
+            match c{
+                Condition::Compare(..)|Condition::RealCompare(..)|Condition::TextCompare(..)|
+                Condition::IsNull(_)|Condition::Truth(_)|Condition::ColumnCompare(..)|Condition::Constant(_)=>true,
+                Condition::And(a,b)|Condition::Or(a,b)=>simple(a,depth+1)&&simple(b,depth+1),
+                Condition::Not(a)=>simple(a,depth+1),
+                _=>false,
+            }
+        }
+        if s.filter.as_ref().is_some_and(|c|!simple(c,0)){return None;}
+        let mut names=BTreeSet::new();
+        for r in &s.relations{
+            if r.json_source.is_some()||r.series_source.is_some()||r.unnest_source.is_some()||
+                r.ppr_source.is_some()||r.derived.is_some()||r.table.is_empty(){
+                return None;
+            }
+            names.insert(r.table.clone());
+        }
+        Some(names)
+    }
+
     pub(crate) fn execute_snapshot_select(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
         let stmt=sql::parse_with_types(statement,&self.type_aliases).map_err(DatabaseError::Sql)?;
         match stmt{
