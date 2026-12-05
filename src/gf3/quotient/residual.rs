@@ -371,7 +371,8 @@ mod tests{
         let c=unit(2);let d=unit(3);
         let old=cols(&[a,b,a.add(b),c,d,c.add(d)]);
         let mut plan=ResidualPlan::build(&old,None,&mut ReachStats::default(),l).unwrap();
-        let fixed=a.neg().add(b.neg());
+        // A nonuniform witness makes slot remapping observable.
+        let fixed=a;
         let target=fixed.add(c);
         let mut bits=vec![false;6];let mut stats=ReachStats::default();
         assert!(plan.solve(target,&mut bits,&mut stats,l).unwrap());
