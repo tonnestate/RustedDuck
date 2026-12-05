@@ -158,7 +158,7 @@ The example commit is illustrative. Available relations:
 
 Join using both object kind and name, and compare the digest when matching exact historical revisions. Stale declarations and associations are retained in the diagnostic relations. They are not current facts. The payload column is NULL unless `include_payload` is explicitly true; inclusion is bounded and may fail instead of truncating. Optional budget fields `projection_rows`, `projection_bytes`, `payload_bytes`, `result_rows` accept decimal strings and tighten the server limits.
 
-The JSON response includes columns, rows, commit, snapshot digest and projection statistics. Scalars use NULL, boolean and string values, with tagged decimal-string integers, unsigned counts, decimals, floating values and hex binary values. Other SQL result types are rejected by this initial JSON adapter; the embedded Rust view returns the native ResultSet. SELECT only; DDL, DML and transaction statements are rejected.
+The JSON response includes columns, rows, commit, snapshot digest and projection statistics. Scalars use NULL, boolean and string values, with tagged decimal-string integers, unsigned counts, decimals, floating values and hex binary values. Temporal, UUID, interval, binary, nested, map and list values also have typed JSON encodings; nested values retain canonical schema/value bytes and list elements preserve NULLs. The embedded Rust view returns the native ResultSet. SELECT only; DDL, DML and transaction statements are rejected.
 
 The projected catalog is detached, bounded and read-only with respect to the knowledge store. The embedded Rust API can reuse one view for multiple queries; the JSON operation constructs one projection per call. This is not a shared durable SQL/write transaction or live federated join with another database file.
 
@@ -171,6 +171,31 @@ Open an empty directory or reopen an existing unified directory with `UnifiedDat
 The authoritative HEAD selects a single immutable pair of checksummed SQL and knowledge checkpoint files. Failed members discard staging. A stale generation fails before execution. On uncertain publication, stop using that handle and reopen to determine the active generation; do not retry blindly. Missing or corrupt active files fail closed. `read_pair` returns detached native stores at the same generation; `query_sql` provides SELECT-only reads. A detached pair cannot publish changes.
 
 Both domains can use bounded immutable delta chains. SQL DDL/DML accepted by the native WAL mutation decoder uses ordered journal bodies; CTAS, INSERT SELECT and over-budget batches fall back to a complete native checkpoint without re-running their source queries. SQL segments default to 32 segments, 1 MiB per segment and 16 MiB total. Before publication the staged SQL snapshot and reconstructed SQL snapshot must have identical bounded streaming snapshot digests. Knowledge changes reuse the existing MVC WAL physical delta codec: an immutable base archive and ordered, checksummed delta files are hard-linked into the next generation, with a new manifest and delta segment. HEAD selects the whole generation atomically. Legacy full-archive generations remain readable. By default, chains are limited to 32 segments, 8 MiB per segment and 32 MiB total delta bytes; reaching a write limit triggers a verified full native archive checkpoint. Recovery validates and replays the chain before publication. Do not lower recovery limits below the active generation's requirements. Unchanged domains reuse their verified immutable files through hard links; only touched domains are decoded during execution. The knowledge byte counters include manifests and segments, not only the base archive. `UnifiedReceipt.writes` reports logical bytes written and reused separately for SQL and knowledge. `read_sql` and `read_knowledge` load only the requested domain; `read_pair` validates both. `storage_stats(max_entries)` counts logical bytes once per device/inode and distinguishes active, shared and obsolete-only files. These counters do not measure physical disk allocation or write amplification. `prune_obsolete` first verifies the active pair and removes only complete obsolete generation directories; shared files remain reachable through active hard links. Incomplete or unfamiliar files are preserved. This is paired immutable SQL journal and physical knowledge delta persistence, not a single append-only shared WAL, a live federated SQL join, or a migration of independent existing SQL/MVC stores. The directory must be private and trusted, and its filesystem must support hard links. Never modify internal checkpoint files or open them using the independent SQL or memory CLI modes.
+
+## Unified SQL and knowledge CLI (Unix)
+
+Run `rustedduck --unified <existing-private-directory>` to open a unified store. The process reads one complete UTF-8 JSON request per line and emits one JSON response per line. Existing `--memory` and SQL-file modes remain independent.
+
+```json
+{"op":"head"}
+```
+
+Use the returned `revision` object (sequence and generation) unchanged as the `expected` field of a mixed transaction. The following is an illustrative request; replace the generation with the actual token from head:
+
+```json
+{"op":"execute","expected":{"sequence":"0","generation":"00000000000000000000000000000000"},"commands":[{"sql":"CREATE TABLE evidence (id BIGINT)"},{"knowledge":{"op":"head","branch":"main"}},{"sql":"INSERT INTO evidence VALUES (7)"}]}
+```
+
+Each member contains exactly one SQL mutation or one native memory command object. The latter uses the existing memory JSON schema (including branch-head preconditions for knowledge mutations). All members succeed or no new generation is published. Knowledge read commands see earlier knowledge changes in the same batch. Read-only knowledge batches and skipped conditional SQL DDL do not advance the generation. SQL SELECT is available separately:
+
+```json
+{"op":"query_sql","sql":"SELECT id FROM evidence"}
+{"op":"storage_stats","max_entries":"1024"}
+```
+
+To reclaim obsolete complete generations, use `{"op":"prune","expected":<current revision object>}`. The generation remains unchanged. Write replies include the resulting revision, ordered member replies, and separate SQL/knowledge written and reused byte counters. Large integer values and byte counters are decimal strings, not JSON numbers. SQL result values preserve native type tags, exact binary bytes, and per-element NULLs.
+
+Unknown or duplicate fields, ambiguous members, stale revisions and output-limit violations are rejected. An oversized line terminates the process so its unread tail cannot be interpreted as another command. Storage failures requiring recovery terminate the session; reopen and read head before deciding whether to retry. Do not retry an uncertain publication automatically. The CLI is for trusted local callers, not an authenticated network protocol or agent harness.
 
 ## Error handling
 
