@@ -34,6 +34,8 @@ pub enum DependencyError{
     UnknownNode(NodeId),
     NotSource(NodeId),
     DuplicateEdit(NodeId),
+    DuplicateRowEdit{node:NodeId,coordinate:Vec<crate::Key>},
+    RowWeightConflict{node:NodeId,coordinate:Vec<crate::Key>,expected:u128,actual:u128},
     InvalidScope,
     SizeLimit,
     WorkLimit,
@@ -201,6 +203,16 @@ impl DependencyBuilder{
         DependencyGraph{plan:Arc::new(self.plan),values:self.values,resident_cells:self.resident_cells,version:0}
     }
 }
+/// Exact compare-and-replace of one natural weight in a source factor.
+/// A zero expected/replacement weight denotes absence/removal.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct FactorRowEdit{
+    pub source:NodeId,
+    pub coordinate:Vec<crate::Key>,
+    pub expected:u128,
+    pub replacement:u128,
+}
+
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct DependencyUpdateStats{
     pub changed_sources:usize,
@@ -253,6 +265,55 @@ impl DependencyGraph{
     /// propagation even when their inputs changed.
     pub fn apply(&self,edits:Vec<(NodeId,Value)>,max_work:usize)->Result<(Self,DependencyUpdateStats)>{
         self.apply_impl(edits,max_work,true)
+    }
+    /// Apply a compare-and-replace batch on the immutable baseline.
+    /// No source replacements, revisions, or derived results are
+    /// published if any coordinate conflicts or arithmetic fails.
+    pub fn apply_rows(&self,edits:Vec<FactorRowEdit>,max_work:usize)->Result<(Self,DependencyUpdateStats)>{
+        if edits.len()>MAX_ROWS{return Err(DependencyError::SizeLimit);}
+        let mut left=max_work;
+        let mut grouped=BTreeMap::<NodeId,BTreeMap<Vec<crate::Key>,(u128,u128)>>::new();
+        for edit in edits{
+            match self.plan.operators.get(edit.source.0){
+                None=>return Err(DependencyError::UnknownNode(edit.source)),
+                Some(Operator::Source)=>{},
+                _=>return Err(DependencyError::NotSource(edit.source)),
+            }
+            let source=self.value(edit.source)?;
+            if edit.coordinate.len()!=source.scope().len(){return Err(DependencyError::InvalidScope);}
+            charge(&mut left,edit.coordinate.len()+4)?;
+            let actual=source.rows().get(&edit.coordinate).copied().unwrap_or(0);
+            let group=grouped.entry(edit.source).or_default();
+            if group.contains_key(&edit.coordinate){
+                return Err(DependencyError::DuplicateRowEdit{node:edit.source,coordinate:edit.coordinate});
+            }
+            if actual!=edit.expected{
+                return Err(DependencyError::RowWeightConflict{node:edit.source,coordinate:edit.coordinate,
+                    expected:edit.expected,actual});
+            }
+            group.insert(edit.coordinate,(actual,edit.replacement));
+        }
+        let mut replacements=Vec::new();
+        for (id,group) in grouped{
+            if group.values().all(|(a,b)|a==b){continue;}
+            let source=self.value(id)?;
+            charge(&mut left,cells(source)?)?;
+            let mut rows=source.rows().clone();
+            // Deletions precede insertions so a size-neutral batch does
+            // not fail because of a transient larger support.
+            for (key,(a,b)) in &group{
+                if a!=b&&*b==0{rows.remove(key);}
+            }
+            for (key,(a,b)) in group{
+                if a==b||b==0{continue;}
+                if !rows.contains_key(&key)&&rows.len()>=MAX_ROWS{return Err(DependencyError::SizeLimit);}
+                rows.insert(key,b);
+            }
+            replacements.push((id,Factor{scope:source.scope().to_vec(),rows}));
+        }
+        let (next,mut stats)=self.apply(replacements,left)?;
+        stats.work_units=stats.work_units.checked_add(max_work-left).ok_or(DependencyError::WorkLimit)?;
+        Ok((next,stats))
     }
     fn apply_impl(&self,edits:Vec<(NodeId,Value)>,max_work:usize,incremental:bool)->Result<(Self,DependencyUpdateStats)>{
         if edits.len()>MAX_NODES{return Err(DependencyError::SizeLimit);}
