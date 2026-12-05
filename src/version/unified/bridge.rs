@@ -51,14 +51,60 @@ pub(super) fn capture(db:&mut Database,store:&mut VersionStore,branch:&str,expec
     Ok(reply)
 }
 
+// Expose the cross-domain overlay separately from the native knowledge
+// audit. A NULL snapshot match denotes a downstream object, not a source.
+fn install_freshness(db:&mut Database,report:&SqlFreshnessReport,stats:&mut KnowledgeSqlStats,l:UnifiedLimits)->Result<()>{
+    use crate::database::{Value,LogicalType};
+    let d=KnowledgeSqlLimits::default();
+    let mut keys=BTreeMap::new();
+    for o in &report.observations{keys.insert(o.source.key.clone(),(Some(o),o.review_state,false));}
+    for o in &report.affected{
+        let item=keys.entry(o.key.clone()).or_insert((None,o.review_state,false));
+        item.2=true;
+    }
+    let mut rows=Vec::new();
+    for (key,(observation,review,affected)) in keys{
+        if rows.len()>=l.sql.max_table_rows{return Err(UnifiedError::Limit("freshness projection rows"));}
+        charge(&mut stats.rows,1,d.max_rows,"freshness projection rows")?;
+        let kind=match key.kind{
+            ObjectKind::Fact=>"fact",ObjectKind::Rule=>"rule",ObjectKind::Theorem=>"theorem",
+            ObjectKind::Proof=>"proof",ObjectKind::Witness=>"witness",ObjectKind::Constraint=>"constraint",
+            ObjectKind::Procedure=>"procedure",ObjectKind::State=>"state",ObjectKind::Obligation=>"obligation",
+            ObjectKind::Source=>"source",ObjectKind::Relation=>"relation",
+        };
+        let state=match review{
+            ReviewState::Current=>"current",ReviewState::Untracked=>"untracked",ReviewState::NeedsReview=>"needs_review",
+            ReviewState::DeclaredRefuted=>"declared_refuted",ReviewState::Missing=>"missing",
+        };
+        let text=|s:&str|Value::Text(Arc::from(s));
+        let row=vec![text(kind),text(&key.name),text(state),Value::Boolean(affected),
+            observation.map_or(Value::Null,|o|Value::Boolean(o.snapshot_matches)),
+            observation.map_or(Value::Null,|o|text(&hex(&o.captured_snapshot)))];
+        for v in &row{
+            let bytes=match v{Value::Text(s)=>s.len(),Value::Boolean(_)=>1,_=>0};
+            charge(&mut stats.cell_bytes,bytes,d.max_cell_bytes,"freshness projection bytes")?;
+        }
+        rows.push(row);
+    }
+    const T:LogicalType=LogicalType::Varchar;
+    const B:LogicalType=LogicalType::Boolean;
+    db.install_snapshot_relation("knowledge_sql_freshness",&[
+        ("object_kind",T),("object_name",T),("review_state",T),("needs_sql_review",B),
+        ("snapshot_matches",B),("captured_snapshot",T)],rows)?;
+    Ok(())
+}
+
 impl UnifiedDatabase{
-    /// Join ordinary SQL tables with the five native knowledge projection
+    /// Join ordinary SQL tables with the native knowledge projection
     /// tables at an explicit historical memory commit. All tables are
     /// detached from the same authoritative paired generation.
     pub fn query_federated_sql(&self,at:CommitId,include_payload:bool,sql:&str)
         ->Result<(ResultSet,KnowledgeSqlStats)>{
         let (mut db,store)=self.read_pair()?;
-        let stats=project(&mut db,&store,at,include_payload,self.limits)?;
+        let report=freshness::audit(&db,&store,self.revision()?,at,
+            KnowledgeSqlLimits::default().max_rows,self.limits)?;
+        let mut stats=project(&mut db,&store,at,include_payload,self.limits)?;
+        install_freshness(&mut db,&report,&mut stats,self.limits)?;
         Ok((db.execute_snapshot_select(sql)?,stats))
     }
 }
