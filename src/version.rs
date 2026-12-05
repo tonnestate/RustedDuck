@@ -23,6 +23,10 @@ mod external_provider;
 mod external_gitoxide;
 #[cfg(feature="gitoxide")]
 pub use external_gitoxide::GitoxideProvider;
+#[cfg(feature="gitoxide-network")]
+mod external_git_network;
+#[cfg(feature="gitoxide-network")]
+pub use external_git_network::GitNetworkLimits;
 mod external_registry;
 pub use external_registry::{ExternalProviderSpec,GitTracking,external_provider_key,git_tracking_key};
 pub use external_provider::{ExternalProvider,GitVersionProvider,ExternalProviders,ExternalVerification,ExternalVerifyError,LocalBlobProvider,LocalGitProvider};

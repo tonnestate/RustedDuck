@@ -7,19 +7,52 @@ use sha2::{Digest,Sha256};
 use std::path::{Path,PathBuf};
 type Result<T>=std::result::Result<T,ExternalVerifyError>;
 
-pub struct GitoxideProvider{path:PathBuf}
+pub struct GitoxideProvider{
+    path:PathBuf,
+    #[cfg(feature="gitoxide-network")]
+    network:GitNetworkLimits,
+    #[cfg(feature="gitoxide-network")]
+    credentials:Option<super::external_git_network::HttpsCredentials>,
+}
 impl GitoxideProvider{
     pub fn new(path:impl AsRef<Path>)->Result<Self>{
         let path=path.as_ref().canonicalize()?;
-        let this=Self{path};
+        let this=Self{path,
+            #[cfg(feature="gitoxide-network")]
+            network:GitNetworkLimits::default(),
+            #[cfg(feature="gitoxide-network")]
+            credentials:None,
+        };
         this.open()?;
         Ok(this)
     }
     fn open(&self)->Result<gix::Repository>{
-        gix::open_opts(&self.path,gix::open::Options::isolated().config_overrides([
-            "http.sslVerify=true","http.followRedirects=false","credential.helper=",
-            "credential.interactive=false","core.logAllRefUpdates=false",
-        ])).map_err(|_|ExternalVerifyError::GitFailed)
+        #[allow(unused_mut)]
+        let mut overrides=vec![
+            "http.sslVerify=true".to_owned(),"http.followRedirects=false".to_owned(),
+            "credential.helper=".to_owned(),"credential.interactive=false".to_owned(),
+            "core.logAllRefUpdates=false".to_owned(),"gitoxide.tracePacket=false".to_owned(),
+        ];
+        #[cfg(feature="gitoxide-network")]
+        overrides.extend([
+            format!("gitoxide.objects.maxDecodeWorkspaceBytes={}",self.network.max_decode_bytes),
+            format!("gitoxide.objects.maxPackEntryBytes={}",self.network.max_decode_bytes),
+            "gitoxide.objects.cacheLimit=0".to_owned(),"core.deltaBaseCacheLimit=0".to_owned(),
+            "pack.threads=1".to_owned(),
+        ]);
+        gix::open_opts(&self.path,gix::open::Options::isolated().config_overrides(overrides))
+            .map_err(|_|ExternalVerifyError::GitFailed)
+    }
+    #[cfg(feature="gitoxide-network")]
+    pub fn with_network_limits(mut self,limits:GitNetworkLimits)->Result<Self>{
+        limits.validate()?;self.network=limits;Ok(self)
+    }
+    /// Supply credentials for exactly one HTTPS repository. No persistence,
+    /// helper process, argv, URL userinfo or credential forwarding.
+    #[cfg(feature="gitoxide-network")]
+    pub fn with_https_credentials(mut self,url:&str,username:String,token:String)->Result<Self>{
+        self.credentials=Some(super::external_git_network::HttpsCredentials::new(url,username,token)?);
+        Ok(self)
     }
     pub fn resolve_commit_ref(&self,storage:&str,identity:ExternalIdentity,git_ref:&str,max_bytes:u64)
         ->Result<ExternalReference>{
@@ -165,10 +198,7 @@ impl GitoxideProvider{
             .with_fetch_tags(gix::remote::fetch::Tags::None)
             .with_refspecs([spec.as_str()],gix::remote::Direction::Fetch)
             .map_err(|_|ExternalVerifyError::RemoteRejected)?;
-        let connection=remote.connect(gix::remote::Direction::Fetch).map_err(|_|ExternalVerifyError::GitFailed)?;
-        let prepared=connection.prepare_fetch(gix::progress::Discard,Default::default())
-            .map_err(|_|ExternalVerifyError::GitFailed)?;
-        prepared.receive(gix::progress::Discard,&||false).map_err(|_|ExternalVerifyError::GitFailed)?;
+        super::external_git_network::fetch(&remote,self.network,self.credentials.as_ref())?;
         drop(remote);drop(repo);
         let pin=self.resolve_direct(storage,identity,&stage,max_bytes)?;
         self.retain_checked(&pin)?;
