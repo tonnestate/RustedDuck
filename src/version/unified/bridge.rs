@@ -29,11 +29,11 @@ pub(super) fn capture(db:&mut Database,store:&mut VersionStore,branch:&str,expec
     if head!=expected{return Err(UnifiedError::StaleRevision);}
     if l.batch.json.max_edits<1{return Err(UnifiedError::Limit("observation edits"));}
     let snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
-    let (tables,columns)=freshness::observation_tables(db,sql,l)?;
+    let (tables,columns,blocks)=freshness::observation_tables(db,sql,l)?;
     let result=db.execute_snapshot_select(sql)?;
     let max=payload_budget.min(l.archive.max_payload_bytes)
         .min(l.batch.json.context.max_logical_payload_bytes);
-    let bytes=encode_sql_observation(sql,&snapshot,tables.as_ref(),columns.as_ref(),&result,max)?;
+    let bytes=encode_sql_observation(sql,&snapshot,tables.as_ref(),columns.as_ref(),blocks.as_ref(),&result,max)?;
     // Admit only records that future bounded audit/recheck can parse.
     decode_sql_observation(&bytes)?;
     let key=ObjectKey::new(ObjectKind::Source,format!("sql-observation:{}",hex(&VersionStore::payload_digest(&bytes))));
@@ -83,9 +83,12 @@ fn install_freshness(db:&mut Database,report:&SqlFreshnessReport,stats:&mut Know
             observation.map_or(Value::Null,|o|text(&hex(&o.captured_snapshot))),
             observation.map_or(Value::Null,|o|Value::Boolean(o.dependencies_match)),
             observation.map_or(Value::Null,|o|Value::Boolean(o.table_scoped)),
-            observation.map_or(Value::Null,|o|Value::Boolean(o.column_scoped))];
+            observation.map_or(Value::Null,|o|Value::Boolean(o.column_scoped)),
+            observation.map_or(Value::Null,|o|Value::Boolean(o.block_scoped)),
+            observation.and_then(|o|o.schema_matches).map_or(Value::Null,Value::Boolean),
+            observation.and_then(|o|o.changed_blocks.as_ref()).map_or(Value::Null,|v|Value::Integer(v.len() as i128))];
         for v in &row{
-            let bytes=match v{Value::Text(s)=>s.len(),Value::Boolean(_)=>1,_=>0};
+            let bytes=match v{Value::Text(s)=>s.len(),Value::Boolean(_)=>1,Value::Integer(_)=>16,_=>0};
             charge(&mut stats.cell_bytes,bytes,d.max_cell_bytes,"freshness projection bytes")?;
         }
         rows.push(row);
@@ -94,7 +97,8 @@ fn install_freshness(db:&mut Database,report:&SqlFreshnessReport,stats:&mut Know
     const B:LogicalType=LogicalType::Boolean;
     db.install_snapshot_relation("knowledge_sql_freshness",&[
         ("object_kind",T),("object_name",T),("review_state",T),("needs_sql_review",B),
-        ("snapshot_matches",B),("captured_snapshot",T),("dependencies_match",B),("table_scoped",B),("column_scoped",B)],rows)?;
+        ("snapshot_matches",B),("captured_snapshot",T),("dependencies_match",B),("table_scoped",B),("column_scoped",B),("block_scoped",B),("schema_matches",B),
+        ("changed_block_count",LogicalType::BigInt)],rows)?;
     Ok(())
 }
 
