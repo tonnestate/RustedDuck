@@ -118,7 +118,7 @@ impl PreparedSql{
         if tokens.is_empty()||tokens.iter().any(|t|*t==Token::Semi){
             return Err("prepare requires exactly one statement".into());
         }
-        if !matches!(tokens.first(),Some(Token::Word(w)) if matches!(w.as_str(),"select"|"with"|"values"|"table"|"insert"|"update"|"delete"))
+        if !matches!(tokens.first(),Some(Token::Word(w)) if matches!(w.as_str(),"select"|"with"|"values"|"table"|"insert"|"update"|"delete"|"merge"))
             &&tokens.first()!=Some(&Token::L){
             return Err("unsupported prepared statement kind".into());
         }
@@ -188,6 +188,13 @@ impl PreparedSql{
 mod tests{
     use super::*;
     use crate::database::{MvccDatabase,ResultSet,Value};
+    #[test]
+    fn prepared_merge_admission_preserves_parameter_and_statement_boundaries(){
+        let template=PreparedSql::new("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=$value WHEN NOT MATCHED THEN INSERT VALUES(s.id,$value)").unwrap();
+        assert_eq!(template.parameter_count(),1);
+        assert_eq!(template.parameter_name(0),Some("value"));
+        assert!(PreparedSql::new("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN DELETE; DROP TABLE t").is_err());
+    }
     #[test]
     fn prepared_merge_binds_values_once_and_preserves_returning(){
         let db=MvccDatabase::default();let mut c=db.connect();
