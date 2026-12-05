@@ -6,20 +6,20 @@ use crate::version::persistence::{encode_paired_delta,PairedDeltaBudget};
 use crate::version::transaction::Savepoint;
 
 const MAGIC:&[u8;8]=b"RDPMVC01";
-const MAX_SEGMENTS:usize=256;
+pub(super) const MAX_SEGMENTS:usize=256;
 const MAX_MANIFEST:usize=16+40*(MAX_SEGMENTS+1);
 const BASE:&str="knowledge.base.mvc";
 const MAIN:&str="knowledge.mvc";
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct Part{bytes:u64,digest:VersionDigest}
+pub(super) struct Part{pub(super) bytes:u64,pub(super) digest:VersionDigest}
 #[derive(Clone,Debug)]
-struct Layout{base:Part,deltas:Vec<Part>,manifest:bool}
+pub(super) struct Layout{pub(super) base:Part,pub(super) deltas:Vec<Part>,pub(super) manifest:bool}
 fn segment(i:usize)->String{format!("knowledge.delta.{i:04}")}
 fn read_part(b:&[u8])->Part{
     Part{bytes:u64::from_le_bytes(b[..8].try_into().unwrap()),digest:b[8..40].try_into().unwrap()}
 }
-fn decode(bytes:&[u8])->Result<Layout>{
-    if bytes.len()<56||&bytes[..8]!=MAGIC{return Err(UnifiedError::Invalid("knowledge manifest"));}
+fn decode(bytes:&[u8],magic:&[u8;8])->Result<Layout>{
+    if bytes.len()<56||&bytes[..8]!=magic{return Err(UnifiedError::Invalid("knowledge manifest"));}
     let n=usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
         .map_err(|_|UnifiedError::Limit("delta segments"))?;
     if n==0||n>MAX_SEGMENTS||bytes.len()!=16+40*(n+1){
@@ -30,8 +30,9 @@ fn decode(bytes:&[u8])->Result<Layout>{
     Ok(Layout{base,deltas,manifest:true})
 }
 impl Layout{
-    fn encode(&self)->Vec<u8>{
-        let mut b=MAGIC.to_vec();b.extend_from_slice(&(self.deltas.len() as u64).to_le_bytes());
+    fn encode(&self)->Vec<u8>{self.encode_with_magic(MAGIC)}
+    pub(super) fn encode_with_magic(&self,magic:&[u8;8])->Vec<u8>{
+        let mut b=magic.to_vec();b.extend_from_slice(&(self.deltas.len() as u64).to_le_bytes());
         for p in std::iter::once(&self.base).chain(&self.deltas){
             b.extend_from_slice(&p.bytes.to_le_bytes());b.extend_from_slice(&p.digest);
         }
@@ -46,24 +47,25 @@ impl Layout{
         }
         names
     }
-    fn delta_bytes(&self)->Result<u64>{
+    pub(super) fn delta_bytes(&self)->Result<u64>{
         self.deltas.iter().try_fold(0u64,|n,p|n.checked_add(p.bytes).ok_or(UnifiedError::Limit("delta bytes")))
     }
 }
-fn read_manifest(path:&Path)->Result<Option<Layout>>{
+fn read_manifest(path:&Path)->Result<Option<Layout>>{read_manifest_with_magic(path,MAGIC)}
+pub(super) fn read_manifest_with_magic(path:&Path,expected_magic:&[u8;8])->Result<Option<Layout>>{
     let mut f=File::open(path)?;
     let mut magic=[0;8];f.read_exact(&mut magic)?;
-    if &magic!=MAGIC{return Ok(None);}
+    if &magic!=expected_magic{return Ok(None);}
     let mut bytes=magic.to_vec();
     f.take((MAX_MANIFEST-8+1) as u64).read_to_end(&mut bytes)?;
-    Ok(Some(decode(&bytes)?))
+    Ok(Some(decode(&bytes,expected_magic)?))
 }
 pub(super) fn names(dir:&Path)->Result<Vec<String>>{
     Ok(match read_manifest(&dir.join(MAIN))?{
         Some(layout)=>layout.names(),None=>vec![MAIN.to_owned()],
     })
 }
-fn verify_part(dir:&Path,name:&str,p:Part,max:u64)->Result<()>{
+pub(super) fn verify_part(dir:&Path,name:&str,p:Part,max:u64)->Result<()>{
     if hash_file(&dir.join(name),max)?!=(p.bytes,p.digest){
         return Err(UnifiedError::Invalid("knowledge part digest mismatch"));
     }
@@ -111,7 +113,7 @@ pub(super) fn load(root:&Path,head:Head,l:UnifiedLimits)->Result<VersionStore>{
 pub(super) fn validate(root:&Path,head:Head,l:UnifiedLimits)->Result<()>{
     inspect(&directory(root,&head.revision.generation),head,l).map(|_|())
 }
-fn write_file(dir:&Path,name:&str,bytes:&[u8])->Result<Part>{
+pub(super) fn write_file(dir:&Path,name:&str,bytes:&[u8])->Result<Part>{
     let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(name))?;
     f.write_all(bytes)?;f.sync_all()?;
     Ok(Part{bytes:bytes.len() as u64,digest:sha(bytes)})
