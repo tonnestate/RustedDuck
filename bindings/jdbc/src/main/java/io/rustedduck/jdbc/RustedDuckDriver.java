@@ -551,6 +551,7 @@ public final class RustedDuckDriver implements Driver {
                 return switch(n){
                     case "getConnection"->conn.proxy;case "getURL"->conn.url;
                     case "getCatalogs"->metadata(conn,7,true,null,null,null,null);
+                    case "getTypeInfo"->metadata(conn,19,true,null,null,null,null);
                     case "getTableTypes"->metadata(conn,6,true,null,null,null,null);
                     case "getSchemas"->a.length==0?metadata(conn,0,true,null,null,null,null):
                         metadata(conn,0,true,exact((String)a[0]),(String)a[1],null,null);

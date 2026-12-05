@@ -361,7 +361,7 @@ pub unsafe extern "system" fn SQLGetDiagFieldW(kind:i16,h:H,record:i16,field:i16
     let b=(if field==4{d.state}else{d.message.as_str()}).encode_utf16().collect::<Vec<_>>();
     unsafe{put(len,len16(b.len()*2));out_text(&b,out as *mut u16,(cap as isize)/2).unwrap_or(ERROR)}
 }
-const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,40,41,43,44,45,53,54,60,61,63,65,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
+const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,40,41,43,44,45,47,53,54,60,61,63,65,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
 #[no_mangle]
 pub unsafe extern "system" fn SQLGetFunctions(h:H,id:u16,out:*mut u16)->Ret{
     call(h,DBC,|_|{
@@ -698,3 +698,12 @@ pub unsafe extern "system" fn SQLStatisticsA(h:H,c:*const u8,cn:i16,s:*const u8,
 pub unsafe extern "system" fn SQLStatisticsW(h:H,c:*const u16,cn:i16,s:*const u16,sn:i16,t:*const u16,tn:i16,unique:u16,accuracy:u16)->Ret{
     call(h,STMT,|st|unsafe{statistics(stmt(st)?,opt_w(c,cn)?,opt_w(s,sn)?,opt_w(t,tn)?,unique,accuracy)})
 }
+
+#[no_mangle]
+pub extern "system" fn SQLGetTypeInfo(h:H,ty:i16)->Ret{
+    call(h,STMT,|st|catalog(stmt(st)?,20,[None,None,None,Some(ty.to_string())],true))
+}
+#[no_mangle]
+pub extern "system" fn SQLGetTypeInfoA(h:H,ty:i16)->Ret{SQLGetTypeInfo(h,ty)}
+#[no_mangle]
+pub extern "system" fn SQLGetTypeInfoW(h:H,ty:i16)->Ret{SQLGetTypeInfo(h,ty)}

@@ -162,6 +162,59 @@ fn domain(t:LogicalType,odbc:bool)->Domain{
     }
     Domain{name,code,size,scale,radix,datetime}
 }
+// JDBC and ODBC type-info shapes differ in names, integral widths
+// and Boolean flags. Only constructible built-in scalar domains are
+// listed. Arbitrary user-defined and composite types are not enumerated.
+fn type_fields(odbc:bool)->Vec<(&'static str,LogicalType)>{
+    let flag=if odbc{H}else{LogicalType::Boolean};
+    let mut fields=vec![("TYPE_NAME",S),("DATA_TYPE",if odbc{H}else{I}),
+        (if odbc{"COLUMN_SIZE"}else{"PRECISION"},I),("LITERAL_PREFIX",S),("LITERAL_SUFFIX",S),("CREATE_PARAMS",S),
+        ("NULLABLE",H),("CASE_SENSITIVE",flag),("SEARCHABLE",H),("UNSIGNED_ATTRIBUTE",flag),
+        ("FIXED_PREC_SCALE",flag),(if odbc{"AUTO_UNIQUE_VALUE"}else{"AUTO_INCREMENT"},flag),
+        ("LOCAL_TYPE_NAME",S),("MINIMUM_SCALE",H),("MAXIMUM_SCALE",H),
+        ("SQL_DATA_TYPE",if odbc{H}else{I}),("SQL_DATETIME_SUB",if odbc{H}else{I}),("NUM_PREC_RADIX",I)];
+    if odbc{fields.push(("INTERVAL_PRECISION",H));}fields
+}
+fn type_rows(out:&mut Shape,odbc:bool,filter:Option<&str>)->Result<(),DatabaseError>{
+    use LogicalType::*;
+    let requested=match filter{
+        Some(s)=>s.parse::<i16>().map_err(|_|error("invalid type-info code"))? as i32,
+        None=>0,
+    };
+    let decimal=Decimal(crate::numeric::DecimalType::new(38,38).map_err(|_|error("invalid DECIMAL domain"))?);
+    let flag=|b:bool|if odbc{number(i32::from(b))}else{Value::Boolean(b)};
+    for ty in [TinyInt,SmallInt,Integer,BigInt,HugeInt,UTinyInt,USmallInt,UInteger,UBigInt,UHugeInt,
+        Boolean,Varchar,Float,Double,decimal,Date,Time,Timestamp,TimestampS,TimestampMs,TimestampNs,
+        TimestampTz,TimeTz,Uuid,Blob,BitString,Interval]{
+        let d=domain(ty,odbc);
+        if requested!=0&&requested!=d.code{continue;}
+        let is_decimal=matches!(ty,Decimal(_));
+        let numeric=d.radix.is_some();
+        let unsigned=matches!(ty,UTinyInt|USmallInt|UInteger|UBigInt|UHugeInt);
+        let literal=match ty{
+            Varchar=>Some("'"),Date=>Some("DATE '"),Time=>Some("TIME '"),Timestamp=>Some("TIMESTAMP '"),
+            _=>None,
+        };
+        let (min,max)=if is_decimal{(Some(0),Some(38))}else{(d.scale,d.scale)};
+        let name=if is_decimal{"DECIMAL".to_owned()}else{d.name};
+        // Conservative searchability: native numeric/text/date
+        // predicates are supported, but not every complex operation
+        // or every parameter conversion is implemented.
+        let searchable=if ty==Varchar{3}else if numeric||matches!(ty,Boolean|Date|Time|Timestamp|TimestampS|TimestampMs|TimestampNs){2}else{0};
+        let mut row=vec![string(name),number(d.code),optional(d.size),
+            literal.map_or(Null,string),literal.map_or(Null,|_|string("'")),
+            if is_decimal{string("precision,scale")}else{Null},
+            number(1),flag(ty==Varchar),number(searchable),
+            if numeric||!odbc{flag(unsigned)}else{Null},
+            flag(false),if numeric||!odbc{flag(false)}else{Null},Null,
+            optional(min),optional(max),
+            if odbc{number(if d.datetime.is_some(){9}else{d.code})}else{Null},
+            if odbc{optional(d.datetime)}else{Null},optional(d.radix)];
+        if odbc{row.push(Null);}out.push(row)?;
+    }
+    out.rows.sort_by(|a,b|(field_number(&a[1]),field_text(&a[0])).cmp(&(field_number(&b[1]),field_text(&b[0]))));
+    Ok(())
+}
 impl SqlConnection{
     /// Report IDs: 0 JDBC schemas, 1 JDBC tables, 2 JDBC columns,
     /// 3 ODBC tables, 4 ODBC columns, 5 ODBC schema enumeration,
@@ -169,6 +222,7 @@ impl SqlConnection{
     /// 9 ODBC table types, 10 ODBC catalog enumeration, 11 ODBC PK.
     /// 12 imported FK, 13 exported FK, 14 cross-reference FK;
     /// 15 JDBC indexes, 16 ODBC indexes, 17/18 unique-only indexes.
+    /// 19 JDBC type info; 20 ODBC type info (fourth filter: SQL type code).
     /// FK filters are parent schema/table, child schema/table; the
     /// include flag is false for an incompatible catalog name.
     /// No named catalog exists in the current engine; TABLE_CAT is NULL.
@@ -189,6 +243,7 @@ impl SqlConnection{
                 8|11=>vec![("TABLE_CAT",S),("TABLE_SCHEM",S),("TABLE_NAME",S),("COLUMN_NAME",S),("KEY_SEQ",H),("PK_NAME",S)],
                 12..=14=>FOREIGN.to_vec(),
                 15..=18=>INDEX.to_vec(),
+                19|20=>type_fields(kind==20),
                 _=>return Err(error("unknown catalog report")),
             };
             // JDBC specifies INTEGER rather than SMALLINT for these
@@ -196,6 +251,7 @@ impl SqlConnection{
             if kind==2{for i in [4usize,8,9,10,13,14]{fields[i].1=I;}}
             if matches!(kind,15|17){fields[3].1=LogicalType::Boolean;fields[10].1=LogicalType::BigInt;fields[11].1=LogicalType::BigInt;}
             let mut out=Shape::new(&fields,db.limits.max_result_rows);
+            if matches!(kind,19|20){type_rows(&mut out,kind==20,col)?;return Ok(out.finish());}
             if matches!(kind,12..=14){
                 if include_tables{foreign_rows(db,&mut out,kind,&catalog,&schema,&table,&column)?;}
                 return Ok(out.finish());
@@ -326,5 +382,22 @@ mod key_metadata_tests{
         a.begin().unwrap();b.execute("CREATE INDEX ix ON t(a)").unwrap();
         assert!(report(&a,16,[None,None,Some("t"),None]).is_empty());
         assert_eq!(report(&b,16,[None,None,Some("t"),None]).len(),1);a.rollback().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod type_info_tests{
+    use super::*;
+    #[test]fn type_info_has_standard_shapes_and_exact_decimal_limit(){
+        let db=MvccDatabase::default();let c=db.connect();
+        let (types,ResultSet::Rows{columns,rows})=c.catalog_report(20,[None,None,None,Some("3")],true).unwrap()else{panic!("rows");};
+        assert_eq!(types.len(),19);assert_eq!(columns[2],"COLUMN_SIZE");
+        let d=rows.iter().find(|r|r[0]==string("DECIMAL")).unwrap();
+        assert_eq!(d[2],number(38));assert_eq!(d[5],string("precision,scale"));assert_eq!(d[13],number(0));assert_eq!(d[14],number(38));
+        let (types,ResultSet::Rows{columns,rows})=c.catalog_report(19,[None;4],true).unwrap()else{panic!("rows");};
+        assert_eq!(types.len(),18);assert_eq!(columns[2],"PRECISION");
+        assert!(rows.iter().any(|r|r[0]==string("BOOLEAN")&&r[1]==number(16)));
+        let (_,ResultSet::Rows{rows,..})=c.catalog_report(20,[None,None,None,Some("2005")],true).unwrap()else{panic!("rows");};
+        assert!(rows.is_empty());
     }
 }

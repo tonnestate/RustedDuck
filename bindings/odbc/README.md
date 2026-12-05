@@ -99,3 +99,7 @@ SQLTables, SQLColumns and SQLPrimaryKeys (ANSI/A/W) return standard-shaped typed
 ## Key and index discovery
 
 SQLForeignKeys and SQLStatistics (ANSI/A/W) expose immediate referential constraints, composite key positions, named index definitions and unique-only filtering. Accuracy flags are accepted but no cardinality or page counts are estimated; unknown statistics remain NULL, as do expression-index column names and absent constraint names. Full SQLGetTypeInfo and driver-manager verification remain open.
+
+## Built-in type discovery
+
+The driver exposes the standard type-info result shape for built-in scalar SQL domains, including the native DECIMAL precision ceiling of 38. Unknown lengths and unsupported or inapplicable attributes are not guessed. ODBC supports exact SQL-type filtering and returns an empty typed cursor for unsupported types. User-defined types, arbitrary nested domains, full conversion parity and runtime verification remain open.

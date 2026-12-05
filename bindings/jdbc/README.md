@@ -80,3 +80,7 @@ DatabaseMetaData.getSchemas, getTables, getColumns, getPrimaryKeys, getCatalogs 
 ## Key and index discovery
 
 Imported/exported keys, cross references and getIndexInfo use the same transaction snapshot as the other catalog reports. Immediate foreign-key rules and composite key positions are reported. Only named index definitions are listed, with unique-only filtering. Index cardinalities, pages, sort direction, expression column names and unavailable constraint names are NULL. No query or table scan is performed to manufacture statistics. Full type discovery and build/runtime verification remain open.
+
+## Built-in type discovery
+
+The driver exposes the standard type-info result shape for built-in scalar SQL domains, including the native DECIMAL precision ceiling of 38. Unknown lengths and unsupported or inapplicable attributes are not guessed. ODBC supports exact SQL-type filtering and returns an empty typed cursor for unsupported types. User-defined types, arbitrary nested domains, full conversion parity and runtime verification remain open.
