@@ -639,6 +639,12 @@ fn shell_like(name: &str, pattern: &str) -> bool {
 // cells denote NULL; quoted empty strings remain empty. Strict row width
 // and complete preflight prevent silently truncated imports.
 fn parse_delimited(text:&str,separator:&str,csv:bool,null_marker:&str)->io::Result<Vec<Vec<Option<String>>>>{
+    // Match the native schema and durable snapshot limits. A byte limit
+    // alone does not bound the allocation for millions of empty fields.
+    parse_delimited_bounded(text,separator,csv,null_marker,256,1_000_000,16*1024*1024)
+}
+fn parse_delimited_bounded(text:&str,separator:&str,csv:bool,null_marker:&str,
+    max_width:usize,max_rows:usize,max_cells:usize)->io::Result<Vec<Vec<Option<String>>>>{
     validate_separator(separator)?;
     let mut chars=text.chars().peekable();
     let sep=separator.chars().collect::<Vec<_>>();
@@ -656,9 +662,13 @@ fn parse_delimited(text:&str,separator:&str,csv:bool,null_marker:&str)->io::Resu
     }
     let mut rows=Vec::new();let mut row=Vec::new();let mut field=String::new();
     let (mut quoted,mut inside,mut closed,mut touched)=(false,false,false,false);
-    let finish=|row:&mut Vec<Option<String>>,field:&mut String,quoted:bool|{
+    let mut remaining=max_cells;
+    let mut finish=|row:&mut Vec<Option<String>>,field:&mut String,quoted:bool|->io::Result<()>{
+        if row.len()>=max_width{return Err(invalid_cli("import column limit"));}
+        remaining=remaining.checked_sub(1).ok_or_else(||invalid_cli("import cell limit"))?;
         let value=std::mem::take(field);
         row.push(if value==null_marker&&!quoted{None}else{Some(value)});
+        Ok(())
     };
     while let Some(c)=chars.next(){
         touched=true;
@@ -670,10 +680,11 @@ fn parse_delimited(text:&str,separator:&str,csv:bool,null_marker:&str)->io::Resu
             continue;
         }
         if c==sep{
-            finish(&mut row,&mut field,quoted);quoted=false;closed=false;
+            finish(&mut row,&mut field,quoted)?;quoted=false;closed=false;
         }else if (ascii&&c=='\x1e')||(!ascii&&matches!(c,'\r'|'\n')){
             if !ascii&&c=='\r'&&chars.peek()==Some(&'\n'){chars.next();}
-            finish(&mut row,&mut field,quoted);rows.push(std::mem::take(&mut row));
+            if rows.len()>=max_rows{return Err(invalid_cli("import record limit"));}
+            finish(&mut row,&mut field,quoted)?;rows.push(std::mem::take(&mut row));
             quoted=false;closed=false;touched=false;
         }else if closed{return Err(invalid_cli("unexpected character after closing CSV quote"));}
         else if csv&&c=='"'{
@@ -682,7 +693,10 @@ fn parse_delimited(text:&str,separator:&str,csv:bool,null_marker:&str)->io::Resu
         }else{field.push(c);}
     }
     if inside{return Err(invalid_cli("unterminated CSV field"));}
-    if touched||!row.is_empty(){finish(&mut row,&mut field,quoted);rows.push(row);}
+    if touched||!row.is_empty(){
+        if rows.len()>=max_rows{return Err(invalid_cli("import record limit"));}
+        finish(&mut row,&mut field,quoted)?;rows.push(row);
+    }
     Ok(rows)
 }
 
@@ -1780,6 +1794,16 @@ mod sql_cli_tests {
         assert_eq!(import_delimited(&mut db,std::str::from_utf8(&out).unwrap(),"dst","\x1f",false,1,"NULL").unwrap(),2);
         assert_eq!(db.execute("SELECT * FROM dst ORDER BY id").unwrap(),db.execute("SELECT * FROM src ORDER BY id").unwrap());
         assert_eq!(parse_delimited("a\x1fb\x1ec\x1fd","\x1f",false,"NULL").unwrap().len(),2);
+    }
+    #[test]
+    fn delimited_parser_bounds_empty_field_amplification(){
+        let parse=|s,w,r,c|parse_delimited_bounded(s,",",true,"",w,r,c);
+        assert!(parse(",,",2,3,6).is_err());
+        assert!(parse("\n\n\n",2,2,6).is_err());
+        assert!(parse("a,b\nc,d",2,3,3).is_err());
+        assert_eq!(parse("a,b\nc,d",2,2,4).unwrap().len(),2);
+        assert!(parse_delimited(&",".repeat(256),",",true,"").is_err());
+        assert_eq!(parse_delimited(&",".repeat(255),",",true,"").unwrap()[0].len(),256);
     }
     #[test]
     fn import_binding_and_conversion_failures_close_private_transaction(){
