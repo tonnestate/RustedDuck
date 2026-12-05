@@ -57,6 +57,7 @@ pub struct SqlObservationCheck{
     /// Exact ordered typed-result encoding equality at recheck time.
     /// No assertion about semantic equivalence or future executions.
     pub result_matches:bool,
+    pub result_stats:crate::database::PairedResultStats,
 }
 pub(super) fn decode(store:&VersionStore,at:CommitId,key:&ObjectKey,l:UnifiedLimits)
     ->Result<(Revision,VersionDigest,String,Option<BTreeMap<String,VersionDigest>>,Option<BTreeSet<String>>,Option<PairedBlockPins>)>{
@@ -120,11 +121,11 @@ impl<'a> TableDigestCache<'a>{
         self.values.insert(key,value);Ok(value)
     }
 }
-pub(super) fn observation_tables(db:&Database,sql:&str,l:UnifiedLimits)
+pub(super) fn observation_tables(db:&Database,sql:&str,l:UnifiedLimits,warm:&PairedLaneMemo)
     ->Result<(Option<BTreeMap<String,VersionDigest>>,Option<BTreeSet<String>>,Option<PairedBlockPins>)>{
     let Some(names)=db.paired_select_tables(sql)else{return Ok((None,None,None));};
     if names.is_empty()||names.len()>l.sql.max_tables.min(4096){return Ok((None,None,None));}
-    let mut cache=TableDigestCache::new(db,l.max_sql_file_bytes);
+    let mut cache=TableDigestCache::with_warm(db,l.max_sql_file_bytes,warm);
     if let Some((table,columns))=db.paired_select_columns(sql){
         if let Some(pins)=cache.get_blocks(&table,&columns)?{
             return Ok((Some(BTreeMap::from([(table,pins.root())])),Some(columns),Some((*pins).clone())));
@@ -244,6 +245,7 @@ pub(super) fn audit(db:&Database,store:&VersionStore,revision:UnifiedRevision,at
 /// facts only when the ordered, typed result is exactly unchanged.
 /// Historical sources are retained, and other dependency edges are untouched.
 pub(super) fn refresh(db:&mut Database,store:&mut VersionStore,input:&str,l:UnifiedLimits,
+    warm:&PairedLaneMemo,memo:&mut crate::database::knowledge_view::PairedResultMemo,
     payload_budget:usize,reply_budget:usize)->Result<String>{
     use crate::version::protocol::{decode_sql_refresh_request,sql_refresh_reply};
     let request=decode_sql_refresh_request(input,l.batch.json)?;
@@ -261,8 +263,8 @@ pub(super) fn refresh(db:&mut Database,store:&mut VersionStore,input:&str,l:Unif
         return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL refresh source must be untracked")));
     }
     let current_snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
-    let (current_tables,current_columns,current_blocks)=observation_tables(db,&request.sql,l)?;
-    let result=db.execute_snapshot_select(&request.sql)?;
+    let (current_tables,current_columns,current_blocks)=observation_tables(db,&request.sql,l,warm)?;
+    let (result,result_stats)=db.paired_incremental_select(&request.sql,current_blocks.as_ref(),memo)?;
     let max=l.archive.max_payload_bytes.min(l.batch.json.context.max_logical_payload_bytes);
     let comparison=encode_sql_observation(&request.sql,&captured_snapshot,previous_tables.as_ref(),previous_columns.as_ref(),previous_blocks.as_ref(),&result,max)?;
     let stored=store.get(at,&previous.key).map_err(MemoryJsonError::Version)?
@@ -326,7 +328,7 @@ pub(super) fn refresh(db:&mut Database,store:&mut VersionStore,input:&str,l:Unif
     }
     if edits.len()>l.batch.json.max_edits{return Err(UnifiedError::Limit("SQL refresh edits"));}
     let next=if edits.is_empty(){at}else{CommitId(store.commit_count())};
-    let reply=sql_refresh_reply(next,&previous,&source,result_matches,&rebound,created,reply_budget)?;
+    let reply=sql_refresh_reply(next,&previous,&source,result_matches,&rebound,created,result_stats,reply_budget)?;
     if edits.is_empty(){return Ok(reply);}
     let committed=store.commit(&request.branch,at,edits,"refresh selected SQL observation")
         .map_err(MemoryJsonError::Version)?;
@@ -369,12 +371,12 @@ impl UnifiedDatabase{
         let (actual,captured_snapshot,recorded_sql,tables,columns,blocks)=decode(&store,at,&source.key,l)?;
         if actual!=*source||recorded_sql!=sql{return Err(UnifiedError::StaleRevision);}
         let current_snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
-        let result=db.execute_snapshot_select(sql)?;
+        let (result,result_stats)=self.evaluate_verified_sql(&mut db,sql)?;
         let max=l.archive.max_payload_bytes.min(l.batch.json.context.max_logical_payload_bytes);
         let encoded=encode_sql_observation(sql,&captured_snapshot,tables.as_ref(),columns.as_ref(),blocks.as_ref(),&result,max)?;
         let stored=store.get(at,&source.key).map_err(MemoryJsonError::Version)?
             .ok_or(UnifiedError::Invalid("observation disappeared"))?;
         Ok(SqlObservationCheck{revision,knowledge_commit:at,source:actual,captured_snapshot,current_snapshot,
-            result_matches:encoded.as_slice()==stored})
+            result_matches:encoded.as_slice()==stored,result_stats})
     }
 }
