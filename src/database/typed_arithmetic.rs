@@ -1551,12 +1551,27 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             use crate::temporal::CalendarCall as C;
             let mut bound=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
             if !f.accepts_arity(bound.len()){return Err(error("invalid temporal function arity"));}
+            if *f==C::TimezoneConvert{
+                use LogicalType::*;
+                if matches!(&args[0],Scalar::Literal(None)){bound[0]=conditional_null(Varchar);}
+                if bound[0].ty!=Varchar{return Err(error("TIMEZONE requires a VARCHAR zone"));}
+                if matches!(&args[1],Scalar::Literal(None)){bound[1]=conditional_null(Timestamp);}
+                if matches!(bound[1].ty,Date|TimestampS|TimestampMs|TimestampNs){
+                    let b=std::mem::replace(&mut bound[1],conditional_null(Timestamp));
+                    bound[1]=Bound{ty:Timestamp,kind:Kind::TemporalCast(Box::new(b),false)};
+                }
+                let ty=match bound[1].ty{
+                    Timestamp=>TimestampTz,TimestampTz=>Timestamp,
+                    _=>return Err(error("TIMEZONE requires TIMESTAMP or TIMESTAMPTZ")),
+                };
+                return Ok(Bound{ty,kind:Kind::TemporalCall(*f,bound)});
+            }
             if *f==C::TimeBucket{
                 use LogicalType::*;
                 if matches!(&args[0],Scalar::Literal(None)){bound[0]=conditional_null(Interval);}
                 if bound[0].ty!=Interval{return Err(error("TIME_BUCKET width must be INTERVAL"));}
                 if matches!(&args[1],Scalar::Literal(None)){bound[1]=conditional_null(Timestamp);}
-                let timestamp=|t|matches!(t,Timestamp|TimestampS|TimestampMs|TimestampNs);
+                let timestamp=|t|matches!(t,Timestamp|TimestampS|TimestampMs|TimestampNs|TimestampTz);
                 let convert=|b:&mut Bound,target|{
                     if b.ty!=target{
                         let old=std::mem::replace(b,conditional_null(target));
@@ -1564,12 +1579,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     }
                 };
                 if !timestamp(bound[1].ty)&&bound[1].ty!=Date{return Err(error("TIME_BUCKET requires DATE or TIMESTAMP"));}
-                if timestamp(bound[1].ty){convert(&mut bound[1],Timestamp);}
+                if timestamp(bound[1].ty)&&bound[1].ty!=TimestampTz{convert(&mut bound[1],Timestamp);}
                 if bound.len()==3{
                     if matches!(&args[2],Scalar::Literal(None)){bound[2]=conditional_null(Interval);}
-                    if bound[2].ty!=Interval{
+                    if bound[2].ty==Varchar{
+                        if bound[1].ty!=TimestampTz{return Err(error("TIME_BUCKET zone requires TIMESTAMPTZ"));}
+                    }else if bound[2].ty!=Interval{
                         if !timestamp(bound[2].ty)&&bound[2].ty!=Date{return Err(error("TIME_BUCKET anchor must be INTERVAL, DATE or TIMESTAMP"));}
-                        if timestamp(bound[2].ty)||bound[1].ty==Timestamp{
+                        if bound[1].ty==TimestampTz||bound[2].ty==TimestampTz{
+                            convert(&mut bound[1],TimestampTz);
+                            convert(&mut bound[2],TimestampTz);
+                        }else if timestamp(bound[2].ty)||bound[1].ty==Timestamp{
                             convert(&mut bound[1],Timestamp);
                             convert(&mut bound[2],Timestamp);
                         }
@@ -1619,14 +1639,21 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 let ty=if difference{
                     if bound[1].ty==Date&&bound[2].ty==Timestamp{convert(&mut bound[1]);}
                     if bound[1].ty==Timestamp&&bound[2].ty==Date{convert(&mut bound[2]);}
-                    if bound[1].ty!=bound[2].ty||!matches!(bound[1].ty,Date|Timestamp|Time){
+                    if bound[1].ty==TimestampTz&&matches!(bound[2].ty,Date|Timestamp){
+                        let b=std::mem::replace(&mut bound[2],conditional_null(TimestampTz));
+                        bound[2]=Bound{ty:TimestampTz,kind:Kind::TemporalCast(Box::new(b),false)};
+                    }else if bound[2].ty==TimestampTz&&matches!(bound[1].ty,Date|Timestamp){
+                        let b=std::mem::replace(&mut bound[1],conditional_null(TimestampTz));
+                        bound[1]=Bound{ty:TimestampTz,kind:Kind::TemporalCast(Box::new(b),false)};
+                    }
+                    if bound[1].ty!=bound[2].ty||!matches!(bound[1].ty,Date|Timestamp|TimestampTz|Time){
                         return Err(error("unsupported temporal difference operands"));
                     }
                     BigInt
                 }else if *f==C::DynamicTrunc{
-                    match bound[1].ty{Date|Timestamp=>Timestamp,Interval=>Interval,_=>return Err(error("unsupported DATE_TRUNC input"))}
+                    match bound[1].ty{Date|Timestamp=>Timestamp,TimestampTz=>TimestampTz,Interval=>Interval,_=>return Err(error("unsupported DATE_TRUNC input"))}
                 }else{
-                    if !matches!(bound[1].ty,Date|Timestamp|TimestampS|TimestampMs|TimestampNs|Time|TimeTz|Interval){
+                    if !matches!(bound[1].ty,Date|Timestamp|TimestampTz|TimestampS|TimestampMs|TimestampNs|Time|TimeTz|Interval){
                         return Err(error("unsupported DATE_PART input"));
                     }
                     BigInt
@@ -1647,7 +1674,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                     bound[0]=conditional_null(LogicalType::Timestamp);
                 }
                 let input=bound[0].ty;
-                if !matches!(input,LogicalType::Date|LogicalType::Timestamp){
+                if !matches!(input,LogicalType::Date|LogicalType::Timestamp|LogicalType::TimestampTz){
                     if epoch&&matches!(input,LogicalType::Time|LogicalType::TimestampTz|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs){
                         // Preserve the physical epoch scale rather than
                         // narrowing nanosecond coordinates prematurely.
@@ -1674,6 +1701,11 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 a=Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(a),false)};
             }else if a.ty==LogicalType::Timestamp&&b.ty==LogicalType::Date{
                 b=Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(b),false)};
+            }
+            if a.ty==LogicalType::TimestampTz&&matches!(b.ty,LogicalType::Date|LogicalType::Timestamp){
+                b=Bound{ty:LogicalType::TimestampTz,kind:Kind::TemporalCast(Box::new(b),false)};
+            }else if b.ty==LogicalType::TimestampTz&&matches!(a.ty,LogicalType::Date|LogicalType::Timestamp){
+                a=Bound{ty:LogicalType::TimestampTz,kind:Kind::TemporalCast(Box::new(a),false)};
             }
             let part=crate::temporal::Part::parse_difference(part).ok_or_else(||error("unsupported difference part"))?;
             if a.ty!=b.ty||!part.supports_difference(a.ty,*complete){return Err(error("unsupported temporal difference operands"));}
@@ -2511,6 +2543,25 @@ impl Bound{
             Kind::TemporalCall(f,args)=>{
                 use crate::temporal::CalendarCall as C;
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                if *f==C::TimezoneConvert{
+                    let mut values=Vec::with_capacity(n);
+                    let mut checked=std::collections::BTreeSet::new();
+                    for i in 0..n{
+                        let value=match(inputs[0][0].get(i),inputs[1][0].get(i)){
+                            (Some(zone),Some(value))=>{
+                                if !checked.contains(&zone){
+                                    let name=dictionary.get(zone).ok_or(QueryError::InvalidBindings)?;
+                                    crate::temporal::require_utc_zone(name).map_err(QueryError::ScalarData)?;
+                                    if checked.len()<64{checked.insert(zone);}
+                                }
+                                Some(value)
+                            }
+                            _=>None,
+                        };
+                        values.push(value);
+                    }
+                    return Ok(vec![crate::representation::choose(values)]);
+                }
                 if *f==C::TimeBucket{
                     use crate::temporal::{BucketAnchor,BucketWidth,Interval};
                     let mut cache=BTreeMap::<(i64,i64),BucketWidth>::new();
@@ -2533,6 +2584,10 @@ impl Bound{
                             if args[2].ty==LogicalType::Interval{
                                 let l=inputs[2].get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?;
                                 BucketAnchor::Offset(Interval::from_lanes(h,l))
+                            }else if args[2].ty==LogicalType::Varchar{
+                                let name=dictionary.get(h).ok_or(QueryError::InvalidBindings)?;
+                                crate::temporal::require_utc_zone(name).map_err(data_error)?;
+                                BucketAnchor::Default
                             }else{BucketAnchor::Origin(h)}
                         };
                         values.push(width.evaluate(self.ty,value,anchor).map_err(data_error)?);
@@ -2581,7 +2636,7 @@ impl Bound{
                     let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
                     let infinite=|v:i64|match source{
                         LogicalType::Date=>v==i64::from(i32::MIN)||v==i64::from(i32::MAX),
-                        LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs=>v==i64::MIN||v==i64::MAX,
+                        LogicalType::Timestamp|LogicalType::TimestampTz|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs=>v==i64::MIN||v==i64::MAX,
                         _=>false,
                     };
                     for i in 0..n{
@@ -7667,5 +7722,24 @@ mod time_bucket_sql_tests{
         db.execute("INSERT INTO buckets VALUES (1,INTERVAL '1 month',DATE '2024-05-17',DATE '2024-01-01'),(2,INTERVAL '1 week',DATE '2024-05-17',DATE '2024-05-13'),(3,NULL,DATE '2024-05-17',DATE '2024-01-01'),(4,INTERVAL '1 day',DATE '2024-05-17',NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(time_bucket(w,d,origin) AS VARCHAR) FROM buckets ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Text("2024-05-01".into())],vec![Value::Text("2024-05-13".into())],vec![Value::Null],vec![Value::Null]]);
+    }
+}
+
+#[cfg(test)]
+mod utc_timestamp_sql_tests{
+    use super::*;
+    #[test]
+    fn zoned_construction_extraction_and_grids(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT epoch_us(make_timestamptz(-1)),epoch_us(make_timestamptz(1970,1,1,0,0,0.25)),epoch_us(make_timestamptz(1970,1,1,0,0,0.25,'UTC')),year(TIMESTAMPTZ '2024-01-01 01:30:00+02'),hour(TIMESTAMPTZ '2024-01-01 01:30:00+02'),timezone(TIMESTAMPTZ '2024-01-01 01:30:00+02'),epoch_us(time_bucket(INTERVAL '1 hour',make_timestamptz(3700000000),'UTC')),epoch_us(date_trunc('hour',make_timestamptz(3700000000))),date_diff('hour',make_timestamptz(0),make_timestamptz(3700000000))").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![-1,250000,250000,2023,23,0,3600000000,3600000000,1].into_iter().map(Value::Integer).collect::<Vec<_>>()]);
+    }
+    #[test]
+    fn zone_conversion_nulls_and_explicit_rejection(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT epoch_us(timezone('UTC',TIMESTAMP '1970-01-01 00:00:01')),epoch_us(TIMESTAMPTZ '1970-01-01 01:00:00+01' AT TIME ZONE 'UTC'),epoch_us(timezone(NULL,TIMESTAMP '1970-01-01')),epoch_us(time_bucket(INTERVAL '1 hour',make_timestamptz(1),NULL))").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1000000),Value::Integer(0),Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT timezone('Europe/Berlin',TIMESTAMP '2024-01-01')").is_err());
+        assert!(db.execute("SELECT time_bucket(INTERVAL '1 day',make_timestamptz(0),'Europe/Berlin')").is_err());
     }
 }
