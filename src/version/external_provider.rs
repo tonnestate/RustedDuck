@@ -73,6 +73,13 @@ impl ExternalProviders{
             .verify(reference,max_bytes)
     }
 }
+/// Do not let an incorrectly bound provider silently reinterpret a
+/// returned OID under a different storage, identity domain or object kind.
+fn check_git_observation(pin:&ExternalReference,storage:&str,identity:ExternalIdentity)->Result<()>{
+    if pin.storage()!=storage||pin.identity()!=identity{return Err(ExternalVerifyError::WrongIdentity);}
+    if pin.kind()!=ExternalObjectKind::Commit{return Err(ExternalVerifyError::WrongKind);}
+    Ok(())
+}
 impl VersionStore{
     /// Build a metadata-only publication request for a verified local Git
     /// observation. Caller must publish against the same branch head.
@@ -99,6 +106,7 @@ impl VersionStore{
         let (tracking,identity)=self.tracked_git_identity(at,name)?;
         if tracking.storage()!=provider_id{return Err(ExternalVerifyError::WrongIdentity);}
         let pin=provider.resolve_commit_ref(provider_id,identity,tracking.git_ref(),max_bytes)?;
+        check_git_observation(&pin,provider_id,identity)?;
         if retain{provider.retain(&pin,max_bytes)?;}
         Ok(format!(r#"{{"op":"record_tracked_git","branch":"{branch}","expected":"{expected}","name":"{name}","oid":"{}"}}"#,pin.oid()))
     }
@@ -121,6 +129,7 @@ impl VersionStore{
         let source=format!("refs/heads/{branch_name}");
         external_registry::validate_git_tracking_ref(&source)?;
         let pin=provider.fetch_retained(provider_id,identity,remote,&source,max_bytes)?;
+        check_git_observation(&pin,provider_id,identity)?;
         Ok(format!(r#"{{"op":"record_tracked_git","branch":"{branch}","expected":"{expected}","name":"{name}","oid":"{}"}}"#,pin.oid()))
     }
     /// Keep a historical BLOB alive under a separate protected external
@@ -323,9 +332,24 @@ impl LocalGitProvider{
         self.verify(reference,max_bytes)?;
         self.retain_verified(reference)
     }
+    // A dangling symbolic ref is NOT absent: Git's null-old-OID CAS
+    // may replace one even with --no-deref. Check before any mutation.
+    // The host must exclude concurrent arbitrary ref writers in our
+    // managed namespace; the CLI's OID CAS alone cannot express this
+    // symbolic-target precondition atomically on all supported Git versions.
+    fn require_direct_or_absent(&self,name:&str)->Result<()>{
+        let status=self.base_command().args(["symbolic-ref","--no-recurse","-q",name])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+        match status.code(){
+            Some(1)=>Ok(()),
+            Some(0)=>Err(ExternalVerifyError::RetentionConflict),
+            _=>Err(ExternalVerifyError::GitFailed),
+        }
+    }
     fn retain_verified(&self,reference:&ExternalReference)->Result<String>{
         if reference.identity()==ExternalIdentity::BlobSha256{return Err(ExternalVerifyError::WrongIdentity);}
         let name=format!("refs/rustedduck/retained/{}",reference.oid());
+        self.require_direct_or_absent(&name)?;
         let absent="0".repeat(reference.oid().len());
         // CAS against an absent ref; --no-deref avoids writing through
         // a symbolic reference. No user-supplied revision expressions.
@@ -334,9 +358,7 @@ impl LocalGitProvider{
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
         // Both a fresh creation and an existing identical direct ref
         // must pass the postcondition. Never overwrite a conflict.
-        let sym=self.base_command().args(["symbolic-ref","--no-recurse","-q",&name])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-        if sym.code()!=Some(1){return Err(ExternalVerifyError::RetentionConflict);}
+        self.require_direct_or_absent(&name)?;
         let mut child=self.base_command().args(["show-ref","--verify","--hash","--",&name])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let mut bytes=Vec::new();
@@ -378,6 +400,7 @@ impl LocalGitProvider{
         let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|ExternalVerifyError::GitFailed)?;
         let hex=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
         let stage=format!("refs/rustedduck/fetch/{hex}");
+        self.require_direct_or_absent(&stage)?;
         let refspec=format!("{source}:{stage}");
         let transport=if https{"protocol.https.allow=always"}else{"protocol.file.allow=always"};
         let status=self.base_command().args(["-c",transport,"-c","fetch.fsckObjects=true",
@@ -391,6 +414,7 @@ impl LocalGitProvider{
         self.retain_verified(&pin)?;
         // Delete only our own temporary ref with the expected OID. Failure
         // leaves a harmless GC root; never drop the retained reference.
+        self.require_direct_or_absent(&stage)?;
         let cleaned=self.base_command().args(["-c",if cfg!(windows){"core.hooksPath=NUL"}else{"core.hooksPath=/dev/null"},
             "update-ref","--no-deref","-d",&stage,pin.oid()])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
@@ -407,6 +431,7 @@ impl LocalGitProvider{
     fn resolve_direct_commit(&self,storage:&str,identity:ExternalIdentity,git_ref:&str,max_bytes:u64)
         ->Result<ExternalReference>{
         if identity==ExternalIdentity::BlobSha256{return Err(ExternalVerifyError::WrongIdentity);}
+        self.require_direct_or_absent(git_ref)?;
         let mut child=self.base_command().args(["show-ref","--verify","--hash","--",git_ref])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let mut bytes=Vec::new();
@@ -420,6 +445,7 @@ impl LocalGitProvider{
         if bytes.pop()!=Some(b'\n'){return Err(ExternalVerifyError::MalformedGitOutput);}
         let oid=std::str::from_utf8(&bytes).map_err(|_|ExternalVerifyError::MalformedGitOutput)?;
         let pin=ExternalReference::new(storage,identity,ExternalObjectKind::Commit,oid)?;
+        self.require_direct_or_absent(git_ref)?;
         self.verify(&pin,max_bytes)?;
         Ok(pin)
     }
@@ -614,6 +640,15 @@ mod retention_tests{
                 std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap()
         };
         let pin=make(b"abc");let other=make(b"def");
+        let name=format!("refs/rustedduck/retained/{}",pin.oid());
+        assert!(git.base_command().args(["symbolic-ref",&name,"refs/heads/does-not-exist"])
+            .status().unwrap().success());
+        // Git update-ref --no-deref with a zero old OID alone would
+        // overwrite this dangling symbolic ref. Reject before mutation.
+        assert!(matches!(git.retain(&pin,3),Err(ExternalVerifyError::RetentionConflict)));
+        let symbolic=git.base_command().args(["symbolic-ref","--no-recurse",&name]).output().unwrap();
+        assert!(symbolic.status.success());assert_eq!(symbolic.stdout,b"refs/heads/does-not-exist\n");
+        assert!(git.base_command().args(["symbolic-ref","--delete",&name]).status().unwrap().success());
         let refname=git.retain(&pin,3).unwrap();
         assert_eq!(git.retain(&pin,3).unwrap(),refname);
         assert!(git.base_command().args(["gc","--prune=now"]).output().unwrap().status.success());
@@ -706,5 +741,39 @@ mod external_copy_tests{
         std::fs::write(a.join(oid),b"bad").unwrap();
         assert_eq!(source.retain_in(&reference,&target,3).unwrap().bytes,3);
         assert_eq!(std::fs::read_dir(&b).unwrap().count(),1);
+    }
+}
+
+#[cfg(test)]
+mod observation_boundary_tests{
+    use super::*;
+    struct WrongReceipt(ExternalReference);
+    impl ExternalProvider for WrongReceipt{
+        fn verify(&self,_:&ExternalReference,_:u64)->Result<ExternalVerification>{panic!("unexpected verify")}
+    }
+    impl GitVersionProvider for WrongReceipt{
+        fn resolve_commit_ref(&self,_:&str,_:ExternalIdentity,_:&str,_:u64)->Result<ExternalReference>{Ok(self.0.clone())}
+        fn retain(&self,_:&ExternalReference,_:u64)->Result<String>{panic!("must reject before retention")}
+        fn fetch_retained(&self,_:&str,_:ExternalIdentity,_:&str,_:&str,_:u64)->Result<ExternalReference>{Ok(self.0.clone())}
+    }
+    #[test]
+    fn mismatched_provider_receipts_cannot_be_reinterpreted_as_tracked_commits(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let reg=s.register_external_provider("main",root,"repo",ExternalProviderSpec{identity:ExternalIdentity::GitSha1},4096).unwrap();
+        let at=s.track_git_ref("main",reg,"code",GitTracking::new("repo","refs/remotes/origin/main").unwrap(),4096).unwrap();
+        let expected=at.0.to_string();
+        let sha1="a".repeat(40);let sha256="a".repeat(64);
+        for pin in [
+            ExternalReference::new("other",ExternalIdentity::GitSha1,ExternalObjectKind::Commit,&sha1).unwrap(),
+            ExternalReference::new("repo",ExternalIdentity::GitSha1,ExternalObjectKind::Blob,&sha1).unwrap(),
+            ExternalReference::new("repo",ExternalIdentity::GitSha256,ExternalObjectKind::Commit,&sha256).unwrap(),
+        ]{
+            let provider=WrongReceipt(pin);
+            assert!(s.prepare_tracked_git_sync("main",&expected,"code","repo",&provider,4096).is_err());
+            assert!(s.prepare_retained_git_sync("main",&expected,"code","repo",&provider,4096).is_err());
+            assert!(s.prepare_remote_git_sync("main",&expected,"code","repo",&provider,"https://example.invalid/repo",4096).is_err());
+        }
+        assert_eq!(s.head("main").unwrap(),at);
+        assert!(s.external_ref(at,"code").unwrap().is_none());
     }
 }

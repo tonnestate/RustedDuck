@@ -107,6 +107,14 @@ impl GitoxideProvider{
         let name=format!("refs/rustedduck/retained/{}",reference.oid());
         // ExistingMustMatch compares the exact direct target. A symbolic
         // target or differing OID fails. Never dereference symbolic refs.
+        // Fast path for an already pinned direct ref, and reject
+        // symbolic/conflicting refs before attempting a write. The
+        // exact-target CAS below also protects the missing-ref race.
+        if let Some(old)=repo.try_find_reference(name.as_str()).map_err(|_|ExternalVerifyError::GitFailed)?{
+            let observed=old.try_id().map(|id|->gix::ObjectId{id.into()});
+            if observed==Some(id){return Ok(name);}
+            return Err(ExternalVerifyError::RetentionConflict);
+        }
         let full=FullName::try_from(name.as_str()).map_err(|_|ExternalVerifyError::RetentionConflict)?;
         let edit=RefEdit::update(full,id,PreviousValue::ExistingMustMatch(Target::Object(id)),
             "RustedDuck retention").with_deref(false);
@@ -320,7 +328,17 @@ mod native_write_tests{
         assert_eq!(provider.retain(&pin,8192).unwrap(),format!("refs/rustedduck/retained/{commit}"));
         let copied=ExternalReference::new("repo",ExternalIdentity::GitSha1,ExternalObjectKind::Blob,&blob.to_string()).unwrap();
         assert_eq!(provider.verify(&copied,3).unwrap().bytes,3);
+        // A dangling symbolic retention ref must remain untouched, even
+        // when its desired OID exists as a valid object.
+        let name=format!("refs/rustedduck/retained/{blob}");
         let to=provider.open().unwrap();
+        use gix::refs::{FullName,Target,transaction::{RefEdit,PreviousValue}};
+        let full=FullName::try_from(name.as_str()).unwrap();
+        let missing=FullName::try_from("refs/heads/nonexistent").unwrap();
+        to.edit_reference(RefEdit::update(full,Target::Symbolic(missing.clone()),PreviousValue::MustNotExist,"test")).unwrap();
+        assert!(matches!(provider.retain(&copied,3),Err(ExternalVerifyError::RetentionConflict)));
+        let reloaded=provider.open().unwrap();
+        assert!(reloaded.try_find_reference(name.as_str()).unwrap().unwrap().try_id().is_none());
         assert!(to.try_find_reference("refs/heads/main").unwrap().is_none());
     }
 }
