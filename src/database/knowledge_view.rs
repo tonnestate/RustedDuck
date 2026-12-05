@@ -37,13 +37,18 @@ impl Database{
     /// expressions, CTEs or computed predicates. Require an explicit
     /// ORDER BY or a single aggregate row before narrowing the scope.
     pub(crate) fn paired_select_tables(&self,statement:&str)->Option<BTreeSet<String>>{
+        self.paired_select_tables_impl(statement,false)
+    }
+    // Outer/existence joins require a different execution decomposition.
+    // Keep the existing observation admission rules separate for now.
+    fn paired_select_tables_impl(&self,statement:&str,allow_non_inner:bool)->Option<BTreeSet<String>>{
         let Statement::Select(s)=sql::parse_with_types(statement,&self.type_aliases).ok()? else{return None;};
         if s.relations.is_empty()||!s.ctes.is_empty()||!s.set_ops.is_empty()||
             !s.join_expressions.is_empty()||!s.join_predicates.is_empty()||
             s.asof||s.positional||s.using_join.is_some()||!s.using_columns.is_empty()||
             s.grouping_sets.is_some()||s.having.is_some()||s.qualify.is_some()||
             !s.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)|Item::Aggregate(..)))||
-            s.joins.iter().any(|j|*j!=sql::JoinType::Inner){
+            (!allow_non_inner&&s.joins.iter().any(|j|*j!=sql::JoinType::Inner)){
             return None;
         }
         let aggregate_only=s.groups.is_empty()&&!s.items.is_empty()&&
@@ -208,6 +213,8 @@ pub struct PairedResultStats{
     pub incremental:bool,
     /// For an INNER JOIN, block counters describe ordered block pairs.
     pub join_pairs:bool,
+    /// For an outer/existence JOIN, counters describe complete key partitions.
+    pub join_partitions:bool,
     pub executed_blocks:usize,
     pub reused_blocks:usize,
 }
