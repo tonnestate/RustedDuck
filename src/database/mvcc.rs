@@ -1157,6 +1157,32 @@ impl SqlConnection{
         }
     }
 
+    /// Snapshot-only table description for native foreign interfaces.
+    /// The stored default coordinate is returned as presence, not a
+    /// fabricated SQL expression. Explicit DEFAULT NULL and absence are
+    /// currently indistinguishable in the catalog.
+    pub(crate) fn native_table_description(&self,schema:&str,table:&str)
+        ->Result<Vec<(String,super::LogicalType,bool)>,DatabaseError>{
+        fn collect(db:&Database,key:&str)->Result<Vec<(String,super::LogicalType,bool)>,DatabaseError>{
+            let e=db.catalog.get(key).ok_or_else(||error("unknown table"))?;
+            let mut lane=0usize;let mut result=Vec::with_capacity(e.names.len());
+            for (name,&ty) in e.names.iter().zip(&e.types){
+                let has=e.defaults.get(lane).is_some_and(Option::is_some);
+                result.push((name.clone(),ty,has));
+                lane+=if ty.is_wide(){2}else{1};
+            }
+            Ok(result)
+        }
+        let key=sql::object_key(schema,table);
+        if let Some(tx)=&self.active{
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            collect(&tx.view,&key)
+        }else{
+            let state=self.shared.lock()?;
+            collect(state.backend.committed()?,&key)
+        }
+    }
+
     pub fn catalog_schemas(&self)->Result<Vec<String>,DatabaseError>{
         if let Some(tx)=&self.active{
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
