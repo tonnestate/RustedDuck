@@ -12,6 +12,10 @@ struct Component{
     basis:Vec<(usize,BasisRow)>,
     groups:Vec<AffineSystem>,
     rank:usize,
+    // Local targets are in original projected coordinates. Witness
+    // bits follow the stable column order of this component.
+    targets:BTreeMap<TritVector,Option<Vec<bool>>>,
+    target_bytes:usize,
 }
 #[derive(Default)]
 pub(super) struct ResidualPlan{
@@ -66,7 +70,7 @@ impl Component{
         stats.quotient_residual_basis_builds+=1;
         let basis=basis.into_iter().enumerate().rev()
             .filter_map(|(p,row)|row.map(|row|(p,row))).collect();
-        Ok(Self{mask,columns,basis,groups,rank})
+        Ok(Self{mask,columns,basis,groups,rank,targets:BTreeMap::new(),target_bytes:0})
     }
     /// Exact set equality in the receiving slots. A component with
     /// any changed projected column must be rebuilt. No fingerprint
@@ -80,7 +84,12 @@ impl Component{
             let Some(index)=mapping.get(c.index).copied().flatten()else{return Ok(None);};
             mapped.push(Column{index,value:c.value});
         }
-        mapped.sort_unstable_by_key(|c|c.index);
+        // Stable sorted-ID compaction normally preserves order.
+        // For arbitrary mappings preserve exact correspondence even
+        // if the dense slots change their relative order.
+        let mut order:Vec<_>=(0..mapped.len()).collect();
+        order.sort_unstable_by_key(|&i|mapped[i].index);
+        let mapped:Vec<_>=order.iter().map(|&i|mapped[i]).collect();
         if mapped.iter().zip(columns).any(|(a,b)|a.index!=b.index||a.value!=b.value){
             return Ok(None);
         }
@@ -100,9 +109,90 @@ impl Component{
         stats.quotient_residual_basis_reused+=1;
         stats.quotient_residual_columns_reused+=columns.len();
         tick(stats,l,self.basis.len())?;
-        Ok(Some(Self{mask:self.mask,columns:mapped,basis:self.basis.clone(),groups,rank:self.rank}))
+        let mut targets=BTreeMap::new();
+        // Copy only admitted complete entries. A tight edit budget
+        // may discard optional memo entries without losing the basis.
+        let mut target_bytes=0usize;
+        for (&target,saved) in &self.targets{
+            let count=saved.as_ref().map_or(0,Vec::len);
+            let work=count.saturating_add(1);
+            if work>l.max_work.saturating_sub(stats.work)/8{break;}
+            tick(stats,l,work)?;
+            let bits=if let Some(bits)=saved{
+                if bits.len()!=order.len(){return Err(Gf3Error::Invariant);}
+                Some(order.iter().map(|&i|bits[i]).collect())
+            }else{None};
+            target_bytes+=64+count;
+            targets.insert(target,bits);
+        }
+        Ok(Some(Self{mask:self.mask,columns:mapped,basis:self.basis.clone(),groups,rank:self.rank,
+            targets,target_bytes}))
     }
 }
+impl Component{
+    fn solve(&mut self,target:TritVector,selected:&mut [bool],
+        stats:&mut ReachStats,l:ReachLimits,cache:&mut NormalCache)->Result<bool,Gf3Error>{
+        if let Some(saved)=self.targets.get(&target){
+            stats.quotient_residual_target_hits+=1;
+            if let Some(bits)=saved{
+                if bits.len()!=self.columns.len(){return Err(Gf3Error::Invariant);}
+                tick(stats,l,bits.len().saturating_mul(2))?;
+                let mut sum=TritVector::ZERO;
+                for (c,&take) in self.columns.iter().zip(bits){
+                    if take{sum=sum.add(c.value);}
+                }
+                if sum!=target{return Err(Gf3Error::Invariant);}
+                for (c,&take) in self.columns.iter().zip(bits){selected[c.index]=take;}
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let ok=self.solve_uncached(target,selected,stats,l,cache)?;
+        // Fixed small per-component cap. Across all components the
+        // stored positive witness lengths are at most four times the
+        // total residual column count. No resource error is cached.
+        let count=if ok{self.columns.len()}else{0};
+        let bytes=64usize.saturating_add(count);
+        if self.targets.len()<l.max_states.min(4)&&
+            bytes<=16_384usize.saturating_sub(self.target_bytes)&&
+            count.saturating_mul(2).saturating_add(1)<=l.max_work.saturating_sub(stats.work)/8{
+            tick(stats,l,count.saturating_mul(2).saturating_add(1))?;
+            let saved=if ok{
+                let bits:Vec<_>=self.columns.iter().map(|c|selected[c.index]).collect();
+                let sum=self.columns.iter().zip(&bits).fold(TritVector::ZERO,
+                    |sum,(c,&take)|if take{sum.add(c.value)}else{sum});
+                if sum!=target{return Err(Gf3Error::Invariant);}
+                Some(bits)
+            }else{None};
+            self.targets.insert(target,saved);self.target_bytes+=bytes;
+            stats.quotient_residual_target_entries+=1;
+        }
+        Ok(ok)
+    }
+    fn solve_uncached(&mut self,target:TritVector,selected:&mut [bool],
+        stats:&mut ReachStats,l:ReachLimits,cache:&mut NormalCache)->Result<bool,Gf3Error>{
+        let mut residual=target;let mut coords=TritVector::ZERO;
+        for &(p,row) in &self.basis{
+            tick(stats,l,1)?;
+            let k=residual.coordinate(p);
+            if k!=0{
+                residual=residual.quotient(row.value,p);
+                coords=coords.add(row.coeff.scaled(k));
+            }
+        }
+        stats.quotient_residual_target_reductions+=1;
+        if residual!=TritVector::ZERO{return Ok(false);}
+        for group in &mut self.groups{
+            tick(stats,l,group.pivot_columns.len())?;
+            let mask=group.pivot_columns.iter().fold(0u128,|m,&(p,_)|m|(1u128<<p));
+            group.target=TritVector{ones:coords.ones&mask,twos:coords.twos&mask};
+            stats.affine_components+=1;
+            if !cache.solve(group,selected,stats,l,0)?{return Ok(false);}
+        }
+        Ok(true)
+    }
+}
+
 impl ResidualPlan{
     pub(super) fn build(columns:&[Column],previous:Option<(&Self,&[Option<usize>])>,
         stats:&mut ReachStats,l:ReachLimits)->Result<Self,Gf3Error>{
@@ -194,26 +284,8 @@ impl ResidualPlan{
             stats.residual_nullity+=component.columns.len()-component.rank;
             if component.columns.len()!=component.rank{stats.independent_residual=false;}
             let target=TritVector{ones:target.ones&component.mask,twos:target.twos&component.mask};
-            let mut residual=target;let mut coords=TritVector::ZERO;
-            for &(p,row) in &component.basis{
-                tick(stats,l,1)?;
-                let k=residual.coordinate(p);
-                if k!=0{
-                    residual=residual.quotient(row.value,p);
-                    coords=coords.add(row.coeff.scaled(k));
-                }
-            }
-            stats.quotient_residual_target_reductions+=1;
-            if residual!=TritVector::ZERO{return Ok(false);}
-            // The component's prepared affine groups are disjoint.
-            // Only their target coordinates need changing per solve.
-            for group in &mut component.groups{
-                tick(stats,l,group.pivot_columns.len())?;
-                let mask=group.pivot_columns.iter().fold(0u128,|m,&(p,_)|m|(1u128<<p));
-                group.target=TritVector{ones:coords.ones&mask,twos:coords.twos&mask};
-                stats.affine_components+=1;
-                if !self.cache.solve(group,selected,stats,l,0)?{return Ok(false);}
-            }
+            if !component.solve(target,selected,stats,l,&mut self.cache)?{return Ok(false);}
+
         }
         Ok(true)
     }
@@ -291,6 +363,53 @@ mod tests{
             assert_eq!(ok,reach_boolean(5,&values,target,l).unwrap().witness.is_some());
             if ok{assert!(verify_boolean(5,&values,target,&selected));}
         }
+    }
+
+    #[test]
+    fn local_target_memo_survives_other_components_and_slot_reordering(){
+        let l=ReachLimits::default();let a=unit(0);let b=unit(1);
+        let c=unit(2);let d=unit(3);
+        let old=cols(&[a,b,a.add(b),c,d,c.add(d)]);
+        let mut plan=ResidualPlan::build(&old,None,&mut ReachStats::default(),l).unwrap();
+        let fixed=a.neg().add(b.neg());
+        let target=fixed.add(c);
+        let mut bits=vec![false;6];let mut stats=ReachStats::default();
+        assert!(plan.solve(target,&mut bits,&mut stats,l).unwrap());
+        assert_eq!(stats.quotient_residual_target_entries,2);
+        let target=fixed.add(d);
+        let mut bits=vec![false;6];let mut stats=ReachStats::default();
+        assert!(plan.solve(target,&mut bits,&mut stats,l).unwrap());
+        assert_eq!(stats.quotient_residual_target_hits,1);
+        assert_eq!(stats.quotient_residual_target_reductions,1);
+        // Reverse the first component's slots and replace a column
+        // in the second. The first target memo must remap its bits.
+        let current=cols(&[a.add(b),b,a,c,d,c.add(d.neg())]);
+        let mapping=[Some(2),Some(1),Some(0),Some(3),Some(4),Some(5)];
+        let mut next=ResidualPlan::build(&current,Some((&plan,&mapping)),&mut ReachStats::default(),l).unwrap();
+        let target=fixed.add(d);
+        let mut bits=vec![false;6];let mut stats=ReachStats::default();
+        assert!(next.solve(target,&mut bits,&mut stats,l).unwrap());
+        assert_eq!(stats.quotient_residual_target_hits,1);
+        assert_eq!(stats.quotient_residual_target_reductions,1);
+        let values:Vec<_>=current.iter().map(|c|c.value).collect();
+        assert!(verify_boolean(4,&values,target,&bits));
+    }
+    #[test]
+    fn local_negative_memo_never_survives_a_changed_component(){
+        let l=ReachLimits::default();let a=unit(0);let b=unit(1);
+        let old=cols(&[a,b]);
+        let mut plan=ResidualPlan::build(&old,None,&mut ReachStats::default(),l).unwrap();
+        let target=a.neg();
+        for expected in [0,1]{
+            let mut stats=ReachStats::default();
+            assert!(!plan.solve(target,&mut [false;2],&mut stats,l).unwrap());
+            assert_eq!(stats.quotient_residual_target_hits,expected);
+        }
+        let current=cols(&[a,b,a]);
+        let mut next=ResidualPlan::build(&current,Some((&plan,&[Some(0),Some(1)])),&mut ReachStats::default(),l).unwrap();
+        let mut bits=[false;3];
+        assert!(next.solve(target,&mut bits,&mut ReachStats::default(),l).unwrap());
+        assert!(verify_boolean(2,&[a,b,a],target,&bits));
     }
 
     #[test]
