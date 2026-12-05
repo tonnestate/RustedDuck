@@ -615,29 +615,99 @@ impl Transaction{
 pub struct SqlConnection{
     shared:MvccDatabase,active:Option<Transaction>,random:RandomState,
     #[cfg(feature="arrow")]
-    registered_arrow:BTreeMap<String,Entry>,
+    registered_arrow:BTreeMap<String,RegisteredArrow>,
 }
-// Expose connection-owned, read-only imported entries for the duration
-// of one SELECT only. They never enter MVCC indices or the WAL.
+// A deferred source is one-shot. A successful first read publishes only
+// to this connection's registration cache; a failed read is sticky until
+// unregister, so a partially consumed stream is never silently replayed.
 #[cfg(feature="arrow")]
-fn with_registered_arrow<T>(view:&mut Database,registered:&BTreeMap<String,Entry>,
+enum RegisteredArrow{
+    Ready(Entry),
+    Deferred(Box<dyn super::arrow::RecordBatchReader+Send>),
+    Failed(String),
+}
+#[cfg(feature="arrow")]
+struct DeferredReader(Box<dyn super::arrow::RecordBatchReader+Send>);
+#[cfg(feature="arrow")]
+impl Iterator for DeferredReader{
+    type Item=Result<super::arrow::RecordBatch,arrow_schema::ArrowError>;
+    fn next(&mut self)->Option<Self::Item>{self.0.next()}
+}
+#[cfg(feature="arrow")]
+impl super::arrow::RecordBatchReader for DeferredReader{
+    fn schema(&self)->arrow_schema::SchemaRef{self.0.schema()}
+}
+#[cfg(feature="arrow")]
+impl RegisteredArrow{
+    fn entry(&mut self,name:&str,limits:Limits)->Result<&Entry,DatabaseError>{
+        if matches!(self,Self::Deferred(_)){
+            let Self::Deferred(reader)=std::mem::replace(self,Self::Failed("Arrow source interrupted".into())) else{unreachable!()};
+            let mut local=Database::new(limits);
+            let result=local.import_arrow("main",name,DeferredReader(reader),super::arrow::ImportMode::Create)
+                .and_then(|_|local.catalog.remove(name).ok_or_else(||error("missing Arrow registration")));
+            match result{
+                Ok(entry)=>*self=Self::Ready(entry),
+                Err(e)=>{*self=Self::Failed(format!("{e:?}"));return Err(e);}
+            }
+        }
+        match self{
+            Self::Ready(entry)=>Ok(entry),
+            Self::Failed(message)=>Err(error(format!("deferred Arrow registration failed: {message}"))),
+            Self::Deferred(_)=>unreachable!(),
+        }
+    }
+}
+#[cfg(feature="arrow")]
+fn needed_registered(view:&Database,registered:&BTreeMap<String,RegisteredArrow>,source:&sql::Select)->BTreeSet<String>{
+    // Qualified main names are collected by the parser, including nested
+    // queries. If recursive dependency inspection is inconclusive, admit
+    // conservatively rather than incorrectly hiding a source.
+    registered.keys().filter(|name|{
+        source.main_tables.contains(name)||
+        super::cte::references(view,source,name,0).map_or(true,|n|n!=0)||
+        super::cte::references(view,source,&sql::main_relation_name(name),0).map_or(true,|n|n!=0)
+    }).cloned().collect()
+}
+// Expose only selected connection-owned relations while binding the read.
+// They never enter MVCC indices or the WAL.
+#[cfg(feature="arrow")]
+fn with_registered_arrow<T>(view:&mut Database,registered:&mut BTreeMap<String,RegisteredArrow>,needed:&BTreeSet<String>,
     run:impl FnOnce(&mut Database)->Result<T,DatabaseError>)->Result<T,DatabaseError>{
-    if registered.is_empty(){return run(view);}
-    let mut entries=Vec::with_capacity(registered.len());
-    for (name,entry) in registered{
+    let mut entries=Vec::with_capacity(needed.len());
+    for name in needed{
         if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
+    }
+    for name in needed{
+        let entry=registered.get_mut(name).ok_or_else(||error("missing registered Arrow source"))?.entry(name,view.limits)?;
         entries.push((name.clone(),copy_entry(entry)?));
     }
     for (name,entry) in entries{view.catalog.insert(name,entry);}
     let result=run(view);
-    for name in registered.keys(){view.catalog.remove(name);}
+    for name in needed{view.catalog.remove(name);}
     result
+}
+#[cfg(feature="arrow")]
+fn query_registered_arrow(view:&mut Database,registered:&mut BTreeMap<String,RegisteredArrow>,query:&str)
+    ->Result<super::arrow::RecordBatch,DatabaseError>{
+    let stmt=sql::parse_with_types(query,&view.type_aliases).map_err(DatabaseError::Sql)?;
+    let Statement::Select(source)=stmt else{return Err(error("Arrow query requires SELECT"));};
+    let needed=needed_registered(view,registered,&source);
+    let (types,result)=with_registered_arrow(view,registered,&needed,|view|view.select_typed(source))?;
+    super::arrow::result_to_arrow(&types,&result,0)
+}
+#[cfg(feature="arrow")]
+fn table_registered_arrow(view:&mut Database,registered:&mut BTreeMap<String,RegisteredArrow>,schema:&str,table:&str)
+    ->Result<super::arrow::OwnedArrowTableReader,DatabaseError>{
+    let name=table.to_ascii_lowercase();
+    let mut needed=BTreeSet::new();
+    if schema.eq_ignore_ascii_case("main")&&registered.contains_key(&name){needed.insert(name);}
+    with_registered_arrow(view,registered,&needed,|view|view.owned_arrow_table(schema,table))
 }
 // Registered entries are visible only while evaluating read sources.
 // Resolve and materialize the source first, remove the overlay, then
 // execute ordinary tracked SQL mutations on the persistent catalog.
 #[cfg(feature="arrow")]
-fn apply_with_registered(tx:&mut Transaction,registered:&BTreeMap<String,Entry>,stmt:Statement,text:&str,typed:bool)
+fn apply_with_registered(tx:&mut Transaction,registered:&mut BTreeMap<String,RegisteredArrow>,stmt:Statement,text:&str,typed:bool)
     ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
     if registered.is_empty(){return tx.apply_result(stmt,text,typed);}
     let Some(stmt)=tx.view.resolve_conditional_ddl(stmt)? else{return Ok((Vec::new(),ResultSet::Affected(0)));};
@@ -655,17 +725,20 @@ fn apply_with_registered(tx:&mut Transaction,registered:&BTreeMap<String,Entry>,
     if target.is_some_and(|name|registered.contains_key(name)){return Err(error("registered Arrow relations are read-only"));}
     let stmt=match stmt{
         Statement::Select(source)=>{
-            return with_registered_arrow(&mut tx.view,registered,|view|{
+            let needed=needed_registered(&tx.view,registered,&source);
+            return with_registered_arrow(&mut tx.view,registered,&needed,|view|{
                 if typed{view.select_typed(source)}else{view.execute_statement(Statement::Select(source)).map(|r|(Vec::new(),r))}
             });
         }
         Statement::InsertSelect(name,columns,by_name,source,action)=>{
             // Resolve the target against the real catalog, not the overlay.
             if !tx.view.catalog.contains_key(&name){return Err(error("unknown table"));}
-            with_registered_arrow(&mut tx.view,registered,|view|view.prepare_insert_select(name,columns,by_name,source,action))?
+            let needed=needed_registered(&tx.view,registered,&source);
+            with_registered_arrow(&mut tx.view,registered,&needed,|view|view.prepare_insert_select(name,columns,by_name,source,action))?
         }
         Statement::CreateAs(name,source)=>{
-            let (create,insert)=with_registered_arrow(&mut tx.view,registered,|view|view.prepare_ctas(name.clone(),source))?;
+            let needed=needed_registered(&tx.view,registered,&source);
+            let (create,insert)=with_registered_arrow(&mut tx.view,registered,&needed,|view|view.prepare_ctas(name.clone(),source))?;
             let result=tx.view.install_ctas(create,insert)?;
             tx.mark_schema(name);
             return Ok((Vec::new(),result));
@@ -697,8 +770,30 @@ impl SqlConnection{
         let mut local=Database::new(limits);
         let count=local.import_arrow("main",&name,reader,super::arrow::ImportMode::Create)?;
         let entry=local.catalog.remove(&name).ok_or_else(||error("missing Arrow registration"))?;
-        self.registered_arrow.insert(name,entry);
+        self.registered_arrow.insert(name,RegisteredArrow::Ready(entry));
         Ok(count)
+    }
+    /// Register a schema immediately but consume the owned CPU Arrow
+    /// stream only on the first SQL read of this name. Successful reads
+    /// are cached as immutable native blocks for repeatable session use.
+    /// No row count is known until materialization. The producer must
+    /// be Send and must not re-enter this connection from its callbacks.
+    #[cfg(feature="arrow")]
+    pub fn register_arrow_lazy<R:super::arrow::RecordBatchReader+Send+'static>(&mut self,name:&str,reader:R)->Result<(),DatabaseError>{
+        let name=name.to_ascii_lowercase();
+        if !sql::catalog_identifier(&name){return Err(error("invalid Arrow registration name"));}
+        if self.registered_arrow.contains_key(&name){return Err(error("Arrow registration already exists"));}
+        if self.registered_arrow.len()>=256{return Err(error("Arrow registration limit"));}
+        if let Some(tx)=self.active.as_ref(){
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            if tx.view.catalog.contains_key(&name){return Err(error("Arrow registration conflicts with catalog"));}
+        }else{
+            let tx=self.shared.start(self.random.clone())?;
+            if tx.view.catalog.contains_key(&name){return Err(error("Arrow registration conflicts with catalog"));}
+        }
+        super::arrow::registration_schema(reader.schema().as_ref())?;
+        self.registered_arrow.insert(name,RegisteredArrow::Deferred(Box::new(reader)));
+        Ok(())
     }
     #[cfg(feature="arrow")]
     pub fn unregister_arrow(&mut self,name:&str)->Result<(),DatabaseError>{
@@ -709,24 +804,24 @@ impl SqlConnection{
     pub fn query_arrow(&mut self,query:&str)->Result<super::arrow::RecordBatch,DatabaseError>{
         if let Some(tx)=self.active.as_mut(){
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
-            let result=with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|view.query_arrow(query));
+            let result=query_registered_arrow(&mut tx.view,&mut self.registered_arrow,query);
             if result.is_err(){tx.failed=true;}
             result
         }else{
             let mut tx=self.shared.start(self.random.clone())?;
-            with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|view.query_arrow(query))
+            query_registered_arrow(&mut tx.view,&mut self.registered_arrow,query)
         }
     }
     #[cfg(feature="arrow")]
     pub fn arrow_table(&mut self,schema:&str,table:&str)->Result<super::arrow::OwnedArrowTableReader,DatabaseError>{
         if let Some(tx)=self.active.as_mut(){
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
-            let result=with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|view.owned_arrow_table(schema,table));
+            let result=table_registered_arrow(&mut tx.view,&mut self.registered_arrow,schema,table);
             if result.is_err(){tx.failed=true;}
             result
         }else{
             let mut tx=self.shared.start(self.random.clone())?;
-            with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|view.owned_arrow_table(schema,table))
+            table_registered_arrow(&mut tx.view,&mut self.registered_arrow,schema,table)
         }
     }
     #[cfg(feature="arrow")]
@@ -1034,7 +1129,7 @@ impl SqlConnection{
                     }else{
                         let write=!matches!(&other,Statement::Select(_));
                         #[cfg(feature="arrow")]
-                        let applied=apply_with_registered(tx,&self.registered_arrow,other,text,typed);
+                        let applied=apply_with_registered(tx,&mut self.registered_arrow,other,text,typed);
                         #[cfg(not(feature="arrow"))]
                         let applied=tx.apply_result(other,text,typed);
                         applied.and_then(|result|{
@@ -1055,7 +1150,7 @@ impl SqlConnection{
                 other=>{
                     let write=!matches!(&other,Statement::Select(_));
                     #[cfg(feature="arrow")]
-                    let result=apply_with_registered(&mut tx,&self.registered_arrow,other,text,typed)?;
+                    let result=apply_with_registered(&mut tx,&mut self.registered_arrow,other,text,typed)?;
                     #[cfg(not(feature="arrow"))]
                     let result=tx.apply_result(other,text,typed)?;
                     if write{self.shared.reserve(&tx)?;}
