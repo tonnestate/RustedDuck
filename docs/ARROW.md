@@ -38,8 +38,8 @@ let batch = db.query_arrow("SELECT x FROM copy")?;
 - C Stream import/export transfers an owned descriptor. The native
   `arrow-ffi` ABI exposes `rd_arrow_query`, `rd_arrow_table`,
   `rd_arrow_import`, `rd_arrow_register`, `rd_arrow_register_lazy` and
-  `rd_arrow_unregister`.
-  These are RustedDuck symbols, not a DuckDB binary ABI.
+  `rd_arrow_unregister`, `rd_arrow_register_ipc` and `rd_arrow_query_stream`.
+  See `bindings/c/arrow.h`. These are RustedDuck symbols, not a DuckDB binary ABI.
 - `SqlConnection::register_arrow(name, reader)` consumes the reader into
   a session-local read-only native relation. SELECT and typed/Arrow reads
   resolve the registered name; unregister removes it. Registrations are
@@ -56,9 +56,9 @@ let batch = db.query_arrow("SELECT x FROM copy")?;
   session-local native snapshot. Failed or changed-schema streams
   remain failed until unregister; unregistering an unused source drops
   it without consuming batches. This is deferred materialization, not
-  streaming SQL execution, projection/predicate pushdown or LIMIT
-  pushdown. The Python adapter remains eager to avoid executing Python
-  producer callbacks under a native connection lock.
+  streaming SQL execution or pushdown. Foreign Python C Stream registration
+  remains eager to avoid executing Python producer callbacks under a native
+  connection lock. Repeatable sources below use a separate contract.
 - On little-endian hosts, flat BIGINT, microsecond TIME and compatible
   timestamp lanes share existing signed values and validity allocations
   with Arrow, even in mixed base-table blocks. Other columns are converted
@@ -77,6 +77,51 @@ let batch = db.query_arrow("SELECT x FROM copy")?;
   fetch_arrow_table via the CPU C Stream capsule protocol; the cursor
   exports its already-executed unread rows. PyArrow is required only for
   Python Arrow interoperation.
+
+## Repeatable sources and streaming execution
+
+`SqlConnection::register_arrow_source(name, Arc<dyn ArrowScanSource>)`
+registers a stable repeatable relation. `ArrowScanRequest` lists the
+required projected source columns, including predicate-only columns, and
+an optional SQL three-valued integer/NULL/Boolean-combination predicate.
+Providers may ignore the predicate but must never omit a TRUE row or
+change row order/multiplicity. Native SQL evaluates the complete residual.
+
+`IpcScanSource` is the built-in provider for bounded immutable Arrow IPC
+files and streams. It reopens projected IPC readers and filters exact
+integer/NULL predicates before conversion into native SQL blocks.
+Contiguous filters share slices; sparse filters use Arrow selection
+kernels, with native residual fallback for unsupported codecs.
+
+`query_arrow_stream` returns an owned RecordBatchReader for eligible
+single-relation column projections, including aliases, WHERE, and global
+LIMIT/OFFSET. No full result or native source table is accumulated.
+The scanner binds against an empty projected schema before opening the
+reader, validates every returned batch and executes bounded native blocks.
+Eligible ordinary SQL SELECTs use this path too, retaining the existing
+materialized result limit. Streamed readers can outlive the connection;
+iteration failures are stream errors. More complex queries (joins,
+aggregates, windows, DISTINCT, ORDER BY, expressions, subqueries and
+set operations) use ordinary native materialization. Explicit streaming
+rejects these shapes rather than disguising a materialized result.
+
+Scalar contiguous output shares exact compatible Arrow allocations,
+including UTF-8 and binary, when all rows of the block survive the
+residual. Native base tables also retain producer arrays for signed
+8/16/32-bit, unsigned 8/16/32/64-bit, BOOLEAN, DATE32, FLOAT32/FLOAT64
+and narrow Decimal32/64. Ordered native coordinates are interpreted
+on demand. Noncanonical IEEE signed zero and NaN representations
+normalize on export, Decimal32/64 export widens to canonical Decimal128,
+and constant columns may be compressed. Durable serialization may
+materialize physical lanes. Native word-oriented predicate bitmaps still
+rebase nonaligned NULL masks.
+
+Python accepts IPC bytes and returns a real PyArrow reader for eligible
+streaming SELECTs. Node accepts IPC Buffers and exposes asynchronous
+independent per-batch IPC output. C exposes both through the native ABI.
+JDBC and ODBC remain standard row-based adapters with their existing
+materialized execution path. None of these changes establishes complete
+DuckDB client or binary ABI parity.
 
 ## Type scope
 
@@ -121,10 +166,10 @@ not retained by the native UTC domain.
 
 Untyped Arrow Null imports as nullable INTEGER; its original Null
 schema is not retained. Remaining gaps include other physical encodings
-and logical domains, streaming scans/pushdown after deferred registration
-and complete DuckDB registration semantics,
+and logical domains, streaming for general SQL plans and one-shot sources,
+full provider pushdown coverage and complete DuckDB registration semantics,
 DuckDB-specific Arrow C ABI and remaining language-binding parity,
-zero-copy support for additional physical types, non-aligned bitmaps,
+zero-copy support for additional physical types and non-aligned bitmaps,
 further physical export lanes and cross-implementation conformance tests.
 IPC parsing uses arrow-rs; the adapter applies native resource bounds
 after decoding record batches, not as a pre-allocation sandbox.
