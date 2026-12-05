@@ -1292,7 +1292,7 @@ impl SqlConnection{
         // descriptor before constructing the INSERT in the selected view.
         let result=if let Some(tx)=self.active.as_mut(){
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
-            let result=(||{
+            let result:Result<_,DatabaseError>=(||{
                 validate_schema(&tx.view)?;
                 let result=tx.apply_result(build()?,"",false)?;
                 self.shared.reserve(tx)?;
