@@ -772,6 +772,134 @@ impl SqlConnection{
         }
         rows.sort();rows.dedup();Ok(rows)
     }
+    /// Stream a logical native SQL export from one coherent snapshot.
+    /// No LIMIT or result-row cap is applied to stored rows.
+    /// Named types are expanded structurally, as in the catalog.
+    pub fn export_sql(&self, include_data:bool, matches:impl Fn(&str)->bool,
+        mut emit:impl FnMut(&str)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+        fn qualified(key:&str)->Result<String,DatabaseError>{
+            let (schema,name)=sql::object_parts(key).ok_or_else(||error("invalid catalog object name"))?;
+            Ok(format!("{}.{}",sql::delimited_identifier(schema),sql::delimited_identifier(name)))
+        }
+        fn type_sql(t:super::LogicalType)->Result<String,DatabaseError>{
+            use super::LogicalType as T;
+            Ok(match t{
+                T::HugeInt=>"HUGEINT".into(),T::UHugeInt=>"UHUGEINT".into(),
+                T::Date=>"DATE".into(),T::Time=>"TIME".into(),T::Timestamp=>"TIMESTAMP".into(),
+                T::TimestampS=>"TIMESTAMP_S".into(),T::TimestampMs=>"TIMESTAMP_MS".into(),
+                T::TimestampNs=>"TIMESTAMP_NS".into(),T::TimestampTz=>"TIMESTAMPTZ".into(),
+                T::TimeTz=>"TIMETZ".into(),T::Interval=>"INTERVAL".into(),T::Uuid=>"UUID".into(),
+                T::BitString=>"BITSTRING".into(),
+                _=>crate::nested::catalog_sql_type(t).map_err(|e|error(format!("cannot export SQL type: {e:?}")))?,
+            })
+        }
+        fn literal(v:super::Value)->Result<String,DatabaseError>{
+            match super::insert_input_from_value(v)?{
+                InsertCell::Value(None)=>Ok("NULL".into()),
+                InsertCell::Value(Some(Input::Number(n)))=>Ok(n.to_string()),
+                InsertCell::Value(Some(Input::Real(s)))=>Ok(s),
+                InsertCell::Value(Some(Input::Text(s)))=>Ok(format!("'{}'",s.replace('\'',"''"))),
+                InsertCell::Default=>Err(error("unexpected default marker in SQL export")),
+            }
+        }
+        fn names<'a>(values:impl Iterator<Item=&'a String>)->String{
+            values.map(|n|sql::delimited_identifier(n)).collect::<Vec<_>>().join(", ")
+        }
+        fn run(db:&Database,include_data:bool,matches:&impl Fn(&str)->bool,
+            emit:&mut impl FnMut(&str)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+            let mut selected=BTreeSet::new();
+            for key in db.catalog.keys(){
+                let Some((schema,name))=sql::object_parts(key)else{continue;};
+                let display=if schema=="main"{name.to_owned()}else{format!("{schema}.{name}")};
+                if matches(&display){selected.insert(key.clone());}
+            }
+            // Parent-first order for both DDL and data. A dependency cycle
+            // cannot be faithfully recreated by this exporter.
+            let mut pending=selected.clone();
+            let mut order=Vec::new();
+            while !pending.is_empty(){
+                let ready=pending.iter().find(|key|db.catalog[*key].foreign.iter()
+                    .all(|fk|&fk.parent==*key||!pending.contains(&fk.parent))).cloned();
+                let key=ready.ok_or_else(||error("cyclic foreign keys cannot be exported"))?;
+                pending.remove(&key);order.push(key);
+            }
+            let mut ddl=Vec::new();let mut indexes=Vec::new();
+            for schema in db.schema_names().filter(|s|*s!="main"){
+                ddl.push(format!("CREATE SCHEMA IF NOT EXISTS {};",sql::delimited_identifier(schema)));
+            }
+            for (key,t) in &db.type_aliases{
+                ddl.push(format!("CREATE TYPE {} AS {};",qualified(key)?,type_sql(*t)?));
+            }
+            for key in &order{
+                let e=&db.catalog[key];
+                let defaults=crate::predicate::PredicateBlock::new(1,e.defaults.iter().map(|&v|vec![v]).collect(),cache_limit())
+                    .map_err(|err|error(format!("invalid export default: {err:?}")))?;
+                let mut lane=0;let mut columns=Vec::new();
+                for (i,&ty) in e.types.iter().enumerate(){
+                    let mut column=format!("{} {}",sql::delimited_identifier(&e.names[i]),type_sql(ty)?);
+                    let value=super::wide_select::read_value_at(&defaults,ty,&e.dictionary,lane,0);
+                    if value!=super::Value::Null{column.push_str(&format!(" DEFAULT {}",literal(value)?));}
+                    if e.not_null[i]{column.push_str(" NOT NULL");}
+                    columns.push(column);lane+=if ty.is_wide(){2}else{1};
+                }
+                for k in &e.keys{
+                    let terms=match &k.expressions{
+                        Some(v)=>v.join(", "),
+                        None=>names(k.columns.iter().map(|&i|&e.names[i])),
+                    };
+                    if let Some(name)=&k.index_name{
+                        let (schema,_)=sql::object_parts(key).ok_or_else(||error("invalid index owner"))?;
+                        let idx=qualified(&sql::object_key(schema,name))?;
+                        indexes.push(format!("CREATE {}INDEX {idx} ON {} ({terms});",
+                            if k.unique{"UNIQUE "}else{""},qualified(key)?));
+                    }else{
+                        columns.push(format!("{} ({terms}){}",if k.primary{"PRIMARY KEY"}else{"UNIQUE"},
+                            if k.deferred{" DEFERRED"}else{""}));
+                    }
+                }
+                for check in &e.checks{columns.push(format!("CHECK ({check})"));}
+                for fk in &e.foreign{
+                    columns.push(format!("FOREIGN KEY ({}) REFERENCES {} ({})",
+                        names(fk.columns.iter()),qualified(&fk.parent)?,names(fk.referenced.iter())));
+                }
+                ddl.push(format!("CREATE TABLE {} ({});",qualified(key)?,columns.join(", ")));
+            }
+            for statement in &ddl{emit(statement)?;}
+            if include_data{
+                for key in &order{
+                    let e=&db.catalog[key];let name=qualified(key)?;
+                    // Keep self-referential row order independent of physical
+                    // layout by rejecting unsupported self-referential dumps.
+                    if e.foreign.iter().any(|fk|&fk.parent==key)&&e.rows!=0{
+                        return Err(error("self-referential table data export requires dependency ordering"));
+                    }
+                    for block_id in 0..e.table.block_count(){
+                        let block=e.table.block_at(block_id)?;
+                        for row in 0..block.row_count(){
+                            let mut values=Vec::with_capacity(e.types.len());let mut lane=0;
+                            for &ty in &e.types{
+                                values.push(literal(super::wide_select::read_value_at(&block,ty,&e.dictionary,lane,row))?);
+                                lane+=if ty.is_wide(){2}else{1};
+                            }
+                            emit(&format!("INSERT INTO {name} VALUES ({});",values.join(", ")))?;
+                        }
+                    }
+                }
+            }
+            for statement in &indexes{emit(statement)?;}
+            Ok(())
+        }
+        if let Some(tx)=&self.active{
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            run(&tx.view,include_data,&matches,&mut emit)
+        }else{
+            let state=self.shared.lock()?;
+            let view=snapshot(state.backend.committed()?)?;
+            drop(state);
+            run(&view,include_data,&matches,&mut emit)
+        }
+    }
+
     pub fn catalog_schemas(&self)->Result<Vec<String>,DatabaseError>{
         if let Some(tx)=&self.active{
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
