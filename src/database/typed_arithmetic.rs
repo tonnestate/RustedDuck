@@ -6776,8 +6776,39 @@ fn bind_math(f:numeric::MathFunction,args:&[Scalar],types:&[LogicalType],
             }
             _=>bind(e,types,resolve)?,
         };
-        if !integer_type(b.ty)&&!numeric_type(b.ty){return Err(error("numeric argument required"));}
+        let temporal_overload=matches!(f,IsFinite|IsInf|Greatest|Least)&&
+            (b.ty==Date||b.ty.timestamp_units().is_some()||b.ty==TimestampTz||
+                (matches!(f,Greatest|Least)&&b.ty==Time));
+        if !integer_type(b.ty)&&!numeric_type(b.ty)&&!temporal_overload{return Err(error("numeric or supported temporal argument required"));}
         bound.push(b);
+    }
+    if matches!(f,IsFinite|IsInf)&&bound[0].ty.is_temporal(){
+        return Ok(Bound{ty:Boolean,kind:Kind::BinaryCall(crate::blob::Function::Math(f),bound)});
+    }
+    if matches!(f,Greatest|Least)&&bound.iter().any(|b|b.ty.is_temporal()){
+        let domains=bound.iter().enumerate()
+            .filter(|(i,_)|!matches!(&args[*i],Scalar::Literal(None)))
+            .map(|(_,b)|b.ty).collect::<Vec<_>>();
+        let first=domains[0];
+        let target=if domains.iter().all(|&t|t==first){first}
+            else if domains.iter().all(|&t|t==Date||t.timestamp_units().is_some()||t==TimestampTz){
+                if domains.contains(&TimestampTz){TimestampTz}
+                else if domains.contains(&TimestampNs){TimestampNs}
+                else if domains.contains(&Timestamp)||domains.contains(&Date){Timestamp}
+                else if domains.contains(&TimestampMs){TimestampMs}
+                else{TimestampS}
+            }else{return Err(error("incompatible temporal extrema arguments"));};
+        for (i,b) in bound.iter_mut().enumerate(){
+            if matches!(&args[i],Scalar::Literal(None)){*b=conditional_null(target);}
+            else if b.ty!=target{
+                let old=std::mem::replace(b,conditional_null(target));
+                *b=Bound{ty:target,kind:Kind::TemporalCast(Box::new(old),false)};
+            }
+        }
+        // Physical coordinates are monotonically ordered, including
+        // the reserved infinity endpoints. The existing extrema reducer
+        // therefore needs no alternate comparison kernel.
+        return Ok(Bound{ty:target,kind:Kind::BinaryCall(crate::blob::Function::Math(f),bound)});
     }
     if f==BitCount{
         if !bound[0].ty.signed()&&!bound[0].ty.unsigned()&&bound[0].ty!=HugeInt{
@@ -6931,6 +6962,11 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
     let encode=|v:wide::Integer|wide::encode_value(target,Some(v)).ok_or(QueryError::Overflow);
     let signed=|v:i128|encode(wide::Integer::Signed(v));
     let source=args[0].ty;
+    if matches!(f,IsFinite|IsInf)&&source.is_temporal(){
+        let h=inputs[0][0].get(i).ok_or(QueryError::InvalidBindings)?;
+        let infinite=crate::temporal::infinity_coordinate(source,h).ok_or(QueryError::InvalidBindings)?;
+        return signed(i128::from(if f==IsInf{infinite}else{!infinite}));
+    }
     if f==Divide&&source==Interval{
         let divisor=numeric::double_from_key(inputs[1][0].get(i).ok_or(QueryError::InvalidBindings)?);
         if divisor==0.0{return Ok(null());}
@@ -7911,5 +7947,31 @@ mod interval_scale_sql_tests{
         db.execute("INSERT INTO interval_scaling VALUES (1,INTERVAL '2 months 4 days',2),(2,NULL,3),(3,INTERVAL '2 months',NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT month(v*n),day(n*v),month(v/n) FROM interval_scaling ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(4),Value::Integer(8),Value::Integer(1)],vec![Value::Null;3],vec![Value::Null;3]]);
+    }
+}
+
+#[cfg(test)]
+mod temporal_extrema_and_infinity_sql_tests{
+    use super::*;
+    #[test]
+    fn temporal_infinity_predicates_and_numeric_dispatch(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT isfinite(DATE '2024-01-01'),isinf(DATE 'infinity'),isinf(DATE '-infinity'),isfinite(TIMESTAMP 'infinity'),isinf(TIMESTAMP '2024-01-01'),isfinite(TIMESTAMPTZ '1970-01-01 00:00:00+00'),isinf(NULL::DATE),isfinite(1.0)").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Boolean(true),Value::Boolean(true),Value::Boolean(true),Value::Boolean(false),Value::Boolean(false),Value::Boolean(true),Value::Null,Value::Boolean(true)]]);
+    }
+    #[test]
+    fn ordered_temporal_extrema_preserve_null_and_infinity(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(greatest(DATE '2024-01-01',NULL,DATE 'infinity') AS VARCHAR),CAST(least(DATE '2024-01-01',DATE '-infinity') AS VARCHAR),epoch_us(greatest(DATE '1970-01-01',TIMESTAMP '1970-01-01 00:00:01')),epoch_ns(least(make_timestamp_ns(3),make_timestamp_ns(2))),greatest(NULL::DATE,NULL::DATE)").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("infinity".into()),Value::Text("-infinity".into()),Value::Integer(1_000_000),Value::Integer(2),Value::Null]]);
+        assert!(db.execute("SELECT greatest(DATE '2024-01-01',1)").is_err());
+    }
+    #[test]
+    fn aliases_and_temporal_extrema_on_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE temporal_bounds(id BIGINT, a DATE, b DATE)").unwrap();
+        db.execute("INSERT INTO temporal_bounds VALUES (1,DATE '2024-02-29',DATE '2024-03-01'),(2,NULL,DATE '2024-01-01'),(3,DATE 'infinity',NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT date_part('YR',least(a,b)),date_part('mon',least(a,b)),date_diff('d',a,b),isinf(greatest(a,b)) FROM temporal_bounds ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2024),Value::Integer(2),Value::Integer(1),Value::Boolean(false)],vec![Value::Integer(2024),Value::Integer(1),Value::Null,Value::Boolean(false)],vec![Value::Null,Value::Null,Value::Null,Value::Boolean(true)]]);
     }
 }
