@@ -334,7 +334,7 @@ impl ShellOutput {
     }
 }
 
-const SHELL_HELP:&str=".mode ascii|box|column|csv|duckbox|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|tcl|trash\n.maxrows COUNT\n.maxwidth COUNT\n.last\n.columns\n.rows\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit\n.exit [CODE]\n.help [PATTERN]\n.history [COUNT]\n.prompt MAIN [CONTINUE]\n.singleline\n.multiline\n.startup_text none|version|all\n.safe_mode\n.shell COMMAND\n.system COMMAND\n.sh COMMAND\n.decimal_sep SEP\n.thousand_sep SEP";
+const SHELL_HELP:&str=".mode ascii|box|column|csv|duckbox|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|tcl|trash\n.maxrows COUNT\n.maxwidth COUNT\n.last\n.columns\n.rows\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit\n.exit [CODE]\n.help [PATTERN]\n.history [COUNT]\n.prompt MAIN [CONTINUE]\n.singleline\n.multiline\n.startup_text none|version|all\n.safe_mode\n.shell COMMAND\n.system COMMAND\n.sh COMMAND\n.decimal_sep SEP\n.thousand_sep SEP\n.log FILE|stdout|stderr|off\n.pager on|off|automatic|COMMAND\n.edit\n.extension_info FILE\n.extension_abi [--missing]";
 
 fn invalid_cli(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -384,6 +384,10 @@ struct ShellState {
     startup_text: String,
     exit_code: Option<u8>,
     safe_mode: bool,
+    log: Option<ShellLog>,
+    pager: PagerConfig,
+    pager_allowed: bool,
+    last_sql: String,
     interactive_history: bool,
     history: std::collections::VecDeque<String>,
     history_bytes: usize,
@@ -397,7 +401,7 @@ impl Default for ShellState{
         Self{
             output:ShellOutput::default(),bail:false,quit:false,failed:false,path:None,
             echo:false,timer:false,timer_digits:3,singleline:false,prompt:"D ".into(),continuation:"  ".into(),
-            startup_text:"all".into(),exit_code:None,safe_mode:false,interactive_history:false,
+            startup_text:"all".into(),exit_code:None,safe_mode:false,log:None,pager:PagerConfig::default(),pager_allowed:false,last_sql:String::new(),interactive_history:false,
             history:std::collections::VecDeque::new(),history_bytes:0,
             last:None,redirected:None,once:None,
         }
@@ -517,6 +521,7 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
                 if state.startup_text=="all"{writeln!(stdout,"Enter .help for usage hints.")?;}
             }
             state.interactive_history=true;
+            state.pager_allowed=io::stdout().is_terminal();
             run_interactive(&mut database,&mut db,&mut state,&mut stdin.lock(),&mut stdout,&mut stderr)?;
         }
     }
@@ -553,7 +558,22 @@ fn run_interactive(database:&mut MvccDatabase,db:&mut rustedduck::database::SqlC
             return Err(invalid_cli("interactive SQL input exceeds 1 MiB"));
         }
         let line=std::str::from_utf8(&line).map_err(|_|invalid_cli("interactive SQL input requires UTF-8"))?;
-        pending.push_str(line);
+        if matches!(line.trim(),".edit"|r"\e"){
+            if state.safe_mode{
+                state.failed=true;writeln!(err,"ERROR editor disabled in safe mode")?;
+                if state.bail{return Err(invalid_cli("editor disabled in safe mode"));}
+                continue;
+            }
+            let source=if pending.trim().is_empty(){&state.last_sql}else{&pending};
+            match edit_shell_sql(source){
+                Ok(edited)=>pending=edited,
+                Err(e)=>{
+                    state.failed=true;writeln!(err,"ERROR {e}")?;
+                    if state.bail{return Err(e);}
+                    continue;
+                }
+            }
+        }else{pending.push_str(line);}
         let consumed=if state.singleline{pending.len()}else{split_shell_prefix(&pending,false).1};
         if consumed!=0{
             run_shell_script(database,db,state,&pending[..consumed],out,err,0)?;
@@ -756,6 +776,86 @@ fn import_delimited(db:&mut rustedduck::database::SqlConnection,text:&str,table:
 
 // Guard shell-side external access after resolving command abbreviations.
 // This is not a process sandbox; SQL-side external access requires its own engine policy.
+enum ShellLog{Stdout,Stderr,File(std::fs::File)}
+fn write_shell_log(log:&mut Option<ShellLog>,out:&mut impl Write,diagnostics:&[u8])->io::Result<()>{
+    if diagnostics.is_empty(){return Ok(());}
+    match log{
+        None|Some(ShellLog::Stderr)=>{},
+        Some(ShellLog::Stdout)=>{out.write_all(diagnostics)?;out.flush()?;}
+        Some(ShellLog::File(file))=>{file.write_all(diagnostics)?;file.flush()?;}
+    }
+    Ok(())
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PagerMode{Automatic,On,Off}
+struct PagerConfig{mode:PagerMode,row_threshold:usize,column_threshold:usize,command:Option<Vec<String>>}
+impl Default for PagerConfig{
+    fn default()->Self{Self{mode:PagerMode::Automatic,row_threshold:40,column_threshold:8,command:None}}
+}
+impl PagerConfig{
+    fn should_page(&self,rows:usize,columns:usize,duckbox:bool)->bool{
+        match self.mode{PagerMode::Off=>false,PagerMode::On=>true,
+            PagerMode::Automatic=>duckbox&&(rows>self.row_threshold||columns>self.column_threshold)}
+    }
+    fn spawn(&self)->io::Result<std::process::Child>{
+        let args=match &self.command{
+            Some(args)=>args.clone(),
+            None=>{
+                let default=if cfg!(windows){"more"}else{"less -R"};
+                let raw=std::env::var("DUCKDB_PAGER").or_else(|_|std::env::var("PAGER")).unwrap_or_else(|_|default.into());
+                dot_arguments(&raw)?
+            }
+        };
+        let (program,args)=args.split_first().ok_or_else(||invalid_cli("empty pager command"))?;
+        std::process::Command::new(program).args(args).stdin(std::process::Stdio::piped()).spawn()
+    }
+}
+// No subprocess is started in batch or safe mode. Render directly into
+// the pager's stdin instead of allocating a second copy of the full output.
+fn with_shell_pager(out:&mut impl Write,pager:Option<&PagerConfig>,rows:usize,columns:usize,duckbox:bool,
+    render:impl FnOnce(&mut dyn Write)->io::Result<()>)->io::Result<()>{
+    let Some(pager)=pager.filter(|p|p.should_page(rows,columns,duckbox))else{return render(out);};
+    out.flush()?;
+    let mut child=match pager.spawn(){
+        Ok(child)=>child,
+        Err(e) if pager.command.is_none()&&e.kind()==io::ErrorKind::NotFound=>return render(out),
+        Err(e)=>return Err(e),
+    };
+    let mut input=child.stdin.take().ok_or_else(||io::Error::other("pager stdin missing"))?;
+    let result=render(&mut input);
+    drop(input);
+    let status=child.wait()?;
+    if let Err(e)=result{
+        if e.kind()!=io::ErrorKind::BrokenPipe{return Err(e);}
+    }
+    if !status.success(){return Err(io::Error::other(format!("pager exited with {status}")));}
+    Ok(())
+}
+struct EditorTemp{directory:PathBuf,file:PathBuf}
+impl Drop for EditorTemp{
+    fn drop(&mut self){let _=std::fs::remove_file(&self.file);let _=std::fs::remove_dir(&self.directory);}
+}
+fn edit_shell_sql(source:&str)->io::Result<String>{
+    let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let name=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    let directory=std::env::temp_dir().join(format!("rustedduck-edit-{name}"));
+    let mut builder=std::fs::DirBuilder::new();
+    #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+    builder.create(&directory)?;
+    let temp=EditorTemp{file:directory.join("query.sql"),directory};
+    let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&temp.file)?;
+    file.write_all(source.as_bytes())?;file.flush()?;drop(file);
+    let default=if cfg!(windows){"notepad"}else{"vi"};
+    let editor=std::env::var("DUCKDB_EDITOR").or_else(|_|std::env::var("EDITOR"))
+        .or_else(|_|std::env::var("VISUAL")).unwrap_or_else(|_|default.into());
+    let args=dot_arguments(&editor)?;
+    let (program,args)=args.split_first().ok_or_else(||invalid_cli("empty editor command"))?;
+    let status=std::process::Command::new(program).args(args).arg(&temp.file).status()?;
+    if !status.success(){return Err(io::Error::other(format!("editor exited with {status}")));}
+    let script=read_shell_script(std::fs::File::open(&temp.file)?)?;
+    if script.len()>1024*1024{return Err(invalid_cli("edited SQL exceeds 1 MiB"));}
+    Ok(script)
+}
 fn shell_external_command(command:&str)->bool{
     matches!(command,".cd"|".excel"|".import"|".log"|".once"|".open"|".output"|".read"|".sh"|".shell"|".system"|".edit"|".web"|".pager"|".load_native"|".extension_info")
 }
@@ -804,7 +904,43 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
         }
         [".safe_mode"] => {
             state.safe_mode=true;
-            state.redirected=None;state.once=None;
+            state.redirected=None;state.once=None;state.log=None;state.pager.mode=PagerMode::Off;
+        }
+        [".extension_abi"] | [".extension_abi","--missing"]=>{
+            use rustedduck::bindings::duckdb_v1_layout::*;
+            let missing=duckdb_v1_missing_slots();
+            writeln!(out,"DuckDB reference: {DUCKDB_V1_REFERENCE_TAG}")?;
+            writeln!(out,"C v1 symbol coverage: {}/{} (not semantic certification)",DUCKDB_V1_IMPLEMENTED_SYMBOLS.len(),DUCKDB_V1_SLOTS.len())?;
+            writeln!(out,"Original DuckDB binary loading: unsupported")?;
+            writeln!(out,"RustedDuck native extension ABI: v1")?;
+            if args.len()==2{for name in missing{writeln!(out,"{name}")?;}}
+        }
+        [".extension_info",path]=>{
+            let m=rustedduck::bindings::DuckDbExtensionMetadata::read(path)?;
+            writeln!(out,"platform: {:?}\nversion: {:?}\nextension_version: {:?}\nabi: {:?}\nsignature_present: {}\nsignature_verified: false\nloadable: false",
+                m.platform,m.target_version,m.extension_version,m.abi,m.signature_present)?;
+        }
+        [".log","off"]=>state.log=None,
+        [".log","stdout"]=>state.log=Some(ShellLog::Stdout),
+        [".log","stderr"]=>state.log=Some(ShellLog::Stderr),
+        [".log",path]=>state.log=Some(ShellLog::File(std::fs::OpenOptions::new().create(true).append(true).open(path)?)),
+        [".pager"]=>writeln!(out,"pager: {:?}, row threshold: {}, column threshold: {}",state.pager.mode,state.pager.row_threshold,state.pager.column_threshold)?,
+        [".pager","on"]=>state.pager.mode=PagerMode::On,
+        [".pager","off"]=>state.pager.mode=PagerMode::Off,
+        [".pager","automatic"]=>state.pager.mode=PagerMode::Automatic,
+        [".pager",which @ ("set_row_threshold"|"set_column_threshold"),n]=>{
+            let n=n.parse::<usize>().map_err(|_|invalid_cli("invalid pager threshold"))?;
+            if *which=="set_row_threshold"{state.pager.row_threshold=n;}else{state.pager.column_threshold=n;}
+        }
+        [".pager",rest @ ..]=>{
+            let command=if rest.len()==1{dot_arguments(rest[0])?}else{rest.iter().map(|s|(*s).to_owned()).collect()};
+            if command.is_empty(){return Err(invalid_cli("empty pager command"));}
+            state.pager.command=Some(command);
+        }
+        [".edit"]=>{
+            if depth>=8{return Err(invalid_cli("maximum editor recursion depth is 8"));}
+            let edited=edit_shell_sql(&state.last_sql)?;
+            if !edited.trim().is_empty(){run_shell_script(database,db,state,&edited,out,err,depth+1)?;}
         }
         [".shell" | ".system" | ".sh", ..] => {
             let raw=command.trim().split_once(char::is_whitespace).map(|(_,tail)|tail.trim())
@@ -912,9 +1048,10 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
             let mut format=state.output.clone();
             format.max_rows=None;format.max_width=16384;
             let mut once=state.once.take();
-            let target:&mut dyn Write=if let Some(file)=once.as_mut(){file}
+            let page=state.pager_allowed&&!state.safe_mode&&state.redirected.is_none()&&once.is_none();
+            let mut target:&mut dyn Write=if let Some(file)=once.as_mut(){file}
                 else if let Some(file)=state.redirected.as_mut(){file}else{out};
-            render_duckbox(&format,target,last)?;
+            with_shell_pager(&mut target,page.then_some(&state.pager),last.rows.len(),last.columns.len(),true,|out|render_duckbox(&format,out,last))?;
         }
         [".changes", value] => state.output.changes=dot_bool(value)?,
         [".cd", path] => std::env::set_current_dir(path)?,
@@ -1025,17 +1162,31 @@ fn run_shell_script(database: &mut MvccDatabase, db: &mut rustedduck::database::
         if dot {
             if let Err(e) = run_dot(database, db, state, statement.trim(), out, err, depth) {
                 state.failed = true;
-                writeln!(err, "ERROR {e}")?;
+                let diagnostic=format!("ERROR {e}\n");
+                err.write_all(diagnostic.as_bytes())?;
+                write_shell_log(&mut state.log,out,diagnostic.as_bytes())?;
                 if state.bail { return Err(e); }
             }
         } else {
             if depth==0{state.remember(statement);}
+            state.last_sql=statement.trim().to_owned();
             if state.echo { writeln!(err, "{}", statement.trim())?; }
             let started = std::time::Instant::now();
-            let mut once = state.once.take();
-            let mut target: &mut dyn Write = if let Some(file) = once.as_mut() { file }
-                else if let Some(file) = state.redirected.as_mut() { file } else { out };
-            let result = run_sql_script_retained(db, statement, &state.output, &mut target, err, state.bail, &mut state.last);
+            let mut diagnostics=Vec::new();
+            let log=state.log.is_some();
+            let result={
+                let mut once=state.once.take();
+                let page=state.pager_allowed&&!state.safe_mode&&state.redirected.is_none()&&once.is_none();
+                let pager=page.then_some(&state.pager);
+                let mut target:&mut dyn Write=if let Some(file)=once.as_mut(){file}
+                    else if let Some(file)=state.redirected.as_mut(){file}else{out};
+                if log{run_sql_script_paged(db,statement,&state.output,&mut target,&mut diagnostics,state.bail,&mut state.last,pager)}
+                else{run_sql_script_paged(db,statement,&state.output,&mut target,err,state.bail,&mut state.last,pager)}
+            };
+            if log{
+                err.write_all(&diagnostics)?;
+                write_shell_log(&mut state.log,out,&diagnostics)?;
+            }
             if state.timer { writeln!(err, "Run Time (s): real {:.*}", state.timer_digits, started.elapsed().as_secs_f64())?; }
             state.failed |= result?;
         }
@@ -1111,6 +1262,11 @@ fn run_sql_script(db: &mut rustedduck::database::SqlConnection, script: &str,
 fn run_sql_script_retained(db: &mut rustedduck::database::SqlConnection, script: &str,
     format: &ShellOutput, out: &mut impl Write, err: &mut impl Write, bail: bool,
     retained:&mut Option<DuckboxResult>) -> io::Result<bool> {
+    run_sql_script_paged(db,script,format,out,err,bail,retained,None)
+}
+fn run_sql_script_paged(db:&mut rustedduck::database::SqlConnection,script:&str,
+    format:&ShellOutput,out:&mut impl Write,err:&mut impl Write,bail:bool,
+    retained:&mut Option<DuckboxResult>,pager:Option<&PagerConfig>)->io::Result<bool>{
     let mut failed = false;
     for statement in split_sql(script) {
         let executed=if format.render=="duckbox"{db.execute_typed(statement.trim())}
@@ -1122,18 +1278,18 @@ fn run_sql_script_retained(db: &mut rustedduck::database::SqlConnection, script:
             Ok((types,ResultSet::Rows { columns, rows })) => {
                 if format.render=="duckbox"{
                     let result=DuckboxResult{types,columns,rows};
-                    render_duckbox(format,out,&result)?;
+                    with_shell_pager(out,pager,result.rows.len(),result.columns.len(),true,|target|render_duckbox(format,target,&result))?;
                     *retained=Some(result);
                     continue;
                 }
                 // A stale Duckbox result must never masquerade as the latest query.
                 *retained=None;
                 if format.trash { continue; }
-                if let Some(lines) = format.json {
-                    json_rows(out, &columns, rows, lines)?;
-                    continue;
-                }
-                render_shell_rows(format,out,&columns,rows)?;
+                let nrows=rows.len();let ncols=columns.len();
+                with_shell_pager(out,pager,nrows,ncols,false,|mut target|{
+                    if let Some(lines)=format.json{json_rows(&mut target,&columns,rows,lines)}
+                    else{render_shell_rows(format,&mut target,&columns,rows)}
+                })?;
             }
             Err(e) => {
                 writeln!(err, "ERROR {e:?}")?;
@@ -1655,6 +1811,21 @@ mod sql_cli_tests {
         assert!(input.position()<=1024*1024+1);
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t").unwrap()else{panic!("rows");};
         assert!(rows.is_empty());
+    }
+    #[test]
+    fn pager_thresholds_and_extension_diagnostics(){
+        let mut p=PagerConfig::default();
+        assert!(!p.should_page(40,8,true));assert!(p.should_page(41,8,true));
+        assert!(p.should_page(1,9,true));assert!(!p.should_page(100,100,false));
+        p.mode=PagerMode::On;assert!(p.should_page(1,1,false));
+        p.mode=PagerMode::Off;assert!(!p.should_page(100,100,true));
+        let mut database=MvccDatabase::default();let mut db=database.connect();
+        let mut state=ShellState::default();let(mut out,mut err)=(Vec::new(),Vec::new());
+        run_shell_script(&mut database,&mut db,&mut state,".extension_abi\n.log stdout\nINVALID SQL;\n.log off\n",
+            &mut out,&mut err,0).unwrap();
+        let out=String::from_utf8_lossy(&out);
+        assert!(out.contains("C v1 symbol coverage:"));assert!(out.contains("loading: unsupported"));
+        assert!(out.contains("ERROR"));assert!(!err.is_empty());
     }
     #[test]
     fn tcl_output_and_localized_numbers(){
