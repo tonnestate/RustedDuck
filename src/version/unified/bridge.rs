@@ -2,7 +2,7 @@
 //! Observations are historical evidence, not live truth or a proof of
 //! SQL semantics. The query executes once against the private staged DB.
 use super::*;
-use crate::version::protocol::{encode_sql_observation,sql_observation_reply};
+use crate::version::protocol::{encode_sql_observation,decode_sql_observation,sql_observation_reply};
 
 pub(super) fn project(db:&mut Database,store:&VersionStore,at:CommitId,
     include_payload:bool,l:UnifiedLimits)->Result<KnowledgeSqlStats>{
@@ -33,6 +33,8 @@ pub(super) fn capture(db:&mut Database,store:&mut VersionStore,branch:&str,expec
     let max=payload_budget.min(l.archive.max_payload_bytes)
         .min(l.batch.json.context.max_logical_payload_bytes);
     let bytes=encode_sql_observation(sql,&snapshot,&result,max)?;
+    // Admit only records that future bounded audit/recheck can parse.
+    decode_sql_observation(&bytes)?;
     let key=ObjectKey::new(ObjectKind::Source,format!("sql-observation:{}",hex(&VersionStore::payload_digest(&bytes))));
     let revision=Revision::from_payload(key.clone(),&bytes).map_err(MemoryJsonError::Knowledge)?;
     if let Some(old)=store.get(expected,&key).map_err(MemoryJsonError::Version)?{
