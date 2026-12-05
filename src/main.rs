@@ -86,6 +86,11 @@ fn verify_external_cli(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Res
 #[derive(Clone)]
 struct ShellOutput {
     separator: String,
+    row_separator: String,
+    render: &'static str,
+    insert_table: String,
+    widths: Vec<i32>,
+    changes: bool,
     header: bool,
     csv: bool,
     json: Option<bool>,
@@ -95,7 +100,7 @@ struct ShellOutput {
 }
 impl Default for ShellOutput {
     fn default() -> Self {
-        Self { separator: "\t".into(), header: true, csv: false, json: None, trash: false, null: None, quiet_status: false }
+        Self { separator: "\t".into(), row_separator: "\n".into(), render: "delimited", insert_table: "table".into(), widths: Vec::new(), changes: false, header: true, csv: false, json: None, trash: false, null: None, quiet_status: false }
     }
 }
 impl ShellOutput {
@@ -104,6 +109,8 @@ impl ShellOutput {
     }
     fn mode(&mut self, separator: &str, csv: bool) {
         self.separator = separator.into();
+        self.row_separator = "\n".into();
+        self.render = "delimited";
         self.csv = csv;
         self.json = None;
         self.trash = false;
@@ -118,6 +125,14 @@ impl ShellOutput {
                 self.mode("", false);
                 self.json = Some(mode == "jsonlines");
             }
+            "ascii" => {self.mode("\x1f",false);self.row_separator="\x1e".into();self.render="ascii";}
+            "line" | "markdown" | "html" | "latex" | "quote" | "insert" | "column" | "table" | "box" => {
+                self.mode("|",false);
+                self.render=match mode{
+                    "line"=>"line","markdown"=>"markdown","html"=>"html","latex"=>"latex",
+                    "quote"=>"quote","insert"=>"insert","column"=>"column","table"=>"table",_=>"box",
+                };
+            }
             "trash" => {
                 self.mode("", false);
                 self.trash = true;
@@ -127,6 +142,7 @@ impl ShellOutput {
         Ok(())
     }
     fn mode_name(&self) -> &str {
+        if self.render!="delimited"{return self.render;}
         match self.json {
             Some(true) => "jsonlines",
             Some(false) => "json",
@@ -149,7 +165,7 @@ impl ShellOutput {
             if i != 0 { write!(out, "{}", self.separator)?; }
             self.cell(out, cell, false)?;
         }
-        writeln!(out)
+        write!(out,"{}",self.row_separator)
     }
     fn value_row(&self, out: &mut impl Write, row: Vec<Value>) -> io::Result<()> {
         for (i, value) in row.into_iter().enumerate() {
@@ -160,7 +176,7 @@ impl ShellOutput {
             // from a quoted empty field (a real zero-length value).
             self.cell(out, &cell, !is_null && cell.is_empty())?;
         }
-        writeln!(out)
+        write!(out,"{}",self.row_separator)
     }
 }
 
@@ -198,6 +214,7 @@ struct ShellState {
     path: Option<PathBuf>,
     echo: bool,
     timer: bool,
+    timer_digits: usize,
     redirected: Option<std::fs::File>,
     once: Option<std::fs::File>,
 }
@@ -228,7 +245,7 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
             Some("-batch") => batch = true,
             Some("-no-stdin") => no_stdin = true,
             Some("-bail") => actions.push(ShellAction::Bail),
-            Some(mode @ ("-csv" | "-tabs" | "-list" | "-json" | "-jsonlines" | "-trash")) =>
+            Some(mode @ ("-csv" | "-tabs" | "-list" | "-json" | "-jsonlines" | "-trash" | "-ascii" | "-line" | "-markdown" | "-html" | "-latex" | "-quote" | "-column" | "-table" | "-box")) =>
                 actions.push(ShellAction::Mode(mode[1..].into())),
             Some("-header") => actions.push(ShellAction::Header(true)),
             Some("-noheader") => actions.push(ShellAction::Header(false)),
@@ -247,7 +264,7 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
     let mut db = database.connect();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut state = ShellState { path, ..ShellState::default() };
+    let mut state = ShellState { path, timer_digits: 3, ..ShellState::default() };
     for action in actions {
         if state.quit { break; }
         match action {
@@ -493,12 +510,37 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
         }
         [".mode"] => writeln!(out, "current output mode: {}", state.output.mode_name())?,
         [".mode", mode] => state.output.set_mode(mode)?,
+        [".mode", "insert", table] => {
+            if table.is_empty() || table.split('.').any(str::is_empty){return Err(invalid_cli("invalid insert target"));}
+            state.output.set_mode("insert")?;
+            state.output.insert_table=(*table).into();
+        }
+        [".width", rest @ ..] => {
+            let widths=rest.iter().map(|v|v.parse::<i32>().map_err(|_|invalid_cli("invalid column width")))
+                .collect::<Result<Vec<_>,_>>()?;
+            if widths.len()>256||widths.iter().any(|w|w.unsigned_abs()>4096){return Err(invalid_cli("column width limit"));}
+            state.output.widths=widths;
+        }
+        [".changes", value] => state.output.changes=dot_bool(value)?,
+        [".cd", path] => std::env::set_current_dir(path)?,
+        [".about"] => writeln!(out,"RustedDuck {}\nNative Rust analytical database (experimental)",env!("CARGO_PKG_VERSION"))?,
         [".headers" | ".header", value] => state.output.header = dot_bool(value)?,
         [".bail", value] => state.bail = dot_bool(value)?,
         [".separator", value] => { validate_separator(value)?; state.output.separator = (*value).into(); }
+        [".separator", column, row] => {
+            validate_separator(column)?;
+            if row.is_empty(){return Err(invalid_cli("row separator must not be empty"));}
+            state.output.separator=(*column).into();state.output.row_separator=(*row).into();
+        }
         [".nullvalue", value] => state.output.null = Some((*value).into()),
         [".echo", value] => state.echo = dot_bool(value)?,
-        [".timer", value] => state.timer = dot_bool(value)?,
+        [".timer", value] => {state.timer=dot_bool(value)?;state.timer_digits=3;}
+        [".timer", value, digits] => {
+            let enabled=dot_bool(value)?;
+            let digits=digits.parse::<usize>().map_err(|_|invalid_cli("invalid timer precision"))?;
+            if digits>9{return Err(invalid_cli("timer precision must be 0..9"));}
+            state.timer=enabled;state.timer_digits=digits;
+        }
         [".output"] | [".output", "stdout"] => { state.redirected = None; state.once = None; }
         [".output", path] => {
             if path.starts_with('|') { return Err(invalid_cli("pipe output is unsupported")); }
@@ -558,7 +600,7 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
             writeln!(target, "{}", rest.join(" "))?;
             target.flush()?;
         }
-        [".help"] => writeln!(out, ".mode csv|tabs|list|json|jsonlines|trash\n.headers on|off\n.bail on|off\n.separator TEXT\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit")?,
+        [".help"] => writeln!(out, ".mode ascii|box|column|csv|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|trash\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit")?,
         [".checkpoint" | ".compact"] => {
             let result = if args[0] == ".compact" { database.compact() } else { database.checkpoint() };
             result.map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -592,7 +634,7 @@ fn run_shell_script(database: &mut MvccDatabase, db: &mut rustedduck::database::
             let mut target: &mut dyn Write = if let Some(file) = once.as_mut() { file }
                 else if let Some(file) = state.redirected.as_mut() { file } else { out };
             let result = run_sql_script(db, statement, &state.output, &mut target, err, state.bail);
-            if state.timer { writeln!(err, "Run Time (s): real {:.6}", started.elapsed().as_secs_f64())?; }
+            if state.timer { writeln!(err, "Run Time (s): real {:.*}", state.timer_digits, started.elapsed().as_secs_f64())?; }
             state.failed |= result?;
         }
     }
@@ -656,7 +698,7 @@ fn run_sql_script(db: &mut rustedduck::database::SqlConnection, script: &str,
     for statement in split_sql(script) {
         match db.execute(statement.trim()) {
             Ok(ResultSet::Affected(n)) => {
-                if !format.quiet_status { writeln!(out, "OK {n}")?; }
+                if !format.quiet_status || format.changes { writeln!(out, "OK {n}")?; }
             }
             Ok(ResultSet::Rows { columns, rows }) => {
                 if format.trash { continue; }
@@ -664,10 +706,7 @@ fn run_sql_script(db: &mut rustedduck::database::SqlConnection, script: &str,
                     json_rows(out, &columns, rows, lines)?;
                     continue;
                 }
-                if format.header { format.row(out, &columns)?; }
-                for row in rows {
-                    format.value_row(out, row)?;
-                }
+                render_shell_rows(format,out,&columns,rows)?;
             }
             Err(e) => {
                 writeln!(err, "ERROR {e:?}")?;
@@ -681,6 +720,640 @@ fn run_sql_script(db: &mut rustedduck::database::SqlConnection, script: &str,
         out.flush()?;
     }
     Ok(failed)
+}
+
+fn shell_sql_quote(text:&str)->String{format!("'{}'",text.replace('\'',"''"))}
+fn shell_sql_identifier(text:&str)->String{format!("\"{}\"",text.replace('"',"\"\""))}
+fn shell_sql_cell(value:Value)->io::Result<String>{
+    Ok(match value{
+        Value::Null=>"NULL".into(),
+        Value::Integer(v)=>v.to_string(),
+        Value::Unsigned(v)|Value::Count(v)=>v.to_string(),
+        Value::Boolean(v)=>if v{"TRUE".into()}else{"FALSE".into()},
+        Value::Decimal(v)=>v.to_string(),
+        Value::Float(k)=>{
+            let v=Value::Float(k).as_float().expect("floating value");
+            if v.is_finite(){format!("{v:e}")}else{shell_sql_quote(&v.to_string())}
+        }
+        Value::Map(_,_,bytes)=>shell_sql_quote(&rustedduck::blob::format(&bytes)),
+        Value::Nested(schema,bytes)=>{
+            use rustedduck::nested::{NestedType as T,NestedValue as V};
+            let t=T::decode_schema(schema).map_err(|e|invalid_cli(format!("nested schema: {e:?}")))?;
+            let v=t.decode_value(&bytes).map_err(|e|invalid_cli(format!("nested value: {e:?}")))?;
+            match (t,v){
+                (T::Json,V::Json(s))=>shell_sql_quote(&s),
+                (T::Enum(labels),V::Enum(i))=>shell_sql_quote(labels.get(i as usize).ok_or_else(||invalid_cli("invalid ENUM index"))?),
+                _=>shell_sql_quote(&rustedduck::blob::format(&bytes)),
+            }
+        }
+        Value::TextList(v)=>{
+            let values=v.iter().map(|x|x.as_ref().map_or_else(||"NULL".into(),|s|shell_sql_quote(s))).collect::<Vec<_>>();
+            shell_sql_quote(&format!("[{}]",values.join(",")))
+        }
+        other=>shell_sql_quote(&shell_cell(other,"NULL")),
+    })
+}
+fn shell_html_escape(s:&str)->String{
+    s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;")
+        .replace('"',"&quot;").replace('\'',"&#39;")
+}
+fn shell_markdown_escape(s:&str)->String{
+    shell_html_escape(s).replace('\\',"\\\\").replace('|',"\\|").replace('\r',"").replace('\n',"<br>")
+}
+fn shell_latex_escape(s:&str)->String{
+    let mut out=String::new();
+    for c in s.chars(){
+        match c{
+            '\\'=>out.push_str(r"\textbackslash{}"),
+            '~'=>out.push_str(r"\textasciitilde{}"),
+            '^'=>out.push_str(r"\textasciicircum{}"),
+            '\n'|'\r'=>out.push(' '),
+            '&'|'%'|'
+fn json_string(out: &mut impl Write, value: &str) -> io::Result<()> {
+    write!(out, "\"")?;
+    for c in value.chars() {
+        match c {
+            '"' => write!(out, "\\\"")?,
+            '\\' => write!(out, "\\\\")?,
+            '\n' => write!(out, "\\n")?,
+            '\r' => write!(out, "\\r")?,
+            '\t' => write!(out, "\\t")?,
+            '\u{08}' => write!(out, "\\b")?,
+            '\u{0c}' => write!(out, "\\f")?,
+            c if c <= '\u{1f}' => write!(out, "\\u{:04x}", c as u32)?,
+            c => write!(out, "{c}")?,
+        }
+    }
+    write!(out, "\"")
+}
+fn json_float(out: &mut impl Write, value: f64) -> io::Result<()> {
+    if value.is_finite() { write!(out, "{value}") }
+    else { json_string(out, &value.to_string()) }
+}
+fn json_array<T>(out: &mut impl Write, values: &[Option<T>],
+    mut element: impl FnMut(&mut dyn Write, &T) -> io::Result<()>) -> io::Result<()> {
+    write!(out, "[")?;
+    for (i, value) in values.iter().enumerate() {
+        if i != 0 { write!(out, ",")?; }
+        match value {
+            Some(v) => element(out, v)?,
+            None => write!(out, "null")?,
+        }
+    }
+    write!(out, "]")
+}
+fn json_value(out: &mut impl Write, value: Value) -> io::Result<()> {
+    match value {
+        Value::Null => write!(out, "null"),
+        Value::Integer(n) => write!(out, "{n}"),
+        Value::Count(n) | Value::Unsigned(n) => write!(out, "{n}"),
+        Value::Boolean(b) => write!(out, "{b}"),
+        Value::Decimal(d) => write!(out, "{d}"),
+        Value::Float(k) => json_float(out, Value::Float(k).as_float().expect("floating value")),
+        Value::BigIntList(v) => json_array(out, &v, |o, n| write!(o, "{n}")),
+        Value::UBigIntList(v) => json_array(out, &v, |o, n| write!(o, "{n}")),
+        Value::BoolList(v) => json_array(out, &v, |o, b| write!(o, "{b}")),
+        Value::DecimalList(v) => json_array(out, &v, |o, d| write!(o, "{d}")),
+        Value::FloatList(v) => json_array(out, &v, |mut o, k| json_float(&mut o, Value::Float(*k).as_float().expect("floating value"))),
+        Value::TextList(v) => json_array(out, &v, |mut o, text| json_string(&mut o, text)),
+        Value::Nested(schema, bytes) => {
+            let json = rustedduck::nested::json_catalog_nested(schema, &bytes)
+                .map_err(|e| io::Error::other(format!("nested JSON export: {e:?}")))?;
+            write!(out, "{json}")
+        }
+        Value::Map(k, v, bytes) => {
+            let json = rustedduck::nested::json_catalog_map(k, v, &bytes)
+                .map_err(|e| io::Error::other(format!("map JSON export: {e:?}")))?;
+            write!(out, "{json}")
+        }
+        other => json_string(out, &shell_cell(other, "")),
+    }
+}
+fn json_rows(out: &mut impl Write, columns: &[String], rows: Vec<Vec<Value>>,
+    lines: bool) -> io::Result<()> {
+    if !lines { write!(out, "[")?; }
+    for (i, row) in rows.into_iter().enumerate() {
+        if row.len() != columns.len() { return Err(io::Error::other("result row/schema mismatch")); }
+        if !lines && i != 0 { write!(out, ",")?; }
+        write!(out, "{{")?;
+        for (j, (name, value)) in columns.iter().zip(row).enumerate() {
+            if j != 0 { write!(out, ",")?; }
+            json_string(out, name)?;
+            write!(out, ":")?;
+            json_value(out, value)?;
+        }
+        write!(out, "}}")?;
+        if lines { writeln!(out)?; }
+    }
+    if !lines { writeln!(out, "]")?; }
+    Ok(())
+}
+
+fn shell_cell(value: Value, null: &str) -> String {
+    match value {
+        Value::Null=>null.to_owned(),Value::Integer(n)=>n.to_string(),Value::Count(n)|Value::Unsigned(n)=>n.to_string(),Value::Boolean(b)=>b.to_string(),Value::Text(s)=>s.to_string(),
+                        Value::Float(k)=>Value::Float(k).as_float().expect("floating value").to_string(),
+                        Value::Decimal(d)=>d.to_string(),
+                        Value::Date(d)=>rustedduck::temporal::format_date(d),
+                        Value::Time(t)=>rustedduck::temporal::format_time(t),
+                        Value::Timestamp(t)=>rustedduck::temporal::format_timestamp(t),
+                        Value::TimestampS(t)=>rustedduck::temporal::format_precise_timestamp(rustedduck::types::LogicalType::TimestampS,t),
+                        Value::TimestampMs(t)=>rustedduck::temporal::format_precise_timestamp(rustedduck::types::LogicalType::TimestampMs,t),
+                        Value::TimestampNs(t)=>rustedduck::temporal::format_precise_timestamp(rustedduck::types::LogicalType::TimestampNs,t),
+                        Value::TimestampTz(t)=>rustedduck::temporal::format_timestamp_tz(t),
+                        Value::TimeTz(t)=>rustedduck::temporal::format_time_tz(t),
+                        Value::Uuid(v)=>rustedduck::uuid::format(v),
+                        Value::Blob(v)=>rustedduck::blob::format(&v),
+                        Value::Nested(schema,b)=>rustedduck::nested::format_catalog_nested(schema,&b).expect("validated nested value"),
+                        Value::Map(k,v,b)=>rustedduck::nested::format_catalog_map(k,v,&b).expect("validated MAP"),
+                        Value::BitString(v)=>rustedduck::bitstring::format_encoded(&v).expect("validated BITSTRING"),
+                        Value::BigIntList(v)=>rustedduck::list::format(&v),
+                        Value::UBigIntList(v)=>rustedduck::list::unsigned_format(&v),
+                        Value::Interval(v)=>v.format(),
+                        Value::DecimalList(items)=>rustedduck::list::decimal_format(&items),
+                        Value::FloatList(items)=>rustedduck::list::float_format(&items),
+                        Value::BoolList(items)=>rustedduck::list::bool_format(&items),
+                        Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|format!("{:?}",s))).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod sql_cli_tests {
+    use super::*;
+    #[test]
+    fn output_formats_escape_and_preserve_sql_types(){
+        let cols=vec!["id".into(),"text".into(),"missing".into()];
+        let values=||vec![vec![Value::Integer(7),Value::Text("a'|<b>&".into()),Value::Null]];
+        let mut f=ShellOutput::default();let mut out=Vec::new();
+        f.set_mode("quote").unwrap();
+        render_shell_rows(&f,&mut out,&cols,values()).unwrap();
+        assert_eq!(out,b"'id','text','missing'\n7,'a''|<b>&',NULL\n");
+        out.clear();f.set_mode("insert").unwrap();f.insert_table="main.t".into();
+        render_shell_rows(&f,&mut out,&cols,values()).unwrap();
+        assert_eq!(out,b"INSERT INTO \"main\".\"t\" (\"id\",\"text\",\"missing\") VALUES(7,'a''|<b>&',NULL);\n");
+        out.clear();f.set_mode("html").unwrap();
+        render_shell_rows(&f,&mut out,&cols,values()).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("a&#39;|&lt;b&gt;&amp;"));
+        out.clear();f.set_mode("markdown").unwrap();
+        render_shell_rows(&f,&mut out,&cols,values()).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("\\|&lt;b&gt;"));
+        out.clear();f.set_mode("ascii").unwrap();
+        render_shell_rows(&f,&mut out,&cols,values()).unwrap();
+        assert_eq!(out,b"id\x1ftext\x1fmissing\x1e7\x1fa'|<b>&\x1fNULL\x1e");
+        out.clear();f.set_mode("box").unwrap();
+        render_shell_rows(&f,&mut out,&cols,values()).unwrap();
+        assert!(String::from_utf8_lossy(&out).starts_with("┌"));
+    }
+    #[test]
+    fn csv_import_is_atomic_and_preserves_quoted_fields(){
+        let database=MvccDatabase::default();
+        let mut db=database.connect();
+        db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,s VARCHAR)").unwrap();
+        assert_eq!(import_delimited(&mut db,"id,s\r\n1,\"a,b\"\r\n2,\"\"\r\n3,\r\n4,\"line\nbreak\"","t",",",true,1).unwrap(),4);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT s FROM t ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("a,b".into())],vec![Value::Text("".into())],
+            vec![Value::Null],vec![Value::Text("line\nbreak".into())]]);
+        assert!(import_delimited(&mut db,"5,ok\n1,duplicate","t",",",true,0).is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows.len(),4);
+        assert!(parse_delimited("1,\"broken",",",true).is_err());
+    }
+    #[test]
+    fn open_memory_resets_catalog_but_not_shell_settings(){
+        let mut database=MvccDatabase::default();let mut db=database.connect();
+        let mut state=ShellState::default();let (mut out,mut err)=(Vec::new(),Vec::new());
+        run_shell_script(&mut database,&mut db,&mut state,
+            ".mode json\nCREATE TABLE t(id INTEGER);\n.open :memory:\nSELECT 1 AS id;", &mut out,&mut err,0).unwrap();
+        assert_eq!(out,b"[{\"id\":1}]\n");
+        assert!(db.catalog_objects().unwrap().is_empty());
+        assert!(err.is_empty());
+    }
+    #[test]
+    fn logical_dump_roundtrip_preserves_rows_constraints_and_defaults() {
+        let source = MvccDatabase::default();
+        let mut connection = source.connect();
+        connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, label VARCHAR DEFAULT 'a''b', n INTEGER CHECK(n>=0)); INSERT INTO t(id,n) VALUES (1,7),(2,8); CREATE INDEX ix ON t(n)").unwrap();
+        let mut sql=String::new();
+        connection.export_sql(true, |_|true, |statement| {
+            sql.push_str(statement);sql.push('\n');Ok(())
+        }).unwrap();
+        let target = MvccDatabase::default();
+        let mut restored = target.connect();
+        restored.execute(&sql).unwrap();
+        assert_eq!(connection.execute("SELECT * FROM t ORDER BY id").unwrap(),restored.execute("SELECT * FROM t ORDER BY id").unwrap());
+        assert!(restored.execute("INSERT INTO t(id,n) VALUES (3,-1)").is_err());
+        assert!(restored.execute("INSERT INTO t(id,n) VALUES (1,9)").is_err());
+        assert!(restored.catalog_objects().unwrap().iter().any(|(_,n,k)| n=="ix"&&k=="index"));
+        restored.execute("INSERT INTO t(id,n) VALUES (3,1)").unwrap();
+        assert_eq!(restored.execute("SELECT label FROM t WHERE id=3").unwrap(),
+            ResultSet::Rows{columns:vec!["label".into()],rows:vec![vec![Value::Text("a'b".into())]]});
+    }
+    #[test]
+    fn catalog_commands_observe_transaction_and_like_pattern() {
+        let mut database = MvccDatabase::default();
+        let mut db = database.connect();
+        let mut state = ShellState::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_shell_script(&mut database, &mut db, &mut state,
+            ".mode trash\nCREATE TABLE abc(id INTEGER);\nBEGIN;\nCREATE TABLE ab2(id INTEGER);\n.tables ab_\nROLLBACK;\n.tables ab%\n",
+            &mut out, &mut err, 0).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "ab2\nabc\nabc\n");
+        assert!(err.is_empty());
+        assert!(!state.failed);
+    }
+    #[test]
+    fn json_nested_is_not_double_quoted() {
+        use rustedduck::nested::{NestedType, NestedValue};
+        let schema = NestedType::Json;
+        let descriptor: &'static [u8] = Box::leak(schema.encode_schema().unwrap().into_boxed_slice());
+        let data = schema.encode_value(&NestedValue::Json("{\"x\":[1,null]}".into())).unwrap();
+        let mut out = Vec::new();
+        json_value(&mut out, Value::Nested(descriptor, data.into())).unwrap();
+        assert_eq!(out, b"{\"x\":[1,null]}");
+    }
+    #[test]
+    fn json_preserves_types_escaping_and_empty_results() {
+        let columns = vec!["a\"b".into(), "flag".into(), "n".into(), "items".into()];
+        let row = || vec![Value::Text("x\n\u{01}\\".into()), Value::Boolean(true), Value::Null,
+            Value::BigIntList(vec![Some(7), None].into())];
+        let mut out = Vec::new();
+        json_rows(&mut out, &columns, vec![row()], false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "[{\"a\\\"b\":\"x\\n\\u0001\\\\\",\"flag\":true,\"n\":null,\"items\":[7,null]}]\n");
+        let mut out = Vec::new();
+        json_rows(&mut out, &columns, vec![row(), row()], true).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 2);
+        let mut out = Vec::new();
+        json_rows(&mut out, &columns, vec![], false).unwrap();
+        assert_eq!(out, b"[]\n");
+    }
+    #[test]
+    fn dot_commands_respect_sql_boundaries_and_quoted_arguments() {
+        let script = ".mode json\nSELECT 'x;\n.mode csv';\n.headers off\n/* .quit */ SELECT 1;";
+        let statements = split_shell(script);
+        assert_eq!(statements.iter().map(|s| s.1).collect::<Vec<_>>(), vec![true, false, true, false]);
+        assert_eq!(dot_arguments(".read \"my file.sql\"").unwrap(), vec![".read", "my file.sql"]);
+        assert!(dot_arguments(".read 'missing").is_err());
+    }
+    #[test]
+    fn shell_modes_persist_and_quit_stops_script() {
+        let mut database = MvccDatabase::default();
+        let mut db = database.connect();
+        let mut state = ShellState::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_shell_script(&mut database, &mut db, &mut state,
+            ".mode json\nSELECT 1 AS n;\n.mode jsonlines\nSELECT 2 AS n;\n.quit\nSELECT 3 AS n;",
+            &mut out, &mut err, 0).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "[{\"n\":1}]\n{\"n\":2}\n");
+        assert!(state.quit);
+        assert!(!state.failed);
+        assert!(err.is_empty());
+    }
+    #[test]
+    fn splits_only_unquoted_semicolons() {
+        let statements = split_sql("SELECT ';''x'; -- ;\n SELECT 2 /* ; /* nested ; */ */; /* trailing */");
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0], "SELECT ';''x';");
+        assert!(statements[1].contains("SELECT 2"));
+        assert_eq!(split_sql("SELECT \"a;b\";").len(), 1);
+        assert_eq!(split_sql("/* unterminated").len(), 1);
+        assert!(split_sql(" -- comment;\n ; /* ok */").is_empty());
+    }
+    #[test]
+    fn shell_dot_commands_recognize_cr_only_and_crlf_lines() {
+        for newline in ["\r", "\r\n", "\n"] {
+            let script = format!(".mode json{newline}SELECT 1 AS n;{newline}.quit{newline}SELECT 2;");
+            let parts = split_shell(&script);
+            assert_eq!(parts.len(), 4);
+            assert_eq!(parts[0], (".mode json", true));
+            assert_eq!(parts[2], (".quit", true));
+            let mut database = MvccDatabase::default();
+            let mut db = database.connect();
+            let mut state = ShellState::default();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            run_shell_script(&mut database, &mut db, &mut state, &script, &mut out, &mut err, 0).unwrap();
+            assert!(err.is_empty());
+            assert_eq!(out, b"[{\"n\":1}]\n");
+        }
+    }
+    #[test]
+    fn csv_export_import_preserves_empty_text_and_null() {
+        let database = MvccDatabase::default();
+        let mut db = database.connect();
+        db.execute("CREATE TABLE source(id INTEGER, s VARCHAR)").unwrap();
+        db.execute("CREATE TABLE target(id INTEGER, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO source VALUES (1,''),(2,NULL),(3,'a,b')").unwrap();
+        let mut format = ShellOutput::default();
+        format.mode(",", true);
+        format.header = false;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert!(!run_sql_script(&mut db, "SELECT * FROM source ORDER BY id;", &format, &mut out, &mut err, true).unwrap());
+        assert!(err.is_empty());
+        assert_eq!(out, b"1,\"\"\n2,\n3,\"a,b\"\n");
+        assert_eq!(import_delimited(&mut db, std::str::from_utf8(&out).unwrap(), "target", ",", true, 0).unwrap(), 3);
+        assert_eq!(db.execute("SELECT * FROM target ORDER BY id").unwrap(), db.execute("SELECT * FROM source ORDER BY id").unwrap());
+    }
+    #[test]
+    fn csv_escapes_cells_and_headers() {
+        let mut f = ShellOutput::default();
+        f.mode(",", true);
+        let mut out = Vec::new();
+        f.row(&mut out, &["a,b".into(), "x\"y".into(), "one\ntwo".into(), "plain".into()]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "\"a,b\",\"x\"\"y\",\"one\ntwo\",plain\n");
+        assert_eq!(f.null_text(), "");
+        f.null = Some("NULL".into());
+        assert_eq!(shell_cell(Value::Null, f.null_text()), "NULL");
+    }
+    #[test]
+    fn script_executes_multiple_queries_and_propagates_errors() {
+        let mut database = MvccDatabase::default();
+        let mut db = database.connect();
+        let mut format = ShellOutput::default();
+        format.mode(",", true);
+        format.header = false;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert!(!run_sql_script(&mut db, "SELECT 1; SELECT 2;", &format, &mut out, &mut err, true).unwrap());
+        assert_eq!(out, b"1\n2\n");
+        assert!(err.is_empty());
+        out.clear();
+        assert!(run_sql_script(&mut db, "INVALID SQL; SELECT 3;", &format, &mut out, &mut err, false).unwrap());
+        assert_eq!(out, b"3\n");
+        out.clear();
+        assert!(run_sql_script(&mut db, "INVALID SQL; SELECT 4;", &format, &mut out, &mut err, true).is_err());
+        assert!(out.is_empty());
+    }
+}
+
+
+// Machine-facing interface: one bounded UTF-8 JSON command and one JSON
+// response per line. Separate from the SQL shell. No tool execution.
+#[cfg(unix)]
+fn memory_line(input:&mut impl BufRead,buf:&mut Vec<u8>,max:usize)->io::Result<Option<bool>>{
+    buf.clear();
+    let mut bounded=std::io::Read::take(input,max.saturating_add(2) as u64);
+    if bounded.read_until(b'\n',buf)?==0{return Ok(None);}
+    if buf.last()==Some(&b'\n'){
+        buf.pop();
+        if buf.last()==Some(&b'\r'){buf.pop();}
+    }
+    Ok(Some(buf.len()<=max))
+}
+
+#[cfg(unix)]
+fn memory_cli(directory:PathBuf)->io::Result<()>{
+    use rustedduck::version::{DurableVersionLimits,DurableVersionStore,DurableVersionError};
+    let limits=DurableVersionLimits::default();
+    let max=limits.json.max_request_bytes;
+    let stdout=io::stdout();
+    let mut out=stdout.lock();
+    let mut store=match DurableVersionStore::open(directory,limits){
+        Ok(s)=>s,
+        Err(e)=>{
+            let code=if matches!(e,DurableVersionError::Locked){"locked"}else{"storage_error"};
+            writeln!(out,"{{\"ok\":false,\"error\":\"{code}\"}}")?;out.flush()?;
+            return Err(io::Error::other("memory store open failed"));
+        }
+    };
+    let stdin=io::stdin();
+    let mut input=stdin.lock();
+    let mut bytes=Vec::new();
+    while let Some(valid)=memory_line(&mut input,&mut bytes,max)?{
+        if !valid{
+            writeln!(out,r#"{{"ok":false,"error":"limit"}}"#)?;out.flush()?;
+            // A truncated request must not be interpreted as another command.
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"memory request too large"));
+        }
+        let request=match std::str::from_utf8(&bytes){
+            Ok(s)=>s,
+            Err(_)=>{
+                writeln!(out,r#"{{"ok":false,"error":"invalid_request"}}"#)?;out.flush()?;
+                continue;
+            }
+        };
+        match store.execute_json(request){
+            Ok(response)=>writeln!(out,"{response}")?,
+            Err(DurableVersionError::Json(e))=>writeln!(out,"{}",e.error_json())?,
+            Err(e)=>{
+                // Never retry an uncertain durable publication automatically.
+                let code=match e{
+                    DurableVersionError::PublicationUncertain=>"publication_uncertain",
+                    DurableVersionError::Poisoned=>"poisoned",
+                    _=>"storage_error",
+                };
+                writeln!(out,"{{\"ok\":false,\"error\":\"{code}\"}}")?;out.flush()?;
+                return Err(io::Error::other("memory storage failure; reopen before retry"));
+            }
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test,unix))]
+mod memory_cli_tests{
+    use super::*;
+    #[test]
+    fn bounded_json_line_framing(){
+        let mut input=&b"1234\r\nx\nend"[..];
+        let mut buf=Vec::new();
+        assert_eq!(memory_line(&mut input,&mut buf,4).unwrap(),Some(true));
+        assert_eq!(buf,b"1234");
+        assert_eq!(memory_line(&mut input,&mut buf,4).unwrap(),Some(true));
+        assert_eq!(buf,b"x");
+        assert_eq!(memory_line(&mut input,&mut buf,4).unwrap(),Some(true));
+        assert_eq!(buf,b"end");
+        assert_eq!(memory_line(&mut input,&mut buf,4).unwrap(),None);
+        let mut too_long=&b"123456789\n"[..];
+        assert_eq!(memory_line(&mut too_long,&mut buf,4).unwrap(),Some(false));
+        assert_eq!(buf.len(),6);
+    }
+}
+
+#[cfg(unix)]
+fn unified_cli(directory:PathBuf)->io::Result<()>{
+    use rustedduck::version::{UnifiedDatabase,UnifiedLimits};
+    let limits=UnifiedLimits::default();
+    let stdin=io::stdin();let stdout=io::stdout();
+    let mut store=match UnifiedDatabase::open(directory,limits){
+        Ok(store)=>store,
+        Err(e)=>{
+            let mut out=stdout.lock();
+            writeln!(out,"{}",e.error_json())?;out.flush()?;
+            return Err(io::Error::other("unified store open failed"));
+        }
+    };
+    unified_session(&mut store,&mut stdin.lock(),&mut stdout.lock(),limits.batch.max_request_bytes)
+}
+#[cfg(unix)]
+fn unified_session(store:&mut rustedduck::version::UnifiedDatabase,input:&mut impl BufRead,
+    out:&mut impl Write,max:usize)->io::Result<()>{
+    let mut bytes=Vec::new();
+    while let Some(valid)=memory_line(input,&mut bytes,max)?{
+        if !valid{
+            writeln!(out,r#"{{"ok":false,"error":"limit"}}"#)?;out.flush()?;
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"unified request too large"));
+        }
+        let request=match std::str::from_utf8(&bytes){
+            Ok(s)=>s,
+            Err(_)=>{
+                writeln!(out,r#"{{"ok":false,"error":"invalid_request"}}"#)?;out.flush()?;
+                continue;
+            }
+        };
+        match store.execute_unified_json(request){
+            Ok(response)=>writeln!(out,"{response}")?,
+            Err(e)=>{
+                writeln!(out,"{}",e.error_json())?;
+                if e.requires_reopen(){
+                    out.flush()?;
+                    return Err(io::Error::other("unified storage failure; reopen before retry"));
+                }
+            }
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test,unix))]
+mod unified_cli_tests{
+    use super::*;
+    use rustedduck::version::{UnifiedDatabase,UnifiedLimits};
+    struct Temp(PathBuf);
+    impl Temp{
+        fn new()->Self{
+            let mut id=[0;16];getrandom::getrandom(&mut id).unwrap();
+            let name=id.iter().map(|b|format!("{b:02x}")).collect::<String>();
+            let path=std::env::temp_dir().join(format!("rd-unified-cli-{name}"));
+            std::fs::create_dir(&path).unwrap();Self(path)
+        }
+    }
+    impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    #[test]
+    fn unified_session_continues_after_request_error_and_bounds_framing(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let zero=db.revision().unwrap();
+        let mut input=&b"{\"op\":\"unknown\"}\r\n{\"op\":\"head\"}\n"[..];
+        let mut out=Vec::new();
+        unified_session(&mut db,&mut input,&mut out,1024).unwrap();
+        let response=String::from_utf8(out).unwrap();
+        let lines=response.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(),2);
+        assert!(lines[0].contains(r#""error":"invalid_request""#));
+        assert!(lines[1].contains(r#""ok":true"#));
+        let mut input=&b"12345678901234567890\n{\"op\":\"head\"}\n"[..];
+        let mut out=Vec::new();
+        assert!(unified_session(&mut db,&mut input,&mut out,8).is_err());
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(),1);
+        assert_eq!(db.revision().unwrap(),zero);
+    }
+}
+|'#'|'_'|'{'|'}'=>{out.push('\\');out.push(c);}
+            _=>out.push(c),
+        }
+    }
+    out
+}
+fn shell_display_cell(s:&str)->String{
+    let mut out=String::new();
+    for c in s.chars(){
+        if c.is_control(){out.extend(c.escape_default());}else{out.push(c);}
+    }
+    out
+}
+fn render_shell_rows(f:&ShellOutput,out:&mut impl Write,columns:&[String],rows:Vec<Vec<Value>>)->io::Result<()>{
+    if rows.iter().any(|r|r.len()!=columns.len()){return Err(io::Error::other("result row/schema mismatch"));}
+    match f.render{
+        "delimited"|"ascii"=>{
+            if f.header{f.row(out,columns)?;}
+            for row in rows{f.value_row(out,row)?;}
+        }
+        "quote"|"insert"=>{
+            let insert=f.render=="insert";
+            let name=f.insert_table.split('.').map(shell_sql_identifier).collect::<Vec<_>>().join(".");
+            let names=if insert&&f.header{format!(" ({})",columns.iter().map(|s|shell_sql_identifier(s)).collect::<Vec<_>>().join(","))}else{String::new()};
+            if !insert&&f.header{writeln!(out,"{}",columns.iter().map(|s|shell_sql_quote(s)).collect::<Vec<_>>().join(","))?;}
+            for row in rows{
+                let cells=row.into_iter().map(shell_sql_cell).collect::<io::Result<Vec<_>>>()?;
+                if insert{writeln!(out,"INSERT INTO {name}{names} VALUES({});",cells.join(","))?;}
+                else{writeln!(out,"{}",cells.join(","))?;}
+            }
+        }
+        "line"=>{
+            let width=columns.iter().map(|c|c.chars().count()).max().unwrap_or(0);
+            for (i,row) in rows.into_iter().enumerate(){
+                if i>0{writeln!(out)?;}
+                for (column,value) in columns.iter().zip(row){
+                    writeln!(out,"{column:>width$} = {}",shell_cell(value,f.null_text()))?;
+                }
+            }
+        }
+        "html"=>{
+            if f.header{writeln!(out,"<TR>{}</TR>",columns.iter().map(|s|format!("<TH>{}</TH>",shell_html_escape(s))).collect::<Vec<_>>().join(""))?;}
+            for row in rows{
+                write!(out,"<TR>")?;
+                for v in row{write!(out,"<TD>{}</TD>",shell_html_escape(&shell_cell(v,f.null_text())))?;}
+                writeln!(out,"</TR>")?;
+            }
+        }
+        "latex"=>{
+            writeln!(out,"\\begin{{tabular}}{{{}}}","l".repeat(columns.len()))?;
+            if f.header{writeln!(out,"{} \\\\ \\hline",columns.iter().map(|s|shell_latex_escape(s)).collect::<Vec<_>>().join(" & "))?;}
+            for row in rows{
+                writeln!(out,"{} \\\\",row.into_iter().map(|v|shell_latex_escape(&shell_cell(v,f.null_text()))).collect::<Vec<_>>().join(" & "))?;
+            }
+            writeln!(out,"\\end{{tabular}}")?;
+        }
+        "markdown"|"column"|"table"|"box"=>{
+            let markdown=f.render=="markdown";
+            let clean=|s:&str|if markdown{shell_markdown_escape(s)}else{shell_display_cell(s)};
+            let headings=columns.iter().map(|s|clean(s)).collect::<Vec<_>>();
+            let cells=rows.into_iter().map(|row|row.into_iter().map(|v|clean(&shell_cell(v,f.null_text()))).collect::<Vec<_>>()).collect::<Vec<_>>();
+            let widths=(0..columns.len()).map(|i|{
+                let minimum=f.widths.get(i).copied().unwrap_or(0).unsigned_abs() as usize;
+                cells.iter().map(|row|row[i].chars().count())
+                    .chain(f.header.then(||headings[i].chars().count()))
+                    .chain([minimum,if markdown{3}else{1}]).max().unwrap_or(1)
+            }).collect::<Vec<_>>();
+            let rule=|out:&mut dyn Write,left:&str,mid:&str,right:&str,fill:&str|->io::Result<()>{
+                write!(out,"{left}")?;
+                for (i,&w) in widths.iter().enumerate(){
+                    if i>0{write!(out,"{mid}")?;}
+                    write!(out,"{}",fill.repeat(w+2))?;
+                }
+                writeln!(out,"{right}")
+            };
+            let boxed=f.render=="box";
+            let table=f.render=="table";
+            let border=markdown||boxed||table;
+            let vertical=if boxed{"│"}else{"|"};
+            let render=|out:&mut dyn Write,row:&[String]|->io::Result<()>{
+                if border{write!(out,"{vertical}")?;}
+                for (i,(value,&width)) in row.iter().zip(&widths).enumerate(){
+                    if border{write!(out," ")?;}else if i>0{write!(out,"  ")?;}
+                    if f.widths.get(i).copied().unwrap_or(0)<0{write!(out,"{value:>width$}")?;}
+                    else{write!(out,"{value:<width$}")?;}
+                    if border{write!(out," {vertical}")?;}
+                }
+                writeln!(out)
+            };
+            if boxed{rule(out,"┌","┬","┐","─")?;}
+            if table{rule(out,"+","+","+","-")?;}
+            if f.header||markdown{
+                let header=if f.header{headings}else{vec![String::new();columns.len()]};
+                render(out,&header)?;
+                if markdown{rule(out,"|","|","|","-")?;}
+                else if boxed{rule(out,"├","┼","┤","─")?;}
+                else if table{rule(out,"+","+","+","-")?;}
+                else{writeln!(out,"{}",widths.iter().map(|w|"-".repeat(*w)).collect::<Vec<_>>().join("  "))?;}
+            }
+            for row in &cells{render(out,row)?;}
+            if boxed{rule(out,"└","┴","┘","─")?;}
+            if table{rule(out,"+","+","+","-")?;}
+        }
+        _=>return Err(invalid_cli("unknown render mode")),
+    }
+    out.flush()
 }
 
 // JSON encoding is independent of CSV null strings and separators.
