@@ -1,5 +1,6 @@
 //! Exact affine normal forms under permutations of pivot coordinates
-//! and free variables. Refinement is only a partition aid; equality
+//! and free variables, including Boolean complements in either class.
+//! Refinement is only a partition aid; equality
 //! compares the entire normalized matrix and target, never a hash.
 use super::*;
 
@@ -11,12 +12,13 @@ const MAX_CACHE_ENTRIES:usize=128;
 #[derive(Clone,Debug,Eq,PartialEq,Ord,PartialOrd)]
 struct NormalKey{
     rank:usize,
-    target:TritVector,
+    centered:TritVector,
     columns:Vec<TritVector>,
 }
 struct NormalForm{
     key:NormalKey,
     indices:Vec<usize>, // pivots, then sorted free columns
+    flips:Vec<bool>,    // original Boolean = canonical Boolean XOR flip
 }
 fn next_permutation<T:Ord>(values:&mut [T])->bool{
     let Some(i)=(1..values.len()).rev().find(|&i|values[i-1]<values[i])else{
@@ -86,57 +88,131 @@ impl RowGroup{
         Some(total)
     }
 }
+fn flip_rows(v:TritVector,mask:u128)->TritVector{
+    TritVector{ones:(v.ones&!mask)|(v.twos&mask),twos:(v.twos&!mask)|(v.ones&mask)}
+}
+/// Center the Boolean cube: u=2*x-1, v=2*z-1, so that
+/// u+C*v=2*y-1-C*1. Complementing a free variable negates its
+/// column without changing the centered target. Complementing a
+/// pivot negates its row and the corresponding target coordinate.
+fn center(system:&AffineSystem,mask:u128)->TritVector{
+    system.free_columns.iter().fold(
+        system.target.neg().sub(TritVector{ones:mask,twos:0}),
+        |target,&(_,v)|target.sub(v))
+}
+/// Zero-centered rows have no preferred sign. Group their linear
+/// forms modulo sign using exact bitmask refinement. Within each
+/// projective twin class, signs may be restricted to make all rows
+/// equal: this is an invariant slice of the complement orbit.
+fn sign_patterns(system:&AffineSystem,centered:TritVector,mask:u128)
+    ->Option<(Vec<u128>,usize)>{
+    let zero=mask&!support(centered);
+    let mut seen=0u128;let mut orient=0u128;
+    for &(_,v) in &system.free_columns{
+        orient|=v.twos&zero&!seen;
+        seen|=support(v)&zero;
+    }
+    // Zero coefficient rows do not change under sign flips.
+    let mut parts=if seen==0{Vec::new()}else{vec![seen]};
+    for &(_,v) in &system.free_columns{
+        if parts.is_empty(){break;}
+        let v=flip_rows(v,orient);
+        let mut next=Vec::new();
+        for part in parts{
+            for sub in [part&!support(v),part&v.ones,part&v.twos]{
+                if sub!=0{next.push(sub);}
+            }
+        }
+        parts=next;
+        if parts.len()==seen.count_ones() as usize{break;}
+    }
+    let twins=seen.count_ones() as usize-parts.len();
+    let mut masks=vec![centered.twos|orient];
+    // If the entire centered target is zero, global row negation
+    // produces identical keys after orienting each free column.
+    // Fix one arbitrary nonzero projective class to remove this
+    // redundant choice; every key has a representative in that slice.
+    let skip=usize::from(centered==TritVector::ZERO&&!parts.is_empty());
+    for part in parts.into_iter().skip(skip){
+        if masks.len()>MAX_PERMUTATIONS/2{return None;}
+        let len=masks.len();
+        for i in 0..len{masks.push(masks[i]^part);}
+    }
+    Some((masks,twins))
+}
 fn normal_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
     ->Result<Option<NormalForm>,Gf3Error>{
     let r=system.pivot_columns.len();let n=system.free_columns.len();
-    // Optional work must not exhaust the real solver's budget.
-    // Charge an upper bound for scans, remaps, and sorting; decline
-    // highly symmetric systems instead of claiming full canonization.
+    // Optional normalization has one aggregate budget across every
+    // sign configuration and every row order. A truncated orbit is
+    // not admitted as a canonical key.
     let allowance=MAX_NORMAL_WORK.min(l.max_work.saturating_sub(stats.work)/8);
+    let start=stats.work;
     let lg=usize::BITS as usize-n.max(1).leading_zeros() as usize;
-    let initial=r.saturating_mul(n.saturating_mul(2).saturating_add(r).saturating_add(16)).saturating_add(n);
+    let initial=r.saturating_mul(n.saturating_mul(2).saturating_add(r).saturating_add(16))
+        .saturating_add(n).saturating_add(MAX_PERMUTATIONS);
+    let grouping=r.saturating_mul(n.saturating_mul(2).saturating_add(r).saturating_add(16))
+        .saturating_add(n);
     let per=r.saturating_mul(n.saturating_add(2))
-        .saturating_add(n.saturating_mul(lg.saturating_add(4))).saturating_add(r*4+1);
-    if initial.saturating_add(per)>allowance{return Ok(None);}
+        .saturating_add(n.saturating_mul(lg.saturating_add(6))).saturating_add(r*4+1);
+    if initial.saturating_add(grouping).saturating_add(per)>allowance{return Ok(None);}
     tick(stats,l,initial)?;
-    let mut signatures=BTreeMap::<(u8,usize,usize),Vec<(usize,usize)>>::new();
+    let mask=system.pivot_columns.iter().fold(0u128,|m,&(p,_)|m|(1u128<<p));
+    let centered=center(system,mask);
+    let Some((signs,twins))=sign_patterns(system,centered,mask)else{return Ok(None);};
+    stats.normal_projective_twins+=twins;
+    let mut signatures=BTreeMap::<(bool,usize),Vec<(usize,usize)>>::new();
     for &(slot,index) in &system.pivot_columns{
-        let mut one=0;let mut two=0;
-        for &(_,v) in &system.free_columns{
-            match v.coordinate(slot){1=>one+=1,2=>two+=1,_=>{}}
-        }
-        signatures.entry((system.target.coordinate(slot),one,two)).or_default().push((slot,index));
+        let degree=system.free_columns.iter().filter(|&&(_,v)|v.coordinate(slot)!=0).count();
+        signatures.entry((centered.coordinate(slot)!=0,degree)).or_default().push((slot,index));
     }
-    let mut groups:Vec<_>=signatures.into_values()
-        .map(|rows|row_group(rows,&system.free_columns)).collect();
-    let mut permutations=1usize;
-    for group in &groups{
-        let Some(count)=group.count(permutations)else{return Ok(None);};
-        permutations=count;
-    }
-    stats.normal_twin_rows+=groups.iter().map(|g|g.order.len()-g.twins.len()).sum::<usize>();
-    let cost=per.saturating_mul(permutations);
-    if cost>allowance.saturating_sub(initial){return Ok(None);}
-    tick(stats,l,cost)?;
+    let mut total_orders=0usize;
     let mut best:Option<NormalForm>=None;
-    loop{
-        let mut rows=Vec::with_capacity(r);
-        for group in &groups{group.append_rows(&mut rows);}
-        let slots:Vec<_>=rows.iter().map(|&(slot,_)|slot).collect();
-        let mut free:Vec<_>=system.free_columns.iter().map(|&(i,v)|(remap(v,&slots),i)).collect();
-        free.sort_unstable();
-        let key=NormalKey{rank:r,target:remap(system.target,&slots),columns:free.iter().map(|&(v,_)|v).collect()};
-        if best.as_ref().map_or(true,|old|key<old.key){
-            let indices=rows.iter().map(|&(_,i)|i).chain(free.iter().map(|&(_,i)|i)).collect();
-            best=Some(NormalForm{key,indices});
+    for mask in signs{
+        if grouping>allowance.saturating_sub(stats.work-start){return Ok(None);}
+        tick(stats,l,grouping)?;
+        let signed:Vec<_>=system.free_columns.iter().map(|&(i,v)|(i,flip_rows(v,mask))).collect();
+        let signed_target=flip_rows(centered,mask);
+        let mut groups:Vec<_>=signatures.values().cloned()
+            .map(|rows|row_group(rows,&signed)).collect();
+        let mut permutations=1usize;
+        for group in &groups{
+            let Some(count)=group.count(permutations)else{return Ok(None);};
+            permutations=count;
         }
-        // Cartesian product of permutations within invariant signature
-        // classes. Exhaustion restores each class to its original order.
-        let mut advance=false;
-        for group in groups.iter_mut().rev(){
-            if next_permutation(&mut group.order){advance=true;break;}
+        total_orders=total_orders.saturating_add(permutations);
+        if total_orders>MAX_PERMUTATIONS{return Ok(None);}
+        let cost=per.saturating_mul(permutations);
+        if cost>allowance.saturating_sub(stats.work-start){return Ok(None);}
+        tick(stats,l,cost)?;
+        stats.normal_sign_patterns+=1;
+        stats.normal_twin_rows+=groups.iter().map(|g|g.order.len()-g.twins.len()).sum::<usize>();
+        loop{
+            let mut rows=Vec::with_capacity(r);
+            for group in &groups{group.append_rows(&mut rows);}
+            let slots:Vec<_>=rows.iter().map(|&(slot,_)|slot).collect();
+            let mut free:Vec<_>=signed.iter().map(|&(i,v)|{
+                let v=remap(v,&slots);let neg=v.neg();
+                if neg<v{(neg,i,true)}else{(v,i,false)}
+            }).collect();
+            free.sort_unstable();
+            let key=NormalKey{rank:r,centered:remap(signed_target,&slots),
+                columns:free.iter().map(|&(v,_,_)|v).collect()};
+            if best.as_ref().map_or(true,|old|key<old.key){
+                let indices=rows.iter().map(|&(_,i)|i).chain(free.iter().map(|&(_,i,_)|i)).collect();
+                let flips=rows.iter().map(|&(p,_)|mask&(1u128<<p)!=0)
+                    .chain(free.iter().map(|&(_,_,flip)|flip)).collect();
+                best=Some(NormalForm{key,indices,flips});
+            }
+            let mut advance=false;
+            for group in groups.iter_mut().rev(){
+                if next_permutation(&mut group.order){advance=true;break;}
+            }
+            if !advance{break;}
         }
-        if !advance{break;}
+    }
+    if let Some(form)=&best{
+        stats.normal_complemented_variables+=form.flips.iter().filter(|&&flip|flip).count();
     }
     Ok(best)
 }
@@ -159,7 +235,7 @@ fn verify_local(system:&AffineSystem,selected:&[bool])->bool{
 impl NormalCache{
     /// Scoped cache for siblings of a solve; no persisted/global state.
     /// Full structural equality makes negative reuse exact. Positive
-    /// witnesses are mapped back through the winning permutation and
+    /// witnesses are mapped back through the winning signed permutation and
     /// verified in the receiving affine coordinates.
     pub(super) fn solve(&mut self,system:&AffineSystem,selected:&mut [bool],
         stats:&mut ReachStats,l:ReachLimits,depth:usize)->Result<bool,Gf3Error>{
@@ -176,7 +252,7 @@ impl NormalCache{
             if let Some(bits)=value{
                 if bits.len()!=form.indices.len(){return Err(Gf3Error::Invariant);}
                 tick(stats,l,bits.len().saturating_mul(2))?;
-                for (&index,&bit) in form.indices.iter().zip(bits){selected[index]=bit;}
+                for ((&index,&flip),&bit) in form.indices.iter().zip(&form.flips).zip(bits){selected[index]=bit^flip;}
                 if !verify_local(system,selected){return Err(Gf3Error::Invariant);}
                 return Ok(true);
             }
@@ -194,7 +270,7 @@ impl NormalCache{
             tick(stats,l,work)?;
             let value=if ok{
                 if !verify_local(system,selected){return Err(Gf3Error::Invariant);}
-                Some(form.indices.iter().map(|&i|selected[i]).collect())
+                Some(form.indices.iter().zip(&form.flips).map(|(&i,&flip)|selected[i]^flip).collect())
             }else{None};
             self.entries.insert(form.key,value);self.bytes+=bytes;
             stats.normal_cache_entries+=1;
