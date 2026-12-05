@@ -928,6 +928,7 @@ pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String,
 fn write_result_stats(w:&mut Writer,stats:crate::database::PairedResultStats)->Result<()>{
     w.raw(",\"incremental\":")?;w.raw(if stats.incremental{"true"}else{"false"})?;
     w.raw(",\"join_pairs\":")?;w.raw(if stats.join_pairs{"true"}else{"false"})?;
+    w.raw(",\"join_partitions\":")?;w.raw(if stats.join_partitions{"true"}else{"false"})?;
     w.raw(",\"executed_blocks\":")?;w.string(&stats.executed_blocks.to_string())?;
     w.raw(",\"reused_blocks\":")?;w.string(&stats.reused_blocks.to_string())?;
     Ok(())
