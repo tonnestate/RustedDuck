@@ -1085,8 +1085,22 @@ impl DecomposedPlan{
     pub fn apply(&mut self,edits:&[(NodeId,u128)],budget:super::UpdateBudget)
         ->Result<DecompositionUpdateStats,Gf2Error>
     {
-        if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
         let mut m=super::Meter{budget,stats:super::UpdateStats::default()};
+        let (grouped,inactive)=self.stage_edits(edits,&mut m)?;
+        let mut pending=Vec::with_capacity(grouped.len());
+        for (g,edits) in grouped{
+            let (journal,value)=preview_group(&self.groups[g],&edits,&mut m)?;
+            pending.push((g,journal,value));
+        }
+        self.commit_groups(pending,inactive,&mut m)
+    }
+
+    fn stage_edits(&self,edits:&[(NodeId,u128)],m:&mut super::Meter)
+        ->Result<(BTreeMap<usize,Vec<(NodeId,u128)>>,Vec<(NodeId,u128)>),Gf2Error>
+    {
+        if edits.len()>m.budget.nodes.saturating_sub(m.stats.visited_nodes){
+            return Err(Gf2Error::StateBudget);
+        }
         let mut seen=BTreeSet::new();
         let mut grouped=BTreeMap::<usize,Vec<(NodeId,u128)>>::new();
         let mut inactive=Vec::new();
@@ -1099,23 +1113,25 @@ impl DecomposedPlan{
                 if old!=value{inactive.push((id,value));m.stats.changed_inputs+=1;}
             }else{return Err(Gf2Error::InvalidShape);}
         }
-        let mut stats=DecompositionUpdateStats{visited_groups:grouped.len(),
-            reused_groups:self.groups.len()-grouped.len(),inactive_edits:inactive.len(),..Default::default()};
-        let mut pending=Vec::new();
-        for (g,edits) in grouped{
-            let (journal,value)=preview_group(&self.groups[g],&edits,&mut m)?;
-            if value!=self.groups[g].value{stats.changed_groups+=1;}
-            pending.push((g,journal,value));
-        }
+        Ok((grouped,inactive))
+    }
+
+    fn commit_groups(&mut self,pending:Vec<(usize,Journal,u128)>,inactive:Vec<(NodeId,u128)>,
+        m:&mut super::Meter)->Result<DecompositionUpdateStats,Gf2Error>
+    {
+        let mut stats=DecompositionUpdateStats{visited_groups:pending.len(),
+            reused_groups:self.groups.len()-pending.len(),inactive_edits:inactive.len(),
+            changed_groups:pending.iter().filter(|(g,_,new)|*new!=self.groups[*g].value).count(),
+            ..Default::default()};
         let mut value=self.value;
         // Remove all changed old group contributions before adding
         // the new ones. A simultaneous rise/fall cannot overflow just
         // because the groups happened to be processed in this order.
         for (g,_,new) in &pending{
-            if *new!=self.groups[*g].value{value=super::sub(value,self.groups[*g].value,&mut m)?;}
+            if *new!=self.groups[*g].value{value=super::sub(value,self.groups[*g].value,m)?;}
         }
         for (g,_,new) in &pending{
-            if *new!=self.groups[*g].value{value=super::add(value,*new,&mut m)?;}
+            if *new!=self.groups[*g].value{value=super::add(value,*new,m)?;}
         }
         for (g,journal,new) in pending{
             let group=&mut self.groups[g];
@@ -1129,6 +1145,161 @@ impl DecomposedPlan{
     }
 }
 
+
+
+/// Opt-in parallel execution of independent additive group updates.
+/// The scheduler's state allowance counts reserved node visits, not
+/// the smaller number of actual visits. The two storage caps count
+/// logical payload only, not allocator overhead, maps' spare capacity,
+/// thread stacks, immutable graphs or the caller's edit slice.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ParallelDeltaPolicy{
+    pub execution:crate::gf2::parallel::ParallelBudget,
+    /// All returned journals remain live until the root is checked.
+    pub retained_journal_words:usize,
+    pub minimum_groups:usize,
+    pub minimum_reserved_nodes:usize,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ParallelDeltaStats{
+    pub update:DecompositionUpdateStats,
+    pub scheduling:crate::gf2::parallel::ParallelStats,
+    pub reserved:super::UpdateBudget,
+    pub reserved_journal_words:usize,
+}
+
+fn payload_words<T>()->usize{
+    let bytes=std::mem::size_of::<T>();
+    bytes/8+usize::from(bytes%8!=0)
+}
+
+fn add_budget(a:&mut super::UpdateBudget,b:super::UpdateBudget)->Option<()>{
+    a.nodes=a.nodes.checked_add(b.nodes)?;
+    a.edges=a.edges.checked_add(b.edges)?;
+    a.arithmetic=a.arithmetic.checked_add(b.arithmetic)?;
+    Some(())
+}
+fn fits_budget(a:super::UpdateBudget,b:super::UpdateBudget)->bool{
+    a.nodes<=b.nodes&&a.edges<=b.edges&&a.arithmetic<=b.arithmetic
+}
+
+/// Bound one complete group transaction. Each operator is visited
+/// at most once in topological order, with at most one notification
+/// per grouped edge. Use multiplicity-inclusive original_edges as a
+/// conservative upper bound for grouped edges. At most five passes
+/// over edges cover notifications, incoming changes, both optional
+/// planning scans, and a rebuild. A binary power uses fewer than
+/// 2*usize::BITS multiplications. Three powers per edge cover old
+/// removal, insertion and possible recovery; extra scalar arithmetic
+/// covers division, weighting and accumulation. Frontier aggregation
+/// contributes at most two operations per term.
+fn group_reservation(group:&GroupPlan)->Option<super::UpdateBudget>{
+    let nodes=group.plan.node_count();
+    let edges=group.plan.edge_count();
+    let terms=group.terms.len();
+    Some(super::UpdateBudget{
+        nodes,
+        edges:edges.checked_mul(5)?.checked_add(terms)?,
+        arithmetic:edges.checked_mul(6*usize::BITS as usize+16)?
+            .checked_add(terms.checked_mul(2)?)?,
+    })
+}
+
+/// Combine counters using checked additions, preserving the global
+/// mathematical budget. Non-budget counters are bounded by visits
+/// in each worker but are checked as well.
+fn merge_worker_stats(m:&mut super::Meter,s:super::UpdateStats)->Result<(),Gf2Error>{
+    let v=&mut m.stats;
+    macro_rules! merge{
+        ($($field:ident),*)=>{$(
+            v.$field=v.$field.checked_add(s.$field).ok_or(Gf2Error::StateBudget)?;
+        )*};
+    }
+    merge!(changed_inputs,visited_nodes,changed_nodes,cutoff_nodes,edges,arithmetic,
+        delta_products,rebuilt_products);
+    if !fits_budget(super::UpdateBudget{nodes:v.visited_nodes,edges:v.edges,
+        arithmetic:v.arithmetic},m.budget){return Err(Gf2Error::StateBudget);}
+    Ok(())
+}
+
+impl DecomposedPlan{
+    /// Parallelize only when every independent job can reserve its
+    /// worst-case operation counts and both logical storage budgets
+    /// admit the entire transaction. A preflight decline returns None
+    /// WITHOUT executing group operators or publishing input edits.
+    /// The caller can use apply() on that same batch.
+    ///
+    /// Worker errors are returned without retry or partial publication.
+    /// Per-job journals are disjoint, and the final scalar sum is checked
+    /// in deterministic group order before committing any changes.
+    pub fn try_apply_parallel(&mut self,edits:&[(NodeId,u128)],budget:super::UpdateBudget,
+        policy:ParallelDeltaPolicy)->Result<Option<ParallelDeltaStats>,Gf2Error>
+    {
+        use crate::gf2::parallel::{self,Job};
+        let mut m=super::Meter{budget,stats:super::UpdateStats::default()};
+        let (grouped,inactive)=self.stage_edits(edits,&mut m)?;
+        if policy.execution.workers<2||grouped.len()<policy.minimum_groups.max(2){
+            return Ok(None);
+        }
+        let batches:Vec<_>=grouped.into_iter().collect();
+        let mut reserved=super::UpdateBudget{nodes:m.stats.visited_nodes,
+            edges:m.stats.edges,arithmetic:m.stats.arithmetic};
+        // Every changed group may contribute one subtraction and one
+        // addition. Reserve these before admitting any worker.
+        let Some(aggregate)=batches.len().checked_mul(2)else{return Ok(None);};
+        let Some(arithmetic)=reserved.arithmetic.checked_add(aggregate)else{return Ok(None);};
+        reserved.arithmetic=arithmetic;
+        let mut journals=0usize;
+        let mut bounds=Vec::with_capacity(batches.len());
+        let mut jobs=Vec::with_capacity(batches.len());
+        let mut total_states=0usize;
+        for (g,edits) in &batches{
+            let group=&self.groups[*g];
+            let Some(bound)=group_reservation(group)else{return Ok(None);};
+            if add_budget(&mut reserved,bound).is_none()||!fits_budget(reserved,budget){
+                return Ok(None);
+            }
+            let Some(words)=bound.nodes.checked_mul(payload_words::<(usize,State)>())
+                .and_then(|n|journals.checked_add(n))else{return Ok(None);};
+            journals=words;
+            if journals>policy.retained_journal_words{return Ok(None);}
+            // Logical temporary payload: one dirty-map key per node,
+            // at most one pending edge per original occurrence, and
+            // validation/worker edit indices. Result states are reserved
+            // separately above, even after a worker finishes.
+            let Some(scratch)=bound.nodes.checked_mul(payload_words::<usize>())
+                .and_then(|n|group.plan.edge_count().checked_mul(payload_words::<Edge>())
+                    .and_then(|e|n.checked_add(e)))
+                .and_then(|n|edits.len().checked_mul(payload_words::<(NodeId,u128)>())
+                    .and_then(|e|n.checked_add(e)))
+                else{return Ok(None);};
+            if scratch>policy.execution.scratch_words{return Ok(None);}
+            let Some(states)=total_states.checked_add(bound.nodes)else{return Ok(None);};
+            total_states=states;
+            if total_states>policy.execution.states{return Ok(None);}
+            jobs.push(Job{states:bound.nodes,scratch_words:scratch,
+                estimated_cost:bound.arithmetic as u128});
+            bounds.push(bound);
+        }
+        if total_states<policy.minimum_reserved_nodes{return Ok(None);}
+        let (results,scheduling)=parallel::execute(&jobs,policy.execution,|i|{
+            let (g,edits)=&batches[i];
+            let mut worker=super::Meter{budget:bounds[i],stats:super::UpdateStats::default()};
+            let (journal,value)=preview_group(&self.groups[*g],edits,&mut worker)?;
+            if journal.len()>bounds[i].nodes{return Err(Gf2Error::NonIntegral);}
+            Ok((journal,value,worker.stats))
+        })?;
+        let mut pending=Vec::with_capacity(results.len());
+        for ((g,_),(journal,value,stats)) in batches.into_iter().zip(results){
+            merge_worker_stats(&mut m,stats)?;
+            pending.push((g,journal,value));
+        }
+        let update=self.commit_groups(pending,inactive,&mut m)?;
+        Ok(Some(ParallelDeltaStats{update,scheduling,reserved,
+            reserved_journal_words:journals}))
+    }
+}
 
 /// Bounds for structural factor extraction. Temporary edges count
 /// distinct grouped operands; retained edges count their multiplicities.
@@ -3215,5 +3386,108 @@ mod tests{
             assert!(matches!(p.adaptive_representation(a,policy),Err(Gf2Error::InvalidShape)));
         }
         assert_eq!(p.value(a),Some(2));
+    }
+
+    fn parallel_delta_policy()->ParallelDeltaPolicy{
+        ParallelDeltaPolicy{execution:crate::gf2::parallel::ParallelBudget{
+            workers:4,states:10000,scratch_words:10000},
+            retained_journal_words:10000,minimum_groups:2,minimum_reserved_nodes:0}
+    }
+
+    #[test]
+    fn parallel_additive_updates_match_serial_and_reuse_untouched_groups(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let c=leaf(&mut s,4);let d=leaf(&mut s,5);let e=leaf(&mut s,6);
+        let ab=s.product(&[a,b]).unwrap();
+        let cd=s.product(&[c,d]).unwrap();
+        let root=s.sum(&[ab,cd,e]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b,c,d,e],plan()).unwrap();
+        let (mut serial,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        let (mut parallel,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        for i in 0..32u128{
+            let edits=[(a,i%7),(c,i%11)];
+            let expected=serial.apply(&edits,update()).unwrap();
+            let got=parallel.try_apply_parallel(&edits,update(),parallel_delta_policy())
+                .unwrap().unwrap();
+            assert_eq!(got.update,expected);
+            assert_eq!(got.update.reused_groups,1);
+            assert_eq!(got.scheduling.jobs,2);
+            assert_eq!(parallel.value(),serial.value());
+            assert!(got.update.update.arithmetic<=got.reserved.arithmetic);
+        }
+    }
+
+    #[test]
+    fn parallel_reservation_declines_without_changing_inputs(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.sum(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let (mut d,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        let edits=[(a,7),(b,8)];
+        let policy=parallel_delta_policy();
+        for x in [
+            ParallelDeltaPolicy{retained_journal_words:0,..policy},
+            ParallelDeltaPolicy{execution:crate::gf2::parallel::ParallelBudget{
+                states:1,..policy.execution},..policy},
+            ParallelDeltaPolicy{execution:crate::gf2::parallel::ParallelBudget{
+                scratch_words:0,..policy.execution},..policy},
+            ParallelDeltaPolicy{minimum_groups:3,..policy},
+            ParallelDeltaPolicy{minimum_reserved_nodes:3,..policy},
+        ]{
+            assert_eq!(d.try_apply_parallel(&edits,update(),x),Ok(None));
+            assert_eq!(d.value(),5);assert_eq!(d.input_value(a),Some(2));
+        }
+        assert_eq!(d.try_apply_parallel(&edits,super::super::UpdateBudget{
+            arithmetic:0,..update()},policy),Ok(None));
+        d.apply(&edits,update()).unwrap();assert_eq!(d.value(),15);
+    }
+
+    #[test]
+    fn parallel_root_overflow_does_not_publish_successful_worker_journals(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.sum(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let (mut d,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        let policy=parallel_delta_policy();
+        assert_eq!(d.try_apply_parallel(&[(a,u128::MAX),(b,1)],update(),policy),
+            Err(Gf2Error::Overflow));
+        assert_eq!(d.input_value(a),Some(2));assert_eq!(d.input_value(b),Some(3));
+        d.try_apply_parallel(&[(a,u128::MAX),(b,0)],update(),policy).unwrap().unwrap();
+        d.try_apply_parallel(&[(a,0),(b,u128::MAX)],update(),policy).unwrap().unwrap();
+        assert_eq!(d.value(),u128::MAX);
+    }
+
+    #[test]
+    fn worker_failure_and_duplicate_edits_are_atomic(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let c=leaf(&mut s,4);let ab=s.product(&[a,b]).unwrap();
+        let root=s.sum(&[ab,c]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b,c],plan()).unwrap();
+        let (mut d,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        let policy=parallel_delta_policy();
+        assert_eq!(d.try_apply_parallel(&[(a,u128::MAX),(c,0)],update(),policy),
+            Err(Gf2Error::Overflow));
+        assert_eq!(d.value(),10);assert_eq!(d.input_value(c),Some(4));
+        assert_eq!(d.try_apply_parallel(&[(a,1),(a,2),(c,0)],update(),policy),
+            Err(Gf2Error::InvalidShape));
+        d.try_apply_parallel(&[(a,1),(c,0)],update(),policy).unwrap().unwrap();
+        assert_eq!(d.value(),3);
+    }
+
+    #[test]
+    fn scheduler_respects_concurrent_scratch_reservation(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.sum(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let (mut d,_)=p.decompose_additive(root,decomposition_budget()).unwrap();
+        // One singleton group requires exactly these logical words.
+        let words=payload_words::<usize>()+payload_words::<(NodeId,u128)>();
+        let policy=parallel_delta_policy();
+        let policy=ParallelDeltaPolicy{execution:crate::gf2::parallel::ParallelBudget{
+            scratch_words:words,..policy.execution},..policy};
+        let result=d.try_apply_parallel(&[(a,7),(b,8)],update(),policy).unwrap().unwrap();
+        assert_eq!(result.scheduling.peak_scratch_words,words);
+        assert_eq!(result.scheduling.jobs,2);
+        assert_eq!(d.value(),15);
     }
 }
