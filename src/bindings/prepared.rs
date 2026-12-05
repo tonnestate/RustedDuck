@@ -42,15 +42,26 @@ pub(super) fn bound_parameter_type(id:u64,index:usize)->Outcome<Option<crate::ty
         Some(ParameterValue::Structured(p))=>Some(p.logical_type()),
     })
 }
+/// Register an already extracted native template. The same registry
+/// owns both directly prepared and extracted statements.
+pub(super) fn register_template(connection_id:u64,template:PreparedSql)->Outcome<u64>{
+    connection(connection_id)?;
+    let values=vec![None;template.parameter_count()];
+    let handle=PreparedHandle{connection:connection_id,template,values,bytes:0};
+    insert(Slot::Statement(Arc::new(Mutex::new(handle))))
+}
+pub(super) fn statement_kind(id:u64)->Outcome<crate::sql::StatementKind>{
+    let s=statement(id)?;let s=s.lock().map_err(|_|poisoned())?;
+    connection(s.connection)?;
+    Ok(s.template.statement_kind())
+}
 #[no_mangle]
 pub unsafe extern "C" fn rd_prepare(connection_id:u64,sql:*const u8,len:usize,out:*mut u64)->i32{
     boundary(||{
         unsafe{put(out,0)?;}connection(connection_id)?;
         let sql=unsafe{input(sql,len,MAX_PARAMETER_BYTES)?};
         let template=PreparedSql::new(sql).map_err(|e|fault(ERROR,e))?;
-        let values=vec![None;template.parameter_count()];
-        let handle=PreparedHandle{connection:connection_id,template,values,bytes:0};
-        let id=insert(Slot::Statement(Arc::new(Mutex::new(handle))))?;
+        let id=register_template(connection_id,template)?;
         unsafe{put(out,id)?;}Ok(OK)
     })
 }
