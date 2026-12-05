@@ -491,6 +491,40 @@ mod tests{
     }
 
     #[test]
+    fn verified_factor_graph_handle_reuses_baseline_without_full_replay(){
+        let (mut s,at,a,_,graph)=setup();let l=FactorGraphLimits::default();let output=state("count");
+        let first=s.materialize_factor_graph("main",at,&graph,output.clone(),l).unwrap();
+        let handle=s.open_verified_factor_graph(first.at,&output,l).unwrap();
+        let mut rows=dependency::decode_factor_payload(s.get(first.at,&a).unwrap().unwrap()).unwrap().rows().clone();
+        rows.insert(vec![7,7],4);
+        let change=s.commit("main",first.at,vec![Edit::Put(a.clone(),
+            dependency::encode_factor_payload(&crate::Factor::new(vec![0,1],rows.clone()).unwrap()).unwrap())],"source").unwrap();
+        let delta=FactorGraphLimits{max_verify_work:0,max_work:50_000,..l};
+        assert!(s.verify_factor_graph(first.at,&output,delta).is_err());
+        let next=s.refresh_verified_factor_graph("main",change,&handle,delta).unwrap();
+        assert_eq!(next.receipt().update.unwrap().delta.contracted_keys,1);
+        assert_eq!(s.verify_factor_graph(next.receipt().at,&output,l).unwrap().result,next.receipt().result);
+        rows.insert(vec![8,8],9);
+        let change=s.commit("main",next.receipt().at,vec![Edit::Put(a,
+            dependency::encode_factor_payload(&crate::Factor::new(vec![0,1],rows).unwrap()).unwrap())],"source").unwrap();
+        assert!(s.refresh_verified_factor_graph("main",change,&handle,delta).is_err());
+        let latest=s.refresh_verified_factor_graph("main",change,&next,delta).unwrap();
+        assert_eq!(latest.receipt().graph_version,2);
+        assert_eq!(latest.snapshot_digest(),s.snapshot_digest(latest.receipt().at).unwrap());
+        assert_eq!(dependency::decode_factor_payload(s.get(latest.receipt().at,&output).unwrap().unwrap()).unwrap(),Value::scalar(1563));
+        assert_eq!(s.verify_factor_graph(latest.receipt().at,&output,l).unwrap().result,latest.receipt().result);
+        let mut foreign=VersionStore::new();
+        for i in 0..=first.at.0{
+            let at=foreign.head("main").unwrap();
+            foreign.commit("main",at,vec![Edit::Put(source("foreign"),vec![i as u8])],"foreign").unwrap();
+        }
+        let at=foreign.head("main").unwrap();
+        assert!(matches!(foreign.refresh_verified_factor_graph("main",at,&handle,delta),
+            Err(FactorGraphError::Invalid("factor verified snapshot mismatch"))));
+        assert_eq!(foreign.head("main").unwrap(),at);
+    }
+
+    #[test]
     fn factor_graph_rejects_stale_input_wrong_plan_and_forged_result(){
         let (mut s,at,a,_,graph)=setup();let l=FactorGraphLimits::default();let output=state("out");
         let mut stale=graph.clone();
