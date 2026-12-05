@@ -70,6 +70,18 @@ Treat `current` as dependency freshness, not mathematical proof or independent v
 
 Use returned state keys as explicit roots of the existing `plan_context` operation; choose a current-only policy for execution context and keep diagnostic access separate. Use the existing content-addressed transfer and context limits instead of resending full histories.
 
+## Capacity-aware context (CogC principles)
+
+Use `plan_cognitive_context` when the receiver has a limited working context. The caller supplies the target profile, exact revision pins, criticality C0–C5, relevance as an unsigned decimal string, and an expanded payload byte budget. Use revisions returned by `work_state_read` or `verify` at the selected commit. For example, copy the actual normative revision into the following request structure:
+
+```json
+{"op":"plan_cognitive_context","at":"1","profile":"small-worker","candidates":[{"revision":{"key":{"kind":"state","name":"<actual key>"},"digest":"<actual digest>"},"criticality":"C0","relevance":"0"}],"budget":{"expanded_payload_bytes":"8192"}}
+```
+
+All identifiers and capacities here are illustrative. C0 and C1 are mandatory, byte-exact roots; their full provenance must fit or the request fails. C2–C4 are considered in criticality/relevance order. C5 is omitted unless required by the closure of another selected root. Classifications are explicit caller policy, not an authority boundary. Include all relevant protected constraints and acceptance criteria; the database cannot infer missing requirements.
+
+The receipt lists each supplied source revision and whether it is a root, dependency, deferred, or noise. Recover a folded source through `expand` with the same commit, key and digest. A changed revision is rejected, never silently replaced. The expanded budget counts payload bytes even when content is cached or shared by aliases; separate logical, transfer and metadata limits remain available. No tokenizer, model-quality guarantee or semantic summarization is provided. Profile calibration and overall prompt/token overhead belong to the caller.
+
 ## Error handling
 
 For `stale_head`, reread the head and reconcile the change before issuing another write. For `stale_revision`, recover current evidence rather than rewriting the original claim. For `review_required`, resolve missing or stale premises. Do not automatically retry `publication_uncertain`, `poisoned` or `storage_error`: close the process, reopen the store and inspect the committed state first.
@@ -78,4 +90,4 @@ For `stale_head`, reread the head and reconcile the change before issuing anothe
 
 This native JSON-lines interface follows CLI-Anything's machine-readable CLI and skill discovery approach without embedding its runtime. It is not a registered CLI-Hub package and has not been validated against CLI-Anything's installers.
 
-The future independent MariaDB dialect/protocol adapter must target the shared native execution and storage interfaces, not implement another database kernel. Full SQL/catalog integration with the knowledge store, model-aware CogC compilation and complete MariaDB compatibility remain separate engineering obligations.
+The future independent MariaDB dialect/protocol adapter must target the shared native execution and storage interfaces, not implement another database kernel. Full SQL/catalog integration with the knowledge store, model-calibrated CogC token estimation and procedural compression, and complete MariaDB compatibility remain separate engineering obligations.
