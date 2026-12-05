@@ -2392,7 +2392,11 @@ impl Parser<'_> {
                     }
                 }
                 if expand{
-                    if relations.len()!=1{return Err("computed or star GROUP BY ALL currently requires one input".into());}
+                    if relations.len()>1&&(asof||using_join.is_some()||
+                        relations.iter().any(|r|r.derived.as_ref().is_some_and(|d|d.lateral)||
+                            r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+                        return Err("computed or star GROUP BY ALL currently requires ordinary ON, CROSS or POSITIONAL inputs".into());
+                    }
                     groups.push(Name{qualifier:None,column:GROUP_ALL_EXPANSION.into()});
                 }
             }else if self.eat("grouping"){

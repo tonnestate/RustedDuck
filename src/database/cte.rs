@@ -1042,9 +1042,14 @@ impl Database{
         Ok(())
     }
 }
+fn deferred_group_all_key(n:&sql::Name)->bool{
+    n.qualifier.is_none()&&n.column==sql::GROUP_ALL_EXPANSION
+}
+fn has_local_group_all_expansion(s:&Select)->bool{
+    s.groups.iter().any(deferred_group_all_key)
+}
 pub(super) fn has_group_all_expansion(s:&Select)->bool{
-    s.groups.iter().any(|g|g.qualifier.is_none()&&g.column==sql::GROUP_ALL_EXPANSION)||
-        s.set_ops.iter().any(|(_,rhs)|has_group_all_expansion(rhs))
+    has_local_group_all_expansion(s)||s.set_ops.iter().any(|(_,rhs)|has_group_all_expansion(rhs))
 }
 pub(super) fn has_using_joins(s:&Select)->bool{
     s.using_join.is_some()||s.set_ops.iter().any(|(_,rhs)|has_using_joins(rhs))
@@ -2944,7 +2949,8 @@ impl Database{
     // inputs and append COALESCE coordinates only for merged keys.
     // The consumer then uses the existing single-relation SQL engine.
     fn materialize_outer_chains(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        if needs_bounded_join_aggregate(s)||
+        if (s.relations.len()>1&&has_local_group_all_expansion(s))||
+            needs_bounded_join_aggregate(s)||
             (s.relations.len()>2&&(s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty())){
             self.materialize_full_using(s,&[],cells,backups)?;
         }
@@ -3337,9 +3343,13 @@ impl Database{
             let domains=s.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
             (schemas,domains,None)
         };
-        let bounded_aggregate=needs_bounded_join_aggregate(s)&&stages.is_none()&&prepared_rows.is_none()&&!local_precedence;
+        let group_all=has_local_group_all_expansion(s);
+        let direct_group_all=group_all&&s.joins.iter().all(|j|*j==sql::JoinType::Inner)&&
+            s.join_predicates.is_empty()&&s.join_expressions.is_empty();
+        let bounded_aggregate=(needs_bounded_join_aggregate(s)||direct_group_all)&&
+            stages.is_none()&&prepared_rows.is_none()&&!local_precedence;
         let aliases=s.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
-        let visible=(0..schemas.len()).map(|i|schemas.len()==2||i==0||!s.joins[i-1].existence()).collect::<Vec<_>>();
+        let visible=(0..schemas.len()).map(|i|(!group_all&&schemas.len()==2)||i==0||!s.joins[i-1].existence()).collect::<Vec<_>>();
         let mut physical_names=Vec::new();let mut types=Vec::new();
         let mut q=s.clone();q.items.clear();q.aliases.clear();q.distinct_args.clear();
         q.filter=None;q.groups.clear();q.grouping_sets=None;q.having=None;q.qualify=None;
@@ -3478,7 +3488,11 @@ impl Database{
             };
             items.push(item);out_aliases.push(Some(alias.unwrap_or(label)));distinct.push(d);
         }
-        for g in &mut s.groups{remap(g)?;}
+        for g in &mut s.groups{
+            // The deferred GROUP BY ALL key is a lowering marker,
+            // not a reference to any relation or output column.
+            if !deferred_group_all_key(g){remap(g)?;}
+        }
         if let Some(sets)=&mut s.grouping_sets{
             for set in sets{for g in set{remap(g)?;}}
         }
@@ -5316,7 +5330,11 @@ impl Database{
             let source_names=entry.names.clone();
             let source_types=entry.types.clone();
             let col=|name:String|sql::Name{qualifier:Some(relation.alias.clone()),column:name};
-            let mut keys=s.groups.iter().filter(|g|g.column!=sql::GROUP_ALL_EXPANSION).cloned().collect::<Vec<_>>();
+            // Rebuild grouping keys from the visible projection.
+            // JOIN lowering expands stars and preserves their labels.
+            // Canonicalize qualified and unqualified references so
+            // projecting a column twice never creates two key lanes.
+            let mut keys=Vec::new();
             let mut names=source_names.clone();
             let mut projected=source_names.iter().map(|n|Item::Column(col(n.clone()))).collect::<Vec<_>>();
             let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
@@ -5328,6 +5346,14 @@ impl Database{
                             if !keys.contains(&n){keys.push(n.clone());}
                             items.push(Item::Column(n));aliases.push(Some(name.clone()));distinct.push(false);
                         }
+                    }
+                    Item::Column(n)=>{
+                        if n.qualifier.as_ref().is_some_and(|q|q!=&relation.alias)||!source_names.contains(&n.column){
+                            return Err(error(format!("unknown GROUP BY ALL column {}",n.column)));
+                        }
+                        let key=col(n.column.clone());
+                        if !keys.contains(&key){keys.push(key.clone());}
+                        items.push(Item::Column(key));aliases.push(alias);distinct.push(d);
                     }
                     Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(stat),args))=>{
                         items.push(Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(stat),args)));

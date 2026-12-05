@@ -4012,3 +4012,57 @@ mod computed_group_all_port_tests{
         assert_eq!(db.catalog.len(),1);
     }
 }
+
+
+#[cfg(test)]
+mod joined_group_all_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows")};rows
+    }
+    fn setup()->Database{
+        let mut db=Database::default();
+        db.execute("CREATE TABLE a(k BIGINT,x BIGINT)").unwrap();
+        db.execute("CREATE TABLE b(k BIGINT,y BIGINT)").unwrap();
+        db.execute("INSERT INTO a VALUES (1,2),(1,3),(2,5),(3,7)").unwrap();
+        db.execute("INSERT INTO b VALUES (1,4),(1,4),(2,NULL),(4,9)").unwrap();
+        db
+    }
+    #[test]
+    fn inner_left_and_full_group_keys_use_joined_rows(){
+        let mut db=setup();
+        for (kind,null_count) in [("INNER",1),("LEFT",2),("FULL",3)]{
+            let q=format!("SELECT a.x+b.y AS g,COUNT(*) AS n FROM a {kind} JOIN b ON a.k=b.k GROUP BY ALL ORDER BY g NULLS LAST");
+            assert_eq!(rows(&mut db,&q),vec![vec![Value::Integer(6),Value::Count(2)],vec![Value::Integer(7),Value::Count(2)],vec![Value::Null,Value::Count(null_count)]]);
+        }
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn semi_anti_star_groups_exclude_hidden_input(){
+        let mut db=setup();
+        assert_eq!(rows(&mut db,"SELECT *,COUNT(*) FROM a SEMI JOIN b ON a.k=b.k GROUP BY ALL ORDER BY 1,2"),
+            vec![vec![Value::Integer(1),Value::Integer(2),Value::Count(1)],vec![Value::Integer(1),Value::Integer(3),Value::Count(1)],vec![Value::Integer(2),Value::Integer(5),Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT a.x+1 AS g,COUNT(*) FROM a ANTI JOIN b ON a.k=b.k GROUP BY ALL"),
+            vec![vec![Value::Integer(8),Value::Count(1)]]);
+        assert!(db.execute("SELECT b.y+1 AS g,COUNT(*) FROM a SEMI JOIN b ON a.k=b.k GROUP BY ALL").is_err());
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn join_star_retains_duplicate_headings_and_bag_counts(){
+        let mut db=setup();
+        let ResultSet::Rows{columns,rows:r}=db.execute("SELECT *,COUNT(*) AS n FROM a JOIN b ON a.k=b.k GROUP BY ALL ORDER BY 1,2").unwrap()else{panic!("rows")};
+        assert_eq!(columns,vec!["k","x","k","y","n"]);
+        assert_eq!(r,vec![vec![Value::Integer(1),Value::Integer(2),Value::Integer(1),Value::Integer(4),Value::Count(2)],
+            vec![Value::Integer(1),Value::Integer(3),Value::Integer(1),Value::Integer(4),Value::Count(2)],
+            vec![Value::Integer(2),Value::Integer(5),Value::Integer(2),Value::Null,Value::Count(1)]]);
+    }
+    #[test]
+    fn joined_group_ctas_having_and_scope_cleanup(){
+        let mut db=setup();
+        db.execute("CREATE TABLE out AS SELECT CAST(a.x+b.y AS BIGINT) AS g,COUNT(*) AS n FROM a LEFT JOIN b ON a.k=b.k WHERE a.k<3 GROUP BY ALL HAVING n>1").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert_eq!(rows(&mut db,"SELECT g,n FROM out ORDER BY g"),vec![vec![Value::Integer(6),Value::Integer(2)],vec![Value::Integer(7),Value::Integer(2)]]);
+        assert!(db.execute("SELECT k+1 AS g,COUNT(*) FROM a JOIN b ON a.k=b.k GROUP BY ALL").is_err());
+        assert_eq!(db.catalog.len(),3);
+    }
+}
