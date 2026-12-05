@@ -441,7 +441,9 @@ impl Part{
         let clock=matches!(self,Hour|Minute|Second|Millisecond|Microsecond|Nanosecond);
         let zone=matches!(self,Timezone|TimezoneHour|TimezoneMinute);
         if truncate{
-            if !matches!(ty,LogicalType::Date|LogicalType::Timestamp)||matches!(self,DayOfYear|DayOfWeek|IsoDayOfWeek|YearWeek|Era|Timezone|TimezoneHour|TimezoneMinute|Nanosecond){return None;}
+            if matches!(self,Era|Timezone|TimezoneHour|TimezoneMinute|Nanosecond){return None;}
+            if ty==LogicalType::Interval{return Some(LogicalType::Interval);}
+            if !matches!(ty,LogicalType::Date|LogicalType::Timestamp){return None;}
             return Some(LogicalType::Timestamp);
         }
         let supported=match ty{
@@ -452,6 +454,27 @@ impl Part{
             _=>false,
         };
         supported.then_some(LogicalType::BigInt)
+    }
+    pub(crate) fn truncate_interval(self,mut v:Interval)->Result<Interval,String>{
+        use Part::*;
+        let month_unit=match self{
+            Millennium=>12000,Century=>1200,Decade=>120,Year|IsoYear=>12,Quarter=>3,Month=>1,_=>0,
+        };
+        if month_unit!=0{
+            v.months=(v.months/month_unit)*month_unit;
+            v.days=0;v.micros=0;
+        }else{
+            match self{
+                Week|YearWeek=>{v.days=(v.days/7)*7;v.micros=0;}
+                Day|DayOfYear|DayOfWeek|IsoDayOfWeek=>v.micros=0,
+                Hour|Minute|Second|Millisecond|Microsecond=>{
+                    let unit=i64::try_from(self.clock_unit().ok_or("invalid clock unit")?).map_err(|_|"invalid clock unit")?;
+                    v.micros=(v.micros/unit)*unit;
+                }
+                _=>return Err("unsupported INTERVAL truncation".into()),
+            }
+        }
+        Ok(v)
     }
     pub(crate) fn interval_part(self,v:Interval)->Result<i64,String>{
         use Part::*;
@@ -504,10 +527,10 @@ impl Part{
                 Century=>(coordinate((y/100)*100,1,1),0),
                 Millennium=>(coordinate((y/1000)*1000,1,1),0),
                 IsoYear=>(iso_week_start(iso_week(day).0),0),
-                Week=>(i64::from(day)-(i64::from(day)+3).rem_euclid(7),0),
+                Week|YearWeek=>(i64::from(day)-(i64::from(day)+3).rem_euclid(7),0),
                 Quarter=>(coordinate(y,((m-1)/3)*3+1,1),0),
                 Month=>(coordinate(y,m,1),0),
-                Day=>(i64::from(day),0),
+                Day|DayOfYear|DayOfWeek|IsoDayOfWeek=>(i64::from(day),0),
                 Hour|Minute|Second|Millisecond|Microsecond=>{
                     let unit=match self{Hour=>3_600_000_000,Minute=>60_000_000,Second=>1_000_000,Millisecond=>1000,_=>1};
                     (i64::from(day),time.div_euclid(unit)*unit)
@@ -565,10 +588,17 @@ impl Part{
         use Part::*;
         Some(match self{Hour=>3_600_000_000,Minute=>60_000_000,Second=>1_000_000,Millisecond=>1000,Microsecond=>1,_=>return None})
     }
-    pub(crate) fn supports_difference(self,ty:LogicalType,complete:bool)->bool{
-        if matches!(self,Self::Nanosecond|Self::Decade|Self::Century|Self::Millennium|Self::Era|Self::Timezone|Self::TimezoneHour|Self::TimezoneMinute){return false;}
+    pub(crate) fn parse_difference(text:&str)->Option<Self>{
+        match text.to_ascii_lowercase().as_str(){
+            "epoch"=>Some(Self::Second),
+            "julian"=>Some(Self::Day),
+            _=>Self::parse(text),
+        }
+    }
+    pub(crate) fn supports_difference(self,ty:LogicalType,_complete:bool)->bool{
+        if matches!(self,Self::Nanosecond|Self::Era|Self::Timezone|Self::TimezoneHour|Self::TimezoneMinute){return false;}
         if ty==LogicalType::Time{return self.clock_unit().is_some();}
-        matches!(ty,LogicalType::Date|LogicalType::Timestamp)&&!(complete&&self==Part::IsoYear)
+        matches!(ty,LogicalType::Date|LogicalType::Timestamp)
     }
     /// Difference of calendar coordinates vs complete elapsed units.
     /// i128 intermediates cover the full admitted DATE domain.
@@ -594,7 +624,7 @@ impl Part{
         let months=(by-ay)*12+bm-am;
         let result=if complete{
             match self{
-                Year|Quarter|Month=>{
+                Year|IsoYear|Quarter|Month|Decade|Century|Millennium=>{
                     // Compute positive complete months, then restore sign.
                     if a>b{return self.difference(ty,end,start,true).map(|n|n.map(|v|-v));}
                     let last=month_days(by,bm);
@@ -602,7 +632,8 @@ impl Part{
                     let start_time=a.rem_euclid(i128::from(MICROS_PER_DAY));
                     let end_time=b.rem_euclid(i128::from(MICROS_PER_DAY));
                     let count=months-i64::from((bb,end_time)<(start_day,start_time));
-                    i128::from(count/if self==Year{12}else if self==Quarter{3}else{1})
+                    let divisor=match self{Year|IsoYear=>12,Quarter=>3,Decade=>120,Century=>1200,Millennium=>12000,_=>1};
+                    i128::from(count/divisor)
                 }
                 Week|YearWeek=>(b-a)/(7*i128::from(MICROS_PER_DAY)),
                 Day|DayOfYear|DayOfWeek|IsoDayOfWeek=>(b-a)/i128::from(MICROS_PER_DAY),
@@ -612,6 +643,7 @@ impl Part{
             i128::from(match self{
                 Year=>by-ay,Quarter=>(by*12+bm-1)/3-(ay*12+am-1)/3,Month=>months,
                 IsoYear=>iso_week(bd).0-iso_week(ad).0,
+                Decade=>by/10-ay/10,Century=>by/100-ay/100,Millennium=>by/1000-ay/1000,
                 Week|YearWeek=>(i64::from(bd)-i64::from(ad))/7,
                 Day|DayOfYear|DayOfWeek|IsoDayOfWeek=>i64::from(bd)-i64::from(ad),
                 _=>return Err("unsupported calendar unit".into()),
@@ -1039,5 +1071,37 @@ mod extended_part_tests{
         assert_eq!(Minute.interval_part(v),Ok(-1));
         assert_eq!(Nanosecond.interval_part(v),Ok(-1_234_567_000));
         assert!(Era.interval_part(v).is_err());
+    }
+}
+
+#[cfg(test)]
+mod extended_temporal_difference_tests{
+    use super::*;
+    #[test]
+    fn large_calendar_units_distinguish_crossings_from_complete_units(){
+        use Part::*;
+        let a=i64::from(parse_date("1999-12-31").unwrap());
+        let b=i64::from(parse_date("2000-01-01").unwrap());
+        for p in [Decade,Century,Millennium]{
+            assert_eq!(p.difference(LogicalType::Date,a,b,false),Ok(Some(1)));
+            assert_eq!(p.difference(LogicalType::Date,a,b,true),Ok(Some(0)));
+            assert_eq!(p.difference(LogicalType::Date,b,a,false),Ok(Some(-1)));
+        }
+        let c=i64::from(parse_date("2020-01-01").unwrap());
+        let d=i64::from(parse_date("2021-01-01").unwrap());
+        assert_eq!(IsoYear.difference(LogicalType::Date,c,d,true),Ok(Some(1)));
+        assert_eq!(IsoYear.difference(LogicalType::Date,c,d,false),Ok(Some(0)));
+        assert_eq!(Part::parse_difference("epoch"),Some(Second));
+        assert_eq!(Part::parse_difference("julian"),Some(Day));
+    }
+    #[test]
+    fn truncate_interval_preserves_independent_signed_components(){
+        use Part::*;
+        let v=Interval{months:-14,days:-9,micros:-3_661_234_567};
+        assert_eq!(Year.truncate_interval(v),Ok(Interval{months:-12,days:0,micros:0}));
+        assert_eq!(Week.truncate_interval(v),Ok(Interval{months:-14,days:-7,micros:0}));
+        assert_eq!(Hour.truncate_interval(v),Ok(Interval{months:-14,days:-9,micros:-3_600_000_000}));
+        assert_eq!(Millisecond.truncate_interval(v),Ok(Interval{months:-14,days:-9,micros:-3_661_234_000}));
+        assert_eq!(Microsecond.truncate_interval(v),Ok(v));
     }
 }
