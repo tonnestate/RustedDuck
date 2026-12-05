@@ -1119,6 +1119,59 @@ mod tests{
         assert_eq!(rows,vec![vec![Value::Count(6)]]);
     }
     #[test]
+    fn streamed_set_operations_match_native_bag_and_name_alignment(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE a(x BIGINT,y VARCHAR); CREATE TABLE b(x INTEGER,z VARCHAR); INSERT INTO a VALUES (1,'a'),(1,'a'),(NULL,'n'),(3,'c'); INSERT INTO b VALUES (1,'a'),(NULL,'n'),(2,'b')").unwrap();
+        for q in [
+            "SELECT x FROM a UNION ALL SELECT x FROM b ORDER BY x NULLS LAST",
+            "SELECT x FROM a UNION SELECT x FROM b ORDER BY x NULLS LAST",
+            "SELECT x FROM a INTERSECT ALL SELECT x FROM b ORDER BY x NULLS LAST",
+            "SELECT x FROM a INTERSECT SELECT x FROM b ORDER BY x NULLS LAST",
+            "SELECT x FROM a EXCEPT ALL SELECT x FROM b ORDER BY x NULLS LAST",
+            "SELECT x FROM a EXCEPT SELECT x FROM b ORDER BY x NULLS LAST",
+            "SELECT x,y FROM a UNION ALL BY NAME SELECT x,z FROM b ORDER BY x,y,z NULLS LAST",
+            "SELECT x FROM a UNION ALL SELECT x FROM b ORDER BY x DESC NULLS LAST LIMIT 3 OFFSET 1",
+            "SELECT NULL AS x UNION ALL SELECT 'a' AS x ORDER BY x NULLS LAST",
+            "VALUES (1),(2),(3)",
+        ]{
+            let expected=c.execute_typed(q).unwrap();
+            let got=c.query_arrow_stream(q).unwrap().collect_sql().unwrap();
+            assert_eq!(got,expected,"{q}");
+        }
+    }
+    #[test]
+    fn streamed_join_matches_native_with_duplicate_null_and_unmatched_rows(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE a(k BIGINT,x BIGINT); CREATE TABLE b(k BIGINT,y BIGINT); INSERT INTO a VALUES (1,10),(NULL,20); INSERT INTO a VALUES (1,30),(3,40); INSERT INTO b VALUES (1,5),(1,6),(2,7),(NULL,8)").unwrap();
+        for q in [
+            "SELECT a.x,b.y FROM a JOIN b ON a.k=b.k ORDER BY 1,2",
+            "SELECT a.x,b.y FROM a LEFT JOIN b ON a.k=b.k ORDER BY 1,2",
+            "SELECT a.x,b.y FROM a RIGHT JOIN b ON a.k=b.k ORDER BY 1,2",
+            "SELECT a.x,b.y FROM a FULL JOIN b ON a.k=b.k ORDER BY 1,2",
+            "SELECT a.x,b.y FROM a FULL JOIN b ON a.k=b.k WHERE a.x IS NULL ORDER BY 1,2",
+            "SELECT a.x FROM a SEMI JOIN b ON a.k=b.k ORDER BY 1",
+            "SELECT a.x FROM a ANTI JOIN b ON a.k=b.k ORDER BY 1",
+            "SELECT a.x,b.y FROM a JOIN b ON a.k<b.k ORDER BY 1,2",
+            "SELECT l.x,r.x FROM a l JOIN a r ON l.k=r.k ORDER BY 1,2",
+        ]{
+            let expected=c.execute_typed(q).unwrap();
+            let got=c.query_arrow_stream(q).unwrap().collect_sql().unwrap();
+            assert_eq!(got,expected,"{q}");
+        }
+    }
+    #[test]
+    fn unordered_window_partitions_continue_across_source_batches(){
+        let schema=Arc::new(Schema::new(vec![Field::new("g",DataType::Int64,true),Field::new("x",DataType::Int64,true)]));
+        let batch=|g:Vec<Option<i64>>,x:Vec<i64>|RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(g)),Arc::new(Int64Array::from(x))]).unwrap();
+        let batches=vec![batch(vec![Some(1),None,Some(1)],vec![10,20,30]),batch(vec![None,Some(1),Some(2)],vec![40,50,60])];
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.register_arrow_source("input",Arc::new(Source{schema,batches,requests:Arc::new(Mutex::new(Vec::new())),reads:Arc::new(AtomicUsize::new(0))})).unwrap();
+        let q="SELECT x,ROW_NUMBER() OVER (PARTITION BY g) AS n,LAG(x) OVER (PARTITION BY g) AS p,RANK() OVER (PARTITION BY g) AS r FROM input ORDER BY x";
+        let expected=c.execute_typed(q).unwrap();
+        let got=c.query_arrow_stream(q).unwrap().collect_sql().unwrap();
+        assert_eq!(got,expected);
+    }
+    #[test]
     fn native_and_streamed_stateful_queries_agree_on_typed_rows(){
         let db=MvccDatabase::default();let mut c=db.connect();
         c.execute("CREATE TABLE t(g BIGINT,x DECIMAL(20,2)); INSERT INTO t VALUES (1,1.25),(1,2.50),(NULL,NULL); INSERT INTO t VALUES (1,1.25),(2,-3.00),(NULL,4.00)").unwrap();
