@@ -1013,10 +1013,9 @@ type Journal=BTreeMap<usize,State>;
 /// Run the original exact delta rules against an immutable group plan.
 /// Return only changed states, not a clone of the entire graph. The
 /// caller commits all groups together after the aggregate is checked.
-fn preview_group(group:&GroupPlan,edits:&[(NodeId,u128)],m:&mut super::Meter)
-    ->Result<(Journal,u128),Gf2Error>
+fn preview_plan(plan:&DeltaPlan,edits:&[(NodeId,u128)],m:&mut super::Meter)
+    ->Result<Journal,Gf2Error>
 {
-    let plan=&group.plan;
     let mut journal=Journal::new();
     let mut dirty=BTreeMap::<usize,Vec<Edge>>::new();
     for &(id,value) in edits{
@@ -1045,6 +1044,14 @@ fn preview_group(group:&GroupPlan,edits:&[(NodeId,u128)],m:&mut super::Meter)
             plan.notify(i,&mut dirty,m)?;
         }else{m.stats.cutoff_nodes+=1;}
     }
+    Ok(journal)
+}
+
+fn preview_group(group:&GroupPlan,edits:&[(NodeId,u128)],m:&mut super::Meter)
+    ->Result<(Journal,u128),Gf2Error>
+{
+    let plan=&group.plan;
+    let journal=preview_plan(plan,edits,m)?;
     if journal.is_empty(){return Ok((journal,group.value));}
     let mut value=0u128;
     m.edges(group.terms.len())?;
@@ -1810,6 +1817,248 @@ impl HybridDecomposition{
     }
 }
 
+
+/// A workload scenario is an independent hypothetical batch relative
+/// to the current source snapshot, not the next step of a time series.
+/// Repetitions specify the expected relative frequency of that batch.
+#[derive(Clone,Debug)]
+pub struct UpdateScenario{
+    pub edits:Vec<(NodeId,u128)>,
+    pub repetitions:u64,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct RepresentationCosts{
+    pub node:u64,
+    pub edge:u64,
+    pub arithmetic:u64,
+    pub retained_node:u64,
+    pub retained_edge:u64,
+    pub preparation:u64,
+}
+impl Default for RepresentationCosts{
+    fn default()->Self{
+        Self{node:4,edge:1,arithmetic:1,retained_node:1,retained_edge:1,preparation:1}
+    }
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct SelectionBudget{
+    /// Each of the at most three candidates receives this independent
+    /// preparation allowance. At most two compiled candidates coexist.
+    pub preparation:FactorizationBudget,
+    /// Cumulative dry-run allowance across ALL scenarios per candidate.
+    /// Scenario repetition weights affect score, not actual replay work.
+    pub preview:super::UpdateBudget,
+    pub scenarios:usize,
+    pub scenario_edits:usize,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum Representation{Original,Factored,Hybrid}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct RepresentationReport{
+    pub route:Representation,
+    pub nodes:usize,
+    pub edges:usize,
+    pub preparation:SensitivityStats,
+    pub preview:super::UpdateStats,
+    pub score:Option<u128>,
+    pub declined:Option<Gf2Error>,
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct RepresentationSelection{
+    pub selected:Representation,
+    pub candidates:Vec<RepresentationReport>,
+}
+
+fn cost_add(score:&mut u128,count:usize,weight:u64,repetitions:u64)->Result<(),Gf2Error>{
+    let cost=(count as u128).checked_mul(u128::from(weight))
+        .and_then(|v|v.checked_mul(u128::from(repetitions))).ok_or(Gf2Error::Overflow)?;
+    *score=score.checked_add(cost).ok_or(Gf2Error::Overflow)?;
+    Ok(())
+}
+
+/// Copy only the original root closure, plus isolated source inputs
+/// from other roots. Keep original IDs, child ordering, and metadata.
+/// No polynomial rewrite or constant folding is performed on this
+/// reference representation.
+fn original_view(source:&DeltaPlan,root:usize,budget:DecompositionBudget)
+    ->Result<(HybridDecomposition,SensitivityStats),Gf2Error>
+{
+    let mut m=Meter{budget:budget.analysis,stats:SensitivityStats::default()};
+    let mut live=reachable(source,root,&mut m)?;
+    for &i in &source.inputs{live[i]=true;}
+    let n=live.iter().filter(|&&b|b).count();
+    if n>budget.retained_nodes{return Err(Gf2Error::StateBudget);}
+    let mut remap=BTreeMap::new();
+    let mut index=BTreeMap::new();
+    let mut slots:Vec<Slot>=Vec::with_capacity(n);
+    let mut original_edges=0usize;
+    for (i,old) in source.slots.iter().enumerate(){
+        if !live[i]{continue;}
+        let op=match &old.op{
+            Op::Input=>Op::Input,
+            Op::Fixed=>Op::Fixed,
+            Op::Sum(c)|Op::Product(c)=>{
+                m.edges(c.len())?;
+                let mut edges=Vec::with_capacity(c.len());
+                for e in c{
+                    Meter::add(&mut original_edges,e.multiplicity,budget.retained_edges)?;
+                    edges.push(Edge{slot:*remap.get(&e.slot).ok_or(Gf2Error::NonIntegral)?,
+                        multiplicity:e.multiplicity});
+                }
+                if matches!(&old.op,Op::Sum(_)){Op::Sum(edges)}else{Op::Product(edges)}
+            }
+        };
+        let slot=slots.len();
+        if let Op::Sum(c)|Op::Product(c)=&op{
+            for e in c{slots[e.slot].parents.push(Edge{slot,multiplicity:e.multiplicity});}
+        }
+        slots.push(Slot{id:old.id,op,state:old.state,parents:Vec::new()});
+        remap.insert(i,slot);index.insert(old.id,slot);
+    }
+    let inputs=source.inputs.iter().map(|i|remap.get(i).copied().ok_or(Gf2Error::NonIntegral))
+        .collect::<Result<Vec<_>,Gf2Error>>()?;
+    let root_slot=*remap.get(&root).ok_or(Gf2Error::NonIntegral)?;
+    let id=source.slots[root].id;
+    let plan=DeltaPlan{slots,index,roots:vec![root_slot],inputs,original_edges};
+    Ok((HybridDecomposition{root:id,result:id,plan},m.stats))
+}
+
+fn score_candidate(candidate:&HybridDecomposition,workload:&[UpdateScenario],
+    costs:RepresentationCosts,budget:super::UpdateBudget,preparation:SensitivityStats,
+    expected:Option<&[u128]>)->Result<(u128,Vec<u128>,super::UpdateStats),Gf2Error>
+{
+    let mut score=0u128;
+    cost_add(&mut score,candidate.node_count(),costs.retained_node,1)?;
+    cost_add(&mut score,candidate.edge_count(),costs.retained_edge,1)?;
+    for n in [preparation.nodes,preparation.edges,preparation.word_ops,preparation.arithmetic]{
+        cost_add(&mut score,n,costs.preparation,1)?;
+    }
+    let mut m=super::Meter{budget,stats:super::UpdateStats::default()};
+    let root=*candidate.plan.index.get(&candidate.result).ok_or(Gf2Error::NonIntegral)?;
+    let mut values=Vec::with_capacity(workload.len());
+    for (j,scenario) in workload.iter().enumerate(){
+        let before=m.stats;
+        let journal=preview_plan(&candidate.plan,&scenario.edits,&mut m)?;
+        let value=candidate.plan.current(root,&journal);
+        if let Some(expected)=expected{
+            if expected.get(j).copied()!=Some(value){return Err(Gf2Error::NonIntegral);}
+        }
+        for (n,w) in [(m.stats.visited_nodes-before.visited_nodes,costs.node),
+            (m.stats.edges-before.edges,costs.edge),
+            (m.stats.arithmetic-before.arithmetic,costs.arithmetic)]{
+            cost_add(&mut score,n,w,scenario.repetitions)?;
+        }
+        values.push(value);
+        // No journal is published. The next scenario starts from the
+        // same exact snapshot and does not inherit hypothetical edits.
+    }
+    Ok((score,values,m.stats))
+}
+
+/// Chosen representation with the original input IDs and atomic update
+/// API. The selection is only optimal among the admitted candidates
+/// under the supplied operation-count model and workload. It is not a
+/// wall-clock prediction or a global polynomial optimization theorem.
+pub struct SelectedRepresentation{
+    route:Representation,
+    execution:HybridDecomposition,
+}
+impl SelectedRepresentation{
+    pub fn route(&self)->Representation{self.route}
+    pub fn root(&self)->NodeId{self.execution.root()}
+    pub fn value(&self)->u128{self.execution.value()}
+    pub fn input_value(&self,id:NodeId)->Option<u128>{self.execution.input_value(id)}
+    pub fn node_count(&self)->usize{self.execution.node_count()}
+    pub fn edge_count(&self)->usize{self.execution.edge_count()}
+    pub fn apply(&mut self,edits:&[(NodeId,u128)],budget:super::UpdateBudget)
+        ->Result<super::UpdateStats,Gf2Error>
+    {
+        self.execution.apply(edits,budget)
+    }
+}
+
+impl DeltaPlan{
+    /// Select between the original closure, structural factorization,
+    /// and nested sum/product decomposition. Every candidate has an
+    /// algebraic identity certificate from its construction. Preview
+    /// equality is an additional consistency check, never the sole
+    /// proof of equivalence. Stable ties favor the earlier route.
+    ///
+    /// The original must fit the supplied preparation and preview
+    /// budgets, including every scenario. A rewrite with new overflow
+    /// or excessive cost is declined. Failed candidate work is bounded
+    /// by its own allowances and never mutates the selected plan.
+    pub fn select_representation(&self,root:NodeId,workload:&[UpdateScenario],
+        costs:RepresentationCosts,budget:SelectionBudget)
+        ->Result<(SelectedRepresentation,RepresentationSelection),Gf2Error>
+    {
+        let root_slot=*self.index.get(&root).ok_or(Gf2Error::InvalidShape)?;
+        if !self.roots.contains(&root_slot)||workload.is_empty(){
+            return Err(Gf2Error::InvalidShape);
+        }
+        if workload.len()>budget.scenarios{return Err(Gf2Error::StateBudget);}
+        let mut edits=0usize;
+        for scenario in workload{
+            Meter::add(&mut edits,scenario.edits.len(),budget.scenario_edits)?;
+            if scenario.repetitions==0{return Err(Gf2Error::InvalidShape);}
+            let mut seen=BTreeSet::new();
+            for &(id,_) in &scenario.edits{
+                let i=*self.index.get(&id).ok_or(Gf2Error::InvalidShape)?;
+                if !matches!(&self.slots[i].op,Op::Input)||!seen.insert(id){
+                    return Err(Gf2Error::InvalidShape);
+                }
+            }
+        }
+        let (original,preparation)=original_view(self,root_slot,budget.preparation.decomposition)?;
+        let (mut best_score,expected,preview)=score_candidate(&original,workload,costs,
+            budget.preview,preparation,None)?;
+        let mut reports=vec![RepresentationReport{route:Representation::Original,
+            nodes:original.node_count(),edges:original.edge_count(),preparation,preview,
+            score:Some(best_score),declined:None}];
+        let mut best=SelectedRepresentation{route:Representation::Original,execution:original};
+        for route in [Representation::Factored,Representation::Hybrid]{
+            let mut report=RepresentationReport{route,nodes:0,edges:0,
+                preparation:SensitivityStats::default(),preview:super::UpdateStats::default(),
+                score:None,declined:None};
+            let built=match route{
+                Representation::Factored=>self.decompose_multiplicative(root,budget.preparation)
+                    .map(|(f,s)|(HybridDecomposition{root:f.root,result:f.result,plan:f.plan},s.analysis)),
+                Representation::Hybrid=>self.decompose_hybrid(root,budget.preparation)
+                    .map(|(h,s)|(h,s.factorization.analysis)),
+                Representation::Original=>return Err(Gf2Error::NonIntegral),
+            };
+            let (candidate,preparation)=match built{
+                Ok(v)=>v,
+                Err(e @ (Gf2Error::StateBudget|Gf2Error::Overflow))=>{
+                    report.declined=Some(e);reports.push(report);continue;
+                }
+                Err(e)=>return Err(e),
+            };
+            report.nodes=candidate.node_count();report.edges=candidate.edge_count();
+            report.preparation=preparation;
+            match score_candidate(&candidate,workload,costs,budget.preview,preparation,Some(&expected)){
+                Ok((score,_,preview))=>{
+                    report.score=Some(score);report.preview=preview;
+                    if score<best_score{
+                        best_score=score;
+                        best=SelectedRepresentation{route,execution:candidate};
+                    }
+                }
+                Err(e @ (Gf2Error::StateBudget|Gf2Error::Overflow))=>report.declined=Some(e),
+                Err(e)=>return Err(e),
+            }
+            reports.push(report);
+        }
+        let selection=RepresentationSelection{selected:best.route,candidates:reports};
+        Ok((best,selection))
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -2457,5 +2706,90 @@ mod tests{
         assert_eq!(u.visited_nodes,1);assert_eq!(h.value(),0);
         assert_eq!(h.input_value(a),Some(u128::MAX));
         assert_eq!(h.input_value(root),None);
+    }
+
+    fn selection_budget()->SelectionBudget{
+        SelectionBudget{preparation:factor_budget(),preview:update(),scenarios:100,scenario_edits:1000}
+    }
+    fn node_cost()->RepresentationCosts{
+        RepresentationCosts{node:1,edge:0,arithmetic:0,retained_node:0,retained_edge:0,preparation:0}
+    }
+    #[test]
+    fn selector_prefers_hybrid_for_repeated_common_factor_edits(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);let c=leaf(&mut s,4);
+        let d=leaf(&mut s,5);let e=leaf(&mut s,6);
+        let ab=s.product(&[a,b]).unwrap();let ac=s.product(&[a,c]).unwrap();
+        let de=s.product(&[d,e]).unwrap();let root=s.sum(&[ab,ac,de]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b,c,d,e],plan()).unwrap();
+        let scenario=UpdateScenario{edits:vec![(a,7)],repetitions:100};
+        let (mut selected,report)=p.select_representation(root,&[scenario],node_cost(),selection_budget()).unwrap();
+        assert_eq!(report.selected,Representation::Hybrid);
+        assert!(report.candidates[2].score.unwrap()<report.candidates[0].score.unwrap());
+        assert_eq!(selected.value(),44);assert_eq!(selected.input_value(a),Some(2));
+        let edits=[(a,8),(e,9)];
+        selected.apply(&edits,update()).unwrap();p.apply(&edits,update()).unwrap();
+        assert_eq!(selected.value(),p.value(root).unwrap());
+    }
+
+    #[test]
+    fn ties_preserve_original_and_dry_runs_do_not_change_snapshot(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.sum(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let scenarios=[UpdateScenario{edits:vec![(a,8)],repetitions:2},
+            UpdateScenario{edits:vec![(b,0)],repetitions:3}];
+        let costs=RepresentationCosts{node:0,edge:0,arithmetic:0,
+            retained_node:0,retained_edge:0,preparation:0};
+        let (selected,r)=p.select_representation(root,&scenarios,costs,selection_budget()).unwrap();
+        assert_eq!(r.selected,Representation::Original);
+        assert!(r.candidates.iter().all(|c|c.score==Some(0)));
+        assert_eq!(selected.value(),5);assert_eq!(selected.input_value(a),Some(2));
+        assert_eq!(p.value(root),Some(5));
+    }
+
+    #[test]
+    fn selector_declines_rewrites_with_new_intermediate_overflow(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);let c=leaf(&mut s,4);
+        let ab=s.product(&[a,b]).unwrap();let ac=s.product(&[a,c]).unwrap();
+        let root=s.sum(&[ab,ac]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b,c],plan()).unwrap();
+        let workload=[UpdateScenario{edits:vec![(a,0),(b,u128::MAX),(c,1)],repetitions:1}];
+        let (mut selected,r)=p.select_representation(root,&workload,node_cost(),selection_budget()).unwrap();
+        assert_eq!(r.selected,Representation::Original);
+        assert_eq!(r.candidates[1].declined,Some(Gf2Error::Overflow));
+        assert_eq!(r.candidates[2].declined,Some(Gf2Error::Overflow));
+        selected.apply(&workload[0].edits,update()).unwrap();
+        assert_eq!(selected.value(),0);assert_eq!(p.value(root),Some(14));
+    }
+
+    #[test]
+    fn selector_reuses_baseline_when_rewrite_preparation_budget_declines(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.product(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let workload=[UpdateScenario{edits:vec![(a,4)],repetitions:1}];
+        let b=SelectionBudget{preparation:FactorizationBudget{temporary_nodes:0,..factor_budget()},
+            ..selection_budget()};
+        let (selected,r)=p.select_representation(root,&workload,node_cost(),b).unwrap();
+        assert_eq!(selected.route(),Representation::Original);
+        assert_eq!(r.candidates[1].declined,Some(Gf2Error::StateBudget));
+        assert_eq!(r.candidates[2].declined,Some(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn workload_validation_and_cumulative_preview_limits_are_atomic(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.sum(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let bad=[UpdateScenario{edits:vec![(a,8),(a,9)],repetitions:1}];
+        assert!(matches!(p.select_representation(root,&bad,node_cost(),selection_budget()),Err(Gf2Error::InvalidShape)));
+        let good=[UpdateScenario{edits:vec![(a,8)],repetitions:1},
+            UpdateScenario{edits:vec![(b,9)],repetitions:1}];
+        for budget in [SelectionBudget{scenarios:1,..selection_budget()},
+            SelectionBudget{scenario_edits:1,..selection_budget()},
+            SelectionBudget{preview:super::super::UpdateBudget{nodes:3,..update()},..selection_budget()}]{
+            assert!(matches!(p.select_representation(root,&good,node_cost(),budget),Err(Gf2Error::StateBudget)));
+        }
+        assert_eq!(p.value(root),Some(5));
     }
 }
