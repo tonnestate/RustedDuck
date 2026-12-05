@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 
 mod delta;
 mod sql_delta;
+mod bridge;
 use crate::version::transaction::Savepoint;
 
 const MAGIC:&[u8;8]=b"RDPAIR01";
@@ -197,6 +198,8 @@ pub enum UnifiedCommand<'a>{
     Sql(&'a str),
     /// Existing strict JSON memory command.
     Knowledge(&'a str),
+    /// Capture one staged SQL SELECT as immutable historical evidence.
+    CaptureSql{sql:&'a str,branch:&'a str,expected:CommitId},
 }
 #[derive(Debug)]
 pub enum UnifiedReply{SqlAffected(usize),Knowledge(String)}
@@ -328,13 +331,20 @@ impl UnifiedDatabase{
         if commands.is_empty()||commands.len()>b.max_commands{return Err(UnifiedError::Limit("unified commands"));}
         let mut request_bytes=0usize;
         for cmd in commands{
-            let text=match cmd{UnifiedCommand::Sql(s)|UnifiedCommand::Knowledge(s)=>s};
+            let text=match cmd{
+                UnifiedCommand::Sql(s)|UnifiedCommand::Knowledge(s)=>s,
+                UnifiedCommand::CaptureSql{sql,branch,..}=>{
+                    charge(&mut request_bytes,branch.len(),b.max_request_bytes,"unified request bytes")?;
+                    if branch.len()>l.archive.max_string_bytes{return Err(UnifiedError::Limit("branch name"));}
+                    sql
+                }
+            };
             charge(&mut request_bytes,text.len(),b.max_request_bytes,"unified request bytes")?;
             if text.len()>b.json.max_request_bytes{return Err(UnifiedError::Limit("unified member bytes"));}
         }
         let sequence=expected.sequence.checked_add(1).ok_or(UnifiedError::Limit("unified sequence"))?;
-        let has_sql=commands.iter().any(|c|matches!(c,UnifiedCommand::Sql(_)));
-        let has_knowledge=commands.iter().any(|c|matches!(c,UnifiedCommand::Knowledge(_)));
+        let has_sql=commands.iter().any(|c|matches!(c,UnifiedCommand::Sql(_)|UnifiedCommand::CaptureSql{..}));
+        let has_knowledge=commands.iter().any(|c|matches!(c,UnifiedCommand::Knowledge(_)|UnifiedCommand::CaptureSql{..}));
         let mut db=if has_sql{Some(load_sql(&self.root,self.head,l)?)}else{None};
         let mut store=if has_knowledge{Some(load_knowledge(&self.root,self.head,l)?)}else{None};
         let point=store.as_ref().map(VersionStore::savepoint);
@@ -351,6 +361,13 @@ impl UnifiedDatabase{
                     sql_delta::capture(&mut sql_body,record,l.max_sql_delta_segment_bytes);
                     charge(&mut response_bytes,64,b.max_response_bytes,"unified response bytes")?;
                     UnifiedReply::SqlAffected(n)
+                }
+                UnifiedCommand::CaptureSql{sql,branch,expected}=>{
+                    let response=bridge::capture(db.as_mut().expect("SQL staging"),store.as_mut().expect("knowledge staging"),
+                        branch,*expected,sql,l,b.max_new_payload_bytes-payload_bytes,
+                        b.json.max_response_bytes.min(b.max_response_bytes-response_bytes))?;
+                    charge(&mut response_bytes,response.len(),b.max_response_bytes,"unified response bytes")?;
+                    UnifiedReply::Knowledge(response)
                 }
                 UnifiedCommand::Knowledge(json)=>{
                     let mut caps=b.json;
@@ -658,6 +675,50 @@ mod tests{
         assert!(db.execute(one.revision,&[UnifiedCommand::Knowledge(PUT)]).is_err());
         assert!(db.prune_obsolete().is_err());
         assert_eq!(read_head(&t.0).unwrap().revision,one.revision);
+    }
+
+
+    #[test]
+    fn captured_staged_sql_can_be_joined_to_live_rows(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let result=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t (x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (7)"),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM t",branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        assert_eq!(result.replies.len(),3);
+        let store=db.read_knowledge().unwrap();let at=store.head("main").unwrap();
+        assert_eq!(at,CommitId(1));
+        let snapshot=store.get_commit(at).unwrap().snapshot();
+        let source=snapshot.keys().find(|k|k.kind==ObjectKind::Source).unwrap();
+        let payload=store.get(at,source).unwrap().unwrap();
+        let payload=std::str::from_utf8(payload).unwrap();
+        assert!(payload.contains(r#""rows":[[{"integer":"7"}]]"#));
+        let (rows,stats)=db.query_federated_sql(at,false,
+            "SELECT t.x, k.object_kind FROM t JOIN knowledge_objects k ON k.object_kind = 'source'").unwrap();
+        assert_eq!(stats.objects,1);
+        assert_eq!(rows,ResultSet::Rows{columns:vec!["x".into(),"object_kind".into()],
+            rows:vec![vec![crate::database::Value::Integer(7),crate::database::Value::Text("source".into())]]});
+        let same=db.execute(result.revision,&[UnifiedCommand::CaptureSql{
+            sql:"SELECT x FROM t",branch:"main",expected:at}]).unwrap();
+        assert_eq!(same.revision,result.revision);
+        let changed=db.execute(same.revision,&[UnifiedCommand::Sql("UPDATE t SET x = 8")]).unwrap();
+        assert_ne!(changed.revision,same.revision);
+        assert_eq!(db.read_knowledge().unwrap().head("main").unwrap(),at);
+        assert!(db.query_federated_sql(at,false,"DROP TABLE t").is_err());
+    }
+    #[test]
+    fn capture_failure_and_projection_collision_leave_pair_unchanged(){
+        let t=Temp::new();let mut l=UnifiedLimits::default();l.batch.max_new_payload_bytes=16;
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();let zero=db.revision().unwrap();
+        assert!(db.execute(zero,&[UnifiedCommand::Sql("CREATE TABLE t(x BIGINT)"),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM t",branch:"main",expected:CommitId(0)}]).is_err());
+        assert_eq!(db.revision().unwrap(),zero);
+        assert!(db.query_sql("SELECT x FROM t").is_err());
+        let next=db.execute(zero,&[UnifiedCommand::Sql("CREATE TABLE knowledge_objects (x BIGINT)")]).unwrap();
+        assert!(db.query_federated_sql(CommitId(0),false,"SELECT x FROM knowledge_objects").is_err());
+        assert_eq!(db.revision().unwrap(),next.revision);
     }
 
 }
