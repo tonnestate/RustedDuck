@@ -40,11 +40,14 @@ fn boundary(f:impl FnOnce()->Outcome<i32>)->i32{
 }
 
 mod prepared;
+mod metadata;
 pub use prepared::*;
+pub use metadata::*;
 enum Slot{
     Database(MvccDatabase),
     Connection(Arc<Mutex<SqlConnection>>),
     Result(Arc<ResultSet>),
+    TypedResult(Arc<ResultSet>,Arc<Vec<crate::types::LogicalType>>),
     Statement(Arc<Mutex<prepared::PreparedHandle>>),
     Pending,
 }
@@ -69,7 +72,9 @@ fn connection(id:u64)->Outcome<Arc<Mutex<SqlConnection>>>{
 }
 fn result(id:u64)->Outcome<Arc<ResultSet>>{
     let r=registry().lock().map_err(|_|poisoned())?;
-    match r.slots.get(&id){Some(Slot::Result(v))=>Ok(v.clone()),_=>Err(invalid())}
+    match r.slots.get(&id){
+        Some(Slot::Result(v))|Some(Slot::TypedResult(v,_))=>Ok(v.clone()),_=>Err(invalid())
+    }
 }
 fn close(id:u64,accept:impl FnOnce(&Slot)->bool)->Outcome<i32>{
     let removed={
@@ -84,11 +89,17 @@ fn close(id:u64,accept:impl FnOnce(&Slot)->bool)->Outcome<i32>{
 struct Reservation{id:u64,armed:bool}
 impl Reservation{
     fn new()->Outcome<Self>{Ok(Self{id:insert(Slot::Pending)?,armed:true})}
-    fn publish(mut self,result:ResultSet)->Outcome<u64>{
+    fn publish(self,result:ResultSet)->Outcome<u64>{
+        self.publish_slot(Slot::Result(Arc::new(result)))
+    }
+    fn publish_typed(self,types:Vec<crate::types::LogicalType>,result:ResultSet)->Outcome<u64>{
+        self.publish_slot(Slot::TypedResult(Arc::new(result),Arc::new(types)))
+    }
+    fn publish_slot(mut self,value:Slot)->Outcome<u64>{
         let mut r=registry().lock().map_err(|_|poisoned())?;
         let slot=r.slots.get_mut(&self.id).ok_or_else(invalid)?;
         if !matches!(slot,Slot::Pending){return Err(invalid());}
-        *slot=Slot::Result(Arc::new(result));self.armed=false;Ok(self.id)
+        *slot=value;self.armed=false;Ok(self.id)
     }
 }
 impl Drop for Reservation{
@@ -203,7 +214,7 @@ pub unsafe extern "C" fn rd_execute(id:u64,sql:*const u8,len:usize,out:*mut u64)
 }
 #[no_mangle]
 pub extern "C" fn rd_result_close(id:u64)->i32{
-    boundary(||close(id,|v|matches!(v,Slot::Result(_))))
+    boundary(||close(id,|v|matches!(v,Slot::Result(_)|Slot::TypedResult(..))))
 }
 /// kind=0 affected-row result, kind=1 row result. The unused fields
 /// are zero. Counts are never narrowed to a signed client integer.

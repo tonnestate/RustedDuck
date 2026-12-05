@@ -148,3 +148,42 @@ slot. Bindings persist until replaced, cleared or closed. The statement
 does not keep its connection alive. Maximum 1024 parameters and a
 conservative 1 MiB expanded byte budget. The native Rust entry points
 are PreparedSql, ParameterValue, and SqlConnection::execute_prepared.
+
+
+## Declared result metadata (ABI v1 additive extension)
+
+| Symbol | Arguments | Return |
+|---|---|---|
+| rd_execute_typed | connection, SQL bytes, length, uint64_t* result | status |
+| rd_execute_prepared_typed | statement, uint64_t* result | status |
+| rd_column_type | result, zero-based column, bytes, capacity, size_t* needed | status |
+
+Typed execution uses the existing scoped CTAS/Arrow binder and one
+evaluation, never a sample of returned values. RETURNING uses the
+target's declared types before the mutation. The result owns metadata
+independently of the connection. Legacy untyped execution remains
+available for SQL paths not admitted by the typed binder.
+A typed result can use every existing result/cell/close function.
+The Rust API exposes execute_typed and execute_prepared_typed.
+
+The type descriptor is not a runtime cell tag. Its first byte is the
+native logical type ID (0 BIGINT, 1 TINYINT, 2 SMALLINT, 3 INTEGER,
+4 UTINYINT, 5 USMALLINT, 6 UINTEGER, 7 BOOLEAN, 8 UBIGINT, 9 HUGEINT,
+10 UHUGEINT, 11 VARCHAR, 12 FLOAT, 13 DOUBLE, 14 DECIMAL, 15 DATE,
+16 TIME, 17 TIMESTAMP, 18 INTERVAL, 19 TIMESTAMP_S, 20 TIMESTAMP_MS,
+21 TIMESTAMP_NS, 22 TIMESTAMPTZ, 23 TIMETZ, 24 UUID, 26 BLOB,
+27 BIGINT[], 28 BIGINT[N], 29 VARCHAR[], 30 VARCHAR[N], 31 BOOLEAN[],
+32 BOOLEAN[N], 33 FLOAT[], 34 FLOAT[N], 35 DOUBLE[], 36 DOUBLE[N],
+37 DECIMAL[], 38 DECIMAL[N], 39 BITSTRING, 40 MAP, 41 UBIGINT[],
+42 UBIGINT[N], 43 nested schema).
+DECIMAL descriptors append precision and scale bytes. Array descriptors
+append a little-endian u32 length, after the precision/scale if present.
+MAP appends two little-endian u16 native scalar child codes. A child
+DECIMAL code is 0x8000 | (precision << 6) | scale; other supported
+child codes equal their logical IDs. Nested type ID 43 is followed
+by the canonical native NestedType schema bytes.
+
+Nullability, origin table/column metadata, parameter type inference and
+complete DuckDB binder parity are not claimed. A failed typed binding
+is an error, not a guessed type. No language-driver binary or runtime
+compatibility is implied by these additions.

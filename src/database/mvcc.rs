@@ -486,6 +486,55 @@ impl Transaction{
         }
         Ok(result)
     }
+    // The opt-in typed consumer uses the same scoped binder as CTAS
+    // and Arrow. Do not execute a second SELECT to infer its schema.
+    fn apply_result(&mut self,stmt:Statement,text:&str,typed:bool)
+        ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
+        if !typed{return self.apply(stmt,text).map(|result|(Vec::new(),result));}
+        let stmt=match stmt{
+            Statement::Select(source)=>return self.view.select_typed(source).and_then(|(types,result)|{
+                Self::validate_result_types(&types,&result)?;
+                Ok((types,result))
+            }),
+            other=>other,
+        };
+        // RETURNING exposes the mutation's existing projection.
+        // Resolve its declared domains before modifying any rows.
+        let mut types=Vec::new();
+        if let Statement::Returning(inner,items)=&stmt{
+            let table=match inner.as_ref(){
+                Statement::Insert(name,..)|Statement::InsertSelect(name,..)|
+                Statement::Update(name,..)|Statement::Delete(name,..)=>name,
+                _=>return Err(error("unsupported typed RETURNING target")),
+            };
+            let entry=self.view.catalog.get(table).ok_or_else(||error("unknown RETURNING table"))?;
+            for item in items{
+                match item{
+                    ReturnItem::Star=>types.extend(entry.types.iter().copied()),
+                    ReturnItem::Column(name,_)=>{
+                        if name.qualifier.as_deref().is_some_and(|q|q!=sql::object_leaf(table)){
+                            return Err(error("unknown RETURNING qualifier"));
+                        }
+                        let i=entry.names.iter().position(|n|n==&name.column)
+                            .ok_or_else(||error("unknown RETURNING column"))?;
+                        types.push(entry.types[i]);
+                    }
+                }
+                if types.len()>256{return Err(error("RETURNING field limit"));}
+            }
+        }
+        let result=self.apply(stmt,text)?;
+        Self::validate_result_types(&types,&result)?;
+        Ok((types,result))
+    }
+    fn validate_result_types(types:&[super::LogicalType],result:&ResultSet)->Result<(),DatabaseError>{
+        match result{
+            ResultSet::Rows{columns,rows} if columns.len()==types.len()&&
+                rows.iter().all(|r|r.len()==types.len())=>Ok(()),
+            ResultSet::Affected(_) if types.is_empty()=>Ok(()),
+            _=>Err(error("native result metadata width mismatch")),
+        }
+    }
     fn apply(&mut self,stmt:Statement,_text:&str)->Result<ResultSet,DatabaseError>{
         let Some(stmt)=self.view.resolve_conditional_ddl(stmt)? else{return Ok(ResultSet::Affected(0));};
         let (stmt,returning)=match stmt{
@@ -603,6 +652,17 @@ impl SqlConnection{
     /// Stream every statement result to the caller without retaining
     /// an unbounded collection of materialized results across a batch.
     pub fn execute_batch(&mut self,text:&str,mut emit:impl FnMut(ResultSet))->Result<usize,DatabaseError>{
+        self.execute_batch_mode(text,false,|_,result|emit(result))
+    }
+    /// Return the final batch result and its bound logical domains.
+    /// No row sampling; metadata for empty results is retained.
+    pub fn execute_typed(&mut self,text:&str)->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
+        let mut last=(Vec::new(),ResultSet::Affected(0));
+        self.execute_batch_mode(text,true,|types,result|last=(types,result))?;
+        Ok(last)
+    }
+    fn execute_batch_mode(&mut self,text:&str,typed:bool,mut emit:impl FnMut(Vec<super::LogicalType>,ResultSet))
+        ->Result<usize,DatabaseError>{
         let mut batch=sql::SqlBatch::new(text);
         let mut executed=0usize;
         loop{
@@ -614,12 +674,12 @@ impl SqlConnection{
                     return Err(DatabaseError::Sql(e));
                 }
             };
-            let result=self.execute_one(statement)?;
+            let (types,result)=self.execute_one(statement,typed)?;
             executed=executed.checked_add(1).ok_or_else(||error("SQL batch statement count overflow"))?;
-            emit(result);
+            emit(types,result);
         }
     }
-    fn execute_one(&mut self,text:&str)->Result<ResultSet,DatabaseError>{
+    fn execute_one(&mut self,text:&str,typed:bool)->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
         let checkpoint=match sql::checkpoint_command(text){
             Ok(command)=>command,
             Err(e)=>{
@@ -634,16 +694,20 @@ impl SqlConnection{
                 return Err(error("CHECKPOINT is not allowed inside an active transaction"));
             }
             self.shared.sql_checkpoint(force)?;
-            return Ok(ResultSet::Affected(0));
+            return Ok((Vec::new(),ResultSet::Affected(0)));
         }
-        self.execute_parsed(text,|aliases|sql::parse_with_types(text,aliases))
+        self.execute_parsed(text,typed,|aliases|sql::parse_with_types(text,aliases))
     }
     /// Rebind against the active snapshot, without interpolating SQL.
     pub fn execute_prepared(&mut self,statement:&sql::PreparedSql,values:&[sql::ParameterValue])->Result<ResultSet,DatabaseError>{
-        self.execute_parsed("",|aliases|statement.parse(values,aliases))
+        self.execute_parsed("",false,|aliases|statement.parse(values,aliases)).map(|(_,result)|result)
     }
-    fn execute_parsed(&mut self,text:&str,parse:impl Fn(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>)
-        ->Result<ResultSet,DatabaseError>{
+    pub fn execute_prepared_typed(&mut self,statement:&sql::PreparedSql,values:&[sql::ParameterValue])
+        ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
+        self.execute_parsed("",true,|aliases|statement.parse(values,aliases))
+    }
+    fn execute_parsed(&mut self,text:&str,typed:bool,parse:impl Fn(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>)
+        ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
         if self.active.is_some(){
             let parsed={
                 let tx=self.active.as_ref().expect("active");
@@ -653,8 +717,8 @@ impl SqlConnection{
                 self.active.as_mut().expect("active").failed=true;return Err(e);
             }};
             match stmt{
-                Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))},
-                Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))},
+                Statement::Rollback=>{self.rollback()?;Ok((Vec::new(),ResultSet::Affected(0)))},
+                Statement::Commit=>{self.commit()?;Ok((Vec::new(),ResultSet::Affected(0)))},
                 other=>{
                     let tx=self.active.as_mut().expect("active");
                     if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
@@ -662,7 +726,7 @@ impl SqlConnection{
                         Err(error("transaction already active"))
                     }else{
                         let write=!matches!(&other,Statement::Select(_));
-                        tx.apply(other,text).and_then(|result|{
+                        tx.apply_result(other,text,typed).and_then(|result|{
                             if write{self.shared.reserve(tx)?;}
                             Ok(result)
                         })
@@ -675,11 +739,11 @@ impl SqlConnection{
             let mut tx=self.shared.start(self.random.clone())?;
             let stmt=parse(&tx.view.type_aliases).map_err(DatabaseError::Sql)?;
             match stmt{
-                Statement::Begin=>{self.active=Some(tx);Ok(ResultSet::Affected(0))},
+                Statement::Begin=>{self.active=Some(tx);Ok((Vec::new(),ResultSet::Affected(0)))},
                 Statement::Commit|Statement::Rollback=>Err(error("no active transaction")),
                 other=>{
                     let write=!matches!(&other,Statement::Select(_));
-                    let result=tx.apply(other,text)?;
+                    let result=tx.apply_result(other,text,typed)?;
                     if write{self.shared.reserve(&tx)?;}
                     self.shared.publish(&mut tx)?;Ok(result)
                 }

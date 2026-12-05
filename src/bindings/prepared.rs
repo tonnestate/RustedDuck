@@ -88,6 +88,13 @@ pub unsafe extern "C" fn rd_bind(id:u64,index:usize,kind:u32,data:*const u8,len:
 }
 #[no_mangle]
 pub unsafe extern "C" fn rd_execute_prepared(id:u64,out:*mut u64)->i32{
+    unsafe{execute_prepared_mode(id,out,false)}
+}
+#[no_mangle]
+pub unsafe extern "C" fn rd_execute_prepared_typed(id:u64,out:*mut u64)->i32{
+    unsafe{execute_prepared_mode(id,out,true)}
+}
+unsafe fn execute_prepared_mode(id:u64,out:*mut u64,typed:bool)->i32{
     boundary(||{
         unsafe{put(out,0)?;}
         let s=statement(id)?;
@@ -99,8 +106,14 @@ pub unsafe extern "C" fn rd_execute_prepared(id:u64,out:*mut u64)->i32{
         };
         let c=connection(connection_id)?;
         let reservation=Reservation::new()?;
-        let result=c.lock().map_err(|_|poisoned())?.execute_prepared(&template,&values).map_err(db_fault)?;
-        let result_id=reservation.publish(result)?;
+        let mut c=c.lock().map_err(|_|poisoned())?;
+        let result_id=if typed{
+            let (types,result)=c.execute_prepared_typed(&template,&values).map_err(db_fault)?;
+            reservation.publish_typed(types,result)?
+        }else{
+            let result=c.execute_prepared(&template,&values).map_err(db_fault)?;
+            reservation.publish(result)?
+        };
         unsafe{put(out,result_id)?;}Ok(OK)
     })
 }
