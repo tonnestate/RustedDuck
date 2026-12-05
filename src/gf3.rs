@@ -175,6 +175,13 @@ pub struct ReachStats{
     pub adaptive_saturation_queries:usize,
     pub adaptive_plan_probes:usize,
     pub adaptive_prepared_hits:usize,
+    pub batch_targets:usize,
+    pub batch_projection_classes:usize,
+    pub batch_projection_reuses:usize,
+    pub batch_residual_solves:usize,
+    pub batch_negative_classes:usize,
+    pub batch_lift_solves:usize,
+    pub batch_duplicate_targets:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
