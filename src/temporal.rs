@@ -596,12 +596,14 @@ mod difference_tests{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,LastDay,Epoch,EpochMs,EpochUs,EpochNs}
+pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName}
 impl CalendarCall{
     pub(crate) fn parse(s:&str)->Option<Self>{
         use CalendarCall::*;
         Some(match s{
             "make_date"=>MakeDate,"make_time"=>MakeTime,"make_timestamp"=>MakeTimestamp,
+            "make_timestamp_ms"=>MakeTimestampMs,"make_timestamp_ns"=>MakeTimestampNs,
+            "julian"=>Julian,"dayname"=>DayName,"monthname"=>MonthName,
             "last_day"=>LastDay,"epoch"=>Epoch,"epoch_ms"=>EpochMs,"epoch_us"=>EpochUs,"epoch_ns"=>EpochNs,
             _=>return None,
         })
@@ -609,18 +611,21 @@ impl CalendarCall{
     pub(crate) fn name(self)->&'static str{
         use CalendarCall::*;
         match self{MakeDate=>"make_date",MakeTime=>"make_time",MakeTimestamp=>"make_timestamp",
-            LastDay=>"last_day",Epoch=>"epoch",EpochMs=>"epoch_ms",EpochUs=>"epoch_us",EpochNs=>"epoch_ns"}
+            MakeTimestampMs=>"make_timestamp_ms",MakeTimestampNs=>"make_timestamp_ns",
+            LastDay=>"last_day",Epoch=>"epoch",EpochMs=>"epoch_ms",EpochUs=>"epoch_us",EpochNs=>"epoch_ns",
+            Julian=>"julian",DayName=>"dayname",MonthName=>"monthname"}
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use CalendarCall::*;
         match self{MakeDate|MakeTime=>n==3,MakeTimestamp=>n==1||n==6,_=>n==1}
     }
-    pub(crate) fn is_constructor(self)->bool{matches!(self,Self::MakeDate|Self::MakeTime|Self::MakeTimestamp)}
+    pub(crate) fn is_constructor(self)->bool{matches!(self,Self::MakeDate|Self::MakeTime|Self::MakeTimestamp|Self::MakeTimestampMs|Self::MakeTimestampNs)}
     pub(crate) fn has_seconds(self,n:usize)->bool{self==Self::MakeTime||(self==Self::MakeTimestamp&&n==6)}
     pub(crate) fn result_type(self)->LogicalType{
         use CalendarCall::*;
-        match self{MakeDate|LastDay=>LogicalType::Date,MakeTime=>LogicalType::Time,MakeTimestamp=>LogicalType::Timestamp,
-            Epoch=>LogicalType::Double,_=>LogicalType::BigInt}
+        match self{MakeDate|LastDay=>LogicalType::Date,MakeTime=>LogicalType::Time,MakeTimestamp|MakeTimestampMs=>LogicalType::Timestamp,
+            MakeTimestampNs=>LogicalType::TimestampNs,Epoch|Julian=>LogicalType::Double,
+            DayName|MonthName=>LogicalType::Varchar,_=>LogicalType::BigInt}
     }
     pub(crate) fn construct(self,ints:&[i64],seconds:Option<f64>)->Result<i64,String>{
         use CalendarCall::*;
@@ -628,6 +633,8 @@ impl CalendarCall{
             (MakeDate,[y,m,d],None)=>make_date_coordinate(*y,*m,*d).map(i64::from),
             (MakeTime,[h,m],Some(s))=>make_time_coordinate(*h,*m,s),
             (MakeTimestamp,[n],None) if *n!=i64::MIN&&*n!=i64::MAX=>Ok(*n),
+            (MakeTimestampMs,[n],None)=>n.checked_mul(1000).filter(|v|*v!=i64::MIN&&*v!=i64::MAX).ok_or("TIMESTAMP overflow".into()),
+            (MakeTimestampNs,[n],None) if *n!=i64::MIN&&*n!=i64::MAX=>Ok(*n),
             (MakeTimestamp,[y,m,d,h,min],Some(s))=>{
                 let day=make_date_coordinate(*y,*m,*d)?;
                 let time=make_time_coordinate(*h,*min,s)?;
@@ -640,19 +647,40 @@ impl CalendarCall{
     }
     pub(crate) fn unary(self,ty:LogicalType,v:i64)->Result<Option<i64>,String>{
         use CalendarCall::*;
-        let day=match ty{
-            LogicalType::Date=>i32::try_from(v).map_err(|_|"invalid DATE")?,
-            LogicalType::Timestamp=>timestamp_to_date(v),
-            _=>return Err("unsupported temporal operand".into()),
+        let infinite=match ty{
+            LogicalType::Date=>v==i64::from(i32::MIN)||v==i64::from(i32::MAX),
+            LogicalType::Time=>false,
+            _=>v==i64::MIN||v==i64::MAX,
         };
-        if day==i32::MIN||day==i32::MAX{return Ok(None);}
-        if self==LastDay{
+        if infinite{return Ok(None);}
+        if matches!(self,LastDay|Julian|DayName|MonthName){
+            let day=match ty{
+                LogicalType::Date=>i32::try_from(v).map_err(|_|"invalid DATE")?,
+                LogicalType::Timestamp=>timestamp_to_date(v),
+                _=>return Err("unsupported calendar operand".into()),
+            };
             let(y,m,_)=civil_parts(day);
-            return make_date_coordinate(y,m,month_days(y,m)).map(|d|Some(i64::from(d)));
+            return match self{
+                LastDay=>make_date_coordinate(y,m,month_days(y,m)).map(|d|Some(i64::from(d))),
+                Julian=>{
+                    let fraction=if ty==LogicalType::Timestamp{v.rem_euclid(MICROS_PER_DAY) as f64/MICROS_PER_DAY as f64}else{0.0};
+                    Ok(Some(crate::numeric::double_key(i64::from(day) as f64+2440588.0+fraction)))
+                }
+                DayName=>Ok(Some((i64::from(day)+4).rem_euclid(7))),
+                MonthName=>Ok(Some(m-1)),
+                _=>unreachable!(),
+            };
         }
-        let micros=if ty==LogicalType::Date{i128::from(day)*i128::from(MICROS_PER_DAY)}else{i128::from(v)};
-        if self==Epoch{return Ok(Some(crate::numeric::double_key(micros as f64/1_000_000.0)));}
-        let result=match self{EpochMs=>micros/1000,EpochUs=>micros,EpochNs=>micros*1000,
+        let nanos=match ty{
+            LogicalType::Date=>i128::from(v)*i128::from(MICROS_PER_DAY)*1000,
+            LogicalType::Timestamp|LogicalType::TimestampTz|LogicalType::Time=>i128::from(v)*1000,
+            LogicalType::TimestampS=>i128::from(v)*1_000_000_000,
+            LogicalType::TimestampMs=>i128::from(v)*1_000_000,
+            LogicalType::TimestampNs=>i128::from(v),
+            _=>return Err("unsupported epoch operand".into()),
+        };
+        if self==Epoch{return Ok(Some(crate::numeric::double_key(nanos as f64/1_000_000_000.0)));}
+        let result=match self{EpochMs=>nanos/1_000_000,EpochUs=>nanos/1000,EpochNs=>nanos,
             _=>return Err("unsupported epoch operation".into())};
         i64::try_from(result).map(Some).map_err(|_|"epoch overflow".into())
     }
@@ -909,5 +937,27 @@ mod time_tz_tests{
         assert!(parse_time_tz("12:00:00+16").is_err());
         assert!(parse_time_tz("12:00:00+01:60").is_err());
         assert!(decode_time_tz(1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod extended_calendar_function_tests{
+    use super::*;
+    #[test]
+    fn exact_epoch_units_and_constructors(){
+        use CalendarCall::*;
+        assert_eq!(MakeTimestampMs.construct(&[-123],None),Ok(-123000));
+        assert_eq!(MakeTimestampNs.construct(&[-123456789],None),Ok(-123456789));
+        assert!(MakeTimestampMs.construct(&[i64::MAX],None).is_err());
+        assert_eq!(EpochNs.unary(LogicalType::TimestampNs,-123456789),Ok(Some(-123456789)));
+        assert_eq!(EpochMs.unary(LogicalType::TimestampMs,-123),Ok(Some(-123)));
+        assert_eq!(EpochUs.unary(LogicalType::TimestampS,2),Ok(Some(2000000)));
+        assert_eq!(EpochNs.unary(LogicalType::TimestampTz,2),Ok(Some(2000)));
+        assert_eq!(EpochUs.unary(LogicalType::Time,1234567),Ok(Some(1234567)));
+        assert_eq!(EpochNs.unary(LogicalType::TimestampNs,i64::MAX),Ok(None));
+        assert_eq!(Julian.unary(LogicalType::Date,0),Ok(Some(crate::numeric::double_key(2440588.0))));
+        assert_eq!(Julian.unary(LogicalType::Timestamp,43200000000),Ok(Some(crate::numeric::double_key(2440588.5))));
+        assert_eq!(DayName.unary(LogicalType::Date,0),Ok(Some(4)));
+        assert_eq!(MonthName.unary(LogicalType::Date,0),Ok(Some(0)));
     }
 }
