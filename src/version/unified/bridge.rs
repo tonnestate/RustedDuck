@@ -109,8 +109,7 @@ impl UnifiedDatabase{
     pub fn query_federated_sql(&self,at:CommitId,include_payload:bool,sql:&str)
         ->Result<(ResultSet,KnowledgeSqlStats)>{
         let (mut db,store)=self.read_pair()?;
-        let report=freshness::audit(&db,&store,self.revision()?,at,
-            KnowledgeSqlLimits::default().max_rows,self.limits)?;
+        let report=self.audit_verified_pair(&db,&store,at,KnowledgeSqlLimits::default().max_rows)?;
         let mut stats=project(&mut db,&store,at,include_payload,self.limits)?;
         install_freshness(&mut db,&report,&mut stats,self.limits)?;
         Ok((db.execute_snapshot_select(sql)?,stats))
