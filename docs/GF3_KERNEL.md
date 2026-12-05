@@ -385,6 +385,68 @@ reuse of projected zeros, nonorthogonal triangular lifting, and
 30 possible single edits, 9 targets). Native execution has not
 been performed.
 
+### Target delta propagation
+
+For each prepared residual basis B, echelon reduction is a linear map
+E(t)=(r(t),c(t)), where t=r(t)+B*c(t). The residual r(t) records the
+part not eliminated by the chosen basis; membership is equivalent to
+r(t)=0. Prepare E(e_i) for covered ambient coordinates i when the
+optional work budget allows. For a new target t'=t+delta,
+
+    E(t') = E(t) + sum_i delta_i E(e_i).
+
+Retain the previous exact reduction even for out-of-span targets.
+When fewer coordinates change than the number of stored pivot rows,
+use the sparse unit responses; otherwise use ordinary echelon
+reduction. A repeated target can reuse its previous reduction
+directly. Preparation costs O(m*r) charged row steps for m covered
+coordinates and r basis rows, with O(m) bitplane response records.
+A sparse update uses O(s) charged vector updates for s nonzero delta
+coordinates, with additional lookup costs. This is not a wall-clock
+bound or a claim that solving the resulting Boolean constraints is
+linear.
+
+The complete saturation projection Q is also linear. With at least
+two saturated directions and sufficient optional work, prepare all
+128 unit responses Q(e_i). For sparse target changes, apply
+Q(t')=Q(t)+Q(delta); otherwise replay the full quotient. Preserve
+this transfer map and the last exact projection only when the
+entire old elimination sequence survives without an appended step.
+The map costs O(128*k) preparation for k saturated directions;
+an admitted sparse change costs O(s) vector operations instead of
+O(k) projection steps.
+
+Inside each ambient component, maintain one rolling exact outcome
+for each independent affine group. An unchanged local basis target
+replays its verified Boolean witness (or its exact negative result)
+without repeating that group's solver. Changed groups are evaluated
+normally. These rolling entries are separate from the four-entry
+component-local target memo and continue working after that memo is
+full. Each positive group entry is capped at 16,384 logical witness
+bits; the groups have disjoint variables, so total rolling witness
+length is at most the residual column count. max_states=0 disables
+rolling group entries. Budget errors are never stored as negative
+results. Final verification remains in the current original
+coordinates. Clean components retain their reduction state and
+remapped group witnesses across structural edits; affected
+components rebuild. Optional state copying may be skipped under
+tight budgets.
+
+Diagnostics: quotient_delta_transfer_builds,
+quotient_delta_reductions, quotient_delta_coordinates,
+quotient_delta_group_hits, quotient_delta_group_solves,
+quotient_delta_group_entries, quotient_delta_projection_builds,
+quotient_delta_projection_hits, quotient_delta_projection_coordinates.
+
+Prepared regressions compare all 243 targets of a rank-four,
+five-coordinate connected ambient system against full linear
+reduction, including out-of-span targets. Further fixtures cover
+independent affine groups hidden within one ambient component,
+negative group outcomes, more than four distinct component targets,
+slot remapping, and sparse quotient projection across a retained
+elimination sequence. Native execution and performance measurements
+remain outstanding.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
