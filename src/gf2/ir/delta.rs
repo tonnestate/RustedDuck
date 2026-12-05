@@ -1245,6 +1245,21 @@ impl FrontierDeltaPlan{
     pub fn apply_dependency_ready(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,
         policy:DependencyReadyPolicy)->Result<DependencyReadyStats,Gf2Error>
     {
+        self.apply_dependency_mode(edits,budget,policy,None).map(|s|s.dependency)
+    }
+
+    /// Scoped persistent workers; successors are released on individual
+    /// completion messages instead of waiting for a full worker wave.
+    /// The original level and ready-wave APIs remain available.
+    pub fn apply_continuous(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,
+        policy:ContinuousDeltaPolicy)->Result<ContinuousDeltaStats,Gf2Error>
+    {
+        self.apply_dependency_mode(edits,budget,policy.dependency,Some(policy.max_dispatched_jobs))
+    }
+
+    fn apply_dependency_mode(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,
+        policy:DependencyReadyPolicy,continuous:Option<usize>)->Result<ContinuousDeltaStats,Gf2Error>
+    {
         let fp=policy.frontier;
         if fp.max_frontier_jobs==0{return Err(Gf2Error::InvalidShape);}
         if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
@@ -1273,6 +1288,11 @@ impl FrontierDeltaPlan{
         for i in changed_inputs{
             closure.complete(self,i,true,&mut m,&mut stats,fp)?;
         }
+        let mut pool=ContinuousPoolStats::default();
+        if let Some(max_jobs)=continuous{
+            pool=self.run_continuous(&mut closure,&mut journal,&mut m,&mut stats,
+                &mut observed,fp,max_jobs)?;
+        }else{
         while !closure.ready.is_empty(){
             let wave=closure.take_wave(fp.max_frontier_jobs)?;
             stats.ready_waves+=1;
@@ -1330,6 +1350,7 @@ impl FrontierDeltaPlan{
                 }
             }
         }
+        }
         if !closure.waiting.is_empty()||closure.pending_edges!=0
             ||stats.released_edges!=stats.discovered_edges{
             return Err(Gf2Error::NonIntegral);
@@ -1340,7 +1361,7 @@ impl FrontierDeltaPlan{
         stats.observed_nodes=observed.len();
         stats.priorities_refreshed=self.priorities.as_mut()
             .is_some_and(|p|p.observe(&self.plan,observed));
-        Ok(stats)
+        Ok(ContinuousDeltaStats{dependency:stats,pool})
     }
 
     fn complete_ready(&self,i:usize,state:State,journal:&mut BTreeMap<usize,State>,
@@ -1352,6 +1373,248 @@ impl FrontierDeltaPlan{
         let changed=state.value!=old.value;
         if changed{m.stats.changed_nodes+=1;}else{m.stats.cutoff_nodes+=1;}
         closure.complete(self,i,changed,m,stats,policy)
+    }
+}
+
+
+/// The continuous pool uses the existing discovery and arithmetic
+/// budgets. max_dispatched_jobs additionally limits worker dispatches
+/// per transaction. Frontier max_parallel_rounds=0 disables the pool;
+/// minimum_estimated_work becomes a per-operator threshold. Worker
+/// count includes the coordinator, and max_frontier_jobs limits
+/// outstanding jobs. No detached or background threads are retained.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ContinuousDeltaPolicy{
+    pub dependency:DependencyReadyPolicy,
+    pub max_dispatched_jobs:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct ContinuousPoolStats{
+    pub workers_started:usize,
+    pub dispatched_jobs:usize,
+    pub serial_operators:usize,
+    pub peak_in_flight:usize,
+    /// Dispatches while another job is outstanding (not necessarily
+    /// simultaneously executing on a physical core).
+    pub overlapping_dispatches:usize,
+    pub cross_level_dispatches:usize,
+    pub peak_reserved_words:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct ContinuousDeltaStats{
+    pub dependency:DependencyReadyStats,
+    pub pool:ContinuousPoolStats,
+}
+
+struct PoolTask{
+    slot:usize,
+    changes:Vec<Edge>,
+    // All changed direct children are final when the task is issued.
+    // Other children retain their original scalar. No graph-sized
+    // journal clone or read lock is needed by the worker.
+    snapshot:BTreeMap<usize,State>,
+    budget:UpdateBudget,
+}
+
+#[derive(Clone,Copy)]
+struct Flight{
+    slot:usize,
+    consumed:usize,
+    reserve:UpdateBudget,
+    words:usize,
+}
+
+#[derive(Default)]
+struct FlightBudget{
+    nodes:usize,
+    edges:usize,
+    arithmetic:usize,
+    words:usize,
+}
+impl FlightBudget{
+    fn admit(&self,flight:Flight,m:&Meter,words:usize)->bool{
+        self.nodes.checked_add(flight.reserve.nodes)
+            .is_some_and(|n|n<=m.budget.nodes.saturating_sub(m.stats.visited_nodes))
+        &&self.edges.checked_add(flight.reserve.edges)
+            .is_some_and(|n|n<=m.budget.edges.saturating_sub(m.stats.edges))
+        &&self.arithmetic.checked_add(flight.reserve.arithmetic)
+            .is_some_and(|n|n<=m.budget.arithmetic.saturating_sub(m.stats.arithmetic))
+        &&self.words.checked_add(flight.words).is_some_and(|n|n<=words)
+    }
+    fn add(&mut self,f:Flight){
+        // Called only after admit proves every addition fits.
+        self.nodes+=f.reserve.nodes;
+        self.edges+=f.reserve.edges;
+        self.arithmetic+=f.reserve.arithmetic;
+        self.words+=f.words;
+    }
+    fn release(&mut self,f:Flight)->Result<(),Gf2Error>{
+        self.nodes=self.nodes.checked_sub(f.reserve.nodes).ok_or(Gf2Error::NonIntegral)?;
+        self.edges=self.edges.checked_sub(f.reserve.edges).ok_or(Gf2Error::NonIntegral)?;
+        self.arithmetic=self.arithmetic.checked_sub(f.reserve.arithmetic)
+            .ok_or(Gf2Error::NonIntegral)?;
+        self.words=self.words.checked_sub(f.words).ok_or(Gf2Error::NonIntegral)?;
+        Ok(())
+    }
+}
+
+fn task_reservation(plan:&DeltaPlan,slot:usize,changes:&[Edge])->Option<(Flight,UpdateBudget)>{
+    let s=&plan.slots[slot];
+    let (arithmetic,edges)=match &s.op{
+        Op::Sum(_)=>(changes.len().checked_mul(3)?,changes.len()),
+        Op::Product(c)=>(c.len().checked_mul(6*usize::BITS as usize+16)?,c.len().checked_mul(4)?),
+        _=>return None,
+    };
+    let local=UpdateBudget{nodes:1,edges,arithmetic};
+    let reserve=UpdateBudget{edges:edges.checked_add(s.parents.len())?,..local};
+    // Logical payload: snapshot entries, transferred notifications,
+    // task/result scalars and local arithmetic meter. BTreeMap node
+    // overhead, allocator metadata and thread stacks are excluded.
+    let bytes=changes.len().checked_mul(std::mem::size_of::<(usize,State)>()
+        .checked_add(std::mem::size_of::<Edge>())?)?
+        .checked_add(std::mem::size_of::<(PoolTask,Flight,Meter,State,UpdateStats)>())?;
+    let words=bytes.checked_add(7)?/8;
+    Some((Flight{slot,consumed:changes.len(),reserve,words},local))
+}
+
+impl FrontierDeltaPlan{
+    fn run_continuous(&self,closure:&mut DependencyClosure,
+        journal:&mut BTreeMap<usize,State>,m:&mut Meter,stats:&mut DependencyReadyStats,
+        observed:&mut Vec<(usize,u128)>,policy:FrontierPolicy,max_jobs:usize)
+        ->Result<ContinuousPoolStats,Gf2Error>
+    {
+        use std::sync::mpsc;
+        let mut pool=ContinuousPoolStats::default();
+        let limit=policy.execution.workers.min(64).saturating_sub(1)
+            .min(policy.max_frontier_jobs);
+        let limit=if policy.max_parallel_rounds==0||max_jobs==0
+            ||closure.waiting.len()<policy.minimum_jobs.max(2){0}else{limit};
+        let dispatch_limit=max_jobs.min(policy.execution.states);
+        let learning=self.learning();
+        std::thread::scope(|scope|->Result<(),Gf2Error>{
+            type Completed=(usize,Result<(State,UpdateStats),Gf2Error>);
+            let (done_tx,done_rx)=mpsc::channel::<Completed>();
+            let mut senders=Vec::new();
+            for worker in 0..limit{
+                let (tx,rx)=mpsc::sync_channel::<PoolTask>(1);
+                let done=done_tx.clone();
+                let plan=&self.plan;
+                match std::thread::Builder::new().spawn_scoped(scope,move||{
+                    while let Ok(task)=rx.recv(){
+                        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                            let mut meter=Meter{budget:task.budget,stats:UpdateStats::default()};
+                            let value=plan.dirty_state(task.slot,&task.changes,&task.snapshot,&mut meter)?;
+                            Ok((value,meter.stats))
+                        })).unwrap_or(Err(Gf2Error::NonIntegral));
+                        // Free task payload before reporting completion.
+                        drop(task);
+                        if done.send((worker,result)).is_err(){break;}
+                    }
+                }){
+                    Ok(_)=>senders.push(tx),
+                    Err(_)=>break,
+                }
+            }
+            drop(done_tx);
+            pool.workers_started=senders.len();
+            let mut free:BTreeSet<_>=(0..senders.len()).collect();
+            let mut flights=vec![None::<Flight>;senders.len()];
+            let mut reserved=FlightBudget::default();
+            let mut in_flight=0usize;
+            while !closure.ready.is_empty()||in_flight!=0{
+                // Fill available workers in critical-path order.
+                // A zero-change operator completes on the coordinator
+                // without consuming mathematical work or a worker.
+                while let Some(&(_,i))=closure.ready.first(){
+                    let node=closure.waiting.get(&i).ok_or(Gf2Error::NonIntegral)?;
+                    if node.remaining!=0{return Err(Gf2Error::NonIntegral);}
+                    if node.changes.is_empty(){
+                        let (slot,_)=closure.take_wave(1)?.pop().ok_or(Gf2Error::NonIntegral)?;
+                        stats.skipped_operators+=1;
+                        closure.complete(self,slot,false,m,stats,policy)?;
+                        continue;
+                    }
+                    let reservation=task_reservation(&self.plan,i,&node.changes);
+                    let can_dispatch=free.first().copied().zip(reservation)
+                        .filter(|(_, (f,local))|pool.dispatched_jobs<dispatch_limit
+                            &&(local.arithmetic as u128)>=policy.minimum_estimated_work
+                            &&reserved.admit(*f,m,policy.execution.scratch_words));
+                    if let Some((worker,(flight,local)))=can_dispatch{
+                        let (slot,changes)=closure.take_wave(1)?.pop().ok_or(Gf2Error::NonIntegral)?;
+                        if slot!=flight.slot{return Err(Gf2Error::NonIntegral);}
+                        let mut snapshot=BTreeMap::new();
+                        for e in &changes{
+                            let state=journal.get(&e.slot).copied().ok_or(Gf2Error::NonIntegral)?;
+                            if snapshot.insert(e.slot,state).is_some(){return Err(Gf2Error::NonIntegral);}
+                        }
+                        if !free.remove(&worker)||flights[worker].is_some(){
+                            return Err(Gf2Error::NonIntegral);
+                        }
+                        if in_flight!=0{pool.overlapping_dispatches+=1;}
+                        if flights.iter().flatten().any(|f|self.levels[f.slot]!=self.levels[slot]){
+                            pool.cross_level_dispatches+=1;
+                        }
+                        reserved.add(flight);
+                        flights[worker]=Some(flight);
+                        in_flight+=1;
+                        pool.dispatched_jobs+=1;
+                        pool.peak_in_flight=pool.peak_in_flight.max(in_flight);
+                        pool.peak_reserved_words=pool.peak_reserved_words.max(reserved.words);
+                        stats.frontier.peak_frontier_jobs=stats.frontier.peak_frontier_jobs.max(in_flight);
+                        senders[worker].send(PoolTask{slot,changes,snapshot,budget:local})
+                            .map_err(|_|Gf2Error::NonIntegral)?;
+                        continue;
+                    }
+                    if in_flight!=0{
+                        // Preserve all reservations. An individual
+                        // completion can unblock admission immediately.
+                        break;
+                    }
+                    // No outstanding reservation: execute directly
+                    // with the actual remaining mathematical budget.
+                    let (slot,changes)=closure.take_wave(1)?.pop().ok_or(Gf2Error::NonIntegral)?;
+                    let before=m.stats;
+                    let state=self.plan.dirty_state(slot,&changes,journal,m)?;
+                    let n=changes.len();drop(changes);
+                    closure.consume_wave_edges(n)?;
+                    if learning{observed.push((slot,observed_operator_work(
+                        m.stats.edges-before.edges,m.stats.arithmetic-before.arithmetic)));}
+                    self.complete_ready(slot,state,journal,closure,m,stats,policy)?;
+                    pool.serial_operators+=1;
+                    stats.frontier.serial_rounds+=1;
+                    stats.frontier.peak_frontier_jobs=stats.frontier.peak_frontier_jobs.max(1);
+                }
+                if in_flight!=0{
+                    let (worker,result)=done_rx.recv().map_err(|_|Gf2Error::NonIntegral)?;
+                    let flight=flights.get_mut(worker).and_then(Option::take)
+                        .ok_or(Gf2Error::NonIntegral)?;
+                    in_flight-=1;
+                    reserved.release(flight)?;
+                    closure.consume_wave_edges(flight.consumed)?;
+                    let (state,work)=result?;
+                    if learning{observed.push((flight.slot,observed_operator_work(work.edges,work.arithmetic)));}
+                    frontier_merge(m,work)?;
+                    self.complete_ready(flight.slot,state,journal,closure,m,stats,policy)?;
+                    if !free.insert(worker){return Err(Gf2Error::NonIntegral);}
+                }
+            }
+            // Dropping every sender closes the workers' receive loops.
+            // On early errors the same RAII path joins all scoped
+            // workers; completion messages are bounded by worker count.
+            if reserved.nodes!=0||reserved.edges!=0||reserved.arithmetic!=0||reserved.words!=0{
+                return Err(Gf2Error::NonIntegral);
+            }
+            Ok(())
+        })?;
+        stats.frontier.parallel_nodes=pool.dispatched_jobs;
+        stats.frontier.parallel_rounds=usize::from(pool.dispatched_jobs!=0);
+        if pool.dispatched_jobs!=0{
+            stats.frontier.peak_workers=pool.workers_started+1;
+        }
+        stats.frontier.peak_scratch_words=pool.peak_reserved_words;
+        Ok(pool)
     }
 }
 
@@ -2130,5 +2393,104 @@ mod tests{
         assert_eq!(stats.discovered_nodes,0);assert_eq!(stats.ready_waves,0);
         assert_eq!(stats.frontier.update.visited_nodes,2);
         assert_eq!(p.value(NodeId(2)),Some(4));assert_eq!(p.value(NodeId(3)),Some(9));
+    }
+
+    fn continuous_policy()->ContinuousDeltaPolicy{
+        ContinuousDeltaPolicy{dependency:dependency_policy(),max_dispatched_jobs:10000}
+    }
+
+    #[test]
+    fn continuous_pool_accepts_independent_ready_nodes_across_levels(){
+        let spec=vec![
+            (Op::Input,2),(Op::Input,3),
+            (Op::Product(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(0,2)]),0),
+            (Op::Sum(vec![edge(0,1),edge(2,1)]),0),
+            (Op::Product(vec![edge(3,1),edge(4,1)]),0),
+        ];
+        let mut p=explicit_graph(spec,vec![5]).into_frontier(plan()).unwrap();
+        let r=p.apply_continuous(&[(NodeId(0),4)],update(),continuous_policy()).unwrap();
+        assert_eq!(p.value(NodeId(5)),Some(104));
+        assert_eq!(r.dependency.discovered_edges,r.dependency.released_edges);
+        // Thread creation may be unavailable on a constrained host.
+        if r.pool.workers_started>=2{
+            assert!(r.pool.peak_in_flight>=2);
+            assert!(r.pool.cross_level_dispatches>=1);
+            assert!(r.pool.overlapping_dispatches>=1);
+        }
+    }
+
+    #[test]
+    fn continuous_repeated_diamond_updates_match_reference(){
+        let spec=vec![(Op::Input,2),(Op::Input,3),
+            (Op::Sum(vec![edge(0,2),edge(1,1)]),0),
+            (Op::Product(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Product(vec![edge(2,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0),
+            (Op::Sum(vec![edge(4,1),edge(5,1)]),0)];
+        let mut reference=explicit_graph(spec.clone(),vec![6]);
+        let mut p=explicit_graph(spec,vec![6]).into_frontier(plan()).unwrap();
+        p.enable_critical_path(critical_policy()).unwrap();
+        for i in 0..64u128{
+            let edits=[(NodeId(0),i%7),(NodeId(1),i%11)];
+            reference.apply(&edits,update()).unwrap();
+            let r=p.apply_continuous(&edits,update(),continuous_policy()).unwrap();
+            assert_eq!(r.dependency.discovered_edges,r.dependency.released_edges);
+            for (a,b) in p.plan().slots.iter().zip(&reference.slots){
+                assert_eq!(a.state.value,b.state.value);
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_respects_global_dispatch_and_scratch_limits(){
+        let spec=vec![(Op::Input,2),(Op::Sum(vec![edge(0,2)]),0),
+            (Op::Sum(vec![edge(0,3)]),0),(Op::Product(vec![edge(1,1),edge(2,1)]),0)];
+        let mut p=explicit_graph(spec,vec![3]).into_frontier(plan()).unwrap();
+        let mut policy=continuous_policy();
+        policy.max_dispatched_jobs=1;
+        let r=p.apply_continuous(&[(NodeId(0),4)],update(),policy).unwrap();
+        assert!(r.pool.dispatched_jobs<=1);
+        assert_eq!(r.pool.dispatched_jobs+r.pool.serial_operators,3);
+        assert_eq!(p.value(NodeId(3)),Some(96));
+        policy.dependency.frontier.execution.scratch_words=0;
+        let r=p.apply_continuous(&[(NodeId(0),5)],update(),policy).unwrap();
+        assert_eq!(r.pool.dispatched_jobs,0);assert_eq!(r.pool.serial_operators,3);
+        assert_eq!(p.value(NodeId(3)),Some(150));
+    }
+
+    #[test]
+    fn continuous_worker_failure_leaves_graph_and_learning_unmodified(){
+        let spec=vec![(Op::Input,2),(Op::Input,3),
+            (Op::Product(vec![edge(0,2)]),0),
+            (Op::Product(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0)];
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        p.enable_critical_path(critical_policy()).unwrap();
+        let old:Vec<_>=p.plan().slots.iter().map(|s|s.state).collect();
+        let weights=p.priorities.as_ref().unwrap().weights.clone();
+        assert_eq!(p.apply_continuous(&[(NodeId(0),u128::MAX),(NodeId(1),5)],
+            update(),continuous_policy()),Err(Gf2Error::Overflow));
+        assert_eq!(p.plan().slots.iter().map(|s|s.state).collect::<Vec<_>>(),old);
+        assert_eq!(p.priorities.as_ref().unwrap().weights,weights);
+        let r=p.apply_continuous(&[(NodeId(0),4),(NodeId(1),5)],update(),
+            continuous_policy()).unwrap();
+        assert!(r.dependency.priorities_refreshed);
+        assert_eq!(p.value(NodeId(4)),Some(41));
+    }
+
+    #[test]
+    fn continuous_zero_cutoff_releases_dependencies_without_worker_arithmetic(){
+        let spec=vec![(Op::Input,0),(Op::Input,3),
+            (Op::Product(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Sum(vec![edge(2,2)]),0),
+            (Op::Sum(vec![edge(3,1),edge(1,1)]),0)];
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        let r=p.apply_continuous(&[(NodeId(1),5)],update(),continuous_policy()).unwrap();
+        assert_eq!(r.dependency.skipped_operators,1);
+        assert_eq!(p.plan().slots[2].state.product.unwrap().nonzero,Some(5));
+        assert_eq!(p.value(NodeId(4)),Some(5));
+        p.apply_continuous(&[(NodeId(0),2)],update(),continuous_policy()).unwrap();
+        assert_eq!(p.value(NodeId(4)),Some(25));
     }
 }
