@@ -632,6 +632,7 @@ pub struct SqlConnection{
 #[cfg(feature="arrow")]
 enum RegisteredArrow{
     Ready(Entry),
+    Source{source:Arc<dyn super::arrow::ArrowScanSource>,schema:arrow_schema::SchemaRef,cache:Option<Entry>},
     Deferred(Box<dyn super::arrow::RecordBatchReader+Send>,arrow_schema::SchemaRef),
     Failed(String),
 }
@@ -665,6 +666,17 @@ impl RegisteredArrow{
         }
         match self{
             Self::Ready(entry)=>Ok(entry),
+            Self::Source{source,schema,cache}=>{
+                if cache.is_none(){
+                    if source.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow source schema changed"));}
+                    let reader=source.scan(&super::arrow::scan::all_columns(schema.as_ref())).map_err(|e|error(e.to_string()))?;
+                    if reader.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow source schema mismatch"));}
+                    let mut local=Database::new(limits);
+                    local.import_arrow("main",name,DeferredReader(reader),super::arrow::ImportMode::Create)?;
+                    *cache=Some(local.catalog.remove(name).ok_or_else(||error("missing Arrow source table"))?);
+                }
+                Ok(cache.as_ref().expect("materialized source"))
+            }
             Self::Failed(message)=>Err(error(format!("deferred Arrow registration failed: {message}"))),
             Self::Deferred(..)=>unreachable!(),
         }
@@ -700,12 +712,24 @@ fn with_registered_arrow<T>(view:&mut Database,registered:&mut BTreeMap<String,R
     result
 }
 #[cfg(feature="arrow")]
+fn try_arrow_scan(view:&Database,registered:&BTreeMap<String,RegisteredArrow>,select:&sql::Select)
+    ->Result<Option<super::arrow::ArrowSqlScan>,DatabaseError>{
+    let Some(name)=super::arrow::scan::relation_name(select)else{return Ok(None);};
+    let Some(RegisteredArrow::Source{source,schema,..})=registered.get(name)else{return Ok(None);};
+    if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
+    super::arrow::ArrowSqlScan::open(source.as_ref(),schema.clone(),name,select,view.limits)
+}
+#[cfg(feature="arrow")]
 fn query_registered_arrow(view:&mut Database,registered:&mut BTreeMap<String,RegisteredArrow>,query:&str)
     ->Result<super::arrow::RecordBatch,DatabaseError>{
     let stmt=sql::parse_with_types(query,&view.type_aliases).map_err(DatabaseError::Sql)?;
     let Statement::Select(source)=stmt else{return Err(error("Arrow query requires SELECT"));};
-    let needed=needed_registered(view,registered,&source);
-    let (types,result)=with_registered_arrow(view,registered,&needed,|view|view.select_typed(source))?;
+    let (types,result)=if let Some(scan)=try_arrow_scan(view,registered,&source)?{
+        scan.collect_sql()?
+    }else{
+        let needed=needed_registered(view,registered,&source);
+        with_registered_arrow(view,registered,&needed,|view|view.select_typed(source))?
+    };
     super::arrow::result_to_arrow(&types,&result,0)
 }
 #[cfg(feature="arrow")]
@@ -738,6 +762,10 @@ fn apply_with_registered(tx:&mut Transaction,registered:&mut BTreeMap<String,Reg
     if target.is_some_and(|name|registered.contains_key(name)){return Err(error("registered Arrow relations are read-only"));}
     let stmt=match stmt{
         Statement::Select(source)=>{
+            if let Some(scan)=try_arrow_scan(&tx.view,registered,&source)?{
+                let (types,result)=scan.collect_sql()?;
+                return Ok((if typed{types}else{Vec::new()},result));
+            }
             let needed=needed_registered(&tx.view,registered,&source);
             return with_registered_arrow(&mut tx.view,registered,&needed,|view|{
                 if typed{view.select_typed(source)}else{view.execute_statement(Statement::Select(source)).map(|r|(Vec::new(),r))}
@@ -829,6 +857,48 @@ impl SqlConnection{
         super::arrow::registration_schema(schema.as_ref())?;
         self.registered_arrow.insert(name,RegisteredArrow::Deferred(Box::new(reader),schema));
         Ok(())
+    }
+    /// Register a repeatable, stable Arrow provider with projection and
+    /// conservative predicate pushdown. Complex SQL uses a full native
+    /// snapshot; eligible single-relation SELECTs stream source blocks.
+    #[cfg(feature="arrow")]
+    pub fn register_arrow_source(&mut self,name:&str,source:Arc<dyn super::arrow::ArrowScanSource>)->Result<(),DatabaseError>{
+        let name=name.to_ascii_lowercase();
+        if !sql::catalog_identifier(&name){return Err(error("invalid Arrow registration name"));}
+        if self.registered_arrow.contains_key(&name){return Err(error("Arrow registration already exists"));}
+        if self.registered_arrow.len()>=256{return Err(error("Arrow registration limit"));}
+        if let Some(tx)=self.active.as_ref(){
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            if tx.view.catalog.contains_key(&name){return Err(error("Arrow registration conflicts with catalog"));}
+        }else{
+            let tx=self.shared.start(self.random.clone())?;
+            if tx.view.catalog.contains_key(&name){return Err(error("Arrow registration conflicts with catalog"));}
+        }
+        let schema=source.schema();
+        super::arrow::registration_schema(schema.as_ref())?;
+        self.registered_arrow.insert(name,RegisteredArrow::Source{source,schema,cache:None});
+        Ok(())
+    }
+    /// Return an independent bounded-memory SQL scan. No result rows
+    /// are buffered on the connection. The scan owns its provider reader;
+    /// later iteration failures are reported by the reader, not the
+    /// originating transaction. Only stable provider relations qualify.
+    #[cfg(feature="arrow")]
+    pub fn query_arrow_stream(&mut self,query:&str)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
+        fn open(view:&Database,registered:&BTreeMap<String,RegisteredArrow>,query:&str)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
+            let stmt=sql::parse_with_types(query,&view.type_aliases).map_err(DatabaseError::Sql)?;
+            let Statement::Select(source)=stmt else{return Err(error("Arrow stream requires SELECT"));};
+            try_arrow_scan(view,registered,&source)?.ok_or_else(||error("query requires general materialized SQL execution"))
+        }
+        if let Some(tx)=self.active.as_mut(){
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            let result=open(&tx.view,&self.registered_arrow,query);
+            if result.is_err(){tx.failed=true;}
+            result
+        }else{
+            let tx=self.shared.start(self.random.clone())?;
+            open(&tx.view,&self.registered_arrow,query)
+        }
     }
     #[cfg(feature="arrow")]
     pub fn unregister_arrow(&mut self,name:&str)->Result<(),DatabaseError>{
