@@ -241,6 +241,38 @@ pub unsafe extern "C" fn rd_arrow_query(id:u64,sql:*const u8,len:usize,out:*mut 
     })
 }
 
+/// Open an independent streaming SQL result over a repeatable Arrow
+/// source. Unlike rd_arrow_query, rows are computed by get_next calls.
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_arrow_query_stream(id:u64,sql:*const u8,len:usize,out:*mut ArrowStream)->i32{
+    boundary(||{
+        output(out)?;
+        let sql=unsafe{input(sql,len,MAX_SQL)?};
+        let c=connection(id)?;
+        let reader=c.lock().map_err(|_|poisoned())?.query_arrow_stream(sql).map_err(db_fault)?;
+        let stream=ffi::export_stream(reader);
+        unsafe{out.write(stream);}
+        Ok(OK)
+    })
+}
+/// Register an owned immutable copy of an Arrow IPC file or stream.
+/// Only schema is decoded at registration; subsequent eligible scans
+/// use projected IPC decoding and conservative predicate pushdown.
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_arrow_register_ipc(id:u64,name:*const u8,len:usize,bytes:*const u8,byte_len:usize)->i32{
+    boundary(||{
+        if byte_len==0||byte_len>256*1024*1024||bytes.is_null(){return Err(argument("invalid Arrow IPC buffer"));}
+        let name=unsafe{input(name,len,MAX_PATH)?};
+        let bytes=unsafe{std::slice::from_raw_parts(bytes,byte_len)}.to_vec();
+        let source=crate::database::arrow::IpcScanSource::try_new(bytes).map_err(|e|fault(ERROR,e.to_string()))?;
+        let c=connection(id)?;
+        c.lock().map_err(|_|poisoned())?.register_arrow_source(name,Arc::new(source)).map_err(db_fault)?;
+        Ok(OK)
+    })
+}
+
 /// Export the immutable native table snapshot; the stream may outlive
 /// the database and connection handles. Same output contract as rd_arrow_query.
 #[cfg(feature="arrow-ffi")]
