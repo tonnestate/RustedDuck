@@ -327,6 +327,9 @@ pub(crate) struct Select {
 }
 #[derive(Clone)]
 pub(crate) struct HavingSpec{pub predicate:Condition,pub aggregates:Vec<(String,Item,bool)>}
+// An internal deferred key, inaccessible to SQL identifiers. Only
+// GROUP BY ALL introduces it; scope lowering resolves it before binding.
+pub(crate) const GROUP_ALL_EXPANSION:&str="\0.group_all_expansion";
 pub(crate) const MAX_GROUPING_SETS:usize=64;
 pub(crate) const MAX_KEYS:usize=32;
 pub(crate) const MAX_KEY_COLUMNS:usize=16;
@@ -2376,13 +2379,21 @@ impl Parser<'_> {
         if self.eat("group"){
             self.word("by")?;
             if self.eat("all"){
+                let mut expand=false;
                 for item in &items{
                     match item{
                         Item::Column(n)=>{if !groups.contains(n){groups.push(n.clone());}},
                         Item::Aggregate(..)|Item::AggregateExpression(..)=>{},
                         Item::Expression(Scalar::ListCall(crate::list::Function::Statistical(_),_))=>{},
-                        _=>return Err("GROUP BY ALL currently requires named nonaggregate columns".into()),
+                        Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_))=>
+                            return Err("GROUP BY ALL does not accept a window grouping key".into()),
+                        Item::Expression(_)|Item::Star=>expand=true,
+                        _=>return Err("unsupported specialized GROUP BY ALL expression".into()),
                     }
+                }
+                if expand{
+                    if relations.len()!=1{return Err("computed or star GROUP BY ALL currently requires one input".into());}
+                    groups.push(Name{qualifier:None,column:GROUP_ALL_EXPANSION.into()});
                 }
             }else if self.eat("grouping"){
                 self.word("sets")?;self.expect(Token::L)?;

@@ -1236,7 +1236,7 @@ impl Database{
             if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
         }
         if statistical_aggregate::has_statistics(&s)&&s.distinct.is_some(){return Err(error("DISTINCT statistical projection is not yet supported"));}
-        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||s.positional||cte::has_using_joins(&s)||cte::has_outer_chains(&s)||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
+        if !s.ctes.is_empty()||cte::has_derived_sources(&s)||cte::has_json_sources(&s)||cte::has_unnest_sources(&s)||cte::has_series_sources(&s)||cte::has_ppr_sources(&s)||s.positional||cte::has_using_joins(&s)||cte::has_outer_chains(&s)||cte::has_group_all_expansion(&s)||!s.join_expressions.is_empty()||cte::has_scalar_projection_subqueries(&s)||cte::has_mark_filter(&s){return self.with_ctes(s,|db,source|db.select(source));}
         self.resolve_subqueries(&mut s)?;
         if !s.ctes.is_empty(){return self.with_ctes(s,|db,source|db.select(source));}
         if !s.set_ops.is_empty(){return self.select_set(s);}
@@ -3962,5 +3962,53 @@ mod extended_join_width_port_tests {
         query.push_str(" LEFT JOIN t0 AS extra ON t15.k=extra.k");
         assert!(db.execute(&format!("SELECT COUNT(*) {query}")).is_err());
         assert_eq!(db.catalog.len(),16);
+    }
+}
+
+
+#[cfg(test)]
+mod computed_group_all_port_tests{
+    use super::*;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows")};rows
+    }
+    fn setup()->Database{
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(k BIGINT,x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,2),(2,1),(3,1),(NULL,4),(1,2)").unwrap();
+        db
+    }
+    #[test]
+    fn computed_keys_preserve_bags_nulls_and_having_aliases(){
+        let mut db=setup();
+        assert_eq!(rows(&mut db,"SELECT k+x AS g,COUNT(*) AS n FROM t GROUP BY ALL ORDER BY g NULLS LAST"),
+            vec![vec![Value::Integer(3),Value::Count(3)],vec![Value::Integer(4),Value::Count(1)],vec![Value::Null,Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT k+x AS g,SUM(x) AS total FROM t WHERE x<4 GROUP BY ALL HAVING total>2 ORDER BY g"),
+            vec![vec![Value::Integer(3),Value::Integer(5)]]);
+        assert_eq!(db.catalog.len(),1);
+    }
+    #[test]
+    fn star_grouping_and_mixed_named_computed_keys(){
+        let mut db=setup();
+        assert_eq!(rows(&mut db,"SELECT *,COUNT(*) FROM t GROUP BY ALL ORDER BY 1 NULLS LAST,2"),
+            vec![vec![Value::Integer(1),Value::Integer(2),Value::Count(2)],vec![Value::Integer(2),Value::Integer(1),Value::Count(1)],vec![Value::Integer(3),Value::Integer(1),Value::Count(1)],vec![Value::Null,Value::Integer(4),Value::Count(1)]]);
+        assert_eq!(rows(&mut db,"SELECT k,k+x AS g,COUNT(*) FROM t GROUP BY ALL ORDER BY 1 NULLS LAST"),
+            vec![vec![Value::Integer(1),Value::Integer(3),Value::Count(2)],vec![Value::Integer(2),Value::Integer(3),Value::Count(1)],vec![Value::Integer(3),Value::Integer(4),Value::Count(1)],vec![Value::Null,Value::Null,Value::Count(1)]]);
+    }
+    #[test]
+    fn empty_group_ctas_retains_declared_types(){
+        let mut db=setup();
+        db.execute("CREATE TABLE out AS SELECT CAST(k+x AS BIGINT) AS g,COUNT(*) AS n FROM t WHERE x>99 GROUP BY ALL").unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::BigInt][..]));
+        assert!(rows(&mut db,"SELECT * FROM out").is_empty());
+        assert_eq!(db.catalog.len(),2);
+    }
+    #[test]
+    fn cte_scope_and_failed_binding_restore_catalog(){
+        let mut db=setup();
+        assert_eq!(rows(&mut db,"WITH c AS (SELECT k+x AS g,COUNT(*) AS n FROM t GROUP BY ALL) SELECT g,n FROM c WHERE g=3"),
+            vec![vec![Value::Integer(3),Value::Integer(3)]]);
+        assert!(db.execute("SELECT missing+x AS g,COUNT(*) FROM t GROUP BY ALL").is_err());
+        assert_eq!(db.catalog.len(),1);
     }
 }

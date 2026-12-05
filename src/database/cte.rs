@@ -370,7 +370,10 @@ impl Database{
             // Decorrelation can introduce a private filtered key source.
             // Keep the original CTE scope alive until the nested scope
             // and its typed consumer have both completed.
-            if !s.ctes.is_empty(){self.with_ctes(s,run)}else{run(self,s)}
+            if !s.ctes.is_empty(){self.with_ctes(s,run)}else{
+                self.materialize_group_all(&mut s,&mut cells,&mut backups)?;
+                run(self,s)
+            }
         })();
         // Includes definition errors, invalid body bindings, output
         // limits and all other ordinary failure paths.
@@ -1038,6 +1041,10 @@ impl Database{
         s.aliases=output_names.into_iter().map(Some).collect();s.distinct_args=vec![false;s.items.len()];s.filter=None;
         Ok(())
     }
+}
+pub(super) fn has_group_all_expansion(s:&Select)->bool{
+    s.groups.iter().any(|g|g.qualifier.is_none()&&g.column==sql::GROUP_ALL_EXPANSION)||
+        s.set_ops.iter().any(|(_,rhs)|has_group_all_expansion(rhs))
 }
 pub(super) fn has_using_joins(s:&Select)->bool{
     s.using_join.is_some()||s.set_ops.iter().any(|(_,rhs)|has_using_joins(rhs))
@@ -5292,6 +5299,82 @@ fn grouping_measure_safe(e:&sql::Scalar)->bool{
         Cast(a,..)|Not(a)=>grouping_measure_safe(a),
         Binary(_,a,b)|Logic(_,a,b)=>grouping_measure_safe(a)&&grouping_measure_safe(b),
         _=>false,
+    }
+}
+impl Database{
+    // Evaluate deterministic grouping expressions on real, filtered
+    // input rows. Preserve the original column coordinates and alias
+    // so aggregate measures and HAVING continue to bind normally.
+    fn materialize_group_all(&mut self,s:&mut Select,cells:&mut usize,
+        backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
+        if s.groups.iter().any(|g|g.qualifier.is_none()&&g.column==sql::GROUP_ALL_EXPANSION){
+            if s.relations.len()!=1||!s.joins.is_empty()||s.grouping_sets.is_some(){
+                return Err(error("computed GROUP BY ALL requires a single ordinary input"));
+            }
+            let relation=s.relations[0].clone();
+            let entry=self.catalog.get(&relation.table).ok_or_else(||error("unknown GROUP BY ALL input"))?;
+            let source_names=entry.names.clone();
+            let source_types=entry.types.clone();
+            let col=|name:String|sql::Name{qualifier:Some(relation.alias.clone()),column:name};
+            let mut keys=s.groups.iter().filter(|g|g.column!=sql::GROUP_ALL_EXPANSION).cloned().collect::<Vec<_>>();
+            let mut names=source_names.clone();
+            let mut projected=source_names.iter().map(|n|Item::Column(col(n.clone()))).collect::<Vec<_>>();
+            let mut items=Vec::new();let mut aliases=Vec::new();let mut distinct=Vec::new();
+            for ((item,alias),d) in s.items.iter().cloned().zip(s.aliases.iter().cloned()).zip(s.distinct_args.iter().copied()){
+                match item{
+                    Item::Star=>{
+                        for name in &source_names{
+                            let n=col(name.clone());
+                            if !keys.contains(&n){keys.push(n.clone());}
+                            items.push(Item::Column(n));aliases.push(Some(name.clone()));distinct.push(false);
+                        }
+                    }
+                    Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(stat),args))=>{
+                        items.push(Item::Expression(sql::Scalar::ListCall(crate::list::Function::Statistical(stat),args)));
+                        aliases.push(alias);distinct.push(d);
+                    }
+                    Item::Expression(e)=>{
+                        if !grouping_measure_safe(&e){
+                            return Err(error("GROUP BY ALL computed keys currently require deterministic arithmetic, casts or Boolean expressions"));
+                        }
+                        let mut ordinal=names.len();
+                        let name=loop{
+                            let name=format!("_group_all_value_{ordinal}");
+                            if !names.contains(&name){break name;}
+                            ordinal=ordinal.checked_add(1).ok_or_else(||error("GROUP BY ALL key overflow"))?;
+                        };
+                        let n=col(name.clone());keys.push(n.clone());
+                        aliases.push(Some(alias.unwrap_or_else(||e.label())));
+                        items.push(Item::Column(n));distinct.push(false);
+                        names.push(name);projected.push(Item::Expression(e));
+                    }
+                    item=>{items.push(item);aliases.push(alias);distinct.push(d);}
+                }
+            }
+            if names.len()>source_names.len(){
+                let mut q=s.clone();
+                q.ctes.clear();q.set_ops.clear();q.groups.clear();q.grouping_sets=None;
+                q.having=None;q.qualify=None;q.order.clear();q.limit=None;q.offset=0;q.distinct=None;
+                q.items=projected;q.aliases=names.iter().cloned().map(Some).collect();
+                q.distinct_args=vec![false;q.items.len()];
+                let types=self.ctas_core_types(&q)?;
+                if types.get(..source_types.len())!=Some(source_types.as_slice())||types.len()!=names.len()||
+                    wide::width(&types)>256{
+                    return Err(error("GROUP BY ALL temporary schema width or type mismatch"));
+                }
+                let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("GROUP BY ALL keys require rows"));};
+                charge(cells,rows.len().max(1),wide::width(&types))?;
+                let entry=self.build_cte(names,types,rows)?;
+                let private=temporary_relation_name(&self.catalog,backups.len(),"group_all")?;
+                self.catalog.insert(private.clone(),entry);backups.push((private.clone(),None));
+                s.relations[0].table=private;
+                // WHERE ran before grouping-key evaluation, exactly once.
+                s.filter=None;
+            }
+            s.groups=keys;s.items=items;s.aliases=aliases;s.distinct_args=distinct;
+        }
+        for (_,rhs) in &mut s.set_ops{self.materialize_group_all(rhs,cells,backups)?;}
+        Ok(())
     }
 }
 fn remap_having(c:&mut sql::Condition,resolve:&impl Fn(&sql::Name)->Result<usize,DatabaseError>)->Result<(),DatabaseError>{
