@@ -30,15 +30,29 @@ pub(super) struct HashRows{
 }
 impl HashRows{
     pub(super) fn new(names:&[String],types:&[T],limits:Limits)->Result<Self,DatabaseError>{
+        Self::with_hasher(names,types,limits,HashRandomState::new())
+    }
+    pub(super) fn with_hasher(names:&[String],types:&[T],limits:Limits,hasher:HashRandomState)->Result<Self,DatabaseError>{
         let width=types.len();
         let (schema,types)=schema_with_tags(names,types,&[("__rd_hash",T::BigInt),("__rd_side",T::TinyInt),("__rd_ordinal",T::BigInt)])?;
         Ok(Self{sorter:SpillBuilder::new(schema,types,vec![(width,false,false),(width+1,false,false),(width+2,false,false)],limits.max_factor_rows.min(65_536)),
-            hasher:HashRandomState::new(),width,ordinal:0})
+            hasher,width,ordinal:0})
     }
-    pub(super) fn push(&mut self,mut row:Vec<Value>,key_width:usize,side:u8)->Result<(),DatabaseError>{
-        if row.len()!=self.width||key_width>row.len()||side>1{return Err(error("hash spill row shape mismatch"));}
-        let key=SetRowKey(row[..key_width].to_vec());
-        let mut hasher=self.hasher.build_hasher();key.hash(&mut hasher);
+    pub(super) fn push(&mut self,row:Vec<Value>,key_width:usize,side:u8)->Result<(),DatabaseError>{
+        if key_width>row.len(){return Err(error("hash spill key width mismatch"));}
+        let key=row[..key_width].to_vec();
+        self.push_key(row,key,side,false)
+    }
+    // A join partitions different schemas using a shared randomized
+    // hasher and explicitly bound, normalized key values. NULL keys
+    // cannot satisfy ordinary ON equality; spread their occurrences
+    // independently to avoid a single giant NULL-only bucket.
+    pub(super) fn push_key(&mut self,mut row:Vec<Value>,key:Vec<Value>,side:u8,spread_nulls:bool)->Result<(),DatabaseError>{
+        if row.len()!=self.width||side>1{return Err(error("hash spill row shape mismatch"));}
+        let mut hasher=self.hasher.build_hasher();
+        if spread_nulls&&key.iter().any(|v|*v==Value::Null){
+            ("rd_join_null",side,self.ordinal).hash(&mut hasher);
+        }else{SetRowKey(key).hash(&mut hasher);}
         let hash=hasher.finish() as i64;
         row.push(Value::Integer(i128::from(hash)));row.push(Value::Integer(i128::from(side)));
         row.push(Value::Integer(i128::from(self.ordinal)));
