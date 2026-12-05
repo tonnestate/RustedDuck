@@ -5,6 +5,7 @@
 //! enumerate the Cartesian product of the factors.
 use super::*;
 use std::fmt;
+use std::sync::Arc;
 
 const FALSE:usize=0;
 const TRUE:usize=1;
@@ -191,15 +192,29 @@ impl Diagram{
         count_edge(self.root,0,&counts)
     }
 }
+type FactorKey=(usize,Vec<TritVector>);
+type SharedDiagram=(Arc<Diagram>,TargetCount);
+#[derive(Default)]
+pub(super) struct FactorCache{
+    diagrams:BTreeMap<FactorKey,SharedDiagram>,
+}
+fn dense(value:TritVector,slots:&[usize])->TritVector{
+    let mut result=TritVector::ZERO;
+    for (i,&p) in slots.iter().enumerate(){
+        match value.coordinate(p){1=>result.ones|=1u128<<i,2=>result.twos|=1u128<<i,_=>{}}
+    }
+    result
+}
 enum Factor{
     Boolean(u128),
     Full(usize),
-    Diagram(Diagram),
+    Diagram{slots:Vec<usize>,diagram:Arc<Diagram>,count:TargetCount},
 }
 impl Factor{
-    fn build(group:&AffineSystem,remaining:&mut usize,stats:&mut ReachStats,l:ReachLimits)
-        ->Result<Self,Gf3Error>{
-        let slots:Vec<_>=group.pivot_columns.iter().map(|&(p,_)|p).collect();
+    fn build(group:&AffineSystem,remaining:&mut usize,cache:&mut FactorCache,
+        stats:&mut ReachStats,l:ReachLimits)->Result<Self,Gf3Error>{
+        let mut slots:Vec<_>=group.pivot_columns.iter().map(|&(p,_)|p).collect();
+        slots.sort_unstable();
         let mask=slots.iter().fold(0u128,|m,&p|m|(1u128<<p));
         tick(stats,l,slots.len())?;
         stats.symbolic_factors+=1;
@@ -207,25 +222,44 @@ impl Factor{
             stats.symbolic_boolean_dimensions+=slots.len();
             return Ok(Self::Boolean(mask));
         }
+        // Normalize coordinates, not arbitrary bases. Exact column
+        // multiset equality (including repeated columns) establishes
+        // sharing across translated coordinate positions and order.
+        let n=group.free_columns.len();
+        let lg=usize::BITS as usize-n.max(1).leading_zeros() as usize;
+        tick(stats,l,n.saturating_mul(slots.len().saturating_add(lg).saturating_add(1)))?;
+        let mut columns:Vec<_>=group.free_columns.iter().map(|&(_,v)|dense(v,&slots)).collect();
+        columns.sort_unstable();
+        let key=(slots.len(),columns);
+        if let Some((diagram,count))=cache.diagrams.get(&key){
+            stats.symbolic_shared_factors+=1;
+            return if diagram.root==TRUE{
+                stats.symbolic_full_dimensions+=slots.len();
+                Ok(Self::Full(slots.len()))
+            }else{Ok(Self::Diagram{slots,diagram:Arc::clone(diagram),count:*count})};
+        }
         let mut builder=Builder::new(*remaining);
         let mut root=TRUE;
-        // The independent pivot variables span the Boolean cube,
-        // which has only one shared-suffix node per coordinate.
         for level in (0..slots.len()).rev(){
             root=builder.intern(level,[root,root,FALSE],stats,l)?;
         }
-        for &(_,delta) in &group.free_columns{
+        let dense_slots:Vec<_>=(0..slots.len()).collect();
+        for &delta in &key.1{
             tick(stats,l,1)?;
             if root==TRUE{break;}
-            let shifted=builder.translate(root,delta,&slots,&mut BTreeMap::new(),stats,l)?;
+            let shifted=builder.translate(root,delta,&dense_slots,&mut BTreeMap::new(),stats,l)?;
             root=builder.union(root,shifted,&mut BTreeMap::new(),stats,l)?;
         }
         *remaining-=builder.nodes.len();
+        let diagram=Arc::new(builder.finish(root,dense_slots,stats,l)?);
+        let count=diagram.cardinality(stats,l)?;
+        // The temporary construction cache is discarded when the
+        // snapshot is returned. Only shared immutable diagrams remain.
+        cache.diagrams.insert(key,(Arc::clone(&diagram),count));
         if root==TRUE{
             stats.symbolic_full_dimensions+=slots.len();
-            return Ok(Self::Full(slots.len()));
-        }
-        Ok(Self::Diagram(builder.finish(root,slots,stats,l)?))
+            Ok(Self::Full(slots.len()))
+        }else{Ok(Self::Diagram{slots,diagram,count})}
     }
     fn contains(&self,target:TritVector,stats:&mut ReachStats,l:ReachLimits)
         ->Result<bool,Gf3Error>{
@@ -233,14 +267,17 @@ impl Factor{
         match self{
             Self::Boolean(mask)=>Ok(target.twos&mask==0),
             Self::Full(_)=>Ok(true),
-            Self::Diagram(d)=>d.contains(target,stats,l),
+            Self::Diagram{slots,diagram,..}=>{
+                tick(stats,l,slots.len())?;
+                diagram.contains(dense(target,slots),stats,l)
+            }
         }
     }
     fn count(&self,stats:&mut ReachStats,l:ReachLimits)->Result<TargetCount,Gf3Error>{
         match self{
             Self::Boolean(mask)=>{let n=mask.count_ones() as usize;tick(stats,l,n)?;TargetCount::ONE.times_power(2,n)}
             Self::Full(n)=>{tick(stats,l,*n)?;TargetCount::ONE.times_power(3,*n)}
-            Self::Diagram(d)=>d.cardinality(stats,l),
+            Self::Diagram{count,..}=>Ok(*count),
         }
     }
 }
@@ -251,10 +288,10 @@ pub(super) struct SymbolicComponent{
 }
 impl SymbolicComponent{
     pub(super) fn build(mask:u128,basis:&[(usize,BasisRow)],groups:&[AffineSystem],
-        remaining:&mut usize,stats:&mut ReachStats,l:ReachLimits)->Result<Self,Gf3Error>{
+        remaining:&mut usize,cache:&mut FactorCache,stats:&mut ReachStats,l:ReachLimits)->Result<Self,Gf3Error>{
         tick(stats,l,basis.len())?;
         let mut factors=Vec::new();
-        for group in groups{factors.push(Factor::build(group,remaining,stats,l)?);}
+        for group in groups{factors.push(Factor::build(group,remaining,cache,stats,l)?);}
         Ok(Self{mask,basis:basis.to_vec(),factors})
     }
     fn contains(&self,target:TritVector,stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
@@ -321,13 +358,33 @@ mod tests{
         assert_eq!(TargetCount::ONE.times_power(2,128).unwrap().to_string(),"340282366920938463463374607431768211456");
     }
     #[test]
+    fn identical_dense_factors_share_diagram_and_count_without_recompilation(){
+        let l=ReachLimits::default();let mut cap=l.max_states;
+        let mut cache=FactorCache::default();let mut stats=ReachStats::default();
+        let a=AffineSystem{pivot_columns:vec![(0,1),(3,2)],
+            free_columns:vec![(3,TritVector{ones:9,twos:0})],target:TritVector::ZERO};
+        let b=AffineSystem{pivot_columns:vec![(87,4),(12,5)],
+            free_columns:vec![(6,TritVector{ones:(1u128<<87)|(1u128<<12),twos:0})],target:TritVector::ZERO};
+        let a=Factor::build(&a,&mut cap,&mut cache,&mut stats,l).unwrap();
+        let built=stats.symbolic_nodes_built;
+        let b=Factor::build(&b,&mut cap,&mut cache,&mut stats,l).unwrap();
+        assert_eq!(stats.symbolic_nodes_built,built);
+        assert_eq!(stats.symbolic_shared_factors,1);
+        let (Factor::Diagram{diagram:x,..},Factor::Diagram{diagram:y,..})=(&a,&b)
+            else{panic!("expected dependent diagrams");};
+        assert!(Arc::ptr_eq(x,y));
+        assert_eq!(a.count(&mut stats,l).unwrap().as_u128(),Some(7));
+        assert_eq!(b.count(&mut stats,l).unwrap().as_u128(),Some(7));
+        assert!(!b.contains(TritVector{ones:0,twos:1u128<<12},&mut stats,l).unwrap());
+    }
+    #[test]
     fn ternary_diagram_union_preserves_every_small_cube_translation(){
         let l=ReachLimits::default();
         for a in 0..9{for b in 0..9{
             let v=|n:usize|TritVector::from_trits(&[(n%3) as u8,(n/3) as u8]).unwrap();
             let group=AffineSystem{pivot_columns:vec![(0,0),(1,1)],free_columns:vec![(2,v(a)),(3,v(b))],target:TritVector::ZERO};
             let mut stats=ReachStats::default();let mut cap=l.max_states;
-            let factor=Factor::build(&group,&mut cap,&mut stats,l).unwrap();
+            let factor=Factor::build(&group,&mut cap,&mut FactorCache::default(),&mut stats,l).unwrap();
             let mut total=0;
             for t in 0..9{
                 let target=v(t);
