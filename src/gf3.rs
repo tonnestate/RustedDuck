@@ -87,12 +87,16 @@ pub struct ReachStats{
     pub dynamic_components:usize,
     /// Largest remaining free dimension sent to a residual search.
     pub peak_search_nullity:usize,
-    /// Pivot coordinates with no remaining Boolean restriction.
+    /// Pivot coordinates omitted as tautologies or equivalent restrictions.
     pub projected_pivot_rows:usize,
     /// Free columns that become zero after projecting tautological rows.
     pub projected_free_columns:usize,
     /// Largest number of constrained basis coordinates sent to search.
     pub peak_search_rank:usize,
+    /// Redundant pivot restrictions with equal normalized linear forms.
+    pub equivalent_pivot_rows:usize,
+    /// Linear forms for which all three residues are forbidden.
+    pub incompatible_row_classes:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -364,6 +368,50 @@ fn solve_affine_component(system:&AffineSystem,selected:&mut [bool],
     reduced.lift(system,selected,stats,l)?;
     Ok(true)
 }
+/// Group exactly equal linear forms up to multiplication by 2.
+/// Each row forbids one residue of the form. A class forbidding all
+/// three residues is impossible; duplicate forbidden residues can be
+/// removed. Refine bit masks column by column, without hashes or
+/// per-coordinate copies of the free-column array.
+fn equivalent_rows(system:&AffineSystem,keep:u128,negate:u128,
+    stats:&mut ReachStats,l:ReachLimits)->Result<Option<u128>,Gf3Error>{
+    if keep.count_ones()<2{return Ok(Some(0));}
+    let mut groups=vec![keep];
+    for &(_,v) in &system.free_columns{
+        if groups.is_empty(){break;}
+        let one=(v.ones&!negate)|(v.twos&negate);
+        let two=(v.twos&!negate)|(v.ones&negate);
+        let zero=!(one|two);
+        let mut next=Vec::new();
+        for group in groups{
+            tick(stats,l,1)?;
+            for part in [group&zero,group&one,group&two]{
+                // Singleton forms have no other equivalent restriction.
+                if part.count_ones()>1{next.push(part);}
+            }
+        }
+        groups=next;
+    }
+    // A row with target t forbids the residue t+1 modulo three.
+    // Normalize that residue with the same sign as the coefficients.
+    let target_zero=!(system.target.ones|system.target.twos);
+    let forbid_one=(target_zero&!negate)|(system.target.ones&negate);
+    let forbid_two=(system.target.ones&!negate)|(target_zero&negate);
+    let forbid_zero=system.target.twos;
+    let mut removed=0u128;
+    for group in groups{
+        tick(stats,l,1)?;
+        let classes=[group&forbid_zero,group&forbid_one,group&forbid_two];
+        if classes.iter().all(|&part|part!=0){
+            stats.incompatible_row_classes+=1;
+            return Ok(None);
+        }
+        for part in classes{
+            if part!=0{removed|=part&(part-1);}
+        }
+    }
+    Ok(Some(removed))
+}
 fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
     if system.target.twos==0{
@@ -376,10 +424,10 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     // of that Boolean variable yield a Boolean pivot. Such rows can
     // be projected away without changing the feasible free choices.
     let mut seen=0u128;let mut multiple=0u128;
-    let mut ones=0u128;let mut twos=0u128;
+    let mut ones=0u128;let mut twos=0u128;let mut negate=0u128;
     for &(_,v) in &system.free_columns{
         tick(stats,l,1)?;
-        let bits=support(v);multiple|=seen&bits;seen|=bits;
+        let bits=support(v);negate|=v.twos&!seen;multiple|=seen&bits;seen|=bits;
         ones|=v.ones;twos|=v.twos;
     }
     let mut pivot_mask=0u128;
@@ -391,7 +439,10 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     let singleton=seen&!multiple;
     let zero_target=!(system.target.ones|system.target.twos);
     let taut_singleton=singleton&((system.target.ones&ones)|(zero_target&twos));
-    let removed=pivot_mask&(!seen|taut_singleton);
+    let tautologies=pivot_mask&(!seen|taut_singleton);
+    let Some(equivalent)=equivalent_rows(system,pivot_mask&!tautologies,negate,stats,l)?else{return Ok(false);};
+    stats.equivalent_pivot_rows+=equivalent.count_ones() as usize;
+    let removed=tautologies|equivalent;
     if removed==0{return search_reduced(system,selected,stats,l);}
     let keep=pivot_mask&!removed;
     stats.projected_pivot_rows+=removed.count_ones() as usize;
@@ -410,7 +461,7 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     if !search_reduced(&projected,selected,stats,l)?{return Ok(false);}
     // Restore every original pivot, including the omitted coordinates,
     // from the chosen free assignment. This also verifies the invariant
-    // that no projected row could impose a hidden restriction.
+    // that no projected row imposes an additional restriction.
     let mut residual=system.target;
     for &(index,value) in &system.free_columns{
         tick(stats,l,1)?;
@@ -1018,6 +1069,53 @@ mod tests{
         assert!(verify_boolean(2,&original,system.target,&selected));
     }
 
+    #[test]
+    fn proportional_restrictions_project_only_identical_forbidden_residues(){
+        // Rows 0 and 1 are negatives, both forbid zero. Row 2
+        // has the same normalized form but forbids residue one.
+        let mut original=vec![v(1,3),v(3,3),v(9,3)];
+        original.extend([v(16,3);3]); // (1,2,1)
+        let target=v(8,3); // (2,2,0)
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2)],
+            free_columns:original.iter().copied().enumerate().skip(3).collect(),target};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        assert!(solve_affine_component(&system,&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.equivalent_pivot_rows,1);
+        assert_eq!(stats.peak_search_rank,2);
+        assert_eq!(selected[3..].iter().filter(|&&x|x).count(),2);
+        assert!(verify_boolean(3,&original,target,&selected));
+    }
+    #[test]
+    fn three_distinct_forbidden_residues_reject_without_search(){
+        let mut original=vec![v(1,3),v(3,3),v(9,3)];
+        original.extend([v(13,3);3]);
+        let target=v(21,3); // (0,1,2)
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2)],
+            free_columns:original.iter().copied().enumerate().skip(3).collect(),target};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        assert!(!solve_affine_component(&system,&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.incompatible_row_classes,1);
+        assert_eq!(stats.free_assignments,0);assert_eq!(stats.retained_states,0);
+        assert!(!brute(&original,target));
+    }
+    #[test]
+    fn normalized_row_projection_matches_all_small_affine_systems(){
+        // Two free columns over three basis coordinates. Every row may
+        // have either leading sign; all target residues are covered.
+        let l=ReachLimits{max_states:0,..ReachLimits::default()};
+        for a in 0..27{for b in 0..27{for t in 0..27{
+            let original=[v(1,3),v(3,3),v(9,3),v(a,3),v(b,3)];
+            let target=v(t,3);
+            let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2)],
+                free_columns:vec![(3,original[3]),(4,original[4])],target};
+            let mut selected=vec![false;5];let mut stats=ReachStats::default();
+            let found=solve_reduced_component(&system,&mut selected,&mut stats,l).unwrap();
+            assert_eq!(found,brute(&original,target));
+            if found{assert!(verify_boolean(3,&original,target,&selected));}
+        }}}
+    }
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
         let mut columns=Vec::new();let mut target=TritVector::ZERO;
