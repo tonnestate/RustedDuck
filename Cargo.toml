@@ -12,7 +12,7 @@ crate-type = ["rlib", "cdylib"]
 default = []
 explicit-simd = []
 gitoxide = ["dep:gix"]
-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer", "dep:arrow-ipc"]
+arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-select"]
 arrow-ffi = ["arrow", "arrow-array/ffi"]
 arrow-ipc-lz4 = ["arrow", "arrow-ipc/lz4"]
 arrow-ipc-zstd = ["arrow", "arrow-ipc/zstd"]
@@ -32,3 +32,6 @@ arrow-array = { version = "=60.1.0", optional = true }
 arrow-schema = { version = "=60.1.0", optional = true }
 arrow-buffer = { version = "=60.1.0", optional = true }
 arrow-ipc = { version = "=60.1.0", optional = true }
+
+# Already a dependency of arrow-ipc; used for sparse residual row selection.
+arrow-select = { version = "=60.1.0", optional = true }
