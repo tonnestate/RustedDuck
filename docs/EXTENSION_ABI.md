@@ -22,6 +22,12 @@ DuckDB's 512-byte footer is inspected without executing its binary. The parser d
 
 Original DuckDB extensions are **not loadable** by this implementation. The native loader rejects DuckDB footer-bearing artifacts instead of passing an incompatible function table.
 
+## Upstream C v1 adapter
+
+The reference is DuckDB v2.0.1, including the 548 ordered slots in its full C v1 extension header (with deprecated API declarations). The source inventory in `src/bindings/duckdb_v1_layout.rs` tracks 89 implemented entrypoint names and 459 remaining slots. This is source-level coverage, not an ABI conformance certificate. The current native adapters cover database and connection lifecycle, queries, prepared statements, scalar results, and selected logical-type constructors and accessors. Individual semantics and memory ownership still require upstream conformance testing.
+
+The shell provides `.extension_info FILE` for metadata inspection and `.extension_abi --missing` for the outstanding C v1 slot inventory. No incomplete upstream function table is exposed to extensions.
+
 Still required for upstream binary compatibility:
 
 1. Exact upstream C ABI function-table layouts, calling conventions, handle types, result/chunk/vector layouts and ownership for the supported DuckDB API versions.
