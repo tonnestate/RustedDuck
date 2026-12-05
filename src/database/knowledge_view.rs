@@ -114,11 +114,17 @@ impl Database{
             }
         }
         if s.filter.as_ref().is_some_and(|c|!predicate(c,0,&mut add)){return None;}
-        // Output aliases and positional orders are intentionally not resolved
-        // here: they fall back to table scope rather than guessing.
+        // Positional/ALL ordering only observes already projected
+        // coordinates. Output aliases still use the conservative fallback.
         for order in &s.order{
-            let OrderKey::Column(n)=&order.key else{return None;};
-            if s.aliases.iter().flatten().any(|alias|alias==&n.column)||!add(n){return None;}
+            match &order.key{
+                OrderKey::Column(n)=>{
+                    if s.aliases.iter().flatten().any(|alias|alias==&n.column)||!add(n){return None;}
+                }
+                OrderKey::Position(i) if *i<s.items.len()=>{},
+                OrderKey::All=>{},
+                _=>return None,
+            }
         }
         drop(add);
         // COUNT(*) without a predicate still depends on row shape. Pin
@@ -192,7 +198,9 @@ struct PartialResult{
     bytes:usize,
 }
 struct QueryPartials{
-    schema:[u8;32],
+    // All supported physical types are BIGINT. Exact ordered schema
+    // names bind the same selected lanes without tying reuse to row count.
+    schema:Vec<String>,
     headings:Vec<String>,
     blocks:Vec<([u8;32],std::sync::Arc<PartialResult>)>,
     bytes:usize,
@@ -264,7 +272,7 @@ impl Database{
         let entry=&self.catalog[&table];
         if entry.table.block_count()!=pins.blocks.len(){return Ok(None);}
         let mut partial=s.clone();partial.limit=None;partial.offset=0;
-        let old=memo.queries.get(sql_text).filter(|m|m.schema==pins.schema&&m.blocks.len()==pins.blocks.len()).cloned();
+        let old=memo.queries.get(sql_text).filter(|m|m.schema==entry.names).cloned();
         // Validate the full query on the empty input for native binding
         // and headings, including empty-table and aggregate semantics.
         let headings=if let Some(old)=&old{old.headings.clone()}else{
@@ -312,6 +320,7 @@ impl Database{
         }else{return Ok(None);};
         let mut stats=PairedResultStats{incremental:true,..PairedResultStats::default()};
         let mut retained=sql_text.len().saturating_add(256)
+            .saturating_add(entry.names.iter().map(|h|h.len().saturating_add(32)).sum::<usize>())
             .saturating_add(headings.iter().map(|h|h.len().saturating_add(32)).sum::<usize>());
         let mut blocks=Vec::with_capacity(pins.blocks.len());
         let mut all_rows=0usize;
@@ -363,7 +372,7 @@ impl Database{
                 finish_rows(rows,headings.clone(),&keys,s.offset,s.limit,self.limits.max_result_rows)?
             }
         };
-        memo.install(sql_text,QueryPartials{schema:pins.schema,headings,blocks,bytes:retained});
+        memo.install(sql_text,QueryPartials{schema:entry.names.clone(),headings,blocks,bytes:retained});
         Ok(Some((result,stats)))
     }
 }
