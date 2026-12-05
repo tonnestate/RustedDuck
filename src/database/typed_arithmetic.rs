@@ -1551,6 +1551,32 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             use crate::temporal::CalendarCall as C;
             let mut bound=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
             if !f.accepts_arity(bound.len()){return Err(error("invalid temporal function arity"));}
+            if *f==C::TimeBucket{
+                use LogicalType::*;
+                if matches!(&args[0],Scalar::Literal(None)){bound[0]=conditional_null(Interval);}
+                if bound[0].ty!=Interval{return Err(error("TIME_BUCKET width must be INTERVAL"));}
+                if matches!(&args[1],Scalar::Literal(None)){bound[1]=conditional_null(Timestamp);}
+                let timestamp=|t|matches!(t,Timestamp|TimestampS|TimestampMs|TimestampNs);
+                let convert=|b:&mut Bound,target|{
+                    if b.ty!=target{
+                        let old=std::mem::replace(b,conditional_null(target));
+                        *b=Bound{ty:target,kind:Kind::TemporalCast(Box::new(old),false)};
+                    }
+                };
+                if !timestamp(bound[1].ty)&&bound[1].ty!=Date{return Err(error("TIME_BUCKET requires DATE or TIMESTAMP"));}
+                if timestamp(bound[1].ty){convert(&mut bound[1],Timestamp);}
+                if bound.len()==3{
+                    if matches!(&args[2],Scalar::Literal(None)){bound[2]=conditional_null(Interval);}
+                    if bound[2].ty!=Interval{
+                        if !timestamp(bound[2].ty)&&bound[2].ty!=Date{return Err(error("TIME_BUCKET anchor must be INTERVAL, DATE or TIMESTAMP"));}
+                        if timestamp(bound[2].ty)||bound[1].ty==Timestamp{
+                            convert(&mut bound[1],Timestamp);
+                            convert(&mut bound[2],Timestamp);
+                        }
+                    }
+                }
+                return Ok(Bound{ty:bound[1].ty,kind:Kind::TemporalCall(*f,bound)});
+            }
             if matches!(f,C::ToInterval(_)|C::ToTimestamp|C::NormalizedInterval){
                 use crate::temporal::Part;
                 let target=match f{
@@ -2485,6 +2511,34 @@ impl Bound{
             Kind::TemporalCall(f,args)=>{
                 use crate::temporal::CalendarCall as C;
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                if *f==C::TimeBucket{
+                    use crate::temporal::{BucketAnchor,BucketWidth,Interval};
+                    let mut cache=BTreeMap::<(i64,i64),BucketWidth>::new();
+                    let mut values=Vec::with_capacity(n);
+                    let data_error=|e:String|QueryError::ScalarData(e);
+                    for i in 0..n{
+                        if inputs.iter().any(|lanes|lanes.first().and_then(|c|c.get(i)).is_none()){
+                            values.push(None);continue;
+                        }
+                        let hi=inputs[0][0].get(i).ok_or(QueryError::InvalidBindings)?;
+                        let lo=inputs[0].get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?;
+                        let key=(hi,lo);
+                        let width=if let Some(&v)=cache.get(&key){v}else{
+                            let v=BucketWidth::new(Interval::from_lanes(hi,lo)).map_err(data_error)?;
+                            if cache.len()<1024{cache.insert(key,v);}v
+                        };
+                        let value=inputs[1][0].get(i).ok_or(QueryError::InvalidBindings)?;
+                        let anchor=if args.len()==2{BucketAnchor::Default}else{
+                            let h=inputs[2][0].get(i).ok_or(QueryError::InvalidBindings)?;
+                            if args[2].ty==LogicalType::Interval{
+                                let l=inputs[2].get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?;
+                                BucketAnchor::Offset(Interval::from_lanes(h,l))
+                            }else{BucketAnchor::Origin(h)}
+                        };
+                        values.push(width.evaluate(self.ty,value,anchor).map_err(data_error)?);
+                    }
+                    return Ok(vec![crate::representation::choose(values)]);
+                }
                 if matches!(f,C::ToInterval(_)|C::ToTimestamp|C::NormalizedInterval){
                     use crate::temporal::{self,Interval,Part};
                     let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
@@ -7591,5 +7645,27 @@ mod interval_constructor_sql_tests{
         db.execute("INSERT INTO interval_quantity VALUES (1,31),(2,NULL),(3,-31)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT month(normalized_interval(to_days(n))),day(normalized_interval(to_days(n))),day(to_days(n)),epoch_us(to_timestamp(n)) FROM interval_quantity ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(1),Value::Integer(31),Value::Integer(31000000)],vec![Value::Null;4],vec![Value::Integer(-1),Value::Integer(-1),Value::Integer(-31),Value::Integer(-31000000)]]);
+    }
+}
+
+#[cfg(test)]
+mod time_bucket_sql_tests{
+    use super::*;
+    #[test]
+    fn date_and_timestamp_grids(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(time_bucket(INTERVAL '1 week',DATE '2000-01-02') AS VARCHAR),CAST(time_bucket(INTERVAL '2 months',DATE '2024-04-15') AS VARCHAR),CAST(time_bucket(INTERVAL '2 months',DATE '2024-04-15',DATE '2024-02-20') AS VARCHAR),epoch_us(time_bucket(INTERVAL '10 microseconds',make_timestamp(-1),make_timestamp(0))),epoch_us(time_bucket(INTERVAL '10 microseconds',make_timestamp(12),INTERVAL '3 microseconds'))").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("1999-12-27".into()),Value::Text("2024-03-01".into()),Value::Text("2024-04-01".into()),Value::Integer(-10),Value::Integer(3)]]);
+        for q in ["SELECT time_bucket(INTERVAL '0 days',DATE '2024-01-01')","SELECT time_bucket(INTERVAL '1 month 1 day',DATE '2024-01-01')"]{
+            assert!(db.execute(q).is_err());
+        }
+    }
+    #[test]
+    fn varying_widths_and_nullable_anchors(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE buckets(id BIGINT, w INTERVAL, d DATE, origin DATE)").unwrap();
+        db.execute("INSERT INTO buckets VALUES (1,INTERVAL '1 month',DATE '2024-05-17',DATE '2024-01-01'),(2,INTERVAL '1 week',DATE '2024-05-17',DATE '2024-05-13'),(3,NULL,DATE '2024-05-17',DATE '2024-01-01'),(4,INTERVAL '1 day',DATE '2024-05-17',NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(time_bucket(w,d,origin) AS VARCHAR) FROM buckets ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("2024-05-01".into())],vec![Value::Text("2024-05-13".into())],vec![Value::Null],vec![Value::Null]]);
     }
 }
