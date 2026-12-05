@@ -753,21 +753,60 @@ fn write_search(w:&mut Writer,result:&KnowledgeSearchResult,stats:KnowledgeSearc
 }
 
 
-// Lossless scalar transport for SQL metadata queries. Integers and
-// decimal values use strings to avoid JSON number precision loss.
-// Unsupported nested/temporal expression results fail explicitly.
+// Typed, bounded SQL result transport. Numeric values are decimal strings
+// rather than lossy JSON numbers. Nested values retain canonical bytes
+// and their schema; lists preserve each NULL lane.
+fn sql_tag(w:&mut Writer,tag:&str,value:&str)->Result<()>{
+    w.raw("{")?;w.string(tag)?;w.raw(":")?;w.string(value)?;w.raw("}")
+}
+fn sql_list<T>(w:&mut Writer,tag:&str,items:&[Option<T>],
+    mut emit:impl FnMut(&mut Writer,&T)->Result<()>)->Result<()>{
+    w.raw("{")?;w.string(tag)?;w.raw(":[")?;
+    for (i,item) in items.iter().enumerate(){
+        if i>0{w.raw(",")?;}
+        match item{Some(value)=>emit(w,value)?,None=>w.raw("null")?,}
+    }
+    w.raw("]}")
+}
 fn write_knowledge_sql_value(w:&mut Writer,v:&crate::database::Value)->Result<()>{
     use crate::database::Value;
+    use crate::types::LogicalType;
     match v{
         Value::Null=>w.raw("null"),
         Value::Boolean(v)=>w.raw(if *v{"true"}else{"false"}),
         Value::Text(v)=>w.string(v),
-        Value::Integer(v)=>{w.raw("{\"integer\":")?;w.string(&v.to_string())?;w.raw("}")},
-        Value::Count(v)|Value::Unsigned(v)=>{w.raw("{\"unsigned\":")?;w.string(&v.to_string())?;w.raw("}")},
-        Value::Decimal(v)=>{w.raw("{\"decimal\":")?;w.string(&v.to_string())?;w.raw("}")},
-        Value::Float(_)=>{w.raw("{\"float\":")?;w.string(&v.as_float().expect("float").to_string())?;w.raw("}")},
+        Value::Integer(v)=>sql_tag(w,"integer",&v.to_string()),
+        Value::Count(v)|Value::Unsigned(v)=>sql_tag(w,"unsigned",&v.to_string()),
+        Value::Decimal(v)=>sql_tag(w,"decimal",&v.to_string()),
+        Value::Float(_)=>sql_tag(w,"float",&v.as_float().expect("float").to_string()),
+        Value::Date(v)=>sql_tag(w,"date",&crate::temporal::format_date(*v)),
+        Value::Time(v)=>sql_tag(w,"time",&crate::temporal::format_time(*v)),
+        Value::Timestamp(v)=>sql_tag(w,"timestamp",&crate::temporal::format_timestamp(*v)),
+        Value::TimestampS(v)=>sql_tag(w,"timestamp_s",&crate::temporal::format_precise_timestamp(LogicalType::TimestampS,*v)),
+        Value::TimestampMs(v)=>sql_tag(w,"timestamp_ms",&crate::temporal::format_precise_timestamp(LogicalType::TimestampMs,*v)),
+        Value::TimestampNs(v)=>sql_tag(w,"timestamp_ns",&crate::temporal::format_precise_timestamp(LogicalType::TimestampNs,*v)),
+        Value::TimestampTz(v)=>sql_tag(w,"timestamptz",&crate::temporal::format_timestamp_tz(*v)),
+        Value::TimeTz(v)=>sql_tag(w,"timetz",&crate::temporal::format_time_tz(*v)),
+        Value::Interval(v)=>sql_tag(w,"interval",&v.format()),
+        Value::Uuid(v)=>sql_tag(w,"uuid",&crate::uuid::format(*v)),
         Value::Blob(v)=>{w.raw("{\"hex\":")?;w.hex(v)?;w.raw("}")},
-        _=>Err(MemoryJsonError::Invalid("unsupported knowledge SQL result type")),
+        Value::BitString(v)=>{w.raw("{\"bitstring_hex\":")?;w.hex(v)?;w.raw("}")},
+        Value::Nested(schema,v)=>{
+            w.raw("{\"nested\":{\"schema_hex\":")?;w.hex(schema)?;
+            w.raw(",\"value_hex\":")?;w.hex(v)?;w.raw("}}")
+        }
+        Value::Map(k,v,b)=>{
+            w.raw("{\"map\":{\"key_tag\":")?;w.string(&k.to_string())?;
+            w.raw(",\"value_tag\":")?;w.string(&v.to_string())?;
+            w.raw(",\"value_hex\":")?;w.hex(b)?;w.raw("}}")
+        }
+        Value::BigIntList(items)=>sql_list(w,"bigint_list",items,|w,v|w.string(&v.to_string())),
+        Value::UBigIntList(items)=>sql_list(w,"ubigint_list",items,|w,v|w.string(&v.to_string())),
+        Value::BoolList(items)=>sql_list(w,"boolean_list",items,|w,v|w.raw(if *v{"true"}else{"false"})),
+        Value::FloatList(items)=>sql_list(w,"float_list",items,|w,v|
+            w.string(&Value::Float(*v).as_float().expect("float").to_string())),
+        Value::DecimalList(items)=>sql_list(w,"decimal_list",items,|w,v|w.string(&v.to_string())),
+        Value::TextList(items)=>sql_list(w,"text_list",items,|w,v|w.string(v)),
     }
 }
 
@@ -2146,5 +2185,22 @@ mod knowledge_sql_protocol_tests{
         let req=r#"{"op":"knowledge_sql","at":"1","sql":"SELECT object_name FROM knowledge_objects","budget":{"projection_rows":"1"}}"#;
         assert!(s.execute_memory_json(req,l).is_err());
         assert_eq!(s.head("main").unwrap(),at);
+    }
+}
+
+#[cfg(test)]
+mod typed_sql_json_tests{
+    use super::*;
+    use crate::database::Value;
+    #[test]
+    fn exact_typed_transport_and_list_nulls(){
+        let mut w=Writer::new(1024);
+        write_knowledge_sql_value(&mut w,&Value::BigIntList(Arc::from([Some(i64::MAX),None,Some(i64::MIN)]))).unwrap();
+        assert_eq!(w.out,r#"{"bigint_list":["9223372036854775807",null,"-9223372036854775808"]}"#);
+        let mut w=Writer::new(1024);
+        write_knowledge_sql_value(&mut w,&Value::Uuid(0)).unwrap();
+        assert_eq!(w.out,r#"{"uuid":"00000000-0000-0000-0000-000000000000"}"#);
+        let mut w=Writer::new(8);
+        assert!(write_knowledge_sql_value(&mut w,&Value::Blob(Arc::from([1u8,2,3]))).is_err());
     }
 }
