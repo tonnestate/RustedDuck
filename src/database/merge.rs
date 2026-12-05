@@ -183,7 +183,7 @@ fn assign(row:&mut Row,plan:&[Assignment],block:&PredicateBlock,dictionary:&mut 
     }
     Ok(())
 }
-fn select_source(db:&mut Database,source:MergeSource)->Result<Entry,DatabaseError>{
+pub(super) fn select_source(db:&mut Database,source:MergeSource)->Result<Entry,DatabaseError>{
     match source{
         MergeSource::Table(name)=>super::mvcc::copy_entry(db.catalog.get(&name).ok_or_else(||error("unknown MERGE source table"))?),
         MergeSource::Query(query)=>{
@@ -268,13 +268,21 @@ fn validate_block(block:&mut PredicateBlock,required:&[usize],checks:&[crate::pr
     super::validate_check_block(checks,block)
 }
 impl Database{
-    pub(super) fn execute_merge(&mut self,name:String,spec:MergeSpec,returning:Option<Vec<ReturnItem>>)
+    pub(super) fn execute_merge(&mut self,name:String,mut spec:MergeSpec,returning:Option<Vec<ReturnItem>>)
         ->Result<(ResultSet,MutationTrace,usize),DatabaseError>{
         // Materialize the source once, before obtaining the target's
         // immutable view. Self-merges therefore also read original data.
         if !self.catalog.contains_key(&name){return Err(error("unknown MERGE target"));}
-        let source=select_source(self,spec.source)?;
-        let target=&self.catalog[&name];
+        let source=select_source(self,std::mem::replace(&mut spec.source,MergeSource::Table(String::new())))?;
+        self.execute_merge_materialized(name,spec,source,returning)
+    }
+
+    /// The caller can bind a session-local read source before removing
+    /// its catalog overlay. Only the persistent target enters mutation
+    /// validation, stable row tracking and WAL publication.
+    pub(super) fn execute_merge_materialized(&mut self,name:String,spec:MergeSpec,source:Entry,
+        returning:Option<Vec<ReturnItem>>)->Result<(ResultSet,MutationTrace,usize),DatabaseError>{
+        let target=self.catalog.get(&name).ok_or_else(||error("unknown MERGE target"))?;
         if spec.target_alias==spec.source_alias{return Err(error("duplicate MERGE relation alias"));}
         let tw=target.table.column_count();let sw=source.table.column_count();
         if source.rows.saturating_mul(sw)>MAX_CELLS{return Err(error("MERGE source cell limit"));}

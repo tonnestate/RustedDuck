@@ -488,10 +488,12 @@ impl Transaction{
         }
         Ok(result)
     }
-    fn track_merge(&mut self,name:String,spec:sql::MergeSpec,returning:Option<Vec<ReturnItem>>)
-        ->Result<ResultSet,DatabaseError>{
+    fn track_merge(&mut self,name:String,spec:sql::MergeSpec,returning:Option<Vec<ReturnItem>>,
+        source:Option<Entry>)->Result<ResultSet,DatabaseError>{
         let before=self.view.catalog.get(&name).ok_or_else(||error("unknown MERGE target"))?.rows;
-        let (result,trace,inserted)=self.view.execute_merge(name.clone(),spec,returning)?;
+        let (result,trace,inserted)=if let Some(source)=source{
+            self.view.execute_merge_materialized(name.clone(),spec,source,returning)?
+        }else{self.view.execute_merge(name.clone(),spec,returning)?};
         if self.schema_dirty(&name){return Ok(result);}
         let index=self.indices.get_mut(&name).ok_or_else(||error("missing MERGE row index"))?;
         if index.len()!=before{return Err(error("MERGE row index mismatch"));}
@@ -511,7 +513,11 @@ impl Transaction{
     // and Arrow. Do not execute a second SELECT to infer its schema.
     fn apply_result(&mut self,stmt:Statement,text:&str,typed:bool)
         ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
-        if !typed{return self.apply(stmt,text).map(|result|(Vec::new(),result));}
+        self.apply_result_with_source(stmt,text,typed,None)
+    }
+    fn apply_result_with_source(&mut self,stmt:Statement,text:&str,typed:bool,source:Option<Entry>)
+        ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
+        if !typed{return self.apply_with_source(stmt,text,source).map(|result|(Vec::new(),result));}
         let stmt=match stmt{
             Statement::Select(source)=>return self.view.select_typed(source).and_then(|(types,result)|{
                 Self::validate_result_types(&types,&result)?;
@@ -549,7 +555,7 @@ impl Transaction{
                 if types.len()>256{return Err(error("RETURNING field limit"));}
             }
         }
-        let result=self.apply(stmt,text)?;
+        let result=self.apply_with_source(stmt,text,source)?;
         Self::validate_result_types(&types,&result)?;
         Ok((types,result))
     }
@@ -561,7 +567,10 @@ impl Transaction{
             _=>Err(error("native result metadata width mismatch")),
         }
     }
-    fn apply(&mut self,stmt:Statement,_text:&str)->Result<ResultSet,DatabaseError>{
+    fn apply(&mut self,stmt:Statement,text:&str)->Result<ResultSet,DatabaseError>{
+        self.apply_with_source(stmt,text,None)
+    }
+    fn apply_with_source(&mut self,stmt:Statement,_text:&str,source:Option<Entry>)->Result<ResultSet,DatabaseError>{
         let Some(stmt)=self.view.resolve_conditional_ddl(stmt)? else{return Ok(ResultSet::Affected(0));};
         let (stmt,returning)=match stmt{
             Statement::Returning(inner,items)=>(*inner,Some(items)),other=>(other,None),
@@ -577,7 +586,7 @@ impl Transaction{
             Statement::Update(name,assignments,condition)=>self.track_rows(name,Some(assignments),condition,returning),
             Statement::Delete(name,condition)=>self.track_rows(name,None,condition,returning),
             Statement::Insert(name,columns,rows,action)=>self.track_insert(name,columns,rows,action,returning),
-            Statement::Merge(name,spec)=>self.track_merge(name,spec,returning),
+            Statement::Merge(name,spec)=>self.track_merge(name,spec,returning,source),
             other=>{
                 // Table DDL participates in the same versioned catalog.
                 // Type aliases have global dependency scope and retain a
@@ -739,6 +748,27 @@ fn apply_with_registered(tx:&mut Transaction,registered:&mut BTreeMap<String,Reg
             if !tx.view.catalog.contains_key(&name){return Err(error("unknown table"));}
             let needed=needed_registered(&tx.view,registered,&source);
             with_registered_arrow(&mut tx.view,registered,&needed,|view|view.prepare_insert_select(name,columns,by_name,source,action))?
+        }
+        Statement::Merge(name,mut spec)=>{
+            if !tx.view.catalog.contains_key(&name){return Err(error("unknown MERGE target"));}
+            let source=std::mem::replace(&mut spec.source,sql::MergeSource::Table(String::new()));
+            let needed=match &source{
+                sql::MergeSource::Table(table)=>{
+                    let mut needed=BTreeSet::new();
+                    if registered.contains_key(table){needed.insert(table.clone());}
+                    needed
+                }
+                sql::MergeSource::Query(query)=>{
+                    let Statement::Select(select)=sql::parse_with_types(query,&tx.view.type_aliases)
+                        .map_err(DatabaseError::Sql)? else{return Err(error("MERGE source requires a query"));};
+                    needed_registered(&tx.view,registered,&select)
+                }
+            };
+            let source=with_registered_arrow(&mut tx.view,registered,&needed,
+                |view|super::merge::select_source(view,source))?;
+            let stmt=Statement::Merge(name,spec);
+            let stmt=if let Some(items)=returning{Statement::Returning(Box::new(stmt),items)}else{stmt};
+            return tx.apply_result_with_source(stmt,text,typed,Some(source));
         }
         Statement::CreateAs(name,source)=>{
             let needed=needed_registered(&tx.view,registered,&source);
@@ -1827,6 +1857,35 @@ mod arrow_mvcc_tests{
     }
     fn reader(v:i64)->impl RecordBatchReader{
         let b=batch(v);let schema=b.schema();RecordBatchIterator::new(vec![Ok(b)],schema)
+    }
+    #[test]
+    fn arrow_merge_materializes_only_referenced_source_and_tracks_target(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        let calls=Arc::new(AtomicUsize::new(0));let unused=Arc::new(AtomicUsize::new(0));
+        let counted=|n:i64,calls:Arc<AtomicUsize>|{
+            let batch=batch(n);let schema=batch.schema();
+            RecordBatchIterator::new(std::iter::once_with(move||{
+                calls.fetch_add(1,Ordering::SeqCst);Ok(batch)
+            }),schema)
+        };
+        a.register_arrow_lazy("input",counted(7,calls.clone())).unwrap();
+        a.register_arrow_lazy("unused",counted(11,unused.clone())).unwrap();
+        a.execute("CREATE TABLE t(x BIGINT PRIMARY KEY,v BIGINT DEFAULT 0)").unwrap();
+        a.begin().unwrap();
+        let result=a.execute("MERGE INTO t USING input ON t.x=input.x WHEN NOT MATCHED THEN INSERT BY NAME RETURNING merge_action,x").unwrap();
+        let ResultSet::Rows{rows,..}=result else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("INSERT".into()),Value::Integer(7)]]);
+        assert_eq!(b.query_arrow("SELECT x FROM t").unwrap().num_rows(),0);
+        a.rollback().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        a.execute("MERGE INTO t USING (SELECT x FROM main.input) s ON t.x=s.x WHEN NOT MATCHED THEN INSERT BY NAME").unwrap();
+        a.execute("MERGE INTO t USING input ON t.x=input.x WHEN MATCHED THEN UPDATE SET v=t.v+1").unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst),1);assert_eq!(unused.load(Ordering::SeqCst),0);
+        let ResultSet::Rows{rows,..}=b.execute("SELECT x,v FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(7),Value::Integer(1)]]);
+        assert!(b.execute("SELECT x FROM input").is_err());
+        assert!(a.execute("MERGE INTO input USING t ON input.x=t.x WHEN MATCHED THEN DELETE").is_err());
+        a.unregister_arrow("unused").unwrap();assert_eq!(unused.load(Ordering::SeqCst),0);
     }
     #[test]
     fn lazy_arrow_only_consumes_referenced_sources_and_reuses_snapshot(){
