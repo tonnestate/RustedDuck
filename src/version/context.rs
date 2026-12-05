@@ -7,7 +7,8 @@ use std::collections::VecDeque;
 use sha2::{Digest,Sha256};
 mod planner;
 pub use planner::{ContextCandidate, ContextPlanLimits, ContextPlanError, ContextOmission,
-    ContextDecision, ContextPlanStats, ContextPlan};
+    ContextDecision, ContextPlanStats, ContextPlan, Criticality, CognitiveCandidate, CognitiveLimits,
+    CognitiveDisposition, CognitiveReceipt, CognitivePlan, CognitiveError};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ContextLimits {
