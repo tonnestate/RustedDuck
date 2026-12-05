@@ -9,7 +9,7 @@ use std::ptr;
 #[repr(C)]
 pub struct DuckHandle{pub internal_ptr:*mut c_void}
 enum Handle{
-    Database(u64),Connection(u64),Prepared(u64,Option<CString>),Logical(T),BorrowedLogical(Option<T>),NullLogical,
+    Database(u64),Connection(u64),Prepared(u64,Option<CString>),Logical(T,Option<String>),BorrowedLogical(Option<T>),NullLogical,
 }
 fn make_handle(value:Handle)->*mut DuckHandle{
     Box::into_raw(Box::new(DuckHandle{internal_ptr:Box::into_raw(Box::new(value)).cast()}))
@@ -30,7 +30,7 @@ unsafe fn release_handle(p:*mut *mut DuckHandle,kind:u8){
     if p.is_null()||!p.is_aligned(){return;}
     let raw=unsafe{*p};
     let Some(value)=(unsafe{handle(raw)})else{return;};
-    let valid=matches!((value,kind),(Handle::Database(_),0)|(Handle::Connection(_),1)|(Handle::Prepared(..),2)|(Handle::Logical(_),3)|(Handle::NullLogical,3));
+    let valid=matches!((value,kind),(Handle::Database(_),0)|(Handle::Connection(_),1)|(Handle::Prepared(..),2)|(Handle::Logical(..),3)|(Handle::NullLogical,3));
     if !valid{return;}
     let outer=unsafe{Box::from_raw(raw)};
     let inner=unsafe{Box::from_raw(outer.internal_ptr.cast::<Handle>())};
@@ -283,13 +283,45 @@ fn scalar_type(id:u32)->Option<T>{
     })
 }
 unsafe fn logical(p:*mut DuckHandle)->Option<T>{
-    match unsafe{handle(p)}?{Handle::Logical(t)|Handle::BorrowedLogical(Some(t))=>Some(*t),_=>None}
+    match unsafe{handle(p)}?{Handle::Logical(t,_)|Handle::BorrowedLogical(Some(t))=>Some(*t),_=>None}
 }
-fn logical_handle(t:Option<T>)->*mut DuckHandle{t.map_or(ptr::null_mut(),|t|make_handle(Handle::Logical(t)))}
+fn logical_handle(t:Option<T>)->*mut DuckHandle{t.map_or(ptr::null_mut(),|t|make_handle(Handle::Logical(t,None)))}
 unsafe fn schema(p:*mut DuckHandle)->Option<N>{
     nested::catalog_schema(unsafe{logical(p)}?).ok()
 }
 fn schema_handle(t:N)->*mut DuckHandle{logical_handle(nested::catalog_type(&t).ok())}
+// An owned logical type handle may carry a catalog alias. Native catalog
+// registration preserves the structural type, not a new nominal domain.
+#[no_mangle]pub unsafe extern "C" fn duckdb_logical_type_get_alias(p:*mut DuckHandle)->*mut c_char{
+    match unsafe{handle(p)}{
+        Some(Handle::Logical(_,Some(name)))=>allocated(name.as_bytes(),true).cast(),
+        _=>ptr::null_mut(),
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_logical_type_set_alias(p:*mut DuckHandle,name:*const c_char){
+    if p.is_null()||!p.is_aligned(){return;}
+    let inner=unsafe{(*p).internal_ptr}.cast::<Handle>();
+    if inner.is_null()||!inner.is_aligned(){return;}
+    let Some(Handle::Logical(_,alias))=(unsafe{inner.as_mut()})else{return;};
+    if name.is_null(){*alias=None;return;}
+    match unsafe{c_input(name,1024)}{
+        Ok(bytes)=>match std::str::from_utf8(bytes){
+            Ok(name)=>*alias=(!name.is_empty()).then(||name.to_owned()),
+            Err(_)=>vector_failure("invalid logical type alias UTF-8"),
+        },
+        Err((_,s))=>vector_failure(&s),
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_register_logical_type(conn:*mut DuckHandle,p:*mut DuckHandle,info:*mut c_void)->u32{
+    u32::from(boundary(||{
+        if !info.is_null(){return Err(fault(ERROR,"unsupported create-type metadata"));}
+        let id=unsafe{handle_id(conn,1)}.ok_or_else(invalid)?;
+        let Some(Handle::Logical(t,Some(name)))=(unsafe{handle(p)})else{return Err(fault(ERROR,"logical type alias required"));};
+        let name=name.to_ascii_lowercase();
+        let c=connection(id)?;let mut c=c.lock().map_err(|_|poisoned())?;
+        c.register_native_type_alias(&name,*t).map_err(db_fault)?;Ok(OK)
+    })!=OK)
+}
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_column_type(result:*mut DuckResult,col:u64)->u32{
     let Ok(col)=usize::try_from(col)else{return 0;};
@@ -2944,10 +2976,11 @@ impl DuckCastFunction{
                 let mut input=DuckVector::new(input_shape.clone(),C_VECTOR_SIZE,false)?;
                 let mut output=DuckVector::new(output_shape.clone(),C_VECTOR_SIZE,false)?;
                 for (i,&row) in indices.iter().enumerate(){input.write_value(i,&rows[row][0])?;}
+                let output_ptr=ptr::addr_of_mut!(output);
                 let mut info=DuckCastInfo{extra:extra.as_ref().map_or(0,|v|v.data),try_cast,
-                    error:None,row_error:None,failed_rows:vec![false;indices.len()],output:&mut output};
+                    error:None,row_error:None,failed_rows:vec![false;indices.len()],output:output_ptr};
                 LAST_ERROR.with(|e|e.borrow_mut().clear());
-                let success=unsafe{callback(&mut info,indices.len() as u64,&mut input,&mut output)};
+                let success=unsafe{callback(&mut info,indices.len() as u64,&mut input,output_ptr)};
                 let diagnostic=LAST_ERROR.with(|e|e.borrow().clone());
                 if !diagnostic.is_empty(){return Err(diagnostic);}
                 if let Some(error)=info.error{
@@ -3041,6 +3074,47 @@ mod c_cast_function_tests{
                 }
             }
             success
+        }
+    }
+    unsafe extern "C" fn text_identity(_: *mut DuckScalarInfo,input:*mut DuckDataChunk,out:*mut DuckVector){
+        unsafe{
+            let col=duckdb_data_chunk_get_vector(input,0);
+            let n=duckdb_data_chunk_get_size(input) as usize;
+            let data=duckdb_vector_get_data(col).cast::<DuckStringT>();
+            for i in 0..n{
+                let s=data.add(i);
+                let len=duckdb_string_t_length(*s);
+                duckdb_vector_assign_string_element_len(out,i as u64,duckdb_string_t_data(s),len as u64);
+            }
+        }
+    }
+    #[test]fn implicit_cast_and_type_alias_admit_native_sql(){
+        unsafe{
+            let(mut db,mut conn)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);assert_eq!(duckdb_connect(db,&mut conn),0);
+            let(mut source,mut target)=(duckdb_create_logical_type(5),duckdb_create_logical_type(17));
+            let mut cast=duckdb_create_cast_function();
+            duckdb_cast_function_set_source_type(cast,source);duckdb_cast_function_set_target_type(cast,target);
+            duckdb_cast_function_set_implicit_cast_cost(cast,10);
+            duckdb_cast_function_set_function(cast,Some(int_to_text));
+            assert_eq!(duckdb_register_cast_function(conn,cast),0);duckdb_destroy_cast_function(&mut cast);
+            let mut fun=duckdb_create_scalar_function();
+            duckdb_scalar_function_set_name(fun,b"rd_accept_text\0".as_ptr().cast());
+            duckdb_scalar_function_add_parameter(fun,target);duckdb_scalar_function_set_return_type(fun,target);
+            duckdb_scalar_function_set_function(fun,Some(text_identity));
+            assert_eq!(duckdb_register_scalar_function(conn,fun),0);duckdb_destroy_scalar_function(&mut fun);
+            duckdb_logical_type_set_alias(source,b"rd_number\0".as_ptr().cast());
+            let alias=duckdb_logical_type_get_alias(source);
+            assert_eq!(CStr::from_ptr(alias).to_bytes(),b"rd_number");duckdb_free(alias.cast());
+            assert_eq!(duckdb_register_logical_type(conn,source,ptr::null_mut()),0);
+            duckdb_destroy_logical_type(&mut source);duckdb_destroy_logical_type(&mut target);
+            let mut result=DuckResult::default();
+            assert_eq!(duckdb_query(conn,b"CREATE TABLE t(x rd_number); INSERT INTO t VALUES (7)\0".as_ptr().cast(),&mut result),0);
+            duckdb_destroy_result(&mut result);
+            assert_eq!(duckdb_query(conn,b"SELECT rd_accept_text(x) FROM t\0".as_ptr().cast(),&mut result),0);
+            let text=duckdb_value_varchar(&mut result,0,0);
+            assert!(!text.is_null());assert_eq!(CStr::from_ptr(text).to_bytes(),b"rd:7");duckdb_free(text.cast());
+            duckdb_destroy_result(&mut result);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
     #[test]fn cast_and_try_cast_are_database_scoped_and_preserve_good_rows(){
