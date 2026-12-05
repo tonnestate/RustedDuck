@@ -22,15 +22,16 @@ pub(super) fn project(db:&mut Database,store:&VersionStore,at:CommitId,
 }
 
 pub(super) fn capture(db:&mut Database,store:&mut VersionStore,branch:&str,expected:CommitId,
-    sql:&str,l:UnifiedLimits,payload_budget:usize,reply_budget:usize)->Result<String>{
+    sql:&str,l:UnifiedLimits,warm:&crate::database::storage::PairedLaneMemo,
+    memo:&mut crate::database::knowledge_view::PairedResultMemo,payload_budget:usize,reply_budget:usize)->Result<String>{
     // Check branch authority before executing the SELECT. The paired
     // transaction independently checks its entire generation token.
     let head=store.head(branch).map_err(MemoryJsonError::Version)?;
     if head!=expected{return Err(UnifiedError::StaleRevision);}
     if l.batch.json.max_edits<1{return Err(UnifiedError::Limit("observation edits"));}
     let snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
-    let (tables,columns,blocks)=freshness::observation_tables(db,sql,l)?;
-    let result=db.execute_snapshot_select(sql)?;
+    let (tables,columns,blocks)=freshness::observation_tables(db,sql,l,warm)?;
+    let (result,result_stats)=db.paired_incremental_select(sql,blocks.as_ref(),memo)?;
     let max=payload_budget.min(l.archive.max_payload_bytes)
         .min(l.batch.json.context.max_logical_payload_bytes);
     let bytes=encode_sql_observation(sql,&snapshot,tables.as_ref(),columns.as_ref(),blocks.as_ref(),&result,max)?;
@@ -40,12 +41,12 @@ pub(super) fn capture(db:&mut Database,store:&mut VersionStore,branch:&str,expec
     let revision=Revision::from_payload(key.clone(),&bytes).map_err(MemoryJsonError::Knowledge)?;
     if let Some(old)=store.get(expected,&key).map_err(MemoryJsonError::Version)?{
         if old!=bytes.as_slice(){return Err(UnifiedError::Invalid("observation identity collision"));}
-        return Ok(sql_observation_reply(expected,&revision,false,reply_budget)?);
+        return Ok(sql_observation_reply(expected,&revision,false,result_stats,reply_budget)?);
     }
     // Reserve the complete response before the staged commit, using the
     // next local commit ID. A failure still discards the entire batch.
     let next=CommitId(store.commit_count());
-    let reply=sql_observation_reply(next,&revision,true,reply_budget)?;
+    let reply=sql_observation_reply(next,&revision,true,result_stats,reply_budget)?;
     let at=store.commit(branch,expected,vec![Edit::Put(key,bytes)],"capture SQL observation")
         .map_err(MemoryJsonError::Version)?;
     if at!=next{return Err(UnifiedError::Invalid("observation commit identity"));}
