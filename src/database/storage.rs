@@ -1223,4 +1223,20 @@ mod paired_lane_memo_tests{
         oversized[pins_at..pins_at+4].copy_from_slice(&4097u32.to_le_bytes());
         assert!(PairedLaneMemo::decode_memo(&oversized).is_err());
     }
+    #[test]
+    fn legacy_dense_memo_decodes_without_inventing_sparse_holes(){
+        let mut bytes=1u32.to_le_bytes().to_vec();
+        for key in ["t","x"]{
+            bytes.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(key.as_bytes());
+        }
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8;32]);
+        bytes.extend_from_slice(&[255u8;32]);
+        let memo=PairedLaneMemo::decode_memo(&bytes).unwrap();
+        let pins=memo.lanes.get(&("t".to_owned(),"x".to_owned())).unwrap();
+        assert_eq!(pins.as_slice(),&[Some([0;32]),Some([255;32])]);
+        let sparse=memo.encode_memo().unwrap();
+        assert!(PairedLaneMemo::decode_memo(&sparse).unwrap()==memo);
+    }
 }
