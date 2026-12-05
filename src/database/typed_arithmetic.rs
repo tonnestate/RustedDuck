@@ -1551,6 +1551,41 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             use crate::temporal::CalendarCall as C;
             let mut bound=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
             if !f.accepts_arity(bound.len()){return Err(error("invalid temporal function arity"));}
+            if f.is_dynamic(){
+                use LogicalType::*;
+                if matches!(&args[0],Scalar::Literal(None)){bound[0]=conditional_null(Varchar);}
+                if bound[0].ty!=Varchar{return Err(error("date unit must be VARCHAR"));}
+                let difference=matches!(f,C::DynamicDiff|C::DynamicSub);
+                if matches!(&args[1],Scalar::Literal(None)){
+                    let ty=if difference&&!matches!(&args[2],Scalar::Literal(None)){bound[2].ty}else{Timestamp};
+                    bound[1]=conditional_null(ty);
+                }
+                if difference&&matches!(&args[2],Scalar::Literal(None)){bound[2]=conditional_null(bound[1].ty);}
+                let precise=|t|matches!(t,TimestampS|TimestampMs|TimestampNs);
+                let convert=|b:&mut Bound|{
+                    let old=std::mem::replace(b,conditional_null(Timestamp));
+                    *b=Bound{ty:Timestamp,kind:Kind::TemporalCast(Box::new(old),false)};
+                };
+                if *f!=C::DynamicPart{
+                    for b in &mut bound[1..]{if precise(b.ty){convert(b);}}
+                }
+                let ty=if difference{
+                    if bound[1].ty==Date&&bound[2].ty==Timestamp{convert(&mut bound[1]);}
+                    if bound[1].ty==Timestamp&&bound[2].ty==Date{convert(&mut bound[2]);}
+                    if bound[1].ty!=bound[2].ty||!matches!(bound[1].ty,Date|Timestamp|Time){
+                        return Err(error("unsupported temporal difference operands"));
+                    }
+                    BigInt
+                }else if *f==C::DynamicTrunc{
+                    match bound[1].ty{Date|Timestamp=>Timestamp,Interval=>Interval,_=>return Err(error("unsupported DATE_TRUNC input"))}
+                }else{
+                    if !matches!(bound[1].ty,Date|Timestamp|TimestampS|TimestampMs|TimestampNs|Time|TimeTz|Interval){
+                        return Err(error("unsupported DATE_PART input"));
+                    }
+                    BigInt
+                };
+                return Ok(Bound{ty,kind:Kind::TemporalCall(*f,bound)});
+            }
             // Legacy EPOCH_MS(BIGINT) is the inverse timestamp constructor.
             let mut call=*f;
             if call==C::EpochMs&&(integer_type(bound[0].ty)||matches!(&args[0],Scalar::Literal(Some(_)))){
@@ -2429,6 +2464,55 @@ impl Bound{
             Kind::TemporalCall(f,args)=>{
                 use crate::temporal::CalendarCall as C;
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                if f.is_dynamic(){
+                    use crate::temporal::{Part,Interval};
+                    let source=args[1].ty;
+                    let truncate=*f==C::DynamicTrunc;
+                    let difference=matches!(f,C::DynamicDiff|C::DynamicSub);
+                    let mut cache=BTreeMap::<i64,Part>::new();
+                    let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                    let infinite=|v:i64|match source{
+                        LogicalType::Date=>v==i64::from(i32::MIN)||v==i64::from(i32::MAX),
+                        LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs=>v==i64::MIN||v==i64::MAX,
+                        _=>false,
+                    };
+                    for i in 0..n{
+                        let value=(||->Result<Vec<Option<i64>>,QueryError>{
+                            let null=||vec![None;width];
+                            if inputs.iter().any(|lanes|lanes.first().and_then(|c|c.get(i)).is_none()){return Ok(null());}
+                            let unit=inputs[0][0].get(i).ok_or(QueryError::InvalidBindings)?;
+                            let v=inputs[1][0].get(i).ok_or(QueryError::InvalidBindings)?;
+                            let rhs=if difference{Some(inputs[2][0].get(i).ok_or(QueryError::InvalidBindings)?)}else{None};
+                            if !truncate&&(infinite(v)||rhs.is_some_and(infinite)){return Ok(null());}
+                            let part=if let Some(&part)=cache.get(&unit){part}else{
+                                let name=dictionary.get(unit).ok_or(QueryError::InvalidBindings)?;
+                                charge(work,name.len().checked_add(1).ok_or(QueryError::Overflow)?,1)?;
+                                let part=if truncate||difference{Part::parse_difference(name)}else{Part::parse(name)}
+                                    .ok_or_else(||QueryError::ScalarData(format!("unsupported date unit: {name}")))?;
+                                if cache.len()<1024{cache.insert(unit,part);}
+                                part
+                            };
+                            let data_error=|e:String|QueryError::ScalarData(e);
+                            if let Some(rhs)=rhs{
+                                return Ok(vec![part.difference(source,v,rhs,*f==C::DynamicSub).map_err(data_error)?]);
+                            }
+                            if part.output_type(source,truncate)!=Some(self.ty){
+                                return Err(QueryError::ScalarData("date unit is not supported for input type".into()));
+                            }
+                            if source==LogicalType::Interval{
+                                let low=inputs[1].get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?;
+                                let interval=Interval::from_lanes(v,low);
+                                if truncate{
+                                    let (h,l)=part.truncate_interval(interval).map_err(data_error)?.lanes();
+                                    Ok(vec![Some(h),Some(l)])
+                                }else{Ok(vec![Some(part.interval_part(interval).map_err(data_error)?)])}
+                            }else{Ok(vec![part.evaluate(source,v,truncate).map_err(data_error)?])}
+                        })()?;
+                        if value.len()!=width{return Err(QueryError::InvalidBindings);}
+                        for (lane,v) in out.iter_mut().zip(value){lane.push(v);}
+                    }
+                    return Ok(out.into_iter().map(crate::representation::choose).collect());
+                }
                 if matches!(f,C::DayName|C::MonthName){
                     let names:&[&str]=if *f==C::DayName{
                         &["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
@@ -7412,5 +7496,25 @@ mod extended_temporal_diff_trunc_sql_tests{
         let ResultSet::Rows{rows,..}=db.execute("SELECT month(date_trunc('year',v)),year(date_trunc('year',v)),day(date_trunc('week',v)),hour(date_trunc('hour',v)),minute(date_trunc('hour',v)),typeof(date_trunc('day',v)) FROM trunc_intervals ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(&rows[0][..5],&[Value::Integer(0),Value::Integer(1),Value::Integer(7),Value::Integer(1),Value::Integer(0)]);
         assert_eq!(&rows[1][..5],&[Value::Null;5]);
+    }
+}
+
+#[cfg(test)]
+mod dynamic_temporal_unit_sql_tests{
+    use super::*;
+    #[test]
+    fn varying_units_and_nulls_share_native_calendar_semantics(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE dynamic_dates(id BIGINT, u VARCHAR, d DATE, e DATE)").unwrap();
+        db.execute("INSERT INTO dynamic_dates VALUES (1,'year','1999-12-31','2000-01-01'),(2,'month','2024-01-31','2024-02-29'),(3,NULL,'2024-01-01','2024-02-01'),(4,'day',NULL,'2024-01-01')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT date_part(u,d),date_diff(u,d,e),date_sub(u,d,e),year(date_trunc(u,d)) FROM dynamic_dates ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1999),Value::Integer(1),Value::Integer(0),Value::Integer(1999)],vec![Value::Integer(1),Value::Integer(1),Value::Integer(1),Value::Integer(2024)],vec![Value::Null;4],vec![Value::Null;4]]);
+        assert!(db.execute("SELECT date_part(concat('bad','unit'),DATE '2024-01-01')").is_err());
+    }
+    #[test]
+    fn computed_units_and_interval_truncation(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT date_part(concat('mo','nth'),DATE '2024-02-29'),date_diff(concat('da','y'),DATE '2024-01-01',DATE '2024-01-03'),day(date_trunc(concat('we','ek'),INTERVAL '9 days 1 hour')),date_part(NULL,DATE '2024-01-01'),date_diff(NULL,DATE '2024-01-01',DATE '2024-02-01')").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(2),Value::Integer(7),Value::Null,Value::Null]]);
     }
 }
