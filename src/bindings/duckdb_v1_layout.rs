@@ -808,6 +808,15 @@ pub const DUCKDB_V1_IMPLEMENTED_SYMBOLS:&[&str]=&[
     "duckdb_destroy_selection_vector",
     "duckdb_selection_vector_get_data_ptr",
     "duckdb_vector_copy_sel",
+    "duckdb_from_date",
+    "duckdb_to_date",
+    "duckdb_from_time",
+    "duckdb_to_time",
+    "duckdb_from_timestamp",
+    "duckdb_to_timestamp",
+    "duckdb_is_finite_timestamp_s",
+    "duckdb_is_finite_timestamp_ms",
+    "duckdb_is_finite_timestamp_ns",
 ];
 pub fn duckdb_v1_missing_slots()->Vec<&'static str>{
     DUCKDB_V1_SLOTS.iter().copied().filter(|s|!DUCKDB_V1_IMPLEMENTED_SYMBOLS.contains(s)).collect()
