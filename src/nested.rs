@@ -915,6 +915,56 @@ pub(crate) fn catalog_sql_type(t:LogicalType)->Result<String,NestedError>{
     }
     spelling(&catalog_schema(t)?)
 }
+/// Render catalog-encoded values as typed JSON, not SQL display text.
+/// The native decoder validates the descriptor and payload before export.
+pub fn json_catalog_nested(schema_bytes:&[u8],bytes:&[u8])->Result<String,NestedError>{
+    let schema=NestedType::decode_schema(schema_bytes)?;
+    let value=schema.decode_value(bytes)?;
+    crate::json::to_json(&schema,&value).map_err(|e|match e{
+        crate::json::Error::Limit=>NestedError::Limit,
+        _=>NestedError::InvalidEncoding,
+    })
+}
+pub fn json_catalog_map(key:u16,value:u16,bytes:&[u8])->Result<String,NestedError>{
+    let schema=catalog_map_schema(LogicalType::Map(key,value)).ok_or(NestedError::InvalidSchema)?;
+    let decoded=schema.decode_value(bytes)?;
+    crate::json::to_json(&schema,&decoded).map_err(|e|match e{
+        crate::json::Error::Limit=>NestedError::Limit,
+        _=>NestedError::InvalidEncoding,
+    })
+}
+
+#[cfg(test)]
+mod nested_json_export_tests{
+    use super::*;
+    #[test]
+    fn struct_list_union_enum_map_and_json_are_typed(){
+        let text=NestedType::Scalar(LogicalType::Varchar);
+        let schema=NestedType::Struct(vec![
+            Field{name:"items".into(),ty:NestedType::List(Box::new(NestedType::Scalar(LogicalType::BigInt)))},
+            Field{name:"map".into(),ty:NestedType::Map(Box::new(text.clone()),Box::new(NestedType::Json))},
+            Field{name:"choice".into(),ty:NestedType::Union(vec![
+                Field{name:"number".into(),ty:NestedType::Scalar(LogicalType::BigInt)},
+                Field{name:"text".into(),ty:text.clone()},
+            ])},
+            Field{name:"label".into(),ty:NestedType::Enum(vec!["blue".into(),"red".into()])},
+            Field{name:"blob".into(),ty:NestedType::Scalar(LogicalType::Blob)},
+        ]);
+        let value=NestedValue::Struct(vec![
+            NestedValue::Sequence(vec![NestedValue::Integer(7),NestedValue::Null]),
+            NestedValue::Map(vec![(NestedValue::Text("x".into()),NestedValue::Json("{\"ok\":true}".into()))]),
+            NestedValue::Union(1,Box::new(NestedValue::Text("a\"b".into()))),
+            NestedValue::Enum(1),
+            NestedValue::Blob(vec![0x41]),
+        ]);
+        let descriptor=schema.encode_schema().unwrap();
+        let data=schema.encode_value(&value).unwrap();
+        let json=json_catalog_nested(&descriptor,&data).unwrap();
+        assert_eq!(json,r#"{"items":[7,null],"map":{"x":{"ok":true}},"choice":"a\"b","label":"red","blob":"A"}"#);
+        assert!(json_catalog_nested(&descriptor,&[]).is_err());
+    }
+}
+
 pub fn format_catalog_nested(schema_bytes:&[u8],bytes:&[u8])->Result<String,NestedError>{
     let schema=NestedType::decode_schema(schema_bytes)?;
     fn render(s:&NestedType,v:&NestedValue)->Result<String,NestedError>{
