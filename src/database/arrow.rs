@@ -549,6 +549,52 @@ impl Iterator for OwnedArrowTableReader{
 }
 impl RecordBatchReader for OwnedArrowTableReader{fn schema(&self)->SchemaRef{self.schema.clone()}}
 
+// The native physical coordinate for these types is exactly signed i64.
+// Other Arrow types must go through the ordinary conversion boundary.
+fn shared_import_blocks(batch:&RecordBatch,types:&[LogicalType])->Result<Option<Vec<crate::predicate::PredicateBlock>>,DatabaseError>{
+    use arrow_array::types::*;
+    use crate::predicate::{Column,PredicateBlock};
+    fn physical(a:&dyn Array,t:LogicalType)->Option<(ScalarBuffer<i64>,Option<&NullBuffer>)>{
+        macro_rules! lane{($ty:ty)=>{{
+            let a=a.as_any().downcast_ref::<PrimitiveArray<$ty>>()?;
+            Some((a.values().clone(),a.nulls()))
+        }};}
+        match (t,a.data_type()){
+            (LogicalType::BigInt,DataType::Int64)=>lane!(Int64Type),
+            (LogicalType::Time,DataType::Time64(TimeUnit::Microsecond))=>lane!(Time64MicrosecondType),
+            (LogicalType::TimestampS,DataType::Timestamp(TimeUnit::Second,None))=>lane!(TimestampSecondType),
+            (LogicalType::TimestampMs,DataType::Timestamp(TimeUnit::Millisecond,None))=>lane!(TimestampMillisecondType),
+            (LogicalType::Timestamp,DataType::Timestamp(TimeUnit::Microsecond,None))=>lane!(TimestampMicrosecondType),
+            (LogicalType::TimestampNs,DataType::Timestamp(TimeUnit::Nanosecond,None))=>lane!(TimestampNanosecondType),
+            (LogicalType::TimestampTz,DataType::Timestamp(TimeUnit::Microsecond,Some(_)))=>lane!(TimestampMicrosecondType),
+            _=>None,
+        }
+    }
+    let mut lanes=Vec::with_capacity(types.len());
+    for (i,&ty) in types.iter().enumerate(){
+        let Some((values,nulls))=physical(batch.column(i).as_ref(),ty)else{return Ok(None);};
+        if !batch.schema().field(i).is_nullable()&&nulls.is_some_and(|n|n.null_count()!=0){
+            return Err(error("Arrow non-nullable field contains NULL"));
+        }
+        lanes.push((values,nulls));
+    }
+    let mut blocks=Vec::new();
+    for start in (0..batch.num_rows()).step_by(crate::query::BLOCK_ROWS){
+        let len=crate::query::BLOCK_ROWS.min(batch.num_rows()-start);
+        let mut columns=Vec::with_capacity(lanes.len());
+        for ((values,nulls),&ty) in lanes.iter().zip(types){
+            let nulls=nulls.map(|n|n.slice(start,len));
+            let c=Column::from_arrow_i64(values.slice(start,len),nulls.as_ref())
+                .map_err(|e|error(format!("Arrow physical column: {e:?}")))?;
+            if !ty.accepts(c.range()){return Err(error("Arrow physical domain overflow"));}
+            columns.push(c);
+        }
+        blocks.push(PredicateBlock::from_columns(len,columns,super::cache_limit())
+            .map_err(|e|error(format!("Arrow physical block: {e:?}")))?);
+    }
+    Ok(Some(blocks))
+}
+
 /// The mode is explicit: CREATE never replaces a table, APPEND never
 /// changes its schema. Both are atomic over the complete reader.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -616,6 +662,17 @@ impl Database{
             total=total.checked_add(batch.num_rows()).ok_or_else(||error("Arrow row count overflow"))?;
             if total>self.limits.max_table_rows.saturating_sub(existing){return Err(error("Arrow table row limit"));}
             if batch.num_rows()==0{continue;}
+            // CREATE has no CHECK, foreign or key constraints; NOT NULL
+            // and the exact physical domain are validated before admission.
+            // APPEND uses the existing constraint-aware insertion path.
+            if mode==ImportMode::Create{
+                if let Some(blocks)=shared_import_blocks(&batch,&types)?{
+                    let entry=staged.catalog.get_mut(&key).ok_or_else(||error("missing Arrow import table"))?;
+                    entry.table.blocks.extend(blocks);
+                    entry.rows=existing.checked_add(total).ok_or_else(||error("Arrow row count overflow"))?;
+                    continue;
+                }
+            }
             // Do not turn the entire input into SQL text. Native insertion
             // validates logical values, NOT NULL, keys and foreign keys.
             let rows=(0..batch.num_rows()).map(|i|{
@@ -714,6 +771,17 @@ mod tests{
         let mut db=Database::default();
         db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
         assert_eq!(rows(&mut db,"SELECT x FROM t"),vec![vec![Value::Integer(7)],vec![Value::Null],vec![Value::Null],vec![Value::Null],vec![Value::Integer(9)]]);
+    }
+    #[test]
+    fn arrow_create_retains_producer_value_buffer(){
+        let a=Int64Array::from(vec![Some(-5),None,Some(91)]);
+        let ptr=a.values().as_ptr();
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true)]));
+        let b=RecordBatch::try_new(schema.clone(),vec![Arc::new(a)]).unwrap();
+        let mut db=Database::default();
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
+        assert_eq!(db.catalog["t"].table.blocks[0].column(0).unwrap().flat_values().unwrap().as_ptr(),ptr);
+        assert_eq!(rows(&mut db,"SELECT x FROM t"),vec![vec![Value::Integer(-5)],vec![Value::Null],vec![Value::Integer(91)]]);
     }
     #[test]
     fn typed_query_keeps_empty_schema_and_nullable_values(){
