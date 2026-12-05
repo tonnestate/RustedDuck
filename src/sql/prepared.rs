@@ -9,10 +9,25 @@ const MAX_BOUND_BYTES:usize=1_048_576;
 pub enum ParameterValue{
     Null,Boolean(bool),Signed(i128),Unsigned(u128),Double(f64),
     Decimal(crate::numeric::Decimal),Text(String),
+    /// Validated domain plus its canonical logical literal. Use
+    /// typed_text or blob to construct; execution validates again.
+    TypedText(LogicalType,String),
 }
 impl ParameterValue{
-    pub(crate) fn admission_bytes(&self)->usize{
-        match self{Self::Text(s)=>s.len().saturating_mul(2).saturating_add(2),_=>128}
+    pub fn admission_bytes(&self)->usize{
+        match self{
+            Self::Text(s)=>s.len().saturating_mul(2).saturating_add(2),
+            Self::TypedText(_,s)=>s.len().saturating_mul(2).saturating_add(128),
+            _=>128,
+        }
+    }
+    pub fn typed_text(ty:LogicalType,text:&str)->Result<Self,String>{
+        let (_,canonical)=canonical_typed(ty,text)?;
+        Ok(Self::TypedText(ty,canonical))
+    }
+    pub fn blob(bytes:&[u8])->Result<Self,String>{
+        if bytes.len()>MAX_BOUND_BYTES/2{return Err("BLOB parameter byte limit".into());}
+        Self::typed_text(LogicalType::Blob,&crate::blob::format(bytes))
     }
     fn tokens(&self)->Result<Vec<Token>,String>{
         fn signed(negative:bool,t:Token)->Vec<Token>{
@@ -34,8 +49,51 @@ impl ParameterValue{
                 signed(text.starts_with('-'),Token::Real(real))
             }
             Self::Text(s)=>vec![Token::Text(s.clone())],
+            Self::TypedText(ty,s)=>{
+                let (name,text)=canonical_typed(*ty,s)?;
+                vec![Token::Word(name.into()),Token::Text(text)]
+            },
         })
     }
+}
+// Canonicalization uses the native domain codecs. No executable SQL
+// is accepted here. Reject excess fractional precision rather than
+// silently truncating client-provided timestamp values.
+pub(super) fn canonical_typed(ty:LogicalType,text:&str)->Result<(&'static str,String),String>{
+    use LogicalType::*;
+    use crate::temporal as t;
+    if text.len()>MAX_BOUND_BYTES{return Err("typed parameter byte limit".into());}
+    let digits=match ty{Time|Timestamp|TimestampTz|TimeTz=>Some(6),TimestampS=>Some(0),TimestampMs=>Some(3),TimestampNs=>Some(9),_=>None};
+    if let Some(max)=digits{
+        if let Some((_,tail))=text.split_once('.'){
+            if tail.bytes().take_while(|c|c.is_ascii_digit()).skip(max).any(|c|c!=b'0'){
+                return Err("temporal parameter would lose fractional precision".into());
+            }
+        }
+    }
+    let (name,value)=match ty{
+        Date=>("date",t::format_date(t::parse_date(text)?)),
+        Time=>("time",t::format_time(t::parse_time(text)?)),
+        Timestamp=>("timestamp",t::format_timestamp(t::parse_timestamp(text)?)),
+        TimestampS|TimestampMs|TimestampNs=>{
+            let coordinate=t::parse_coordinate(ty,text)?;
+            let name=match ty{TimestampS=>"timestamp_s",TimestampMs=>"timestamp_ms",_=>"timestamp_ns"};
+            let s=t::format_precise_timestamp(ty,coordinate);
+            if t::parse_coordinate(ty,&s)?!=coordinate{return Err("timestamp cannot roundtrip".into());}
+            (name,s)
+        }
+        TimestampTz=>("timestamptz",t::format_timestamp_tz(t::parse_timestamp_tz(text)?)),
+        TimeTz=>("timetz",t::format_time_tz(t::parse_time_tz(text)?)),
+        Interval=>("interval",t::Interval::parse(text)?.format()),
+        Uuid=>("uuid",crate::uuid::format(crate::uuid::parse(text)?)),
+        Blob=>("blob",crate::blob::format(&crate::blob::parse(text)?)),
+        BitString=>{crate::bitstring::BitString::parse(text)?;("bitstring",text.to_owned())},
+        _=>return Err("unsupported typed text parameter domain".into()),
+    };
+    if value.len().saturating_mul(2).saturating_add(128)>MAX_BOUND_BYTES{
+        return Err("typed parameter expanded byte limit".into());
+    }
+    Ok((name,value))
 }
 #[derive(Clone)]
 enum Part{Literal(Token),Parameter(usize)}
@@ -162,5 +220,43 @@ mod tests{
         assert!(a.execute_prepared(&p,&[ParameterValue::Signed(1)]).is_ok());
         a.commit().unwrap();
         assert!(a.execute_prepared(&p,&[ParameterValue::Signed(1)]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod typed_parameter_tests{
+    use super::*;
+    use crate::database::{MvccDatabase,ResultSet,Value};
+    #[test]fn typed_parameters_roundtrip_insert_select_and_predicate(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(b BLOB,d DATE,tm TIME,ts TIMESTAMP_NS,u UUID)").unwrap();
+        let data=[0u8,39,92,255,1];
+        let values=vec![ParameterValue::blob(&data).unwrap(),
+            ParameterValue::typed_text(LogicalType::Date,"2000-02-29").unwrap(),
+            ParameterValue::typed_text(LogicalType::Time,"12:34:56.123456").unwrap(),
+            ParameterValue::typed_text(LogicalType::TimestampNs,"1969-12-31 23:59:59.999999999").unwrap(),
+            ParameterValue::typed_text(LogicalType::Uuid,"00112233-4455-6677-8899-aabbccddeeff").unwrap()];
+        let p=PreparedSql::new("INSERT INTO t VALUES (?,?,?,?,?)").unwrap();
+        c.execute_prepared(&p,&values).unwrap();
+        let q=PreparedSql::new("SELECT b,d,tm,ts,u FROM t WHERE b=? AND d=?").unwrap();
+        let (types,r)=c.execute_prepared_typed(&q,&values[..2]).unwrap();
+        assert_eq!(types,vec![LogicalType::Blob,LogicalType::Date,LogicalType::Time,LogicalType::TimestampNs,LogicalType::Uuid]);
+        let ResultSet::Rows{rows,..}=r else{panic!("rows");};
+        assert_eq!(rows.len(),1);assert_eq!(rows[0][0],Value::Blob(std::sync::Arc::from(data.as_slice())));
+        assert_eq!(rows[0][2],Value::Time(45_296_123_456));assert_eq!(rows[0][3],Value::TimestampNs(-1));
+        let q=PreparedSql::new("SELECT ? AS b,? AS d FROM t").unwrap();
+        let (types,r)=c.execute_prepared_typed(&q,&values[..2]).unwrap();
+        assert_eq!(types,vec![LogicalType::Blob,LogicalType::Date]);
+        let ResultSet::Rows{rows,..}=r else{panic!("rows");};
+        assert_eq!(rows[0][0],Value::Blob(std::sync::Arc::from(data.as_slice())));
+    }
+    #[test]fn typed_values_reject_invalid_or_inexact_domains(){
+        assert!(ParameterValue::typed_text(LogicalType::Date,"2023-02-29").is_err());
+        assert!(ParameterValue::typed_text(LogicalType::Time,"12:00:00.0000001").is_err());
+        assert!(ParameterValue::typed_text(LogicalType::TimestampMs,"2000-01-01 00:00:00.1234").is_err());
+        assert!(ParameterValue::typed_text(LogicalType::Uuid,"not a uuid").is_err());
+        assert!(ParameterValue::typed_text(LogicalType::Blob,r"\xGG").is_err());
+        assert!(ParameterValue::typed_text(LogicalType::BigInt,"1").is_err());
+        assert!(ParameterValue::blob(&vec![255;MAX_BOUND_BYTES]).is_err());
     }
 }

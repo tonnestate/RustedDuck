@@ -736,7 +736,21 @@ impl Parser<'_> {
             else if has_bool{LogicalType::BoolList}else{LogicalType::BigIntList};
         Ok((format!("[{}]",fields.join(", ")),ty))
     }
+    // INSERT/UPDATE and literal predicates bind the canonical spelling
+    // using the existing target-column codecs. General scalar
+    // expressions preserve the explicit source type through Scalar::Cast.
+    fn typed_input(&mut self)->Result<Option<String>,String>{
+        let ty=match (self.peek(),self.tokens.get(self.at+1)){
+            (Some(Token::Word(w)),Some(Token::Text(_)))=>LogicalType::parse(w)
+                .filter(|t|t.is_temporal()||matches!(t,LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString)),
+            _=>None,
+        };
+        let Some(ty)=ty else{return Ok(None);};
+        self.next();let value=self.text_literal()?;
+        Ok(Some(prepared::canonical_typed(ty,&value)?.1))
+    }
     fn input(&mut self)->Result<Option<Input>,String>{
+        if let Some(text)=self.typed_input()?{return Ok(Some(Input::Text(text)));}
         if self.peek()==Some(&Token::LB){return Ok(Some(Input::Text(self.sequence_literal()?.0)));}
         if let Some(n)=self.real_literal(){return Ok(Some(Input::Real(n)));}
         if matches!(self.peek(),Some(Token::Text(_))){
@@ -2142,6 +2156,7 @@ impl Parser<'_> {
         self.comparison_literal(n,op)
     }
     fn comparison_literal(&mut self,n:Name,op:Compare)->Result<Condition,String>{
+        if let Some(text)=self.typed_input()?{return Ok(Condition::TextCompare(n,op,text));}
         if self.peek()==Some(&Token::LB){return Ok(Condition::TextCompare(n,op,self.sequence_literal()?.0));}
         if matches!(self.peek(),Some(Token::Text(_))){
             return Ok(Condition::TextCompare(n,op,self.text_literal()?));

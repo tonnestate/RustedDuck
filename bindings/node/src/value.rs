@@ -14,6 +14,7 @@ pub struct Parameter{
     pub number:Option<f64>,
     pub boolean:Option<bool>,
     pub text:Option<String>,
+    pub bytes:Option<Buffer>,
     pub precision:Option<u32>,
     pub scale:Option<u32>,
 }
@@ -39,7 +40,7 @@ fn signed_value(n:&BigInt)->Result<i128>{
 fn convert(p:Parameter)->Result<ParameterValue>{
     let count=usize::from(p.integer.is_some())+usize::from(p.number.is_some())+
         usize::from(p.boolean.is_some())+usize::from(p.text.is_some())+
-        usize::from(p.precision.is_some())+usize::from(p.scale.is_some());
+        usize::from(p.precision.is_some())+usize::from(p.scale.is_some())+usize::from(p.bytes.is_some());
     match p.kind.as_str(){
         "null" if count==0=>Ok(ParameterValue::Null),
         "boolean" if count==1=>p.boolean.map(ParameterValue::Boolean).ok_or_else(||invalid("missing boolean")),
@@ -60,6 +61,16 @@ fn convert(p:Parameter)->Result<ParameterValue>{
             Ok(ParameterValue::Double(n))
         }
         "text" if count==1=>p.text.map(ParameterValue::Text).ok_or_else(||invalid("missing text")),
+        "blob" if count==1=>ParameterValue::blob(p.bytes.as_ref().ok_or_else(||invalid("missing Buffer"))?.as_ref()).map_err(invalid),
+        kind @ ("date"|"time"|"timestamp"|"timestamp_s"|"timestamp_ms"|"timestamp_ns"|"timestamptz"|"timetz"|"uuid"|"interval"|"bitstring") if count==1=>{
+            let ty=match kind{
+                "date"=>LogicalType::Date,"time"=>LogicalType::Time,"timestamp"=>LogicalType::Timestamp,
+                "timestamp_s"=>LogicalType::TimestampS,"timestamp_ms"=>LogicalType::TimestampMs,"timestamp_ns"=>LogicalType::TimestampNs,
+                "timestamptz"=>LogicalType::TimestampTz,"timetz"=>LogicalType::TimeTz,"uuid"=>LogicalType::Uuid,
+                "interval"=>LogicalType::Interval,_=>LogicalType::BitString,
+            };
+            ParameterValue::typed_text(ty,&p.text.ok_or_else(||invalid("missing typed text"))?).map_err(invalid)
+        },
         "decimal" if count==3=>{
             let precision=p.precision.ok_or_else(||invalid("missing decimal precision"))?;
             let scale=p.scale.ok_or_else(||invalid("missing decimal scale"))?;
@@ -80,7 +91,7 @@ pub(super) fn bind_parameters(p:&PreparedSql,values:Vec<Parameter>)->Result<Vec<
     let mut bytes=0usize;let mut result=Vec::with_capacity(values.len());
     for v in values{
         let value=convert(v)?;
-        let size=match &value{ParameterValue::Text(s)=>s.len().saturating_mul(2).saturating_add(2),_=>128};
+        let size=value.admission_bytes();
         bytes=bytes.checked_add(size).ok_or_else(||invalid("parameter byte budget overflow"))?;
         if bytes>1_048_576{return Err(invalid("parameter byte budget"));}
         result.push(value);
@@ -165,7 +176,7 @@ pub(super) fn type_name(ty:LogicalType)->String{
 mod tests{
     use super::*;
     fn parameter(kind:&str)->Parameter{
-        Parameter{kind:kind.into(),integer:None,number:None,boolean:None,text:None,precision:None,scale:None}
+        Parameter{kind:kind.into(),integer:None,number:None,boolean:None,text:None,bytes:None,precision:None,scale:None}
     }
     #[test]
     fn bigint_preserves_128_bit_boundaries(){

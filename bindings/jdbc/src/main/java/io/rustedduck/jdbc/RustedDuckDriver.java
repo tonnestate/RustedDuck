@@ -240,6 +240,8 @@ public final class RustedDuckDriver implements Driver {
                         set((Integer)a[0],Param.of(a[1]));return null;
                     case "setBoolean":case "setByte":case "setShort":case "setInt":case "setLong":
                     case "setFloat":case "setDouble":case "setBigDecimal":case "setString":case "setNString":
+                    case "setBytes":case "setDate":case "setTime":case "setTimestamp":
+                        if(a.length!=2)throw unsupported("Calendar or stream parameter conversion");
                         set((Integer)a[0],Param.of(a[1]));return null;
                     case "getParameterMetaData":requirePrepared();return proxy(ParameterMetaData.class,new Params(parameterCount));
                     case "addBatch":
@@ -294,6 +296,17 @@ public final class RustedDuckDriver implements Driver {
             if(o==null)return new Param(0,Native.EMPTY);
             if(o instanceof Boolean v)return new Param(4,new byte[]{(byte)(v?1:0)});
             if(o instanceof String v)return new Param(26,Native.utf8(v));
+            if(o instanceof byte[] v){if(v.length>524288)throw invalid("BLOB parameter byte limit");return new Param(16,v.clone());}
+            if(o instanceof java.sql.Date v)return typed(15,v.toLocalDate().toString());
+            if(o instanceof java.sql.Time v)return typed(16,v.toLocalTime().format(java.time.format.DateTimeFormatter.ISO_LOCAL_TIME));
+            if(o instanceof Timestamp v)return localTimestamp(v.toLocalDateTime());
+            if(o instanceof LocalDate v)return typed(15,v.toString());
+            if(o instanceof LocalTime v)return typed(16,v.format(java.time.format.DateTimeFormatter.ISO_LOCAL_TIME));
+            if(o instanceof LocalDateTime v)return localTimestamp(v);
+            if(o instanceof OffsetDateTime v)return typed(22,v.format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME));
+            if(o instanceof OffsetTime v)return typed(23,v.format(java.time.format.DateTimeFormatter.ISO_OFFSET_TIME));
+            if(o instanceof UUID v)return typed(24,v.toString());
+            if(o instanceof CalendarInterval v)return typed(18,v.months()+" months "+v.days()+" days "+v.microseconds()+" microseconds");
             if(o instanceof Float||o instanceof Double){
                 double v=((Number)o).doubleValue();if(!Double.isFinite(v))throw unsupported("nonfinite DOUBLE parameter");
                 return new Param(5,ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(v).array());
@@ -310,6 +323,15 @@ public final class RustedDuckDriver implements Driver {
             else throw unsupported("parameter type "+o.getClass().getName());
             boolean signed=n.signum()<0||n.bitLength()<128;
             return new Param(signed?1:2,integer(n,signed));
+        }
+        static Param typed(int tag,String text){
+            byte[] b=Native.utf8(text),out=new byte[b.length+1];out[0]=(byte)tag;
+            System.arraycopy(b,0,out,1,b.length);return new Param(100,out);
+        }
+        static Param localTimestamp(LocalDateTime value){
+            // Preserve a non-microsecond-aligned Java timestamp as NS,
+            // subject to the native nanosecond coordinate range.
+            return typed(value.getNano()%1000==0?17:21,value.format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME));
         }
         static byte[] integer(BigInteger n,boolean signed)throws SQLException{
             if(signed?(n.bitLength()>127):(n.signum()<0||n.bitLength()>128))

@@ -18,6 +18,30 @@ pub(super) fn parameter(value:&Bound<'_,PyAny>)->PyResult<ParameterValue>{
         return Ok(ParameterValue::Double(n));
     }
     if value.is_instance_of::<PyString>(){return Ok(ParameterValue::Text(value.extract()?));}
+    if let Ok(bytes)=value.cast::<PyBytes>(){
+        return ParameterValue::blob(bytes.as_bytes()).map_err(DataError::new_err);
+    }
+    let dt=value.py().import("datetime")?;
+    let ty=if value.is_instance(&dt.getattr("datetime")?)?{
+        if value.call_method0("utcoffset")?.is_none(){Some(LogicalType::Timestamp)}else{Some(LogicalType::TimestampTz)}
+    }else if value.is_instance(&dt.getattr("date")?)?{Some(LogicalType::Date)}
+    else if value.is_instance(&dt.getattr("time")?)?{
+        if value.call_method0("utcoffset")?.is_none(){Some(LogicalType::Time)}else{Some(LogicalType::TimeTz)}
+    }else{None};
+    if let Some(ty)=ty{
+        let text=value.call_method0("isoformat")?.extract::<String>()?;
+        return ParameterValue::typed_text(ty,&text).map_err(DataError::new_err);
+    }
+    if value.is_instance(&value.py().import("uuid")?.getattr("UUID")?)?{
+        return ParameterValue::typed_text(LogicalType::Uuid,&value.str()?.extract::<String>()?).map_err(DataError::new_err);
+    }
+    if value.is_instance(&dt.getattr("timedelta")?)?{
+        let days=value.getattr("days")?.extract::<i32>()?;
+        let seconds=value.getattr("seconds")?.extract::<i64>()?;
+        let micros=value.getattr("microseconds")?.extract::<i64>()?;
+        let text=format!("0 months {days} days {} microseconds",seconds*1_000_000+micros);
+        return ParameterValue::typed_text(LogicalType::Interval,&text).map_err(DataError::new_err);
+    }
     let decimal=value.py().import("decimal")?.getattr("Decimal")?;
     if value.is_instance(&decimal)?{
         if !value.call_method0("is_finite")?.extract::<bool>()?{

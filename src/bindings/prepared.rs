@@ -73,6 +73,15 @@ pub unsafe extern "C" fn rd_bind(id:u64,index:usize,kind:u32,data:*const u8,len:
                 ParameterValue::Decimal(crate::numeric::Decimal::from_scaled(ty,n)
                     .map_err(|_|argument("DECIMAL coefficient overflow"))?)
             }
+            16=>ParameterValue::blob(bytes).map_err(argument)?,
+            // Typed text packet: one stable logical type tag, then UTF-8.
+            // Separate from the scalar result wire's runtime kind tags.
+            100 if !bytes.is_empty()=>{
+                let ty=crate::types::LogicalType::from_tag(bytes[0])
+                    .ok_or_else(||argument("unknown typed parameter domain"))?;
+                let text=std::str::from_utf8(&bytes[1..]).map_err(|_|argument("typed parameter must be UTF-8"))?;
+                ParameterValue::typed_text(ty,text).map_err(argument)?
+            }
             26=>ParameterValue::Text(std::str::from_utf8(bytes)
                 .map_err(|_|argument("parameter must be UTF-8"))?.to_owned()),
             _=>return Err(argument("unsupported parameter kind or payload length")),

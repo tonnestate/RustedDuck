@@ -169,8 +169,14 @@ fn decimal_param(s:&str,precision:usize,scale:i16)->R<(u32,Vec<u8>)>{
     let d=rd::numeric::Decimal::parse_exact(ty,s).map_err(|_|overflow())?;
     let mut bytes=vec![precision as u8,scale as u8];bytes.extend_from_slice(&d.coefficient().to_le_bytes());Ok((6,bytes))
 }
+fn typed_packet(tag:u8,s:String)->(u32,Vec<u8>){
+    let mut out=vec![tag];out.extend_from_slice(s.as_bytes());(100,out)
+}
 fn from_text(s:String,b:Binding)->R<(u32,Vec<u8>)>{
     Ok(match b.sql{
+        9|91=>typed_packet(15,s),
+        10|92=>typed_packet(16,s),
+        11|93=>typed_packet(if b.scale>6{21}else{17},s),
         2|3=>return decimal_param(&s,b.precision,b.scale),
         -6|5|4|-5=>(1,signed_text(&s)?.to_le_bytes().to_vec()),
         6|7|8=>{let n=s.parse::<f64>().map_err(|_|invalid())?;if !n.is_finite(){return Err(unsupported("nonfinite DOUBLE parameter"));}(5,n.to_le_bytes().to_vec())},
@@ -182,8 +188,14 @@ pub(super) unsafe fn parameter(b:Binding)->R<(u32,Vec<u8>)>{
     let n=if b.indicator==0{b.cap}else{unsafe{read::<isize>(b.indicator)}?};
     if b.indicator!=0&&n== -1{return Ok((0,Vec::new()));}
     if b.indicator!=0&&n<0&&n!= -3{return Err(unsupported("data-at-execution parameters"));}
-    let ty=if b.ty==99{match b.sql{-5=>-25,4=>-16,5=>-15,-6=>-26,-7=>-7,7=>7,8=>8,_=>1}}else{b.ty};
+    let ty=if b.ty==99{match b.sql{-5=>-25,4=>-16,5=>-15,-6=>-26,-7=>-7,7=>7,8=>8,-2|-3|-4=>-2,_=>1}}else{b.ty};
     let result=match ty{
+        -2=>{
+            let len=usize::try_from(n).map_err(|_|fault("HY090","invalid binary parameter length"))?;
+            if len>524288||len>b.cap as usize{return Err(fault("HY090","binary parameter exceeds bound buffer"));}
+            let bytes=unsafe{input(b.data as *const u8,len as isize,len)}?;
+            (16,bytes)
+        }
         1|-8=>{
             // A positive BufferLength bounds even an SQL_NTS scan.
             // When no indicator exists the declared buffer is treated

@@ -187,3 +187,31 @@ Nullability, origin table/column metadata, parameter type inference and
 complete DuckDB binder parity are not claimed. A failed typed binding
 is an error, not a guessed type. No language-driver binary or runtime
 compatibility is implied by these additions.
+
+
+## Extended prepared parameter domains
+
+rd_bind accepts raw BLOB (kind 16) and typed literal packets (kind 100:
+one native LogicalType tag followed by UTF-8). The latter supports DATE
+(15), TIME (16), TIMESTAMP (17), INTERVAL (18), TIMESTAMP_S/MS/NS
+(19/20/21), TIMESTAMPTZ (22), TIMETZ (23), UUID (24), BLOB spelling
+(26), and BITSTRING (39). The native codec validates and canonicalizes
+the value; excess nonzero fractional precision is rejected. Parameters
+are still bound as tokens, not interpolated executable SQL. The existing
+1 MiB expanded-template budget includes typed value expansion.
+
+Scalar SELECT expressions preserve the source type; the current
+INSERT/UPDATE literal and simple comparison paths use the validated
+canonical spelling and the target column's existing codec. Full
+cross-domain cast/coercion semantics and structured parameters remain
+outside this extension.
+
+Python accepts bytes, datetime/date/time, UUID and timedelta.
+Node descriptors accept {kind:"blob",bytes:Buffer} or an explicit
+temporal/UUID/interval/bitstring kind with text. JDBC accepts byte[],
+java.sql date/time/timestamp, java.time local/offset objects, UUID
+and CalendarInterval. ODBC accepts SQL_C_BINARY and temporal
+character parameters with declared SQL type. Native ODBC date/time
+structs, SQL_C_NUMERIC and interval structs are still open.
+Source-level regression tests are included; builds and integration
+tests have not been executed.
