@@ -1076,6 +1076,10 @@ impl Database{
         self.execute_statement_inner(statement,returning)
     }
     fn execute_statement_inner(&mut self,statement:Statement,returning:Option<Vec<sql::ReturnItem>>)->Result<ResultSet,DatabaseError>{
+        self.execute_statement_inner_traced(statement,returning,None)
+    }
+    fn execute_statement_inner_traced(&mut self,statement:Statement,returning:Option<Vec<sql::ReturnItem>>,
+        insert_trace:Option<&mut mutation::MutationTrace>)->Result<ResultSet,DatabaseError>{
         match statement {
             Statement::Returning(..)=>Err(error("nested RETURNING")),
             Statement::ConditionalDdl(..)=>Err(error("unresolved conditional DDL")),
@@ -1177,7 +1181,7 @@ impl Database{
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
                 if conflict.updates(){
-                    return conflict::upsert(entry,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows,output);
+                    return conflict::upsert(entry,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows,output,insert_trace);
                 }
                 // Bind text predicates after staging dictionary additions.
                 let checks=compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;

@@ -194,7 +194,8 @@ fn validate_block(block:&mut PredicateBlock,required:&[usize],checks:&[crate::pr
 /// Deduplicate its non-NULL input keys before resolving actions (first
 /// input wins). No source row can update the same old row twice.
 pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut dictionary:Dictionary,
-    action:ConflictAction,max_rows:usize,mut output:super::returning::Output)->Result<ResultSet,DatabaseError>
+    action:ConflictAction,max_rows:usize,mut output:super::returning::Output,
+    mut trace:Option<&mut super::mutation::MutationTrace>)->Result<ResultSet,DatabaseError>
 {
     let [lanes]=arbiters else{return Err(error("UPSERT requires one conflict target"));};
     let width=entry.table.column_count();
@@ -202,7 +203,10 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
         return Err(error("UPSERT candidate cell limit"));
     }
     let plan=bind_assignments(entry,&mut dictionary,&action)?;
-    if rows.is_empty(){return Ok(output.finish(0));}
+    if rows.is_empty(){
+        if let Some(t)=trace{t.order.extend(0..entry.rows);}
+        return Ok(output.finish(0));
+    }
     let mut work=MAX_WORK;
     charge(&mut work,rows.len().saturating_mul(lanes.len()))?;
     let candidates=rows.iter().filter_map(|row|tuple(row,lanes)).collect::<BTreeSet<_>>();
@@ -220,6 +224,27 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
             }
         }
         inserts.push(row);
+    }
+    if let Some(t)=trace.as_deref_mut(){
+        let disk_count=entry.table.disk_count();
+        let mut disk_order=Vec::new();let mut resident_order=Vec::new();let mut offset=0usize;
+        for id in 0..entry.table.block_count(){
+            let n=if id<disk_count{
+                entry.table.disk_blocks().and_then(|d|d.page_rows(id))
+                    .ok_or_else(||error("missing UPSERT disk row count"))?
+            }else{entry.table.blocks.get(id-disk_count)
+                .ok_or_else(||error("missing UPSERT resident block"))?.row_count()};
+            let end=offset.checked_add(n).ok_or(QueryError::Overflow)?;
+            if let Some(patch)=patches.get(&id){
+                t.selected.extend(patch.keys().map(|&row|offset+row));
+                resident_order.extend(offset..end);
+            }else if id<disk_count{disk_order.extend(offset..end);}
+            else{resident_order.extend(offset..end);}
+            offset=end;
+        }
+        disk_order.extend(resident_order);
+        if disk_order.len()!=entry.rows{return Err(error("UPSERT row trace mismatch"));}
+        t.order=disk_order;
     }
     let count=entry.rows.checked_add(inserts.len()).ok_or(QueryError::Overflow)?;
     if count>max_rows{return Err(error("table row limit"));}
