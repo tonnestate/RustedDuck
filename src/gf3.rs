@@ -353,6 +353,10 @@ impl Propagation{
 }
 fn solve_affine_component(system:&AffineSystem,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    solve_affine_component_inner(system,selected,stats,l,0)
+}
+fn solve_affine_component_inner(system:&AffineSystem,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits,depth:usize)->Result<bool,Gf3Error>{
     if system.target.twos==0{
         install_pivots(system,system.target,selected);
         return Ok(true);
@@ -361,7 +365,7 @@ fn solve_affine_component(system:&AffineSystem,selected:&mut [bool],
     let Some(reduced)=propagate(system,stats,l)?else{return Ok(false);};
     let remaining=&reduced.system;
     if remaining.target.twos==0||remaining.free_columns.len()==system.free_columns.len(){
-        if !solve_reduced_component(remaining,selected,stats,l)?{return Ok(false);}
+        if !solve_reduced_component_inner(remaining,selected,stats,l,depth)?{return Ok(false);}
     }else{
         // Propagation has reached a fixed point. Partitioning does not
         // change any row's incident variables, so no additional local
@@ -373,7 +377,7 @@ fn solve_affine_component(system:&AffineSystem,selected:&mut [bool],
             stats.dynamic_components+=groups.len();
         }
         for group in &groups{
-            if !solve_reduced_component(group,selected,stats,l)?{return Ok(false);}
+            if !solve_reduced_component_inner(group,selected,stats,l,depth)?{return Ok(false);}
         }
     }
     reduced.lift(system,selected,stats,l)?;
@@ -423,8 +427,13 @@ fn equivalent_rows(system:&AffineSystem,keep:u128,negate:u128,
     }
     Ok(Some(removed))
 }
+#[cfg(test)]
 fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    solve_reduced_component_inner(system,selected,stats,l,0)
+}
+fn solve_reduced_component_inner(system:&AffineSystem,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits,depth:usize)->Result<bool,Gf3Error>{
     if system.target.twos==0{
         install_pivots(system,system.target,selected);
         return Ok(true);
@@ -454,7 +463,7 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     let Some(equivalent)=equivalent_rows(system,pivot_mask&!tautologies,negate,stats,l)?else{return Ok(false);};
     stats.equivalent_pivot_rows+=equivalent.count_ones() as usize;
     let removed=tautologies|equivalent;
-    if removed==0{return search_reduced(system,selected,stats,l);}
+    if removed==0{return search_reduced_inner(system,selected,stats,l,depth);}
     let keep=pivot_mask&!removed;
     stats.projected_pivot_rows+=removed.count_ones() as usize;
     let mut projected=AffineSystem{
@@ -469,7 +478,7 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
             stats.projected_free_columns+=1;selected[index]=false;
         }else{projected.free_columns.push((index,v));}
     }
-    if !search_reduced(&projected,selected,stats,l)?{return Ok(false);}
+    if !search_reduced_inner(&projected,selected,stats,l,depth)?{return Ok(false);}
     // Restore every original pivot, including the omitted coordinates,
     // from the chosen free assignment. This also verifies the invariant
     // that no projected row imposes an additional restriction.
@@ -585,9 +594,10 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
             tick(stats,l,1)?;
             stats.separator_children+=1;
             g.target=TritVector{ones:target.ones&mask,twos:target.twos&mask};
-            // Reuse the exact bounded solver; no approximation of
-            // child feasibility. Resource errors are not contradictions.
-            if !search_reduced_inner(g,selected,stats,l,depth+1)?{
+            // Conditioning can create new forced variables or parity
+            // contractions. Re-run the exact reductions for the child,
+            // with the same bounded separator nesting depth.
+            if !solve_affine_component_inner(g,selected,stats,l,depth+1)?{
                 feasible=false;break;
             }
         }
@@ -595,10 +605,6 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
     }
     clear_choices(system,selected);
     Ok(false)
-}
-fn search_reduced(system:&AffineSystem,selected:&mut [bool],
-    stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
-    search_reduced_inner(system,selected,stats,l,0)
 }
 fn search_reduced_inner(system:&AffineSystem,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits,depth:usize)->Result<bool,Gf3Error>{
@@ -1350,6 +1356,31 @@ mod tests{
         assert_eq!(cut.groups.len(),2);
         let mut selected=vec![false;original.len()];
         assert!(solve_separator(&system,cut,&mut selected,&mut stats,l,0).unwrap());
+        assert!(verify_boolean(width,&original,target,&selected));
+    }
+
+    #[test]
+    fn conditioning_reactivates_propagation_in_each_child(){
+        // Every row forbids only the pair (bridge=0,local=0).
+        // Before conditioning neither variable is forced. The first
+        // separator assignment forces all private variables to one.
+        let width=16;let mask=(1u128<<width)-1;
+        let mut original:Vec<_>=(0..width).map(|p|TritVector{ones:1u128<<p,twos:0}).collect();
+        original.extend((0..width).map(|p|TritVector{ones:1u128<<p,twos:0}));
+        original.push(TritVector{ones:mask,twos:0});
+        let target=TritVector{ones:0,twos:mask};
+        let system=AffineSystem{pivot_columns:(0..width).map(|p|(p,p)).collect(),
+            free_columns:original.iter().copied().enumerate().skip(width).collect(),target};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        assert!(solve_affine_component(&system,&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.separator_splits,1);
+        assert_eq!(stats.separator_assignments,1);
+        assert_eq!(stats.forced_free_variables,16);
+        assert_eq!(stats.free_assignments,0);
+        assert_eq!(stats.retained_states,0);
+        assert!(selected[..2*width].iter().all(|&x|x));
+        assert!(!selected[2*width]);
         assert!(verify_boolean(width,&original,target,&selected));
     }
 
