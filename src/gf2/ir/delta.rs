@@ -1093,6 +1093,268 @@ impl FrontierDeltaPlan{
     }
 }
 
+
+/// Explicit opt-in scheduler without global topological-level barriers.
+/// The discovery allowance bounds the changed-input descendant closure,
+/// counting unique slots and grouped outgoing edges once. Completion
+/// traverses those same edges once more. Both are separate from the
+/// mathematical update budget; inactive arithmetic is never performed.
+/// Storage caps cover logical payload, not total process RSS.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DependencyReadyPolicy{
+    pub frontier:FrontierPolicy,
+    pub discovery:PlanBudget,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct DependencyReadyStats{
+    pub frontier:FrontierStats,
+    pub discovered_nodes:usize,
+    pub discovered_edges:usize,
+    pub released_edges:usize,
+    pub skipped_operators:usize,
+    pub ready_waves:usize,
+    pub mixed_level_waves:usize,
+    pub observed_nodes:usize,
+    pub priorities_refreshed:bool,
+}
+
+#[derive(Default)]
+struct PendingOperator{
+    // One count per grouped incoming edge from the potential closure,
+    // including the changed input cuts. Multiplicity affects arithmetic,
+    // not readiness. Completion is mandatory even for unchanged values.
+    remaining:usize,
+    changes:Vec<Edge>,
+}
+
+type ReadyQueue=BTreeSet<(std::cmp::Reverse<u128>,usize)>;
+
+struct DependencyClosure{
+    waiting:BTreeMap<usize,PendingOperator>,
+    ready:ReadyQueue,
+    pending_edges:usize,
+}
+
+impl DependencyClosure{
+    /// Discover every potential downstream operator once. The graph
+    /// is immutable; its forward adjacency is already available in
+    /// reverse dependency lists. No full-size per-transaction bitmap
+    /// or transitive closure matrix is allocated.
+    fn discover(plan:&DeltaPlan,changed:&[usize],budget:PlanBudget,
+        stats:&mut DependencyReadyStats)->Result<Self,Gf2Error>
+    {
+        if changed.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
+        let mut waiting=BTreeMap::<usize,PendingOperator>::new();
+        let mut stack=changed.to_vec();
+        stats.discovered_nodes=changed.len();
+        while let Some(i)=stack.pop(){
+            let parents=&plan.slots[i].parents;
+            stats.discovered_edges=stats.discovered_edges.checked_add(parents.len())
+                .ok_or(Gf2Error::StateBudget)?;
+            if stats.discovered_edges>budget.edges{return Err(Gf2Error::StateBudget);}
+            for edge in parents{
+                let p=edge.slot;
+                if p<=i||edge.multiplicity==0
+                    ||!matches!(&plan.slots[p].op,Op::Sum(_)|Op::Product(_)){
+                    return Err(Gf2Error::NonIntegral);
+                }
+                use std::collections::btree_map::Entry;
+                let entry=match waiting.entry(p){
+                    Entry::Vacant(e)=>{
+                        if stats.discovered_nodes>=budget.nodes{return Err(Gf2Error::StateBudget);}
+                        stats.discovered_nodes+=1;
+                        stack.push(p);
+                        e.insert(PendingOperator::default())
+                    }
+                    Entry::Occupied(e)=>e.into_mut(),
+                };
+                entry.remaining=entry.remaining.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+            }
+        }
+        Ok(Self{waiting,ready:BTreeSet::new(),pending_edges:0})
+    }
+
+    /// Release every outgoing dependency after its source is final.
+    /// Send an arithmetic notification only when the scalar changed.
+    /// Hidden product metadata is stored in the separate journal even
+    /// when a zero result prevents mathematical propagation.
+    fn complete(&mut self,plan:&FrontierDeltaPlan,i:usize,changed:bool,
+        m:&mut Meter,stats:&mut DependencyReadyStats,policy:FrontierPolicy)
+        ->Result<(),Gf2Error>
+    {
+        let parents=&plan.plan.slots[i].parents;
+        stats.released_edges=stats.released_edges.checked_add(parents.len())
+            .ok_or(Gf2Error::StateBudget)?;
+        if stats.released_edges>stats.discovered_edges{return Err(Gf2Error::NonIntegral);}
+        if changed{
+            let n=self.pending_edges.checked_add(parents.len()).ok_or(Gf2Error::StateBudget)?;
+            if n>policy.max_pending_edges{return Err(Gf2Error::StateBudget);}
+            m.edges(parents.len())?;
+            self.pending_edges=n;
+            stats.frontier.peak_pending_edges=stats.frontier.peak_pending_edges.max(n);
+        }
+        for p in parents{
+            let target=self.waiting.get_mut(&p.slot).ok_or(Gf2Error::NonIntegral)?;
+            target.remaining=target.remaining.checked_sub(1).ok_or(Gf2Error::NonIntegral)?;
+            if changed{target.changes.push(Edge{slot:i,multiplicity:p.multiplicity});}
+            if target.remaining==0{
+                if !self.ready.insert((std::cmp::Reverse(plan.priority(p.slot)),p.slot)){
+                    return Err(Gf2Error::NonIntegral);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a bounded ready antichain. Nodes on different global
+    /// levels can coexist here because every potential predecessor
+    /// in this transaction has already completed. Do not select any
+    /// newly released node until the next wave.
+    fn take_wave(&mut self,limit:usize)->Result<Vec<(usize,Vec<Edge>)>,Gf2Error>{
+        let mut wave=Vec::new();
+        while wave.len()<limit{
+            let Some((_,i))=self.ready.pop_first()else{break;};
+            let pending=self.waiting.remove(&i).ok_or(Gf2Error::NonIntegral)?;
+            if pending.remaining!=0{return Err(Gf2Error::NonIntegral);}
+            // Keep extracted notifications counted until the entire
+            // wave finishes: later completions can allocate new ones
+            // while some extracted change vectors are still live.
+            wave.push((i,pending.changes));
+        }
+        Ok(wave)
+    }
+
+    fn consume_wave_edges(&mut self,n:usize)->Result<(),Gf2Error>{
+        self.pending_edges=self.pending_edges.checked_sub(n).ok_or(Gf2Error::NonIntegral)?;
+        Ok(())
+    }
+}
+
+impl FrontierDeltaPlan{
+    /// Exact readiness scheduling instead of global-level barriers.
+    /// A sparse per-batch descendant closure certifies that a ready
+    /// operator cannot receive a later change from another path.
+    /// Every affected edge is released once, even through cutoffs.
+    ///
+    /// The existing scoped scheduler still uses wave boundaries:
+    /// this removes global level barriers, not every synchronization
+    /// between individual worker completions. A discovery or resource
+    /// failure leaves all states and learned priorities intact; the
+    /// caller may choose the ordinary sparse/level executor instead.
+    pub fn apply_dependency_ready(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,
+        policy:DependencyReadyPolicy)->Result<DependencyReadyStats,Gf2Error>
+    {
+        let fp=policy.frontier;
+        if fp.max_frontier_jobs==0{return Err(Gf2Error::InvalidShape);}
+        if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
+        let mut m=Meter{budget,stats:UpdateStats::default()};
+        let mut stats=DependencyReadyStats::default();
+        let mut journal=BTreeMap::<usize,State>::new();
+        let mut seen=BTreeSet::new();
+        let mut changed_inputs=Vec::new();
+        let mut observed=Vec::new();
+        let learning=self.learning();
+        for &(id,value) in edits{
+            let i=*self.plan.index.get(&id).ok_or(Gf2Error::InvalidShape)?;
+            if !matches!(&self.plan.slots[i].op,Op::Input)||!seen.insert(i){
+                return Err(Gf2Error::InvalidShape);
+            }
+            m.node()?;
+            if self.plan.slots[i].state.value==value{continue;}
+            if changed_inputs.len()>=policy.discovery.nodes{return Err(Gf2Error::StateBudget);}
+            Self::record(&mut journal,i,State::scalar(value),&mut stats.frontier,fp)?;
+            changed_inputs.push(i);
+            m.stats.changed_inputs+=1;
+            m.stats.changed_nodes+=1;
+        }
+        let mut closure=DependencyClosure::discover(&self.plan,&changed_inputs,
+            policy.discovery,&mut stats)?;
+        for i in changed_inputs{
+            closure.complete(self,i,true,&mut m,&mut stats,fp)?;
+        }
+        while !closure.ready.is_empty(){
+            let wave=closure.take_wave(fp.max_frontier_jobs)?;
+            stats.ready_waves+=1;
+            stats.frontier.peak_frontier_jobs=stats.frontier.peak_frontier_jobs.max(wave.len());
+            let mut active=Vec::with_capacity(wave.len());
+            for (i,changes) in wave{
+                if changes.is_empty(){
+                    // A predecessor may have changed metadata while
+                    // retaining its scalar, or all changes may have
+                    // stopped at an earlier cutoff. This node retains
+                    // its complete old state without arithmetic.
+                    stats.skipped_operators+=1;
+                    closure.complete(self,i,false,&mut m,&mut stats,fp)?;
+                }else{active.push((i,changes));}
+            }
+            if active.is_empty(){continue;}
+            let first_level=self.levels[active[0].0];
+            if active.iter().any(|(i,_)|self.levels[*i]!=first_level){
+                stats.mixed_level_waves+=1;
+            }
+            if let Some((jobs,bounds))=self.admit(&active,&m,&stats.frontier,fp){
+                let execution=crate::gf2::parallel::ParallelBudget{
+                    states:fp.execution.states-stats.frontier.parallel_nodes,..fp.execution};
+                let (results,scheduled)=crate::gf2::parallel::execute(&jobs,execution,|j|{
+                    let (i,changes)=&active[j];
+                    let mut worker=Meter{budget:bounds[j],stats:UpdateStats::default()};
+                    let state=self.plan.dirty_state(*i,changes,&journal,&mut worker)?;
+                    Ok((state,worker.stats))
+                })?;
+                let frontier=&mut stats.frontier;
+                frontier.parallel_rounds+=1;
+                frontier.parallel_nodes=frontier.parallel_nodes.checked_add(scheduled.jobs)
+                    .ok_or(Gf2Error::StateBudget)?;
+                frontier.peak_workers=frontier.peak_workers.max(scheduled.workers);
+                frontier.peak_scratch_words=frontier.peak_scratch_words.max(scheduled.peak_scratch_words);
+                for ((i,changes),(state,work)) in active.into_iter().zip(results){
+                    let consumed=changes.len();
+                    drop(changes);
+                    closure.consume_wave_edges(consumed)?;
+                    if learning{observed.push((i,observed_operator_work(work.edges,work.arithmetic)));}
+                    frontier_merge(&mut m,work)?;
+                    self.complete_ready(i,state,&mut journal,&mut closure,&mut m,&mut stats,fp)?;
+                }
+            }else{
+                stats.frontier.serial_rounds+=1;
+                for (i,changes) in active{
+                    let before=m.stats;
+                    let state=self.plan.dirty_state(i,&changes,&journal,&mut m)?;
+                    let consumed=changes.len();
+                    drop(changes);
+                    closure.consume_wave_edges(consumed)?;
+                    if learning{observed.push((i,observed_operator_work(
+                        m.stats.edges-before.edges,m.stats.arithmetic-before.arithmetic)));}
+                    self.complete_ready(i,state,&mut journal,&mut closure,&mut m,&mut stats,fp)?;
+                }
+            }
+        }
+        if !closure.waiting.is_empty()||closure.pending_edges!=0
+            ||stats.released_edges!=stats.discovered_edges{
+            return Err(Gf2Error::NonIntegral);
+        }
+        // Every arithmetic and readiness check has completed.
+        for (i,state) in journal{self.plan.slots[i].state=state;}
+        stats.frontier.update=m.stats;
+        stats.observed_nodes=observed.len();
+        stats.priorities_refreshed=self.priorities.as_mut()
+            .is_some_and(|p|p.observe(&self.plan,observed));
+        Ok(stats)
+    }
+
+    fn complete_ready(&self,i:usize,state:State,journal:&mut BTreeMap<usize,State>,
+        closure:&mut DependencyClosure,m:&mut Meter,stats:&mut DependencyReadyStats,
+        policy:FrontierPolicy)->Result<(),Gf2Error>
+    {
+        let old=self.plan.slots[i].state;
+        if state!=old{Self::record(journal,i,state,&mut stats.frontier,policy)?;}
+        let changed=state.value!=old.value;
+        if changed{m.stats.changed_nodes+=1;}else{m.stats.cutoff_nodes+=1;}
+        closure.complete(self,i,changed,m,stats,policy)
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -1761,5 +2023,112 @@ mod tests{
         assert_eq!(priorities.weights[1],old+5);
         assert!(priorities.observe(&p,vec![(1,old-1)]));
         assert_eq!(priorities.weights[1],old+2);
+    }
+
+    fn dependency_policy()->DependencyReadyPolicy{
+        DependencyReadyPolicy{frontier:frontier_policy(),discovery:plan()}
+    }
+
+    #[test]
+    fn ready_scheduler_combines_different_levels_without_overtaking_joins(){
+        // Node 4 has global level 2, but its other predecessor is
+        // unchanged. It can execute together with level-1 node 3.
+        let spec=vec![
+            (Op::Input,2),(Op::Input,3),
+            (Op::Product(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(0,2)]),0),
+            (Op::Sum(vec![edge(0,1),edge(2,1)]),0),
+            (Op::Product(vec![edge(3,1),edge(4,1)]),0),
+        ];
+        let mut reference=explicit_graph(spec.clone(),vec![5]);
+        let mut p=explicit_graph(spec,vec![5]).into_frontier(plan()).unwrap();
+        let edits=[(NodeId(0),4)];
+        let stats=p.apply_dependency_ready(&edits,update(),dependency_policy()).unwrap();
+        reference.apply(&edits,update()).unwrap();
+        assert_eq!(stats.mixed_level_waves,1);
+        assert_eq!(stats.frontier.parallel_nodes,2);
+        assert_eq!(stats.discovered_nodes,4);
+        assert_eq!(stats.discovered_edges,4);
+        assert_eq!(stats.released_edges,4);
+        assert_eq!(p.value(NodeId(5)),Some(104));
+        for (a,b) in p.plan().slots.iter().zip(&reference.slots){assert_eq!(a.state.value,b.state.value);}
+    }
+
+    #[test]
+    fn ready_counts_all_changed_predecessors_before_evaluating_join(){
+        let spec=vec![(Op::Input,2),(Op::Input,3),
+            (Op::Sum(vec![edge(0,2)]),0),
+            (Op::Product(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0),
+            (Op::Product(vec![edge(4,2)]),0)];
+        let mut reference=explicit_graph(spec.clone(),vec![5]);
+        let mut p=explicit_graph(spec,vec![5]).into_frontier(plan()).unwrap();
+        p.enable_critical_path(critical_policy()).unwrap();
+        let mut policy=dependency_policy();
+        policy.frontier.max_frontier_jobs=1;
+        for i in 0..32u128{
+            let edits=[(NodeId(0),i%7),(NodeId(1),i%5)];
+            reference.apply(&edits,update()).unwrap();
+            let stats=p.apply_dependency_ready(&edits,update(),policy).unwrap();
+            assert_eq!(stats.released_edges,stats.discovered_edges);
+            assert_eq!(p.value(NodeId(5)),reference.value(NodeId(5)));
+            for (a,b) in p.plan().slots.iter().zip(&reference.slots){assert_eq!(a.state.value,b.state.value);}
+        }
+    }
+
+    #[test]
+    fn ready_releases_unchanged_paths_and_retains_zero_metadata(){
+        let spec=vec![(Op::Input,0),(Op::Input,3),
+            (Op::Product(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Sum(vec![edge(2,2)]),0),
+            (Op::Sum(vec![edge(3,1),edge(1,1)]),0)];
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        let stats=p.apply_dependency_ready(&[(NodeId(1),5)],update(),dependency_policy()).unwrap();
+        assert_eq!(stats.skipped_operators,1);
+        assert_eq!(stats.frontier.update.cutoff_nodes,1);
+        assert_eq!(p.plan().slots[2].state.product.unwrap().nonzero,Some(5));
+        assert_eq!(p.value(NodeId(4)),Some(5));
+        p.apply_dependency_ready(&[(NodeId(0),2)],update(),dependency_policy()).unwrap();
+        assert_eq!(p.value(NodeId(4)),Some(25));
+    }
+
+    #[test]
+    fn dependency_limits_and_worker_errors_do_not_commit_partial_state(){
+        let spec=vec![(Op::Input,2),(Op::Input,3),
+            (Op::Product(vec![edge(0,2)]),0),
+            (Op::Product(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0)];
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        p.enable_critical_path(critical_policy()).unwrap();
+        let old:Vec<_>=p.plan().slots.iter().map(|s|s.state).collect();
+        let weights=p.priorities.as_ref().unwrap().weights.clone();
+        let edits=[(NodeId(0),4),(NodeId(1),5)];
+        for discovery in [PlanBudget{nodes:2,edges:100},PlanBudget{nodes:100,edges:2}]{
+            assert_eq!(p.apply_dependency_ready(&edits,update(),DependencyReadyPolicy{
+                discovery,..dependency_policy()}),Err(Gf2Error::StateBudget));
+        }
+        let mut policy=dependency_policy();
+        policy.frontier.max_pending_edges=1;
+        assert_eq!(p.apply_dependency_ready(&edits,update(),policy),Err(Gf2Error::StateBudget));
+        assert_eq!(p.apply_dependency_ready(&[(NodeId(0),u128::MAX),(NodeId(1),5)],
+            update(),dependency_policy()),Err(Gf2Error::Overflow));
+        assert_eq!(p.plan().slots.iter().map(|s|s.state).collect::<Vec<_>>(),old);
+        assert_eq!(p.priorities.as_ref().unwrap().weights,weights);
+        let got=p.apply_dependency_ready(&edits,update(),dependency_policy()).unwrap();
+        assert!(got.priorities_refreshed);assert_eq!(p.value(NodeId(4)),Some(41));
+    }
+
+    #[test]
+    fn dependency_scheduler_only_discovers_actual_changed_inputs(){
+        let spec=vec![(Op::Input,2),(Op::Input,3),
+            (Op::Sum(vec![edge(0,2)]),0),
+            (Op::Product(vec![edge(1,2)]),0)];
+        let mut p=explicit_graph(spec,vec![2,3]).into_frontier(plan()).unwrap();
+        let policy=DependencyReadyPolicy{discovery:PlanBudget{nodes:0,edges:0},
+            ..dependency_policy()};
+        let stats=p.apply_dependency_ready(&[(NodeId(0),2),(NodeId(1),3)],update(),policy).unwrap();
+        assert_eq!(stats.discovered_nodes,0);assert_eq!(stats.ready_waves,0);
+        assert_eq!(stats.frontier.update.visited_nodes,2);
+        assert_eq!(p.value(NodeId(2)),Some(4));assert_eq!(p.value(NodeId(3)),Some(9));
     }
 }
