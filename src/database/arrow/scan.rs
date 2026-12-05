@@ -180,7 +180,7 @@ pub(in crate::database) fn project_schema(schema:&Schema,indices:&[usize])->Sche
 }
 pub(in crate::database) fn relation_name(q:&Select)->Option<&str>{
     if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
-        q.distinct.as_ref().is_some_and(|on|!on.is_empty())||!q.groups.is_empty()||q.grouping_sets.is_some()||q.having.is_some()||
+        q.distinct.as_ref().is_some_and(|on|!on.is_empty())||q.grouping_sets.is_some()||q.having.is_some()||
         q.qualify.is_some()||!q.joins.is_empty()||
         !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.join_expressions.is_empty()||
         !q.join_predicates.is_empty()||q.asof||q.positional||q.using_join.is_some()||
@@ -201,10 +201,16 @@ fn stream_scalar(e:&sql::Scalar)->bool{
         _=>false,
     }
 }
+fn grouped(q:&Select)->bool{
+    !q.groups.is_empty()||q.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)))
+}
 fn stream_projection(q:&Select)->bool{
-    if q.items.iter().all(stream_item){return true;}
-    q.distinct.is_none()&&!q.distinct_args.iter().any(|&v|v)&&q.items.iter().all(|i|matches!(i,
-        Item::Aggregate(sql::Agg::Count,_)|Item::Aggregate(sql::Agg::Sum|sql::Agg::Min|sql::Agg::Max,Some(_))))
+    if !grouped(q){return q.items.iter().all(stream_item);}
+    q.distinct.is_none()&&q.items.iter().all(|i|match i{
+        Item::Column(_)|Item::Aggregate(..)=>true,
+        Item::AggregateExpression(_,e)=>stream_scalar(e),
+        _=>false,
+    })
 }
 fn stream_item(i:&Item)->bool{
     match i{
@@ -283,6 +289,103 @@ fn import_scan_table<R:RecordBatchReader>(db:&mut Database,key:&str,reader:R)->R
     if schema!="main"{db.schemas.insert(schema.to_owned());}
     db.import_arrow(schema,table,reader,ImportMode::Create).map(|_|())
 }
+// Group keys and aggregate state use the same logical equality and
+// accumulation contracts as the native typed aggregate executor.
+use crate::database::{set_ops::SetRowKey,typed_arithmetic::{AggregateBound,AggregateState,AggregateDistinctKey}};
+use std::collections::{HashMap,HashSet};
+enum GroupOutput{Key(usize),Aggregate(usize)}
+struct GroupOp{bound:AggregateBound,kind:sql::Agg,input:usize,distinct:bool}
+struct GroupState{keys:Vec<Value>,values:Vec<AggregateState>,supports:Vec<Option<HashSet<AggregateDistinctKey>>>,charges:Vec<usize>}
+struct GroupPlan{
+    key_count:usize,ops:Vec<GroupOp>,outputs:Vec<GroupOutput>,
+    index:HashMap<SetRowKey,usize>,groups:Vec<GroupState>,bytes:usize,
+}
+fn row_charge(v:&Value)->usize{std::mem::size_of::<Value>().saturating_add(payload_bytes(v))}
+impl GroupPlan{
+    fn rewrite(q:&Select,query:&mut Select,schema:&Schema,alias:&str)->Result<Self,DatabaseError>{
+        let keys=q.groups.iter().map(|n|bind_name(n,schema,alias)).collect::<Result<Vec<_>,_>>()?;
+        query.items=q.groups.iter().cloned().map(Item::Column).collect();
+        let mut ops=Vec::new();let mut outputs=Vec::new();
+        for (i,item) in q.items.iter().enumerate(){
+            let (kind,input)=match item{
+                Item::Column(n)=>{
+                    let index=bind_name(n,schema,alias)?;
+                    let key=keys.iter().position(|&k|k==index).ok_or_else(||error("column must appear in GROUP BY"))?;
+                    outputs.push(GroupOutput::Key(key));continue;
+                }
+                Item::Aggregate(kind,Some(n))=>(*kind,Item::Column(n.clone())),
+                Item::Aggregate(sql::Agg::Count,None)=>(sql::Agg::Count,Item::Expression(sql::Scalar::Literal(Some(1)))),
+                Item::AggregateExpression(kind,e)=>(*kind,Item::Expression(e.clone())),
+                _=>return Err(error("unsupported streaming aggregate")),
+            };
+            let distinct=q.distinct_args.get(i).copied().unwrap_or(false);
+            if distinct&&matches!(item,Item::Aggregate(_,None)){return Err(error("DISTINCT requires an aggregate argument"));}
+            let slot=query.items.len();query.items.push(input);
+            outputs.push(GroupOutput::Aggregate(ops.len()));
+            ops.push(GroupOp{bound:AggregateBound::value_only(kind),kind,input:slot,distinct:distinct&&!matches!(kind,sql::Agg::Min|sql::Agg::Max)});
+        }
+        query.groups.clear();query.aliases=vec![None;query.items.len()];query.distinct_args=vec![false;query.items.len()];
+        Ok(Self{key_count:keys.len(),ops,outputs,index:HashMap::new(),groups:Vec::new(),bytes:0})
+    }
+    fn bind(&mut self,types:&[T],limits:Limits)->Result<(),DatabaseError>{
+        for op in &self.ops{
+            let ty=*types.get(op.input).ok_or_else(||error("missing streaming aggregate input"))?;
+            crate::database::typed_arithmetic::aggregate_type(op.kind,ty)?;
+        }
+        if self.key_count==0{self.group(Vec::new(),limits)?;}
+        Ok(())
+    }
+    fn charge(&mut self,n:usize)->Result<(),DatabaseError>{
+        self.bytes=self.bytes.checked_add(n).ok_or_else(||error("streamed group state overflow"))?;
+        if self.bytes>MAX_BATCH_BYTES{return Err(error("streamed group state byte limit"));}
+        Ok(())
+    }
+    fn group(&mut self,keys:Vec<Value>,limits:Limits)->Result<usize,DatabaseError>{
+        let key=SetRowKey(keys.clone());
+        if let Some(&i)=self.index.get(&key){return Ok(i);}
+        if self.groups.len()>=limits.max_groups{return Err(error("streamed group count limit"));}
+        self.charge(keys.iter().map(row_charge).fold(128usize.saturating_add(self.ops.len().saturating_mul(128)),usize::saturating_add).saturating_mul(2))?;
+        let i=self.groups.len();self.index.insert(key,i);
+        self.groups.push(GroupState{keys,values:self.ops.iter().map(|op|op.bound.initial()).collect(),
+            supports:self.ops.iter().map(|op|op.distinct.then(HashSet::new)).collect(),charges:vec![0;self.ops.len()]});
+        Ok(i)
+    }
+    fn fold(&mut self,row:Vec<Value>,limits:Limits)->Result<(),DatabaseError>{
+        let i=self.group(row[..self.key_count].to_vec(),limits)?;
+        let mut charge=0usize;
+        {
+            let g=&mut self.groups[i];
+            for (j,op) in self.ops.iter().enumerate(){
+                let mut v=row[op.input].clone();
+                if v==Value::Null{continue;}
+                if let Some(s)=g.supports[j].as_mut(){
+                    let key=AggregateDistinctKey::from_value(&v);
+                    if !s.insert(key){continue;}
+                    charge=charge.saturating_add(row_charge(&v).saturating_add(64));
+                }
+                if matches!(op.kind,sql::Agg::Min|sql::Agg::Max){
+                    let size=row_charge(&v);
+                    charge=charge.saturating_add(size.saturating_sub(g.charges[j]));
+                    g.charges[j]=g.charges[j].max(size);
+                }
+                if matches!(op.kind,sql::Agg::Sum|sql::Agg::Avg){
+                    if let Value::Unsigned(n)=v{v=Value::Integer(i128::try_from(n).map_err(|_|error("streamed aggregate integer overflow"))?);}
+                }
+                op.bound.fold(&mut g.values[j],v).map_err(crate::query::QueryError::from)?;
+            }
+        }
+        self.charge(charge)
+    }
+    fn finish(self)->Result<Vec<Vec<Value>>,DatabaseError>{
+        let Self{ops,outputs,groups,..}=self;
+        let mut rows=Vec::with_capacity(groups.len());
+        for g in groups{
+            let values=ops.iter().zip(g.values).map(|(op,state)|op.bound.finish(state)).collect::<Result<Vec<_>,_>>()?;
+            rows.push(outputs.iter().map(|o|match o{GroupOutput::Key(i)=>g.keys[*i].clone(),GroupOutput::Aggregate(i)=>values[*i].clone()}).collect());
+        }
+        Ok(rows)
+    }
+}
 /// An owned SQL scan; only one projected source batch and one native
 /// block are live during iteration. Errors end the stream.
 pub struct ArrowSqlScan{
@@ -290,7 +393,7 @@ pub struct ArrowSqlScan{
     input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
     query:Select,table:String,limits:Limits,output_indices:Vec<Option<usize>>,
     distinct:Option<std::collections::HashSet<crate::database::set_ops::SetRowKey>>,distinct_bytes:usize,
-    aggregate:Option<(Vec<sql::Agg>,Vec<Value>)>,
+    aggregate:Option<GroupPlan>,scan_types:Vec<T>,scan_columns:Vec<String>,
     sort:Vec<crate::database::SortKey>,sorted:Option<std::vec::IntoIter<Vec<Value>>>,sort_cap:usize,
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
     batches:usize,failed:bool,
@@ -300,8 +403,10 @@ impl ArrowSqlScan{
         ->Result<Option<Self>,DatabaseError>{
         if relation_name(q)!=Some(table)||q.filter.as_ref().is_some_and(has_subquery){return Ok(None);}
         let alias=&q.relations[0].alias;
-        let mut needed=BTreeSet::new();let mut outputs=Vec::new();let mut aggregates=Vec::new();
-        for item in &q.items{
+        let mut needed=BTreeSet::new();let mut outputs=Vec::new();
+        let mut query=q.clone();query.limit=None;query.offset=0;query.distinct=None;query.order.clear();
+        let mut aggregate=if grouped(q){Some(GroupPlan::rewrite(q,&mut query,schema.as_ref(),alias)?)}else{None};
+        for item in &query.items{
             match item{
                 Item::Star=>{needed.extend(0..schema.fields().len());outputs.extend((0..schema.fields().len()).map(Some));}
                 Item::Column(n)=>{let i=bind_name(n,schema.as_ref(),alias)?;needed.insert(i);outputs.push(Some(i));}
@@ -309,18 +414,6 @@ impl ArrowSqlScan{
                 Item::Regex(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
                 Item::TextTransform(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
                 Item::Pattern(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
-                Item::Aggregate(a,n)=>{
-                    if let Some(n)=n{
-                        let i=bind_name(n,schema.as_ref(),alias)?;needed.insert(i);
-                        let t=logical_type(schema.field(i)).map_err(arrow_error)?;
-                        // Exact signed/unsigned <=64-bit sums fit i128
-                        // under the finite input scan budget. Floating,
-                        // wide and decimal sums need their own accumulator.
-                        if *a==sql::Agg::Sum&&!integer_type(t){return Ok(None);}
-                        if matches!(a,sql::Agg::Min|sql::Agg::Max)&&!matches!(t,T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|T::HugeInt|T::UHugeInt|T::Boolean|T::Varchar|T::Date|T::Time|T::Timestamp|T::TimestampS|T::TimestampMs|T::TimestampNs|T::TimestampTz|T::Uuid|T::Decimal(_)){return Ok(None);}
-                    }
-                    aggregates.push(*a);outputs.push(None);
-                }
                 _=>return Ok(None),
             }
         }
@@ -329,19 +422,21 @@ impl ArrowSqlScan{
         let request=ArrowScanRequest{projection:needed.into_iter().collect(),predicate};
         let input=project_schema(schema.as_ref(),&request.projection);
         let output_indices=outputs.into_iter().map(|i|i.map(|i|request.projection.binary_search(&i).expect("projected output"))).collect::<Vec<_>>();
-        let mut query=q.clone();query.limit=None;query.offset=0;query.distinct=None;query.order.clear();
         // Bind before opening the source, including empty and LIMIT 0
         // queries. The native binder controls all result names and types.
         let mut db=Database::new(limits);
         import_scan_table(&mut db,table,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),input.clone()))?;
-        let (types,result)=db.select_typed(query.clone())?;
-        let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
-        let aggregate=if aggregates.is_empty(){None}else{
-            if rows.len()!=1||aggregates.len()!=types.len(){return Ok(None);}
-            Some((aggregates,rows.pop().expect("empty global group")))
-        };
+        let (scan_types,result)=db.select_typed(query.clone())?;
+        let ResultSet::Rows{columns:scan_columns,..}=result else{return Err(error("Arrow scan requires rows"));};
+        let (types,columns)=if let Some(plan)=aggregate.as_mut(){
+            let mut original=q.clone();original.limit=None;original.offset=0;original.order.clear();
+            let (types,result)=db.select_typed(original)?;
+            let ResultSet::Rows{columns,..}=result else{return Err(error("Arrow aggregate requires rows"));};
+            plan.bind(&scan_types,limits)?;
+            (types,columns)
+        }else{(scan_types.clone(),scan_columns.clone())};
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
-        if output_indices.len()!=types.len(){return Ok(None);}
+        if aggregate.is_none()&&output_indices.len()!=types.len(){return Ok(None);}
         // ORDER BY on output positions/names only. Hidden source keys
         // still use the general planner. Retain the global top K, never
         // apply LIMIT/OFFSET independently to input batches.
@@ -358,10 +453,12 @@ impl ArrowSqlScan{
         };
         Ok(Some(Self{reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
             skip:q.offset,remaining:q.limit,batches:0,failed:false,
-            distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,sort,sorted:None,sort_cap}))
+            distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,scan_types,scan_columns,sort,sorted:None,sort_cap}))
     }
     fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.aggregate.is_some(){return self.next_aggregate();}
+        if grouped(&self.query){unreachable!("group query must be lowered");}
+        if self.reader.is_none()&&self.sorted.is_some(){return self.next_group_output();}
         if !self.sort.is_empty(){return self.next_sorted();}
         self.next_unsorted(export,true)
     }
@@ -390,7 +487,7 @@ impl ArrowSqlScan{
             import_scan_table(&mut db,&self.table,RecordBatchIterator::new(vec![Ok(block.clone())],self.input.clone()))?;
             let (types,result)=db.select_typed(self.query.clone())?;
             let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
-            if types!=self.types||columns!=self.columns{return Err(error("Arrow scan result schema changed"));}
+            if types!=self.scan_types||columns!=self.scan_columns{return Err(error("Arrow scan result schema changed"));}
             let original_len=rows.len();
             if let Some(seen)=self.distinct.as_mut(){
                 let mut unique=Vec::new();
@@ -417,37 +514,23 @@ impl ArrowSqlScan{
     }
     fn next_aggregate(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.remaining==Some(0){self.reader=None;self.pending=None;self.aggregate=None;return Ok(None);}
-        let Some((ops,mut state))=self.aggregate.take()else{return Ok(None);};
-        use sql::Agg;
+        let mut plan=self.aggregate.take().expect("group plan");
         while let Some((rows,_))=self.next_unsorted(false,false)?{
-            if rows.len()!=1{return Err(error("invalid partial aggregate row count"));}
-            let row=rows.into_iter().next().expect("partial group");
-            for ((dst,src),op) in state.iter_mut().zip(row).zip(&ops){
-                match op{
-                    Agg::Count=>{
-                        let (Value::Count(a),Value::Count(b))=(dst,src)else{return Err(error("invalid partial COUNT"));};
-                        *a=a.checked_add(b).ok_or_else(||error("streamed COUNT overflow"))?;
-                    }
-                    Agg::Sum=>{
-                        if src==Value::Null{continue;}
-                        let Value::Integer(b)=src else{return Err(error("invalid partial SUM"));};
-                        if *dst==Value::Null{*dst=Value::Integer(b);}
-                        else if let Value::Integer(a)=dst{*a=a.checked_add(b).ok_or_else(||error("streamed SUM overflow"))?;}
-                        else{return Err(error("invalid aggregate SUM state"));}
-                    }
-                    Agg::Min|Agg::Max=>{
-                        if src==Value::Null{continue;}
-                        if *dst==Value::Null||crate::database::compare_values(&src,dst,false,false)==
-                            if *op==Agg::Min{std::cmp::Ordering::Less}else{std::cmp::Ordering::Greater}{*dst=src;}
-                    }
-                    _=>return Err(error("unsupported streaming aggregate")),
-                }
-            }
+            for row in rows{plan.fold(row,self.limits)?;}
         }
-        // A global aggregate has one row, including empty inputs.
-        let skip=self.skip;self.skip=0;self.remaining=Some(0);
-        if skip!=0{return Ok(None);}
-        Ok(Some((vec![state],None)))
+        let mut rows=plan.finish()?;
+        if !self.sort.is_empty(){rows.sort_unstable_by(|a,b|crate::database::compare_rows(a,b,&self.sort));}
+        let rows=rows.into_iter().skip(self.skip).take(self.remaining.unwrap_or(usize::MAX)).collect::<Vec<_>>();
+        self.skip=0;self.sorted=Some(rows.into_iter());
+        // Aggregate results have their own bounded batch cursor,
+        // even when GROUP BY produces more than one output batch.
+        self.reader=None;self.pending=None;
+        self.next_group_output()
+    }
+    fn next_group_output(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        let rows=self.sorted.as_mut().expect("group output").by_ref().take(crate::query::BLOCK_ROWS).collect::<Vec<_>>();
+        if rows.is_empty(){return Ok(None);}
+        Ok(Some((rows,None)))
     }
     fn next_sorted(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
