@@ -10,6 +10,8 @@ use crate::types::LogicalType as T;
 mod spill;
 #[path="scan/partition_window.rs"]
 mod partition_window;
+#[path="scan/hash_spill.rs"]
+mod hash_spill;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ArrowScanPredicate{
@@ -582,7 +584,7 @@ pub struct ArrowSqlScan{
     reader:Option<Box<dyn RecordBatchReader+Send>>,
     input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
     query:Select,table:String,limits:Limits,output_indices:Vec<Option<usize>>,
-    distinct:Option<std::collections::HashSet<crate::database::set_ops::SetRowKey>>,distinct_bytes:usize,
+    distinct:bool,
     aggregate:Option<GroupPlan>,window:Option<WindowPlan>,scan_types:Vec<T>,scan_columns:Vec<String>,
     sort:Vec<crate::database::SortKey>,sorted:Option<std::vec::IntoIter<Vec<Value>>>,sort_cap:usize,spill:Option<spill::SpillMerge>,spill_trim:bool,
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
@@ -690,7 +692,7 @@ impl ArrowSqlScan{
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
         let untyped=q.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
         Ok(Self{compound:None,join:None,partitioned:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
-            query:q,table:String::new(),limits:view.limits,output_indices:Vec::new(),distinct:None,distinct_bytes:0,
+            query:q,table:String::new(),limits:view.limits,output_indices:Vec::new(),distinct:false,
             aggregate:None,window:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:Some(rows.into_iter()),sort_cap:0,spill:None,spill_trim:false,
             pending:None,at:0,skip:0,remaining:None,batches:0,failed:false})
     }
@@ -768,7 +770,7 @@ impl ArrowSqlScan{
         };
         let untyped=query.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
         Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,extra,chunk,full})),partitioned:None,untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
-            query,table:JOIN_PROBE.into(),limits,output_indices:Vec::new(),distinct:q.distinct.as_ref().map(|_|HashSet::new()),distinct_bytes:0,
+            query,table:JOIN_PROBE.into(),limits,output_indices:Vec::new(),distinct:q.distinct.is_some(),
             aggregate:None,window:None,scan_types:types,scan_columns:columns,sort,sorted:None,sort_cap,spill:None,spill_trim:false,pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false})
     }
     pub(in crate::database) fn combine(left:Self,right:Self,op:sql::SetOp,limits:Limits)->Result<Self,DatabaseError>{
@@ -779,7 +781,7 @@ impl ArrowSqlScan{
         let compound=CompoundPlan{left,right,op,lmap,rmap,right_built:false,left_done:false,
             counts:HashMap::new(),seen:HashSet::new(),bytes:0};
         Ok(Self{compound:Some(Box::new(compound)),join:None,partitioned:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
-            query,table:String::new(),limits,output_indices:Vec::new(),distinct:None,distinct_bytes:0,
+            query,table:String::new(),limits,output_indices:Vec::new(),distinct:false,
             aggregate:None,window:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:None,sort_cap:0,spill:None,spill_trim:false,
             pending:None,at:0,skip:0,remaining:None,batches:0,failed:false})
     }
@@ -809,7 +811,7 @@ impl ArrowSqlScan{
         let plan=partition_window::PartitionWindowPlan::new(base,query.clone(),table,keys,columns.clone(),types.clone(),sort,limits)?;
         let untyped=vec![false;types.len()];
         Ok(Some(Self{compound:None,join:None,partitioned:Some(Box::new(plan)),untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
-            query,table:table.into(),limits,output_indices:Vec::new(),distinct:None,distinct_bytes:0,aggregate:None,window:None,
+            query,table:table.into(),limits,output_indices:Vec::new(),distinct:false,aggregate:None,window:None,
             scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:None,sort_cap:0,spill:None,spill_trim:false,
             pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false}))
     }
@@ -878,7 +880,7 @@ impl ArrowSqlScan{
         if untyped.len()!=types.len(){return Ok(None);}
         Ok(Some(Self{compound:None,join:None,partitioned:None,untyped,reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
             skip:q.offset,remaining:q.limit,batches:0,failed:false,
-            distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,window,scan_types,scan_columns,sort,sorted:None,sort_cap,spill:None,spill_trim:false}))
+            distinct:q.distinct.is_some(),aggregate,window,scan_types,scan_columns,sort,sorted:None,sort_cap,spill:None,spill_trim:false}))
     }
     fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.failed{return Ok(None);}
@@ -886,6 +888,7 @@ impl ArrowSqlScan{
         if self.spill.is_some(){return self.next_spill();}
         if self.partitioned.is_some(){return self.next_partitioned();}
         if self.aggregate.is_some(){return self.next_aggregate();}
+        if self.distinct{return self.next_distinct();}
         if self.reader.is_none()&&self.sorted.is_some(){return self.next_group_output();}
         if !self.sort.is_empty(){return self.next_sorted();}
         self.next_input(export,true)
@@ -926,23 +929,9 @@ impl ArrowSqlScan{
     }
     fn modify_batch(&mut self,mut rows:Vec<Vec<Value>>,slice:bool)->Result<(Vec<Vec<Value>>,usize,bool),DatabaseError>{
         if let Some(window)=self.window.as_mut(){rows=rows.into_iter().map(|r|window.apply(r,self.limits)).collect::<Result<Vec<_>,_>>()?;}
-        let original_len=rows.len();
-        if let Some(seen)=self.distinct.as_mut(){
-            let mut unique=Vec::new();
-            for row in rows{
-                let key=SetRowKey(row.clone());
-                if seen.contains(&key){continue;}
-                let charge=row.iter().map(row_charge).fold(64usize,usize::saturating_add);
-                self.distinct_bytes=self.distinct_bytes.saturating_add(charge);
-                if seen.len()>=self.limits.max_groups||self.distinct_bytes>MAX_BATCH_BYTES{return Err(error("Arrow DISTINCT state limit"));}
-                seen.insert(key);unique.push(row);
-            }
-            rows=unique;
-        }
-        let all=rows.len()==original_len;
         let skip=if slice{self.skip.min(rows.len())}else{0};
         if slice{self.skip-=skip;if skip!=0{rows.drain(..skip);}if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}}
-        Ok((rows,skip,all))
+        Ok((rows,skip,true))
     }
     fn next_unsorted(&mut self,export:bool,slice:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         loop{
@@ -991,13 +980,36 @@ impl ArrowSqlScan{
         if rows.is_empty(){return Ok(None);}
         Ok(Some((rows,None)))
     }
+    fn next_distinct(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        // Blocking exact DISTINCT with bounded hash buckets. Two
+        // sorted streams preserve first appearance and global ORDER BY.
+        self.distinct=false;
+        let mut input=hash_spill::HashRows::new(&self.columns,&self.types,self.limits)?;
+        let width=self.types.len();
+        while let Some((rows,_))=self.next_input(false,false)?{
+            for row in rows{input.push(row,width,0)?;}
+        }
+        let mut input=input.finish()?;
+        let mut output=hash_spill::OrderedRows::new(&self.columns,&self.types,self.sort.clone(),self.limits)?;
+        let mut bucket=hash_spill::SetBucket::new(self.limits);
+        let op=sql::SetOp{kind:sql::SetKind::Union,all:false,by_name:false};
+        while let Some(row)=input.next()?{
+            if bucket.keep(op,&row)?{output.push(row.row,row.ordinal)?;}
+        }
+        drop(input);
+        self.adopt_tagged(output.finish()?)
+    }
     fn next_partitioned(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         let plan=self.partitioned.take().expect("partitioned window plan");
-        match plan.execute()?{
+        self.adopt_tagged(plan.execute()?)
+    }
+    fn adopt_tagged(&mut self,result:spill::SortResult)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        self.sort.clear();self.reader=None;self.pending=None;self.join=None;self.compound=None;
+        match result{
             spill::SortResult::Memory(rows)=>{
                 let mut rows=rows.into_iter().skip(self.skip).take(self.remaining.unwrap_or(usize::MAX)).collect::<Vec<_>>();
                 for row in &mut rows{
-                    if row.len()!=self.types.len()+1{return Err(error("streamed window sort width mismatch"));}
+                    if row.len()!=self.types.len()+1{return Err(error("streamed tagged sort width mismatch"));}
                     row.pop();
                 }
                 self.skip=0;self.sorted=Some(rows.into_iter());self.next_group_output()
@@ -1010,7 +1022,7 @@ impl ArrowSqlScan{
         if self.spill_trim{
             if let Some(rows)=rows.as_mut(){
                 for row in rows{
-                    if row.len()!=self.types.len()+1{return Err(error("streamed window spill width mismatch"));}
+                    if row.len()!=self.types.len()+1{return Err(error("streamed tagged spill width mismatch"));}
                     row.pop();
                 }
             }
