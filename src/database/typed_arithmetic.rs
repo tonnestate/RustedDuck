@@ -19,7 +19,7 @@ pub(super) fn schema_typed(types:&[LogicalType])->bool{types.iter().copied().any
 pub(super) fn requires_typed(e:&Scalar)->bool{
     match e{
         Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::TemporalPart(..)|Scalar::TemporalDiff(..)|Scalar::TemporalCall(..)|Scalar::BinaryCall(..)|Scalar::ListCall(..)=>true,
-        Scalar::Cast(e,t,_)=>numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||requires_typed(e),
+        Scalar::Cast(e,t,_)=>crate::bindings::foreign_scalar::has_cast_target(*t)||numeric_type(*t)||matches!(t,LogicalType::Varchar|LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::Interval|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz|LogicalType::TimeTz|LogicalType::Uuid|LogicalType::Blob|LogicalType::BitString|LogicalType::Map(..)|LogicalType::Nested(_)|LogicalType::BigIntList|LogicalType::BigIntArray(_)|LogicalType::UBigIntList|LogicalType::UBigIntArray(_)|LogicalType::TextList|LogicalType::TextArray(_)|LogicalType::BoolList|LogicalType::BoolArray(_)|LogicalType::FloatList|LogicalType::FloatArray(_)|LogicalType::DoubleList|LogicalType::DoubleArray(_)|LogicalType::DecimalList(_)|LogicalType::DecimalArray(_,_))||requires_typed(e),
         Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>requires_typed(a)||requires_typed(b),
         Scalar::Not(a)=>requires_typed(a),
         _=>false,
@@ -1441,12 +1441,18 @@ fn bind_list_fallback(f:&crate::list::Function,args:&Vec<Scalar>,types:&[Logical
 }
 // Foreign overloads use exact domains; only untyped literal arguments
 // may be converted during binding. No arbitrary implicit cast is invented.
+fn bound_foreign_cast(input:Bound,spec:std::sync::Arc<crate::bindings::foreign_scalar::CastSpec>,try_cast:bool)->Bound{
+    let ty=spec.target;
+    let callback:std::sync::Arc<crate::bindings::foreign_scalar::ScalarCallback>=
+        std::sync::Arc::new(move |_,rows|(spec.call)(try_cast,rows));
+    Bound{ty,kind:Kind::ForeignScalar(callback,vec![input])}
+}
 fn bind_foreign_scalar(name:&str,args:&[Scalar],types:&[LogicalType],
     resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
     let candidates=crate::bindings::foreign_scalar::candidates(name,args.len());
     let mut best=None;let mut ambiguous=false;
     for spec in candidates{
-        let mut bound=Vec::with_capacity(args.len());let mut cost=0usize;
+        let mut bound=Vec::with_capacity(args.len());let mut cost=0u64;
         for (i,arg) in args.iter().enumerate(){
             let Some(target)=spec.parameter(i)else{break;};
             let result=if matches!(arg,Scalar::Literal(None)){
@@ -1454,6 +1460,13 @@ fn bind_foreign_scalar(name:&str,args:&[Scalar],types:&[LogicalType],
             }else{
                 match bind(arg,types,resolve){
                     Ok(b) if b.ty==target=>Ok(b),
+                    Ok(b) if crate::bindings::foreign_scalar::cast(b.ty,target).is_some_and(|c|c.implicit_cost>=0)=>{
+                        let spec=crate::bindings::foreign_scalar::cast(b.ty,target).expect("immutable cast snapshot");
+                        // A registered implicit conversion never outranks an
+                        // exact match. Cost addition is saturating.
+                        cost=cost.saturating_add(1+(spec.implicit_cost as u64));
+                        Ok(bound_foreign_cast(b,spec,false))
+                    }
                     _ if literal_text(arg).is_some()=>{
                         cost+=1;
                         bind(&Scalar::Cast(Box::new(arg.clone()),target,false),types,resolve)
@@ -1482,7 +1495,7 @@ fn bind_foreign_scalar(name:&str,args:&[Scalar],types:&[LogicalType],
         }
     }
     let metadata=args.iter().zip(&bound).map(|(e,b)|{
-        let folded=foldable(e).then(||->Result<Value,String>{
+        let folded=(foldable(e)&&!matches!(&b.kind,Kind::ForeignScalar(..))).then(||->Result<Value,String>{
             let mut dictionary=Dictionary::default();let mut work=0;
             let block=PredicateBlock::from_columns(1,Vec::new(),cache_limit()).map_err(|e|format!("{e:?}"))?;
             let lanes=b.eval(&block,None,1,&mut work,&mut dictionary).map_err(|e|format!("{e:?}"))?;
@@ -1837,6 +1850,16 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty,kind:Kind::TemporalPart(part,Box::new(b),*truncate)}
         }
         Scalar::Cast(input,target,try_cast)=>{
+            // Registered conversions take precedence for the exact source
+            // and target domains. The native binder still handles literals
+            // and all types without a matching foreign conversion.
+            if crate::bindings::foreign_scalar::has_cast_target(*target)&&!matches!(input.as_ref(),Scalar::Literal(None)){
+                if let Ok(b)=bind(input,types,resolve){
+                    if let Some(spec)=crate::bindings::foreign_scalar::cast(b.ty,*target){
+                        return Ok(bound_foreign_cast(b,spec,*try_cast));
+                    }
+                }
+            }
             // A typed Boolean identity cast (including the typed NULL)
             // must survive the window FILTER lowering. Do not recode
             // predicate values or change their UNKNOWN semantics.
