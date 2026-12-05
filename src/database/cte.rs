@@ -138,6 +138,49 @@ fn normalize_recursive_candidates(rows:Vec<Row>,anchor:&[LogicalType],candidate:
         }).collect()
     }).collect()
 }
+/// Shared recursive anchor/key/payload validation. No row evaluation.
+pub(super) fn recursive_payload_schema(names:&[String],types:&[LogicalType],key:Option<Vec<String>>,payload:Vec<(String,Agg)>)
+    ->Result<(Option<Vec<usize>>,Vec<LogicalType>,Vec<(usize,Agg)>),DatabaseError>{
+    if names.len()!=types.len(){return Err(error("recursive anchor width mismatch"));}
+        let key=key.map(|keys|{
+            let mut indices=Vec::new();
+            for k in keys{
+                let i=names.iter().position(|n|n==&k).ok_or_else(||error("unknown recursive key column"))?;
+                if indices.contains(&i){return Err(error("duplicate recursive key column"));}
+                indices.push(i);
+            }
+            Ok::<_,DatabaseError>(indices)
+        }).transpose()?;
+        // Candidate columns have the anchor input domains; finalized
+        // state columns have aggregate result domains. UNION ALL reads
+        // raw candidates, UNION reads finalized changed state rows.
+        let mut result_types=types.to_vec();
+        let mut aggregates=Vec::new();
+        let mut bound=BTreeSet::new();
+        for (name,kind) in payload{
+            let i=names.iter().position(|n|n==&name).ok_or_else(||error("unknown recursive payload column"))?;
+            let keys=key.as_ref().ok_or_else(||error("recursive aggregate requires USING KEY"))?;
+            if keys.contains(&i)||!bound.insert(i){
+                return Err(error("recursive aggregate cannot target a key or duplicate payload"));
+            }
+            result_types[i]=match kind{
+                Agg::Avg=>return Err(error("recursive AVG payload not yet supported")),
+                Agg::Count=>LogicalType::BigInt,
+                Agg::Sum=>{
+                    let t=types[i];
+                    if !(t.signed()||t.unsigned()||t==LogicalType::HugeInt||t==LogicalType::Boolean||t.is_float()||t.is_decimal())||t==LogicalType::UHugeInt{
+                        return Err(error("recursive SUM requires a supported numeric or BOOLEAN input"));
+                    }
+                    super::typed_arithmetic::aggregate_type(Agg::Sum,t)?
+                }
+                _=>types[i],
+            };
+            aggregates.push((i,kind));
+        }
+        let width=wide::width(&result_types);
+        if width>256{return Err(error("recursive aggregate result width limit"));}
+    Ok((key,result_types,aggregates))
+}
 struct Keyed{
     columns:Vec<usize>,
     index:HashMap<SetRowKey,usize>,
@@ -610,43 +653,8 @@ impl Database{
         let ResultSet::Rows{columns:headings,rows}=result else{return Err(error("recursive anchor requires rows"));};
         let names=names(headings,columns)?;
         if names.len()!=types.len(){return Err(error("recursive anchor width mismatch"));}
-        let key=key.map(|keys|{
-            let mut indices=Vec::new();
-            for k in keys{
-                let i=names.iter().position(|n|n==&k).ok_or_else(||error("unknown recursive key column"))?;
-                if indices.contains(&i){return Err(error("duplicate recursive key column"));}
-                indices.push(i);
-            }
-            Ok::<_,DatabaseError>(indices)
-        }).transpose()?;
-        // Candidate columns have the anchor input domains; finalized
-        // state columns have aggregate result domains. UNION ALL reads
-        // raw candidates, UNION reads finalized changed state rows.
-        let mut result_types=types.clone();
-        let mut aggregates=Vec::new();
-        let mut bound=BTreeSet::new();
-        for (name,kind) in payload{
-            let i=names.iter().position(|n|n==&name).ok_or_else(||error("unknown recursive payload column"))?;
-            let keys=key.as_ref().ok_or_else(||error("recursive aggregate requires USING KEY"))?;
-            if keys.contains(&i)||!bound.insert(i){
-                return Err(error("recursive aggregate cannot target a key or duplicate payload"));
-            }
-            result_types[i]=match kind{
-                Agg::Avg=>return Err(error("recursive AVG payload not yet supported")),
-                Agg::Count=>LogicalType::BigInt,
-                Agg::Sum=>{
-                    let t=types[i];
-                    if !(t.signed()||t.unsigned()||t==LogicalType::HugeInt||t==LogicalType::Boolean||t.is_float()||t.is_decimal())||t==LogicalType::UHugeInt{
-                        return Err(error("recursive SUM requires a supported numeric or BOOLEAN input"));
-                    }
-                    super::typed_arithmetic::aggregate_type(Agg::Sum,t)?
-                }
-                _=>types[i],
-            };
-            aggregates.push((i,kind));
-        }
+        let (key,result_types,aggregates)=recursive_payload_schema(&names,&types,key,payload)?;
         let width=wide::width(&result_types);
-        if width>256{return Err(error("recursive aggregate result width limit"));}
         let frontier_types=if op.all{&types}else{&result_types};
         let mut state=RecursionState::new(key,op.all,self.limits.max_table_rows,width);
         if let Some(keyed)=state.keyed.as_mut(){keyed.payload=aggregates;}
