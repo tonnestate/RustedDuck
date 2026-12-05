@@ -40,6 +40,63 @@ mod mvcc;
 pub use mvcc::{MvccDatabase,SqlConnection};
 pub use crate::sql::{PreparedSql,ParameterValue,StructuredParameter,MAX_PREPARED_PARAMETERS};
 
+/// Shared schema-only binding for prepared metadata. These wrappers
+/// call the same native type rules as execution, without materializing
+/// rows or invoking registered bind/execute callbacks.
+pub(crate) fn metadata_set_schema(op:sql::SetOp,left:&[(String,LogicalType)],right:&[(String,LogicalType)])
+    ->Option<Vec<(String,LogicalType)>>{
+    set_ops::metadata_alignment(op,left,right).ok()
+}
+pub(crate) fn metadata_aggregate_type(a:Agg,ty:LogicalType)->Option<LogicalType>{
+    typed_arithmetic::aggregate_type(a,ty).ok()
+}
+pub(crate) fn metadata_expression_type(e:&sql::Scalar,relations:&[(String,Vec<(String,LogicalType)>)])
+    ->Option<LogicalType>{
+    use sql::Scalar;
+    // Do not bind arbitrary call trees: the ordinary binder can invoke
+    // external callbacks or constant-fold expressions. Only admit the
+    // side-effect-free native scalar subset, with no unknown literals.
+    fn admitted(e:&Scalar)->bool{
+        match e{
+            Scalar::Column(_)|Scalar::Literal(Some(_))|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::Boolean(_)=>true,
+            Scalar::TextLiteral(s)=>!s.contains('\0'),
+            Scalar::Cast(a,t,_)=>!crate::bindings::foreign_scalar::has_cast_target(*t)&&admitted(a),
+            Scalar::Not(a)=>admitted(a),
+            Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>admitted(a)&&admitted(b),
+            _=>false,
+        }
+    }
+    if !admitted(e)||relations.is_empty(){return None;}
+    let types=relations.iter().flat_map(|(_,c)|c.iter().map(|(_,ty)|*ty)).collect::<Vec<_>>();
+    if wide::width(&types)>256{return None;}
+    let resolve=|n:&Name|->Result<ColumnRef,DatabaseError>{
+        let mut found=None;let mut offset=0;
+        for (alias,columns) in relations{
+            if n.qualifier.as_ref().map_or(true,|q|q==alias){
+                for (i,(name,_)) in columns.iter().enumerate(){
+                    if name==&n.column{
+                        if found.is_some(){return Err(error("ambiguous metadata column"));}
+                        found=Some(ColumnRef{relation:0,column:offset+i});
+                    }
+                }
+            }
+            offset+=columns.len();
+        }
+        found.ok_or_else(||error("unknown metadata column"))
+    };
+    // A private empty registration scope also prevents implicit casts
+    // inside native operator binding from reaching foreign code.
+    let registry=crate::bindings::foreign_scalar::ScalarRegistry::default();
+    let _scope=registry.enter(0).ok()?;
+    if relations.len()>1{
+        typed_arithmetic::JoinExpression::bind(e,&types,&resolve).ok().map(|b|b.ty())
+    }else if typed_arithmetic::expression_typed(e,&types){
+        typed_arithmetic::output_type(e,&types,&resolve).ok()
+    }else{
+        scalar::bind_scalar(e,&types,&resolve).ok().map(|(_,ty)|ty)
+    }
+}
+
 #[derive(Debug)]
 pub enum DatabaseError {Sql(String),Query(QueryError),Io(std::io::Error)}
 impl From<std::io::Error> for DatabaseError{fn from(e:std::io::Error)->Self{Self::Io(e)}}
