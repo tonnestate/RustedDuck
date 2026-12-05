@@ -4,6 +4,8 @@
 //! similar values. Updates are atomic; old snapshots remain readable.
 //! Native factor API with explicit versioned checkpoints, not SQL views.
 mod checkpoint;
+mod delta;
+pub use delta::DependencyDeltaStats;
 mod wal;
 pub use wal::{MathematicalWal,WalRecovery};
 mod mvcc;
@@ -207,6 +209,8 @@ pub struct DependencyUpdateStats{
     pub changed_results:usize,
     pub shared_values:usize,
     pub work_units:usize,
+    pub delta_nodes:usize,
+    pub delta:DependencyDeltaStats,
 }
 #[derive(Clone,Debug)]
 pub struct DependencyGraph{
@@ -248,6 +252,9 @@ impl DependencyGraph{
     /// once, after all of its changed predecessors. Equal outputs stop
     /// propagation even when their inputs changed.
     pub fn apply(&self,edits:Vec<(NodeId,Value)>,max_work:usize)->Result<(Self,DependencyUpdateStats)>{
+        self.apply_impl(edits,max_work,true)
+    }
+    fn apply_impl(&self,edits:Vec<(NodeId,Value)>,max_work:usize,incremental:bool)->Result<(Self,DependencyUpdateStats)>{
         if edits.len()>MAX_NODES{return Err(DependencyError::SizeLimit);}
         let mut seen=BTreeSet::new();
         for (id,value) in &edits{
@@ -276,7 +283,19 @@ impl DependencyGraph{
         }
         while let Some(id)=pending.pop_first(){
             charge(&mut left,1)?;
-            let value=execute(&next.plan.operators[id.0],&next.values,&mut left)?;
+            let op=&next.plan.operators[id.0];
+            // Baseline inputs are the original snapshot; every changed
+            // predecessor in next has already settled topologically.
+            // A declined or overflowing local decomposition falls back
+            // to the existing native evaluator. Probe work is charged.
+            let delta=if incremental{
+                delta::try_update(op,&self.values,&next.values,id,&mut left).ok().flatten()
+            }else{None};
+            let value=if let Some(delta)=delta{
+                stats.delta_nodes+=1;
+                stats.delta.accumulate(delta.stats);
+                delta.value
+            }else{execute(op,&next.values,&mut left)?};
             stats.recomputed_nodes+=1;
             if next.replace(id,value,&mut left)?{
                 stats.changed_results+=1;stats.shared_values-=1;
