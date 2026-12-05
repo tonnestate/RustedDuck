@@ -69,26 +69,53 @@ impl Quotient{
     /// The caller supplies the complete current set, in stable slot
     /// order, and the previous original values. No unchecked digest
     /// or approximate equality participates in prefix reuse.
+    #[cfg(test)]
     pub(super) fn refresh(&self,old:&[Option<TritVector>],current:&[Option<TritVector>],
         stats:&mut ReachStats,l:ReachLimits)->Result<Self,Gf3Error>{
-        let mut prefix=0;
+        let mapping:Vec<_>=(0..old.len()).map(|i|(i<current.len()).then_some(i)).collect();
+        self.refresh_mapped(old,current,&mapping,stats,l)
+    }
+    pub(super) fn refresh_mapped(&self,old:&[Option<TritVector>],current:&[Option<TritVector>],
+        mapping:&[Option<usize>],stats:&mut ReachStats,l:ReachLimits)->Result<Self,Gf3Error>{
+        let mut next=Self::default();let mut used=BTreeSet::new();
+        let same=|i:usize|->Option<usize>{
+            let j=mapping.get(i).copied().flatten()?;
+            let a=old.get(i).copied().flatten()?;
+            (current.get(j).copied().flatten()==Some(a)).then_some(j)
+        };
         for pair in &self.pairs{
             tick(stats,l,1)?;
-            let same=|i:usize|old.get(i).copied().flatten().is_some()&&
-                old.get(i).copied().flatten()==current.get(i).copied().flatten();
-            if !same(pair.first.index)||!same(pair.second.index){break;}
-            prefix+=1;
+            let (Some(a),Some(b))=(same(pair.first.index),same(pair.second.index))else{break;};
+            if a==b||used.contains(&a)||used.contains(&b){return Err(Gf3Error::Invariant);}
+            used.insert(a);used.insert(b);
+            let mut pair=*pair;pair.first.index=a;pair.second.index=b;
+            next.pairs.push(pair);
         }
-        let mut used=BTreeSet::new();
-        for pair in &self.pairs[..prefix]{
-            used.insert(pair.first.index);used.insert(pair.second.index);
+        let prefix=next.depth();
+        // When the whole previous prefix survives, its residual values
+        // are already available. Reuse them without repeating projection.
+        let mut reused=BTreeMap::new();
+        if prefix==self.depth(){
+            for c in &self.active{
+                tick(stats,l,1)?;
+                if let Some(j)=same(c.index){reused.insert(j,c.value);}
+            }
+            // Old unconsumed columns absent from active were projected
+            // to zero. Reuse these exact zeros as well.
+            for i in 0..old.len(){
+                tick(stats,l,1)?;
+                if let Some(j)=same(i){
+                    if !used.contains(&j){reused.entry(j).or_insert(TritVector::ZERO);}
+                }
+            }
         }
-        let mut next=Self{pairs:self.pairs[..prefix].to_vec(),active:Vec::new(),zero:0};
         for (index,value) in current.iter().copied().enumerate(){
             tick(stats,l,1)?;
             if used.contains(&index){continue;}
             if let Some(value)=value{
-                let value=next.project(value,stats,l)?;
+                let value=if let Some(&v)=reused.get(&index){
+                    stats.quotient_columns_reused+=1;v
+                }else{next.project(value,stats,l)?};
                 next.active.push(Column{index,value});
             }
         }
@@ -97,9 +124,8 @@ impl Quotient{
         Ok(next)
     }
     /// Solve the projected problem and lift in reverse elimination
-    /// order. Store the target's forward projections once. At lifting
-    /// stage i, residual contributions are in the original coordinates;
-    /// each earlier projection is replayed exactly. This retains the
+    /// order. At lifting stage i, residual contributions are in the
+    /// original coordinates; each earlier projection is replayed exactly. This retains the
     /// proven cold-solver lifting invariant.
     pub(super) fn solve(&self,original:&[Option<TritVector>],target:TritVector,
         stats:&mut ReachStats,l:ReachLimits)->Result<Option<Vec<bool>>,Gf3Error>{
