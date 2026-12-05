@@ -808,6 +808,83 @@ impl PairedLaneMemo{
         }
     }
 }
+/// A bounded pre-mutation view. Resident blocks share immutable columns;
+/// disk blocks share their validated file directory. No row payload is copied.
+pub(crate) struct PairedMutationBefore{
+    table:Table,
+    names:Vec<String>,
+}
+impl PairedLaneMemo{
+    pub(crate) fn prepare_table(&self,db:&Database,name:&str)->Option<PairedMutationBefore>{
+        if !self.lanes.keys().any(|(table,_)|table==name){return None;}
+        let entry=db.catalog.get(name)?;
+        if entry.types.iter().any(|t|*t!=LogicalType::BigInt)||
+            !entry.keys.is_empty()||!entry.checks.is_empty()||!entry.foreign.is_empty()||
+            entry.table.block_count()>MAX_PAIRED_BLOCK_PINS||
+            entry.table.blocks.len().checked_mul(entry.names.len())?>32768{
+            return None;
+        }
+        Some(PairedMutationBefore{table:entry.table.query_view(cache_limit()).ok()?,names:entry.names.clone()})
+    }
+    /// Preserve a pin only when the old and new block at the same ordinal
+    /// are provably identical native encoding inputs. A moved disk page
+    /// cannot keep an ordinal-bound digest. Unknown shapes evict the table.
+    pub(crate) fn advance_table(&mut self,db:&Database,name:&str,before:Option<PairedMutationBefore>){
+        let Some((before,entry))=before.zip(db.catalog.get(name))else{
+            self.lanes.retain(|(table,_),_|table!=name);return;
+        };
+        let next=&entry.table;
+        if before.names!=entry.names||entry.types.iter().any(|t|*t!=LogicalType::BigInt)||
+            !entry.keys.is_empty()||!entry.checks.is_empty()||!entry.foreign.is_empty()||
+            next.block_count()>MAX_PAIRED_BLOCK_PINS{
+            self.lanes.retain(|(table,_),_|table!=name);return;
+        }
+        let old=&before.table;
+        let old_count=old.block_count();
+        let new_count=next.block_count();
+        let overlap=old_count.min(new_count);
+        let old_disk=old.disk_count();let new_disk=next.disk_count();
+        let mut disk_same=vec![false;overlap.min(old_disk).min(new_disk)];
+        if let (Some(a),Some(b))=(old.disk_blocks(),next.disk_blocks()){
+            // Same shared file handle and exact page metadata, not merely
+            // an equal non-cryptographic checksum or a reused inode number.
+            if Arc::ptr_eq(&a.0.file,&b.0.file)&&a.0.types==b.0.types{
+                for (id,same) in disk_same.iter_mut().enumerate(){
+                    let x=&a.0.pages[id];let y=&b.0.pages[id];
+                    *same=x.offset==y.offset&&x.length==y.length&&x.rows==y.rows&&
+                        x.hash_before==y.hash_before&&x.hash_after==y.hash_after;
+                }
+            }
+        }
+        self.lanes.retain(|(table,column),pins|{
+            if table!=name{return true;}
+            let Some(lane)=entry.names.iter().position(|n|n==column)else{return false;};
+            if pins.len()!=old_count{return false;}
+            let mut retained=Vec::with_capacity(new_count);
+            for id in 0..new_count{
+                let unchanged=id<overlap&&(disk_same.get(id).copied().unwrap_or(false)||
+                    (id>=old_disk&&id>=new_disk&&{
+                        let a=&old.blocks[id-old_disk];let b=&next.blocks[id-new_disk];
+                        a.row_count()==b.row_count()&&a.column(lane).zip(b.column(lane))
+                            .is_some_and(|(x,y)|x.same_immutable_encoding(y))
+                    }));
+                retained.push(if unchanged{pins[id]}else{None});
+            }
+            if retained.iter().all(Option::is_none){return false;}
+            *pins=Arc::new(retained);true
+        });
+        // Insertions can enlarge retained sparse vectors. Keep the global
+        // advisory memo within its original logical allocation bound.
+        let mut used=0usize;
+        self.lanes.retain(|(table,column),pins|{
+            let n=table.len().saturating_add(column.len()).saturating_add(96)
+                .saturating_add(pins.len().saturating_mul(33));
+            if n>MAX_PAIRED_CACHE_BYTES.saturating_sub(used){return false;}
+            used+=n;true
+        });
+    }
+}
+
 pub(crate) struct PairedBlockCache<'a>{
     db:&'a Database,
     lanes:BTreeMap<(String,String),Arc<Vec<[u8;32]>>>,
@@ -893,15 +970,22 @@ impl<'a> PairedBlockCache<'a>{
             }
             let mut pins=Vec::with_capacity(blocks);let mut observed=0usize;
             for id in 0..blocks{
+                if let Some(digest)=warm.and_then(|p|p[id]){
+                    // Row shape is available without loading a disk block.
+                    let n=if id<entry.table.disk_count(){
+                        entry.table.disk_blocks().and_then(|d|d.page_rows(id))
+                    }else{entry.table.blocks.get(id-entry.table.disk_count()).map(|b|b.row_count())}
+                        .ok_or_else(||invalid("cached block row count"))?;
+                    if n==0||n>BLOCK_ROWS{return Err(invalid("cached block shape").into());}
+                    observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
+                    pins.push(digest);self.warm_lane_blocks=self.warm_lane_blocks.saturating_add(1);continue;
+                }
                 let block=entry.table.block_at(id)?;
                 let n=block.row_count();
                 if n==0||n>BLOCK_ROWS||block.column_count()!=entry.names.len(){
                     return Err(invalid("invalid fingerprint block shape").into());
                 }
                 observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
-                if let Some(digest)=warm.and_then(|p|p[id]){
-                    pins.push(digest);self.warm_lane_blocks=self.warm_lane_blocks.saturating_add(1);continue;
-                }
                 let (digest,bytes)=paired_digest(limit.saturating_sub(self.bytes),|sink|{
                     let mut e=Encoder::new(sink);
                     e.put(b"RDBLAN01")?;e.count(id)?;e.count(n)?;
