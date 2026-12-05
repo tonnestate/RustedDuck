@@ -318,6 +318,33 @@ impl Cursor{
     fn setoutputsize(&self,_size:usize,_column:Option<usize>){}
 }
 
+#[cfg(test)]
+mod arrow_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires an installed compatible PyArrow runtime"]
+    fn pyarrow_registration_ctas_and_cursor_remaining_rows(){
+        Python::attach(|py|{
+            let pa=PyModule::import(py,"pyarrow").unwrap();
+            let data=PyDict::new(py);
+            data.set_item("x",vec![Some(3i64),None,Some(9)]).unwrap();
+            let table=pa.call_method1("table",(data,)).unwrap();
+            let c=Py::new(py,connect(py,":memory:".into()).unwrap()).unwrap();
+            let c=c.bind(py);
+            c.call_method1("register",("input",table)).unwrap();
+            c.call_method1("execute",("CREATE TABLE t AS SELECT x FROM input",)).unwrap();
+            let cursor=c.call_method1("execute",("SELECT x FROM t",)).unwrap();
+            cursor.call_method0("fetchone").unwrap();
+            let arrow=cursor.call_method1("fetch_arrow_table",(1,)).unwrap();
+            assert_eq!(arrow.getattr("num_rows").unwrap().extract::<usize>().unwrap(),2);
+            let col=arrow.call_method1("column",(0,)).unwrap().call_method0("to_pylist").unwrap();
+            assert_eq!(col.extract::<Vec<Option<i64>>>().unwrap(),vec![None,Some(9)]);
+            c.call_method1("unregister",("input",)).unwrap();
+            assert!(c.call_method1("execute",("SELECT * FROM input",)).is_err());
+        });
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature=(database=":memory:".to_owned()))]
 fn connect(py:Python<'_>,database:String)->PyResult<Connection>{
