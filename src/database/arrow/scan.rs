@@ -14,6 +14,8 @@ mod partition_window;
 mod hash_spill;
 #[path="scan/partition_join.rs"]
 mod partition_join;
+#[path="scan/aggregate_spill.rs"]
+mod aggregate_spill;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ArrowScanPredicate{
@@ -329,7 +331,7 @@ fn import_scan_table<R:RecordBatchReader>(db:&mut Database,key:&str,reader:R)->R
 use crate::database::{set_ops::SetRowKey,typed_arithmetic::{AggregateBound,AggregateState,AggregateDistinctKey}};
 use std::collections::{HashMap,HashSet};
 enum GroupOutput{Key(usize),Aggregate(usize)}
-struct GroupOp{bound:AggregateBound,kind:sql::Agg,input:Option<usize>,distinct:bool}
+struct GroupOp{bound:AggregateBound,kind:sql::Agg,input:Option<usize>,distinct:bool,external_mark:Option<usize>}
 struct GroupState{keys:Vec<Value>,values:Vec<AggregateState>,supports:Vec<Option<HashSet<AggregateDistinctKey>>>,charges:Vec<usize>,ordinal:i64}
 struct GroupPlan{
     key_count:usize,ops:Vec<GroupOp>,outputs:Vec<GroupOutput>,
@@ -357,7 +359,7 @@ impl GroupPlan{
             if distinct&&matches!(item,Item::Aggregate(_,None)){return Err(error("DISTINCT requires an aggregate argument"));}
             let slot=input.map(|input|{let i=query.items.len();query.items.push(input);i});
             outputs.push(GroupOutput::Aggregate(ops.len()));
-            ops.push(GroupOp{bound:AggregateBound::value_only(kind),kind,input:slot,distinct:distinct&&!matches!(kind,sql::Agg::Min|sql::Agg::Max)});
+            ops.push(GroupOp{bound:AggregateBound::value_only(kind),kind,input:slot,distinct:distinct&&!matches!(kind,sql::Agg::Min|sql::Agg::Max),external_mark:None});
         }
         // COUNT(*) has no value argument. A count-only scan still
         // needs a row carrier; its value (including NULL) is ignored.
@@ -386,7 +388,7 @@ impl GroupPlan{
         self.charge(keys.iter().map(row_charge).fold(128usize.saturating_add(self.ops.len().saturating_mul(128)),usize::saturating_add).saturating_mul(2))?;
         let i=self.groups.len();self.index.insert(key,i);
         self.groups.push(GroupState{keys,values:self.ops.iter().map(|op|op.bound.initial()).collect(),
-            supports:self.ops.iter().map(|op|op.distinct.then(HashSet::new)).collect(),charges:vec![0;self.ops.len()],ordinal:0});
+            supports:self.ops.iter().map(|op|(op.distinct&&op.external_mark.is_none()).then(HashSet::new)).collect(),charges:vec![0;self.ops.len()],ordinal:0});
         Ok(i)
     }
     fn fold(&mut self,row:Vec<Value>,limits:Limits)->Result<(),DatabaseError>{self.fold_at(row,limits,0)}
@@ -398,6 +400,10 @@ impl GroupPlan{
         {
             let g=&mut self.groups[i];
             for (j,op) in self.ops.iter().enumerate(){
+                if let Some(mark)=op.external_mark{
+                    match row.get(mark){Some(Value::Boolean(true))=>{},Some(Value::Boolean(false))=>continue,
+                        _=>return Err(error("streamed aggregate distinct mark missing"))}
+                }
                 let mut v=op.input.map_or(Value::Integer(1),|i|row[i].clone());
                 if v==Value::Null{continue;}
                 if let Some(s)=g.supports[j].as_mut(){
@@ -1005,6 +1011,7 @@ impl ArrowSqlScan{
     fn next_aggregate(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.remaining==Some(0){self.reader=None;self.pending=None;self.aggregate=None;return Ok(None);}
         let mut plan=self.aggregate.take().expect("group plan");
+        if plan.ops.iter().any(|op|op.distinct){let result=aggregate_spill::execute(self,plan)?;return self.adopt_tagged(result);}
         if plan.key_count!=0{return self.next_group_spill(plan);}
         while let Some((rows,_))=self.next_unsorted(false,false)?{
             for row in rows{plan.fold(row,self.limits)?;}
