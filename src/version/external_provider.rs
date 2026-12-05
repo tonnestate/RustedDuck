@@ -12,7 +12,7 @@ use std::process::{Command,Stdio};
 pub enum ExternalVerifyError{
     Reference(ExternalReferenceError),
     MissingReference,UnknownProvider,DuplicateProvider,WrongIdentity,
-    MissingObject,WrongKind,HashMismatch,Limit,MalformedGitOutput,GitFailed,RetentionConflict,
+    MissingObject,WrongKind,HashMismatch,Limit,MalformedGitOutput,GitFailed,RetentionConflict,RemoteRejected,
     Io(io::Error),
 }
 impl From<io::Error> for ExternalVerifyError{
@@ -29,7 +29,7 @@ impl ExternalVerifyError{
             Self::WrongIdentity=>"wrong_identity",Self::MissingObject=>"missing_object",
             Self::WrongKind=>"wrong_kind",Self::HashMismatch=>"hash_mismatch",Self::Limit=>"limit",
             Self::MalformedGitOutput=>"malformed_git_output",Self::GitFailed=>"git_failed",
-            Self::RetentionConflict=>"retention_conflict",
+            Self::RetentionConflict=>"retention_conflict",Self::RemoteRejected=>"remote_rejected",
             Self::Io(_)=>"io_error",
         }
     }
@@ -89,6 +89,39 @@ impl VersionStore{
         if retain{provider.retain_verified(&pin)?;}
         Ok(format!(r#"{{"op":"record_tracked_git","branch":"{branch}","expected":"{expected}","name":"{name}","oid":"{}"}}"#,pin.oid()))
     }
+    /// Remote observation is explicitly host-authorized. The configured
+    /// remote-tracking name selects the source branch, not the network URL.
+    /// Fetch writes only a dedicated local staging ref and Git object store.
+    pub fn prepare_remote_git_sync(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
+        provider:&LocalGitProvider,remote:&str,max_bytes:u64)->Result<String>{
+        external_reference_key(branch)?;external_reference_key(name)?;external_provider_key(provider_id)?;
+        if expected.is_empty()||(expected.len()>1&&expected.starts_with('0'))||
+            !expected.bytes().all(|b|b.is_ascii_digit()){
+            return Err(ExternalReferenceError::Invalid("commit id").into());
+        }
+        let at=CommitId(expected.parse().map_err(|_|ExternalReferenceError::Invalid("commit id"))?);
+        self.check_head(branch,at).map_err(ExternalReferenceError::from)?;
+        let (tracking,identity)=self.tracked_git_identity(at,name)?;
+        if tracking.storage()!=provider_id{return Err(ExternalVerifyError::WrongIdentity);}
+        let tracked=tracking.git_ref().strip_prefix("refs/remotes/").ok_or(ExternalVerifyError::RemoteRejected)?;
+        let (_,branch_name)=tracked.split_once('/').ok_or(ExternalVerifyError::RemoteRejected)?;
+        let source=format!("refs/heads/{branch_name}");
+        external_registry::validate_git_tracking_ref(&source)?;
+        let pin=provider.fetch_retained(provider_id,identity,remote,&source,max_bytes)?;
+        Ok(format!(r#"{{"op":"record_tracked_git","branch":"{branch}","expected":"{expected}","name":"{name}","oid":"{}"}}"#,pin.oid()))
+    }
+    /// Keep a historical BLOB alive under a separate protected external
+    /// directory. This does not add payloads or commits to RustedDuck.
+    pub fn retain_external_blob_at_id(&self,id:&str,name:&str,provider_id:&str,
+        source:&LocalBlobProvider,retained:&LocalBlobProvider,max_bytes:u64)->Result<ExternalVerification>{
+        if id.is_empty()||(id.len()>1&&id.starts_with('0'))||!id.bytes().all(|b|b.is_ascii_digit()){
+            return Err(ExternalReferenceError::Invalid("commit id").into());
+        }
+        let at=CommitId(id.parse().map_err(|_|ExternalReferenceError::Invalid("commit id"))?);
+        let reference=self.external_ref(at,name)?.ok_or(ExternalVerifyError::MissingReference)?;
+        if reference.storage()!=provider_id{return Err(ExternalVerifyError::WrongIdentity);}
+        source.retain_in(&reference,retained,max_bytes)
+    }
     /// Retain an already recorded historical object using an explicitly
     /// bound local Git repository. This does not publish a new MVC commit.
     pub fn retain_external_git_at_id(&self,id:&str,name:&str,provider_id:&str,
@@ -117,7 +150,7 @@ impl VersionStore{
     }
 }
 
-fn hex_matches(bytes:&[u8],expected:&str)->bool{
+pub(super) fn hex_matches(bytes:&[u8],expected:&str)->bool{
     const HEX:&[u8;16]=b"0123456789abcdef";
     expected.len()==bytes.len()*2 && bytes.iter().zip(expected.as_bytes().chunks_exact(2))
         .all(|(&b,p)|p[0]==HEX[usize::from(b>>4)] && p[1]==HEX[usize::from(b&15)])
@@ -145,6 +178,33 @@ impl LocalBlobProvider{
         let root=root.as_ref().canonicalize()?;
         if !root.is_dir(){return Err(ExternalVerifyError::WrongKind);}
         Ok(Self{root})
+    }
+}
+impl LocalBlobProvider{
+    /// Hard-link immutable content into a protected external root. Existing
+    /// valid retained objects are idempotent, even after source removal.
+    /// No replacement, no data duplication, no cross-device copy fallback.
+    pub fn retain_in(&self,reference:&ExternalReference,retained:&LocalBlobProvider,max_bytes:u64)
+        ->Result<ExternalVerification>{
+        if self.root==retained.root{return Err(ExternalVerifyError::RetentionConflict);}
+        match retained.verify(reference,max_bytes){
+            Ok(found)=>return Ok(found),
+            Err(ExternalVerifyError::MissingObject)=>{},
+            Err(e)=>return Err(e),
+        }
+        self.verify(reference,max_bytes)?;
+        let target=retained.root.join(reference.oid());
+        match std::fs::hard_link(self.root.join(reference.oid()),&target){
+            Ok(())=>{},
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        let result=retained.verify(reference,max_bytes)?;
+        // Persist the link and file before reporting success on Unix.
+        std::fs::File::open(&target)?.sync_all()?;
+        #[cfg(unix)]
+        std::fs::File::open(&retained.root)?.sync_all()?;
+        Ok(result)
     }
 }
 impl ExternalProvider for LocalBlobProvider{
@@ -233,11 +293,55 @@ impl LocalGitProvider{
         cmd.args(["cat-file","--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         cmd
     }
+    /// Fetch one explicit remote branch into an isolated, random staging
+    /// ref. No FETCH_HEAD, tags, submodules, pruning or local branch writes.
+    /// Host must trust repository configuration and remote. HTTPS or an
+    /// absolute local path for local mirrors; no arbitrary remote helpers.
+    pub fn fetch_retained(&self,storage:&str,identity:ExternalIdentity,remote:&str,
+        source:&str,max_bytes:u64)->Result<ExternalReference>{
+        external_provider_key(storage)?;
+        external_registry::validate_git_tracking_ref(source)?;
+        if !source.starts_with("refs/heads/")||identity==ExternalIdentity::BlobSha256{
+            return Err(ExternalVerifyError::RemoteRejected);
+        }
+        let https=remote.strip_prefix("https://").is_some_and(|tail|{
+            let host=tail.split('/').next().unwrap_or("");
+            !host.is_empty()&&!remote.bytes().any(|b|b.is_ascii_whitespace()||b.is_ascii_control()||
+                matches!(b,b'@'|b'?'|b'#'|b'\\'))&&!host.starts_with('-')
+        });
+        let file=Path::new(remote).is_absolute() && Path::new(remote).is_dir();
+        if (!https&&!file)||remote.len()>4096{return Err(ExternalVerifyError::RemoteRejected);}
+        let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|ExternalVerifyError::GitFailed)?;
+        let hex=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let stage=format!("refs/rustedduck/fetch/{hex}");
+        let refspec=format!("{source}:{stage}");
+        let transport=if https{"protocol.https.allow=always"}else{"protocol.file.allow=always"};
+        let status=self.base_command().args(["-c",transport,"-c","fetch.fsckObjects=true",
+            "-c",if cfg!(windows){"core.hooksPath=NUL"}else{"core.hooksPath=/dev/null"},
+            "-c","http.followRedirects=false","-c","http.sslVerify=true",
+            "fetch","--no-tags","--no-write-fetch-head","--no-recurse-submodules",
+            "--no-auto-maintenance","--no-prune","--refmap=","--",remote,&refspec])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+        if !status.success(){return Err(ExternalVerifyError::GitFailed);}
+        let pin=self.resolve_direct_commit(storage,identity,&stage,max_bytes)?;
+        self.retain_verified(&pin)?;
+        // Delete only our own temporary ref with the expected OID. Failure
+        // leaves a harmless GC root; never drop the retained reference.
+        let cleaned=self.base_command().args(["-c",if cfg!(windows){"core.hooksPath=NUL"}else{"core.hooksPath=/dev/null"},
+            "update-ref","--no-deref","-d",&stage,pin.oid()])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+        if !cleaned.success(){return Err(ExternalVerifyError::RetentionConflict);}
+        Ok(pin)
+    }
     /// Resolve exactly one configured branch/ref; verify the returned
     /// immutable commit independently. Never fetch, checkout or mutate.
     pub fn resolve_commit_ref(&self,storage:&str,identity:ExternalIdentity,git_ref:&str,max_bytes:u64)
         ->Result<ExternalReference>{
         external_registry::validate_git_tracking_ref(git_ref)?;
+        self.resolve_direct_commit(storage,identity,git_ref,max_bytes)
+    }
+    fn resolve_direct_commit(&self,storage:&str,identity:ExternalIdentity,git_ref:&str,max_bytes:u64)
+        ->Result<ExternalReference>{
         if identity==ExternalIdentity::BlobSha256{return Err(ExternalVerifyError::WrongIdentity);}
         let mut child=self.base_command().args(["show-ref","--verify","--hash","--",git_ref])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
@@ -440,5 +544,63 @@ mod retention_tests{
         assert!(git.base_command().args(["gc","--prune=now"]).output().unwrap().status.success());
         assert_eq!(git.verify(&pin,3).unwrap().bytes,3);
         assert!(git.verify(&other,3).is_err());
+    }
+}
+
+#[cfg(test)]
+mod external_remote_blob_tests{
+    use super::*;
+    struct Temp(PathBuf);
+    impl Temp{
+        fn new()->Self{
+            let path=std::env::temp_dir().join(format!("rd-remote-{}-{}",std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            std::fs::create_dir(&path).unwrap();Self(path)
+        }
+    }
+    impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    #[test]
+    fn retained_blob_survives_source_unlink_and_is_idempotent(){
+        let t=Temp::new();let a=t.0.join("source");let b=t.0.join("retained");
+        std::fs::create_dir(&a).unwrap();std::fs::create_dir(&b).unwrap();
+        let oid="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        std::fs::write(a.join(oid),b"abc").unwrap();
+        let reference=ExternalReference::new("objects",ExternalIdentity::BlobSha256,ExternalObjectKind::Blob,oid).unwrap();
+        let source=LocalBlobProvider::new(&a).unwrap();let retained=LocalBlobProvider::new(&b).unwrap();
+        assert_eq!(source.retain_in(&reference,&retained,3).unwrap().bytes,3);
+        std::fs::remove_file(a.join(oid)).unwrap();
+        assert_eq!(source.retain_in(&reference,&retained,3).unwrap().bytes,3);
+        assert_eq!(retained.verify(&reference,3).unwrap().bytes,3);
+    }
+    #[test]
+    fn remote_fetch_only_managed_refs_and_preserves_old_revision(){
+        if Command::new("git").arg("--version").output().is_err(){return;}
+        let t=Temp::new();let a=t.0.join("remote");let b=t.0.join("local");
+        for path in [&a,&b]{
+            assert!(Command::new("git").args(["init","--bare","--object-format=sha1"])
+                .arg(path).output().unwrap().status.success());
+        }
+        let remote=LocalGitProvider::new(&a).unwrap();
+        let tree=remote.base_command().arg("mktree").stdin(Stdio::null()).output().unwrap();
+        assert!(tree.status.success());let tree=std::str::from_utf8(&tree.stdout).unwrap().trim();
+        let commit=|msg:&str|{
+            let out=remote.base_command().args(["-c","user.name=Test","-c","user.email=test@example.invalid",
+                "commit-tree",tree,"-m",msg]).output().unwrap();
+            assert!(out.status.success());
+            let oid=std::str::from_utf8(&out.stdout).unwrap().trim().to_owned();
+            assert!(remote.base_command().args(["update-ref","refs/heads/main",&oid]).status().unwrap().success());oid
+        };
+        let one=commit("first");let local=LocalGitProvider::new(&b).unwrap();
+        let pin=local.fetch_retained("repo",ExternalIdentity::GitSha1,a.to_str().unwrap(),"refs/heads/main",8192).unwrap();
+        assert_eq!(pin.oid(),one);
+        let two=commit("second");assert_ne!(one,two);
+        let next=local.fetch_retained("repo",ExternalIdentity::GitSha1,a.to_str().unwrap(),"refs/heads/main",8192).unwrap();
+        assert_eq!(next.oid(),two);
+        assert!(local.base_command().args(["gc","--prune=now"]).output().unwrap().status.success());
+        assert!(local.verify(&pin,8192).is_ok());
+        let refs=local.base_command().arg("show-ref").output().unwrap();
+        let refs=std::str::from_utf8(&refs.stdout).unwrap();
+        assert!(refs.lines().all(|line|line.contains(" refs/rustedduck/retained/")));
+        assert!(!b.join("FETCH_HEAD").exists());
     }
 }
