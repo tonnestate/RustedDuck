@@ -52,6 +52,19 @@ fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseErro
     Ok(Alignment{output:Schema{names,types,untyped},left:l,right:r})
 }
 
+/// Schema-only use of exactly the same positional and named alignment
+/// as execution. Both inputs contain only proven, non-untyped domains.
+pub(super) fn metadata_alignment(op:SetOp,left:&[(String,LogicalType)],right:&[(String,LogicalType)])
+    ->Result<Vec<(String,LogicalType)>,DatabaseError>{
+    let schema=|columns:&[(String,LogicalType)]|Schema{
+        names:columns.iter().map(|(n,_)|n.clone()).collect(),
+        types:columns.iter().map(|(_,t)|*t).collect(),
+        untyped:vec![false;columns.len()],
+    };
+    let aligned=alignment(op,&schema(left),&schema(right))?.output;
+    Ok(aligned.names.into_iter().zip(aligned.types).collect())
+}
+
 #[cfg(feature="arrow")]
 pub(super) fn streaming_alignment(op:SetOp,left:(&[String],&[LogicalType],&[bool]),right:(&[String],&[LogicalType],&[bool]))
     ->Result<(Vec<String>,Vec<LogicalType>,Vec<bool>,Vec<Option<usize>>,Vec<Option<usize>>),DatabaseError>{
