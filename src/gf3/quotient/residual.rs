@@ -310,6 +310,16 @@ impl Component{
 }
 
 impl ResidualPlan{
+    pub(super) fn compile_symbolic(&self,stats:&mut ReachStats,l:ReachLimits)
+        ->Result<Vec<crate::gf3::symbolic::SymbolicComponent>,Gf3Error>{
+        let mut remaining=l.max_states;
+        let mut components=Vec::with_capacity(self.components.len());
+        for component in &self.components{
+            components.push(crate::gf3::symbolic::SymbolicComponent::build(
+                component.mask,&component.basis,&component.groups,&mut remaining,stats,l)?);
+        }
+        Ok(components)
+    }
     pub(super) fn build(columns:&[Column],previous:Option<(&Self,&[Option<usize>])>,
         stats:&mut ReachStats,l:ReachLimits)->Result<Self,Gf3Error>{
         let mut plan=Self::default();
