@@ -809,14 +809,13 @@ impl<'a> PairedBlockCache<'a>{
         let work=(blocks as u64).checked_mul(24u64.saturating_add(32u64.saturating_mul(lanes.len() as u64)))
             .ok_or_else(||invalid("block composition bytes"))?;
         self.spend(work,limit)?;
+        let cached=lanes.iter().map(|(column,_)|{
+            self.lanes.get(&(name.to_owned(),(*column).clone())).expect("cached lane")
+        }).collect::<Vec<_>>();
         for id in 0..blocks{
             let mut h=Sha256::new();
             h.update(b"RDBSCP01");h.update((id as u64).to_le_bytes());h.update((lanes.len() as u64).to_le_bytes());
-            for (column,_) in &lanes{
-                let key=(name.to_owned(),(*column).clone());
-                let lane=self.lanes.get(&key).expect("cached lane");
-                h.update(lane[id]);
-            }
+            for lane in &cached{h.update(lane[id]);}
             pins.push(h.finalize().into());
         }
         Ok(Some(PairedBlockPins{schema,blocks:pins}))
