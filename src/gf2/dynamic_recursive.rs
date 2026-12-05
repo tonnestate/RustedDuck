@@ -424,8 +424,8 @@ fn eval(width:usize,factors:Vec<LocalFactor>,work:&mut Work,depth:usize)->Result
 
 
 /// Exact weighted transfer contraction, extending the cycle transfer
-/// identity in PNP-001 T272, section 3, to pairwise factor graphs
-/// admitting degree-at-most-two elimination. Linear independence of
+/// identity in PNP-001 T272, section 3, to bounded-width binary factor
+/// graphs admitting local elimination. Linear independence of
 /// all distinct nonzero GF(2) forms is certified before interpreting
 /// their values as independent binary coordinates.
 ///
@@ -446,7 +446,9 @@ pub struct PairwiseTransferStats{
     pub eliminated:usize,
     pub maximum_interface_rank:usize,
     pub interface_states:usize,
+    /// Newly inserted generated message scopes of arity at least two.
     pub fill_edges:usize,
+    /// Pointwise fusions of repeated scopes of arity at least two.
     pub fused_edges:usize,
     pub work:usize,
 }
@@ -534,98 +536,135 @@ fn independent_transfer_forms(width:usize,forms:&[&BitVector],m:&mut TransferMet
     Ok(pivots.len()==forms.len())
 }
 
-type TransferTable=[TransferNatural;4];
+// Every scope is sorted and unique. Its bit positions are the
+// order of that scope, including for newly generated messages.
+type TransferScope=Vec<usize>;
 
 struct TransferGraph{
-    unary:Vec<[TransferNatural;2]>,
-    neighbors:Vec<BTreeSet<usize>>,
-    // The low endpoint is the low table bit.
-    edges:BTreeMap<(usize,usize),TransferTable>,
+    incident:Vec<BTreeSet<TransferScope>>,
+    // Counts of live factors containing each pair of coordinates.
+    // Updating these counts avoids rescanning a high-degree hub
+    // every time one of its leaf factors is eliminated.
+    neighbors:Vec<BTreeMap<usize,usize>>,
+    factors:BTreeMap<TransferScope,Vec<TransferNatural>>,
     scalar:TransferNatural,
 }
 impl TransferGraph{
     fn new(rank:usize)->Self{
-        Self{unary:vec![[TransferNatural::ONE;2];rank],
-            neighbors:vec![BTreeSet::new();rank],edges:BTreeMap::new(),
-            scalar:TransferNatural::ONE}
+        Self{incident:vec![BTreeSet::new();rank],neighbors:vec![BTreeMap::new();rank],
+            factors:BTreeMap::new(),scalar:TransferNatural::ONE}
     }
-    fn fuse_edge(&mut self,a:usize,b:usize,table:TransferTable)->Result<bool,Gf2Error>{
-        if a>=b{return Err(Gf2Error::NonIntegral);}
-        if let Some(old)=self.edges.get_mut(&(a,b)){
-            for (x,y) in old.iter_mut().zip(table){*x=x.mul(y);}
-            Ok(false)
-        }else{
-            if !self.neighbors[a].insert(b)||!self.neighbors[b].insert(a){
-                return Err(Gf2Error::NonIntegral);
-            }
-            self.edges.insert((a,b),table);
-            Ok(true)
-        }
-    }
-    /// Return the removed edge with x as bit zero and y as bit one,
-    /// regardless of its canonical storage orientation.
-    fn remove_edge(&mut self,x:usize,y:usize)->Result<TransferTable,Gf2Error>{
-        if !self.neighbors[x].remove(&y)||!self.neighbors[y].remove(&x){
+    fn insert(&mut self,scope:TransferScope,table:Vec<TransferNatural>,
+        m:&mut TransferMeter)->Result<bool,Gf2Error>
+    {
+        if scope.len()>3||scope.windows(2).any(|p|p[0]>=p[1])
+            ||table.len()!=1usize<<scope.len()
+            ||scope.iter().any(|&i|i>=self.incident.len()){
             return Err(Gf2Error::NonIntegral);
         }
-        let key=(x.min(y),x.max(y));
-        let mut table=self.edges.remove(&key).ok_or(Gf2Error::NonIntegral)?;
-        if x>y{table.swap(1,2);}
+        m.work(table.len()+scope.len()*(scope.len()+1))?;
+        if scope.is_empty(){
+            self.scalar=self.scalar.mul(table[0]);return Ok(false);
+        }
+        if let Some(old)=self.factors.get_mut(&scope){
+            for (x,y) in old.iter_mut().zip(table){*x=x.mul(y);}
+            if scope.len()>=2{m.stats.fused_edges+=1;}
+            return Ok(false);
+        }
+        for &i in &scope{
+            if !self.incident[i].insert(scope.clone()){return Err(Gf2Error::NonIntegral);}
+            for &j in &scope{
+                if i==j{continue;}
+                let count=self.neighbors[i].entry(j).or_default();
+                *count=count.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+            }
+        }
+        self.factors.insert(scope,table);
+        Ok(true)
+    }
+    fn remove(&mut self,scope:&TransferScope,m:&mut TransferMeter)
+        ->Result<Vec<TransferNatural>,Gf2Error>
+    {
+        m.work(scope.len()*(scope.len()+1))?;
+        let table=self.factors.remove(scope).ok_or(Gf2Error::NonIntegral)?;
+        for &i in scope{
+            if !self.incident[i].remove(scope){return Err(Gf2Error::NonIntegral);}
+            for &j in scope{
+                if i==j{continue;}
+                let count=self.neighbors[i].get_mut(&j).ok_or(Gf2Error::NonIntegral)?;
+                *count=count.checked_sub(1).ok_or(Gf2Error::NonIntegral)?;
+                if *count==0{self.neighbors[i].remove(&j);}
+            }
+        }
         Ok(table)
     }
-    fn transfer(u:[TransferNatural;2],left:Option<TransferTable>,
-        right:Option<TransferTable>,a:usize,b:usize)->TransferNatural
+
+    /// Eliminate exactly one certified bounded bucket. The joint bag
+    /// order is [x, sorted boundary]; the boundary assignment indexes
+    /// the output table directly. Local factors are projected into
+    /// this bag rather than constructing its materialized join.
+    fn eliminate_one(&mut self,x:usize,boundary:&[usize],m:&mut TransferMeter)
+        ->Result<Vec<TransferNatural>,Gf2Error>
     {
-        let term=|x:usize|{
-            let l=left.map_or(TransferNatural::ONE,|t|t[x+2*a]);
-            let r=right.map_or(TransferNatural::ONE,|t|t[x+2*b]);
-            u[x].mul(l).mul(r)
-        };
-        term(0).add(term(1))
+        let states=1usize<<boundary.len();
+        let scopes:Vec<_>=self.incident[x].iter().cloned().collect();
+        let mut bucket=Vec::with_capacity(scopes.len());
+        for scope in scopes{
+            let table=self.remove(&scope,m)?;
+            let mut positions=Vec::with_capacity(scope.len());
+            for v in scope{
+                let p=if v==x{0}else{
+                    boundary.binary_search(&v).map_err(|_|Gf2Error::NonIntegral)?+1
+                };
+                positions.push(p);
+            }
+            // Charge local projection and multiplication for every
+            // joint assignment, even if a zero later short-circuits it.
+            m.work(2*states*(positions.len()+1))?;
+            bucket.push((positions,table));
+        }
+        let mut out=vec![TransferNatural::ZERO;states];
+        for (z,value) in out.iter_mut().enumerate(){
+            for bit in 0..2{
+                let joint=2*z+bit;
+                let mut product=TransferNatural::ONE;
+                for (positions,table) in &bucket{
+                    let index=positions.iter().enumerate().fold(0usize,|index,(i,&p)|
+                        index|(((joint>>p)&1)<<i));
+                    product=product.mul(table[index]);
+                    if product==TransferNatural::ZERO{break;}
+                }
+                *value=value.add(product);
+            }
+        }
+        Ok(out)
     }
-    fn eliminate(mut self,m:&mut TransferMeter)->Result<Option<u128>,Gf2Error>{
-        let rank=self.unary.len();
+    fn eliminate(mut self,max_degree:usize,m:&mut TransferMeter)->Result<Option<u128>,Gf2Error>{
+        let rank=self.incident.len();
         let mut ready=BTreeSet::<(usize,usize)>::new();
         for (i,n) in self.neighbors.iter().enumerate(){
-            if n.len()<=2{ready.insert((n.len(),i));}
+            if n.len()<=max_degree{ready.insert((n.len(),i));}
         }
         while let Some((degree,x))=ready.pop_first(){
             if self.neighbors[x].len()!=degree{return Err(Gf2Error::NonIntegral);}
             m.interface(degree)?;
-            let ns:Vec<_>=self.neighbors[x].iter().copied().collect();
-            for &n in &ns{ready.remove(&(self.neighbors[n].len(),n));}
-            let u=self.unary[x];
-            match ns.as_slice(){
-                []=>{
-                    self.scalar=self.scalar.mul(Self::transfer(u,None,None,0,0));
-                }
-                &[a]=>{
-                    let l=self.remove_edge(x,a)?;
-                    for z in 0..2{
-                        self.unary[a][z]=self.unary[a][z].mul(Self::transfer(u,Some(l),None,z,0));
-                    }
-                }
-                &[a,b]=>{
-                    let l=self.remove_edge(x,a)?;
-                    let r=self.remove_edge(x,b)?;
-                    let table=std::array::from_fn(|i|
-                        Self::transfer(u,Some(l),Some(r),i&1,i>>1));
-                    if self.fuse_edge(a,b,table)?{m.stats.fill_edges+=1;}
-                    else{m.stats.fused_edges+=1;}
-                }
-                _=>return Err(Gf2Error::NonIntegral),
+            let boundary:Vec<_>=self.neighbors[x].keys().copied().collect();
+            for &n in &boundary{ready.remove(&(self.neighbors[n].len(),n));}
+            let table=self.eliminate_one(x,&boundary,m)?;
+            if !self.incident[x].is_empty()||!self.neighbors[x].is_empty(){
+                return Err(Gf2Error::NonIntegral);
             }
-            for n in ns{
-                if self.neighbors[n].len()<=2{ready.insert((self.neighbors[n].len(),n));}
+            // Only boundary vertices can have changed adjacency.
+            // A new multi-coordinate message may introduce fill.
+            let multi=boundary.len()>=2;
+            if self.insert(boundary.clone(),table,m)?&&multi{m.stats.fill_edges+=1;}
+            for n in boundary{
+                if self.neighbors[n].len()<=max_degree{ready.insert((self.neighbors[n].len(),n));}
             }
             m.stats.eliminated+=1;
         }
-        if m.stats.eliminated!=rank{
-            // A remaining core of degree >=3 is not certified by this
-            // route. No truncation or approximate answer is returned.
-            return Ok(None);
-        }
-        if !self.edges.is_empty(){return Err(Gf2Error::NonIntegral);}
+        if m.stats.eliminated!=rank{return Ok(None);}
+        if !self.factors.is_empty(){return Err(Gf2Error::NonIntegral);}
         Ok(Some(self.scalar.value()?))
     }
 }
@@ -644,6 +683,28 @@ impl TransferGraph{
 pub fn contract_pairwise(width:usize,blocks:&[DynamicWeight<'_>],budget:PairwiseTransferBudget)
     ->Result<Option<PairwiseTransferContraction>,Gf2Error>
 {
+    contract_transfer_impl(width,blocks,2,2,budget)
+}
+
+/// General binary hypergraph transfer with a certified elimination
+/// order of interface rank at most three. The local input factors may
+/// contain three distinct independent linear forms. Each eliminated
+/// coordinate yields a message on at most eight boundary assignments;
+/// at most sixteen joint assignments are evaluated per bucket.
+/// Greedy minimum-degree failure is a decline, not a proof that no
+/// admissible elimination order exists.
+pub fn contract_bounded_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget)
+    ->Result<Option<PairwiseTransferContraction>,Gf2Error>
+{
+    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    contract_transfer_impl(width,blocks,3,max_interface_rank,budget)
+}
+
+fn contract_transfer_impl(width:usize,blocks:&[DynamicWeight<'_>],max_arity:usize,
+    max_interface_rank:usize,budget:PairwiseTransferBudget)
+    ->Result<Option<PairwiseTransferContraction>,Gf2Error>
+{
     if blocks.len()>budget.max_factors{return Err(Gf2Error::StateBudget);}
     for b in blocks{
         if !(1..=3).contains(&b.forms.len())||b.weights.len()!=1usize<<b.forms.len()
@@ -658,7 +719,7 @@ pub fn contract_pairwise(width:usize,blocks:&[DynamicWeight<'_>],budget:Pairwise
     let mut tables=Vec::<(Vec<usize>,Vec<TransferNatural>)>::with_capacity(blocks.len());
     for block in blocks{
         let mut local=Vec::with_capacity(block.forms.len());
-        let mut scope=Vec::with_capacity(2);
+        let mut scope=Vec::with_capacity(max_arity);
         for form in block.forms{
             m.work(words)?;
             if form.is_zero(){local.push(None);continue;}
@@ -670,7 +731,7 @@ pub fn contract_pairwise(width:usize,blocks:&[DynamicWeight<'_>],budget:Pairwise
             local.push(Some(id));
             if !scope.contains(&id){scope.push(id);}
         }
-        if scope.len()>2{return Ok(None);}
+        if scope.len()>max_arity{return Ok(None);}
         scope.sort_unstable();
         let mut weights=Vec::with_capacity(1usize<<scope.len());
         for assignment in 0..1usize<<scope.len(){
@@ -693,19 +754,8 @@ pub fn contract_pairwise(width:usize,blocks:&[DynamicWeight<'_>],budget:Pairwise
     m.stats.rank=rank;
     m.work(rank)?;
     let mut graph=TransferGraph::new(rank);
-    for (scope,weights) in tables{
-        m.work(weights.len())?;
-        match scope.as_slice(){
-            []=>graph.scalar=graph.scalar.mul(weights[0]),
-            &[a]=>for (x,w) in graph.unary[a].iter_mut().zip(weights){*x=x.mul(w);},
-            &[a,b]=>{
-                let table:TransferTable=weights.try_into().map_err(|_|Gf2Error::NonIntegral)?;
-                if !graph.fuse_edge(a,b,table)?{m.stats.fused_edges+=1;}
-            }
-            _=>return Err(Gf2Error::NonIntegral),
-        }
-    }
-    let Some(value)=graph.eliminate(&mut m)?else{return Ok(None);};
+    for (scope,weights) in tables{graph.insert(scope,weights,&mut m)?;}
+    let Some(value)=graph.eliminate(max_interface_rank,&mut m)?else{return Ok(None);};
     let value=scale(value,width-rank)?;
     Ok(Some(PairwiseTransferContraction{value,stats:m.stats}))
 }
@@ -737,9 +787,9 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
     if blocks.len()>=4&&budget.nodes>1{
         let transfer=PairwiseTransferBudget{max_forms:budget.nodes-1,
             max_factors:budget.nodes.saturating_mul(4),
-            work:budget.nodes.saturating_mul(128).min(1_000_000),
+            work:budget.nodes.saturating_mul(256).min(1_000_000),
             interface_states:budget.interfaces};
-        match contract_pairwise(width,blocks,transfer){
+        match contract_bounded_transfer(width,blocks,3,transfer){
             Ok(Some(r))=>return Ok(RecursiveContraction{value:r.value,
                 nodes:r.stats.eliminated+1,interface_states:r.stats.interface_states,
                 maximum_interface_rank:r.stats.maximum_interface_rank}),
@@ -952,7 +1002,7 @@ mod tests{
         let result=contract_pairwise(n,&blocks,transfer_budget()).unwrap().unwrap();
         assert_eq!(result.value,2);
         assert_eq!(result.stats.interface_states,4*(n-2)+3);
-        assert!(result.stats.work<=(n+1)*128);
+        assert!(result.stats.work<=(n+1)*256);
         let integrated=contract(n,&blocks,RecursiveBudget{nodes:n+1,interfaces:4*n}).unwrap();
         assert_eq!(integrated.value,2);assert_eq!(integrated.nodes,n+1);
         assert_eq!(integrated.maximum_interface_rank,2);
@@ -1021,5 +1071,78 @@ mod tests{
             assert_eq!(contract_pairwise(2,&blocks,b),Err(Gf2Error::StateBudget));
         }
         assert_eq!(contract_pairwise(1,&blocks,transfer_budget()),Err(Gf2Error::InvalidShape));
+    }
+
+    #[test]
+    fn ternary_chain_messages_match_exact_enumeration(){
+        for n in 3..=9usize{
+            let forms:Vec<_>=(0..n-2).map(|i|[v(n+1,&[i]),v(n+1,&[i+1]),v(n+1,&[i+2])]).collect();
+            let weights:Vec<_>=(0..n-2).map(|i|[1,2+(i%2) as u128,3,0,2,1,1,4]).collect();
+            let blocks:Vec<_>=forms.iter().zip(&weights).map(|(f,w)|
+                DynamicWeight{forms:f,weights:w}).collect();
+            assert_eq!(contract_pairwise(n+1,&blocks,transfer_budget()),Ok(None));
+            let result=contract_bounded_transfer(n+1,&blocks,2,transfer_budget()).unwrap().unwrap();
+            assert_eq!(result.value,dynamic::contract(n+1,&blocks,1<<n).unwrap().value);
+            assert_eq!(result.stats.rank,n);
+            assert_eq!(result.stats.maximum_interface_rank,2);
+            assert!(result.stats.interface_states<=4*n);
+        }
+    }
+
+    #[test]
+    fn width_three_contracts_cliques_with_exact_local_messages(){
+        let n=7usize;
+        // Two K4 scopes overlap on one vertex; triangle factors encode
+        // their primal adjacency without materializing either clique.
+        let triples=[[0,1,2],[0,2,3],[0,1,3],[1,2,3],
+            [3,4,5],[3,5,6],[3,4,6],[4,5,6]];
+        let forms:Vec<_>=triples.iter().map(|t|
+            [v(n,&[t[0]]),v(n,&[t[1]]),v(n,&[t[2]])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,2,0,3,4,1,2,0]}).collect();
+        assert_eq!(contract_bounded_transfer(n,&blocks,2,transfer_budget()),Ok(None));
+        let result=contract_bounded_transfer(n,&blocks,3,transfer_budget()).unwrap().unwrap();
+        assert_eq!(result.value,dynamic::contract(n,&blocks,1<<n).unwrap().value);
+        assert_eq!(result.stats.maximum_interface_rank,3);
+        assert_eq!(result.stats.eliminated,n);
+    }
+
+    #[test]
+    fn ternary_equality_chain_scales_past_fixed_coordinate_width(){
+        let n=256usize;
+        let forms:Vec<_>=(0..n-2).map(|i|[v(n,&[i]),v(n,&[i+1]),v(n,&[i+2])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,0,0,0,0,0,1]}).collect();
+        let result=contract_bounded_transfer(n,&blocks,3,transfer_budget()).unwrap().unwrap();
+        assert_eq!(result.value,2);
+        assert_eq!(result.stats.interface_states,4*(n-2)+3);
+        assert!(result.stats.work<=(n+1)*256);
+        let integrated=contract(n,&blocks,RecursiveBudget{nodes:n+1,interfaces:4*n}).unwrap();
+        assert_eq!(integrated.value,2);assert_eq!(integrated.nodes,n+1);
+    }
+
+    #[test]
+    fn high_degree_hub_does_not_require_repeated_global_scope_searches(){
+        let n=200usize;
+        let forms:Vec<_>=(1..n).map(|i|[v(n,&[0]),v(n,&[i])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,0,1]}).collect();
+        let result=contract_bounded_transfer(n,&blocks,1,transfer_budget()).unwrap().unwrap();
+        assert_eq!(result.value,2);
+        assert_eq!(result.stats.interface_states,2*(n-1)+1);
+        assert!(result.stats.work<200*n);
+    }
+
+    #[test]
+    fn hypergraph_transfer_rejects_nonindependent_or_excessive_interfaces(){
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[0,1])];
+        let b=[DynamicWeight{forms:&f,weights:&[1,0,0,0,0,0,0,1]}];
+        assert_eq!(contract_bounded_transfer(3,&b,3,transfer_budget()),Ok(None));
+        assert_eq!(contract_bounded_transfer(3,&b,4,transfer_budget()),Err(Gf2Error::InvalidShape));
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let b=[DynamicWeight{forms:&f,weights:&[1,0,0,0,0,0,0,1]}];
+        assert_eq!(contract_bounded_transfer(3,&b,1,transfer_budget()),Ok(None));
+        assert_eq!(contract_bounded_transfer(3,&b,3,PairwiseTransferBudget{
+            interface_states:6,..transfer_budget()}),Err(Gf2Error::StateBudget));
     }
 }
