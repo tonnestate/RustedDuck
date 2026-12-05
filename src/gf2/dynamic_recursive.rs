@@ -737,7 +737,7 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
     if blocks.len()>=4&&budget.nodes>1{
         let transfer=PairwiseTransferBudget{max_forms:budget.nodes-1,
             max_factors:budget.nodes.saturating_mul(4),
-            work:budget.nodes.saturating_mul(64).min(1_000_000),
+            work:budget.nodes.saturating_mul(128).min(1_000_000),
             interface_states:budget.interfaces};
         match contract_pairwise(width,blocks,transfer){
             Ok(Some(r))=>return Ok(RecursiveContraction{value:r.value,
@@ -951,7 +951,8 @@ mod tests{
         let blocks:Vec<_>=forms.iter().map(|f|DynamicWeight{forms:f,weights:&[1,0,0,1]}).collect();
         let result=contract_pairwise(n,&blocks,transfer_budget()).unwrap().unwrap();
         assert_eq!(result.value,2);
-        assert!(result.stats.interface_states<=4*n);
+        assert_eq!(result.stats.interface_states,4*(n-2)+3);
+        assert!(result.stats.work<=(n+1)*128);
         let integrated=contract(n,&blocks,RecursiveBudget{nodes:n+1,interfaces:4*n}).unwrap();
         assert_eq!(integrated.value,2);assert_eq!(integrated.nodes,n+1);
         assert_eq!(integrated.maximum_interface_rank,2);
