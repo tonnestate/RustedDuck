@@ -114,6 +114,20 @@ Only impacted members of the demand closure are recomputed. The existing refresh
 
 Content-addressed `mvc:materialized:v1:` artifacts are excluded from in-place graph refresh. Rebind the input revisions and materialize a new key instead. This preserves historical identity. No model invocation, background scheduler, tool execution or automatic mutation on reads is introduced.
 
+## Associative memory
+
+Use `associate_knowledge` to persist an explicitly declared, directed and labeled relationship between two exact knowledge revisions. Obtain the actual source and target revision objects through existing read operations. The request accepts `branch`, `expected`, `source`, `target` and `label`. Each endpoint is a revision object with `key` and `digest`. Use the current branch head; repeated identical writes do not create a new commit.
+
+Retrieve related objects without loading their payloads:
+
+```json
+{"op":"recall_associations","at":"2","seed":{"kind":"fact","name":"example"},"direction":"both","depth":"3","limit":"20"}
+```
+
+The example commit and key are illustrative. Direction is `outgoing`, `incoming` or `both`; optional `label` selects an exact relationship type. Results include exact revisions, distance, predecessor keys and the relation revision needed to reconstruct the retrieval path. The limit counts returned neighbors, excluding the seed. Work and depth are bounded. Use the existing context planner to load only necessary payloads and their provenance.
+
+The relationship itself is an ordinary versioned database object. Changed or refuted endpoint revisions make its old declaration inactive. Historical snapshots remain queryable. Declare a new relationship against current revisions rather than silently retargeting the old one. Association labels are caller-defined; even a label such as "supports" does not establish logical implication. Retrieval is deterministic graph traversal, not embedding similarity or autonomous inference.
+
 ## Error handling
 
 For `stale_head`, reread the head and reconcile the change before issuing another write. For `stale_revision`, recover current evidence rather than rewriting the original claim. For `review_required`, resolve missing or stale premises. Do not automatically retry `publication_uncertain`, `poisoned` or `storage_error`: close the process, reopen the store and inspect the committed state first.
