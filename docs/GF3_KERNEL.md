@@ -782,6 +782,105 @@ u64::MAX powering, and full-width implicit closure. Native
 execution and measured speed or memory improvements remain
 outstanding.
 
+### Exact translation transporters and maximal stabilizer quotients
+
+For ambient symbolic sets A and B of equal width, define
+
+    E(A,B) = { d : A+d=B },
+    H(A) = E(A,A).
+
+H(A) is a linear subspace over F3, and E(A,B) is empty or an
+affine coset of H(A). This holds for arbitrary sets, including
+the empty set, whose stabilizer is the entire ambient space.
+The public translation_coset and translation_stabilizer methods
+return a compact AffineHull, not an enumerated set of shifts.
+
+For nonterminal diagram nodes at the same earliest decision
+coordinate p, fix the translation at p to t. The admissible
+suffix translations are exactly
+
+    E_t = intersection_{u in F3} E(A_u,B_{u+t}).
+
+Translation preserves dependence on the earliest coordinate,
+so unequal earliest decision levels cannot be transported into
+each other. Equal terminals allow all suffix translations;
+different terminals, or a terminal and a nonterminal, do not.
+Skipped earlier coordinates are unrestricted. Memoize ordered
+node pairs as exact empty answers or affine equation systems.
+
+Intersections are computed in reduced echelon form over F3.
+If all three E_t are empty, the answer is empty. If one is
+nonempty, append the equation fixing d_p to that residue.
+Exactly two nonempty fibers would contradict the affine-coset
+theorem and is an invariant error. With three nonempty fibers,
+their direction space is the common intersection of the three
+child stabilizers, independent of t. Thus their canonical
+homogeneous equation rows agree, and the RHS is affine in t.
+For each row L(d_suffix)=b_t, impose
+
+    L(d_suffix)-(b_1-b_0)*d_p=b_0,
+
+checking b_2=b_0+2*(b_1-b_0) exactly. This constructs the full
+transporter without a new decision diagram or enumerating
+ambient translations. Convert the final equations to an affine
+basis. Work remains bounded; memo admission is limited to
+max_states entries and 65,536 retained equation rows per call.
+A resource error never denotes an empty transporter.
+
+Every nonempty set is a disjoint union of stabilizer cosets,
+so 3^dim(H) divides its exact cardinality. A cardinality not
+divisible by three proves H={0} without diagram traversal.
+This uses exact four-limb arithmetic. Divisibility alone does
+not prove any nontrivial stabilizer.
+
+TargetSpace::translation_stabilizer avoids ambient diagram
+conversion altogether. Its existing saturation directions
+are included. In each residual independent coordinate factor,
+Boolean cubes have trivial stabilizers, full ternary factors
+have all coordinate directions, and dependent diagrams use
+the exact transporter algorithm (with the count shortcut).
+The independent product has the direct sum of these local
+stabilizers. Invert the residual echelon coefficient matrix
+to lift every local direction to its original projected
+column span, then combine with the original saturated rows.
+A stabilizer of a reachable target space cannot leave the
+column span because the set contains zero. Full factors'
+coordinate masks are recovered as the complement of the
+other factors' masks and checked against their dimensions.
+
+SymbolicSet::translation_quotient constructs the quotient by
+the complete H, including non-coordinate periods. Use the
+highest-pivot echelon basis of H to define the unique section
+with zero in all pivot coordinates. Restrict the original
+diagram to those zero coordinates and renumber the remaining
+coordinates densely. Each H-coset has exactly one such
+representative, and H-invariance makes membership constant
+on the coset. The returned TranslationQuotient exposes its
+stabilizer, representative set, projection, embedding and
+original-coordinate membership. Verify the exact identity
+
+    |A| = |H| * |representatives|.
+
+The representative set has no nontrivial translation period
+in its reduced ambient coordinates. Empty and full sets
+reduce to width zero with respectively zero and one accepted
+representatives. The quotient is an immutable mathematical
+snapshot; no original witness multiplicity is implied.
+
+Diagnostics: symbolic_transport_pairs,
+symbolic_transport_memo_hits, symbolic_transport_equations,
+symbolic_stabilizer_rank, symbolic_stabilizer_count_shortcuts
+and symbolic_quotient_dimensions. The exact algorithms remain
+subject to work and node caps. Tests are prepared for all 512
+subsets of F3^2, all 48,620 ordered equal-cardinality pairs of
+those subsets, complete quotient membership, and all 729
+width-two three-column images for direct factorized versus
+ambient stabilizers. Additional fixtures include two parallel
+oblique lines (a nonaffine periodic set), 64 correlated
+periods in width 128, and empty/full zero-node quotients.
+Native compilation, test execution and measured performance
+remain outstanding.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
