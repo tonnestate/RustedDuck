@@ -123,6 +123,12 @@ pub struct ReachStats{
     pub normal_skipped:usize,
     /// Identical rows omitted from permutation enumeration (not from the matrix).
     pub normal_twin_rows:usize,
+    /// Fully evaluated centered row-sign configurations.
+    pub normal_sign_patterns:usize,
+    /// Boolean variables complemented in the chosen normal form.
+    pub normal_complemented_variables:usize,
+    /// Zero-centered projective twin rows sharing one sign choice.
+    pub normal_projective_twins:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
