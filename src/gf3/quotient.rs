@@ -41,6 +41,15 @@ struct LiftState{
     choices:Vec<(bool,bool)>,
 }
 impl Quotient{
+    pub(super) fn compile_symbolic(&self,width:usize,stats:&mut ReachStats,l:ReachLimits)
+        ->Result<super::symbolic::TargetSpace,Gf3Error>{
+        stats.saturated_dimensions=self.depth();
+        stats.residual_columns=self.residual_len();
+        stats.zero_columns=self.zero_len();
+        let components=self.residual.compile_symbolic(stats,l)?;
+        let rows=self.pairs.iter().map(|p|(p.row,p.pivot)).collect();
+        super::symbolic::TargetSpace::new(width,rows,components,stats,l)
+    }
     pub(super) fn depth(&self)->usize{self.pairs.len()}
     pub(super) fn residual_len(&self)->usize{self.active.len()}
     pub(super) fn zero_len(&self)->usize{self.zero}
