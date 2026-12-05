@@ -412,6 +412,102 @@ mod tests{
         assert_eq!(g.dependents(a).unwrap(),&[root]);
     }
     #[test]
+    fn exact_keyed_join_delta_matches_full_update_under_smaller_budget(){
+        let mut b=DependencyBuilder::new(4_000_000);
+        let a=b.source(f(vec![0,1],(0..256).map(|k|(vec![k,k],2)).collect())).unwrap();
+        let c=b.source(f(vec![0,2],(0..256).map(|k|(vec![k,k+1000],3)).collect())).unwrap();
+        let root=b.join(a,c).unwrap();
+        let projected=b.project(root,&[1]).unwrap();
+        let graph=b.finish();
+        let edits=vec![
+            FactorRowEdit{source:a,coordinate:vec![7,7],expected:2,replacement:0},
+            FactorRowEdit{source:a,coordinate:vec![7,999],expected:0,replacement:5},
+            FactorRowEdit{source:c,coordinate:vec![7,1007],expected:3,replacement:9},
+        ];
+        let (next,stats)=graph.apply_rows(edits,50_000).unwrap();
+        let replacements=vec![(a,next.value(a).unwrap().clone()),(c,next.value(c).unwrap().clone())];
+        let (full,reference)=graph.apply_impl(replacements.clone(),4_000_000,false).unwrap();
+        assert_eq!(next.value(root).unwrap(),full.value(root).unwrap());
+        assert_eq!(next.value(projected).unwrap(),full.value(projected).unwrap());
+        assert_eq!(stats.delta.joined_keys,1);
+        assert!(stats.delta_nodes>=1);
+        assert!(stats.work_units<reference.work_units);
+        assert!(matches!(graph.apply_impl(replacements,50_000,false),Err(DependencyError::WorkLimit)));
+        assert_eq!(next.value(root).unwrap().rows().get(&vec![7,999,1007]),Some(&45));
+        assert_eq!(graph.value(root).unwrap().rows().get(&vec![7,7,1007]),Some(&6));
+    }
+
+    #[test]
+    fn exact_hyperedge_delta_preserves_repeated_factors_and_equal_output_cutoff(){
+        let mut b=DependencyBuilder::new(800_000_000);
+        let a=b.source(f(vec![0,1],(0..64).map(|k|(vec![k,k],2)).collect())).unwrap();
+        let c=b.source(f(vec![0,2],(0..64).map(|k|(vec![k,k%5],3)).collect())).unwrap();
+        let d=b.source(f(vec![0,3],(0..64).map(|k|(vec![k,k%7],5)).collect())).unwrap();
+        let root=b.contract(&[a,c,d,a],0).unwrap();
+        let out=b.project(root,&[]).unwrap();
+        let graph=b.finish();
+        let (next,stats)=graph.apply_rows(vec![
+            FactorRowEdit{source:a,coordinate:vec![7,7],expected:2,replacement:4},
+            FactorRowEdit{source:c,coordinate:vec![7,2],expected:3,replacement:0},
+            FactorRowEdit{source:c,coordinate:vec![7,99],expected:0,replacement:3},
+            FactorRowEdit{source:d,coordinate:vec![8,1],expected:5,replacement:0},
+        ],100_000).unwrap();
+        let edits=vec![(a,next.value(a).unwrap().clone()),(c,next.value(c).unwrap().clone()),(d,next.value(d).unwrap().clone())];
+        let (full,_)=graph.apply_impl(edits,800_000_000,false).unwrap();
+        assert_eq!(next.value(root).unwrap(),full.value(root).unwrap());
+        assert_eq!(next.value(out).unwrap(),full.value(out).unwrap());
+        assert_eq!(stats.delta.contracted_keys,2);
+        assert_eq!(next.value(root).unwrap().rows().get(&vec![7,99,0]),Some(&240));
+        assert!(!next.value(root).unwrap().rows().contains_key(&vec![8,3,1]));
+    }
+
+    #[test]
+    fn natural_delta_subtracts_all_old_contributions_before_adding_new(){
+        let mut b=DependencyBuilder::new(5_000_000);
+        let a=b.source(f(vec![0,1],(0..128).filter(|k|*k!=1)
+            .map(|k|(vec![k,if k<2{0}else{k}],if k==0{u128::MAX}else{1})).collect())).unwrap();
+        let c=b.source(f(vec![0,2],(0..128).map(|k|(vec![k,if k<2{0}else{k}],1)).collect())).unwrap();
+        let root=b.contract(&[a,c],0).unwrap();
+        let sink=b.project(root,&[1,2]).unwrap();
+        let graph=b.finish();
+        let (next,stats)=graph.apply_rows(vec![
+            FactorRowEdit{source:a,coordinate:vec![0,0],expected:u128::MAX,replacement:0},
+            FactorRowEdit{source:a,coordinate:vec![1,0],expected:0,replacement:u128::MAX},
+        ],50_000).unwrap();
+        assert_eq!(stats.delta.contracted_keys,2);
+        assert_eq!(stats.recomputed_nodes,1);
+        assert_eq!(stats.unchanged_results,1);
+        assert!(Arc::ptr_eq(&graph.shared_value(root).unwrap(),&next.shared_value(root).unwrap()));
+        assert!(Arc::ptr_eq(&graph.shared_value(sink).unwrap(),&next.shared_value(sink).unwrap()));
+        assert_eq!(next.value(root).unwrap().rows().get(&vec![0,0]),Some(&u128::MAX));
+    }
+
+    #[test]
+    fn sparse_projection_delta_and_row_cas_validation_are_exact(){
+        let mut b=DependencyBuilder::new(1_000_000);
+        let a=b.source(f(vec![0,1,2,3,4],(0..256).map(|k|(vec![k,1,2,3,4],2)).collect())).unwrap();
+        let root=b.project(a,&[1,2,3,4]).unwrap();
+        let graph=b.finish();
+        let edits=vec![
+            FactorRowEdit{source:a,coordinate:vec![3,1,2,3,4],expected:2,replacement:1},
+            FactorRowEdit{source:a,coordinate:vec![4,1,2,3,4],expected:2,replacement:3},
+        ];
+        let (next,stats)=graph.apply_rows(edits.clone(),100_000).unwrap();
+        assert_eq!(stats.delta.projected_rows,2);
+        assert_eq!(stats.unchanged_results,1);
+        assert_eq!(next.value(root).unwrap(),graph.value(root).unwrap());
+        assert!(matches!(next.apply_rows(edits.clone(),100_000),Err(DependencyError::RowWeightConflict{..})));
+        let duplicate=vec![edits[0].clone(),edits[0].clone()];
+        assert!(matches!(graph.apply_rows(duplicate,100_000),Err(DependencyError::DuplicateRowEdit{..})));
+        assert!(matches!(graph.apply_rows(vec![FactorRowEdit{source:root,coordinate:vec![1,2,3,4],
+            expected:512,replacement:1}],100_000),Err(DependencyError::NotSource(_))));
+        let (same,stats)=graph.apply_rows(vec![FactorRowEdit{source:a,coordinate:vec![999,1,2,3,4],
+            expected:0,replacement:0}],100_000).unwrap();
+        assert_eq!(same.version(),graph.version());assert_eq!(stats.changed_sources,0);
+        assert_eq!(graph.value(root).unwrap().rows().values().next(),Some(&512));
+    }
+
+    #[test]
     fn failed_updates_leave_old_version_intact(){
         let mut b=DependencyBuilder::new(1_000_000);
         let a=b.source(Value::scalar(2)).unwrap();
