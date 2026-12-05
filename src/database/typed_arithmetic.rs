@@ -1450,48 +1450,68 @@ fn bound_foreign_cast(input:Bound,spec:std::sync::Arc<crate::bindings::foreign_s
 fn bind_foreign_scalar(name:&str,args:&[Scalar],types:&[LogicalType],
     resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
     let candidates=crate::bindings::foreign_scalar::candidates(name,args.len());
+    if candidates.is_empty(){return Err(error(format!("no matching foreign scalar overload: {name}")));}
+    // Bind argument subexpressions exactly once; a candidate search must
+    // not repeatedly execute user bind callbacks on nested functions.
+    let mut inputs=args.iter().map(|arg|{
+        if matches!(arg,Scalar::Literal(None)){Ok(None)}
+        else{bind(arg,types,resolve).map(Some)}
+    }).collect::<Result<Vec<_>,DatabaseError>>()?;
+    enum Conversion{
+        Exact,Null(LogicalType),
+        NativeLiteral(Bound),
+        Foreign(std::sync::Arc<crate::bindings::foreign_scalar::CastSpec>),
+    }
     let mut best=None;let mut ambiguous=false;
     for spec in candidates{
-        let mut bound=Vec::with_capacity(args.len());let mut cost=0u64;
+        let mut plan=Vec::with_capacity(args.len());
+        let mut cost=0u64;let mut conversions=0usize;
         for (i,arg) in args.iter().enumerate(){
             let Some(target)=spec.parameter(i)else{break;};
-            let result=if matches!(arg,Scalar::Literal(None)){
-                cost+=2;Ok(conditional_null(target))
-            }else{
-                match bind(arg,types,resolve){
-                    Ok(b) if b.ty==target=>Ok(b),
-                    Ok(b) if crate::bindings::foreign_scalar::cast(b.ty,target).is_some_and(|c|c.implicit_cost>=0)=>{
-                        let spec=crate::bindings::foreign_scalar::cast(b.ty,target).expect("immutable cast snapshot");
-                        // A registered implicit conversion never outranks an
-                        // exact match. Cost addition is saturating.
-                        cost=cost.saturating_add(1+(spec.implicit_cost as u64));
-                        Ok(bound_foreign_cast(b,spec,false))
-                    }
-                    _ if literal_text(arg).is_some()=>{
-                        cost+=1;
-                        bind(&Scalar::Cast(Box::new(arg.clone()),target,false),types,resolve)
-                            .and_then(|b|if b.ty==target{Ok(b)}else{Err(error("foreign scalar argument type mismatch"))})
-                    }
-                    _=>Err(error("foreign scalar argument type mismatch")),
+            let conversion=match &inputs[i]{
+                None=>{conversions+=1;cost=cost.saturating_add(2);Conversion::Null(target)}
+                Some(b) if b.ty==target=>Conversion::Exact,
+                Some(b)=>{
+                    if let Some(cast)=crate::bindings::foreign_scalar::cast(b.ty,target){
+                        if cast.implicit_cost<0{break;}
+                        conversions+=1;cost=cost.saturating_add(1+cast.implicit_cost as u64);
+                        Conversion::Foreign(cast)
+                    }else if literal_text(arg).is_some(){
+                        let Ok(converted)=bind(&Scalar::Cast(Box::new(arg.clone()),target,false),types,resolve)else{break;};
+                        if converted.ty!=target{break;}
+                        conversions+=1;cost=cost.saturating_add(1);
+                        Conversion::NativeLiteral(converted)
+                    }else{break;}
                 }
             };
-            match result{Ok(b)=>bound.push(b),Err(_)=>break}
+            plan.push(conversion);
         }
-        if bound.len()!=args.len(){continue;}
-        if spec.varargs.is_some(){cost+=1;}
+        if plan.len()!=args.len(){continue;}
+        // Preserve exact-match precedence independently of cost magnitude.
+        let rank=(conversions,cost,spec.varargs.is_some());
         match &best{
-            None=>{best=Some((cost,spec,bound));ambiguous=false;}
-            Some((old,_,_)) if cost<*old=>{best=Some((cost,spec,bound));ambiguous=false;}
-            Some((old,_,_)) if cost==*old=>ambiguous=true,
+            None=>{best=Some((rank,spec,plan));ambiguous=false;}
+            Some((old,_,_)) if rank<*old=>{best=Some((rank,spec,plan));ambiguous=false;}
+            Some((old,_,_)) if rank==*old=>ambiguous=true,
             _=>{},
         }
     }
     if ambiguous{return Err(error(format!("ambiguous foreign scalar overload: {name}")));}
-    let (_,spec,bound)=best.ok_or_else(||error(format!("no matching foreign scalar overload: {name}")))?;
+    let (_,spec,plan)=best.ok_or_else(||error(format!("no matching foreign scalar overload: {name}")))?;
+    let mut bound=Vec::with_capacity(plan.len());
+    for (i,step) in plan.into_iter().enumerate(){
+        let b=match step{
+            Conversion::Exact=>inputs[i].take().ok_or_else(||error("missing exact foreign argument"))?,
+            Conversion::Null(t)=>conditional_null(t),
+            Conversion::NativeLiteral(b)=>b,
+            Conversion::Foreign(cast)=>bound_foreign_cast(inputs[i].take().ok_or_else(||error("missing foreign cast input"))?,cast,false),
+        };
+        bound.push(b);
+    }
     fn foldable(e:&Scalar)->bool{
         match e{
             Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>true,
-            Scalar::Cast(inner,_,_)=>foldable(inner),_=>false,
+            Scalar::Cast(inner,t,_)=>!crate::bindings::foreign_scalar::has_cast_target(*t)&&foldable(inner),_=>false,
         }
     }
     let metadata=args.iter().zip(&bound).map(|(e,b)|{
