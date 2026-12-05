@@ -199,7 +199,9 @@ impl PreparedSql{
             let marker=|s:&str|s.strip_prefix(MARKER).and_then(|s|s.parse::<usize>().ok())
                 .filter(|&i|matches!(self.parts.get(i),Some(Part::Parameter(_))));
             fn col(columns:&[(String,LogicalType)],name:&str)->Option<LogicalType>{
-                columns.iter().find(|(n,_)|n==name).map(|(_,t)|*t)
+                let mut matches=columns.iter().filter(|(n,_)|n==name);
+                let (_,ty)=matches.next()?;
+                if matches.next().is_some(){None}else{Some(*ty)}
             }
             type Columns=Vec<(String,LogicalType)>;
             type Scope=Vec<(String,Columns)>;
@@ -207,9 +209,11 @@ impl PreparedSql{
                 let mut found=None;
                 for (alias,columns) in scope{
                     if name.qualifier.as_ref().is_some_and(|q|q!=alias){continue;}
-                    if let Some(ty)=col(columns,&name.column){
-                        if found.is_some(){return None;}
-                        found=Some(ty);
+                    for (column,ty) in columns{
+                        if column==&name.column{
+                            if found.is_some(){return None;}
+                            found=Some(*ty);
+                        }
                     }
                 }
                 found
@@ -302,16 +306,26 @@ impl PreparedSql{
                     let alias=q.aliases.get(i).and_then(|a|a.as_ref());
                     let (name,ty)=match item{
                         Item::Star=>{
-                            for (_,columns) in scope{out.extend(columns.iter().cloned());}
+                            for (_,columns) in scope{
+                                if out.len().saturating_add(columns.len())>256{return None;}
+                                out.extend(columns.iter().cloned());
+                            }
                             continue;
                         }
                         Item::Column(n)=>(n.column.clone(),resolve(scope,n)?),
                         Item::Expression(Scalar::Cast(e,ty,try_cast))=>
                             (Scalar::Cast(e.clone(),*ty,*try_cast).label(),*ty),
-                        Item::Aggregate(super::Agg::Count,n)=>
-                            (format!("count({})",n.as_ref().map_or("*",|n|n.column.as_str())),LogicalType::BigInt),
-                        Item::AggregateExpression(super::Agg::Count,_) if alias.is_some()=>
-                            (alias?.clone(),LogicalType::BigInt),
+                        Item::Aggregate(super::Agg::Count,n)=>{
+                            if let Some(n)=n{resolve(scope,n)?;}
+                            (format!("count({})",n.as_ref().map_or("*",|n|n.column.as_str())),LogicalType::BigInt)
+                        }
+                        Item::Aggregate(a,Some(n)) if alias.is_some()=>
+                            (alias?.clone(),crate::database::metadata_aggregate_type(*a,resolve(scope,n)?)?),
+                        Item::AggregateExpression(a,e) if alias.is_some()=>
+                            (alias?.clone(),crate::database::metadata_aggregate_type(*a,
+                                crate::database::metadata_expression_type(e,scope)?)?),
+                        Item::Expression(e) if alias.is_some()=>
+                            (alias?.clone(),crate::database::metadata_expression_type(e,scope)?),
                         _=>return None,
                     };
                     out.push((alias.cloned().unwrap_or(name),ty));
@@ -385,11 +399,10 @@ impl PreparedSql{
                 let mut output=scope.as_ref().and_then(|s|output_schema(q,s));
                 for (op,branch) in &q.set_ops{
                     let right=select(branch,table,aliases,&locals,depth+1,budget,marker,evidence);
-                    // Only identical positional domains are certified.
-                    // Differing widths/types and name alignment need the
-                    // native compound type coercion rules.
-                    if op.by_name||!output.as_ref().zip(right.as_ref()).is_some_and(|(l,r)|
-                        l.len()==r.len()&&l.iter().zip(r).all(|((_,a),(_,b))|a==b)){output=None;}
+                    // Share the execution engine's lossless domain and
+                    // name alignment; never guess a common type.
+                    output=output.as_ref().zip(right.as_ref()).and_then(|(l,r)|
+                        crate::database::metadata_set_schema(*op,l,r));
                 }
                 output
             }
@@ -585,7 +598,15 @@ mod tests{
         assert_eq!(infer("WITH q AS (SELECT COUNT(*) AS n FROM t) SELECT n FROM q WHERE n=?"),vec![Some(T::BigInt)]);
         assert_eq!(infer("WITH q AS (SELECT COUNT(*) FROM t) SELECT \"count(*)\" FROM q WHERE \"count(*)\"=?"),vec![Some(T::BigInt)]);
         assert_eq!(infer("WITH q AS (SELECT id FROM t UNION ALL SELECT id FROM t) SELECT id FROM q WHERE id=?"),vec![Some(T::BigInt)]);
-        assert_eq!(infer("WITH q AS (SELECT id FROM t UNION ALL SELECT id FROM u) SELECT id FROM q WHERE id=?"),vec![None]);
+        assert_eq!(infer("WITH q AS (SELECT id FROM t UNION ALL SELECT id FROM u) SELECT id FROM q WHERE id=?"),vec![Some(T::BigInt)]);
+        assert_eq!(infer("WITH q AS (SELECT id,s FROM t UNION ALL BY NAME SELECT id,v FROM u) SELECT id FROM q WHERE id=? AND v=? AND s=?"),
+            vec![Some(T::BigInt),Some(T::Date),Some(T::Varchar)]);
+        assert_eq!(infer("WITH q AS (SELECT id AS x FROM t UNION ALL SELECT v FROM u) SELECT x FROM q WHERE x=?"),vec![None]);
+        assert_eq!(infer("WITH q AS (SELECT id+1 AS x FROM t) SELECT x FROM q WHERE x=?"),vec![Some(T::BigInt)]);
+        assert_eq!(infer("WITH q AS (SELECT SUM(id) AS x FROM t) SELECT x FROM q WHERE x=?"),vec![Some(T::HugeInt)]);
+        assert_eq!(infer("WITH q AS (SELECT MIN(v) AS x FROM u) SELECT x FROM q WHERE x=?"),vec![Some(T::Date)]);
+        assert_eq!(infer("WITH q AS (SELECT COUNT(missing) AS x FROM t) SELECT x FROM q WHERE x=?"),vec![None]);
+        assert_eq!(infer("SELECT d.id FROM (SELECT id,id FROM t) AS d WHERE d.id=?"),vec![None]);
         assert_eq!(infer("WITH RECURSIVE t(id) AS (SELECT id FROM u UNION ALL SELECT id FROM t) SELECT id FROM t WHERE id=?"),vec![None]);
         assert_eq!(infer("SELECT d.k FROM (SELECT id FROM t) AS d(k,k) WHERE d.k=?"),vec![None]);
         assert_eq!(infer("INSERT INTO t(s,id) WITH q AS (SELECT id FROM u WHERE v=?) SELECT ?,id FROM q"),
