@@ -920,6 +920,23 @@ impl SqlConnection{
                 }
                 return scan.compound_tail(&tail);
             }
+            if let Some((probe,build))=super::arrow::scan::join_sources(&source){
+                fn entry(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,name:&str)->Result<Entry,DatabaseError>{
+                    if let Some(reg)=registered.get_mut(name){
+                        if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
+                        copy_entry(reg.entry(name,view.limits)?)
+                    }else{copy_entry(view.catalog.get(name).ok_or_else(||error("unknown Arrow JOIN table"))?)}
+                }
+                let build=entry(view,registered,build)?;
+                if let Some(RegisteredArrow::Source{source:provider,schema,..})=registered.get(probe){
+                    if view.catalog.contains_key(probe){return Err(error(format!("registered Arrow name conflicts with catalog: {probe}")));}
+                    if provider.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow JOIN source schema changed"));}
+                    return ArrowSqlScan::open_join(provider.as_ref(),build,&source,view.limits);
+                }
+                let probe=entry(view,registered,probe)?;
+                let provider=NativeScanSource::new(&probe)?;
+                return ArrowSqlScan::open_join(&provider,build,&source,view.limits);
+            }
             if let Some(scan)=try_arrow_scan(view,registered,&source,true)?{return Ok(scan);}
             let unsupported=||error("query requires general materialized SQL execution");
             let name=super::arrow::scan::relation_name(&source).ok_or_else(unsupported)?;
