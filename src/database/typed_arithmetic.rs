@@ -1578,19 +1578,29 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty,kind:Kind::TemporalCall(call,bound)}
         }
         Scalar::TemporalDiff(part,a,b,complete)=>{
+            let a_null=matches!(a.as_ref(),Scalar::Literal(None));
+            let b_null=matches!(b.as_ref(),Scalar::Literal(None));
             let mut a=bind(a,types,resolve)?;let mut b=bind(b,types,resolve)?;
+            if a_null{a=conditional_null(if b_null{LogicalType::Timestamp}else{b.ty});}
+            if b_null{b=conditional_null(a.ty);}
+            // DuckDB 1.5 binds these functions at microsecond precision.
+            // Reuse the existing checked timestamp conversion.
+            let precise=|t|matches!(t,LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs);
+            if precise(a.ty){a=Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(a),false)};}
+            if precise(b.ty){b=Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(b),false)};}
             if a.ty==LogicalType::Date&&b.ty==LogicalType::Timestamp{
                 a=Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(a),false)};
             }else if a.ty==LogicalType::Timestamp&&b.ty==LogicalType::Date{
                 b=Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(b),false)};
             }
-            let part=crate::temporal::Part::parse(part).ok_or_else(||error("unsupported difference part"))?;
+            let part=crate::temporal::Part::parse_difference(part).ok_or_else(||error("unsupported difference part"))?;
             if a.ty!=b.ty||!part.supports_difference(a.ty,*complete){return Err(error("unsupported temporal difference operands"));}
             Bound{ty:LogicalType::BigInt,kind:Kind::TemporalDiff(part,Box::new(a),Box::new(b),*complete)}
         }
         Scalar::TemporalPart(part,input,truncate)=>{
             let b=if matches!(input.as_ref(),Scalar::Literal(None)){conditional_null(LogicalType::Timestamp)}else{bind(input,types,resolve)?};
-            let part=crate::temporal::Part::parse(part).ok_or_else(||error("unsupported temporal part"))?;
+            let part=if *truncate{crate::temporal::Part::parse_difference(part)}else{crate::temporal::Part::parse(part)}
+                .ok_or_else(||error("unsupported temporal part"))?;
             let ty=part.output_type(b.ty,*truncate).ok_or_else(||error("unsupported temporal part for input type"))?;
             Bound{ty,kind:Kind::TemporalPart(part,Box::new(b),*truncate)}
         }
@@ -2502,8 +2512,30 @@ impl Bound{
                 let input=b.eval(block,selected,n,work,dictionary)?;
                 let c=input.first().ok_or(QueryError::InvalidBindings)?;
                 if b.ty==LogicalType::Interval{
-                    if *truncate{return Err(QueryError::InvalidBindings);}
                     let low=input.get(1).ok_or(QueryError::InvalidBindings)?;
+                    if *truncate{
+                        let mut high_out=Vec::with_capacity(n);
+                        let mut low_out=Vec::with_capacity(n);
+                        let mut cache=BTreeMap::new();
+                        for i in 0..n{
+                            let (h,l)=match(c.get(i),low.get(i)){
+                                (None,None)=>(None,None),
+                                (Some(h),Some(l))=>{
+                                    let key=(h,l);
+                                    let pair=if let Some(v)=cache.get(&key){*v}else{
+                                        let v=part.truncate_interval(crate::temporal::Interval::from_lanes(h,l))
+                                            .map_err(|_|QueryError::InvalidBindings)?.lanes();
+                                        if cache.len()<1024{cache.insert(key,v);}
+                                        v
+                                    };
+                                    (Some(pair.0),Some(pair.1))
+                                }
+                                _=>return Err(QueryError::InvalidBindings),
+                            };
+                            high_out.push(h);low_out.push(l);
+                        }
+                        return Ok(vec![crate::representation::choose(high_out),crate::representation::choose(low_out)]);
+                    }
                     let mut cache=BTreeMap::new();
                     let mut values=Vec::with_capacity(n);
                     for i in 0..n{
@@ -7359,5 +7391,26 @@ mod extended_temporal_part_sql_tests{
         db.execute("INSERT INTO intervals_parts VALUES (1,INTERVAL '14 months 3 days 3661234567 microseconds'),(2,NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT year(v),month(v),day(v),hour(v),minute(v),microsecond(v),nanosecond(v) FROM intervals_parts ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![1,2,3,1,1,1234567,1234567000].into_iter().map(Value::Integer).collect::<Vec<_>>(),vec![Value::Null;7]]);
+    }
+}
+
+#[cfg(test)]
+mod extended_temporal_diff_trunc_sql_tests{
+    use super::*;
+    #[test]
+    fn large_unit_boundaries_and_null_coercion(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT date_diff('century',DATE '1999-12-31',DATE '2000-01-01'),date_sub('century',DATE '1999-12-31',DATE '2000-01-01'),date_diff('millennium',DATE '1999-12-31',DATE '2000-01-01'),date_diff('decade',DATE '1999-12-31',DATE '2000-01-01'),date_sub('isoyear',DATE '2020-01-01',DATE '2021-01-01'),date_diff('epoch',make_timestamp_ms(0),make_timestamp_ms(2000)),date_diff('microsecond',make_timestamp_ns(0),make_timestamp_ns(1000)),date_diff('day',NULL,DATE '2020-01-01')").unwrap()else{panic!("rows");};
+        let mut expected=vec![1,0,1,1,1,2,1].into_iter().map(Value::Integer).collect::<Vec<_>>();
+        expected.push(Value::Null);assert_eq!(rows,vec![expected]);
+    }
+    #[test]
+    fn interval_truncation_remains_two_lane_and_nullable(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE trunc_intervals(id BIGINT, v INTERVAL)").unwrap();
+        db.execute("INSERT INTO trunc_intervals VALUES (1,INTERVAL '14 months 9 days 3661234567 microseconds'),(2,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT month(date_trunc('year',v)),year(date_trunc('year',v)),day(date_trunc('week',v)),hour(date_trunc('hour',v)),minute(date_trunc('hour',v)),typeof(date_trunc('day',v)) FROM trunc_intervals ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(&rows[0][..5],&[Value::Integer(0),Value::Integer(1),Value::Integer(7),Value::Integer(1),Value::Integer(0)]);
+        assert_eq!(&rows[1][..5],&[Value::Null;5]);
     }
 }
