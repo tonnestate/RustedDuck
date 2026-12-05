@@ -1,0 +1,276 @@
+//! DuckDB v2.0.1 C Arrow entry points, implemented with the native
+//! typed engine and Arrow's C Data Interface. RustedDuck's canonical
+//! logical Arrow metadata is retained; extension-specific DuckDB
+//! client options are not simulated.
+use super::*;
+use arrow_array::{Array,RecordBatch,StructArray};
+use arrow_array::ffi::{FFI_ArrowArray,FFI_ArrowSchema,from_ffi_and_data_type};
+use arrow_schema::{DataType,Field,Schema,SchemaRef};
+use crate::database::arrow::{field,batch_from_rows,logical_type,value};
+
+fn fail(e:impl std::fmt::Display)->String{e.to_string()}
+fn panic_text()->String{"native Arrow C conversion panicked".into()}
+fn status(result:Result<(),String>)->u32{
+    match result{Ok(())=>0,Err(e)=>{LAST_ERROR.with(|v|*v.borrow_mut()=e);1}}
+}
+fn guarded<T>(f:impl FnOnce()->Result<T,String>)->Result<T,String>{
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_|Err(panic_text()))
+}
+fn data_error(result:Result<(),String>)->*mut DuckErrorData{
+    match result{Ok(())=>ptr::null_mut(),Err(e)=>Box::into_raw(Box::new(DuckErrorData{kind:17,message:Some(cstring(&e))}))}
+}
+fn schema_for(names:&[String],types:&[T])->Result<SchemaRef,String>{
+    if names.len()!=types.len()||types.len()>256{return Err("Arrow C schema width limit".into());}
+    let fields=names.iter().zip(types).map(|(n,&t)|field(n,t,true).map_err(fail)).collect::<Result<Vec<_>,_>>()?;
+    Ok(Arc::new(Schema::new(fields)))
+}
+fn array_for(schema:SchemaRef,types:&[T],rows:&[Vec<Value>])->Result<FFI_ArrowArray,String>{
+    if types.is_empty(){
+        if !rows.is_empty(){return Err("nonempty zero-column Arrow result unsupported".into());}
+        return Ok(FFI_ArrowArray::new(&StructArray::from(RecordBatch::new_empty(schema)).to_data()));
+    }
+    let batch=batch_from_rows(schema,types,rows).map_err(fail)?;
+    Ok(FFI_ArrowArray::new(&StructArray::from(batch).to_data()))
+}
+pub struct DuckArrowResult{result:DuckResult,offset:usize,error:Option<CString>}
+impl Drop for DuckArrowResult{fn drop(&mut self){unsafe{duckdb_destroy_result(&mut self.result)}}}
+unsafe fn arrow_result<'a>(p:*mut DuckArrowResult)->Option<&'a mut DuckArrowResult>{
+    if p.is_null()||!p.is_aligned(){None}else{unsafe{p.as_mut()}}
+}
+fn result_schema(r:&OwnedResult)->Result<SchemaRef,String>{
+    let names=r.names.iter().map(|n|n.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    schema_for(&names,&r.types)
+}
+unsafe fn publish_arrow(out:*mut *mut DuckArrowResult,run:impl FnOnce(*mut DuckResult)->u32)->u32{
+    if output(out).is_err(){return 1;}
+    unsafe{*out=ptr::null_mut();}
+    let mut wrapper=Box::new(DuckArrowResult{result:DuckResult::default(),offset:0,error:None});
+    let status=run(&mut wrapper.result);
+    unsafe{*out=Box::into_raw(wrapper);}
+    status
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_query_arrow(c:*mut DuckHandle,sql:*const c_char,out:*mut *mut DuckArrowResult)->u32{
+    unsafe{publish_arrow(out,|r|duckdb_query(c,sql,r))}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_execute_prepared_arrow(p:*mut DuckHandle,out:*mut *mut DuckArrowResult)->u32{
+    unsafe{publish_arrow(out,|r|duckdb_execute_prepared(p,r))}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_destroy_arrow(out:*mut *mut DuckArrowResult){
+    if output(out).is_err(){return;}
+    let p=unsafe{ptr::replace(out,ptr::null_mut())};
+    if !p.is_null(){drop(unsafe{Box::from_raw(p)});}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_query_arrow_error(p:*mut DuckArrowResult)->*const c_char{
+    let Some(r)=(unsafe{arrow_result(p)})else{return ptr::null();};
+    r.error.as_ref().map_or_else(||unsafe{duckdb_result_error(&mut r.result)},|e|e.as_ptr())
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_arrow_column_count(p:*mut DuckArrowResult)->u64{
+    unsafe{arrow_result(p)}.map_or(0,|r|unsafe{duckdb_column_count(&mut r.result)})
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_arrow_row_count(p:*mut DuckArrowResult)->u64{
+    unsafe{arrow_result(p)}.map_or(0,|r|unsafe{duckdb_row_count(&mut r.result)})
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_arrow_rows_changed(p:*mut DuckArrowResult)->u64{
+    unsafe{arrow_result(p)}.map_or(0,|r|unsafe{duckdb_rows_changed(&mut r.result)})
+}
+// Legacy duckdb_arrow_schema/array values point directly at caller
+// allocated ArrowSchema/ArrowArray descriptors, not at DuckHandle.
+// An output descriptor must be fresh or already released by its owner.
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_query_arrow_schema(p:*mut DuckArrowResult,out:*mut *mut FFI_ArrowSchema)->u32{
+    if out.is_null(){return 0;}
+    let Some(r)=(unsafe{arrow_result(p)})else{return 1;};
+    let result=guarded(||{
+        output(out).map_err(|(_,e)|e)?;
+        let target=unsafe{*out};output(target).map_err(|(_,e)|e)?;
+        let state=unsafe{result_state(&r.result)}.ok_or("invalid Arrow result")?;
+        if state.error.is_some(){return Err("Arrow query failed".into());}
+        let schema=result_schema(state)?;
+        let ffi=FFI_ArrowSchema::try_from(schema.as_ref()).map_err(fail)?;
+        unsafe{target.write(ffi);}
+        Ok(())
+    });
+    if let Err(e)=&result{r.error=Some(cstring(e));}
+    status(result)
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_prepared_arrow_schema(p:*mut DuckHandle,out:*mut *mut FFI_ArrowSchema)->u32{
+    if out.is_null(){return 0;}
+    status(guarded(||{
+        output(out).map_err(|(_,e)|e)?;let target=unsafe{*out};output(target).map_err(|(_,e)|e)?;
+        let id=unsafe{handle_id(p,2)}.ok_or("invalid prepared handle")?;
+        let mut count=0usize;
+        if unsafe{rd_parameter_count(id,&mut count)}!=OK{return Err("invalid prepared handle".into());}
+        if count>65_536{return Err("Arrow parameter schema width limit".into());}
+        // As in the upstream ADBC parameter-schema API, parameter
+        // domains are unknown (SQLNULL) before argument binding.
+        let schema=Schema::new((0..count).map(|i|Field::new(i.to_string(),DataType::Null,true)).collect::<Vec<_>>());
+        let ffi=FFI_ArrowSchema::try_from(&schema).map_err(fail)?;
+        unsafe{target.write(ffi);}
+        Ok(())
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_query_arrow_array(p:*mut DuckArrowResult,out:*mut *mut FFI_ArrowArray)->u32{
+    if out.is_null(){return 0;}
+    let Some(r)=(unsafe{arrow_result(p)})else{return 1;};
+    if r.error.is_some(){return 1;}
+    let result=guarded(||{
+        output(out).map_err(|(_,e)|e)?;let target=unsafe{*out};output(target).map_err(|(_,e)|e)?;
+        let state=unsafe{result_state(&r.result)}.ok_or("invalid Arrow result")?;
+        if state.error.is_some(){return Err("Arrow query failed".into());}
+        let Some(ResultSet::Rows{rows,..})=state.rows.as_deref()else{
+            unsafe{target.write(FFI_ArrowArray::empty());}return Ok(());
+        };
+        if r.offset>=rows.len(){unsafe{target.write(FFI_ArrowArray::empty());}return Ok(());}
+        let end=r.offset.saturating_add(C_VECTOR_SIZE).min(rows.len());
+        let ffi=array_for(result_schema(state)?,&state.types,&rows[r.offset..end])?;
+        unsafe{target.write(ffi);}r.offset=end;
+        Ok(())
+    });
+    if let Err(e)=&result{r.error=Some(cstring(e));}
+    status(result)
+}
+
+// Convert the C vector's canonical nested encoding back to the
+// native logical Value variant expected by the Arrow bridge.
+fn vector_value(v:&DuckVector,row:usize)->Result<Value,String>{
+    let value=v.read_value(row).map_err(fail)?;
+    let Value::Nested(bytes,encoded)=value else{return Ok(value);};
+    let ty=v.shape.ty;
+    if ty.is_nested(){return Ok(Value::Nested(bytes,encoded));}
+    if let T::Map(k,t)=ty{return Ok(Value::Map(k,t,encoded));}
+    let schema=N::decode_schema(bytes).map_err(|e|format!("{e:?}"))?;
+    let nested=schema.decode_value(&encoded).map_err(|e|format!("{e:?}"))?;
+    use nested::NestedValue as V;
+    let V::Sequence(values)=nested else{return Err("invalid Arrow sequence vector".into());};
+    let mismatch=||"invalid Arrow sequence element".to_owned();
+    macro_rules! collect {($p:pat=>$e:expr,$variant:ident)=>{
+        Value::$variant(values.into_iter().map(|v|match v{V::Null=>Ok(None),$p=>($e).map(Some),_=>Err(mismatch())}).collect::<Result<Vec<_>,String>>()?.into())
+    }}
+    Ok(match ty{
+        T::BigIntList|T::BigIntArray(_)=>collect!(V::Integer(n)=>i64::try_from(n).map_err(fail),BigIntList),
+        T::UBigIntList|T::UBigIntArray(_)=>collect!(V::Integer(n)=>u64::try_from(n).map_err(fail),UBigIntList),
+        T::TextList|T::TextArray(_)=>collect!(V::Text(n)=>Ok(Arc::<str>::from(n)),TextList),
+        T::BoolList|T::BoolArray(_)=>collect!(V::Boolean(n)=>Ok(n),BoolList),
+        T::FloatList|T::FloatArray(_)=>collect!(V::FloatKey(n)=>Ok(crate::numeric::double_key(crate::numeric::float_from_key(n) as f64)),FloatList),
+        T::DoubleList|T::DoubleArray(_)=>collect!(V::FloatKey(n)=>Ok(n),FloatList),
+        T::DecimalList(d)|T::DecimalArray(d,_)=>collect!(V::Decimal(n)=>crate::numeric::Decimal::from_scaled(d,n).map_err(|e|format!("{e:?}")),DecimalList),
+        _=>return Err("unsupported Arrow sequence vector".into()),
+    })
+}
+fn chunk_array(chunk:&DuckDataChunk)->Result<FFI_ArrowArray,String>{
+    if chunk.size>C_VECTOR_SIZE{return Err("Arrow C chunk row limit".into());}
+    let types=chunk.vectors.iter().map(|v|v.shape.ty).collect::<Vec<_>>();
+    let names=(0..types.len()).map(|i|format!("column{i}")).collect::<Vec<_>>();
+    let rows=(0..chunk.size).map(|i|chunk.vectors.iter().map(|v|vector_value(v,i)).collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
+    array_for(schema_for(&names,&types)?,&types,&rows)
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_result_arrow_array(_result:DuckResult,chunk:*mut DuckDataChunk,out:*mut *mut FFI_ArrowArray){
+    if out.is_null(){return;}
+    status(guarded(||{
+        output(out).map_err(|(_,e)|e)?;let target=unsafe{*out};output(target).map_err(|(_,e)|e)?;
+        let chunk=unsafe{chunk.as_ref()}.ok_or("invalid Arrow data chunk")?;
+        let ffi=chunk_array(chunk)?;unsafe{target.write(ffi);}
+        Ok(())
+    }));
+}
+
+/// The native C adapter uses fixed canonical Arrow options. This
+/// owned handle contains no borrowed connection/context pointer.
+pub struct DuckArrowOptions{_private:u8}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_connection_get_arrow_options(c:*mut DuckHandle)->*mut DuckArrowOptions{
+    let Some(id)=(unsafe{handle_id(c,1)})else{return ptr::null_mut();};
+    if connection(id).is_err(){return ptr::null_mut();}
+    Box::into_raw(Box::new(DuckArrowOptions{_private:0}))
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_result_get_arrow_options(r:*mut DuckResult)->*mut DuckArrowOptions{
+    if unsafe{result_state(r)}.is_none(){return ptr::null_mut();}
+    Box::into_raw(Box::new(DuckArrowOptions{_private:0}))
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_destroy_arrow_options(out:*mut *mut DuckArrowOptions){
+    if output(out).is_err(){return;}let p=unsafe{ptr::replace(out,ptr::null_mut())};
+    if !p.is_null(){drop(unsafe{Box::from_raw(p)});}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_to_arrow_schema(options:*mut DuckArrowOptions,types:*const *mut DuckHandle,names:*const *const c_char,n:u64,out:*mut FFI_ArrowSchema)->*mut DuckErrorData{
+    data_error(guarded(||{
+        if options.is_null(){return Err("invalid Arrow options".into());}
+        output(out).map_err(|(_,e)|e)?;
+        let n=usize::try_from(n).map_err(fail)?;
+        if n>256||n!=0&&(types.is_null()||names.is_null()||!types.is_aligned()||!names.is_aligned()){return Err("invalid Arrow C schema arguments".into());}
+        let mut fields=Vec::with_capacity(n);
+        for i in 0..n{
+            let name=unsafe{c_input(*names.add(i),MAX_SQL)}.map_err(|(_,e)|e)?;
+            let name=std::str::from_utf8(name).map_err(fail)?;
+            let ty=unsafe{*types.add(i)};
+            let field=if unsafe{duckdb_get_type_id(ty)}==36{Field::new(name,DataType::Null,true)}
+                else{field(name,unsafe{logical(ty)}.ok_or("invalid Arrow logical type")?,true).map_err(fail)?};
+            fields.push(field);
+        }
+        let ffi=FFI_ArrowSchema::try_from(&Schema::new(fields)).map_err(fail)?;
+        unsafe{out.write(ffi);}Ok(())
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_data_chunk_to_arrow(options:*mut DuckArrowOptions,chunk:*mut DuckDataChunk,out:*mut FFI_ArrowArray)->*mut DuckErrorData{
+    data_error(guarded(||{
+        if options.is_null(){return Err("invalid Arrow options".into());}
+        output(out).map_err(|(_,e)|e)?;
+        let chunk=unsafe{chunk.as_ref()}.ok_or("invalid Arrow chunk")?;
+        let ffi=chunk_array(chunk)?;unsafe{out.write(ffi);}Ok(())
+    }))
+}
+pub struct DuckArrowConvertedSchema{schema:SchemaRef,types:Vec<T>}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_schema_from_arrow(c:*mut DuckHandle,schema:*mut FFI_ArrowSchema,out:*mut *mut DuckArrowConvertedSchema)->*mut DuckErrorData{
+    data_error(guarded(||{
+        output(out).map_err(|(_,e)|e)?;unsafe{*out=ptr::null_mut();}
+        let id=unsafe{handle_id(c,1)}.ok_or("invalid Arrow connection")?;
+        connection(id).map_err(|(_,e)|e)?;
+        let schema=unsafe{schema.as_ref()}.ok_or("invalid Arrow schema")?;
+        let schema=Arc::new(Schema::try_from(schema).map_err(fail)?);
+        if schema.fields().len()>256{return Err("Arrow schema column limit".into());}
+        let types=schema.fields().iter().map(|f|logical_type(f).map_err(fail)).collect::<Result<Vec<_>,_>>()?;
+        unsafe{*out=Box::into_raw(Box::new(DuckArrowConvertedSchema{schema,types}));}Ok(())
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_destroy_arrow_converted_schema(out:*mut *mut DuckArrowConvertedSchema){
+    if output(out).is_err(){return;}let p=unsafe{ptr::replace(out,ptr::null_mut())};
+    if !p.is_null(){drop(unsafe{Box::from_raw(p)});}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_data_chunk_from_arrow(c:*mut DuckHandle,array:*mut FFI_ArrowArray,converted:*mut DuckArrowConvertedSchema,out:*mut *mut DuckDataChunk)->*mut DuckErrorData{
+    data_error(guarded(||{
+        output(out).map_err(|(_,e)|e)?;unsafe{*out=ptr::null_mut();}
+        let id=unsafe{handle_id(c,1)}.ok_or("invalid Arrow connection")?;
+        connection(id).map_err(|(_,e)|e)?;
+        let converted=unsafe{converted.as_ref()}.ok_or("invalid converted Arrow schema")?;
+        let borrowed=unsafe{array.as_ref()}.ok_or("invalid Arrow array")?;
+        if borrowed.is_released()||borrowed.len()>C_VECTOR_SIZE{return Err("Arrow array released or exceeds native vector capacity".into());}
+        // Ownership moves into arrow-rs once preliminary checks pass.
+        // Native C vectors copy logical values; foreign buffers can
+        // therefore be released before returning the chunk.
+        let data=unsafe{from_ffi_and_data_type(FFI_ArrowArray::from_raw(array),DataType::Struct(converted.schema.fields().clone()))}.map_err(fail)?;
+        let root=StructArray::from(data);
+        if root.null_count()!=0||root.num_columns()!=converted.types.len(){return Err("invalid Arrow struct batch".into());}
+        let mut rows=Vec::with_capacity(root.len());
+        for i in 0..root.len(){
+            rows.push(converted.types.iter().zip(root.columns()).map(|(&t,a)|value(a.as_ref(),t,i).map_err(fail)).collect::<Result<Vec<_>,_>>()?);
+        }
+        let chunk=DuckDataChunk::from_rows(&converted.types,&rows).map_err(fail)?;
+        unsafe{*out=Box::into_raw(Box::new(chunk));}Ok(())
+    }))
+}
