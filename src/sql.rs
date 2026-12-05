@@ -1121,16 +1121,26 @@ impl Parser<'_> {
         }
         let complete=self.eat("date_sub")||self.eat("datesub");
         if complete||self.eat("date_diff")||self.eat("datediff"){
-            self.expect(Token::L)?;let part=self.text_literal()?;self.expect(Token::Comma)?;
+            use crate::temporal::CalendarCall as C;
+            self.expect(Token::L)?;let unit=self.scalar(depth+1)?;self.expect(Token::Comma)?;
             let a=self.scalar(depth+1)?;self.expect(Token::Comma)?;
             let b=self.scalar(depth+1)?;self.expect(Token::R)?;
-            return Ok(Scalar::TemporalDiff(part,Box::new(a),Box::new(b),complete));
+            return Ok(match unit{
+                Scalar::TextLiteral(part)=>Scalar::TemporalDiff(part,Box::new(a),Box::new(b),complete),
+                unit=>Scalar::TemporalCall(if complete{C::DynamicSub}else{C::DynamicDiff},vec![unit,a,b]),
+            });
         }
         let truncate=self.eat("date_trunc")||self.eat("datetrunc");
         if truncate||self.eat("date_part")||self.eat("datepart"){
-            self.expect(Token::L)?;let part=self.text_literal()?;self.expect(Token::Comma)?;
+            use crate::temporal::CalendarCall as C;
+            self.expect(Token::L)?;let unit=self.scalar(depth+1)?;self.expect(Token::Comma)?;
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;
-            return Ok(Scalar::TemporalPart(part,Box::new(e),truncate));
+            return Ok(match unit{
+                Scalar::TextLiteral(part) if !truncate&&part.eq_ignore_ascii_case("epoch")=>Scalar::TemporalCall(C::Epoch,vec![e]),
+                Scalar::TextLiteral(part) if !truncate&&part.eq_ignore_ascii_case("julian")=>Scalar::TemporalCall(C::Julian,vec![e]),
+                Scalar::TextLiteral(part)=>Scalar::TemporalPart(part,Box::new(e),truncate),
+                unit=>Scalar::TemporalCall(if truncate{C::DynamicTrunc}else{C::DynamicPart},vec![unit,e]),
+            });
         }
         // Fold a signed numeric literal before range checking, admitting
         // i64::MIN without first trying to represent its positive magnitude.
