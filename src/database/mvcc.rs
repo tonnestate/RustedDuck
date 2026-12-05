@@ -1737,6 +1737,33 @@ mod arrow_mvcc_tests{
         assert!(a.execute("CREATE TABLE input(x BIGINT)").is_err());
         assert_eq!(a.query_arrow("SELECT x FROM input").unwrap().num_rows(),1);
     }
+    #[cfg(target_endian="little")]
+    #[test]
+    fn concurrent_mixed_arrow_appends_preserve_buffers_and_remap_text(){
+        use arrow_array::StringArray;
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(x BIGINT PRIMARY KEY, label VARCHAR)").unwrap();
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true),Field::new("label",DataType::Utf8,true)]));
+        let input=|keys:Vec<i64>,labels:Vec<&str>|{
+            let col=Int64Array::from(keys);let ptr=col.values().as_ptr();
+            let batch=RecordBatch::try_new(schema.clone(),vec![Arc::new(col),Arc::new(StringArray::from(labels))]).unwrap();
+            (RecordBatchIterator::new(vec![Ok(batch)],schema.clone()),ptr)
+        };
+        a.begin().unwrap();b.begin().unwrap();
+        let (ar,ap)=input(vec![1,3],vec!["a","b"]);
+        let (br,bp)=input(vec![2,4],vec!["c","d"]);
+        a.import_arrow("main","t",ar,ImportMode::Append).unwrap();
+        b.import_arrow("main","t",br,ImportMode::Append).unwrap();
+        a.commit().unwrap();b.commit().unwrap();
+        let batches=a.arrow_table("main","t").unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(batches.len(),2);
+        for (batch,ptr,expected) in [(&batches[0],ap,["a","b"]),(&batches[1],bp,["c","d"])]{
+            let x=batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let y=batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(x.values().as_ptr(),ptr);
+            assert_eq!([y.value(0),y.value(1)],expected);
+        }
+    }
     #[test]
     fn arrow_import_respects_snapshot_and_concurrent_appends(){
         let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
