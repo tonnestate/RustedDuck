@@ -204,7 +204,7 @@ pub(in crate::database) fn auto_scan(q:&Select)->bool{
 pub(in crate::database) fn relation_name(q:&Select)->Option<&str>{
     if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
         q.distinct.as_ref().is_some_and(|on|!on.is_empty())||q.grouping_sets.is_some()||q.having.is_some()||
-        q.qualify.is_some()||q.groups.iter().any(|n|n.column==sql::GROUP_ALL_EXPANSION)||!q.joins.is_empty()||
+        (q.qualify.is_some()&&!crate::database::window::has_window(q))||q.qualify.as_ref().is_some_and(has_subquery)||q.groups.iter().any(|n|n.column==sql::GROUP_ALL_EXPANSION)||!q.joins.is_empty()||
         !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.join_expressions.is_empty()||
         !q.join_predicates.is_empty()||q.asof||q.positional||q.using_join.is_some()||
         !stream_projection(q){return None;}
@@ -236,7 +236,7 @@ fn stream_projection(q:&Select)->bool{
         _=>false,
     })
 }
-fn prefix_windows(q:&Select)->bool{q.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_))||stream_window(i).is_some())}
+fn prefix_windows(q:&Select)->bool{q.qualify.is_none()&&q.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_))||stream_window(i).is_some())}
 fn stream_item(i:&Item)->bool{
     match i{
         Item::Star|Item::Column(_)|Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_)=>true,
@@ -843,7 +843,10 @@ impl ArrowSqlScan{
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
         // Scan only the native input once; the window stage sees already
         // filtered partitions, and never applies LIMIT inside them.
-        let mut base=query.clone();base.items=vec![Item::Star];base.aliases=vec![None];base.distinct_args=vec![false];base.limit=if q.limit==Some(0){Some(0)}else{None};
+        let projection=partition_window::projection(q,schema.as_ref())?;
+        let mut base=query.clone();base.qualify=None;
+        base.items=projection.iter().map(|&i|Item::Column(Name{qualifier:Some(q.relations[0].alias.clone()),column:schema.field(i).name().to_ascii_lowercase()})).collect();
+        base.aliases=vec![None;base.items.len()];base.distinct_args=vec![false;base.items.len()];base.limit=if q.limit==Some(0){Some(0)}else{None};
         let Some(base)=Self::open(source,schema,table,&base,limits)?else{return Ok(None);};
         query.filter=None;
         let plan=partition_window::PartitionWindowPlan::new(base,query.clone(),table,keys,columns.clone(),types.clone(),sort,limits)?;
