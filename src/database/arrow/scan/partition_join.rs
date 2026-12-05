@@ -17,10 +17,7 @@ fn exact_domain(t:T)->bool{
         T::Float|T::Double|T::Decimal(_)|T::Date|T::Time|T::Timestamp|T::TimestampS|T::TimestampMs|
         T::TimestampNs|T::TimestampTz|T::Uuid|T::Interval)
 }
-pub(super) fn bind(q:&Select,schemas:[&Schema;2])->Result<Option<BoundKeys>,DatabaseError>{
-    if !candidate(q){return Ok(None);}
-    if q.relations[0].alias==q.relations[1].alias{return Err(error("duplicate relation alias"));}
-    let resolve=|n:&Name|->Result<(usize,usize),DatabaseError>{
+fn resolve(q:&Select,schemas:[&Schema;2],n:&Name)->Result<(usize,usize),DatabaseError>{
         let mut found=None;
         for (i,schema) in schemas.iter().enumerate(){
             if n.qualifier.as_ref().is_some_and(|a|a!=&q.relations[i].alias){continue;}
@@ -30,10 +27,13 @@ pub(super) fn bind(q:&Select,schemas:[&Schema;2])->Result<Option<BoundKeys>,Data
             }
         }
         found.ok_or_else(||error(format!("unknown Arrow JOIN column {}",n.column)))
-    };
+}
+pub(super) fn bind(q:&Select,schemas:[&Schema;2])->Result<Option<BoundKeys>,DatabaseError>{
+    if !candidate(q){return Ok(None);}
+    if q.relations[0].alias==q.relations[1].alias{return Err(error("duplicate relation alias"));}
     let mut keys=BoundKeys{left:Vec::new(),right:Vec::new(),types:Vec::new()};
     for (a,b) in &q.equalities{
-        let (a,b)=(resolve(a)?,resolve(b)?);
+        let (a,b)=(resolve(q,schemas,a)?,resolve(q,schemas,b)?);
         if a.0==b.0{return Ok(None);}
         let (l,r)=if a.0==0{(a.1,b.1)}else{(b.1,a.1)};
         let lt=logical_type(schemas[0].field(l)).map_err(arrow_error)?;
@@ -45,12 +45,79 @@ pub(super) fn bind(q:&Select,schemas:[&Schema;2])->Result<Option<BoundKeys>,Data
     }
     Ok(Some(keys))
 }
-pub(super) fn side_query(q:&Select,index:usize,empty:bool)->Select{
+impl BoundKeys{
+    pub(super) fn remap(&mut self,columns:&[Vec<usize>;2])->Result<(),DatabaseError>{
+        for (i,keys) in [&mut self.left,&mut self.right].into_iter().enumerate(){
+            for key in keys{
+                *key=columns[i].binary_search(key).map_err(|_|error("partition JOIN key omitted from projection"))?;
+            }
+        }
+        Ok(())
+    }
+}
+fn scalar_names(e:&sql::Scalar,add:&mut impl FnMut(&Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+    use sql::Scalar::*;
+    match e{
+        Column(n)=>add(n),
+        Cast(a,..)|Not(a)=>scalar_names(a,add),
+        Binary(_,a,b)|Logic(_,a,b)=>{scalar_names(a,add)?;scalar_names(b,add)},
+        Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>Ok(()),
+        _=>Err(error("unsupported partition JOIN scalar dependency")),
+    }
+}
+fn condition_names(c:&Condition,add:&mut impl FnMut(&Name)->Result<(),DatabaseError>)->Result<(),DatabaseError>{
+    use Condition::*;
+    match c{
+        Compare(n,..)|RealCompare(n,..)|TextCompare(n,..)|IsNull(n)|Truth(n)=>add(n),
+        Regex(r)=>add(&r.column),Pattern(r)=>add(&r.column),
+        ColumnCompare(a,_,b)=>{add(a)?;add(b)},
+        And(a,b)|Or(a,b)=>{condition_names(a,add)?;condition_names(b,add)},
+        Not(a)=>condition_names(a,add),Constant(_)=>Ok(()),
+        _=>Err(error("unsupported partition JOIN condition dependency")),
+    }
+}
+pub(super) fn projection(q:&Select,schemas:[&Schema;2])->Result<[Vec<usize>;2],DatabaseError>{
+    let mut needed=[BTreeSet::new(),BTreeSet::new()];
+    if q.items.iter().any(|i|matches!(i,Item::Star)){
+        for i in 0..if q.joins[0].existence(){1}else{2}{needed[i].extend(0..schemas[i].fields().len());}
+    }
+    let mut add=|name:&Name|{
+        let (i,c)=resolve(q,schemas,name)?;needed[i].insert(c);Ok(())
+    };
+    for item in &q.items{
+        match item{
+            Item::Star=>{},Item::Column(n)=>add(n)?,Item::Expression(e)=>scalar_names(e,&mut add)?,
+            Item::Regex(r)=>add(&r.column)?,Item::Pattern(r)=>add(&r.column)?,Item::TextTransform(r)=>add(&r.column)?,
+            _=>return Err(error("unsupported partition JOIN projection dependency")),
+        }
+    }
+    for (a,b) in &q.equalities{add(a)?;add(b)?;}
+    if let Some(c)=q.filter.as_ref(){condition_names(c,&mut add)?;}
+    if needed.iter().any(|p|p.is_empty()){return Err(error("partition JOIN source has no key columns"));}
+    Ok(needed.map(|p|p.into_iter().collect()))
+}
+pub(super) fn side_filter(q:&Select,schemas:[&Schema;2],side:usize)->Result<Option<Condition>,DatabaseError>{
+    // Only INNER WHERE conjuncts may be evaluated before joining.
+    // Outer null-extension and existence joins retain full residuals.
+    if q.joins[0]!=sql::JoinType::Inner{return Ok(None);}
+    fn filter(q:&Select,schemas:[&Schema;2],c:&Condition,side:usize)->Result<Option<Condition>,DatabaseError>{
+        if let Condition::And(a,b)=c{
+            let a=filter(q,schemas,a,side)?;let b=filter(q,schemas,b,side)?;
+            return Ok(match(a,b){(Some(a),Some(b))=>Some(Condition::And(Box::new(a),Box::new(b))),(Some(a),None)|(None,Some(a))=>Some(a),_=>None});
+        }
+        let mut local=true;
+        condition_names(c,&mut |n|{let (i,_)=resolve(q,schemas,n)?;local&=i==side;Ok(())})?;
+        Ok(local.then(||c.clone()))
+    }
+    q.filter.as_ref().map(|c|filter(q,schemas,c,side)).transpose().map(Option::flatten)
+}
+pub(super) fn side_query(q:&Select,index:usize,empty:bool,schema:&Schema,projection:&[usize],filter:Option<Condition>)->Select{
     let mut base=q.clone();base.relations=vec![q.relations[index].clone()];
     base.relations[0].table=if index==0{LEFT.into()}else{RIGHT.into()};
-    base.main_tables.clear();base.items=vec![Item::Star];base.aliases=vec![None];base.distinct_args=vec![false];
+    base.main_tables.clear();base.items=projection.iter().map(|&i|Item::Column(Name{qualifier:Some(base.relations[0].alias.clone()),column:schema.field(i).name().to_ascii_lowercase()})).collect();
+    base.aliases=vec![None;base.items.len()];base.distinct_args=vec![false;base.items.len()];
     base.equalities.clear();base.range_comparisons.clear();base.joins.clear();base.join_expressions.clear();base.join_predicates.clear();
-    base.using_join=None;base.using_columns.clear();base.filter=None;base.distinct=None;base.order.clear();
+    base.using_join=None;base.using_columns.clear();base.filter=filter;base.distinct=None;base.order.clear();
     base.offset=0;base.limit=if empty{Some(0)}else{None};base
 }
 fn partition(mut scan:ArrowSqlScan,indices:&[usize],types:&[T],side:u8,hasher:HashRandomState)->Result<TaggedCursor,DatabaseError>{
