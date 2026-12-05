@@ -82,8 +82,27 @@ values remain textual. No conversion narrows native integers to
 JavaScript Number.
 
 This is RustedDuck's own native Node API, not a drop-in implementation
-of DuckDB's Node Neo API or legacy callback API. Arrow vectors, true
-streaming, automatic JS parameter inference, structured nested values,
+of DuckDB's Node Neo API or legacy callback API. Full Arrow-vector/streaming coverage, automatic JS parameter inference, structured nested values,
 cancellation, npm distribution and full DuckDB parity remain open.
 The Rust test fixtures are source-level only; addon build and Node
 runtime verification remain required.
+
+## Arrow IPC and streaming
+
+Register an immutable Arrow IPC file or stream Buffer with
+`await conn.registerArrowIpc('input', ipcBytes)`. Eligible single-source
+SELECTs use projected reads and predicate pushdown. Use
+`const reader = await conn.queryArrowStream('SELECT x FROM input WHERE x > 0')`.
+`reader.schemaIpc()` returns an empty IPC stream containing the result
+schema. `await reader.fetchNextIpc()` yields one standalone IPC stream
+per nonempty batch, or null/undefined at EOF. Decode each with an Arrow
+client; do not concatenate standalone IPC streams. `reader.close()`
+drops the source reader. The reader can outlive its originating connection.
+`await conn.unregisterArrow('input')` removes the registration.
+
+`QueryResult.fetchArrowIpc(count=4096)` exports the next unread materialized
+rows and advances the same cursor as fetchMany. Each fetch is limited to
+4096 rows and 256 MiB encoded IPC. Imports retain a bounded immutable
+copy of the IPC bytes; no JavaScript callbacks execute under a native
+connection mutex. The optional Arrow dependencies are confined to the
+adapter feature. This does not implement DuckDB's complete Node Neo API.
