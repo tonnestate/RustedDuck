@@ -232,6 +232,11 @@ fn bind_list_stage_0(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalT
                     return Ok(Bound{ty:LogicalType::BigInt,kind:Kind::BinaryCall(crate::blob::Function::TextBitLength,vec![b])});
                 }
             }
+            if *f==Function::BitCount&&!matches!(&args[0],Scalar::Literal(None)){
+                let integral=matches!(&args[0],Scalar::Literal(Some(_)))||
+                    bind(&args[0],types,resolve)?.ty.signed();
+                if integral{return bind_math(numeric::MathFunction::BitCount,args,types,resolve);}
+            }
             if crate::bitstring::scalar_function(*f){
                 let mut bound=Vec::new();
                 for (i,e) in args.iter().enumerate(){
@@ -6327,6 +6332,10 @@ fn bind_math(f:numeric::MathFunction,args:&[Scalar],types:&[LogicalType],
         if !integer_type(b.ty)&&!numeric_type(b.ty){return Err(error("numeric argument required"));}
         bound.push(b);
     }
+    if f==BitCount{
+        if !bound[0].ty.signed(){return Err(error("BIT_COUNT supports signed integer widths through BIGINT")); }
+        return Ok(Bound{ty:TinyInt,kind:Kind::BinaryCall(crate::blob::Function::Math(f),bound)});
+    }
     let is_null=|i:usize|matches!(args.get(i),Some(Scalar::Literal(None)));
     if matches!(f,Divide|IntDivide|Mod|Fdiv|Fmod|NextAfter|Greatest|Least){
         let domains=bound.iter().enumerate().filter(|(i,_)|!is_null(*i)).map(|(_,b)|b.ty).collect::<Vec<_>>();
@@ -6471,6 +6480,11 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
     }
     if integer_type(source){
         let value=math_integer(source,&inputs[0],i)?;
+        if f==BitCount{
+            let width=match source{TinyInt=>8,SmallInt=>16,Integer=>32,BigInt=>64,_=>return Err(QueryError::InvalidBindings)};
+            let n=numeric::signed_bit_count(value.as_i128().ok_or(QueryError::Overflow)?,width).ok_or(QueryError::InvalidBindings)?;
+            return signed(i128::from(n));
+        }
         if f.classification(){return signed(if f==IsFinite||(f==Signbit&&matches!(value,wide::Integer::Signed(v) if v<0)){1}else{0});}
         if f==Sign{return signed(match value{wide::Integer::Signed(v)=>v.signum(),wide::Integer::Unsigned(v)=>i128::from(v!=0)});}
         if matches!(f,Ceil|Floor|Trunc)||matches!(f,Round|RoundEven)&&places>=0{return encode(value);}
@@ -7139,5 +7153,16 @@ mod constant_join_operand_tests{
         assert_eq!(constant_join_operand(&v).unwrap(),Some((Value::Interval(crate::temporal::Interval{months:1,days:-4,micros:0}),LogicalType::Interval)));
         let v=cast(Scalar::Column(Name{qualifier:None,column:"x".into()}),LogicalType::BigInt);
         assert!(constant_join_operand(&v).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod fixed_width_bit_count_sql_tests{
+    use super::*;
+    #[test]
+    fn signed_widths_and_bitstrings(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT bit_count(31),bit_count((-1)::TINYINT),bit_count((-1)::SMALLINT),bit_count((-1)::INTEGER),bit_count((-1)::BIGINT),bit_count('10101'::BIT),bit_count(NULL::BIGINT)").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(5),Value::Integer(8),Value::Integer(16),Value::Integer(32),Value::Integer(64),Value::Integer(3),Value::Null]]);
     }
 }
