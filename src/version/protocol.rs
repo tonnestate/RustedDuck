@@ -659,7 +659,7 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs"|"work_state_write")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs"|"refresh_demanded_graphs"|"work_state_write")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
@@ -724,6 +724,43 @@ impl VersionStore{
                 w.raw(&format!(r#","stats":{{"changed_snapshot_keys":{},"decoded_records":{},"affected_keys":{},"traversed_edges":{},"skipped_snapshot_entries":{}}}}}"#,
                     s.changed_snapshot_keys,s.decoded_records,s.affected_keys,s.traversed_edges,s.skipped_snapshot_entries))?;
                 Ok(w.out)
+            }
+            "plan_demanded_graphs"|"refresh_demanded_graphs"=>{
+                let write=op=="refresh_demanded_graphs";
+                if write{f.allow(&["op","branch","expected","baseline","requested","allowed"])?;}
+                else{f.allow(&["op","at","baseline","requested","allowed"])?;}
+                let d=RefreshLimits::default();
+                let l=RefreshLimits{max_graphs:d.max_graphs.min(limits.max_edits),
+                    max_total_nodes:d.max_total_nodes.min(limits.max_edits),
+                    max_total_recipe_bytes:d.max_total_recipe_bytes.min(limits.context.max_logical_payload_bytes),
+                    max_total_output_bytes:d.max_total_output_bytes.min(limits.context.max_logical_payload_bytes),
+                    impact:impact_limits(limits),graph:graph_limits(limits)};
+                let mut requested=BTreeSet::new();
+                let mut allowed=BTreeSet::new();
+                let mut key_bytes=0usize;
+                for (field,set) in [("requested",&mut requested),("allowed",&mut allowed)]{
+                    for n in array(f.required(field)?,l.max_graphs)?{
+                        let k=key(n)?;
+                        key_bytes=key_bytes.saturating_add(k.name.len());
+                        if key_bytes>limits.context.max_key_bytes{return Err(MemoryJsonError::Limit("demand key bytes"));}
+                        if !set.insert(k){return Err(MemoryJsonError::Invalid("duplicate demand graph"));}
+                    }
+                }
+                let baseline=f.id("baseline")?;
+                if write{
+                    let r=self.refresh_demanded_graphs(f.text("branch")?,f.id("expected")?,baseline,&requested,&allowed,l)?;
+                    acknowledgement(r.refresh.commit,max)
+                }else{
+                    let at=f.id("at")?;
+                    let p=self.plan_demanded_graphs(at,baseline,&requested,&allowed,l)?;
+                    let mut w=Writer::new(max);
+                    w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                    w.raw(",\"baseline\":")?;w.string(&baseline.0.to_string())?;
+                    w.raw(",\"requested\":")?;w.keys(&p.requested)?;
+                    w.raw(",\"dependency_graphs\":")?;w.keys(&p.dependency_graphs)?;
+                    w.raw(&format!(",\"scanned_nodes\":{},\"scanned_recipe_bytes\":{}}}",p.scanned_nodes,p.scanned_recipe_bytes))?;
+                    Ok(w.out)
+                }
             }
             "refresh_graphs"=>{
                 f.allow(&["op","branch","expected","baseline","allowed"])?;
@@ -1731,5 +1768,31 @@ mod materialized_protocol_tests{
         let again=req.replace(r#""expected":"0""#,r#""expected":"1""#);
         assert!(s.execute_memory_json(&again,limits).unwrap().contains(r#""status":"reused_after_evaluation""#));
         assert_eq!(s.commit_count(),2);
+    }
+}
+
+#[cfg(test)]
+mod demand_protocol_tests{
+    use super::*;
+    #[test]
+    fn demand_plan_and_atomic_write_transport(){
+        let mut s=VersionStore::new();
+        let k=ObjectKey::new(ObjectKind::State,"x");
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(k.clone(),ReasonValue::Integer(3).to_payload())],"input").unwrap();
+        let graph=ReasonGraph{nodes:vec![GraphNode::Input(s.revision(at,&k).unwrap()),GraphNode::Integer(2),
+            GraphNode::Apply{operation:GraphOp::IntegerAdd,operands:vec![0,1]}],outputs:vec![2]};
+        let y=ObjectKey::new(ObjectKind::State,"y");
+        let b=s.reason_graph_commit("main",at,&graph,y.clone(),"result",GraphLimits::default()).unwrap();
+        let c=s.commit("main",b,vec![Edit::Put(k,ReasonValue::Integer(8).to_payload())],"change").unwrap();
+        let plan=r#"{"op":"plan_demanded_graphs","at":"3","baseline":"2","requested":[{"kind":"state","name":"y"}],"allowed":[{"kind":"state","name":"y"}]}"#;
+        let l=MemoryJsonLimits::default();
+        assert!(s.execute_memory_json(plan,l).unwrap().contains(r#""dependency_graphs":[{"kind":"state","name":"y"}]"#));
+        assert_eq!(s.head("main").unwrap(),c);
+        let write=r#"{"op":"refresh_demanded_graphs","branch":"main","expected":"3","baseline":"2","requested":[{"kind":"state","name":"y"}],"allowed":[{"kind":"state","name":"y"}]}"#;
+        assert!(s.execute_memory_json(write,MemoryJsonLimits{max_response_bytes:10,..l}).is_err());
+        assert_eq!(s.head("main").unwrap(),c);
+        assert!(s.execute_memory_json(write,l).is_ok());
+        let head=s.head("main").unwrap();
+        assert_eq!(s.get(head,&y).unwrap(),Some(ReasonValue::Integer(10).to_payload().as_slice()));
     }
 }
