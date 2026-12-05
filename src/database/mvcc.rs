@@ -95,6 +95,7 @@ pub struct MvccDatabase{
     state:Arc<Mutex<State>>,ids:Arc<AtomicU64>,leases:Arc<AtomicUsize>,
     next_tx:Arc<AtomicU64>,reservations:Arc<Mutex<BTreeMap<u64,WriteReservation>>>,
     checkpoint_waiters:Arc<AtomicUsize>,snapshot_changed:Arc<Condvar>,
+    foreign_scalars:Arc<crate::bindings::foreign_scalar::ScalarRegistry>,
 }
 // Row ownership is independent of the physical block permutation.
 // Appenders reserve the table against DDL, not existing rows.
@@ -174,6 +175,7 @@ impl MvccDatabase{
         let ids=Arc::new(AtomicU64::new(1));
         let indices=fresh_indices(backend.committed()?,&ids,0)?;
         Ok(Self{ids,leases:Arc::new(AtomicUsize::new(0)),
+            foreign_scalars:Arc::new(crate::bindings::foreign_scalar::ScalarRegistry::default()),
             next_tx:Arc::new(AtomicU64::new(1)),reservations:Arc::new(Mutex::new(BTreeMap::new())),
             checkpoint_waiters:Arc::new(AtomicUsize::new(0)),snapshot_changed:Arc::new(Condvar::new()),
             state:Arc::new(Mutex::new(State{backend,revision:0,type_revision:0,
@@ -1221,6 +1223,10 @@ impl SqlConnection{
         }
     }
 
+    pub(crate) fn register_foreign_scalars(&self,specs:Vec<crate::bindings::foreign_scalar::ScalarSpec>)->Result<(),DatabaseError>{
+        if self.active.is_some(){return Err(error("foreign scalar registration requires autocommit"));}
+        self.shared.foreign_scalars.register(specs).map_err(DatabaseError::Sql)
+    }
     pub fn catalog_schemas(&self)->Result<Vec<String>,DatabaseError>{
         if let Some(tx)=&self.active{
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
@@ -1312,7 +1318,7 @@ impl SqlConnection{
         columns:&[(String,super::LogicalType)],rows:&[Vec<Option<super::Value>>])
         ->Result<usize,DatabaseError>{
         if rows.len()>4096||columns.is_empty()||columns.len()>256||
-            !sql::schema_name_valid(schema)||!sql::catalog_identifier(table)||
+            (schema!="main"&&!sql::schema_name_valid(schema))||!sql::catalog_identifier(table)||
             columns.iter().any(|(n,_)|!sql::catalog_identifier(n))||
             rows.iter().any(|row|row.len()!=columns.len()){
             return Err(error("invalid native appender batch"));
@@ -1414,6 +1420,15 @@ impl SqlConnection{
         parse:impl Fn(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>,
         validate:impl Fn(&(Vec<super::LogicalType>,ResultSet))->Result<(),DatabaseError>)
         ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
+        let scope=self.shared.foreign_scalars.enter().map_err(DatabaseError::Sql)?;
+        let parse=|aliases:&BTreeMap<String,super::LogicalType>|->Result<Statement,String>{
+            let statement=parse(aliases)?;
+            if !matches!(&statement,Statement::Select(_)){
+                if scope.used(){return Err("foreign scalar calls are restricted to SELECT".into());}
+                scope.disable();
+            }
+            Ok(statement)
+        };
         if self.active.is_some(){
             let parsed={
                 let tx=self.active.as_ref().expect("active");
