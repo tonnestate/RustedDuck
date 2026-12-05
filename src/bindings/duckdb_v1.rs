@@ -1880,8 +1880,8 @@ impl DuckAppender{
         if self.rows.is_empty(){return 0;}
         let columns=self.active();
         let result=connection(self.connection).map_err(|(_,s)|s).and_then(|conn|{
-            conn.lock().map_err(|_|"appender connection poisoned".to_owned())?
-                .append_native_rows(&self.schema,&self.table,&columns,&self.rows).map_err(|e|format!("{e:?}"))
+            let mut connection=conn.lock().map_err(|_|"appender connection poisoned".to_owned())?;
+            connection.append_native_rows(&self.schema,&self.table,&columns,&self.rows).map_err(|e|format!("{e:?}"))
         });
         self.rows.clear();self.bytes=0;
         match result{Ok(_)=>0,Err(e)=>self.fail(e)}
