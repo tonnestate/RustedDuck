@@ -129,7 +129,7 @@ fn inserted_blocks(local:&Entry,inserted:&[(usize,RowStamp)],dict:&mut Dictionar
     Ok(out)
 }
 
-fn extend_ranges(table:&Table,id:usize,ranges:&mut [Option<(i64,i64)>])
+pub(in crate::database) fn extend_ranges(table:&Table,id:usize,ranges:&mut [Option<(i64,i64)>])
     ->Result<(),DatabaseError>{
     if let Some(summary)=table.disk_blocks().and_then(|d|d.summary(id)){
         for (r,s) in ranges.iter_mut().zip(summary){
