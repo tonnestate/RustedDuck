@@ -1,6 +1,6 @@
 //! Lexical prepared templates. Bound values become literal tokens, never
 //! text concatenated into executable SQL. Schema binding is per execution.
-use super::{lex_mode,parse_tokens,Token,Statement,LogicalType};
+use super::{lex_mode,parse_tokens,Token,Statement,StatementKind,LogicalType};
 use std::collections::{BTreeMap,BTreeSet};
 
 pub const MAX_PREPARED_PARAMETERS:usize=1024;
@@ -110,7 +110,7 @@ pub(super) fn canonical_typed(ty:LogicalType,text:&str)->Result<(&'static str,St
 #[derive(Clone)]
 enum Part{Literal(Token),Parameter(usize)}
 #[derive(Clone)]
-pub struct PreparedSql{parts:Vec<Part>,names:Vec<String>,source_bytes:usize}
+pub struct PreparedSql{parts:Vec<Part>,names:Vec<String>,source_bytes:usize,kind:StatementKind}
 impl PreparedSql{
     pub fn new(source:&str)->Result<Self,String>{
         let mut tokens=lex_mode(source,true)?;
@@ -118,10 +118,7 @@ impl PreparedSql{
         if tokens.is_empty()||tokens.iter().any(|t|*t==Token::Semi){
             return Err("prepare requires exactly one statement".into());
         }
-        if !matches!(tokens.first(),Some(Token::Word(w)) if matches!(w.as_str(),"select"|"with"|"values"|"table"|"insert"|"update"|"delete"|"merge"))
-            &&tokens.first()!=Some(&Token::L){
-            return Err("unsupported prepared statement kind".into());
-        }
+        let statement_kind=StatementKind::from_head(tokens.first()).ok_or("unsupported prepared statement kind")?;
         let mut names=Vec::<String>::new();let mut indexed=BTreeSet::<usize>::new();
         let mut style=None;let mut parts=Vec::with_capacity(tokens.len());
         for token in tokens{
@@ -155,8 +152,12 @@ impl PreparedSql{
             parts.push(Part::Parameter(index));
         }
         if style==Some(1)&&indexed.len()!=names.len(){return Err("numbered parameter indices must be contiguous".into());}
-        Ok(Self{parts,names,source_bytes:source.len()})
+        if statement_kind.requires_no_parameters()&&!names.is_empty(){
+            return Err("parameters are not admitted in prepared DDL or transaction control".into());
+        }
+        Ok(Self{parts,names,source_bytes:source.len(),kind:statement_kind})
     }
+    pub(crate) fn statement_kind(&self)->StatementKind{self.kind}
     pub fn parameter_count(&self)->usize{self.names.len()}
     pub fn parameter_name(&self,index:usize)->Option<&str>{self.names.get(index).map(String::as_str)}
     pub(crate) fn parse(&self,values:&[ParameterValue],aliases:&BTreeMap<String,LogicalType>)
@@ -176,9 +177,12 @@ impl PreparedSql{
             if tokens.len()>200_000{return Err("expanded prepared statement exceeds token budget".into());}
         }
         let stmt=parse_tokens(tokens,aliases)?;
-        if !matches!(&stmt,Statement::Select(_)|Statement::Insert(..)|Statement::InsertSelect(..)|
+        // All statement categories in the admitted native grammar now
+        // share the existing snapshot-bound execution path. Parameter
+        // tokens are still allowed only for queries and data mutations.
+        if !values.is_empty()&&!matches!(&stmt,Statement::Select(_)|Statement::Insert(..)|Statement::InsertSelect(..)|
             Statement::Update(..)|Statement::Delete(..)|Statement::Merge(..)|Statement::Returning(..)){
-            return Err("prepared statement is not a query or data mutation".into());
+            return Err("parameters require a query or data mutation".into());
         }
         Ok(stmt)
     }
@@ -188,6 +192,31 @@ impl PreparedSql{
 mod tests{
     use super::*;
     use crate::database::{MvccDatabase,ResultSet,Value};
+    #[test]
+    fn prepared_ddl_and_transaction_control_use_native_snapshot_execution(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        for (sql,kind) in [
+            ("BEGIN",StatementKind::Transaction),
+            ("CREATE TABLE t(id BIGINT)",StatementKind::Create),
+            ("ALTER TABLE t ADD COLUMN v BIGINT",StatementKind::Alter),
+            ("INSERT INTO t VALUES (1,2)",StatementKind::Insert),
+            ("COMMIT",StatementKind::Transaction),
+        ]{
+            let p=PreparedSql::new(sql).unwrap();
+            assert_eq!(p.statement_kind(),kind);
+            c.execute_prepared_typed(&p,&[]).unwrap();
+        }
+        let p=PreparedSql::new("SELECT v FROM t").unwrap();
+        let ResultSet::Rows{rows,..}=c.execute_prepared(&p,&[]).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2)]]);
+        for sql in ["BEGIN","DROP TABLE t","ROLLBACK"]{
+            c.execute_prepared(&PreparedSql::new(sql).unwrap(),&[]).unwrap();
+        }
+        assert!(c.execute("SELECT v FROM t").is_ok());
+        assert!(PreparedSql::new("CREATE TABLE t(x BIGINT DEFAULT ?)").is_err());
+        assert!(PreparedSql::new("DROP TABLE t; DELETE FROM t").is_err());
+        assert!(PreparedSql::new("CHECKPOINT").is_err());
+    }
     #[test]
     fn prepared_merge_admission_preserves_parameter_and_statement_boundaries(){
         let template=PreparedSql::new("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=$value WHEN NOT MATCHED THEN INSERT VALUES(s.id,$value)").unwrap();
