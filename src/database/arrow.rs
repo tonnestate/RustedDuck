@@ -579,9 +579,11 @@ impl Iterator for OwnedArrowTableReader{
 }
 impl RecordBatchReader for OwnedArrowTableReader{fn schema(&self)->SchemaRef{self.schema.clone()}}
 
-// The native physical coordinate for these types is exactly signed i64.
-// Other Arrow types must go through the ordinary conversion boundary.
-fn shared_import_blocks(batch:&RecordBatch,types:&[LogicalType])->Result<Option<Vec<crate::predicate::PredicateBlock>>,DatabaseError>{
+// Share each physically compatible lane independently. Other lanes use
+// exactly the same logical-to-native encoder as ordinary SQL INSERT.
+fn shared_import_blocks(batch:&RecordBatch,entry:&Entry,dictionary:&mut crate::text::Dictionary)->Result<Vec<crate::predicate::PredicateBlock>,DatabaseError>{
+    let types=&entry.types;
+    let schema=batch.schema();
     use arrow_array::types::*;
     use crate::predicate::{Column,PredicateBlock};
     fn physical(a:&dyn Array,t:LogicalType)->Option<(ScalarBuffer<i64>,Option<&NullBuffer>)>{
@@ -600,31 +602,43 @@ fn shared_import_blocks(batch:&RecordBatch,types:&[LogicalType])->Result<Option<
             _=>None,
         }
     }
-    let mut lanes=Vec::with_capacity(types.len());
-    for (i,&ty) in types.iter().enumerate(){
-        let Some((values,nulls))=physical(batch.column(i).as_ref(),ty)else{return Ok(None);};
-        if !batch.schema().field(i).is_nullable()&&nulls.is_some_and(|n|n.null_count()!=0){
-            return Err(error("Arrow non-nullable field contains NULL"));
-        }
-        lanes.push((values,nulls));
-    }
+    let lanes=types.iter().enumerate().map(|(i,&ty)|physical(batch.column(i).as_ref(),ty)).collect::<Vec<_>>();
     let mut blocks=Vec::new();
     for start in (0..batch.num_rows()).step_by(crate::query::BLOCK_ROWS){
         let len=crate::query::BLOCK_ROWS.min(batch.num_rows()-start);
-        let mut columns=Vec::with_capacity(lanes.len());
-        for ((values,nulls),&ty) in lanes.iter().zip(types){
-            let nulls=nulls.map(|n|n.slice(start,len));
-            let c=Column::from_arrow_i64(values.slice(start,len),nulls.as_ref())
-                .map_err(|e|error(format!("Arrow physical column: {e:?}")))?;
-            if !ty.accepts(c.range())||ty==LogicalType::Time&&c.range().is_some_and(|(_,hi)|hi>=crate::temporal::MICROS_PER_DAY){
-                return Err(error("Arrow physical domain overflow"));
+        let mut columns=Vec::with_capacity(wide::width(types));
+        for (i,(lane,&ty)) in lanes.iter().zip(types).enumerate(){
+            let required=entry.not_null[i]||!schema.field(i).is_nullable();
+            if let Some((values,nulls))=lane{
+                let nulls=nulls.map(|n|n.slice(start,len));
+                if required&&nulls.as_ref().is_some_and(|n|n.null_count()!=0){
+                    return Err(error("NOT NULL constraint violation"));
+                }
+                let c=Column::from_arrow_i64(values.slice(start,len),nulls.as_ref())
+                    .map_err(|e|error(format!("Arrow physical column: {e:?}")))?;
+                if !ty.accepts(c.range())||ty==LogicalType::Time&&c.range().is_some_and(|(_,hi)|hi>=crate::temporal::MICROS_PER_DAY){
+                    return Err(error("Arrow physical domain overflow"));
+                }
+                columns.push(c);
+            }else{
+                let a=batch.column(i);
+                let width=if ty.is_wide(){2}else{1};
+                let mut native=vec![Vec::with_capacity(len);width];
+                for row in start..start+len{
+                    let v=value(a.as_ref(),ty,row).map_err(arrow_error)?;
+                    if required&&v==Value::Null{return Err(error("NOT NULL constraint violation"));}
+                    let sql::InsertCell::Value(input)=insert_input_from_value(v)? else{return Err(error("invalid Arrow insert cell"));};
+                    let encoded=dictionary.encode(ty,input).map_err(DatabaseError::Sql)?;
+                    if encoded.len()!=width{return Err(error("Arrow encoded lane width mismatch"));}
+                    for (dst,v) in native.iter_mut().zip(encoded){dst.push(v);}
+                }
+                columns.extend(native.into_iter().map(crate::representation::choose));
             }
-            columns.push(c);
         }
         blocks.push(PredicateBlock::from_columns(len,columns,super::cache_limit())
-            .map_err(|e|error(format!("Arrow physical block: {e:?}")))?);
+            .map_err(crate::query::QueryError::from)?);
     }
-    Ok(Some(blocks))
+    Ok(blocks)
 }
 
 /// The mode is explicit: CREATE never replaces a table, APPEND never
@@ -694,29 +708,23 @@ impl Database{
             total=total.checked_add(batch.num_rows()).ok_or_else(||error("Arrow row count overflow"))?;
             if total>self.limits.max_table_rows.saturating_sub(existing){return Err(error("Arrow table row limit"));}
             if batch.num_rows()==0{continue;}
-            // CREATE has no CHECK, foreign or key constraints; NOT NULL
-            // and the exact physical domain are validated before admission.
-            // APPEND uses the existing constraint-aware insertion path.
-            if mode==ImportMode::Create{
-                if let Some(blocks)=shared_import_blocks(&batch,&types)?{
-                    let entry=staged.catalog.get_mut(&key).ok_or_else(||error("missing Arrow import table"))?;
-                    entry.table.blocks.extend(blocks);
-                    entry.rows=existing.checked_add(total).ok_or_else(||error("Arrow row count overflow"))?;
-                    continue;
-                }
-            }
-            // Do not turn the entire input into SQL text. Native insertion
-            // validates logical values, NOT NULL, keys and foreign keys.
-            let rows=(0..batch.num_rows()).map(|i|{
-                types.iter().enumerate().map(|(j,t)|{
-                    let a=batch.column(j);
-                    if !input.field(j).is_nullable()&&a.is_null(i){return Err(error("Arrow non-nullable field contains NULL"));}
-                    let v=value(a.as_ref(),*t,i).map_err(arrow_error)?;
-                    if !input.field(j).is_nullable()&&v==Value::Null{return Err(error("Arrow non-nullable dictionary field contains NULL"));}
-                    insert_input_from_value(v)
-                }).collect::<Result<Vec<_>,DatabaseError>>()
-            }).collect::<Result<Vec<_>,_>>()?;
-            staged.execute_statement(sql::Statement::Insert(key.clone(),None,rows,sql::ConflictAction::Error))?;
+            // Use the ordinary SQL constraint checks on staged immutable
+            // blocks, including expression keys and outgoing foreign keys.
+            let (first,outgoing)={
+                let entry=staged.catalog.get_mut(&key).ok_or_else(||error("missing Arrow import table"))?;
+                let first=entry.table.block_count();
+                let mut dictionary=entry.dictionary.clone();
+                let mut blocks=shared_import_blocks(&batch,entry,&mut dictionary)?;
+                let checks=super::compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;
+                for block in &mut blocks{super::validate_check_block(&checks,block)?;}
+                let dirty=(first..first+blocks.len()).collect::<BTreeSet<_>>();
+                super::validate_statement_keys(&entry.table,&blocks,&entry.types,&entry.keys,Some(&dirty),self.in_transaction())?;
+                entry.table.blocks.extend(blocks);
+                entry.rows=existing.checked_add(total).ok_or_else(||error("Arrow row count overflow"))?;
+                entry.dictionary=dictionary;
+                (first,(0..entry.foreign.len()).collect::<Vec<_>>())
+            };
+            if !outgoing.is_empty(){super::foreign::validate_impact(&staged.catalog,&key,first,&outgoing,&[])?;}
         }
         let entry=staged.catalog.remove(&key).ok_or_else(||error("missing staged Arrow table"))?;
         self.catalog.insert(key,entry);
@@ -838,6 +846,40 @@ mod tests{
         db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
         assert_eq!(db.catalog["t"].table.blocks[0].column(0).unwrap().flat_values().unwrap().as_ptr(),ptr);
         assert_eq!(rows(&mut db,"SELECT x FROM t"),vec![vec![Value::Integer(-5)],vec![Value::Null],vec![Value::Integer(91)]]);
+    }
+    #[test]
+    fn mixed_create_and_append_retain_matching_buffers_and_check_constraints(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT PRIMARY KEY, label VARCHAR NOT NULL, CHECK (x > 0))").unwrap();
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true),Field::new("label",DataType::Utf8,true)]));
+        let batch=|keys:Vec<i64>,labels:Vec<Option<&str>>|{
+            let a=Int64Array::from(keys);let ptr=a.values().as_ptr();
+            (RecordBatch::try_new(schema.clone(),vec![Arc::new(a),Arc::new(StringArray::from(labels))]).unwrap(),ptr)
+        };
+        let (b,ptr)=batch(vec![3,8],vec![Some("a"),Some("b")]);
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b.clone())],schema.clone()),ImportMode::Append).unwrap();
+        assert_eq!(db.catalog["t"].table.blocks[0].column(0).unwrap().flat_values().unwrap().as_ptr(),ptr);
+        db.import_arrow("main","copy",RecordBatchIterator::new(vec![Ok(b)],schema.clone()),ImportMode::Create).unwrap();
+        assert_eq!(db.catalog["copy"].table.blocks[0].column(0).unwrap().flat_values().unwrap().as_ptr(),ptr);
+        for (keys,labels) in [(vec![9,8],vec![Some("c"),Some("d")]),(vec![9,-1],vec![Some("c"),Some("d")]),(vec![9,10],vec![Some("c"),None])]{
+            let (bad,_)=batch(keys,labels);
+            assert!(db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(bad)],schema.clone()),ImportMode::Append).is_err());
+        }
+        assert_eq!(rows(&mut db,"SELECT x FROM t ORDER BY x"),vec![vec![Value::Integer(3)],vec![Value::Integer(8)]]);
+    }
+    #[test]
+    fn mixed_arrow_append_checks_foreign_keys_and_late_errors_atomically(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE parent(x BIGINT PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO parent VALUES (1),(2)").unwrap();
+        db.execute("CREATE TABLE child(x BIGINT REFERENCES parent(x), label VARCHAR)").unwrap();
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true),Field::new("label",DataType::Utf8,true)]));
+        let batch=|keys:Vec<i64>|RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(keys.clone())),Arc::new(StringArray::from(vec!["v";keys.len()]))]).unwrap();
+        let good=batch(vec![1,2]);let bad=batch(vec![1,3]);
+        assert!(db.import_arrow("main","child",RecordBatchIterator::new(vec![Ok(good.clone()),Ok(bad)],schema.clone()),ImportMode::Append).is_err());
+        assert!(rows(&mut db,"SELECT x FROM child").is_empty());
+        db.import_arrow("main","child",RecordBatchIterator::new(vec![Ok(good)],schema),ImportMode::Append).unwrap();
+        assert_eq!(rows(&mut db,"SELECT x FROM child"),vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
     }
     #[test]
     fn typed_query_keeps_empty_schema_and_nullable_values(){
