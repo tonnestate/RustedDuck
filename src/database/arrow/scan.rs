@@ -415,9 +415,76 @@ impl GroupPlan{
         Ok(rows)
     }
 }
+// The right multiplicity table is built only for INTERSECT/EXCEPT;
+// UNION ALL has no growing set state. All keys use native logical
+// equality, including NULL and normalized calendar intervals.
+struct CompoundPlan{
+    left:ArrowSqlScan,right:ArrowSqlScan,op:sql::SetOp,
+    lmap:Vec<Option<usize>>,rmap:Vec<Option<usize>>,
+    right_built:bool,left_done:bool,counts:HashMap<SetRowKey,usize>,seen:HashSet<SetRowKey>,bytes:usize,
+}
+fn mapped_row(mut row:Vec<Value>,map:&[Option<usize>],types:&[T])->Result<Vec<Value>,DatabaseError>{
+    map.iter().zip(types).map(|(&slot,&ty)|{
+        let v=if let Some(i)=slot{std::mem::replace(row.get_mut(i).ok_or_else(||error("streamed set column mismatch"))?,Value::Null)}else{Value::Null};
+        crate::database::set_ops::normalize(v,ty).map_err(DatabaseError::from)
+    }).collect()
+}
+impl CompoundPlan{
+    fn charge(&mut self,row:&[Value],limits:Limits)->Result<(),DatabaseError>{
+        self.bytes=self.bytes.saturating_add(row.iter().map(row_charge).fold(128usize,usize::saturating_add));
+        if self.bytes>MAX_BATCH_BYTES||self.counts.len().saturating_add(self.seen.len())>=limits.max_groups{
+            return Err(error("streamed set state limit"));
+        }
+        Ok(())
+    }
+    fn next(&mut self,types:&[T],limits:Limits)->Result<Option<Vec<Vec<Value>>>,DatabaseError>{
+        use sql::SetKind;
+        if self.op.kind!=SetKind::Union&&!self.right_built{
+            while let Some((rows,_))=self.right.next_rows_inner(false)?{
+                for row in rows{
+                    let key=SetRowKey(mapped_row(row,&self.rmap,types)?);
+                    if let Some(n)=self.counts.get_mut(&key){if self.op.all{*n=n.checked_add(1).ok_or_else(||error("set multiplicity overflow"))?;}}
+                    else{self.charge(&key.0,limits)?;self.counts.insert(key,1);}
+                }
+            }
+            self.right_built=true;
+        }
+        loop{
+            let (rows,map)=if !self.left_done{
+                if let Some((rows,_))=self.left.next_rows_inner(false)?{(rows,&self.lmap)}
+                else{self.left_done=true;continue;}
+            }else if self.op.kind==SetKind::Union{
+                let Some((rows,_))=self.right.next_rows_inner(false)?else{return Ok(None);};(rows,&self.rmap)
+            }else{return Ok(None);};
+            let rows=rows.into_iter().map(|r|mapped_row(r,map,types)).collect::<Result<Vec<_>,_>>()?;
+            if self.op.kind==SetKind::Union&&self.op.all{return Ok(Some(rows));}
+            let mut out=Vec::new();
+            for row in rows{
+                let key=SetRowKey(row.clone());
+                let keep=match self.op.kind{
+                    SetKind::Union=>true,
+                    SetKind::Intersect|SetKind::Except=>{
+                        let present=if self.op.all{
+                            self.counts.get_mut(&key).is_some_and(|n|{if *n==0{false}else{*n-=1;true}})
+                        }else{self.counts.contains_key(&key)};
+                        present==(self.op.kind==SetKind::Intersect)
+                    }
+                };
+                if !keep{continue;}
+                if !self.op.all{
+                    if self.seen.contains(&key){continue;}
+                    self.charge(&row,limits)?;self.seen.insert(key);
+                }
+                out.push(row);
+            }
+            if !out.is_empty(){return Ok(Some(out));}
+        }
+    }
+}
 /// An owned SQL scan; only one projected source batch and one native
 /// block are live during iteration. Errors end the stream.
 pub struct ArrowSqlScan{
+    compound:Option<Box<CompoundPlan>>,untyped:Vec<bool>,
     reader:Option<Box<dyn RecordBatchReader+Send>>,
     input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
     query:Select,table:String,limits:Limits,output_indices:Vec<Option<usize>>,
@@ -428,6 +495,27 @@ pub struct ArrowSqlScan{
     batches:usize,failed:bool,
 }
 impl ArrowSqlScan{
+    pub(in crate::database) fn combine(left:Self,right:Self,op:sql::SetOp,limits:Limits)->Result<Self,DatabaseError>{
+        let (columns,types,untyped,lmap,rmap)=crate::database::set_ops::streaming_alignment(op,
+            (&left.columns,&left.types,&left.untyped),(&right.columns,&right.types,&right.untyped))?;
+        let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
+        let query=left.query.clone();
+        let compound=CompoundPlan{left,right,op,lmap,rmap,right_built:false,left_done:false,
+            counts:HashMap::new(),seen:HashSet::new(),bytes:0};
+        Ok(Self{compound:Some(Box::new(compound)),untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
+            query,table:String::new(),limits,output_indices:Vec::new(),distinct:None,distinct_bytes:0,
+            aggregate:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:None,sort_cap:0,
+            pending:None,at:0,skip:0,remaining:None,batches:0,failed:false})
+    }
+    pub(in crate::database) fn compound_tail(mut self,q:&Select)->Result<Self,DatabaseError>{
+        self.sort=crate::database::bind_order(&q.order,&self.columns,|_|Err(error("set ORDER BY requires output column")))?;
+        self.skip=q.offset;self.remaining=q.limit;
+        self.sort_cap=if let Some(n)=q.limit{
+            q.offset.checked_add(n).ok_or_else(||error("Arrow sort bound overflow"))?
+        }else{self.limits.max_factor_rows};
+        if !self.sort.is_empty()&&self.sort_cap>self.limits.max_factor_rows{return Err(error("Arrow sort row limit"));}
+        Ok(self)
+    }
     pub(in crate::database) fn open(source:&dyn ArrowScanSource,schema:SchemaRef,table:&str,q:&Select,limits:Limits)
         ->Result<Option<Self>,DatabaseError>{
         if relation_name(q)!=Some(table)||q.filter.as_ref().is_some_and(has_subquery){return Ok(None);}
@@ -480,7 +568,11 @@ impl ArrowSqlScan{
             if reader.schema().as_ref()!=input.as_ref(){return Err(error("Arrow scan projection schema mismatch"));}
             Some(reader)
         };
-        Ok(Some(Self{reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
+        let mut untyped=Vec::new();
+        for item in &q.items{if matches!(item,Item::Star){untyped.extend(std::iter::repeat(false).take(schema.fields().len()));}
+            else{untyped.push(matches!(item,Item::Expression(sql::Scalar::Literal(None))));}}
+        if untyped.len()!=types.len(){return Ok(None);}
+        Ok(Some(Self{compound:None,untyped,reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
             skip:q.offset,remaining:q.limit,batches:0,failed:false,
             distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,scan_types,scan_columns,sort,sorted:None,sort_cap}))
     }
@@ -488,7 +580,17 @@ impl ArrowSqlScan{
         if self.aggregate.is_some(){return self.next_aggregate();}
         if self.reader.is_none()&&self.sorted.is_some(){return self.next_group_output();}
         if !self.sort.is_empty(){return self.next_sorted();}
-        self.next_unsorted(export,true)
+        self.next_input(export,true)
+    }
+    fn next_input(&mut self,export:bool,slice:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        if self.compound.is_none(){return self.next_unsorted(export,slice);}
+        if slice&&self.remaining==Some(0){self.compound=None;return Ok(None);}
+        loop{
+            let Some(plan)=self.compound.as_mut()else{return Ok(None);};
+            let Some(mut rows)=plan.next(&self.types,self.limits)?else{self.compound=None;return Ok(None);};
+            if slice{let skip=self.skip.min(rows.len());self.skip-=skip;rows.drain(..skip);if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}}
+            if !rows.is_empty(){return Ok(Some((rows,None)));}
+        }
     }
     fn next_unsorted(&mut self,export:bool,slice:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         loop{
@@ -571,7 +673,7 @@ impl ArrowSqlScan{
             let mut heap=std::collections::BinaryHeap::<crate::database::RankedRow<'_>>::new();
             let mut bytes=0usize;
             let charge=|row:&[Value]|row.iter().map(payload_bytes).fold(row.len().saturating_mul(std::mem::size_of::<Value>())+64,usize::saturating_add);
-            while let Some((rows,_))=self.next_unsorted(false,false)?{
+            while let Some((rows,_))=self.next_input(false,false)?{
                 for row in rows{
                     if heap.len()==self.sort_cap{
                         if self.remaining.is_none(){return Err(error("Arrow sort row limit"));}
@@ -651,7 +753,7 @@ impl Iterator for ArrowSqlScan{
             Ok(Some((rows,None)))=>batch_from_rows(self.output.clone(),&self.types,&rows),
             Ok(None)=>return None,Err(e)=>Err(db_error(e)),
         };
-        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;}
+        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;self.compound=None;self.aggregate=None;self.sorted=None;}
         Some(result)
     }
 }
