@@ -74,6 +74,13 @@ impl Equations{
         hull.finish(width,origin,stats,l)
     }
 }
+/// Every nonempty finite set is a disjoint union of cosets of
+/// its stabilizer, so 3^dim(H) divides its exact cardinality.
+/// A count not divisible by three proves a trivial stabilizer.
+fn divisible_by_three(count:TargetCount)->bool{
+    // 2^64 is congruent to one modulo three.
+    count.0.iter().fold(0u64,|r,&v|(r+v%3)%3)==0
+}
 type Answer=Option<Arc<Equations>>;
 struct Transport<'a>{
     a:&'a Diagram,
@@ -179,6 +186,11 @@ impl SymbolicSet{
     /// Exact full stabilizer, not just a set of tested directions.
     /// No new decision diagram or ambient enumeration is required.
     pub fn translation_stabilizer(&self,l:ReachLimits)->Result<(AffineHull,ReachStats),Gf3Error>{
+        if !divisible_by_three(self.count){
+            let mut stats=ReachStats::default();
+            stats.symbolic_stabilizer_count_shortcuts=1;
+            return Ok((HullBuilder::new().finish(self.width,TritVector::ZERO,&mut stats,l)?,stats));
+        }
         let (hull,mut stats)=self.translation_coset(self,l)?;
         let hull=hull.ok_or(Gf3Error::Invariant)?;
         if hull.origin()!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
@@ -289,6 +301,10 @@ impl TargetSpace{
     /// This path never constructs the ambient decision diagram.
     pub fn translation_stabilizer(&self,l:ReachLimits)->Result<(AffineHull,ReachStats),Gf3Error>{
         let mut stats=ReachStats::default();let mut hull=HullBuilder::new();
+        if !divisible_by_three(self.count){
+            stats.symbolic_stabilizer_count_shortcuts=1;
+            return Ok((hull.finish(self.width,TritVector::ZERO,&mut stats,l)?,stats));
+        }
         for &(row,_) in &self.rows{hull.insert(row,&mut stats,l)?;}
         for component in &self.components{
             let rank=component.basis.len();
@@ -302,10 +318,13 @@ impl TargetSpace{
                         used|=bits;
                     }
                     Factor::Full(n)=>{full+=*n;}
-                    Factor::Diagram{slots,diagram,..}=>{
+                    Factor::Diagram{slots,diagram,count}=>{
                         let bits=slots.iter().fold(0u128,|m,&p|m|(1u128<<p));
                         if used&bits!=0||bits&!mask!=0{return Err(Gf3Error::Invariant);}
                         used|=bits;
+                        if !divisible_by_three(*count){
+                            stats.symbolic_stabilizer_count_shortcuts+=1;continue;
+                        }
                         let local=transporter(diagram,diagram,slots.len(),&mut stats,l)?
                             .ok_or(Gf3Error::Invariant)?;
                         if local.origin()!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
@@ -448,6 +467,55 @@ mod tests{
         let (q,_)=empty.translation_quotient(l).unwrap();
         assert_eq!(q.quotient_width(),0);assert!(q.representatives().is_empty());
         assert!(!q.contains(TritVector::ZERO).unwrap());
+    }
+
+    #[test]
+    fn exact_cardinality_proves_trivial_stabilizer_without_traversal(){
+        let l=ReachLimits::default();
+        let a=set((1<<0)|(1<<1)|(1<<3)|(1<<4));
+        let (h,stats)=a.translation_stabilizer(l).unwrap();
+        assert_eq!(h.dimension(),0);
+        assert_eq!(stats.symbolic_stabilizer_count_shortcuts,1);
+        assert_eq!(stats.symbolic_transport_pairs,0);
+        assert!(!divisible_by_three(TargetCount::ONE.times_power(2,128).unwrap()));
+        assert!(divisible_by_three(TargetCount::ONE.times_power(3,128).unwrap()));
+    }
+    #[test]
+    fn nonaffine_periodic_set_reduces_to_two_cosets(){
+        let l=ReachLimits::default();
+        // Two parallel diagonal lines in F3^2, not an affine space.
+        let a=set((1<<0)|(1<<4)|(1<<8)|(1<<1)|(1<<5)|(1<<6));
+        let (q,_)=a.translation_quotient(l).unwrap();
+        assert_eq!(q.stabilizer().dimension(),1);
+        assert_eq!(q.quotient_width(),1);
+        assert_eq!(q.representatives().cardinality().as_u128(),Some(2));
+        let (remaining,_)=q.representatives().translation_stabilizer(l).unwrap();
+        assert_eq!(remaining.dimension(),0);
+        for n in 0..9{assert_eq!(q.contains(v(n)).unwrap(),a.contains(v(n)).unwrap());}
+    }
+    #[test]
+    fn sixty_four_oblique_periods_reduce_a_full_width_diagram(){
+        let l=ReachLimits::default();let mut stats=ReachStats::default();
+        let mut builder=Builder::new(l.max_states);let mut root=TRUE;
+        for p in (0..128).step_by(2).rev(){
+            let mut children=[FALSE;3];
+            for t in 0..3{
+                let mut next=[FALSE;3];next[t]=root;
+                children[t]=builder.intern(p+1,next,&mut stats,l).unwrap();
+            }
+            root=builder.intern(p,children,&mut stats,l).unwrap();
+        }
+        let (set,_)=SymbolicSet::finish(128,builder,root,stats,l).unwrap();
+        let (q,_)=set.translation_quotient(l).unwrap();
+        assert_eq!(q.stabilizer().dimension(),64);
+        assert_eq!(q.quotient_width(),64);
+        assert_eq!(set.cardinality(),TargetCount::ONE.times_power(3,64).unwrap());
+        assert_eq!(q.representatives().cardinality(),TargetCount::ONE);
+        assert!(q.contains(TritVector{ones:u128::MAX,twos:0}).unwrap());
+        assert!(!q.contains(unit(127)).unwrap());
+        for p in (0..128).step_by(2){
+            assert!(q.stabilizer().contains(unit(p).add(unit(p+1))).unwrap());
+        }
     }
 
     #[test]
