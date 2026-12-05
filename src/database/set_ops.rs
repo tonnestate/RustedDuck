@@ -52,6 +52,14 @@ fn alignment(op:SetOp,left:&Schema,right:&Schema)->Result<Alignment,DatabaseErro
     Ok(Alignment{output:Schema{names,types,untyped},left:l,right:r})
 }
 
+#[cfg(feature="arrow")]
+pub(super) fn streaming_alignment(op:SetOp,left:(&[String],&[LogicalType],&[bool]),right:(&[String],&[LogicalType],&[bool]))
+    ->Result<(Vec<String>,Vec<LogicalType>,Vec<bool>,Vec<Option<usize>>,Vec<Option<usize>>),DatabaseError>{
+    let schema=|(names,types,untyped):(&[String],&[LogicalType],&[bool])|Schema{names:names.to_vec(),types:types.to_vec(),untyped:untyped.to_vec()};
+    let a=alignment(op,&schema(left),&schema(right))?;
+    Ok((a.output.names,a.output.types,a.output.untyped,a.left,a.right))
+}
+
 // A schema mapping changes one run, not every occurrence. The fast
 // identity case keeps all existing row storage and multiplicities.
 fn remap(runs:Runs,source:&Schema,target:&Schema,map:&[Option<usize>])->Result<Runs,QueryError>{
