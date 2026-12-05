@@ -1870,4 +1870,140 @@ mod tests{
         assert!(!check.result_matches&&check.result_stats.join_partitions);
     }
 
+
+    #[test]
+    fn multiway_key_partitions_reuse_unchanged_contractions_across_restart(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let rows=(0..48).map(|k|format!("({k},{})",if k%7==0{"NULL".to_owned()}else{k.to_string()}))
+            .collect::<Vec<_>>().join(",");
+        let a=format!("INSERT INTO a VALUES {rows}");
+        let b=format!("INSERT INTO b VALUES {rows}");
+        let c=format!("INSERT INTO c VALUES {rows}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(k BIGINT,x BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE b(k BIGINT,x BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE c(k BIGINT,x BIGINT)"),
+            UnifiedCommand::Sql(&a),UnifiedCommand::Sql(&b),UnifiedCommand::Sql(&c),
+            UnifiedCommand::Sql("INSERT INTO a VALUES (7,3),(7,NULL),(NULL,1)"),
+            UnifiedCommand::Sql("INSERT INTO b VALUES (7,2),(NULL,4)"),
+            UnifiedCommand::Sql("INSERT INTO c VALUES (NULL,9)")
+        ]).unwrap();
+        let queries=[
+            "SELECT COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k",
+            "SELECT COUNT(*),COUNT(a.x),SUM(b.x),AVG(c.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k",
+            "SELECT a.k,COUNT(*),SUM(b.x),AVG(c.x) FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k GROUP BY a.k ORDER BY a.k",
+            "SELECT a.k,a.x,b.x,c.x FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k ORDER BY 1,2,3,4 LIMIT 20 OFFSET 3",
+        ];
+        let mut counts=Vec::new();
+        for sql in queries{
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (actual,cold)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,expected,"{sql}");
+            assert!(cold.incremental&&cold.join_partitions&&!cold.join_pairs,"{sql}");
+            assert_eq!(cold.join_arity,3);
+            assert!(cold.executed_blocks>1&&cold.executed_blocks<=16);
+            counts.push(cold.executed_blocks);
+            let (actual,warm)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,expected);
+            assert_eq!(warm.reused_blocks,cold.executed_blocks);
+        }
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql("DELETE FROM b WHERE k = 7")]).unwrap();
+        drop(db);
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.revision().unwrap(),second.revision);
+        for (sql,units) in queries.into_iter().zip(&counts){
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,expected,"{sql}");
+            assert!(stats.join_partitions);assert_eq!(stats.join_arity,3);
+            assert_eq!(stats.executed_blocks,1,"{sql}");
+            assert_eq!(stats.reused_blocks,*units-1,"{sql}");
+        }
+        let third=db.execute(second.revision,&[UnifiedCommand::Sql("DELETE FROM c")]).unwrap();
+        for sql in queries{
+            let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap(),"{sql}");
+            assert_eq!(stats.join_arity,3);assert_eq!(stats.executed_blocks,0);
+        }
+        assert_eq!(db.revision().unwrap(),third.revision);
+    }
+
+    #[test]
+    fn multiway_chain_without_universal_key_uses_bounded_block_tuples(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let n=crate::query::BLOCK_ROWS;
+        let a=(0..=n).map(|i|format!("({i})")).collect::<Vec<_>>().join(",");
+        let b=(0..=n).map(|i|format!("({i},{})",i%2)).collect::<Vec<_>>().join(",");
+        let a=format!("INSERT INTO a VALUES {a}");let b=format!("INSERT INTO b VALUES {b}");
+        let sql="SELECT COUNT(*) FROM a JOIN b ON a.k=b.k JOIN c ON b.q=c.q";
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(k BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE b(k BIGINT,q BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE c(q BIGINT)"),
+            UnifiedCommand::Sql(&a),UnifiedCommand::Sql(&b),
+            UnifiedCommand::Sql("INSERT INTO c VALUES (0),(1),(1)"),
+            UnifiedCommand::CaptureSql{sql,branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let UnifiedReply::Knowledge(receipt)=&first.replies[6]else{panic!("capture reply")};
+        assert!(receipt.contains(r#""join_arity":"3""#));
+        assert!(receipt.contains(r#""join_pairs":true"#));
+        let (baseline,warm)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(baseline,db.read_sql().unwrap().execute(sql).unwrap());
+        assert_eq!(warm.reused_blocks,4);
+        let source=db.audit_sql_freshness(CommitId(1),10).unwrap().observations[0].source.clone();
+        let request=format!(r#"{{"branch":"main","expected":"1","sql":"{sql}","source":{{"key":{{"kind":"source","name":"{}"}},"digest":"{}"}},"targets":[]}}"#,source.key.name,hex(&source.digest));
+        let update=format!("UPDATE b SET q = NULL WHERE k = {n}");
+        assert!(db.execute(first.revision,&[
+            UnifiedCommand::Sql(&update),UnifiedCommand::RefreshSql(&request),
+            UnifiedCommand::Sql("INSERT INTO missing VALUES (1)")
+        ]).is_err());
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,baseline);assert_eq!(stats.reused_blocks,4);
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        drop(db);
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap());
+        assert_eq!(stats.join_arity,3);assert!(stats.join_pairs&&!stats.join_partitions);
+        assert_eq!(stats.executed_blocks,2);assert_eq!(stats.reused_blocks,2);
+        let third=db.execute(second.revision,&[UnifiedCommand::RefreshSql(&request)]).unwrap();
+        let UnifiedReply::Knowledge(reply)=&third.replies[0]else{panic!("refresh reply")};
+        assert!(reply.contains(r#""result_matches":false"#));
+        assert!(reply.contains(r#""executed_blocks":"0""#));
+        let check=db.recheck_sql_observation(CommitId(1),&source,sql).unwrap();
+        assert!(!check.result_matches);assert_eq!(check.result_stats.join_arity,3);
+    }
+
+    #[test]
+    fn multiway_composite_cycles_and_non_inner_fallback_match_native(){
+        let t=Temp::new();let mut db=UnifiedDatabase::open(&t.0,UnifiedLimits::default()).unwrap();
+        let mut commands=Vec::new();
+        for sql in [
+            "CREATE TABLE a(k BIGINT,q BIGINT,x BIGINT)",
+            "CREATE TABLE b(k BIGINT,q BIGINT,x BIGINT)",
+            "CREATE TABLE c(k BIGINT,q BIGINT,x BIGINT)",
+            "CREATE TABLE d(k BIGINT,q BIGINT,x BIGINT)",
+            "INSERT INTO a VALUES (1,1,7),(1,2,3),(NULL,1,9),(1,NULL,12)",
+            "INSERT INTO b VALUES (1,1,2),(1,1,3),(1,2,NULL),(NULL,1,4)",
+            "INSERT INTO c VALUES (1,1,3),(1,2,5),(1,NULL,6)",
+            "INSERT INTO d VALUES (1,1,4),(1,2,7),(NULL,1,9)"
+        ]{commands.push(UnifiedCommand::Sql(sql));}
+        let first=db.execute(db.revision().unwrap(),&commands).unwrap();
+        let sql="SELECT COUNT(*),SUM(a.x),AVG(b.x) FROM a JOIN b ON a.k=b.k AND a.q=b.q JOIN c ON b.k=c.k AND b.q=c.q JOIN d ON c.k=d.k AND c.q=d.q AND d.k=a.k";
+        let expected=db.read_sql().unwrap().execute(sql).unwrap();
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);assert!(stats.join_partitions);assert_eq!(stats.join_arity,4);
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql("INSERT INTO d VALUES (1,1,9)")]).unwrap();
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap());
+        assert_eq!(stats.join_arity,4);assert_eq!(stats.executed_blocks,1);
+        // Multiway outer chains remain on the existing native path.
+        let fallback="SELECT COUNT(*) FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN c ON b.k=c.k";
+        let (actual,stats)=db.query_incremental_sql(fallback).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(fallback).unwrap());assert!(!stats.incremental);
+        assert_eq!(db.revision().unwrap(),second.revision);
+    }
+
 }
