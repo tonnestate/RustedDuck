@@ -1551,6 +1551,17 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             use crate::temporal::CalendarCall as C;
             let mut bound=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
             if !f.accepts_arity(bound.len()){return Err(error("invalid temporal function arity"));}
+            if *f==C::Age{
+                use LogicalType::*;
+                for (i,b) in bound.iter_mut().enumerate(){
+                    if matches!(&args[i],Scalar::Literal(None)){*b=conditional_null(Timestamp);}
+                    else if matches!(b.ty,Date|TimestampS|TimestampMs|TimestampNs|TimestampTz){
+                        let old=std::mem::replace(b,conditional_null(Timestamp));
+                        *b=Bound{ty:Timestamp,kind:Kind::TemporalCast(Box::new(old),false)};
+                    }else if b.ty!=Timestamp{return Err(error("AGE requires calendar timestamps"));}
+                }
+                return Ok(Bound{ty:Interval,kind:Kind::TemporalCall(*f,bound)});
+            }
             if *f==C::TimezoneConvert{
                 use LogicalType::*;
                 if matches!(&args[0],Scalar::Literal(None)){bound[0]=conditional_null(Varchar);}
@@ -1675,7 +1686,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
                 }
                 let input=bound[0].ty;
                 if !matches!(input,LogicalType::Date|LogicalType::Timestamp|LogicalType::TimestampTz){
-                    if epoch&&matches!(input,LogicalType::Time|LogicalType::TimestampTz|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs){
+                    if epoch&&matches!(input,LogicalType::Interval|LogicalType::Time|LogicalType::TimeTz|LogicalType::TimestampTz|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs){
                         // Preserve the physical epoch scale rather than
                         // narrowing nanosecond coordinates prematurely.
                     }else if matches!(input,LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs){
@@ -2543,6 +2554,36 @@ impl Bound{
             Kind::TemporalCall(f,args)=>{
                 use crate::temporal::CalendarCall as C;
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                if *f==C::Age{
+                    let mut high=Vec::with_capacity(n);
+                    let mut low=Vec::with_capacity(n);
+                    let mut cache=BTreeMap::new();
+                    for i in 0..n{
+                        let result=match(inputs[0][0].get(i),inputs[1][0].get(i)){
+                            (Some(a),Some(b))=>{
+                                if let Some(&v)=cache.get(&(a,b)){v}else{
+                                    let v=crate::temporal::calendar_age(a,b).map_err(QueryError::ScalarData)?.map(|v|v.lanes());
+                                    if cache.len()<1024{cache.insert((a,b),v);}
+                                    v
+                                }
+                            }
+                            _=>None,
+                        };
+                        high.push(result.map(|v|v.0));
+                        low.push(result.map(|v|v.1));
+                    }
+                    return Ok(vec![crate::representation::choose(high),crate::representation::choose(low)]);
+                }
+                if matches!(f,C::Epoch|C::EpochMs|C::EpochUs|C::EpochNs)&&args[0].ty==LogicalType::Interval{
+                    let h=inputs[0].first().ok_or(QueryError::InvalidBindings)?;
+                    let l=inputs[0].get(1).ok_or(QueryError::InvalidBindings)?;
+                    let values=(0..n).map(|i|match(h.get(i),l.get(i)){
+                        (None,None)=>Ok(None),
+                        (Some(h),Some(l))=>f.interval_epoch(crate::temporal::Interval::from_lanes(h,l)).map(Some).map_err(QueryError::ScalarData),
+                        _=>Err(QueryError::InvalidBindings),
+                    }).collect::<Result<Vec<_>,QueryError>>()?;
+                    return Ok(vec![crate::representation::choose(values)]);
+                }
                 if *f==C::TimezoneConvert{
                     let mut values=Vec::with_capacity(n);
                     let mut checked=std::collections::BTreeSet::new();
@@ -7741,5 +7782,26 @@ mod utc_timestamp_sql_tests{
         assert_eq!(rows,vec![vec![Value::Integer(1000000),Value::Integer(0),Value::Null,Value::Null]]);
         assert!(db.execute("SELECT timezone('Europe/Berlin',TIMESTAMP '2024-01-01')").is_err());
         assert!(db.execute("SELECT time_bucket(INTERVAL '1 day',make_timestamptz(0),'Europe/Berlin')").is_err());
+    }
+}
+
+#[cfg(test)]
+mod symbolic_age_sql_tests{
+    use super::*;
+    #[test]
+    fn calendar_age_and_interval_epoch_overloads(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT month(age(DATE '2024-02-29',DATE '2024-01-31')),day(age(DATE '2024-02-29',DATE '2024-01-31')),day(age(DATE '2024-01-31',DATE '2024-02-29')),hour(age(TIMESTAMP '2024-02-29 12:00:00',TIMESTAMP '2024-01-31 13:00:00')),epoch_us(INTERVAL '12 months'),epoch_ms(INTERVAL '1 day -1 microseconds'),epoch_ns(INTERVAL '1 microsecond'),day(age(NULL,DATE '2024-01-01'))").unwrap()else{panic!("rows");};
+        let mut expected=vec![0,29,-29,23,31104000000000,86400000,1000].into_iter().map(Value::Integer).collect::<Vec<_>>();
+        expected.push(Value::Null);
+        assert_eq!(rows,vec![expected]);
+    }
+    #[test]
+    fn age_over_nullable_calendar_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE age_dates(id BIGINT, a DATE, b DATE)").unwrap();
+        db.execute("INSERT INTO age_dates VALUES (1,DATE '2025-03-01',DATE '2024-03-01'),(2,NULL,DATE '2024-03-01'),(3,DATE '2024-03-01',DATE '2024-03-01')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT year(age(a,b)),day(age(a,b)),epoch_us(age(a,b)) FROM age_dates ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(0),Value::Integer(31104000000000)],vec![Value::Null;3],vec![Value::Integer(0);3]]);
     }
 }
