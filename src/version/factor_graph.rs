@@ -267,10 +267,19 @@ fn receipt(at:CommitId,keys:&[ObjectKey;3],recipe:&FactorGraphRecipe,graph:&Depe
         graph_version:graph.version(),nodes:graph.node_count(),result_rows:graph.value(id)?.rows().len(),
         checkpoint_bytes,update,created_commit})
 }
-struct Verified{
+/// Opaque verified baseline for repeated embedded refreshes. The
+/// underlying immutable graph and recipe cannot be mutated by callers.
+/// It is tied to the exact knowledge snapshot digest and result key.
+#[derive(Clone,Debug)]
+pub struct VerifiedFactorGraph{
     recipe:FactorGraphRecipe,
     graph:DependencyGraph,
     receipt:FactorGraphReceipt,
+    snapshot:VersionDigest,
+}
+impl VerifiedFactorGraph{
+    pub fn receipt(&self)->&FactorGraphReceipt{&self.receipt}
+    pub fn snapshot_digest(&self)->VersionDigest{self.snapshot}
 }
 impl VersionStore{
     /// Store the exact native computation, its plan and its selected
@@ -288,11 +297,11 @@ impl VersionStore{
         let plan=recipe.encode(l)?;
         let values=input_values(self,expected,recipe,&keys,&audit,l)?;
         let graph=build(recipe,values,l)?;
-        self.publish_factor_graph(branch,expected,&keys,recipe,plan,graph,None,l)
+        Ok(self.publish_factor_graph(branch,expected,&keys,recipe,plan,&graph,None,l)?.0)
     }
     fn publish_factor_graph(&mut self,branch:&str,expected:CommitId,keys:&[ObjectKey;3],
-        recipe:&FactorGraphRecipe,plan:Vec<u8>,graph:DependencyGraph,update:Option<DependencyUpdateStats>,
-        l:FactorGraphLimits)->Result<FactorGraphReceipt>{
+        recipe:&FactorGraphRecipe,plan:Vec<u8>,graph:&DependencyGraph,update:Option<DependencyUpdateStats>,
+        l:FactorGraphLimits)->Result<(FactorGraphReceipt,VersionDigest)>{
         let checkpoint=graph.checkpoint_bytes()?;
         let id=graph.node_id(recipe.output).ok_or(invalid("factor output ordinal"))?;
         let result=dependency::encode_factor_payload(graph.value(id)?)?;
@@ -305,7 +314,7 @@ impl VersionStore{
         for edit in &declarations{
             if let Edit::Put(_,b)=edit{charge(&mut bytes,b.len(),l.max_write_bytes,"factor write bytes")?;}
         }
-        let mut out=receipt(expected,keys,recipe,&graph,&result,checkpoint.len(),update,true)?;
+        let mut out=receipt(expected,keys,recipe,graph,&result,checkpoint.len(),update,true)?;
         let point=self.savepoint();
         let outcome=(||{
             let at=self.commit(branch,expected,vec![
@@ -318,12 +327,12 @@ impl VersionStore{
             if audit.states.get(&keys[1])!=Some(&ReviewState::Untracked){
                 return Err(invalid("factor recipe review state"));
             }
-            out.at=at;Ok(out)
+            out.at=at;Ok((out,self.snapshot_digest(at)?))
         })();
         if outcome.is_err(){self.rollback_to(point);}
         outcome
     }
-    fn verified_factor_graph(&self,at:CommitId,keys:&[ObjectKey;3],l:FactorGraphLimits)->Result<Verified>{
+    fn verified_factor_graph(&self,at:CommitId,keys:&[ObjectKey;3],l:FactorGraphLimits)->Result<VerifiedFactorGraph>{
         let audit=self.audit_knowledge(at,l.knowledge)?;
         require_state(&audit,&keys[0],true)?;require_state(&audit,&keys[2],true)?;
         if audit.states.get(&keys[1])!=Some(&ReviewState::Untracked){
@@ -351,12 +360,18 @@ impl VersionStore{
             return Err(invalid("factor result mismatch"));
         }
         let receipt=receipt(at,keys,&recipe,&graph,result,checkpoint.len(),None,false)?;
-        Ok(Verified{recipe,graph,receipt})
+        Ok(VerifiedFactorGraph{recipe,graph,receipt,snapshot:self.snapshot_digest(at)?})
     }
     /// Recompute and verify the stored native plan, exact input values,
     /// output bytes and the complete declared provenance at this commit.
     pub fn verify_factor_graph(&self,at:CommitId,output:&ObjectKey,l:FactorGraphLimits)->Result<FactorGraphReceipt>{
-        Ok(self.verified_factor_graph(at,&keys(output)?,l)?.receipt)
+        Ok(self.open_verified_factor_graph(at,output,l)?.receipt)
+    }
+    /// Perform the full replay once, then retain the immutable baseline
+    /// for subsequent exact refreshes under caller-owned Rust access.
+    pub fn open_verified_factor_graph(&self,at:CommitId,output:&ObjectKey,l:FactorGraphLimits)
+        ->Result<VerifiedFactorGraph>{
+        self.verified_factor_graph(at,&keys(output)?,l)
     }
     /// Explicit refresh from a verified ancestor. Only unchanged stored
     /// artifacts and metadata may be replaced. Sources are rebound to
@@ -364,8 +379,30 @@ impl VersionStore{
     pub fn refresh_factor_graph(&mut self,branch:&str,expected:CommitId,baseline:CommitId,
         output:&ObjectKey,l:FactorGraphLimits)->Result<FactorGraphReceipt>{
         self.check_head(branch,expected)?;
+        let verified=self.open_verified_factor_graph(baseline,output,l)?;
+        Ok(self.refresh_verified_factor_graph(branch,expected,&verified,l)?.receipt)
+    }
+    /// Reuse a previously verified native graph. The handle is never
+    /// accepted by digest alone as a new source of knowledge: the exact
+    /// baseline commit must still exist with the same snapshot identity,
+    /// and stored artifacts/metadata must be unchanged at the new head.
+    pub fn refresh_verified_factor_graph(&mut self,branch:&str,expected:CommitId,
+        verified:&VerifiedFactorGraph,l:FactorGraphLimits)->Result<VerifiedFactorGraph>{
+        self.check_head(branch,expected)?;
+        let baseline=verified.receipt.at;
+        if self.snapshot_digest(baseline)?!=verified.snapshot{
+            return Err(invalid("factor verified snapshot mismatch"));
+        }
         if self.merge_base(baseline,expected)?!=baseline{return Err(invalid("factor baseline is not ancestor"));}
-        let keys=keys(output)?;
+        let keys=keys(&verified.receipt.result.key)?;
+        // A handle created with wider limits must still meet the current
+        // recipe/input/checkpoint/result admission limits.
+        let mut recipe=verified.recipe.clone();
+        let graph=&verified.graph;
+        recipe.validate(l)?;
+        payload(self,baseline,&keys[1],l.max_recipe_bytes)?;
+        payload(self,baseline,&keys[2],l.max_checkpoint_bytes)?;
+        payload(self,baseline,&keys[0],l.max_result_bytes)?;
         for key in &keys{
             for k in [key.clone(),knowledge::metadata_key(0,key),knowledge::metadata_key(1,key)]{
                 if self.get(baseline,&k)?!=self.get(expected,&k)?{
@@ -373,7 +410,7 @@ impl VersionStore{
                 }
             }
         }
-        let Verified{mut recipe,graph,receipt:previous}=self.verified_factor_graph(baseline,&keys,l)?;
+        let previous=&verified.receipt;
         let audit=self.audit_knowledge(expected,l.knowledge)?;
         let mut rebound=false;
         for node in &mut recipe.nodes{
@@ -383,19 +420,21 @@ impl VersionStore{
                 rebound|=*r!=current;*r=current;
             }
         }
-        if !rebound{
-            require_state(&audit,&keys[0],true)?;require_state(&audit,&keys[2],true)?;
-            return Ok(FactorGraphReceipt{at:expected,..previous});
-        }
         let plan=recipe.encode(l)?;
         let values=input_values(self,expected,&recipe,&keys,&audit,l)?;
+        if !rebound{
+            require_state(&audit,&keys[0],true)?;require_state(&audit,&keys[2],true)?;
+            let mut receipt=previous.clone();receipt.at=expected;receipt.created_commit=false;receipt.update=None;
+            return Ok(VerifiedFactorGraph{recipe,graph:graph.clone(),receipt,snapshot:self.snapshot_digest(expected)?});
+        }
         let mut edits=Vec::new();
         for (i,value) in values{
             let id=graph.node_id(i).ok_or(invalid("factor source ordinal"))?;
             if graph.value(id)?!=&value{edits.push((id,value));}
         }
         let (next,stats)=graph.apply(edits,l.max_work)?;
-        self.publish_factor_graph(branch,expected,&keys,&recipe,plan,next,Some(stats),l)
+        let (receipt,snapshot)=self.publish_factor_graph(branch,expected,&keys,&recipe,plan,&next,Some(stats),l)?;
+        Ok(VerifiedFactorGraph{recipe,graph:next,receipt,snapshot})
     }
 }
 
