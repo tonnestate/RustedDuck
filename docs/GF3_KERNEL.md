@@ -142,7 +142,45 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   This is complete under pivot/free permutations and Boolean
   complements whenever the full restricted enumeration fits.
   Neither degree signatures nor hashes establish equivalence.
-  Arbitrary changes of the selected column basis are not covered.
+  This signed-permutation fallback does not cover changes of the
+  selected column basis.
+* Before fixed-basis normalization, attempt a complete projective
+  frame normal form for rank r<=4. Treat the centered equation
+  [I C]s=h as a multiset of all n Boolean columns, including the
+  pivot columns. Group proportional nonzero columns up to sign,
+  retaining every occurrence and its complement bit. Enumerate
+  ordered independent frames among the distinct projective lines.
+  Transform every column and h into each frame's coordinates.
+  Orient nonzero target coordinates to one, enumerate the remaining
+  row signs, orient and sort nonpivot columns, and select the least
+  complete key. Identical projective copies are interchangeable as
+  frame representatives, not removed from the equation. For h=0
+  global row negation is a redundant gauge. The complete result is
+  invariant under invertible equation transformations, choice of
+  column basis, column permutations, and Boolean complements.
+* If the primal frame attempt is not admitted, try a dual affine
+  normal form for nullity d<=4. The full centered solution space
+  consists of the coordinates (h-C*v,v). Write each original
+  coordinate as an affine function f_i(v)=a_i+L_i*v. Group identical
+  affine functions up to sign, retaining the offsets. Select ordered
+  independent linear parts from these classes. Use their actual
+  affine function values, with enumerated signs, as the new
+  parameter coordinates. This incorporates the affine translation
+  when exchanging free and pivot variables. Express each dependent
+  coordinate in the new frame, orient and sort the full dependent
+  row multiset, then reconstruct a centered equation and inverse
+  variable/complement map. Constant functions, including forbidden
+  constant zero, remain explicit. This yields a complete normal
+  form under the same transformations when the dual orbit fits.
+* Each frame attempt is optional. For m eligible projective classes
+  and frame dimension k, admission uses the conservative bound
+  2^k*m*(m-1)*...*(m-k+1)<=720 and charged work at most
+  min(200,000, remaining_work/8). Dependent frames are skipped.
+  A completed frame form is used preferentially; otherwise try the
+  next exact normalization path. Equality of full keys is sound
+  across paths, but equivalent systems may miss the cache when
+  work or frame limits differ. The inverse map identifies every
+  original variable, even when the selected basis changes.
 * The scoped canonical cache is shared across the original residual
   components and, separately, across children of each separator
   invocation. It admits exact negative outcomes and complete Boolean
@@ -151,8 +189,8 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   equation and the receiving original affine equation. The inverse
   mapping includes every variable's complement bit as well as its
   permutation. No resource error is memoized. Normalization is
-  optional, capped at 720 total distinct signed row orders across
-  all sign configurations and a charged work allowance of
+  optional; the fixed-basis fallback is capped at 720 total distinct
+  signed row orders across all sign configurations and a charged work allowance of
   min(200,000, remaining_work/8) per attempt. Exceeding a cap abandons
   the entire partial normal form and solves without canonical reuse.
   Cache limits remain min(max_states,128) entries and 128 KiB charged
@@ -192,6 +230,24 @@ search when its enumeration bound fits; it forbids the table fallback. These are
 bounds, not precise allocator or runtime measurements.
 
 ## Structural consequences and validation scope
+
+Basis-independent normal forms have prepared regressions for all
+729 two-coordinate matrices and targets, checking every ordered
+independent column basis and each of the 16 Boolean assignments,
+both through the primal frame and through the dual frame. The
+dual fixture with 97 variables, rank 96 and nullity one exchanges
+a pivot and free coordinate without changing the relation or the
+canonical key. It uses a one-dimensional affine parameter frame
+rather than enumerating 96-dimensional equation bases. Additional
+fixtures retain projective duplicate occurrences, distinguish
+different projective multisets, and preserve constant-zero
+contradictions. These are unexecuted regression specifications.
+
+ReachStats adds normal_basis_forms, normal_basis_frames,
+normal_basis_projective_copies, normal_dual_forms, normal_dual_frames,
+and normal_dual_twins. Frame diagnostics count normal-form work,
+not a measured throughput improvement.
+
 
 Complement normalization regression fixtures cover all 729 matrices
 and targets with two pivot coordinates and two free columns, each
