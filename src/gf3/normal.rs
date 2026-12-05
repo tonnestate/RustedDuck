@@ -236,6 +236,7 @@ fn normal_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
 fn cache_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
     ->Result<Option<NormalForm>,Gf3Error>{
     if let Some(form)=basis::basis_form(system,stats,l)?{return Ok(Some(form));}
+    if let Some(form)=basis::dual_form(system,stats,l)?{return Ok(Some(form));}
     normal_form(system,stats,l)
 }
 
