@@ -11,6 +11,10 @@ pub struct SqlObservationStatus{
     pub source:Revision,
     pub captured_snapshot:VersionDigest,
     pub snapshot_matches:bool,
+    /// Effective dependency freshness, distinct from full snapshot equality.
+    pub dependencies_match:bool,
+    pub table_scoped:bool,
+    pub table_count:usize,
     pub review_state:ReviewState,
 }
 #[derive(Clone,Debug)]
@@ -27,6 +31,8 @@ pub struct SqlFreshnessReport{
     /// Stale sources and their declared downstream dependency closure.
     pub affected:Vec<SqlAffectedObject>,
     pub scanned_observation_bytes:usize,
+    pub checked_tables:usize,
+    pub hashed_table_bytes:u64,
 }
 #[derive(Clone,Debug)]
 pub struct SqlObservationCheck{
@@ -40,7 +46,7 @@ pub struct SqlObservationCheck{
     pub result_matches:bool,
 }
 pub(super) fn decode(store:&VersionStore,at:CommitId,key:&ObjectKey,l:UnifiedLimits)
-    ->Result<(Revision,VersionDigest,String)>{
+    ->Result<(Revision,VersionDigest,String,Option<BTreeMap<String,VersionDigest>>)>{
     if key.kind!=ObjectKind::Source||!key.name.starts_with(PREFIX){
         return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL observation key")));
     }
@@ -53,8 +59,41 @@ pub(super) fn decode(store:&VersionStore,at:CommitId,key:&ObjectKey,l:UnifiedLim
     if key.name!=format!("{PREFIX}{}",hex(&revision.digest)){
         return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL observation content identity")));
     }
-    let (snapshot,sql)=decode_sql_observation(bytes)?;
-    Ok((revision,snapshot,sql))
+    let (snapshot,sql,tables)=decode_sql_observation(bytes)?;
+    Ok((revision,snapshot,sql,tables))
+}
+// Hash each referenced table at most once in an audit, with a shared
+// encoded-byte cap. Missing tables are cached too. Do not execute SQL.
+struct TableDigestCache{
+    values:BTreeMap<String,Option<VersionDigest>>,
+    max:u64,used:u64,
+}
+impl TableDigestCache{
+    fn new(max:u64)->Self{Self{values:BTreeMap::new(),max,used:0}}
+    fn get(&mut self,db:&Database,name:&str)->Result<Option<VersionDigest>>{
+        if let Some(value)=self.values.get(name){return Ok(*value);}
+        let value=match db.paired_table_digest(name,self.max-self.used)?{
+            None=>None,
+            Some((digest,bytes))=>{
+                self.used=self.used.checked_add(bytes).ok_or(UnifiedError::Limit("table digest bytes"))?;
+                if self.used>self.max{return Err(UnifiedError::Limit("table digest bytes"));}
+                Some(digest)
+            }
+        };
+        self.values.insert(name.to_owned(),value);Ok(value)
+    }
+}
+pub(super) fn observation_tables(db:&Database,sql:&str,l:UnifiedLimits)->Result<Option<BTreeMap<String,VersionDigest>>>{
+    let Some(names)=db.paired_select_tables(sql)else{return Ok(None);};
+    if names.is_empty()||names.len()>l.sql.max_tables.min(4096){return Ok(None);}
+    let mut cache=TableDigestCache::new(l.max_sql_file_bytes);
+    let mut tables=BTreeMap::new();
+    for name in names{
+        if name.len()>65536{return Ok(None);}
+        let Some(digest)=cache.get(db,&name)?else{return Ok(None);};
+        tables.insert(name,digest);
+    }
+    Ok(Some(tables))
 }
 pub(super) fn audit(db:&Database,store:&VersionStore,revision:UnifiedRevision,at:CommitId,
     max_entries:usize,l:UnifiedLimits)->Result<SqlFreshnessReport>{
@@ -64,17 +103,38 @@ pub(super) fn audit(db:&Database,store:&VersionStore,revision:UnifiedRevision,at
     let sql_snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
     let mut observations=Vec::new();let mut seeds=BTreeSet::new();
     let mut scanned_observation_bytes=0usize;
+    let mut table_cache=TableDigestCache::new(l.max_sql_file_bytes);
     let max_entries=max_entries.min(limits.max_objects);
     for (key,id) in snapshot.iter(){
         if key.kind!=ObjectKind::Source||!key.name.starts_with(PREFIX){continue;}
         if observations.len()>=max_entries{return Err(UnifiedError::Limit("observation entries"));}
         let size=store.content(*id).ok_or(UnifiedError::Invalid("observation content"))?.len();
         charge(&mut scanned_observation_bytes,size,limits.max_hashed_payload_bytes,"observation scan bytes")?;
-        let (source,captured_snapshot,_)=decode(store,at,key,l)?;
+        let (source,captured_snapshot,sql,tables)=decode(store,at,key,l)?;
         let snapshot_matches=captured_snapshot==sql_snapshot;
-        if !snapshot_matches{seeds.insert(key.clone());}
+        let table_scoped=tables.is_some();
+        let table_count=tables.as_ref().map_or(0,BTreeMap::len);
+        let dependencies_match=match &tables{
+            None=>snapshot_matches,
+            Some(pins)=>{
+                // Re-derive names from the current native parser: a partial
+                // or no-longer-supported scope must not clear stale evidence.
+                match db.paired_select_tables(&sql){
+                    Some(names) if names.iter().eq(pins.keys())=>{
+                        let mut matches=true;
+                        for (name,digest) in pins{
+                            if table_cache.get(db,name)?!=Some(*digest){matches=false;}
+                        }
+                        matches
+                    }
+                    _=>false,
+                }
+            }
+        };
+        if !dependencies_match{seeds.insert(key.clone());}
         let review_state=review.states.get(key).copied().unwrap_or(ReviewState::Missing);
-        observations.push(SqlObservationStatus{source,captured_snapshot,snapshot_matches,review_state});
+        observations.push(SqlObservationStatus{source,captured_snapshot,snapshot_matches,dependencies_match,
+            table_scoped,table_count,review_state});
     }
     // The existing audit has already bounded the graph. Traverse only
     // declared edges, never inferred relationships or arbitrary SQL.
@@ -84,7 +144,8 @@ pub(super) fn audit(db:&Database,store:&VersionStore,revision:UnifiedRevision,at
         let review_state=review.states.get(&key).copied().unwrap_or(ReviewState::Missing);
         SqlAffectedObject{key,review_state}
     }).collect();
-    Ok(SqlFreshnessReport{revision,knowledge_commit:at,sql_snapshot,observations,affected,scanned_observation_bytes})
+    Ok(SqlFreshnessReport{revision,knowledge_commit:at,sql_snapshot,observations,affected,scanned_observation_bytes,
+        checked_tables:table_cache.values.len(),hashed_table_bytes:table_cache.used})
 }
 
 
@@ -100,7 +161,7 @@ pub(super) fn refresh(db:&mut Database,store:&mut VersionStore,input:&str,l:Unif
     if store.head(&request.branch).map_err(MemoryJsonError::Version)?!=at{
         return Err(UnifiedError::StaleRevision);
     }
-    let (previous,captured_snapshot,recorded_sql)=decode(store,at,&request.source.key,l)?;
+    let (previous,captured_snapshot,recorded_sql,previous_tables)=decode(store,at,&request.source.key,l)?;
     if previous!=request.source||recorded_sql!=request.sql{return Err(UnifiedError::StaleRevision);}
     let knowledge_limits=l.batch.json.context.knowledge;
     let review=store.audit_knowledge(at,knowledge_limits).map_err(MemoryJsonError::Knowledge)?;
@@ -109,9 +170,10 @@ pub(super) fn refresh(db:&mut Database,store:&mut VersionStore,input:&str,l:Unif
         return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL refresh source must be untracked")));
     }
     let current_snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
+    let current_tables=observation_tables(db,&request.sql,l)?;
     let result=db.execute_snapshot_select(&request.sql)?;
     let max=l.archive.max_payload_bytes.min(l.batch.json.context.max_logical_payload_bytes);
-    let comparison=encode_sql_observation(&request.sql,&captured_snapshot,&result,max)?;
+    let comparison=encode_sql_observation(&request.sql,&captured_snapshot,previous_tables.as_ref(),&result,max)?;
     let stored=store.get(at,&previous.key).map_err(MemoryJsonError::Version)?
         .ok_or(UnifiedError::Invalid("SQL observation disappeared"))?;
     let result_matches=comparison.as_slice()==stored;
@@ -121,7 +183,7 @@ pub(super) fn refresh(db:&mut Database,store:&mut VersionStore,input:&str,l:Unif
     if !result_matches&&!request.targets.is_empty(){
         return Err(UnifiedError::Json(MemoryJsonError::Invalid("changed SQL result cannot rebind facts")));
     }
-    let bytes=encode_sql_observation(&request.sql,&current_snapshot,&result,max)?;
+    let bytes=encode_sql_observation(&request.sql,&current_snapshot,current_tables.as_ref(),&result,max)?;
     decode_sql_observation(&bytes)?;
     let key=ObjectKey::new(ObjectKind::Source,format!("{PREFIX}{}",hex(&VersionStore::payload_digest(&bytes))));
     let source=Revision::from_payload(key.clone(),&bytes).map_err(MemoryJsonError::Knowledge)?;
@@ -203,12 +265,12 @@ impl UnifiedDatabase{
         let revision=self.revision()?;let l=self.limits;
         if sql.len()>l.batch.json.max_request_bytes{return Err(UnifiedError::Limit("SQL request bytes"));}
         let (mut db,store)=self.read_pair()?;
-        let (actual,captured_snapshot,recorded_sql)=decode(&store,at,&source.key,l)?;
+        let (actual,captured_snapshot,recorded_sql,tables)=decode(&store,at,&source.key,l)?;
         if actual!=*source||recorded_sql!=sql{return Err(UnifiedError::StaleRevision);}
         let current_snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
         let result=db.execute_snapshot_select(sql)?;
         let max=l.archive.max_payload_bytes.min(l.batch.json.context.max_logical_payload_bytes);
-        let encoded=encode_sql_observation(sql,&captured_snapshot,&result,max)?;
+        let encoded=encode_sql_observation(sql,&captured_snapshot,tables.as_ref(),&result,max)?;
         let stored=store.get(at,&source.key).map_err(MemoryJsonError::Version)?
             .ok_or(UnifiedError::Invalid("observation disappeared"))?;
         Ok(SqlObservationCheck{revision,knowledge_commit:at,source:actual,captured_snapshot,current_snapshot,
