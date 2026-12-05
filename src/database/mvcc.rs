@@ -1240,6 +1240,76 @@ impl SqlConnection{
         }
         self.execute_parsed(text,typed,|aliases|sql::parse_with_types(text,aliases))
     }
+    /// Typed bulk admission for foreign appender interfaces. Each call is
+    /// one ordinary INSERT statement in the current MVCC transaction.
+    /// None selects DEFAULT, Some(Value::Null) selects explicit SQL NULL.
+    /// The caller's column/type snapshot is revalidated before mutation.
+    pub(crate) fn append_native_rows(&mut self,schema:&str,table:&str,
+        columns:&[(String,super::LogicalType)],rows:&[Vec<Option<super::Value>>])
+        ->Result<usize,DatabaseError>{
+        if rows.len()>4096||columns.is_empty()||columns.len()>256||
+            !sql::schema_name_valid(schema)||!sql::catalog_identifier(table)||
+            columns.iter().any(|(n,_)|!sql::catalog_identifier(n))||
+            rows.iter().any(|row|row.len()!=columns.len()){
+            return Err(error("invalid native appender batch"));
+        }
+        let name=sql::object_key(schema,table);
+        // Bind current catalog once, under the same snapshot used for the
+        // actual write. A prior ALTER cannot silently redirect positional data.
+        let validate_schema=|db:&Database|->Result<(),DatabaseError>{
+            let entry=db.catalog.get(&name).ok_or_else(||error("unknown appender target"))?;
+            let mut seen=BTreeSet::new();
+            for (column,expected) in columns{
+                let i=entry.names.iter().position(|n|n==column).ok_or_else(||error("appender column disappeared"))?;
+                if entry.types[i]!=*expected||!seen.insert(i){return Err(error("appender target schema changed"));}
+            }
+            Ok(())
+        };
+        let build=||->Result<Statement,DatabaseError>{
+            let mut cells=Vec::with_capacity(rows.len());
+            for row in rows{
+                let mut out=Vec::with_capacity(row.len());
+                for value in row{
+                    let cell=match value{
+                        None=>InsertCell::Default,
+                        Some(super::Value::Nested(schema,bytes))=>{
+                            let schema=crate::nested::NestedType::decode_schema(schema)
+                                .map_err(|e|error(format!("appender nested schema: {e:?}")))?;
+                            let v=schema.decode_value(bytes).map_err(|e|error(format!("appender nested value: {e:?}")))?;
+                            let parameter=sql::StructuredParameter::new(&schema,&v).map_err(error)?;
+                            InsertCell::Value(Some(Input::Structured(parameter)))
+                        }
+                        Some(v)=>super::insert_input_from_value(v.clone())?,
+                    };
+                    out.push(cell);
+                }
+                cells.push(out);
+            }
+            Ok(Statement::Insert(name.clone(),Some(columns.iter().map(|(n,_)|n.clone()).collect()),cells,ConflictAction::Error))
+        };
+        if rows.is_empty(){return Ok(0);}
+        // Mirror execute_parsed_checked's write path, validating the table
+        // descriptor before constructing the INSERT in the selected view.
+        let result=if let Some(tx)=self.active.as_mut(){
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            let result=(||{
+                validate_schema(&tx.view)?;
+                let result=tx.apply_result(build()?,"",false)?;
+                self.shared.reserve(tx)?;
+                Ok(result)
+            })();
+            if result.is_err(){tx.failed=true;}
+            result?
+        }else{
+            let mut tx=self.shared.start(self.random.clone())?;
+            validate_schema(&tx.view)?;
+            let result=tx.apply_result(build()?,"",false)?;
+            self.shared.reserve(&tx)?;
+            self.shared.publish(&mut tx)?;
+            result
+        };
+        match result.1{ResultSet::Affected(n)=>Ok(n),_=>Err(error("native appender returned a result set"))}
+    }
     /// Rebind against the active snapshot, without interpolating SQL.
     pub fn execute_prepared(&mut self,statement:&sql::PreparedSql,values:&[sql::ParameterValue])->Result<ResultSet,DatabaseError>{
         self.execute_parsed("",false,|aliases|statement.parse(values,aliases)).map(|(_,result)|result)
