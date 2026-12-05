@@ -715,19 +715,41 @@ impl PairedBlockPins{
 }
 pub(crate) const MAX_PAIRED_BLOCK_PINS:usize=4096;
 const MAX_PAIRED_CACHE_BYTES:usize=32*1024*1024;
+/// Session-local warm cache; only the unified coordinator may transfer
+/// these pins between verified generations. No on-disk cache is trusted.
+#[derive(Default)]
+pub(crate) struct PairedLaneMemo{
+    lanes:BTreeMap<(String,String),Arc<Vec<[u8;32]>>>,
+}
+impl PairedLaneMemo{
+    pub(crate) fn invalidate(&mut self,tables:Option<&BTreeSet<String>>){
+        match tables{
+            Some(tables)=>self.lanes.retain(|(table,_),_|!tables.contains(table)),
+            None=>self.lanes.clear(),
+        }
+    }
+}
 pub(crate) struct PairedBlockCache<'a>{
     db:&'a Database,
-    lanes:BTreeMap<(String,String),Vec<[u8;32]>>,
+    lanes:BTreeMap<(String,String),Arc<Vec<[u8;32]>>>,
+    warm:Option<&'a PairedLaneMemo>,
     schemas:BTreeMap<(String,BTreeSet<String>),[u8;32]>,
     retained:usize,
     pub(crate) bytes:u64,
     pub(crate) lane_blocks:usize,
     pub(crate) reused_lane_blocks:usize,
+    pub(crate) warm_lane_blocks:usize,
 }
 impl<'a> PairedBlockCache<'a>{
     pub(crate) fn new(db:&'a Database)->Self{
-        Self{db,lanes:BTreeMap::new(),schemas:BTreeMap::new(),retained:0,bytes:0,
-            lane_blocks:0,reused_lane_blocks:0}
+        Self{db,lanes:BTreeMap::new(),warm:None,schemas:BTreeMap::new(),retained:0,bytes:0,
+            lane_blocks:0,reused_lane_blocks:0,warm_lane_blocks:0}
+    }
+    pub(crate) fn with_warm(db:&'a Database,warm:&'a PairedLaneMemo)->Self{
+        let mut cache=Self::new(db);cache.warm=Some(warm);cache
+    }
+    pub(crate) fn into_memo(self)->PairedLaneMemo{
+        PairedLaneMemo{lanes:self.lanes}
     }
     fn retain(&mut self,n:usize)->Result<(),DatabaseError>{
         let next=self.retained.checked_add(n).ok_or_else(||invalid("block fingerprint cache size"))?;
@@ -782,6 +804,11 @@ impl<'a> PairedBlockCache<'a>{
                 self.reused_lane_blocks=self.reused_lane_blocks.saturating_add(blocks);continue;
             }
             self.retain(blocks.saturating_mul(32).saturating_add(name.len()).saturating_add(column.len()).saturating_add(96))?;
+            if let Some(pins)=self.warm.and_then(|m|m.lanes.get(&key)).filter(|p|p.len()==blocks){
+                self.lanes.insert(key,Arc::clone(pins));
+                self.warm_lane_blocks=self.warm_lane_blocks.saturating_add(blocks);
+                continue;
+            }
             let mut pins=Vec::with_capacity(blocks);let mut observed=0usize;
             for id in 0..blocks{
                 let block=entry.table.block_at(id)?;
@@ -800,7 +827,7 @@ impl<'a> PairedBlockCache<'a>{
                 pins.push(digest);self.lane_blocks=self.lane_blocks.saturating_add(1);
             }
             if observed!=entry.rows{return Err(invalid("block fingerprint row count mismatch").into());}
-            self.lanes.insert(key,pins);
+            self.lanes.insert(key,Arc::new(pins));
         }
         // Each ordered scope block is composed from the already hashed lanes.
         // Include position, count, and domain separation; schema pins bind
