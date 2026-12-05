@@ -137,6 +137,13 @@ impl MemoryJsonError {
 }
 type Result<T> = std::result::Result<T,MemoryJsonError>;
 
+fn external_error(e:ExternalReferenceError)->MemoryJsonError{
+    match e{
+        ExternalReferenceError::Invalid(s)=>MemoryJsonError::Invalid(s),
+        ExternalReferenceError::Limit(s)=>MemoryJsonError::Limit(s),
+        ExternalReferenceError::Version(e)=>MemoryJsonError::Version(e),
+    }
+}
 fn work_error(e:WorkStateError)->MemoryJsonError{
     match e{
         WorkStateError::Invalid(s)=>MemoryJsonError::Invalid(s),
@@ -1094,7 +1101,7 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs"|"refresh_demanded_graphs"|"work_state_write")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs"|"refresh_demanded_graphs"|"work_state_write"|"pin_external_refs")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
@@ -1528,6 +1535,40 @@ impl VersionStore{
                 let at=f.id("at")?;
                 let response=acknowledgement(at,max)?;
                 self.create_branch(f.text("name")?,at)?;Ok(response)
+            }
+            "pin_external_refs"=>{
+                f.allow(&["op","branch","expected","message","entries"])?;
+                let mut entries=Vec::new();
+                for n in array(f.required("entries")?,limits.max_edits.min(limits.context.max_objects))?{
+                    let e=Fields::parse(n)?;
+                    e.allow(&["name","storage","identity","kind","oid"])?;
+                    let identity=ExternalIdentity::parse(e.text("identity")?).ok_or(MemoryJsonError::Invalid("external identity"))?;
+                    let kind=ExternalObjectKind::parse(e.text("kind")?).ok_or(MemoryJsonError::Invalid("external kind"))?;
+                    let value=ExternalReference::new(e.text("storage")?,identity,kind,e.text("oid")?).map_err(external_error)?;
+                    entries.push((e.text("name")?.to_owned(),value));
+                }
+                let id=self.pin_external_refs(f.text("branch")?,f.id("expected")?,&entries,
+                    f.text("message")?,limits.max_edits,
+                    limits.context.max_logical_payload_bytes.min(limits.context.max_key_bytes)).map_err(external_error)?;
+                acknowledgement(id,max)
+            }
+            "external_ref"=>{
+                f.allow(&["op","at","name"])?;
+                let at=f.id("at")?;
+                let name=f.text("name")?;
+                let value=self.external_ref(at,name).map_err(external_error)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"reference\":")?;
+                if let Some(value)=value{
+                    w.raw("{\"name\":")?;w.string(name)?;
+                    w.raw(",\"storage\":")?;w.string(value.storage())?;
+                    w.raw(",\"identity\":")?;w.string(value.identity().as_str())?;
+                    w.raw(",\"kind\":")?;w.string(value.kind().as_str())?;
+                    w.raw(",\"oid\":")?;w.string(value.oid())?;
+                    w.raw(",\"availability\":\"unchecked\"}")?;
+                }else{w.raw("null")?;}
+                w.raw("}")?;Ok(w.out)
             }
             "work_state_write"=>{
                 f.allow(&["op","branch","expected","work","slot","actor","encoding","payload","evidence"])?;
@@ -2559,5 +2600,25 @@ mod observation_block_codec_tests{
         assert_eq!(decoded.4,None);
         assert_eq!(encode_sql_observation(sql,&decoded.0,decoded.2.as_ref(),decoded.3.as_ref(),
             decoded.4.as_ref(),&result,8192).unwrap(),legacy);
+    }
+}
+
+#[cfg(test)]
+mod external_reference_protocol_tests{
+    use super::*;
+    #[test]
+    fn agent_pin_read_and_reserve_response(){
+        let mut s=VersionStore::new();
+        let request=format!(r#"{{"op":"pin_external_refs","branch":"main","expected":"0","message":"pin","entries":[{{"name":"project/code","storage":"git/project","identity":"git-sha1","kind":"commit","oid":"{}"}}]}}"#,"a".repeat(40));
+        let mut limits=MemoryJsonLimits::default();limits.max_response_bytes=1;
+        assert!(s.execute_memory_json(&request,limits).is_err());
+        assert_eq!(s.head("main").unwrap(),s.genesis());
+        let limits=MemoryJsonLimits::default();
+        assert!(s.execute_memory_json(&request,limits).unwrap().contains("\"commit\":\"1\""));
+        let response=s.execute_memory_json(r#"{"op":"external_ref","at":"1","name":"project/code"}"#,limits).unwrap();
+        assert!(response.contains("\"availability\":\"unchecked\""));
+        assert!(response.contains(&"a".repeat(40)));
+        assert!(s.execute_memory_json(r#"{"op":"external_ref","at":"0","name":"project/code"}"#,limits).unwrap().contains("\"reference\":null"));
+        assert!(s.execute_memory_json(&request,limits).is_err());
     }
 }
