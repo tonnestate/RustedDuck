@@ -732,6 +732,36 @@ pub struct GlobalTransferStats{
 struct GlobalTransferSearch{
     options:GlobalTransferOptions,
     stats:GlobalTransferStats,
+    product:Option<ProductSymmetrySearch>,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ProductSymmetryOptions{
+    /// Distinct small union scopes examined across the contraction.
+    pub trials:usize,
+    pub rewrites:usize,
+    pub work:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct ProductSymmetryStats{
+    pub attempted_groups:usize,
+    pub accepted_groups:usize,
+    pub consumed_factors:usize,
+    /// Sum of LOCAL rank gains; not the global nullity.
+    pub local_rank_gain:usize,
+    pub planning_work:usize,
+}
+
+struct ProductSymmetrySearch{
+    options:ProductSymmetryOptions,
+    stats:ProductSymmetryStats,
+}
+
+struct ProductRewrite{
+    old:Vec<TransferScope>,
+    new:TransferFactor,
+    gain:usize,
 }
 
 /// Compute a basis of the annihilator of the translation stabilizer
@@ -1038,6 +1068,136 @@ impl TransferGraph{
         Ok(accepted)
     }
 
+    /// Evaluate the product of every live factor whose scope is a
+    /// subset of this small union. A triangle therefore admits all
+    /// three edges at once, not just a pair. The joint input character
+    /// rank is computed in the union coordinates, and the product's
+    /// character rank is determined by its verified translation
+    /// stabilizer. Strict rank gain proves a new joint symmetry.
+    fn product_group(&self,scope:&TransferScope,m:&mut TransferMeter)
+        ->Result<Option<ProductRewrite>,Gf2Error>
+    {
+        if scope.is_empty()||scope.len()>3{return Err(Gf2Error::NonIntegral);}
+        let states=1usize<<scope.len();
+        let mut keys=Vec::new();
+        let mut product=vec![TransferNatural::ONE;states];
+        let mut span=vec![0usize];
+        for subset in 1..states{
+            m.work(1+scope.len())?;
+            let key:Vec<_>=scope.iter().enumerate().filter_map(|(i,&v)|
+                (subset>>i&1!=0).then_some(v)).collect();
+            let Some(table)=self.factors.get(&key)else{continue;};
+            let positions:Vec<_>=(0..scope.len()).filter(|&i|subset>>i&1!=0).collect();
+            let (masks,_)=transfer_characters(table,m)?;
+            for mask in masks{
+                m.work(positions.len()+span.len())?;
+                let lifted=positions.iter().enumerate().fold(0usize,|x,(i,&p)|
+                    x|(((mask>>i)&1)<<p));
+                if !span.contains(&lifted){
+                    let additional:Vec<_>=span.iter().map(|&x|x^lifted).collect();
+                    span.extend(additional);
+                }
+            }
+            m.work(states*(positions.len()+1))?;
+            for (x,value) in product.iter_mut().enumerate(){
+                let index=positions.iter().enumerate().fold(0usize,|a,(i,&p)|
+                    a|(((x>>p)&1)<<i));
+                *value=value.mul(table[index]);
+            }
+            keys.push(key);
+        }
+        if keys.len()<2{return Ok(None);}
+        let (characters,_)=transfer_characters(&product,m)?;
+        let before=span.len().trailing_zeros() as usize;
+        let after=characters.len();
+        if after>before{return Err(Gf2Error::NonIntegral);}
+        if after==before{return Ok(None);}
+        let (reduced,table)=strip_shear_axes(scope.clone(),product,m)?;
+        // A product symmetry may also involve non-axis translations.
+        // Leave those to the global character quotient. Do not add
+        // new primal edges just to expose a potential symmetry.
+        for (i,&a) in reduced.iter().enumerate(){
+            for &b in &reduced[i+1..]{
+                m.work(1)?;
+                if !self.neighbors[a].contains_key(&b){return Ok(None);}
+            }
+        }
+        Ok(Some(ProductRewrite{old:keys,new:(reduced,table),gain:before-after}))
+    }
+
+    fn find_product_rewrite(&self,search:&mut ProductSymmetrySearch,m:&mut TransferMeter)
+        ->Result<Option<ProductRewrite>,Gf2Error>
+    {
+        // Only overlapping scopes can have a new joint symmetry
+        // (apart from an annihilating zero, already reduced to a
+        // scalar). No global all-pairs list is allocated. Charge
+        // each incident candidate before even checking its union.
+        let mut seen=BTreeSet::<TransferScope>::new();
+        for left in self.factors.keys(){
+            m.work(1)?;
+            for &v in left{
+                for right in &self.incident[v]{
+                    m.work(1+left.len()+right.len())?;
+                    if right<=left{continue;}
+                    let mut union=left.clone();
+                    for &x in right{
+                        if let Err(p)=union.binary_search(&x){union.insert(p,x);}
+                    }
+                    if union.len()>3||seen.contains(&union){continue;}
+                    if search.stats.attempted_groups>=search.options.trials{return Ok(None);}
+                    m.work(union.len())?;
+                    seen.insert(union.clone());
+                    search.stats.attempted_groups+=1;
+                    if let Some(rewrite)=self.product_group(&union,m)?{return Ok(Some(rewrite));}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn product_enabled(m:&TransferMeter)->bool{
+        m.global.as_ref().is_some_and(|g|g.product.is_some())
+    }
+
+    fn try_product_rewrite(&mut self,m:&mut TransferMeter)->Result<bool,Gf2Error>{
+        let Some(mut global)=m.global.take()else{return Ok(false);};
+        let Some(mut search)=global.product.take()else{
+            m.global=Some(global);return Ok(false);
+        };
+        let allowance=search.options.work.saturating_sub(search.stats.planning_work)
+            .min(m.budget.work.saturating_sub(m.stats.work)/3);
+        if allowance==0||search.stats.accepted_groups>=search.options.rewrites
+            ||search.stats.attempted_groups>=search.options.trials{
+            global.product=Some(search);m.global=Some(global);return Ok(false);
+        }
+        let mut trial=TransferMeter{
+            budget:PairwiseTransferBudget{work:allowance,..m.budget},
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
+        };
+        let candidate=self.find_product_rewrite(&mut search,&mut trial);
+        let charged=trial.stats.work.min(allowance);
+        search.stats.planning_work=search.stats.planning_work.checked_add(charged)
+            .ok_or(Gf2Error::StateBudget)?;
+        m.work(charged)?;
+        let accepted=match candidate{
+            Ok(Some(rewrite))=>{
+                for scope in &rewrite.old{self.remove(scope,m)?;}
+                self.insert(rewrite.new.0,rewrite.new.1,m)?;
+                search.stats.accepted_groups+=1;
+                search.stats.consumed_factors=search.stats.consumed_factors
+                    .checked_add(rewrite.old.len()).ok_or(Gf2Error::StateBudget)?;
+                search.stats.local_rank_gain=search.stats.local_rank_gain
+                    .checked_add(rewrite.gain).ok_or(Gf2Error::StateBudget)?;
+                true
+            }
+            Ok(None)|Err(Gf2Error::StateBudget)=>false,
+            Err(e)=>return Err(e),
+        };
+        global.product=Some(search);
+        m.global=Some(global);
+        Ok(accepted)
+    }
+
     /// For local factor f_i on scope S_i, let C_i be the lifted
     /// annihilator of its translation stabilizer. The common
     /// factorwise stabilizer is (span_i C_i)^perp. If r is the rank
@@ -1136,10 +1296,26 @@ impl TransferGraph{
         }
         // Rebuild the ready queue only after an admitted coordinate
         // change. Elimination itself keeps its local repair.
-        let mut eliminated=if m.symmetry.is_some(){vec![false;rank]}else{Vec::new()};
+        let track_eliminated=m.symmetry.is_some()||Self::product_enabled(m);
+        let mut eliminated=if track_eliminated{vec![false;rank]}else{Vec::new()};
         let mut inspect_symmetry=m.symmetry.is_some();
         let mut inspect_global=m.global.is_some();
+        let mut inspect_product=Self::product_enabled(m);
         loop{
+            if inspect_product{
+                inspect_product=false;
+                if self.try_product_rewrite(m)?{
+                    m.work(rank)?;
+                    ready.clear();
+                    for (i,n) in self.neighbors.iter().enumerate(){
+                        if !eliminated[i]&&n.len()<=max_degree{ready.insert((n.len(),i));}
+                    }
+                    inspect_product=true;
+                    inspect_global=m.global.is_some();
+                    inspect_symmetry=m.symmetry.is_some();
+                    continue;
+                }
+            }
             if inspect_global{
                 inspect_global=false;
                 let live=original_rank.checked_sub(m.stats.eliminated).ok_or(Gf2Error::NonIntegral)?;
@@ -1150,8 +1326,9 @@ impl TransferGraph{
                     for (i,n) in self.neighbors.iter().enumerate(){
                         if n.len()<=max_degree{ready.insert((n.len(),i));}
                     }
-                    if m.symmetry.is_some(){eliminated=vec![false;rank];}
+                    if track_eliminated{eliminated=vec![false;rank];}
                     inspect_symmetry=m.symmetry.is_some();
+                    inspect_product=Self::product_enabled(m);
                     continue;
                 }
             }
@@ -1188,7 +1365,8 @@ impl TransferGraph{
                 // that were absent in every input factor.
                 inspect_symmetry=degree>=2;
             }
-            inspect_global=m.global.is_some()&&degree>=2;
+            inspect_global=m.global.is_some()&&(degree>=2||(Self::product_enabled(m)&&degree>=1));
+            inspect_product=Self::product_enabled(m)&&degree>=1;
         }
         if m.stats.eliminated!=original_rank{return Ok(None);}
         if !self.factors.is_empty(){return Err(Gf2Error::NonIntegral);}
@@ -1819,12 +1997,44 @@ pub fn contract_global_symmetry_transfer(width:usize,blocks:&[DynamicWeight<'_>]
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
     let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
         reduction:Some(TransferReductionStats::default()),symmetry:None,
-        global:Some(GlobalTransferSearch{options,stats:GlobalTransferStats::default()})};
+        global:Some(GlobalTransferSearch{options,stats:GlobalTransferStats::default(),product:None})};
     let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
     let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
     let global=meter.global.ok_or(Gf2Error::NonIntegral)?.stats;
     Ok(result.map(|result|GlobalSymmetryTransferContraction{result,reduction,global}))
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ProductSymmetryTransferContraction{
+    pub result:GlobalSymmetryTransferContraction,
+    pub product:ProductSymmetryStats,
+}
+
+/// Expose symmetries of bounded products, then reuse the existing
+/// exact global quotient and local transfer executor. Each accepted
+/// rewrite replaces a set of factors by their pointwise product,
+/// possibly normalized into smaller factors. Local rank gains are
+/// sufficient evidence for the rewrite, not a certificate that the
+/// complete graph has the same number of additional free dimensions.
+/// The global quotient computes the actual free multiplicity.
+pub fn contract_product_symmetry_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget,global:GlobalTransferOptions,
+    product:ProductSymmetryOptions)->Result<Option<ProductSymmetryTransferContraction>,Gf2Error>
+{
+    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+        reduction:Some(TransferReductionStats::default()),symmetry:None,
+        global:Some(GlobalTransferSearch{options:global,stats:GlobalTransferStats::default(),
+            product:Some(ProductSymmetrySearch{options:product,stats:ProductSymmetryStats::default()})})};
+    let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
+    let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
+    let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
+    let search=meter.global.ok_or(Gf2Error::NonIntegral)?;
+    let product=search.product.ok_or(Gf2Error::NonIntegral)?.stats;
+    Ok(result.map(|result|ProductSymmetryTransferContraction{
+        result:GlobalSymmetryTransferContraction{result,reduction,global:search.stats},product,
+    }))
 }
 
 /// Exact dynamic separator contraction. Limits bound recursive visits,
@@ -1879,6 +2089,14 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
                                 Ok(r)=>r.map(|r|r.result.contraction),
                                 Err(Gf2Error::StateBudget)=>None,
                                 Err(e)=>return Err(e),
+                            };
+                            let quotient=if quotient.is_some(){quotient}else{
+                                let product=ProductSymmetryOptions{trials:128,rewrites:32,work:transfer.work/3};
+                                match contract_product_symmetry_transfer(width,blocks,3,transfer,global,product){
+                                    Ok(r)=>r.map(|r|r.result.result.contraction),
+                                    Err(Gf2Error::StateBudget)=>None,
+                                    Err(e)=>return Err(e),
+                                }
                             };
                             if let Some(r)=quotient{Some(r)}else{
                             let symmetry=AffineTransferOptions{trials:64,rewrites:16,work:transfer.work/3};
@@ -2757,5 +2975,101 @@ mod tests{
             assert_eq!(disabled.result.contraction.value,got.result.contraction.value);
             assert!(got.global.planning_work<=global_transfer_options().work);
         }}
+    }
+
+    fn product_symmetry_options()->ProductSymmetryOptions{
+        ProductSymmetryOptions{trials:4096,rewrites:256,work:300_000}
+    }
+
+    #[test]
+    fn product_symmetry_detects_inconsistent_parity_triangle(){
+        let a=[v(3,&[0]),v(3,&[1])];
+        let b=[v(3,&[1]),v(3,&[2])];
+        let c=[v(3,&[0]),v(3,&[2])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[1,0,0,1]},
+            DynamicWeight{forms:&b,weights:&[1,0,0,1]},
+            DynamicWeight{forms:&c,weights:&[0,1,1,0]}];
+        let got=contract_product_symmetry_transfer(3,&blocks,0,transfer_budget(),
+            global_transfer_options(),product_symmetry_options()).unwrap().unwrap();
+        assert_eq!(got.result.result.contraction.value,0);
+        assert_eq!(got.product.accepted_groups,1);
+        assert_eq!(got.product.consumed_factors,3);
+        assert_eq!(got.product.local_rank_gain,2);
+        assert_eq!(got.result.global.removed_dimensions,3);
+        assert_eq!(got.result.result.contraction.stats.interface_states,0);
+    }
+
+    #[test]
+    fn product_exposes_nonaxis_translation_hidden_by_a_unary_pin(){
+        let a=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let b=[v(3,&[0])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[2,3,1,7,1,11,2,13]},
+            DynamicWeight{forms:&b,weights:&[1,0]}];
+        assert_eq!(contract_global_symmetry_transfer(3,&blocks,0,transfer_budget(),
+            global_transfer_options()),Ok(None));
+        let got=contract_product_symmetry_transfer(3,&blocks,0,transfer_budget(),
+            global_transfer_options(),product_symmetry_options()).unwrap().unwrap();
+        assert_eq!(got.result.result.contraction.value,6);
+        assert_eq!(got.product.accepted_groups,1);
+        assert_eq!(got.product.local_rank_gain,1);
+        assert_eq!(got.result.global.removed_dimensions,1);
+        assert_eq!(got.result.result.contraction.stats.interface_states,2);
+    }
+
+    #[test]
+    fn repeated_pin_compensation_disconnects_dense_hypergraph(){
+        let n=5usize;
+        let pin=[v(n,&[0])];
+        let forms:Vec<_>=(1..n).flat_map(|i|(i+1..n).map(move|j|
+            [v(n,&[0]),v(n,&[i]),v(n,&[j])])).collect();
+        let mut blocks=vec![DynamicWeight{forms:&pin,weights:&[1,0]}];
+        blocks.extend(forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[2,3,2,5,2,7,2,11]}));
+        assert_eq!(contract_global_symmetry_transfer(n,&blocks,3,transfer_budget(),
+            global_transfer_options()),Ok(None));
+        let got=contract_product_symmetry_transfer(n,&blocks,0,transfer_budget(),
+            global_transfer_options(),product_symmetry_options()).unwrap().unwrap();
+        assert_eq!(got.result.result.contraction.value,1024);
+        assert_eq!(got.product.accepted_groups,6);
+        assert_eq!(got.product.local_rank_gain,12);
+        assert_eq!(got.result.global.removed_dimensions,4);
+        assert_eq!(got.result.result.contraction.stats.interface_states,1);
+        assert_eq!(contract(n,&blocks,RecursiveBudget{nodes:512,interfaces:32}).unwrap().value,1024);
+    }
+
+    #[test]
+    fn product_symmetry_preserves_exact_weighted_small_maps(){
+        let a=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let b=[v(3,&[0])];
+        let c=[v(3,&[1]),v(3,&[2])];
+        for pattern in 0..256usize{
+            let weights:Vec<_>=(0..8).map(|i|if pattern>>i&1!=0{2+(i%3) as u128}else{0}).collect();
+            let blocks=[DynamicWeight{forms:&a,weights:&weights},
+                DynamicWeight{forms:&b,weights:&[1,0]},
+                DynamicWeight{forms:&c,weights:&[2,1,1,2]}];
+            let got=contract_product_symmetry_transfer(3,&blocks,3,transfer_budget(),
+                global_transfer_options(),product_symmetry_options()).unwrap().unwrap();
+            assert_eq!(got.result.result.contraction.value,dynamic::contract(3,&blocks,32).unwrap().value);
+            assert!(got.product.planning_work<=product_symmetry_options().work);
+        }
+    }
+
+    #[test]
+    fn product_search_budget_decline_keeps_exact_existing_route(){
+        let a=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let b=[v(3,&[0])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[2,3,1,7,1,11,2,13]},
+            DynamicWeight{forms:&b,weights:&[1,0]}];
+        let original=contract_global_symmetry_transfer(3,&blocks,3,transfer_budget(),
+            global_transfer_options()).unwrap().unwrap();
+        for options in [ProductSymmetryOptions{trials:0,..product_symmetry_options()},
+            ProductSymmetryOptions{rewrites:0,..product_symmetry_options()},
+            ProductSymmetryOptions{work:1,..product_symmetry_options()}]{
+            let got=contract_product_symmetry_transfer(3,&blocks,3,transfer_budget(),
+                global_transfer_options(),options).unwrap().unwrap();
+            assert_eq!(got.product.accepted_groups,0);
+            assert_eq!(got.result.result.contraction.value,original.result.contraction.value);
+            assert!(got.product.planning_work<=options.work);
+        }
     }
 }
