@@ -689,6 +689,42 @@ mod tests {
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
     }
     #[test]
+    fn physical_composite_index_survives_checkpoint_wal_and_compaction(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let db=super::super::MvccDatabase::open(&path,Limits::default()).unwrap();
+            let mut c=db.connect();
+            c.execute("CREATE TABLE t(a BIGINT,b BIGINT)").unwrap();
+            c.execute("CREATE INDEX ix ON t(a,b)").unwrap();
+            c.execute("INSERT INTO t VALUES (1,8),(2,9)").unwrap();
+            c.execute("INSERT INTO t VALUES (1,9),(2,8)").unwrap();
+            db.checkpoint().unwrap();
+        }
+        assert_eq!(&fs::read(&path).unwrap()[..8],b"RDUCK033");
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            let keys=db.db.catalog["t"].table.cached_index_keys();
+            assert!(keys.contains(&vec![0,1]));assert!(keys.contains(&vec![0]));
+            let ResultSet::Rows{rows,..}=db.execute("SELECT b FROM t WHERE a=1 AND b>=9").unwrap()else{panic!("rows");};
+            assert_eq!(rows,vec![vec![Value::Integer(9)]]);
+        }
+        {
+            let db=super::super::MvccDatabase::open(&path,Limits::default()).unwrap();
+            let mut c=db.connect();
+            c.execute("INSERT INTO t VALUES (1,10)").unwrap();
+        }
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            let ResultSet::Rows{rows,..}=db.execute("SELECT b FROM t WHERE a=1 AND b>=9 ORDER BY b").unwrap()else{panic!("rows");};
+            assert_eq!(rows,vec![vec![Value::Integer(9)],vec![Value::Integer(10)]]);
+            db.compact().unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.db.catalog["t"].table.cached_index_keys().contains(&vec![0,1]));
+        let ResultSet::Rows{rows,..}=db.execute("SELECT b FROM t WHERE a=1 AND b>=9 ORDER BY b").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9)],vec![Value::Integer(10)]]);
+    }
+    #[test]
     fn mvcc_checkpoint_fallback_is_atomic_and_advances_sequence(){
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
         {

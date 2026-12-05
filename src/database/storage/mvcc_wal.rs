@@ -243,7 +243,8 @@ fn read_table<R:Read>(d:&mut Decoder<R>,old:Option<&Entry>,limits:Limits)
         Some(base.and_then(|old|old.table.disk_blocks()).ok_or_else(||invalid("missing MVCC page base"))?
             .subset(&kept,ranges)?)
     };
-    let table=Table::with_base(width,disk,resident)?;
+    let mut table=Table::with_base(width,disk,resident)?;
+    if let Some(old)=base{table.inherit_index_cache(&old.table);}
     super::super::validate_keys(&table,&[],&types,&keys,None)?;
     Ok(Entry{names,types,table,rows,dictionary,defaults,not_null,checks,keys,foreign})
 }

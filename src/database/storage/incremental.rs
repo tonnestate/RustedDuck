@@ -64,6 +64,15 @@ fn validate_store(file:&mut File,id:[u8;16])->io::Result<u64>{
 pub(super) fn read(path:&Path,file:File,limits:Limits)
     ->Result<(Database,SnapshotMeta,u64,u8),DatabaseError>
 {
+    read_manifest(path,file,limits,true)
+}
+
+// A checkpoint inspecting the previous manifest does not use its
+// derived index access paths. Parse and checksum the trailer, but do
+// not re-admit its supports just to obtain the old extent and slot.
+fn read_manifest(path:&Path,file:File,limits:Limits,admit_indexes:bool)
+    ->Result<(Database,SnapshotMeta,u64,u8),DatabaseError>
+{
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
@@ -172,9 +181,11 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     }
     let physical=if physical_indexes{read_physical_indexes(&mut d,&catalog)?}else{Vec::new()};
     d.finish()?;
-    for (name,records) in physical{
-        catalog.get(&name).ok_or_else(||invalid("unknown physical index table"))?
-            .table.install_index_supports(records)?;
+    if admit_indexes{
+        for (name,records) in physical{
+            catalog.get(&name).ok_or_else(||invalid("unknown physical index table"))?
+                .table.install_index_supports(records)?;
+        }
     }
     extents.sort_unstable();
     if extents.windows(2).any(|p|p[0].1>p[1].0) {
@@ -357,7 +368,7 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     // before modifying a file which an older manifest could reference.
     sync_parent(path)?;
     let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST || &magic==PHYSICAL_INDEX_MANIFEST {
-        let (_,previous,end,slot)=read(path,current,db.limits)?;
+        let (_,previous,end,slot)=read_manifest(path,current,db.limits,false)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
         }
@@ -499,7 +510,7 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
     let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST || &magic==PHYSICAL_INDEX_MANIFEST {
-        let (_,previous,end,slot)=read(path,current,db.limits)?;
+        let (_,previous,end,slot)=read_manifest(path,current,db.limits,false)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("compaction identity or sequence mismatch").into());
         }

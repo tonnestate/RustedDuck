@@ -342,6 +342,10 @@ impl Table {
         *cache=indexes;Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached_index_keys(&self)->Vec<Vec<usize>>{
+        self.index_memo.lock().unwrap().iter().map(|index|index.lanes.clone()).collect()
+    }
     fn validate_column(&self, col: usize) -> Result<(), QueryError> {
         if col < self.width { Ok(()) } else { Err(QueryError::MissingColumn(col)) }
     }
