@@ -2,8 +2,8 @@
 //! Single owner on Unix, in a dedicated directory. Reuses both native
 //! codecs and executors. The authoritative HEAD references one immutable
 //! generation pair; no independent SQL/MVC WAL commit can leak half a batch.
-//! Changed domains use full checkpoints; unchanged domains reuse immutable
-//! file inodes across generations. This is not a shared incremental WAL.
+//! SQL changes use full checkpoints; knowledge changes can append bounded
+//! physical delta segments. Unchanged files are shared across generations.
 use super::*;
 use crate::database::{Database,DatabaseError,Limits,ResultSet};
 use sha2::{Digest,Sha256};
@@ -13,6 +13,9 @@ use std::os::unix::fs::{DirBuilderExt,OpenOptionsExt};
 use std::path::{Path,PathBuf};
 use std::fmt::Write as _;
 
+mod delta;
+use crate::version::transaction::Savepoint;
+
 const MAGIC:&[u8;8]=b"RDPAIR01";
 const HEAD_BYTES:usize=144;
 #[derive(Clone,Copy)]
@@ -21,11 +24,15 @@ pub struct UnifiedLimits{
     pub archive:ArchiveLimits,
     pub batch:BatchLimits,
     pub max_sql_file_bytes:u64,
+    pub max_delta_segments:usize,
+    pub max_delta_segment_bytes:usize,
+    pub max_delta_bytes:usize,
 }
 impl Default for UnifiedLimits{
     fn default()->Self{
         Self{sql:Limits::default(),archive:ArchiveLimits::default(),
-            batch:BatchLimits::default(),max_sql_file_bytes:512*1024*1024}
+            batch:BatchLimits::default(),max_sql_file_bytes:512*1024*1024,
+            max_delta_segments:32,max_delta_segment_bytes:8*1024*1024,max_delta_bytes:32*1024*1024}
     }
 }
 #[derive(Debug)]
@@ -106,11 +113,7 @@ fn load_sql(root:&Path,head:Head,l:UnifiedLimits)->Result<Database>{
     Ok(Database::open(path,l.sql)?)
 }
 fn load_knowledge(root:&Path,head:Head,l:UnifiedLimits)->Result<VersionStore>{
-    let path=directory(root,&head.revision.generation).join("knowledge.mvc");
-    if hash_file(&path,l.archive.max_file_bytes as u64)?!=(head.archive_bytes,head.archive_digest){
-        return Err(UnifiedError::Invalid("knowledge generation digest mismatch"));
-    }
-    Ok(VersionStore::load_archive(path,l.archive)?)
+    delta::load(root,head,l)
 }
 fn load_pair(root:&Path,head:Head,l:UnifiedLimits)->Result<(Database,VersionStore)>{
     Ok((load_sql(root,head,l)?,load_knowledge(root,head,l)?))
@@ -131,7 +134,7 @@ pub struct UnifiedWriteStats{
     pub knowledge_reused_bytes:u64,
 }
 fn publish(root:&Path,sequence:u64,previous:Option<Head>,db:Option<&Database>,
-    store:Option<&VersionStore>,l:UnifiedLimits)->Result<(Head,UnifiedWriteStats)>{
+    store:Option<&VersionStore>,point:Option<&Savepoint>,l:UnifiedLimits)->Result<(Head,UnifiedWriteStats)>{
     if db.is_some_and(Database::in_transaction){return Err(UnifiedError::Invalid("nested SQL transaction"));}
     if previous.is_none()&&(db.is_none()||store.is_none()){
         return Err(UnifiedError::Invalid("initial generation requires both domains"));
@@ -158,23 +161,31 @@ fn publish(root:&Path,sequence:u64,previous:Option<Head>,db:Option<&Database>,
         fs::hard_link(&source,&sql)?;
         stats.sql_reused_bytes=pair.0;pair
     };
-    let (archive_bytes,archive_digest)=if let Some(store)=store{
-        let archive=store.to_structural_archive()?;
-        if archive.len()>l.archive.max_file_bytes{return Err(UnifiedError::Limit("knowledge archive bytes"));}
-        drop(VersionStore::from_archive(&archive,l.archive)?);
-        let pair=(archive.len() as u64,sha(&archive));
-        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&mvc)?;
-        file.write_all(&archive)?;file.sync_all()?;drop(file);drop(archive);
-        stats.knowledge_written_bytes=pair.0;pair
-    }else{
-        let old=previous.ok_or(UnifiedError::Invalid("missing previous knowledge generation"))?;
-        let source=directory(root,&old.revision.generation).join("knowledge.mvc");
-        let pair=hash_file(&source,l.archive.max_file_bytes as u64)?;
-        if pair!=(old.archive_bytes,old.archive_digest){return Err(UnifiedError::Invalid("knowledge reuse digest mismatch"));}
-        fs::hard_link(&source,&mvc)?;
-        stats.knowledge_reused_bytes=pair.0;pair
-    };
+    let (archive_bytes,archive_digest)=delta::publish(root,&dir,previous,store,point,l,&mut stats)?;
     let head=Head{revision:UnifiedRevision{sequence,generation},sql_bytes,archive_bytes,sql_digest,archive_digest};
+    // Replay the staged chain before HEAD publication; no provisional
+    // branch or content ID can escape if reconstruction fails.
+    if let Some(expected)=store{
+        let recovered=delta::load(root,head,l)?;
+        if recovered.branches!=expected.branches||recovered.content.len()!=expected.content.len()||
+            recovered.commits.len()!=expected.commits.len(){
+            return Err(UnifiedError::Invalid("knowledge reconstruction counts"));
+        }
+        let start=point.map_or(0,|p|p.commits);
+        for i in start..expected.commits.len(){
+            if recovered.commits[i].parents!=expected.commits[i].parents||
+                recovered.commits[i].message!=expected.commits[i].message||
+                recovered.commits[i].snapshot.merkle_digest()!=expected.commits[i].snapshot.merkle_digest(){
+                return Err(UnifiedError::Invalid("knowledge reconstruction mismatch"));
+            }
+        }
+        let start=point.map_or(0,|p|p.contents);
+        for i in start..expected.content.len(){
+            if recovered.content[i].as_ref()!=expected.content[i].as_ref(){
+                return Err(UnifiedError::Invalid("knowledge reconstruction payload"));
+            }
+        }
+    }
     File::open(&dir)?.sync_all()?;
     let parent=File::open(root)?;
     // Ensure the generation directory is durable before publishing HEAD.
@@ -225,19 +236,27 @@ fn complete_generation(entry:&fs::DirEntry)->Result<Option<PathBuf>>{
     let Some(name)=name.to_str().and_then(|n|n.strip_prefix("gen-"))else{return Ok(None);};
     if name.len()!=32||!name.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')){return Ok(None);}
     let path=entry.path();
+    let manifest=match fs::symlink_metadata(path.join("knowledge.mvc")){
+        Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),
+    };
+    if !manifest.is_file(){return Ok(None);}
+    let names=match delta::names(&path){
+        Ok(names)=>names,
+        Err(UnifiedError::Invalid(_)|UnifiedError::Limit(_))=>return Ok(None),
+        Err(UnifiedError::Io(e)) if e.kind()==io::ErrorKind::UnexpectedEof=>return Ok(None),
+        Err(e)=>return Err(e),
+    };
+    let mut expected:BTreeSet<_>=names.into_iter().map(std::ffi::OsString::from).collect();
+    expected.insert("sql.rdb".into());
     let mut files=BTreeSet::new();
     for child in fs::read_dir(&path)?{
         let child=child?;
         if !child.file_type()?.is_file(){return Ok(None);}
         let name=child.file_name();
-        if name!=std::ffi::OsStr::new("sql.rdb")&&name!=std::ffi::OsStr::new("knowledge.mvc"){
-            return Ok(None);
-        }
+        if !expected.contains(&name){return Ok(None);}
         files.insert(name);
     }
-    if files!=BTreeSet::from([std::ffi::OsString::from("sql.rdb"),std::ffi::OsString::from("knowledge.mvc")]){
-        return Ok(None);
-    }
+    if files!=expected{return Ok(None);}
     Ok(Some(path))
 }
 fn add_bytes(total:&mut u64,n:u64)->Result<()>{
@@ -261,7 +280,7 @@ impl UnifiedDatabase{
                     return Err(UnifiedError::Invalid("missing HEAD in nonempty unified directory"));
                 }
             }
-            publish(&root,0,None,Some(&Database::new(limits.sql)),Some(&VersionStore::new()),limits)?.0
+            publish(&root,0,None,Some(&Database::new(limits.sql)),Some(&VersionStore::new()),None,limits)?.0
         };
         Ok(Self{root,_owner:owner,head,limits,poisoned:false})
     }
@@ -345,7 +364,7 @@ impl UnifiedDatabase{
         }
         let sql=if sql_changed{db.as_ref()}else{None};
         let knowledge=if knowledge_changed{store.as_ref()}else{None};
-        match publish(&self.root,sequence,Some(self.head),sql,knowledge,l){
+        match publish(&self.root,sequence,Some(self.head),sql,knowledge,point.as_ref(),l){
             Ok((head,writes))=>{self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies,writes})}
             Err(UnifiedError::PublicationUncertain)=>{self.poisoned=true;Err(UnifiedError::PublicationUncertain)}
             Err(e)=>Err(e),
@@ -368,7 +387,9 @@ impl UnifiedDatabase{
             found_active|=is_active;
             stats.complete_generations+=1;
             if !is_active{stats.obsolete_generations+=1;}
-            for file in ["sql.rdb","knowledge.mvc"]{
+            let mut names=delta::names(&path)?;
+            names.push("sql.rdb".into());
+            for file in names{
                 let m=fs::symlink_metadata(path.join(file))?;
                 if !m.is_file(){return Err(UnifiedError::Invalid("generation file changed"));}
                 let e=files.entry((m.dev(),m.ino())).or_insert((m.len(),0,false));
@@ -394,10 +415,10 @@ impl UnifiedDatabase{
         // Never prune another generation if the active pair fails its
         // integrity check. Do not recover from obsolete files by guessing.
         let active=directory(&self.root,&self.head.revision.generation);
-        if hash_file(&active.join("sql.rdb"),self.limits.max_sql_file_bytes)?!=(self.head.sql_bytes,self.head.sql_digest)||
-            hash_file(&active.join("knowledge.mvc"),self.limits.archive.max_file_bytes as u64)?!=(self.head.archive_bytes,self.head.archive_digest){
-            return Err(UnifiedError::Invalid("active generation digest mismatch"));
+        if hash_file(&active.join("sql.rdb"),self.limits.max_sql_file_bytes)?!=(self.head.sql_bytes,self.head.sql_digest){
+            return Err(UnifiedError::Invalid("active generation SQL digest mismatch"));
         }
+        delta::validate(&self.root,self.head,self.limits)?;
         let mut removed=0usize;
         for entry in fs::read_dir(&self.root)?{
             let Some(path)=complete_generation(&entry?)?else{continue;};
@@ -488,7 +509,8 @@ mod tests{
             UnifiedCommand::Knowledge(r#"{"op":"head","branch":"main"}"#)]).unwrap();
         assert!(next.writes.sql_written_bytes>0);
         assert_eq!(next.writes.knowledge_written_bytes,0);
-        assert_eq!(next.writes.knowledge_reused_bytes,mvc1.len());
+        assert_eq!(next.writes.knowledge_reused_bytes,delta::names(&second).unwrap().iter()
+            .map(|n|fs::metadata(second.join(n)).unwrap().len()).sum::<u64>());
         let third=directory(&t.0,&next.revision.generation);
         let mvc2=fs::metadata(third.join("knowledge.mvc")).unwrap();
         assert_eq!((mvc1.dev(),mvc1.ino()),(mvc2.dev(),mvc2.ino()));
@@ -498,7 +520,7 @@ mod tests{
         assert_eq!(before.complete_generations,3);
         assert_eq!(before.obsolete_generations,2);
         assert!(before.referenced_bytes>before.unique_file_bytes);
-        assert_eq!(before.active_file_bytes,fs::metadata(third.join("sql.rdb")).unwrap().len()+mvc2.len());
+        assert_eq!(before.active_file_bytes,fs::metadata(third.join("sql.rdb")).unwrap().len()+next.writes.knowledge_reused_bytes);
         assert_eq!(before.unique_file_bytes,before.active_file_bytes+before.obsolete_only_file_bytes);
         assert!(matches!(db.storage_stats(0),Err(UnifiedError::Limit(_))));
         let detached=db.read_sql().unwrap();
@@ -525,6 +547,51 @@ mod tests{
         assert_eq!(db.revision().unwrap(),zero);
         assert_eq!(read_head(&t.0).unwrap().revision,zero);
         assert!(db.prune_obsolete().is_err());
+    }
+
+
+    #[test]
+    fn delta_chain_reuses_base_and_compacts_at_bound(){
+        use std::os::unix::fs::MetadataExt;
+        let t=Temp::new();let l=UnifiedLimits{max_delta_segments:2,..UnifiedLimits::default()};
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();let zero=db.revision().unwrap();
+        let base=fs::metadata(directory(&t.0,&zero.generation).join("knowledge.mvc")).unwrap();
+        let first=db.execute(zero,&[UnifiedCommand::Knowledge(PUT)]).unwrap();
+        let one=directory(&t.0,&first.revision.generation);
+        assert_eq!(fs::metadata(one.join("knowledge.base.mvc")).unwrap().ino(),base.ino());
+        assert_eq!(first.writes.knowledge_reused_bytes,base.len());
+        let next=PUT.replace(r#""expected":"0""#,r#""expected":"1""#).replace("evidence","second");
+        let second=db.execute(first.revision,&[UnifiedCommand::Knowledge(&next)]).unwrap();
+        let two=directory(&t.0,&second.revision.generation);
+        assert_eq!(fs::metadata(two.join("knowledge.delta.0000")).unwrap().ino(),
+            fs::metadata(one.join("knowledge.delta.0000")).unwrap().ino());
+        let store=db.read_knowledge().unwrap();
+        assert_eq!(fact(&store),Some(b"second".as_slice()));
+        assert_eq!(store.get(CommitId(1),&ObjectKey::new(ObjectKind::Fact,"x")).unwrap(),Some(b"evidence".as_slice()));
+        let next=PUT.replace(r#""expected":"0""#,r#""expected":"2""#).replace("evidence","third");
+        let third=db.execute(second.revision,&[UnifiedCommand::Knowledge(&next)]).unwrap();
+        let three=directory(&t.0,&third.revision.generation);
+        assert!(!three.join("knowledge.base.mvc").exists());
+        assert_eq!(third.writes.knowledge_reused_bytes,0);
+        assert_eq!(db.prune_obsolete().unwrap(),3);
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(fact(&db.read_knowledge().unwrap()),Some(b"third".as_slice()));
+        assert_eq!(db.read_knowledge().unwrap().commit_count(),4);
+    }
+    #[test]
+    fn corrupted_delta_fails_closed_even_for_sql_only_publication(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let first=db.execute(db.revision().unwrap(),&[UnifiedCommand::Knowledge(PUT)]).unwrap();
+        let path=directory(&t.0,&first.revision.generation).join("knowledge.delta.0000");
+        let mut f=OpenOptions::new().append(true).open(path).unwrap();f.write_all(b"bad").unwrap();drop(f);
+        assert!(db.read_knowledge().is_err());
+        assert!(db.execute(first.revision,&[UnifiedCommand::Sql("CREATE TABLE t (x BIGINT)")]).is_err());
+        assert!(db.prune_obsolete().is_err());
+        assert_eq!(read_head(&t.0).unwrap().revision,first.revision);
+        drop(db);
+        assert!(UnifiedDatabase::open(&t.0,l).is_err());
     }
 
 }
