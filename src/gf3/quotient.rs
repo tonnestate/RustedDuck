@@ -25,6 +25,11 @@ pub(super) struct Quotient{
     active:Vec<Column>,
     zero:usize,
     residual:ResidualPlan,
+    // Optional images of the ambient unit vectors under the complete
+    // linear quotient. The previous projection is independent of
+    // witnesses and safe to retain even after an infeasible query.
+    projection_transfer:Vec<TritVector>,
+    last_projection:Option<(TritVector,TritVector)>,
 }
 impl Quotient{
     pub(super) fn depth(&self)->usize{self.pairs.len()}
@@ -128,6 +133,13 @@ impl Quotient{
         }
         stats.quotient_prefix_reused+=prefix;
         next.saturate(stats,l)?;
+        if prefix==self.depth()&&prefix==next.depth(){
+            next.last_projection=self.last_projection;
+            if self.projection_transfer.len()<=l.max_work.saturating_sub(stats.work)/8{
+                tick(stats,l,self.projection_transfer.len())?;
+                next.projection_transfer=self.projection_transfer.clone();
+            }
+        }
         next.prepare_lifting(current,prefix,stats,l)?;
         next.residual=ResidualPlan::build(&next.active,Some((&self.residual,mapping)),stats,l)?;
         Ok(next)
@@ -158,7 +170,50 @@ impl Quotient{
             self.pairs[i].trace_first=first;
             self.pairs[i].trace_second=second;
         }
+        self.prepare_projection(stats,l)?;
         Ok(())
+    }
+    fn prepare_projection(&mut self,stats:&mut ReachStats,l:ReachLimits)->Result<(),Gf3Error>{
+        if self.last_projection.is_none(){
+            self.last_projection=Some((TritVector::ZERO,TritVector::ZERO));
+        }
+        if self.depth()<2||!self.projection_transfer.is_empty(){return Ok(());}
+        let cost=128usize.saturating_mul(self.depth().saturating_add(1));
+        if cost>l.max_work.saturating_sub(stats.work)/8{return Ok(());}
+        let mut transfer=Vec::with_capacity(128);
+        for p in 0..128{
+            tick(stats,l,1)?;
+            transfer.push(self.project(TritVector{ones:1u128<<p,twos:0},stats,l)?);
+        }
+        self.projection_transfer=transfer;
+        stats.quotient_delta_projection_builds+=1;
+        Ok(())
+    }
+    fn project_target(&mut self,target:TritVector,stats:&mut ReachStats,l:ReachLimits)
+        ->Result<TritVector,Gf3Error>{
+        if self.depth()==0{return Ok(target);}
+        if let Some((previous,mut projected))=self.last_projection{
+            let delta=target.sub(previous);
+            let changed=support(delta);let count=changed.count_ones() as usize;
+            if count==0{
+                tick(stats,l,1)?;
+                stats.quotient_delta_projection_hits+=1;
+                return Ok(projected);
+            }
+            if self.projection_transfer.len()==128&&count<self.depth(){
+                for p in support_positions(changed){
+                    tick(stats,l,1)?;
+                    projected=projected.add(self.projection_transfer[p].scaled(delta.coordinate(p)));
+                }
+                stats.quotient_delta_projection_hits+=1;
+                stats.quotient_delta_projection_coordinates+=count;
+                self.last_projection=Some((target,projected));
+                return Ok(projected);
+            }
+        }
+        let projected=self.project(target,stats,l)?;
+        self.last_projection=Some((target,projected));
+        Ok(projected)
     }
     /// Solve the projected problem and lift in reverse order. A
     /// triangular trace turns every pair contribution into one
@@ -170,7 +225,7 @@ impl Quotient{
         stats.saturated_dimensions=self.depth();
         stats.residual_columns=self.residual_len();
         stats.zero_columns=self.zero_len();
-        let reduced=self.project(target,stats,l)?;
+        let reduced=self.project_target(target,stats,l)?;
         let mut selected=vec![false;original.len()];
         if !self.residual.solve(reduced,&mut selected,stats,l)?{return Ok(None);}
         let mut missing=target;
@@ -247,6 +302,31 @@ mod tests{
             let sum=current.iter().zip(bits).fold(TritVector::ZERO,|s,(&v,take)|if take{s.add(v.unwrap())}else{s});
             assert_eq!(sum,target);
         }
+    }
+
+    #[test]
+    fn sparse_quotient_projection_matches_full_projection_and_survives_unchanged_prefix(){
+        let l=ReachLimits::default();
+        let old=[Some(v(1)),Some(v(1)),Some(v(3)),Some(v(4))];
+        let mut q=make(&old);assert_eq!(q.depth(),2);
+        let mut stats=ReachStats::default();
+        for n in 0..9{
+            let target=v(n);
+            let expected=q.project(target,&mut ReachStats::default(),l).unwrap();
+            assert_eq!(q.project_target(target,&mut stats,l).unwrap(),expected);
+        }
+        assert!(stats.quotient_delta_projection_coordinates>=6);
+        let current=[old[0],old[1],old[2],old[3],Some(v(8))];
+        let mut stats=ReachStats::default();
+        let mut next=q.refresh(&old,&current,&mut stats,l).unwrap();
+        assert_eq!(stats.quotient_prefix_reused,2);
+        assert_eq!(stats.quotient_delta_projection_builds,0);
+        let target=v(8);
+        let mut stats=ReachStats::default();
+        assert_eq!(next.project_target(target,&mut stats,l).unwrap(),
+            next.project(target,&mut ReachStats::default(),l).unwrap());
+        assert_eq!(stats.quotient_delta_projection_hits,1);
+        assert_eq!(stats.quotient_delta_projection_coordinates,0);
     }
 
     #[test]
