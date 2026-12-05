@@ -124,6 +124,7 @@ struct ShellState {
     bail: bool,
     quit: bool,
     failed: bool,
+    path: Option<PathBuf>,
     echo: bool,
     timer: bool,
     redirected: Option<std::fs::File>,
@@ -167,7 +168,7 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
             }
         }
     }
-    let database = match path.as_deref() {
+    let mut database = match path.as_deref() {
         Some(p) if p != std::path::Path::new(":memory:") => MvccDatabase::open(p, Limits::default())
             .map_err(|e| io::Error::other(format!("{e:?}")))?,
         _ => MvccDatabase::default(),
@@ -175,12 +176,12 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
     let mut db = database.connect();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut state = ShellState::default();
+    let mut state = ShellState { path, ..ShellState::default() };
     for action in actions {
         if state.quit { break; }
         match action {
             ShellAction::Command(sql) =>
-                run_shell_script(&database, &mut db, &mut state, &sql, &mut stdout, &mut stderr, 0)?,
+                run_shell_script(&mut database, &mut db, &mut state, &sql, &mut stdout, &mut stderr, 0)?,
             ShellAction::Mode(mode) => state.output.set_mode(&mode)?,
             ShellAction::Header(v) => state.output.header = v,
             ShellAction::Separator(v) => state.output.separator = v,
@@ -192,12 +193,12 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
         let stdin = io::stdin();
         if batch {
             let script = read_shell_script(stdin.lock())?;
-            run_shell_script(&database, &mut db, &mut state, &script, &mut stdout, &mut stderr, 0)?;
+            run_shell_script(&mut database, &mut db, &mut state, &script, &mut stdout, &mut stderr, 0)?;
         } else {
             // Preserve the existing one-statement-per-line protocol.
             for line in stdin.lock().lines() {
                 let line = line?;
-                run_shell_script(&database, &mut db, &mut state, &line, &mut stdout, &mut stderr, 0)?;
+                run_shell_script(&mut database, &mut db, &mut state, &line, &mut stdout, &mut stderr, 0)?;
                 if state.quit { break; }
             }
         }
@@ -279,13 +280,146 @@ fn shell_like(name: &str, pattern: &str) -> bool {
     previous[name.len()]
 }
 
-fn run_dot(database: &MvccDatabase, db: &mut rustedduck::database::SqlConnection,
+// Delimited input follows RFC 4180 quoting in CSV mode. Unquoted empty
+// cells denote NULL; quoted empty strings remain empty. Strict row width
+// and complete preflight prevent silently truncated imports.
+fn parse_delimited(text:&str,separator:&str,csv:bool)->io::Result<Vec<Vec<Option<String>>>>{
+    validate_separator(separator)?;
+    let mut chars=text.chars().peekable();
+    let sep=separator.chars().collect::<Vec<_>>();
+    if sep.len()!=1{return Err(invalid_cli("import requires a single-character separator"));}
+    let sep=sep[0];
+    if csv&&sep=='"'{return Err(invalid_cli("CSV separator cannot be a quote"));}
+    let mut rows=Vec::new();let mut row=Vec::new();let mut field=String::new();
+    let (mut quoted,mut inside,mut closed,mut touched)=(false,false,false,false);
+    let finish=|row:&mut Vec<Option<String>>,field:&mut String,quoted:bool|{
+        let value=std::mem::take(field);
+        row.push(if value.is_empty()&&!quoted{None}else{Some(value)});
+    };
+    while let Some(c)=chars.next(){
+        touched=true;
+        if inside{
+            if c=='"'{
+                if chars.peek()==Some(&'"'){chars.next();field.push('"');}
+                else{inside=false;closed=true;}
+            }else{field.push(c);}
+            continue;
+        }
+        if c==sep{
+            finish(&mut row,&mut field,quoted);quoted=false;closed=false;
+        }else if matches!(c,'\r'|'\n'){
+            if c=='\r'&&chars.peek()==Some(&'\n'){chars.next();}
+            finish(&mut row,&mut field,quoted);rows.push(std::mem::take(&mut row));
+            quoted=false;closed=false;touched=false;
+        }else if closed{return Err(invalid_cli("unexpected character after closing CSV quote"));}
+        else if csv&&c=='"'{
+            if !field.is_empty(){return Err(invalid_cli("quote inside unquoted CSV field"));}
+            quoted=true;inside=true;
+        }else{field.push(c);}
+    }
+    if inside{return Err(invalid_cli("unterminated CSV field"));}
+    if touched||!row.is_empty(){finish(&mut row,&mut field,quoted);rows.push(row);}
+    Ok(rows)
+}
+
+fn import_delimited(db:&mut rustedduck::database::SqlConnection,text:&str,table:&str,
+    separator:&str,csv:bool,skip:usize)->io::Result<usize>{
+    use rustedduck::types::LogicalType as T;
+    if db.in_transaction(){return Err(invalid_cli(".import requires an autocommit connection"));}
+    let quote=|s:&str|format!("\"{}\"",s.replace('"',"\"\""));
+    // The target is an identifier, not arbitrary SQL. Support one optional
+    // schema component; dots within a quoted name are not interpreted.
+    let target=table.split('.').map(quote).collect::<Vec<_>>();
+    if target.is_empty()||target.len()>2||table.split('.').any(str::is_empty){
+        return Err(invalid_cli("invalid import table name"));
+    }
+    let target=target.join(".");
+    let (types,_)=db.execute_typed(&format!("SELECT * FROM {target} LIMIT 0"))
+        .map_err(|e|io::Error::other(format!("{e:?}")))?;
+    let mut rows=parse_delimited(text.strip_prefix('\u{feff}').unwrap_or(text),separator,csv)?;
+    if skip>rows.len(){return Err(invalid_cli("import skip exceeds record count"));}
+    rows.drain(..skip);
+    let count=rows.len();
+    let mut statements=Vec::with_capacity(count);
+    for (i,row) in rows.into_iter().enumerate(){
+        if row.len()!=types.len(){return Err(invalid_cli(format!("record {} has {} fields; expected {}",i+skip+1,row.len(),types.len())));}
+        let mut values=Vec::with_capacity(row.len());
+        for (value,ty) in row.into_iter().zip(types.iter().copied()){
+            let Some(v)=value else{values.push("NULL".into());continue;};
+            let literal=match ty{
+                T::Boolean=>match v.trim().to_ascii_lowercase().as_str(){
+                    "true"|"1"=>"1".into(),"false"|"0"=>"0".into(),
+                    _=>return Err(invalid_cli("invalid boolean field")),
+                },
+                T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::HugeInt=>
+                    v.trim().parse::<i128>().map_err(|_|invalid_cli("invalid signed integer field"))?.to_string(),
+                T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|T::UHugeInt=>
+                    v.trim().parse::<u128>().map_err(|_|invalid_cli("invalid unsigned integer field"))?.to_string(),
+                _=>format!("'{}'",v.replace('\'',"''")),
+            };
+            values.push(literal);
+        }
+        statements.push(format!("INSERT INTO {target} VALUES ({})",values.join(",")));
+    }
+    let map_error=|e:rustedduck::database::DatabaseError|io::Error::other(format!("{e:?}"));
+    db.begin().map_err(map_error)?;
+    let result=(||->Result<(),rustedduck::database::DatabaseError>{
+        for statement in statements{db.execute(&statement)?;}
+        db.commit()
+    })();
+    if let Err(e)=result{
+        if db.in_transaction(){db.rollback().map_err(map_error)?;}
+        return Err(map_error(e));
+    }
+    Ok(count)
+}
+
+fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnection,
     state: &mut ShellState, command: &str, out: &mut impl Write, err: &mut impl Write,
     depth: usize) -> io::Result<()> {
     let args = dot_arguments(command)?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         [".quit" | ".exit"] => state.quit = true,
+        [".version"] => writeln!(out, "RustedDuck {}", env!("CARGO_PKG_VERSION"))?,
+        [".databases"] => writeln!(out, "main: {}", state.path.as_ref()
+            .map(|p|p.to_string_lossy()).unwrap_or_else(||":memory:".into()))?,
+        [".open"] | [".open", _] => {
+            if db.in_transaction() { return Err(invalid_cli("finish or roll back the transaction before .open")); }
+            let path = args.get(1).filter(|p| **p != ":memory:").map(|p| PathBuf::from(*p));
+            if path.is_some() && path == state.path { return Ok(()); }
+            let next = match &path {
+                Some(p) => MvccDatabase::open(p, Limits::default()).map_err(|e|io::Error::other(format!("{e:?}")))?,
+                None => MvccDatabase::default(),
+            };
+            *db = next.connect();
+            *database = next;
+            state.path = path;
+        }
+        [".import", rest @ ..] => {
+            let mut separator = state.output.separator.clone();
+            let mut csv = state.output.csv;
+            let mut skip = 0usize;
+            let mut positional = Vec::new();
+            let mut i=0;
+            while i<rest.len(){
+                match rest[i]{
+                    "--csv" => {separator=",".into();csv=true;}
+                    "--ascii" => {separator="\x1f".into();csv=false;}
+                    "--skip" => {
+                        i+=1;skip=rest.get(i).ok_or_else(||invalid_cli("missing --skip count"))?
+                            .parse().map_err(|_|invalid_cli("invalid --skip count"))?;
+                    }
+                    v if v.starts_with('-') => return Err(invalid_cli(format!("unsupported import option {v}"))),
+                    v=>positional.push(v),
+                }
+                i+=1;
+            }
+            if positional.len()!=2 {return Err(invalid_cli("usage: .import [--csv|--ascii] [--skip N] FILE TABLE"));}
+            let source=read_shell_script(std::fs::File::open(positional[0])?)?;
+            let n=import_delimited(db,&source,positional[1],&separator,csv,skip)?;
+            if !state.output.quiet_status {writeln!(out,"OK {n}")?;}
+        }
         [".mode"] => writeln!(out, "current output mode: {}", state.output.mode_name())?,
         [".mode", mode] => state.output.set_mode(mode)?,
         [".headers" | ".header", value] => state.output.header = dot_bool(value)?,
@@ -353,7 +487,7 @@ fn run_dot(database: &MvccDatabase, db: &mut rustedduck::database::SqlConnection
             writeln!(target, "{}", rest.join(" "))?;
             target.flush()?;
         }
-        [".help"] => writeln!(out, ".mode csv|tabs|list|json|jsonlines|trash\n.headers on|off\n.bail on|off\n.separator TEXT\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.schemas\n.checkpoint\n.compact\n.quit")?,
+        [".help"] => writeln!(out, ".mode csv|tabs|list|json|jsonlines|trash\n.headers on|off\n.bail on|off\n.separator TEXT\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit")?,
         [".checkpoint" | ".compact"] => {
             let result = if args[0] == ".compact" { database.compact() } else { database.checkpoint() };
             result.map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -369,7 +503,7 @@ fn run_dot(database: &MvccDatabase, db: &mut rustedduck::database::SqlConnection
     Ok(())
 }
 
-fn run_shell_script(database: &MvccDatabase, db: &mut rustedduck::database::SqlConnection,
+fn run_shell_script(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnection,
     state: &mut ShellState, script: &str, out: &mut impl Write, err: &mut impl Write,
     depth: usize) -> io::Result<()> {
     for (statement, dot) in split_shell(script) {
@@ -592,6 +726,30 @@ fn shell_cell(value: Value, null: &str) -> String {
 mod sql_cli_tests {
     use super::*;
     #[test]
+    fn csv_import_is_atomic_and_preserves_quoted_fields(){
+        let database=MvccDatabase::default();
+        let mut db=database.connect();
+        db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,s VARCHAR)").unwrap();
+        assert_eq!(import_delimited(&mut db,"id,s\r\n1,\"a,b\"\r\n2,\"\"\r\n3,\r\n4,\"line\nbreak\"","t",",",true,1).unwrap(),4);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT s FROM t ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("a,b".into())],vec![Value::Text("".into())],
+            vec![Value::Null],vec![Value::Text("line\nbreak".into())]]);
+        assert!(import_delimited(&mut db,"5,ok\n1,duplicate","t",",",true,0).is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows.len(),4);
+        assert!(parse_delimited("1,\"broken",",",true).is_err());
+    }
+    #[test]
+    fn open_memory_resets_catalog_but_not_shell_settings(){
+        let mut database=MvccDatabase::default();let mut db=database.connect();
+        let mut state=ShellState::default();let (mut out,mut err)=(Vec::new(),Vec::new());
+        run_shell_script(&mut database,&mut db,&mut state,
+            ".mode json\nCREATE TABLE t(id INTEGER);\n.open :memory:\nSELECT 1 AS id;", &mut out,&mut err,0).unwrap();
+        assert_eq!(out,b"[{\"id\":1}]\n");
+        assert!(db.catalog_objects().unwrap().is_empty());
+        assert!(err.is_empty());
+    }
+    #[test]
     fn logical_dump_roundtrip_preserves_rows_constraints_and_defaults() {
         let source = MvccDatabase::default();
         let mut connection = source.connect();
@@ -613,11 +771,11 @@ mod sql_cli_tests {
     }
     #[test]
     fn catalog_commands_observe_transaction_and_like_pattern() {
-        let database = MvccDatabase::default();
+        let mut database = MvccDatabase::default();
         let mut db = database.connect();
         let mut state = ShellState::default();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        run_shell_script(&database, &mut db, &mut state,
+        run_shell_script(&mut database, &mut db, &mut state,
             ".mode trash\nCREATE TABLE abc(id INTEGER);\nBEGIN;\nCREATE TABLE ab2(id INTEGER);\n.tables ab_\nROLLBACK;\n.tables ab%\n",
             &mut out, &mut err, 0).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "ab2\nabc\nabc\n");
@@ -659,11 +817,11 @@ mod sql_cli_tests {
     }
     #[test]
     fn shell_modes_persist_and_quit_stops_script() {
-        let database = MvccDatabase::default();
+        let mut database = MvccDatabase::default();
         let mut db = database.connect();
         let mut state = ShellState::default();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        run_shell_script(&database, &mut db, &mut state,
+        run_shell_script(&mut database, &mut db, &mut state,
             ".mode json\nSELECT 1 AS n;\n.mode jsonlines\nSELECT 2 AS n;\n.quit\nSELECT 3 AS n;",
             &mut out, &mut err, 0).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "[{\"n\":1}]\n{\"n\":2}\n");
@@ -694,7 +852,7 @@ mod sql_cli_tests {
     }
     #[test]
     fn script_executes_multiple_queries_and_propagates_errors() {
-        let database = MvccDatabase::default();
+        let mut database = MvccDatabase::default();
         let mut db = database.connect();
         let mut format = ShellOutput::default();
         format.mode(",", true);
