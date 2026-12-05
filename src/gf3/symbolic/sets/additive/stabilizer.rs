@@ -186,6 +186,157 @@ impl SymbolicSet{
         Ok((hull,stats))
     }
 }
+/// A compact quotient by the complete translation stabilizer.
+/// Representatives live in the zero-pivot section of its echelon
+/// basis; all omitted directions are unrestricted within each coset.
+pub struct TranslationQuotient{
+    directions:AffineHull,
+    representatives:SymbolicSet,
+    slots:Vec<usize>,
+    original_count:TargetCount,
+}
+impl TranslationQuotient{
+    pub fn stabilizer(&self)->&AffineHull{&self.directions}
+    pub fn representatives(&self)->&SymbolicSet{&self.representatives}
+    pub fn quotient_width(&self)->usize{self.slots.len()}
+    pub fn cardinality(&self)->TargetCount{self.original_count}
+    pub fn project(&self,mut target:TritVector)->Result<TritVector,Gf3Error>{
+        if !target.valid(self.directions.width){return Err(Gf3Error::InvalidShape);}
+        for &(row,p) in &self.directions.rows{target=target.quotient(row,p);}
+        Ok(dense(target,&self.slots))
+    }
+    /// Embed reduced coordinates as the canonical zero-pivot
+    /// representative. This does not imply membership in the set.
+    pub fn representative(&self,target:TritVector)->Result<TritVector,Gf3Error>{
+        if !target.valid(self.slots.len()){return Err(Gf3Error::InvalidShape);}
+        let mut result=TritVector::ZERO;
+        for (i,&p) in self.slots.iter().enumerate(){
+            result=result.add(trit(p,target.coordinate(i) as usize));
+        }
+        Ok(result)
+    }
+    pub fn contains(&self,target:TritVector)->Result<bool,Gf3Error>{
+        self.representatives.contains(self.project(target)?)
+    }
+}
+/// Restrict pivot coordinates to zero and densely renumber the
+/// remaining coordinates. Only reachable cofactor nodes are visited.
+fn section(diagram:&Diagram,id:usize,levels:&[Option<usize>;128],
+    builder:&mut Builder,memo:&mut BTreeMap<usize,usize>,
+    stats:&mut ReachStats,l:ReachLimits)->Result<usize,Gf3Error>{
+    tick(stats,l,1)?;
+    if id<2{return Ok(id);}
+    if let Some(&root)=memo.get(&id){return Ok(root);}
+    let node=diagram.nodes[id-2];
+    let root=if let Some(level)=levels[node.level]{
+        let mut children=[FALSE;3];
+        for t in 0..3{
+            children[t]=section(diagram,node.children[t],levels,builder,memo,stats,l)?;
+        }
+        builder.intern(level,children,stats,l)?
+    }else{
+        section(diagram,node.children[0],levels,builder,memo,stats,l)?
+    };
+    if memo.len()<l.max_states{memo.insert(id,root);}
+    Ok(root)
+}
+impl SymbolicSet{
+    /// Exact quotient by the entire stabilizer, not merely by
+    /// known saturated coordinate directions. Uses one work budget
+    /// for the transporter calculation and cofactor construction.
+    pub fn translation_quotient(&self,l:ReachLimits)
+        ->Result<(TranslationQuotient,ReachStats),Gf3Error>{
+        let (directions,mut stats)=self.translation_stabilizer(l)?;
+        let pivots=directions.rows.iter().fold(0u128,|m,&(_,p)|m|(1u128<<p));
+        let slots:Vec<_>=(0..self.width).filter(|&p|pivots&(1u128<<p)==0).collect();
+        let mut levels=[None;128];
+        for (i,&p) in slots.iter().enumerate(){levels[p]=Some(i);}
+        let mut builder=Builder::new(l.max_states);
+        let root=section(&self.diagram,self.diagram.root,&levels,&mut builder,
+            &mut BTreeMap::new(),&mut stats,l)?;
+        stats.symbolic_quotient_dimensions=slots.len();
+        let (representatives,stats)=SymbolicSet::finish(slots.len(),builder,root,stats,l)?;
+        if representatives.count.mul(directions.count)?!=self.count{
+            return Err(Gf3Error::Invariant);
+        }
+        Ok((TranslationQuotient{directions,representatives,slots,original_count:self.count},stats))
+    }
+}
+
+/// Invert the residual echelon coefficient matrix. Rows are indexed
+/// in independent column coordinates, and their coefficients carry
+/// the corresponding original projected vectors. This map permits
+/// lifting local stabilizers without an ambient decision diagram.
+fn inverse_basis(component:&SymbolicComponent,stats:&mut ReachStats,l:ReachLimits)
+    ->Result<[Option<BasisRow>;128],Gf3Error>{
+    let mut inverse=[None;128];
+    for &(_,row) in &component.basis{
+        tick(stats,l,1)?;
+        let (residual,lifted)=decompose(row.coeff,&inverse,stats,l)?;
+        let p=residual.pivot().ok_or(Gf3Error::Invariant)?;
+        let k=residual.coordinate(p);
+        inverse[p]=Some(BasisRow{value:residual.scaled(k),
+            coeff:row.value.sub(lifted).scaled(k)});
+    }
+    Ok(inverse)
+}
+impl TargetSpace{
+    /// Direct-product stabilizer of the compiled reachable set.
+    /// Saturated directions are already known. Independent Boolean
+    /// factors have trivial stabilizers; full ternary factors admit
+    /// all directions; dependent diagrams use the exact transporter.
+    /// Lift each local generator through its actual residual basis.
+    /// This path never constructs the ambient decision diagram.
+    pub fn translation_stabilizer(&self,l:ReachLimits)->Result<(AffineHull,ReachStats),Gf3Error>{
+        let mut stats=ReachStats::default();let mut hull=HullBuilder::new();
+        for &(row,_) in &self.rows{hull.insert(row,&mut stats,l)?;}
+        for component in &self.components{
+            let rank=component.basis.len();
+            let mask=if rank==128{u128::MAX}else{(1u128<<rank)-1};
+            let mut used=0u128;let mut full=0usize;let mut generators=Vec::new();
+            for factor in &component.factors{
+                tick(&mut stats,l,1)?;
+                match factor{
+                    Factor::Boolean(bits)=>{
+                        if used&bits!=0||bits&!mask!=0{return Err(Gf3Error::Invariant);}
+                        used|=bits;
+                    }
+                    Factor::Full(n)=>{full+=*n;}
+                    Factor::Diagram{slots,diagram,..}=>{
+                        let bits=slots.iter().fold(0u128,|m,&p|m|(1u128<<p));
+                        if used&bits!=0||bits&!mask!=0{return Err(Gf3Error::Invariant);}
+                        used|=bits;
+                        let local=transporter(diagram,diagram,slots.len(),&mut stats,l)?
+                            .ok_or(Gf3Error::Invariant)?;
+                        if local.origin()!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
+                        for vector in local.basis(){
+                            tick(&mut stats,l,slots.len())?;
+                            let mut lifted=TritVector::ZERO;
+                            for (i,&p) in slots.iter().enumerate(){
+                                lifted=lifted.add(trit(p,vector.coordinate(i) as usize));
+                            }
+                            generators.push(lifted);
+                        }
+                    }
+                }
+            }
+            // Full factors store only dimension. Their coordinate
+            // union is exactly the complement of the other factors.
+            if (mask&!used).count_ones() as usize!=full{return Err(Gf3Error::Invariant);}
+            for p in support_positions(mask&!used){generators.push(unit(p));}
+            if generators.is_empty(){continue;}
+            let inverse=inverse_basis(component,&mut stats,l)?;
+            for generator in generators{
+                let (residual,lifted)=decompose(generator,&inverse,&mut stats,l)?;
+                if residual!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
+                hull.insert(lifted,&mut stats,l)?;
+            }
+        }
+        let result=hull.finish(self.width,TritVector::ZERO,&mut stats,l)?;
+        stats.symbolic_stabilizer_rank=result.dimension();
+        Ok((result,stats))
+    }
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -231,6 +382,74 @@ mod tests{
             assert_eq!(coset.as_ref().map_or(Some(0),|h|h.cardinality().as_u128()),Some(count));
         }}
     }
+    #[test]
+    fn complete_quotient_preserves_membership_and_exact_coset_counts(){
+        let l=ReachLimits::default();
+        for mask in 0..512u16{
+            let set=set(mask);let (q,_)=set.translation_quotient(l).unwrap();
+            assert_eq!(q.cardinality(),set.cardinality());
+            assert_eq!(q.quotient_width()+q.stabilizer().dimension(),2);
+            assert_eq!(q.representatives().cardinality().mul(q.stabilizer().cardinality()).unwrap(),set.cardinality());
+            for n in 0..9{
+                let t=v(n);let p=q.project(t).unwrap();
+                let representative=q.representative(p).unwrap();
+                assert_eq!(q.project(representative).unwrap(),p);
+                assert!(q.stabilizer().contains(t.sub(representative)).unwrap());
+                assert_eq!(q.contains(t).unwrap(),set.contains(t).unwrap());
+            }
+        }
+    }
+    #[test]
+    fn factorized_stabilizer_matches_ambient_for_all_small_column_images(){
+        use crate::gf3::incremental::IncrementalReach;
+        let l=ReachLimits::default();
+        for a in 0..9{for b in 0..9{for c in 0..9{
+            let mut index=IncrementalReach::new(2,l).unwrap();
+            for (id,column) in [v(a),v(b),v(c)].into_iter().enumerate(){
+                index.insert(id as u64,column).unwrap();
+            }
+            let (space,_)=index.compile_target_space().unwrap();
+            let (direct,stats)=space.translation_stabilizer(l).unwrap();
+            assert_eq!(stats.symbolic_nodes_built,0);
+            let (ambient,_)=space.to_set(l).unwrap();
+            let (expected,_)=ambient.translation_stabilizer(l).unwrap();
+            assert_eq!(direct.cardinality(),expected.cardinality());
+            for n in 0..9{assert_eq!(direct.contains(v(n)).unwrap(),expected.contains(v(n)).unwrap());}
+        }}}
+    }
+    #[test]
+    fn factorized_stabilizer_lifts_full_dependent_factors_and_oblique_saturation(){
+        use crate::gf3::incremental::IncrementalReach;
+        let l=ReachLimits::default();let mut index=IncrementalReach::new(4,l).unwrap();
+        // Four distinct projective lines in a rank-two space fill it
+        // without an initial collinear pair. Another pair saturates
+        // the oblique line e2+e3.
+        let a=unit(0);let b=unit(1);let c=unit(2).add(unit(3));
+        for (id,column) in [a,b,a.add(b),a.sub(b),c,c].into_iter().enumerate(){
+            index.insert(id as u64,column).unwrap();
+        }
+        let (space,_)=index.compile_target_space().unwrap();
+        let (h,stats)=space.translation_stabilizer(l).unwrap();
+        assert_eq!(stats.symbolic_nodes_built,0);
+        assert_eq!(h.dimension(),3);assert_eq!(h.cardinality().as_u128(),Some(27));
+        assert!(h.contains(c).unwrap());assert!(!h.contains(unit(2)).unwrap());
+        assert_eq!(space.cardinality(),h.cardinality());
+    }
+    #[test]
+    fn implicit_full_width_stabilizers_and_empty_quotients_need_no_nodes(){
+        let l=ReachLimits{max_states:0,..ReachLimits::default()};
+        let mut stats=ReachStats::default();
+        let (full,_)=SymbolicSet::finish(128,Builder::new(0),TRUE,std::mem::take(&mut stats),l).unwrap();
+        let (q,stats)=full.translation_quotient(l).unwrap();
+        assert_eq!(q.stabilizer().dimension(),128);assert_eq!(q.quotient_width(),0);
+        assert_eq!(stats.symbolic_nodes_built,0);
+        assert_eq!(q.representatives().cardinality(),TargetCount::ONE);
+        let (empty,_)=full.complement(l).unwrap();
+        let (q,_)=empty.translation_quotient(l).unwrap();
+        assert_eq!(q.quotient_width(),0);assert!(q.representatives().is_empty());
+        assert!(!q.contains(TritVector::ZERO).unwrap());
+    }
+
     #[test]
     fn oblique_translation_direction_is_not_a_free_coordinate(){
         let l=ReachLimits::default();
