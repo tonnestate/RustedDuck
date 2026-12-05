@@ -541,6 +541,17 @@ impl Parser<'_> {
     fn ident(&mut self)->Result<String,String>{
         match self.next(){Some(Token::Word(w)|Token::QuotedIdent(w))=>Ok(w),_=>Err("expected identifier".into())}
     }
+    // The persistent catalog currently has one schema, main. Mutation
+    // targets never bind to statement-local CTEs. Keep qualified
+    // relation reads separate until the lexical binder supports them.
+    fn base_object_name(&mut self)->Result<String,String>{
+        let first=self.ident()?;
+        if !self.take(Token::Dot){return Ok(first);}
+        if first!="main"{return Err("unknown or unsupported schema".into());}
+        let name=self.ident()?;
+        if self.peek()==Some(&Token::Dot){return Err("catalog-qualified object names not yet supported".into());}
+        Ok(name)
+    }
     fn name(&mut self)->Result<Name,String>{
         let first=self.ident()?;
         if self.take(Token::Dot){Ok(Name{qualifier:Some(first),column:self.ident()?})}
@@ -633,7 +644,7 @@ impl Parser<'_> {
         Ok(ConflictAction::Update(columns,assignments))
     }
     fn foreign_reference(&mut self,columns:Vec<String>)->Result<ForeignSpec,String>{
-        let parent=self.ident()?;
+        let parent=self.base_object_name()?;
         // Explicit parent columns are required in this admitted subset.
         let referenced=self.key_columns(false)?.columns;
         if columns.len()!=referenced.len(){return Err("foreign key width mismatch".into());}
@@ -754,6 +765,12 @@ impl Parser<'_> {
     fn logical_type_at(&mut self,depth:usize)->Result<LogicalType,String>{
         if depth>crate::nested::MAX_DEPTH{return Err("nested type depth limit".into());}
         let name=self.ident()?;
+        if self.take(Token::Dot){
+            if name!="main"{return Err("unknown or unsupported type schema".into());}
+            let name=self.ident()?;
+            let ty=self.aliases.get(&name).copied().ok_or_else(||format!("unknown named type main.{name}"))?;
+            return self.sequence_type_suffix(ty);
+        }
         if name=="json"{
             let ty=crate::nested::catalog_type(&crate::nested::NestedType::Json).map_err(|_|"invalid JSON type")?;
             return self.sequence_type_suffix(ty);
@@ -2500,14 +2517,14 @@ impl Parser<'_> {
             self.eat("work");Ok(Statement::Rollback)
         }else if self.eat("create"){
             if self.eat("type"){
-                let name=self.ident()?;
+                let name=self.base_object_name()?;
                 self.word("as")?;
                 let ty=self.logical_type()?;
                 return Ok(Statement::CreateType(name,ty));
             }
             self.word("table")?;
             let conditional=if self.eat("if"){self.word("not")?;self.word("exists")?;true}else{false};
-            let name=self.ident()?;
+            let name=self.base_object_name()?;
             if self.eat("as"){
                 let wrapped=self.take(Token::L);
                 let source=self.query()?;
@@ -2572,7 +2589,7 @@ impl Parser<'_> {
                 if self.eat("ignore"){ConflictAction::Ignore(None)}
                 else{self.word("replace")?;ConflictAction::Replace}
             }else{ConflictAction::Error};
-            self.word("into")?;let name=self.ident()?;
+            self.word("into")?;let name=self.base_object_name()?;
             let by_name=if self.eat("by"){
                 if self.eat("name"){true}else{self.word("position")?;false}
             }else{false};
@@ -2612,7 +2629,7 @@ impl Parser<'_> {
             }let conflict=self.conflict_action(prefix)?;
             Ok(Statement::Insert(name,columns,rows,conflict))
         }else if self.eat("update"){
-            let name=self.ident()?;self.word("set")?;
+            let name=self.base_object_name()?;self.word("set")?;
             let mut assignments=Vec::new();
             loop {
                 let col=self.ident()?;self.expect(Token::Op(Compare::Eq))?;
@@ -2623,18 +2640,18 @@ impl Parser<'_> {
             Ok(Statement::Update(name,assignments,filter))
         }else if self.eat("truncate"){
             self.eat("table");
-            let name=self.ident()?;
+            let name=self.base_object_name()?;
             if !matches!(self.peek(),None|Some(Token::Semi)){
                 return Err("unsupported TRUNCATE syntax".into());
             }
             // DuckDB TRUNCATE is an unfiltered DELETE, including transaction semantics.
             Ok(Statement::Delete(name,None))
         }else if self.eat("delete"){
-            self.word("from")?;let name=self.ident()?;
+            self.word("from")?;let name=self.base_object_name()?;
             let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
             Ok(Statement::Delete(name,filter))
         }else if self.eat("alter"){
-            self.word("table")?;let table=self.ident()?;
+            self.word("table")?;let table=self.base_object_name()?;
             let action=if self.eat("add"){
                 if let Some(primary)=self.key_kind()?{AlterAction::AddKey(self.key_columns(primary)?)}
                 else{
@@ -2667,12 +2684,12 @@ impl Parser<'_> {
         }else if self.eat("drop"){
             if self.eat("type"){
                 let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
-                let stmt=Statement::DropType(self.ident()?);
+                let stmt=Statement::DropType(self.base_object_name()?);
                 return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
             }
             self.word("table")?;
             let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
-            let stmt=Statement::Drop(self.ident()?);
+            let stmt=Statement::Drop(self.base_object_name()?);
             Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt})
         }else if self.eat("select"){Ok(Statement::Select(self.select()?))}
         else if self.eat("values"){Ok(Statement::Select(self.select_compound(QueryHead::Values)?))}
@@ -4587,5 +4604,47 @@ mod identifier_namespace_tests{
         assert_eq!(rows,vec![vec![Value::Integer(13)]]);
         assert!(db.execute("SELECT x FROM recurring.q").is_err());
         assert!(lex(&format!("\"{}\"",recurring_name("q"))).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod default_schema_mutation_tests{
+    use crate::database::{Database,ResultSet,Value};
+
+    #[test]
+    fn qualified_mutations_share_the_default_catalog_and_preserve_quoted_dots(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE main.t (id BIGINT, v BIGINT)").unwrap();
+        db.execute(r#"CREATE TABLE "main.t" (id BIGINT)"#).unwrap();
+        db.execute("INSERT INTO main.t VALUES (1,2),(2,3)").unwrap();
+        db.execute(r#"INSERT INTO "main.t" VALUES (99)"#).unwrap();
+        db.execute("UPDATE main.t SET v=8 WHERE id=1").unwrap();
+        db.execute("DELETE FROM main.t WHERE id=2").unwrap();
+        db.execute("ALTER TABLE main.t ADD COLUMN z BIGINT DEFAULT 5").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id,v,z FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(8),Value::Integer(5)]]);
+        assert!(db.execute("CREATE TABLE t(x BIGINT)").is_err());
+        assert!(db.execute("CREATE TABLE other.t(x BIGINT)").is_err());
+        assert!(db.execute("INSERT INTO db.main.t VALUES (1,2,3)").is_err());
+        db.execute("TRUNCATE TABLE main.t").unwrap();
+        db.execute("DROP TABLE main.t").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(r#"SELECT id FROM "main.t""#).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(99)]]);
+    }
+
+    #[test]
+    fn qualified_named_types_and_foreign_keys_bind_to_the_same_objects(){
+        let mut db=Database::default();
+        db.execute("CREATE TYPE main.mood AS ENUM('a','b')").unwrap();
+        db.execute("CREATE TABLE main.parent(id BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE main.child(id BIGINT REFERENCES main.parent(id), m main.mood)").unwrap();
+        db.execute("INSERT INTO main.parent VALUES (1)").unwrap();
+        db.execute("INSERT INTO main.child VALUES (1,'a')").unwrap();
+        assert!(db.execute("INSERT INTO main.child VALUES (2,'b')").is_err());
+        assert!(db.execute("DROP TABLE main.parent").is_err());
+        db.execute("DROP TABLE main.child").unwrap();
+        db.execute("DROP TABLE main.parent").unwrap();
+        db.execute("DROP TYPE main.mood").unwrap();
     }
 }
