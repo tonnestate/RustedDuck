@@ -1235,6 +1235,9 @@ impl SqlConnection{
     /// catalog snapshot, never by executing a speculative query.
     pub(crate) fn infer_prepared_parameters(&self,template:&sql::PreparedSql)
         ->Result<Vec<Option<super::LogicalType>>,DatabaseError>{
+        // Parser name lookup and signature inspection share an immutable
+        // registration snapshot; neither invokes a foreign callback.
+        let _scope=self.shared.foreign_scalars.enter(self.client_context_id).map_err(DatabaseError::Sql)?;
         fn infer(db:&Database,template:&sql::PreparedSql)->Vec<Option<super::LogicalType>>{
             template.infer_parameter_types(&db.type_aliases,|name|{
                 db.catalog.get(name).map(|e|e.names.iter().cloned().zip(e.types.iter().copied()).collect())
