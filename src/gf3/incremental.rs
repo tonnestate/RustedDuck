@@ -12,6 +12,14 @@ pub struct UpdateStats{
     pub basis_rebuilds:usize,
     pub work:usize,
 }
+/// Edits are applied in order. The entire batch is rejected on any
+/// invalid ID, invalid shape or aggregate work-budget failure.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum ColumnEdit{
+    Insert{ id:u64, value:TritVector },
+    Remove{ id:u64 },
+    Replace{ id:u64, value:TritVector },
+}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct IndexedReachResult{
     /// Sorted IDs of the selected Boolean columns. None means exact
@@ -43,6 +51,8 @@ pub struct IncrementalReach{
     limits:ReachLimits,
     index:Index,
     cache:NormalCache,
+    targets:BTreeMap<TritVector,Option<Vec<u64>>>,
+    target_bytes:usize,
 }
 fn unit(slot:usize)->TritVector{TritVector{ones:1u128<<slot,twos:0}}
 fn set_coordinate(mut v:TritVector,slot:usize,value:u8)->TritVector{
@@ -140,7 +150,8 @@ impl Index{
 impl IncrementalReach{
     pub fn new(width:usize,limits:ReachLimits)->Result<Self,Gf3Error>{
         if width>128{return Err(Gf3Error::InvalidShape);}
-        Ok(Self{width,limits,index:Index::default(),cache:NormalCache::default()})
+        Ok(Self{width,limits,index:Index::default(),cache:NormalCache::default(),
+            targets:BTreeMap::new(),target_bytes:0})
     }
     pub fn width(&self)->usize{self.width}
     pub fn len(&self)->usize{self.index.columns.len()}
@@ -151,11 +162,13 @@ impl IncrementalReach{
     pub fn get(&self,id:u64)->Option<TritVector>{self.index.columns.get(&id).map(|e|e.value)}
     /// Coordinates relative to pivot_ids(), not to the original rows.
     pub fn coordinates(&self,id:u64)->Option<TritVector>{self.index.columns.get(&id).map(|e|e.coordinates)}
-    pub fn clear_cache(&mut self){self.cache=NormalCache::default();}
+    fn invalidate_targets(&mut self){self.targets.clear();self.target_bytes=0;}
+    pub fn clear_cache(&mut self){self.cache=NormalCache::default();self.invalidate_targets();}
     pub fn insert(&mut self,id:u64,value:TritVector)->Result<UpdateStats,Gf3Error>{
         if !value.valid(self.width){return Err(Gf3Error::InvalidShape);}
         let before=self.rank();let mut stats=ReachStats::default();
         self.index.insert(id,value,&mut stats,self.limits)?;
+        self.invalidate_targets();
         Ok(UpdateStats{rank_before:before,rank_after:self.rank(),recoordinated_columns:0,
             basis_rebuilds:0,work:stats.work})
     }
@@ -163,6 +176,7 @@ impl IncrementalReach{
         let before=self.rank();let mut stats=ReachStats::default();
         let mut changed=0;let mut rebuilds=0;
         self.index.remove(id,&mut stats,self.limits,&mut changed,&mut rebuilds)?;
+        self.invalidate_targets();
         Ok(UpdateStats{rank_before:before,rank_after:self.rank(),recoordinated_columns:changed,
             basis_rebuilds:rebuilds,work:stats.work})
     }
@@ -190,7 +204,51 @@ impl IncrementalReach{
                 staged.insert(id,value,&mut stats,self.limits)?;
                 self.index=staged;
             }
+            self.invalidate_targets();
         }
+        Ok(UpdateStats{rank_before:before,rank_after:self.rank(),recoordinated_columns:changed,
+            basis_rebuilds:rebuilds,work:stats.work})
+    }
+    /// Apply a sequence atomically under one aggregate work budget.
+    /// Copy the maintained index once, not once per edit; normal cache
+    /// entries remain valid by full structural key equality.
+    pub fn apply(&mut self,edits:&[ColumnEdit])->Result<UpdateStats,Gf3Error>{
+        let before=self.rank();let l=self.limits;
+        let mut stats=ReachStats::default();let mut changed=0;let mut rebuilds=0;
+        if edits.is_empty(){
+            return Ok(UpdateStats{rank_before:before,rank_after:before,
+                recoordinated_columns:0,basis_rebuilds:0,work:0});
+        }
+        tick(&mut stats,l,self.len().saturating_add(before).saturating_add(edits.len()))?;
+        let mut staged=self.index.clone();
+        let mut modified=false;
+        for &edit in edits{
+            match edit{
+                ColumnEdit::Insert{id,value}=>{
+                    if !value.valid(self.width){return Err(Gf3Error::InvalidShape);}
+                    staged.insert(id,value,&mut stats,l)?;modified=true;
+                }
+                ColumnEdit::Remove{id}=>{
+                    staged.remove(id,&mut stats,l,&mut changed,&mut rebuilds)?;modified=true;
+                }
+                ColumnEdit::Replace{id,value}=>{
+                    if !value.valid(self.width){return Err(Gf3Error::InvalidShape);}
+                    let old=staged.columns.get(&id).ok_or(Gf3Error::InvalidShape)?.value;
+                    if old==value{continue;}
+                    let (residual,coords)=decompose(value,&staged.basis,&mut stats,l)?;
+                    if !staged.pivots.contains(&id)&&residual==TritVector::ZERO{
+                        tick(&mut stats,l,1)?;
+                        staged.columns.insert(id,Entry{value,coordinates:coords});
+                        changed+=1;
+                    }else{
+                        staged.remove(id,&mut stats,l,&mut changed,&mut rebuilds)?;
+                        staged.insert(id,value,&mut stats,l)?;
+                    }
+                    modified=true;
+                }
+            }
+        }
+        if modified{self.index=staged;self.invalidate_targets();}
         Ok(UpdateStats{rank_before:before,rank_after:self.rank(),recoordinated_columns:changed,
             basis_rebuilds:rebuilds,work:stats.work})
     }
@@ -219,6 +277,29 @@ impl IncrementalReach{
     /// API and may be preferable on saturation-heavy inputs.
     pub fn solve(&mut self,target:TritVector)->Result<IndexedReachResult,Gf3Error>{
         if !target.valid(self.width){return Err(Gf3Error::InvalidShape);}
+        let l=self.limits;
+        if let Some(saved)=self.targets.get(&target){
+            let mut stats=ReachStats{residual_rank:self.rank(),residual_columns:self.len(),
+                residual_nullity:self.nullity(),independent_residual:self.nullity()==0,
+                indexed_target_cache_hits:1,..ReachStats::default()};
+            if let Some(ids)=saved{
+                tick(&mut stats,l,ids.len().saturating_mul(2))?;
+                if !self.verify(target,ids){return Err(Gf3Error::Invariant);}
+            }
+            return Ok(IndexedReachResult{witness:saved.clone(),stats});
+        }
+        let mut result=self.solve_uncached(target)?;
+        let ids=result.witness.as_ref().map_or(0,Vec::len);
+        let bytes=96usize.saturating_add(ids.saturating_mul(8));
+        if self.targets.len()<l.max_states.min(128)&&bytes<=128usize.saturating_mul(1024).saturating_sub(self.target_bytes)&&
+            ids<=l.max_work.saturating_sub(result.stats.work)/8{
+            tick(&mut result.stats,l,ids)?;
+            self.targets.insert(target,result.witness.clone());self.target_bytes+=bytes;
+            result.stats.indexed_target_cache_entries=1;
+        }
+        Ok(result)
+    }
+    fn solve_uncached(&mut self,target:TritVector)->Result<IndexedReachResult,Gf3Error>{
         let l=self.limits;let mut stats=ReachStats::default();
         let (residual,coords)=decompose(target,&self.index.basis,&mut stats,l)?;
         stats.residual_rank=self.rank();stats.residual_columns=self.len();
@@ -345,6 +426,50 @@ mod tests{
         assert_eq!(i.insert(1,v(1,0)),Err(Gf3Error::InvalidShape));
         assert_eq!(i.remove(100),Err(Gf3Error::InvalidShape));
     }
+    #[test]
+    fn exact_target_cache_is_invalidated_only_after_successful_edits(){
+        let mut i=IncrementalReach::new(1,ReachLimits::default()).unwrap();
+        i.insert(1,v(1,0)).unwrap();
+        assert!(i.solve(v(2,0)).unwrap().witness.is_none());
+        assert_eq!(i.solve(v(2,0)).unwrap().stats.indexed_target_cache_hits,1);
+        assert!(i.apply(&[ColumnEdit::Insert{id:2,value:v(1,0)},
+            ColumnEdit::Remove{id:100}]).is_err());
+        assert_eq!(i.solve(v(2,0)).unwrap().stats.indexed_target_cache_hits,1);
+        assert_eq!(i.len(),1);
+        i.apply(&[ColumnEdit::Insert{id:2,value:v(1,0)}]).unwrap();
+        let r=i.solve(v(2,0)).unwrap();
+        assert_eq!(r.witness,Some(vec![1,2]));
+        assert_eq!(r.stats.indexed_target_cache_hits,0);
+        let hit=i.solve(v(2,0)).unwrap();
+        assert_eq!(hit.stats.indexed_target_cache_hits,1);
+        assert!(i.verify(v(2,0),&hit.witness.unwrap()));
+        i.remove(1).unwrap();
+        assert!(i.solve(v(2,0)).unwrap().witness.is_none());
+    }
+    #[test]
+    fn atomic_batch_preserves_coordinates_and_rejects_late_failure(){
+        let mut i=IncrementalReach::new(2,ReachLimits::default()).unwrap();
+        i.apply(&[ColumnEdit::Insert{id:8,value:v(1,0)},
+            ColumnEdit::Insert{id:9,value:v(0,1)},
+            ColumnEdit::Insert{id:10,value:v(1,1)}]).unwrap();
+        let before=i.pivot_ids().to_vec();
+        let bad=i.apply(&[ColumnEdit::Remove{id:8},ColumnEdit::Replace{id:10,value:v(2,0)},
+            ColumnEdit::Insert{id:9,value:v(0,0)}]);
+        assert_eq!(bad,Err(Gf3Error::InvalidShape));
+        assert_eq!(i.pivot_ids(),before.as_slice());
+        assert_eq!(i.get(8),Some(v(1,0)));assert_eq!(i.get(10),Some(v(1,1)));
+        let good=i.apply(&[ColumnEdit::Remove{id:8},ColumnEdit::Replace{id:10,value:v(2,0)},
+            ColumnEdit::Insert{id:11,value:v(2,1)}]).unwrap();
+        assert_eq!(good.rank_after,2);check_coordinates(&i);
+        let values=[v(0,1),v(2,0),v(2,1)];
+        for a in 0..3{for b in 0..3{
+            let target=v(a,b);
+            let r=i.solve(target).unwrap();
+            assert_eq!(r.witness.is_some(),reach_boolean(2,&values,target,ReachLimits::default()).unwrap().witness.is_some());
+            if let Some(ids)=r.witness{assert!(i.verify(target,&ids));}
+        }}
+    }
+
     #[test]
     fn independent_append_never_recoordinates_existing_columns(){
         let mut i=IncrementalReach::new(128,ReachLimits::default()).unwrap();
