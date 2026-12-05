@@ -224,7 +224,14 @@ fn stream_scalar(e:&sql::Scalar)->bool{
     match e{
         Column(_)|Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>true,
         Cast(a,..)|Not(a)=>stream_scalar(a),
-        Binary(_,a,b)|Logic(_,a,b)=>stream_scalar(a)&&stream_scalar(b),
+        Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>stream_scalar(a)&&stream_scalar(b),
+        TemporalPart(_,a,_)=>stream_scalar(a),
+        TemporalCall(_,args)=>args.iter().all(stream_scalar),
+        ListCall(crate::list::Function::Comparison(_)|crate::list::Function::IsNull(_),args)=>args.iter().all(stream_scalar),
+        BinaryCall(crate::blob::Function::DistinctFrom(_)|crate::blob::Function::Between(_)|crate::blob::Function::LikeMatch(..)|
+            crate::blob::Function::Coalesce|crate::blob::Function::If|crate::blob::Function::IfNull|crate::blob::Function::NullIf|
+            crate::blob::Function::Lower|crate::blob::Function::Upper|crate::blob::Function::Trim|
+            crate::blob::Function::Math(_),args)=>args.iter().all(stream_scalar),
         _=>false,
     }
 }
@@ -252,9 +259,10 @@ fn scalar_columns(e:&sql::Scalar,schema:&Schema,alias:&str,needed:&mut BTreeSet<
     use sql::Scalar::*;
     match e{
         Column(n)=>{needed.insert(bind_name(n,schema,alias)?);}
-        Cast(a,..)|Not(a)=>scalar_columns(a,schema,alias,needed)?,
-        Binary(_,a,b)|Logic(_,a,b)=>{scalar_columns(a,schema,alias,needed)?;scalar_columns(b,schema,alias,needed)?;}
-        _=>{}
+        Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar_columns(a,schema,alias,needed)?,
+        Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>{scalar_columns(a,schema,alias,needed)?;scalar_columns(b,schema,alias,needed)?;}
+        BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>{for a in args{scalar_columns(a,schema,alias,needed)?;}}
+        Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>{},
     }
     Ok(())
 }
@@ -602,7 +610,8 @@ pub struct ArrowSqlScan{
     batches:usize,failed:bool,
 }
 pub(in crate::database) fn partition_join_candidate(q:&Select)->bool{partition_join::candidate(q)}
-pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,Vec<&str>)>{
+pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,Vec<&str>)>{join_sources_for(q,false)}
+fn join_sources_for(q:&Select,external:bool)->Option<(&str,Vec<&str>)>{
     use sql::JoinType;
     let n=q.relations.len();
     if !(2..=16).contains(&n)||q.joins.len()!=n-1||
@@ -610,8 +619,8 @@ pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,Vec<&str>)>{
         !q.ctes.is_empty()||!q.set_ops.is_empty()||q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
         grouped(q)||q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||q.asof||q.positional||q.using_join.is_some()||
         q.join_expressions.iter().any(|(_,a,_,b)|!stream_scalar(a)||!stream_scalar(b))||
-        !q.join_predicates.is_empty()||q.filter.as_ref().is_some_and(has_subquery)||
-        (q.joins[0]==JoinType::Right&&!q.join_expressions.is_empty())||
+        q.join_predicates.iter().any(|(_,p)|!stream_scalar(p))||(!external&&!q.join_predicates.is_empty())||q.filter.as_ref().is_some_and(has_subquery)||
+        (!external&&q.joins[0]==JoinType::Right&&!q.join_expressions.is_empty())||
         q.items.iter().any(|i|!stream_item(i)){return None;}
     if q.relations.iter().any(|r|r.derived.is_some()||r.json_source.is_some()||r.series_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some()){return None;}
     let swap=q.joins[0]==JoinType::Right;
