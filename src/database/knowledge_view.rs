@@ -78,7 +78,7 @@ impl Database{
         let Statement::Select(s)=sql::parse_with_types(statement,&self.type_aliases).ok()? else{return None;};
         if tables.len()!=1||s.relations.len()!=1||!s.equalities.is_empty()||
             !s.range_comparisons.is_empty()||!s.joins.is_empty()||
-            s.distinct.is_some()||s.distinct_args.iter().any(|b|*b)||!s.groups.is_empty(){
+            s.distinct.is_some()||s.distinct_args.iter().any(|b|*b){
             return None;
         }
         let r=&s.relations[0];
@@ -101,6 +101,7 @@ impl Database{
                 _=>return None,
             }
         }
+        for group in &s.groups{if !add(group){return None;}}
         fn predicate(c:&Condition,depth:usize,add:&mut impl FnMut(&Name)->bool)->bool{
             if depth>64{return false;}
             match c{
@@ -221,8 +222,13 @@ impl PairedResultMemo{
         self.queries.insert(sql.to_owned(),std::sync::Arc::new(entry));
     }
 }
+#[derive(Clone,Copy)]
+enum PartialOutput{
+    Group(usize),
+    Aggregate(Agg,usize,Option<usize>),
+}
 enum PartialPlan{
-    Aggregate(Vec<(Agg,usize,Option<usize>)>),
+    Aggregate{outputs:Vec<PartialOutput>,groups:Vec<usize>,sort:Vec<SortKey>},
     Projection(Vec<SortKey>),
 }
 fn partial_bytes(rows:&[Vec<Value>])->Option<usize>{
@@ -279,27 +285,60 @@ impl Database{
             let ResultSet::Rows{columns,..}=self.paired_partial_select(&table,None,&s)?else{return Ok(None);};
             columns
         };
-        let plan=if s.items.iter().all(|i|matches!(i,Item::Aggregate(..))){
+        let plan=if !s.groups.is_empty()||s.items.iter().all(|i|matches!(i,Item::Aggregate(..))){
             // SUM/COUNT is the same exact accumulator used by the native
             // AVG implementation. BIGINT rows cannot overflow i128 under
             // the database's native table-row bound.
             if self.limits.max_groups==0||self.limits.max_result_rows==0{return Ok(None);}
             partial.items.clear();partial.aliases.clear();partial.order.clear();partial.distinct_args.clear();
-            let mut ops=Vec::new();
+            let mut outputs=Vec::new();let mut groups=Vec::new();
+            // The native binder has validated the original query. Each
+            // grouping coordinate must be projected, so group identity
+            // is observable and global ordering can be made unambiguous.
+            for group in &s.groups{
+                let Some(slot)=s.items.iter().position(|item|matches!(item,Item::Column(n) if n.column==group.column))
+                    else{return Ok(None);};
+                if groups.contains(&slot){return Ok(None);}
+                groups.push(slot);
+                partial.items.push(Item::Column(group.clone()));partial.aliases.push(None);partial.distinct_args.push(false);
+            }
             for item in &s.items{
-                let Item::Aggregate(op,arg)=item else{unreachable!()};
-                if *op!=Agg::Count&&arg.is_none(){return Ok(None);}
-                let slot=partial.items.len();
-                partial.items.push(Item::Aggregate(if *op==Agg::Avg{Agg::Sum}else{*op},arg.clone()));
-                partial.aliases.push(None);partial.distinct_args.push(false);
-                let count=if *op==Agg::Avg{
-                    let i=partial.items.len();partial.items.push(Item::Aggregate(Agg::Count,arg.clone()));
-                    partial.aliases.push(None);partial.distinct_args.push(false);Some(i)
-                }else{None};
-                ops.push((*op,slot,count));
+                match item{
+                    Item::Column(name)=>{
+                        let Some(i)=s.groups.iter().position(|g|g.column==name.column)else{return Ok(None);};
+                        outputs.push(PartialOutput::Group(i));
+                    }
+                    Item::Aggregate(op,arg)=>{
+                        if *op!=Agg::Count&&arg.is_none(){return Ok(None);}
+                        let slot=partial.items.len();
+                        partial.items.push(Item::Aggregate(if *op==Agg::Avg{Agg::Sum}else{*op},arg.clone()));
+                        partial.aliases.push(None);partial.distinct_args.push(false);
+                        let count=if *op==Agg::Avg{
+                            let i=partial.items.len();partial.items.push(Item::Aggregate(Agg::Count,arg.clone()));
+                            partial.aliases.push(None);partial.distinct_args.push(false);Some(i)
+                        }else{None};
+                        outputs.push(PartialOutput::Aggregate(*op,slot,count));
+                    }
+                    _=>return Ok(None),
+                }
             }
             if partial.items.len()>256{return Ok(None);}
-            PartialPlan::Aggregate(ops)
+            let sort=if groups.is_empty(){Vec::new()}else{
+                let keys=bind_order(&s.order,&headings,|n|{
+                    let mut slots=s.items.iter().enumerate().filter_map(|(i,item)|{
+                        if let Item::Column(c)=item{
+                            if c.column==n.column&&n.qualifier.as_ref().map_or(true,|q|q==&s.relations[0].alias){return Some(i);}
+                        }
+                        None
+                    });
+                    let i=slots.next().ok_or_else(||error("incremental sort requires projected grouping column"))?;
+                    if slots.next().is_some(){return Err(error("ambiguous incremental group sort column"));}
+                    Ok(i)
+                })?;
+                if groups.iter().any(|i|!keys.iter().any(|k|k.0==*i)){return Ok(None);}
+                keys
+            };
+            PartialPlan::Aggregate{outputs,groups,sort}
         }else if s.items.iter().all(|i|matches!(i,Item::Column(_)))&&!s.order.is_empty(){
             // Every output coordinate must be covered by the native sort
             // keys. Ties then have identical output rows, so local sorting
@@ -340,28 +379,57 @@ impl Database{
             blocks.push((*digest,block));
         }
         let result=match plan{
-            PartialPlan::Aggregate(ops)=>{
-                let mut values=partial.items.iter().map(|item|{
+            PartialPlan::Aggregate{outputs,groups,sort}=>{
+                let width=partial.items.len();let key_width=groups.len();
+                let initial=||partial.items.iter().map(|item|{
                     if matches!(item,Item::Aggregate(Agg::Count,_)){Value::Count(0)}else{Value::Null}
                 }).collect::<Vec<_>>();
+                let mut merged=BTreeMap::<Vec<Option<i128>>,Vec<Value>>::new();
+                if key_width==0{merged.insert(Vec::new(),initial());}
+                let mut group_bytes=0usize;
                 for (_,block) in &blocks{
-                    if block.rows.len()!=1||block.rows[0].len()!=values.len(){return Ok(None);}
-                    for (i,(dst,src)) in values.iter_mut().zip(&block.rows[0]).enumerate(){
-                        let Item::Aggregate(op,_)=&partial.items[i]else{return Ok(None);};
-                        if fold_partial(dst,src,*op).is_none(){return Ok(None);}
+                    if key_width==0&&block.rows.len()!=1{return Ok(None);}
+                    for row in &block.rows{
+                        if row.len()!=width{return Ok(None);}
+                        let mut key=Vec::with_capacity(key_width);
+                        for v in &row[..key_width]{
+                            match v{Value::Null=>key.push(None),Value::Integer(n)=>key.push(Some(*n)),_=>return Ok(None)}
+                        }
+                        if !merged.contains_key(&key){
+                            if merged.len()>=self.limits.max_groups{return Ok(None);}
+                            group_bytes=group_bytes.saturating_add(128)
+                                .saturating_add(key_width.saturating_mul(std::mem::size_of::<Option<i128>>()))
+                                .saturating_add(width.saturating_mul(std::mem::size_of::<Value>()));
+                            if group_bytes>MAX_PARTIAL_BYTES{return Ok(None);}
+                            merged.insert(key.clone(),initial());
+                        }
+                        let values=merged.get_mut(&key).expect("group state");
+                        for i in key_width..width{
+                            let Item::Aggregate(op,_)=&partial.items[i]else{return Ok(None);};
+                            if fold_partial(&mut values[i],&row[i],*op).is_none(){return Ok(None);}
+                        }
                     }
                 }
-                let mut row=Vec::with_capacity(ops.len());
-                for (op,slot,count) in ops{
-                    if op!=Agg::Avg{row.push(values[slot].clone());continue;}
-                    let Some(count)=count else{return Ok(None);};
-                    let Value::Count(n)=values[count]else{return Ok(None);};
-                    if n==0{row.push(Value::Null);continue;}
-                    let Value::Integer(sum)=values[slot]else{return Ok(None);};
-                    let n=u64::try_from(n).map_err(|_|QueryError::Overflow)?;
-                    row.push(Value::float(crate::numeric::scaled_mean(sum,n,0).ok_or(QueryError::Overflow)?));
+                let mut rows=Vec::with_capacity(merged.len());
+                for (key,values) in merged{
+                    let mut row=Vec::with_capacity(outputs.len());
+                    for output in &outputs{
+                        match *output{
+                            PartialOutput::Group(i)=>row.push(key[i].map_or(Value::Null,Value::Integer)),
+                            PartialOutput::Aggregate(op,slot,count)=>{
+                                if op!=Agg::Avg{row.push(values[slot].clone());continue;}
+                                let Some(count)=count else{return Ok(None);};
+                                let Value::Count(n)=values[count]else{return Ok(None);};
+                                if n==0{row.push(Value::Null);continue;}
+                                let Value::Integer(sum)=values[slot]else{return Ok(None);};
+                                let n=u64::try_from(n).map_err(|_|QueryError::Overflow)?;
+                                row.push(Value::float(crate::numeric::scaled_mean(sum,n,0).ok_or(QueryError::Overflow)?));
+                            }
+                        }
+                    }
+                    rows.push(row);
                 }
-                finish_rows(vec![row],headings.clone(),&[],s.offset,s.limit,self.limits.max_result_rows)?
+                finish_rows(rows,headings.clone(),&sort,s.offset,s.limit,self.limits.max_result_rows)?
             }
             PartialPlan::Projection(keys)=>{
                 let mut rows=Vec::with_capacity(all_rows);
