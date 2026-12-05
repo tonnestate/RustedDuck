@@ -70,13 +70,30 @@ impl UnifiedDatabase{
                 f.allow(&["op"])?;
                 begin(&mut w,self.revision()?)?;
             }
-            "query_sql"=>{
-                f.allow(&["op","sql"])?;
+            "query_sql"|"query_federated_sql"=>{
+                let federated=f.text("op")?=="query_federated_sql";
+                if federated{f.allow(&["op","sql","at","include_payload"])?;}
+                else{f.allow(&["op","sql"])?;}
                 let sql=f.text("sql")?;
                 if sql.len()>b.json.max_request_bytes{return Err(limit("SQL request bytes"));}
                 let at=self.revision()?;
-                let ResultSet::Rows{columns,rows}=self.query_sql(sql)? else{return Err(invalid("SQL rows required"));};
+                let (result,projection)=if federated{
+                    let include=match f.optional("include_payload"){
+                        None=>false,
+                        Some(n) if matches!(&n.kind,Kind::Bool)=>n.raw(input)=="true",
+                        _=>return Err(invalid("include_payload boolean")),
+                    };
+                    let commit=f.id("at")?;
+                    let (result,stats)=self.query_federated_sql(commit,include,sql)?;
+                    (result,Some((commit,stats)))
+                }else{(self.query_sql(sql)?,None)};
+                let ResultSet::Rows{columns,rows}=result else{return Err(invalid("SQL rows required"));};
                 begin(&mut w,at)?;
+                if let Some((commit,stats))=projection{
+                    number(&mut w,"knowledge_commit",commit.0)?;
+                    number(&mut w,"projection_rows",stats.rows)?;
+                    number(&mut w,"projection_bytes",stats.cell_bytes)?;
+                }
                 w.raw(",\"columns\":[")?;
                 for (i,c) in columns.iter().enumerate(){if i>0{w.raw(",")?;}w.string(c)?;}
                 w.raw("],\"rows\":[")?;
@@ -96,12 +113,18 @@ impl UnifiedDatabase{
                 if items.is_empty(){return Err(invalid("empty unified batch"));}
                 let mut commands=Vec::with_capacity(items.len());
                 for item in items{
-                    let member=Fields::parse(item)?;member.allow(&["sql","knowledge"])?;
-                    match (member.optional("sql"),member.optional("knowledge")){
-                        (Some(sql),None)=>commands.push(UnifiedCommand::Sql(super::text(sql)?)),
-                        (None,Some(knowledge)) if matches!(&knowledge.kind,Kind::Object(_))=>
+                    let member=Fields::parse(item)?;member.allow(&["sql","knowledge","capture_sql"])?;
+                    match (member.optional("sql"),member.optional("knowledge"),member.optional("capture_sql")){
+                        (Some(sql),None,None)=>commands.push(UnifiedCommand::Sql(super::text(sql)?)),
+                        (None,Some(knowledge),None) if matches!(&knowledge.kind,Kind::Object(_))=>
                             commands.push(UnifiedCommand::Knowledge(knowledge.raw(input))),
-                        _=>return Err(invalid("one SQL or knowledge member required")),
+                        (None,None,Some(capture))=>{
+                            let capture=Fields::parse(capture)?;
+                            capture.allow(&["sql","branch","expected"])?;
+                            commands.push(UnifiedCommand::CaptureSql{sql:capture.text("sql")?,
+                                branch:capture.text("branch")?,expected:capture.id("expected")?});
+                        }
+                        _=>return Err(invalid("one SQL, knowledge or capture member required")),
                     }
                 }
                 // 512 covers the fixed envelope, revision and byte counters
@@ -204,4 +227,20 @@ mod tests{
         assert!(db.execute_unified_json(&ambiguous).is_err());
         assert_eq!(token(&db),zero);
     }
+
+    #[test]
+    fn capture_and_federated_read_transport(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();let zero=token(&db);
+        let command=format!(r#"{{"op":"execute","expected":{zero},"commands":[{{"sql":"CREATE TABLE t (x BIGINT)"}},{{"sql":"INSERT INTO t VALUES (7)"}},{{"capture_sql":{{"sql":"SELECT x FROM t","branch":"main","expected":"0"}}}}]}}"#);
+        let receipt=db.execute_unified_json(&command).unwrap();
+        assert!(receipt.contains(r#""assurance":"captured_sql_result""#));
+        let current=token(&db);
+        let result=db.execute_unified_json(r#"{"op":"query_federated_sql","at":"1","sql":"SELECT object_kind FROM knowledge_objects"}"#).unwrap();
+        assert!(result.contains(r#""knowledge_commit":"1""#));
+        assert!(result.contains(r#""rows":[["source"]]"#));
+        assert!(db.execute_unified_json(r#"{"op":"query_federated_sql","at":"1","include_payload":"true","sql":"SELECT object_kind FROM knowledge_objects"}"#).is_err());
+        assert_eq!(token(&db),current);
+    }
+
 }
