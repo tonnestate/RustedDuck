@@ -182,6 +182,9 @@ pub struct ReachStats{
     pub batch_negative_classes:usize,
     pub batch_lift_solves:usize,
     pub batch_duplicate_targets:usize,
+    pub batch_component_solves:usize,
+    pub batch_component_reuses:usize,
+    pub batch_component_negative_classes:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
