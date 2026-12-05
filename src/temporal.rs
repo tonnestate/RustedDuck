@@ -318,6 +318,34 @@ impl Interval{
         Ok(Self{months:bounded_months as i32,days:bounded_days as i32,
             micros:i64::try_from(micros).map_err(|_|"normalized INTERVAL overflow")?})
     }
+    pub(crate) fn scale_integer(self,factor:i64)->Result<Self,String>{
+        let small=i32::try_from(factor).map_err(|_|"INTERVAL scale overflow")?;
+        Ok(Self{months:self.months.checked_mul(small).ok_or("INTERVAL month overflow")?,
+            days:self.days.checked_mul(small).ok_or("INTERVAL day overflow")?,
+            micros:self.micros.checked_mul(factor).ok_or("INTERVAL microsecond overflow")?})
+    }
+    pub(crate) fn scale_float(self,factor:f64)->Result<Self,String>{
+        let component=|v:f64|->Result<i32,String>{
+            if !v.is_finite()||v<i32::MIN as f64||v>i32::MAX as f64{return Err("INTERVAL scale overflow".into());}
+            Ok(v.trunc() as i32)
+        };
+        let month_product=f64::from(self.months)*factor;
+        let day_product=f64::from(self.days)*factor;
+        let months=component(month_product)?;
+        let mut days=component(day_product)?;
+        let round=|x:f64|(x*1_000_000.0).round_ties_even()/1_000_000.0;
+        let month_remainder=round((month_product-f64::from(months))*30.0);
+        let day_remainder=component(month_remainder)?;
+        let mut seconds=round((day_product-f64::from(days)+month_remainder-f64::from(day_remainder))*86_400.0);
+        if seconds.abs()>=86_400.0{
+            let carry=component(seconds/86_400.0)?;
+            days=days.checked_add(carry).ok_or("INTERVAL day overflow")?;
+            seconds-=f64::from(carry)*86_400.0;
+        }
+        days=days.checked_add(day_remainder).ok_or("INTERVAL day overflow")?;
+        let micros=scaled_epoch_micros(self.micros as f64*factor+seconds*1_000_000.0,1.0)?;
+        Ok(Self{months,days,micros})
+    }
     pub fn arithmetic(self,rhs:Self,subtract:bool)->Option<Self>{
         Some(if subtract{Self{months:self.months.checked_sub(rhs.months)?,days:self.days.checked_sub(rhs.days)?,micros:self.micros.checked_sub(rhs.micros)?}}
             else{Self{months:self.months.checked_add(rhs.months)?,days:self.days.checked_add(rhs.days)?,micros:self.micros.checked_add(rhs.micros)?}})
@@ -1427,5 +1455,28 @@ mod clock_coordinate_tests{
         assert_eq!(LocalTimestamp.clock_value(-1),Ok(-1));
         assert_eq!(LocalTime.clock_value(-1),Ok(MICROS_PER_DAY-1));
         assert_eq!(CurrentTime.clock_value(-1).ok().and_then(decode_time_tz),Some((MICROS_PER_DAY-1,0)));
+    }
+}
+
+#[cfg(test)]
+mod interval_scale_tests{
+    use super::*;
+    #[test]
+    fn integer_scale_preserves_components_and_checks_bounds(){
+        let v=Interval{months:1,days:2,micros:3};
+        assert_eq!(v.scale_integer(-2),Ok(Interval{months:-2,days:-4,micros:-6}));
+        assert_eq!(v.scale_integer(0),Ok(Interval{months:0,days:0,micros:0}));
+        assert!(v.scale_integer(i64::MAX).is_err());
+        assert!(Interval{months:i32::MAX,days:0,micros:0}.scale_integer(2).is_err());
+        assert!(Interval{months:0,days:0,micros:i64::MIN}.scale_integer(-1).is_err());
+    }
+    #[test]
+    fn fractional_scale_cascades_and_rounds(){
+        let v=Interval{months:1,days:1,micros:0};
+        assert_eq!(v.scale_float(0.5),Ok(Interval{months:0,days:15,micros:43_200_000_000}));
+        assert_eq!(v.scale_float(-0.5),Ok(Interval{months:0,days:-15,micros:-43_200_000_000}));
+        assert_eq!(Interval{months:0,days:0,micros:5}.scale_float(0.5),Ok(Interval{months:0,days:0,micros:2}));
+        assert!(v.scale_float(f64::NAN).is_err());
+        assert!(v.scale_float(f64::INFINITY).is_err());
     }
 }
