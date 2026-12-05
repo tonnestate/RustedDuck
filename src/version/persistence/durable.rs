@@ -317,6 +317,30 @@ fn apply_delta(store:&mut VersionStore,input:&[u8],budget:&mut Budget,l:DurableV
     if !r.remaining.is_empty(){return Err(DurableVersionError::Invalid("delta trailing bytes"));}
     budget.extend(store,l.archive)?;Ok(())
 }
+// The paired-store coordinator uses the existing WAL body codec without
+// a second mutation grammar, frame protocol, or independent publication.
+pub(in crate::version) struct PairedDeltaBudget(Budget);
+impl PairedDeltaBudget{
+    pub(in crate::version) fn new(store:&VersionStore,limits:ArchiveLimits)->Result<Self>{
+        let mut budget=Budget::default();
+        budget.extend(store,limits)?;
+        Ok(Self(budget))
+    }
+    pub(in crate::version) fn apply(&mut self,store:&mut VersionStore,bytes:&[u8],
+        limits:ArchiveLimits,max:usize)->Result<()>{
+        if bytes.len()>max{return Err(DurableVersionError::Limit("paired delta bytes"));}
+        apply_delta(store,bytes,&mut self.0,DurableVersionLimits{archive:limits,max_frame_bytes:max,..DurableVersionLimits::default()})
+    }
+}
+pub(in crate::version) fn encode_paired_delta(store:&VersionStore,
+    point:&crate::version::transaction::Savepoint,limits:ArchiveLimits,max:usize)->Result<Vec<u8>>{
+    if point.contents>store.content.len()||point.commits>store.commits.len(){
+        return Err(DurableVersionError::Invalid("paired delta base"));
+    }
+    PairedDeltaBudget::new(store,limits)?;
+    encode_delta(store,point.contents,point.commits,&point.branches,max)
+}
+
 fn frame(p:Position,body:&[u8],l:DurableVersionLimits)->Result<(Vec<u8>,Position)>{
     if body.len()>l.max_frame_bytes{return Err(DurableVersionError::Limit("frame bytes"));}
     let sequence=p.sequence.checked_add(1).ok_or(DurableVersionError::Limit("sequence"))?;
