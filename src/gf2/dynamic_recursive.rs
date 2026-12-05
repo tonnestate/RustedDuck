@@ -2530,6 +2530,13 @@ pub struct SymbolicQuadraticStats{
     pub component_memo_hits:usize,
     pub component_memo_entries:usize,
     pub component_memo_terms:usize,
+    pub separator_trials:usize,
+    pub separator_splits:usize,
+    pub separator_states:usize,
+    pub maximum_separator_rank:usize,
+    pub separator_local_evaluations:usize,
+    pub separator_local_reuses:usize,
+    pub separator_work:usize,
     pub monomial_pin_rows:usize,
     pub unsupported_factors:usize,
     pub affine_eliminations:usize,
@@ -3448,6 +3455,294 @@ fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:us
     Ok(Some(value.mul(transfer_free_multiplier(unused))))
 }
 
+
+/// A separator is a set of actual free coordinate IDs, not a set
+/// of monomials. Each group owns complete equations and disjoint
+/// nonseparator coordinates. Its mask records exactly which fixed
+/// coordinates appear in its original equations.
+struct PhaseSeparatorGroup{
+    rows:Vec<usize>,
+    rank:usize,
+    mask:usize,
+}
+
+struct PhaseSeparatorPlan{
+    coordinates:Vec<usize>,
+    groups:Vec<PhaseSeparatorGroup>,
+    maximum_rank:usize,
+}
+
+const PHASE_SEPARATOR_CANDIDATES:usize=12;
+const PHASE_SEPARATOR_TRIALS:usize=64;
+const PHASE_SEPARATOR_WIDTH:usize=3;
+
+/// Prepare exact incidence sets once per search, with all variables
+/// in each equation joined even when they occur in separate terms.
+/// Reuse these sets for each candidate cut; no polynomial expansion
+/// or truth table is required during discovery.
+fn phase_separator_scopes(rows:&[SparsePhase],m:&mut TransferMeter)
+    ->Result<(Vec<Vec<usize>>,Vec<usize>),Gf2Error>
+{
+    let mut scopes=Vec::with_capacity(rows.len());
+    let mut frequency=BTreeMap::<usize,usize>::new();
+    for row in rows{
+        m.work(1)?;
+        let mut scope=BTreeSet::<usize>::new();
+        for &term in row{
+            m.work(1)?;
+            visit_phase_variables(term,|v,_|{m.work(1)?;scope.insert(v);Ok(())})?;
+        }
+        m.work(scope.len())?;
+        for &v in &scope{
+            let n=frequency.entry(v).or_default();
+            *n=n.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+        }
+        scopes.push(scope.into_iter().collect());
+    }
+    m.work(frequency.len())?;
+    let mut candidates:Vec<_>=frequency.into_iter().filter(|&(_,n)|n>=2).collect();
+    candidates.sort_unstable_by_key(|&(v,n)|(std::cmp::Reverse(n),v));
+    candidates.truncate(PHASE_SEPARATOR_CANDIDATES);
+    Ok((scopes,candidates.into_iter().map(|(v,_)|v).collect()))
+}
+
+fn certify_phase_separator(scopes:&[Vec<usize>],rank:usize,mut coordinates:Vec<usize>,
+    m:&mut TransferMeter)->Result<Option<PhaseSeparatorPlan>,Gf2Error>
+{
+    coordinates.sort_unstable();
+    if coordinates.is_empty()||coordinates.len()>PHASE_SEPARATOR_WIDTH
+        ||coordinates.windows(2).any(|p|p[0]>=p[1])||coordinates.len()>=rank{
+        return Ok(None);
+    }
+    m.work(scopes.len())?;
+    let mut union=super::Components::new(scopes.len());
+    let mut owners=BTreeMap::<usize,usize>::new();
+    for (i,scope) in scopes.iter().enumerate(){
+        m.work(1)?;
+        for &v in scope{
+            m.work(1)?;
+            if coordinates.binary_search(&v).is_ok(){continue;}
+            if let Some(&j)=owners.get(&v){union.join(i,j);}
+            else{owners.insert(v,i);}
+        }
+    }
+    let remaining=rank.checked_sub(coordinates.len()).ok_or(Gf2Error::NonIntegral)?;
+    if owners.len()!=remaining{return Err(Gf2Error::NonIntegral);}
+    // Each unique nonseparator coordinate is counted exactly once.
+    // Row groups with only separator variables are rank-zero guards.
+    let mut groups=BTreeMap::<usize,PhaseSeparatorGroup>::new();
+    for (i,scope) in scopes.iter().enumerate(){
+        m.work(1+scope.len())?;
+        let root=union.root(i);
+        let group=groups.entry(root).or_insert_with(||PhaseSeparatorGroup{
+            rows:Vec::new(),rank:0,mask:0,
+        });
+        group.rows.push(i);
+        for &v in scope{
+            if let Ok(p)=coordinates.binary_search(&v){group.mask|=1usize<<p;}
+        }
+    }
+    for (_,i) in owners{
+        m.work(1)?;
+        let root=union.root(i);
+        let group=groups.get_mut(&root).ok_or(Gf2Error::NonIntegral)?;
+        group.rank=group.rank.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+    }
+    let mut nonempty=0usize;
+    let mut maximum_rank=0usize;
+    let mut sum=0usize;
+    for group in groups.values(){
+        m.work(1)?;
+        if group.rank!=0{nonempty+=1;}
+        maximum_rank=maximum_rank.max(group.rank);
+        sum=sum.checked_add(group.rank).ok_or(Gf2Error::StateBudget)?;
+    }
+    if sum!=remaining{return Err(Gf2Error::NonIntegral);}
+    // Require a genuine split and meaningful maximum-rank decrease.
+    // This is a conservative structural admission rule, not an
+    // optimal treewidth certificate.
+    if nonempty<2||maximum_rank>remaining-remaining/4{return Ok(None);}
+    let mut groups:Vec<_>=groups.into_values().collect();
+    m.work(groups.len())?;
+    groups.sort_by_key(|g|g.rank);
+    Ok(Some(PhaseSeparatorPlan{coordinates,groups,maximum_rank}))
+}
+
+/// Search width one, then two, then three, within a shared capped
+/// candidate allowance. The highest incidence coordinates are tried
+/// first. A successful smaller separator is preferred to a larger
+/// one. For a fixed width, retain the smallest largest component.
+/// An interrupted search keeps its best already certified cut.
+fn find_phase_separator(rows:&[SparsePhase],rank:usize,max_width:usize,
+    trials:&mut usize,m:&mut TransferMeter)->Result<Option<PhaseSeparatorPlan>,Gf2Error>
+{
+    let (scopes,candidates)=phase_separator_scopes(rows,m)?;
+    let mut best=None::<PhaseSeparatorPlan>;
+    for width in 1..=max_width{
+        let n=candidates.len();
+        if width>n{break;}
+        let mut indices:Vec<_>=(0..width).collect();
+        let share=PHASE_SEPARATOR_TRIALS.saturating_sub(*trials)/(max_width-width+1);
+        let limit=(*trials).checked_add(share).ok_or(Gf2Error::StateBudget)?;
+        loop{
+            if *trials>=limit{break;}
+            *trials+=1;
+            let coordinates=indices.iter().map(|&i|candidates[i]).collect();
+            match certify_phase_separator(&scopes,rank,coordinates,m){
+                Ok(Some(plan))=>{
+                    if best.as_ref().map_or(true,|old|plan.maximum_rank<old.maximum_rank){
+                        best=Some(plan);
+                    }
+                }
+                Ok(None)=>{},
+                Err(Gf2Error::StateBudget)=>return Ok(best),
+                Err(e)=>return Err(e),
+            }
+            // Advance the combination in lexicographic order.
+            let Some(i)=(0..width).rev().find(|&i|indices[i]<n-width+i)else{break;};
+            indices[i]+=1;
+            for j in i+1..width{indices[j]=indices[j-1]+1;}
+        }
+        if best.is_some(){return Ok(best);}
+    }
+    Ok(None)
+}
+
+fn try_phase_separator(rows:&[SparsePhase],rank:usize,depth:usize,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)
+    ->Result<Option<PhaseSeparatorPlan>,Gf2Error>
+{
+    // Do not perturb the cheap existing route on very small cores.
+    if rows.len()<4||rank<12||depth>=64{return Ok(None);}
+    let remaining=m.budget.interface_states.checked_sub(stats.branch_states)
+        .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
+    let mut max_width=PHASE_SEPARATOR_WIDTH.min(64-depth);
+    while max_width>0&&(1usize<<max_width)>remaining{max_width-=1;}
+    if max_width==0{return Ok(None);}
+    let allowance=(m.budget.work.saturating_sub(m.stats.work)/8).min(65_536);
+    if allowance==0{return Ok(None);}
+    let mut trial=TransferMeter{
+        budget:PairwiseTransferBudget{work:allowance,..m.budget},
+        stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
+    };
+    let mut trials=0usize;
+    let result=find_phase_separator(rows,rank,max_width,&mut trials,&mut trial);
+    let charged=trial.stats.work.min(allowance);
+    stats.separator_trials=stats.separator_trials.checked_add(trials)
+        .ok_or(Gf2Error::StateBudget)?;
+    stats.separator_work=stats.separator_work.checked_add(charged)
+        .ok_or(Gf2Error::StateBudget)?;
+    m.work(charged)?;
+    match result{
+        Ok(plan)=>Ok(plan),
+        Err(Gf2Error::StateBudget)=>Ok(None),
+        Err(e)=>Err(e),
+    }
+}
+
+/// Merge branch-local work telemetry without double-counting
+/// eliminated coordinates in the root dimension. The branch
+/// itself has already been charged for the fixed separator bits.
+fn merge_phase_branch_stats(stats:&mut SymbolicQuadraticStats,local:&SymbolicQuadraticStats)
+    ->Result<(),Gf2Error>
+{
+    stats.feedback_checks=stats.feedback_checks.checked_add(local.feedback_checks)
+        .ok_or(Gf2Error::StateBudget)?;
+    stats.feedback_work=stats.feedback_work.checked_add(local.feedback_work)
+        .ok_or(Gf2Error::StateBudget)?;
+    stats.monomial_pin_rows=stats.monomial_pin_rows.checked_add(local.monomial_pin_rows)
+        .ok_or(Gf2Error::StateBudget)?;
+    stats.polynomial_xors=stats.polynomial_xors.checked_add(local.polynomial_xors)
+        .ok_or(Gf2Error::StateBudget)?;
+    stats.nonlinear_trials=stats.nonlinear_trials.checked_add(local.nonlinear_trials)
+        .ok_or(Gf2Error::StateBudget)?;
+    stats.nonlinear_work=stats.nonlinear_work.checked_add(local.nonlinear_work)
+        .ok_or(Gf2Error::StateBudget)?;
+    stats.branch_nonlinear_eliminations=stats.branch_nonlinear_eliminations
+        .checked_add(local.nonlinear_eliminations).ok_or(Gf2Error::StateBudget)?;
+    stats.private_incidence_visits=stats.private_incidence_visits
+        .checked_add(local.private_incidence_visits).ok_or(Gf2Error::StateBudget)?;
+    stats.maximum_private_chain=stats.maximum_private_chain.max(local.maximum_private_chain);
+    Ok(())
+}
+
+/// Evaluate the exact separator identity
+/// N = sum_{s in F2^k} product_j N_j(s restricted to S_j).
+/// Counts N_j include every free nonseparator coordinate of that
+/// group, even when a particular assignment erases its occurrences.
+/// A group response is memoized by its actual separator mask, not
+/// the full boundary assignment. Temporary local tables have at
+/// most eight entries per group and are charged before allocation.
+/// All enumeration, recursion and Gauss sums share the original
+/// state and work allowances. No partial result is published.
+fn count_phase_separator(rows:&[SparsePhase],plan:PhaseSeparatorPlan,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,cubic:bool,depth:usize,
+    memo:&mut PhaseResidualMemo)->Result<Option<TransferNatural>,Gf2Error>
+{
+    let k=plan.coordinates.len();
+    let states=1usize<<k;
+    let total=stats.branch_states.checked_add(stats.gauss_sums)
+        .and_then(|n|n.checked_add(states)).ok_or(Gf2Error::StateBudget)?;
+    if total>m.budget.interface_states{return Err(Gf2Error::StateBudget);}
+    let depth=depth.checked_add(k).ok_or(Gf2Error::StateBudget)?;
+    if depth>64{return Err(Gf2Error::StateBudget);}
+    stats.branch_states+=states;
+    stats.separator_states=stats.separator_states.checked_add(states).ok_or(Gf2Error::StateBudget)?;
+    stats.separator_splits=stats.separator_splits.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+    stats.maximum_separator_rank=stats.maximum_separator_rank.max(k);
+    let cells=plan.groups.len().checked_mul(states).ok_or(Gf2Error::StateBudget)?;
+    m.work(cells)?;
+    let mut responses=vec![vec![None::<TransferNatural>;states];plan.groups.len()];
+    let mut sum=TransferNatural::ZERO;
+    for assignment in 0..states{
+        m.work(1)?;
+        let mut product=TransferNatural::ONE;
+        for (i,group) in plan.groups.iter().enumerate(){
+            m.work(1)?;
+            let index=assignment&group.mask;
+            let value=if let Some(value)=responses[i][index]{
+                stats.separator_local_reuses=stats.separator_local_reuses.checked_add(1)
+                    .ok_or(Gf2Error::StateBudget)?;
+                value
+            }else{
+                stats.separator_local_evaluations=stats.separator_local_evaluations.checked_add(1)
+                    .ok_or(Gf2Error::StateBudget)?;
+                let mut conditioned=Vec::with_capacity(group.rows.len());
+                for &j in &group.rows{
+                    let row=rows.get(j).ok_or(Gf2Error::NonIntegral)?;
+                    m.work(1+row.len())?;
+                    let mut row=row.clone();
+                    for (bit,&v) in plan.coordinates.iter().enumerate(){
+                        if group.mask>>bit&1==0{continue;}
+                        let rhs=if index>>bit&1!=0{vec![PhaseTerm::Constant]}else{Vec::new()};
+                        row=substitute_phase_pivot(row,v,&rhs,m)?;
+                    }
+                    if !row.is_empty(){conditioned.push(row);}
+                }
+                let mut local=SymbolicQuadraticStats{
+                    coordinate_rank:group.rank,..Default::default()
+                };
+                let reduced=sparse_phase_fixed_point(conditioned,&mut local,cubic,m)?;
+                merge_phase_branch_stats(stats,&local)?;
+                let value=if let Some(next)=reduced{
+                    let free=group.rank.checked_sub(phase_removed_dimensions(&local)?)
+                        .ok_or(Gf2Error::NonIntegral)?;
+                    let mut active=phase_coordinates(&next,m)?;
+                    let Some(count)=count_sparse_residual(next,&mut active,free,
+                        stats,m,cubic,depth,memo)?else{return Ok(None);};
+                    count
+                }else{TransferNatural::ZERO};
+                responses[i][index]=Some(value);
+                value
+            };
+            product=product.mul(value);
+            if product==TransferNatural::ZERO{break;}
+        }
+        sum=sum.add(product);
+    }
+    Ok(Some(sum))
+}
+
 /// Count the residual on its free domain. Branches are disjoint,
 /// and each fixed bit removes exactly one free dimension. Count
 /// branch assignments and Gauss sums against one shared allowance.
@@ -3475,6 +3770,14 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
     let feedback=if cubic&&rows.len()>=4{
         try_feedback_phase_pivot(rows.iter(),stats,m)?
     }else{None};
+    // Keep an actual definition feedback cut ahead of optional
+    // structural separator discovery. Otherwise a separator can
+    // reduce both quadratic and cubic connected cores.
+    if feedback.is_none(){
+        if let Some(plan)=try_phase_separator(&rows,rank,depth,stats,m)?{
+            return count_phase_separator(&rows,plan,stats,m,cubic,depth,memo);
+        }
+    }
     let pivot=feedback.or_else(||frequency.iter()
         .max_by_key(|(x,n)|(**n,std::cmp::Reverse(**x))).map(|(&x,_)|x));
     if let Some(pivot)=pivot{
@@ -3501,21 +3804,8 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
             let mut local=SymbolicQuadraticStats{coordinate_rank:rank.checked_sub(1).ok_or(Gf2Error::NonIntegral)?,..Default::default()};
             let reduced=sparse_phase_fixed_point(next,&mut local,true,m)?;
             // Retain discovery telemetry even on contradictory branches.
-            stats.feedback_checks=stats.feedback_checks.checked_add(local.feedback_checks)
-                .ok_or(Gf2Error::StateBudget)?;
-            stats.feedback_work=stats.feedback_work.checked_add(local.feedback_work)
-                .ok_or(Gf2Error::StateBudget)?;
-            stats.monomial_pin_rows=stats.monomial_pin_rows.checked_add(local.monomial_pin_rows)
-                .ok_or(Gf2Error::StateBudget)?;
+            merge_phase_branch_stats(stats,&local)?;
             let Some(next)=reduced else{continue;};
-            stats.polynomial_xors=stats.polynomial_xors.checked_add(local.polynomial_xors)
-                .ok_or(Gf2Error::StateBudget)?;
-            stats.nonlinear_trials=stats.nonlinear_trials.checked_add(local.nonlinear_trials)
-                .ok_or(Gf2Error::StateBudget)?;
-            stats.nonlinear_work=stats.nonlinear_work.checked_add(local.nonlinear_work)
-                .ok_or(Gf2Error::StateBudget)?;
-            stats.branch_nonlinear_eliminations=stats.branch_nonlinear_eliminations
-                .checked_add(local.nonlinear_eliminations).ok_or(Gf2Error::StateBudget)?;
             let remaining=free.checked_sub(phase_removed_dimensions(&local)?)
                 .ok_or(Gf2Error::NonIntegral)?;
             let mut active=phase_coordinates(&next,m)?;
@@ -3575,17 +3865,16 @@ fn try_symbolic_transfer(width:usize,blocks:&[DynamicWeight<'_>],transfer:Pairwi
             match contract_symbolic_quadratic_transfer(width,blocks,transfer){
                 Ok(Some(r))=>Ok(Some(RecursiveContraction{value:r.value,
                     nodes:r.stats.coordinate_rank.checked_add(1).ok_or(Gf2Error::StateBudget)?,
-                    interface_states:r.stats.gauss_sums,
-                    // The expansion is over polynomial equations,
-                    // not a variable separator.
-                    maximum_interface_rank:0})),
+                    interface_states:r.stats.gauss_sums.checked_add(r.stats.branch_states)
+                        .ok_or(Gf2Error::StateBudget)?,
+                    maximum_interface_rank:r.stats.maximum_separator_rank})),
                 Ok(None)|Err(Gf2Error::StateBudget)=>{
                     match contract_symbolic_cubic_transfer(width,blocks,transfer){
                         Ok(Some(r))=>Ok(Some(RecursiveContraction{value:r.value,
                             nodes:r.stats.coordinate_rank.checked_add(1).ok_or(Gf2Error::StateBudget)?,
                             interface_states:r.stats.gauss_sums.checked_add(r.stats.branch_states)
                                 .ok_or(Gf2Error::StateBudget)?,
-                            maximum_interface_rank:0})),
+                            maximum_interface_rank:r.stats.maximum_separator_rank})),
                         Ok(None)|Err(Gf2Error::StateBudget)=>Ok(None),
                         Err(e)=>Err(e),
                     }
@@ -5399,5 +5688,124 @@ mod tests{
             Err(Gf2Error::StateBudget));
         assert_eq!(stats.gauss_sums,2);
         assert_eq!(stats.component_memo_hits,0);
+    }
+
+    #[test]
+    fn two_coordinate_separator_closes_large_coupled_quadratic_system(){
+        let n=20usize;
+        let width=n+2;
+        let forms:Vec<_>=(2..width).flat_map(|i|
+            [ [v(width,&[0]),v(width,&[i])],
+              [v(width,&[1]),v(width,&[i])] ]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
+        let got=contract_symbolic_quadratic_transfer(width,&blocks,PairwiseTransferBudget{
+            interface_states:4,..transfer_budget()}).unwrap().unwrap();
+        // Both separator bits zero: all n leaves are free.
+        // Each other separator assignment forces every leaf zero.
+        assert_eq!(got.value,(1u128<<n)+3);
+        assert_eq!(got.stats.maximum_separator_rank,2);
+        assert_eq!(got.stats.separator_splits,1);
+        assert_eq!(got.stats.separator_states,4);
+        assert_eq!(got.stats.branch_states,4);
+        assert_eq!(got.stats.gauss_sums,0);
+        assert_eq!(got.stats.separator_local_evaluations,4*n);
+    }
+
+    #[test]
+    fn separator_response_tables_reuse_only_projected_boundary_assignments(){
+        let rows:Vec<SparsePhase>=vec![
+            [PhaseTerm::Pair(0,2)].into_iter().collect(),
+            [PhaseTerm::Pair(1,3)].into_iter().collect(),
+            [PhaseTerm::Pair(0,4),PhaseTerm::Pair(1,4)].into_iter().collect(),
+        ];
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+            interface_states:4,..transfer_budget()},stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let scopes=vec![vec![0,2],vec![1,3],vec![0,1,4]];
+        let plan=certify_phase_separator(&scopes,5,vec![0,1],&mut m).unwrap().unwrap();
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        let value=count_phase_separator(&rows,plan,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        // Boundary 00,01,10,11 give 8,2,2,2 solutions.
+        assert_eq!(value,14);
+        assert_eq!(stats.separator_local_evaluations,8);
+        assert_eq!(stats.separator_local_reuses,4);
+        assert_eq!(stats.gauss_sums,0);
+        assert_eq!(stats.branch_states,4);
+    }
+
+    #[test]
+    fn separator_certificate_retains_whole_equation_coupling(){
+        let scopes=vec![vec![0,1,2],vec![0,3,4],vec![1,3],vec![2,4]];
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        assert!(certify_phase_separator(&scopes,5,vec![0],&mut m).unwrap().is_none());
+        let plan=certify_phase_separator(&scopes,5,vec![0,1,4],&mut m).unwrap().unwrap();
+        assert_eq!(plan.maximum_rank,1);
+        let mut covered:Vec<_>=plan.groups.iter().flat_map(|g|g.rows.iter().copied()).collect();
+        covered.sort_unstable();
+        assert_eq!(covered,vec![0,1,2,3]);
+        assert_eq!(plan.groups.iter().map(|g|g.rank).sum::<usize>(),2);
+    }
+
+    #[test]
+    fn separator_guards_are_evaluated_before_nonzero_components(){
+        let rows:Vec<SparsePhase>=vec![
+            [PhaseTerm::Pair(0,1),PhaseTerm::Constant].into_iter().collect(),
+            [PhaseTerm::Pair(0,2)].into_iter().collect(),
+            [PhaseTerm::Pair(1,3)].into_iter().collect(),
+        ];
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+            interface_states:4,..transfer_budget()},stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let plan=certify_phase_separator(&[vec![0,1],vec![0,2],vec![1,3]],
+            4,vec![0,1],&mut m).unwrap().unwrap();
+        assert_eq!(plan.groups[0].rank,0);
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        let value=count_phase_separator(&rows,plan,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        assert_eq!(value,1);
+        assert_eq!(stats.separator_local_evaluations,6);
+        assert_eq!(stats.gauss_sums,0);
+    }
+
+    #[test]
+    fn separator_search_respects_shared_state_and_work_budget(){
+        let scopes:Vec<_>=(2..14).flat_map(|i|[vec![0,i],vec![1,i]]).collect();
+        let rows:Vec<SparsePhase>=scopes.iter().map(|s|
+            [PhaseTerm::Pair(s[0],s[1])].into_iter().collect()).collect();
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+            interface_states:3,..transfer_budget()},stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        assert!(try_phase_separator(&rows,14,0,&mut stats,&mut m).unwrap().is_none());
+        assert!(stats.separator_trials<=PHASE_SEPARATOR_TRIALS);
+        assert_eq!(stats.branch_states,0);
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+            work:8,..transfer_budget()},stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        assert!(try_phase_separator(&rows,14,0,&mut stats,&mut m).unwrap().is_none());
+        assert_eq!(stats.separator_work,1);
+        assert_eq!(stats.branch_states,0);
+    }
+
+    #[test]
+    fn three_coordinate_separator_breaks_complete_three_by_leaf_incidence(){
+        let n=12usize;
+        let width=n+3;
+        let forms:Vec<_>=(3..width).flat_map(|i|(0..3).map(move|j|
+            [v(width,&[j]),v(width,&[i])])).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
+        let got=contract_symbolic_quadratic_transfer(width,&blocks,PairwiseTransferBudget{
+            interface_states:8,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,(1u128<<n)+7);
+        assert_eq!(got.stats.maximum_separator_rank,3);
+        assert_eq!(got.stats.separator_states,8);
+        assert_eq!(got.stats.gauss_sums,0);
     }
 }
