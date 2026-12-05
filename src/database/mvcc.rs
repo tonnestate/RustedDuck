@@ -910,7 +910,7 @@ impl SqlConnection{
             if depth>64{return Err(error("Arrow compound query nesting limit"));}
             if !source.set_ops.is_empty(){
                 if !source.ctes.is_empty(){return Err(error("streaming set CTE scope is not supported"));}
-                if source.set_ops.len()>64{return Err(error("Arrow streamed set branch limit"));}
+                if super::arrow::scan::set_node_count(&source)>64{return Err(error("Arrow streamed set branch limit"));}
                 if super::set_ops::has_named(&source)&&!super::arrow::scan::named_projection_valid(&source){
                     return Err(error("UNION BY NAME expressions require AS aliases"));
                 }
