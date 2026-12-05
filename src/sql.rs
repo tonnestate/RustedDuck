@@ -935,6 +935,25 @@ impl Parser<'_> {
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;
             return Ok(Scalar::TemporalPart(part,Box::new(e),false));
         }
+        // Named arithmetic operators are the same typed expression
+        // as their infix spelling, including overflow and NULL behavior.
+        if self.tokens.get(self.at+1)==Some(&Token::L){
+            let op=match self.peek(){
+                Some(Token::Word(w))=>match w.as_str(){
+                    "add"=>Some(Arithmetic::Add),
+                    "subtract"=>Some(Arithmetic::Subtract),
+                    "multiply"=>Some(Arithmetic::Multiply),
+                    _=>None,
+                },
+                _=>None,
+            };
+            if let Some(op)=op{
+                self.next();self.expect(Token::L)?;
+                let a=self.scalar(depth+1)?;self.expect(Token::Comma)?;
+                let b=self.scalar(depth+1)?;self.expect(Token::R)?;
+                return Ok(Scalar::Binary(op,Box::new(a),Box::new(b)));
+            }
+        }
         if self.tokens.get(self.at+1)==Some(&Token::L){
             let list=match self.peek(){Some(Token::Word(w))=>crate::list::Function::parse(w),_=>None};
             if let Some(function)=list{
@@ -1703,7 +1722,7 @@ impl Parser<'_> {
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"position"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"position"|"add"|"subtract"|"multiply"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             if let Some(stat)=crate::statistics::Statistic::parse(&word){
@@ -4285,5 +4304,27 @@ mod path_function_compatibility_tests{
         db.execute("INSERT INTO paths VALUES (1,'a/ä.txt',true),(2,'b/duck.csv',false),(3,NULL,true),(4,'x.txt',NULL)").unwrap();
         assert_eq!(rows(&mut db,"SELECT parse_filename(p,trim_ext) FROM paths ORDER BY id"),vec![vec![t("ä")],vec![t("duck.csv")],vec![Value::Null],vec![Value::Null]]);
         assert!(db.execute("SELECT parse_path('a/b','invalid')").is_err());
+    }
+}
+
+#[cfg(test)]
+mod named_arithmetic_compatibility_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        rows
+    }
+    #[test]
+    fn arithmetic_names_lower_to_the_same_typed_operators(){
+        let mut db=Database::default();
+        assert_eq!(rows(&mut db,"SELECT add(2,3),subtract(2,3),multiply(2,3),add(2,multiply(3,4)),multiply(2,NULL)"),
+            rows(&mut db,"SELECT 2+3,2-3,2*3,2+3*4,2*NULL"));
+        db.execute("CREATE TABLE arithmetic_test(id BIGINT, a DECIMAL(12,2), b DECIMAL(12,2))").unwrap();
+        db.execute("INSERT INTO arithmetic_test VALUES (1,1.25,2.50),(2,NULL,3.00)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT add(a,b),subtract(a,b),multiply(a,b) FROM arithmetic_test ORDER BY id"),
+            rows(&mut db,"SELECT a+b,a-b,a*b FROM arithmetic_test ORDER BY id"));
+        for sql in ["SELECT add(1)","SELECT subtract(1,2,3)","SELECT multiply()"]{
+            assert!(db.execute(sql).is_err());
+        }
     }
 }
