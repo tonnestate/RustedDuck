@@ -1545,7 +1545,12 @@ impl VersionStore{
                     "register_external_provider"=>{
                         f.allow(&["op","branch","expected","storage","identity"])?;
                         let identity=ExternalIdentity::parse(f.text("identity")?).ok_or(MemoryJsonError::Invalid("external identity"))?;
-                        self.register_external_provider(branch,expected,f.text("storage")?,ExternalProviderSpec{identity},cap)
+                        self.register_external_provider_bounded(branch,expected,f.text("storage")?,
+                            ExternalProviderSpec{identity},cap,KnowledgeLimits{
+                                max_objects:limits.context.knowledge.max_objects.min(limits.context.max_objects),
+                                max_metadata_bytes:limits.context.knowledge.max_metadata_bytes.min(limits.context.max_logical_payload_bytes),
+                                ..limits.context.knowledge
+                            })
                     }
                     "track_git_ref"=>{
                         f.allow(&["op","branch","expected","name","storage","git_ref"])?;
@@ -1558,6 +1563,23 @@ impl VersionStore{
                     }
                 }.map_err(external_error)?;
                 acknowledgement(id,max)
+            }
+            "audit_external_catalog"=>{
+                f.allow(&["op","at"])?;
+                let at=f.id("at")?;
+                let stats=self.audit_external_catalog(at,
+                    limits.context.knowledge.max_objects.min(limits.context.max_objects),
+                    limits.context.knowledge.max_metadata_bytes.min(limits.context.max_logical_payload_bytes))
+                    .map_err(external_error)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                for (field,value) in [
+                    ("providers",stats.providers),("tracking",stats.tracking),
+                    ("references",stats.references),("unregistered_references",stats.unregistered_references),
+                    ("metadata_bytes",stats.metadata_bytes)]{
+                    w.raw(",")?;w.string(field)?;w.raw(":")?;w.string(&value.to_string())?;
+                }
+                w.raw("}")?;Ok(w.out)
             }
             "external_provider"|"git_tracking"=>{
                 let at=f.id("at")?;

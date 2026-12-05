@@ -123,6 +123,7 @@ impl VersionStore {
         for (name,value) in entries {
             let key=external_reference_key(name)?;
             if !seen.insert(key.clone()){return Err(ExternalReferenceError::Invalid("duplicate external reference name"));}
+            self.validate_external_pin(expected,name,value)?;
             let bytes=value.encode();
             charged=charged.checked_add(key.name.len()).and_then(|n|n.checked_add(bytes.len()))
                 .ok_or(ExternalReferenceError::Limit("external reference bytes"))?;

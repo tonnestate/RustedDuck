@@ -309,6 +309,19 @@ impl VersionStore {
         -> Result<CommitId, CheckedMergeError>
     {
         let plan = self.prepare_merge(branch,expected,source)?;
+        // Object-level merge conflict checks alone cannot detect a
+        // provider declaration on one side contradicting a pin on the
+        // other. Validate the candidate before any branch publication.
+        let candidate=match &plan{
+            MergePlan::Existing(id)=>self.get_commit(*id)?.snapshot(),
+            MergePlan::New(snapshot)=>snapshot.as_ref(),
+        };
+        self.audit_external_snapshot(candidate,limits.max_objects,limits.max_metadata_bytes,None)
+            .map_err(|e|match e{
+                ExternalReferenceError::Invalid(s)=>KnowledgeError::InvalidRecord(s),
+                ExternalReferenceError::Limit(s)=>KnowledgeError::Limit(s),
+                ExternalReferenceError::Version(e)=>KnowledgeError::Version(e),
+            })?;
         let audit = match &plan {
             MergePlan::Existing(id) => self.audit_knowledge(*id,limits)?,
             MergePlan::New(snapshot) => self.audit_snapshot(snapshot.as_ref(),limits)?,
