@@ -7847,7 +7847,7 @@ mod extended_temporal_diff_trunc_sql_tests{
         db.execute("INSERT INTO trunc_intervals VALUES (1,INTERVAL '14 months 9 days 3661234567 microseconds'),(2,NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT month(date_trunc('year',v)),year(date_trunc('year',v)),day(date_trunc('week',v)),hour(date_trunc('hour',v)),minute(date_trunc('hour',v)),typeof(date_trunc('day',v)) FROM trunc_intervals ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(&rows[0][..5],&[Value::Integer(0),Value::Integer(1),Value::Integer(7),Value::Integer(1),Value::Integer(0)]);
-        assert_eq!(&rows[1][..5],&[Value::Null;5]);
+        assert_eq!(&rows[1][..5],&[const {Value::Null};5]);
     }
 }
 
@@ -7966,7 +7966,7 @@ mod stable_clock_sql_tests{
         assert!(row[..5].iter().all(|v|v==&row[0]));
         assert_eq!(row[5],row[6]);
         assert_eq!(row[7],row[8]);
-        assert_eq!(&row[9..],&[Value::Integer(0);3]);
+        assert_eq!(&row[9..],&[const {Value::Integer(0)};3]);
         let ResultSet::Rows{rows:after,..}=db.execute("SELECT epoch_us(now())").unwrap()else{panic!("rows");};
         assert_eq!(after[0][0],row[0]);
         db.execute("COMMIT").unwrap();
