@@ -56,6 +56,26 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   representatives. A remaining zero column may be assigned false.
   Other two-variable relations are not contracted. The final witness
   is still independently checked in the original coordinates.
+* After propagation reaches a fixed point, recompute the incidence
+  components of the remaining free-column supports when a variable has
+  been removed. Fixed substitutions and coefficient cancellation can
+  disconnect the graph. Solve the resulting components independently;
+  no row can connect two distinct components. This replaces a global
+  product of free assignments by a sum of independent search bounds.
+* Before residual search, project constant satisfied rows and singleton
+  rows that admit both choices of the incident variable: a coefficient
+  one with target one, or coefficient two with target zero. The omitted
+  pivot values are reconstructed from the full reduced equation.
+* Normalize each nonconstant row's linear form by its first nonzero
+  coefficient. The Boolean pivot restriction forbids exactly the residue
+  t+1 modulo three, normalized by the same coefficient. Bitmask partition
+  refinement over the free columns groups proportional forms exactly,
+  without hash comparisons. Identical forbidden residues in the same
+  class are duplicate restrictions; different forbidden residues are
+  retained. A class forbidding all three residues is immediately
+  infeasible. Projecting duplicate restrictions preserves the full set
+  of feasible free assignments. Reconstruct and check all original
+  pivot values after search.
 * For each reduced affine component, compare the remaining free assignment bound 2^d
   with the reachable-state upper bound 3^r. When the conservative
   enumeration work bound fits the remaining work budget and the free
@@ -90,6 +110,31 @@ search when its enumeration bound fits; it forbids the table fallback. These are
 bounds, not precise allocator or runtime measurements.
 
 ## Structural consequences and validation scope
+
+A direct affine fixture starts with a single bridge joining 16 triples of
+free variables. A private row forces the bridge. The 48 remaining free
+variables split into 16 independent three-variable problems (plus one
+constant pivot component). The worst-case free enumeration bound is
+16*2^3=128 rather than 2^48. For the selected target, each triple needs
+two assignments, giving 32 in total. Another fixture contracts a pair
+whose coefficients cancel on two other rows and checks the resulting
+split. These are analytical consequences of the fixtures, not measured
+execution.
+
+A 96-row fixture with 95 unrestricted singleton rows has search rank
+one after projection, with three reachable states sufficient in the
+remaining coordinate. Original pivot values are reconstructed, including
+the rows with coefficient two. Additional fixtures cover proportional
+restrictions, exact three-residue contradictions, zero projected columns,
+constant-row revisits and 19,683 combinations of two free columns and
+targets over three pivot coordinates.
+
+ReachStats reports dynamic_splits, dynamic_components,
+peak_search_nullity, projected_pivot_rows, projected_free_columns,
+peak_search_rank, equivalent_pivot_rows and incompatible_row_classes.
+The dynamic component count includes isolated constant pivot coordinates;
+the peak search metrics count only components actually sent to search.
+
 
 For a connected family of 96 independent basis columns and one free
 column equal to their sum, the nullity is one. The target consisting of
