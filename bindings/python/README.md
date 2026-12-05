@@ -104,3 +104,16 @@ residual predicates and global LIMIT/OFFSET. Unsupported streaming SQL
 shapes use ordinary execute/arrow materialization instead; the explicit
 streaming method reports them as unsupported. Unlike foreign producer
 registration, this path retains no Python-owned input buffers.
+
+## Prepared native streaming
+
+`conn.query_arrow_stream("SELECT x FROM t WHERE x >= ?", [2])`
+now streams supported SELECTs over ordinary native tables as well as
+registered sources. Parameters use the same token-based binder as
+execute (positional sequences and named mappings). The PyArrow reader
+owns its snapshot, including after closing the connection. The explicit
+streaming API rejects SQL shapes outside its admitted subset.
+
+Run the additional opt-in regression with a compatible PyArrow runtime:
+`cargo test pyarrow_prepared_native_stream_retains_mvcc_snapshot -- --ignored`.
+Native compilation and execution remain unverified.
