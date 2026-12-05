@@ -11,6 +11,8 @@ struct Pair{
     second:Column,
     row:TritVector,
     pivot:usize,
+    trace_first:TritVector,
+    trace_second:TritVector,
 }
 /// An immutable elimination prefix. A prefix is still an exact
 /// quotient when new columns arrive, provided none of its consumed
@@ -57,7 +59,8 @@ impl Quotient{
             tick(stats,l,self.active.len())?;
             let second=self.active.remove(i);let first=self.active.remove(j);
             for c in &mut self.active{c.value=c.value.quotient(row,pivot);}
-            self.pairs.push(Pair{first,second,row,pivot});
+            self.pairs.push(Pair{first,second,row,pivot,
+                trace_first:TritVector::ZERO,trace_second:TritVector::ZERO});
         }
     }
     /// Rebuild only the suffix starting at the first consumed pair
@@ -121,12 +124,41 @@ impl Quotient{
         }
         stats.quotient_prefix_reused+=prefix;
         next.saturate(stats,l)?;
+        next.prepare_lifting(current,prefix,stats,l)?;
         Ok(next)
     }
-    /// Solve the projected problem and lift in reverse elimination
-    /// order. At lifting stage i, residual contributions are in the
-    /// original coordinates; each earlier projection is replayed exactly. This retains the
-    /// proven cold-solver lifting invariant.
+    /// Linear trace of the eliminated pivot coordinates, numbered by
+    /// elimination order. Each coordinate is the coefficient of the
+    /// corresponding quotient row during forward elimination.
+    fn trace(&self,mut value:TritVector,stats:&mut ReachStats,l:ReachLimits)
+        ->Result<TritVector,Gf3Error>{
+        let mut trace=TritVector::ZERO;
+        for (i,pair) in self.pairs.iter().enumerate(){
+            tick(stats,l,1)?;
+            let coefficient=value.coordinate(pair.pivot);
+            match coefficient{1=>trace.ones|=1u128<<i,2=>trace.twos|=1u128<<i,_=>{}}
+            value=value.quotient(pair.row,pair.pivot);
+        }
+        Ok(trace)
+    }
+    /// Precompute lifting traces once for a completed plan. If a
+    /// prefix survives an edit, its old traces are still correct:
+    /// later quotient coordinates of a consumed column are zero.
+    pub(super) fn prepare_lifting(&mut self,original:&[Option<TritVector>],reused:usize,
+        stats:&mut ReachStats,l:ReachLimits)->Result<(),Gf3Error>{
+        for i in reused..self.pairs.len(){
+            let pair=self.pairs[i];
+            let first=self.trace(original.get(pair.first.index).copied().flatten().ok_or(Gf3Error::Invariant)?,stats,l)?;
+            let second=self.trace(original.get(pair.second.index).copied().flatten().ok_or(Gf3Error::Invariant)?,stats,l)?;
+            self.pairs[i].trace_first=first;
+            self.pairs[i].trace_second=second;
+        }
+        Ok(())
+    }
+    /// Solve the projected problem and lift in reverse order. A
+    /// triangular trace turns every pair contribution into one
+    /// bitplane subtraction, instead of replaying earlier quotients
+    /// separately for each pair and each target.
     pub(super) fn solve(&self,original:&[Option<TritVector>],target:TritVector,
         stats:&mut ReachStats,l:ReachLimits)->Result<Option<Vec<bool>>,Gf3Error>{
         stats.saturated_dimensions=self.depth();
@@ -140,27 +172,25 @@ impl Quotient{
             tick(stats,l,1)?;
             if take{missing=missing.sub(original[i].ok_or(Gf3Error::Invariant)?);}
         }
+        let mut trace=self.trace(missing,stats,l)?;
         for i in (0..self.pairs.len()).rev(){
             let pair=self.pairs[i];
-            let mut projected=missing;
-            for earlier in &self.pairs[..i]{
-                tick(stats,l,1)?;
-                projected=projected.quotient(earlier.row,earlier.pivot);
-            }
-            let wanted=projected.coordinate(pair.pivot);
+            let wanted=trace.coordinate(i);
             let a=pair.first.value.coordinate(pair.pivot);
             let b=pair.second.value.coordinate(pair.pivot);
             let (x,y)=[(false,false),(true,false),(false,true),(true,true)].into_iter()
                 .find(|&(x,y)|((if x{a}else{0})+(if y{b}else{0}))%3==wanted)
                 .ok_or(Gf3Error::Invariant)?;
-            for (take,c) in [(x,pair.first),(y,pair.second)]{
+            for (take,c,contribution) in [(x,pair.first,pair.trace_first),(y,pair.second,pair.trace_second)]{
                 tick(stats,l,1)?;
                 if take{
                     selected[c.index]=true;
                     missing=missing.sub(original[c.index].ok_or(Gf3Error::Invariant)?);
+                    trace=trace.sub(contribution);
                 }
             }
         }
+        if trace!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
         if missing!=TritVector::ZERO{return Err(Gf3Error::Invariant);}
         Ok(Some(selected))
     }
@@ -171,7 +201,9 @@ mod tests{
     fn v(n:usize)->TritVector{TritVector::from_trits(&[(n%3) as u8,(n/3) as u8]).unwrap()}
     fn make(values:&[Option<TritVector>])->Quotient{
         let cols=values.iter().copied().enumerate().filter_map(|(index,v)|v.map(|value|Column{index,value})).collect();
-        Quotient::build(cols,&mut ReachStats::default(),ReachLimits::default()).unwrap()
+        let mut q=Quotient::build(cols,&mut ReachStats::default(),ReachLimits::default()).unwrap();
+        q.prepare_lifting(values,0,&mut ReachStats::default(),ReachLimits::default()).unwrap();
+        q
     }
     #[test]
     fn exact_prefix_survives_unconsumed_edits_and_rebuilds_after_pair_change(){
@@ -193,6 +225,24 @@ mod tests{
             assert_eq!(sum,target);
         }
     }
+    #[test]
+    fn triangular_lift_preserves_nonorthogonal_pair_contributions(){
+        let old=[Some(v(1)),Some(v(1)),Some(v(3)),Some(v(4))];
+        let q=make(&old);assert_eq!(q.depth(),2);
+        // Insert a new ID at the front and compact the old positions.
+        let current=[Some(v(8)),old[0],old[1],old[2],old[3]];
+        let mapping=[Some(1),Some(2),Some(3),Some(4)];
+        let mut stats=ReachStats::default();let l=ReachLimits::default();
+        let q=q.refresh_mapped(&old,&current,&mapping,&mut stats,l).unwrap();
+        assert_eq!(stats.quotient_prefix_reused,2);
+        for t in 0..9{
+            let target=v(t);let mut stats=ReachStats::default();
+            let bits=q.solve(&current,target,&mut stats,l).unwrap().unwrap();
+            let sum=current.iter().zip(bits).fold(TritVector::ZERO,|s,(&v,take)|if take{s.add(v.unwrap())}else{s});
+            assert_eq!(sum,target);
+        }
+    }
+
     #[test]
     fn exhaustive_small_prefix_refresh_matches_cold_reachability(){
         let l=ReachLimits::default();
