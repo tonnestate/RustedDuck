@@ -206,6 +206,8 @@ const MAX_PARTIAL_QUERIES:usize=8;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct PairedResultStats{
     pub incremental:bool,
+    /// For an INNER JOIN, block counters describe ordered block pairs.
+    pub join_pairs:bool,
     pub executed_blocks:usize,
     pub reused_blocks:usize,
 }
