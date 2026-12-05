@@ -3,7 +3,7 @@
 //! enumerating all reachable targets or requiring identical bases.
 use super::*;
 mod additive;
-pub use additive::AffineHull;
+pub use additive::{AffineHull,TranslationQuotient};
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum SetOp{Union,Intersection,Difference,SymmetricDifference}
