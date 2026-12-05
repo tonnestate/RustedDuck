@@ -47,9 +47,29 @@ type names are currently generic.
 
 Parameter inputs currently support None, bool, int, finite float, str,
 finite Decimal. Binary, temporal and nested parameters, Python
-DataFrame/Arrow conversion, relation API, cancellation, full DB-API
+DataFrame conversion, relation API, cancellation, full DB-API
 type objects and exact DuckDB Python API compatibility remain open.
 This is a DB-API-style adapter, not yet a certified PEP 249 implementation.
 The public exception classes exist, but fine-grained error classification
 is incomplete. The native SQL binder and its resource limits still apply.
 Python 3.14 builds and runtime behavior have not been verified.
+
+## Arrow interoperability
+
+Install a compatible PyArrow runtime for these optional Python operations.
+Connection register(view_name, python_object) consumes a CPU Arrow C Stream
+into a session-local read-only relation; unregister removes it. SQL SELECT,
+CTAS and INSERT SELECT can use the registered source. The producer is
+consumed before the native session mutex is acquired, with cumulative
+limits of 256 MiB, one million rows and 65,536 batches. The compatible native
+physical value buffers can be shared; other lanes are converted.
+
+Cursor fetch_record_batch(rows_per_batch=1000000) and arrow() return a
+PyArrow RecordBatchReader; fetch_arrow_table() returns a PyArrow Table.
+They export unread rows from the existing typed result without executing
+SQL twice. These are materialized SQL results, not lazy query execution.
+The C Stream capsule transfers ownership and preserves empty schemas.
+
+Run the opt-in Rust/PyArrow integration regression from this crate with
+`cargo test pyarrow_registration_ctas_and_cursor_remaining_rows -- --ignored`.
+No native build, Python runtime test, or full DuckDB compatibility is claimed.
