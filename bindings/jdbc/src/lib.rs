@@ -58,6 +58,7 @@ fn dispatch(op:i32,h:u64,a:i64,b:i64,data:&[u8])->R<Vec<u8>>{
         18=>empty(rd_rollback(h)),
         19=>{let mut n=0;status(rd_transaction_state(h,&mut n))?;Ok(n.to_le_bytes().to_vec())},
         20=>handle(|out|rd_catalog(h,u32::try_from(a).unwrap_or(u32::MAX),data.as_ptr(),data.len(),out)),
+        21=>{let r=index(a)?;let c=index(b)?;variable(|p,n,out|rd_structured_cell(h,r,c,p,n,out))},
         _=>Err("unknown JDBC bridge operation".into()),
     }}
 }

@@ -307,6 +307,15 @@ impl Cursor{
         self.take_rows(py,size.unwrap_or(self.arraysize))
     }
     fn fetchall(&mut self,py:Python<'_>)->PyResult<Vec<Py<PyTuple>>>{self.take_rows(py,usize::MAX)}
+    /// Absolute zero-based cell, independent of fetch position.
+    fn structured_cell(&self,py:Python<'_>,row:usize,column:usize)->PyResult<Py<value::Structured>>{
+        self.check(py)?;
+        let Some((types,ResultSet::Rows{rows,..}))=&self.result else{return Err(ProgrammingError::new_err("no row result available"));};
+        let ty=types.get(column).copied().ok_or_else(||DataError::new_err("column index out of range"))?;
+        let v=rows.get(row).and_then(|r|r.get(column)).ok_or_else(||DataError::new_err("cell index out of range"))?;
+        let p=rd::database::StructuredParameter::from_value(ty,v).map_err(DataError::new_err)?;
+        Py::new(py,value::Structured::from_native(p))
+    }
     #[pyo3(signature=(rows_per_batch=1_000_000))]
     fn fetch_record_batch(&mut self,py:Python<'_>,rows_per_batch:usize)->PyResult<Py<PyAny>>{
         self.check(py)?;

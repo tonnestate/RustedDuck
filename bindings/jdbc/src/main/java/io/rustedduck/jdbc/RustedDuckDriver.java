@@ -296,6 +296,7 @@ public final class RustedDuckDriver implements Driver {
             if(o==null)return new Param(0,Native.EMPTY);
             if(o instanceof Boolean v)return new Param(4,new byte[]{(byte)(v?1:0)});
             if(o instanceof String v)return new Param(26,Native.utf8(v));
+            if(o instanceof StructuredPacket v)return new Param(101,v.bytes());
             if(o instanceof StructuredValue v){
                 byte[] ty=Native.utf8(v.typeSql()),json=Native.utf8(v.json());
                 if(ty.length>16384||json.length>262144)throw invalid("structured parameter input limit");
@@ -384,6 +385,16 @@ public final class RustedDuckDriver implements Driver {
         };}
     }
     public record CalendarInterval(int months,int days,long microseconds){}
+    /** Opaque native schema/value packet; byte arrays are copied. */
+    public record StructuredPacket(byte[] bytes){
+        public StructuredPacket{Objects.requireNonNull(bytes);if(bytes.length>262144)throw new IllegalArgumentException("structured packet limit");bytes=bytes.clone();}
+        @Override public byte[] bytes(){return bytes.clone();}
+        private boolean sqlNull(){
+            if(bytes.length<5)return false;
+            int n=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt();
+            return n>=0&&n==bytes.length-5&&bytes[bytes.length-1]==2;
+        }
+    }
     public record StructuredValue(String typeSql,String json){
         public StructuredValue{Objects.requireNonNull(typeSql);Objects.requireNonNull(json);}
     }
@@ -433,6 +444,11 @@ public final class RustedDuckDriver implements Driver {
                     case "getWarnings":return null;
                     case "clearWarnings":return null;
                     case "getObject":{
+                        if(a.length==2&&a[1]==StructuredPacket.class){
+                            if(pos<0||pos>=rows)throw invalid("cursor is not on a row");
+                            StructuredPacket p=new StructuredPacket(Native.call(21,id,pos,column(a[0]),Native.EMPTY));
+                            wasNull=p.sqlNull();return wasNull?null:p;
+                        }
                         Object v=cell(a[0]);if(a.length==1)return v;
                         if(a.length==2&&a[1] instanceof Class<?> c)return objectAs(v,c);
                         throw unsupported("custom type map");

@@ -6,6 +6,9 @@ use crate::{DataError,NotSupportedError};
 
 #[pyclass(module="rustedduck",frozen)]
 pub(super) struct Structured{value:rd::database::StructuredParameter}
+impl Structured{
+    pub(super) fn from_native(value:rd::database::StructuredParameter)->Self{Self{value}}
+}
 #[pymethods]
 impl Structured{
     #[new]
@@ -17,6 +20,7 @@ impl Structured{
         Ok(Self{value:rd::database::StructuredParameter::from_packet(data.as_bytes()).map_err(DataError::new_err)?})
     }
     fn packet<'py>(&self,py:Python<'py>)->Bound<'py,PyBytes>{PyBytes::new(py,self.value.packet())}
+    fn is_null(&self)->bool{self.value.is_null()}
 }
 pub(super) fn parameter(value:&Bound<'_,PyAny>)->PyResult<ParameterValue>{
     if let Ok(v)=value.extract::<PyRef<'_,Structured>>(){return Ok(ParameterValue::Structured(v.value.clone()));}

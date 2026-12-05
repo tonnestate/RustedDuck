@@ -111,3 +111,39 @@ mod tests{
         assert_eq!(descriptor(LogicalType::Nested(b"schema")),b"\x2bschema");
     }
 }
+
+
+/// Copy a compound cell as a canonical schema/value parameter packet.
+/// Two-pass capacity negotiation; zero-based indices. A typed SQL NULL
+/// is represented in the packet, not by an empty byte buffer.
+#[no_mangle]
+pub unsafe extern "C" fn rd_structured_cell(id:u64,row:usize,column:usize,dst:*mut u8,cap:usize,needed:*mut usize)->i32{
+    boundary(||{
+        output(needed)?;
+        let ty=declared_type(id,column)?;
+        let result=result(id)?;
+        let ResultSet::Rows{rows,..}=&*result else{return Err(fault(OUT_OF_RANGE,"result has no rows"));};
+        let v=rows.get(row).and_then(|r|r.get(column)).ok_or_else(||fault(OUT_OF_RANGE,"cell index out of range"))?;
+        let p=crate::database::StructuredParameter::from_value(ty,v).map_err(|e|argument(&e))?;
+        unsafe{copy_bytes(p.packet(),dst,cap,needed)}
+    })
+}
+#[cfg(test)]
+mod structured_result_tests{
+    use super::*;
+    #[test]fn packet_output_is_rebindable(){unsafe{
+        let(mut db,mut c,mut r,mut s)=(0,0,0,0);
+        assert_eq!(rd_open(std::ptr::null(),0,&mut db),OK);assert_eq!(rd_connect(db,&mut c),OK);
+        let q=b"SELECT rd_structured_json('UNION(a BIGINT,b VARCHAR)','{\"b\":null}') AS v";
+        assert_eq!(rd_execute_typed(c,q.as_ptr(),q.len(),&mut r),OK);
+        let mut n=0;assert_eq!(rd_structured_cell(r,0,0,std::ptr::null_mut(),0,&mut n),OK);
+        let mut packet=vec![0;n];assert_eq!(rd_structured_cell(r,0,0,packet.as_mut_ptr(),n,&mut n),OK);
+        let p=crate::database::StructuredParameter::from_packet(&packet).unwrap();assert!(!p.is_null());
+        let q=b"SELECT ? AS v";
+        assert_eq!(rd_prepare(c,q.as_ptr(),q.len(),&mut s),OK);
+        assert_eq!(rd_bind(s,1,101,packet.as_ptr(),n),OK);rd_result_close(r);
+        assert_eq!(rd_execute_prepared_typed(s,&mut r),OK);
+        let mut output=vec![0;n];assert_eq!(rd_structured_cell(r,0,0,output.as_mut_ptr(),n,&mut n),OK);assert_eq!(output,packet);
+        rd_result_close(r);rd_statement_close(s);rd_connection_close(c);rd_database_close(db);
+    }}
+}

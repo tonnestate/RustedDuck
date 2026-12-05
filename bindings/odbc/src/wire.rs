@@ -154,7 +154,14 @@ pub(super) unsafe fn output(r:&mut Rows,col:u16,mut ty:i16,data:usize,cap:isize,
         1=>(scalar(kind,&b)?.into_bytes(),1,1),
         -8=>{let mut v=Vec::new();for u in scalar(kind,&b)?.encode_utf16(){v.extend_from_slice(&u.to_ne_bytes());}(v,2,2)},
         -2 if kind==16=>(b,0,1),
-        -2=>return Err(unsupported("binary target requires BLOB")),
+        // Explicit RustedDuck extension: compound C_BINARY output is
+        // a native schema/value parameter packet, never display text.
+        -2 if matches!(kind,18..=24|27)=>{
+            let row=r.pos.ok_or_else(||fault("24000","cursor is not positioned"))? as usize;
+            let bytes=variable(|p,n,out|unsafe{rd_structured_cell(r.id,row,col as usize-1,p,n,out)})?;
+            (bytes,0,1)
+        }
+        -2=>return Err(unsupported("binary target requires BLOB or a compound domain")),
         _=>{
             let v=fixed_output(kind,&b,ty)?;
             unsafe{put(ind as *mut isize,v.len() as isize);}

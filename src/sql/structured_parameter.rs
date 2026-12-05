@@ -65,6 +65,41 @@ impl StructuredParameter{
         if p.ty!=ty{return Err("structured parameter type identity mismatch".into());}
         Ok(p)
     }
+    /// Recover a schema-preserving packet from a typed materialized
+    /// cell, including typed SQL NULL and the tag of a UNION member.
+    pub fn from_value(ty:LogicalType,value:&crate::database::Value)->Result<Self,String>{
+        use crate::database::Value;
+        let schema=crate::nested::catalog_schema(ty).map_err(|e|format!("structured result schema: {e:?}"))?;
+        if matches!(&schema,T::Scalar(_)){return Err("result is not a compound domain".into());}
+        let mismatch=||"structured result value/type mismatch".to_owned();
+        let v=match value{
+            Value::Null=>V::Null,
+            Value::Nested(s,b) if matches!(ty,LogicalType::Nested(expected) if expected==*s)=>
+                schema.decode_value(b).map_err(|e|format!("nested result: {e:?}"))?,
+            Value::Map(k,v,b) if ty==LogicalType::Map(*k,*v)=>
+                schema.decode_value(b).map_err(|e|format!("MAP result: {e:?}"))?,
+            Value::BigIntList(a) if ty.is_bigint_sequence()=>V::Sequence(a.iter().map(|x|x.map_or(V::Null,|x|V::Integer(i128::from(x)))).collect()),
+            Value::UBigIntList(a) if ty.is_ubigint_sequence()=>V::Sequence(a.iter().map(|x|x.map_or(V::Null,|x|V::Integer(i128::from(x)))).collect()),
+            Value::BoolList(a) if ty.is_bool_sequence()=>V::Sequence(a.iter().map(|x|x.map_or(V::Null,V::Boolean)).collect()),
+            Value::TextList(a) if ty.is_text_sequence()=>V::Sequence(a.iter().map(|x|x.as_ref().map_or(V::Null,|s|V::Text(s.to_string()))).collect()),
+            Value::FloatList(a) if ty.float_element().is_some()=>{
+                let child=crate::list::sequence_element(ty).ok_or_else(mismatch)?;
+                V::Sequence(a.iter().map(|x|x.map_or(V::Null,|k|V::FloatKey(if child==LogicalType::Float{
+                    crate::numeric::float_key(crate::numeric::double_from_key(k)as f32)
+                }else{k}))).collect())
+            }
+            Value::DecimalList(a) if ty.decimal_element().is_some()=>{
+                let d=ty.decimal_element().ok_or_else(mismatch)?;
+                V::Sequence(a.iter().map(|x|match x{
+                    None=>Ok(V::Null),Some(x) if x.ty()==d=>Ok(V::Decimal(x.coefficient())),_=>Err(mismatch()),
+                }).collect::<Result<Vec<_>,String>>()?)
+            }
+            _=>return Err(mismatch()),
+        };
+        let p=Self::new(&schema,&v)?;
+        if p.ty!=ty{return Err(mismatch());}Ok(p)
+    }
+    pub fn is_null(&self)->bool{self.native.is_none()}
     pub fn packet(&self)->&[u8]{&self.packet}
     pub fn logical_type(&self)->LogicalType{self.ty}
     pub fn admission_bytes(&self)->usize{
@@ -78,7 +113,7 @@ impl StructuredParameter{
     pub(crate) fn scalar(&self)->Scalar{
         let value=match self.native(){
             None=>Scalar::Literal(None),
-            Some(bytes)=>Scalar::Cast(Box::new(Scalar::TextLiteral(crate::blob::format(bytes))),LogicalType::Blob,false),
+            Some(bytes)=>Scalar::Cast(Box::new(Scalar::TextLiteral(crate::blob::key(bytes))),LogicalType::Blob,false),
         };
         Scalar::BinaryCall(crate::blob::Function::PreparedScalar(self.ty),vec![value])
     }
@@ -183,6 +218,17 @@ mod tests{
         c.execute_prepared(&update,&[ParameterValue::structured_json("STRUCT(a BIGINT)","null").unwrap()]).unwrap();
         let ResultSet::Rows{rows,..}=c.execute("SELECT s FROM t").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Null]]);
+    }
+    #[test]fn materialized_cells_roundtrip_packet_and_typed_null(){
+        let p=StructuredParameter::from_json("UNION(a BIGINT,b VARCHAR)",r#"{"b":null}"#).unwrap();
+        let LogicalType::Nested(s)=p.logical_type()else{panic!("union");};
+        let v=Value::Nested(s,Arc::from(p.native().unwrap()));
+        assert_eq!(StructuredParameter::from_value(p.ty,&v).unwrap().packet(),p.packet());
+        let p=StructuredParameter::from_value(LogicalType::BigIntArray(2),&Value::BigIntList(Arc::from([Some(7),None]))).unwrap();
+        assert_eq!(p.packet(),StructuredParameter::from_json("BIGINT[2]","[7,null]").unwrap().packet());
+        let null=StructuredParameter::from_value(p.ty,&Value::Null).unwrap();
+        assert!(null.is_null());assert_eq!(null.ty,p.ty);
+        assert!(StructuredParameter::from_value(LogicalType::BigInt,&Value::Null).is_err());
     }
     #[test]fn sql_literal_bridge_accepts_bound_json_and_rejects_sql_type_injection(){
         let db=MvccDatabase::default();let mut c=db.connect();

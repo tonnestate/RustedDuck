@@ -1447,7 +1447,7 @@ fn bind_binary(f:&crate::blob::Function,args:&Vec<Scalar>,types:&[LogicalType],r
                 if ty.is_sequence()||ty.is_map()||ty.is_nested(){
                     if let Scalar::Cast(inner,LogicalType::Blob,false)=value{
                         let Scalar::TextLiteral(text)=inner.as_ref()else{return Err(error("invalid structured parameter payload"));};
-                        let bytes=crate::blob::parse(text).map_err(DatabaseError::Sql)?;
+                        let bytes=crate::blob::decode(text).ok_or_else(||error("invalid structured parameter hex"))?;
                         if !crate::list::valid_binary_for(*ty,&bytes){return Err(error("invalid structured parameter domain"));}
                         return Ok(Bound{ty:*ty,kind:Kind::BlobLiteral(Some(bytes))});
                     }

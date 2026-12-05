@@ -381,6 +381,16 @@ impl QueryResult{
         // Conversion failure does not consume any rows.
         self.position=end;Ok(out)
     }
+    /// Absolute zero-based cell as a rebindable structured packet.
+    #[napi]
+    pub fn structured_cell(&self,row:u32,column:u32)->Result<Buffer>{
+        let (types,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
+        let ResultSet::Rows{rows,..}=r else{return Err(invalid("result has no rows"));};
+        let ty=types.get(column as usize).copied().ok_or_else(||invalid("column index out of range"))?;
+        let v=rows.get(row as usize).and_then(|r|r.get(column as usize)).ok_or_else(||invalid("cell index out of range"))?;
+        let p=rd::database::StructuredParameter::from_value(ty,v).map_err(invalid)?;
+        Ok(p.packet().to_vec().into())
+    }
     #[napi]
     pub fn fetch_arrow_ipc(&mut self,count:Option<u32>)->Result<Buffer>{
         let (types,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
