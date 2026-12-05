@@ -272,7 +272,8 @@ impl ShellOutput {
         for (i, value) in row.into_iter().enumerate() {
             if i != 0 { write!(out, "{}", self.separator)?; }
             let is_null = matches!(&value, Value::Null);
-            let cell = shell_cell(value, self.null_text());
+            let cell = if self.csv { shell_transport_cell(value,self.null_text())? }
+                else { shell_cell(value,self.null_text()) };
             // The CSV importer distinguishes an unquoted empty field (NULL)
             // from a quoted empty field (a real zero-length value).
             self.cell(out, &cell, !is_null && (cell.is_empty() || cell==self.null_text()))?;
@@ -1034,6 +1035,24 @@ fn run_sql_script_retained(db: &mut rustedduck::database::SqlConnection, script:
     Ok(failed)
 }
 
+// Machine-readable delimited transport must use the same domain encoding
+// accepted by native INSERT. Human display strings are not reversible.
+fn shell_transport_cell(value:Value,null:&str)->io::Result<String>{
+    Ok(match value{
+        Value::Map(_,_,bytes)=>rustedduck::blob::format(&bytes),
+        Value::Nested(schema,bytes)=>{
+            use rustedduck::nested::{NestedType as T,NestedValue as V};
+            let t=T::decode_schema(schema).map_err(|e|invalid_cli(format!("nested schema: {e:?}")))?;
+            let v=t.decode_value(&bytes).map_err(|e|invalid_cli(format!("nested value: {e:?}")))?;
+            match (t,v){
+                (T::Json,V::Json(s))=>s,
+                (T::Enum(labels),V::Enum(i))=>labels.get(i as usize).ok_or_else(||invalid_cli("invalid ENUM index"))?.clone(),
+                _=>rustedduck::blob::format(&bytes),
+            }
+        }
+        other=>shell_cell(other,null),
+    })
+}
 fn shell_sql_quote(text:&str)->String{format!("'{}'",text.replace('\'',"''"))}
 fn shell_sql_identifier(text:&str)->String{format!("\"{}\"",text.replace('"',"\"\""))}
 fn shell_sql_cell(value:Value)->io::Result<String>{
@@ -1047,17 +1066,7 @@ fn shell_sql_cell(value:Value)->io::Result<String>{
             let v=Value::Float(k).as_float().expect("floating value");
             if v.is_finite(){format!("{v:e}")}else{shell_sql_quote(&v.to_string())}
         }
-        Value::Map(_,_,bytes)=>shell_sql_quote(&rustedduck::blob::format(&bytes)),
-        Value::Nested(schema,bytes)=>{
-            use rustedduck::nested::{NestedType as T,NestedValue as V};
-            let t=T::decode_schema(schema).map_err(|e|invalid_cli(format!("nested schema: {e:?}")))?;
-            let v=t.decode_value(&bytes).map_err(|e|invalid_cli(format!("nested value: {e:?}")))?;
-            match (t,v){
-                (T::Json,V::Json(s))=>shell_sql_quote(&s),
-                (T::Enum(labels),V::Enum(i))=>shell_sql_quote(labels.get(i as usize).ok_or_else(||invalid_cli("invalid ENUM index"))?),
-                _=>shell_sql_quote(&rustedduck::blob::format(&bytes)),
-            }
-        }
+        v @ (Value::Map(..)|Value::Nested(..))=>shell_sql_quote(&shell_transport_cell(v,"NULL")?),
         Value::TextList(v)=>{
             let values=v.iter().map(|x|x.as_ref().map_or_else(||"NULL".into(),|s|shell_sql_quote(s))).collect::<Vec<_>>();
             shell_sql_quote(&format!("[{}]",values.join(",")))
@@ -1259,7 +1268,7 @@ fn render_shell_rows(f:&ShellOutput,out:&mut impl Write,columns:&[String],rows:V
             let cells=rows.into_iter().map(|row|{
                 row.into_iter().map(|v|{
                     let is_null=matches!(&v,Value::Null);
-                    let cell=shell_cell(v,marker);
+                    let cell=shell_transport_cell(v,marker)?;
                     if !valid(&cell)||(!is_null&&cell==marker){
                         return Err(invalid_cli("ASCII field is ambiguous; use CSV or a distinct NULL marker"));
                     }
@@ -1536,6 +1545,23 @@ mod sql_cli_tests {
         out.clear();f.set_mode("box").unwrap();
         render_shell_rows(&f,&mut out,&cols,values()).unwrap();
         assert!(String::from_utf8_lossy(&out).starts_with("┌"));
+    }
+    #[test]
+    fn csv_nested_and_map_transport_roundtrip(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TYPE mood AS ENUM('a,b','O''Brien'); CREATE TABLE src(id BIGINT,m mood,j JSON,k MAP(BIGINT,VARCHAR)); CREATE TABLE dst(id BIGINT,m mood,j JSON,k MAP(BIGINT,VARCHAR))").unwrap();
+        c.execute("INSERT INTO src(id,m,j) VALUES (1,'O''Brien','{\"x\":true}'),(2,'a,b','null'),(3,NULL,NULL)").unwrap();
+        c.execute("CREATE TABLE inputs(k BIGINT[],v VARCHAR[]); INSERT INTO inputs VALUES ([1,2],['a,b','O''Brien'])").unwrap();
+        c.execute("CREATE TABLE mapped(k MAP(BIGINT,VARCHAR)); INSERT INTO mapped SELECT map(k,v) FROM inputs").unwrap();
+        let ResultSet::Rows{rows,..}=c.execute("SELECT k FROM mapped").unwrap()else{panic!("rows");};
+        let payload=shell_transport_cell(rows[0][0].clone(),"").unwrap();
+        c.execute(&format!("INSERT INTO src VALUES (4,'a,b','{{}}',{})",shell_sql_quote(&payload))).unwrap();
+        let mut f=ShellOutput::default();f.set_mode("csv").unwrap();f.header=false;
+        let (mut out,mut err)=(Vec::new(),Vec::new());
+        assert!(!run_sql_script(&mut c,"SELECT * FROM src ORDER BY id;",&f,&mut out,&mut err,true).unwrap());
+        assert!(err.is_empty());
+        assert_eq!(import_delimited(&mut c,std::str::from_utf8(&out).unwrap(),"dst",",",true,0,"").unwrap(),4);
+        assert_eq!(c.execute("SELECT * FROM src ORDER BY id").unwrap(),c.execute("SELECT * FROM dst ORDER BY id").unwrap());
     }
     #[test]
     fn ascii_null_marker_roundtrip_and_ambiguity_preflight(){
