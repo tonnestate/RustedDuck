@@ -916,6 +916,18 @@ impl Parser<'_> {
             self.word("end")?;
             return Ok(Scalar::BinaryCall(if simple{crate::blob::Function::CaseValue}else{crate::blob::Function::CaseWhen},args));
         }
+        // SQL clock keywords need no parentheses. Function aliases
+        // continue through the ordinary temporal call parser.
+        let clock=match self.peek(){
+            Some(Token::Word(w)) if matches!(w.as_str(),"current_date"|"current_timestamp"|"current_time"|"localtimestamp"|"localtime")
+                &&self.tokens.get(self.at+1)!=Some(&Token::L)&&self.tokens.get(self.at+1)!=Some(&Token::Dot)
+                =>crate::temporal::CalendarCall::parse(w),
+            _=>None,
+        };
+        if let Some(clock)=clock{
+            self.next();
+            return Ok(Scalar::TemporalCall(clock,Vec::new()));
+        }
         // DuckDB supports both POSITION(needle IN haystack) and the
         // comma form POSITION(haystack, needle). Lower to the existing
         // character-aware INSTR kernel; IN is a delimiter, not a predicate.
