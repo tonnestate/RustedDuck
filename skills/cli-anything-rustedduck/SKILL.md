@@ -162,6 +162,16 @@ The JSON response includes columns, rows, commit, snapshot digest and projection
 
 The projected catalog is detached, bounded and read-only with respect to the knowledge store. The embedded Rust API can reuse one view for multiple queries; the JSON operation constructs one projection per call. This is not a shared durable SQL/write transaction or live federated join with another database file.
 
+## Atomic paired SQL and knowledge transactions (embedded Rust)
+
+The Unix-only `UnifiedDatabase` API coordinates SQL mutations and memory JSON operations in one dedicated, exclusively owned directory. It uses the native SQL snapshot codec and native version-store archive codec; it does not embed another database engine.
+
+Open an empty directory or reopen an existing unified directory with `UnifiedDatabase::open`. Read the current `UnifiedRevision` (sequence and generation identity), then supply it to `execute` with an ordered slice of `UnifiedCommand::Sql` and `UnifiedCommand::Knowledge` commands. SQL members accept native DDL/DML, without nested transaction control or RETURNING. Knowledge members use the existing strict JSON API, including its branch-head preconditions. Replies are not exposed until publication succeeds.
+
+The authoritative HEAD selects a single immutable pair of checksummed SQL and knowledge checkpoint files. Failed members discard staging. A stale generation fails before execution. On uncertain publication, stop using that handle and reopen to determine the active generation; do not retry blindly. Missing or corrupt active files fail closed. `read_pair` returns detached native stores at the same generation; `query_sql` provides SELECT-only reads. A detached pair cannot publish changes.
+
+This initial implementation writes full checkpoints and validates recovery before publication. It is not an incremental shared WAL, a live federated SQL join, or a migration of independent existing SQL/MVC stores. Obsolete complete generation pairs can be reclaimed explicitly with `prune_obsolete`; incomplete or unfamiliar files are preserved. The directory must be private and trusted; do not open its internal files using the independent SQL or memory CLI modes.
+
 ## Error handling
 
 For `stale_head`, reread the head and reconcile the change before issuing another write. For `stale_revision`, recover current evidence rather than rewriting the original claim. For `review_required`, resolve missing or stale premises. Do not automatically retry `publication_uncertain`, `poisoned` or `storage_error`: close the process, reopen the store and inspect the committed state first.
