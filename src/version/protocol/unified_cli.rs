@@ -42,6 +42,7 @@ impl UnifiedError{
             Self::StaleRevision=>"stale_revision",
             Self::Poisoned=>"poisoned",
             Self::PublicationUncertain=>"publication_uncertain",
+            Self::Sql(crate::database::DatabaseError::Io(_))=>"storage_error",
             Self::Sql(_)=>"sql_error",
             Self::Archive(_)|Self::Io(_)=>"storage_error",
         }
@@ -49,7 +50,7 @@ impl UnifiedError{
     pub fn error_json(&self)->String{format!(r#"{{"ok":false,"error":"{}"}}"#,self.json_code())}
     /// An uncertain publication must never be automatically retried.
     pub fn requires_reopen(&self)->bool{
-        matches!(self,Self::PublicationUncertain|Self::Poisoned|Self::Io(_)|Self::Archive(_)|Self::Invalid(_))
+        matches!(self,Self::PublicationUncertain|Self::Poisoned|Self::Io(_)|Self::Archive(_)|Self::Invalid(_)|Self::Sql(crate::database::DatabaseError::Io(_)))
     }
 }
 impl UnifiedDatabase{
