@@ -19,6 +19,10 @@ mod persistence;
 mod replica;
 mod external_ref;
 mod external_provider;
+#[cfg(feature="gitoxide")]
+mod external_gitoxide;
+#[cfg(feature="gitoxide")]
+pub use external_gitoxide::GitoxideProvider;
 mod external_registry;
 pub use external_registry::{ExternalProviderSpec,GitTracking,external_provider_key,git_tracking_key};
 pub use external_provider::{ExternalProvider,ExternalProviders,ExternalVerification,ExternalVerifyError,LocalBlobProvider,LocalGitProvider};
