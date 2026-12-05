@@ -52,7 +52,7 @@ fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
     if next>max{return Err(AssociationError::Limit(label));}
     *total=next;Ok(())
 }
-fn is_association(k:&ObjectKey)->bool{k.kind==ObjectKind::Relation&&k.name.starts_with(PREFIX)}
+pub(super) fn is_association(k:&ObjectKey)->bool{k.kind==ObjectKind::Relation&&k.name.starts_with(PREFIX)}
 fn check_endpoint(k:&ObjectKey)->Result<()>{
     knowledge::check_key(k)?;
     if is_association(k){return Err(AssociationError::Invalid("association endpoint"));}
@@ -103,7 +103,7 @@ impl Association{
         if bytes.len()>MAX_RECORD{return Err(AssociationError::Limit("association record"));}
         Ok(bytes)
     }
-    fn decode(mut bytes:&[u8])->Result<Self>{
+    pub(super) fn decode(mut bytes:&[u8])->Result<Self>{
         if bytes.len()>MAX_RECORD{return Err(AssociationError::Limit("association record"));}
         if take(&mut bytes,8)?!=MAGIC{return Err(AssociationError::Invalid("association version"));}
         let label=string(&mut bytes,MAX_LABEL)?;
@@ -113,7 +113,7 @@ impl Association{
         Ok(Self{source,target,label})
     }
     pub fn key(&self)->Result<ObjectKey>{Ok(key_for(&self.encode()?))}
-    fn edge(&self,key:&ObjectKey,bytes:&[u8])->Result<Edit>{
+    pub(super) fn edge(&self,key:&ObjectKey,bytes:&[u8])->Result<Edit>{
         Ok(Derivation{target:Revision::from_payload(key.clone(),bytes)?,
             premises:vec![self.source.clone(),self.target.clone()]}.into_edit()?)
     }
