@@ -798,6 +798,43 @@ mod tests{
         assert!(DurableVersionStore::open(&d.0,l).is_err());
     }
     #[test]
+    fn native_factor_graph_survives_durable_recovery_and_refresh(){
+        let d=Directory::new();let l=DurableVersionLimits::default();
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        let put=r#"{"op":"put_factor","branch":"main","expected":"0","key":{"kind":"source","name":"edges"},"factor":{"scope":["0","1"],"rows":[{"key":["1","2"],"weight":"3"},{"key":["2","3"],"weight":"5"}]}}"#;
+        db.execute_json(put).unwrap();
+        let source=ObjectKey::new(ObjectKind::Source,"edges");
+        let output=ObjectKey::new(ObjectKind::State,"edge-count");
+        let pin=db.store().unwrap().revision(CommitId(1),&source).unwrap().digest
+            .iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let graph=format!(r#"{{"op":"materialize_factor_graph","branch":"main","expected":"1","output":{{"kind":"state","name":"edge-count"}},"graph":{{"nodes":[{{"type":"input","revision":{{"key":{{"kind":"source","name":"edges"}},"digest":"{pin}"}}}},{{"type":"project","input":"0","retained":[]}}],"output":"1"}}}}"#);
+        db.execute_json(&graph).unwrap();
+        assert_eq!(db.sequence(),2);
+        let before=db.store().unwrap().to_archive().unwrap();
+        drop(db);
+        let mut db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.store().unwrap().to_archive().unwrap(),before);
+        let old=db.store().unwrap().verify_factor_graph(CommitId(2),&output,crate::version::FactorGraphLimits::default()).unwrap();
+        assert_eq!(old.graph_version,0);
+        let update=put.replace(r#""expected":"0""#,r#""expected":"2""#).replace(r#""weight":"5""#,r#""weight":"7""#);
+        db.execute_json(&update).unwrap();
+        let refresh=r#"{"op":"refresh_factor_graph","branch":"main","expected":"3","baseline":"2","output":{"kind":"state","name":"edge-count"}}"#;
+        let sequence=db.sequence();
+        assert!(db.execute_batch(&[refresh,r#"{"op":"unknown"}"#],BatchLimits::default()).is_err());
+        assert_eq!(db.sequence(),sequence);
+        assert_eq!(db.store().unwrap().head("main").unwrap(),CommitId(3));
+        db.execute_json(refresh).unwrap();
+        let bytes=db.store().unwrap().to_archive().unwrap();drop(db);
+        let db=DurableVersionStore::open(&d.0,l).unwrap();
+        assert_eq!(db.store().unwrap().to_archive().unwrap(),bytes);
+        let store=db.store().unwrap();
+        let old=store.verify_factor_graph(CommitId(2),&output,crate::version::FactorGraphLimits::default()).unwrap();
+        let new=store.verify_factor_graph(CommitId(4),&output,crate::version::FactorGraphLimits::default()).unwrap();
+        assert_ne!(old.result,new.result);assert_eq!(new.graph_version,1);
+        assert_eq!(crate::dependency::decode_factor_payload(store.get(CommitId(4),&output).unwrap().unwrap()).unwrap(),
+            crate::Factor::scalar(10u128));
+    }
+    #[test]
     fn automatic_checkpoint_and_read_only_requests(){
         let d=Directory::new();let l=DurableVersionLimits{checkpoint_bytes:1,..DurableVersionLimits::default()};
         let mut db=DurableVersionStore::open(&d.0,l).unwrap();
