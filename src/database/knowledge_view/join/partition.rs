@@ -5,12 +5,12 @@
 //! still checks actual equality. Missing matches are therefore global.
 use super::*;
 
-const PARTITIONS:usize=16;
-const MAX_INPUT_BYTES:usize=16*1024*1024;
+pub(super) const PARTITIONS:usize=16;
+pub(super) const MAX_INPUT_BYTES:usize=16*1024*1024;
 type Row=Vec<Option<i64>>;
-struct Bucket{
-    rows:Vec<Row>,
-    pin:[u8;32],
+pub(super) struct Bucket{
+    pub(super) rows:Vec<Row>,
+    pub(super) pin:[u8;32],
 }
 fn feed(h:&mut Sha256,value:Option<i64>){
     match value{
@@ -24,7 +24,7 @@ fn bucket(row:&Row,key:&[usize])->usize{
     for &lane in key{feed(&mut hash,row[lane]);}
     hash.finalize()[0] as usize%PARTITIONS
 }
-fn partition(entry:&Entry,key:&[usize],columns:&BTreeSet<String>,side:usize)
+pub(super) fn partition(entry:&Entry,key:&[usize],columns:&BTreeSet<String>,side:usize)
     ->Result<Option<Vec<Bucket>>,DatabaseError>{
     let lanes=columns.iter().map(|name|entry.names.iter().position(|c|c==name))
         .collect::<Option<Vec<_>>>();
@@ -57,7 +57,7 @@ fn partition(entry:&Entry,key:&[usize],columns:&BTreeSet<String>,side:usize)
         Bucket{rows,pin:h.finalize().into()}
     }).collect()))
 }
-fn entry_from_bucket(source:&Entry,bucket:&Bucket)->Result<Entry,DatabaseError>{
+pub(super) fn entry_from_bucket(source:&Entry,bucket:&Bucket)->Result<Entry,DatabaseError>{
     let mut blocks=Vec::new();
     for chunk in bucket.rows.chunks(BLOCK_ROWS){
         let columns=(0..source.names.len()).map(|lane|{
