@@ -1,0 +1,13 @@
+[package]
+name = "rustedduck-jdbc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "rustedduck_jdbc"
+crate-type = ["cdylib"]
+
+[dependencies]
+rd = { package = "rustedduck", path = "../.." }
+jni = "=0.21.1"
