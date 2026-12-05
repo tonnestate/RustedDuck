@@ -720,14 +720,14 @@ impl Database{
                     typed_arithmetic::aggregate_expression_type(Agg::Avg,e,&entries[0].types,&bind)?,
                 // The factorized executor validates expression types
                 // and range certificates before producing CTAS rows.
-                Item::AggregateExpression(Agg::Avg,_) if (2..=8).contains(&entries.len())=>LogicalType::Double,
+                Item::AggregateExpression(Agg::Avg,_) if (2..=16).contains(&entries.len())=>LogicalType::Double,
                 Item::Aggregate(Agg::Count,_)|Item::AggregateExpression(Agg::Count,_)=>LogicalType::BigInt,
                 Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_float()=>LogicalType::Double,
                 Item::Aggregate(Agg::Sum,Some(n)) if ty(n)?.is_decimal()=>{
                     let LogicalType::Decimal(d)=ty(n)? else{unreachable!()};
                     LogicalType::Decimal(crate::numeric::DecimalType::new(38,d.scale()).expect("valid scale"))
                 },
-                Item::AggregateExpression(a,e) if (2..=8).contains(&entries.len())&&joined_expression(e).is_ok()=>
+                Item::AggregateExpression(a,e) if (2..=16).contains(&entries.len())&&joined_expression(e).is_ok()=>
                     typed_arithmetic::aggregate_type(*a,joined_expression(e)?)?,
                 Item::AggregateExpression(a,e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
@@ -749,7 +749,7 @@ impl Database{
                     }).collect::<Result<Vec<_>,_>>()?;
                     window::result_type(spec.kind,&inputs)?
                 }
-                Item::Expression(e) if (2..=8).contains(&entries.len())=>joined_expression(e)?,
+                Item::Expression(e) if (2..=16).contains(&entries.len())=>joined_expression(e)?,
                 Item::Expression(e) if entries.len()==1&&
                     typed_arithmetic::expression_typed(e,&entries[0].types)=>
                     typed_arithmetic::output_type(e,&entries[0].types,&bind)?,
@@ -3886,5 +3886,80 @@ mod transaction_clock_tests{
         assert_eq!(session_timestamp().unwrap(),t);
         db.rollback().unwrap();
         assert!(db.transaction.is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod extended_join_width_port_tests {
+    use super::*;
+
+    fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+        let ResultSet::Rows { rows, .. } = db.execute(sql).unwrap() else { panic!("expected rows") };
+        rows
+    }
+
+    fn setup() -> Database {
+        let mut db = Database::default();
+        for i in 0..16 {
+            db.execute(&format!("CREATE TABLE t{i}(k BIGINT)")).unwrap();
+            db.execute(&format!("INSERT INTO t{i} VALUES (1)")).unwrap();
+        }
+        db.execute("INSERT INTO t0 VALUES (2)").unwrap();
+        db
+    }
+
+    fn chain(n: usize, join: &str, condition: impl Fn(usize) -> String) -> String {
+        let mut sql = String::from("FROM t0");
+        for i in 1..n {
+            sql.push_str(&format!(" {join} t{i} {}", condition(i)));
+        }
+        sql
+    }
+
+    #[test]
+    fn sixteen_outer_and_using_inputs_keep_null_extension_and_clean_scope() {
+        let mut db = setup();
+        let outer = chain(16, "LEFT JOIN", |i| format!("ON t{}.k=t{i}.k", i-1));
+        assert_eq!(rows(&mut db, &format!("SELECT COUNT(*),COUNT(t15.k) {outer}")),
+            vec![vec![Value::Count(2), Value::Count(1)]]);
+        let using = chain(16, "LEFT JOIN", |_| "USING(k)".into());
+        assert_eq!(rows(&mut db, &format!("SELECT k {using} ORDER BY k")),
+            vec![vec![Value::Integer(1)], vec![Value::Integer(2)]]);
+        assert_eq!(db.catalog.len(),16);
+    }
+
+    #[test]
+    fn nine_boolean_and_sixteen_comparison_inputs() {
+        let mut db = setup();
+        let boolean = chain(9, "JOIN", |i| format!("ON t{}.k=t{i}.k OR t{i}.k IS NULL", i-1));
+        assert_eq!(rows(&mut db, &format!("SELECT COUNT(*) {boolean}")),
+            vec![vec![Value::Count(1)]]);
+        let comparison = chain(16, "JOIN", |i| format!("ON t{}.k<=t{i}.k", i-1));
+        assert_eq!(rows(&mut db, &format!("SELECT t0.k,t15.k {comparison}")),
+            vec![vec![Value::Integer(1), Value::Integer(1)]]);
+        assert_eq!(db.catalog.len(),16);
+    }
+
+    #[test]
+    fn nine_relation_lateral_chain_preserves_parameter_scope() {
+        let mut db = setup();
+        let mut query = String::from("SELECT d8.v FROM t0 CROSS JOIN LATERAL (SELECT t0.k+1 AS v) d1");
+        for i in 2..=8 {
+            query.push_str(&format!(" CROSS JOIN LATERAL (SELECT d{}.v+1 AS v) d{i}", i-1));
+        }
+        query.push_str(" ORDER BY 1");
+        assert_eq!(rows(&mut db, &query),
+            vec![vec![Value::Integer(9)], vec![Value::Integer(10)]]);
+        assert_eq!(db.catalog.len(),16);
+    }
+
+    #[test]
+    fn seventeenth_relation_still_hits_parser_budget() {
+        let mut db = setup();
+        let mut query = chain(16, "LEFT JOIN", |i| format!("ON t{}.k=t{i}.k", i-1));
+        query.push_str(" LEFT JOIN t0 AS extra ON t15.k=extra.k");
+        assert!(db.execute(&format!("SELECT COUNT(*) {query}")).is_err());
+        assert_eq!(db.catalog.len(),16);
     }
 }

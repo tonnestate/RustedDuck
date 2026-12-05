@@ -478,9 +478,9 @@ impl Database{
         views:Option<Vec<Table>>)
         ->Result<ResultSet,DatabaseError>{
         let n=schemas.len();
-        if !(2..=8).contains(&n)||s.joins.len()!=n-1||
+        if !(2..=16).contains(&n)||s.joins.len()!=n-1||
             s.joins.iter().any(|j|*j!=JoinType::Inner){
-            return Err(error("multiway projected joins require two to eight INNER inputs"));
+            return Err(error("multiway projected joins require two to sixteen INNER inputs"));
         }
         let comparison=!s.range_comparisons.is_empty()||
             (equalities.is_empty()&&!s.equalities.is_empty());

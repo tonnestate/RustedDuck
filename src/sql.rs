@@ -2202,7 +2202,7 @@ impl Parser<'_> {
                 if lateral&&relation.derived.is_some(){
                     relation.derived.as_mut().expect("derived input").lateral=true;
                     relations.push(relation);joins.push(JoinType::Inner);
-                    if relations.len()>8{return Err("derived LATERAL chain input limit".into());}
+                    if relations.len()>16{return Err("derived LATERAL chain input limit".into());}
                     continue;
                 }
                 let expansion=relation.json_source.is_some()||relation.unnest_source.is_some()||relation.series_source.is_some();
@@ -2315,30 +2315,30 @@ impl Parser<'_> {
             }
         }
         if relations.len()>2&&relations.iter().any(|r|r.derived.as_ref().is_some_and(|d|d.lateral))&&
-            (relations.len()>8||asof||positional||using_join.is_some()||
+            (relations.len()>16||asof||positional||using_join.is_some()||
              relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
-            return Err("derived LATERAL chains require up to eight ordinary or derived inputs with ON or CROSS".into());
+            return Err("derived LATERAL chains require up to sixteen ordinary or derived inputs with ON or CROSS".into());
         }
         if relations.len()>2&&joins.iter().any(|j|*j!=JoinType::Inner){
-            if relations.len()>8||asof||positional||
+            if relations.len()>16||asof||positional||
                 relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some()){
-                return Err("non-INNER JOIN chains require up to eight ordinary or derived inputs with separable ON comparisons".into());
+                return Err("non-INNER JOIN chains require up to sixteen ordinary or derived inputs with separable ON comparisons".into());
             }
         }
         if positional&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("POSITIONAL requires two ordinary or derived inputs".into());
         }
-        if using_join.is_some()&&(relations.len()>8||positional||(asof&&relations.len()!=2)||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
-            return Err("USING/NATURAL requires two to eight ordinary or derived inputs".into());
+        if using_join.is_some()&&(relations.len()>16||positional||(asof&&relations.len()!=2)||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("USING/NATURAL requires two to sixteen ordinary or derived inputs".into());
         }
         if asof&&(relations.len()!=2||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
             return Err("ASOF requires two ordinary or derived inputs".into());
         }
-        if !join_predicates.is_empty()&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
-            return Err("general Boolean JOIN requires two to eight ordinary or derived inputs".into());
+        if !join_predicates.is_empty()&&(relations.len()>16||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("general Boolean JOIN requires two to sixteen ordinary or derived inputs".into());
         }
-        if (!range_comparisons.is_empty()||!join_expressions.is_empty())&&(relations.len()>8||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
-            return Err("comparison JOIN requires two to eight ordinary or derived inputs".into());
+        if (!range_comparisons.is_empty()||!join_expressions.is_empty())&&(relations.len()>16||relations.iter().any(|r|r.json_source.is_some()||r.unnest_source.is_some()||r.series_source.is_some()||r.ppr_source.is_some())){
+            return Err("comparison JOIN requires two to sixteen ordinary or derived inputs".into());
         }
         let filter=if self.eat("where"){Some(self.disjunction(0)?)}else{None};
         let mut groups=Vec::new();let mut grouping_sets=None;

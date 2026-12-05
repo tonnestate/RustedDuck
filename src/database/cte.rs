@@ -2933,7 +2933,7 @@ impl Database{
         use crate::predicate::Compare;
         use sql::{Name,Scalar,JoinType};
         let n=q.relations.len();
-        if !(3..=8).contains(&n)||q.joins.len()!=n-1||
+        if !(3..=16).contains(&n)||q.joins.len()!=n-1||
             q.asof||q.positional{
             return Err(error("unsupported outer JOIN chain"));
         }
@@ -3060,7 +3060,7 @@ impl Database{
         use crate::predicate::Compare;
         use sql::{Name,Scalar,JoinType};
         let n=q.relations.len();
-        if !(3..=8).contains(&n)||q.joins.len()!=n-1||q.asof||q.positional{
+        if !(3..=16).contains(&n)||q.joins.len()!=n-1||q.asof||q.positional{
             return Err(error("unsupported USING JOIN chain"));
         }
         let aliases=q.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
@@ -4518,7 +4518,7 @@ impl Database{
                             let (schemas,domains,mut joined)=if capture{
                                 // The enclosing parameter is an immutable
                                 // environment, not part of local null extension.
-                                if query.relations.len()>=8{
+                                if query.relations.len()>=16{
                                     return Err(error("ancestor LATERAL capture exceeds stage limit"));
                                 }
                                 let mut chain=query.clone();
@@ -4849,7 +4849,7 @@ impl Database{
         use sql::{Name,Scalar,JoinType};
         use crate::predicate::Compare;
         let n=q.relations.len();
-        if !(2..=8).contains(&n)||q.joins.len()!=n-1||q.asof||q.positional||q.using_join.is_some()||
+        if !(2..=16).contains(&n)||q.joins.len()!=n-1||q.asof||q.positional||q.using_join.is_some()||
             q.relations[0].derived.is_some(){
             return Err(error("unsupported derived LATERAL chain"));
         }
