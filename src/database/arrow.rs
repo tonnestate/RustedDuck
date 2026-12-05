@@ -55,7 +55,7 @@ fn sequence_type(t:LogicalType,n:Option<u32>)->Result<LogicalType,ArrowError>{
         _=>return Err(invalid("unsupported Arrow list child type")),
     })
 }
-fn field(name:&str,t:LogicalType,nullable:bool)->Result<Field,ArrowError>{
+pub(crate) fn field(name:&str,t:LogicalType,nullable:bool)->Result<Field,ArrowError>{
     use LogicalType::*;
     let mut metadata=HashMap::new();
     let data_type=match t{
@@ -88,7 +88,7 @@ fn field(name:&str,t:LogicalType,nullable:bool)->Result<Field,ArrowError>{
     };
     Ok(Field::new(name,data_type,nullable).with_metadata(metadata))
 }
-fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{logical_type_at(f,0)}
+pub(crate) fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{logical_type_at(f,0)}
 fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
     use LogicalType::*;
     if depth>16{return Err(invalid("Arrow type depth limit"));}
@@ -300,7 +300,7 @@ fn run_value(a:&dyn Array,i:usize)->Result<(&dyn Array,usize),ArrowError>{
         _=>Err(invalid("invalid Arrow run end type")),
     }
 }
-fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
+pub(crate) fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
     use LogicalType::*;
     if i>=a.len(){return Err(invalid("Arrow value index out of bounds"));}
     if matches!(a.data_type(),DataType::Null){return Ok(Value::Null);}
@@ -473,7 +473,7 @@ fn payload_bytes(v:&Value)->usize{
         _=>32,
     }
 }
-fn batch_from_rows(schema:SchemaRef,types:&[LogicalType],rows:&[Vec<Value>])->Result<RecordBatch,ArrowError>{
+pub(crate) fn batch_from_rows(schema:SchemaRef,types:&[LogicalType],rows:&[Vec<Value>])->Result<RecordBatch,ArrowError>{
     if types.len()!=schema.fields().len()||rows.iter().any(|r|r.len()!=types.len())||
         rows.len().saturating_mul(types.len())>MAX_CELLS{return Err(invalid("Arrow result shape or cell limit"));}
     let payload=rows.iter().flatten().map(payload_bytes).fold(0usize,usize::saturating_add);
