@@ -845,21 +845,29 @@ pub struct DuckTimestampS{pub seconds:i64}
 pub struct DuckTimestampMs{pub millis:i64}
 #[repr(C)]#[derive(Clone,Copy,Default)]
 pub struct DuckTimestampNs{pub nanos:i64}
+// All C-facing temporal values use upstream coordinates. Native Value
+// always uses the native sentinel, including values later bound or appended.
+fn checked_time(n:i64)->Option<i64>{(0..=crate::temporal::MICROS_PER_DAY).contains(&n).then_some(n)}
 macro_rules! temporal_value{
-    ($make:ident,$get:ident,$ty:ident,$field:ident,$logical:ident,$variant:ident)=>{
-        #[no_mangle]pub extern "C" fn $make(v:$ty)->*mut DuckValue{make_value(Some(T::$logical),Value::$variant(v.$field))}
+    ($make:ident,$get:ident,$ty:ident,$field:ident,$logical:ident,$variant:ident,$import:ident,$export:ident)=>{
+        #[no_mangle]pub extern "C" fn $make(v:$ty)->*mut DuckValue{
+            let Some(n)=$import(v.$field)else{return ptr::null_mut();};
+            make_value(Some(T::$logical),Value::$variant(n))
+        }
         #[no_mangle]pub unsafe extern "C" fn $get(v:*mut DuckValue)->$ty{
-            match unsafe{owned_value(v)}.map(|v|&v.value){Some(Value::$variant(n))=>$ty{$field:*n},_=>$ty::default()}
+            match unsafe{owned_value(v)}.map(|v|&v.value){
+                Some(Value::$variant(n))=>$ty{$field:$export(*n).unwrap_or_default()},_=>$ty::default()
+            }
         }
     };
 }
-temporal_value!(duckdb_create_date,duckdb_get_date,DuckDate,days,Date,Date);
-temporal_value!(duckdb_create_time,duckdb_get_time,DuckTime,micros,Time,Time);
-temporal_value!(duckdb_create_timestamp,duckdb_get_timestamp,DuckTimestamp,micros,Timestamp,Timestamp);
-temporal_value!(duckdb_create_timestamp_tz,duckdb_get_timestamp_tz,DuckTimestamp,micros,TimestampTz,TimestampTz);
-temporal_value!(duckdb_create_timestamp_s,duckdb_get_timestamp_s,DuckTimestampS,seconds,TimestampS,TimestampS);
-temporal_value!(duckdb_create_timestamp_ms,duckdb_get_timestamp_ms,DuckTimestampMs,millis,TimestampMs,TimestampMs);
-temporal_value!(duckdb_create_timestamp_ns,duckdb_get_timestamp_ns,DuckTimestampNs,nanos,TimestampNs,TimestampNs);
+temporal_value!(duckdb_create_date,duckdb_get_date,DuckDate,days,Date,Date,import_date,export_date);
+temporal_value!(duckdb_create_time,duckdb_get_time,DuckTime,micros,Time,Time,checked_time,checked_time);
+temporal_value!(duckdb_create_timestamp,duckdb_get_timestamp,DuckTimestamp,micros,Timestamp,Timestamp,import_timestamp,export_timestamp);
+temporal_value!(duckdb_create_timestamp_tz,duckdb_get_timestamp_tz,DuckTimestamp,micros,TimestampTz,TimestampTz,import_timestamp,export_timestamp);
+temporal_value!(duckdb_create_timestamp_s,duckdb_get_timestamp_s,DuckTimestampS,seconds,TimestampS,TimestampS,import_timestamp,export_timestamp);
+temporal_value!(duckdb_create_timestamp_ms,duckdb_get_timestamp_ms,DuckTimestampMs,millis,TimestampMs,TimestampMs,import_timestamp,export_timestamp);
+temporal_value!(duckdb_create_timestamp_ns,duckdb_get_timestamp_ns,DuckTimestampNs,nanos,TimestampNs,TimestampNs,import_timestamp,export_timestamp);
 #[no_mangle]pub extern "C" fn duckdb_create_interval(v:DuckInterval)->*mut DuckValue{
     make_value(Some(T::Interval),Value::Interval(crate::temporal::Interval{months:v.months,days:v.days,micros:v.micros}))
 }
@@ -1260,13 +1268,13 @@ impl DuckVector{
                     16=>self.write(row,huge(n)),_=>Err("invalid decimal vector layout"),
                 }
             }
-            Date=>if let Value::Date(n)=v{self.write(row,*n)}else{Err("invalid DATE vector cell")},
-            Time=>if let Value::Time(n)=v{self.write(row,*n)}else{Err("invalid TIME vector cell")},
-            Timestamp=>if let Value::Timestamp(n)=v{self.write(row,*n)}else{Err("invalid timestamp vector cell")},
-            TimestampS=>if let Value::TimestampS(n)=v{self.write(row,*n)}else{Err("invalid timestamp_s vector cell")},
-            TimestampMs=>if let Value::TimestampMs(n)=v{self.write(row,*n)}else{Err("invalid timestamp_ms vector cell")},
-            TimestampNs=>if let Value::TimestampNs(n)=v{self.write(row,*n)}else{Err("invalid timestamp_ns vector cell")},
-            TimestampTz=>if let Value::TimestampTz(n)=v{self.write(row,*n)}else{Err("invalid timestamptz vector cell")},
+            Date=>if let Value::Date(n)=v{self.write(row,export_date(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid DATE vector cell")},
+            Time=>if let Value::Time(n)=v{self.write(row,checked_time(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid TIME vector cell")},
+            Timestamp=>if let Value::Timestamp(n)=v{self.write(row,export_timestamp(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid timestamp vector cell")},
+            TimestampS=>if let Value::TimestampS(n)=v{self.write(row,export_timestamp(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid timestamp_s vector cell")},
+            TimestampMs=>if let Value::TimestampMs(n)=v{self.write(row,export_timestamp(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid timestamp_ms vector cell")},
+            TimestampNs=>if let Value::TimestampNs(n)=v{self.write(row,export_timestamp(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid timestamp_ns vector cell")},
+            TimestampTz=>if let Value::TimestampTz(n)=v{self.write(row,export_timestamp(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid timestamptz vector cell")},
             Interval=>if let Value::Interval(i)=v{self.write(row,DuckInterval{months:i.months,days:i.days,micros:i.micros})}else{Err("invalid interval vector cell")},
             // DuckDB's internal UUID hugeint uses sign-bit inversion.
             Uuid=>if let Value::Uuid(n)=v{self.write(row,huge((*n^(1u128<<127)) as i128))}else{Err("invalid UUID vector cell")},
@@ -1638,10 +1646,10 @@ impl DuckVector{
                 };
                 Value::Decimal(crate::numeric::Decimal::from_scaled(d,coefficient).map_err(|_|"invalid decimal coefficient")?)
             }
-            Date=>Value::Date(self.read::<i32>(row)?),Time=>Value::Time(self.read::<i64>(row)?),
-            Timestamp=>Value::Timestamp(self.read::<i64>(row)?),TimestampS=>Value::TimestampS(self.read::<i64>(row)?),
-            TimestampMs=>Value::TimestampMs(self.read::<i64>(row)?),TimestampNs=>Value::TimestampNs(self.read::<i64>(row)?),
-            TimestampTz=>Value::TimestampTz(self.read::<i64>(row)?),
+            Date=>Value::Date(import_date(self.read::<i32>(row)?).ok_or("invalid C ABI temporal coordinate")?),Time=>Value::Time(checked_time(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),
+            Timestamp=>Value::Timestamp(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),TimestampS=>Value::TimestampS(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),
+            TimestampMs=>Value::TimestampMs(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),TimestampNs=>Value::TimestampNs(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),
+            TimestampTz=>Value::TimestampTz(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),
             Interval=>{let i=self.read::<DuckInterval>(row)?;Value::Interval(crate::temporal::Interval{months:i.months,days:i.days,micros:i.micros})}
             Uuid=>Value::Uuid((signed(self.read::<DuckHugeInt>(row)?) as u128)^(1u128<<127)),
             Varchar=>Value::Text(String::from_utf8(self.read_bytes(row)?).map_err(|_|"invalid VARCHAR UTF-8")?.into()),
@@ -1971,9 +1979,18 @@ append_integer!(duckdb_append_uint64,u64,Unsigned,u128);
 #[no_mangle]pub unsafe extern "C" fn duckdb_append_uhugeint(p:*mut DuckAppender,v:DuckUHugeInt)->u32{unsafe{append_native(p,Some(Value::Unsigned(unsigned(v))))}}
 #[no_mangle]pub unsafe extern "C" fn duckdb_append_double(p:*mut DuckAppender,v:f64)->u32{unsafe{append_native(p,Some(Value::float(v)))}}
 #[no_mangle]pub unsafe extern "C" fn duckdb_append_float(p:*mut DuckAppender,v:f32)->u32{unsafe{duckdb_append_double(p,v as f64)}}
-#[no_mangle]pub unsafe extern "C" fn duckdb_append_date(p:*mut DuckAppender,v:DuckDate)->u32{unsafe{append_native(p,Some(Value::Date(v.days)))}}
-#[no_mangle]pub unsafe extern "C" fn duckdb_append_time(p:*mut DuckAppender,v:DuckTime)->u32{unsafe{append_native(p,Some(Value::Time(v.micros)))}}
-#[no_mangle]pub unsafe extern "C" fn duckdb_append_timestamp(p:*mut DuckAppender,v:DuckTimestamp)->u32{unsafe{append_native(p,Some(Value::Timestamp(v.micros)))}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_date(p:*mut DuckAppender,v:DuckDate)->u32{
+    let Some(n)=import_date(v.days)else{return 1;};
+    unsafe{append_native(p,Some(Value::Date(n)))}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_time(p:*mut DuckAppender,v:DuckTime)->u32{
+    let Some(n)=checked_time(v.micros)else{return 1;};
+    unsafe{append_native(p,Some(Value::Time(n)))}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_timestamp(p:*mut DuckAppender,v:DuckTimestamp)->u32{
+    let Some(n)=import_timestamp(v.micros)else{return 1;};
+    unsafe{append_native(p,Some(Value::Timestamp(n)))}
+}
 #[no_mangle]pub unsafe extern "C" fn duckdb_append_interval(p:*mut DuckAppender,v:DuckInterval)->u32{
     unsafe{append_native(p,Some(Value::Interval(crate::temporal::Interval{months:v.months,days:v.days,micros:v.micros})))}
 }
@@ -2085,6 +2102,30 @@ mod tests{
             assert!(duckdb_is_finite_timestamp(ts));
             duckdb_destroy_result(&mut r);duckdb_destroy_prepare(&mut stmt);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
+    }
+    #[test]fn temporal_values_and_vectors_share_upstream_sentinels(){
+        unsafe{
+            let mut d=duckdb_create_date(DuckDate{days:-i32::MAX});
+            assert!(!d.is_null());assert_eq!(duckdb_get_date(d).days,-i32::MAX);
+            assert!(matches!(owned_value(d).map(|v|&v.value),Some(Value::Date(i32::MIN))));
+            duckdb_destroy_value(&mut d);
+            assert!(duckdb_create_date(DuckDate{days:i32::MIN}).is_null());
+            assert!(duckdb_create_time(DuckTime{micros:-1}).is_null());
+            let mut t=duckdb_create_timestamp_ns(DuckTimestampNs{nanos:-i64::MAX});
+            assert!(!t.is_null());assert_eq!(duckdb_get_timestamp_ns(t).nanos,-i64::MAX);
+            assert!(matches!(owned_value(t).map(|v|&v.value),Some(Value::TimestampNs(i64::MIN))));
+            duckdb_destroy_value(&mut t);
+        }
+        let mut d=DuckVector::new(VectorShape::new(T::Date).unwrap(),1,true).unwrap();
+        d.write_value(0,&Value::Date(i32::MIN)).unwrap();
+        assert_eq!(d.read::<i32>(0).unwrap(),-i32::MAX);
+        assert_eq!(d.read_value(0).unwrap(),Value::Date(i32::MIN));
+        assert!(d.write_value(0,&Value::Date(-i32::MAX)).is_err());
+        let mut t=DuckVector::new(VectorShape::new(T::TimestampNs).unwrap(),1,true).unwrap();
+        t.write_value(0,&Value::TimestampNs(i64::MIN)).unwrap();
+        assert_eq!(t.read::<i64>(0).unwrap(),-i64::MAX);
+        assert_eq!(t.read_value(0).unwrap(),Value::TimestampNs(i64::MIN));
+        t.write(0,i64::MIN).unwrap();assert!(t.read_value(0).is_err());
     }
     #[test]fn temporal_abi_coordinates_do_not_alias_infinity(){
         assert_eq!(import_date(-i32::MAX),Some(i32::MIN));
