@@ -149,7 +149,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
 fn mutation(s:&Statement)->bool {
     match s{
         Statement::Returning(inner,_)|Statement::ConditionalDdl(inner)=>mutation(inner),
-        _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::CreateType(..)|Statement::DropType(..)|Statement::CreateSchema(..)|Statement::DropSchema(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
+        _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::CreateType(..)|Statement::DropType(..)|Statement::CreateSchema(..)|Statement::DropSchema(..)|Statement::CreateIndex(..)|Statement::DropIndex(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
     }
 }
 fn u64_at(bytes:&[u8])->u64 {
@@ -282,7 +282,7 @@ fn recover(db:&mut Database,file:&mut File,meta:SnapshotMeta)->Result<(u64,u64),
         if u64::from_le_bytes(digest)!=checksum(&h,&bytes) {
             return Err(invalid("journal checksum mismatch").into());
         }
-        let physical=bytes.starts_with(mvcc_wal::MAGIC);
+        let physical=mvcc_wal::is_record(&bytes);
         if !physical&&bytes.len()>MAX_RECORD{return Err(invalid("legacy journal record limit").into());}
         if sequence>meta.sequence{
             if physical{mvcc_wal::apply(db,&bytes)?;}

@@ -355,6 +355,7 @@ pub(crate) enum ReturnItem{Star,Column(Name,Option<String>)}
 pub(crate) enum Statement {
     ConditionalDdl(Box<Statement>),
     CreateSchema(String),DropSchema(String,bool),
+    CreateIndex(String,String,Vec<String>,bool),DropIndex(String),
     CreateType(String,LogicalType),DropType(String),
     Returning(Box<Statement>,Vec<ReturnItem>),
     Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>,ConflictAction),
@@ -2631,6 +2632,22 @@ impl Parser<'_> {
         }else if self.eat("rollback")||self.eat("abort"){
             if !self.eat("transaction"){self.eat("work");}Ok(Statement::Rollback)
         }else if self.eat("create"){
+            let unique=self.eat("unique");
+            if unique||self.eat("index"){
+                if unique{self.word("index")?;}
+                let conditional=if self.eat("if"){self.word("not")?;self.word("exists")?;true}else{false};
+                let index=self.base_object_name()?;
+                self.word("on")?;
+                let table=self.base_object_name()?;
+                let columns=self.key_columns(false)?.columns;
+                // Unqualified index names belong to the owning table's
+                // schema. Qualified names must name that same schema.
+                let (schema,_)=object_parts(&table).ok_or("invalid index table")?;
+                let (index_schema,index_name)=object_parts(&index).ok_or("invalid index name")?;
+                if index_schema!="main"&&index_schema!=schema{return Err("index and table must share a schema".into());}
+                let stmt=Statement::CreateIndex(object_key(schema,index_name),table,columns,unique);
+                return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
+            }
             if self.eat("schema"){
                 let conditional=if self.eat("if"){self.word("not")?;self.word("exists")?;true}else{false};
                 let stmt=Statement::CreateSchema(self.ident()?);
@@ -2805,6 +2822,11 @@ impl Parser<'_> {
             }else{return Err("unsupported ALTER TABLE action".into());};
             Ok(Statement::Alter(table,action))
         }else if self.eat("drop"){
+            if self.eat("index"){
+                let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
+                let stmt=Statement::DropIndex(self.base_object_name()?);
+                return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
+            }
             if self.eat("schema"){
                 let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
                 let name=self.ident()?;

@@ -5,7 +5,9 @@
 //! Dictionary suffixes preserve physical coordinates across recovery.
 use super::*;
 
-pub(in crate::database) const MAGIC:&[u8;8]=b"\0RDMVC02";
+pub(in crate::database) const MAGIC:&[u8;8]=b"\0RDMVC03";
+const LEGACY_MAGIC:&[u8;8]=b"\0RDMVC02";
+pub(in crate::database) fn is_record(bytes:&[u8])->bool{bytes.starts_with(MAGIC)||bytes.starts_with(LEGACY_MAGIC)}
 pub(in crate::database) const MAX_RECORD:usize=32*1024*1024;
 
 struct Bounded{bytes:Vec<u8>,limit:usize,overflow:bool}
@@ -144,9 +146,10 @@ pub(in crate::database) fn encode(old:&Database,new:&Database,names:&BTreeSet<St
         let mut e=Encoder::new(&mut sink);
         e.put(MAGIC)?;
         write_type_aliases(&mut e,&new.type_aliases)?;
+        write_schemas(&mut e,&new.schemas)?;
         e.count(names.len())?;
         for name in names{
-            e.name(name)?;
+            e.object_name(name)?;
             if let Some(entry)=new.catalog.get(name){
                 e.u8(1)?;write_table(&mut e,old.catalog.get(name),entry)?;
             }else{e.u8(0)?;}
@@ -251,13 +254,14 @@ pub(in crate::database) fn apply(db:&mut Database,bytes:&[u8])->Result<(),Databa
     if bytes.len()>MAX_RECORD{return Err(invalid("MVCC record limit").into());}
     let mut d=Decoder::new(bytes,bytes.len() as u64)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    if &magic!=MAGIC{return Err(invalid("MVCC record magic").into());}
+    if !is_record(&magic){return Err(invalid("MVCC record magic").into());}
     let aliases=read_type_aliases(&mut d)?;
+    let schemas=if &magic==MAGIC{read_schemas(&mut d)?}else{db.schemas.clone()};
     // A commit can replace all max_tables old names with new names.
     let n=d.count(db.limits.max_tables.saturating_mul(2))?;
     let mut edits=BTreeMap::new();let mut remaining=MAX_CELLS;
     for _ in 0..n{
-        let name=d.name()?;
+        let name=d.object_name()?;
         if edits.contains_key(&name){return Err(invalid("duplicate MVCC table edit").into());}
         let entry=match d.u8()?{
             0=>{
@@ -288,13 +292,16 @@ pub(in crate::database) fn apply(db:&mut Database,bytes:&[u8])->Result<(),Databa
             None=>db.catalog.remove(&name)};
         backup.insert(name,previous);
     }
-    if let Err(e)=super::super::foreign::validate_catalog(&db.catalog){
+    let validation=validate_object_schemas(&db.catalog,&aliases,&schemas)
+        .map_err(DatabaseError::from)
+        .and_then(|_|super::super::foreign::validate_catalog(&db.catalog));
+    if let Err(e)=validation{
         for (name,entry) in backup{
             match entry{Some(entry)=>{db.catalog.insert(name,entry);},None=>{db.catalog.remove(&name);}}
         }
         return Err(e);
     }
-    db.type_aliases=aliases;Ok(())
+    db.type_aliases=aliases;db.schemas=schemas;Ok(())
 }
 
 #[cfg(test)]

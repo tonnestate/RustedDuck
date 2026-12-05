@@ -20,7 +20,7 @@ pub(super) fn targets(entry:&Entry,action:&ConflictAction)->Result<Vec<Vec<usize
         ConflictAction::Ignore(names)|ConflictAction::Update(names,_)=>names.as_ref(),
         ConflictAction::Replace=>None,
     };
-    let immediate=entry.keys.iter().filter(|key|!key.deferred).collect::<Vec<_>>();
+    let immediate=entry.keys.iter().filter(|key|key.unique&&!key.deferred).collect::<Vec<_>>();
     if immediate.is_empty(){return Err(error("ON CONFLICT requires an immediate UNIQUE or PRIMARY KEY"));}
     if action.updates()&&names.is_none()&&immediate.len()!=1{
         return Err(error("UPSERT requires an explicit conflict target for multiple keys"));

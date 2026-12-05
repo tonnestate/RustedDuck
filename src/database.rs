@@ -344,21 +344,24 @@ fn validate_check_block(programs:&[crate::predicate::FilterProgram],block:&mut P
     Ok(())
 }
 #[derive(Clone,Debug)]
-struct KeyConstraint{columns:Vec<usize>,primary:bool,deferred:bool}
+struct KeyConstraint{columns:Vec<usize>,primary:bool,deferred:bool,index_name:Option<String>,unique:bool}
 fn bind_key(spec:sql::KeySpec,names:&[String])->Result<KeyConstraint,DatabaseError>{
     let columns=spec.columns.iter().map(|name|names.iter().position(|n|n==name)
         .ok_or_else(||error(format!("unknown key column {name}")))).collect::<Result<Vec<_>,_>>()?;
-    Ok(KeyConstraint{columns,primary:spec.primary,deferred:spec.deferred})
+    Ok(KeyConstraint{columns,primary:spec.primary,deferred:spec.deferred,index_name:None,unique:true})
 }
 fn validate_key_schema(keys:&[KeyConstraint],width:usize,flags:&[bool])->Result<(),DatabaseError>{
     if keys.len()>sql::MAX_KEYS||flags.len()!=width{return Err(error("key schema limit"));}
-    let mut primary=false;let mut seen=BTreeSet::new();
+    let mut primary=false;let mut seen=BTreeSet::new();let mut indexes=BTreeSet::new();
     for key in keys{
         if key.columns.is_empty()||key.columns.len()>sql::MAX_KEY_COLUMNS||
             key.columns.iter().any(|&i|i>=width){return Err(error("invalid key columns"));}
         let mut sorted=key.columns.clone();sorted.sort_unstable();sorted.dedup();
         if sorted.len()!=key.columns.len(){return Err(error("duplicate key column"));}
-        if !seen.insert(sorted){return Err(error("duplicate key constraint"));}
+        if let Some(name)=&key.index_name{
+            if key.primary||key.deferred||!sql::object_parts(name).is_some_and(|(schema,_)|schema=="main")||
+                !indexes.insert(name){return Err(error("invalid named index schema"));}
+        }else if !key.unique||!seen.insert(sorted){return Err(error("invalid or duplicate key constraint"));}
         if key.primary{
             if primary||key.columns.iter().any(|&i|!flags[i]){return Err(error("invalid PRIMARY KEY schema"));}
             primary=true;
@@ -442,7 +445,7 @@ fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys
     const MAX_EXACT_KEYS:usize=1_048_576;
     const MAX_EXACT_CELLS:usize=8_388_608;
     let count=table.block_count().checked_add(append.len()).ok_or(QueryError::Overflow)?;
-    for key in keys{
+    for key in keys.iter().filter(|key|key.unique){
         let lanes=key_lanes(types,key);
         let mut axes=vec![lanes[0],*lanes.last().expect("nonempty key")];
         if lanes.len()>2{axes.push(lanes[1]);axes.push(lanes[lanes.len()-2]);}
@@ -622,6 +625,46 @@ impl Database{
     pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),type_aliases:BTreeMap::new(),schemas:BTreeSet::new(),limits,transaction:None,random_state:RandomState::default(),main_scope_active:false}}
     pub fn in_transaction(&self)->bool{self.transaction.is_some()}
     pub fn column_types(&self,name:&str)->Option<&[LogicalType]>{self.catalog.get(name).map(|e|e.types.as_slice())}
+    // Index descriptors are part of the owning table's immutable
+    // catalog entry. Their local name follows schema-local ownership.
+    fn index_owner(&self,index:&str)->Option<&str>{
+        let (schema,name)=sql::object_parts(index)?;
+        self.catalog.iter().find_map(|(table,entry)|{
+            let (owner_schema,_)=sql::object_parts(table)?;
+            (owner_schema==schema&&entry.keys.iter().any(|k|k.index_name.as_deref()==Some(name)))
+                .then_some(table.as_str())
+        })
+    }
+    pub fn index_exists(&self,index:&str)->bool{self.index_owner(index).is_some()}
+    pub fn index_names(&self)->Vec<String>{
+        self.catalog.iter().flat_map(|(table,entry)|{
+            let schema=sql::object_parts(table).map_or("main",|(schema,_)|schema);
+            entry.keys.iter().filter_map(move |key|key.index_name.as_ref().map(|name|sql::object_key(schema,name)))
+        }).collect()
+    }
+    fn create_index(&mut self,index:String,table:String,columns:Vec<String>,unique:bool)->Result<ResultSet,DatabaseError>{
+        self.require_object_schema(&index)?;
+        if self.index_exists(&index){return Err(error("index already exists"));}
+        let (schema,name)=sql::object_parts(&index).ok_or_else(||error("invalid index name"))?;
+        if sql::object_parts(&table).map(|p|p.0)!=Some(schema){return Err(error("index schema mismatch"));}
+        let entry=self.catalog.get_mut(&table).ok_or_else(||error("unknown index table"))?;
+        let mut key=bind_key(sql::KeySpec{columns,primary:false,deferred:false},&entry.names)?;
+        key.index_name=Some(name.to_owned());key.unique=unique;
+        if unique&&key.columns.iter().any(|&i|entry.types[i]==LogicalType::Interval){
+            return Err(error("INTERVAL key normalization not yet supported"));
+        }
+        let mut keys=entry.keys.clone();keys.push(key);
+        validate_key_schema(&keys,entry.types.len(),&entry.not_null)?;
+        validate_keys(&entry.table,&[],&entry.types,&keys[keys.len()-1..],None)?;
+        entry.keys=keys;Ok(ResultSet::Affected(0))
+    }
+    fn drop_index(&mut self,index:&str)->Result<ResultSet,DatabaseError>{
+        let owner=self.index_owner(index).ok_or_else(||error("unknown index"))?.to_owned();
+        let (_,name)=sql::object_parts(index).ok_or_else(||error("invalid index name"))?;
+        let entry=self.catalog.get_mut(&owner).expect("bound index owner");
+        entry.keys.retain(|key|key.index_name.as_deref()!=Some(name));
+        Ok(ResultSet::Affected(0))
+    }
     pub fn schema_exists(&self,name:&str)->bool{name=="main"||self.schemas.contains(name)}
     pub fn schema_names(&self)->impl Iterator<Item=&str>{std::iter::once("main").chain(self.schemas.iter().map(String::as_str))}
     pub fn schema_column_types(&self,schema:&str,name:&str)->Option<&[LogicalType]>{
@@ -984,6 +1027,13 @@ impl Database{
                 self.require_object_schema(&to)?;
                 if !self.catalog.contains_key(name){return Err(error("unknown table"));}
                 if self.catalog.contains_key(&to){return Err(error("table already exists"));}
+                let entry=self.catalog.get(name).expect("validated table");
+                let (schema,_)=sql::object_parts(&to).ok_or_else(||error("invalid table name"))?;
+                for index in entry.keys.iter().filter_map(|key|key.index_name.as_ref()){
+                    if self.index_owner(&sql::object_key(schema,index)).is_some_and(|owner|owner!=name){
+                        return Err(error("index name conflict in target schema"));
+                    }
+                }
                 let entry=self.catalog.remove(name).expect("validated table");
                 self.catalog.insert(to,entry);
                 return Ok(ResultSet::Affected(0));
@@ -1101,6 +1151,8 @@ impl Database{
                     Statement::Drop(name)=>!self.catalog.contains_key(name),
                     Statement::DropType(name)=>!self.type_aliases.contains_key(name),
                     Statement::CreateSchema(name)=>self.schema_exists(name),
+                    Statement::CreateIndex(name,..)=>self.index_exists(name),
+                    Statement::DropIndex(name)=>!self.index_exists(name),
                     Statement::DropSchema(name,_)=>!self.schema_exists(name),
                     _=>return Err(error("invalid conditional DDL")),
                 };
@@ -1154,6 +1206,8 @@ impl Database{
             Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
             Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
             Statement::CreateSchema(name)=>self.create_schema(name),
+            Statement::CreateIndex(index,table,columns,unique)=>self.create_index(index,table,columns,unique),
+            Statement::DropIndex(name)=>self.drop_index(&name),
             Statement::DropSchema(name,cascade)=>self.drop_schema(&name,cascade),
             Statement::CreateType(name,ty)=>{
                 self.require_object_schema(&name)?;
@@ -1814,7 +1868,7 @@ mod algebraic_key_tests{
         let block=|base|PredicateBlock::from_columns(16,vec![
             Column::constant(Some(0),16),Column::affine(base,1,16).unwrap()],cache_limit()).unwrap();
         let table=Table::new(2,vec![block(0)]).unwrap();
-        let keys=vec![KeyConstraint{columns:vec![0,1],primary:true,deferred:false}];
+        let keys=vec![KeyConstraint{columns:vec![0,1],primary:true,deferred:false,index_name:None,unique:true}];
         let types=[LogicalType::BigInt;2];let dirty=BTreeSet::from([1usize]);
         validate_keys(&table,&[block(16)],&types,&keys,Some(&dirty)).unwrap();
         assert!(validate_keys(&table,&[block(8)],&types,&keys,Some(&dirty)).is_err());
@@ -1825,7 +1879,7 @@ mod algebraic_key_tests{
             Column::affine(30,-2,16).unwrap(),Column::constant(Some(7),16)],cache_limit()).unwrap();
         let table=Table::new(2,vec![old]).unwrap();
         let types=[LogicalType::BigInt;2];
-        let keys=[KeyConstraint{columns:vec![0,1],primary:false,deferred:false}];
+        let keys=[KeyConstraint{columns:vec![0,1],primary:false,deferred:false,index_name:None,unique:true}];
         let dirty=BTreeSet::from([1usize]);
         let block=|a,b|PredicateBlock::from_columns(1,vec![
             Column::constant(Some(a),1),Column::constant(Some(b),1)],cache_limit()).unwrap();
@@ -1843,7 +1897,7 @@ mod algebraic_key_tests{
         assert!(block_key_injective(&first,&[0]));
         assert!(block_key_injective(&second,&[0]));
         let table=Table::new(1,vec![first,second]).unwrap();
-        let keys=vec![KeyConstraint{columns:vec![0],primary:true,deferred:false}];
+        let keys=vec![KeyConstraint{columns:vec![0],primary:true,deferred:false,index_name:None,unique:true}];
         validate_keys(&table,&[],&[LogicalType::BigInt],&keys,None).unwrap();
         let duplicate=block(Column::affine(8,1,16).unwrap());
         assert!(validate_keys(&table,&[duplicate],&[LogicalType::BigInt],&keys,

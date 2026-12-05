@@ -387,6 +387,7 @@ impl MvccDatabase{
         };
         verify_indices(&candidate,&indices)?;
         for entry in candidate.catalog.values(){super::validate_deferred_keys(entry)?;}
+        super::foreign::validate_catalog(&candidate.catalog)?;
         // Durable data and its manifest must be published before the
         // new in-process generation/row identities become observable.
         let names=if tx.type_ddl{
@@ -492,6 +493,11 @@ impl Transaction{
                     Statement::Select(_)=>false,
                     Statement::Create(name,..)|Statement::CreateAs(name,..)|Statement::Drop(name)=>{
                         names.push(name.clone());false
+                    }
+                    Statement::CreateIndex(_,table,..)=>{names.push(table.clone());false}
+                    Statement::DropIndex(index)=>{
+                        if let Some(table)=self.view.index_owner(index){names.push(table.to_owned());}
+                        false
                     }
                     Statement::Alter(name,action)=>{
                         names.push(name.clone());
@@ -1201,5 +1207,68 @@ mod deferred_key_tests{
             assert!(c.commit().is_err());c.rollback().unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod transactional_index_tests{
+    use super::*;
+    #[test]
+    fn index_ddl_is_snapshot_local_and_rollback_safe(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        a.begin().unwrap();a.execute("CREATE UNIQUE INDEX ux ON t(x)").unwrap();
+        assert!(a.active.as_ref().unwrap().view.index_exists("ux"));
+        b.begin().unwrap();assert!(!b.active.as_ref().unwrap().view.index_exists("ux"));b.rollback().unwrap();
+        a.rollback().unwrap();a.execute("CREATE INDEX ux ON t(x)").unwrap();
+        a.execute("INSERT INTO t VALUES (1),(1)").unwrap();
+        a.begin().unwrap();a.execute("DROP INDEX ux").unwrap();a.rollback().unwrap();
+        assert!(a.execute("CREATE INDEX ux ON t(x)").is_err());
+        a.execute("DROP INDEX IF EXISTS ux").unwrap();
+        assert!(a.execute("CREATE UNIQUE INDEX ux ON t(x)").is_err());
+    }
+    #[test]
+    fn unique_index_guards_commit_and_drop_releases_constraint(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        a.execute("CREATE UNIQUE INDEX ux ON t(x)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("INSERT INTO t VALUES (1)").unwrap();b.execute("INSERT INTO t VALUES (1)").unwrap();
+        a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
+        a.execute("DROP INDEX ux").unwrap();a.execute("INSERT INTO t VALUES (1)").unwrap();
+    }
+    #[test]
+    fn independent_table_index_name_collision_rejected(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(x BIGINT)").unwrap();a.execute("CREATE TABLE u(x BIGINT)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("CREATE INDEX ix ON t(x)").unwrap();b.execute("CREATE INDEX ix ON u(x)").unwrap();
+        a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
+        a.execute("DROP TABLE t").unwrap();a.execute("CREATE INDEX ix ON u(x)").unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn scoped_index_survives_physical_wal_checkpoint_and_compaction(){
+        let root=std::env::temp_dir().join(format!("rd-index-{}-{}",std::process::id(),super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("db");
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            c.execute("CREATE SCHEMA s; CREATE TABLE s.t(x BIGINT); CREATE UNIQUE INDEX ix ON s.t(x)").unwrap();
+            c.execute("INSERT INTO s.t VALUES (1)").unwrap();
+        }
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            assert!(c.execute("INSERT INTO s.t VALUES (1)").is_err());
+            c.execute("CREATE INDEX IF NOT EXISTS ix ON s.t(x)").unwrap();
+            db.checkpoint().unwrap();db.compact().unwrap();
+        }
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            c.execute("DROP INDEX s.ix").unwrap();c.execute("INSERT INTO s.t VALUES (1)").unwrap();
+            c.execute("DROP SCHEMA s CASCADE").unwrap();
+        }
+        let db=MvccDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.connect().execute("CREATE TABLE s.t(x BIGINT)").is_err());
+        drop(db);std::fs::remove_dir_all(root).unwrap();
     }
 }

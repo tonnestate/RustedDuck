@@ -28,7 +28,7 @@ fn binding(child:&Entry,parent:&Entry,fk:&ForeignSpec)->Result<(Vec<usize>,Vec<u
         return Err(error("foreign key requires matching logical types"));
     }
     let mut canonical=right.clone();canonical.sort_unstable();
-    if !parent.keys.iter().any(|k|{let mut c=k.columns.clone();c.sort_unstable();!k.deferred&&c==canonical}){
+    if !parent.keys.iter().any(|k|{let mut c=k.columns.clone();c.sort_unstable();k.unique&&!k.deferred&&k.index_name.is_none()&&c==canonical}){
         return Err(error("foreign key target is not a primary or unique key"));
     }
     Ok((left,right))
@@ -204,7 +204,14 @@ pub(super) fn validate_impact(catalog:&Catalog,name:&str,first:usize,outgoing:&[
     Ok(())
 }
 pub(super) fn validate_catalog(catalog:&Catalog)->Result<(),DatabaseError>{
+    // Schema-wide index names must also remain unique after independent
+    // table transactions are merged, and on every recovery path.
+    let mut indexes=std::collections::BTreeSet::new();
     for (name,entry) in catalog{
+        let schema=crate::sql::object_parts(name).map_or("main",|(schema,_)|schema);
+        for index in entry.keys.iter().filter_map(|key|key.index_name.as_ref()){
+            if !indexes.insert((schema,index.as_str())){return Err(error("duplicate index name in schema"));}
+        }
         validate_schema(name,entry,catalog)?;
         let mut work=MAX_WORK;
         for f in &entry.foreign{check(entry,&catalog[&f.parent],f,0,false,&mut work)?;}
