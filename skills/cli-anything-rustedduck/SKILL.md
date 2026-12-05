@@ -140,6 +140,28 @@ The example commit and budget are illustrative. Supply explicit critical candida
 
 The response contains the selected context manifest, payloads, candidate dispositions, and a nested retrieval receipt with original ranked results and graph path handles. Folded results remain recoverable through their exact revision and snapshot. Retrieval paths are source references, not a guarantee that every relation payload was selected into working context. Search path allocation and receipt sizes are bounded independently of payload transfer. The operation never modifies the database.
 
+## Native SQL over knowledge snapshots
+
+Use `knowledge_sql` for joins, filters, aggregation and other supported native SELECT expressions over an exact historical commit. The same RustedDuck SQL executor, dictionary and columnar blocks process the projected rows.
+
+```json
+{"op":"knowledge_sql","at":"1","sql":"SELECT review_state, COUNT(*) AS n FROM knowledge_objects GROUP BY review_state"}
+```
+
+The example commit is illustrative. Available relations:
+
+- `knowledge_snapshot`: commit_id, snapshot_digest, includes_payload, object_count, declaration_count, dependency_count, association_count.
+- `knowledge_objects`: object_kind, object_name, digest, review_state, payload_bytes, payload.
+- `knowledge_declarations`: target_kind, target_name, target_digest, declaration_type, target_state, target_pin_matches, premise_count.
+- `knowledge_dependencies`: target_kind, target_name, target_digest, source_kind, source_name, source_digest, declaration_type, target_pin_matches, source_pin_matches, source_state.
+- `knowledge_associations`: relation_name, relation_digest, source_kind, source_name, source_digest, target_kind, target_name, target_digest, label, active.
+
+Join using both object kind and name, and compare the digest when matching exact historical revisions. Stale declarations and associations are retained in the diagnostic relations. They are not current facts. The payload column is NULL unless `include_payload` is explicitly true; inclusion is bounded and may fail instead of truncating. Optional budget fields `projection_rows`, `projection_bytes`, `payload_bytes`, `result_rows` accept decimal strings and tighten the server limits.
+
+The JSON response includes columns, rows, commit, snapshot digest and projection statistics. Scalars use NULL, boolean and string values, with tagged decimal-string integers, unsigned counts, decimals, floating values and hex binary values. Other SQL result types are rejected by this initial JSON adapter; the embedded Rust view returns the native ResultSet. SELECT only; DDL, DML and transaction statements are rejected.
+
+The projected catalog is detached, bounded and read-only with respect to the knowledge store. The embedded Rust API can reuse one view for multiple queries; the JSON operation constructs one projection per call. This is not a shared durable SQL/write transaction or live federated join with another database file.
+
 ## Error handling
 
 For `stale_head`, reread the head and reconcile the change before issuing another write. For `stale_revision`, recover current evidence rather than rewriting the original claim. For `review_required`, resolve missing or stale premises. Do not automatically retry `publication_uncertain`, `poisoned` or `storage_error`: close the process, reopen the store and inspect the committed state first.
@@ -148,4 +170,4 @@ For `stale_head`, reread the head and reconcile the change before issuing anothe
 
 This native JSON-lines interface follows CLI-Anything's machine-readable CLI and skill discovery approach without embedding its runtime. It is not a registered CLI-Hub package and has not been validated against CLI-Anything's installers.
 
-The future independent MariaDB dialect/protocol adapter must target the shared native execution and storage interfaces, not implement another database kernel. Full SQL/catalog integration with the knowledge store, model-calibrated CogC token estimation and procedural compression, and complete MariaDB compatibility remain separate engineering obligations.
+The future independent MariaDB dialect/protocol adapter must target the shared native execution and storage interfaces, not implement another database kernel. Shared durable SQL/catalog write integration with the knowledge store, model-calibrated CogC token estimation and procedural compression, and complete MariaDB compatibility remain separate engineering obligations.
