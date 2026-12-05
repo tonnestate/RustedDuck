@@ -70,6 +70,60 @@ impl Database{
         Some(names)
     }
 
+    /// A narrower certificate for one ordinary BIGINT table. All names
+    /// influencing projection, predicates and ordering must resolve exactly.
+    /// Unsupported forms continue through the existing table-level scope.
+    pub(crate) fn paired_select_columns(&self,statement:&str)->Option<(String,BTreeSet<String>)>{
+        let tables=self.paired_select_tables(statement)?;
+        let Statement::Select(s)=sql::parse_with_types(statement,&self.type_aliases).ok()? else{return None;};
+        if tables.len()!=1||s.relations.len()!=1||!s.equalities.is_empty()||
+            !s.range_comparisons.is_empty()||!s.joins.is_empty()||
+            s.distinct.is_some()||s.distinct_args.iter().any(|b|*b)||!s.groups.is_empty(){
+            return None;
+        }
+        let r=&s.relations[0];
+        let entry=self.catalog.get(&r.table)?;
+        if entry.types.iter().any(|t|*t!=LogicalType::BigInt)||
+            !entry.keys.is_empty()||!entry.checks.is_empty()||!entry.foreign.is_empty(){
+            return None;
+        }
+        let mut columns=BTreeSet::new();
+        let mut add=|n:&Name|{
+            if n.qualifier.as_ref().is_some_and(|q|q!=&r.alias)||
+                entry.names.iter().filter(|c|*c==&n.column).count()!=1{return false;}
+            columns.insert(n.column.clone());true
+        };
+        for item in &s.items{
+            match item{
+                Item::Column(n)|Item::Aggregate(_,Some(n))=>if !add(n){return None;},
+                Item::Aggregate(Agg::Count,None)=>{},
+                _=>return None,
+            }
+        }
+        fn predicate(c:&Condition,depth:usize,add:&mut impl FnMut(&Name)->bool)->bool{
+            if depth>64{return false;}
+            match c{
+                Condition::Compare(n,..)|Condition::RealCompare(n,..)|Condition::TextCompare(n,..)|
+                Condition::IsNull(n)|Condition::Truth(n)=>add(n),
+                Condition::ColumnCompare(a,_,b)=>add(a)&&add(b),
+                Condition::Constant(_)=>true,
+                Condition::And(a,b)|Condition::Or(a,b)=>predicate(a,depth+1,add)&&predicate(b,depth+1,add),
+                Condition::Not(a)=>predicate(a,depth+1,add),
+                _=>false,
+            }
+        }
+        if s.filter.as_ref().is_some_and(|c|!predicate(c,0,&mut add)){return None;}
+        // Output aliases and positional orders are intentionally not resolved
+        // here: they fall back to table scope rather than guessing.
+        for order in &s.order{
+            let OrderKey::Column(n)=&order.key else{return None;};
+            if s.aliases.iter().flatten().any(|alias|alias==&n.column)||!add(n){return None;}
+        }
+        drop(add);
+        if columns.is_empty()||columns.len()>4096{return None;}
+        Some((r.table.clone(),columns))
+    }
+
     pub(crate) fn execute_snapshot_select(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
         let stmt=sql::parse_with_types(statement,&self.type_aliases).map_err(DatabaseError::Sql)?;
         match stmt{
