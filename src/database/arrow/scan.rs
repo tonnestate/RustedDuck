@@ -34,6 +34,103 @@ pub trait ArrowScanSource:Send+Sync{
     fn scan(&self,request:&ArrowScanRequest)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>;
 }
 
+/// Owned IPC file or stream. Decoding uses Arrow's projected reader;
+/// integer/NULL predicates are evaluated before native row conversion.
+/// Each scan reopens the same immutable bytes.
+pub struct IpcScanSource{
+    bytes:Arc<[u8]>,schema:SchemaRef,file:bool,
+}
+impl IpcScanSource{
+    pub fn try_new(bytes:Vec<u8>)->Result<Self,ArrowError>{
+        if bytes.len()>MAX_BATCH_BYTES{return Err(invalid("Arrow IPC source byte limit"));}
+        let file=bytes.starts_with(b"ARROW1");
+        let bytes:Arc<[u8]>=bytes.into();
+        let schema=Self::open(bytes.clone(),file,None)?.schema();
+        registration_schema(schema.as_ref()).map_err(db_error)?;
+        Ok(Self{bytes,schema,file})
+    }
+    fn open(bytes:Arc<[u8]>,file:bool,projection:Option<Vec<usize>>)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>{
+        let input=std::io::Cursor::new(bytes);
+        if file{Ok(Box::new(arrow_ipc::reader::FileReader::try_new(input,projection)?))}
+        else{Ok(Box::new(arrow_ipc::reader::StreamReader::try_new(input,projection)?))}
+    }
+}
+impl ArrowScanSource for IpcScanSource{
+    fn schema(&self)->SchemaRef{self.schema.clone()}
+    fn scan(&self,request:&ArrowScanRequest)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>{
+        if request.projection.is_empty()||request.projection.iter().any(|&i|i>=self.schema.fields().len())||
+            request.projection.windows(2).any(|p|p[0]>=p[1]){return Err(invalid("invalid Arrow scan projection"));}
+        let reader=Self::open(self.bytes.clone(),self.file,Some(request.projection.clone()))?;
+        if let Some(predicate)=&request.predicate{
+            let schema=reader.schema();
+            let types=schema.fields().iter().map(|f|logical_type(f)).collect::<Result<Vec<_>,_>>()?;
+            Ok(Box::new(PushdownReader{reader,schema,types,projection:request.projection.clone(),predicate:predicate.clone(),failed:false}))
+        }else{Ok(reader)}
+    }
+}
+struct PushdownReader{
+    reader:Box<dyn RecordBatchReader+Send>,schema:SchemaRef,types:Vec<T>,
+    projection:Vec<usize>,predicate:ArrowScanPredicate,failed:bool,
+}
+impl PushdownReader{
+    fn cell(&self,batch:&RecordBatch,column:usize,row:usize)->Result<Value,ArrowError>{
+        let i=self.projection.binary_search(&column).map_err(|_|invalid("predicate column not projected"))?;
+        value(batch.column(i).as_ref(),self.types[i],row)
+    }
+    fn evaluate(&self,p:&ArrowScanPredicate,batch:&RecordBatch,row:usize)->Result<Option<bool>,ArrowError>{
+        use ArrowScanPredicate as P;
+        Ok(match p{
+            P::Constant(v)=>Some(*v),
+            P::IsNull{column}=>Some(self.cell(batch,*column,row)?==Value::Null),
+            P::Integer{column,op,value:rhs}=>{
+                let lhs=match self.cell(batch,*column,row)?{
+                    Value::Null=>None,
+                    Value::Integer(n)=>Some(n),
+                    Value::Unsigned(n)|Value::Count(n)=>Some(i128::try_from(n).map_err(|_|invalid("integer predicate range"))?),
+                    _=>return Err(invalid("integer predicate type")),
+                };
+                match (lhs,*rhs){
+                    (Some(a),Some(b))=>Some(match op{Compare::Eq=>a==b,Compare::Ne=>a!=b,Compare::Lt=>a<b,Compare::Le=>a<=b,Compare::Gt=>a>b,Compare::Ge=>a>=b}),
+                    _=>None,
+                }
+            }
+            P::And(a,b)=>{
+                let a=self.evaluate(a,batch,row)?;let b=self.evaluate(b,batch,row)?;
+                match (a,b){(Some(false),_)|(_,Some(false))=>Some(false),(Some(true),Some(true))=>Some(true),_=>None}
+            }
+            P::Or(a,b)=>{
+                let a=self.evaluate(a,batch,row)?;let b=self.evaluate(b,batch,row)?;
+                match (a,b){(Some(true),_)|(_,Some(true))=>Some(true),(Some(false),Some(false))=>Some(false),_=>None}
+            }
+            P::Not(a)=>self.evaluate(a,batch,row)?.map(|v|!v),
+        })
+    }
+}
+impl Iterator for PushdownReader{
+    type Item=Result<RecordBatch,ArrowError>;
+    fn next(&mut self)->Option<Self::Item>{
+        if self.failed{return None;}
+        let batch=self.reader.next()?;
+        let result=batch.and_then(|batch|{
+            if batch.schema().as_ref()!=self.schema.as_ref()||
+                batch.num_rows().saturating_mul(batch.num_columns())>MAX_CELLS||batch.get_array_memory_size()>MAX_BATCH_BYTES{
+                return Err(invalid("Arrow pushdown input schema/resource limit"));
+            }
+            let mask=(0..batch.num_rows()).map(|r|self.evaluate(&self.predicate,&batch,r).map(|v|v==Some(true))).collect::<Result<Vec<_>,_>>()?;
+            if mask.iter().all(|&v|v){return Ok(batch);}
+            // Avoid copying even for a nontrivial contiguous match.
+            if let Some(first)=mask.iter().position(|&v|v){
+                let end=mask.iter().rposition(|&v|v).expect("first true")+1;
+                if mask[first..end].iter().all(|&v|v){return Ok(batch.slice(first,end-first));}
+            }else{return Ok(batch.slice(0,0));}
+            arrow_select::filter::filter_record_batch(&batch,&BooleanArray::from(mask))
+        });
+        if result.is_err(){self.failed=true;}
+        Some(result)
+    }
+}
+impl RecordBatchReader for PushdownReader{fn schema(&self)->SchemaRef{self.schema.clone()}}
+
 pub(in crate::database) fn all_columns(schema:&Schema)->ArrowScanRequest{
     ArrowScanRequest{projection:(0..schema.fields().len()).collect(),predicate:None}
 }
