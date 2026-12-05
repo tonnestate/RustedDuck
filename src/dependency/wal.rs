@@ -208,6 +208,16 @@ impl MathematicalWal{
     pub fn apply(&mut self,edits:Vec<(NodeId,Value)>,max_work:usize)->Result<DependencyUpdateStats>{
         if self.poisoned{return Err(DependencyError::WalNeedsRecovery);}
         let (next,stats)=self.graph.apply(edits,max_work)?;
+        self.publish_update(next,stats)
+    }
+    /// Row-level compare-and-replace uses the same durable source
+    /// replacement frame. No second WAL format or recovery path.
+    pub fn apply_rows(&mut self,edits:Vec<super::FactorRowEdit>,max_work:usize)->Result<DependencyUpdateStats>{
+        if self.poisoned{return Err(DependencyError::WalNeedsRecovery);}
+        let (next,stats)=self.graph.apply_rows(edits,max_work)?;
+        self.publish_update(next,stats)
+    }
+    fn publish_update(&mut self,next:DependencyGraph,stats:DependencyUpdateStats)->Result<DependencyUpdateStats>{
         if next.version()==self.graph.version(){return Ok(stats);}
         let bytes=frame(&self.graph,&next,self.previous)?;
         let length=self.length.checked_add(bytes.len()).ok_or(DependencyError::SizeLimit)?;
