@@ -99,7 +99,11 @@ impl UnifiedDatabase{
                     number(&mut w,"projection_rows",stats.rows)?;
                     number(&mut w,"projection_bytes",stats.cell_bytes)?;
                 }
-                if let Some(stats)=result_stats{super::write_result_stats(&mut w,stats)?;}
+                if let Some(stats)=result_stats{
+                    super::write_result_stats(&mut w,stats)?;
+                    w.raw(",\"result_memo_persisted\":")?;
+                    w.raw(if self.result_memo_persisted()?{"true"}else{"false"})?;
+                }
                 w.raw(",\"columns\":[")?;
                 for (i,c) in columns.iter().enumerate(){if i>0{w.raw(",")?;}w.string(c)?;}
                 w.raw("],\"rows\":[")?;
@@ -213,6 +217,8 @@ impl UnifiedDatabase{
                 w.raw(",\"current_snapshot\":")?;w.hex(&check.current_snapshot)?;
                 w.raw(",\"result_matches\":")?;w.raw(if check.result_matches{"true"}else{"false"})?;
                 super::write_result_stats(&mut w,check.result_stats)?;
+                w.raw(",\"result_memo_persisted\":")?;
+                w.raw(if self.result_memo_persisted()?{"true"}else{"false"})?;
             }
             "storage_stats"=>{
                 f.allow(&["op","max_entries"])?;
@@ -228,6 +234,8 @@ impl UnifiedDatabase{
                 number(&mut w,"active_file_bytes",stats.active_file_bytes)?;
                 number(&mut w,"obsolete_only_file_bytes",stats.obsolete_only_file_bytes)?;
                 number(&mut w,"shared_file_bytes",stats.shared_file_bytes)?;
+                w.raw(",\"result_memo_persisted\":")?;
+                w.raw(if self.result_memo_persisted()?{"true"}else{"false"})?;
             }
             "prune"=>{
                 f.allow(&["op","expected"])?;
