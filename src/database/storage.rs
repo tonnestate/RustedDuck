@@ -1095,3 +1095,26 @@ fn read_type_aliases<R:Read>(d:&mut Decoder<R>)->io::Result<BTreeMap<String,Logi
     }
     Ok(out)
 }
+
+
+#[cfg(test)]
+mod paired_lane_memo_tests{
+    use super::*;
+    #[test]
+    fn bounded_lane_memo_codec_rejects_truncation_duplicate_keys_and_trailing_bytes(){
+        let key=("t".to_owned(),"x".to_owned());
+        let memo=PairedLaneMemo{lanes:BTreeMap::from([(key,Arc::new(vec![[1u8;32],[2u8;32]]))])};
+        let bytes=memo.encode_memo().unwrap();
+        assert!(PairedLaneMemo::decode_memo(&bytes).unwrap()==memo);
+        for n in 0..bytes.len(){assert!(PairedLaneMemo::decode_memo(&bytes[..n]).is_err());}
+        let mut trailing=bytes.clone();trailing.push(0);
+        assert!(PairedLaneMemo::decode_memo(&trailing).is_err());
+        let mut duplicate=2u32.to_le_bytes().to_vec();
+        duplicate.extend_from_slice(&bytes[4..]);duplicate.extend_from_slice(&bytes[4..]);
+        assert!(PairedLaneMemo::decode_memo(&duplicate).is_err());
+        let mut oversized=bytes.clone();
+        let pins_at=4+4+1+4+1;
+        oversized[pins_at..pins_at+4].copy_from_slice(&4097u32.to_le_bytes());
+        assert!(PairedLaneMemo::decode_memo(&oversized).is_err());
+    }
+}
