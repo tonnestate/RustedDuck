@@ -43,6 +43,7 @@ mod prepared;
 mod metadata;
 mod catalog;
 mod extension;
+pub(crate) mod foreign_scalar;
 pub mod duckdb_v1;
 pub mod duckdb_v1_layout;
 pub use prepared::*;
