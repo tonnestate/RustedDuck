@@ -1444,9 +1444,33 @@ fn bind_binary(f:&crate::blob::Function,args:&Vec<Scalar>,types:&[LogicalType],r
             if let crate::blob::Function::Math(math)=f{
                 return bind_math(*math,args,types,resolve);
             }
+            // Normalize PARSE_FILENAME overloads before binding the fixed
+            // (VARCHAR, BOOLEAN, VARCHAR) argument tuple.
+            let filename_args;
+            let args=if *f==crate::blob::Function::ParseFilename{
+                let default_mode=||Scalar::TextLiteral("both_slash".into());
+                filename_args=match args.as_slice(){
+                    [path]=>vec![path.clone(),Scalar::Boolean(false),default_mode()],
+                    [path,second]=>{
+                        if !matches!(second,Scalar::Literal(None))&&bind(second,types,resolve)?.ty==LogicalType::Varchar{
+                            vec![path.clone(),Scalar::Boolean(false),second.clone()]
+                        }else{vec![path.clone(),second.clone(),default_mode()]}
+                    }
+                    [path,trim,mode]=>vec![path.clone(),trim.clone(),mode.clone()],
+                    _=>return Err(error("invalid PARSE_FILENAME arity")),
+                };
+                &filename_args
+            }else{args};
             let mut bound=Vec::new();
             for (i,e) in args.iter().enumerate(){
-                let b=if matches!(e,Scalar::Literal(None)){
+                let b=if *f==crate::blob::Function::ParseFilename&&i==1{
+                    if matches!(e,Scalar::Literal(None)){conditional_null(LogicalType::Boolean)}
+                    else{
+                        let b=bind(e,types,resolve)?;
+                        if b.ty!=LogicalType::Boolean{return Err(error("PARSE_FILENAME trim_extension requires BOOLEAN"));}
+                        b
+                    }
+                }else if matches!(e,Scalar::Literal(None)){
                     let ty=if f.score_arg(i){LogicalType::Double}else if f.numeric_arg(i){LogicalType::BigInt}else{f.null_input()};
                     Bound{ty,kind:Kind::Constant(vec![None])}
                 }else if f.score_arg(i){
