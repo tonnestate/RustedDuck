@@ -52,8 +52,8 @@ integer narrowing. NULL requires an indicator pointer. Chunked
 SQLGetData reports remaining byte length, preserves UTF-8 and UTF-16
 boundaries, and reports 01004 on truncation.
 
-Current explicit limits: 4096 driver handles; one row per fetch;
-no rowsets, data-at-execution, output parameters,
+Current explicit limits: 4096 driver handles; up to 4096 rows per fetch;
+no data-at-execution, output parameters,
 SQL_C_NUMERIC/date/time struct conversions, cancellation, scrollable
 or updatable cursors, descriptor handles, SQLColumns/SQLTables/
 SQLGetTypeInfo catalog APIs, complete SQLGetInfo, full ODBC 2 compatibility, Windows registration
@@ -128,8 +128,36 @@ SQLGetInfo reports SQL_PARC_NO_BATCH and SQL_PAS_NO_SELECT. The bound
 native AST rejects array SELECT and RETURNING before any mutation.
 Statements without markers execute once. A single parameter set can
 still return rows. Direct execution with arrays, data-at-execution,
-output parameters and rowset fetching remain unsupported.
+output parameters and result-producing parameter arrays remain unsupported.
 
 Regression fixtures cover column/row layouts, offsets, skipped/error
 status, rollback, and rejection of result-producing arrays. Neither
 compilation nor driver-manager execution is claimed.
+
+
+## Bound rowsets
+
+SQL_ATTR_ROW_ARRAY_SIZE (1..4096), SQL_ATTR_ROW_BIND_TYPE (column-wise
+or row-wise stride up to 16 MiB), SQL_ATTR_ROW_BIND_OFFSET_PTR,
+SQL_ATTR_ROW_STATUS_PTR and SQL_ATTR_ROWS_FETCHED_PTR support batched
+forward-only SQLFetch / SQLFetchScroll(SQL_FETCH_NEXT). Fixed C types
+use their native widths, variable C targets use BufferLength.
+Offsets and extent arithmetic are checked; application allocations
+and disjoint writable buffers remain the caller's responsibility.
+The final partial block reports SQL_ROW_NOROW for unused slots and
+does not overwrite those value buffers. Conversion failures mark
+SQL_ROW_ERROR and other rows continue; truncation marks
+SQL_ROW_SUCCESS_WITH_INFO. One diagnostic is retained, prioritizing
+the first error, with a one-based row number within the block.
+All-row conversion failure returns SQL_ERROR; mixed results return
+SQL_SUCCESS_WITH_INFO. Fetched count includes error rows.
+
+SQLSetPos(row, SQL_POSITION, SQL_LOCK_NO_CHANGE) selects a one-based
+row of the current block for SQLGetData. For array size greater than
+one, explicit positioning is required; single-row fetch retains
+automatic positioning. No scrollable/updatable cursor, positioned
+mutation, lock changes or SQLBulkOperations are implemented.
+SQLGetData capabilities include SQL_GD_BLOCK. Native results remain
+materialized; this feature batches only client-side buffer transfer.
+Four regression fixtures were added; build and runtime verification
+are still pending.

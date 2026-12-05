@@ -15,7 +15,7 @@ impl Default for ParamArray{
     fn default()->Self{Self{size:1,stride:0,offset_ptr:0,operation_ptr:0,status_ptr:0,processed_ptr:0}}
 }
 fn offset_error()->Fault{fault("HY090","parameter buffer offset overflow")}
-fn advance(base:usize,offset:usize,stride:usize,row:usize,width:usize)->R<usize>{
+pub(super) fn advance(base:usize,offset:usize,stride:usize,row:usize,width:usize)->R<usize>{
     if base==0{return Ok(0);}
     let n=stride.checked_mul(row).and_then(|n|n.checked_add(offset)).ok_or_else(offset_error)?;
     let address=base.checked_add(n).ok_or_else(offset_error)?;

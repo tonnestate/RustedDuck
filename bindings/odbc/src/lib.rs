@@ -5,6 +5,7 @@ use rd::bindings::*;
 use std::{collections::BTreeMap,ffi::c_void,path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock,Weak},panic::{catch_unwind,AssertUnwindSafe}};
 mod wire;
 mod array;
+mod rowset;
 mod api;
 pub use api::*;
 
@@ -84,18 +85,18 @@ impl Connection{
 impl Drop for Connection{fn drop(&mut self){if let Some(id)=self.native.take(){let _=rd_connection_close(id);}}}
 #[derive(Clone,Copy)]
 struct Binding{ty:i16,sql:i16,data:usize,cap:isize,indicator:usize,precision:usize,scale:i16}
-struct Rows{id:u64,kind:u32,count:u64,columns:u64,affected:u64,pos:Option<u64>,next:u64,offsets:BTreeMap<u16,(i16,usize,bool)>}
+struct Rows{id:u64,kind:u32,count:u64,columns:u64,affected:u64,pos:Option<u64>,next:u64,block_start:u64,block_count:usize,offsets:BTreeMap<u16,(i16,usize,bool)>}
 impl Rows{
     fn new(id:u64)->R<Self>{
         let(mut kind,mut count,mut columns,mut affected)=(0,0,0,0);
         if let Err(e)=native(unsafe{rd_result_info(id,&mut kind,&mut count,&mut columns,&mut affected)}){let _=rd_result_close(id);return Err(e);}
-        Ok(Self{id,kind,count,columns,affected,pos:None,next:0,offsets:BTreeMap::new()})
+        Ok(Self{id,kind,count,columns,affected,pos:None,next:0,block_start:0,block_count:0,offsets:BTreeMap::new()})
     }
 }
 impl Drop for Rows{fn drop(&mut self){let _=rd_result_close(self.id);}}
-struct Statement{parent:usize,prepared:Option<u64>,result:Option<Rows>,params:BTreeMap<u16,Binding>,cols:BTreeMap<u16,Binding>,fetched:usize,row_status:usize,max_rows:usize,param_array:array::ParamArray,array_affected:Option<u64>}
+struct Statement{parent:usize,prepared:Option<u64>,result:Option<Rows>,params:BTreeMap<u16,Binding>,cols:BTreeMap<u16,Binding>,rowset:rowset::Rowset,max_rows:usize,param_array:array::ParamArray,array_affected:Option<u64>}
 impl Statement{
-    fn new(parent:usize)->Self{Self{parent,prepared:None,result:None,params:BTreeMap::new(),cols:BTreeMap::new(),fetched:0,row_status:0,max_rows:0,param_array:array::ParamArray::default(),array_affected:None}}
+    fn new(parent:usize)->Self{Self{parent,prepared:None,result:None,params:BTreeMap::new(),cols:BTreeMap::new(),rowset:rowset::Rowset::default(),max_rows:0,param_array:array::ParamArray::default(),array_affected:None}}
     fn clear_result(&mut self){self.result=None;self.array_affected=None;}
     fn clear_prepared(&mut self){if let Some(p)=self.prepared.take(){let _=rd_statement_close(p);}self.params.clear();}
     fn with_conn<T>(&self,f:impl FnOnce(&mut Connection)->R<T>)->R<T>{

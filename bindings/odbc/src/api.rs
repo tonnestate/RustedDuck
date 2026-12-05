@@ -222,24 +222,19 @@ pub extern "system" fn SQLBindCol(h:H,i:u16,ty:i16,data:H,cap:isize,indicator:*m
 #[no_mangle]
 pub unsafe extern "system" fn SQLFetch(h:H)->Ret{
     call(h,STMT,|s|{
-        let st=stmt(s)?;
-        let r=st.result.as_mut().ok_or_else(||fault("24000","no open result cursor"))?;
-        if r.kind!=1{return Err(fault("24000","result has no rows"));}
-        let limit=if st.max_rows==0{r.count}else{r.count.min(st.max_rows as u64)};
-        unsafe{put(st.fetched as *mut usize,0);put(st.row_status as *mut u16,3);}
-        if r.next>=limit{r.pos=None;return Ok(NO_DATA);}
-        r.pos=Some(r.next);r.next+=1;r.offsets.clear();
-        let mut ret=SUCCESS;
-        for (&i,b) in &st.cols{
-            match unsafe{wire::output(r,i,b.ty,b.data,b.cap,b.indicator,false)}{
-                Ok(INFO)=>ret=INFO,Ok(_)=>{},Err(e)=>{
-                    unsafe{put(st.row_status as *mut u16,5);put(st.fetched as *mut usize,1);}return Err(e)
-                }
-            }
-        }
-        unsafe{put(st.fetched as *mut usize,1);put(st.row_status as *mut u16,if ret==INFO{6}else{0});}
-        Ok(ret)
+        let (ret,diag)=unsafe{rowset::fetch(stmt(s)?)?};
+        s.diag=diag;Ok(ret)
     })
+}
+// SQLSETPOSIROW is unsigned pointer-width on 64-bit ODBC, and
+// SQLUSMALLINT on the ordinary 32-bit ODBC ABI.
+#[cfg(target_pointer_width="64")]
+type SetPosRow=usize;
+#[cfg(target_pointer_width="32")]
+type SetPosRow=u16;
+#[no_mangle]
+pub extern "system" fn SQLSetPos(h:H,row:SetPosRow,op:u16,lock:u16)->Ret{
+    call(h,STMT,|s|rowset::position(stmt(s)?,row as usize,op,lock))
 }
 #[no_mangle]
 pub unsafe extern "system" fn SQLFetchScroll(h:H,orientation:i16,_offset:isize)->Ret{
@@ -306,7 +301,12 @@ pub extern "system" fn SQLFreeStmt(h:H,option:u16)->Ret{
 #[no_mangle]
 pub extern "system" fn SQLSetStmtAttr(h:H,a:i32,v:H,_n:i32)->Ret{
     call(h,STMT,|s|{let st=stmt(s)?;let n=v as usize;match a{
-        0|6 if n==0=>{},7|27 if n==1=>{},
+        0|6 if n==0=>{},7 if n==1=>{},
+        5 if n<=array::MAX_STRIDE=>st.rowset.stride=n,
+        23=>st.rowset.offset_ptr=n,
+        25=>st.rowset.status_ptr=n,26=>st.rowset.fetched_ptr=n,
+        27 if (1..=array::MAX_SETS).contains(&n)=>st.rowset.size=n,
+        5|27=>return Err(fault("HY024","rowset attribute out of range")),
         17=>st.param_array.offset_ptr=n,
         18 if n<=array::MAX_STRIDE=>st.param_array.stride=n,
         19=>st.param_array.operation_ptr=n,
@@ -314,14 +314,15 @@ pub extern "system" fn SQLSetStmtAttr(h:H,a:i32,v:H,_n:i32)->Ret{
         21=>st.param_array.processed_ptr=n,
         22 if (1..=array::MAX_SETS).contains(&n)=>st.param_array.size=n,
         18|22=>return Err(fault("HY024","parameter array attribute out of range")),
-        1=>st.max_rows=n,25=>st.row_status=n,26=>st.fetched=n,
+        1=>st.max_rows=n,
         _=>return Err(unsupported("statement attribute value")),
     }Ok(SUCCESS)})
 }
 #[no_mangle]
 pub unsafe extern "system" fn SQLGetStmtAttr(h:H,a:i32,v:H,_n:i32,len:*mut i32)->Ret{
     call(h,STMT,|s|{let st=stmt(s)?;let n=match a{
-        0|6=>0,7|27=>1,1=>st.max_rows,25=>st.row_status,26=>st.fetched,
+        0|6=>0,7=>1,1=>st.max_rows,5=>st.rowset.stride,
+        23=>st.rowset.offset_ptr,25=>st.rowset.status_ptr,26=>st.rowset.fetched_ptr,27=>st.rowset.size,
         17=>st.param_array.offset_ptr,18=>st.param_array.stride,19=>st.param_array.operation_ptr,
         20=>st.param_array.status_ptr,21=>st.param_array.processed_ptr,22=>st.param_array.size,
         _=>return Err(unsupported("statement attribute")),
@@ -378,7 +379,7 @@ pub unsafe extern "system" fn SQLGetDiagFieldW(kind:i16,h:H,record:i16,field:i16
     let b=(if field==4{d.state}else{d.message.as_str()}).encode_utf16().collect::<Vec<_>>();
     unsafe{put(len,len16(b.len()*2));out_text(&b,out as *mut u16,(cap as isize)/2).unwrap_or(ERROR)}
 }
-const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,40,41,43,44,45,47,53,54,60,61,63,65,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
+const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,40,41,43,44,45,47,53,54,60,61,63,65,68,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
 #[no_mangle]
 pub unsafe extern "system" fn SQLGetFunctions(h:H,id:u16,out:*mut u16)->Ret{
     call(h,DBC,|_|{
@@ -398,7 +399,7 @@ fn info(a:u16)->R<InfoValue>{
         7|18=>Text("00.01.0000"),10|77=>Text("03.00"),17=>Text("RustedDuck"),
         25|111|10002|10003=>Text("N"),29=>Text("\""),14=>Text("\\"),
         23|24=>Short(2),26|72=>Long(4),46=>Short(2),
-        30|35=>Short(255),1=>Short(0),81=>Long(3),
+        30|35=>Short(255),1=>Short(0),79=>Long(1),81=>Long(7),
         153=>Long(2),154=>Long(3),
         _=>return Err(unsupported(format!("SQLGetInfo type {a}"))),
     })
@@ -793,5 +794,78 @@ mod parameter_array_tests{
         assert_eq!(direct(s,"SELECT COUNT(*) FROM t"),SUCCESS);assert_eq!(SQLFetch(s),SUCCESS);
         let mut count=99i64;assert_eq!(SQLGetData(s,1,-25,(&mut count as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(count,0);
         close(e,c,s);
+    }}
+}
+
+
+#[cfg(test)]
+mod rowset_tests{
+    use super::*;
+    unsafe fn open()->(H,H,H){
+        let(mut e,mut c,mut s)=(std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
+        assert_eq!(unsafe{SQLAllocHandle(ENV,std::ptr::null_mut(),&mut e)},SUCCESS);
+        assert_eq!(unsafe{SQLAllocHandle(DBC,e,&mut c)},SUCCESS);
+        let cs=b"Database=:memory:";
+        assert_eq!(unsafe{SQLDriverConnect(c,std::ptr::null_mut(),cs.as_ptr(),cs.len() as i16,std::ptr::null_mut(),0,std::ptr::null_mut(),0)},SUCCESS);
+        assert_eq!(unsafe{SQLAllocHandle(STMT,c,&mut s)},SUCCESS);(e,c,s)
+    }
+    unsafe fn direct(s:H,q:&str){assert_eq!(unsafe{SQLExecDirect(s,q.as_ptr(),q.len() as i32)},SUCCESS);}
+    fn close(e:H,c:H,s:H){
+        assert_eq!(SQLFreeHandle(STMT,s),SUCCESS);assert_eq!(SQLDisconnect(c),SUCCESS);
+        assert_eq!(SQLFreeHandle(DBC,c),SUCCESS);assert_eq!(SQLFreeHandle(ENV,e),SUCCESS);
+    }
+    #[test]fn columnwise_fetch_partial_tail_and_position(){unsafe{
+        let(e,c,s)=open();
+        direct(s,"CREATE TABLE t(x BIGINT,s VARCHAR)");
+        direct(s,"INSERT INTO t VALUES (1,'one'),(2,'two'),(3,NULL)");
+        direct(s,"SELECT x,s FROM t ORDER BY x");
+        let mut xs=[-9i64;2];let mut inds=[-9isize;2];let mut status=[99u16;2];let mut fetched=99usize;
+        assert_eq!(SQLSetStmtAttr(s,27,2usize as H,0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,25,status.as_mut_ptr().cast(),0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,26,(&mut fetched as *mut usize).cast(),0),SUCCESS);
+        assert_eq!(SQLBindCol(s,1,99,xs.as_mut_ptr().cast(),0,inds.as_mut_ptr()),SUCCESS);
+        assert_eq!(SQLFetch(s),SUCCESS);assert_eq!(xs,[1,2]);assert_eq!(inds,[8,8]);assert_eq!(fetched,2);assert_eq!(status,[0,0]);
+        let mut b=[0u8;8];let mut len=0isize;
+        assert_eq!(SQLGetData(s,2,1,b.as_mut_ptr().cast(),8,&mut len),ERROR);
+        assert_eq!(SQLSetPos(s,2,0,0),SUCCESS);
+        assert_eq!(SQLGetData(s,2,1,b.as_mut_ptr().cast(),8,&mut len),SUCCESS);assert_eq!(&b[..4],b"two\0");
+        assert_eq!(SQLFetch(s),SUCCESS);assert_eq!(xs,[3,2]);assert_eq!(fetched,1);assert_eq!(status,[0,3]);
+        assert_eq!(SQLSetPos(s,2,0,0),ERROR);assert_eq!(SQLSetPos(s,1,0,0),SUCCESS);
+        assert_eq!(SQLGetData(s,2,1,b.as_mut_ptr().cast(),8,&mut len),SUCCESS);assert_eq!(len,-1);
+        assert_eq!(SQLFetch(s),NO_DATA);assert_eq!(fetched,0);assert_eq!(status,[3,3]);
+        close(e,c,s);
+    }}
+    #[test]fn rowwise_binding_offset_and_truncation(){unsafe{
+        #[repr(C)]struct Row{x:i64,xlen:isize,text:[u8;4],textlen:isize}
+        fn blank()->Row{Row{x:-99,xlen:-99,text:[0;4],textlen:-99}}
+        let(e,c,s)=open();
+        direct(s,"CREATE TABLE t(x BIGINT,s VARCHAR)");
+        direct(s,"INSERT INTO t VALUES (1,'abc'),(2,'abcdef')");
+        direct(s,"SELECT x,s FROM t ORDER BY x");
+        let mut rows=[blank(),blank(),blank()];let mut offset=std::mem::size_of::<Row>();
+        let mut status=[99u16;2];let mut fetched=0usize;
+        for (attr,v) in [(5,std::mem::size_of::<Row>() as H),(23,(&mut offset as *mut usize).cast()),
+            (25,status.as_mut_ptr().cast()),(26,(&mut fetched as *mut usize).cast()),(27,2usize as H)]{
+            assert_eq!(SQLSetStmtAttr(s,attr,v,0),SUCCESS);
+        }
+        let base=rows.as_mut_ptr();
+        assert_eq!(SQLBindCol(s,1,-25,(&raw mut (*base).x).cast(),0,&raw mut (*base).xlen),SUCCESS);
+        assert_eq!(SQLBindCol(s,2,1,(&raw mut (*base).text).cast(),4,&raw mut (*base).textlen),SUCCESS);
+        assert_eq!(SQLFetch(s),INFO);assert_eq!(status,[0,6]);assert_eq!(fetched,2);
+        let mut diagrow=0isize;assert_eq!(SQLGetDiagField(STMT,s,1,-1248,(&mut diagrow as *mut isize).cast(),0,std::ptr::null_mut()),SUCCESS);assert_eq!(diagrow,2);
+        assert_eq!(rows[0].x,-99);assert_eq!(rows[1].x,1);assert_eq!(rows[2].x,2);
+        assert_eq!(&rows[2].text,b"abc\0");assert_eq!(rows[2].textlen,6);
+        close(e,c,s);
+    }}
+    #[test]fn row_conversion_error_does_not_skip_other_rows(){unsafe{
+        let(e,c,s)=open();direct(s,"CREATE TABLE t(x BIGINT)");direct(s,"INSERT INTO t VALUES (1),(300),(2)");
+        direct(s,"SELECT x FROM t ORDER BY x DESC");
+        let mut values=[0i8;3];let mut status=[99u16;3];let mut fetched=0usize;
+        assert_eq!(SQLSetStmtAttr(s,27,3usize as H,0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,25,status.as_mut_ptr().cast(),0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,26,(&mut fetched as *mut usize).cast(),0),SUCCESS);
+        assert_eq!(SQLBindCol(s,1,-26,values.as_mut_ptr().cast(),0,std::ptr::null_mut()),SUCCESS);
+        assert_eq!(SQLFetch(s),INFO);assert_eq!(fetched,3);assert_eq!(status,[5,0,0]);assert_eq!(values,[0,2,1]);
+        assert_eq!(SQLFetch(s),NO_DATA);close(e,c,s);
     }}
 }

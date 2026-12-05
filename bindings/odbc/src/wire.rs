@@ -97,7 +97,7 @@ pub(super) fn metadata(d:&[u8])->R<(i16,usize,i16)>{
 }
 fn signed_text(s:&str)->R<i128>{s.parse::<i128>().map_err(|_|overflow())}
 fn unsigned_text(s:&str)->R<u128>{s.parse::<u128>().map_err(|_|overflow())}
-fn default_c(d:&[u8])->R<i16>{Ok(match d.first().copied().ok_or_else(invalid)?{
+pub(super) fn default_c(d:&[u8])->R<i16>{Ok(match d.first().copied().ok_or_else(invalid)?{
     0=>-25,1=>-26,2=>-15,3=>-16,4=>-28,5=>-17,6=>-18,8=>-27,
     7=>-7,12=>7,13=>8,26=>-2,_=>1,
 })}
