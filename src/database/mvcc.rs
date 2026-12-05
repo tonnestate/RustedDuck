@@ -845,7 +845,28 @@ impl SqlConnection{
                 }
                 for k in &e.keys{
                     let terms=match &k.expressions{
-                        Some(v)=>v.join(", "),
+                        Some(v)=>{
+                            // Expression descriptors use canonical cN dependency slots,
+                            // not the table's SQL column names. Decode whole tokens
+                            // (c1 must never match c10) and quote the real identifiers.
+                            let mut terms=Vec::with_capacity(v.len());
+                            for source in v{
+                                let separator=|ch:char|!ch.is_ascii_alphanumeric()&&ch!='_';
+                                let mut expression=String::new();
+                                for part in source.split_inclusive(separator){
+                                    let token=part.trim_end_matches(separator);
+                                    if let Some(slot)=token.strip_prefix('c').filter(|s|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())){
+                                        let column=slot.parse::<usize>().ok().and_then(|i|k.columns.get(i))
+                                            .and_then(|&i|e.names.get(i))
+                                            .ok_or_else(||error("invalid stored index dependency in SQL export"))?;
+                                        expression.push_str(&sql::delimited_identifier(column));
+                                    }else{expression.push_str(token);}
+                                    expression.push_str(&part[token.len()..]);
+                                }
+                                terms.push(expression);
+                            }
+                            terms.join(", ")
+                        },
                         None=>names(k.columns.iter().map(|&i|&e.names[i])),
                     };
                     if let Some(name)=&k.index_name{
@@ -2109,5 +2130,24 @@ mod merge_sql_tests{
         let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
         assert_eq!(rows(&mut c,"SELECT * FROM t ORDER BY id"),vec![vec![Value::Integer(1),Value::Integer(11)],vec![Value::Integer(2),Value::Integer(22)]]);
         db.compact().unwrap();drop(c);drop(db);std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod expression_index_sql_export_tests{
+    use super::*;
+    #[test]
+    fn expression_index_export_rebinds_quoted_columns_and_restores_uniqueness(){
+        let db=MvccDatabase::default();let mut source=db.connect();
+        source.execute(r#"CREATE TABLE t("a b" BIGINT,c0 BIGINT)"#).unwrap();
+        source.execute(r#"CREATE UNIQUE INDEX ix ON t (("a b"+c0))"#).unwrap();
+        source.execute("INSERT INTO t VALUES (1,2)").unwrap();
+        let mut statements=Vec::new();
+        source.export_sql(true,|_|true,|sql|{statements.push(sql.to_owned());Ok(())}).unwrap();
+        assert!(statements.iter().any(|s|s.contains(r#"("a b" + "c0")"#)&&s.starts_with("CREATE UNIQUE INDEX")));
+        let restored=MvccDatabase::default();let mut target=restored.connect();
+        for statement in statements{target.execute(&statement).unwrap();}
+        assert!(target.execute("INSERT INTO t VALUES (2,1)").is_err());
+        target.execute("INSERT INTO t VALUES (2,2)").unwrap();
     }
 }
