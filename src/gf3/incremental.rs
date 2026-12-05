@@ -323,7 +323,7 @@ impl IncrementalReach{
             tick(&mut stats,l,self.len())?;
             let ids:Vec<_>=self.index.columns.keys().copied().collect();
             let values:Vec<_>=self.index.columns.values().map(|e|Some(e.value)).collect();
-            let plan=if let Some(old)=&self.saturation{
+            let mut plan=if let Some(old)=&self.saturation{
                 // Compact sorted slots after edits. Stable ID equality
                 // establishes the correspondence; value equality
                 // separately validates every retained consumed pair.
@@ -343,11 +343,12 @@ impl IncrementalReach{
                 plan
             };
             // Publication happens only after a complete exact refresh.
+            if let Some(old)=&mut self.saturation{plan.inherit_cache(&mut old.plan);}
             self.saturation=Some(SaturationSnapshot{ids,values,plan});
             self.saturation_dirty=false;
             stats.quotient_plan_builds=1;
         }else{stats.quotient_plan_hits=1;}
-        let snapshot=self.saturation.as_ref().ok_or(Gf3Error::Invariant)?;
+        let snapshot=self.saturation.as_mut().ok_or(Gf3Error::Invariant)?;
         let witness=match snapshot.plan.solve(&snapshot.values,target,&mut stats,l)?{
             None=>None,
             Some(bits)=>{
