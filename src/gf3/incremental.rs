@@ -859,7 +859,8 @@ mod tests{
         assert_eq!(stats.symbolic_boolean_dimensions,32);
         assert_eq!(stats.symbolic_factors,64);
         assert_eq!(space.cardinality().to_string(),"8789765579753643555083504787829125689141207431643136");
-        assert!(stats.symbolic_nodes_retained<=128);
+        assert_eq!(stats.symbolic_shared_factors,31);
+        assert_eq!(stats.symbolic_nodes_retained,3);
         let target=unit(0).neg().add(unit(32)).add(unit(127).neg()).add(unit(126).neg());
         assert!(space.contains(target).unwrap());
         assert!(!space.contains(target.add(unit(33).neg())).unwrap());
