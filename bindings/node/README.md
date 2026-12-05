@@ -118,3 +118,18 @@ The worker regression checks bound values, IPC chunks and result lifetime.
 IPC serialization copies encoded output; it is not a zero-copy
 JavaScript Arrow vector ABI. Native compilation and addon execution
 remain unverified.
+
+
+## Structured parameters and cells
+
+Use an explicit descriptor
+{kind:"structured",typeSql:"BIGINT[2]",text:"[7,null]"} or
+{kind:"structured_packet",bytes:buffer}. The Rust binder validates
+the native schema and value; exact large integers and fixed-point
+DECIMAL children can be supplied as JSON strings.
+
+QueryResult.structuredCell(row,column) returns a Buffer containing
+the native parameter packet (zero-based absolute indices). Rebind it
+with the structured_packet descriptor. Ordinary fetchMany output
+remains unchanged. The packet carries typed SQL NULL and UNION member
+tags. See docs/BINDINGS.md for conventions and bounds.

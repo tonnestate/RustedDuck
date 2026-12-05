@@ -84,3 +84,15 @@ Imported/exported keys, cross references and getIndexInfo use the same transacti
 ## Built-in type discovery
 
 The driver exposes the standard type-info result shape for built-in scalar SQL domains, including the native DECIMAL precision ceiling of 38. Unknown lengths and unsupported or inapplicable attributes are not guessed. ODBC supports exact SQL-type filtering and returns an empty typed cursor for unsupported types. User-defined types, arbitrary nested domains, full conversion parity and runtime verification remain open.
+
+
+## Structured parameters and cells
+
+PreparedStatement.setObject(index, new RustedDuckDriver.StructuredValue(
+"STRUCT(a BIGINT)", "{\"a\":7}")) binds an explicit structured value
+through the shared native decoder. ResultSet.getObject(index,
+RustedDuckDriver.StructuredPacket.class) returns an immutable copied
+packet for a non-NULL compound cell (SQL NULL returns null and sets
+wasNull). StructuredPacket can be passed back to setObject. This is
+a driver extension, not implicit java.sql.Array/Struct mapping.
+See docs/BINDINGS.md for the native data conventions and bounds.

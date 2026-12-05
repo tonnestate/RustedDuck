@@ -207,3 +207,19 @@ still uses the existing SQL rules. Offset timestamps and interval C
 structures remain unsupported. Three regression fixtures cover
 negative timestamp coordinates, numeric and GUID roundtrips.
 Build and driver-manager verification remain outstanding.
+
+
+## Structured parameters and cells
+
+Use ordinary SQL_C_CHAR or SQL_C_WCHAR parameters in the constant-only
+SQL bridge: INSERT INTO t VALUES (rd_structured_json('BIGINT[2]',?)).
+Bind JSON text such as [7,null]. The shared native decoder checks
+schema, dimensions and values. Alternatively bind the hexadecimal
+native packet to rd_structured_literal(?).
+
+As a RustedDuck extension, SQLGetData with SQL_C_BINARY on a non-NULL
+compound column returns the native rebindable packet with the existing
+chunked byte protocol; SQL NULL uses the standard NULL indicator.
+BLOB output remains raw bytes. This does not advertise an additional
+ODBC SQL type code or imply generic standard ODBC structured support.
+See docs/BINDINGS.md for the native packet layout and limits.

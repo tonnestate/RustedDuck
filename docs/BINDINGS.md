@@ -215,3 +215,46 @@ character parameters with declared SQL type. Native ODBC date/time
 structs, SQL_C_NUMERIC and interval structs are still open.
 Source-level regression tests are included; builds and integration
 tests have not been executed.
+
+
+## Explicit structured prepared values and result packets
+
+The common Rust API offers StructuredParameter::new(NestedType,
+NestedValue), from_packet, from_json(type_sql, json), and from_value
+(declared LogicalType, Value), plus the matching ParameterValue
+constructors. A native packet is bounded to 256 KiB and contains a u32
+little-endian schema length, canonical nested schema bytes and canonical
+nested value bytes. The 1 MiB expanded-template budget also accounts for
+the native representation. rd_bind kind 101 accepts the packet; kind
+102 accepts a u32 LE type-name length followed by UTF-8 built-in SQL
+type spelling and UTF-8 JSON. No user-defined aliases are resolved
+inside this descriptor parser.
+
+LIST and ARRAY use JSON arrays; ARRAY dimensions must match. MAP uses
+an ordered array of [key,value] pairs, with duplicate/NULL keys rejected.
+STRUCT requires exactly its declared, unique fields. UNION uses a
+one-key object naming the active member, including a NULL member.
+A top-level null denotes a typed SQL NULL. TUPLE uses positional arrays.
+Integer and DECIMAL children may be exact strings (fixed point, not
+exponential notation). BLOB children use the native BLOB escape
+spelling. Floating children use their declared binary precision.
+The existing recursive schema codec determines available child
+domains; unsupported nested child types are rejected.
+
+SELECT expressions and literal INSERT/UPDATE share the validated
+compound packet. The write target must match its declared schema;
+implicit cross-schema conversion is not provided. The constant-only
+RustedDuck SQL functions rd_structured_json(type, json) and
+rd_structured_literal(packet_hex) also admit bound text arguments.
+These are RustedDuck extensions, not upstream DuckDB syntax.
+
+rd_structured_cell(result,row,column,dst,cap,needed) copies a canonical
+packet from a typed materialized result (zero-based indices and the
+usual two-pass capacity negotiation). It preserves the declared schema,
+NULL vs non-NULL UNION member tags, map order, fixed ARRAY lengths and
+exact numeric payloads. A SQL NULL is encoded with its compound schema.
+Values exceeding the parameter packet limit are rejected. The ordinary
+rd_cell representation is unchanged. This API is not a streaming
+operator and does not change standard language-driver conversion
+semantics. General structured predicates, cross-domain coercion and
+full upstream driver parity remain open. No build/test run is claimed.

@@ -117,3 +117,22 @@ streaming API rejects SQL shapes outside its admitted subset.
 Run the additional opt-in regression with a compatible PyArrow runtime:
 `cargo test pyarrow_prepared_native_stream_retains_mvcc_snapshot -- --ignored`.
 Native compilation and execution remain unverified.
+
+
+## Structured parameters and cells
+
+    value = rustedduck.Structured("STRUCT(a BIGINT,items VARCHAR[])",
+                                '{"a":7,"items":["x",null]}')
+    con.execute("INSERT INTO t VALUES (?)", [value])
+    cursor = con.execute("SELECT * FROM t")
+    value = cursor.structured_cell(0, 0)
+    packet = value.packet()
+    con.execute("INSERT INTO t VALUES (?)", [value])
+
+Structured validates its explicit schema and JSON; packet() exports
+the native packet and Structured.from_packet(bytes) reconstructs it.
+is_null() distinguishes a typed SQL NULL from a non-NULL compound
+value. structured_cell uses absolute zero-based positions in a
+materialized result, without advancing the cursor. Ordinary
+fetch methods and Python list/dict inference are unchanged.
+See docs/BINDINGS.md for MAP/UNION conventions and size limits.
