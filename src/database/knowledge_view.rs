@@ -175,10 +175,11 @@ impl Database{
             not_null:entry.not_null.clone(),checks:entry.checks.clone(),keys:entry.keys.clone(),
             foreign:entry.foreign.clone(),table:Table::new(entry.table.column_count(),blocks)?})
     }
-    fn paired_join_partial(&self,tables:[&str;2],ids:[Option<usize>;2],select:&Select)->Result<ResultSet,DatabaseError>{
+    fn paired_join_partial(&self,tables:&[&str],ids:&[Option<usize>],select:&Select)->Result<ResultSet,DatabaseError>{
+        if tables.len()!=ids.len(){return Err(error("partial JOIN input shape"));}
         let mut db=Database::new(self.limits);
         db.type_aliases=self.type_aliases.clone();
-        for (table,id) in tables.into_iter().zip(ids){
+        for (&table,&id) in tables.iter().zip(ids){
             db.catalog.insert(table.to_owned(),self.paired_partial_entry(table,id)?);
         }
         db.select(select.clone())
@@ -215,6 +216,8 @@ pub struct PairedResultStats{
     pub join_pairs:bool,
     /// For an outer/existence JOIN, counters describe complete key partitions.
     pub join_partitions:bool,
+    /// Number of inputs in a successful multiway contraction, else zero.
+    pub join_arity:usize,
     pub executed_blocks:usize,
     pub reused_blocks:usize,
 }
