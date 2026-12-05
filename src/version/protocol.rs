@@ -811,13 +811,13 @@ fn write_knowledge_sql_value(w:&mut Writer,v:&crate::database::Value)->Result<()
 }
 
 #[cfg(unix)]
-pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,tables:Option<&BTreeMap<String,VersionDigest>>,selected:Option<&BTreeSet<String>>,result:&crate::database::ResultSet,max:usize)->Result<Vec<u8>>{
+pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,tables:Option<&BTreeMap<String,VersionDigest>>,selected:Option<&BTreeSet<String>>,blocks:Option<&crate::database::storage::PairedBlockPins>,result:&crate::database::ResultSet,max:usize)->Result<Vec<u8>>{
     let crate::database::ResultSet::Rows{columns,rows}=result else{
         return Err(MemoryJsonError::Invalid("SQL observation requires rows"));
     };
     let mut w=Writer::new(max);
     w.raw("{\"format\":")?;
-    w.string(if selected.is_some(){"rustedduck/sql-observation/v3"}else if tables.is_some(){"rustedduck/sql-observation/v2"}else{"rustedduck/sql-observation/v1"})?;
+    w.string(if blocks.is_some(){"rustedduck/sql-observation/v4"}else if selected.is_some(){"rustedduck/sql-observation/v3"}else if tables.is_some(){"rustedduck/sql-observation/v2"}else{"rustedduck/sql-observation/v1"})?;
     w.raw(",\"sql_snapshot_digest\":")?;w.hex(snapshot)?;w.raw(",\"sql\":")?;w.string(sql)?;
     if let Some(tables)=tables{
         if tables.is_empty(){return Err(MemoryJsonError::Invalid("empty SQL dependency scope"));}
@@ -835,6 +835,16 @@ pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,tables:Opt
         for (i,column) in selected.iter().enumerate(){if i>0{w.raw(",")?;}w.string(column)?;}
         w.raw("]")?;
     }
+    if let Some(blocks)=blocks{
+        if selected.is_none()||tables.map_or(true,|t|t.len()!=1||t.values().next()!=Some(&blocks.root()))||
+            blocks.blocks.len()>crate::database::storage::MAX_PAIRED_BLOCK_PINS{
+            return Err(MemoryJsonError::Invalid("block dependency root"));
+        }
+        w.raw(",\"block_dependencies\":{\"schema\":")?;w.hex(&blocks.schema)?;
+        w.raw(",\"blocks\":[")?;
+        for (i,digest) in blocks.blocks.iter().enumerate(){if i>0{w.raw(",")?;}w.hex(digest)?;}
+        w.raw("]}")?;
+    }
     w.raw(",\"columns\":[")?;
     for (i,column) in columns.iter().enumerate(){if i>0{w.raw(",")?;}w.string(column)?;}
     w.raw("],\"rows\":[")?;
@@ -850,17 +860,17 @@ pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,tables:Opt
 /// Validate the observation envelope and bound the parser. The content
 /// address is verified by the caller before trusting the metadata.
 #[cfg(unix)]
-pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String,Option<BTreeMap<String,VersionDigest>>,Option<BTreeSet<String>>)>{
+pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String,Option<BTreeMap<String,VersionDigest>>,Option<BTreeSet<String>>,Option<crate::database::storage::PairedBlockPins>)>{
     let input=std::str::from_utf8(bytes).map_err(|_|MemoryJsonError::Invalid("observation UTF-8"))?;
     let node=json::parse(input).map_err(|e|match e{
         json::Error::Limit=>MemoryJsonError::Limit("observation parser"),
         _=>MemoryJsonError::Invalid("observation JSON"),
     })?;
     let f=Fields::parse(&node)?;
-    f.allow(&["format","sql_snapshot_digest","sql","columns","rows","table_dependencies","column_dependencies"])?;
+    f.allow(&["format","sql_snapshot_digest","sql","columns","rows","table_dependencies","column_dependencies","block_dependencies"])?;
     let tables=match (f.text("format")?,f.optional("table_dependencies")){
         ("rustedduck/sql-observation/v1",None)=>None,
-        ("rustedduck/sql-observation/v2"|"rustedduck/sql-observation/v3",Some(n))=>{
+        ("rustedduck/sql-observation/v2"|"rustedduck/sql-observation/v3"|"rustedduck/sql-observation/v4",Some(n))=>{
             let mut tables=BTreeMap::new();
             for entry in array(n,4096)?{
                 let entry=Fields::parse(entry)?;entry.allow(&["table","digest"])?;
@@ -875,7 +885,7 @@ pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String,
         _=>return Err(MemoryJsonError::Invalid("observation format")),
     };
     let selected=match (f.text("format")?,f.optional("column_dependencies")){
-        ("rustedduck/sql-observation/v3",Some(node))=>{
+        ("rustedduck/sql-observation/v3"|"rustedduck/sql-observation/v4",Some(node))=>{
             if tables.as_ref().map_or(true,|t|t.len()!=1){return Err(MemoryJsonError::Invalid("column scope requires one table"));}
             let mut selected=BTreeSet::new();
             for node in array(node,4096)?{
@@ -890,12 +900,28 @@ pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String,
         ("rustedduck/sql-observation/v1"|"rustedduck/sql-observation/v2",None)=>None,
         _=>return Err(MemoryJsonError::Invalid("column scope format")),
     };
+    let blocks=match (f.text("format")?,f.optional("block_dependencies")){
+        ("rustedduck/sql-observation/v4",Some(node))=>{
+            let fields=Fields::parse(node)?;fields.allow(&["schema","blocks"])?;
+            let pins=crate::database::storage::PairedBlockPins{
+                schema:digest(fields.text("schema")?)?,
+                blocks:array(fields.required("blocks")?,crate::database::storage::MAX_PAIRED_BLOCK_PINS)?
+                    .iter().map(|n|digest(text(n)?)).collect::<Result<Vec<_>>>()?,
+            };
+            if selected.is_none()||tables.as_ref().map_or(true,|t|t.len()!=1||t.values().next()!=Some(&pins.root())){
+                return Err(MemoryJsonError::Invalid("block dependency root"));
+            }
+            Some(pins)
+        }
+        ("rustedduck/sql-observation/v1"|"rustedduck/sql-observation/v2"|"rustedduck/sql-observation/v3",None)=>None,
+        _=>return Err(MemoryJsonError::Invalid("block scope format")),
+    };
     let columns=array(f.required("columns")?,usize::MAX)?;
     for column in columns{text(column)?;}
     for row in array(f.required("rows")?,usize::MAX)?{
         if array(row,columns.len())?.len()!=columns.len(){return Err(MemoryJsonError::Invalid("observation row shape"));}
     }
-    Ok((digest(f.text("sql_snapshot_digest")?)?,f.text("sql")?.to_owned(),tables,selected))
+    Ok((digest(f.text("sql_snapshot_digest")?)?,f.text("sql")?.to_owned(),tables,selected,blocks))
 }
 
 #[cfg(unix)]
