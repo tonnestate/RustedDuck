@@ -314,8 +314,17 @@ impl UnifiedDatabase{
     /// occurs in private native stores; replies are released only after
     /// the pair's durable publication. Failed members discard staging.
     pub fn execute(&mut self,expected:UnifiedRevision,commands:&[UnifiedCommand<'_>])->Result<UnifiedReceipt>{
+        let max=self.limits.batch.max_response_bytes;
+        self.execute_bounded(expected,commands,max)
+    }
+    pub(super) fn limits(&self)->UnifiedLimits{self.limits}
+    /// Transport adapters can tighten reply admission before publication,
+    /// reserving space for their own envelope independently of payloads.
+    pub(super) fn execute_bounded(&mut self,expected:UnifiedRevision,commands:&[UnifiedCommand<'_>],
+        max_response_bytes:usize)->Result<UnifiedReceipt>{
         if self.revision()?!=expected{return Err(UnifiedError::StaleRevision);}
-        let l=self.limits;let b=l.batch;
+        let l=self.limits;let mut b=l.batch;
+        b.max_response_bytes=b.max_response_bytes.min(max_response_bytes);
         if commands.is_empty()||commands.len()>b.max_commands{return Err(UnifiedError::Limit("unified commands"));}
         let mut request_bytes=0usize;
         for cmd in commands{
