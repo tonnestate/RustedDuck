@@ -4,6 +4,8 @@
 //! All transformations are in original coordinates, not in a mutable
 //! column-basis numbering.
 use super::*;
+mod residual;
+use residual::ResidualPlan;
 
 #[derive(Clone,Copy)]
 struct Pair{
@@ -17,11 +19,12 @@ struct Pair{
 /// An immutable elimination prefix. A prefix is still an exact
 /// quotient when new columns arrive, provided none of its consumed
 /// column values have changed. Maximality is not required for soundness.
-#[derive(Clone,Default)]
+#[derive(Default)]
 pub(super) struct Quotient{
     pairs:Vec<Pair>,
     active:Vec<Column>,
     zero:usize,
+    residual:ResidualPlan,
 }
 impl Quotient{
     pub(super) fn depth(&self)->usize{self.pairs.len()}
@@ -37,8 +40,9 @@ impl Quotient{
     }
     pub(super) fn build(columns:Vec<Column>,stats:&mut ReachStats,l:ReachLimits)
         ->Result<Self,Gf3Error>{
-        let mut plan=Self{pairs:Vec::new(),active:columns,zero:0};
+        let mut plan=Self{active:columns,..Self::default()};
         plan.saturate(stats,l)?;
+        plan.residual=ResidualPlan::build(&plan.active,None,stats,l)?;
         Ok(plan)
     }
     fn saturate(&mut self,stats:&mut ReachStats,l:ReachLimits)->Result<(),Gf3Error>{
@@ -125,6 +129,7 @@ impl Quotient{
         stats.quotient_prefix_reused+=prefix;
         next.saturate(stats,l)?;
         next.prepare_lifting(current,prefix,stats,l)?;
+        next.residual=ResidualPlan::build(&next.active,Some((&self.residual,mapping)),stats,l)?;
         Ok(next)
     }
     /// Linear trace of the eliminated pivot coordinates, numbered by
@@ -159,14 +164,15 @@ impl Quotient{
     /// triangular trace turns every pair contribution into one
     /// bitplane subtraction, instead of replaying earlier quotients
     /// separately for each pair and each target.
-    pub(super) fn solve(&self,original:&[Option<TritVector>],target:TritVector,
+    pub(super) fn inherit_cache(&mut self,old:&mut Self){self.residual.inherit_cache(&mut old.residual);}
+    pub(super) fn solve(&mut self,original:&[Option<TritVector>],target:TritVector,
         stats:&mut ReachStats,l:ReachLimits)->Result<Option<Vec<bool>>,Gf3Error>{
         stats.saturated_dimensions=self.depth();
         stats.residual_columns=self.residual_len();
         stats.zero_columns=self.zero_len();
         let reduced=self.project(target,stats,l)?;
         let mut selected=vec![false;original.len()];
-        if !solve_components(&self.active,reduced,&mut selected,stats,l)?{return Ok(None);}
+        if !self.residual.solve(reduced,&mut selected,stats,l)?{return Ok(None);}
         let mut missing=target;
         for (i,&take) in selected.iter().enumerate(){
             tick(stats,l,1)?;
@@ -216,7 +222,7 @@ mod tests{
         assert_eq!(stats.quotient_prefix_reused,2);
         let old=next;next[2]=None;
         let mut stats=ReachStats::default();
-        let q=q.refresh(&old,&next,&mut stats,l).unwrap();
+        let mut q=q.refresh(&old,&next,&mut stats,l).unwrap();
         assert_eq!(stats.quotient_prefix_reused,1);
         for t in 0..9{
             let target=v(t);let mut stats=ReachStats::default();
@@ -233,7 +239,7 @@ mod tests{
         let current=[Some(v(8)),old[0],old[1],old[2],old[3]];
         let mapping=[Some(1),Some(2),Some(3),Some(4)];
         let mut stats=ReachStats::default();let l=ReachLimits::default();
-        let q=q.refresh_mapped(&old,&current,&mapping,&mut stats,l).unwrap();
+        let mut q=q.refresh_mapped(&old,&current,&mapping,&mut stats,l).unwrap();
         assert_eq!(stats.quotient_prefix_reused,2);
         for t in 0..9{
             let target=v(t);let mut stats=ReachStats::default();
@@ -253,7 +259,7 @@ mod tests{
                 let mut next=old;
                 next[changed]=if replacement==9{None}else{Some(v(replacement))};
                 let mut stats=ReachStats::default();
-                let q=plan.refresh(&old,&next,&mut stats,l).unwrap();
+                let mut q=plan.refresh(&old,&next,&mut stats,l).unwrap();
                 let dense:Vec<_>=next.iter().flatten().copied().collect();
                 for t in 0..9{
                     let target=v(t);let mut stats=ReachStats::default();
