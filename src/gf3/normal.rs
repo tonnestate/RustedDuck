@@ -3,6 +3,7 @@
 //! Refinement is only a partition aid; equality
 //! compares the entire normalized matrix and target, never a hash.
 use super::*;
+mod basis;
 
 const MAX_PERMUTATIONS:usize=720;
 const MAX_NORMAL_WORK:usize=200_000;
@@ -230,6 +231,14 @@ fn normal_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
     Ok(best)
 }
 
+/// Prefer a complete projective-frame orbit when it fits. The
+/// signed-permutation form remains the exact fallback at larger rank.
+fn cache_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
+    ->Result<Option<NormalForm>,Gf3Error>{
+    if let Some(form)=basis::basis_form(system,stats,l)?{return Ok(Some(form));}
+    normal_form(system,stats,l)
+}
+
 #[derive(Default)]
 pub(super) struct NormalCache{
     entries:BTreeMap<NormalKey,Option<Vec<bool>>>,
@@ -269,7 +278,7 @@ impl NormalCache{
         if cap==0||system.free_columns.is_empty()||system.target.twos==0{
             return solve_affine_component_inner(system,selected,stats,l,depth);
         }
-        let Some(form)=normal_form(system,stats,l)?else{
+        let Some(form)=cache_form(system,stats,l)?else{
             stats.normal_skipped+=1;
             return solve_affine_component_inner(system,selected,stats,l,depth);
         };
@@ -490,7 +499,7 @@ mod tests{
     fn corrupted_centered_witness_cannot_be_replayed(){
         let a=form(&[(0,0)],&[(1,tr(1,0))],tr(0,1));
         let mut stats=ReachStats::default();let l=ReachLimits::default();
-        let normal=normal_form(&a,&mut stats,l).unwrap().unwrap();
+        let normal=cache_form(&a,&mut stats,l).unwrap().unwrap();
         let mut bits:Vec<_>=normal.flips.iter().map(|&flip|true^flip).collect();
         assert!(verify_normal(&normal.key,&bits));
         bits[0]=!bits[0];
