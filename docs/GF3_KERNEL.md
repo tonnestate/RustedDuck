@@ -634,6 +634,71 @@ membership checks on all 729 three-column width-two systems
 isolation and compilation budget rejection. Native execution and
 runtime or memory benchmarks remain outstanding.
 
+### Symbolic set algebra across different bases
+
+The factorized `TargetSpace` can be converted to an ambient
+`SymbolicSet` via `to_set(limits)`. Unlike a Boolean reachable
+space, a symbolic set may exclude zero or be empty. It is an
+immutable reduced ordered ternary diagram in original coordinate
+order. `TargetSpace::combine` accepts two factorized snapshots of
+equal width, even if their saturation sequences, selected bases and
+partitions differ. Both conversions share one arena and work budget.
+The original snapshots remain unchanged.
+
+The conversion is a linear predicate pullback, not an enumeration
+of ambient targets. Evaluate the quotient and residual basis
+reduction on each ambient unit vector. Transpose these exact linear
+maps to scalar forms. Enforce zero on coordinates outside residual
+coverage and on the unrepresented residual of each basis reduction.
+These are required even when all local coordinate factors are full.
+
+For a scalar ternary linear form f(x), build the three predicates
+f(x)=0, f(x)=1 and f(x)=2 using a suffix automaton with three residue
+states per participating coordinate. If a form has support size s,
+at most 3*s nonterminal records are needed before interning and
+reduction. Pull back Boolean factor coordinates by accepting only
+residues zero and one. For a dependent factor, process the local
+diagram in child-before-parent order and replace each ternary test
+with a disjunction of its three scalar predicates conjoined with
+the corresponding already-transformed child. Full factors need no
+constraint. Conjoin all pulled-back restrictions. Exact scalar
+forms share their predicates within the compilation.
+
+`SetOp` exposes Union, Intersection, Difference and
+SymmetricDifference. For ambient diagrams, `SymbolicSet::combine`
+interns both operands into one arena and uses ordered Boolean apply.
+`translated(delta,limits)` shifts by a fixed vector; this is a
+singleton Minkowski sum, not a general Minkowski sum.
+`complement(limits)` is relative to the full ambient F3^width.
+Membership and cardinality remain exact, including skipped levels.
+A full ambient space and its empty complement require no nodes.
+General pullbacks and set operations can increase the decision
+diagram size exponentially; their node and work limits return
+resource errors, not partial or approximate sets.
+
+`SymbolicSet::relation` additionally counts the intersection
+directly across the two input diagrams, without allocating an
+intersection diagram. For each pair of decision nodes, memoize the
+number of accepted suffix assignments from the earliest decision
+level. Sum the three corresponding branch pairs and multiply for
+skipped coordinates. Each memoized pair is exact. Bounded memo
+admission may cause recomputation within the same work budget.
+The resulting SetRelation contains the intersection count and the
+two exclusive counts obtained by checked 256-bit subtraction.
+These three disjoint cardinalities decide equality, both inclusion
+directions, and disjointness. The pair traversal allocates no new
+decision nodes.
+
+Additional diagnostics: symbolic_linear_forms,
+symbolic_overlap_pairs and symbolic_overlap_memo_hits.
+Prepared tests compare all 729 three-column width-two systems
+(6,561 targets) after ambient pullback, and all 6,561 ordered pairs
+of two-column systems for exact overlap and all four Boolean set
+operations (236,196 membership checks). Other fixtures cover
+nonorthogonal saturated spaces, unrepresented residuals, translation,
+full-width count arithmetic, empty complements and budget rejection.
+Native execution and measured runtime remain outstanding.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
