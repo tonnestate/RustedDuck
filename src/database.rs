@@ -16,6 +16,7 @@ pub mod arrow;
 mod mutation;
 mod foreign;
 mod conflict;
+mod merge;
 mod returning;
 mod distinct;
 mod distinct_aggregate;
@@ -1375,6 +1376,7 @@ impl Database{
                 entry.table.blocks.extend(blocks);entry.rows=count;entry.dictionary=dictionary;
                 Ok(output.finish(rows.len()))
             }
+            Statement::Merge(name,spec)=>self.execute_merge(name,spec,returning).map(|(result,_,_)|result),
             Statement::Update(name,assignments,filter)=>self.mutate(&name,Some(assignments),filter.as_ref(),returning),
             Statement::Delete(name,filter)=>self.mutate(&name,None,filter.as_ref(),returning),
             Statement::Select(s)=>self.select(s),

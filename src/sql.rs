@@ -352,7 +352,21 @@ impl ConflictAction{
     pub(crate) fn updates(&self)->bool{matches!(self,Self::Update(..)|Self::Replace)}
 }
 pub(crate) enum ReturnItem{Star,Column(Name,Option<String>)}
+pub(crate) enum MergeSource{Table(String),Query(String)}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum MergeMatch{Matched,MissingTarget,MissingSource}
+pub(crate) enum MergeAction{
+    Update(Option<Vec<(String,Option<Scalar>)>>),
+    Delete,Nothing,
+    Insert{columns:Option<Vec<String>>,values:Option<Vec<Option<Scalar>>>,by_name:bool},
+}
+pub(crate) struct MergeWhen{pub kind:MergeMatch,pub guard:Option<Scalar>,pub action:MergeAction}
+pub(crate) struct MergeSpec{
+    pub target_alias:String,pub source_alias:String,pub source:MergeSource,
+    pub on:Scalar,pub clauses:Vec<MergeWhen>,
+}
 pub(crate) enum Statement {
+    Merge(String,MergeSpec),
     ConditionalDdl(Box<Statement>),
     CreateSchema(String),DropSchema(String,bool),
     CreateIndex(String,String,Vec<Scalar>,bool),DropIndex(String),
@@ -2673,6 +2687,107 @@ impl Parser<'_> {
         }
         Ok((order,limit,offset))
     }
+    fn merge_alias(&mut self,default:&str,stops:&[&str])->Result<String,String>{
+        if self.eat("as"){return self.ident();}
+        if matches!(self.peek(),Some(Token::QuotedIdent(_)))||
+            matches!(self.peek(),Some(Token::Word(w)) if !stops.contains(&w.as_str())){
+            return self.ident();
+        }
+        Ok(default.to_owned())
+    }
+    fn merge_value(&mut self)->Result<Option<Scalar>,String>{
+        if self.eat("default"){Ok(None)}else{self.scalar(0).map(Some)}
+    }
+    fn merge_statement(&mut self)->Result<Statement,String>{
+        self.word("into")?;let target=self.base_object_name()?;
+        let target_alias=self.merge_alias(object_leaf(&target),&["using"])?;
+        self.word("using")?;
+        let (source,source_alias)=if self.take(Token::L){
+            let Scalar::TextLiteral(query)=self.subquery_source()?else{return Err("invalid MERGE source".into());};
+            let alias=self.merge_alias("source",&["on","using"])?;
+            (MergeSource::Query(query),alias)
+        }else{
+            let table=self.base_object_name()?;
+            let alias=self.merge_alias(object_leaf(&table),&["on","using"])?;
+            (MergeSource::Table(table),alias)
+        };
+        let on=if self.eat("using"){
+            self.expect(Token::L)?;
+            let mut terms=Vec::new();
+            loop{
+                if terms.len()>=MAX_KEY_COLUMNS{return Err("MERGE USING column limit".into());}
+                let name=self.ident()?;
+                terms.push(Scalar::ListCall(crate::list::Function::Comparison(Compare::Eq),vec![
+                    Scalar::Column(Name{qualifier:Some(target_alias.clone()),column:name.clone()}),
+                    Scalar::Column(Name{qualifier:Some(source_alias.clone()),column:name}),
+                ]));
+                if !self.take(Token::Comma){break;}
+            }
+            self.expect(Token::R)?;
+            terms.into_iter().reduce(|a,b|Scalar::Logic(true,Box::new(a),Box::new(b))).expect("nonempty USING")
+        }else{self.word("on")?;self.scalar(0)?};
+        let mut clauses=Vec::new();
+        while self.eat("when"){
+            if clauses.len()>=32{return Err("MERGE clause limit".into());}
+            let kind=if self.eat("not"){
+                self.word("matched")?;
+                if self.eat("by"){
+                    if self.eat("source"){MergeMatch::MissingSource}
+                    else{self.word("target")?;MergeMatch::MissingTarget}
+                }else{MergeMatch::MissingTarget}
+            }else{self.word("matched")?;MergeMatch::Matched};
+            let guard=if self.eat("and"){Some(self.scalar(0)?)}else{None};
+            self.word("then")?;
+            let action=if self.eat("update"){
+                if kind==MergeMatch::MissingTarget{return Err("MERGE cannot UPDATE an absent target".into());}
+                let assignments=if self.eat("set"){
+                    let mut assignments=Vec::new();
+                    loop{
+                        if assignments.len()>=256{return Err("MERGE assignment limit".into());}
+                        let name=self.ident()?;self.expect(Token::Op(Compare::Eq))?;
+                        assignments.push((name,self.merge_value()?));
+                        if !self.take(Token::Comma){break;}
+                    }
+                    Some(assignments)
+                }else{None};
+                MergeAction::Update(assignments)
+            }else if self.eat("delete"){
+                if kind==MergeMatch::MissingTarget{return Err("MERGE cannot DELETE an absent target".into());}
+                MergeAction::Delete
+            }else if self.eat("insert"){
+                if kind!=MergeMatch::MissingTarget{return Err("MERGE INSERT requires NOT MATCHED BY TARGET".into());}
+                let by_name=if self.eat("by"){
+                    if self.eat("name"){true}else{self.word("position")?;false}
+                }else{false};
+                let columns=if self.take(Token::L){
+                    let mut columns=vec![self.ident()?];
+                    while self.take(Token::Comma){
+                        if columns.len()>=256{return Err("MERGE INSERT column limit".into());}
+                        columns.push(self.ident()?);
+                    }
+                    self.expect(Token::R)?;Some(columns)
+                }else{None};
+                let values=if self.eat("values"){
+                    self.expect(Token::L)?;
+                    let mut values=vec![self.merge_value()?];
+                    while self.take(Token::Comma){
+                        if values.len()>=256{return Err("MERGE INSERT value limit".into());}
+                        values.push(self.merge_value()?);
+                    }
+                    self.expect(Token::R)?;Some(values)
+                }else{None};
+                if (columns.is_some()&&values.is_none())||(by_name&&(columns.is_some()||values.is_some())){
+                    return Err("invalid MERGE INSERT layout".into());
+                }
+                MergeAction::Insert{columns,values,by_name}
+            }else{
+                self.word("do")?;self.word("nothing")?;MergeAction::Nothing
+            };
+            clauses.push(MergeWhen{kind,guard,action});
+        }
+        if clauses.is_empty(){return Err("MERGE requires WHEN clauses".into());}
+        Ok(Statement::Merge(target,MergeSpec{target_alias,source_alias,source,on,clauses}))
+    }
     fn statement(&mut self)->Result<Statement,String>{
         if self.eat("begin"){
             if !self.eat("transaction"){self.eat("work");}
@@ -2824,6 +2939,8 @@ impl Parser<'_> {
                 if !self.take(Token::Comma){break;}
             }let conflict=self.conflict_action(prefix)?;
             Ok(Statement::Insert(name,columns,rows,conflict))
+        }else if self.eat("merge"){
+            self.merge_statement()
         }else if self.eat("update"){
             let name=self.base_object_name()?;self.word("set")?;
             let mut assignments=Vec::new();
@@ -2921,8 +3038,8 @@ fn parse_tokens(tokens:Vec<Token>,aliases:&std::collections::BTreeMap<String,Log
     let mut p=Parser{tokens,at:0,boolean_nodes:0,scalar_nodes:0,values_nodes:0,with_depth:0,aliases,having_aggregates:None};
     let mut s=p.statement()?;
     if p.eat("returning"){
-        if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){
-            return Err("RETURNING requires INSERT, UPDATE or DELETE".into());
+        if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Merge(..)){
+            return Err("RETURNING requires INSERT, UPDATE, DELETE or MERGE".into());
         }
         let mut items=Vec::new();
         loop{

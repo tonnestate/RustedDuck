@@ -7,7 +7,7 @@ use crate::sql::{self,Statement,ConflictAction,Condition,Input,InsertCell,Return
 use std::collections::{BTreeMap,BTreeSet};
 use std::path::Path;
 use std::sync::{Arc,Condvar,Mutex,MutexGuard,atomic::{AtomicU64,AtomicUsize,Ordering}};
-mod row_merge;
+pub(super) mod row_merge;
 
 pub(super) fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
     Ok(Entry{names:e.names.clone(),types:e.types.clone(),rows:e.rows,
@@ -487,6 +487,25 @@ impl Transaction{
         }
         Ok(result)
     }
+    fn track_merge(&mut self,name:String,spec:sql::MergeSpec,returning:Option<Vec<ReturnItem>>)
+        ->Result<ResultSet,DatabaseError>{
+        let before=self.view.catalog.get(&name).ok_or_else(||error("unknown MERGE target"))?.rows;
+        let (result,trace,inserted)=self.view.execute_merge(name.clone(),spec,returning)?;
+        if self.schema_dirty(&name){return Ok(result);}
+        let index=self.indices.get_mut(&name).ok_or_else(||error("missing MERGE row index"))?;
+        if index.len()!=before{return Err(error("MERGE row index mismatch"));}
+        let touched=apply_trace(index,trace)?;
+        let ids=allocate(&self.ids,inserted,PENDING)?;
+        Arc::make_mut(index).extend_from_slice(&ids);
+        if self.view.catalog.get(&name).map_or(true,|entry|entry.rows!=index.len()){
+            return Err(error("MERGE output row index mismatch"));
+        }
+        if !touched.is_empty()||inserted!=0{
+            let change=self.writes.entry(name).or_default();
+            change.touched.extend(touched);change.created.extend(ids.into_iter().map(|row|row.id));
+        }
+        Ok(result)
+    }
     // The opt-in typed consumer uses the same scoped binder as CTAS
     // and Arrow. Do not execute a second SELECT to infer its schema.
     fn apply_result(&mut self,stmt:Statement,text:&str,typed:bool)
@@ -505,15 +524,20 @@ impl Transaction{
         if let Statement::Returning(inner,items)=&stmt{
             let table=match inner.as_ref(){
                 Statement::Insert(name,..)|Statement::InsertSelect(name,..)|
-                Statement::Update(name,..)|Statement::Delete(name,..)=>name,
+                Statement::Update(name,..)|Statement::Delete(name,..)|Statement::Merge(name,..)=>name,
                 _=>return Err(error("unsupported typed RETURNING target")),
             };
             let entry=self.view.catalog.get(table).ok_or_else(||error("unknown RETURNING table"))?;
+            let merge=match inner.as_ref(){Statement::Merge(_,spec)=>Some(spec),_=>None};
             for item in items{
                 match item{
                     ReturnItem::Star=>types.extend(entry.types.iter().copied()),
                     ReturnItem::Column(name,_)=>{
-                        if name.qualifier.as_deref().is_some_and(|q|q!=sql::object_leaf(table)){
+                        if merge.is_some()&&name.qualifier.is_none()&&name.column=="merge_action"{
+                            types.push(super::LogicalType::Varchar);continue;
+                        }
+                        if name.qualifier.as_deref().is_some_and(|q|q!=sql::object_leaf(table)&&
+                            !merge.is_some_and(|spec|q==spec.target_alias)){
                             return Err(error("unknown RETURNING qualifier"));
                         }
                         let i=entry.names.iter().position(|n|n==&name.column)
@@ -552,6 +576,7 @@ impl Transaction{
             Statement::Update(name,assignments,condition)=>self.track_rows(name,Some(assignments),condition,returning),
             Statement::Delete(name,condition)=>self.track_rows(name,None,condition,returning),
             Statement::Insert(name,columns,rows,action)=>self.track_insert(name,columns,rows,action,returning),
+            Statement::Merge(name,spec)=>self.track_merge(name,spec,returning),
             other=>{
                 // Table DDL participates in the same versioned catalog.
                 // Type aliases have global dependency scope and retain a
@@ -622,7 +647,7 @@ fn apply_with_registered(tx:&mut Transaction,registered:&BTreeMap<String,Entry>,
     let target=match &stmt{
         Statement::Create(name,..)|Statement::CreateAs(name,..)|Statement::Drop(name)|
         Statement::Insert(name,..)|Statement::InsertSelect(name,..)|Statement::Update(name,..)|
-        Statement::Delete(name,..)|Statement::Alter(name,..)=>Some(name),
+        Statement::Delete(name,..)|Statement::Alter(name,..)|Statement::Merge(name,..)=>Some(name),
         Statement::CreateIndex(_,name,..)=>Some(name),
         _=>None,
     };
@@ -1841,5 +1866,92 @@ mod typed_upsert_tests{
         c.execute("INSERT INTO t VALUES (1,3,7) ON CONFLICT DO UPDATE SET a=EXCLUDED.b,b=CASE WHEN EXCLUDED.a>0 THEN b+EXCLUDED.b ELSE b END").unwrap();
         assert_eq!(rows(&mut c,"SELECT a,b FROM t"),vec![vec![Value::Integer(7),Value::Integer(9)]]);
         assert!(c.execute("INSERT INTO t VALUES (1,1,1) ON CONFLICT DO UPDATE SET b=random()").is_err());
+    }
+}
+
+#[cfg(test)]
+mod merge_sql_tests{
+    use super::*;
+    use crate::database::Value;
+    fn rows(c:&mut SqlConnection,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=c.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn merge_updates_inserts_deletes_without_unique_constraint(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+        c.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,10),(2,20),(3,30)").unwrap();
+        c.execute("INSERT INTO s VALUES (1,7),(2,-1),(4,40)").unwrap();
+        let r=rows(&mut c,"MERGE INTO t AS dst USING s AS src ON dst.id=src.id WHEN MATCHED AND src.v<0 THEN DELETE WHEN MATCHED THEN UPDATE SET v=dst.v+src.v WHEN NOT MATCHED THEN INSERT (id,v) VALUES (src.id,src.v) WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action,id,v");
+        assert_eq!(r,vec![vec![Value::Text("UPDATE".into()),Value::Integer(1),Value::Integer(17)],
+            vec![Value::Text("DELETE".into()),Value::Integer(2),Value::Integer(20)],
+            vec![Value::Text("DELETE".into()),Value::Integer(3),Value::Integer(30)],
+            vec![Value::Text("INSERT".into()),Value::Integer(4),Value::Integer(40)]]);
+        assert_eq!(rows(&mut c,"SELECT * FROM t ORDER BY id"),vec![vec![Value::Integer(1),Value::Integer(17)],vec![Value::Integer(4),Value::Integer(40)]]);
+    }
+    #[test]
+    fn merge_derived_source_and_using_keys(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,10)").unwrap();
+        c.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+        c.execute("INSERT INTO s VALUES (1,11),(2,22)").unwrap();
+        c.execute("MERGE INTO t USING (SELECT id,v FROM s) AS q USING(id) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT BY NAME").unwrap();
+        assert_eq!(rows(&mut c,"SELECT * FROM t ORDER BY id"),vec![vec![Value::Integer(1),Value::Integer(11)],vec![Value::Integer(2),Value::Integer(22)]]);
+    }
+    #[test]
+    fn merge_rejects_multiple_modifying_matches_and_constraint_failure_atomically(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT CHECK(v>=0))").unwrap();
+        c.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,10)").unwrap();
+        c.execute("INSERT INTO s VALUES (1,11),(1,12),(2,20)").unwrap();
+        assert!(c.execute("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v WHEN NOT MATCHED THEN INSERT").is_err());
+        assert_eq!(rows(&mut c,"SELECT * FROM t"),vec![vec![Value::Integer(1),Value::Integer(10)]]);
+        c.execute("DELETE FROM s").unwrap();c.execute("INSERT INTO s VALUES (1,11),(2,-1)").unwrap();
+        assert!(c.execute("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT").is_err());
+        assert_eq!(rows(&mut c,"SELECT * FROM t"),vec![vec![Value::Integer(1),Value::Integer(10)]]);
+    }
+    #[test]
+    fn merge_null_matches_and_by_source_are_distinct(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+        c.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (NULL,10),(1,20)").unwrap();
+        c.execute("INSERT INTO s VALUES (NULL,30),(1,40)").unwrap();
+        c.execute("MERGE INTO t USING s USING(id) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT WHEN NOT MATCHED BY SOURCE THEN DELETE").unwrap();
+        assert_eq!(rows(&mut c,"SELECT v FROM t ORDER BY v"),vec![vec![Value::Integer(30)],vec![Value::Integer(40)]]);
+    }
+    #[test]
+    fn merge_mvcc_preserves_disjoint_changes_and_rollback(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT)").unwrap();
+        a.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+        a.execute("INSERT INTO t VALUES (1,10),(2,20),(3,30)").unwrap();
+        a.execute("INSERT INTO s VALUES (1,11),(4,44)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT").unwrap();
+        b.execute("UPDATE t SET v=99 WHERE id=2").unwrap();b.commit().unwrap();a.commit().unwrap();
+        assert_eq!(rows(&mut a,"SELECT v FROM t ORDER BY id"),vec![vec![Value::Integer(11)],vec![Value::Integer(99)],vec![Value::Integer(30)],vec![Value::Integer(44)]]);
+        a.begin().unwrap();a.execute("MERGE INTO t USING s ON t.id=s.id WHEN NOT MATCHED BY SOURCE THEN DELETE").unwrap();a.rollback().unwrap();
+        assert_eq!(rows(&mut b,"SELECT v FROM t ORDER BY id").len(),4);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn merge_derived_source_physical_wal_recovery(){
+        let root=std::env::temp_dir().join(format!("rd-merge-{}-{}",std::process::id(),super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("db");
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT)").unwrap();
+            c.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            c.execute("INSERT INTO t VALUES (1,10),(3,30)").unwrap();
+            c.execute("INSERT INTO s VALUES (1,11),(2,22)").unwrap();db.checkpoint().unwrap();
+            c.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT WHEN NOT MATCHED BY SOURCE THEN DELETE").unwrap();
+        }
+        let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+        assert_eq!(rows(&mut c,"SELECT * FROM t ORDER BY id"),vec![vec![Value::Integer(1),Value::Integer(11)],vec![Value::Integer(2),Value::Integer(22)]]);
+        db.compact().unwrap();drop(c);drop(db);std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -153,6 +153,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
 fn mutation(s:&Statement)->bool {
     match s{
         Statement::Returning(inner,_)|Statement::ConditionalDdl(inner)=>mutation(inner),
+        Statement::Merge(_,spec)=>matches!(&spec.source,sql::MergeSource::Table(_)),
         _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::CreateType(..)|Statement::DropType(..)|Statement::CreateSchema(..)|Statement::DropSchema(..)|Statement::CreateIndex(..)|Statement::DropIndex(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
     }
 }
@@ -471,6 +472,12 @@ impl DurableDatabase {
             Statement::Returning(inner,items)=>(*inner,Some(items)),
             stmt=>(stmt,None),
         };
+        // A table-source MERGE is deterministic under the admitted
+        // scalar grammar. Derived sources may be volatile: route them
+        // through the physical MVCC WAL, never the legacy SQL replay.
+        if matches!(&stmt,Statement::Merge(_,spec) if matches!(&spec.source,sql::MergeSource::Query(_))){
+            return Err(error("derived MERGE requires a shared MVCC SQL connection"));
+        }
         // Persist the selected values, not the query: recovery never
         // re-runs a SELECT with potentially different row ordering.
         let materialized;
@@ -691,6 +698,23 @@ mod tests {
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t ORDER BY v").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
+    }
+    #[test]
+    fn merge_base_table_replays_atomic_legacy_transaction(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO t VALUES (1,10),(3,30)").unwrap();
+            db.execute("INSERT INTO s VALUES (1,11),(2,22)").unwrap();
+            db.execute("BEGIN").unwrap();
+            db.execute("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT WHEN NOT MATCHED BY SOURCE THEN DELETE").unwrap();
+            db.execute("COMMIT").unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT * FROM t ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(11)],vec![Value::Integer(2),Value::Integer(22)]]);
     }
     #[test]
     fn typed_upsert_recovers_decimal_and_dictionary_results(){

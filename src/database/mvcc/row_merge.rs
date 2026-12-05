@@ -25,7 +25,7 @@ fn copy_block(b:&PredicateBlock)->Result<PredicateBlock,DatabaseError>{
     let columns=(0..b.column_count()).map(|i|b.column(i).expect("bound column").clone()).collect();
     Ok(PredicateBlock::from_columns(b.row_count(),columns,cache_limit()).map_err(QueryError::from)?)
 }
-fn translate_row(block:&PredicateBlock,row:usize,types:&[LogicalType],
+pub(in crate::database) fn translate_row(block:&PredicateBlock,row:usize,types:&[LogicalType],
     source:&Dictionary,target:&mut Dictionary)->Result<Row,DatabaseError>{
     let mut result=Vec::with_capacity(block.column_count());
     let mut lane=0usize;
@@ -71,7 +71,7 @@ fn extract(entry:&Entry,positions:&BTreeSet<usize>,dict:&mut Dictionary)
     if values.len()!=positions.len(){return Err(error("missing MVCC row value"));}
     Ok(values)
 }
-fn extend_ranges(table:&Table,id:usize,ranges:&mut [Option<(i64,i64)>])
+pub(in crate::database) fn extend_ranges(table:&Table,id:usize,ranges:&mut [Option<(i64,i64)>])
     ->Result<(),DatabaseError>{
     if let Some(summary)=table.disk_blocks().and_then(|d|d.summary(id)){
         for (r,s) in ranges.iter_mut().zip(summary){
