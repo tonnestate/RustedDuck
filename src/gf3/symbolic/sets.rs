@@ -429,6 +429,42 @@ mod tests{
         assert_eq!(rel.left_only,other.cardinality());
     }
     #[test]
+    fn all_small_three_column_pullbacks_preserve_membership_and_count(){
+        let l=ReachLimits::default();
+        for a in 0..9{for b in 0..9{for c in 0..9{
+            let original=[v(a),v(b),v(c)];
+            let source=space(2,&original);
+            let (compiled,_)=source.to_set(l).unwrap();
+            assert_eq!(source.cardinality(),compiled.cardinality());
+            for n in 0..9{
+                let target=v(n);
+                assert_eq!(compiled.contains(target).unwrap(),
+                    reach_boolean(2,&original,target,l).unwrap().witness.is_some());
+            }
+        }}}
+    }
+    #[test]
+    fn small_set_pairs_match_explicit_boolean_set_algebra(){
+        let l=ReachLimits::default();
+        let sets:Vec<_>=(0..9).flat_map(|a|(0..9).map(move|b|[v(a),v(b)]))
+            .map(|columns|space(2,&columns).to_set(l).unwrap().0).collect();
+        let masks:Vec<u16>=sets.iter().map(|set|(0..9).fold(0u16,|mask,n|
+            if set.contains(v(n)).unwrap(){mask|(1u16<<n)}else{mask})).collect();
+        for (i,a) in sets.iter().enumerate(){for (j,b) in sets.iter().enumerate(){
+            let (rel,_)=a.relation(b,l).unwrap();
+            let x=masks[i];let y=masks[j];
+            assert_eq!(rel.intersection.as_u128(),Some((x&y).count_ones() as u128));
+            assert_eq!(rel.left_only.as_u128(),Some((x&!y).count_ones() as u128));
+            assert_eq!(rel.right_only.as_u128(),Some((y&!x).count_ones() as u128));
+            for (op,expected) in [(SetOp::Union,x|y),(SetOp::Intersection,x&y),
+                (SetOp::Difference,x&!y),(SetOp::SymmetricDifference,x^y)]{
+                let (out,_)=a.combine(b,op,l).unwrap();
+                assert_eq!(out.cardinality().as_u128(),Some(expected.count_ones() as u128));
+                for n in 0..9{assert_eq!(out.contains(v(n)).unwrap(),expected&(1u16<<n)!=0);}
+            }
+        }}
+    }
+    #[test]
     fn full_width_spaces_and_empty_complements_need_no_decision_nodes(){
         let l=ReachLimits{max_states:0,..ReachLimits::default()};
         let columns:Vec<_>=(0..128).flat_map(|p|[TritVector{ones:1u128<<p,twos:0};2]).collect();
