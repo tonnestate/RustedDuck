@@ -47,6 +47,36 @@ pub(crate) fn metadata_set_schema(op:sql::SetOp,left:&[(String,LogicalType)],rig
     ->Option<Vec<(String,LogicalType)>>{
     set_ops::metadata_alignment(op,left,right).ok()
 }
+/// Return the anchor and recursive term only for the same structural
+/// admission conditions as native recursion. None in the outer Option
+/// means invalid or unsupported; Some(None) means an ordinary CTE.
+pub(crate) fn metadata_recursive_parts(cte:&sql::Cte,aliases:&BTreeMap<String,LogicalType>)
+    ->Option<Option<(Select,sql::SetOp,Select)>>{
+    let recurring=sql::recurring_name(&cte.name);
+    let count=|q:&Select,name:&str|cte::references_with_types(aliases,q,name,0).ok();
+    if !cte.recursive||(cte.key.is_none()&&count(&cte.source,&cte.name)?==0&&count(&cte.source,&recurring)?==0){
+        return Some(None);
+    }
+    let mut anchor=cte.source.clone();
+    if !anchor.order.is_empty()||anchor.limit.is_some()||anchor.offset!=0{return None;}
+    let (op,term)=anchor.set_ops.pop()?;
+    let frontier=count(&term,&cte.name)?;
+    if op.kind!=sql::SetKind::Union||op.by_name||count(&anchor,&cte.name)?!=0||count(&anchor,&recurring)?!=0||
+        frontier==0||frontier.saturating_add(count(&term,&recurring)?)>8||
+        !term.set_ops.is_empty()||!term.ctes.is_empty()||cte::has_ppr_sources(&term){return None;}
+    Some(Some((anchor,op,term)))
+}
+pub(crate) fn metadata_recursive_schema(cte:&sql::Cte,anchor:&[(String,LogicalType)])
+    ->Option<Vec<(String,LogicalType)>>{
+    let (names,types):(Vec<_>,Vec<_>)=anchor.iter().cloned().unzip();
+    let (_,result,_)=cte::recursive_payload_schema(&names,&types,cte.key.clone(),cte.payload.clone()).ok()?;
+    Some(names.into_iter().zip(result).collect())
+}
+pub(crate) fn metadata_recursive_compatible(anchor:&[(String,LogicalType)],term:&[(String,LogicalType)])->bool{
+    let a=anchor.iter().map(|(_,ty)|*ty).collect::<Vec<_>>();
+    let b=term.iter().map(|(_,ty)|*ty).collect::<Vec<_>>();
+    cte::check_recursive_domains(&a,&b).is_ok()
+}
 pub(crate) fn metadata_aggregate_type(a:Agg,ty:LogicalType)->Option<LogicalType>{
     typed_arithmetic::aggregate_type(a,ty).ok()
 }
