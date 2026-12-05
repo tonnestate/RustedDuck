@@ -480,17 +480,22 @@ fn run_interactive(database:&mut MvccDatabase,db:&mut rustedduck::database::SqlC
     while !state.quit{
         write!(out,"{}",if pending.trim().is_empty(){&state.prompt}else{&state.continuation})?;
         out.flush()?;
-        let mut line=String::new();
-        if input.read_line(&mut line)?==0{
+        // Limit bytes before allocation, including a single oversized line.
+        // On overflow stop the session: an unparsed suffix must not execute
+        // as a new SQL statement after the rejected prefix.
+        let remaining=MAX_PENDING-pending.len();
+        let mut line=Vec::new();
+        let mut bounded=std::io::Read::take(&mut *input,(remaining+1) as u64);
+        if bounded.read_until(b'\n',&mut line)?==0{
             if !pending.trim().is_empty(){run_shell_script(database,db,state,&pending,out,err,0)?;}
             break;
         }
-        if pending.len().saturating_add(line.len())>MAX_PENDING{
-            pending.clear();state.failed=true;writeln!(err,"ERROR interactive SQL input exceeds 1 MiB")?;
-            if state.bail{return Err(invalid_cli("interactive SQL input exceeds 1 MiB"));}
-            continue;
+        if line.len()>remaining{
+            state.failed=true;writeln!(err,"ERROR interactive SQL input exceeds 1 MiB")?;
+            return Err(invalid_cli("interactive SQL input exceeds 1 MiB"));
         }
-        pending.push_str(&line);
+        let line=std::str::from_utf8(&line).map_err(|_|invalid_cli("interactive SQL input requires UTF-8"))?;
+        pending.push_str(line);
         let consumed=if state.singleline{pending.len()}else{split_shell_prefix(&pending,false).1};
         if consumed!=0{
             run_shell_script(database,db,state,&pending[..consumed],out,err,0)?;
@@ -1478,6 +1483,22 @@ fn shell_cell(value: Value, null: &str) -> String {
 #[cfg(test)]
 mod sql_cli_tests {
     use super::*;
+    #[test]
+    fn oversized_interactive_input_never_executes_suffix(){
+        let mut database=MvccDatabase::default();let mut db=database.connect();
+        db.execute("CREATE TABLE t(id INTEGER)").unwrap();
+        let mut state=ShellState::default();state.prompt.clear();state.continuation.clear();
+        let mut bytes=b"SELECT '".to_vec();
+        bytes.extend(std::iter::repeat(b'x').take(1024*1024));
+        bytes.extend_from_slice(b"';\nINSERT INTO t VALUES (1);\n");
+        let mut input=io::Cursor::new(bytes);
+        let(mut out,mut err)=(Vec::new(),Vec::new());
+        assert!(run_interactive(&mut database,&mut db,&mut state,&mut input,&mut out,&mut err).is_err());
+        assert!(state.failed);
+        assert!(input.position()<=1024*1024+1);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t").unwrap()else{panic!("rows");};
+        assert!(rows.is_empty());
+    }
     #[test]
     fn interactive_input_preserves_multiline_sql_and_history(){
         let mut database=MvccDatabase::default();let mut db=database.connect();
