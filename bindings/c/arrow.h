@@ -16,6 +16,8 @@ int32_t rd_arrow_query(uint64_t connection, const uint8_t *sql, size_t sql_len,
                        struct ArrowArrayStream *out);
 int32_t rd_arrow_query_stream(uint64_t connection, const uint8_t *sql, size_t sql_len,
                               struct ArrowArrayStream *out);
+/* Uses the bound values on a native prepared statement handle. */
+int32_t rd_execute_prepared_arrow_stream(uint64_t statement, struct ArrowArrayStream *out);
 int32_t rd_arrow_table(uint64_t connection, const uint8_t *schema, size_t schema_len,
                        const uint8_t *table, size_t table_len, struct ArrowArrayStream *out);
 /* Import takes ownership of a live descriptor: mode 0 CREATE, 1 APPEND.
