@@ -99,6 +99,8 @@ pub struct ReachStats{
     pub incompatible_row_classes:usize,
     /// Accepted one-variable separators in the affine support graph.
     pub separator_splits:usize,
+    pub separator_candidates:usize,
+    pub separator_probes:usize,
     /// Number of Boolean separator assignments examined.
     pub separator_assignments:usize,
     /// Child subproblems considered under separator assignments.
@@ -480,40 +482,59 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     install_pivots(system,residual,selected);
     Ok(true)
 }
-// Conservative deterministic planner: only inspect a bounded number
-// of high-support free columns. Failure to find a separator is not an
-// infeasibility result. The ordinary exact solver remains the fallback.
+// Deterministic bounded planning. An exact separator must occur among
+// the columns that contributed to a coordinate spanning forest: deleting
+// any other column leaves that entire spanning forest intact.
 const SEPARATOR_MIN_FREE:usize=16;
-const SEPARATOR_PROBES:usize=8;
 const SEPARATOR_DEPTH:usize=8;
 struct Separator{
     index:usize,
     value:TritVector,
     groups:Vec<AffineSystem>,
 }
+fn forest_candidates(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
+    ->Result<Vec<usize>,Gf3Error>{
+    let mut parent:[usize;128]=std::array::from_fn(|i|i);
+    let mut candidates=Vec::new();
+    for (i,&(_,v)) in system.free_columns.iter().enumerate(){
+        tick(stats,l,1)?;
+        let bits=support(v);
+        if bits.count_ones()<2{continue;}
+        let first=bits.trailing_zeros() as usize;
+        let mut contributed=false;
+        for q in support_positions(bits&(bits-1)){
+            tick(stats,l,1)?;
+            let a=find(&mut parent,first);let b=find(&mut parent,q);
+            if a!=b{parent[a]=b;contributed=true;}
+        }
+        if contributed{candidates.push(i);}
+    }
+    Ok(candidates)
+}
 fn separator(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
     ->Result<Option<Separator>,Gf3Error>{
     let n=system.free_columns.len();
-    if n<SEPARATOR_MIN_FREE||system.pivot_columns.len()<2{return Ok(None);}
-    // Keep only the best few candidates; avoid sorting all columns.
-    let mut candidates=Vec::<(std::cmp::Reverse<u32>,usize)>::new();
-    for (i,&(_,v)) in system.free_columns.iter().enumerate(){
-        tick(stats,l,1)?;
-        let degree=support(v).count_ones();
-        if degree<2{continue;}
-        let candidate=(std::cmp::Reverse(degree),i);
-        let pos=candidates.partition_point(|x|*x<candidate);
-        if pos<SEPARATOR_PROBES{
-            candidates.insert(pos,candidate);
-            if candidates.len()>SEPARATOR_PROBES{candidates.pop();}
-        }
-    }
+    let rank=system.pivot_columns.len();
+    if n<SEPARATOR_MIN_FREE||rank<2{return Ok(None);}
+    // Limit optional planning overhead. Each free column costs at most
+    // rank union operations plus one scan. Do not start a scan that
+    // cannot fit; this never proves or disproves feasibility.
+    let scan=n.saturating_mul(rank.saturating_add(1));
+    if scan>l.max_work.saturating_sub(stats.work)/4{return Ok(None);}
+    let mut candidates=forest_candidates(system,stats,l)?;
+    stats.separator_candidates+=candidates.len();
+    // Try wider supports first, ties by original position. If the
+    // optional probe allowance runs out, keep the best proven split.
+    candidates.sort_unstable_by_key(|&i|(std::cmp::Reverse(support(system.free_columns[i].1).count_ones()),i));
+    let probe_allowance=l.max_work.saturating_sub(stats.work)/4;
+    let probe_start=stats.work;
     let mut best:Option<(usize,Separator)>=None;
-    for (_,position) in candidates{
+    for position in candidates{
         // A probe is optional optimization work. Reserve enough for the
         // actual partition scans; if it cannot fit, use the normal path.
-        let bound=n.saturating_mul(131).saturating_add(system.pivot_columns.len());
-        if bound>l.max_work.saturating_sub(stats.work){break;}
+        let bound=n.saturating_mul(rank.saturating_add(2)).saturating_add(rank);
+        if bound>probe_allowance.saturating_sub(stats.work-probe_start){break;}
+        stats.separator_probes+=1;
         let (index,value)=system.free_columns[position];
         let mut rest=AffineSystem{pivot_columns:system.pivot_columns.clone(),
             free_columns:Vec::with_capacity(n-1),target:system.target};
@@ -1286,6 +1307,50 @@ mod tests{
         assert_eq!(stats.separator_assignments,2);
         assert_eq!(selected,vec![true,true,false,true]);
         assert!(verify_boolean(2,&original,system.target,&selected));
+    }
+
+    #[test]
+    fn forest_candidates_cover_all_single_column_connectivity_cuts(){
+        // All 3-column supports in three coordinates, including zero.
+        // Removing a nonforest column must preserve connectivity.
+        for a in 0..8u128{for b in 0..8u128{for c in 0..8u128{
+            let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2)],
+                free_columns:[a,b,c].into_iter().enumerate()
+                    .map(|(i,ones)|(i+3,TritVector{ones,twos:0})).collect(),
+                target:TritVector::ZERO};
+            let mut stats=ReachStats::default();let l=ReachLimits::default();
+            let candidates=forest_candidates(&system,&mut stats,l).unwrap();
+            assert!(candidates.len()<=2);
+            let before=affine_partition(&system,&mut stats,l).unwrap().len();
+            for removed in 0..3{
+                let rest=AffineSystem{pivot_columns:system.pivot_columns.clone(),
+                    free_columns:system.free_columns.iter().copied().enumerate()
+                        .filter_map(|(i,c)|(i!=removed).then_some(c)).collect(),
+                    target:system.target};
+                let after=affine_partition(&rest,&mut stats,l).unwrap().len();
+                if after>before{assert!(candidates.contains(&removed));}
+            }
+        }}}
+    }
+    #[test]
+    fn forest_planner_finds_narrow_bridge_behind_wider_local_columns(){
+        let width=10;
+        let mut original:Vec<_>=(0..width).map(|p|TritVector{ones:1u128<<p,twos:0}).collect();
+        original.extend([TritVector{ones:0b11111,twos:0};8]);
+        original.extend([TritVector{ones:0b1111100000,twos:0};8]);
+        let bridge=TritVector{ones:(1u128<<4)|(1u128<<5),twos:0};
+        original.push(bridge);
+        let target=TritVector{ones:0,twos:(1u128<<width)-1};
+        let system=AffineSystem{pivot_columns:(0..width).map(|p|(p,p)).collect(),
+            free_columns:original.iter().copied().enumerate().skip(width).collect(),target};
+        let mut stats=ReachStats::default();let l=ReachLimits{max_states:0,..ReachLimits::default()};
+        let cut=separator(&system,&mut stats,l).unwrap().unwrap();
+        assert_eq!(cut.index,original.len()-1);
+        assert_eq!(stats.separator_candidates,3);
+        assert_eq!(cut.groups.len(),2);
+        let mut selected=vec![false;original.len()];
+        assert!(solve_separator(&system,cut,&mut selected,&mut stats,l,0).unwrap());
+        assert!(verify_boolean(width,&original,target,&selected));
     }
 
     #[test]
