@@ -502,6 +502,7 @@ struct TransferMeter{
     stats:PairwiseTransferStats,
     reduction:Option<TransferReductionStats>,
     symmetry:Option<AffineTransferSearch>,
+    global:Option<GlobalTransferSearch>,
 }
 impl TransferMeter{
     fn work(&mut self,n:usize)->Result<(),Gf2Error>{
@@ -710,6 +711,113 @@ fn shear_transfer_factor(scope:&TransferScope,table:&[TransferNatural],pivot:usi
     strip_shear_axes(expanded,transformed,m)
 }
 
+/// Bounds for discovery of the common factorwise translation
+/// stabilizer. Checks may occur initially and after a generated
+/// multi-coordinate message. Search is charged across the contraction.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct GlobalTransferOptions{
+    pub checks:usize,
+    pub work:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct GlobalTransferStats{
+    pub checks:usize,
+    pub quotients:usize,
+    pub removed_dimensions:usize,
+    pub transformed_factors:usize,
+    pub planning_work:usize,
+}
+
+struct GlobalTransferSearch{
+    options:GlobalTransferOptions,
+    stats:GlobalTransferStats,
+}
+
+/// Compute a basis of the annihilator of the translation stabilizer
+/// of one table. Its arity is at most three. For every admitted
+/// character mask c and every stabilizer t, c dot t = 0.
+/// The span is built exactly by enumeration in the small local space.
+/// Finally verify that the table is constant on every resulting fibre.
+/// Equality is equality in the overflow-class semiring.
+fn transfer_characters(table:&[TransferNatural],m:&mut TransferMeter)
+    ->Result<(Vec<usize>,Vec<TransferNatural>),Gf2Error>
+{
+    if !matches!(table.len(),1|2|4|8){return Err(Gf2Error::NonIntegral);}
+    let mut stabilizer=Vec::new();
+    for t in 0..table.len(){
+        m.work(table.len())?;
+        if (0..table.len()).all(|x|table[x]==table[x^t]){stabilizer.push(t);}
+    }
+    let mut masks=Vec::new();
+    let mut span=vec![0usize];
+    for c in 1..table.len(){
+        m.work(stabilizer.len()+span.len())?;
+        if span.contains(&c)||stabilizer.iter().any(|&t|(c&t).count_ones()&1!=0){
+            continue;
+        }
+        let additions:Vec<_>=span.iter().map(|&x|x^c).collect();
+        span.extend(additions);
+        masks.push(c);
+    }
+    if span.len()*stabilizer.len()!=table.len(){return Err(Gf2Error::NonIntegral);}
+    let mut values=vec![None;1usize<<masks.len()];
+    for (x,&value) in table.iter().enumerate(){
+        m.work(1+masks.len())?;
+        let key=masks.iter().enumerate().fold(0usize,|key,(i,&c)|
+            key|((((x&c).count_ones()&1) as usize)<<i));
+        match values[key]{
+            Some(old) if old!=value=>return Err(Gf2Error::NonIntegral),
+            Some(_)=>{},
+            None=>values[key]=Some(value),
+        }
+    }
+    let values=values.into_iter().collect::<Option<Vec<_>>>().ok_or(Gf2Error::NonIntegral)?;
+    Ok((masks,values))
+}
+
+/// Substitute sparse basis expressions into a small overflow-class
+/// table. No table larger than eight entries is materialized.
+fn quotient_transfer_table(local:&[usize],table:&[TransferNatural],expressions:&[Vec<usize>],
+    m:&mut TransferMeter)->Result<Option<TransferFactor>,Gf2Error>
+{
+    let mut scope=Vec::<usize>::new();
+    for &id in local{
+        let row=expressions.get(id).ok_or(Gf2Error::NonIntegral)?;
+        m.work(row.len())?;
+        for &v in row{
+            if let Err(p)=scope.binary_search(&v){
+                if scope.len()==3{return Ok(None);}
+                scope.insert(p,v);
+            }
+        }
+    }
+    let mut masks=Vec::with_capacity(local.len());
+    for &id in local{
+        let row=&expressions[id];
+        m.work(row.len())?;
+        let mut mask=0usize;
+        for v in row{
+            let bit=scope.binary_search(v).map_err(|_|Gf2Error::NonIntegral)?;
+            mask|=1usize<<bit;
+        }
+        masks.push(mask);
+    }
+    let states=1usize<<scope.len();
+    m.work(states*(masks.len()+1))?;
+    let weights=(0..states).map(|x|{
+        let index=masks.iter().enumerate().fold(0usize,|key,(i,&mask)|
+            key|((((x&mask).count_ones()&1) as usize)<<i));
+        table[index]
+    }).collect();
+    Ok(Some((scope,weights)))
+}
+
+fn transfer_free_multiplier(dimensions:usize)->TransferNatural{
+    if dimensions>=128{TransferNatural::Above}
+    else{TransferNatural::Exact(1u128<<dimensions)}
+}
+
 struct TransferGraph{
     incident:Vec<BTreeSet<TransferScope>>,
     // Counts of live factors containing each pair of coordinates.
@@ -901,7 +1009,7 @@ impl TransferGraph{
         }
         let mut trial=TransferMeter{
             budget:PairwiseTransferBudget{work:allowance,..m.budget},
-            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
         };
         let candidate=self.find_affine_rewrite(&mut search,&mut trial);
         let charged=trial.stats.work.min(allowance);
@@ -930,17 +1038,123 @@ impl TransferGraph{
         Ok(accepted)
     }
 
+    /// For local factor f_i on scope S_i, let C_i be the lifted
+    /// annihilator of its translation stabilizer. The common
+    /// factorwise stabilizer is (span_i C_i)^perp. If r is the rank
+    /// of that span on the d live independent coordinates, every
+    /// assignment of r basis-form values has exactly 2^(d-r)
+    /// preimages. Pull back every table and apply this multiplicity
+    /// once. This need not find extra symmetries of the product that
+    /// do not preserve its factors individually.
+    fn global_quotient(&self,live:usize,m:&mut TransferMeter)
+        ->Result<Option<(Self,usize)>,Gf2Error>
+    {
+        let width=self.incident.len();
+        let words=(width/64+usize::from(width%64!=0)).max(1);
+        let mut ids=BTreeMap::<BitVector,usize>::new();
+        let mut forms=Vec::<BitVector>::new();
+        let mut frequencies=Vec::<usize>::new();
+        let mut factors=Vec::<(Vec<usize>,Vec<TransferNatural>)>::new();
+        m.work(self.factors.len())?;
+        for (scope,table) in &self.factors{
+            let (masks,values)=transfer_characters(table,m)?;
+            let mut local=Vec::with_capacity(masks.len());
+            for mask in masks{
+                m.work(words+scope.len())?;
+                let coordinates:Vec<_>=scope.iter().enumerate().filter_map(|(i,&v)|
+                    (mask>>i&1!=0).then_some(v)).collect();
+                let form=BitVector::from_indices(width,&coordinates)?;
+                let id=if let Some(&id)=ids.get(&form){id}else{
+                    if forms.len()>=m.budget.max_forms{return Ok(None);}
+                    m.work(words)?;
+                    let id=forms.len();
+                    forms.push(form.clone());
+                    ids.insert(form,id);frequencies.push(0);id
+                };
+                frequencies[id]=frequencies[id].checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                local.push(id);
+            }
+            factors.push((local,values));
+        }
+        let refs:Vec<_>=forms.iter().collect();
+        let (rank,expressions)=sparse_transfer_basis(width,&refs,&frequencies,m)?;
+        if rank>live{return Err(Gf2Error::NonIntegral);}
+        if rank==live{return Ok(None);}
+        let free=live-rank;
+        m.work(rank)?;
+        let mut graph=Self::new(rank);
+        graph.scalar=self.scalar.mul(transfer_free_multiplier(free));
+        for (local,table) in factors{
+            let Some((scope,weights))=quotient_transfer_table(&local,&table,&expressions,m)?
+                else{return Ok(None);};
+            graph.insert_raw(scope,weights,m)?;
+        }
+        Ok(Some((graph,free)))
+    }
+
+    fn try_global_quotient(&mut self,live:usize,m:&mut TransferMeter)->Result<bool,Gf2Error>{
+        let Some(mut search)=m.global.take()else{return Ok(false);};
+        let allowance=search.options.work.saturating_sub(search.stats.planning_work)
+            .min(m.budget.work.saturating_sub(m.stats.work)/2);
+        if allowance==0||search.stats.checks>=search.options.checks||live==0{
+            m.global=Some(search);return Ok(false);
+        }
+        search.stats.checks+=1;
+        let mut trial=TransferMeter{
+            budget:PairwiseTransferBudget{work:allowance,..m.budget},
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
+        };
+        let candidate=self.global_quotient(live,&mut trial);
+        let charged=trial.stats.work.min(allowance);
+        search.stats.planning_work=search.stats.planning_work.checked_add(charged)
+            .ok_or(Gf2Error::StateBudget)?;
+        m.work(charged)?;
+        let accepted=match candidate{
+            Ok(Some((graph,free)))=>{
+                search.stats.quotients+=1;
+                search.stats.removed_dimensions=search.stats.removed_dimensions.checked_add(free)
+                    .ok_or(Gf2Error::StateBudget)?;
+                search.stats.transformed_factors=search.stats.transformed_factors
+                    .checked_add(self.factors.len()).ok_or(Gf2Error::StateBudget)?;
+                m.stats.eliminated=m.stats.eliminated.checked_add(free).ok_or(Gf2Error::StateBudget)?;
+                *self=graph;
+                true
+            }
+            Ok(None)|Err(Gf2Error::StateBudget)=>false,
+            Err(e)=>return Err(e),
+        };
+        m.global=Some(search);
+        Ok(accepted)
+    }
+
     fn eliminate(mut self,max_degree:usize,m:&mut TransferMeter)->Result<Option<u128>,Gf2Error>{
-        let rank=self.incident.len();
+        let original_rank=self.incident.len();
+        let mut rank=original_rank;
         let mut ready=BTreeSet::<(usize,usize)>::new();
         for (i,n) in self.neighbors.iter().enumerate(){
             if n.len()<=max_degree{ready.insert((n.len(),i));}
         }
-        // Rebuild the ready queue only after an admitted global
-        // coordinate change. Elimination itself keeps its local repair.
+        // Rebuild the ready queue only after an admitted coordinate
+        // change. Elimination itself keeps its local repair.
         let mut eliminated=if m.symmetry.is_some(){vec![false;rank]}else{Vec::new()};
         let mut inspect_symmetry=m.symmetry.is_some();
+        let mut inspect_global=m.global.is_some();
         loop{
+            if inspect_global{
+                inspect_global=false;
+                let live=original_rank.checked_sub(m.stats.eliminated).ok_or(Gf2Error::NonIntegral)?;
+                if self.try_global_quotient(live,m)?{
+                    rank=self.incident.len();
+                    m.work(rank)?;
+                    ready.clear();
+                    for (i,n) in self.neighbors.iter().enumerate(){
+                        if n.len()<=max_degree{ready.insert((n.len(),i));}
+                    }
+                    if m.symmetry.is_some(){eliminated=vec![false;rank];}
+                    inspect_symmetry=m.symmetry.is_some();
+                    continue;
+                }
+            }
             if inspect_symmetry&&self.try_affine_rewrite(m)?{
                 m.work(rank)?;
                 ready.clear();
@@ -974,8 +1188,9 @@ impl TransferGraph{
                 // that were absent in every input factor.
                 inspect_symmetry=degree>=2;
             }
+            inspect_global=m.global.is_some()&&degree>=2;
         }
-        if m.stats.eliminated!=rank{return Ok(None);}
+        if m.stats.eliminated!=original_rank{return Ok(None);}
         if !self.factors.is_empty(){return Err(Gf2Error::NonIntegral);}
         Ok(Some(self.scalar.value()?))
     }
@@ -1024,7 +1239,7 @@ fn contract_transfer_impl(width:usize,blocks:&[DynamicWeight<'_>],max_arity:usiz
             return Err(Gf2Error::InvalidShape);
         }
     }
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
     let words=(width/64+usize::from(width%64!=0)).max(1);
     let mut ids=BTreeMap::<&BitVector,usize>::new();
     let mut forms=Vec::<&BitVector>::new();
@@ -1219,7 +1434,7 @@ pub fn contract_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     ->Result<Option<BasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
     let basis=prepare_transfer_basis(width,blocks,&mut m)?;
     execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut m)
 }
@@ -1458,7 +1673,7 @@ fn search_transfer_basis(basis:&mut TransferBasis,max_width:usize,options:BasisS
     // Keep the search transactional. Each candidate is detached,
     // and a budget failure cannot modify the last accepted basis.
     let mut trial_meter=TransferMeter{budget:PairwiseTransferBudget{work:allowance,..m.budget},
-        stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
+        stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
     let mut score=match basis_structure(basis.rank,&basis.locals,&basis.expressions,max_width,&mut trial_meter){
         Ok(score)=>score,
         Err(Gf2Error::StateBudget)=>{
@@ -1519,7 +1734,7 @@ pub fn contract_optimized_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>]
     ->Result<Option<OptimizedBasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
+    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
     let mut basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let search=search_transfer_basis(&mut basis,max_interface_rank,options,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
@@ -1547,7 +1762,7 @@ pub fn contract_reduced_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
     let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
-        reduction:Some(TransferReductionStats::default()),symmetry:None};
+        reduction:Some(TransferReductionStats::default()),symmetry:None,global:None};
     let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
     let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
@@ -1576,12 +1791,40 @@ pub fn contract_affine_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
     let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
         reduction:Some(TransferReductionStats::default()),
-        symmetry:Some(AffineTransferSearch{options,stats:AffineTransferStats::default()})};
+        symmetry:Some(AffineTransferSearch{options,stats:AffineTransferStats::default()}),global:None};
     let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
     let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
     let symmetry=meter.symmetry.ok_or(Gf2Error::NonIntegral)?.stats;
     Ok(result.map(|result|AffineTransferContraction{result,reduction,symmetry}))
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct GlobalSymmetryTransferContraction{
+    pub result:BasisTransferContraction,
+    pub reduction:TransferReductionStats,
+    pub global:GlobalTransferStats,
+}
+
+/// Contract the exact quotient of the common factorwise translation
+/// stabilizer. Recompute it after multi-axis messages, within the
+/// shared search allowance. The original rank and eliminated count
+/// include analytically removed free dimensions; interface_states
+/// counts only actually evaluated local boundaries. No factor of
+/// two is charged for a removed dimension a second time.
+pub fn contract_global_symmetry_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget,options:GlobalTransferOptions)
+    ->Result<Option<GlobalSymmetryTransferContraction>,Gf2Error>
+{
+    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+        reduction:Some(TransferReductionStats::default()),symmetry:None,
+        global:Some(GlobalTransferSearch{options,stats:GlobalTransferStats::default()})};
+    let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
+    let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
+    let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
+    let global=meter.global.ok_or(Gf2Error::NonIntegral)?.stats;
+    Ok(result.map(|result|GlobalSymmetryTransferContraction{result,reduction,global}))
 }
 
 /// Exact dynamic separator contraction. Limits bound recursive visits,
@@ -1631,6 +1874,13 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
                     match contract_reduced_basis_transfer(width,blocks,3,transfer){
                         Ok(Some(r))=>Some(r.result.contraction),
                         Ok(None)|Err(Gf2Error::StateBudget)=>{
+                            let global=GlobalTransferOptions{checks:8,work:transfer.work/2};
+                            let quotient=match contract_global_symmetry_transfer(width,blocks,3,transfer,global){
+                                Ok(r)=>r.map(|r|r.result.contraction),
+                                Err(Gf2Error::StateBudget)=>None,
+                                Err(e)=>return Err(e),
+                            };
+                            if let Some(r)=quotient{Some(r)}else{
                             let symmetry=AffineTransferOptions{trials:64,rewrites:16,work:transfer.work/3};
                             match contract_affine_transfer(width,blocks,3,transfer,symmetry){
                                 Ok(Some(r))=>Some(r.result.contraction),
@@ -1643,6 +1893,7 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
                                     }
                                 }
                                 Err(e)=>return Err(e),
+                            }
                             }
                         }
                         Err(e)=>return Err(e),
@@ -2031,7 +2282,7 @@ mod tests{
         }).collect();
         let refs:Vec<_>=forms.iter().collect();
         let frequency:Vec<_>=(0..forms.len()).map(|i|(7*i)%11+1).collect();
-        let mut meter=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
+        let mut meter=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         let (rank,expressions)=sparse_transfer_basis(130,&refs,&frequency,&mut meter).unwrap();
         assert_eq!(rank,4);
         let mut selected=vec![None;rank];
@@ -2108,7 +2359,7 @@ mod tests{
             v(4,&indices)
         }).collect();
         let refs:Vec<_>=forms.iter().collect();
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         let (rank,expressions)=sparse_transfer_basis(4,&refs,&vec![1;forms.len()],&mut m).unwrap();
         assert_eq!(rank,4);
         for (id,row) in expressions.iter().enumerate(){
@@ -2356,7 +2607,7 @@ mod tests{
     #[test]
     fn shear_transforms_other_affected_factors_pointwise(){
         let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
-            reduction:None,symmetry:None};
+            reduction:None,symmetry:None,global:None};
         let scope=vec![1,3,4];
         let table:Vec<_>=(0..8u128).map(TransferNatural::Exact).collect();
         let (new,weights)=shear_transfer_factor(&scope,&table,0,&[1,4],&mut m).unwrap();
@@ -2407,5 +2658,104 @@ mod tests{
             assert!(got.symmetry.planning_work<=options.work);
             assert_eq!(got.result.contraction.value,ordinary.result.contraction.value);
         }
+    }
+
+    fn global_transfer_options()->GlobalTransferOptions{
+        GlobalTransferOptions{checks:32,work:300_000}
+    }
+
+    #[test]
+    fn common_translation_quotient_reduces_two_dense_components(){
+        let n=10usize;
+        let forms:Vec<_>=(0..n).flat_map(|i|
+            ((i+1)..n).filter(move|&j|j/5==i/5).map(move|j|[v(n,&[i]),v(n,&[j])]))
+            .collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,0,1]}).collect();
+        assert_eq!(contract_reduced_basis_transfer(n,&blocks,3,transfer_budget()),Ok(None));
+        let got=contract_global_symmetry_transfer(n,&blocks,3,transfer_budget(),
+            global_transfer_options()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,4);
+        assert_eq!(got.global.removed_dimensions,2);
+        assert_eq!(got.global.quotients,1);
+        assert_eq!(got.result.contraction.stats.rank,n);
+        assert_eq!(got.result.contraction.stats.eliminated,n);
+        assert_eq!(got.result.contraction.stats.maximum_interface_rank,3);
+        assert!(got.result.contraction.stats.interface_states<=30);
+        assert_eq!(dynamic::contract(n,&blocks,1<<n).unwrap().value,4);
+        let integrated=contract(n,&blocks,RecursiveBudget{nodes:512,interfaces:64}).unwrap();
+        assert_eq!(integrated.value,4);
+        assert_eq!(integrated.maximum_interface_rank,3);
+    }
+
+    #[test]
+    fn global_quotient_recovers_rank_loss_in_a_generated_message(){
+        let f=[v(3,&[0]),v(3,&[1])];
+        let g=[v(3,&[0]),v(3,&[2])];
+        let h=[v(3,&[1]),v(3,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[2,1,1,3]},
+            DynamicWeight{forms:&g,weights:&[5,0,1,3]},
+            DynamicWeight{forms:&h,weights:&[2,1,1,2]}];
+        let got=contract_global_symmetry_transfer(3,&blocks,2,transfer_budget(),
+            global_transfer_options()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,50);
+        assert_eq!(got.global.removed_dimensions,1);
+        assert_eq!(got.result.contraction.stats.eliminated,3);
+        assert_eq!(got.result.contraction.stats.interface_states,5);
+    }
+
+    #[test]
+    fn global_character_quotient_is_exact_for_every_boolean_three_bit_table(){
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        for pattern in 0..256usize{
+            let table:Vec<_>=(0..8).map(|i|
+                TransferNatural::Exact(((pattern>>i)&1) as u128)).collect();
+            let (masks,weights)=transfer_characters(&table,&mut m).unwrap();
+            let stabilizers=(0..8usize).filter(|&t|
+                (0..8usize).all(|x|table[x]==table[x^t])).count();
+            assert_eq!(stabilizers*weights.len(),8);
+            for (x,&expected) in table.iter().enumerate(){
+                let key=masks.iter().enumerate().fold(0usize,|key,(i,&c)|
+                    key|((((x&c).count_ones()&1) as usize)<<i));
+                assert_eq!(weights[key],expected);
+            }
+        }
+    }
+
+    #[test]
+    fn global_quotient_removes_free_dimensions_beyond_scalar_width(){
+        let n=192usize;
+        let forms:Vec<_>=(0..n).map(|i|[v(n,&[i])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[0,0]}).collect();
+        let got=contract_global_symmetry_transfer(n,&blocks,0,transfer_budget(),
+            global_transfer_options()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,0);
+        assert_eq!(got.global.removed_dimensions,n);
+        assert_eq!(got.result.contraction.stats.interface_states,0);
+        let nonzero:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,1]}).collect();
+        assert_eq!(contract_global_symmetry_transfer(n,&nonzero,0,transfer_budget(),
+            global_transfer_options()),Err(Gf2Error::Overflow));
+    }
+
+    #[test]
+    fn global_quotient_preserves_dependent_forms_and_budget_declines(){
+        for a in 0..8u64{for b in 0..8u64{
+            let f=[BitVector::from_words(3,vec![a]).unwrap(),
+                BitVector::from_words(3,vec![b]).unwrap()];
+            let g=[BitVector::from_words(3,vec![a^b]).unwrap()];
+            let blocks=[DynamicWeight{forms:&f,weights:&[2,1,1,2]},
+                DynamicWeight{forms:&g,weights:&[3,5]}];
+            let got=contract_global_symmetry_transfer(3,&blocks,3,transfer_budget(),
+                global_transfer_options()).unwrap().unwrap();
+            assert_eq!(got.result.contraction.value,dynamic::contract(3,&blocks,32).unwrap().value);
+            let disabled=contract_global_symmetry_transfer(3,&blocks,3,transfer_budget(),
+                GlobalTransferOptions{checks:0,work:0}).unwrap().unwrap();
+            assert_eq!(disabled.global,GlobalTransferStats::default());
+            assert_eq!(disabled.result.contraction.value,got.result.contraction.value);
+            assert!(got.global.planning_work<=global_transfer_options().work);
+        }}
     }
 }
