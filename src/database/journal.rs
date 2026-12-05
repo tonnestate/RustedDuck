@@ -961,6 +961,27 @@ mod tests {
         assert_eq!(rows,expected);
     }
     #[test]
+    fn default_schema_mutations_replay_without_changing_catalog_identity(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE TABLE main.src(id BIGINT)").unwrap();
+        db.execute("INSERT INTO main.src VALUES (3)").unwrap();
+        db.checkpoint().unwrap();
+        db.execute("CREATE TABLE main.dst AS SELECT * FROM src").unwrap();
+        db.execute("INSERT INTO main.dst SELECT id FROM src").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("UPDATE main.dst SET id=9 WHERE id=3").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM dst").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(3)];2]);
+        db.execute("DROP TABLE main.dst").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("SELECT id FROM dst").is_err());
+    }
+    #[test]
     fn journal_replays_keyword_and_dotted_identifiers_without_reinterpreting_them(){
         let temp=Temp::new();let path=temp.path();
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
