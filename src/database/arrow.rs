@@ -468,6 +468,51 @@ fn batch_from_rows(schema:SchemaRef,types:&[LogicalType],rows:&[Vec<Value>])->Re
 
 /// One native storage block per Arrow batch. Views borrow the catalog,
 /// so no SQL mutation can occur while a reader is live.
+// The only zero-copy lane admitted here is native Flat BIGINT: signed
+// i64 values and LSB-first validity words are already Arrow-compatible.
+// Retain a cloned immutable Column, not a pointer into a borrowed table.
+#[cfg(target_endian="little")]
+#[allow(unsafe_code)]
+fn shared_bigint(column:&crate::predicate::Column)->Option<Int64Array>{
+    use arrow_buffer::{BooleanBuffer,Buffer,alloc::Allocation};
+    use std::ptr::NonNull;
+    let values=column.flat_values()?;
+    if values.is_empty(){return None;}
+    let owner:Arc<dyn Allocation>=Arc::new(column.clone());
+    let ptr=NonNull::new(values.as_ptr() as *mut u8)?;
+    let len=values.len().checked_mul(std::mem::size_of::<i64>())?;
+    // SAFETY: the Flat clone retains the exact Arc<[i64]> allocation;
+    // values is an immutable aligned in-bounds slice of that allocation.
+    let buffer=unsafe{Buffer::from_custom_allocation(ptr,len,owner.clone())};
+    let validity=if let Some(words)=column.validity_words(){
+        let ptr=NonNull::new(words.as_ptr() as *mut u8)?;
+        let bytes=words.len().checked_mul(std::mem::size_of::<u64>())?;
+        if bytes.checked_mul(8)?<values.len(){return None;}
+        // SAFETY: the same clone retains the immutable Arc<[u64]>.
+        // On little-endian targets native bit order equals Arrow's.
+        let bits=unsafe{Buffer::from_custom_allocation(ptr,bytes,owner)};
+        Some(NullBuffer::new(BooleanBuffer::new(bits,0,values.len())))
+    }else{None};
+    Some(Int64Array::new(ScalarBuffer::new(buffer,0,values.len()),validity))
+}
+#[cfg(target_endian="little")]
+fn shared_bigint_batch(schema:SchemaRef,types:&[LogicalType],block:&crate::predicate::PredicateBlock)
+    ->Result<Option<RecordBatch>,ArrowError>{
+    if types.is_empty()||types.iter().any(|t|*t!=LogicalType::BigInt)||types.len()!=block.column_count(){
+        return Ok(None);
+    }
+    if block.row_count().saturating_mul(types.len())>MAX_CELLS{return Err(invalid("Arrow batch cell limit"));}
+    let mut arrays:Vec<ArrayRef>=Vec::with_capacity(types.len());
+    let mut bytes=0usize;
+    for i in 0..types.len(){
+        let Some(a)=block.column(i).and_then(shared_bigint)else{return Ok(None);};
+        bytes=bytes.saturating_add(a.get_array_memory_size());
+        if bytes>MAX_BATCH_BYTES{return Err(invalid("Arrow batch byte limit"));}
+        arrays.push(Arc::new(a));
+    }
+    Ok(Some(RecordBatch::try_new(schema,arrays)?))
+}
+
 pub struct ArrowTableReader<'a>{entry:&'a Entry,schema:SchemaRef,block:usize,failed:bool}
 impl Iterator for ArrowTableReader<'_>{
     type Item=Result<RecordBatch,ArrowError>;
@@ -475,6 +520,10 @@ impl Iterator for ArrowTableReader<'_>{
         if self.failed||self.block>=self.entry.table.block_count(){return None;}
         let result=(||{
             let block=self.entry.table.block_at(self.block).map_err(|e|db_error(e.into()))?;
+            #[cfg(target_endian="little")]
+            if let Some(batch)=shared_bigint_batch(self.schema.clone(),&self.entry.types,&*block)?{
+                return Ok(batch);
+            }
             let mut output=super::returning::Output::bind(self.entry,"",Some(vec![sql::ReturnItem::Star]),block.row_count()).map_err(db_error)?;
             for row in 0..block.row_count(){
                 output.push(&self.entry.dictionary,|lane|block.column(lane).and_then(|c|c.get(row))).map_err(db_error)?;
@@ -633,6 +682,22 @@ mod tests{
     use std::io::Cursor;
     fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[cfg(target_endian="little")]
+    #[test]
+    fn native_flat_bigint_shares_values_and_validity_and_retains_allocation(){
+        use crate::predicate::Column;
+        let native=Column::from_nullable(vec![Some(-5),None,Some(91)]);
+        let ptr=native.flat_values().unwrap().as_ptr();
+        let bits=native.validity_words().unwrap().as_ptr() as *const u8;
+        let a=shared_bigint(&native).unwrap();
+        assert_eq!(a.values().as_ptr(),ptr);
+        assert_eq!(a.nulls().unwrap().inner().inner().as_ptr(),bits);
+        drop(native);
+        assert_eq!(a.value(0),-5);
+        assert!(a.is_null(1));
+        assert_eq!(a.value(2),91);
+        assert!(shared_bigint(&Column::constant(Some(4),100)).is_none());
     }
     #[test]
     fn run_end_import_preserves_nulls_and_slices(){
