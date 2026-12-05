@@ -3280,6 +3280,37 @@ mod tests{
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
+    #[test]fn parameter_metadata_infers_snapshot_types_without_running_sql(){
+        unsafe{
+            let(mut db,mut a,mut b)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut a),0);assert_eq!(duckdb_connect(db,&mut b),0);
+            assert_eq!(duckdb_query(a,b"CREATE TABLE t(id BIGINT,s VARCHAR)\0".as_ptr().cast(),ptr::null_mut()),0);
+            let mut p=ptr::null_mut();
+            assert_eq!(duckdb_prepare(a,b"INSERT INTO t(s,id) VALUES (?,?)\0".as_ptr().cast(),&mut p),0);
+            assert_eq!(duckdb_param_type(p,1),17);assert_eq!(duckdb_param_type(p,2),5);
+            assert_eq!(duckdb_bind_int8(p,2,7),0);assert_eq!(duckdb_param_type(p,2),5);
+            assert_eq!(duckdb_clear_bindings(p),0);assert_eq!(duckdb_param_type(p,2),5);
+            assert_eq!(duckdb_query(a,b"BEGIN\0".as_ptr().cast(),ptr::null_mut()),0);
+            assert_eq!(duckdb_query(b,b"ALTER TABLE t ALTER COLUMN id TYPE INTEGER\0".as_ptr().cast(),ptr::null_mut()),0);
+            assert_eq!(duckdb_param_type(p,2),5);
+            assert_eq!(duckdb_query(a,b"COMMIT\0".as_ptr().cast(),ptr::null_mut()),0);
+            assert_eq!(duckdb_param_type(p,2),4);duckdb_destroy_prepare(&mut p);
+            assert_eq!(duckdb_prepare(a,b"SELECT CAST(? AS DECIMAL(18,3)),?\0".as_ptr().cast(),&mut p),0);
+            let mut ty=duckdb_param_logical_type(p,1);assert!(!ty.is_null());
+            assert_eq!(duckdb_get_type_id(ty),19);
+            assert_eq!((duckdb_decimal_width(ty),duckdb_decimal_scale(ty)),(18,3));
+            assert_eq!(duckdb_param_type(p,2),0);
+            assert_eq!(duckdb_bind_null(p,1),0);assert_eq!(duckdb_param_type(p,1),19);
+            duckdb_destroy_prepare(&mut p);duckdb_destroy_logical_type(&mut ty);
+            assert_eq!(duckdb_prepare(a,b"INSERT INTO t VALUES ($x,$x)\0".as_ptr().cast(),&mut p),0);
+            assert_eq!(duckdb_param_type(p,1),0);duckdb_destroy_prepare(&mut p);
+            let mut r=DuckResult::default();
+            assert_eq!(duckdb_query(a,b"SELECT COUNT(*) FROM t\0".as_ptr().cast(),&mut r),0);
+            assert_eq!(duckdb_value_int64(&mut r,0,0),0);duckdb_destroy_result(&mut r);
+            duckdb_disconnect(&mut b);duckdb_disconnect(&mut a);duckdb_close(&mut db);
+        }
+    }
     #[test]fn parameter_metadata_preserves_bound_domains_and_failed_rebinds(){
         unsafe{
             let(mut db,mut conn,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
