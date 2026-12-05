@@ -564,8 +564,24 @@ fn value_text(v:&Value)->Option<String>{
         Value::Unsigned(n)|Value::Count(n)=>n.to_string(),Value::Boolean(v)=>v.to_string(),
         Value::Float(_)=>v.as_float()?.to_string(),Value::Decimal(d)=>d.to_string(),
         Value::Date(d)=>crate::temporal::format_date(*d),Value::Time(t)=>crate::temporal::format_time(*t),
-        Value::Timestamp(t)=>crate::temporal::format_timestamp(*t),Value::Blob(b)=>crate::blob::format(b),
-        _=>return None,
+        Value::Timestamp(t)=>crate::temporal::format_timestamp(*t),
+        Value::TimestampS(t)=>crate::temporal::format_precise_timestamp(T::TimestampS,*t),
+        Value::TimestampMs(t)=>crate::temporal::format_precise_timestamp(T::TimestampMs,*t),
+        Value::TimestampNs(t)=>crate::temporal::format_precise_timestamp(T::TimestampNs,*t),
+        Value::TimestampTz(t)=>crate::temporal::format_timestamp_tz(*t),
+        Value::TimeTz(t)=>crate::temporal::format_time_tz(*t),
+        Value::Interval(v)=>v.format(),
+        Value::Uuid(v)=>crate::uuid::format(*v),
+        Value::Blob(b)=>crate::blob::format(b),
+        Value::BitString(b)=>crate::bitstring::format_encoded(b).ok()?,
+        Value::Nested(schema,b)=>crate::nested::format_catalog_nested(schema,b).ok()?,
+        Value::Map(k,v,b)=>crate::nested::format_catalog_map(*k,*v,b).ok()?,
+        Value::BigIntList(v)=>crate::list::format(v),
+        Value::UBigIntList(v)=>crate::list::unsigned_format(v),
+        Value::BoolList(v)=>crate::list::bool_format(v),
+        Value::FloatList(v)=>crate::list::float_format(v),
+        Value::DecimalList(v)=>crate::list::decimal_format(v),
+        Value::TextList(v)=>crate::list::text_format(v),
     })
 }
 #[repr(C)]
@@ -605,6 +621,27 @@ pub extern "C" fn duckdb_uhugeint_to_double(v:DuckUHugeInt)->f64{unsigned(v) as 
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn upstream_text_accessor_preserves_nonnull_native_domains(){
+        unsafe{
+            let(mut db,mut conn)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut conn),0);
+            let mut r=DuckResult::default();
+            let sql=b"SELECT [1,NULL,3] AS l, '00000000-0000-0000-0000-000000000001'::UUID AS u, NULL AS n\0";
+            assert_eq!(duckdb_query(conn,sql.as_ptr().cast(),&mut r),0);
+            let list=duckdb_value_string(&mut r,0,0);
+            assert!(!list.data.is_null());
+            assert_eq!(CStr::from_ptr(list.data).to_str().unwrap(),crate::list::format(&[Some(1),None,Some(3)]));
+            duckdb_free(list.data.cast());
+            let uuid=duckdb_value_string(&mut r,1,0);
+            assert!(!uuid.data.is_null());assert_eq!(uuid.size,36);
+            assert_eq!(CStr::from_ptr(uuid.data).to_str().unwrap(),"00000000-0000-0000-0000-000000000001");
+            duckdb_free(uuid.data.cast());
+            let null=duckdb_value_string(&mut r,2,0);
+            assert!(null.data.is_null());assert_eq!(null.size,0);
+            duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
     #[test]fn upstream_query_and_prepared_lifecycle(){
         unsafe{
             let(mut db,mut conn,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
