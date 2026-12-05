@@ -2897,6 +2897,163 @@ mod c_scalar_function_tests{
     }
 }
 
+// Foreign casts use the existing materialized C vector representation.
+// Row-local failures retain successful values in TRY_CAST; an ordinary
+// CAST reports the first failing row and aborts the statement.
+type CastCallback=unsafe extern "C" fn(*mut DuckCastInfo,u64,*mut DuckVector,*mut DuckVector)->bool;
+pub struct DuckCastFunction{
+    source:Option<T>,target:Option<T>,implicit_cost:i64,callback:Option<CastCallback>,
+    extra:Option<Arc<ScalarExtra>>,invalid:bool,
+}
+pub struct DuckCastInfo{
+    extra:usize,try_cast:bool,error:Option<String>,row_error:Option<String>,
+    failed_rows:Vec<bool>,output:*mut DuckVector,
+}
+impl DuckCastFunction{
+    fn spec(&self)->Result<crate::bindings::foreign_scalar::CastSpec,String>{
+        if self.invalid{return Err("invalid C cast descriptor".into());}
+        let source=self.source.ok_or("missing cast source type")?;
+        let target=self.target.ok_or("missing cast target type")?;
+        let callback=self.callback.ok_or("missing cast callback")?;
+        if source==target||self.implicit_cost < -1{return Err("invalid cast signature or implicit cost".into());}
+        let input_shape=VectorShape::new(source)?;let output_shape=VectorShape::new(target)?;
+        input_shape.cost(C_VECTOR_SIZE)?;output_shape.cost(C_VECTOR_SIZE)?;
+        let extra=self.extra.clone();
+        let call=Arc::new(move |try_cast:bool,rows:&[Vec<Value>]|->Result<Vec<Value>,String>{
+            let mut values=vec![Value::Null;rows.len()];
+            if rows.iter().any(|r|r.len()!=1){return Err("cast input width mismatch".into());}
+            let selected=(0..rows.len()).filter(|&i|!matches!(rows[i][0],Value::Null)).collect::<Vec<_>>();
+            for indices in selected.chunks(C_VECTOR_SIZE){
+                let mut input=DuckVector::new(input_shape.clone(),C_VECTOR_SIZE,false)?;
+                let mut output=DuckVector::new(output_shape.clone(),C_VECTOR_SIZE,false)?;
+                for (i,&row) in indices.iter().enumerate(){input.write_value(i,&rows[row][0])?;}
+                let mut info=DuckCastInfo{extra:extra.as_ref().map_or(0,|v|v.data),try_cast,
+                    error:None,row_error:None,failed_rows:vec![false;indices.len()],output:&mut output};
+                LAST_ERROR.with(|e|e.borrow_mut().clear());
+                let success=unsafe{callback(&mut info,indices.len() as u64,&mut input,&mut output)};
+                let diagnostic=LAST_ERROR.with(|e|e.borrow().clone());
+                if !diagnostic.is_empty(){return Err(diagnostic);}
+                if let Some(error)=info.error{
+                    if try_cast{continue;}else{return Err(error);}
+                }
+                if !try_cast{
+                    if let Some(error)=info.row_error{return Err(error);}
+                    if !success{return Err("foreign cast failed".into());}
+                }else if !success&&info.row_error.is_none(){
+                    // A callback that reports failure without a row index
+                    // cannot certify any individual output cell.
+                    continue;
+                }
+                for (i,&row) in indices.iter().enumerate(){
+                    if !info.failed_rows[i]{values[row]=output.read_value(i)?;}
+                }
+            }
+            Ok(values)
+        });
+        Ok(crate::bindings::foreign_scalar::CastSpec{source,target,implicit_cost:self.implicit_cost,call})
+    }
+}
+unsafe fn cast_mut<'a>(p:*mut DuckCastFunction)->Option<&'a mut DuckCastFunction>{
+    if p.is_null()||!p.is_aligned(){None}else{unsafe{p.as_mut()}}
+}
+#[no_mangle]pub extern "C" fn duckdb_create_cast_function()->*mut DuckCastFunction{
+    Box::into_raw(Box::new(DuckCastFunction{source:None,target:None,implicit_cost:-1,callback:None,extra:None,invalid:false}))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_cast_function(p:*mut *mut DuckCastFunction){
+    if output(p).is_err(){return;}let v=unsafe{ptr::replace(p,ptr::null_mut())};if !v.is_null(){drop(unsafe{Box::from_raw(v)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_set_source_type(p:*mut DuckCastFunction,t:*mut DuckHandle){
+    if let Some(f)=unsafe{cast_mut(p)}{match unsafe{logical(t)}{Some(t)=>f.source=Some(t),None=>f.invalid=true}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_set_target_type(p:*mut DuckCastFunction,t:*mut DuckHandle){
+    if let Some(f)=unsafe{cast_mut(p)}{match unsafe{logical(t)}{Some(t)=>f.target=Some(t),None=>f.invalid=true}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_set_implicit_cast_cost(p:*mut DuckCastFunction,cost:i64){
+    if let Some(f)=unsafe{cast_mut(p)}{if cost>=-1{f.implicit_cost=cost;}else{f.invalid=true;}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_set_function(p:*mut DuckCastFunction,callback:Option<CastCallback>){
+    if let Some(f)=unsafe{cast_mut(p)}{f.callback=callback;}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_set_extra_info(p:*mut DuckCastFunction,data:*mut c_void,destroy:Option<DeleteCallback>){
+    if let Some(f)=unsafe{cast_mut(p)}{f.extra=Some(Arc::new(ScalarExtra{data:data as usize,destroy}));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_get_extra_info(p:*mut DuckCastInfo)->*mut c_void{
+    unsafe{p.as_ref()}.map_or(ptr::null_mut(),|p|p.extra as *mut c_void)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_get_cast_mode(p:*mut DuckCastInfo)->u32{
+    unsafe{p.as_ref()}.map_or(0,|p|u32::from(p.try_cast))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_set_error(p:*mut DuckCastInfo,error:*const c_char){
+    if let Some(info)=unsafe{p.as_mut()}{info.error=Some(callback_error(error));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_cast_function_set_row_error(p:*mut DuckCastInfo,error:*const c_char,row:u64,output:*mut DuckVector){
+    let Some(info)=(unsafe{p.as_mut()})else{return;};
+    let Ok(i)=usize::try_from(row)else{info.error=Some("cast error row overflow".into());return;};
+    if output!=info.output||i>=info.failed_rows.len(){
+        info.error=Some("invalid cast error output or row".into());return;
+    }
+    let Some(output)=(unsafe{vector_mut(output)})else{info.error=Some("invalid cast output".into());return;};
+    if let Err(e)=output.set_null(i){info.error=Some(e.into());return;}
+    info.failed_rows[i]=true;
+    if info.row_error.is_none(){info.row_error=Some(callback_error(error));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_register_cast_function(conn:*mut DuckHandle,p:*mut DuckCastFunction)->u32{
+    u32::from(boundary(||{
+        let id=unsafe{handle_id(conn,1)}.ok_or_else(invalid)?;
+        let f=unsafe{p.as_ref()}.ok_or_else(invalid)?;
+        let spec=f.spec().map_err(|e|fault(ERROR,e))?;
+        let conn=connection(id)?;let c=conn.lock().map_err(|_|poisoned())?;
+        c.register_foreign_cast(spec).map_err(db_fault)?;Ok(OK)
+    })!=OK)
+}
+#[cfg(test)]
+mod c_cast_function_tests{
+    use super::*;
+    unsafe extern "C" fn int_to_text(info:*mut DuckCastInfo,n:u64,input:*mut DuckVector,out:*mut DuckVector)->bool{
+        unsafe{
+            let data=duckdb_vector_get_data(input).cast::<i64>();
+            let mut success=true;
+            for i in 0..n as usize{
+                let value=*data.add(i);
+                if value<0{
+                    duckdb_cast_function_set_row_error(info,b"negative input\0".as_ptr().cast(),i as u64,out);
+                    success=false;
+                }else{
+                    let text=format!("rd:{value}");
+                    duckdb_vector_assign_string_element_len(out,i as u64,text.as_ptr().cast(),text.len() as u64);
+                }
+            }
+            success
+        }
+    }
+    #[test]fn cast_and_try_cast_are_database_scoped_and_preserve_good_rows(){
+        unsafe{
+            let(mut db,mut a,mut b)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut a),0);assert_eq!(duckdb_connect(db,&mut b),0);
+            let mut cast=duckdb_create_cast_function();
+            let(mut source,mut target)=(duckdb_create_logical_type(5),duckdb_create_logical_type(17));
+            duckdb_cast_function_set_source_type(cast,source);duckdb_cast_function_set_target_type(cast,target);
+            duckdb_cast_function_set_function(cast,Some(int_to_text));
+            assert_eq!(duckdb_register_cast_function(a,cast),0);
+            assert_ne!(duckdb_register_cast_function(a,cast),0);
+            duckdb_destroy_cast_function(&mut cast);
+            duckdb_destroy_logical_type(&mut source);duckdb_destroy_logical_type(&mut target);
+            let mut result=DuckResult::default();
+            assert_eq!(duckdb_query(b,b"CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (7),(-1),(NULL)\0".as_ptr().cast(),&mut result),0);
+            duckdb_destroy_result(&mut result);
+            assert_eq!(duckdb_query(b,b"SELECT TRY_CAST(x AS VARCHAR) FROM t ORDER BY x DESC NULLS LAST\0".as_ptr().cast(),&mut result),0);
+            let text=duckdb_value_varchar(&mut result,0,0);
+            assert!(!text.is_null());assert_eq!(CStr::from_ptr(text).to_bytes(),b"rd:7");duckdb_free(text.cast());
+            assert!(duckdb_value_is_null(&mut result,0,1));assert!(duckdb_value_is_null(&mut result,0,2));
+            duckdb_destroy_result(&mut result);
+            assert_ne!(duckdb_query(b,b"SELECT CAST(x AS VARCHAR) FROM t\0".as_ptr().cast(),&mut result),0);
+            duckdb_destroy_result(&mut result);
+            duckdb_disconnect(&mut a);duckdb_disconnect(&mut b);duckdb_close(&mut db);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
