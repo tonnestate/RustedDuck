@@ -18,6 +18,7 @@ mod sql_delta;
 mod bridge;
 mod freshness;
 mod lane_memo;
+mod result_memo;
 pub use freshness::{SqlObservationStatus,SqlAffectedObject,SqlFreshnessReport,SqlObservationCheck};
 use crate::version::transaction::Savepoint;
 
@@ -213,7 +214,7 @@ pub struct UnifiedReceipt{pub revision:UnifiedRevision,pub replies:Vec<UnifiedRe
 pub struct UnifiedDatabase{
     root:PathBuf,_owner:File,head:Head,limits:UnifiedLimits,poisoned:bool,
     lane_memo:std::sync::Mutex<lane_memo::PersistentMemo>,
-    result_memo:std::sync::Mutex<crate::database::knowledge_view::PairedResultMemo>,
+    result_memo:std::sync::Mutex<result_memo::PersistentResults>,
 }
 fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
     let next=total.checked_add(n).ok_or(UnifiedError::Limit(label))?;
@@ -296,7 +297,8 @@ impl UnifiedDatabase{
             publish(&root,0,None,Some(&Database::new(limits.sql)),Some(&VersionStore::new()),None,None,limits)?.0
         };
         let lane_memo=lane_memo::PersistentMemo::restore(&root,head);
-        Ok(Self{root,_owner:owner,head,limits,poisoned:false,lane_memo:std::sync::Mutex::new(lane_memo),result_memo:std::sync::Mutex::default()})
+        let result_memo=result_memo::PersistentResults::restore(&root,head,limits.sql);
+        Ok(Self{root,_owner:owner,head,limits,poisoned:false,lane_memo:std::sync::Mutex::new(lane_memo),result_memo:std::sync::Mutex::new(result_memo)})
     }
     pub fn revision(&self)->Result<UnifiedRevision>{
         if self.poisoned{return Err(UnifiedError::Poisoned);}
@@ -337,7 +339,16 @@ impl UnifiedDatabase{
             }else{None}
         };
         let mut memo=self.result_memo.lock().unwrap_or_else(|e|e.into_inner());
-        Ok(db.paired_incremental_select(statement,pins.as_ref(),&mut memo)?)
+        let mut next=memo.memo.clone();
+        let (result,stats)=db.paired_incremental_select(statement,pins.as_ref(),&mut next)?;
+        if stats.incremental{memo.replace(&self.root,self.head,self.limits.sql,next);}
+        Ok((result,stats))
+    }
+    /// Whether the current nonempty result memo was successfully stored
+    /// for the active SQL identity. Does not verify external file edits.
+    pub fn result_memo_persisted(&self)->Result<bool>{
+        self.revision()?;
+        Ok(self.result_memo.lock().unwrap_or_else(|e|e.into_inner()).persisted(self.head))
     }
     /// Ordered mixed batch with generation compare-and-set. All execution
     /// occurs in private native stores; replies are released only after
@@ -379,7 +390,7 @@ impl UnifiedDatabase{
         let mut replies=Vec::with_capacity(commands.len());
         let mut sql_changed=false;
         let mut staged_memo=if has_sql{Some(self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).memo.clone())}else{None};
-        let mut staged_results=if has_sql{Some(self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner()).clone())}else{None};
+        let mut staged_results=if has_sql{Some(self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner()).memo.clone())}else{None};
         let mut sql_body=Some(Vec::new());
         for cmd in commands{
             let reply=match cmd{
@@ -438,7 +449,7 @@ impl UnifiedDatabase{
         }
         let knowledge_changed=match (&store,&point){(Some(s),Some(p))=>p.changed(s),_=>false};
         if !sql_changed&&!knowledge_changed{
-            if let Some(next)=staged_results.take(){*self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner())=next;}
+            if let Some(next)=staged_results.take(){self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner()).replace(&self.root,self.head,l.sql,next);}
             return Ok(UnifiedReceipt{revision:expected,replies,writes:UnifiedWriteStats::default()});
         }
         let sql=if sql_changed{db.as_ref()}else{None};
@@ -450,7 +461,12 @@ impl UnifiedDatabase{
                 if sql_changed{
                     self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).advance(&self.root,head,staged_memo.take().expect("SQL memo staging"));
                 }
-                if let Some(next)=staged_results.take(){*self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner())=next;}
+                // Old partials may stay in the derived memo; every use
+                // still requires an exact current block pin. Rebind only
+                // after the authoritative SQL generation has committed.
+                if let Some(next)=staged_results.take(){
+                    self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner()).replace(&self.root,head,l.sql,next);
+                }
                 self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies,writes})
             }
             Err(UnifiedError::PublicationUncertain)=>{self.poisoned=true;Err(UnifiedError::PublicationUncertain)}
