@@ -1,0 +1,12 @@
+[package]
+name = "rustedduck-odbc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "rustedduck_odbc"
+crate-type = ["cdylib"]
+
+[dependencies]
+rd = { package = "rustedduck", path = "../.." }
