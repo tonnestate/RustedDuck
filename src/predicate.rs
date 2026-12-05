@@ -578,6 +578,29 @@ impl Column {
         (0..self.len).map(|row| self.get(row)).collect()
     }
     pub fn validity_words(&self) -> Option<&[u64]> { self.validity.as_deref() }
+    /// Sufficient (not necessary) certificate of identical native encoding
+    /// inputs. Shared immutable allocations, exact scalar parameters and
+    /// matching validity representations suffice; no row materialization.
+    pub(crate) fn same_immutable_encoding(&self,other:&Self)->bool{
+        if self.len!=other.len||self.range!=other.range{return false;}
+        match (&self.validity,&other.validity){
+            (None,None)=>{},
+            (Some(a),Some(b)) if Arc::ptr_eq(a,b)=>{},
+            _=>return false,
+        }
+        use ColumnStorage::*;
+        match (&self.storage,&other.storage){
+            (Flat{values:a,offset:x},Flat{values:b,offset:y})=>x==y&&Arc::ptr_eq(a,b),
+            (Constant(a),Constant(b))=>a==b,
+            (Affine{base:a,step:x},Affine{base:b,step:y})=>a==b&&x==y,
+            (Quadratic{base:a,first:x,second:y},Quadratic{base:b,first:u,second:v})=>a==b&&x==u&&y==v,
+            (Dictionary{values:a,codes:x},Dictionary{values:b,codes:y})=>Arc::ptr_eq(a,b)&&Arc::ptr_eq(x,y),
+            (Offset{source:a,delta:x},Offset{source:b,delta:y})=>x==y&&Arc::ptr_eq(a,b),
+            (Binary{a,b,op},Binary{a:x,b:y,op:z})=>op==z&&Arc::ptr_eq(a,x)&&Arc::ptr_eq(b,y),
+            _=>false,
+        }
+    }
+
 
     fn raw_value(&self, row: usize) -> i64 {
         match &self.storage {
