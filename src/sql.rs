@@ -4260,3 +4260,30 @@ mod explicit_like_escape_compatibility_tests{
         assert!(db.execute("SELECT ilike_escape('x','x','!!')").is_err());
     }
 }
+
+#[cfg(test)]
+mod path_function_compatibility_tests{
+    use crate::database::{Database,ResultSet,Value};
+    use std::sync::Arc;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        rows
+    }
+    fn t(s:&str)->Value{Value::Text(Arc::from(s))}
+    #[test]
+    fn documented_path_functions_and_overloads(){
+        let mut db=Database::default();
+        assert_eq!(rows(&mut db,"SELECT parse_dirname('path/to/file.csv','system'),parse_dirpath('path/to/file.csv','forward_slash'),parse_filename('path/to/file.csv'),parse_filename('path/to/file.csv',true,'forward_slash'),parse_filename('path/to/file.csv','forward_slash')"),
+            vec![vec![t("path"),t("path/to"),t("file.csv"),t("file"),t("file.csv")]]);
+        assert_eq!(rows(&mut db,"SELECT parse_path('path/to/file.csv')"),
+            vec![vec![Value::TextList(vec![Some(Arc::from("path")),Some(Arc::from("to")),Some(Arc::from("file.csv"))].into())]]);
+    }
+    #[test]
+    fn path_columns_and_nullable_options(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE paths (id BIGINT, p VARCHAR, trim_ext BOOLEAN)").unwrap();
+        db.execute("INSERT INTO paths VALUES (1,'a/ä.txt',true),(2,'b/duck.csv',false),(3,NULL,true),(4,'x.txt',NULL)").unwrap();
+        assert_eq!(rows(&mut db,"SELECT parse_filename(p,trim_ext) FROM paths ORDER BY id"),vec![vec![t("ä")],vec![t("duck.csv")],vec![Value::Null],vec![Value::Null]]);
+        assert!(db.execute("SELECT parse_path('a/b','invalid')").is_err());
+    }
+}
