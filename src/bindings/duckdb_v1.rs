@@ -930,6 +930,14 @@ unsafe fn bind_typed_text(p:*mut DuckHandle,i:u64,t:T,text:&str)->u32{
         Value::Decimal(d)=>unsafe{duckdb_bind_decimal(p,i,c_decimal(*d))},
         Value::Text(s)=>unsafe{bind_bytes(p,i,26,s.as_bytes())},
         Value::Blob(b)=>unsafe{bind_bytes(p,i,16,b)},
+        Value::Nested(schema,bytes)=>{
+            // Structured parameter packet is the existing validated native
+            // protocol, so nested values remain typed through the binder.
+            let Ok(schema_len)=u32::try_from(schema.len())else{return 1;};
+            let mut packet=Vec::with_capacity(4+schema.len()+bytes.len());
+            packet.extend_from_slice(&schema_len.to_le_bytes());packet.extend_from_slice(schema);packet.extend_from_slice(bytes);
+            unsafe{bind_bytes(p,i,101,&packet)}
+        }
         _=>{
             let Some(t)=v.ty else{return 1;};
             if matches!(t,T::Nested(_)|T::Map(..))||crate::list::sequence_element(t).is_some(){return 1;}
@@ -1731,10 +1739,7 @@ impl DuckVector{
         if !self.is_valid(row)?{return Ok(Value::Null);}
         if self.shape.kind==CVectorKind::Scalar{return self.read_scalar(row);}
         let schema=nested::catalog_schema(self.shape.ty).map_err(|_|"invalid vector schema")?;
-        let mut value=self.read_nested(row)?;
-        if matches!(schema,N::Tuple(_)){
-            if let nested::NestedValue::Struct(fields)=value{value=nested::NestedValue::Sequence(fields);}
-        }
+        let value=self.read_nested(row)?;
         let bytes=schema.encode_value(&value).map_err(|_|"invalid nested vector data")?;
         let T::Nested(schema)=nested::intern_catalog_schema(&schema).map_err(|_|"nested schema budget")?else{return Err("invalid nested domain");};
         Ok(Value::Nested(schema,bytes.into()))
@@ -1756,15 +1761,15 @@ pub struct DuckSelection{indices:Vec<u32>}
 #[no_mangle]pub unsafe extern "C" fn duckdb_vector_copy_sel(src:*mut DuckVector,dst:*mut DuckVector,sel:*mut DuckSelection,
     src_count:u64,src_offset:u64,dst_offset:u64){
     let (Ok(count),Ok(offset),Ok(dst_offset))=(usize::try_from(src_count),usize::try_from(src_offset),usize::try_from(dst_offset))else{return;};
-    let Some(sel)=unsafe{sel.as_ref()}else{return;};
+    let Some(sel)=(unsafe{sel.as_ref()})else{return;};
     if offset>count||count>sel.indices.len(){vector_failure("invalid selection range");return;}
     // Snapshot the selected values first, permitting src == dst.
     let values={
-        let Some(src)=unsafe{vector_mut(src)}else{return;};
+        let Some(src)=(unsafe{vector_mut(src)})else{return;};
         let values=sel.indices[offset..count].iter().map(|&i|src.read_value(i as usize)).collect::<VectorResult<Vec<_>>>();
         match values{Ok(v)=>(src.shape.ty,v),Err(e)=>{vector_failure(e);return;}}
     };
-    let Some(dst)=unsafe{vector_mut(dst)}else{return;};
+    let Some(dst)=(unsafe{vector_mut(dst)})else{return;};
     if dst.shape.ty!=values.0||dst_offset.checked_add(values.1.len()).map_or(true,|n|n>dst.capacity){vector_failure("selection destination mismatch");return;}
     for (i,value) in values.1.iter().enumerate(){if let Err(e)=dst.write_value(dst_offset+i,value){vector_failure(e);return;}}
 }
@@ -1944,19 +1949,19 @@ unsafe fn catalog_name(p:*const c_char,default:Option<&str>)->Result<String,Stri
     unsafe{appender_mut(p)}.and_then(|a|a.error.as_ref()).map_or(ptr::null(),|e|e.as_ptr())
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_appender_error_data(p:*mut DuckAppender)->*mut DuckErrorData{
-    let Some(a)=unsafe{appender_mut(p)}else{return ptr::null_mut();};
+    let Some(a)=(unsafe{appender_mut(p)})else{return ptr::null_mut();};
     Box::into_raw(Box::new(DuckErrorData{kind:if a.error.is_some(){17}else{0},message:a.error.clone()}))
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_appender_flush(p:*mut DuckAppender)->u32{
     unsafe{appender_mut(p)}.map_or(1,DuckAppender::flush)
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_appender_clear(p:*mut DuckAppender)->u32{
-    let Some(a)=unsafe{appender_mut(p)}else{return 1;};
+    let Some(a)=(unsafe{appender_mut(p)})else{return 1;};
     if a.error.is_some()||a.closed{return 1;}
     a.rows.clear();a.pending.clear();a.bytes=0;0
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_appender_close(p:*mut DuckAppender)->u32{
-    let Some(a)=unsafe{appender_mut(p)}else{return 1;};
+    let Some(a)=(unsafe{appender_mut(p)})else{return 1;};
     let status=a.flush();a.closed=true;status
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_appender_destroy(p:*mut *mut DuckAppender)->u32{
@@ -1967,7 +1972,7 @@ unsafe fn catalog_name(p:*const c_char,default:Option<&str>)->Result<String,Stri
     drop(unsafe{Box::from_raw(raw)});status
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_appender_add_column(p:*mut DuckAppender,name:*const c_char)->u32{
-    let Some(a)=unsafe{appender_mut(p)}else{return 1;};
+    let Some(a)=(unsafe{appender_mut(p)})else{return 1;};
     if a.closed||a.flush()!=0{return 1;}
     let name=match unsafe{catalog_name(name,None)}{Ok(n)=>n,Err(e)=>return a.fail(e)};
     let Some(index)=a.columns.iter().position(|(n,_)|n==&name)else{return a.fail("unknown appender column");};
@@ -1975,7 +1980,7 @@ unsafe fn catalog_name(p:*const c_char,default:Option<&str>)->Result<String,Stri
     a.selected.get_or_insert_with(Vec::new).push(index);0
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_appender_clear_columns(p:*mut DuckAppender)->u32{
-    let Some(a)=unsafe{appender_mut(p)}else{return 1;};
+    let Some(a)=(unsafe{appender_mut(p)})else{return 1;};
     if a.closed||a.flush()!=0{return 1;}a.selected=None;0
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_appender_begin_row(p:*mut DuckAppender)->u32{
@@ -2016,7 +2021,7 @@ append_integer!(duckdb_append_uint64,u64,Unsigned,u128);
     unsafe{append_native(p,Some(Value::Interval(crate::temporal::Interval{months:v.months,days:v.days,micros:v.micros})))}
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_append_value(p:*mut DuckAppender,v:*mut DuckValue)->u32{
-    let Some(v)=unsafe{owned_value(v)}else{return 1;};
+    let Some(v)=(unsafe{owned_value(v)})else{return 1;};
     unsafe{append_native(p,Some(v.value.clone()))}
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_append_varchar_length(p:*mut DuckAppender,v:*const c_char,n:u64)->u32{
