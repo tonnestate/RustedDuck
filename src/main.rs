@@ -232,7 +232,7 @@ impl ShellOutput {
             let cell = shell_cell(value, self.null_text());
             // The CSV importer distinguishes an unquoted empty field (NULL)
             // from a quoted empty field (a real zero-length value).
-            self.cell(out, &cell, !is_null && cell.is_empty())?;
+            self.cell(out, &cell, !is_null && (cell.is_empty() || cell==self.null_text()))?;
         }
         write!(out,"{}",self.row_separator)
     }
@@ -431,21 +431,27 @@ fn shell_like(name: &str, pattern: &str) -> bool {
 // Delimited input follows RFC 4180 quoting in CSV mode. Unquoted empty
 // cells denote NULL; quoted empty strings remain empty. Strict row width
 // and complete preflight prevent silently truncated imports.
-fn parse_delimited(text:&str,separator:&str,csv:bool)->io::Result<Vec<Vec<Option<String>>>>{
+fn parse_delimited(text:&str,separator:&str,csv:bool,null_marker:&str)->io::Result<Vec<Vec<Option<String>>>>{
     validate_separator(separator)?;
     let mut chars=text.chars().peekable();
     let sep=separator.chars().collect::<Vec<_>>();
     if sep.len()!=1{return Err(invalid_cli("import requires a single-character separator"));}
     let sep=sep[0];
     if csv&&sep=='"'{return Err(invalid_cli("CSV separator cannot be a quote"));}
+    if csv&&(null_marker.contains(sep)||null_marker.contains('"')||null_marker.contains('\r')||null_marker.contains('\n')){
+        return Err(invalid_cli("CSV NULL marker must be an unquoted field"));
+    }
     // ASCII mode pairs the unit separator with the record separator.
     // CR and LF are ordinary field data in this mode.
     let ascii=!csv&&sep=='\x1f';
+    if ascii&&(null_marker.contains('\x1f')||null_marker.contains('\x1e')){
+        return Err(invalid_cli("ASCII NULL marker contains a field or record separator"));
+    }
     let mut rows=Vec::new();let mut row=Vec::new();let mut field=String::new();
     let (mut quoted,mut inside,mut closed,mut touched)=(false,false,false,false);
     let finish=|row:&mut Vec<Option<String>>,field:&mut String,quoted:bool|{
         let value=std::mem::take(field);
-        row.push(if value.is_empty()&&!quoted{None}else{Some(value)});
+        row.push(if value==null_marker&&!quoted{None}else{Some(value)});
     };
     while let Some(c)=chars.next(){
         touched=true;
@@ -474,7 +480,7 @@ fn parse_delimited(text:&str,separator:&str,csv:bool)->io::Result<Vec<Vec<Option
 }
 
 fn import_delimited(db:&mut rustedduck::database::SqlConnection,text:&str,table:&str,
-    separator:&str,csv:bool,skip:usize)->io::Result<usize>{
+    separator:&str,csv:bool,skip:usize,null_marker:&str)->io::Result<usize>{
     use rustedduck::types::LogicalType as T;
     if db.in_transaction(){return Err(invalid_cli(".import requires an autocommit connection"));}
     let quote=|s:&str|format!("\"{}\"",s.replace('"',"\"\""));
@@ -487,7 +493,7 @@ fn import_delimited(db:&mut rustedduck::database::SqlConnection,text:&str,table:
     let target=target.join(".");
     let (types,_)=db.execute_typed(&format!("SELECT * FROM {target} LIMIT 0"))
         .map_err(|e|io::Error::other(format!("{e:?}")))?;
-    let mut rows=parse_delimited(text.strip_prefix('\u{feff}').unwrap_or(text),separator,csv)?;
+    let mut rows=parse_delimited(text.strip_prefix('\u{feff}').unwrap_or(text),separator,csv,null_marker)?;
     if skip>rows.len(){return Err(invalid_cli("import skip exceeds record count"));}
     rows.drain(..skip);
     let count=rows.len();
@@ -569,7 +575,9 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
             }
             if positional.len()!=2 {return Err(invalid_cli("usage: .import [--csv|--ascii] [--skip N] FILE TABLE"));}
             let source=read_shell_script(std::fs::File::open(positional[0])?)?;
-            let n=import_delimited(db,&source,positional[1],&separator,csv,skip)?;
+            let ascii=!csv&&separator=="\x1f";
+            let null_marker=if ascii||csv{state.output.null.as_deref().unwrap_or(if ascii{"NULL"}else{""})}else{""};
+            let n=import_delimited(db,&source,positional[1],&separator,csv,skip,null_marker)?;
             if !state.output.quiet_status {writeln!(out,"OK {n}")?;}
         }
         [".mode"] => writeln!(out, "current output mode: {}", state.output.mode_name())?,
@@ -1027,9 +1035,37 @@ fn render_duckbox(f:&ShellOutput,out:&mut dyn Write,result:&DuckboxResult)->io::
 fn render_shell_rows(f:&ShellOutput,out:&mut impl Write,columns:&[String],rows:Vec<Vec<Value>>)->io::Result<()>{
     if rows.iter().any(|r|r.len()!=columns.len()){return Err(io::Error::other("result row/schema mismatch"));}
     match f.render{
-        "delimited"|"ascii"=>{
+        "delimited"=>{
+            if f.csv&&(f.null_text().contains(f.separator.as_str())||f.null_text().contains('"')
+                ||f.null_text().contains('\r')||f.null_text().contains('\n')){
+                return Err(invalid_cli("CSV NULL marker must be an unquoted field"));
+            }
             if f.header{f.row(out,columns)?;}
             for row in rows{f.value_row(out,row)?;}
+        }
+        "ascii"=>{
+            // Raw ASCII has no escape syntax. Reject ambiguous fields before
+            // writing any bytes instead of inventing an incompatible encoding.
+            if f.separator!="\x1f"||f.row_separator!="\x1e"{
+                return Err(invalid_cli("ASCII requires unit and record separators"));
+            }
+            let marker=f.null_text();
+            let valid=|s:&str|!s.contains('\x1f')&&!s.contains('\x1e');
+            if !valid(marker)||(f.header&&columns.iter().any(|s|!valid(s))){
+                return Err(invalid_cli("ASCII field contains a separator"));
+            }
+            let cells=rows.into_iter().map(|row|{
+                row.into_iter().map(|v|{
+                    let is_null=matches!(&v,Value::Null);
+                    let cell=shell_cell(v,marker);
+                    if !valid(&cell)||(!is_null&&cell==marker){
+                        return Err(invalid_cli("ASCII field is ambiguous; use CSV or a distinct NULL marker"));
+                    }
+                    Ok(cell)
+                }).collect::<io::Result<Vec<_>>>()
+            }).collect::<io::Result<Vec<_>>>()?;
+            if f.header{f.row(out,columns)?;}
+            for row in cells{f.row(out,&row)?;}
         }
         "quote"|"insert"=>{
             let insert=f.render=="insert";
@@ -1275,6 +1311,32 @@ mod sql_cli_tests {
         assert!(String::from_utf8_lossy(&out).starts_with("┌"));
     }
     #[test]
+    fn ascii_null_marker_roundtrip_and_ambiguity_preflight(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE src(id INTEGER,s VARCHAR); CREATE TABLE dst(id INTEGER,s VARCHAR); INSERT INTO src VALUES (1,NULL),(2,''),(3,'NULL')").unwrap();
+        let mut f=ShellOutput::default();f.set_mode("ascii").unwrap();f.header=false;
+        let (mut out,mut err)=(Vec::new(),Vec::new());
+        assert!(run_sql_script(&mut c,"SELECT * FROM src ORDER BY id;",&f,&mut out,&mut err,true).is_err());
+        assert!(out.is_empty());
+        f.null=Some("<nil>".into());
+        assert!(!run_sql_script(&mut c,"SELECT * FROM src ORDER BY id;",&f,&mut out,&mut err,true).unwrap());
+        assert_eq!(out,b"1\x1f<nil>\x1e2\x1f\x1e3\x1fNULL\x1e");
+        assert_eq!(import_delimited(&mut c,std::str::from_utf8(&out).unwrap(),"dst","\x1f",false,0,"<nil>").unwrap(),3);
+        assert_eq!(c.execute("SELECT * FROM src ORDER BY id").unwrap(),c.execute("SELECT * FROM dst ORDER BY id").unwrap());
+        out.clear();
+        assert!(render_shell_rows(&f,&mut out,&["s".into()],vec![vec![Value::Text("a\x1eb".into())]]).is_err());
+        assert!(out.is_empty());
+    }
+    #[test]
+    fn csv_custom_null_marker_distinguishes_literal_and_null(){
+        let mut f=ShellOutput::default();f.set_mode("csv").unwrap();f.header=false;f.null=Some("NULL".into());
+        let mut out=Vec::new();
+        render_shell_rows(&f,&mut out,&["s".into()],vec![vec![Value::Null],vec![Value::Text("NULL".into())],vec![Value::Text("".into())]]).unwrap();
+        assert_eq!(out,b"NULL\n\"NULL\"\n\"\"\n");
+        assert_eq!(parse_delimited(std::str::from_utf8(&out).unwrap(),",",true,"NULL").unwrap(),
+            vec![vec![None],vec![Some("NULL".into())],vec![Some("".into())]]);
+    }
+    #[test]
     fn ascii_export_import_uses_record_separator_and_preserves_line_breaks(){
         let database=MvccDatabase::default();
         let mut db=database.connect();
@@ -1287,23 +1349,23 @@ mod sql_cli_tests {
         assert!(!run_sql_script(&mut db,"SELECT * FROM src ORDER BY id;",&format,&mut out,&mut err,true).unwrap());
         assert!(err.is_empty());
         assert_eq!(out,b"id\x1fs\x1e1\x1fa\nb\x1e2\x1fc\rd\x1e");
-        assert_eq!(import_delimited(&mut db,std::str::from_utf8(&out).unwrap(),"dst","\x1f",false,1).unwrap(),2);
+        assert_eq!(import_delimited(&mut db,std::str::from_utf8(&out).unwrap(),"dst","\x1f",false,1,"NULL").unwrap(),2);
         assert_eq!(db.execute("SELECT * FROM dst ORDER BY id").unwrap(),db.execute("SELECT * FROM src ORDER BY id").unwrap());
-        assert_eq!(parse_delimited("a\x1fb\x1ec\x1fd","\x1f",false).unwrap().len(),2);
+        assert_eq!(parse_delimited("a\x1fb\x1ec\x1fd","\x1f",false,"NULL").unwrap().len(),2);
     }
     #[test]
     fn csv_import_is_atomic_and_preserves_quoted_fields(){
         let database=MvccDatabase::default();
         let mut db=database.connect();
         db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,s VARCHAR)").unwrap();
-        assert_eq!(import_delimited(&mut db,"id,s\r\n1,\"a,b\"\r\n2,\"\"\r\n3,\r\n4,\"line\nbreak\"","t",",",true,1).unwrap(),4);
+        assert_eq!(import_delimited(&mut db,"id,s\r\n1,\"a,b\"\r\n2,\"\"\r\n3,\r\n4,\"line\nbreak\"","t",",",true,1,"").unwrap(),4);
         let ResultSet::Rows{rows,..}=db.execute("SELECT s FROM t ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Text("a,b".into())],vec![Value::Text("".into())],
             vec![Value::Null],vec![Value::Text("line\nbreak".into())]]);
-        assert!(import_delimited(&mut db,"5,ok\n1,duplicate","t",",",true,0).is_err());
+        assert!(import_delimited(&mut db,"5,ok\n1,duplicate","t",",",true,0,"").is_err());
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows.len(),4);
-        assert!(parse_delimited("1,\"broken",",",true).is_err());
+        assert!(parse_delimited("1,\"broken",",",true,"").is_err());
     }
     #[test]
     fn open_memory_resets_catalog_but_not_shell_settings(){
@@ -1435,7 +1497,7 @@ mod sql_cli_tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert!(!run_sql_script(&mut db, "SELECT * FROM source ORDER BY id;", &format, &mut out, &mut err, true).unwrap());
         assert!(err.is_empty());
-        assert_eq!(import_delimited(&mut db, std::str::from_utf8(&out).unwrap(), "target", ",", true, 0).unwrap(), 3);
+        assert_eq!(import_delimited(&mut db, std::str::from_utf8(&out).unwrap(), "target", ",", true, 0,"").unwrap(), 3);
         assert_eq!(db.execute("SELECT * FROM target ORDER BY id").unwrap(), db.execute("SELECT * FROM source ORDER BY id").unwrap());
     }
     #[test]
@@ -1452,7 +1514,7 @@ mod sql_cli_tests {
         assert!(!run_sql_script(&mut db, "SELECT * FROM source ORDER BY id;", &format, &mut out, &mut err, true).unwrap());
         assert!(err.is_empty());
         assert_eq!(out, b"1,\"\"\n2,\n3,\"a,b\"\n");
-        assert_eq!(import_delimited(&mut db, std::str::from_utf8(&out).unwrap(), "target", ",", true, 0).unwrap(), 3);
+        assert_eq!(import_delimited(&mut db, std::str::from_utf8(&out).unwrap(), "target", ",", true, 0,"").unwrap(), 3);
         assert_eq!(db.execute("SELECT * FROM target ORDER BY id").unwrap(), db.execute("SELECT * FROM source ORDER BY id").unwrap());
     }
     #[test]
