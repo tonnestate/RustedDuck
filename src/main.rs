@@ -80,15 +80,29 @@ impl ShellOutput {
             None => "tabs",
         }
     }
+    fn cell(&self, out: &mut impl Write, cell: &str, force_quote: bool) -> io::Result<()> {
+        if self.csv && (force_quote || cell.contains('"') || cell.contains('\r') || cell.contains('\n')
+            || cell.contains(self.separator.as_str())) {
+            write!(out, "\"{}\"", cell.replace('"', "\"\""))
+        } else {
+            write!(out, "{cell}")
+        }
+    }
     fn row(&self, out: &mut impl Write, cells: &[String]) -> io::Result<()> {
         for (i, cell) in cells.iter().enumerate() {
             if i != 0 { write!(out, "{}", self.separator)?; }
-            if self.csv && (cell.contains('"') || cell.contains('\r') || cell.contains('\n')
-                || cell.contains(self.separator.as_str())) {
-                write!(out, "\"{}\"", cell.replace('"', "\"\""))?;
-            } else {
-                write!(out, "{cell}")?;
-            }
+            self.cell(out, cell, false)?;
+        }
+        writeln!(out)
+    }
+    fn value_row(&self, out: &mut impl Write, row: Vec<Value>) -> io::Result<()> {
+        for (i, value) in row.into_iter().enumerate() {
+            if i != 0 { write!(out, "{}", self.separator)?; }
+            let is_null = matches!(&value, Value::Null);
+            let cell = shell_cell(value, self.null_text());
+            // The CSV importer distinguishes an unquoted empty field (NULL)
+            // from a quoted empty field (a real zero-length value).
+            self.cell(out, &cell, !is_null && cell.is_empty())?;
         }
         writeln!(out)
     }
@@ -595,8 +609,7 @@ fn run_sql_script(db: &mut rustedduck::database::SqlConnection, script: &str,
                 }
                 if format.header { format.row(out, &columns)?; }
                 for row in rows {
-                    let cells: Vec<String> = row.into_iter().map(|v| shell_cell(v, format.null_text())).collect();
-                    format.row(out, &cells)?;
+                    format.value_row(out, row)?;
                 }
             }
             Err(e) => {
@@ -838,6 +851,23 @@ mod sql_cli_tests {
         assert_eq!(split_sql("SELECT \"a;b\";").len(), 1);
         assert_eq!(split_sql("/* unterminated").len(), 1);
         assert!(split_sql(" -- comment;\n ; /* ok */").is_empty());
+    }
+    #[test]
+    fn csv_export_import_preserves_empty_text_and_null() {
+        let database = MvccDatabase::default();
+        let mut db = database.connect();
+        db.execute("CREATE TABLE source(id INTEGER, s VARCHAR)").unwrap();
+        db.execute("CREATE TABLE target(id INTEGER, s VARCHAR)").unwrap();
+        db.execute("INSERT INTO source VALUES (1,''),(2,NULL),(3,'a,b')").unwrap();
+        let mut format = ShellOutput::default();
+        format.mode(",", true);
+        format.header = false;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert!(!run_sql_script(&mut db, "SELECT * FROM source ORDER BY id;", &format, &mut out, &mut err, true).unwrap());
+        assert!(err.is_empty());
+        assert_eq!(out, b"1,\"\"\n2,\n3,\"a,b\"\n");
+        assert_eq!(import_delimited(&mut db, std::str::from_utf8(&out).unwrap(), "target", ",", true, 0).unwrap(), 3);
+        assert_eq!(db.execute("SELECT * FROM target ORDER BY id").unwrap(), db.execute("SELECT * FROM source ORDER BY id").unwrap());
     }
     #[test]
     fn csv_escapes_cells_and_headers() {
