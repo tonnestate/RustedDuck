@@ -34,6 +34,46 @@ pub trait ArrowScanSource:Send+Sync{
     fn scan(&self,request:&ArrowScanRequest)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>;
 }
 
+/// A native storage snapshot is also a repeatable projected source.
+pub(in crate::database) struct NativeScanSource{entry:Entry,schema:SchemaRef}
+impl NativeScanSource{
+    pub(in crate::database) fn new(entry:&Entry)->Result<Self,DatabaseError>{
+        let nullable=entry.not_null.iter().map(|n|!*n).collect::<Vec<_>>();
+        let schema=arrow_schema(&entry.names,&entry.types,&nullable).map_err(arrow_error)?;
+        Ok(Self{entry:crate::database::mvcc::copy_entry(entry)?,schema})
+    }
+}
+impl ArrowScanSource for NativeScanSource{
+    fn schema(&self)->SchemaRef{self.schema.clone()}
+    fn scan(&self,request:&ArrowScanRequest)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>{
+        validate_projection(self.schema.as_ref(),&request.projection)?;
+        let schema=project_schema(self.schema.as_ref(),&request.projection);
+        let reader=NativeProjectionReader{entry:crate::database::mvcc::copy_entry(&self.entry).map_err(db_error)?,
+            schema,projection:request.projection.clone(),block:0,failed:false};
+        // Native blocks already support selection. The complete SQL
+        // residual remains authoritative; this source never drops rows.
+        Ok(Box::new(reader))
+    }
+}
+struct NativeProjectionReader{entry:Entry,schema:SchemaRef,projection:Vec<usize>,block:usize,failed:bool}
+impl Iterator for NativeProjectionReader{
+    type Item=Result<RecordBatch,ArrowError>;
+    fn next(&mut self)->Option<Self::Item>{
+        if self.failed||self.block>=self.entry.table.block_count(){return None;}
+        let result=(||{
+            let block=self.entry.table.block_at(self.block).map_err(|e|db_error(e.into()))?;
+            export_projected_block(self.schema.clone(),&self.entry,&block,&self.projection)
+        })();
+        self.block+=1;if result.is_err(){self.failed=true;}
+        Some(result)
+    }
+}
+impl RecordBatchReader for NativeProjectionReader{fn schema(&self)->SchemaRef{self.schema.clone()}}
+fn validate_projection(schema:&Schema,projection:&[usize])->Result<(),ArrowError>{
+    if projection.is_empty()||projection.iter().any(|&i|i>=schema.fields().len())||
+        projection.windows(2).any(|p|p[0]>=p[1]){return Err(invalid("invalid Arrow scan projection"));}
+    Ok(())
+}
 /// Owned IPC file or stream. Decoding uses Arrow's projected reader;
 /// integer/NULL predicates are evaluated before native row conversion.
 /// Each scan reopens the same immutable bytes.
@@ -58,8 +98,7 @@ impl IpcScanSource{
 impl ArrowScanSource for IpcScanSource{
     fn schema(&self)->SchemaRef{self.schema.clone()}
     fn scan(&self,request:&ArrowScanRequest)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>{
-        if request.projection.is_empty()||request.projection.iter().any(|&i|i>=self.schema.fields().len())||
-            request.projection.windows(2).any(|p|p[0]>=p[1]){return Err(invalid("invalid Arrow scan projection"));}
+        validate_projection(self.schema.as_ref(),&request.projection)?;
         let reader=Self::open(self.bytes.clone(),self.file,Some(request.projection.clone()))?;
         if let Some(predicate)=&request.predicate{
             let schema=reader.schema();
@@ -206,6 +245,11 @@ fn has_subquery(c:&Condition)->bool{
         Condition::Not(a)=>has_subquery(a),_=>false,
     }
 }
+fn import_scan_table<R:RecordBatchReader>(db:&mut Database,key:&str,reader:R)->Result<(),DatabaseError>{
+    let (schema,table)=sql::object_parts(key).ok_or_else(||error("invalid Arrow scan table"))?;
+    if schema!="main"{db.schemas.insert(schema.to_owned());}
+    db.import_arrow(schema,table,reader,ImportMode::Create).map(|_|())
+}
 /// An owned SQL scan; only one projected source batch and one native
 /// block are live during iteration. Errors end the stream.
 pub struct ArrowSqlScan{
@@ -237,7 +281,7 @@ impl ArrowSqlScan{
         // Bind before opening the source, including empty and LIMIT 0
         // queries. The native binder controls all result names and types.
         let mut db=Database::new(limits);
-        db.import_arrow("main",table,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),input.clone()),ImportMode::Create)?;
+        import_scan_table(&mut db,table,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),input.clone()))?;
         let (types,result)=db.select_typed(query.clone())?;
         let ResultSet::Rows{columns,..}=result else{return Err(error("Arrow scan requires rows"));};
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
@@ -273,7 +317,7 @@ impl ArrowSqlScan{
             let len=chunk.min(batch.num_rows()-self.at);
             let block=batch.slice(self.at,len);self.at+=len;
             let mut db=Database::new(self.limits);
-            db.import_arrow("main",&self.table,RecordBatchIterator::new(vec![Ok(block.clone())],self.input.clone()),ImportMode::Create)?;
+            import_scan_table(&mut db,&self.table,RecordBatchIterator::new(vec![Ok(block.clone())],self.input.clone()))?;
             let (types,result)=db.select_typed(self.query.clone())?;
             let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
             if types!=self.types||columns!=self.columns{return Err(error("Arrow scan result schema changed"));}
@@ -298,7 +342,7 @@ impl ArrowSqlScan{
             // only the exact scalar domains whose logical values are
             // known to match the producer after native validation.
             if !matches!(self.types[i],T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|
-                T::Boolean|T::Date|T::Time|T::Timestamp|T::TimestampS|T::TimestampMs|T::TimestampNs|T::TimestampTz|T::Varchar|T::Blob|T::Decimal(_)){
+                T::Boolean|T::Date|T::Time|T::Timestamp|T::TimestampS|T::TimestampMs|T::TimestampNs|T::TimestampTz|T::Varchar|T::Blob|T::Decimal(_)|T::HugeInt|T::UHugeInt|T::Uuid|T::Interval){
                 return None;
             }
             arrays.push(a.slice(start,len));
