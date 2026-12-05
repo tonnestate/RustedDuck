@@ -949,6 +949,12 @@ pub const DUCKDB_V1_IMPLEMENTED_SYMBOLS:&[&str]=&[
     "duckdb_destroy_arrow_options",
     #[cfg(feature="arrow-ffi")]
     "duckdb_result_get_arrow_options",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_destroy_arrow_stream",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_arrow_scan",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_arrow_array_scan",
 ];
 pub fn duckdb_v1_missing_slots()->Vec<&'static str>{
     DUCKDB_V1_SLOTS.iter().copied().filter(|s|!DUCKDB_V1_IMPLEMENTED_SYMBOLS.contains(s)).collect()
