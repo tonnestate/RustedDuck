@@ -699,6 +699,89 @@ nonorthogonal saturated spaces, unrepresented residuals, translation,
 full-width count arithmetic, empty complements and budget rejection.
 Native execution and measured runtime remain outstanding.
 
+### Symbolic Minkowski sums and additive stabilization
+
+The ambient SymbolicSet and factorized TargetSpace expose
+`minkowski_sum(other,limits)`, which computes the distinct support
+of {a+b} over F3, not the number of representations of each sum.
+For ambient suffix decision nodes A and B, the output branch t is
+
+    C_t = union_{u in F3} (A_u + B_{t-u}).
+
+Memoize exact unordered node pairs and reuse the Boolean-union
+memo within one convolution. Empty operands annihilate the sum;
+a full suffix plus any nonempty suffix is full. When either operand
+skips the next coordinate, the output is unrestricted at that
+coordinate, so only three suffix sums are required instead of nine.
+The result is interned and reduced in the same decision order.
+Factorized inputs with different bases use the existing exact
+ambient pullback, unless one input already represents the full
+ambient space. No target-pair enumeration is required, although
+diagram size and work can still grow exponentially.
+
+`SymbolicSet::sum_power(n,limits)` computes the exact n-fold sum
+with repetitions. The zeroth power is {0}, even for an empty
+input. Binary powering reuses a single bounded arena and aggregate
+work counter. Canonical equality of a block and its square proves
+idempotence, allowing all remaining positive powers of that block
+to collapse to one. This is exact root equality inside one arena,
+not a hash or cardinality heuristic.
+
+`affine_hull(limits)` derives the smallest affine space containing
+a nonempty ambient set directly from its decision DAG. Every live
+node has one accepted suffix representative. Differences between
+the representatives of its nonempty outgoing branches, and unit
+vectors for skipped levels, generate the direction space. Each
+generator extends to a difference of actual complete members
+because every retained node has a reachable prefix. Conversely,
+telescoping along an accepted path expresses the difference to the
+root representative using these generators. Thus no full set
+enumeration is needed. The empty set returns no affine hull.
+
+`additive_closure(limits)` adds the root representative to those
+generators and returns their exact linear span, with origin zero.
+The empty set has closure {0}, because finite sums include the
+empty sum. AffineHull stores at most 128 independent echelon
+vectors, supports membership and exact 256-bit cardinality, and
+can optionally be converted to an ambient SymbolicSet by linear
+predicate pullback. A nonempty finite set satisfies S+S=S exactly
+when it equals its additive closure. Since S is contained in the
+closure, equality of exact cardinalities suffices to decide this.
+The empty set is separately idempotent under Minkowski addition.
+
+A stronger identity holds for any original Boolean-column image
+R=A{0,1}^n in F3:
+
+    R+R = A F3^n = im(A).
+
+Every ternary coefficient is the sum of two Boolean coefficients.
+All further positive sums with at least two summands remain
+im(A), since 0 is in R and im(A) is a subspace. TargetSpace therefore
+computes its additive closure directly from the saturated rows and
+the projected residual echelon bases. They span im(A) by the
+quotient decomposition. For n>=2, TargetSpace::sum_power bypasses
+convolution and converts this compact closure under the same work
+counter. Call additive_closure directly to avoid ambient diagram
+conversion altogether. This identity concerns repeated use of
+the same columns; it does not assert saturation of the original
+single-use reachable set or preserve witness multiplicities.
+
+Diagnostics: symbolic_sum_pairs, symbolic_sum_memo_hits,
+symbolic_sum_free_levels, symbolic_sum_steps,
+symbolic_sum_fixed_points, symbolic_hull_vectors and
+symbolic_hull_rank. Work and node caps still apply to all
+convolution and optional diagram conversion steps.
+
+Prepared regressions cover all 6,561 ordered pairs of width-two
+two-column reachable sets for Minkowski addition (59,049 membership
+checks), all 512 subsets of F3^2 for exact affine and additive
+closure, and all 729 three-column width-two systems for the
+twofold Boolean-image saturation identity. Additional fixtures
+exercise translated affine lines, empty and singleton powers,
+u64::MAX powering, and full-width implicit closure. Native
+execution and measured speed or memory improvements remain
+outstanding.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
