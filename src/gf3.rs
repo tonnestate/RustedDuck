@@ -192,6 +192,8 @@ pub struct ReachStats{
     pub symbolic_nodes_built:usize,
     pub symbolic_nodes_retained:usize,
     pub symbolic_shared_factors:usize,
+    /// Distinct linear predicates compiled for ambient pullbacks.
+    pub symbolic_linear_forms:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
