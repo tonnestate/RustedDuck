@@ -245,6 +245,19 @@ fn verify_local(system:&AffineSystem,selected:&[bool])->bool{
     }
     sum==system.target
 }
+/// Check a complete witness directly in the centered canonical matrix.
+/// This is separate from verifying the receiving affine equation.
+fn verify_normal(key:&NormalKey,bits:&[bool])->bool{
+    if bits.len()!=key.rank+key.columns.len(){return false;}
+    let mut sum=TritVector::ZERO;
+    for (p,&take) in bits[..key.rank].iter().enumerate(){
+        if take{sum.ones|=1u128<<p;}else{sum.twos|=1u128<<p;}
+    }
+    for (&v,&take) in key.columns.iter().zip(&bits[key.rank..]){
+        sum=sum.add(if take{v}else{v.neg()});
+    }
+    sum==key.centered
+}
 impl NormalCache{
     /// Scoped cache for siblings of a solve; no persisted/global state.
     /// Full structural equality makes negative reuse exact. Positive
@@ -264,7 +277,8 @@ impl NormalCache{
             stats.normal_cache_hits+=1;
             if let Some(bits)=value{
                 if bits.len()!=form.indices.len(){return Err(Gf3Error::Invariant);}
-                tick(stats,l,bits.len().saturating_mul(2))?;
+                tick(stats,l,bits.len().saturating_mul(3))?;
+                if !verify_normal(&form.key,bits){return Err(Gf3Error::Invariant);}
                 for ((&index,&flip),&bit) in form.indices.iter().zip(&form.flips).zip(bits){selected[index]=bit^flip;}
                 if !verify_local(system,selected){return Err(Gf3Error::Invariant);}
                 return Ok(true);
@@ -277,13 +291,15 @@ impl NormalCache{
         // witness, and fixed per-entry overhead. Not allocator telemetry.
         let bytes=128usize.saturating_add(form.key.columns.len().saturating_mul(32))
             .saturating_add(form.indices.len());
-        let work=form.indices.len().saturating_mul(2);
+        let work=form.indices.len().saturating_mul(3);
         if self.entries.len()<cap&&bytes<=MAX_CACHE_BYTES.saturating_sub(self.bytes)&&
             work<=l.max_work.saturating_sub(stats.work)/8{
             tick(stats,l,work)?;
             let value=if ok{
                 if !verify_local(system,selected){return Err(Gf3Error::Invariant);}
-                Some(form.indices.iter().zip(&form.flips).map(|(&i,&flip)|selected[i]^flip).collect())
+                let bits:Vec<_>=form.indices.iter().zip(&form.flips).map(|(&i,&flip)|selected[i]^flip).collect();
+                if !verify_normal(&form.key,&bits){return Err(Gf3Error::Invariant);}
+                Some(bits)
             }else{None};
             self.entries.insert(form.key,value);self.bytes+=bytes;
             stats.normal_cache_entries+=1;
@@ -468,6 +484,22 @@ mod tests{
         // Row-order canonization remains independently capped:
         // sign reduction alone does not assert complete isomorphism.
         assert!(normal_form(&a,&mut stats,ReachLimits::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn corrupted_centered_witness_cannot_be_replayed(){
+        let a=form(&[(0,0)],&[(1,tr(1,0))],tr(0,1));
+        let mut stats=ReachStats::default();let l=ReachLimits::default();
+        let normal=normal_form(&a,&mut stats,l).unwrap().unwrap();
+        let mut bits:Vec<_>=normal.flips.iter().map(|&flip|true^flip).collect();
+        assert!(verify_normal(&normal.key,&bits));
+        bits[0]=!bits[0];
+        assert!(!verify_normal(&normal.key,&bits));
+        let mut cache=NormalCache::default();
+        cache.entries.insert(normal.key,Some(bits));
+        let mut selected=vec![false;2];
+        assert_eq!(cache.solve(&a,&mut selected,&mut stats,l,0),Err(Gf3Error::Invariant));
+        assert_eq!(selected,vec![false;2]);
     }
 
     #[test]
