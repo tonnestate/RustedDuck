@@ -18,6 +18,13 @@ const MAX_INDEX_KEYS:usize=4;
 const MAX_MEMOS:usize=2;
 type IndexMemo=Arc<Mutex<Vec<Arc<BlockIndex>>>>;
 type Tuple=Vec<i64>;
+// Physical supports are serialized inside the checksummed catalog
+// manifest. No sidecar database or independently committed index file.
+pub(crate) struct PersistedIndex{
+    pub(crate) lanes:Vec<usize>,
+    pub(crate) supports:Vec<Arc<[Vec<i64>]>>,
+}
+pub(crate) const MAX_PERSISTED_INDEX_BYTES:usize=8*1024*1024;
 struct BlockSupport{
     tuples:Arc<[Tuple]>,
 }
@@ -245,6 +252,94 @@ impl Table {
             cache.truncate(MAX_MEMOS);
         }
         Ok(Some(candidates))
+    }
+
+    // Persist at most two hot/declared key prefixes. Charge worst-case
+    // bytes before building; a large index retains the ordinary scan
+    // fallback rather than expanding the durable catalog without bound.
+    pub(crate) fn export_index_supports(&self,keys:&[Vec<usize>],budget:&mut usize)
+        ->Result<Vec<PersistedIndex>,QueryError>{
+        if self.block_count()<2||self.logical_rows()>MAX_INDEX_ROWS{return Ok(Vec::new());}
+        let mut prefixes=Vec::new();
+        for key in keys{
+            if key.is_empty(){continue;}
+            let n=key.len().min(MAX_INDEX_KEYS);
+            prefixes.push(key[..n].to_vec());
+            if n>1{prefixes.push(vec![key[0]]);}
+        }
+        let mut seen=BTreeSet::new();
+        prefixes.retain(|lanes|seen.insert(lanes.clone())&&lanes.iter().all(|&lane|lane<self.width));
+        let cached=self.index_memo.lock().ok().map(|cache|cache.clone()).unwrap_or_default();
+        let mut records=Vec::new();
+        for lanes in prefixes{
+            if records.len()>=MAX_MEMOS{break;}
+            let bytes=16usize.saturating_add(8usize.saturating_mul(lanes.len()))
+                .saturating_add(8usize.saturating_mul(self.block_count()))
+                .saturating_add(8usize.saturating_mul(self.logical_rows()).saturating_mul(lanes.len()));
+            if bytes>*budget{continue;}
+            let previous=cached.iter().find(|index|index.lanes==lanes);
+            let index=if let Some(index)=previous.filter(|index|index.matches(self,&lanes)){
+                index.clone()
+            }else{
+                let Some(index)=BlockIndex::build(self,&lanes,previous.map(|index|index.as_ref()))?else{continue;};
+                Arc::new(index)
+            };
+            *budget-=bytes;
+            records.push(PersistedIndex{lanes,supports:index.supports.iter().map(|s|s.tuples.clone()).collect()});
+        }
+        Ok(records)
+    }
+
+    /// Re-admit physical supports only after checking exact coverage
+    /// against every decoded block. The persisted ordered tuples need
+    /// not be sorted or deduplicated again. No unverified support can
+    /// suppress a qualifying row, even in a checksummed malformed file.
+    pub(crate) fn install_index_supports(&self,records:Vec<PersistedIndex>)->Result<(),QueryError>{
+        if records.is_empty(){return Ok(());}
+        if records.len()>MAX_MEMOS||self.logical_rows()>MAX_INDEX_ROWS{return Err(QueryError::InvalidBindings);}
+        let mut keys=BTreeSet::new();
+        for record in &records{
+            if record.lanes.is_empty()||record.lanes.len()>MAX_INDEX_KEYS||
+                record.lanes.iter().any(|&lane|lane>=self.width)||
+                record.lanes.iter().copied().collect::<BTreeSet<_>>().len()!=record.lanes.len()||
+                self.logical_rows().saturating_mul(record.lanes.len())>MAX_INDEX_CELLS||
+                !keys.insert(record.lanes.clone())||record.supports.len()!=self.block_count(){
+                return Err(QueryError::InvalidBindings);
+            }
+        }
+        // Validate multiple indexes in one page read.
+        for id in 0..self.block_count(){
+            let block=self.block_at(id)?;
+            for record in &records{
+                let tuples=&record.supports[id];
+                if tuples.len()>block.row_count()||tuples.iter().any(|t|t.len()!=record.lanes.len())||
+                    tuples.windows(2).any(|p|p[0]>=p[1]){
+                    return Err(QueryError::InvalidBindings);
+                }
+                let columns=record.lanes.iter().map(|&lane|block.column(lane).expect("bound index lane")).collect::<Vec<_>>();
+                let mut covered=vec![false;tuples.len()];
+                for row in 0..block.row_count(){
+                    if let Some(tuple)=columns.iter().map(|column|column.get(row)).collect::<Option<Tuple>>(){
+                        let at=tuples.binary_search(&tuple).map_err(|_|QueryError::InvalidBindings)?;
+                        covered[at]=true;
+                    }
+                }
+                if covered.iter().any(|&v|!v){return Err(QueryError::InvalidBindings);}
+            }
+        }
+        let indexes=records.into_iter().map(|record|{
+            let mut postings=BTreeMap::<Tuple,Vec<usize>>::new();
+            for (id,tuples) in record.supports.iter().enumerate(){
+                for tuple in tuples.iter(){postings.entry(tuple.clone()).or_default().push(id);}
+            }
+            let resident=self.blocks.iter().map(|b|record.lanes.iter()
+                .map(|&lane|b.column(lane).expect("bound index lane").clone()).collect()).collect();
+            Arc::new(BlockIndex{lanes:record.lanes,disk:self.disk.clone(),resident,
+                supports:record.supports.into_iter().map(|tuples|Arc::new(BlockSupport{tuples})).collect(),
+                postings})
+        }).collect::<Vec<_>>();
+        let mut cache=self.index_memo.lock().map_err(|_|QueryError::InvalidBindings)?;
+        *cache=indexes;Ok(())
     }
 
     fn validate_column(&self, col: usize) -> Result<(), QueryError> {
@@ -1531,5 +1626,24 @@ mod snapshot_index_tests{
         let new=table.index_memo.lock().unwrap()[0].clone();
         assert!(Arc::ptr_eq(&old.supports[0],&new.supports[0]));
         assert!(Arc::ptr_eq(&old.supports[1],&new.supports[1]));
+    }
+
+    #[test]
+    fn persisted_supports_are_reused_and_invalid_coverage_is_rejected(){
+        let mut table=Table::new(1,vec![block(vec![1,3]),block(vec![2,4])]).unwrap();
+        table.configure_index_keys(vec![vec![0]]);
+        let mut budget=MAX_PERSISTED_INDEX_BYTES;
+        let records=table.export_index_supports(&[vec![0]],&mut budget).unwrap();
+        assert_eq!(records.len(),1);
+        let mut reopened=Table::new(1,vec![block(vec![1,3]),block(vec![2,4])]).unwrap();
+        reopened.configure_index_keys(vec![vec![0]]);
+        reopened.install_index_supports(records).unwrap();
+        let cached=reopened.index_memo.lock().unwrap()[0].clone();
+        assert_eq!(hit(&mut reopened,4),vec![1]);
+        assert!(Arc::ptr_eq(&cached,&reopened.index_memo.lock().unwrap()[0]));
+        let invalid=PersistedIndex{lanes:vec![0],supports:vec![
+            Arc::from(vec![vec![1]]),Arc::from(vec![vec![2],vec![4]])]};
+        assert!(reopened.install_index_supports(vec![invalid]).is_err());
+        assert_eq!(hit(&mut reopened,3),vec![0]);
     }
 }

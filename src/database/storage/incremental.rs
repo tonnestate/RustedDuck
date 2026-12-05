@@ -67,7 +67,8 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
-    let scoped=&magic==SCHEMA_MANIFEST;
+    let physical_indexes=&magic==PHYSICAL_INDEX_MANIFEST;
+    let scoped=&magic==SCHEMA_MANIFEST||physical_indexes;
     if scoped{magic=*TYPE_MANIFEST;}
     if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC && &magic!=ADAPTIVE_MAGIC && &magic!=RESIDUAL_MAGIC && &magic!=TYPED_MAGIC && &magic!=DEFAULT_MANIFEST && &magic!=CONSTRAINT_MANIFEST && &magic!=CHECK_MANIFEST && &magic!=KEY_MANIFEST && &magic!=FK_MANIFEST && &magic!=TYPE_MANIFEST{
         return Err(invalid("not a page manifest").into());
@@ -169,7 +170,12 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
         super::super::validate_keys(&table,&[],&types,&keys,None)?;
         catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults,not_null,checks,keys,foreign});
     }
+    let physical=if physical_indexes{read_physical_indexes(&mut d,&catalog)?}else{Vec::new()};
     d.finish()?;
+    for (name,records) in physical{
+        catalog.get(&name).ok_or_else(||invalid("unknown physical index table"))?
+            .table.install_index_supports(records)?;
+    }
     extents.sort_unstable();
     if extents.windows(2).any(|p|p[0].1>p[1].0) {
         return Err(invalid("overlapping live page extents").into());
@@ -177,6 +183,83 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     validate_object_schemas(&catalog,&type_aliases,&schemas)?;
     super::super::foreign::validate_catalog(&catalog)?;
     Ok((Database{catalog,type_aliases,schemas,limits,transaction:None,random_state:crate::database::RandomState::default(),main_scope_active:false},meta,committed,slot))
+}
+
+// The physical index trailer has its own global admission budget;
+// reject amplified counts before allocation. Each key must be a
+// declared index prefix in the very same catalog generation.
+fn read_physical_indexes<R:Read>(d:&mut Decoder<R>,catalog:&BTreeMap<String,Entry>)
+    ->Result<Vec<(String,Vec<crate::query::PersistedIndex>)>,DatabaseError>{
+    let n=d.count(catalog.len())?;let mut tables=Vec::with_capacity(n);
+    let mut budget=crate::query::MAX_PERSISTED_INDEX_BYTES;let mut seen=BTreeSet::new();
+    for _ in 0..n{
+        let name=d.object_name()?;
+        if !seen.insert(name.clone()){return Err(invalid("duplicate physical index table").into());}
+        let entry=catalog.get(&name).ok_or_else(||invalid("unknown physical index table"))?;
+        let count=d.count(2)?;
+        if count==0{return Err(invalid("empty physical index table").into());}
+        budget=budget.checked_sub(16usize.saturating_add(name.len())).ok_or_else(||invalid("physical index byte budget"))?;
+        let mut records=Vec::with_capacity(count);
+        for _ in 0..count{
+            let width=d.count(4)?;
+            if width==0{return Err(invalid("empty physical index key").into());}
+            let lanes=(0..width).map(|_|d.count(entry.table.column_count().saturating_sub(1))).collect::<io::Result<Vec<_>>>()?;
+            if !entry.keys.iter().any(|key|super::super::key_lanes(&entry.types,key).starts_with(&lanes)){
+                return Err(invalid("physical index key not declared").into());
+            }
+            let blocks=d.count(entry.table.block_count())?;
+            if blocks!=entry.table.block_count(){return Err(invalid("physical index block count").into());}
+            budget=budget.checked_sub(16usize.saturating_add(width*8).saturating_add(blocks.saturating_mul(8)))
+                .ok_or_else(||invalid("physical index byte budget"))?;
+            let mut supports=Vec::with_capacity(blocks);
+            for id in 0..blocks{
+                let rows=entry.table.disk_blocks().and_then(|disk|disk.page_rows(id))
+                    .ok_or_else(||invalid("missing physical index page"))?;
+                let count=d.count(rows)?;
+                let bytes=count.checked_mul(width).and_then(|n|n.checked_mul(8)).ok_or_else(||invalid("physical index size overflow"))?;
+                budget=budget.checked_sub(bytes).ok_or_else(||invalid("physical index byte budget"))?;
+                if bytes as u64>d.remaining{return Err(invalid("truncated physical index").into());}
+                let tuples=(0..count).map(|_|(0..width).map(|_|d.i64()).collect::<io::Result<Vec<_>>>())
+                    .collect::<io::Result<Vec<_>>>()?;
+                supports.push(Arc::from(tuples));
+            }
+            records.push(crate::query::PersistedIndex{lanes,supports});
+        }
+        tables.push((name,records));
+    }
+    Ok(tables)
+}
+
+fn write_physical_indexes<W:Write>(e:&mut Encoder<W>,tables:&[TableMeta<'_>])->Result<(),DatabaseError>{
+    // Write after all ordinary table metadata, so optional support can
+    // never consume bytes needed by the primary durable manifest.
+    let available=(MAX_BYTES-8).saturating_sub(e.bytes).saturating_sub(8);
+    let mut budget=crate::query::MAX_PERSISTED_INDEX_BYTES.min(available as usize);
+    let mut indexed=Vec::new();
+    for table in tables{
+        let overhead=16usize.saturating_add(table.name.len());
+        if overhead>budget{continue;}
+        let keys=table.entry.keys.iter().filter(|key|key.index_name.is_some())
+            .map(|key|super::super::key_lanes(&table.entry.types,key)).collect::<Vec<_>>();
+        if keys.is_empty(){continue;}
+        let mut remaining=budget-overhead;
+        let records=table.entry.table.export_index_supports(&keys,&mut remaining)?;
+        if !records.is_empty(){budget=remaining;indexed.push((table.name,records));}
+    }
+    e.count(indexed.len())?;
+    for (name,records) in indexed{
+        e.object_name(name)?;e.count(records.len())?;
+        for record in records{
+            e.count(record.lanes.len())?;
+            for lane in record.lanes{e.count(lane)?;}
+            e.count(record.supports.len())?;
+            for tuples in record.supports{
+                e.count(tuples.len())?;
+                for tuple in tuples.iter(){for &value in tuple{e.i64(value)?;}}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_summary<R:Read>(d:&mut Decoder<R>,width:usize,rows:usize,oriented:bool)
@@ -273,7 +356,7 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     // Resolve any previously visible but uncertain manifest rename
     // before modifying a file which an older manifest could reference.
     sync_parent(path)?;
-    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST {
+    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST || &magic==PHYSICAL_INDEX_MANIFEST {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
@@ -338,14 +421,15 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
 {
     atomic_write(path,|file|{
         let mut e=Encoder::new(BufWriter::new(file));
-        let scoped=!schemas.is_empty();
+        let physical_indexes=tables.iter().any(|table|table.entry.keys.iter().any(|key|key.index_name.is_some()));
+        let scoped=physical_indexes||!schemas.is_empty();
         let named=scoped||!aliases.is_empty();
         let foreign=named||tables.iter().any(|t|!t.entry.foreign.is_empty());
         let keys=foreign||tables.iter().any(|t|!t.entry.keys.is_empty());
         let checks=keys||tables.iter().any(|t|!t.entry.checks.is_empty());
         let constraints=checks||tables.iter().any(|t|t.entry.not_null.iter().any(|&v|v));
         let defaults=constraints||tables.iter().any(|t|t.entry.defaults.iter().any(Option::is_some));
-        e.put(if scoped{SCHEMA_MANIFEST}else if named{TYPE_MANIFEST}else if foreign{FK_MANIFEST}else if keys{KEY_MANIFEST}else if checks{CHECK_MANIFEST}else if constraints{CONSTRAINT_MANIFEST}else if defaults{DEFAULT_MANIFEST}else{TYPED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
+        e.put(if physical_indexes{PHYSICAL_INDEX_MANIFEST}else if scoped{SCHEMA_MANIFEST}else if named{TYPE_MANIFEST}else if foreign{FK_MANIFEST}else if keys{KEY_MANIFEST}else if checks{CHECK_MANIFEST}else if constraints{CONSTRAINT_MANIFEST}else if defaults{DEFAULT_MANIFEST}else{TYPED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
         if named{write_type_aliases(&mut e,aliases)?;}
         if scoped{write_schemas(&mut e,schemas)?;}
         e.count(tables.len())?;
@@ -371,6 +455,7 @@ fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableM
                 write_summary(&mut e,page.summary.as_deref())?;
             }
         }
+        if physical_indexes{write_physical_indexes(&mut e,tables)?;}
         e.finish()?;Ok(())
     })
 }
@@ -413,7 +498,7 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut current=File::open(path)?;
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
-    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST {
+    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST || &magic==PHYSICAL_INDEX_MANIFEST {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("compaction identity or sequence mismatch").into());

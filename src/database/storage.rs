@@ -41,6 +41,7 @@ const TYPE_MANIFEST:&[u8;8]=b"RDUCK027";
 const TYPE_SNAPSHOT:&[u8;8]=b"RDUCK028";
 const TYPE_JOURNALED:&[u8;8]=b"RDUCK029";
 const SCHEMA_MANIFEST:&[u8;8]=b"RDUCK030";
+const PHYSICAL_INDEX_MANIFEST:&[u8;8]=b"RDUCK033";
 const SCHEMA_SNAPSHOT:&[u8;8]=b"RDUCK031";
 const SCHEMA_JOURNALED:&[u8;8]=b"RDUCK032";
 mod residual;
@@ -1194,7 +1195,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST || &magic==PHYSICAL_INDEX_MANIFEST {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }
