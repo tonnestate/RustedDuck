@@ -27,7 +27,8 @@ mod sql_view;
 #[cfg(unix)]
 mod unified;
 #[cfg(unix)]
-pub use unified::{UnifiedDatabase, UnifiedLimits, UnifiedError, UnifiedRevision, UnifiedCommand, UnifiedReply, UnifiedReceipt, UnifiedWriteStats, UnifiedStorageStats};
+pub use unified::{UnifiedDatabase, UnifiedLimits, UnifiedError, UnifiedRevision, UnifiedCommand, UnifiedReply, UnifiedReceipt, UnifiedWriteStats, UnifiedStorageStats,
+    SqlObservationStatus, SqlAffectedObject, SqlFreshnessReport, SqlObservationCheck};
 pub use sql_view::{KnowledgeSqlLimits, KnowledgeSqlError, KnowledgeSqlStats, KnowledgeSqlView};
 pub use search::{KnowledgeSearchLimits, KnowledgeSearchError, KnowledgeSearchIndex, KnowledgeSearchIndexStats,
     SearchMatch, KnowledgeSearchQuery, SearchPath, KnowledgeSearchHit, KnowledgeSearchStats, KnowledgeSearchResult,
