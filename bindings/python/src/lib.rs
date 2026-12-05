@@ -1,7 +1,7 @@
 //! Native CPython adapter; all SQL, storage and MVCC run in RustedDuck.
 use pyo3::prelude::*;
 use pyo3::exceptions::PyException;
-use pyo3::types::{PyAny,PyCapsule,PyDict,PyModule,PyTuple};
+use pyo3::types::{PyAny,PyBytes,PyCapsule,PyDict,PyModule,PyTuple};
 use rd::database::arrow::{self,ffi,RecordBatch,RecordBatchReader};
 use arrow_array::RecordBatchIterator;
 use rd::database::{DatabaseError as EngineError,Limits,MvccDatabase,ParameterValue,PreparedSql,ResultSet,SqlConnection};
@@ -99,7 +99,10 @@ fn python_arrow_reader<'py>(py:Python<'py>,batch:RecordBatch,rows_per_batch:usiz
     let chunks=(0..batch.num_rows()).step_by(rows_per_batch)
         .map(|i|Ok(batch.slice(i,rows_per_batch.min(batch.num_rows()-i))))
         .collect::<Vec<_>>();
-    let stream=ffi::export_stream(RecordBatchIterator::new(chunks,schema));
+    python_stream_reader(py,RecordBatchIterator::new(chunks,schema))
+}
+fn python_stream_reader<'py,R:RecordBatchReader+Send+'static>(py:Python<'py>,reader:R)->PyResult<Bound<'py,PyAny>>{
+    let stream=ffi::export_stream(reader);
     let capsule=PyCapsule::new(py,stream,Some(std::ffi::CString::new("arrow_array_stream").expect("static capsule name")))?;
     let pa=PyModule::import(py,"pyarrow")?;
     pa.getattr("RecordBatchReader")?.call_method1("_import_from_c_capsule",(capsule,))
@@ -164,6 +167,25 @@ impl Connection{
         let reader=arrow_input(python_object)?;
         with_connection(py,slf.shared.clone(),move|c|c.register_arrow(&view_name,reader).map(|_|()).map_err(engine_error))?;
         Ok(slf)
+    }
+    /// Register immutable Arrow IPC bytes for repeatable projected scans.
+    /// No Python producer or foreign allocator is retained by the engine.
+    fn register_arrow_ipc<'py>(slf:PyRef<'py,Self>,py:Python<'py>,view_name:String,data:&Bound<'py,PyBytes>)->PyResult<PyRef<'py,Self>>{
+        let bytes=data.as_bytes();
+        if bytes.len()>256*1024*1024{return Err(DataError::new_err("Arrow IPC byte limit"));}
+        let bytes=bytes.to_vec();
+        with_connection(py,slf.shared.clone(),move|c|{
+            let source=arrow::IpcScanSource::try_new(bytes).map_err(|e|DataError::new_err(e.to_string()))?;
+            c.register_arrow_source(&view_name,Arc::new(source)).map_err(engine_error)
+        })?;
+        Ok(slf)
+    }
+    /// Return a genuinely streamed PyArrow reader for supported SELECTs.
+    /// Subsequent iteration owns an independent Rust reader and does not
+    /// execute callbacks under the Python connection's mutex.
+    fn query_arrow_stream(&self,py:Python<'_>,sql:String)->PyResult<Py<PyAny>>{
+        let reader=with_connection(py,self.shared.clone(),move|c|c.query_arrow_stream(&sql).map_err(engine_error))?;
+        Ok(python_stream_reader(py,reader)?.unbind())
     }
     fn unregister<'py>(slf:PyRef<'py,Self>,py:Python<'py>,view_name:String)->PyResult<PyRef<'py,Self>>{
         with_connection(py,slf.shared.clone(),move|c|c.unregister_arrow(&view_name).map_err(engine_error))?;
