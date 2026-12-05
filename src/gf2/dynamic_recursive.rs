@@ -2588,6 +2588,10 @@ pub struct SymbolicQuadraticStats{
     pub cost_decisions:usize,
     /// Decisions for which every competing route had measurements.
     pub calibrated_decisions:usize,
+    /// Re-certified structural plans from earlier successful queries.
+    pub strategy_hits:usize,
+    pub strategy_rejections:usize,
+    pub strategy_candidates:usize,
     pub direct_contractions:usize,
     /// Subset of branch_states; not an additional state charge.
     pub direct_states:usize,
@@ -3389,16 +3393,77 @@ struct PhaseMeasurement{
     nanos:u128,
 }
 
+/// A strategy key is weaker than a result-cache key: it records
+/// complete equation scopes, not polynomial coefficients. Equal
+/// keys therefore do NOT imply equal counts. A stored separator is
+/// just a hint and must be certified against the current equations.
+/// Repeated scopes are retained because their cost can differ from
+/// that of a single equation. Coordinate and row order may change.
+#[derive(Clone,Debug,Eq,PartialEq,Ord,PartialOrd)]
+struct PhaseStructureKey{
+    rank:usize,
+    width_limit:usize,
+    scopes:Vec<Vec<usize>>,
+}
+const PHASE_STRATEGY_ENTRIES:usize=64;
+const PHASE_STRATEGY_WORDS:usize=8192;
+const PHASE_STRATEGY_LOCAL_WORDS:usize=512;
+
+#[derive(Clone,Debug,Default,Eq,PartialEq)]
+struct PhaseStrategyCache{
+    plans:BTreeMap<PhaseStructureKey,Vec<usize>>,
+    words:usize,
+}
+impl PhaseStrategyCache{
+    fn payload(key:&PhaseStructureKey,coordinates:&[usize])->Option<usize>{
+        key.scopes.iter().try_fold(3usize.checked_add(coordinates.len())?,|n,scope|
+            n.checked_add(1)?.checked_add(scope.len()))
+    }
+
+    fn remember(&mut self,key:PhaseStructureKey,coordinates:Vec<usize>){
+        let Some(words)=Self::payload(&key,&coordinates)else{return;};
+        if words>PHASE_STRATEGY_LOCAL_WORDS||coordinates.is_empty()
+            ||coordinates.len()>key.width_limit
+            ||coordinates.iter().any(|&v|v>=key.rank)
+            ||coordinates.windows(2).any(|p|p[0]>=p[1]){return;}
+        if self.plans.contains_key(&key){return;}
+        if self.plans.len()>=PHASE_STRATEGY_ENTRIES
+            ||words>PHASE_STRATEGY_WORDS.saturating_sub(self.words){return;}
+        self.plans.insert(key,coordinates);
+        self.words+=words;
+    }
+
+    fn merge(&mut self,learned:&Self){
+        // Bounded admission, not a result store or a global cache.
+        // Stable key order makes publication independent of worker
+        // completion order when the set of observations is fixed.
+        for (key,coordinates) in &learned.plans{
+            self.remember(key.clone(),coordinates.clone());
+        }
+    }
+}
+
 struct PhaseCalibrationRun{
     // Immutable snapshot for the entire query, including workers.
     // Timing of one thread cannot change another thread's plan.
     prior:SymbolicPhaseCalibration,
+    prior_plans:PhaseStrategyCache,
+    learned_plans:Mutex<PhaseStrategyCache>,
     observations:Mutex<[[PhaseMeasurement;3];4]>,
 }
 
 impl PhaseCalibrationRun{
     fn new(prior:SymbolicPhaseCalibration)->Self{
-        Self{prior,observations:Mutex::new([[PhaseMeasurement::default();3];4])}
+        Self::with_plans(prior,PhaseStrategyCache::default())
+    }
+
+    fn with_plans(prior:SymbolicPhaseCalibration,prior_plans:PhaseStrategyCache)->Self{
+        Self{prior,prior_plans,learned_plans:Mutex::new(PhaseStrategyCache::default()),
+            observations:Mutex::new([[PhaseMeasurement::default();3];4])}
+    }
+
+    fn publish_plans(&self,destination:&mut PhaseStrategyCache){
+        if let Ok(learned)=self.learned_plans.lock(){destination.merge(&learned);}
     }
 
     fn record(&self,rank:usize,route:SymbolicPhaseRoute,proxy_work:u128,elapsed_nanos:u128){
@@ -3438,21 +3503,30 @@ impl PhaseCalibrationRun{
 #[derive(Clone,Debug,Default)]
 pub struct SymbolicPhaseSession{
     calibration:SymbolicPhaseCalibration,
+    strategies:PhaseStrategyCache,
 }
 
 impl SymbolicPhaseSession{
-    pub fn new(calibration:SymbolicPhaseCalibration)->Self{Self{calibration}}
+    pub fn new(calibration:SymbolicPhaseCalibration)->Self{
+        Self{calibration,strategies:PhaseStrategyCache::default()}
+    }
     pub fn calibration(&self)->&SymbolicPhaseCalibration{&self.calibration}
     pub fn reset_calibration(&mut self){self.calibration=SymbolicPhaseCalibration::default();}
+    pub fn cached_strategies(&self)->usize{self.strategies.plans.len()}
+    pub fn strategy_words(&self)->usize{self.strategies.words}
+    pub fn clear_strategies(&mut self){self.strategies=PhaseStrategyCache::default();}
 
     pub fn evaluate(&mut self,width:usize,blocks:&[DynamicWeight<'_>],
         budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
         ->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
     {
         if policy.max_separator_width>PHASE_SEPARATOR_WIDTH{return Err(Gf2Error::InvalidShape);}
-        let run=Arc::new(PhaseCalibrationRun::new(self.calibration.clone()));
+        let run=Arc::new(PhaseCalibrationRun::with_plans(self.calibration.clone(),self.strategies.clone()));
         let result=contract_symbolic_phase_impl(width,blocks,budget,cubic,policy,Some(run.clone()))?;
-        if result.is_some(){run.finish(&mut self.calibration);}
+        if result.is_some(){
+            run.finish(&mut self.calibration);
+            run.publish_plans(&mut self.strategies);
+        }
         Ok(result)
     }
 }
@@ -3777,7 +3851,8 @@ fn merge_phase_parallel_stats(stats:&mut SymbolicQuadraticStats,local:&SymbolicQ
     add!(gauss_sums,branch_states,feedback_branches,component_splits,
         component_evaluations,component_memo_hits,parallel_shared_memo_hits,separator_trials,
         separator_splits,separator_states,separator_local_evaluations,
-        separator_local_reuses,separator_work,cost_decisions,calibrated_decisions,direct_contractions,direct_states,
+        separator_local_reuses,separator_work,cost_decisions,calibrated_decisions,
+        strategy_hits,strategy_rejections,strategy_candidates,direct_contractions,direct_states,
         direct_work,gauss_contractions);
     stats.selected_separator_cost=stats.selected_separator_cost.saturating_add(local.selected_separator_cost);
     stats.maximum_component_rank=stats.maximum_component_rank.max(local.maximum_component_rank);
@@ -4145,6 +4220,12 @@ fn find_phase_separator(rows:&[SparsePhase],rank:usize,max_width:usize,
     trials:&mut usize,m:&mut TransferMeter)->Result<Option<PhaseSeparatorPlan>,Gf2Error>
 {
     let (scopes,candidates)=phase_separator_scopes(rows,m)?;
+    search_phase_separator(&scopes,&candidates,rank,max_width,trials,m)
+}
+
+fn search_phase_separator(scopes:&[Vec<usize>],candidates:&[usize],rank:usize,max_width:usize,
+    trials:&mut usize,m:&mut TransferMeter)->Result<Option<PhaseSeparatorPlan>,Gf2Error>
+{
     let mut best=None::<PhaseSeparatorPlan>;
     for width in 1..=max_width{
         let n=candidates.len();
@@ -4156,7 +4237,7 @@ fn find_phase_separator(rows:&[SparsePhase],rank:usize,max_width:usize,
             if *trials>=limit{break;}
             *trials+=1;
             let coordinates=indices.iter().map(|&i|candidates[i]).collect();
-            match certify_phase_separator(&scopes,rank,coordinates,m){
+            match certify_phase_separator(scopes,rank,coordinates,m){
                 Ok(Some(plan))=>{
                     if best.as_ref().map_or(true,|old|
                         (plan.estimated_work,plan.coordinates.len(),plan.maximum_rank,&plan.coordinates)
@@ -4177,6 +4258,86 @@ fn find_phase_separator(rows:&[SparsePhase],rank:usize,max_width:usize,
     Ok(best)
 }
 
+/// Normalize every equation scope by an order-preserving bijection
+/// of the active coordinates. A hint is portable across sparse
+/// coordinate numbering and equation permutations. This does not
+/// attempt arbitrary hypergraph isomorphism.
+fn phase_structure_key(scopes:&[Vec<usize>],rank:usize,width_limit:usize,m:&mut TransferMeter)
+    ->Result<Option<(PhaseStructureKey,Vec<usize>)>,Gf2Error>
+{
+    let mut words=3usize.checked_add(width_limit).ok_or(Gf2Error::StateBudget)?;
+    for scope in scopes{
+        words=words.checked_add(1).and_then(|n|n.checked_add(scope.len()))
+            .ok_or(Gf2Error::StateBudget)?;
+        if words>PHASE_STRATEGY_LOCAL_WORDS{return Ok(None);}
+    }
+    let estimate=words.checked_mul(4).and_then(|n|n.checked_add(rank))
+        .ok_or(Gf2Error::StateBudget)?;
+    if estimate>m.remaining_phase_work()/4{return Ok(None);}
+    m.work(estimate)?;
+    let active:BTreeSet<_>=scopes.iter().flatten().copied().collect();
+    if active.len()!=rank{return Err(Gf2Error::NonIntegral);}
+    let active:Vec<_>=active.into_iter().collect();
+    let mut normalized=Vec::with_capacity(scopes.len());
+    for scope in scopes{
+        let row=scope.iter().map(|v|active.binary_search(v).map_err(|_|Gf2Error::NonIntegral))
+            .collect::<Result<Vec<_>,_>>()?;
+        normalized.push(row);
+    }
+    normalized.sort_unstable();
+    Ok(Some((PhaseStructureKey{rank,width_limit,scopes:normalized},active)))
+}
+
+/// Look up a prior successful structural hint, then reconstruct
+/// its partition from the current scopes and recompute its cost.
+/// Even on a key match, no old row IDs, weights, response tables
+/// or arithmetic results survive. A failed hint falls back to the
+/// ordinary bounded search using the already extracted scopes.
+fn find_learned_phase_separator(rows:&[SparsePhase],rank:usize,max_width:usize,
+    trials:&mut usize,stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,
+    run:&PhaseCalibrationRun)->Result<Option<PhaseSeparatorPlan>,Gf2Error>
+{
+    let (scopes,candidates)=phase_separator_scopes(rows,m)?;
+    let key=phase_structure_key(&scopes,rank,max_width,m)?;
+    if let Some((key,active))=&key{
+        if let Some(hint)=run.prior_plans.plans.get(key){
+            let mut coordinates=Vec::with_capacity(hint.len());
+            for &i in hint{
+                m.work(1)?;
+                coordinates.push(*active.get(i).ok_or(Gf2Error::NonIntegral)?);
+            }
+            if coordinates.len()<=max_width{
+                *trials=(*trials).checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                if let Some(plan)=certify_phase_separator(&scopes,rank,coordinates,m)?{
+                    stats.strategy_hits=stats.strategy_hits.checked_add(1)
+                        .ok_or(Gf2Error::StateBudget)?;
+                    return Ok(Some(plan));
+                }
+            }
+            stats.strategy_rejections=stats.strategy_rejections.checked_add(1)
+                .ok_or(Gf2Error::StateBudget)?;
+        }
+    }
+    let plan=search_phase_separator(&scopes,&candidates,rank,max_width,trials,m)?;
+    if let (Some((key,active)),Some(plan))=(key,&plan){
+        let coordinates=plan.coordinates.iter().map(|v|
+            active.binary_search(v).map_err(|_|Gf2Error::NonIntegral))
+            .collect::<Result<Vec<_>,_>>()?;
+        // Learning is optional and bounded, and must leave the
+        // trial's admitted answer usable even if no work remains.
+        if let Some(words)=PhaseStrategyCache::payload(&key,&coordinates){
+            if words<=m.remaining_phase_work(){
+                m.work(words)?;
+                if let Ok(mut learned)=run.learned_plans.lock(){
+                    learned.remember(key,coordinates);
+                    stats.strategy_candidates=stats.strategy_candidates.saturating_add(1);
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
 fn try_phase_separator(rows:&[SparsePhase],rank:usize,depth:usize,
     stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)
     ->Result<Option<PhaseSeparatorPlan>,Gf2Error>
@@ -4186,6 +4347,14 @@ fn try_phase_separator(rows:&[SparsePhase],rank:usize,depth:usize,
 
 fn try_phase_separator_with_width(rows:&[SparsePhase],rank:usize,depth:usize,
     stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,width_limit:usize)
+    ->Result<Option<PhaseSeparatorPlan>,Gf2Error>
+{
+    try_phase_separator_with_strategy(rows,rank,depth,stats,m,width_limit,None)
+}
+
+fn try_phase_separator_with_strategy(rows:&[SparsePhase],rank:usize,depth:usize,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,width_limit:usize,
+    run:Option<&PhaseCalibrationRun>)
     ->Result<Option<PhaseSeparatorPlan>,Gf2Error>
 {
     // Do not perturb the cheap existing route on very small cores.
@@ -4204,7 +4373,11 @@ fn try_phase_separator_with_width(rows:&[SparsePhase],rank:usize,depth:usize,
         stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
     };
     let mut trials=0usize;
-    let result=find_phase_separator(rows,rank,max_width,&mut trials,&mut trial);
+    let result=if let Some(run)=run{
+        find_learned_phase_separator(rows,rank,max_width,&mut trials,stats,&mut trial,run)
+    }else{
+        find_phase_separator(rows,rank,max_width,&mut trials,&mut trial)
+    };
     let charged=trial.stats.work.min(allowance);
     stats.separator_trials=stats.separator_trials.checked_add(trials)
         .ok_or(Gf2Error::StateBudget)?;
@@ -4519,7 +4692,8 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
         let plan=if best_complete.map_or(false,|cost|cost.work<=2048){
             None
         }else{
-            try_phase_separator_with_width(&rows,rank,depth,stats,m,memo.policy.max_separator_width)?
+            try_phase_separator_with_strategy(&rows,rank,depth,stats,m,
+                memo.policy.max_separator_width,memo.calibration.as_deref())?
         };
         // Discovery itself consumed work. Recheck all complete
         // route admissions before selecting one.
@@ -7005,5 +7179,109 @@ mod tests{
         assert_eq!(got.stats.direct_states,256);
         assert_eq!(got.stats.gauss_sums,0);
         assert_eq!(got.stats.calibrated_decisions,0);
+    }
+
+    #[test]
+    fn strategy_key_normalizes_scopes_without_claiming_equal_counts(){
+        let a=vec![vec![0,2],vec![0,5],vec![2,5]];
+        let b=vec![vec![13,19],vec![7,19],vec![7,13]];
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let (ka,aa)=phase_structure_key(&a,3,2,&mut m).unwrap().unwrap();
+        let (kb,ab)=phase_structure_key(&b,3,2,&mut m).unwrap().unwrap();
+        assert_eq!(ka,kb);
+        assert_eq!(aa,vec![0,2,5]);
+        assert_eq!(ab,vec![7,13,19]);
+        assert_ne!(ka,phase_structure_key(&b,3,1,&mut m).unwrap().unwrap().0);
+        let mut duplicate=b.clone();
+        duplicate.push(b[0].clone());
+        assert_ne!(kb,phase_structure_key(&duplicate,3,2,&mut m).unwrap().unwrap().0);
+    }
+
+    #[test]
+    fn learned_separator_is_recertified_after_renumbering_and_row_permutation(){
+        let n=12usize;
+        let rows:Vec<SparsePhase>=(2..n+2).flat_map(|i|
+            [[PhaseTerm::Pair(0,i)].into_iter().collect(),
+             [PhaseTerm::Pair(1,i)].into_iter().collect()]).collect();
+        let budget=PairwiseTransferBudget{interface_states:4,..transfer_budget()};
+        let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let run=PhaseCalibrationRun::new(SymbolicPhaseCalibration::default());
+        let plan=try_phase_separator_with_strategy(&rows,n+2,0,&mut stats,&mut m,6,Some(&run))
+            .unwrap().unwrap();
+        assert_eq!(plan.coordinates,vec![0,1]);
+        let mut cache=PhaseStrategyCache::default();
+        run.publish_plans(&mut cache);
+        assert_eq!(cache.plans.len(),1);
+        let previous_trials=stats.separator_trials;
+        let shifted:Vec<SparsePhase>=rows.iter().rev().map(|row|
+            row.iter().map(|&term|match term{
+                PhaseTerm::Pair(a,b)=>PhaseTerm::Pair(a+100,b+100),
+                _=>unreachable!(),
+            }).collect()).collect();
+        let run=PhaseCalibrationRun::with_plans(SymbolicPhaseCalibration::default(),cache);
+        let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let plan=try_phase_separator_with_strategy(&shifted,n+2,0,&mut stats,&mut m,6,Some(&run))
+            .unwrap().unwrap();
+        assert_eq!(plan.coordinates,vec![100,101]);
+        assert_eq!(stats.strategy_hits,1);
+        assert_eq!(stats.separator_trials,1);
+        assert!(previous_trials>1);
+        let mut memo=PhaseResidualMemo::default();
+        let result=count_phase_separator(&shifted,plan,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        assert_eq!(result,(1u128<<n)+3);
+    }
+
+    #[test]
+    fn phase_session_reuses_strategy_but_recomputes_weights(){
+        let n=12usize;
+        let width=n+2;
+        let forms:Vec<_>=(2..width).flat_map(|i|
+            [[v(width,&[0]),v(width,&[i])],[v(width,&[1]),v(width,&[i])]]).collect();
+        let a:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
+        let b:Vec<_>=forms.iter().enumerate().map(|(i,f)|
+            DynamicWeight{forms:f,weights:if i==0{&[3,3,3,0]}else{&[1,1,1,0]}}).collect();
+        let budget=PairwiseTransferBudget{interface_states:4,..transfer_budget()};
+        let policy=SymbolicPhasePolicy::default();
+        let mut session=SymbolicPhaseSession::default();
+        let first=session.evaluate(width,&a,budget,false,policy).unwrap().unwrap();
+        assert_eq!(first.value,(1u128<<n)+3);
+        assert!(session.cached_strategies()>=1);
+        let second=session.evaluate(width,&b,budget,false,policy).unwrap().unwrap();
+        assert_eq!(second.value,3*first.value);
+        assert!(second.stats.strategy_hits>=1);
+        assert!(second.stats.separator_trials<first.stats.separator_trials);
+        let before=session.strategies.clone();
+        assert_eq!(session.evaluate(width,&b,PairwiseTransferBudget{
+            interface_states:1,..budget},false,policy),Err(Gf2Error::StateBudget));
+        assert_eq!(session.strategies,before);
+        session.clear_strategies();
+        assert_eq!(session.cached_strategies(),0);
+        assert_eq!(session.strategy_words(),0);
+    }
+
+    #[test]
+    fn strategy_cache_is_bounded_and_invalid_hints_are_not_admitted(){
+        let mut cache=PhaseStrategyCache::default();
+        for rank in 2..200usize{
+            let key=PhaseStructureKey{rank,width_limit:1,scopes:vec![vec![0,1]]};
+            cache.remember(key,vec![0]);
+        }
+        assert_eq!(cache.plans.len(),PHASE_STRATEGY_ENTRIES);
+        assert!(cache.words<=PHASE_STRATEGY_WORDS);
+        let mut empty=PhaseStrategyCache::default();
+        let key=PhaseStructureKey{rank:3,width_limit:2,scopes:vec![vec![0,1,2]]};
+        empty.remember(key.clone(),vec![1,1]);
+        empty.remember(key.clone(),vec![3]);
+        empty.remember(key.clone(),vec![0,1,2]);
+        assert!(empty.plans.is_empty());
+        empty.remember(key,vec![0,1]);
+        assert_eq!(empty.plans.len(),1);
     }
 }
