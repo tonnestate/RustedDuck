@@ -18,7 +18,7 @@ jobs:
       - name: Toolchain
         run: rustc --version && cargo --version
       - name: Core tests
-        run: cargo test --locked --no-fail-fast
+        run: cargo test --no-fail-fast
       - name: Arrow and optional features
         if: always()
-        run: cargo test --locked --all-features --no-fail-fast
+        run: cargo test --all-features --no-fail-fast
