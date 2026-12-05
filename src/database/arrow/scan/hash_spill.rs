@@ -80,7 +80,8 @@ impl OutputCursor{
     pub(super) fn next_batch(&mut self)->Result<Option<Vec<Vec<Value>>>,DatabaseError>{
         let mut rows=Vec::new();let mut bytes=0usize;
         while rows.len()<crate::query::BLOCK_ROWS{
-            let Some(mut row)=self.pending.take().map(Ok).unwrap_or_else(||self.cursor.next().map(|r|r))?else{break;};
+            let next=if let Some(row)=self.pending.take(){Some(row)}else{self.cursor.next()?};
+            let Some(mut row)=next else{break;};
             let size=row.iter().map(row_charge).fold(64usize,usize::saturating_add);
             if !rows.is_empty()&&bytes.saturating_add(size)>8*1024*1024{self.pending=Some(row);break;}
             if row.len()!=self.width+1{return Err(error("hash spill output tag mismatch"));}
