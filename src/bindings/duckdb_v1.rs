@@ -921,6 +921,30 @@ fn c_decimal(d:crate::numeric::Decimal)->DuckDecimal{
 #[no_mangle]pub extern "C" fn duckdb_decimal_to_double(v:DuckDecimal)->f64{
     signed(v.value) as f64/10f64.powi(i32::from(v.scale))
 }
+// The C conversion APIs differ from SQL integer CAST: floating values
+// truncate for HUGEINT/UHUGEINT, but round half away from zero for
+// DECIMAL. Check bounds BEFORE Rust's saturating float-to-int cast.
+const C_I128_LIMIT:f64=170141183460469231731687303715884105728.0;
+const C_U128_LIMIT:f64=340282366920938463463374607431768211456.0;
+#[no_mangle]pub extern "C" fn duckdb_double_to_hugeint(v:f64)->DuckHugeInt{
+    if !v.is_finite()||v< -C_I128_LIMIT||v>=C_I128_LIMIT{return DuckHugeInt::default();}
+    huge(v.trunc() as i128)
+}
+#[no_mangle]pub extern "C" fn duckdb_double_to_uhugeint(v:f64)->DuckUHugeInt{
+    if !v.is_finite()||v<0.0||v>=C_U128_LIMIT{return DuckUHugeInt::default();}
+    uhuge(v.trunc() as u128)
+}
+#[no_mangle]pub extern "C" fn duckdb_double_to_decimal(v:f64,width:u8,scale:u8)->DuckDecimal{
+    let Ok(ty)=crate::numeric::DecimalType::new(width,scale)else{return DuckDecimal::default();};
+    // Integer powers converted to f64 avoid platform-dependent powi
+    // approximation and match upstream's rounded powers-of-ten table.
+    let factor=10i128.pow(u32::from(scale)) as f64;
+    let limit=10i128.pow(u32::from(width)) as f64;
+    let scaled=(v*factor).round();
+    if !scaled.is_finite()||scaled<= -limit||scaled>=limit{return DuckDecimal::default();}
+    crate::numeric::Decimal::from_scaled(ty,scaled as i128).map(c_decimal).unwrap_or_default()
+}
+
 #[no_mangle]pub unsafe extern "C" fn duckdb_create_varchar_length(v:*const c_char,n:u64)->*mut DuckValue{
     let Ok(n)=usize::try_from(n)else{return ptr::null_mut();};
     if n>crate::text::MAX_BYTES||v.is_null()&&n!=0{return ptr::null_mut();}
@@ -2367,6 +2391,19 @@ fn export_bit(bytes:&[u8])->Option<Vec<u8>>{
 #[cfg(test)]
 mod c_bit_tests{
     use super::*;
+    #[test]fn bit_c_value_owns_input_and_exports_independent_storage(){
+        let mut bytes=[5u8,0xfd]; // logical 101; five leading one bits
+        unsafe{
+            let mut value=duckdb_create_bit(DuckBit{data:bytes.as_mut_ptr(),size:2});
+            assert!(!value.is_null());
+            bytes.fill(0);
+            let exported=duckdb_get_bit(value);
+            assert!(!exported.data.is_null());assert_eq!(exported.size,2);
+            duckdb_destroy_value(&mut value);
+            assert_eq!(std::slice::from_raw_parts(exported.data,2),&[5,0xfd]);
+            duckdb_free(exported.data.cast());
+        }
+    }
     #[test]fn bit_wire_and_vector_roundtrip(){
         for n in 1..=33{
             let text=(0..n).map(|i|if i%3==0{'1'}else{'0'}).collect::<String>();
@@ -2404,6 +2441,33 @@ mod tests{
             assert!(null.data.is_null());assert_eq!(null.size,0);
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
+    }
+    #[test]fn floating_c_conversions_distinguish_truncation_rounding_and_overflow(){
+        for (v,n) in [(1.9,1),(-1.9,-1),(0.5,0),(-0.5,0),(0.0,0)]{
+            assert_eq!(signed(duckdb_double_to_hugeint(v)),n);
+        }
+        assert_eq!(signed(duckdb_double_to_hugeint(-C_I128_LIMIT)),i128::MIN);
+        assert_eq!(signed(duckdb_double_to_hugeint(C_I128_LIMIT)),0);
+        let edge=f64::from_bits(C_I128_LIMIT.to_bits()-1);
+        assert_eq!(signed(duckdb_double_to_hugeint(edge)),edge as i128);
+        assert_eq!(unsigned(duckdb_double_to_uhugeint(1.9)),1);
+        assert_eq!(unsigned(duckdb_double_to_uhugeint(-0.5)),0);
+        assert_eq!(unsigned(duckdb_double_to_uhugeint(C_U128_LIMIT)),0);
+        let edge=f64::from_bits(C_U128_LIMIT.to_bits()-1);
+        assert_eq!(unsigned(duckdb_double_to_uhugeint(edge)),edge as u128);
+        for v in [f64::NAN,f64::INFINITY,f64::NEG_INFINITY]{
+            assert_eq!(signed(duckdb_double_to_hugeint(v)),0);
+            assert_eq!(unsigned(duckdb_double_to_uhugeint(v)),0);
+            assert_eq!(duckdb_double_to_decimal(v,38,2).width,0);
+        }
+        for (v,n) in [(1.25,13),(-1.25,-13),(0.0,0),(9.94,99)]{
+            let d=duckdb_double_to_decimal(v,2,1);
+            assert_eq!((d.width,d.scale,signed(d.value)),(2,1,n));
+        }
+        assert_eq!(duckdb_double_to_decimal(9.96,2,1).width,0);
+        assert_eq!(duckdb_double_to_decimal(1.0,39,0).width,0);
+        assert_eq!(duckdb_double_to_decimal(1.0,2,3).width,0);
+        assert_eq!(duckdb_double_to_decimal(1.0,0,0).width,0);
     }
     #[test]fn upstream_temporal_blob_and_decimal_roundtrip(){
         unsafe{
