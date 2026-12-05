@@ -63,6 +63,13 @@ impl ParamArray{
         unsafe{put(self.processed_ptr as *mut usize,count);}
     }
     pub(super) fn at(&self,mut b:Binding,row:usize,offset:usize)->R<Binding>{
+        // Preserve the single-set ABI, including NULL parameters
+        // whose C value representation is never inspected.
+        if self.size==1&&row==0{
+            b.data=advance(b.data,offset,0,0,0)?;
+            b.indicator=advance(b.indicator,offset,0,0,std::mem::size_of::<isize>())?;
+            return Ok(b);
+        }
         let value_width=width(b)?;
         let indicator_width=std::mem::size_of::<isize>();
         if self.stride!=0&&self.size>1&&
@@ -78,6 +85,13 @@ impl ParamArray{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn single_null_parameter_does_not_require_a_supported_c_width(){
+        let a=ParamArray::default();
+        let indicator=-1isize;
+        let b=Binding{ty:91,sql:91,data:0,cap:0,indicator:(&indicator as *const isize) as usize,precision:0,scale:0};
+        let b=a.at(b,0,0).unwrap();
+        assert_eq!(unsafe{wire::parameter(b)}.unwrap(),(0,Vec::new()));
+    }
     #[test]fn column_and_row_stride_offsets(){
         let b=Binding{ty:-25,sql:-5,data:1000,cap:0,indicator:2000,precision:19,scale:0};
         let mut a=ParamArray{size:4,..Default::default()};
