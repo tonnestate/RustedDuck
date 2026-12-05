@@ -128,12 +128,25 @@ fn sign_patterns(system:&AffineSystem,centered:TritVector,mask:u128)
     }
     let twins=seen.count_ones() as usize-parts.len();
     let mut masks=vec![centered.twos|orient];
-    // If the entire centered target is zero, global row negation
-    // produces identical keys after orienting each free column.
-    // Fix one arbitrary nonzero projective class to remove this
-    // redundant choice; every key has a representative in that slice.
-    let skip=usize::from(centered==TritVector::ZERO&&!parts.is_empty());
-    for part in parts.into_iter().skip(skip){
+    // Each connected support component with zero centered target has
+    // an independent simultaneous sign symmetry. Negating all its rows
+    // negates every incident free column, whose orientation is already
+    // canonicalized. Fix one projective class per unanchored component.
+    let mut parent:[usize;128]=std::array::from_fn(|i|i);
+    for &(_,v) in &system.free_columns{
+        let bits=support(v);
+        if bits==0{continue;}
+        let first=bits.trailing_zeros() as usize;
+        for q in support_positions(bits&(bits-1)){
+            let a=find(&mut parent,first);let b=find(&mut parent,q);
+            if a!=b{parent[a]=b;}
+        }
+    }
+    let mut anchored=BTreeSet::new();
+    for q in support_positions(support(centered)){anchored.insert(find(&mut parent,q));}
+    for part in parts{
+        let root=find(&mut parent,part.trailing_zeros() as usize);
+        if anchored.insert(root){continue;}
         if masks.len()>MAX_PERMUTATIONS/2{return None;}
         let len=masks.len();
         for i in 0..len{masks.push(masks[i]^part);}
@@ -149,7 +162,7 @@ fn normal_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
     let allowance=MAX_NORMAL_WORK.min(l.max_work.saturating_sub(stats.work)/8);
     let start=stats.work;
     let lg=usize::BITS as usize-n.max(1).leading_zeros() as usize;
-    let initial=r.saturating_mul(n.saturating_mul(2).saturating_add(r).saturating_add(16))
+    let initial=r.saturating_mul(n.saturating_mul(4).saturating_add(r).saturating_add(16))
         .saturating_add(n).saturating_add(MAX_PERMUTATIONS);
     let grouping=r.saturating_mul(n.saturating_mul(2).saturating_add(r).saturating_add(16))
         .saturating_add(n);
@@ -361,6 +374,100 @@ mod tests{
             }
             if !next_permutation(&mut row_order){break;}
         }
+    }
+
+    fn complemented(system:&AffineSystem,pivot_flips:u128,free_flips:usize)->AffineSystem{
+        let mut target=system.target;
+        let mut columns=system.free_columns.clone();
+        for (j,(_,v)) in columns.iter_mut().enumerate(){
+            if free_flips&(1usize<<j)!=0{target=target.sub(*v);*v=v.neg();}
+        }
+        // x'=1-x in a pivot row gives C'=-C and y'=1-y.
+        target=flip_rows(target,pivot_flips).add(TritVector{ones:pivot_flips,twos:0});
+        for (_,v) in &mut columns{*v=flip_rows(*v,pivot_flips);}
+        form(&system.pivot_columns,&columns,target)
+    }
+    fn canonical_accepts(normal:&NormalForm,selected:&[bool])->bool{
+        let bits:Vec<_>=normal.indices.iter().zip(&normal.flips)
+            .map(|(&i,&flip)|selected[i]^flip).collect();
+        let mut sum=TritVector::ZERO;
+        // The centered Boolean coordinate is 1 for true, 2 for false.
+        for (p,&take) in bits[..normal.key.rank].iter().enumerate(){
+            let v=TritVector{ones:1u128<<p,twos:0};
+            sum=sum.add(if take{v}else{v.neg()});
+        }
+        for (&v,&take) in normal.key.columns.iter().zip(&bits[normal.key.rank..]){
+            sum=sum.add(if take{v}else{v.neg()});
+        }
+        sum==normal.key.centered
+    }
+    #[test]
+    fn all_small_affine_complement_orbits_preserve_exact_keys_and_witness_relations(){
+        let l=ReachLimits::default();
+        for a in 0..9{for b in 0..9{for t in 0..9{
+            let ternary=|n:usize|TritVector::from_trits(&[(n%3) as u8,(n/3) as u8]).unwrap();
+            let original=form(&[(0,0),(1,1)],&[(2,ternary(a)),(3,ternary(b))],ternary(t));
+            let mut stats=ReachStats::default();
+            let base=normal_form(&original,&mut stats,l).unwrap().unwrap();
+            for p in 0..4u128{for z in 0..4usize{
+                let changed=complemented(&original,p,z);
+                let normal=normal_form(&changed,&mut stats,l).unwrap().unwrap();
+                assert_eq!(base.key,normal.key);
+                for bits in 0..16usize{
+                    let selected:Vec<_>=(0..4).map(|i|bits&(1<<i)!=0).collect();
+                    assert_eq!(verify_local(&changed,&selected),canonical_accepts(&normal,&selected));
+                    let mapped:Vec<_>=(0..4).map(|i|selected[i]^
+                        (if i<2{p&(1u128<<i)!=0}else{z&(1usize<<(i-2))!=0})).collect();
+                    assert_eq!(verify_local(&original,&mapped),verify_local(&changed,&selected));
+                }
+            }}
+        }}}
+    }
+    #[test]
+    fn signed_normal_cache_replays_positive_and_negative_results(){
+        let a=form(&[(0,0),(1,1)],&[(2,tr(1,2)),(3,tr(1,0))],tr(0,3));
+        let changed=complemented(&a,1,2);
+        let b=form(&[(4,4),(5,5)],
+            &changed.free_columns.iter().map(|&(i,v)|(i+4,TritVector{ones:v.ones<<4,twos:v.twos<<4})).collect::<Vec<_>>(),
+            TritVector{ones:changed.target.ones<<4,twos:changed.target.twos<<4});
+        let mut stats=ReachStats::default();let l=ReachLimits::default();
+        let mut selected=vec![false;8];let mut cache=NormalCache::default();
+        assert!(cache.solve(&a,&mut selected,&mut stats,l,0).unwrap());
+        assert!(cache.solve(&b,&mut selected,&mut stats,l,0).unwrap());
+        assert_eq!(stats.normal_cache_hits,1);
+        assert!(verify_local(&a,&selected));assert!(verify_local(&b,&selected));
+        let a=form(&[(0,0),(1,1)],&[(2,tr(3,0))],tr(0,2));
+        let b=complemented(&a,0,1);
+        assert!(!cache.solve(&a,&mut selected,&mut stats,l,0).unwrap());
+        assert!(!cache.solve(&b,&mut selected,&mut stats,l,0).unwrap());
+        assert_eq!(stats.normal_cache_hits,2);
+    }
+    #[test]
+    fn zero_centered_projective_twins_require_only_one_sign_pattern(){
+        let mask=(1u128<<32)-1;
+        let a=form(&(0..32).map(|i|(i,i)).collect::<Vec<_>>(),&[(32,tr(mask,0))],tr(mask,0));
+        let b=complemented(&a,0x5555_5555,1);
+        let l=ReachLimits::default();let mut stats=ReachStats::default();
+        let x=normal_form(&a,&mut stats,l).unwrap().unwrap();
+        let y=normal_form(&b,&mut stats,l).unwrap().unwrap();
+        assert_eq!(x.key,y.key);
+        assert_eq!(stats.normal_sign_patterns,2);
+        assert_eq!(stats.normal_projective_twins,62);
+        assert_eq!(x.key.centered,TritVector::ZERO);
+    }
+    #[test]
+    fn disconnected_zero_centered_components_have_independent_sign_gauges(){
+        // Without per-component symmetry reduction there would be
+        // 2^12 row-sign choices. All twelve are independent gauges.
+        let width=12;let mask=(1u128<<width)-1;
+        let a=form(&(0..width).map(|i|(i,i)).collect::<Vec<_>>(),
+            &(0..width).map(|i|(width+i,tr(1u128<<i,0))).collect::<Vec<_>>(),tr(mask,0));
+        let mut stats=ReachStats::default();
+        let (patterns,twins)=sign_patterns(&a,center(&a,mask),mask).unwrap();
+        assert_eq!(patterns.len(),1);assert_eq!(twins,0);
+        // Row-order canonization remains independently capped:
+        // sign reduction alone does not assert complete isomorphism.
+        assert!(normal_form(&a,&mut stats,ReachLimits::default()).unwrap().is_none());
     }
 
     #[test]
