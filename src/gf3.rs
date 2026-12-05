@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap,BTreeSet,VecDeque};
 mod normal;
 use normal::NormalCache;
+pub mod incremental;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Gf3Error{InvalidShape,WorkBudget,StateBudget,Invariant}
@@ -139,6 +140,10 @@ pub struct ReachStats{
     pub normal_dual_forms:usize,
     pub normal_dual_frames:usize,
     pub normal_dual_twins:usize,
+    /// Exact repeated-target hits in a mutable incremental index.
+    pub indexed_target_cache_hits:usize,
+    /// Exact target results admitted to that index's current-state cache.
+    pub indexed_target_cache_entries:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
