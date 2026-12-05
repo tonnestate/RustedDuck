@@ -497,7 +497,26 @@ pub struct TransferReductionStats{
     pub inspected_tables:usize,
 }
 
+/// Remaining logical resources of a single scoped phase batch.
+/// All worker charges are admitted atomically; unused allowances
+/// are available to every worker, not partitioned by job count.
+struct PhaseBatchLedger{
+    work:AtomicUsize,
+    states:AtomicUsize,
+}
+impl PhaseBatchLedger{
+    fn take(counter:&AtomicUsize,n:usize)->Result<(),Gf2Error>{
+        counter.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_sub(n))
+            .map(|_|()).map_err(|_|Gf2Error::StateBudget)
+    }
+    fn reserve_up_to(counter:&AtomicUsize,limit:usize)->usize{
+        let previous=counter.fetch_update(Ordering::Relaxed,Ordering::Relaxed,
+            |v|Some(v-v.min(limit))).unwrap_or_else(|v|v);
+        previous.min(limit)
+    }
+}
 struct TransferMeter{
+    batch:Option<Arc<PhaseBatchLedger>>,
     budget:PairwiseTransferBudget,
     stats:PairwiseTransferStats,
     reduction:Option<TransferReductionStats>,
@@ -508,7 +527,31 @@ impl TransferMeter{
     fn work(&mut self,n:usize)->Result<(),Gf2Error>{
         self.stats.work=self.stats.work.checked_add(n).ok_or(Gf2Error::StateBudget)?;
         if self.stats.work>self.budget.work{return Err(Gf2Error::StateBudget);}
+        if let Some(batch)=&self.batch{PhaseBatchLedger::take(&batch.work,n)?;}
         Ok(())
+    }
+    fn phase_states(&self,n:usize)->Result<(),Gf2Error>{
+        if let Some(batch)=&self.batch{PhaseBatchLedger::take(&batch.states,n)?;}
+        Ok(())
+    }
+    fn remaining_phase_states(&self,local:usize)->usize{
+        self.batch.as_ref().map_or(local,|b|local.min(b.states.load(Ordering::Relaxed)))
+    }
+    // Detached search trials reserve their complete bounded allowance
+    // before running, then refund the unused part. They must not
+    // independently charge the shared ledger a second time.
+    fn reserve_phase_trial(&self,allowance:usize)->usize{
+        self.batch.as_ref().map_or(allowance,|b|
+            PhaseBatchLedger::reserve_up_to(&b.work,allowance))
+    }
+    fn settle_phase_trial(&mut self,allowance:usize,charged:usize)->Result<(),Gf2Error>{
+        if charged>allowance{return Err(Gf2Error::NonIntegral);}
+        if let Some(batch)=&self.batch{
+            batch.work.fetch_add(allowance-charged,Ordering::Relaxed);
+            self.stats.work=self.stats.work.checked_add(charged).ok_or(Gf2Error::StateBudget)?;
+            if self.stats.work>self.budget.work{return Err(Gf2Error::StateBudget);}
+            Ok(())
+        }else{self.work(charged)}
     }
     fn interface(&mut self,degree:usize)->Result<(),Gf2Error>{
         let states=1usize<<degree;
@@ -1123,7 +1166,7 @@ impl TransferGraph{
             ||search.stats.attempted_trials>=search.options.trials{
             m.symmetry=Some(search);return Ok(false);
         }
-        let mut trial=TransferMeter{
+        let mut trial=TransferMeter{batch:None,
             budget:PairwiseTransferBudget{work:allowance,..m.budget},
             stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
         };
@@ -1349,7 +1392,7 @@ impl TransferGraph{
             ||search.stats.attempted_groups>=search.options.trials{
             global.product=Some(search);m.global=Some(global);return Ok(false);
         }
-        let mut trial=TransferMeter{
+        let mut trial=TransferMeter{batch:None,
             budget:PairwiseTransferBudget{work:allowance,..m.budget},
             stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
         };
@@ -1441,7 +1484,7 @@ impl TransferGraph{
             m.global=Some(search);return Ok(false);
         }
         search.stats.checks+=1;
-        let mut trial=TransferMeter{
+        let mut trial=TransferMeter{batch:None,
             budget:PairwiseTransferBudget{work:allowance,..m.budget},
             stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
         };
@@ -1598,7 +1641,7 @@ fn contract_transfer_impl(width:usize,blocks:&[DynamicWeight<'_>],max_arity:usiz
             return Err(Gf2Error::InvalidShape);
         }
     }
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+    let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
     let words=(width/64+usize::from(width%64!=0)).max(1);
     let mut ids=BTreeMap::<&BitVector,usize>::new();
     let mut forms=Vec::<&BitVector>::new();
@@ -1793,7 +1836,7 @@ pub fn contract_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     ->Result<Option<BasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+    let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
     let basis=prepare_transfer_basis(width,blocks,&mut m)?;
     execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut m)
 }
@@ -2032,7 +2075,7 @@ fn search_transfer_basis(basis:&mut TransferBasis,max_width:usize,options:BasisS
         ||basis.rank==basis.expressions.len(){return Ok(stats);}
     // Keep the search transactional. Each candidate is detached,
     // and a budget failure cannot modify the last accepted basis.
-    let mut trial_meter=TransferMeter{budget:PairwiseTransferBudget{work:allowance,..m.budget},
+    let mut trial_meter=TransferMeter{batch:None,budget:PairwiseTransferBudget{work:allowance,..m.budget},
         stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
     let mut score=match basis_structure(basis.rank,&basis.locals,&basis.expressions,max_width,&mut trial_meter){
         Ok(score)=>score,
@@ -2094,7 +2137,7 @@ pub fn contract_optimized_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>]
     ->Result<Option<OptimizedBasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+    let mut meter=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
     let mut basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let search=search_transfer_basis(&mut basis,max_interface_rank,options,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
@@ -2121,7 +2164,7 @@ pub fn contract_reduced_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     ->Result<Option<ReducedBasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+    let mut meter=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
         reduction:Some(TransferReductionStats::default()),symmetry:None,global:None};
     let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
@@ -2149,7 +2192,7 @@ pub fn contract_affine_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     ->Result<Option<AffineTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+    let mut meter=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
         reduction:Some(TransferReductionStats::default()),
         symmetry:Some(AffineTransferSearch{options,stats:AffineTransferStats::default()}),global:None};
     let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
@@ -2177,7 +2220,7 @@ pub fn contract_global_symmetry_transfer(width:usize,blocks:&[DynamicWeight<'_>]
     ->Result<Option<GlobalSymmetryTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+    let mut meter=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
         reduction:Some(TransferReductionStats::default()),symmetry:None,
         global:Some(GlobalTransferSearch{options,stats:GlobalTransferStats::default(),product:None})};
     let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
@@ -2221,7 +2264,7 @@ pub fn contract_wide_product_symmetry_transfer(width:usize,blocks:&[DynamicWeigh
     if max_interface_rank>3||!(3..=MAX_PRODUCT_GROUP_WIDTH).contains(&max_group_width){
         return Err(Gf2Error::InvalidShape);
     }
-    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+    let mut meter=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
         reduction:Some(TransferReductionStats::default()),symmetry:None,
         global:Some(GlobalTransferSearch{options:global,stats:GlobalTransferStats::default(),
             product:Some(ProductSymmetrySearch{options:product,stats:ProductSymmetryStats::default(),
@@ -2379,7 +2422,7 @@ pub fn contract_symbolic_affine_transfer(width:usize,blocks:&[DynamicWeight<'_>]
             return Err(Gf2Error::InvalidShape);
         }
     }
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+    let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
         reduction:Some(TransferReductionStats::default()),symmetry:None,global:None};
     let mut stats=SymbolicAffineStats::default();
     let mut constraints=TransferConstraints::new(width);
@@ -2543,6 +2586,9 @@ pub struct SymbolicQuadraticStats{
     pub parallel_workers:usize,
     pub parallel_reserved_states:usize,
     pub parallel_peak_scratch_words:usize,
+    pub parallel_shared_memo_hits:usize,
+    pub parallel_coalesced_jobs:usize,
+    pub parallel_consumed_states:usize,
     pub monomial_pin_rows:usize,
     pub unsupported_factors:usize,
     pub affine_eliminations:usize,
@@ -2964,15 +3010,16 @@ fn try_shared_phase_rewrite(basis:&BTreeMap<PhaseTerm,SparsePhase>,
 {
     if stats.nonlinear_trials>=MAX_SHARED_PHASE_TRIALS{return Ok(None);}
     let allowance=m.budget.work.saturating_sub(m.stats.work)/4;
+    let allowance=m.reserve_phase_trial(allowance);
     if allowance==0{return Ok(None);}
-    let mut trial=TransferMeter{
+    let mut trial=TransferMeter{batch:None,
         budget:PairwiseTransferBudget{work:allowance,..m.budget},
         stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
     };
     let candidate=find_shared_phase_rewrite(basis,stats,&mut trial);
     let charged=trial.stats.work.min(allowance);
     stats.nonlinear_work=stats.nonlinear_work.checked_add(charged).ok_or(Gf2Error::StateBudget)?;
-    m.work(charged)?;
+    m.settle_phase_trial(allowance,charged)?;
     match candidate{
         Ok(result)=>Ok(result),
         Err(Gf2Error::StateBudget)=>Ok(None),
@@ -3080,16 +3127,17 @@ fn try_feedback_phase_pivot<'a>(rows:impl IntoIterator<Item=&'a SparsePhase>,
     stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)->Result<Option<usize>,Gf2Error>
 {
     let allowance=(m.budget.work.saturating_sub(m.stats.work)/8).min(65_536);
+    let allowance=m.reserve_phase_trial(allowance);
     if allowance==0{return Ok(None);}
     stats.feedback_checks=stats.feedback_checks.checked_add(1).ok_or(Gf2Error::StateBudget)?;
-    let mut trial=TransferMeter{
+    let mut trial=TransferMeter{batch:None,
         budget:PairwiseTransferBudget{work:allowance,..m.budget},
         stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
     };
     let result=feedback_phase_pivot(rows,&mut trial);
     let charged=trial.stats.work.min(allowance);
     stats.feedback_work=stats.feedback_work.checked_add(charged).ok_or(Gf2Error::StateBudget)?;
-    m.work(charged)?;
+    m.settle_phase_trial(allowance,charged)?;
     match result{
         Ok(pivot)=>Ok(pivot),
         Err(Gf2Error::StateBudget)=>Ok(None),
@@ -3247,8 +3295,8 @@ impl Default for SymbolicPhasePolicy{
 /// Configurable exact symbolic phase contraction. Worker scratch
 /// reservations bound the scheduled input/response payload, not the
 /// full heap or thread-stack usage of the recursive phase solver.
-/// Worker work and state quotas are disjoint. A job that exhausts
-/// its quota returns a budget error, never a partial exact count.
+/// Workers draw from a common atomic state/work allowance. Its
+/// exhaustion returns a budget error, never a partial exact count.
 /// The existing serial entrypoints remain available unchanged.
 pub fn contract_symbolic_phase_planned(width:usize,blocks:&[DynamicWeight<'_>],
     budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
@@ -3264,7 +3312,7 @@ fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
     budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
     ->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
 {
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+    let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
         reduction:None,symmetry:None,global:None};
     let basis=prepare_transfer_basis(width,blocks,&mut m)?;
     let mut stats=SymbolicQuadraticStats{coordinate_rank:basis.rank,..Default::default()};
@@ -3357,9 +3405,15 @@ struct PhaseResidualKey{
 }
 
 #[derive(Default)]
+struct PhaseMemoStore{
+    values:BTreeMap<PhaseResidualKey,TransferNatural>,
+    terms:usize,
+}
+#[derive(Default)]
 struct PhaseResidualMemo{
     values:BTreeMap<PhaseResidualKey,TransferNatural>,
     terms:usize,
+    shared:Option<Arc<Mutex<PhaseMemoStore>>>,
     policy:SymbolicPhasePolicy,
     parallel_used:bool,
 }
@@ -3405,23 +3459,56 @@ fn residual_memo_key(rows:&[SparsePhase],used:&BTreeSet<usize>,m:&mut TransferMe
 }
 
 impl PhaseResidualMemo{
+    fn lookup(&self,key:&PhaseResidualKey,stats:&mut SymbolicQuadraticStats)
+        ->Result<Option<TransferNatural>,Gf2Error>
+    {
+        if let Some(shared)=&self.shared{
+            let store=shared.lock().map_err(|_|Gf2Error::NonIntegral)?;
+            let value=store.values.get(key).copied();
+            if value.is_some(){
+                stats.parallel_shared_memo_hits=stats.parallel_shared_memo_hits.checked_add(1)
+                    .ok_or(Gf2Error::StateBudget)?;
+            }
+            Ok(value)
+        }else{Ok(self.values.get(key).copied())}
+    }
+
     fn remember(&mut self,key:PhaseResidualKey,terms:usize,value:TransferNatural,
         stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)->Result<(),Gf2Error>
     {
-        if self.values.len()>=PHASE_MEMO_ENTRIES
-            ||terms>PHASE_MEMO_TERMS.saturating_sub(self.terms)
-            ||terms>m.budget.work.saturating_sub(m.stats.work){
-            return Ok(());
+        // Charge before locking. No evaluation or recursive work
+        // takes place while the shared store is locked. Concurrent
+        // identical completions are idempotent and must agree.
+        if terms>m.budget.work.saturating_sub(m.stats.work){return Ok(());}
+        if let Some(shared)=&self.shared{
+            m.work(terms)?;
+            let mut store=shared.lock().map_err(|_|Gf2Error::NonIntegral)?;
+            if let Some(&old)=store.values.get(&key){
+                if old!=value{return Err(Gf2Error::NonIntegral);}
+                return Ok(());
+            }
+            if store.values.len()>=PHASE_MEMO_ENTRIES
+                ||terms>PHASE_MEMO_TERMS.saturating_sub(store.terms){return Ok(());}
+            store.values.insert(key,value);
+            store.terms=store.terms.checked_add(terms).ok_or(Gf2Error::StateBudget)?;
+            stats.component_memo_entries=store.values.len();
+            stats.component_memo_terms=store.terms;
+        }else{
+            if let Some(&old)=self.values.get(&key){
+                if old!=value{return Err(Gf2Error::NonIntegral);}
+                return Ok(());
+            }
+            if self.values.len()>=PHASE_MEMO_ENTRIES
+                ||terms>PHASE_MEMO_TERMS.saturating_sub(self.terms){return Ok(());}
+            m.work(terms)?;
+            self.values.insert(key,value);
+            self.terms=self.terms.checked_add(terms).ok_or(Gf2Error::StateBudget)?;
+            stats.component_memo_entries=self.values.len();
+            stats.component_memo_terms=self.terms;
         }
-        m.work(terms)?;
-        if self.values.insert(key,value).is_some(){return Err(Gf2Error::NonIntegral);}
-        self.terms=self.terms.checked_add(terms).ok_or(Gf2Error::StateBudget)?;
-        stats.component_memo_entries=self.values.len();
-        stats.component_memo_terms=self.terms;
         Ok(())
     }
 }
-
 
 #[derive(Clone,Copy)]
 struct PhaseJobShape{
@@ -3436,13 +3523,13 @@ struct PhaseJobResult<T>{
     stats:SymbolicQuadraticStats,
 }
 
-/// A statically partitioned batch of exact jobs. State and work
-/// quotas sum to at most the caller's remaining allowances. Scratch
-/// reservations account for cloned polynomial terms and response
-/// slots, not internal recursive allocations or allocator overhead.
-/// Each worker has its own memo and a serial policy, so there is
-/// never nested worker creation or an unsynchronized cache.
-fn execute_phase_batch<T:Send,F:Fn(usize,PairwiseTransferBudget,SymbolicPhasePolicy)
+/// Dynamic largest-ready-job scheduling with a shared atomic
+/// state/work ledger. No worker is limited by an arbitrary equal
+/// share of the total resources. Each worker uses a serial policy,
+/// a scoped resource ledger and a shared exact-result cache.
+/// Scratch reservations cover scheduled payload only.
+fn execute_phase_batch<T:Send,F:Fn(usize,PairwiseTransferBudget,SymbolicPhasePolicy,
+    Arc<PhaseBatchLedger>,Arc<Mutex<PhaseMemoStore>>)
     ->Result<PhaseJobResult<T>,Gf2Error>+Sync>(
     shapes:&[PhaseJobShape],stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,
     memo:&mut PhaseResidualMemo,run:F
@@ -3465,47 +3552,61 @@ fn execute_phase_batch<T:Send,F:Fn(usize,PairwiseTransferBudget,SymbolicPhasePol
     let work=remaining_work-remaining_work/4;
     if work/n<64{return Ok(None);}
     let mut jobs=Vec::with_capacity(n);
-    let mut budgets=Vec::with_capacity(n);
-    for (i,shape) in shapes.iter().enumerate(){
+    for shape in shapes{
         m.work(1)?;
         let scratch=shape.terms.checked_mul(8)
             .and_then(|v|shape.rank.checked_mul(2).and_then(|r|v.checked_add(r)))
             .and_then(|v|shape.responses.checked_mul(4).and_then(|r|v.checked_add(r)))
             .ok_or(Gf2Error::StateBudget)?;
         if scratch>policy.scratch_words{return Ok(None);}
-        let state_quota=states/n+usize::from(i<states%n);
-        let work_quota=work/n+usize::from(i<work%n);
-        jobs.push(Job{states:state_quota,scratch_words:scratch,
+        // The scheduler admits scratch here. Actual state charges
+        // are made by the shared ledger before symbolic expansion.
+        jobs.push(Job{states:0,scratch_words:scratch,
             estimated_cost:(shape.terms as u128).saturating_mul(shape.responses as u128)
                 .saturating_mul((shape.rank as u128)+1)});
-        budgets.push(PairwiseTransferBudget{work:work_quota,
-            interface_states:state_quota,..m.budget});
     }
     // Building the batch itself consumes work; do not launch if
     // that would eat into the workers' reserved aggregate quotas.
     if work>m.budget.work.saturating_sub(m.stats.work){return Ok(None);}
     memo.parallel_used=true;
     let local_policy=SymbolicPhasePolicy{parallel:None,..memo.policy};
+    let ledger=Arc::new(PhaseBatchLedger{work:AtomicUsize::new(work),states:AtomicUsize::new(states)});
+    let shared=Arc::new(Mutex::new(PhaseMemoStore{
+        values:std::mem::take(&mut memo.values),terms:std::mem::take(&mut memo.terms),
+    }));
+    memo.shared=Some(shared.clone());
+    let local_budget=PairwiseTransferBudget{work,interface_states:states,..m.budget};
     let (results,scheduling)=parallel::execute(&jobs,ParallelBudget{
-        states, ..policy
-    },|i|run(i,budgets[i],local_policy))?;
+        states:0, ..policy
+    },|i|run(i,local_budget,local_policy,ledger.clone(),shared.clone()))?;
+    let consumed_work=work-ledger.work.load(Ordering::Relaxed);
+    let consumed_states=states-ledger.states.load(Ordering::Relaxed);
     stats.parallel_batches=stats.parallel_batches.checked_add(1).ok_or(Gf2Error::StateBudget)?;
     stats.parallel_jobs=stats.parallel_jobs.checked_add(scheduling.jobs).ok_or(Gf2Error::StateBudget)?;
     stats.parallel_workers=stats.parallel_workers.max(scheduling.workers);
-    stats.parallel_reserved_states=stats.parallel_reserved_states.checked_add(scheduling.states)
+    stats.parallel_reserved_states=stats.parallel_reserved_states.checked_add(states)
         .ok_or(Gf2Error::StateBudget)?;
     stats.parallel_peak_scratch_words=stats.parallel_peak_scratch_words.max(scheduling.peak_scratch_words);
     let mut out=Vec::with_capacity(n);
-    for (i,result) in results.into_iter().enumerate(){
+    let mut reported_work=0usize;
+    let mut reported_states=0usize;
+    for result in results{
         let actual=result.stats.branch_states.checked_add(result.stats.gauss_sums)
             .ok_or(Gf2Error::StateBudget)?;
-        if result.work>budgets[i].work||actual>budgets[i].interface_states{
-            return Err(Gf2Error::NonIntegral);
-        }
-        m.work(result.work)?;
+        reported_work=reported_work.checked_add(result.work).ok_or(Gf2Error::StateBudget)?;
+        reported_states=reported_states.checked_add(actual).ok_or(Gf2Error::StateBudget)?;
         merge_phase_parallel_stats(stats,&result.stats)?;
         out.push(result.value);
     }
+    if reported_work!=consumed_work||reported_states!=consumed_states{
+        return Err(Gf2Error::NonIntegral);
+    }
+    m.work(consumed_work)?;
+    stats.parallel_consumed_states=stats.parallel_consumed_states.checked_add(consumed_states)
+        .ok_or(Gf2Error::StateBudget)?;
+    let store=shared.lock().map_err(|_|Gf2Error::NonIntegral)?;
+    stats.component_memo_entries=store.values.len();
+    stats.component_memo_terms=store.terms;
     if stats.branch_states.checked_add(stats.gauss_sums).ok_or(Gf2Error::StateBudget)?
         >m.budget.interface_states{return Err(Gf2Error::NonIntegral);}
     Ok(Some(out))
@@ -3523,7 +3624,7 @@ fn merge_phase_parallel_stats(stats:&mut SymbolicQuadraticStats,local:&SymbolicQ
         stats.$field=stats.$field.checked_add(local.$field).ok_or(Gf2Error::StateBudget)?;
     )*};}
     add!(gauss_sums,branch_states,feedback_branches,component_splits,
-        component_evaluations,component_memo_hits,separator_trials,
+        component_evaluations,component_memo_hits,parallel_shared_memo_hits,separator_trials,
         separator_splits,separator_states,separator_local_evaluations,
         separator_local_reuses,separator_work);
     stats.maximum_component_rank=stats.maximum_component_rank.max(local.maximum_component_rank);
@@ -3551,22 +3652,36 @@ fn try_parallel_phase_components(parts:&[(Vec<SparsePhase>,BTreeSet<usize>)],
     // Parallel independent jobs are intended for nontrivial cores.
     if parts.iter().all(|(_,used)|used.len()<12){return Ok(None);}
     let mut shapes=Vec::with_capacity(parts.len());
-    for (rows,used) in parts{
+    let mut unique=Vec::<usize>::new();
+    let mut mapping=Vec::with_capacity(parts.len());
+    let mut keys=BTreeMap::<PhaseResidualKey,usize>::new();
+    for (i,(rows,used)) in parts.iter().enumerate(){
+        if let Some((key,_))=residual_memo_key(rows,used,m)?{
+            if let Some(&j)=keys.get(&key){mapping.push(j);continue;}
+            keys.insert(key,unique.len());
+        }
+        mapping.push(unique.len());
+        unique.push(i);
         shapes.push(PhaseJobShape{rank:used.len(),terms:phase_job_terms(rows,m)?,responses:1});
     }
-    execute_phase_batch(&shapes,stats,m,memo,|i,budget,policy|{
-        let (rows,used)=&parts[i];
-        let mut local_meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+    let result=execute_phase_batch(&shapes,stats,m,memo,|i,budget,policy,ledger,shared|{
+        let (rows,used)=&parts[unique[i]];
+        let mut local_meter=TransferMeter{batch:Some(ledger),budget,stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let terms=phase_job_terms(rows,&mut local_meter)?;
         local_meter.work(terms.checked_add(used.len()).ok_or(Gf2Error::StateBudget)?)?;
         let mut local_stats=SymbolicQuadraticStats::default();
-        let mut local_memo=PhaseResidualMemo{policy,..Default::default()};
+        let mut local_memo=PhaseResidualMemo{policy,shared:Some(shared),..Default::default()};
         let mut active=used.clone();
         let value=count_sparse_residual(rows.clone(),&mut active,used.len(),
             &mut local_stats,&mut local_meter,cubic,depth,&mut local_memo)?;
         Ok(PhaseJobResult{value,work:local_meter.stats.work,stats:local_stats})
-    })
+    })?;
+    if let Some(values)=result{
+        stats.parallel_coalesced_jobs=stats.parallel_coalesced_jobs.checked_add(parts.len()-unique.len())
+            .ok_or(Gf2Error::StateBudget)?;
+        Ok(Some(mapping.into_iter().map(|i|values[i]).collect()))
+    }else{Ok(None)}
 }
 
 /// Separate free directions from the actual active residual before
@@ -3639,7 +3754,7 @@ fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:us
     stats.maximum_component_rank=stats.maximum_component_rank.max(rank);
     let key=residual_memo_key(&rows,used,m)?;
     if let Some((key,_))=&key{
-        if let Some(&value)=memo.values.get(key){
+        if let Some(value)=memo.lookup(key,stats)?{
             stats.component_memo_hits=stats.component_memo_hits.checked_add(1)
                 .ok_or(Gf2Error::StateBudget)?;
             return Ok(Some(value.mul(transfer_free_multiplier(unused))));
@@ -3652,7 +3767,7 @@ fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:us
     if let Some((key,terms))=key{
         // A recursive branch may already have populated an
         // equivalent entry. Only new retained keys are charged.
-        if !memo.values.contains_key(&key){memo.remember(key,terms,value,stats,m)?;}
+        memo.remember(key,terms,value,stats,m)?;
     }
     Ok(Some(value.mul(transfer_free_multiplier(unused))))
 }
@@ -3825,12 +3940,14 @@ fn try_phase_separator_with_width(rows:&[SparsePhase],rank:usize,depth:usize,
     if rows.len()<4||rank<12||depth>=64{return Ok(None);}
     let remaining=m.budget.interface_states.checked_sub(stats.branch_states)
         .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
+    let remaining=m.remaining_phase_states(remaining);
     let mut max_width=width_limit.min(PHASE_SEPARATOR_WIDTH).min(64-depth).min(rank-1);
     while max_width>0&&(1usize<<max_width)>remaining{max_width-=1;}
     if max_width==0{return Ok(None);}
     let allowance=(m.budget.work.saturating_sub(m.stats.work)/8).min(65_536);
+    let allowance=m.reserve_phase_trial(allowance);
     if allowance==0{return Ok(None);}
-    let mut trial=TransferMeter{
+    let mut trial=TransferMeter{batch:None,
         budget:PairwiseTransferBudget{work:allowance,..m.budget},
         stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
     };
@@ -3841,7 +3958,7 @@ fn try_phase_separator_with_width(rows:&[SparsePhase],rank:usize,depth:usize,
         .ok_or(Gf2Error::StateBudget)?;
     stats.separator_work=stats.separator_work.checked_add(charged)
         .ok_or(Gf2Error::StateBudget)?;
-    m.work(charged)?;
+    m.settle_phase_trial(allowance,charged)?;
     match result{
         Ok(plan)=>Ok(plan),
         Err(Gf2Error::StateBudget)=>Ok(None),
@@ -3956,12 +4073,12 @@ fn try_parallel_phase_responses(rows:&[SparsePhase],plan:&PhaseSeparatorPlan,
         }
         shapes.push(PhaseJobShape{rank:group.rank,terms,responses:1usize<<group.mask.count_ones()});
     }
-    let result=execute_phase_batch(&shapes,stats,m,memo,|i,budget,policy|{
+    let result=execute_phase_batch(&shapes,stats,m,memo,|i,budget,policy,ledger,shared|{
         let group=&plan.groups[i];
-        let mut local_meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+        let mut local_meter=TransferMeter{batch:Some(ledger),budget,stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let mut local_stats=SymbolicQuadraticStats::default();
-        let mut local_memo=PhaseResidualMemo{policy,..Default::default()};
+        let mut local_memo=PhaseResidualMemo{policy,shared:Some(shared),..Default::default()};
         let size=1usize<<group.mask.count_ones();
         local_meter.work(size)?;
         let mut table=Vec::with_capacity(size);
@@ -4001,6 +4118,7 @@ fn count_phase_separator(rows:&[SparsePhase],plan:PhaseSeparatorPlan,
     if total>m.budget.interface_states{return Err(Gf2Error::StateBudget);}
     let depth=depth.checked_add(k).ok_or(Gf2Error::StateBudget)?;
     if depth>64{return Err(Gf2Error::StateBudget);}
+    m.phase_states(states)?;
     stats.branch_states+=states;
     stats.separator_states=stats.separator_states.checked_add(states).ok_or(Gf2Error::StateBudget)?;
     stats.separator_splits=stats.separator_splits.checked_add(1).ok_or(Gf2Error::StateBudget)?;
@@ -4090,6 +4208,7 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
         let total=stats.branch_states.checked_add(stats.gauss_sums)
             .and_then(|n|n.checked_add(2)).ok_or(Gf2Error::StateBudget)?;
         if total>m.budget.interface_states{return Err(Gf2Error::StateBudget);}
+        m.phase_states(2)?;
         stats.branch_states+=2;
         if feedback.is_some(){
             stats.feedback_branches=stats.feedback_branches.checked_add(1)
@@ -4122,7 +4241,8 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
     let h=rows.len();
     let remaining=m.budget.interface_states.checked_sub(stats.branch_states)
         .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
-    let sums=state_count(h,remaining)?;
+    let sums=state_count(h,m.remaining_phase_states(remaining))?;
+    m.phase_states(sums)?;
     // Charge a polynomial operation proxy for the existing dense
     // phase engine; this is not a measured runtime or memory bound.
     let d=rank.checked_add(1).ok_or(Gf2Error::StateBudget)?;
@@ -4663,7 +4783,7 @@ mod tests{
         }).collect();
         let refs:Vec<_>=forms.iter().collect();
         let frequency:Vec<_>=(0..forms.len()).map(|i|(7*i)%11+1).collect();
-        let mut meter=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+        let mut meter=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         let (rank,expressions)=sparse_transfer_basis(130,&refs,&frequency,&mut meter).unwrap();
         assert_eq!(rank,4);
         let mut selected=vec![None;rank];
@@ -4740,7 +4860,7 @@ mod tests{
             v(4,&indices)
         }).collect();
         let refs:Vec<_>=forms.iter().collect();
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         let (rank,expressions)=sparse_transfer_basis(4,&refs,&vec![1;forms.len()],&mut m).unwrap();
         assert_eq!(rank,4);
         for (id,row) in expressions.iter().enumerate(){
@@ -4987,7 +5107,7 @@ mod tests{
 
     #[test]
     fn shear_transforms_other_affected_factors_pointwise(){
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let scope=vec![1,3,4];
         let table:Vec<_>=(0..8u128).map(TransferNatural::Exact).collect();
@@ -5088,7 +5208,7 @@ mod tests{
 
     #[test]
     fn global_character_quotient_is_exact_for_every_boolean_three_bit_table(){
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         for pattern in 0..256usize{
             let table:Vec<_>=(0..8).map(|i|
@@ -5259,7 +5379,7 @@ mod tests{
 
     #[test]
     fn wide_partition_certificate_preserves_noncontiguous_factor_axes(){
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let a=[0u128,6,9,15];
         let b=[2u128,3,5,7];
@@ -5283,7 +5403,7 @@ mod tests{
 
     #[test]
     fn irreducible_wide_products_never_enter_live_storage(){
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         // Full-support four-bit parity has no nontrivial multiplicative
         // partition and no individually invariant coordinate.
@@ -5318,7 +5438,7 @@ mod tests{
 
     #[test]
     fn six_bit_character_certificate_preserves_every_local_assignment(){
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let table:Vec<_>=(0..64usize).map(|x|{
             let a=(x&0b101001).count_ones()&1;
@@ -5578,7 +5698,7 @@ mod tests{
 
     #[test]
     fn triple_substitution_preserves_boolean_squarefree_identities(){
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let row=[PhaseTerm::Triple(0,1,2)].into_iter().collect();
         let out=substitute_phase_pivot(row,2,&[PhaseTerm::Linear(0),PhaseTerm::Linear(1)],&mut m)
@@ -5653,7 +5773,7 @@ mod tests{
 
     #[test]
     fn shared_nonlinear_substitution_checks_degree_after_exact_cancellation(){
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let rhs=[PhaseTerm::Pair(1,2),PhaseTerm::Pair(1,3)].into_iter().collect();
         let row=[PhaseTerm::Triple(0,2,3)].into_iter().collect();
@@ -5672,7 +5792,7 @@ mod tests{
 
     #[test]
     fn shared_phase_rewrite_does_not_accept_self_referential_definition(){
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let rhs=[PhaseTerm::Pair(0,1)].into_iter().collect();
         let row=[PhaseTerm::Linear(0)].into_iter().collect();
@@ -5731,7 +5851,7 @@ mod tests{
             (PhaseTerm::Pair(0,2),rows[1].clone()),
             (PhaseTerm::Pair(1,2),rows[2].clone()),
         ].into_iter().collect();
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let got=peel_private_phase_chains(&mut basis,&mut m).unwrap();
         assert_eq!(got.removed,3);
@@ -5760,7 +5880,7 @@ mod tests{
         let row:SparsePhase=[PhaseTerm::Linear(0),PhaseTerm::Linear(1),
             PhaseTerm::Pair(2,3)].into_iter().collect();
         let mut basis=[(PhaseTerm::Pair(2,3),row)].into_iter().collect();
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let got=peel_private_phase_chains(&mut basis,&mut m).unwrap();
         assert_eq!(got.removed,1);
@@ -5777,12 +5897,12 @@ mod tests{
         let expected:BTreeMap<_,_>=[(PhaseTerm::Pair(0,1),a),
             (PhaseTerm::Pair(0,3),b),(PhaseTerm::Pair(2,4),c)].into_iter().collect();
         let mut basis=expected.clone();
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let got=peel_private_phase_chains(&mut basis,&mut m).unwrap();
         assert_eq!(got.removed,0);
         assert_eq!(basis,expected);
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{work:1,..transfer_budget()},
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{work:1,..transfer_budget()},
             stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         assert!(matches!(peel_private_phase_chains(&mut basis,&mut m),Err(Gf2Error::StateBudget)));
         assert_eq!(basis,expected);
@@ -5816,7 +5936,7 @@ mod tests{
             [PhaseTerm::Linear(2),PhaseTerm::Pair(1,6)].into_iter().collect(),
             [PhaseTerm::Linear(3),PhaseTerm::Pair(4,5)].into_iter().collect(),
         ];
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let got=feedback_phase_pivot(rows.iter(),&mut m).unwrap();
         assert!(matches!(got,Some(1|2)));
@@ -5861,11 +5981,11 @@ mod tests{
             [PhaseTerm::Linear(0),PhaseTerm::Pair(0,1)].into_iter().collect(),
             [PhaseTerm::Linear(1),PhaseTerm::Pair(0,2)].into_iter().collect(),
         ];
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         assert_eq!(feedback_phase_pivot(rows.iter(),&mut m).unwrap(),None);
         let mut stats=SymbolicQuadraticStats{coordinate_rank:3,..Default::default()};
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{work:8,..transfer_budget()},
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{work:8,..transfer_budget()},
             stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         assert_eq!(try_feedback_phase_pivot(rows.iter(),&mut stats,&mut m).unwrap(),None);
         assert_eq!(stats.feedback_checks,1);
@@ -5895,7 +6015,7 @@ mod tests{
             [PhaseTerm::Pair(0,4)].into_iter().collect(),
             [PhaseTerm::Pair(2,7)].into_iter().collect(),
         ];
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let mut stats=SymbolicQuadraticStats::default();
         let mut memo=PhaseResidualMemo::default();
@@ -5919,7 +6039,7 @@ mod tests{
             [PhaseTerm::Pair(0,1),PhaseTerm::Pair(2,3)].into_iter().collect(),
             [PhaseTerm::Pair(0,1)].into_iter().collect(),
         ];
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         assert_eq!(residual_component_labels(&rows,&mut m).unwrap(),None);
         // Different constants are different cache keys.
@@ -5965,7 +6085,7 @@ mod tests{
             [PhaseTerm::Pair(0,1)].into_iter().collect(),
             [PhaseTerm::Constant].into_iter().collect(),
         ];
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let mut stats=SymbolicQuadraticStats::default();
         let mut memo=PhaseResidualMemo::default();
@@ -5981,7 +6101,7 @@ mod tests{
             [PhaseTerm::Pair(0,1)].into_iter().collect(),
             [PhaseTerm::Pair(2,3),PhaseTerm::Constant].into_iter().collect(),
         ];
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
             interface_states:3,..transfer_budget()},stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let mut stats=SymbolicQuadraticStats::default();
@@ -6022,7 +6142,7 @@ mod tests{
             [PhaseTerm::Pair(1,3)].into_iter().collect(),
             [PhaseTerm::Pair(0,4),PhaseTerm::Pair(1,4)].into_iter().collect(),
         ];
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
             interface_states:4,..transfer_budget()},stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let scopes=vec![vec![0,2],vec![1,3],vec![0,1,4]];
@@ -6042,7 +6162,7 @@ mod tests{
     #[test]
     fn separator_certificate_retains_whole_equation_coupling(){
         let scopes=vec![vec![0,1,2],vec![0,3,4],vec![1,3],vec![2,4]];
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         assert!(certify_phase_separator(&scopes,5,vec![0],&mut m).unwrap().is_none());
         let plan=certify_phase_separator(&scopes,5,vec![0,1,4],&mut m).unwrap().unwrap();
@@ -6060,7 +6180,7 @@ mod tests{
             [PhaseTerm::Pair(0,2)].into_iter().collect(),
             [PhaseTerm::Pair(1,3)].into_iter().collect(),
         ];
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
             interface_states:4,..transfer_budget()},stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let plan=certify_phase_separator(&[vec![0,1],vec![0,2],vec![1,3]],
@@ -6080,14 +6200,14 @@ mod tests{
         let scopes:Vec<_>=(2..14).flat_map(|i|[vec![0,i],vec![1,i]]).collect();
         let rows:Vec<SparsePhase>=scopes.iter().map(|s|
             [PhaseTerm::Pair(s[0],s[1])].into_iter().collect()).collect();
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
             interface_states:3,..transfer_budget()},stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let mut stats=SymbolicQuadraticStats::default();
         assert!(try_phase_separator(&rows,14,0,&mut stats,&mut m).unwrap().is_none());
         assert!(stats.separator_trials<=PHASE_SEPARATOR_TRIALS);
         assert_eq!(stats.branch_states,0);
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
             work:8,..transfer_budget()},stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let mut stats=SymbolicQuadraticStats::default();
@@ -6155,7 +6275,7 @@ mod tests{
         // simultaneous ones along a chain; count F_14=377 each.
         let rows:Vec<SparsePhase>=(0..2).flat_map(|g|(0..11).map(move|i|
             [PhaseTerm::Pair(g*12+i,g*12+i+1)].into_iter().collect())).collect();
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
             work:8_000_000,interface_states:128,..transfer_budget()},
             stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         let mut stats=SymbolicQuadraticStats::default();
@@ -6170,33 +6290,38 @@ mod tests{
         let got=count_sparse_residual(rows,&mut used,24,&mut stats,&mut m,false,0,&mut memo)
             .unwrap().unwrap().value().unwrap();
         assert_eq!(got,377u128*377);
-        assert_eq!(stats.parallel_batches,1);
-        assert_eq!(stats.parallel_jobs,2);
-        assert!((1..=4).contains(&stats.parallel_workers));
-        assert!(stats.parallel_peak_scratch_words<=16_384);
+        // Both components are exactly equivalent, so serial memo
+        // reuse avoids a redundant parallel launch altogether.
+        assert_eq!(stats.parallel_batches,0);
+        assert_eq!(stats.component_memo_hits,1);
         assert!(stats.branch_states+stats.gauss_sums<=8192);
-        assert!(memo.parallel_used);
+        assert!(!memo.parallel_used);
     }
 
     #[test]
-    fn parallel_batch_reserves_disjoint_budgets_and_disables_nested_workers(){
+    fn parallel_batch_shares_dynamic_budgets_and_disables_nested_workers(){
         let shapes=[PhaseJobShape{rank:12,terms:2,responses:1};4];
-        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
             work:10_000,interface_states:40,..transfer_budget()},
             stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         let mut stats=SymbolicQuadraticStats::default();
         let mut memo=PhaseResidualMemo{policy:test_phase_parallel_policy(),..Default::default()};
-        let values=execute_phase_batch(&shapes,&mut stats,&mut m,&mut memo,|i,b,p|{
+        let values=execute_phase_batch(&shapes,&mut stats,&mut m,&mut memo,|i,b,p,ledger,_|{
             assert!(p.parallel.is_none());
-            assert_eq!(b.interface_states,10);
+            assert_eq!(b.interface_states,40);
+            // One job exceeds the previous equal 10-state quota.
+            let states=if i==0{25}else{2};
+            PhaseBatchLedger::take(&ledger.work,100)?;
+            PhaseBatchLedger::take(&ledger.states,states)?;
             Ok(PhaseJobResult{value:Some(i),work:100,
-                stats:SymbolicQuadraticStats{gauss_sums:2,..Default::default()}})
+                stats:SymbolicQuadraticStats{gauss_sums:states,..Default::default()}})
         }).unwrap().unwrap();
         assert_eq!(values,vec![Some(0),Some(1),Some(2),Some(3)]);
-        assert_eq!(stats.gauss_sums,8);
+        assert_eq!(stats.gauss_sums,31);
+        assert_eq!(stats.parallel_consumed_states,31);
         assert_eq!(stats.parallel_reserved_states,40);
         assert_eq!(m.stats.work,404);
-        let none=execute_phase_batch(&shapes,&mut stats,&mut m,&mut memo,|_,_,_|
+        let none=execute_phase_batch(&shapes,&mut stats,&mut m,&mut memo,|_,_,_,_,_|
             Ok(PhaseJobResult{value:Some(0),work:0,stats:Default::default()})).unwrap();
         assert_eq!(none,None);
     }
@@ -6217,14 +6342,14 @@ mod tests{
             }
         }
         let budget=PairwiseTransferBudget{work:300_000_000,interface_states:32768,..transfer_budget()};
-        let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let plan=certify_phase_separator(&scopes,25,vec![0],&mut m).unwrap().unwrap();
         let mut stats=SymbolicQuadraticStats::default();
         let mut memo=PhaseResidualMemo::default();
         let serial=count_phase_separator(&rows,plan,&mut stats,&mut m,false,0,&mut memo)
             .unwrap().unwrap();
-        let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+        let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let plan=certify_phase_separator(&scopes,25,vec![0],&mut m).unwrap().unwrap();
         let mut stats=SymbolicQuadraticStats::default();
@@ -6239,5 +6364,73 @@ mod tests{
         assert_eq!(stats.parallel_jobs,2);
         assert_eq!(stats.separator_local_evaluations,4);
         assert!(stats.branch_states+stats.gauss_sums<=32768);
+    }
+
+    #[test]
+    fn shared_phase_ledger_admits_asymmetric_work_and_refunds_trial_reservations(){
+        let ledger=Arc::new(PhaseBatchLedger{work:AtomicUsize::new(100),states:AtomicUsize::new(8)});
+        let budget=PairwiseTransferBudget{work:100,interface_states:8,..transfer_budget()};
+        let mut a=TransferMeter{batch:Some(ledger.clone()),budget,stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut b=TransferMeter{batch:Some(ledger.clone()),budget,stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        a.work(60).unwrap();
+        let held=a.reserve_phase_trial(30);
+        assert_eq!(held,30);
+        assert_eq!(ledger.work.load(Ordering::Relaxed),10);
+        a.settle_phase_trial(held,5).unwrap();
+        assert_eq!(ledger.work.load(Ordering::Relaxed),35);
+        b.work(35).unwrap();
+        a.phase_states(7).unwrap();
+        b.phase_states(1).unwrap();
+        assert_eq!(b.phase_states(1),Err(Gf2Error::StateBudget));
+        assert_eq!(ledger.states.load(Ordering::Relaxed),0);
+        assert_eq!(ledger.work.load(Ordering::Relaxed),0);
+        assert_eq!(a.stats.work+b.stats.work,100);
+    }
+
+    #[test]
+    fn shared_phase_cache_is_exact_bounded_and_idempotent(){
+        let store=Arc::new(Mutex::new(PhaseMemoStore::default()));
+        let mut a=PhaseResidualMemo{shared:Some(store.clone()),..Default::default()};
+        let mut b=PhaseResidualMemo{shared:Some(store.clone()),..Default::default()};
+        let key=PhaseResidualKey{rank:2,rows:vec![[PhaseTerm::Pair(0,1)].into_iter().collect()]};
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        a.remember(key.clone(),1,TransferNatural::Exact(3),&mut stats,&mut m).unwrap();
+        assert_eq!(b.lookup(&key,&mut stats).unwrap(),Some(TransferNatural::Exact(3)));
+        b.remember(key.clone(),1,TransferNatural::Exact(3),&mut stats,&mut m).unwrap();
+        assert_eq!(b.remember(key,1,TransferNatural::Exact(4),&mut stats,&mut m),
+            Err(Gf2Error::NonIntegral));
+        let store=store.lock().unwrap();
+        assert_eq!(store.values.len(),1);
+        assert_eq!(store.terms,1);
+        assert_eq!(stats.parallel_shared_memo_hits,1);
+    }
+
+    #[test]
+    fn parallel_component_preflight_coalesces_only_exact_keys(){
+        let rows:Vec<SparsePhase>=(0..3).flat_map(|g|(0..11).map(move|i|{
+            let mut row:SparsePhase=[PhaseTerm::Pair(g*12+i,g*12+i+1)].into_iter().collect();
+            if g==2&&i==0{row.insert(PhaseTerm::Constant);}
+            row
+        })).collect();
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
+            work:200_000_000,interface_states:8192,..transfer_budget()},
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut policy=test_phase_parallel_policy();
+        policy.parallel.as_mut().unwrap().states=8192;
+        let mut memo=PhaseResidualMemo{policy,..Default::default()};
+        let mut used=phase_coordinates(&rows,&mut m).unwrap();
+        let got=count_sparse_residual(rows,&mut used,36,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        // The third chain requires its first two bits one, hence
+        // the next bit zero and nine free path vertices (F_11=89).
+        assert_eq!(got,377u128*377*89);
+        assert_eq!(stats.parallel_jobs,2);
+        assert_eq!(stats.parallel_coalesced_jobs,1);
+        assert!(stats.parallel_consumed_states<=8192);
     }
 }
