@@ -361,6 +361,27 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
     let b=sql.as_bytes();let mut i=0;let mut out=Vec::new();
     while i<b.len() {
         let c=b[i];if c.is_ascii_whitespace(){i+=1;continue;}
+        // SQL comments are whitespace, not tokens. Recognize them only at
+        // token boundaries; quoted string contents are consumed separately.
+        if c==b'-' && b.get(i+1)==Some(&b'-'){
+            i+=2;
+            while i<b.len() && !matches!(b[i],b'\n'|b'\r'){i+=1;}
+            continue;
+        }
+        if c==b'/' && b.get(i+1)==Some(&b'*'){
+            let start=i;
+            i+=2;
+            let mut depth=1usize;
+            while i<b.len() && depth!=0{
+                match (b[i],b.get(i+1).copied()){
+                    (b'/',Some(b'*'))=>{depth+=1;i+=2;}
+                    (b'*',Some(b'/'))=>{depth-=1;i+=2;}
+                    _=>i+=1,
+                }
+            }
+            if depth!=0{return Err(format!("unterminated SQL block comment at byte {start}"));}
+            continue;
+        }
         let start=i;i+=1;
         let t=match c {
             b'a'..=b'z'|b'A'..=b'Z'|b'_'=>{
@@ -4391,5 +4412,44 @@ mod named_calendar_parts_sql_tests{
         let ResultSet::Rows{rows,..}=db.execute("SELECT year(NULL::DATE),dayofweek(DATE 'infinity')").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Null;2]]);
         assert!(db.execute("SELECT year(DATE '2020-01-01',DATE '2021-01-01')").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod sql_comment_compatibility_tests{
+    use super::{lex,Token};
+    use crate::database::{Database,ResultSet,Value};
+
+    #[test]
+    fn line_comments_and_nested_block_comments_are_whitespace(){
+        let plain=lex("SELECT 1 + 2;").unwrap();
+        assert_eq!(lex("-- header\r\nSELECT/* outer /* nested */ tail */1 + -- inline\n2; -- eof").unwrap(),plain);
+        assert_eq!(lex("SELECT -- comment\r1 + 2;").unwrap(),plain);
+        assert!(lex("/* outer /* inner */").is_err());
+        assert!(lex("SELECT 1 /*").is_err());
+        assert!(lex("-- comment only").unwrap().is_empty());
+    }
+
+    #[test]
+    fn comment_markers_in_literals_and_operators_are_preserved(){
+        assert_eq!(lex("'-- /* */'").unwrap(),vec![Token::Text("-- /* */".into())]);
+        assert_eq!(lex("8//2").unwrap(),vec![Token::Int(8),Token::IntSlash,Token::Int(2)]);
+        assert_eq!(lex("8/2").unwrap(),vec![Token::Int(8),Token::Slash,Token::Int(2)]);
+        assert_eq!(lex("1- -2").unwrap(),vec![Token::Int(1),Token::Minus,Token::Minus,Token::Int(2)]);
+        assert_eq!(lex("foo/**/bar").unwrap(),vec![Token::Word("foo".into()),Token::Word("bar".into())]);
+    }
+
+    #[test]
+    fn comments_work_in_ddl_dml_and_ctes_without_hiding_invalid_trailing_sql(){
+        let mut db=Database::default();
+        db.execute("/* setup */ CREATE TABLE comment_test (id BIGINT, v VARCHAR); -- tail").unwrap();
+        db.execute("INSERT INTO comment_test VALUES (1,'/* literal */'), -- row\n(2,'-- literal')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("WITH q AS (SELECT id FROM comment_test /* inner */ WHERE id=2) SELECT id FROM q; -- tail").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2)]]);
+        assert!(db.execute("SELECT id FROM comment_test; /* closed */ DELETE FROM comment_test").is_err());
+        assert!(db.execute("DELETE FROM comment_test /* unclosed").is_err());
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM comment_test ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
     }
 }
