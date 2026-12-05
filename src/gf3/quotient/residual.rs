@@ -42,6 +42,7 @@ fn reduce_target(mut residual:TritVector,basis:&[(usize,BasisRow)],
 /// A unit response is needed only for a covered ambient coordinate.
 fn prepare_transfer(mask:u128,basis:&[(usize,BasisRow)],stats:&mut ReachStats,l:ReachLimits)
     ->Result<Vec<(usize,TritVector,TritVector)>,Gf3Error>{
+    if basis.len()<2{return Ok(Vec::new());}
     let cost=(mask.count_ones() as usize).saturating_mul(basis.len().saturating_add(1));
     if cost>l.max_work.saturating_sub(stats.work)/8{return Ok(Vec::new());}
     let mut transfer=Vec::new();
@@ -589,6 +590,50 @@ mod tests{
             assert_eq!(stats.quotient_delta_group_hits,usize::from(i>0));
         }
         assert_eq!(plan.components[0].targets.len(),4);
+    }
+
+    #[test]
+    fn exact_negative_group_state_survives_changes_in_other_group_targets(){
+        let l=ReachLimits::default();let columns=overlapping_ambient_blocks();
+        let mut plan=ResidualPlan::build(&columns,None,&mut ReachStats::default(),l).unwrap();
+        let a=columns[0].value;let b=columns[1].value;
+        let c=columns[3].value;let d=columns[4].value;
+        let mut stats=ReachStats::default();
+        assert!(!plan.solve(a.neg().add(c),&mut [false;6],&mut stats,l).unwrap());
+        let mut stats=ReachStats::default();
+        assert!(!plan.solve(a.neg().add(d),&mut [false;6],&mut stats,l).unwrap());
+        assert_eq!(stats.quotient_delta_group_hits,1);
+        assert_eq!(stats.quotient_delta_group_solves,0);
+        let target=a.neg().add(b.neg()).add(d);
+        let mut selected=[false;6];
+        assert!(plan.solve(target,&mut selected,&mut ReachStats::default(),l).unwrap());
+        let values:Vec<_>=columns.iter().map(|c|c.value).collect();
+        assert!(verify_boolean(5,&values,target,&selected));
+    }
+    #[test]
+    fn rolling_group_states_remap_across_unchanged_projected_components(){
+        let l=ReachLimits::default();let columns=overlapping_ambient_blocks();
+        let mut plan=ResidualPlan::build(&columns,None,&mut ReachStats::default(),l).unwrap();
+        let a=columns[0].value;
+        let c=columns[3].value;let d=columns[4].value;
+        // A nonuniform first-group witness makes the inverse slot map
+        // observable. The second group will get a different target.
+        let target=a.add(c);
+        assert!(plan.solve(target,&mut [false;6],&mut ReachStats::default(),l).unwrap());
+        let values:Vec<_>=columns.iter().rev().map(|c|c.value).collect();
+        let current=cols(&values);
+        let mapping:Vec<_>=(0..6).map(|i|Some(5-i)).collect();
+        let mut stats=ReachStats::default();
+        let mut next=ResidualPlan::build(&current,Some((&plan,&mapping)),&mut stats,l).unwrap();
+        assert_eq!(stats.quotient_residual_basis_reused,1);
+        assert_eq!(stats.quotient_residual_partition_columns,0);
+        let mut stats=ReachStats::default();let mut selected=[false;6];
+        let target=a.add(c).add(d);
+        assert!(next.solve(target,&mut selected,&mut stats,l).unwrap());
+        assert_eq!(stats.quotient_delta_group_hits,1);
+        assert_eq!(stats.quotient_delta_group_solves,1);
+        assert_eq!(stats.quotient_delta_coordinates,2);
+        assert!(verify_boolean(5,&values,target,&selected));
     }
 
     #[test]
