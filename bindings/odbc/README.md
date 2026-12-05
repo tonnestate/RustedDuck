@@ -58,7 +58,7 @@ SQL_C_NUMERIC/date/time struct conversions, cancellation, scrollable
 or updatable cursors, descriptor handles, SQLColumns/SQLTables/
 SQLGetTypeInfo catalog APIs, complete SQLGetInfo, full ODBC 2 compatibility, Windows registration
 or driver packaging.
-Only one final result per SQL batch is exposed. SQLPrepare metadata
+Only one final result per direct SQL batch is exposed. SQLPrepare metadata
 is available after execution, not before. SQLDescribeCol reports
 unknown nullability and no guessed VARCHAR maximum. Unsupported
 operations return errors or are not exported. Fine-grained engine
@@ -124,14 +124,13 @@ SQLRowCount reports the cumulative affected count. In autocommit mode
 each successful set commits independently; in manual mode all sets use
 the current native transaction, which may need rollback after an error.
 No automatic retry, implicit savepoint or compensation is performed.
-SQLGetInfo reports SQL_PARC_NO_BATCH and SQL_PAS_NO_SELECT. The bound
-native AST rejects array SELECT and RETURNING before any mutation.
-Statements without markers execute once. A single parameter set can
-still return rows. Direct execution with arrays, data-at-execution,
-output parameters and result-producing parameter arrays remain unsupported.
+SQLGetInfo reports SQL_PARC_NO_BATCH and SQL_PAS_BATCH. Prepared SELECT
+and RETURNING arrays expose separate result cursors. Statements without
+markers execute once. Direct execution with arrays, data-at-execution
+and output parameters remain unsupported.
 
 Regression fixtures cover column/row layouts, offsets, skipped/error
-status, rollback, and rejection of result-producing arrays. Neither
+status, rollback, and separate result-producing arrays. Neither
 compilation nor driver-manager execution is claimed.
 
 
@@ -161,3 +160,31 @@ SQLGetData capabilities include SQL_GD_BLOCK. Native results remain
 materialized; this feature batches only client-side buffer transfer.
 Four regression fixtures were added; build and runtime verification
 are still pending.
+
+
+## Result-producing parameter arrays
+
+SQLExecute evaluates every admitted parameter set in order, copying
+only that set's input buffers. SELECT and supported RETURNING mutations
+retain independent typed results, including empty cursors, accessible
+via SQLMoreResults. Skipped sets have no cursor. Earlier successful
+results remain available after a later failed set. Pure affected-row
+arrays retain their cumulative SQLRowCount behavior. The result queue
+holds at most 1024 cursors and a conservative 64 MiB retained-result
+charge; shared variable-size payloads are charged per reference.
+Before a new result-producing mutation commits, the native transaction
+checks the remaining budget. Budget failure discards that autocommit
+mutation or aborts the active manual transaction. No successful
+statement is replayed. SQLCloseCursor, SQLFreeStmt(SQL_CLOSE), a new
+execute/prepare, and handle closure release all queued results.
+SQLMoreResults releases only the current result. SQL_MULT_RESULT_SETS
+and SQL_PAS_BATCH advertise this limited multiple-result support.
+Direct multi-statement SQL still exposes only its final result.
+
+The bound applies to queued result storage, not transient execution
+memory; the existing materializing SQL executor is unchanged. The
+native ABI rd_execute_prepared_array returns a typed result handle or
+an affected-row count and an explicit retained byte charge.
+The added tests cover ordering, empty results, partial failure,
+resource release and prepublication budget rejection. Build and
+runtime verification remain outstanding.

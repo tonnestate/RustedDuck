@@ -94,10 +94,17 @@ impl Rows{
     }
 }
 impl Drop for Rows{fn drop(&mut self){let _=rd_result_close(self.id);}}
-struct Statement{parent:usize,prepared:Option<u64>,result:Option<Rows>,params:BTreeMap<u16,Binding>,cols:BTreeMap<u16,Binding>,rowset:rowset::Rowset,max_rows:usize,param_array:array::ParamArray,array_affected:Option<u64>}
+// Bounded eager array results: all sets execute during SQLExecute.
+const MAX_ARRAY_RESULTS:usize=1024;
+const MAX_ARRAY_RESULT_BYTES:usize=64*1024*1024;
+struct Statement{parent:usize,prepared:Option<u64>,result:Option<Rows>,pending:std::collections::VecDeque<Rows>,params:BTreeMap<u16,Binding>,cols:BTreeMap<u16,Binding>,rowset:rowset::Rowset,max_rows:usize,param_array:array::ParamArray,array_affected:Option<u64>}
 impl Statement{
-    fn new(parent:usize)->Self{Self{parent,prepared:None,result:None,params:BTreeMap::new(),cols:BTreeMap::new(),rowset:rowset::Rowset::default(),max_rows:0,param_array:array::ParamArray::default(),array_affected:None}}
-    fn clear_result(&mut self){self.result=None;self.array_affected=None;}
+    fn new(parent:usize)->Self{Self{parent,prepared:None,result:None,pending:std::collections::VecDeque::new(),params:BTreeMap::new(),cols:BTreeMap::new(),rowset:rowset::Rowset::default(),max_rows:0,param_array:array::ParamArray::default(),array_affected:None}}
+    fn clear_result(&mut self){self.result=None;self.pending.clear();self.array_affected=None;}
+    fn more_results(&mut self)->Ret{
+        self.result=self.pending.pop_front();self.array_affected=None;
+        if self.result.is_some(){SUCCESS}else{NO_DATA}
+    }
     fn clear_prepared(&mut self){if let Some(p)=self.prepared.take(){let _=rd_statement_close(p);}self.params.clear();}
     fn with_conn<T>(&self,f:impl FnOnce(&mut Connection)->R<T>)->R<T>{
         let parent=lookup(self.parent,DBC).ok_or_else(||fault("08003","parent connection closed"))?;
@@ -126,9 +133,11 @@ impl Statement{
         let offset=unsafe{config.offset()?};
         let sets=if count==0{1}else{config.size};
         let batch=sets>1;
-        let (rows,total,success,diagnostic)=self.with_conn(|c|{
+        let (mut results,total,success,diagnostic)=self.with_conn(|c|{
             c.id()?;
-            let mut rows=None;let mut total=0u64;let mut success=0usize;let mut diagnostic=None;
+            let mut results=std::collections::VecDeque::new();
+            let mut remaining=MAX_ARRAY_RESULT_BYTES;
+            let mut total=0u64;let mut success=0usize;let mut diagnostic=None;
             for row in 0..sets{
                 let operation=if count==0{Ok(true)}else{unsafe{config.proceed(row)}};
                 let executed=matches!(&operation,Ok(true));
@@ -153,9 +162,19 @@ impl Statement{
                     }
                     c.before()?;
                     if batch{
-                        let mut n=0;native(unsafe{rd_execute_prepared_affected(p,&mut n)})?;
-                        total=total.checked_add(n).ok_or_else(||fault("22003","affected row count overflow"))?;
-                        Ok(None)
+                        let budget=if results.len()>=MAX_ARRAY_RESULTS{0}else{remaining};
+                        let(mut id,mut n,mut charge)=(0,0,0);
+                        native(unsafe{rd_execute_prepared_array(p,budget,&mut id,&mut n,&mut charge)})?;
+                        if id!=0{
+                            // Wrap immediately so even a failed metadata
+                            // check releases the native result handle.
+                            let r=Rows::new(id)?;
+                            remaining=remaining.checked_sub(charge).ok_or_else(||fault("HY001","array result byte limit"))?;
+                            Ok(Some(r))
+                        }else{
+                            total=total.checked_add(n).ok_or_else(||fault("22003","affected row count overflow"))?;
+                            Ok(None)
+                        }
                     }else{
                         let id=handle(|out|unsafe{rd_execute_prepared_typed(p,out)})?;
                         Ok(Some(Rows::new(id)?))
@@ -167,7 +186,9 @@ impl Statement{
                         // Ignored rows stay UNUSED, including when
                         // no payload for that row is a valid address.
                         if executed{
-                            success+=1;rows=r;unsafe{config.status(row,0)?;}
+                            success+=1;
+                            if let Some(r)=r{results.push_back(r);}
+                            unsafe{config.status(row,0)?;}
                         }
                     }
                     Err(mut e)=>{
@@ -176,10 +197,10 @@ impl Statement{
                     }
                 }
             }
-            Ok((rows,total,success,diagnostic))
+            Ok((results,total,success,diagnostic))
         })?;
-        self.result=rows;
-        if batch||success==0{self.array_affected=Some(total);}
+        self.result=results.pop_front();self.pending=results;
+        if self.result.is_none()&&(batch||success==0){self.array_affected=Some(total);}
         match diagnostic{
             Some(e) if success==0=>Err(e),
             Some(e)=>Ok(Some(e)),

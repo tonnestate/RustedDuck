@@ -112,6 +112,34 @@ pub unsafe extern "C" fn rd_execute_prepared_affected(id:u64,out:*mut u64)->i32{
         unsafe{put(out,n as u64)?;}Ok(OK)
     })
 }
+/// One array element. Row results receive an immutable typed handle;
+/// affected results return a count and no handle. Budget checks precede
+/// transaction publication; output pointers are validated first.
+#[no_mangle]
+pub unsafe extern "C" fn rd_execute_prepared_array(id:u64,budget:usize,out:*mut u64,affected:*mut u64,charge:*mut usize)->i32{
+    boundary(||{
+        unsafe{put(out,0)?;put(affected,0)?;put(charge,0)?;}
+        let s=statement(id)?;
+        let (connection_id,template,values)={
+            let s=s.lock().map_err(|_|poisoned())?;
+            let values=s.values.iter().cloned().collect::<Option<Vec<_>>>()
+                .ok_or_else(||argument("not all parameters are bound"))?;
+            (s.connection,s.template.clone(),values)
+        };
+        let c=connection(connection_id)?;
+        let reservation=Reservation::new()?;
+        let (types,result,bytes)=c.lock().map_err(|_|poisoned())?
+            .execute_prepared_bounded(&template,&values,budget).map_err(db_fault)?;
+        match result{
+            ResultSet::Affected(n)=>{unsafe{put(affected,n as u64)?;}},
+            rows=>{
+                let handle=reservation.publish_typed(types,rows)?;
+                unsafe{put(out,handle)?;put(charge,bytes)?;}
+            }
+        }
+        Ok(OK)
+    })
+}
 unsafe fn execute_prepared_mode(id:u64,out:*mut u64,typed:bool)->i32{
     boundary(||{
         unsafe{put(out,0)?;}

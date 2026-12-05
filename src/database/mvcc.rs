@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc,Condvar,Mutex,MutexGuard,atomic::{AtomicU64,AtomicUsize,Ordering}};
 pub(super) mod row_merge;
 mod catalog;
+mod result_budget;
 
 pub(super) fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
     Ok(Entry{names:e.names.clone(),types:e.types.clone(),rows:e.rows,
@@ -1226,7 +1227,24 @@ impl SqlConnection{
         ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
         self.execute_parsed("",true,|aliases|statement.parse(values,aliases))
     }
+    /// One prepared execution with a retained-result budget. Validation
+    /// occurs after evaluation but before reservation/publication.
+    /// A failed RETURNING budget check cannot commit its mutation.
+    pub fn execute_prepared_bounded(&mut self,statement:&sql::PreparedSql,values:&[sql::ParameterValue],budget:usize)
+        ->Result<(Vec<super::LogicalType>,ResultSet,usize),DatabaseError>{
+        let charge=std::cell::Cell::new(0);
+        let (types,result)=self.execute_parsed_checked("",true,|aliases|statement.parse(values,aliases),|result|{
+            charge.set(result_budget::charge(&result.0,&result.1,budget)?);Ok(())
+        })?;
+        Ok((types,result,charge.get()))
+    }
     fn execute_parsed(&mut self,text:&str,typed:bool,parse:impl Fn(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>)
+        ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
+        self.execute_parsed_checked(text,typed,parse,|_|Ok(()))
+    }
+    fn execute_parsed_checked(&mut self,text:&str,typed:bool,
+        parse:impl Fn(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>,
+        validate:impl Fn(&(Vec<super::LogicalType>,ResultSet))->Result<(),DatabaseError>)
         ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
         if self.active.is_some(){
             let parsed={
@@ -1251,6 +1269,7 @@ impl SqlConnection{
                         #[cfg(not(feature="arrow"))]
                         let applied=tx.apply_result(other,text,typed);
                         applied.and_then(|result|{
+                            validate(&result)?;
                             if write{self.shared.reserve(tx)?;}
                             Ok(result)
                         })
@@ -1271,6 +1290,7 @@ impl SqlConnection{
                     let result=apply_with_registered(&mut tx,&mut self.registered_arrow,other,text,typed)?;
                     #[cfg(not(feature="arrow"))]
                     let result=tx.apply_result(other,text,typed)?;
+                    validate(&result)?;
                     if write{self.shared.reserve(&tx)?;}
                     self.shared.publish(&mut tx)?;Ok(result)
                 }

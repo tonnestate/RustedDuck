@@ -286,10 +286,10 @@ pub unsafe extern "system" fn SQLDescribeColW(h:H,col:u16,name:*mut u16,cap:i16,
 #[no_mangle]
 pub extern "system" fn SQLCloseCursor(h:H)->Ret{call(h,STMT,|s|{
     let st=stmt(s)?;if !st.result.as_ref().is_some_and(|r|r.kind==1){return Err(fault("24000","no open cursor"));}
-    st.result=None;Ok(SUCCESS)
+    st.clear_result();Ok(SUCCESS)
 })}
 #[no_mangle]
-pub extern "system" fn SQLMoreResults(h:H)->Ret{call(h,STMT,|s|{stmt(s)?.clear_result();Ok(NO_DATA)})}
+pub extern "system" fn SQLMoreResults(h:H)->Ret{call(h,STMT,|s|Ok(stmt(s)?.more_results()))}
 #[no_mangle]
 pub extern "system" fn SQLFreeStmt(h:H,option:u16)->Ret{
     if option==1{return SQLFreeHandle(STMT,h);}
@@ -400,7 +400,7 @@ fn info(a:u16)->R<InfoValue>{
         25|111|10002|10003=>Text("N"),29=>Text("\""),14=>Text("\\"),
         23|24=>Short(2),26|72=>Long(4),46=>Short(2),
         30|35=>Short(255),1=>Short(0),79=>Long(1),81=>Long(7),
-        153=>Long(2),154=>Long(3),
+        36=>Text("Y"),153=>Long(2),154=>Long(1),
         _=>return Err(unsupported(format!("SQLGetInfo type {a}"))),
     })
 }
@@ -781,20 +781,58 @@ mod parameter_array_tests{
         let mut count=99i64;assert_eq!(SQLGetData(s,1,-25,(&mut count as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(count,0);
         close(e,c,s);
     }}
-    #[test]fn returning_and_select_arrays_rejected_before_write(){unsafe{
+    #[test]fn select_and_returning_arrays_expose_ordered_result_sets(){unsafe{
         let(e,c,s)=open();assert_eq!(direct(s,"CREATE TABLE t(x BIGINT)"),SUCCESS);
         let mut values=[1i64,2];let mut status=[99u16;2];
         assert_eq!(SQLSetStmtAttr(s,22,2usize as H,0),SUCCESS);
         assert_eq!(SQLSetStmtAttr(s,20,status.as_mut_ptr().cast(),0),SUCCESS);
-        for q in ["INSERT INTO t VALUES (?) RETURNING x","SELECT ?"]{
+        for q in ["INSERT INTO t VALUES (?) RETURNING x","SELECT x FROM t WHERE x=?"]{
             assert_eq!(prepare(s,q),SUCCESS);
             assert_eq!(SQLBindParameter(s,1,1,-25,-5,19,0,values.as_mut_ptr().cast(),0,std::ptr::null_mut()),SUCCESS);
-            assert_eq!(SQLExecute(s),ERROR);assert_eq!(status,[5,7]);
+            assert_eq!(SQLExecute(s),SUCCESS);assert_eq!(status,[0,0]);
+            for expected in [1i64,2]{
+                assert_eq!(SQLFetch(s),SUCCESS);
+                let mut n=0i64;assert_eq!(SQLGetData(s,1,-25,(&mut n as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(n,expected);
+                assert_eq!(SQLFetch(s),NO_DATA);
+                assert_eq!(SQLMoreResults(s),if expected==1{SUCCESS}else{NO_DATA});
+            }
         }
         assert_eq!(direct(s,"SELECT COUNT(*) FROM t"),SUCCESS);assert_eq!(SQLFetch(s),SUCCESS);
-        let mut count=99i64;assert_eq!(SQLGetData(s,1,-25,(&mut count as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(count,0);
+        let mut count=99i64;assert_eq!(SQLGetData(s,1,-25,(&mut count as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(count,2);
         close(e,c,s);
     }}
+    #[test]fn failed_returning_array_keeps_successful_prefix_and_discards_tail(){unsafe{
+        let(e,c,s)=open();assert_eq!(direct(s,"CREATE TABLE t(x BIGINT PRIMARY KEY)"),SUCCESS);
+        let mut values=[1i64,1,3];let mut status=[99u16;3];let mut processed=0usize;
+        assert_eq!(prepare(s,"INSERT INTO t VALUES (?) RETURNING x"),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,22,3usize as H,0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,20,status.as_mut_ptr().cast(),0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,21,(&mut processed as *mut usize).cast(),0),SUCCESS);
+        assert_eq!(SQLBindParameter(s,1,1,-25,-5,19,0,values.as_mut_ptr().cast(),0,std::ptr::null_mut()),SUCCESS);
+        assert_eq!(SQLExecute(s),INFO);assert_eq!(status,[0,5,7]);assert_eq!(processed,2);
+        assert_eq!(SQLFetch(s),SUCCESS);
+        let mut n=0i64;assert_eq!(SQLGetData(s,1,-25,(&mut n as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(n,1);
+        assert_eq!(SQLMoreResults(s),NO_DATA);
+        assert_eq!(direct(s,"SELECT COUNT(*) FROM t"),SUCCESS);assert_eq!(SQLFetch(s),SUCCESS);
+        assert_eq!(SQLGetData(s,1,-25,(&mut n as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(n,1);
+        close(e,c,s);
+    }}
+    #[test]fn empty_array_results_are_distinct_and_close_discards_pending(){unsafe{
+        let(e,c,s)=open();assert_eq!(direct(s,"CREATE TABLE t(x BIGINT)"),SUCCESS);
+        assert_eq!(prepare(s,"SELECT x FROM t WHERE x=?"),SUCCESS);
+        let mut values=[1i64,2,3];
+        assert_eq!(SQLSetStmtAttr(s,22,3usize as H,0),SUCCESS);
+        assert_eq!(SQLBindParameter(s,1,1,-25,-5,19,0,values.as_mut_ptr().cast(),0,std::ptr::null_mut()),SUCCESS);
+        assert_eq!(SQLExecute(s),SUCCESS);
+        let mut n=0;assert_eq!(SQLNumResultCols(s,&mut n),SUCCESS);assert_eq!(n,1);
+        assert_eq!(SQLFetch(s),NO_DATA);assert_eq!(SQLMoreResults(s),SUCCESS);
+        assert_eq!(SQLFetch(s),NO_DATA);assert_eq!(SQLCloseCursor(s),SUCCESS);
+        assert_eq!(SQLMoreResults(s),NO_DATA);
+        assert_eq!(SQLExecute(s),SUCCESS);
+        assert_eq!(SQLFreeStmt(s,0),SUCCESS);assert_eq!(SQLMoreResults(s),NO_DATA);
+        close(e,c,s);
+    }}
+
 }
 
 
