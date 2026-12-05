@@ -292,6 +292,14 @@ pub(crate) struct DiskBlocks(Arc<Directory>);
 impl DiskBlocks {
     pub(crate) fn len(&self)->usize {self.0.pages.len()}
     pub(crate) fn same_directory(&self,other:&Self)->bool{Arc::ptr_eq(&self.0,&other.0)}
+    // A shared inode handle and exact immutable extents certify equal
+    // decoded physical coordinates even when DROP/UPDATE reorders pages.
+    pub(crate) fn matching_page_ordinals(&self,old:&Self)->Vec<Option<usize>>{
+        if !Arc::ptr_eq(&self.0.file,&old.0.file){return Vec::new();}
+        let key=|p:&Page|(p.offset,p.length,p.hash_before,p.hash_after,p.rows);
+        let positions=old.0.pages.iter().enumerate().map(|(i,p)|(key(p),i)).collect::<BTreeMap<_,_>>();
+        self.0.pages.iter().map(|p|positions.get(&key(p)).copied()).collect()
+    }
     /// Keep a certified subset of existing physical page references.
     /// The caller accumulates ranges from the retained decoded blocks
     /// while evaluating the mutation, before publishing any changes.

@@ -1562,12 +1562,8 @@ impl Database{
         // another session cannot change this table wrapper's lanes.
         for relation in &s.relations{
             let entry=self.catalog.get_mut(&relation.table).expect("bound relation");
-            let lanes=entry.keys.iter().filter(|key|key.columns.len()==1)
-                .filter_map(|key|{
-                    let logical=key.columns[0];
-                    (!entry.types[logical].is_wide()).then(||wide::start(&entry.types,logical))
-                }).collect();
-            entry.table.configure_index_lanes(lanes);
+            let keys=entry.keys.iter().map(|key|key_lanes(&entry.types,key)).collect();
+            entry.table.configure_index_keys(keys);
         }
         let mut mixed_temporal=false;
         for (a,b) in &s.equalities{

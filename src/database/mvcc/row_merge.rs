@@ -180,7 +180,8 @@ pub(super) fn merge(name:&str,current:&Entry,current_index:&RowIndex,
         resident_index.extend(chunk.iter().map(|(_,stamp)|*stamp));
     }
     let disk=current.table.disk_blocks().map(|d|d.subset(&kept,ranges)).transpose()?;
-    let table=Table::with_base(width,disk,resident)?;
+    let mut table=Table::with_base(width,disk,resident)?;
+    table.inherit_index_cache(&current.table);
     let dirty=dirty_resident.into_iter().map(|i|table.disk_count()+i).collect::<BTreeSet<_>>();
     super::super::validate_keys(&table,&[],&current.types,&current.keys,Some(&dirty))?;
     disk_index.extend(resident_index);

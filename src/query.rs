@@ -9,56 +9,104 @@ use std::sync::{Arc,Mutex};
 
 pub const BLOCK_ROWS: usize = 2048;
 
-// One bounded exact block-posting index per shared table family.
-// The cache is derived state, never authoritative for constraints.
-// Every lookup certifies the current immutable layout before pruning.
+// The index is a bounded, derived exact tuple support. A block support
+// belongs to its immutable physical lanes, never to a transaction ID or
+// a mutable row ordinal. Rebuild only supports whose proofs have expired.
 const MAX_INDEX_ROWS:usize=262_144;
-const MAX_INDEX_POSTINGS:usize=262_144;
-type IndexMemo=Arc<Mutex<Option<Arc<BlockIndex>>>>;
+const MAX_INDEX_CELLS:usize=1_048_576;
+const MAX_INDEX_KEYS:usize=4;
+const MAX_MEMOS:usize=2;
+type IndexMemo=Arc<Mutex<Vec<Arc<BlockIndex>>>>;
+type Tuple=Vec<i64>;
+struct BlockSupport{
+    tuples:Arc<[Tuple]>,
+}
 struct BlockIndex{
-    lane:usize,disk:Option<crate::database::storage::DiskBlocks>,
-    resident:Vec<Column>,postings:BTreeMap<i64,Vec<usize>>,
+    lanes:Vec<usize>,
+    disk:Option<crate::database::storage::DiskBlocks>,
+    resident:Vec<Vec<Column>>,
+    supports:Vec<Arc<BlockSupport>>,
+    // Exact posting lists for the full selected prefix; a range over
+    // the final lane is answered by ordered tuple bounds.
+    postings:BTreeMap<Tuple,Vec<usize>>,
 }
 impl BlockIndex{
-    fn matches(&self,table:&Table,lane:usize)->bool{
-        if self.lane!=lane||self.resident.len()!=table.blocks.len(){return false;}
+    fn matches(&self,table:&Table,lanes:&[usize])->bool{
+        if self.lanes!=lanes||self.resident.len()!=table.blocks.len(){return false;}
         match (&self.disk,&table.disk){
             (None,None)=>{},
             (Some(a),Some(b)) if a.same_directory(b)=>{},
             _=>return false,
         }
-        self.resident.iter().zip(&table.blocks).all(|(old,b)|
-            b.column(lane).is_some_and(|new|old.same_immutable_encoding(new)))
+        self.resident.iter().zip(&table.blocks).all(|(old,b)|Self::same_lanes(old,b,lanes))
     }
-    fn build(table:&Table,lane:usize)->Result<Option<Self>,QueryError>{
-        if table.block_count()<2||table.logical_rows()>MAX_INDEX_ROWS{return Ok(None);}
-        let mut postings=BTreeMap::<i64,Vec<usize>>::new();let mut count=0usize;
-        for id in 0..table.block_count(){
-            let block=table.block_at(id)?;
-            let column=block.column(lane).ok_or(QueryError::MissingColumn(lane))?;
-            // One posting per value and block, not per logical row.
-            if let Some((lo,hi))=column.range(){
-                if lo==hi{
-                    postings.entry(lo).or_default().push(id);count+=1;
-                }else{
-                    for row in 0..column.len(){
-                        if let Some(value)=column.get(row){
-                            let ids=postings.entry(value).or_default();
-                            if ids.last()!=Some(&id){ids.push(id);count+=1;}
-                        }
-                    }
-                }
+    fn same_lanes(old:&[Column],block:&PredicateBlock,lanes:&[usize])->bool{
+        old.len()==lanes.len()&&old.iter().zip(lanes).all(|(column,&lane)|
+            block.column(lane).is_some_and(|new|column.same_immutable_encoding(new)))
+    }
+    fn support(block:&PredicateBlock,lanes:&[usize])->Result<BlockSupport,QueryError>{
+        let columns=lanes.iter().map(|&lane|block.column(lane).ok_or(QueryError::MissingColumn(lane)))
+            .collect::<Result<Vec<_>,_>>()?;
+        let mut tuples=BTreeSet::new();
+        // SQL comparisons to NULL never return TRUE. All selected
+        // physical coordinates must be present in a candidate tuple.
+        for row in 0..block.row_count(){
+            if let Some(tuple)=columns.iter().map(|column|column.get(row)).collect::<Option<Tuple>>(){
+                tuples.insert(tuple);
             }
-            if count>MAX_INDEX_POSTINGS{return Ok(None);}
         }
-        let resident=table.blocks.iter().map(|b|b.column(lane).expect("bound index lane").clone()).collect();
-        Ok(Some(Self{lane,disk:table.disk.clone(),resident,postings}))
+        Ok(BlockSupport{tuples:tuples.into_iter().collect::<Vec<_>>().into()})
     }
-    fn admits(&self,value:i64,id:usize)->bool{
-        self.postings.get(&value).is_some_and(|ids|ids.binary_search(&id).is_ok())
+    fn build(table:&Table,lanes:&[usize],previous:Option<&Self>)->Result<Option<Self>,QueryError>{
+        if lanes.is_empty()||lanes.len()>MAX_INDEX_KEYS||table.block_count()<2||
+            table.logical_rows()>MAX_INDEX_ROWS||table.logical_rows().saturating_mul(lanes.len())>MAX_INDEX_CELLS{
+            return Ok(None);
+        }
+        let previous=previous.filter(|old|old.lanes==lanes);
+        let disk_map=match (previous.and_then(|old|old.disk.as_ref()),table.disk.as_ref()){
+            (Some(old),Some(new))=>new.matching_page_ordinals(old),
+            _=>Vec::new(),
+        };
+        let mut resident=Vec::with_capacity(table.blocks.len());
+        let mut supports=Vec::with_capacity(table.block_count());
+        let mut postings=BTreeMap::<Tuple,Vec<usize>>::new();
+        for id in 0..table.block_count(){
+            let support=if id<table.disk_count(){
+                previous.and_then(|old|disk_map.get(id).copied().flatten()
+                    .and_then(|ordinal|old.supports.get(ordinal)).cloned())
+            }else{
+                let pos=id-table.disk_count();let block=&table.blocks[pos];
+                let columns=lanes.iter().map(|&lane|block.column(lane).expect("bound index lane").clone()).collect();
+                resident.push(columns);
+                previous.and_then(|old|{
+                    let old_disk=old.disk.as_ref().map_or(0,|disk|disk.len());
+                    // The native executor retains unchanged resident
+                    // wrappers in relative order and may move disk pages
+                    // to the resident suffix. Try two certified ordinals;
+                    // a failed proof simply rebuilds that support.
+                    [Some(pos),id.checked_sub(old_disk)].into_iter().flatten()
+                        .find(|&n|old.resident.get(n).is_some_and(|cols|Self::same_lanes(cols,block,lanes)))
+                        .and_then(|n|old.supports.get(old_disk+n)).cloned()
+                })
+            };
+            let support=match support{
+                Some(support)=>support,
+                None=>Arc::new(Self::support(&*table.block_at(id)?,lanes)?),
+            };
+            for tuple in support.tuples.iter(){postings.entry(tuple.clone()).or_default().push(id);}
+            supports.push(support);
+        }
+        Ok(Some(Self{lanes:lanes.to_vec(),disk:table.disk.clone(),resident,supports,postings}))
+    }
+    fn candidates(&self,lower:&[i64],upper:&[i64])->Vec<bool>{
+        let mut bits=vec![false;self.supports.len()];
+        if lower>upper{return bits;}
+        for (_,ids) in self.postings.range(lower.to_vec()..=upper.to_vec()){
+            for &id in ids{bits[id]=true;}
+        }
+        bits
     }
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryError {
@@ -96,7 +144,7 @@ pub struct Table {
     width: usize,
     pub(crate) blocks: Vec<PredicateBlock>,
     disk: Option<crate::database::storage::DiskBlocks>,
-    index_lanes:Vec<usize>,index_memo:IndexMemo,
+    index_lanes:Vec<Vec<usize>>,index_memo:IndexMemo,
 }
 
 pub(crate) enum BlockRef<'a> {
@@ -159,26 +207,44 @@ impl Table {
         self.blocks.get(index-n).map(BlockRef::Borrowed).ok_or(QueryError::InvalidBindings)
     }
 
-    pub(crate) fn configure_index_lanes(&mut self,mut lanes:Vec<usize>){
-        lanes.retain(|&lane|lane<self.width);lanes.sort_unstable();lanes.dedup();
-        self.index_lanes=lanes;
+    pub(crate) fn configure_index_keys(&mut self,mut keys:Vec<Vec<usize>>){
+        keys.retain(|lanes|!lanes.is_empty()&&lanes.iter().all(|&lane|lane<self.width));
+        keys.sort();keys.dedup();self.index_lanes=keys;
     }
-    fn index_candidates(&self,program:Option<&FilterProgram>)->Result<Option<(Arc<BlockIndex>,i64)>,QueryError>{
+    // A replacement Table can share the previous derived memo without
+    // sharing mutable data. All reuse still needs exact lane proofs.
+    pub(crate) fn inherit_index_cache(&mut self,old:&Self){
+        self.index_lanes=old.index_lanes.clone();self.index_memo=old.index_memo.clone();
+    }
+    fn index_candidates(&self,program:Option<&FilterProgram>)->Result<Option<Vec<bool>>,QueryError>{
         if self.index_lanes.is_empty(){return Ok(None);}
         let Some(program)=program else{return Ok(None);};
-        let Some((lane,value))=program.required_equalities().into_iter()
-            .find(|(lane,_)|self.index_lanes.binary_search(lane).is_ok())else{return Ok(None);};
-        // Release the cache lock before reading any disk pages. A
-        // competing snapshot can replace the memo, not its contents.
-        if let Ok(cache)=self.index_memo.lock(){
-            if let Some(index)=cache.as_ref().filter(|index|index.matches(self,lane)){
-                return Ok(Some((index.clone(),value)));
+        let constraints=program.required_integer_bounds();
+        let mut best=None::<(Vec<usize>,Vec<i64>,Vec<i64>)>;
+        for key in &self.index_lanes{
+            let mut lanes=Vec::new();let mut lower=Vec::new();let mut upper=Vec::new();
+            for &lane in key.iter().take(MAX_INDEX_KEYS){
+                let Some(&(lo,hi))=constraints.get(&lane)else{break;};
+                lanes.push(lane);lower.push(lo);upper.push(hi);
+                if lo!=hi{break;} // ordered equality prefix + final range
+            }
+            if !lanes.is_empty()&&best.as_ref().map_or(true,|(old,..)|lanes.len()>old.len()){
+                best=Some((lanes,lower,upper));
             }
         }
-        let Some(index)=BlockIndex::build(self,lane)? else{return Ok(None);};
-        let index=Arc::new(index);
-        if let Ok(mut cache)=self.index_memo.lock(){*cache=Some(index.clone());}
-        Ok(Some((index,value)))
+        let Some((lanes,lower,upper))=best else{return Ok(None);};
+        let previous=self.index_memo.lock().ok().and_then(|cache|
+            cache.iter().find(|index|index.lanes==lanes).cloned());
+        if let Some(index)=previous.as_ref().filter(|index|index.matches(self,&lanes)){
+            return Ok(Some(index.candidates(&lower,&upper)));
+        }
+        let Some(index)=BlockIndex::build(self,&lanes,previous.as_deref())?else{return Ok(None);};
+        let index=Arc::new(index);let candidates=index.candidates(&lower,&upper);
+        if let Ok(mut cache)=self.index_memo.lock(){
+            cache.retain(|old|old.lanes!=lanes);cache.insert(0,index);
+            cache.truncate(MAX_MEMOS);
+        }
+        Ok(Some(candidates))
     }
 
     fn validate_column(&self, col: usize) -> Result<(), QueryError> {
@@ -252,7 +318,7 @@ impl Table {
             Ok(())
         }
         let indexed=self.index_candidates(program)?;
-        let may_visit=|id|indexed.as_ref().map_or(true,|(index,value)|index.admits(*value,id));
+        let may_visit=|id:usize|indexed.as_ref().map_or(true,|bits|bits[id]);
         let disk_count=self.disk_count();
         if let Some(disk)=&self.disk {
             let mut scratch=Vec::new();
@@ -1408,22 +1474,25 @@ mod snapshot_index_tests{
     #[test]
     fn exact_postings_and_snapshot_layout_guard(){
         let mut table=Table::new(1,vec![block(vec![1,3]),block(vec![2,4])]).unwrap();
-        table.configure_index_lanes(vec![0]);
+        table.configure_index_keys(vec![vec![0]]);
         assert_eq!(hit(&mut table,3),vec![0]);
-        let old_index=table.index_memo.lock().unwrap().as_ref().unwrap().clone();
-        assert_eq!(old_index.postings.get(&2),Some(&vec![1]));
+        let old_index=table.index_memo.lock().unwrap()[0].clone();
+        assert_eq!(old_index.postings.get(&vec![2]),Some(&vec![1]));
         let mut snapshot=table.query_view(CacheLimit{entries:8,bitmap_bytes:4096}).unwrap();
-        assert!(old_index.matches(&snapshot,0));
+        assert!(old_index.matches(&snapshot,&[0]));
         table.blocks[0]=block(vec![2,5]);
-        assert!(!old_index.matches(&table,0));
+        assert!(!old_index.matches(&table,&[0]));
         assert_eq!(hit(&mut table,2),vec![0,1]);
+        let updated=table.index_memo.lock().unwrap()[0].clone();
+        assert!(Arc::ptr_eq(&old_index.supports[1],&updated.supports[1]));
+        assert!(!Arc::ptr_eq(&old_index.supports[0],&updated.supports[0]));
         assert_eq!(hit(&mut snapshot,3),vec![0]);
         assert!(hit(&mut table,3).is_empty());
     }
     #[test]
     fn disjunction_and_negation_cannot_prune_by_nonnecessary_atom(){
         let mut table=Table::new(1,vec![block(vec![1]),block(vec![2]),block(vec![3])]).unwrap();
-        table.configure_index_lanes(vec![0]);
+        table.configure_index_keys(vec![vec![0]]);
         let predicate=Predicate::Or(Box::new(eq(1)),Box::new(eq(2)));
         let program=FilterProgram::compile(1,&predicate).unwrap();
         assert!(table.index_candidates(Some(&program)).unwrap().is_none());
@@ -1431,5 +1500,36 @@ mod snapshot_index_tests{
         assert_eq!(ids,vec![0,1]);
         let program=FilterProgram::compile(1,&Predicate::Not(Box::new(eq(1)))).unwrap();
         assert!(table.index_candidates(Some(&program)).unwrap().is_none());
+    }
+
+    #[test]
+    fn composite_prefix_and_final_range_preserve_exact_tuple_support(){
+        let make=|a:Vec<i64>,b:Vec<i64>|PredicateBlock::from_columns(a.len(),
+            vec![Column::from_values(a),Column::from_values(b)],CacheLimit{entries:8,bitmap_bytes:4096}).unwrap();
+        let mut table=Table::new(2,vec![make(vec![1,2],vec![8,9]),make(vec![1,2],vec![9,8])]).unwrap();
+        table.configure_index_keys(vec![vec![0,1]]);
+        let predicate=Predicate::And(Box::new(eq(1)),Box::new(Predicate::Atom(
+            Atom::Compare{column:1,op:Compare::Ge,value:Some(9)})));
+        let program=FilterProgram::compile(2,&predicate).unwrap();
+        assert_eq!(table.index_candidates(Some(&program)).unwrap(),Some(vec![false,true]));
+        let mut ids=Vec::new();table.visit_indexed(Some(&program),|id,_,_|{ids.push(id);Ok(())}).unwrap();
+        assert_eq!(ids,vec![1]);
+        let prefix=FilterProgram::compile(2,&eq(1)).unwrap();
+        assert_eq!(table.index_candidates(Some(&prefix)).unwrap(),Some(vec![true,true]));
+        let unsupported=FilterProgram::compile(2,&Predicate::Atom(Atom::Compare{
+            column:1,op:Compare::Eq,value:Some(9)})).unwrap();
+        assert!(table.index_candidates(Some(&unsupported)).unwrap().is_none());
+    }
+    #[test]
+    fn append_reuses_existing_block_supports(){
+        let mut table=Table::new(1,vec![block(vec![1,2]),block(vec![3,4])]).unwrap();
+        table.configure_index_keys(vec![vec![0]]);
+        assert_eq!(hit(&mut table,4),vec![1]);
+        let old=table.index_memo.lock().unwrap()[0].clone();
+        table.blocks.push(block(vec![4,5]));
+        assert_eq!(hit(&mut table,4),vec![1,2]);
+        let new=table.index_memo.lock().unwrap()[0].clone();
+        assert!(Arc::ptr_eq(&old.supports[0],&new.supports[0]));
+        assert!(Arc::ptr_eq(&old.supports[1],&new.supports[1]));
     }
 }

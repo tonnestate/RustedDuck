@@ -331,7 +331,8 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
     for b in appended{
         dirty.insert(base+resident.len());resident.push(b);
     }
-    let table=Table::with_base(width,disk,resident)?;
+    let mut table=Table::with_base(width,disk,resident)?;
+    table.inherit_index_cache(&entry.table);
     if table.logical_rows()!=count{return Err(error("UPSERT row count mismatch"));}
     super::validate_statement_keys(&table,&[],&entry.types,&entry.keys,Some(&dirty),defer)?;
     entry.table=table;entry.rows=count;entry.dictionary=dictionary;

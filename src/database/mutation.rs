@@ -235,7 +235,8 @@ impl Database {
             // prefix; changed pages become resident copy-on-write blocks.
             // SQL has no ordering guarantee without ORDER BY (unsupported).
             let disk=entry.table.disk_blocks().map(|b|b.subset(&kept,ranges)).transpose()?;
-            let next=Table::with_base(width,disk,resident)?;
+            let mut next=Table::with_base(width,disk,resident)?;
+            next.inherit_index_cache(&entry.table);
             let rows=if deleting{entry.rows.checked_sub(affected).ok_or(QueryError::Overflow)?}
                 else{entry.rows};
             if next.logical_rows()!=rows{return Err(error("mutation row count mismatch"));}

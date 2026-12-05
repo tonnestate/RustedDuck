@@ -1302,16 +1302,27 @@ impl FilterProgram {
     pub fn instruction_count(&self) -> usize { self.instructions.len() }
     pub fn schema_width(&self) -> usize { self.width }
 
-    /// Every returned equality is necessary for root TRUE. OR and
-    /// NOT subtrees deliberately contribute no necessary atoms.
-    pub(crate) fn required_equalities(&self)->Vec<(usize,i64)>{
-        let mut out=Vec::new();let mut seen=vec![false;self.instructions.len()];
-        let mut pending=vec![self.root];
+    /// Necessary closed integer bounds for root TRUE. OR/NOT do not
+    /// contribute, and strict endpoints are adjusted without overflow.
+    pub(crate) fn required_integer_bounds(&self)->BTreeMap<usize,(i64,i64)>{
+        let mut out=BTreeMap::<usize,(i64,i64)>::new();
+        let mut seen=vec![false;self.instructions.len()];let mut pending=vec![self.root];
         while let Some(id)=pending.pop(){
             if std::mem::replace(&mut seen[id],true){continue;}
             match self.instructions[id]{
                 Instruction::And(a,b)=>{pending.push(a);pending.push(b);}
-                Instruction::Atom(Atom::Compare{column,op:Compare::Eq,value:Some(value)})=>out.push((column,value)),
+                Instruction::Atom(Atom::Compare{column,op,value:Some(value)})=>{
+                    let bounds=match op{
+                        Compare::Eq=>(value,value),
+                        Compare::Ge=>(value,i64::MAX),
+                        Compare::Le=>(i64::MIN,value),
+                        Compare::Gt=>value.checked_add(1).map_or((1,0),|lo|(lo,i64::MAX)),
+                        Compare::Lt=>value.checked_sub(1).map_or((1,0),|hi|(i64::MIN,hi)),
+                        Compare::Ne=>continue,
+                    };
+                    let r=out.entry(column).or_insert((i64::MIN,i64::MAX));
+                    r.0=r.0.max(bounds.0);r.1=r.1.min(bounds.1);
+                }
                 _=>{}
             }
         }
