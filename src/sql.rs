@@ -418,6 +418,40 @@ pub(crate) fn quote_identifier(s:&str)->String{
         format!("\"{}\"",s.replace('"',"\"\""))
     }
 }
+/// Statement category for client metadata. It describes the native
+/// grammar's outer statement, not the result row count. WITH and
+/// parenthesized query heads are SELECT in the admitted grammar.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum StatementKind{Select,Insert,Update,Delete,Merge,Create,Alter,Drop,Transaction}
+impl StatementKind{
+    fn from_head(head:Option<&Token>)->Option<Self>{
+        use StatementKind::*;
+        match head{
+            Some(Token::L)=>Some(Select),
+            Some(Token::Word(w))=>Some(match w.as_str(){
+                "select"|"with"|"values"|"table"=>Select,
+                "insert"=>Insert,"update"=>Update,"delete"=>Delete,"merge"=>Merge,
+                "create"=>Create,"alter"=>Alter,"drop"=>Drop,
+                "begin"|"start"|"commit"|"rollback"|"abort"=>Transaction,
+                _=>return None,
+            }),
+            _=>None,
+        }
+    }
+    pub(crate) fn is_mutation(self)->bool{matches!(self,Self::Insert|Self::Update|Self::Delete|Self::Merge)}
+    pub(crate) fn requires_no_parameters(self)->bool{matches!(self,Self::Create|Self::Alter|Self::Drop|Self::Transaction)}
+}
+/// Client results represent the last successfully executed native
+/// statement in a SQL batch. Classify using the same lexical boundaries.
+pub(crate) fn last_statement_kind(text:&str)->Result<Option<StatementKind>,String>{
+    let mut batch=SqlBatch::new(text);
+    let mut kind=None;
+    while let Some(statement)=batch.next()?{
+        kind=StatementKind::from_head(lex_mode(statement,false)?.first());
+    }
+    Ok(kind)
+}
+
 // Yield one statement at a time. A malformed later statement must
 // not suppress already committed earlier statements in a SQL 2.0
 // autocommit batch. Share the lexer's quoting/comment conventions;
