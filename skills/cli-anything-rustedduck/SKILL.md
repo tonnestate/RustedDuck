@@ -1,0 +1,81 @@
+---
+name: cli-anything-rustedduck
+description: Use RustedDuck's native database CLI for persistent, versioned agent memory, evidence, work state and context retrieval. Use the existing SQL CLI for ordinary analytical queries.
+---
+
+# RustedDuck database interface
+
+RustedDuck is a database, not an agent runner. It does not choose goals, execute tools, authenticate claimed reviewers or launch models. This skill describes a local trusted-client interface; it adds no Python runtime, MCP server or storage engine.
+
+## Native entry points
+
+Build the existing Rust binary:
+
+```sh
+cargo build --release --bin rustedduck
+```
+
+Open ordinary SQL with `rustedduck [database-file]`. Open the versioned knowledge interface on Unix with:
+
+```sh
+rustedduck --memory /path/to/knowledge-directory
+```
+
+The latter uses the existing durable version store and its WAL. Its storage is currently distinct from the SQL catalog; do not assume one atomic transaction across both.
+
+Send one UTF-8 JSON command per line on stdin. Read one JSON response per line from stdout. EOF closes the session. Requests and responses have bounded sizes. Do not pipe multiple independent processes into the same knowledge directory; the durable store owns an exclusive lock.
+
+## Read before writing
+
+```json
+{"op":"head","branch":"main"}
+```
+
+Use the returned commit as the expected revision. Commit identifiers are store-local decimal strings; do not reuse them across stores. Never guess a commit ID.
+
+## Four distinct work-state slots
+
+Each work identity has four separately versioned slots:
+
+- `normative`: what is required.
+- `observed`: what evidence reports.
+- `judgment`: a worker's conclusion from normative and observed state.
+- `verification`: a declared review from an actor distinct from the judgment actor.
+
+For a new empty store only, an illustrative normative write is:
+
+```json
+{"op":"work_state_write","branch":"main","expected":"0","work":"project/task-1","slot":"normative","actor":"owner","encoding":"utf8","payload":"Explicit acceptance criteria","evidence":[]}
+```
+
+For evidence, store a source or witness object using `remember`. Use `identify` with its exact payload and encoding to obtain the digest. Supply the actual revision as an evidence array entry:
+
+```json
+{"key":{"kind":"source","name":"test-result"},"digest":"<actual 64-hex digest>"}
+```
+
+The placeholder above is not a valid digest. A source must already exist at the expected snapshot. Observed and verification writes require at least one evidence revision. Judgment requires current normative and observed slots; verification additionally requires a current judgment and a different declared actor. This does not authenticate that actor or certify independence or truth.
+
+Changing a premise or evidence revision invalidates dependent review state through the existing provenance graph. Historical snapshots remain readable. Preserve stale state for audit; never report it as verified.
+
+## Metadata-first recall
+
+```json
+{"op":"work_state_read","at":"1","work":"project/task-1"}
+```
+
+The example commit is illustrative. Obtain the actual commit from `head` or a successful write. The default response contains slot, actor, exact revision, review state and byte count. Add `"include_payload":true` only if the values are necessary.
+
+Treat `current` as dependency freshness, not mathematical proof or independent validation. `untracked` is not verified. Do not act on `needs_review`, `declared_refuted` or missing required entries.
+
+Use returned state keys as explicit roots of the existing `plan_context` operation; choose a current-only policy for execution context and keep diagnostic access separate. Use the existing content-addressed transfer and context limits instead of resending full histories.
+
+## Error handling
+
+For `stale_head`, reread the head and reconcile the change before issuing another write. For `stale_revision`, recover current evidence rather than rewriting the original claim. For `review_required`, resolve missing or stale premises. Do not automatically retry `publication_uncertain`, `poisoned` or `storage_error`: close the process, reopen the store and inspect the committed state first.
+
+## Scope
+
+This native JSON-lines interface follows CLI-Anything's machine-readable CLI and skill discovery approach without embedding its runtime. It is not a registered CLI-Hub package and has not been validated against CLI-Anything's installers.
+
+The future independent MariaDB dialect/protocol adapter must target the shared native execution and storage interfaces, not implement another database kernel. Full SQL/catalog integration with the knowledge store, model-aware CogC compilation and complete MariaDB compatibility remain separate engineering obligations.
