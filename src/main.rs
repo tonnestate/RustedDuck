@@ -558,7 +558,9 @@ fn run_interactive(database:&mut MvccDatabase,db:&mut rustedduck::database::SqlC
             return Err(invalid_cli("interactive SQL input exceeds 1 MiB"));
         }
         let line=std::str::from_utf8(&line).map_err(|_|invalid_cli("interactive SQL input requires UTF-8"))?;
-        if matches!(line.trim(),".edit"|r"\e"){
+        // A command-looking line inside a SQL string, quoted identifier
+        // or block comment is data, never an editor invocation.
+        if matches!(line.trim(),".edit"|r"\e") && !scan_shell_prefix(&pending,false).2{
             if state.safe_mode{
                 state.failed=true;writeln!(err,"ERROR editor disabled in safe mode")?;
                 if state.bail{return Err(invalid_cli("editor disabled in safe mode"));}
@@ -852,7 +854,9 @@ fn edit_shell_sql(source:&str)->io::Result<String>{
     let (program,args)=args.split_first().ok_or_else(||invalid_cli("empty editor command"))?;
     let status=std::process::Command::new(program).args(args).arg(&temp.file).status()?;
     if !status.success(){return Err(io::Error::other(format!("editor exited with {status}")));}
-    let script=read_shell_script(std::fs::File::open(&temp.file)?)?;
+    use std::io::Read;
+    let mut script=String::new();
+    std::fs::File::open(&temp.file)?.take(1024*1024+1).read_to_string(&mut script)?;
     if script.len()>1024*1024{return Err(invalid_cli("edited SQL exceeds 1 MiB"));}
     Ok(script)
 }
@@ -1203,6 +1207,10 @@ fn split_shell(script: &str) -> Vec<(&str, bool)> {
     split_shell_prefix(script,true).0
 }
 fn split_shell_prefix(script:&str,finalize:bool)->(Vec<(&str,bool)>,usize){
+    let (parts,consumed,_)=scan_shell_prefix(script,finalize);
+    (parts,consumed)
+}
+fn scan_shell_prefix(script:&str,finalize:bool)->(Vec<(&str,bool)>,usize,bool){
     let bytes = script.as_bytes();
     let (mut i, mut start, mut depth, mut quote, mut content) = (0, 0, 0usize, 0u8, false);
     let mut result = Vec::new();
@@ -1246,12 +1254,12 @@ fn split_shell_prefix(script:&str,finalize:bool)->(Vec<(&str,bool)>,usize){
     // silently dropping a malformed statement.
     if finalize{
         if content || depth != 0 || quote != 0 {result.push((&script[start..],false));}
-        (result,script.len())
+        (result,script.len(),quote!=0||depth!=0)
     }else{
         // Comments or whitespace that are complete need not be retained.
         // An open quote/block comment or unterminated statement stays pending.
         let consumed=if !content&&depth==0&&quote==0{script.len()}else{start};
-        (result,consumed)
+        (result,consumed,quote!=0||depth!=0)
     }
 }
 
@@ -1811,6 +1819,23 @@ mod sql_cli_tests {
         assert!(input.position()<=1024*1024+1);
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t").unwrap()else{panic!("rows");};
         assert!(rows.is_empty());
+    }
+    #[test]
+    fn editor_commands_inside_multiline_sql_are_literal_data(){
+        let mut database=MvccDatabase::default();let mut db=database.connect();
+        let mut state=ShellState::default();state.safe_mode=true;
+        state.output.set_mode("jsonlines").unwrap();
+        state.prompt.clear();state.continuation.clear();
+        let mut input=io::Cursor::new(b"SELECT 'a\n.edit\n\\e\nb' AS s;\n/* open\n.edit\n*/ SELECT 7 AS n;\n");
+        let (mut out,mut err)=(Vec::new(),Vec::new());
+        run_interactive(&mut database,&mut db,&mut state,&mut input,&mut out,&mut err).unwrap();
+        assert!(err.is_empty());assert!(!state.failed);
+        let output=String::from_utf8(out).unwrap();
+        assert!(output.contains(r#"{"s":"a\n.edit\n\\e\nb"}"#));
+        assert!(output.contains(r#"{"n":7}"#));
+        assert!(scan_shell_prefix("SELECT 'unfinished",false).2);
+        assert!(scan_shell_prefix("/* unfinished",false).2);
+        assert!(!scan_shell_prefix("SELECT 'complete'",false).2);
     }
     #[test]
     fn pager_thresholds_and_extension_diagnostics(){
