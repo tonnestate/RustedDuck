@@ -1,4 +1,4 @@
-//! Minimal line-oriented SQL shell; one complete statement per line.
+//! Native SQL shell with command options, batch scripts and delimited output.
 use rustedduck::database::{MvccDatabase,Limits,ResultSet,Value};
 use std::path::PathBuf;
 use std::io::{self,BufRead,Write};
@@ -24,34 +24,228 @@ fn main()->io::Result<()>{
         #[cfg(not(unix))]
         return Err(io::Error::new(io::ErrorKind::Unsupported,"unified storage requires Unix"));
     }
-    let path=first.map(PathBuf::from);
-    if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck [database-file] | --memory <directory> | --unified <directory>"));}
-    let database=match &path{
-        Some(p)=>MvccDatabase::open(p,Limits::default())
-            .map_err(|e|io::Error::other(format!("{e:?}")))?,
-        None=>MvccDatabase::default(),
-    };
-    let mut db=database.connect();
-    let stdin=io::stdin();let mut stdout=io::stdout().lock();
-    for line in stdin.lock().lines(){
-        let line=line?;let text=line.trim();
-        if text.is_empty(){continue;}
-        if text==".quit"||text==".exit"{break;}
-        if text==".checkpoint"||text==".compact"{
-            match if text==".compact"{database.compact()}else{database.checkpoint()}{
-                Ok(())=>writeln!(stdout,"OK {}",&text[1..])?,
-                Err(e)=>writeln!(stdout,"ERROR {e:?}")?,
+    sql_cli(first.into_iter().chain(args))
+}
+
+#[derive(Clone)]
+struct ShellOutput {
+    separator: String,
+    header: bool,
+    csv: bool,
+    null: Option<String>,
+    quiet_status: bool,
+}
+impl Default for ShellOutput {
+    fn default() -> Self {
+        Self { separator: "\t".into(), header: true, csv: false, null: None, quiet_status: false }
+    }
+}
+impl ShellOutput {
+    fn null_text(&self) -> &str {
+        self.null.as_deref().unwrap_or(if self.csv { "" } else { "NULL" })
+    }
+    fn mode(&mut self, separator: &str, csv: bool) {
+        self.separator = separator.into();
+        self.csv = csv;
+        self.quiet_status = true;
+    }
+    fn row(&self, out: &mut impl Write, cells: &[String]) -> io::Result<()> {
+        for (i, cell) in cells.iter().enumerate() {
+            if i != 0 { write!(out, "{}", self.separator)?; }
+            if self.csv && (cell.contains('"') || cell.contains('\r') || cell.contains('\n')
+                || cell.contains(self.separator.as_str())) {
+                write!(out, "\"{}\"", cell.replace('"', "\"\""))?;
+            } else {
+                write!(out, "{cell}")?;
             }
-            stdout.flush()?;continue;
         }
-        let result=db.execute(text);
-        match result{
-            Ok(ResultSet::Affected(n))=>writeln!(stdout,"OK {n}")?,
-            Ok(ResultSet::Rows{columns,rows})=>{
-                writeln!(stdout,"{}",columns.join("\t"))?;
-                for row in rows{
-                    let cells:Vec<String>=row.into_iter().map(|v|match v{
-                        Value::Null=>"NULL".into(),Value::Integer(n)=>n.to_string(),Value::Count(n)|Value::Unsigned(n)=>n.to_string(),Value::Boolean(b)=>b.to_string(),Value::Text(s)=>s.to_string(),
+        writeln!(out)
+    }
+}
+
+fn invalid_cli(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+const SQL_USAGE: &str = "usage: rustedduck [database-file|:memory:] [options]\n\
+    -c SQL, -s SQL   Execute SQL and exit (repeatable)\n\
+    -cmd SQL        Execute SQL before reading stdin\n\
+    -batch          Read a semicolon-separated SQL script from stdin\n\
+    -no-stdin       Exit after command options\n\
+    -bail           Stop on first SQL error\n\
+    -csv, -tabs, -list   Output format\n\
+    -header, -noheader  Toggle column names\n\
+    -separator TEXT, -nullvalue TEXT\n\
+    -version, -help\n\
+    --memory DIRECTORY | --unified DIRECTORY";
+
+fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
+    let mut path = None;
+    let mut output = ShellOutput::default();
+    let mut commands = Vec::new();
+    let (mut bail, mut batch, mut no_stdin, mut positional) = (false, false, false, false);
+    while let Some(arg) = args.next() {
+        let flag = if positional { None } else { arg.to_str() };
+        match flag {
+            Some("--") => { positional = true; }
+            Some("-help" | "--help" | "-h") => { println!("{SQL_USAGE}"); return Ok(()); }
+            Some("-version" | "--version") => { println!("RustedDuck {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
+            Some("-c" | "-s" | "-cmd" | "-separator" | "-nullvalue") => {
+                let name = flag.expect("matched flag");
+                let value = args.next().ok_or_else(|| invalid_cli(format!("missing argument to {name}")))?
+                    .into_string().map_err(|_| invalid_cli(format!("{name} requires UTF-8")))?;
+                match name {
+                    "-separator" => {
+                        if value.is_empty() || value.contains('\n') || value.contains('\r') {
+                            return Err(invalid_cli("separator must be nonempty and single-line"));
+                        }
+                        output.separator = value;
+                    }
+                    "-nullvalue" => output.null = Some(value),
+                    _ => {
+                        commands.push((value, output.clone(), bail));
+                        if name != "-cmd" { no_stdin = true; }
+                    }
+                }
+            }
+            Some("-batch") => batch = true,
+            Some("-no-stdin") => no_stdin = true,
+            Some("-bail") => bail = true,
+            Some("-csv") => output.mode(",", true),
+            Some("-tabs") => output.mode("\t", false),
+            Some("-list") => output.mode("|", false),
+            Some("-header") => output.header = true,
+            Some("-noheader") => output.header = false,
+            Some(v) if v.starts_with('-') => return Err(invalid_cli(format!("unsupported option {v}"))),
+            _ => {
+                if path.is_some() { return Err(invalid_cli("only one database path is supported")); }
+                path = Some(PathBuf::from(arg));
+            }
+        }
+    }
+    let database = match path.as_deref() {
+        Some(p) if p != std::path::Path::new(":memory:") => MvccDatabase::open(p, Limits::default())
+            .map_err(|e| io::Error::other(format!("{e:?}")))?,
+        _ => MvccDatabase::default(),
+    };
+    let mut db = database.connect();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    let mut failed = false;
+    for (command, format, stop) in commands {
+        failed |= run_sql_script(&mut db, &command, &format, &mut stdout, &mut stderr, stop)?;
+    }
+    if !no_stdin {
+        let stdin = io::stdin();
+        if batch {
+            use std::io::Read;
+            const MAX_SCRIPT: u64 = 64 * 1024 * 1024;
+            let mut script = String::new();
+            stdin.lock().take(MAX_SCRIPT + 1).read_to_string(&mut script)?;
+            if script.len() as u64 > MAX_SCRIPT { return Err(invalid_cli("SQL script exceeds 64 MiB")); }
+            failed |= run_sql_script(&mut db, &script, &output, &mut stdout, &mut stderr, bail)?;
+        } else {
+            // Keep the existing one-statement-per-line interactive protocol.
+            for line in stdin.lock().lines() {
+                let line = line?;
+                let text = line.trim();
+                if text.is_empty() { continue; }
+                if matches!(text, ".quit" | ".exit") { break; }
+                if matches!(text, ".checkpoint" | ".compact") {
+                    let result = if text == ".compact" { database.compact() } else { database.checkpoint() };
+                    match result {
+                        Ok(()) => { if !output.quiet_status { writeln!(stdout, "OK {}", &text[1..])?; } }
+                        Err(e) => {
+                            writeln!(stderr, "ERROR {e:?}")?;
+                            failed = true;
+                            if bail { return Err(io::Error::other("SQL shell command failed")); }
+                        }
+                    }
+                } else {
+                    failed |= run_sql_script(&mut db, text, &output, &mut stdout, &mut stderr, bail)?;
+                }
+                stdout.flush()?;
+            }
+        }
+    }
+    stdout.flush()?;
+    if failed { return Err(io::Error::other("one or more SQL statements failed")); }
+    Ok(())
+}
+
+// The shell lexer recognizes the same quoted strings, quoted identifiers
+// and nested comments as the native SQL lexer. It does not interpret SQL.
+fn split_sql(script: &str) -> Vec<&str> {
+    let bytes = script.as_bytes();
+    let (mut i, mut start, mut depth, mut quote, mut content) = (0, 0, 0usize, 0u8, false);
+    let mut result = Vec::new();
+    while i < bytes.len() {
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if quote != 0 {
+            if c == quote {
+                if next == Some(quote) { i += 2; continue; }
+                quote = 0;
+            }
+        } else if depth > 0 {
+            if c == b'/' && next == Some(b'*') { depth += 1; i += 2; continue; }
+            if c == b'*' && next == Some(b'/') { depth -= 1; i += 2; continue; }
+        } else if c == b'-' && next == Some(b'-') {
+            i += 2;
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { i += 1; }
+            continue;
+        } else if c == b'/' && next == Some(b'*') {
+            depth = 1; i += 2; continue;
+        } else if c == b'\'' || c == b'"' {
+            content = true;
+            quote = c;
+        } else if c == b';' {
+            if content { result.push(&script[start..i + 1]); }
+            start = i + 1;
+            content = false;
+        } else if !c.is_ascii_whitespace() {
+            content = true;
+        }
+        i += 1;
+    }
+    // Send malformed trailing quotes/comments to the engine instead of
+    // silently dropping a malformed statement.
+    if content || depth != 0 || quote != 0 { result.push(&script[start..]); }
+    result
+}
+
+fn run_sql_script(db: &mut rustedduck::database::SqlConnection, script: &str,
+    format: &ShellOutput, out: &mut impl Write, err: &mut impl Write, bail: bool) -> io::Result<bool> {
+    let mut failed = false;
+    for statement in split_sql(script) {
+        match db.execute(statement.trim()) {
+            Ok(ResultSet::Affected(n)) => {
+                if !format.quiet_status { writeln!(out, "OK {n}")?; }
+            }
+            Ok(ResultSet::Rows { columns, rows }) => {
+                if format.header { format.row(out, &columns)?; }
+                for row in rows {
+                    let cells: Vec<String> = row.into_iter().map(|v| shell_cell(v, format.null_text())).collect();
+                    format.row(out, &cells)?;
+                }
+            }
+            Err(e) => {
+                writeln!(err, "ERROR {e:?}")?;
+                failed = true;
+                if bail {
+                    out.flush()?;
+                    return Err(io::Error::other("SQL statement failed"));
+                }
+            }
+        }
+        out.flush()?;
+    }
+    Ok(failed)
+}
+
+fn shell_cell(value: Value, null: &str) -> String {
+    match value {
+        Value::Null=>null.to_owned(),Value::Integer(n)=>n.to_string(),Value::Count(n)|Value::Unsigned(n)=>n.to_string(),Value::Boolean(b)=>b.to_string(),Value::Text(s)=>s.to_string(),
                         Value::Float(k)=>Value::Float(k).as_float().expect("floating value").to_string(),
                         Value::Decimal(d)=>d.to_string(),
                         Value::Date(d)=>rustedduck::temporal::format_date(d),
@@ -74,22 +268,56 @@ fn main()->io::Result<()>{
                         Value::FloatList(items)=>rustedduck::list::float_format(&items),
                         Value::BoolList(items)=>rustedduck::list::bool_format(&items),
                         Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|format!("{:?}",s))).collect::<Vec<_>>().join(", ")),
-                    }).collect();
-                    writeln!(stdout,"{}",cells.join("\t"))?;
-                }
-            }
-            Err(e)=>writeln!(stdout,"ERROR {e:?}")?,
-        }
-        stdout.flush()?;
     }
-    // Dropping the connection discards any uncommitted transaction.
-    // Every successful durable MVCC commit was already published.
-    Ok(())
+}
+
+#[cfg(test)]
+mod sql_cli_tests {
+    use super::*;
+    #[test]
+    fn splits_only_unquoted_semicolons() {
+        let statements = split_sql("SELECT ';''x'; -- ;\n SELECT 2 /* ; /* nested ; */ */; /* trailing */");
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0], "SELECT ';''x';");
+        assert!(statements[1].contains("SELECT 2"));
+        assert_eq!(split_sql("SELECT \"a;b\";").len(), 1);
+        assert_eq!(split_sql("/* unterminated").len(), 1);
+        assert!(split_sql(" -- comment;\n ; /* ok */").is_empty());
+    }
+    #[test]
+    fn csv_escapes_cells_and_headers() {
+        let mut f = ShellOutput::default();
+        f.mode(",", true);
+        let mut out = Vec::new();
+        f.row(&mut out, &["a,b".into(), "x\"y".into(), "one\ntwo".into(), "plain".into()]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "\"a,b\",\"x\"\"y\",\"one\ntwo\",plain\n");
+        assert_eq!(f.null_text(), "");
+        f.null = Some("NULL".into());
+        assert_eq!(shell_cell(Value::Null, f.null_text()), "NULL");
+    }
+    #[test]
+    fn script_executes_multiple_queries_and_propagates_errors() {
+        let database = MvccDatabase::default();
+        let mut db = database.connect();
+        let mut format = ShellOutput::default();
+        format.mode(",", true);
+        format.header = false;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert!(!run_sql_script(&mut db, "SELECT 1; SELECT 2;", &format, &mut out, &mut err, true).unwrap());
+        assert_eq!(out, b"1\n2\n");
+        assert!(err.is_empty());
+        out.clear();
+        assert!(run_sql_script(&mut db, "INVALID SQL; SELECT 3;", &format, &mut out, &mut err, false).unwrap());
+        assert_eq!(out, b"3\n");
+        out.clear();
+        assert!(run_sql_script(&mut db, "INVALID SQL; SELECT 4;", &format, &mut out, &mut err, true).is_err());
+        assert!(out.is_empty());
+    }
 }
 
 
 // Machine-facing interface: one bounded UTF-8 JSON command and one JSON
-// response per line. The existing SQL CLI is unchanged. No tool execution.
+// response per line. Separate from the SQL shell. No tool execution.
 #[cfg(unix)]
 fn memory_line(input:&mut impl BufRead,buf:&mut Vec<u8>,max:usize)->io::Result<Option<bool>>{
     buf.clear();
