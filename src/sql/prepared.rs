@@ -279,35 +279,99 @@ impl PreparedSql{
                     _=>{},
                 }
             }
-            // Only ordinary base relations with known schemas are
-            // admitted here. USING/NATURAL and existence joins change
-            // the visible column space and need their own binder.
-            fn scope(q:&Select,table:&impl Fn(&str)->Option<Columns>)->Option<Scope>{
-                if !q.ctes.is_empty()||q.using_join.is_some()||q.asof||q.positional||
-                    q.joins.iter().any(|j|j.existence()){return None;}
-                let mut seen=BTreeSet::new();let mut result=Vec::new();
-                for r in &q.relations{
-                    if r.derived.is_some()||r.json_source.is_some()||r.series_source.is_some()||
-                        r.unnest_source.is_some()||r.ppr_source.is_some()||!seen.insert(r.alias.clone()){return None;}
-                    result.push((r.alias.clone(),table(super::base_relation_name(&r.table))?));
-                }
-                Some(result)
+            // Metadata scopes contain no rows. A failed or unsupported
+            // CTE still shadows a persistent table with the same name.
+            type LocalSchemas=BTreeMap<String,Option<Columns>>;
+            fn relation_schema(name:&str,locals:&LocalSchemas,table:&dyn Fn(&str)->Option<Columns>)->Option<Columns>{
+                if let Some(base)=name.strip_prefix("\0main."){return table(base);}
+                match locals.get(name){Some(schema)=>schema.clone(),None=>table(name)}
             }
-            fn select(q:&Select,table:&impl Fn(&str)->Option<Columns>,
-                marker:&impl Fn(&str)->Option<usize>,evidence:&mut[Option<LogicalType>]){
-                // WITH definitions can shadow base tables in all set
-                // branches. Do not infer through an unbound CTE scope.
-                if !q.ctes.is_empty(){return;}
-                if let Some(scope)=scope(q,table){
-                    let all=|n:&Name|resolve(&scope,n);
+            fn named_schema(mut columns:Columns,names:Option<&[String]>)->Option<Columns>{
+                if let Some(names)=names{
+                    if names.len()!=columns.len(){return None;}
+                    for ((name,_),alias) in columns.iter_mut().zip(names){*name=alias.clone();}
+                }
+                if columns.is_empty()||columns.len()>256||
+                    columns.iter().any(|(n,_)|!super::catalog_identifier(n))||
+                    columns.iter().map(|(n,_)|n).collect::<BTreeSet<_>>().len()!=columns.len(){return None;}
+                Some(columns)
+            }
+            fn output_schema(q:&Select,scope:&Scope)->Option<Columns>{
+                let mut out=Vec::new();
+                for (i,item) in q.items.iter().enumerate(){
+                    let alias=q.aliases.get(i).and_then(|a|a.as_ref());
+                    let (name,ty)=match item{
+                        Item::Star=>{
+                            for (_,columns) in scope{out.extend(columns.iter().cloned());}
+                            continue;
+                        }
+                        Item::Column(n)=>(n.column.clone(),resolve(scope,n)?),
+                        Item::Expression(Scalar::Cast(e,ty,try_cast))=>
+                            (Scalar::Cast(e.clone(),*ty,*try_cast).label(),*ty),
+                        Item::Aggregate(super::Agg::Count,_)|Item::AggregateExpression(super::Agg::Count,_)=>
+                            ("count".to_owned(),LogicalType::BigInt),
+                        _=>return None,
+                    };
+                    out.push((alias.cloned().unwrap_or(name),ty));
+                    if out.len()>256{return None;}
+                }
+                Some(out)
+            }
+            // Traverse only bounded native SELECT scopes, never run a
+            // query to discover its schema. Unsupported schemas remain
+            // opaque, while their independently known predicates may
+            // still contribute evidence.
+            fn select(q:&Select,table:&dyn Fn(&str)->Option<Columns>,
+                aliases:&BTreeMap<String,LogicalType>,outer:&LocalSchemas,depth:usize,budget:&mut usize,
+                marker:&impl Fn(&str)->Option<usize>,evidence:&mut[Option<LogicalType>])->Option<Columns>{
+                if depth>=16||*budget==0{return None;}
+                *budget-=1;
+                let mut locals=outer.clone();
+                for cte in &q.ctes{
+                    let schema=if cte.recursive{None}else{
+                        select(&cte.source,table,aliases,&locals,depth+1,budget,marker,evidence)
+                            .and_then(|c|named_schema(c,cte.columns.as_deref()))
+                    };
+                    locals.insert(cte.name.clone(),schema);
+                }
+                let mut seen=BTreeSet::new();let mut scope=Some(Vec::new());
+                if q.using_join.is_some()||q.asof||q.positional||q.joins.iter().any(|j|j.existence()){scope=None;}
+                for r in &q.relations{
+                    let schema=if let Some(d)=&r.derived{
+                        if d.lateral{None}else{
+                            // The parser already validated the captured
+                            // token roundtrip, including literal markers.
+                            let charge=1+d.query.len()/4096;
+                            if *budget<charge{None}else{
+                                *budget-=charge;
+                                match super::parse_with_types(&d.query,aliases){
+                                    Ok(Statement::Select(inner))=>select(&inner,table,aliases,&locals,depth+1,budget,marker,evidence)
+                                        .and_then(|c|if r.alias=="\0.set_operand"{Some(c)}else{named_schema(c,d.columns.as_deref())}),
+                                    _=>None,
+                                }
+                            }
+                        }
+                    }else if r.alias=="\0.scalar_unit"{
+                        Some(Vec::new())
+                    }else if r.json_source.is_some()||r.series_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some(){None}
+                    else{relation_schema(&r.table,&locals,table)};
+                    if !seen.insert(r.alias.clone()){scope=None;}
+                    match (&mut scope,schema){
+                        (Some(s),Some(c))=>s.push((r.alias.clone(),c)),
+                        (_,None)=>scope=None,
+                        _=>{},
+                    }
+                }
+                if let Some(scope)=&scope{
+                    let all=|n:&Name|resolve(scope,n);
                     if let Some(c)=&q.filter{condition(c,&all,marker,evidence);}
                     for (stage,a,_,b) in &q.join_expressions{
-                        if let Some(prefix)=scope.get(..= *stage){
+                        if let Some(prefix)=scope.get(..=*stage){
                             comparison(a,b,&|n|resolve(prefix,n),marker,evidence);
                         }
                     }
                     for (stage,e) in &q.join_predicates{
-                        if let Some(prefix)=scope.get(..= *stage){
+                        if let Some(prefix)=scope.get(..=*stage){
                             predicate(e,&|n|resolve(prefix,n),marker,evidence);
                         }
                     }
@@ -315,12 +379,19 @@ impl PreparedSql{
                         if let Item::Expression(e)=item{predicate(e,&all,marker,evidence);}
                     }
                 }
-                // The scalar unit has no catalog entry, but registered
-                // function signatures still determine direct arguments.
                 for item in &q.items{
                     if let Item::Expression(e)|Item::AggregateExpression(_,e)=item{external(e,marker,evidence);}
                 }
-                for (_,branch) in &q.set_ops{select(branch,table,marker,evidence);}
+                let mut output=scope.as_ref().and_then(|s|output_schema(q,s));
+                for (op,branch) in &q.set_ops{
+                    let right=select(branch,table,aliases,&locals,depth+1,budget,marker,evidence);
+                    // Only identical positional domains are certified.
+                    // Differing widths/types and name alignment need the
+                    // native compound type coercion rules.
+                    if op.by_name||!output.as_ref().zip(right.as_ref()).is_some_and(|(l,r)|
+                        l.len()==r.len()&&l.iter().zip(r).all(|((_,a),(_,b))|a==b)){output=None;}
+                }
+                output
             }
             fn target_domains(columns:&Columns,target:Option<&[String]>)->Option<Vec<LogicalType>>{
                 if let Some(target)=target{
@@ -365,9 +436,9 @@ impl PreparedSql{
                             condition(&c,&|n|if n.qualifier.as_deref().map_or(true,|q|q==alias){col(&columns,&n.column)}else{None},&marker,&mut evidence);
                         }
                     }
-                    Statement::Select(q)=>select(&q,&table,&marker,&mut evidence),
+                    Statement::Select(q)=>{select(&q,&table,aliases,&LocalSchemas::new(),0,&mut 4096,&marker,&mut evidence);},
                     Statement::InsertSelect(name,target,by_name,q,_)=>{
-                        select(&q,&table,&marker,&mut evidence);
+                        select(&q,&table,aliases,&LocalSchemas::new(),0,&mut 4096,&marker,&mut evidence);
                         // A single, explicit projection has stable target
                         // positions. Star expansion and set-output coercion
                         // are intentionally not inferred here.
@@ -488,6 +559,28 @@ mod tests{
         assert_eq!(infer("SELECT CAST(?+1 AS BIGINT)"),vec![None]);
     }
     #[test]
+    fn inference_preserves_cte_shadowing_derived_aliases_and_branch_scopes(){
+        use LogicalType as T;
+        let table=|name:&str|match name{
+            "t"=>Some(vec![("id".into(),T::BigInt),("s".into(),T::Varchar)]),
+            "u"=>Some(vec![("id".into(),T::Integer),("v".into(),T::Date)]),
+            _=>None,
+        };
+        let infer=|sql|PreparedSql::new(sql).unwrap().infer_parameter_types(&BTreeMap::new(),table);
+        assert_eq!(infer("WITH a AS (SELECT id FROM t WHERE s=?), b(k) AS (SELECT * FROM a) SELECT k FROM b WHERE k=?"),
+            vec![Some(T::Varchar),Some(T::BigInt)]);
+        assert_eq!(infer("WITH t AS (SELECT id FROM u) SELECT a.id FROM t a JOIN main.t b ON a.id=b.id WHERE a.id=? AND b.id=?"),
+            vec![Some(T::Integer),Some(T::BigInt)]);
+        assert_eq!(infer("WITH t AS (SELECT missing AS id FROM u) SELECT id FROM t WHERE id=?"),vec![None]);
+        assert_eq!(infer("WITH t AS (SELECT id FROM t) SELECT id FROM t WHERE id=?"),vec![Some(T::BigInt)]);
+        assert_eq!(infer("SELECT d.k FROM (SELECT id FROM u WHERE v=?) AS d(k) WHERE d.k=?"),vec![Some(T::Date),Some(T::Integer)]);
+        assert_eq!(infer("WITH q AS (SELECT CAST(1 AS SMALLINT) AS k) SELECT k FROM q WHERE k=?"),vec![Some(T::SmallInt)]);
+        assert_eq!(infer("WITH q AS (SELECT id FROM t UNION ALL SELECT id FROM t) SELECT id FROM q WHERE id=?"),vec![Some(T::BigInt)]);
+        assert_eq!(infer("WITH q AS (SELECT id FROM t UNION ALL SELECT id FROM u) SELECT id FROM q WHERE id=?"),vec![None]);
+        assert_eq!(infer("WITH RECURSIVE t(id) AS (SELECT id FROM u UNION ALL SELECT id FROM t) SELECT id FROM t WHERE id=?"),vec![None]);
+        assert_eq!(infer("SELECT d.k FROM (SELECT id FROM t) AS d(k,k) WHERE d.k=?"),vec![None]);
+    }
+    #[test]
     fn foreign_signature_inference_never_executes_bind_callbacks(){
         use LogicalType as T;
         use crate::bindings::foreign_scalar::{ScalarRegistry,ScalarSpec};
@@ -526,7 +619,7 @@ mod tests{
         assert_eq!(infer("SELECT t.id FROM t JOIN u USING(id) WHERE id=?"),vec![None]);
         assert_eq!(infer("SELECT id FROM t WHERE id=$x UNION ALL SELECT id FROM u WHERE id=$x"),vec![None]);
         assert_eq!(infer("SELECT id FROM t WHERE id=? UNION ALL SELECT id FROM u WHERE id=?"),vec![Some(T::BigInt),Some(T::Integer)]);
-        assert_eq!(infer("WITH t AS (SELECT id FROM u) SELECT id FROM t WHERE id=?"),vec![None]);
+        assert_eq!(infer("WITH t AS (SELECT id FROM u) SELECT id FROM t WHERE id=?"),vec![Some(T::Integer)]);
         assert_eq!(infer("INSERT INTO t(s,id) SELECT ?,?"),vec![Some(T::Varchar),Some(T::BigInt)]);
         assert_eq!(infer("INSERT INTO t BY NAME SELECT ? AS s,? AS id"),vec![Some(T::Varchar),Some(T::BigInt)]);
         assert_eq!(infer("MERGE INTO t USING u ON t.id=u.id AND u.v=? WHEN MATCHED THEN UPDATE SET s=? WHEN NOT MATCHED THEN INSERT VALUES(?,?)"),
