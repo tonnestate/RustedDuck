@@ -255,6 +255,9 @@ struct ShellOutput {
     widths: Vec<i32>,
     max_rows: Option<usize>,
     max_width: usize,
+    agent: bool,
+    max_bytes: usize,
+    max_cell_width: usize,
     columnwise: bool,
     decimal_sep: String,
     thousand_sep: String,
@@ -268,7 +271,7 @@ struct ShellOutput {
 }
 impl Default for ShellOutput {
     fn default() -> Self {
-        Self { separator: "\t".into(), row_separator: "\n".into(), render: "delimited", insert_table: "table".into(), widths: Vec::new(), max_rows: Some(40), max_width: 0, columnwise: false, decimal_sep: ".".into(), thousand_sep: String::new(), changes: false, header: true, csv: false, json: None, trash: false, null: None, quiet_status: false }
+        Self { separator: "\t".into(), row_separator: "\n".into(), render: "delimited", insert_table: "table".into(), widths: Vec::new(), max_rows: Some(40), max_width: 0, agent: false, max_bytes: 0, max_cell_width: 0, columnwise: false, decimal_sep: ".".into(), thousand_sep: String::new(), changes: false, header: true, csv: false, json: None, trash: false, null: None, quiet_status: false }
     }
 }
 impl ShellOutput {
@@ -351,7 +354,7 @@ impl ShellOutput {
     }
 }
 
-const SHELL_HELP:&str=".mode ascii|box|column|csv|duckbox|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|tcl|trash\n.maxrows COUNT\n.maxwidth COUNT\n.last\n.columns\n.rows\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit\n.exit [CODE]\n.help [PATTERN]\n.history [COUNT]\n.prompt MAIN [CONTINUE]\n.singleline\n.multiline\n.startup_text none|version|all\n.safe_mode\n.shell COMMAND\n.system COMMAND\n.sh COMMAND\n.decimal_sep SEP\n.thousand_sep SEP\n.log FILE|stdout|stderr|off\n.pager on|off|automatic|COMMAND\n.edit\n.extension_info FILE\n.extension_abi [--missing]";
+const SHELL_HELP:&str=".mode ascii|box|column|csv|duckbox|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|tcl|trash\n.maxrows COUNT\n.maxbytes COUNT\n.maxcellwidth COUNT\n.maxwidth COUNT\n.last\n.columns\n.rows\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit\n.exit [CODE]\n.help [PATTERN]\n.history [COUNT]\n.prompt MAIN [CONTINUE]\n.singleline\n.multiline\n.startup_text none|version|all\n.safe_mode\n.shell COMMAND\n.system COMMAND\n.sh COMMAND\n.decimal_sep SEP\n.thousand_sep SEP\n.log FILE|stdout|stderr|off\n.pager on|off|automatic|COMMAND\n.edit\n.extension_info FILE\n.extension_abi [--missing]";
 
 fn invalid_cli(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -362,6 +365,7 @@ const SQL_USAGE: &str = "usage: rustedduck [database-file|:memory:] [options]\n\
     -cmd SQL        Execute SQL before reading stdin\n\
     -batch          Read a semicolon-separated SQL script from stdin\n\
     -interactive    Force interactive input\n\
+    -agent, -no-agent  Control agent-oriented terminal output\n\
     -safe           Disable external shell commands\n\
     -init FILE, -no-init  Control startup SQL\n\
     -no-stdin       Exit after command options\n\
@@ -450,6 +454,7 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
     let (mut batch, mut no_stdin, mut positional) = (false, false, false);
     let mut interactive_override=None;
     let mut explicit_format=false;
+    let mut agent_override=None;
     while let Some(arg) = args.next() {
         let flag = if positional { None } else { arg.to_str() };
         match flag {
@@ -473,6 +478,8 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
             Some("-interactive") => {batch=false;interactive_override=Some(true);}
             Some("-no-init") => no_init=true,
             Some("-safe") => safe_mode=true,
+            Some("-agent") => agent_override=Some(true),
+            Some("-no-agent") => agent_override=Some(false),
             Some("-init") => {
                 let file=args.next().ok_or_else(||invalid_cli("missing -init file"))?;
                 init=Some(PathBuf::from(file));no_init=false;
@@ -506,7 +513,15 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let mut state = ShellState { path, safe_mode, ..ShellState::default() };
-    if interactive&&!explicit_format{state.output.set_mode("duckbox")?;}
+    let env_mode=std::env::var("DUCKDB_AGENT_MODE").ok();
+    let env_override=env_mode.as_deref().and_then(agent_env_mode);
+    let agent_marker=agent_environment_marker();
+    state.output.agent=agent_override.or(env_override)
+        .unwrap_or(!explicit_format&&!io::stdout().is_terminal()&&agent_marker.is_some());
+    if state.output.agent{
+        state.output.set_mode("markdown")?;state.output.max_rows=Some(1000);
+        state.output.max_bytes=10000;state.output.max_cell_width=500;
+    }else if interactive&&!explicit_format{state.output.set_mode("duckbox")?;}
     // An explicit -init is always loaded; the normal startup file is optional.
     // Machine-facing --memory and --unified bypass this SQL shell completely.
     if !no_init&&!state.safe_mode{
@@ -517,12 +532,16 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
             run_shell_script(&mut database,&mut db,&mut state,&script,&mut stdout,&mut stderr,0)?;
         }
     }
+    if state.output.agent&&state.startup_text!="none"&&!state.quit{
+        let reason=if agent_override.is_some(){"-agent"}else if env_override.is_some(){"DUCKDB_AGENT_MODE"}else{agent_marker.unwrap_or("agent environment")};
+        writeln!(stderr,"rustedduck agent mode on ({reason}); -no-agent turns it off, .help agent explains the output")?;
+    }
     for action in actions {
         if state.quit { break; }
         match action {
             ShellAction::Command(sql) =>
                 run_shell_script(&mut database, &mut db, &mut state, &sql, &mut stdout, &mut stderr, 0)?,
-            ShellAction::Mode(mode) => state.output.set_mode(&mode)?,
+            ShellAction::Mode(mode) => {if !state.output.agent{state.output.set_mode(&mode)?;}}
             ShellAction::Header(v) => state.output.header = v,
             ShellAction::Separator(v) => state.output.separator = v,
             ShellAction::Null(v) => state.output.null = Some(v),
@@ -540,7 +559,7 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
                 if state.startup_text=="all"{writeln!(stdout,"Enter .help for usage hints.")?;}
             }
             state.interactive_history=true;
-            state.pager_allowed=io::stdout().is_terminal();
+            state.pager_allowed=io::stdout().is_terminal()&&!state.output.agent;
             run_interactive(&mut database,&mut db,&mut state,&mut stdin.lock(),&mut stdout,&mut stderr)?;
         }
     }
@@ -1059,6 +1078,16 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
                 _=>return Err(invalid_cli("maxrows must be -1 or 0..1000000")),
             };
         }
+        [".maxbytes", n]=>{
+            let n=n.parse::<usize>().map_err(|_|invalid_cli("invalid byte limit"))?;
+            if n>64*1024*1024{return Err(invalid_cli("maxbytes must be 0..67108864"));}
+            state.output.max_bytes=n;
+        }
+        [".maxcellwidth", n]=>{
+            let n=n.parse::<usize>().map_err(|_|invalid_cli("invalid cell width"))?;
+            if n>1_048_576{return Err(invalid_cli("maxcellwidth must be 0..1048576"));}
+            state.output.max_cell_width=n;
+        }
         [".maxwidth", n] => {
             let n=n.parse::<usize>().map_err(|_|invalid_cli("invalid width limit"))?;
             if n>16384{return Err(invalid_cli("maxwidth must be 0..16384"));}
@@ -1155,6 +1184,14 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
             writeln!(target, "{}", rest.join(" "))?;
             target.flush()?;
         }
+        [".help","agent"]=>{
+            writeln!(out,"agent mode: {}",if state.output.agent{"on"}else{"off"})?;
+            writeln!(out,"Markdown with typed headers; maxrows {}, maxbytes {}, maxcellwidth {}.",
+                state.output.max_rows.map_or_else(||"-1".into(),|n|n.to_string()),state.output.max_bytes,state.output.max_cell_width)?;
+            writeln!(out,".maxrows -1 and .maxbytes 0 remove display caps; .maxcellwidth 0 disables cell truncation.")?;
+            writeln!(out,"Omitted rows are counted; the complete materialized result is fingerprinted independently of row order. Errors are JSON on stderr.")?;
+            writeln!(out,"-agent / -no-agent override DUCKDB_AGENT_MODE; explicit output flags disable automatic detection.")?;
+        }
         [".help"] | [".help", "-all"] => writeln!(out,"{SHELL_HELP}")?,
         [".help", pattern] | [".help", "-all", pattern] => {
             let pattern=pattern.trim_start_matches('.');
@@ -1185,9 +1222,10 @@ fn run_shell_script(database: &mut MvccDatabase, db: &mut rustedduck::database::
         if dot {
             if let Err(e) = run_dot(database, db, state, statement.trim(), out, err, depth) {
                 state.failed = true;
-                let diagnostic=format!("ERROR {e}\n");
-                err.write_all(diagnostic.as_bytes())?;
-                write_shell_log(&mut state.log,out,diagnostic.as_bytes())?;
+                let mut diagnostic=Vec::new();
+                shell_diagnostic(&mut diagnostic,state.output.agent,"CLI",&e.to_string())?;
+                err.write_all(&diagnostic)?;
+                write_shell_log(&mut state.log,out,&diagnostic)?;
                 if state.bail { return Err(e); }
             }
         } else {
@@ -1296,13 +1334,18 @@ fn run_sql_script_paged(db:&mut rustedduck::database::SqlConnection,script:&str,
     retained:&mut Option<DuckboxResult>,pager:Option<&PagerConfig>)->io::Result<bool>{
     let mut failed = false;
     for statement in split_sql(script) {
-        let executed=if format.render=="duckbox"{db.execute_typed(statement.trim())}
+        let executed=if format.render=="duckbox"||format.agent&&format.render=="markdown"{db.execute_typed(statement.trim())}
             else{db.execute(statement.trim()).map(|r|(Vec::new(),r))};
         match executed {
             Ok((_,ResultSet::Affected(n))) => {
                 if !format.quiet_status || format.changes { writeln!(out, "OK {n}")?; }
             }
             Ok((types,ResultSet::Rows { columns, rows })) => {
+                if format.agent&&format.render=="markdown"{
+                    render_agent_rows(format,out,&columns,&types,&rows)?;
+                    *retained=Some(DuckboxResult{types,columns,rows});
+                    continue;
+                }
                 if format.render=="duckbox"{
                     let result=DuckboxResult{types,columns,rows};
                     with_shell_pager(out,pager,result.rows.len(),result.columns.len(),true,|target|render_duckbox(format,target,&result))?;
@@ -1319,7 +1362,13 @@ fn run_sql_script_paged(db:&mut rustedduck::database::SqlConnection,script:&str,
                 })?;
             }
             Err(e) => {
-                writeln!(err, "ERROR {e:?}")?;
+                let message=format!("{e:?}");
+                let category=match &e{
+                    rustedduck::database::DatabaseError::Sql(_)=>"SQL",
+                    rustedduck::database::DatabaseError::Query(_)=>"Execution",
+                    rustedduck::database::DatabaseError::Io(_)=>"IO",
+                };
+                shell_diagnostic(err,format.agent,category,&message)?;
                 failed = true;
                 if bail {
                     out.flush()?;
@@ -1574,6 +1623,111 @@ fn render_duckbox(f:&ShellOutput,out:&mut dyn Write,result:&DuckboxResult)->io::
     for values in &cells{row(out,values,true)?;}
     rule(out,"└","┴","┘")?;
     writeln!(out,"{count} rows, {n} columns{}",if hidden{format!(" ({visible} shown)")}else{String::new()})?;
+    out.flush()
+}
+fn agent_env_mode(value:&str)->Option<bool>{
+    match value.to_ascii_lowercase().as_str(){
+        "1"|"on"|"true"|"yes"=>Some(true),"0"|"off"|"false"|"no"=>Some(false),_=>None,
+    }
+}
+fn agent_environment_marker()->Option<&'static str>{
+    ["AI_AGENT","AGENT","CLAUDECODE","CODEX_CI","CODEX_SANDBOX","CODEX_THREAD_ID","CURSOR_AGENT","GEMINI_CLI",
+        "COPILOT_AGENT","COPILOT_CLI","COPILOT_AGENT_SESSION_ID"].into_iter()
+        .find(|key|std::env::var_os(key).is_some_and(|v|!v.is_empty()))
+}
+fn shell_diagnostic(out:&mut impl Write,agent:bool,kind:&str,message:&str)->io::Result<()>{
+    if !agent{return writeln!(out,"ERROR {message}");}
+    write!(out,"{{\"exception_type\":")?;json_string(out,kind)?;
+    write!(out,",\"exception_message\":")?;json_string(out,message)?;writeln!(out,"}}")
+}
+// Same byte-hash constants and positional row mixing as DuckDB v2.0.1
+// src/common/types/hash.cpp and tools/shell/shell_renderer.cpp.
+// The byte-hash seed is credited upstream to Martin Ankerl, MIT 2018-2021.
+// Hashes agree when the logical VARCHAR spellings agree. They are a
+// diagnostic fingerprint, not a cryptographic proof of equality.
+fn agent_mix(mut n:u64)->u64{
+    for _ in 0..2{n^=n>>32;n=n.wrapping_mul(0xd6e8feb86659fd93);}
+    n^(n>>32)
+}
+fn agent_bytes(bytes:&[u8])->u64{
+    let mut h=0xe17a1465u64^(bytes.len() as u64).wrapping_mul(0xc6a4a7935bd1e995);
+    for chunk in bytes.chunks(8){
+        let mut lane=[0;8];lane[..chunk.len()].copy_from_slice(chunk);
+        h=(h^u64::from_le_bytes(lane)).wrapping_mul(0xd6e8feb86659fd93);
+    }
+    agent_mix(h)
+}
+fn agent_clip(s:&str,limit:usize)->String{
+    if limit==0{return shell_markdown_escape(s);}
+    let n=s.chars().count();
+    if n<=limit{return shell_markdown_escape(s);}
+    let end=s.char_indices().nth(limit).map_or(s.len(),|(i,_)|i);
+    format!("{}…(+{} chars)",shell_markdown_escape(&s[..end]),n-limit)
+}
+fn agent_line(f:&ShellOutput,row:&[Value])->(String,u64){
+    let mut line=String::from("|");let mut hash=0u64;
+    for value in row{
+        let text=shell_cell(value.clone(),f.null_text());
+        let value_hash=if matches!(value,Value::Null){0x9E3779B97F4A7C15}else{agent_bytes(text.as_bytes())};
+        hash=agent_mix(hash^value_hash);
+        line.push_str(&agent_clip(&text,f.max_cell_width));line.push('|');
+    }
+    line.push('\n');(line,hash)
+}
+fn render_agent_rows(f:&ShellOutput,out:&mut impl Write,columns:&[String],
+    types:&[rustedduck::types::LogicalType],rows:&[Vec<Value>])->io::Result<()>{
+    if types.len()!=columns.len()||rows.iter().any(|r|r.len()!=columns.len()){
+        return Err(io::Error::other("agent result/schema mismatch"));
+    }
+    if f.header{
+        write!(out,"|")?;
+        for (c,&t) in columns.iter().zip(types){write!(out,"{}:{}|",shell_markdown_escape(c),duckbox_type(t))?;}
+        writeln!(out)?;write!(out,"|")?;
+        for _ in columns{write!(out,"---|")?;}writeln!(out)?;
+    }
+    let count=rows.len();let max_rows=f.max_rows.unwrap_or(usize::MAX);
+    let byte_cap=f.max_bytes;
+    let direct=byte_cap==0&&max_rows>=count;
+    let mut head=Vec::<String>::new();let mut head_bytes=0usize;
+    let mut tail=std::collections::VecDeque::<String>::new();
+    let tail_limit=20.min(max_rows/2);
+    let mut hash=0u64;
+    let mut hint=None;
+    for row in rows{
+        let (line,row_hash)=agent_line(f,row);hash=hash.wrapping_add(row_hash);
+        if direct{out.write_all(line.as_bytes())?;continue;}
+        if hint.is_none(){
+            if head.len()>=max_rows{hint=Some(".maxrows -1 for all");}
+            else if byte_cap!=0&&!head.is_empty()&&head_bytes.saturating_add(line.len())>byte_cap{hint=Some(".maxbytes 0 for all");}
+            else{head_bytes=head_bytes.saturating_add(line.len());head.push(line.clone());}
+        }
+        if tail_limit!=0{
+            if tail.len()==tail_limit{tail.pop_front();}
+            tail.push_back(line);
+        }
+    }
+    if let Some(hint)=hint{
+        let head_max=20.min(max_rows.saturating_sub(tail_limit));
+        let half=byte_cap/2;
+        let mut bytes=0usize;let mut shown_head=0usize;
+        for line in head.iter().take(head_max){
+            if byte_cap!=0&&shown_head>0&&bytes.saturating_add(line.len())>half{break;}
+            out.write_all(line.as_bytes())?;bytes=bytes.saturating_add(line.len());shown_head+=1;
+        }
+        let mut shown_tail=0usize;bytes=0;
+        for line in tail.iter().rev(){
+            if shown_head+shown_tail>=count||byte_cap!=0&&bytes.saturating_add(line.len())>half{break;}
+            bytes=bytes.saturating_add(line.len());shown_tail+=1;
+        }
+        let omitted=count-shown_head-shown_tail;
+        if omitted>0{writeln!(out,"|… {omitted} rows omitted …|")?;}
+        for line in tail.iter().skip(tail.len()-shown_tail){out.write_all(line.as_bytes())?;}
+        if shown_tail>0{writeln!(out,"first {shown_head} and last {shown_tail} of {count} rows ({hint}), hash {hash:016x}")?;}
+        else{writeln!(out,"first {shown_head} of {count} rows ({hint}), hash {hash:016x}")?;}
+    }else{
+        if !direct{for line in head{out.write_all(line.as_bytes())?;}}
+        if count==0||count>=10{writeln!(out,"{count} rows, hash {hash:016x}")?;}
+    }
     out.flush()
 }
 fn render_shell_rows(f:&ShellOutput,out:&mut impl Write,columns:&[String],rows:Vec<Vec<Value>>)->io::Result<()>{
@@ -1855,6 +2009,24 @@ mod sql_cli_tests {
         assert!(scan_shell_prefix("SELECT 'unfinished",false).2);
         assert!(scan_shell_prefix("/* unfinished",false).2);
         assert!(!scan_shell_prefix("SELECT 'complete'",false).2);
+    }
+    #[test]
+    fn agent_output_caps_are_explicit_and_hash_is_order_independent(){
+        use rustedduck::types::LogicalType as T;
+        let mut f=ShellOutput::default();f.agent=true;f.set_mode("markdown").unwrap();
+        f.max_rows=Some(2);f.max_bytes=0;f.max_cell_width=3;
+        let rows=(0..4).map(|i|vec![Value::Integer(i),Value::Text("abcdef".into())]).collect::<Vec<_>>();
+        let mut a=Vec::new();
+        render_agent_rows(&f,&mut a,&["id".into(),"name".into()],&[T::BigInt,T::Varchar],&rows).unwrap();
+        let a=String::from_utf8(a).unwrap();
+        assert!(a.contains("|id:BIGINT|name:VARCHAR|"));
+        assert!(a.contains("abc…(+3 chars)"));assert!(a.contains("2 rows omitted"));
+        let mut reversed=rows.clone();reversed.reverse();let mut b=Vec::new();
+        render_agent_rows(&f,&mut b,&["id".into(),"name".into()],&[T::BigInt,T::Varchar],&reversed).unwrap();
+        let b=String::from_utf8(b).unwrap();
+        assert_eq!(a.rsplit_once("hash ").unwrap().1,b.rsplit_once("hash ").unwrap().1);
+        let mut err=Vec::new();shell_diagnostic(&mut err,true,"SQL","a\"b").unwrap();
+        assert_eq!(err,b"{\"exception_type\":\"SQL\",\"exception_message\":\"a\\\"b\"}\n");
     }
     #[test]
     fn pager_thresholds_and_extension_diagnostics(){
