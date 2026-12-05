@@ -537,6 +537,10 @@ impl TransferMeter{
     fn remaining_phase_states(&self,local:usize)->usize{
         self.batch.as_ref().map_or(local,|b|local.min(b.states.load(Ordering::Relaxed)))
     }
+    fn remaining_phase_work(&self)->usize{
+        let local=self.budget.work.saturating_sub(self.stats.work);
+        self.batch.as_ref().map_or(local,|b|local.min(b.work.load(Ordering::Relaxed)))
+    }
     // Detached search trials reserve their complete bounded allowance
     // before running, then refund the unused part. They must not
     // independently charge the shared ledger a second time.
@@ -2580,6 +2584,14 @@ pub struct SymbolicQuadraticStats{
     pub separator_local_evaluations:usize,
     pub separator_local_reuses:usize,
     pub separator_work:usize,
+    /// Route selection is based on logical operation proxies.
+    pub cost_decisions:usize,
+    pub direct_contractions:usize,
+    /// Subset of branch_states; not an additional state charge.
+    pub direct_states:usize,
+    pub direct_work:usize,
+    pub gauss_contractions:usize,
+    pub selected_separator_cost:usize,
     /// Opt-in, scoped parallel execution telemetry.
     pub parallel_batches:usize,
     pub parallel_jobs:usize,
@@ -3626,7 +3638,9 @@ fn merge_phase_parallel_stats(stats:&mut SymbolicQuadraticStats,local:&SymbolicQ
     add!(gauss_sums,branch_states,feedback_branches,component_splits,
         component_evaluations,component_memo_hits,parallel_shared_memo_hits,separator_trials,
         separator_splits,separator_states,separator_local_evaluations,
-        separator_local_reuses,separator_work);
+        separator_local_reuses,separator_work,cost_decisions,direct_contractions,direct_states,
+        direct_work,gauss_contractions);
+    stats.selected_separator_cost=stats.selected_separator_cost.saturating_add(local.selected_separator_cost);
     stats.maximum_component_rank=stats.maximum_component_rank.max(local.maximum_component_rank);
     stats.maximum_separator_rank=stats.maximum_separator_rank.max(local.maximum_separator_rank);
     // Memo entries/terms are live in the parent's cache only.
@@ -3787,11 +3801,76 @@ struct PhaseSeparatorPlan{
     coordinates:Vec<usize>,
     groups:Vec<PhaseSeparatorGroup>,
     maximum_rank:usize,
+    estimated_work:u128,
 }
 
 const PHASE_SEPARATOR_CANDIDATES:usize=12;
 const PHASE_SEPARATOR_TRIALS:usize=64;
 const PHASE_SEPARATOR_WIDTH:usize=6;
+
+/// The direct and Gauss work formulas are shared by planning and
+/// execution. Estimates are logical work proxies, not wall-clock
+/// timings. Saturation is used only for cost ranking, never for a
+/// mathematical count.
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+struct PhaseCost{
+    work:u128,
+    states:u128,
+}
+
+fn phase_cost_states(bits:usize)->u128{
+    1u128.checked_shl(u32::try_from(bits).unwrap_or(u32::MAX)).unwrap_or(u128::MAX)
+}
+
+fn phase_gauss_cost(rank:usize,rows:usize)->PhaseCost{
+    let d=(rank as u128)+1;
+    let h=rows as u128;
+    let sums=phase_cost_states(rows);
+    let per_sum=d.saturating_pow(3).saturating_mul(8);
+    let prep=h.saturating_pow(2).saturating_mul(d).saturating_mul(4);
+    PhaseCost{work:prep.saturating_add(sums.saturating_mul(per_sum)),states:sums}
+}
+
+const MAX_DIRECT_PHASE_RANK:usize=20;
+
+fn phase_direct_cost(rank:usize,rows:usize,terms:usize)->PhaseCost{
+    let states=phase_cost_states(rank);
+    let setup=(rank as u128).saturating_add(rows as u128)
+        .saturating_add((terms as u128).saturating_mul(4));
+    let per_state=1u128.saturating_add(rows as u128).saturating_add(terms as u128);
+    PhaseCost{work:setup.saturating_add(states.saturating_mul(per_state)),states}
+}
+
+fn phase_cost_fits(cost:PhaseCost,work:usize,states:usize)->bool{
+    cost.work<=work as u128&&cost.states<=states as u128
+}
+
+/// Estimate local response work, rather than multiplying every
+/// subproblem by all global boundary assignments. Local equations
+/// can shrink further after conditioning, so this estimate is not
+/// an upper bound or a feasibility certificate for recursion.
+fn phase_separator_cost(groups:&[PhaseSeparatorGroup],scopes:&[Vec<usize>],k:usize,
+    m:&mut TransferMeter)->Result<u128,Gf2Error>
+{
+    let states=phase_cost_states(k);
+    let mut total=states.saturating_mul((groups.len() as u128)+1);
+    for group in groups{
+        m.work(1)?;
+        let mut terms=0usize;
+        for &i in &group.rows{
+            m.work(1)?;
+            // Whole-equation scope size is a cheap structural proxy
+            // for the number of terms that survive conditioning.
+            terms=terms.saturating_add(scopes.get(i).ok_or(Gf2Error::NonIntegral)?.len().max(1));
+        }
+        let direct=phase_direct_cost(group.rank,group.rows.len(),terms).work;
+        let gauss=phase_gauss_cost(group.rank,group.rows.len()).work;
+        let local=direct.min(gauss).saturating_add((terms as u128).saturating_mul((k as u128)+1));
+        total=total.saturating_add(phase_cost_states(group.mask.count_ones() as usize)
+            .saturating_mul(local));
+    }
+    Ok(total)
+}
 
 /// Prepare exact incidence sets once per search, with all variables
 /// in each equation joined even when they occur in separate terms.
@@ -3882,13 +3961,13 @@ fn certify_phase_separator(scopes:&[Vec<usize>],rank:usize,mut coordinates:Vec<u
     let mut groups:Vec<_>=groups.into_values().collect();
     m.work(groups.len())?;
     groups.sort_by_key(|g|g.rank);
-    Ok(Some(PhaseSeparatorPlan{coordinates,groups,maximum_rank}))
+    let estimated_work=phase_separator_cost(&groups,scopes,coordinates.len(),m)?;
+    Ok(Some(PhaseSeparatorPlan{coordinates,groups,maximum_rank,estimated_work}))
 }
 
-/// Search increasing widths, within a shared capped
-/// candidate allowance. The highest incidence coordinates are tried
-/// first. A successful smaller separator is preferred to a larger
-/// one. For a fixed width, retain the smallest largest component.
+/// Search increasing widths, within a shared capped candidate
+/// allowance. Compare projected-response work across certified cuts.
+/// Tie-break by width, largest residual rank, then coordinate IDs.
 /// An interrupted search keeps its best already certified cut.
 fn find_phase_separator(rows:&[SparsePhase],rank:usize,max_width:usize,
     trials:&mut usize,m:&mut TransferMeter)->Result<Option<PhaseSeparatorPlan>,Gf2Error>
@@ -3907,7 +3986,9 @@ fn find_phase_separator(rows:&[SparsePhase],rank:usize,max_width:usize,
             let coordinates=indices.iter().map(|&i|candidates[i]).collect();
             match certify_phase_separator(&scopes,rank,coordinates,m){
                 Ok(Some(plan))=>{
-                    if best.as_ref().map_or(true,|old|plan.maximum_rank<old.maximum_rank){
+                    if best.as_ref().map_or(true,|old|
+                        (plan.estimated_work,plan.coordinates.len(),plan.maximum_rank,&plan.coordinates)
+                        <(old.estimated_work,old.coordinates.len(),old.maximum_rank,&old.coordinates)){
                         best=Some(plan);
                     }
                 }
@@ -3920,9 +4001,8 @@ fn find_phase_separator(rows:&[SparsePhase],rank:usize,max_width:usize,
             indices[i]+=1;
             for j in i+1..width{indices[j]=indices[j-1]+1;}
         }
-        if best.is_some(){return Ok(best);}
     }
-    Ok(None)
+    Ok(best)
 }
 
 fn try_phase_separator(rows:&[SparsePhase],rank:usize,depth:usize,
@@ -4163,6 +4243,53 @@ fn count_phase_separator(rows:&[SparsePhase],plan:PhaseSeparatorPlan,
     Ok(Some(sum))
 }
 
+/// Direct exact enumeration of a small active coordinate domain.
+/// Compile each squarefree monomial to a packed bit mask once.
+/// For assignment x a monomial is true iff all its bits are in x;
+/// XOR evaluates the polynomial and every row must vanish.
+/// The full work and state charge is admitted before enumeration.
+/// Unused ambient coordinates are accounted for by the caller.
+fn count_phase_direct(rows:&[SparsePhase],used:&BTreeSet<usize>,free:usize,
+    terms:usize,stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)
+    ->Result<TransferNatural,Gf2Error>
+{
+    let rank=used.len();
+    if rank>MAX_DIRECT_PHASE_RANK||rank>free{return Err(Gf2Error::InvalidShape);}
+    let cost=phase_direct_cost(rank,rows.len(),terms);
+    let work=usize::try_from(cost.work).map_err(|_|Gf2Error::StateBudget)?;
+    let remaining=m.budget.interface_states.checked_sub(stats.branch_states)
+        .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
+    let states=state_count(rank,m.remaining_phase_states(remaining))?;
+    m.work(work)?;
+    m.phase_states(states)?;
+    let ids:BTreeMap<_,_>=used.iter().enumerate().map(|(i,&v)|(v,i)).collect();
+    let mut masks=Vec::with_capacity(rows.len());
+    for row in rows{
+        let mut compiled=Vec::with_capacity(row.len());
+        for &term in row{
+            let mut mask=0usize;
+            visit_phase_variables(term,|v,_|{
+                let p=ids.get(&v).ok_or(Gf2Error::NonIntegral)?;
+                mask|=1usize<<*p;
+                Ok(())
+            })?;
+            compiled.push(mask);
+        }
+        masks.push(compiled);
+    }
+    let mut count=0u128;
+    for x in 0..states{
+        if masks.iter().all(|row|!row.iter().fold(false,|p,&mask|p^(x&mask==mask))){
+            count+=1;
+        }
+    }
+    stats.branch_states=stats.branch_states.checked_add(states).ok_or(Gf2Error::StateBudget)?;
+    stats.direct_states=stats.direct_states.checked_add(states).ok_or(Gf2Error::StateBudget)?;
+    stats.direct_work=stats.direct_work.checked_add(work).ok_or(Gf2Error::StateBudget)?;
+    stats.direct_contractions=stats.direct_contractions.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+    Ok(TransferNatural::Exact(count).mul(transfer_free_multiplier(free-rank)))
+}
+
 /// Count the residual on its free domain. Branches are disjoint,
 /// and each fixed bit removes exactly one free dimension. Count
 /// branch assignments and Gauss sums against one shared allowance.
@@ -4176,9 +4303,11 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
     if rank>free{return Err(Gf2Error::NonIntegral);}
     if rows.is_empty(){return Ok(Some(transfer_free_multiplier(free)));}
     let mut frequency=BTreeMap::<usize,usize>::new();
+    let mut terms=0usize;
     for row in &rows{
         for &term in row{
             m.work(1)?;
+            terms=terms.checked_add(1).ok_or(Gf2Error::StateBudget)?;
             if let PhaseTerm::Triple(a,b,c)=term{
                 for x in [a,b,c]{
                     let n=frequency.entry(x).or_default();
@@ -4190,13 +4319,57 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
     let feedback=if cubic&&rows.len()>=4{
         try_feedback_phase_pivot(rows.iter(),stats,m)?
     }else{None};
-    // Keep an actual definition feedback cut ahead of optional
-    // structural separator discovery. Otherwise a separator can
-    // reduce both quadratic and cubic connected cores.
     if feedback.is_none(){
-        if let Some(plan)=try_phase_separator_with_width(&rows,rank,depth,stats,m,
-            memo.policy.max_separator_width)?{
-            return count_phase_separator(&rows,plan,stats,m,cubic,depth,memo);
+        let remaining=m.budget.interface_states.checked_sub(stats.branch_states)
+            .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
+        let remaining=m.remaining_phase_states(remaining);
+        let work=m.remaining_phase_work();
+        let gauss=phase_gauss_cost(rank,rows.len());
+        let direct=phase_direct_cost(rank,rows.len(),terms);
+        let quadratic=frequency.is_empty();
+        let gauss_admitted=quadratic&&rank<=128&&phase_cost_fits(gauss,work,remaining);
+        // Keep the existing tiny-core phase path, including the
+        // scalar two-sum quadratic identity. Dense small cores can
+        // still use direct evaluation when the phase expansion
+        // cannot be admitted.
+        let direct_admitted=rank<=MAX_DIRECT_PHASE_RANK&&phase_cost_fits(direct,work,remaining)
+            &&(rank>=8||(quadratic&&!gauss_admitted));
+        // Cheap quadratic cores do not need a graph search. For
+        // other cores discover a cut and compare its projected
+        // response estimate with the admissible complete routes.
+        let best_complete=match (gauss_admitted,direct_admitted){
+            (true,true)=>Some(gauss.min(direct)),
+            (true,false)=>Some(gauss),
+            (false,true)=>Some(direct),
+            _=>None,
+        };
+        let plan=if best_complete.map_or(false,|cost|cost.work<=2048){
+            None
+        }else{
+            try_phase_separator_with_width(&rows,rank,depth,stats,m,memo.policy.max_separator_width)?
+        };
+        // Discovery itself consumed work. Recheck all complete
+        // route admissions before selecting one.
+        let work=m.remaining_phase_work();
+        let remaining=m.remaining_phase_states(remaining);
+        let gauss_admitted=gauss_admitted&&phase_cost_fits(gauss,work,remaining);
+        let direct_admitted=direct_admitted&&phase_cost_fits(direct,work,remaining);
+        stats.cost_decisions=stats.cost_decisions.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+        let best_complete=match (gauss_admitted,direct_admitted){
+            (true,true)=>Some(gauss.min(direct)),
+            (true,false)=>Some(gauss),
+            (false,true)=>Some(direct),
+            _=>None,
+        };
+        if let Some(plan)=plan{
+            if best_complete.map_or(true,|cost|plan.estimated_work<cost.work){
+                stats.selected_separator_cost=stats.selected_separator_cost.saturating_add(
+                    usize::try_from(plan.estimated_work).unwrap_or(usize::MAX));
+                return count_phase_separator(&rows,plan,stats,m,cubic,depth,memo);
+            }
+        }
+        if direct_admitted&&(!gauss_admitted||direct<gauss){
+            return Ok(Some(count_phase_direct(&rows,used,free,terms,stats,m)?));
         }
     }
     let pivot=feedback.or_else(||frequency.iter()
@@ -4243,15 +4416,10 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
         .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
     let sums=state_count(h,m.remaining_phase_states(remaining))?;
     m.phase_states(sums)?;
-    // Charge a polynomial operation proxy for the existing dense
-    // phase engine; this is not a measured runtime or memory bound.
-    let d=rank.checked_add(1).ok_or(Gf2Error::StateBudget)?;
-    let per_sum=d.checked_mul(d).and_then(|n|n.checked_mul(d))
-        .and_then(|n|n.checked_mul(8)).ok_or(Gf2Error::StateBudget)?;
-    let prep=h.checked_mul(h).and_then(|n|n.checked_mul(d))
-        .and_then(|n|n.checked_mul(4)).ok_or(Gf2Error::StateBudget)?;
-    m.work(prep.checked_add(sums.checked_mul(per_sum).ok_or(Gf2Error::StateBudget)?)
-        .ok_or(Gf2Error::StateBudget)?)?;
+    let cost=phase_gauss_cost(rank,h);
+    m.work(usize::try_from(cost.work).map_err(|_|Gf2Error::StateBudget)?)?;
+    stats.gauss_contractions=stats.gauss_contractions.checked_add(1)
+        .ok_or(Gf2Error::StateBudget)?;
     let ids:BTreeMap<_,_>=used.iter().enumerate().map(|(i,&x)|(x,i)).collect();
     let mut phases=Vec::with_capacity(h);
     for row in rows{
@@ -6432,5 +6600,118 @@ mod tests{
         assert_eq!(stats.parallel_jobs,2);
         assert_eq!(stats.parallel_coalesced_jobs,1);
         assert!(stats.parallel_consumed_states<=8192);
+    }
+
+    #[test]
+    fn cost_planner_uses_direct_count_on_dense_small_quadratic_core(){
+        // All pairwise products vanish: at most one variable is one.
+        // 45 independent equations on ten coordinates make a global
+        // phase expansion much larger than direct enumeration.
+        let n=10usize;
+        let forms:Vec<_>=(0..n).flat_map(|i|(i+1..n).map(move|j|
+            [v(n,&[i]),v(n,&[j])])).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
+        let budget=PairwiseTransferBudget{interface_states:1024,..transfer_budget()};
+        let got=contract_symbolic_quadratic_transfer(n,&blocks,budget).unwrap().unwrap();
+        assert_eq!(got.value,11);
+        assert_eq!(got.stats.direct_contractions,1);
+        assert_eq!(got.stats.direct_states,1024);
+        assert_eq!(got.stats.branch_states,1024);
+        assert_eq!(got.stats.gauss_sums,0);
+        assert_eq!(got.stats.cost_decisions,1);
+        assert_eq!(got.stats.direct_work,phase_direct_cost(n,45,45).work as usize);
+        assert_eq!(contract_symbolic_quadratic_transfer(n,&blocks,PairwiseTransferBudget{
+            interface_states:1023,..budget}),Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn cost_planner_preserves_low_phase_rank_gauss_route(){
+        // One quadratic equation on twelve active coordinates:
+        // sum of six disjoint products = 0.
+        let rows:Vec<SparsePhase>=vec![(0..6).map(|i|
+            PhaseTerm::Pair(2*i,2*i+1)).collect()];
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        let mut active=phase_coordinates(&rows,&mut m).unwrap();
+        let got=count_sparse_residual(rows,&mut active,12,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        assert_eq!(got,(4096+64)/2);
+        // The polynomial phase estimate is more expensive than the
+        // direct logical proxy at rank twelve, so direct may win
+        // if admitted. Restrict states to certify the Gauss path.
+        let rows:Vec<SparsePhase>=vec![(0..6).map(|i|
+            PhaseTerm::Pair(2*i,2*i+1)).collect()];
+        let mut m=TransferMeter{batch:None,budget:PairwiseTransferBudget{
+            interface_states:2,..transfer_budget()},stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        let mut active=phase_coordinates(&rows,&mut m).unwrap();
+        let gauss=count_sparse_residual(rows,&mut active,12,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        assert_eq!(gauss,got);
+        assert_eq!(stats.gauss_contractions,1);
+        assert_eq!(stats.gauss_sums,2);
+        assert_eq!(stats.direct_states,0);
+    }
+
+    #[test]
+    fn direct_packed_evaluation_matches_every_three_bit_polynomial(){
+        let monomials=[PhaseTerm::Constant,PhaseTerm::Linear(0),PhaseTerm::Linear(1),
+            PhaseTerm::Pair(0,1),PhaseTerm::Linear(2),PhaseTerm::Pair(0,2),
+            PhaseTerm::Pair(1,2),PhaseTerm::Triple(0,1,2)];
+        let used:BTreeSet<_>=(0..3).collect();
+        for pattern in 0..256usize{
+            let row:SparsePhase=monomials.iter().enumerate().filter_map(|(i,&t)|
+                (pattern>>i&1!=0).then_some(t)).collect();
+            let terms=row.len();
+            let expected=(0..8usize).filter(|&x|{
+                let mut parity=false;
+                for i in 0..8usize{
+                    if pattern>>i&1!=0&&x&i==i{parity=!parity;}
+                }
+                !parity
+            }).count() as u128;
+            let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+                reduction:None,symmetry:None,global:None};
+            let mut stats=SymbolicQuadraticStats::default();
+            let actual=count_phase_direct(&[row],&used,5,terms,&mut stats,&mut m)
+                .unwrap().value().unwrap();
+            assert_eq!(actual,4*expected);
+            assert_eq!(stats.direct_states,8);
+            assert_eq!(stats.branch_states,8);
+            assert_eq!(m.stats.work,stats.direct_work);
+        }
+    }
+
+    #[test]
+    fn separator_cost_accounts_for_projected_responses_not_full_assignments(){
+        let scopes=vec![vec![0,2],vec![1,3],vec![0,1,4]];
+        let mut m=TransferMeter{batch:None,budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let plan=certify_phase_separator(&scopes,5,vec![0,1],&mut m).unwrap().unwrap();
+        let projected:usize=plan.groups.iter().map(|g|1usize<<g.mask.count_ones()).sum();
+        assert_eq!(projected,8);
+        assert_eq!(plan.estimated_work,phase_separator_cost(&plan.groups,&scopes,2,&mut m).unwrap());
+        let full_cost=plan.groups.iter().map(|g|{
+            let terms=g.rows.iter().map(|&i|scopes[i].len()).sum::<usize>();
+            let local=phase_direct_cost(g.rank,g.rows.len(),terms).work
+                .min(phase_gauss_cost(g.rank,g.rows.len()).work)+3*(terms as u128);
+            4*local
+        }).sum::<u128>()+4*((plan.groups.len() as u128)+1);
+        assert!(plan.estimated_work<full_cost);
+    }
+
+    #[test]
+    fn phase_cost_arithmetic_saturates_without_admitting_overflowed_routes(){
+        let cost=phase_gauss_cost(usize::MAX,usize::MAX);
+        assert_eq!(cost.work,u128::MAX);
+        assert_eq!(cost.states,u128::MAX);
+        assert!(!phase_cost_fits(cost,usize::MAX,usize::MAX));
+        assert_eq!(phase_direct_cost(8,3,10).states,256);
+        assert_eq!(phase_gauss_cost(8,3).states,8);
     }
 }
