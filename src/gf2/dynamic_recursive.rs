@@ -760,6 +760,200 @@ fn contract_transfer_impl(width:usize,blocks:&[DynamicWeight<'_>],max_arity:usiz
     Ok(Some(PairwiseTransferContraction{value,stats:m.stats}))
 }
 
+
+/// A bounded change of linear coordinates followed by the same
+/// low-width transfer kernel. Independent original forms are favored
+/// by occurrence frequency, so commonly shared ports remain single
+/// coordinates whenever possible. This is a deterministic heuristic,
+/// not an optimal-basis or optimal-width claim.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct BasisTransferContraction{
+    pub contraction:PairwiseTransferContraction,
+    pub distinct_forms:usize,
+    pub dependent_forms:usize,
+    pub maximum_local_scope:usize,
+}
+
+// Both coordinate lists are sorted, duplicate-free basis indices.
+// Symmetric difference is their exact sum over GF(2).
+fn xor_transfer_coordinates(left:&mut Vec<usize>,right:&[usize],m:&mut TransferMeter)
+    ->Result<(),Gf2Error>
+{
+    let capacity=left.len().checked_add(right.len()).ok_or(Gf2Error::StateBudget)?;
+    m.work(capacity)?;
+    let mut out=Vec::with_capacity(capacity);
+    let (mut i,mut j)=(0,0);
+    while i<left.len()&&j<right.len(){
+        match left[i].cmp(&right[j]){
+            std::cmp::Ordering::Less=>{out.push(left[i]);i+=1;}
+            std::cmp::Ordering::Greater=>{out.push(right[j]);j+=1;}
+            std::cmp::Ordering::Equal=>{i+=1;j+=1;}
+        }
+    }
+    out.extend_from_slice(&left[i..]);
+    out.extend_from_slice(&right[j..]);
+    *left=out;
+    Ok(())
+}
+
+/// Each pivot carries an exact expression in selected original
+/// independent forms, not merely in its reduced echelon rows.
+/// Invariant during reduction:
+/// original = remaining_row XOR sum(selected_basis[coordinates]).
+/// On independence, append the original to the basis; its reduced
+/// pivot is represented by the previous coordinates plus that new
+/// basis index. On dependence the remaining row is zero.
+/// Consequently every output expression is certified by elimination.
+fn sparse_transfer_basis(width:usize,forms:&[&BitVector],frequency:&[usize],
+    m:&mut TransferMeter)->Result<(usize,Vec<Vec<usize>>),Gf2Error>
+{
+    if forms.len()!=frequency.len(){return Err(Gf2Error::NonIntegral);}
+    let words=(width/64+usize::from(width%64!=0)).max(1);
+    // Charge an explicit sorting-work proxy before ordering candidates.
+    let log=usize::BITS as usize-(forms.len().max(1)).leading_zeros() as usize;
+    m.work(forms.len().checked_mul(log+1).ok_or(Gf2Error::StateBudget)?)?;
+    let mut order:Vec<_>=(0..forms.len()).collect();
+    order.sort_unstable_by_key(|&i|(std::cmp::Reverse(frequency[i]),i));
+    let mut pivots=BTreeMap::<usize,(BitVector,Vec<usize>)>::new();
+    let mut expressions=vec![Vec::<usize>::new();forms.len()];
+    let mut rank=0usize;
+    for id in order{
+        m.work(words)?;
+        let mut row=(*forms[id]).clone();
+        let mut coordinates=Vec::new();
+        loop{
+            m.work(words)?;
+            let Some(p)=row.highest()else{
+                expressions[id]=coordinates;
+                break;
+            };
+            if let Some((old,witness))=pivots.get(&p){
+                m.work(words)?;
+                row.xor_assign(old)?;
+                xor_transfer_coordinates(&mut coordinates,witness,m)?;
+            }else{
+                if rank>=width{return Err(Gf2Error::NonIntegral);}
+                m.work(1)?;
+                coordinates.push(rank);
+                pivots.insert(p,(row,coordinates));
+                expressions[id]=vec![rank];
+                rank+=1;
+                break;
+            }
+        }
+    }
+    if pivots.len()!=rank{return Err(Gf2Error::NonIntegral);}
+    Ok((rank,expressions))
+}
+
+/// Pull a local factor back through the certified linear coordinate
+/// map. Bit j of the original table index is the parity of the
+/// selected basis coordinates in expression j. A factor whose union
+/// exceeds three basis coordinates is not materialized by this route.
+fn pullback_transfer_table(block:&DynamicWeight<'_>,local:&[Option<usize>],
+    expressions:&[Vec<usize>],m:&mut TransferMeter)
+    ->Result<Option<(TransferScope,Vec<TransferNatural>)>,Gf2Error>
+{
+    let mut scope=Vec::<usize>::new();
+    for &id in local.iter().flatten(){
+        let expression=expressions.get(id).ok_or(Gf2Error::NonIntegral)?;
+        m.work(expression.len())?;
+        for &v in expression{
+            match scope.binary_search(&v){
+                Ok(_)=>{},
+                Err(p)=>{
+                    if scope.len()==3{return Ok(None);}
+                    scope.insert(p,v);
+                }
+            }
+        }
+    }
+    let mut masks=Vec::with_capacity(local.len());
+    for id in local{
+        let mut mask=0usize;
+        if let Some(id)=id{
+            let expression=&expressions[*id];
+            m.work(expression.len())?;
+            for v in expression{
+                let p=scope.binary_search(v).map_err(|_|Gf2Error::NonIntegral)?;
+                mask|=1usize<<p;
+            }
+        }
+        masks.push(mask);
+    }
+    let states=1usize<<scope.len();
+    m.work(states.checked_mul(1+masks.len()).ok_or(Gf2Error::StateBudget)?)?;
+    let table=(0..states).map(|assignment|{
+        let index=masks.iter().enumerate().fold(0usize,|index,(i,&mask)|
+            index|((((assignment&mask).count_ones()&1) as usize)<<i));
+        TransferNatural::Exact(block.weights[index])
+    }).collect();
+    Ok(Some((scope,table)))
+}
+
+/// Unlike contract_bounded_transfer, this route accepts linearly
+/// dependent distinct forms. If the selected independent basis has
+/// rank r, the original linear map onto its basis values has exactly
+/// 2^(width-r) preimages per assignment. Every factor is pulled back
+/// pointwise; the free-coordinate multiplicity is applied once.
+///
+/// None means the chosen basis or greedy order exceeded the local
+/// width, not that all possible bases fail. The same work allowance
+/// covers basis selection, witness construction, table pullback and
+/// transfer execution. max_forms bounds distinct nonzero input forms,
+/// not just the final rank. No exponential global table is allocated.
+pub fn contract_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget)
+    ->Result<Option<BasisTransferContraction>,Gf2Error>
+{
+    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    if blocks.len()>budget.max_factors{return Err(Gf2Error::StateBudget);}
+    for b in blocks{
+        if !(1..=3).contains(&b.forms.len())||b.weights.len()!=1usize<<b.forms.len()
+            ||b.forms.iter().any(|f|f.width()!=width){
+            return Err(Gf2Error::InvalidShape);
+        }
+    }
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default()};
+    let words=(width/64+usize::from(width%64!=0)).max(1);
+    let mut ids=BTreeMap::<&BitVector,usize>::new();
+    let mut forms=Vec::<&BitVector>::new();
+    let mut frequency=Vec::<usize>::new();
+    let mut locals=Vec::with_capacity(blocks.len());
+    for block in blocks{
+        let mut local=Vec::with_capacity(block.forms.len());
+        for form in block.forms{
+            m.work(words)?;
+            if form.is_zero(){local.push(None);continue;}
+            let id=if let Some(&id)=ids.get(&form){id}else{
+                if forms.len()>=budget.max_forms{return Err(Gf2Error::StateBudget);}
+                let id=forms.len();
+                forms.push(form);ids.insert(form,id);frequency.push(0);id
+            };
+            frequency[id]=frequency[id].checked_add(1).ok_or(Gf2Error::StateBudget)?;
+            local.push(Some(id));
+        }
+        locals.push(local);
+    }
+    let (rank,expressions)=sparse_transfer_basis(width,&forms,&frequency,&mut m)?;
+    m.stats.rank=rank;
+    m.work(rank)?;
+    let mut graph=TransferGraph::new(rank);
+    let mut maximum_local_scope=0;
+    for (block,local) in blocks.iter().zip(&locals){
+        let Some((scope,table))=pullback_transfer_table(block,local,&expressions,&mut m)?
+            else{return Ok(None);};
+        maximum_local_scope=maximum_local_scope.max(scope.len());
+        graph.insert(scope,table,&mut m)?;
+    }
+    let Some(value)=graph.eliminate(max_interface_rank,&mut m)?else{return Ok(None);};
+    let value=scale(value,width-rank)?;
+    Ok(Some(BasisTransferContraction{
+        contraction:PairwiseTransferContraction{value,stats:m.stats},
+        distinct_forms:forms.len(),dependent_forms:forms.len()-rank,maximum_local_scope,
+    }))
+}
+
 /// Exact dynamic separator contraction. Limits bound recursive visits,
 /// interface states, extra cut checks and retained cache words; elimination
 /// work and temporary allocations remain separate polynomial overhead.
@@ -789,12 +983,24 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
             max_factors:budget.nodes.saturating_mul(4),
             work:budget.nodes.saturating_mul(256).min(1_000_000),
             interface_states:budget.interfaces};
-        match contract_bounded_transfer(width,blocks,3,transfer){
-            Ok(Some(r))=>return Ok(RecursiveContraction{value:r.value,
-                nodes:r.stats.eliminated+1,interface_states:r.stats.interface_states,
-                maximum_interface_rank:r.stats.maximum_interface_rank}),
-            Ok(None)|Err(Gf2Error::StateBudget)=>{},
+        // First keep the cheap distinct-independent-form route.
+        // On structural decline, give the basis-changing route its own
+        // bounded planning allowance. Both consume at most the supplied
+        // node/interface budget for any accepted contraction.
+        let candidate=match contract_bounded_transfer(width,blocks,3,transfer){
+            Ok(Some(r))=>Some(r),
+            Ok(None)=>match contract_basis_transfer(width,blocks,3,transfer){
+                Ok(r)=>r.map(|r|r.contraction),
+                Err(Gf2Error::StateBudget)=>None,
+                Err(e)=>return Err(e),
+            },
+            Err(Gf2Error::StateBudget)=>None,
             Err(e)=>return Err(e),
+        };
+        if let Some(r)=candidate{
+            return Ok(RecursiveContraction{value:r.value,
+                nodes:r.stats.eliminated+1,interface_states:r.stats.interface_states,
+                maximum_interface_rank:r.stats.maximum_interface_rank});
         }
     }
     let options=RecursiveOptions{extra_cut_checks:budget.nodes.saturating_mul(16).min(65536),
@@ -1144,5 +1350,93 @@ mod tests{
         assert_eq!(contract_bounded_transfer(3,&b,1,transfer_budget()),Ok(None));
         assert_eq!(contract_bounded_transfer(3,&b,3,PairwiseTransferBudget{
             interface_states:6,..transfer_budget()}),Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn basis_pullback_counts_dependent_forms_with_free_multiplicity(){
+        let a=[v(5,&[0,3]),v(5,&[1,4]),v(5,&[0,1,3,4])];
+        let b=[v(5,&[0,1,3,4]),v(5,&[0,3])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[1,2,3,4,5,6,7,8]},
+            DynamicWeight{forms:&b,weights:&[2,0,3,5]}];
+        assert_eq!(contract_bounded_transfer(5,&blocks,3,transfer_budget()),Ok(None));
+        let got=contract_basis_transfer(5,&blocks,2,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.distinct_forms,3);assert_eq!(got.dependent_forms,1);
+        assert_eq!(got.contraction.stats.rank,2);
+        assert_eq!(got.maximum_local_scope,2);
+        assert_eq!(got.contraction.value,dynamic::contract(5,&blocks,32).unwrap().value);
+    }
+
+    #[test]
+    fn sparse_basis_witnesses_reconstruct_every_original_form(){
+        let forms:Vec<_>=(1..16usize).map(|mask|{
+            let indices:Vec<_>=(0..4).filter(|&i|mask&(1usize<<i)!=0).collect();
+            v(130,&indices.iter().map(|&i|i*43).collect::<Vec<_>>())
+        }).collect();
+        let refs:Vec<_>=forms.iter().collect();
+        let frequency:Vec<_>=(0..forms.len()).map(|i|(7*i)%11+1).collect();
+        let mut meter=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default()};
+        let (rank,expressions)=sparse_transfer_basis(130,&refs,&frequency,&mut meter).unwrap();
+        assert_eq!(rank,4);
+        let mut selected=vec![None;rank];
+        for (f,c) in forms.iter().zip(&expressions){
+            if let [j]=c.as_slice(){selected[*j]=Some(f);}
+        }
+        for (f,c) in forms.iter().zip(&expressions){
+            let mut reconstructed=BitVector::zero(130);
+            for &j in c{reconstructed.xor_assign(selected[j].unwrap()).unwrap();}
+            assert_eq!(&reconstructed,f);
+        }
+    }
+
+    #[test]
+    fn basis_transfer_contracts_a_long_chain_with_redundant_parity_ports(){
+        let n=130usize;
+        let forms:Vec<_>=(0..n-1).map(|i|
+            [v(n,&[i]),v(n,&[i+1]),v(n,&[i,i+1])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,0,1,0,0,0,0]}).collect();
+        let got=contract_basis_transfer(n,&blocks,2,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.contraction.value,2);
+        assert_eq!(got.distinct_forms,2*n-1);
+        assert_eq!(got.dependent_forms,n-1);
+        assert_eq!(got.contraction.stats.rank,n);
+        assert_eq!(got.maximum_local_scope,2);
+        assert_eq!(got.contraction.stats.maximum_interface_rank,1);
+        assert_eq!(got.contraction.stats.interface_states,2*n-1);
+        let integrated=contract(n,&blocks,RecursiveBudget{nodes:3*n,interfaces:4*n}).unwrap();
+        assert_eq!(integrated.value,2);assert_eq!(integrated.nodes,n+1);
+    }
+
+    #[test]
+    fn basis_transfer_matches_small_weighted_maps_including_zero_and_repeated_forms(){
+        for a in 0..8u64{for b in 0..8u64{for c in 0..8u64{
+            let forms=[BitVector::from_words(3,vec![a]).unwrap(),
+                BitVector::from_words(3,vec![b]).unwrap(),
+                BitVector::from_words(3,vec![a^b]).unwrap()];
+            let last=[BitVector::from_words(3,vec![c]).unwrap(),
+                BitVector::from_words(3,vec![a]).unwrap()];
+            let blocks=[DynamicWeight{forms:&forms,weights:&[1,2,0,3,4,1,5,0]},
+                DynamicWeight{forms:&last,weights:&[2,0,1,3]}];
+            let got=contract_basis_transfer(3,&blocks,3,transfer_budget()).unwrap().unwrap();
+            assert_eq!(got.contraction.value,dynamic::contract(3,&blocks,32).unwrap().value);
+        }}}
+    }
+
+    #[test]
+    fn basis_transfer_declines_large_pullback_and_honors_budgets(){
+        // More frequent unit forms are selected first. The remaining
+        // form then has four coordinates and cannot become a local table.
+        let units:Vec<_>=(0..4).map(|i|[v(4,&[i])]).collect();
+        let parity=[v(4,&[0,1,2,3])];
+        let mut blocks=Vec::new();
+        for f in &units{
+            blocks.push(DynamicWeight{forms:f,weights:&[1,2]});
+            blocks.push(DynamicWeight{forms:f,weights:&[2,1]});
+        }
+        blocks.push(DynamicWeight{forms:&parity,weights:&[1,0]});
+        assert_eq!(contract_basis_transfer(4,&blocks,3,transfer_budget()),Ok(None));
+        assert_eq!(contract_basis_transfer(4,&blocks,3,PairwiseTransferBudget{
+            work:1,..transfer_budget()}),Err(Gf2Error::StateBudget));
+        assert_eq!(contract_basis_transfer(4,&blocks,4,transfer_budget()),Err(Gf2Error::InvalidShape));
     }
 }
