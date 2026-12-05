@@ -725,6 +725,86 @@ impl VersionStore{
                     s.changed_snapshot_keys,s.decoded_records,s.affected_keys,s.traversed_edges,s.skipped_snapshot_entries))?;
                 Ok(w.out)
             }
+            "search_knowledge"=>{
+                f.allow(&["op","at","text","matching","kind","seed","graph_depth","graph_neighbors","direction","label","limit"])?;
+                let at=f.id("at")?;
+                let matching=match f.optional("matching").map(text).transpose()?{
+                    None|Some("all")=>SearchMatch::All,Some("any")=>SearchMatch::Any,
+                    _=>return Err(MemoryJsonError::Invalid("search matching")),
+                };
+                let filter=f.optional("kind").map(|n|kind(text(n)?)).transpose()?;
+                let seed=f.optional("seed").map(key).transpose()?;
+                let depth=f.optional("graph_depth").map(|n|commit_id(text(n)?).map(|id|id.0)).transpose()?.unwrap_or(0);
+                let neighbors=f.optional("graph_neighbors").map(|n|commit_id(text(n)?).map(|id|id.0)).transpose()?.unwrap_or(if depth>0{32}else{0});
+                let direction=match f.optional("direction").map(text).transpose()?{
+                    None|Some("both")=>AssociationDirection::Both,
+                    Some("outgoing")=>AssociationDirection::Outgoing,Some("incoming")=>AssociationDirection::Incoming,
+                    _=>return Err(MemoryJsonError::Invalid("association direction")),
+                };
+                let label=f.optional("label").map(text).transpose()?;
+                let limit=commit_id(f.text("limit")?)?.0;
+                let d=KnowledgeSearchLimits::default();
+                let a=AssociationLimits::default();
+                let l=KnowledgeSearchLimits{knowledge:limits.context.knowledge,
+                    association:AssociationLimits{knowledge:limits.context.knowledge,
+                        max_visited:a.max_visited.min(limits.context.max_objects),
+                        max_record_bytes:a.max_record_bytes.min(limits.context.max_logical_payload_bytes),..a},
+                    max_candidates:d.max_candidates.min(limits.context.max_objects),
+                    max_scan_bytes:d.max_scan_bytes.min(limits.context.knowledge.max_hashed_payload_bytes),
+                    ..d};
+                let map_error=|e:KnowledgeSearchError|match e{
+                    KnowledgeSearchError::Version(e)=>MemoryJsonError::Version(e),
+                    KnowledgeSearchError::Knowledge(e)=>MemoryJsonError::Knowledge(e),
+                    KnowledgeSearchError::Invalid(s)=>MemoryJsonError::Invalid(s),
+                    KnowledgeSearchError::Limit(s)=>MemoryJsonError::Limit(s),
+                    KnowledgeSearchError::ForeignSnapshot=>MemoryJsonError::Invalid("foreign search index"),
+                    KnowledgeSearchError::Association(e)=>match e{
+                        AssociationError::Version(e)=>MemoryJsonError::Version(e),
+                        AssociationError::Knowledge(e)=>MemoryJsonError::Knowledge(e),
+                        AssociationError::Invalid(s)=>MemoryJsonError::Invalid(s),
+                        AssociationError::Limit(s)=>MemoryJsonError::Limit(s),
+                        AssociationError::StaleRevision(k)=>MemoryJsonError::Reason(ReasonError::StaleRevision(k)),
+                        AssociationError::ReviewRequired(k,s)=>MemoryJsonError::Context(ContextError::ReviewRequired(k,s)),
+                        AssociationError::ForeignSnapshot=>MemoryJsonError::Invalid("foreign association index"),
+                    },
+                };
+                let index=self.knowledge_search_index(at,l).map_err(map_error)?;
+                let associations=if depth>0{Some(self.association_index(at,l.association)
+                    .map_err(|e|map_error(KnowledgeSearchError::Association(e)))?)}else{None};
+                let query=KnowledgeSearchQuery{text:f.optional("text").map(text).transpose()?.unwrap_or(""),
+                    matching,kind:filter,seed:seed.as_ref(),graph_depth:depth,graph_neighbors:neighbors,
+                    direction,label,limit};
+                let result=index.search(self,query,associations.as_ref()).map_err(map_error)?;
+                let stats=index.stats();
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"assurance\":\"lexical_and_declared_associations\",\"terms\":[")?;
+                for (i,t) in result.terms.iter().enumerate(){if i>0{w.raw(",")?;}w.string(t)?;}
+                w.raw("],\"hits\":[")?;
+                for (i,h) in result.hits.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"revision\":")?;w.revision(&h.revision)?;
+                    w.raw(&format!(",\"matched_terms\":{},\"name_matches\":{},\"explicit_seed\":{}",h.matched_terms,h.name_matches,h.explicit_seed))?;
+                    if let Some(path)=&h.path{
+                        w.raw(",\"path\":{\"seed\":")?;w.revision(&path.seed)?;
+                        w.raw(",\"edges\":[")?;
+                        for (j,e) in path.edges.iter().enumerate(){
+                            if j>0{w.raw(",")?;}
+                            w.raw("{\"revision\":")?;w.revision(&e.revision)?;
+                            w.raw(",\"relation\":")?;w.revision(&e.relation)?;
+                            w.raw(",\"parent\":")?;w.key(&e.parent)?;
+                            w.raw(",\"label\":")?;w.string(&e.label)?;
+                            w.raw(&format!(",\"distance\":{},\"forward\":{}}}",e.distance,e.forward))?;
+                        }
+                        w.raw("]}")?;
+                    }
+                    w.raw("}")?;
+                }
+                w.raw(&format!("],\"stats\":{{\"documents\":{},\"postings\":{},\"skipped_noncurrent\":{},\"skipped_internal\":{},\"skipped_binary\":{},\"skipped_large\":{},\"skipped_long_tokens\":{},\"posting_visits\":{},\"graph_edge_visits\":{},\"candidates\":{}}}}}",
+                    stats.documents,stats.postings,stats.skipped_noncurrent,stats.skipped_internal,stats.skipped_binary,
+                    stats.skipped_large,stats.skipped_long_tokens,result.stats.posting_visits,result.stats.graph_edge_visits,result.stats.candidates))?;
+                Ok(w.out)
+            }
             "associate_knowledge"|"recall_associations"=>{
                 let write=op=="associate_knowledge";
                 let d=AssociationLimits::default();
@@ -1884,5 +1964,25 @@ mod association_protocol_tests{
         let reply=s.execute_memory_json(&query.replace(r#""at":"2""#,r#""at":"3""#),l).unwrap();
         assert!(reply.contains(r#""hits":[]"#));
         assert!(reply.contains(r#""inactive":1"#));
+    }
+}
+
+#[cfg(test)]
+mod knowledge_search_protocol_tests{
+    use super::*;
+    #[test]
+    fn search_returns_revision_handles_and_typed_filters(){
+        let mut s=VersionStore::new();
+        let k=ObjectKey::new(ObjectKind::Fact,"example");
+        let p=ObjectKey::new(ObjectKind::Procedure,"example");
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(k,b"needle haystack".to_vec()),
+            Edit::Put(p,b"needle haystack".to_vec())],"facts").unwrap();
+        let req=r#"{"op":"search_knowledge","at":"1","text":"NEEDLE haystack","matching":"all","kind":"fact","limit":"10"}"#;
+        let reply=s.execute_memory_json(req,MemoryJsonLimits::default()).unwrap();
+        assert!(reply.contains(r#""matched_terms":2"#));
+        assert!(reply.contains(r#""kind":"fact""#));
+        assert!(!reply.contains(r#""kind":"procedure""#));
+        assert!(!reply.contains("payload"));
+        assert_eq!(s.head("main").unwrap(),at);
     }
 }
