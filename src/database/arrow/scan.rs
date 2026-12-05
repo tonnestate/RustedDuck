@@ -1354,6 +1354,22 @@ mod tests{
         assert_eq!(got,expected);
     }
     #[test]
+    fn independent_window_domains_and_external_distinct_arguments_match_native(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(g BIGINT,h BIGINT,x BIGINT); INSERT INTO t VALUES (1,1,10),(1,2,20),(NULL,1,NULL),(2,1,10); INSERT INTO t VALUES (2,1,30),(1,2,10),(NULL,2,30)").unwrap();
+        for q in [
+            "SELECT x,ROW_NUMBER() OVER (PARTITION BY g ORDER BY x) AS a,RANK() OVER (PARTITION BY h ORDER BY x DESC) AS b FROM t QUALIFY a<=2 AND b<=2 ORDER BY 1,2,3",
+            "SELECT g,h,x,LEAD(x) OVER (PARTITION BY g ORDER BY h,x) AS a,SUM(x) OVER (PARTITION BY h ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS b FROM t ORDER BY 1,2,3,4,5",
+            "SELECT COUNT(DISTINCT g),COUNT(DISTINCT x),SUM(DISTINCT x),AVG(DISTINCT x),COUNT(*) FROM t",
+            "SELECT h,COUNT(DISTINCT g),SUM(DISTINCT x),COUNT(*) FROM t GROUP BY h ORDER BY h",
+            "SELECT COUNT(DISTINCT x),SUM(DISTINCT x) FROM t WHERE x>99",
+        ]{
+            let expected=c.execute_typed(q).unwrap();
+            let got=c.query_arrow_stream(q).unwrap().collect_sql().unwrap();
+            assert_eq!(got,expected,"{q}");
+        }
+    }
+    #[test]
     fn multiway_streamed_join_chains_match_native_results(){
         let db=MvccDatabase::default();let mut c=db.connect();
         c.execute("CREATE TABLE a(k BIGINT,x BIGINT); CREATE TABLE b(k BIGINT,y BIGINT); CREATE TABLE d(k BIGINT,z BIGINT); INSERT INTO a VALUES (1,10),(2,20),(NULL,30); INSERT INTO a VALUES (1,40); INSERT INTO b VALUES (1,5),(1,6),(3,7); INSERT INTO d VALUES (5,50),(6,60),(NULL,70)").unwrap();
@@ -1362,6 +1378,9 @@ mod tests{
             "SELECT a.x,b.y,d.z FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN d ON b.y=d.k ORDER BY 1,2,3",
             "SELECT a.x,b.y,d.z FROM a JOIN b ON a.k=b.k JOIN d ON b.y<d.k ORDER BY 1,2,3",
             "SELECT a.x,b.y,d.z FROM a LEFT JOIN b ON a.k=b.k JOIN d ON b.y=d.k ORDER BY 1,2,3",
+            "SELECT a.x,b.y,d.z FROM a FULL JOIN b ON a.k=b.k RIGHT JOIN d ON b.y=d.k ORDER BY 1,2,3",
+            "SELECT a.x,d.z FROM a SEMI JOIN b ON a.k=b.k LEFT JOIN d ON a.k<d.k ORDER BY 1,2",
+            "SELECT a.x,b.y,d.z FROM a LEFT JOIN b ON a.k=b.k OR a.k<b.k FULL JOIN d ON b.y=d.k AND a.x>d.z ORDER BY 1,2,3",
         ]{
             let expected=c.execute_typed(q).unwrap();
             let got=c.query_arrow_stream(q).unwrap().collect_sql().unwrap();
