@@ -570,3 +570,28 @@ impl Database{
         Ok(Some((result,stats)))
     }
 }
+
+
+#[cfg(test)]
+mod partial_memo_tests{
+    use super::*;
+    #[test]
+    fn exact_partial_memo_roundtrip_and_bounds(){
+        let mut memo=PairedResultMemo::default();
+        let rows=vec![vec![Value::Integer(i128::MIN),Value::Count(u128::MAX),Value::Null]];
+        let bytes=partial_bytes(&rows).unwrap();
+        memo.install("SELECT SUM(x) FROM t",QueryPartials{
+            schema:vec!["x".into()],headings:vec!["sum(x)".into()],
+            blocks:vec![([7;32],std::sync::Arc::new(PartialResult{rows,bytes}))],
+            bytes:1024,
+        });
+        let encoded=memo.encode_memo().unwrap();
+        let recovered=PairedResultMemo::decode_memo(&encoded).unwrap();
+        assert_eq!(encoded,recovered.encode_memo().unwrap());
+        for n in 0..encoded.len(){assert!(PairedResultMemo::decode_memo(&encoded[..n]).is_err());}
+        let mut trailing=encoded.clone();trailing.push(0);
+        assert!(PairedResultMemo::decode_memo(&trailing).is_err());
+        let mut oversized=encoded;oversized[..4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(PairedResultMemo::decode_memo(&oversized).is_err());
+    }
+}
