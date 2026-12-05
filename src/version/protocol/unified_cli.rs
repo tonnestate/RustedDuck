@@ -310,4 +310,28 @@ mod tests{
         assert!(db.execute_unified_json(&request).unwrap().contains(r#""result_matches":false"#));
     }
 
+
+    #[test]
+    fn refresh_sql_json_creates_new_source_without_rebinding_changed_results(){
+        let t=Temp::new();let mut db=UnifiedDatabase::open(&t.0,UnifiedLimits::default()).unwrap();
+        let zero=token(&db);
+        let command=format!(r#"{{"op":"execute","expected":{zero},"commands":[{{"sql":"CREATE TABLE t(x BIGINT)"}},{{"sql":"INSERT INTO t VALUES (7)"}},{{"capture_sql":{{"sql":"SELECT x FROM t","branch":"main","expected":"0"}}}}]}}"#);
+        db.execute_unified_json(&command).unwrap();
+        let store=db.read_knowledge().unwrap();
+        let at=store.head("main").unwrap();
+        let key=store.get_commit(at).unwrap().snapshot().keys().find(|k|k.kind==crate::version::ObjectKind::Source).unwrap();
+        let source=store.revision(at,key).unwrap();
+        let mut w=Writer::new(1024);w.revision(&source).unwrap();let source_json=w.out;
+        let current=token(&db);
+        let command=format!(r#"{{"op":"execute","expected":{current},"commands":[{{"sql":"UPDATE t SET x = 9"}},{{"refresh_sql":{{"branch":"main","expected":"1","sql":"SELECT x FROM t","source":{source_json},"targets":[]}}}}]}}"#);
+        let reply=db.execute_unified_json(&command).unwrap();
+        assert!(reply.contains(r#""result_matches":false"#));
+        assert!(reply.contains(r#""rebound":[]"#));
+        assert!(reply.contains(r#""previous_source":"#));
+        let current=token(&db);
+        let invalid=format!(r#"{{"op":"execute","expected":{current},"commands":[{{"refresh_sql":{{"branch":"main","expected":"2","sql":"SELECT x FROM t","source":{source_json},"targets":[],"unknown":true}}}}]}}"#);
+        assert!(db.execute_unified_json(&invalid).is_err());
+        assert_eq!(token(&db),current);
+    }
+
 }
