@@ -1630,6 +1630,445 @@ mod c_chunk_tests{
     }
 }
 
+// Read back the upstream physical vector layouts for the appender.
+// Validation happens before any data is published to the database.
+impl DuckVector{
+    fn is_valid(&self,row:usize)->VectorResult<bool>{
+        if row>=self.capacity{return Err("vector row out of range");}
+        Ok(self.validity.as_ref().map_or(true,|v|v[row/64]&(1u64<<(row%64))!=0))
+    }
+    fn read<Q:Copy>(&self,row:usize)->VectorResult<Q>{
+        if row>=self.capacity||std::mem::size_of::<Q>()!=self.shape.stride{return Err("vector physical read mismatch");}
+        Ok(unsafe{self.data.as_ptr().cast::<u8>().add(row*self.shape.stride).cast::<Q>().read_unaligned()})
+    }
+    fn read_bytes(&self,row:usize)->VectorResult<Vec<u8>>{
+        let mut raw=self.read::<DuckStringT>(row)?;
+        let len=duckdb_string_t_length(raw) as usize;
+        if len>crate::text::MAX_BYTES{return Err("vector string exceeds native value limit");}
+        let p=unsafe{duckdb_string_t_data(&mut raw)};
+        if len==0{return Ok(Vec::new());}
+        if p.is_null(){return Err("invalid vector string pointer");}
+        // As with upstream DuckDB, callers who populate raw vector memory
+        // must supply valid storage for any out-of-line string pointer.
+        Ok(unsafe{std::slice::from_raw_parts(p.cast::<u8>(),len)}.to_vec())
+    }
+    fn read_scalar(&self,row:usize)->VectorResult<Value>{
+        use T::*;
+        if !self.is_valid(row)?{return Ok(Value::Null);}
+        macro_rules! read_as{($ty:ty,$variant:ident,$wide:ty)=>{Value::$variant(self.read::<$ty>(row)? as $wide)}}
+        Ok(match self.shape.ty{
+            Boolean=>match self.read::<u8>(row)?{0=>Value::Boolean(false),1=>Value::Boolean(true),_=>return Err("invalid boolean byte")},
+            TinyInt=>read_as!(i8,Integer,i128),SmallInt=>read_as!(i16,Integer,i128),
+            Integer=>read_as!(i32,Integer,i128),BigInt=>read_as!(i64,Integer,i128),
+            UTinyInt=>read_as!(u8,Unsigned,u128),USmallInt=>read_as!(u16,Unsigned,u128),
+            UInteger=>read_as!(u32,Unsigned,u128),UBigInt=>read_as!(u64,Unsigned,u128),
+            HugeInt=>Value::Integer(signed(self.read::<DuckHugeInt>(row)?)),
+            UHugeInt=>Value::Unsigned(unsigned(self.read::<DuckUHugeInt>(row)?)),
+            Float=>Value::float(self.read::<f32>(row)? as f64),Double=>Value::float(self.read::<f64>(row)?),
+            Decimal(d)=>{
+                let coefficient=match self.shape.stride{
+                    2=>self.read::<i16>(row)? as i128,4=>self.read::<i32>(row)? as i128,
+                    8=>self.read::<i64>(row)? as i128,16=>signed(self.read::<DuckHugeInt>(row)?),
+                    _=>return Err("invalid decimal vector layout"),
+                };
+                Value::Decimal(crate::numeric::Decimal::from_scaled(d,coefficient).map_err(|_|"invalid decimal coefficient")?)
+            }
+            Date=>Value::Date(self.read::<i32>(row)?),Time=>Value::Time(self.read::<i64>(row)?),
+            Timestamp=>Value::Timestamp(self.read::<i64>(row)?),TimestampS=>Value::TimestampS(self.read::<i64>(row)?),
+            TimestampMs=>Value::TimestampMs(self.read::<i64>(row)?),TimestampNs=>Value::TimestampNs(self.read::<i64>(row)?),
+            TimestampTz=>Value::TimestampTz(self.read::<i64>(row)?),
+            Interval=>{let i=self.read::<DuckInterval>(row)?;Value::Interval(crate::temporal::Interval{months:i.months,days:i.days,micros:i.micros})}
+            Uuid=>Value::Uuid((signed(self.read::<DuckHugeInt>(row)?) as u128)^(1u128<<127)),
+            Varchar=>Value::Text(String::from_utf8(self.read_bytes(row)?).map_err(|_|"invalid VARCHAR UTF-8")?.into()),
+            Blob=>Value::Blob(self.read_bytes(row)?.into()),
+            _=>return Err("unsupported physical scalar vector type"),
+        })
+    }
+    fn range(&self,row:usize)->VectorResult<std::ops::Range<usize>>{
+        let entry=self.read::<DuckListEntry>(row)?;
+        let start=usize::try_from(entry.offset).map_err(|_|"list offset overflow")?;
+        let len=usize::try_from(entry.length).map_err(|_|"list length overflow")?;
+        let end=start.checked_add(len).ok_or("list range overflow")?;
+        if end>self.list_size||end>self.children[0].capacity||len>nested::MAX_ELEMENTS{return Err("invalid list entry");}
+        Ok(start..end)
+    }
+    fn read_nested(&self,row:usize)->VectorResult<nested::NestedValue>{
+        use nested::NestedValue as V;
+        if !self.is_valid(row)?{return Ok(V::Null);}
+        match self.shape.kind{
+            CVectorKind::Scalar=>{
+                let value=self.read_scalar(row)?;
+                nested_atom(&value,&N::Scalar(self.shape.ty)).ok_or("invalid nested scalar")
+            }
+            CVectorKind::Json=>Ok(V::Json(String::from_utf8(self.read_bytes(row)?).map_err(|_|"invalid JSON UTF-8")?)),
+            CVectorKind::Enum=>{
+                let index=match self.shape.stride{
+                    1=>self.read::<u8>(row)? as u16,2=>self.read::<u16>(row)?,
+                    4=>u16::try_from(self.read::<u32>(row)?).map_err(|_|"enum index overflow")?,
+                    _=>return Err("invalid enum layout"),
+                };Ok(V::Enum(index))
+            }
+            CVectorKind::List=>Ok(V::Sequence(self.range(row)?.map(|i|self.children[0].read_nested(i)).collect::<VectorResult<Vec<_>>>()?)),
+            CVectorKind::Array(n)=>{
+                let start=row.checked_mul(n).ok_or("array offset overflow")?;
+                Ok(V::Sequence((start..start+n).map(|i|self.children[0].read_nested(i)).collect::<VectorResult<Vec<_>>>()?))
+            }
+            CVectorKind::Struct=>Ok(V::Struct(self.children.iter().map(|c|c.read_nested(row)).collect::<VectorResult<Vec<_>>>()?)),
+            CVectorKind::Union=>{
+                let tag=self.children[0].read::<u8>(row)?;
+                let child=self.children.get(usize::from(tag)+1).ok_or("invalid union tag")?;
+                Ok(V::Union(tag,Box::new(child.read_nested(row)?)))
+            }
+            CVectorKind::Map=>{
+                let child=&self.children[0];
+                let entries=self.range(row)?.map(|i|Ok((child.children[0].read_nested(i)?,child.children[1].read_nested(i)?)))
+                    .collect::<VectorResult<Vec<_>>>()?;
+                Ok(V::Map(entries))
+            }
+        }
+    }
+    fn read_value(&self,row:usize)->VectorResult<Value>{
+        if !self.is_valid(row)?{return Ok(Value::Null);}
+        if self.shape.kind==CVectorKind::Scalar{return self.read_scalar(row);}
+        let schema=nested::catalog_schema(self.shape.ty).map_err(|_|"invalid vector schema")?;
+        let mut value=self.read_nested(row)?;
+        if matches!(schema,N::Tuple(_)){
+            if let nested::NestedValue::Struct(fields)=value{value=nested::NestedValue::Sequence(fields);}
+        }
+        let bytes=schema.encode_value(&value).map_err(|_|"invalid nested vector data")?;
+        let T::Nested(schema)=nested::intern_catalog_schema(&schema).map_err(|_|"nested schema budget")?else{return Err("invalid nested domain");};
+        Ok(Value::Nested(schema,bytes.into()))
+    }
+}
+
+pub struct DuckSelection{indices:Vec<u32>}
+#[no_mangle]pub extern "C" fn duckdb_create_selection_vector(n:u64)->*mut DuckSelection{
+    let Ok(n)=usize::try_from(n)else{return ptr::null_mut();};
+    if n>C_VECTOR_MAX_CAPACITY{return ptr::null_mut();}
+    Box::into_raw(Box::new(DuckSelection{indices:vec![0;n]}))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_selection_vector(p:*mut DuckSelection){
+    if !p.is_null()&&p.is_aligned(){drop(unsafe{Box::from_raw(p)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_selection_vector_get_data_ptr(p:*mut DuckSelection)->*mut u32{
+    unsafe{p.as_mut()}.map_or(ptr::null_mut(),|s|s.indices.as_mut_ptr())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_vector_copy_sel(src:*mut DuckVector,dst:*mut DuckVector,sel:*mut DuckSelection,
+    src_count:u64,src_offset:u64,dst_offset:u64){
+    let (Ok(count),Ok(offset),Ok(dst_offset))=(usize::try_from(src_count),usize::try_from(src_offset),usize::try_from(dst_offset))else{return;};
+    let Some(sel)=unsafe{sel.as_ref()}else{return;};
+    if offset>count||count>sel.indices.len(){vector_failure("invalid selection range");return;}
+    // Snapshot the selected values first, permitting src == dst.
+    let values={
+        let Some(src)=unsafe{vector_mut(src)}else{return;};
+        let values=sel.indices[offset..count].iter().map(|&i|src.read_value(i as usize)).collect::<VectorResult<Vec<_>>>();
+        match values{Ok(v)=>(src.shape.ty,v),Err(e)=>{vector_failure(e);return;}}
+    };
+    let Some(dst)=unsafe{vector_mut(dst)}else{return;};
+    if dst.shape.ty!=values.0||dst_offset.checked_add(values.1.len()).map_or(true,|n|n>dst.capacity){vector_failure("selection destination mismatch");return;}
+    for (i,value) in values.1.iter().enumerate(){if let Err(e)=dst.write_value(dst_offset+i,value){vector_failure(e);return;}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_slice_vector(vector:*mut DuckVector,sel:*mut DuckSelection,len:u64){
+    let (Ok(len),Some(sel),Some(v))=(usize::try_from(len),unsafe{sel.as_ref()},unsafe{vector_mut(vector)})else{return;};
+    if len>sel.indices.len()||len>v.capacity{vector_failure("invalid vector slice");return;}
+    // The logical slice is materialized into an independent flat vector.
+    // No dangling references to the selection object or overwritten data.
+    let result=(||->VectorResult<DuckVector>{
+        let mut out=DuckVector::new(v.shape.clone(),v.capacity,v.owned)?;
+        for (i,&index) in sel.indices[..len].iter().enumerate(){out.write_value(i,&v.read_value(index as usize)?)?;}
+        Ok(out)
+    })();
+    match result{Ok(out)=>*v=out,Err(e)=>vector_failure(e)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_vector_reference_value(vector:*mut DuckVector,value:*mut DuckValue){
+    let (Some(v),Some(value))=(unsafe{vector_mut(vector)},unsafe{owned_value(value)})else{return;};
+    if value.ty.is_some_and(|t|t!=v.shape.ty){vector_failure("constant vector type mismatch");return;}
+    let result=(||->VectorResult<DuckVector>{
+        let mut out=DuckVector::new(v.shape.clone(),v.capacity,v.owned)?;
+        for i in 0..v.capacity{out.write_value(i,&value.value)?;}
+        Ok(out)
+    })();
+    match result{Ok(out)=>*v=out,Err(e)=>vector_failure(e)}
+}
+
+pub struct DuckErrorData{kind:u32,message:Option<CString>}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_error_data(kind:u32,message:*const c_char)->*mut DuckErrorData{
+    let message=if message.is_null(){None}else{
+        let Ok(bytes)=(unsafe{c_input(message,MAX_SQL)})else{return ptr::null_mut();};
+        Some(cstring(&String::from_utf8_lossy(bytes)))
+    };
+    Box::into_raw(Box::new(DuckErrorData{kind,message}))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_error_data(p:*mut *mut DuckErrorData){
+    if output(p).is_err(){return;}
+    let p=unsafe{ptr::replace(p,ptr::null_mut())};if !p.is_null(){drop(unsafe{Box::from_raw(p)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_error_data_error_type(p:*mut DuckErrorData)->u32{
+    unsafe{p.as_ref()}.map_or(0,|e|e.kind)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_error_data_message(p:*mut DuckErrorData)->*const c_char{
+    unsafe{p.as_ref()}.and_then(|e|e.message.as_ref()).map_or(ptr::null(),|s|s.as_ptr())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_error_data_has_error(p:*mut DuckErrorData)->bool{
+    unsafe{p.as_ref()}.is_some_and(|e|e.message.is_some())
+}
+
+// Appenders batch native values and use one MVCC INSERT per flush.
+// They never construct SQL from foreign value strings.
+const APPENDER_ROWS:usize=2048;
+const APPENDER_BYTES:usize=64*1024*1024;
+pub struct DuckAppender{
+    connection:u64,schema:String,table:String,columns:Vec<(String,T)>,selected:Option<Vec<usize>>,
+    pending:Vec<Option<Value>>,rows:Vec<Vec<Option<Value>>>,bytes:usize,error:Option<CString>,closed:bool,
+}
+impl DuckAppender{
+    fn new(connection:u64,schema:String,table:String)->Self{
+        Self{connection,schema,table,columns:Vec::new(),selected:None,pending:Vec::new(),
+            rows:Vec::new(),bytes:0,error:None,closed:false}
+    }
+    fn active(&self)->Vec<(String,T)>{
+        match &self.selected{Some(indices)=>indices.iter().map(|&i|self.columns[i].clone()).collect(),None=>self.columns.clone()}
+    }
+    fn width(&self)->usize{self.selected.as_ref().map_or(self.columns.len(),Vec::len)}
+    fn fail(&mut self,message:impl AsRef<str>)->u32{
+        if self.error.is_none(){self.error=Some(cstring(message.as_ref()));}1
+    }
+    fn load_columns(&mut self)->Result<(),String>{
+        let c=connection(self.connection).map_err(|(_,s)|s)?;
+        let name=crate::sql::object_sql(&crate::sql::object_key(&self.schema,&self.table));
+        let (types,result)=c.lock().map_err(|_|"appender connection poisoned")?
+            .execute_typed(&format!("SELECT * FROM {name} LIMIT 0")).map_err(|e|format!("{e:?}"))?;
+        let ResultSet::Rows{columns,..}=result else{return Err("appender target has no columns".into());};
+        if columns.len()!=types.len()||columns.is_empty(){return Err("appender target metadata mismatch".into());}
+        self.columns=columns.into_iter().zip(types).collect();Ok(())
+    }
+    fn value_bytes(value:&Option<Value>)->usize{
+        match value{
+            Some(Value::Text(s))=>s.len().saturating_add(64),
+            Some(Value::Blob(b)|Value::BitString(b)|Value::Nested(_,b)|Value::Map(_,_,b))=>b.len().saturating_add(64),
+            Some(Value::TextList(v))=>v.iter().map(|s|s.as_ref().map_or(16,|s|s.len().saturating_add(16))).fold(64,usize::saturating_add),
+            Some(Value::BigIntList(v))=>v.len().saturating_mul(16).saturating_add(64),
+            Some(Value::UBigIntList(v))=>v.len().saturating_mul(16).saturating_add(64),
+            Some(Value::BoolList(v))=>v.len().saturating_mul(2).saturating_add(64),
+            Some(Value::FloatList(v))=>v.len().saturating_mul(16).saturating_add(64),
+            Some(Value::DecimalList(v))=>v.len().saturating_mul(32).saturating_add(64),
+            _=>64,
+        }
+    }
+    fn append(&mut self,value:Option<Value>)->u32{
+        if self.closed||self.error.is_some(){return 1;}
+        if self.pending.len()>=self.width(){return self.fail("too many values in appender row");}
+        let charge=Self::value_bytes(&value);
+        if charge>APPENDER_BYTES.saturating_sub(self.bytes){return self.fail("appender byte budget exceeded");}
+        self.bytes+=charge;self.pending.push(value);0
+    }
+    fn finish_row(&mut self)->u32{
+        if self.closed||self.error.is_some(){return 1;}
+        if self.pending.len()!=self.width(){return self.fail("incomplete appender row");}
+        self.rows.push(std::mem::take(&mut self.pending));
+        if self.rows.len()>=APPENDER_ROWS{self.flush()}else{0}
+    }
+    fn flush(&mut self)->u32{
+        if self.error.is_some(){return 1;}
+        if self.closed{return 0;}
+        if !self.pending.is_empty(){return self.fail("cannot flush incomplete appender row");}
+        if self.rows.is_empty(){return 0;}
+        let columns=self.active();
+        let result=connection(self.connection).map_err(|(_,s)|s).and_then(|conn|{
+            conn.lock().map_err(|_|"appender connection poisoned".to_owned())?
+                .append_native_rows(&self.schema,&self.table,&columns,&self.rows).map_err(|e|format!("{e:?}"))
+        });
+        self.rows.clear();self.bytes=0;
+        match result{Ok(_)=>0,Err(e)=>self.fail(e)}
+    }
+    fn append_chunk(&mut self,chunk:&DuckDataChunk)->u32{
+        if self.closed||self.error.is_some(){return 1;}
+        if !self.pending.is_empty()||chunk.vectors.len()!=self.width(){return self.fail("chunk/appender width mismatch");}
+        let mut rows=Vec::with_capacity(chunk.size);let mut bytes=0usize;
+        for i in 0..chunk.size{
+            let mut row=Vec::with_capacity(chunk.vectors.len());
+            for v in &chunk.vectors{
+                let value=match v.read_value(i){Ok(v)=>Some(v),Err(e)=>return self.fail(e)};
+                bytes=bytes.saturating_add(Self::value_bytes(&value));
+                if bytes>APPENDER_BYTES{return self.fail("appender chunk byte budget exceeded");}
+                row.push(value);
+            }
+            rows.push(row);
+        }
+        if self.rows.len()+rows.len()>APPENDER_ROWS||bytes>APPENDER_BYTES.saturating_sub(self.bytes){
+            if self.flush()!=0{return 1;}
+        }
+        self.bytes+=bytes;self.rows.extend(rows);
+        if self.rows.len()>=APPENDER_ROWS{self.flush()}else{0}
+    }
+}
+unsafe fn appender_mut<'a>(p:*mut DuckAppender)->Option<&'a mut DuckAppender>{
+    if p.is_null()||!p.is_aligned(){None}else{unsafe{p.as_mut()}}
+}
+unsafe fn catalog_name(p:*const c_char,default:Option<&str>)->Result<String,String>{
+    if p.is_null(){return default.map(str::to_owned).ok_or("missing catalog identifier".into());}
+    let bytes=unsafe{c_input(p,4096)}.map_err(|(_,s)|s)?;
+    let name=std::str::from_utf8(bytes).map_err(|_|"invalid identifier UTF-8")?.to_ascii_lowercase();
+    if !crate::sql::catalog_identifier(&name){return Err("invalid catalog identifier".into());}
+    Ok(name)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_create(connection:*mut DuckHandle,schema:*const c_char,table:*const c_char,out:*mut *mut DuckAppender)->u32{
+    unsafe{duckdb_appender_create_ext(connection,ptr::null(),schema,table,out)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_create_ext(connection:*mut DuckHandle,catalog:*const c_char,schema:*const c_char,
+    table:*const c_char,out:*mut *mut DuckAppender)->u32{
+    if output(out).is_err(){return 1;}unsafe{*out=ptr::null_mut();}
+    let Some(id)=(unsafe{handle_id(connection,1)})else{return 1;};
+    let mut a=DuckAppender::new(id,"main".into(),String::new());
+    let result=(||->Result<(),String>{
+        let catalog=unsafe{catalog_name(catalog,Some("main"))}?;
+        if catalog!="main"&&catalog!="memory"{return Err("attached catalogs not supported".into());}
+        a.schema=unsafe{catalog_name(schema,Some("main"))}?;
+        a.table=unsafe{catalog_name(table,None)}?;
+        a.load_columns()
+    })();
+    let status=match result{Ok(())=>0,Err(e)=>a.fail(e)};
+    unsafe{*out=Box::into_raw(Box::new(a));}status
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_column_count(p:*mut DuckAppender)->u64{
+    unsafe{appender_mut(p)}.map_or(0,|a|a.width() as u64)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_column_type(p:*mut DuckAppender,i:u64)->*mut DuckHandle{
+    let Ok(i)=usize::try_from(i)else{return ptr::null_mut();};
+    logical_handle(unsafe{appender_mut(p)}.and_then(|a|{
+        let i=if let Some(active)=&a.selected{*active.get(i)?}else{i};
+        a.columns.get(i).map(|(_,t)|*t)
+    }))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_error(p:*mut DuckAppender)->*const c_char{
+    unsafe{appender_mut(p)}.and_then(|a|a.error.as_ref()).map_or(ptr::null(),|e|e.as_ptr())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_error_data(p:*mut DuckAppender)->*mut DuckErrorData{
+    let Some(a)=unsafe{appender_mut(p)}else{return ptr::null_mut();};
+    Box::into_raw(Box::new(DuckErrorData{kind:if a.error.is_some(){17}else{0},message:a.error.clone()}))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_flush(p:*mut DuckAppender)->u32{
+    unsafe{appender_mut(p)}.map_or(1,DuckAppender::flush)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_clear(p:*mut DuckAppender)->u32{
+    let Some(a)=unsafe{appender_mut(p)}else{return 1;};
+    if a.error.is_some()||a.closed{return 1;}
+    a.rows.clear();a.pending.clear();a.bytes=0;0
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_close(p:*mut DuckAppender)->u32{
+    let Some(a)=unsafe{appender_mut(p)}else{return 1;};
+    let status=a.flush();a.closed=true;status
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_destroy(p:*mut *mut DuckAppender)->u32{
+    if output(p).is_err(){return 1;}
+    let raw=unsafe{ptr::replace(p,ptr::null_mut())};
+    if raw.is_null(){return 1;}
+    let status=unsafe{duckdb_appender_close(raw)};
+    drop(unsafe{Box::from_raw(raw)});status
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_add_column(p:*mut DuckAppender,name:*const c_char)->u32{
+    let Some(a)=unsafe{appender_mut(p)}else{return 1;};
+    if a.closed||a.flush()!=0{return 1;}
+    let name=match unsafe{catalog_name(name,None)}{Ok(n)=>n,Err(e)=>return a.fail(e)};
+    let Some(index)=a.columns.iter().position(|(n,_)|n==&name)else{return a.fail("unknown appender column");};
+    if a.selected.as_ref().is_some_and(|s|s.contains(&index)){return a.fail("duplicate appender column");}
+    a.selected.get_or_insert_with(Vec::new).push(index);0
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_clear_columns(p:*mut DuckAppender)->u32{
+    let Some(a)=unsafe{appender_mut(p)}else{return 1;};
+    if a.closed||a.flush()!=0{return 1;}a.selected=None;0
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_begin_row(p:*mut DuckAppender)->u32{
+    unsafe{appender_mut(p)}.map_or(1,|a|u32::from(a.closed||a.error.is_some()))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_appender_end_row(p:*mut DuckAppender)->u32{
+    unsafe{appender_mut(p)}.map_or(1,DuckAppender::finish_row)
+}
+unsafe fn append_native(p:*mut DuckAppender,value:Option<Value>)->u32{
+    unsafe{appender_mut(p)}.map_or(1,|a|a.append(value))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_default(p:*mut DuckAppender)->u32{unsafe{append_native(p,None)}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_null(p:*mut DuckAppender)->u32{unsafe{append_native(p,Some(Value::Null))}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_bool(p:*mut DuckAppender,v:bool)->u32{unsafe{append_native(p,Some(Value::Boolean(v)))}}
+macro_rules! append_integer{
+    ($name:ident,$ty:ty,$variant:ident,$wide:ty)=>{
+        #[no_mangle]pub unsafe extern "C" fn $name(p:*mut DuckAppender,v:$ty)->u32{
+            unsafe{append_native(p,Some(Value::$variant(v as $wide)))}
+        }
+    };
+}
+append_integer!(duckdb_append_int8,i8,Integer,i128);
+append_integer!(duckdb_append_int16,i16,Integer,i128);
+append_integer!(duckdb_append_int32,i32,Integer,i128);
+append_integer!(duckdb_append_int64,i64,Integer,i128);
+append_integer!(duckdb_append_uint8,u8,Unsigned,u128);
+append_integer!(duckdb_append_uint16,u16,Unsigned,u128);
+append_integer!(duckdb_append_uint32,u32,Unsigned,u128);
+append_integer!(duckdb_append_uint64,u64,Unsigned,u128);
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_hugeint(p:*mut DuckAppender,v:DuckHugeInt)->u32{unsafe{append_native(p,Some(Value::Integer(signed(v))))}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_uhugeint(p:*mut DuckAppender,v:DuckUHugeInt)->u32{unsafe{append_native(p,Some(Value::Unsigned(unsigned(v))))}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_double(p:*mut DuckAppender,v:f64)->u32{unsafe{append_native(p,Some(Value::float(v)))}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_float(p:*mut DuckAppender,v:f32)->u32{unsafe{duckdb_append_double(p,v as f64)}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_date(p:*mut DuckAppender,v:DuckDate)->u32{unsafe{append_native(p,Some(Value::Date(v.days)))}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_time(p:*mut DuckAppender,v:DuckTime)->u32{unsafe{append_native(p,Some(Value::Time(v.micros)))}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_timestamp(p:*mut DuckAppender,v:DuckTimestamp)->u32{unsafe{append_native(p,Some(Value::Timestamp(v.micros)))}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_interval(p:*mut DuckAppender,v:DuckInterval)->u32{
+    unsafe{append_native(p,Some(Value::Interval(crate::temporal::Interval{months:v.months,days:v.days,micros:v.micros})))}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_value(p:*mut DuckAppender,v:*mut DuckValue)->u32{
+    let Some(v)=unsafe{owned_value(v)}else{return 1;};
+    unsafe{append_native(p,Some(v.value.clone()))}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_varchar_length(p:*mut DuckAppender,v:*const c_char,n:u64)->u32{
+    let mut value=unsafe{duckdb_create_varchar_length(v,n)};
+    if value.is_null(){return 1;}
+    let status=unsafe{duckdb_append_value(p,value)};unsafe{duckdb_destroy_value(&mut value);}status
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_varchar(p:*mut DuckAppender,v:*const c_char)->u32{
+    let Ok(bytes)=(unsafe{c_input(v,crate::text::MAX_BYTES)})else{return 1;};
+    unsafe{duckdb_append_varchar_length(p,v,bytes.len() as u64)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_blob(p:*mut DuckAppender,v:*const c_void,n:u64)->u32{
+    let mut value=unsafe{duckdb_create_blob(v.cast(),n)};
+    if value.is_null(){return 1;}
+    let status=unsafe{duckdb_append_value(p,value)};unsafe{duckdb_destroy_value(&mut value);}status
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_append_data_chunk(p:*mut DuckAppender,chunk:*mut DuckDataChunk)->u32{
+    let (Some(a),Some(chunk))=(unsafe{appender_mut(p)},unsafe{chunk_mut(chunk)})else{return 1;};
+    a.append_chunk(chunk)
+}
+
+#[cfg(test)]
+mod c_appender_tests{
+    use super::*;
+    #[test]fn appender_default_chunk_and_constraint_rollback(){
+        unsafe{
+            let(mut db,mut conn)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);assert_eq!(duckdb_connect(db,&mut conn),0);
+            let mut r=DuckResult::default();
+            assert_eq!(duckdb_query(conn,b"CREATE TABLE t(id INTEGER PRIMARY KEY, label VARCHAR DEFAULT 'default')\0".as_ptr().cast(),&mut r),0);
+            duckdb_destroy_result(&mut r);
+            let mut app=ptr::null_mut();
+            assert_eq!(duckdb_appender_create(conn,ptr::null(),b"t\0".as_ptr().cast(),&mut app),0);
+            assert_eq!(duckdb_append_int32(app,1),0);assert_eq!(duckdb_append_default(app),0);
+            assert_eq!(duckdb_appender_end_row(app),0);assert_eq!(duckdb_appender_flush(app),0);
+            assert_eq!(duckdb_query(conn,b"SELECT id,label FROM t\0".as_ptr().cast(),&mut r),0);
+            let mut chunk=duckdb_fetch_chunk(r);assert!(!chunk.is_null());
+            duckdb_destroy_result(&mut r);
+            let id=duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunk,0)).cast::<i32>();*id=2;
+            assert_eq!(duckdb_append_data_chunk(app,chunk),0);duckdb_destroy_data_chunk(&mut chunk);
+            assert_eq!(duckdb_appender_flush(app),0);
+            assert_eq!(duckdb_append_int32(app,3),0);assert_eq!(duckdb_append_null(app),0);assert_eq!(duckdb_appender_end_row(app),0);
+            assert_eq!(duckdb_append_int32(app,1),0);assert_eq!(duckdb_append_null(app),0);assert_eq!(duckdb_appender_end_row(app),0);
+            assert_ne!(duckdb_appender_flush(app),0);assert!(!duckdb_appender_error(app).is_null());
+            assert_ne!(duckdb_appender_destroy(&mut app),0);assert!(app.is_null());
+            assert_eq!(duckdb_query(conn,b"SELECT COUNT(*) AS n FROM t\0".as_ptr().cast(),&mut r),0);
+            assert_eq!(duckdb_value_int64(&mut r,0,0),2);
+            duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
