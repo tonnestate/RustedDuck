@@ -508,6 +508,60 @@ stable-ID edits, exact adaptive routing, and a three-unit budget
 that detects duplicate initial reduction. Native execution has not
 been performed.
 
+### Algebraic target families
+
+The incremental index exposes `solve_many_saturated(&[TritVector])`
+and `check_many_saturated(&[TritVector])`. Both retain input order,
+including duplicates, and share one prepared saturation plan and one
+aggregate work budget. They admit at most 4,096 targets; the witness
+API additionally bounds the product of target count and original
+column count by 1,048,576 logical witness slots. These are conservative
+admission limits, not allocator measurements. A resource or shape error
+returns no partial batch result; internally completed exact cache
+entries and prepared structure may remain available for later queries.
+
+For the saturated subspace H and its quotient projection Q,
+Q(t)=Q(u) iff t-u belongs to H. Each removed pair saturates its
+line, with a triangular lifting certificate. Consequently feasibility
+is constant over every Q-fiber. Group targets by exact projected
+bitplanes and evaluate each distinct projected target once. No hash
+collision assumption is involved.
+
+Further factor the projected target family across independent residual
+coordinate components. For each component, group all still-possible
+targets by their local projection. Solve each distinct local target
+once, independently verify its projected witness, and distribute the
+result to every corresponding global target. An exact local negative
+result rejects the entire corresponding subset; budget errors remain
+errors. This batching does not depend on the capacity of the rolling
+local memo. If the admitted projected targets form a Cartesian product
+of local families of sizes q_i, at most sum_i q_i local solver calls
+are required instead of (number of components)*product_i q_i.
+Grouping, copying and final witness verification incur separate work.
+
+The witness API combines the local witnesses, computes one original
+residual contribution per positive quotient class, and lifts each
+distinct original target. Exact duplicate targets copy the completed
+result. Every returned stable-ID witness is checked in the original
+system. The feasibility-only API neither materializes full batch
+witnesses nor performs saturated-pair lifting. It still verifies
+positive local residual witnesses using a reusable scratch vector;
+feasibility follows from saturation and the direct-sum factorization.
+It does not count assignments.
+
+Diagnostics: batch_targets, batch_projection_classes,
+batch_projection_reuses, batch_residual_solves (distinct projected
+classes considered, not independent cold solves), batch_negative_classes,
+batch_lift_solves, batch_duplicate_targets, batch_component_solves,
+batch_component_reuses and batch_component_negative_classes.
+
+Prepared regressions cover positive and negative quotient classes,
+duplicate targets, stable-ID results after edits, work/shape admission,
+and a 25-target Cartesian product of two five-target components
+requiring ten local solves rather than fifty. Feasibility-only
+batches perform zero lifting steps. These are structural expectations;
+native execution and performance measurements remain outstanding.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
