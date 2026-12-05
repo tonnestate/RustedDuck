@@ -1551,6 +1551,9 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             use crate::temporal::CalendarCall as C;
             let mut bound=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
             if !f.accepts_arity(bound.len()){return Err(error("invalid temporal function arity"));}
+            if f.is_clock(){
+                return Ok(Bound{ty:f.result_type(),kind:Kind::TemporalCall(*f,bound)});
+            }
             if *f==C::Age{
                 use LogicalType::*;
                 for (i,b) in bound.iter_mut().enumerate(){
@@ -2554,12 +2557,21 @@ impl Bound{
             Kind::TemporalCall(f,args)=>{
                 use crate::temporal::CalendarCall as C;
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                if f.is_clock(){
+                    let value=f.clock_value(super::session_timestamp()?).map_err(QueryError::ScalarData)?;
+                    return Ok(vec![Column::constant(Some(value),n)]);
+                }
                 if *f==C::Age{
+                    let current=if args.len()==1{
+                        let t=super::session_timestamp()?;
+                        Some(t.div_euclid(crate::temporal::MICROS_PER_DAY)*crate::temporal::MICROS_PER_DAY)
+                    }else{None};
                     let mut high=Vec::with_capacity(n);
                     let mut low=Vec::with_capacity(n);
                     let mut cache=BTreeMap::new();
                     for i in 0..n{
-                        let result=match(inputs[0][0].get(i),inputs[1][0].get(i)){
+                        let pair=if let Some(t)=current{(Some(t),inputs[0][0].get(i))}else{(inputs[0][0].get(i),inputs[1][0].get(i))};
+                        let result=match pair{
                             (Some(a),Some(b))=>{
                                 if let Some(&v)=cache.get(&(a,b)){v}else{
                                     let v=crate::temporal::calendar_age(a,b).map_err(QueryError::ScalarData)?.map(|v|v.lanes());
@@ -7803,5 +7815,35 @@ mod symbolic_age_sql_tests{
         db.execute("INSERT INTO age_dates VALUES (1,DATE '2025-03-01',DATE '2024-03-01'),(2,NULL,DATE '2024-03-01'),(3,DATE '2024-03-01',DATE '2024-03-01')").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT year(age(a,b)),day(age(a,b)),epoch_us(age(a,b)) FROM age_dates ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(0),Value::Integer(31104000000000)],vec![Value::Null;3],vec![Value::Integer(0);3]]);
+    }
+}
+
+#[cfg(test)]
+mod stable_clock_sql_tests{
+    use super::*;
+    #[test]
+    fn transaction_clock_aliases_and_unary_age(){
+        let mut db=Database::default();
+        db.execute("BEGIN").unwrap();
+        let ResultSet::Rows{rows:before,..}=db.execute("SELECT epoch_us(now()),epoch_us(transaction_timestamp()),epoch_us(get_current_timestamp()),epoch_us(current_timestamp),epoch_us(localtimestamp),epoch_us(localtime),epoch_us(current_time),CAST(today() AS VARCHAR),CAST(current_date AS VARCHAR),year(age(current_date)),day(age(current_date)),epoch_us(age(current_date))").unwrap()else{panic!("rows");};
+        let row=&before[0];
+        assert!(row[..5].iter().all(|v|v==&row[0]));
+        assert_eq!(row[5],row[6]);
+        assert_eq!(row[7],row[8]);
+        assert_eq!(&row[9..],&[Value::Integer(0);3]);
+        let ResultSet::Rows{rows:after,..}=db.execute("SELECT epoch_us(now())").unwrap()else{panic!("rows");};
+        assert_eq!(after[0][0],row[0]);
+        db.execute("COMMIT").unwrap();
+    }
+    #[test]
+    fn clock_is_constant_across_rows_and_age_null_propagates(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE clock_rows(id BIGINT, d DATE)").unwrap();
+        db.execute("INSERT INTO clock_rows VALUES (1,DATE '2020-01-01'),(2,NULL),(3,DATE '2020-01-01')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT epoch_us(now()),epoch_us(age(d)),epoch_us(now()) FROM clock_rows ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows.len(),3);
+        assert!(rows.iter().all(|r|r[0]==rows[0][0]&&r[2]==r[0]));
+        assert_eq!(rows[1][1],Value::Null);
+        assert_eq!(rows[0][1],rows[2][1]);
     }
 }
