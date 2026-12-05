@@ -164,7 +164,7 @@ impl PreparedSql{
     /// No execution, callback, or value-dependent coercion takes place.
     pub(crate) fn infer_parameter_types(&self,aliases:&BTreeMap<String,LogicalType>,
         table:impl Fn(&str)->Option<Vec<(String,LogicalType)>>)->Vec<Option<LogicalType>>{
-        use super::{Parser,Input,InsertCell,Condition,Name};
+        use super::{Parser,Input,InsertCell,Condition,Name,Scalar,Item,Select,MergeSource,MergeAction,MergeMatch};
         const MARKER:&str="\0rd_parameter_occurrence:";
         let mut evidence=vec![None;self.parts.len()];
         let word=|i:usize,w:&str|matches!(self.parts.get(i),Some(Part::Literal(Token::Word(s))) if s==w);
@@ -201,18 +201,100 @@ impl PreparedSql{
             fn col(columns:&[(String,LogicalType)],name:&str)->Option<LogicalType>{
                 columns.iter().find(|(n,_)|n==name).map(|(_,t)|*t)
             }
-            fn condition(c:&Condition,columns:&[(String,LogicalType)],alias:&str,
+            type Columns=Vec<(String,LogicalType)>;
+            type Scope=Vec<(String,Columns)>;
+            fn resolve(scope:&[(String,Columns)],name:&Name)->Option<LogicalType>{
+                let mut found=None;
+                for (alias,columns) in scope{
+                    if name.qualifier.as_ref().is_some_and(|q|q!=alias){continue;}
+                    if let Some(ty)=col(columns,&name.column){
+                        if found.is_some(){return None;}
+                        found=Some(ty);
+                    }
+                }
+                found
+            }
+            fn condition(c:&Condition,resolve:&impl Fn(&Name)->Option<LogicalType>,
                 marker:&impl Fn(&str)->Option<usize>,evidence:&mut[Option<LogicalType>]){
                 match c{
-                    Condition::TextCompare(Name{qualifier,column},_,text) if qualifier.as_deref().map_or(true,|q|q==alias)=>{
-                        if let Some(i)=marker(text){evidence[i]=col(columns,column);}
+                    Condition::TextCompare(name,_,text)=>{
+                        if let Some(i)=marker(text){evidence[i]=resolve(name);}
                     }
                     Condition::And(a,b)|Condition::Or(a,b)=>{
-                        condition(a,columns,alias,marker,evidence);condition(b,columns,alias,marker,evidence);
+                        condition(a,resolve,marker,evidence);condition(b,resolve,marker,evidence);
                     }
-                    Condition::Not(a)=>condition(a,columns,alias,marker,evidence),
+                    Condition::Not(a)=>condition(a,resolve,marker,evidence),
                     _=>{},
                 }
+            }
+            fn direct(e:&Scalar,ty:Option<LogicalType>,marker:&impl Fn(&str)->Option<usize>,
+                evidence:&mut[Option<LogicalType>]){
+                if let Scalar::TextLiteral(s)=e{
+                    if let (Some(i),Some(ty))=(marker(s),ty){evidence[i]=Some(ty);}
+                }
+            }
+            fn operand_type(e:&Scalar,resolve:&impl Fn(&Name)->Option<LogicalType>)->Option<LogicalType>{
+                match e{Scalar::Column(n)=>resolve(n),Scalar::Cast(_,ty,_)=>Some(*ty),_=>None}
+            }
+            fn comparison(a:&Scalar,b:&Scalar,resolve:&impl Fn(&Name)->Option<LogicalType>,
+                marker:&impl Fn(&str)->Option<usize>,evidence:&mut[Option<LogicalType>]){
+                direct(a,operand_type(b,resolve),marker,evidence);
+                direct(b,operand_type(a,resolve),marker,evidence);
+            }
+            fn predicate(e:&Scalar,resolve:&impl Fn(&Name)->Option<LogicalType>,
+                marker:&impl Fn(&str)->Option<usize>,evidence:&mut[Option<LogicalType>]){
+                match e{
+                    Scalar::ListCall(crate::list::Function::Comparison(_),args) if args.len()==2=>{
+                        comparison(&args[0],&args[1],resolve,marker,evidence);
+                    }
+                    Scalar::Logic(_,a,b)=>{predicate(a,resolve,marker,evidence);predicate(b,resolve,marker,evidence);}
+                    Scalar::Not(a)=>predicate(a,resolve,marker,evidence),
+                    _=>{},
+                }
+            }
+            // Only ordinary base relations with known schemas are
+            // admitted here. USING/NATURAL and existence joins change
+            // the visible column space and need their own binder.
+            fn scope(q:&Select,table:&impl Fn(&str)->Option<Columns>)->Option<Scope>{
+                if !q.ctes.is_empty()||q.using_join.is_some()||q.asof||q.positional||
+                    q.joins.iter().any(|j|j.existence()){return None;}
+                let mut seen=BTreeSet::new();let mut result=Vec::new();
+                for r in &q.relations{
+                    if r.derived.is_some()||r.json_source.is_some()||r.series_source.is_some()||
+                        r.unnest_source.is_some()||r.ppr_source.is_some()||!seen.insert(r.alias.clone()){return None;}
+                    result.push((r.alias.clone(),table(super::base_relation_name(&r.table))?));
+                }
+                Some(result)
+            }
+            fn select(q:&Select,table:&impl Fn(&str)->Option<Columns>,
+                marker:&impl Fn(&str)->Option<usize>,evidence:&mut[Option<LogicalType>]){
+                // WITH definitions can shadow base tables in all set
+                // branches. Do not infer through an unbound CTE scope.
+                if !q.ctes.is_empty(){return;}
+                if let Some(scope)=scope(q,table){
+                    let all=|n:&Name|resolve(&scope,n);
+                    if let Some(c)=&q.filter{condition(c,&all,marker,evidence);}
+                    for (stage,a,_,b) in &q.join_expressions{
+                        if let Some(prefix)=scope.get(..= *stage){
+                            comparison(a,b,&|n|resolve(prefix,n),marker,evidence);
+                        }
+                    }
+                    for (stage,e) in &q.join_predicates{
+                        if let Some(prefix)=scope.get(..= *stage){
+                            predicate(e,&|n|resolve(prefix,n),marker,evidence);
+                        }
+                    }
+                    for item in &q.items{
+                        if let Item::Expression(e)=item{predicate(e,&all,marker,evidence);}
+                    }
+                }
+                for (_,branch) in &q.set_ops{select(branch,table,marker,evidence);}
+            }
+            fn target_domains(columns:&Columns,target:Option<&[String]>)->Option<Vec<LogicalType>>{
+                if let Some(target)=target{
+                    if target.iter().collect::<BTreeSet<_>>().len()!=target.len(){return None;}
+                    target.iter().map(|n|col(columns,n)).collect()
+                }else{Some(columns.iter().map(|(_,ty)|*ty).collect())}
             }
             if let Ok(stmt)=parse_tokens(tokens,aliases){
                 let stmt=match stmt{Statement::Returning(inner,_)=>*inner,other=>other};
@@ -239,19 +321,71 @@ impl PreparedSql{
                             for (column,value) in assignments{
                                 if let Some(Input::Text(s))=value{if let Some(i)=marker(&s){evidence[i]=col(&columns,&column);}}
                             }
-                            if let Some(c)=filter{condition(&c,&columns,super::object_leaf(&name),&marker,&mut evidence);}
+                            if let Some(c)=filter{
+                                let alias=super::object_leaf(&name);
+                                condition(&c,&|n|if n.qualifier.as_deref().map_or(true,|q|q==alias){col(&columns,&n.column)}else{None},&marker,&mut evidence);
+                            }
                         }
                     }
                     Statement::Delete(name,filter)=>{
                         if let (Some(columns),Some(c))=(table(&name),filter){
-                            condition(&c,&columns,super::object_leaf(&name),&marker,&mut evidence);
+                            let alias=super::object_leaf(&name);
+                            condition(&c,&|n|if n.qualifier.as_deref().map_or(true,|q|q==alias){col(&columns,&n.column)}else{None},&marker,&mut evidence);
                         }
                     }
-                    Statement::Select(q) if q.ctes.is_empty()&&q.set_ops.is_empty()&&q.relations.len()==1=>{
-                        let r=&q.relations[0];
-                        if r.derived.is_none()&&r.json_source.is_none()&&r.series_source.is_none()&&r.unnest_source.is_none()&&r.ppr_source.is_none(){
-                            if let (Some(columns),Some(c))=(table(super::base_relation_name(&r.table)),q.filter.as_ref()){
-                                condition(c,&columns,&r.alias,&marker,&mut evidence);
+                    Statement::Select(q)=>select(&q,&table,&marker,&mut evidence),
+                    Statement::InsertSelect(name,target,by_name,q,_)=>{
+                        select(&q,&table,&marker,&mut evidence);
+                        // A single, explicit projection has stable target
+                        // positions. Star expansion and set-output coercion
+                        // are intentionally not inferred here.
+                        if q.ctes.is_empty()&&q.set_ops.is_empty()&&!q.items.iter().any(|i|matches!(i,Item::Star)){
+                            if let Some(columns)=table(&name){
+                                let domains=if by_name{
+                                    let names=q.aliases.iter().cloned().collect::<Option<Vec<_>>>();
+                                    names.as_deref().and_then(|n|target_domains(&columns,Some(n)))
+                                }else{target_domains(&columns,target.as_deref())};
+                                if let Some(domains)=domains{
+                                    if domains.len()==q.items.len(){
+                                        for (item,ty) in q.items.iter().zip(domains){
+                                            if let Item::Expression(e)=item{direct(e,Some(ty),&marker,&mut evidence);}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Statement::Merge(name,spec)=>{
+                        if let Some(target)=table(&name){
+                            let source=match &spec.source{MergeSource::Table(n)=>table(n),MergeSource::Query(_)=>None};
+                            if spec.target_alias!=spec.source_alias{
+                                if let Some(source)=source{
+                                    let both=vec![(spec.target_alias.clone(),target.clone()),(spec.source_alias.clone(),source)];
+                                    predicate(&spec.on,&|n|resolve(&both,n),&marker,&mut evidence);
+                                    for clause in &spec.clauses{
+                                        let visible=match clause.kind{
+                                            MergeMatch::Matched=>both.as_slice(),
+                                            MergeMatch::MissingTarget=>&both[1..],
+                                            MergeMatch::MissingSource=>&both[..1],
+                                        };
+                                        if let Some(guard)=&clause.guard{predicate(guard,&|n|resolve(visible,n),&marker,&mut evidence);}
+                                    }
+                                }
+                                for clause in &spec.clauses{
+                                    match &clause.action{
+                                        MergeAction::Update(Some(assignments))=>{
+                                            for (name,e) in assignments{if let Some(e)=e{direct(e,col(&target,name),&marker,&mut evidence);}}
+                                        }
+                                        MergeAction::Insert{columns,values:Some(values),by_name:false}=>{
+                                            if let Some(domains)=target_domains(&target,columns.as_deref()){
+                                                if domains.len()==values.len(){
+                                                    for (e,ty) in values.iter().zip(domains){if let Some(e)=e{direct(e,Some(ty),&marker,&mut evidence);}}
+                                                }
+                                            }
+                                        }
+                                        _=>{},
+                                    }
+                                }
                             }
                         }
                     }
@@ -318,8 +452,33 @@ mod tests{
         assert_eq!(infer("SELECT CAST($x AS BIGINT),TRY_CAST($x AS VARCHAR)"),vec![None]);
         assert_eq!(infer("SELECT CAST($x AS BIGINT),$x"),vec![None]);
         assert_eq!(infer("SELECT CAST(? AS BIGINT),TRY_CAST(? AS DECIMAL(18,3)),?"),vec![Some(T::BigInt),Some(T::Decimal(crate::numeric::DecimalType::new(18,3).unwrap())),None]);
-        assert_eq!(infer("SELECT id FROM t WHERE id=? UNION ALL SELECT id FROM t"),vec![None]);
+        assert_eq!(infer("SELECT id FROM t WHERE id=? UNION ALL SELECT id FROM t"),vec![Some(T::BigInt)]);
         assert_eq!(infer("SELECT CAST(?+1 AS BIGINT)"),vec![None]);
+    }
+    #[test]
+    fn inference_respects_join_branch_and_merge_visibility(){
+        use LogicalType as T;
+        let aliases=BTreeMap::new();
+        let table=|name:&str|match name{
+            "t"=>Some(vec![("id".into(),T::BigInt),("s".into(),T::Varchar)]),
+            "u"=>Some(vec![("id".into(),T::Integer),("v".into(),T::Date)]),
+            _=>None,
+        };
+        let infer=|sql|PreparedSql::new(sql).unwrap().infer_parameter_types(&aliases,table);
+        assert_eq!(infer("SELECT t.id FROM t JOIN u ON t.id=u.id WHERE t.id=? AND u.v=?"),vec![Some(T::BigInt),Some(T::Date)]);
+        assert_eq!(infer("SELECT t.id FROM t JOIN u ON t.id=u.id WHERE id=?"),vec![None]);
+        assert_eq!(infer("SELECT t.id FROM t JOIN u ON t.id=u.id AND u.v=? WHERE t.s=?"),vec![Some(T::Date),Some(T::Varchar)]);
+        assert_eq!(infer("SELECT t.id FROM t JOIN u USING(id) WHERE id=?"),vec![None]);
+        assert_eq!(infer("SELECT id FROM t WHERE id=$x UNION ALL SELECT id FROM u WHERE id=$x"),vec![None]);
+        assert_eq!(infer("SELECT id FROM t WHERE id=? UNION ALL SELECT id FROM u WHERE id=?"),vec![Some(T::BigInt),Some(T::Integer)]);
+        assert_eq!(infer("WITH t AS (SELECT id FROM u) SELECT id FROM t WHERE id=?"),vec![None]);
+        assert_eq!(infer("INSERT INTO t(s,id) SELECT ?,?"),vec![Some(T::Varchar),Some(T::BigInt)]);
+        assert_eq!(infer("INSERT INTO t BY NAME SELECT ? AS s,? AS id"),vec![Some(T::Varchar),Some(T::BigInt)]);
+        assert_eq!(infer("MERGE INTO t USING u ON t.id=u.id AND u.v=? WHEN MATCHED THEN UPDATE SET s=? WHEN NOT MATCHED THEN INSERT VALUES(?,?)"),
+            vec![Some(T::Date),Some(T::Varchar),Some(T::BigInt),Some(T::Varchar)]);
+        assert_eq!(infer("MERGE INTO t USING u ON t.id=u.id WHEN NOT MATCHED AND t.id=? THEN INSERT VALUES(?,?)"),
+            vec![None,Some(T::BigInt),Some(T::Varchar)]);
+        assert_eq!(infer("MERGE INTO t USING u ON t.id=u.id WHEN MATCHED THEN UPDATE SET id=$x,s=$x"),vec![None]);
     }
     #[test]
     fn prepared_ddl_and_transaction_control_use_native_snapshot_execution(){
