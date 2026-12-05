@@ -2586,6 +2586,8 @@ pub struct SymbolicQuadraticStats{
     pub separator_work:usize,
     /// Route selection is based on logical operation proxies.
     pub cost_decisions:usize,
+    /// Decisions for which every competing route had measurements.
+    pub calibrated_decisions:usize,
     pub direct_contractions:usize,
     /// Subset of branch_states; not an additional state charge.
     pub direct_states:usize,
@@ -3272,7 +3274,7 @@ fn quadratic_zero(mut stats:SymbolicQuadraticStats,m:&TransferMeter)->SymbolicQu
 pub fn contract_symbolic_quadratic_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     budget:PairwiseTransferBudget)->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
 {
-    contract_symbolic_phase_impl(width,blocks,budget,false,SymbolicPhasePolicy::default())
+    contract_symbolic_phase_impl(width,blocks,budget,false,SymbolicPhasePolicy::default(),None)
 }
 
 /// Exact cubic support reduction, with bounded residual branching.
@@ -3283,7 +3285,7 @@ pub fn contract_symbolic_quadratic_transfer(width:usize,blocks:&[DynamicWeight<'
 pub fn contract_symbolic_cubic_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     budget:PairwiseTransferBudget)->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
 {
-    contract_symbolic_phase_impl(width,blocks,budget,true,SymbolicPhasePolicy::default())
+    contract_symbolic_phase_impl(width,blocks,budget,true,SymbolicPhasePolicy::default(),None)
 }
 
 /// Search and scheduling policy. The separator width is an upper
@@ -3317,11 +3319,147 @@ pub fn contract_symbolic_phase_planned(width:usize,blocks:&[DynamicWeight<'_>],
     if policy.max_separator_width>PHASE_SEPARATOR_WIDTH{
         return Err(Gf2Error::InvalidShape);
     }
-    contract_symbolic_phase_impl(width,blocks,budget,cubic,policy)
+    contract_symbolic_phase_impl(width,blocks,budget,cubic,policy,None)
+}
+
+/// The three measured terminal or recursive strategies. Costs are
+/// normalized by their original logical work proxies, never used
+/// as substitutes for state or work admission.
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+pub enum SymbolicPhaseRoute{Gauss,Direct,Separator}
+
+const PHASE_CALIBRATION_SCALE:u128=1024;
+const PHASE_CALIBRATION_MAX:u128=1_000_000_000*PHASE_CALIBRATION_SCALE;
+const PHASE_CALIBRATION_MIN_SAMPLES:u64=3;
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct PhaseRouteCalibration{
+    pub samples:u64,
+    /// Exponentially smoothed nanoseconds per proxy work unit,
+    /// scaled by 1024. This is measured, not a timing guarantee.
+    pub scaled_nanos_per_work:u128,
+}
+
+#[derive(Clone,Debug,Default,Eq,PartialEq)]
+pub struct SymbolicPhaseCalibration{
+    // Coarse rank strata avoid mixing tiny setup-dominated work
+    // with large kernels. Four buckets times three routes.
+    buckets:[[PhaseRouteCalibration;3];4],
+}
+
+fn phase_rank_bucket(rank:usize)->usize{
+    match rank{0..=8=>0,9..=20=>1,21..=64=>2,_=>3}
+}
+
+fn phase_route_index(route:SymbolicPhaseRoute)->usize{
+    match route{
+        SymbolicPhaseRoute::Gauss=>0,
+        SymbolicPhaseRoute::Direct=>1,
+        SymbolicPhaseRoute::Separator=>2,
+    }
+}
+
+impl SymbolicPhaseCalibration{
+    pub fn route(&self,rank:usize,route:SymbolicPhaseRoute)->PhaseRouteCalibration{
+        self.buckets[phase_rank_bucket(rank)][phase_route_index(route)]
+    }
+
+    /// Accept a completed measurement. Outliers are bounded to
+    /// four times (or one quarter of) the preceding estimate
+    /// before the 1/4 EWMA update. Zero elapsed durations are
+    /// ignored rather than making an operator appear free.
+    pub fn observe(&mut self,rank:usize,route:SymbolicPhaseRoute,proxy_work:u128,elapsed_nanos:u128){
+        if proxy_work==0||elapsed_nanos==0{return;}
+        let entry=&mut self.buckets[phase_rank_bucket(rank)][phase_route_index(route)];
+        let measured=(elapsed_nanos.saturating_mul(PHASE_CALIBRATION_SCALE)/proxy_work)
+            .clamp(1,PHASE_CALIBRATION_MAX);
+        entry.scaled_nanos_per_work=if entry.samples==0{measured}else{
+            let prior=entry.scaled_nanos_per_work;
+            let bounded=measured.clamp((prior/4).max(1),prior.saturating_mul(4).min(PHASE_CALIBRATION_MAX));
+            (prior*3+bounded)/4
+        }.max(1);
+        entry.samples=entry.samples.saturating_add(1);
+    }
+}
+
+#[derive(Clone,Copy,Default)]
+struct PhaseMeasurement{
+    samples:u64,
+    work:u128,
+    nanos:u128,
+}
+
+struct PhaseCalibrationRun{
+    // Immutable snapshot for the entire query, including workers.
+    // Timing of one thread cannot change another thread's plan.
+    prior:SymbolicPhaseCalibration,
+    observations:Mutex<[[PhaseMeasurement;3];4]>,
+}
+
+impl PhaseCalibrationRun{
+    fn new(prior:SymbolicPhaseCalibration)->Self{
+        Self{prior,observations:Mutex::new([[PhaseMeasurement::default();3];4])}
+    }
+
+    fn record(&self,rank:usize,route:SymbolicPhaseRoute,proxy_work:u128,elapsed_nanos:u128){
+        if proxy_work==0||elapsed_nanos==0{return;}
+        // Instrumentation must not change the mathematical outcome.
+        // On poisoning, discard this optional observation.
+        if let Ok(mut observations)=self.observations.lock(){
+            let entry=&mut observations[phase_rank_bucket(rank)][phase_route_index(route)];
+            entry.samples=entry.samples.saturating_add(1);
+            entry.work=entry.work.saturating_add(proxy_work);
+            entry.nanos=entry.nanos.saturating_add(elapsed_nanos);
+        }
+    }
+
+    fn finish(&self,profile:&mut SymbolicPhaseCalibration){
+        let Ok(observations)=self.observations.lock()else{return;};
+        let ranks=[8usize,20,64,65];
+        let routes=[SymbolicPhaseRoute::Gauss,SymbolicPhaseRoute::Direct,SymbolicPhaseRoute::Separator];
+        // Deterministic order, independent of thread completion
+        // order. Aggregate one work-weighted sample per stratum
+        // per successful contraction rather than over-weighting a
+        // query with thousands of nearly identical subproblems.
+        for (i,&rank) in ranks.iter().enumerate(){
+            for (j,&route) in routes.iter().enumerate(){
+                let entry=observations[i][j];
+                if entry.samples!=0{profile.observe(rank,route,entry.work,entry.nanos);}
+            }
+        }
+    }
+}
+
+/// A reusable opt-in session with process-local calibration.
+/// No global state, dependency, persistent file or background
+/// thread. Only successful complete contractions train the model;
+/// failed/declined evaluations leave it unchanged. The ordinary
+/// deterministic entrypoints do not read a clock.
+#[derive(Clone,Debug,Default)]
+pub struct SymbolicPhaseSession{
+    calibration:SymbolicPhaseCalibration,
+}
+
+impl SymbolicPhaseSession{
+    pub fn new(calibration:SymbolicPhaseCalibration)->Self{Self{calibration}}
+    pub fn calibration(&self)->&SymbolicPhaseCalibration{&self.calibration}
+    pub fn reset_calibration(&mut self){self.calibration=SymbolicPhaseCalibration::default();}
+
+    pub fn evaluate(&mut self,width:usize,blocks:&[DynamicWeight<'_>],
+        budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
+        ->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
+    {
+        if policy.max_separator_width>PHASE_SEPARATOR_WIDTH{return Err(Gf2Error::InvalidShape);}
+        let run=Arc::new(PhaseCalibrationRun::new(self.calibration.clone()));
+        let result=contract_symbolic_phase_impl(width,blocks,budget,cubic,policy,Some(run.clone()))?;
+        if result.is_some(){run.finish(&mut self.calibration);}
+        Ok(result)
+    }
 }
 
 fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
-    budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
+    budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy,
+    calibration:Option<Arc<PhaseCalibrationRun>>)
     ->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
 {
     let mut m=TransferMeter{batch:None,budget,stats:PairwiseTransferStats::default(),
@@ -3351,7 +3489,7 @@ fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
     let mut active=phase_coordinates(&rows,&mut m)?;
     stats.residual_coordinates=active.len();
     if active.len()>free{return Err(Gf2Error::NonIntegral);}
-    let mut memo=PhaseResidualMemo{policy,..Default::default()};
+    let mut memo=PhaseResidualMemo{policy,calibration,..Default::default()};
     let Some(count)=count_sparse_residual(rows,&mut active,free,&mut stats,&mut m,cubic,0,&mut memo)?
         else{return Ok(None);};
     let value=scalar.mul(count).value()?;
@@ -3426,6 +3564,7 @@ struct PhaseResidualMemo{
     values:BTreeMap<PhaseResidualKey,TransferNatural>,
     terms:usize,
     shared:Option<Arc<Mutex<PhaseMemoStore>>>,
+    calibration:Option<Arc<PhaseCalibrationRun>>,
     policy:SymbolicPhasePolicy,
     parallel_used:bool,
 }
@@ -3638,7 +3777,7 @@ fn merge_phase_parallel_stats(stats:&mut SymbolicQuadraticStats,local:&SymbolicQ
     add!(gauss_sums,branch_states,feedback_branches,component_splits,
         component_evaluations,component_memo_hits,parallel_shared_memo_hits,separator_trials,
         separator_splits,separator_states,separator_local_evaluations,
-        separator_local_reuses,separator_work,cost_decisions,direct_contractions,direct_states,
+        separator_local_reuses,separator_work,cost_decisions,calibrated_decisions,direct_contractions,direct_states,
         direct_work,gauss_contractions);
     stats.selected_separator_cost=stats.selected_separator_cost.saturating_add(local.selected_separator_cost);
     stats.maximum_component_rank=stats.maximum_component_rank.max(local.maximum_component_rank);
@@ -3678,6 +3817,7 @@ fn try_parallel_phase_components(parts:&[(Vec<SparsePhase>,BTreeSet<usize>)],
         unique.push(i);
         shapes.push(PhaseJobShape{rank:used.len(),terms:phase_job_terms(rows,m)?,responses:1});
     }
+    let calibration=memo.calibration.clone();
     let result=execute_phase_batch(&shapes,stats,m,memo,|i,budget,policy,ledger,shared|{
         let (rows,used)=&parts[unique[i]];
         let mut local_meter=TransferMeter{batch:Some(ledger),budget,stats:PairwiseTransferStats::default(),
@@ -3685,7 +3825,7 @@ fn try_parallel_phase_components(parts:&[(Vec<SparsePhase>,BTreeSet<usize>)],
         let terms=phase_job_terms(rows,&mut local_meter)?;
         local_meter.work(terms.checked_add(used.len()).ok_or(Gf2Error::StateBudget)?)?;
         let mut local_stats=SymbolicQuadraticStats::default();
-        let mut local_memo=PhaseResidualMemo{policy,shared:Some(shared),..Default::default()};
+        let mut local_memo=PhaseResidualMemo{policy,shared:Some(shared),calibration:calibration.clone(),..Default::default()};
         let mut active=used.clone();
         let value=count_sparse_residual(rows.clone(),&mut active,used.len(),
             &mut local_stats,&mut local_meter,cubic,depth,&mut local_memo)?;
@@ -3816,6 +3956,38 @@ const PHASE_SEPARATOR_WIDTH:usize=6;
 struct PhaseCost{
     work:u128,
     states:u128,
+}
+
+/// Compare only admitted routes. Use calibrated scores when every
+/// contender has enough measurements in this rank stratum;
+/// otherwise compare the original proxies on the same scale.
+/// No exploration is forced: unobserved routes may remain
+/// uncalibrated until a workload naturally selects them.
+fn choose_phase_route(rank:usize,candidates:&[(SymbolicPhaseRoute,PhaseCost)],
+    calibration:Option<&SymbolicPhaseCalibration>)
+    ->Option<(SymbolicPhaseRoute,bool)>
+{
+    let calibrated=candidates.len()>1&&calibration.map_or(false,|p|
+        candidates.iter().all(|&(route,_)|p.route(rank,route).samples>=PHASE_CALIBRATION_MIN_SAMPLES));
+    candidates.iter().min_by_key(|&&(route,cost)|{
+        let score=if calibrated{
+            // The common fixed-point scale need not be divided out.
+            cost.work.saturating_mul(calibration.map_or(1,|p|p.route(rank,route).scaled_nanos_per_work))
+        }else{cost.work};
+        (score,usize::from(route==SymbolicPhaseRoute::Separator),cost.states,route)
+    }).map(|&(route,_)|(route,calibrated))
+}
+
+fn phase_measure_start(memo:&PhaseResidualMemo)->Option<std::time::Instant>{
+    memo.calibration.as_ref().map(|_|std::time::Instant::now())
+}
+
+fn phase_measure_end(memo:&PhaseResidualMemo,start:Option<std::time::Instant>,
+    rank:usize,route:SymbolicPhaseRoute,proxy_work:u128)
+{
+    if let (Some(run),Some(start))=(&memo.calibration,start){
+        run.record(rank,route,proxy_work,start.elapsed().as_nanos());
+    }
 }
 
 fn phase_cost_states(bits:usize)->u128{
@@ -4153,12 +4325,13 @@ fn try_parallel_phase_responses(rows:&[SparsePhase],plan:&PhaseSeparatorPlan,
         }
         shapes.push(PhaseJobShape{rank:group.rank,terms,responses:1usize<<group.mask.count_ones()});
     }
+    let calibration=memo.calibration.clone();
     let result=execute_phase_batch(&shapes,stats,m,memo,|i,budget,policy,ledger,shared|{
         let group=&plan.groups[i];
         let mut local_meter=TransferMeter{batch:Some(ledger),budget,stats:PairwiseTransferStats::default(),
             reduction:None,symmetry:None,global:None};
         let mut local_stats=SymbolicQuadraticStats::default();
-        let mut local_memo=PhaseResidualMemo{policy,shared:Some(shared),..Default::default()};
+        let mut local_memo=PhaseResidualMemo{policy,shared:Some(shared),calibration:calibration.clone(),..Default::default()};
         let size=1usize<<group.mask.count_ones();
         local_meter.work(size)?;
         let mut table=Vec::with_capacity(size);
@@ -4355,21 +4528,42 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
         let gauss_admitted=gauss_admitted&&phase_cost_fits(gauss,work,remaining);
         let direct_admitted=direct_admitted&&phase_cost_fits(direct,work,remaining);
         stats.cost_decisions=stats.cost_decisions.checked_add(1).ok_or(Gf2Error::StateBudget)?;
-        let best_complete=match (gauss_admitted,direct_admitted){
-            (true,true)=>Some(gauss.min(direct)),
-            (true,false)=>Some(gauss),
-            (false,true)=>Some(direct),
-            _=>None,
-        };
-        if let Some(plan)=plan{
-            if best_complete.map_or(true,|cost|plan.estimated_work<cost.work){
-                stats.selected_separator_cost=stats.selected_separator_cost.saturating_add(
-                    usize::try_from(plan.estimated_work).unwrap_or(usize::MAX));
-                return count_phase_separator(&rows,plan,stats,m,cubic,depth,memo);
-            }
+        let mut candidates=Vec::with_capacity(3);
+        if gauss_admitted{candidates.push((SymbolicPhaseRoute::Gauss,gauss));}
+        if direct_admitted{candidates.push((SymbolicPhaseRoute::Direct,direct));}
+        if let Some(plan)=&plan{
+            candidates.push((SymbolicPhaseRoute::Separator,PhaseCost{
+                work:plan.estimated_work,states:phase_cost_states(plan.coordinates.len()),
+            }));
         }
-        if direct_admitted&&(!gauss_admitted||direct<gauss){
-            return Ok(Some(count_phase_direct(&rows,used,free,terms,stats,m)?));
+        let choice=choose_phase_route(rank,&candidates,
+            memo.calibration.as_ref().map(|run|&run.prior));
+        if let Some((route,calibrated))=choice{
+            if calibrated{
+                stats.calibrated_decisions=stats.calibrated_decisions.checked_add(1)
+                    .ok_or(Gf2Error::StateBudget)?;
+            }
+            match route{
+                SymbolicPhaseRoute::Separator=>{
+                    let plan=plan.ok_or(Gf2Error::NonIntegral)?;
+                    let proxy=plan.estimated_work;
+                    stats.selected_separator_cost=stats.selected_separator_cost.saturating_add(
+                        usize::try_from(proxy).unwrap_or(usize::MAX));
+                    let start=phase_measure_start(memo);
+                    let result=count_phase_separator(&rows,plan,stats,m,cubic,depth,memo)?;
+                    if result.is_some(){
+                        phase_measure_end(memo,start,rank,route,proxy);
+                    }
+                    return Ok(result);
+                }
+                SymbolicPhaseRoute::Direct=>{
+                    let start=phase_measure_start(memo);
+                    let result=count_phase_direct(&rows,used,free,terms,stats,m)?;
+                    phase_measure_end(memo,start,rank,route,direct.work);
+                    return Ok(Some(result));
+                }
+                SymbolicPhaseRoute::Gauss=>{},
+            }
         }
     }
     let pivot=feedback.or_else(||frequency.iter()
@@ -4417,6 +4611,7 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
     let sums=state_count(h,m.remaining_phase_states(remaining))?;
     m.phase_states(sums)?;
     let cost=phase_gauss_cost(rank,h);
+    let start=phase_measure_start(memo);
     m.work(usize::try_from(cost.work).map_err(|_|Gf2Error::StateBudget)?)?;
     stats.gauss_contractions=stats.gauss_contractions.checked_add(1)
         .ok_or(Gf2Error::StateBudget)?;
@@ -4438,6 +4633,7 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
     let count=super::phase::count_phases(&super::mobius::AffineSpace::full(rank)?,&phases,sums)?;
     if count.phase_rank!=h||count.gauss_sums!=sums{return Err(Gf2Error::NonIntegral);}
     stats.gauss_sums=stats.gauss_sums.checked_add(count.gauss_sums).ok_or(Gf2Error::StateBudget)?;
+    phase_measure_end(memo,start,rank,SymbolicPhaseRoute::Gauss,cost.work);
     Ok(Some(TransferNatural::Exact(count.value).mul(transfer_free_multiplier(free-rank))))
 }
 
@@ -6713,5 +6909,101 @@ mod tests{
         assert!(!phase_cost_fits(cost,usize::MAX,usize::MAX));
         assert_eq!(phase_direct_cost(8,3,10).states,256);
         assert_eq!(phase_gauss_cost(8,3).states,8);
+    }
+
+    #[test]
+    fn calibrated_route_selection_waits_for_comparable_observations(){
+        let mut profile=SymbolicPhaseCalibration::default();
+        let routes=[
+            (SymbolicPhaseRoute::Gauss,PhaseCost{work:100,states:2}),
+            (SymbolicPhaseRoute::Direct,PhaseCost{work:200,states:16}),
+        ];
+        for _ in 0..3{profile.observe(12,SymbolicPhaseRoute::Direct,200,20);}
+        assert_eq!(choose_phase_route(12,&routes,Some(&profile)),
+            Some((SymbolicPhaseRoute::Gauss,false)));
+        for _ in 0..3{profile.observe(12,SymbolicPhaseRoute::Gauss,100,10_000);}
+        assert_eq!(choose_phase_route(12,&routes,Some(&profile)),
+            Some((SymbolicPhaseRoute::Direct,true)));
+        assert_eq!(choose_phase_route(4,&routes,Some(&profile)),
+            Some((SymbolicPhaseRoute::Gauss,false)));
+        // A non-admitted route is absent, regardless of its speed.
+        assert_eq!(choose_phase_route(12,&routes[..1],Some(&profile)),
+            Some((SymbolicPhaseRoute::Gauss,false)));
+    }
+
+    #[test]
+    fn calibration_bounds_outliers_and_ignores_zero_samples(){
+        let mut profile=SymbolicPhaseCalibration::default();
+        let r=SymbolicPhaseRoute::Separator;
+        profile.observe(40,r,100,100);
+        assert_eq!(profile.route(40,r).scaled_nanos_per_work,1024);
+        profile.observe(40,r,1,u128::MAX);
+        assert_eq!(profile.route(40,r).scaled_nanos_per_work,1792);
+        let before=profile.clone();
+        profile.observe(40,r,0,100);
+        profile.observe(40,r,100,0);
+        assert_eq!(profile,before);
+        assert_eq!(profile.route(8,r).samples,0);
+        assert_eq!(profile.route(40,r).samples,2);
+    }
+
+    #[test]
+    fn calibration_run_aggregates_measurements_without_mutating_snapshot(){
+        let mut profile=SymbolicPhaseCalibration::default();
+        let run=PhaseCalibrationRun::new(profile.clone());
+        run.record(10,SymbolicPhaseRoute::Direct,100,200);
+        run.record(20,SymbolicPhaseRoute::Direct,300,1200);
+        assert_eq!(run.prior,profile);
+        run.finish(&mut profile);
+        let entry=profile.route(12,SymbolicPhaseRoute::Direct);
+        assert_eq!(entry.samples,1);
+        assert_eq!(entry.scaled_nanos_per_work,3584);
+        assert_eq!(run.prior.route(12,SymbolicPhaseRoute::Direct).samples,0);
+    }
+
+    #[test]
+    fn calibrated_session_does_not_change_exact_count_or_failed_profile(){
+        let f=[v(3,&[0]),v(3,&[1])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,1,1,0]}];
+        let mut session=SymbolicPhaseSession::default();
+        let policy=SymbolicPhasePolicy::default();
+        let actual=session.evaluate(3,&blocks,transfer_budget(),false,policy)
+            .unwrap().unwrap();
+        assert_eq!(actual.value,6);
+        assert_eq!(actual.value,contract_symbolic_quadratic_transfer(3,&blocks,transfer_budget())
+            .unwrap().unwrap().value);
+        let before=session.calibration().clone();
+        assert_eq!(session.evaluate(3,&blocks,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()},false,policy),Err(Gf2Error::StateBudget));
+        assert_eq!(session.calibration(),&before);
+        let unsupported=[DynamicWeight{forms:&f,weights:&[1,2,3,4]}];
+        assert_eq!(session.evaluate(3,&unsupported,transfer_budget(),false,policy),Ok(None));
+        assert_eq!(session.calibration(),&before);
+        session.reset_calibration();
+        assert_eq!(session.calibration(),&SymbolicPhaseCalibration::default());
+    }
+
+    #[test]
+    fn calibrated_choice_keeps_hard_state_budget_on_dense_core(){
+        // Force a prior preference for Gauss, but 28 phase rows
+        // would exceed 256 states. Direct counting must still win.
+        let n=8usize;
+        let forms:Vec<_>=(0..n).flat_map(|i|(i+1..n).map(move|j|
+            [v(n,&[i]),v(n,&[j])])).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
+        let mut profile=SymbolicPhaseCalibration::default();
+        for _ in 0..3{
+            profile.observe(n,SymbolicPhaseRoute::Gauss,1000,1);
+            profile.observe(n,SymbolicPhaseRoute::Direct,1,1000);
+        }
+        let mut session=SymbolicPhaseSession::new(profile);
+        let got=session.evaluate(n,&blocks,PairwiseTransferBudget{
+            interface_states:256,..transfer_budget()},false,SymbolicPhasePolicy::default())
+            .unwrap().unwrap();
+        assert_eq!(got.value,9);
+        assert_eq!(got.stats.direct_states,256);
+        assert_eq!(got.stats.gauss_sums,0);
+        assert_eq!(got.stats.calibrated_decisions,0);
     }
 }
