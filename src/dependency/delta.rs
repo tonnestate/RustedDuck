@@ -8,6 +8,9 @@ use crate::Key;
 
 const MAX_CHANGED_KEYS:usize=256;
 const MAX_DELTA_PRODUCTS:usize=32768;
+const MAX_DELTA_SCRATCH_CELLS:usize=MAX_CELLS;
+pub(super) type RowChanges=Vec<(Vec<Key>,u128,u128)>;
+pub(super) type SourceHints=BTreeMap<NodeId,RowChanges>;
 type Rows=BTreeMap<Vec<Key>,u128>;
 type SliceRows=BTreeMap<Vec<Key>,Rows>;
 
@@ -35,9 +38,18 @@ pub(super) struct Outcome{
 
 /// Sorted merge over exact row maps. Report only genuinely changed rows,
 /// retaining both old and new weights, including insertions/deletions.
-fn changed_rows<'a>(old:&'a Value,new:&'a Value,mut emit:impl FnMut(&'a [Key],u128,u128)->Result<bool>)
+fn changed_rows(old:&Value,new:&Value,hint:Option<&RowChanges>,mut emit:impl FnMut(&[Key],u128,u128)->Result<bool>)
     ->Result<bool>{
     if old.scope()!=new.scope(){return Ok(false);}
+    if let Some(hint)=hint{
+        // Only the private row-CAS preparation can construct these
+        // hints. It has already checked every expected old weight and
+        // produced the entire replacement from precisely these edits.
+        for (row,a,b) in hint{
+            if a!=b&&!emit(row,*a,*b)?{return Ok(false);}
+        }
+        return Ok(true);
+    }
     let mut a=old.rows().iter().peekable();
     let mut b=new.rows().iter().peekable();
     loop{
@@ -81,18 +93,21 @@ fn scan_cost(old:&Value,new:&Value)->Result<usize>{
     cells(old)?.checked_add(cells(new)?).ok_or(DependencyError::WorkLimit)
 }
 
-fn project(old:&Value,new:&Value,out:&Value,scope:&[Var],left:&mut usize)->Result<Option<Outcome>>{
+fn project(old:&Value,new:&Value,out:&Value,scope:&[Var],hint:Option<&RowChanges>,left:&mut usize)->Result<Option<Outcome>>{
     if old.scope()!=new.scope()||out.scope()!=scope{return Ok(None);}
     let Some(pos)=positions(old.scope(),scope)else{return Ok(None);};
-    let scan=scan_cost(old,new)?;
-    // The full projection is already linear. Only probe when its
-    // output-coordinate arithmetic is substantial and a cheap sparse
-    // change is plausible. Charge every attempted comparison/clone.
-    if new.rows().len()<128||scope.len()<4{return Ok(None);}
+    let scan=if let Some(hint)=hint{hint.len().saturating_mul(old.scope().len()+4)}
+        else{scan_cost(old,new)?};
+    // Full projection already has a linear path. Use direct trusted row
+    // hints when cheaper; with snapshot replacement only, compare
+    // larger inputs with a potentially compact retained boundary.
+    if hint.is_none()&&(new.rows().len()<128||scope.len()<4){return Ok(None);}
+    if hint.is_some()&&scan.saturating_add(cells(out)?)>=cells(new)?{return Ok(None);}
+    if scan.saturating_add(cells(out)?)>MAX_DELTA_SCRATCH_CELLS{return Ok(None);}
     let mut edits=Vec::new();
     if scan>*left{return Ok(None);}
     charge(left,scan)?;
-    if !changed_rows(old,new,|row,a,b|{
+    if !changed_rows(old,new,hint,|row,a,b|{
         if edits.len()>=MAX_CHANGED_KEYS{return Ok(false);}
         edits.push((selected(row,&pos),a,b));Ok(true)
     })?{return Ok(None);}
@@ -106,8 +121,23 @@ fn project(old:&Value,new:&Value,out:&Value,scope:&[Var],left:&mut usize)->Resul
 }
 
 fn slices(f:&Value,pos:&[usize],changed:&BTreeSet<Vec<Key>>,left:&mut usize)->Result<SliceRows>{
-    charge(left,cells(f)?)?;
     let mut groups=SliceRows::new();
+    if pos.iter().copied().eq(0..pos.len()){
+        // Native Factor rows are lexicographically ordered by scope.
+        // A shared-key prefix has one contiguous range. Disjoint key
+        // ranges cannot visit the same matching row twice.
+        let search=(usize::BITS-f.rows().len().leading_zeros()) as usize+1;
+        for key in changed{
+            charge(left,search.saturating_mul(key.len()+1))?;
+            for (row,&weight) in f.rows().range(key.clone()..){
+                charge(left,f.scope().len()+2)?;
+                if !row.starts_with(key){break;}
+                groups.entry(key.clone()).or_default().insert(row.clone(),weight);
+            }
+        }
+        return Ok(groups);
+    }
+    charge(left,cells(f)?)?;
     for (row,&w) in f.rows(){
         let key=selected(row,pos);
         if changed.contains(&key){
@@ -121,8 +151,8 @@ fn slices(f:&Value,pos:&[usize],changed:&BTreeSet<Vec<Key>>,left:&mut usize)->Re
 /// it uses all shared coordinates; for a bucket it uses the eliminated
 /// coordinate, which every input contains. No tuple crosses classes.
 fn keyed(op:&Operator,old:&[&Value],new:&[&Value],out:&Value,keys:&[Var],
-    left:&mut usize)->Result<Option<Outcome>>{
-    if keys.is_empty()||old.len()!=new.len()||old.len()<2{return Ok(None);}
+    hints:&[Option<&RowChanges>],left:&mut usize)->Result<Option<Outcome>>{
+    if keys.is_empty()||old.len()!=new.len()||old.len()!=hints.len()||old.len()<2{return Ok(None);}
     let Some(pos)=old.iter().map(|f|positions(f.scope(),keys)).collect::<Option<Vec<_>>>()
         else{return Ok(None);};
     if old.iter().zip(new).any(|(a,b)|a.scope()!=b.scope()){return Ok(None);}
@@ -136,12 +166,14 @@ fn keyed(op:&Operator,old:&[&Value],new:&[&Value],out:&Value,keys:&[Var],
     let overhead=scan.saturating_mul(2).saturating_add(cells(out)?);
     // Do not probe a tiny product or spend a large fraction of the full
     // path on scans alone. Saturation is used only for this admission.
-    if overhead>=full_work/2||overhead>*left{return Ok(None);}
+    if overhead>=full_work/2||overhead>*left||overhead>MAX_DELTA_SCRATCH_CELLS{return Ok(None);}
     let mut changed=BTreeSet::new();
     for i in 0..old.len(){
         if std::ptr::eq(old[i],new[i]){continue;}
-        charge(left,scan_cost(old[i],new[i])?)?;
-        if !changed_rows(old[i],new[i],|row,_,_|{
+        let diff_cost=if let Some(hint)=hints[i]{hint.len().saturating_mul(old[i].scope().len()+4)}
+            else{scan_cost(old[i],new[i])?};
+        charge(left,diff_cost)?;
+        if !changed_rows(old[i],new[i],hints[i],|row,_,_|{
             changed.insert(selected(row,&pos[i]));
             Ok(changed.len()<=MAX_CHANGED_KEYS)
         })?{return Ok(None);}
@@ -198,22 +230,24 @@ fn keyed(op:&Operator,old:&[&Value],new:&[&Value],out:&Value,keys:&[Var],
 }
 
 pub(super) fn try_update(op:&Operator,prior:&[Arc<Value>],current:&[Arc<Value>],
-    id:NodeId,left:&mut usize)->Result<Option<Outcome>>{
+    id:NodeId,hints:Option<&SourceHints>,left:&mut usize)->Result<Option<Outcome>>{
+    let hint=|id:&NodeId|hints.and_then(|h|h.get(id));
     let out=get(prior,id)?;
     match op{
         Operator::Source=>Ok(None),
-        Operator::Project(a,scope)=>project(get(prior,*a)?,get(current,*a)?,out,scope,left),
+        Operator::Project(a,scope)=>project(get(prior,*a)?,get(current,*a)?,out,scope,hint(a),left),
         Operator::Join(a,b)=>{
             let old=[get(prior,*a)?,get(prior,*b)?];
             let new=[get(current,*a)?,get(current,*b)?];
             let keys=old[0].scope().iter().filter(|v|old[1].scope().binary_search(v).is_ok())
                 .copied().collect::<Vec<_>>();
-            keyed(op,&old,&new,out,&keys,left)
+            keyed(op,&old,&new,out,&keys,&[hint(a),hint(b)],left)
         }
         Operator::Bucket(ids,var)=>{
             let old=ids.iter().map(|&id|get(prior,id)).collect::<Result<Vec<_>>>()?;
             let new=ids.iter().map(|&id|get(current,id)).collect::<Result<Vec<_>>>()?;
-            keyed(op,&old,&new,out,&[*var],left)
+            let hints=ids.iter().map(hint).collect::<Vec<_>>();
+            keyed(op,&old,&new,out,&[*var],&hints,left)
         }
     }
 }
