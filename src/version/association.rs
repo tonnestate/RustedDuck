@@ -149,6 +149,7 @@ pub struct AssociationIndex{
     at:CommitId,
     snapshot:Arc<Snapshot>,
     adjacency:BTreeMap<ObjectKey,Vec<Neighbor>>,
+    states:BTreeMap<ObjectKey,ReviewState>,
     stats:AssociationIndexStats,
     limits:AssociationLimits,
 }
@@ -184,9 +185,11 @@ impl AssociationIndex{
         if depth>self.limits.max_depth||limit>=self.limits.max_visited{
             return Err(AssociationError::Limit("association recall"));
         }
-        let audit=store.audit_knowledge(self.at,self.limits.knowledge)?;
+        let state=self.states.get(seed).copied().unwrap_or(ReviewState::Missing);
+        if !matches!(state,ReviewState::Current|ReviewState::Untracked){
+            return Err(AssociationError::ReviewRequired(seed.clone(),state));
+        }
         let seed_revision=store.revision(self.at,seed)?;
-        check_revision(store,self.at,&seed_revision,&audit)?;
         let mut result=AssociationRecall{at:self.at,seed:seed_revision,hits:Vec::new(),edge_visits:0};
         if limit==0||depth==0{return Ok(result);}
         let mut seen=BTreeSet::from([seed.clone()]);
@@ -271,7 +274,7 @@ impl VersionStore{
         for edges in adjacency.values_mut(){
             edges.sort_unstable_by(|a,b|a.key.cmp(&b.key).then_with(||a.relation.key.cmp(&b.relation.key)));
         }
-        Ok(AssociationIndex{at,snapshot,adjacency,stats,limits})
+        Ok(AssociationIndex{at,snapshot,adjacency,states:audit.states,stats,limits})
     }
 }
 
@@ -294,7 +297,7 @@ mod tests{
         let d=link(&mut s,c,"a","d","related").commit;
         let ix=s.association_index(d,l).unwrap();
         let hits=ix.recall(&s,&k("a"),AssociationDirection::Outgoing,Some("supports"),3,10).unwrap().hits;
-        assert_eq!(hits.iter().map(|h|(&h.revision.key,h.distance)).collect::<Vec<_>>(),vec![(&k("b"),1),(&k("c"),2)]);
+        assert_eq!(hits.iter().map(|h|(h.revision.key.clone(),h.distance)).collect::<Vec<_>>(),vec![(k("b"),1),(k("c"),2)]);
         assert_eq!(hits[1].parent,k("b"));
         assert!(ix.recall(&s,&k("c"),AssociationDirection::Outgoing,None,3,10).unwrap().hits.is_empty());
         assert_eq!(ix.recall(&s,&k("c"),AssociationDirection::Incoming,None,3,10).unwrap().hits.len(),2);
