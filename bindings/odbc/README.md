@@ -95,3 +95,7 @@ Development verification of this fixture is still pending.
 ## Catalog discovery
 
 SQLTables, SQLColumns and SQLPrimaryKeys (ANSI/A/W) return standard-shaped typed native metadata cursors, including schema/type enumeration and empty results. Patterns use percent, underscore and backslash escaping. Named catalogs are not available. Unknown default, size and constraint-name fields are NULL. SQLGetTypeInfo, foreign-key and index metadata, metadata-ID mode and full ODBC compatibility remain open. No build or test run is claimed.
+
+## Key and index discovery
+
+SQLForeignKeys and SQLStatistics (ANSI/A/W) expose immediate referential constraints, composite key positions, named index definitions and unique-only filtering. Accuracy flags are accepted but no cardinality or page counts are estimated; unknown statistics remain NULL, as do expression-index column names and absent constraint names. Full SQLGetTypeInfo and driver-manager verification remain open.

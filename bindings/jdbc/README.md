@@ -76,3 +76,7 @@ This command has not been executed in the development session.
 ## Catalog discovery
 
 DatabaseMetaData.getSchemas, getTables, getColumns, getPrimaryKeys, getCatalogs and getTableTypes now use native snapshot reports. Schema/table/column patterns support SQL metadata wildcards and backslash escaping. Primary-key names and unavailable default/size/origin fields are NULL; actual column types, precision, nullability and ordinal positions are returned. The engine has no named catalogs, so getCatalogs is empty. Foreign keys, indexes and full JDBC metadata parity remain open. No build or test run is claimed.
+
+## Key and index discovery
+
+Imported/exported keys, cross references and getIndexInfo use the same transaction snapshot as the other catalog reports. Immediate foreign-key rules and composite key positions are reported. Only named index definitions are listed, with unique-only filtering. Index cardinalities, pages, sort direction, expression column names and unavailable constraint names are NULL. No query or table scan is performed to manufacture statistics. Full type discovery and build/runtime verification remain open.

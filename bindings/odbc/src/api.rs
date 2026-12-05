@@ -361,7 +361,7 @@ pub unsafe extern "system" fn SQLGetDiagFieldW(kind:i16,h:H,record:i16,field:i16
     let b=(if field==4{d.state}else{d.message.as_str()}).encode_utf16().collect::<Vec<_>>();
     unsafe{put(len,len16(b.len()*2));out_text(&b,out as *mut u16,(cap as isize)/2).unwrap_or(ERROR)}
 }
-const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,40,41,43,44,45,54,61,63,65,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
+const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,40,41,43,44,45,53,54,60,61,63,65,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
 #[no_mangle]
 pub unsafe extern "system" fn SQLGetFunctions(h:H,id:u16,out:*mut u16)->Ret{
     call(h,DBC,|_|{
@@ -653,4 +653,48 @@ mod catalog_tests{
         assert_eq!(SQLFreeHandle(STMT,s),SUCCESS);assert_eq!(SQLDisconnect(c),SUCCESS);
         assert_eq!(SQLFreeHandle(DBC,c),SUCCESS);assert_eq!(SQLFreeHandle(ENV,e),SUCCESS);
     }}
+}
+
+
+fn local_catalog(s:&Option<String>)->bool{s.as_ref().map_or(true,String::is_empty)}
+fn foreign_report(st:&mut Statement,p:[Option<String>;3],f:[Option<String>;3])->R<Ret>{
+    let [pc,ps,pt]=p;let [fc,fs,ft]=f;
+    if pt.is_none()&&ft.is_none(){return Err(fault("HY009","SQLForeignKeys requires a parent or child table"));}
+    let kind=if pt.is_none(){12}else if ft.is_none(){13}else{14};
+    catalog(st,kind,[exact_pattern(ps),exact_pattern(pt),exact_pattern(fs),exact_pattern(ft)],
+        local_catalog(&pc)&&local_catalog(&fc))
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLForeignKeys(h:H,pc:*const u8,pcn:i16,ps:*const u8,psn:i16,pt:*const u8,ptn:i16,
+    fc:*const u8,fcn:i16,fs:*const u8,fsn:i16,ft:*const u8,ftn:i16)->Ret{
+    call(h,STMT,|st|unsafe{foreign_report(stmt(st)?,[opt_a(pc,pcn)?,opt_a(ps,psn)?,opt_a(pt,ptn)?],
+        [opt_a(fc,fcn)?,opt_a(fs,fsn)?,opt_a(ft,ftn)?])})
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLForeignKeysA(h:H,pc:*const u8,pcn:i16,ps:*const u8,psn:i16,pt:*const u8,ptn:i16,
+    fc:*const u8,fcn:i16,fs:*const u8,fsn:i16,ft:*const u8,ftn:i16)->Ret{
+    unsafe{SQLForeignKeys(h,pc,pcn,ps,psn,pt,ptn,fc,fcn,fs,fsn,ft,ftn)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLForeignKeysW(h:H,pc:*const u16,pcn:i16,ps:*const u16,psn:i16,pt:*const u16,ptn:i16,
+    fc:*const u16,fcn:i16,fs:*const u16,fsn:i16,ft:*const u16,ftn:i16)->Ret{
+    call(h,STMT,|st|unsafe{foreign_report(stmt(st)?,[opt_w(pc,pcn)?,opt_w(ps,psn)?,opt_w(pt,ptn)?],
+        [opt_w(fc,fcn)?,opt_w(fs,fsn)?,opt_w(ft,ftn)?])})
+}
+fn statistics(st:&mut Statement,c:Option<String>,s:Option<String>,t:Option<String>,unique:u16,accuracy:u16)->R<Ret>{
+    if t.is_none(){return Err(fault("HY009","SQLStatistics requires a table name"));}
+    if !matches!(unique,0|1)||!matches!(accuracy,0|1){return Err(fault("HY100","invalid statistics option"));}
+    catalog(st,if unique==0{18}else{16},[exact_pattern(c),exact_pattern(s),exact_pattern(t),None],true)
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLStatistics(h:H,c:*const u8,cn:i16,s:*const u8,sn:i16,t:*const u8,tn:i16,unique:u16,accuracy:u16)->Ret{
+    call(h,STMT,|st|unsafe{statistics(stmt(st)?,opt_a(c,cn)?,opt_a(s,sn)?,opt_a(t,tn)?,unique,accuracy)})
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLStatisticsA(h:H,c:*const u8,cn:i16,s:*const u8,sn:i16,t:*const u8,tn:i16,unique:u16,accuracy:u16)->Ret{
+    unsafe{SQLStatistics(h,c,cn,s,sn,t,tn,unique,accuracy)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLStatisticsW(h:H,c:*const u16,cn:i16,s:*const u16,sn:i16,t:*const u16,tn:i16,unique:u16,accuracy:u16)->Ret{
+    call(h,STMT,|st|unsafe{statistics(stmt(st)?,opt_w(c,cn)?,opt_w(s,sn)?,opt_w(t,tn)?,unique,accuracy)})
 }

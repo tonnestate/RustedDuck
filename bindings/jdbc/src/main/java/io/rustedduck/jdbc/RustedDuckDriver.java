@@ -542,6 +542,7 @@ public final class RustedDuckDriver implements Driver {
         }catch(SQLException|RuntimeException e){try{Native.call(11,handle);}catch(SQLException x){e.addSuppressed(x);}throw e;}
     }
     // Report implemented capabilities and real snapshot catalog data.
+    static boolean localCatalog(Object catalog){return catalog==null||"".equals(catalog);}
     static final class DbMeta extends Handler {
         final Conn conn;DbMeta(Conn c){conn=c;}
         @Override Object dispatch(String n,Object[] a)throws SQLException{
@@ -560,6 +561,11 @@ public final class RustedDuckDriver implements Driver {
                     }
                     case "getColumns"->metadata(conn,2,true,exact((String)a[0]),(String)a[1],(String)a[2],(String)a[3]);
                     case "getPrimaryKeys"->metadata(conn,8,true,exact((String)a[0]),exact((String)a[1]),exact((String)a[2]),null);
+                    case "getImportedKeys"->metadata(conn,12,localCatalog(a[0]),null,null,exact((String)a[1]),exact((String)a[2]));
+                    case "getExportedKeys"->metadata(conn,13,localCatalog(a[0]),exact((String)a[1]),exact((String)a[2]),null,null);
+                    case "getCrossReference"->metadata(conn,14,localCatalog(a[0])&&localCatalog(a[3]),
+                        exact((String)a[1]),exact((String)a[2]),exact((String)a[4]),exact((String)a[5]));
+                    case "getIndexInfo"->metadata(conn,(Boolean)a[3]?17:15,true,exact((String)a[0]),exact((String)a[1]),exact((String)a[2]),null);
                     case "getDriverName"->"RustedDuck JDBC";case "getDriverVersion"->"0.1.0";
                     case "getDriverMajorVersion"->0;case "getDriverMinorVersion"->1;
                     case "getDatabaseProductName"->"RustedDuck";case "getDatabaseProductVersion"->"0.1.0";

@@ -51,6 +51,64 @@ const COLUMNS:&[(&str,LogicalType)]=&[
     ("ORDINAL_POSITION",I),("IS_NULLABLE",S)];
 const COLUMNS_MORE:&[(&str,LogicalType)]=&[("SCOPE_CATALOG",S),("SCOPE_SCHEMA",S),("SCOPE_TABLE",S),
     ("SOURCE_DATA_TYPE",H),("IS_AUTOINCREMENT",S),("IS_GENERATEDCOLUMN",S)];
+const FOREIGN:&[(&str,LogicalType)]=&[
+    ("PKTABLE_CAT",S),("PKTABLE_SCHEM",S),("PKTABLE_NAME",S),("PKCOLUMN_NAME",S),
+    ("FKTABLE_CAT",S),("FKTABLE_SCHEM",S),("FKTABLE_NAME",S),("FKCOLUMN_NAME",S),
+    ("KEY_SEQ",H),("UPDATE_RULE",H),("DELETE_RULE",H),("FK_NAME",S),("PK_NAME",S),("DEFERRABILITY",H)];
+const INDEX:&[(&str,LogicalType)]=&[
+    ("TABLE_CAT",S),("TABLE_SCHEM",S),("TABLE_NAME",S),("NON_UNIQUE",H),
+    ("INDEX_QUALIFIER",S),("INDEX_NAME",S),("TYPE",H),("ORDINAL_POSITION",H),
+    ("COLUMN_NAME",S),("ASC_OR_DESC",S),("CARDINALITY",I),("PAGES",I),("FILTER_CONDITION",S)];
+fn field_text(v:&Value)->&str{if let Value::Text(s)=v{s.as_ref()}else{""}}
+fn field_number(v:&Value)->i128{if let Value::Integer(n)=v{*n}else{0}}
+fn foreign_rows(db:&Database,out:&mut Shape,kind:u32,
+    parent_schema:&Option<Regex>,parent_table:&Option<Regex>,
+    child_schema:&Option<Regex>,child_table:&Option<Regex>)->Result<(),DatabaseError>{
+    for (key,child) in &db.catalog{
+        let Some((cs,ct))=sql::object_parts(key)else{continue;};
+        if !matches(child_schema,cs)||!matches(child_table,ct){continue;}
+        for fk in &child.foreign{
+            let Some((ps,pt))=sql::object_parts(&fk.parent)else{return Err(error("invalid foreign parent catalog name"));};
+            if !matches(parent_schema,ps)||!matches(parent_table,pt){continue;}
+            if fk.columns.len()!=fk.referenced.len(){return Err(error("invalid foreign key width"));}
+            // The native constraint implementation is immediate and
+            // rejects changes that violate referenced tuples. No
+            // cascade, deferrability or named FK/PK is invented.
+            for (i,(left,right)) in fk.columns.iter().zip(&fk.referenced).enumerate(){
+                out.push(vec![Null,string(ps),string(pt),string(right),
+                    Null,string(cs),string(ct),string(left),number((i+1) as i32),
+                    number(3),number(3),Null,Null,number(7)])?;
+            }
+        }
+    }
+    out.rows.sort_by(|a,b|{
+        let (s,t)=if kind==12{(1,2)}else{(5,6)};
+        (field_text(&a[s]),field_text(&a[t]),field_number(&a[8]),field_text(&a[1]),field_text(&a[2]),field_text(&a[3]),field_text(&a[7]))
+            .cmp(&(field_text(&b[s]),field_text(&b[t]),field_number(&b[8]),field_text(&b[1]),field_text(&b[2]),field_text(&b[3]),field_text(&b[7])))
+    });
+    Ok(())
+}
+fn index_rows(out:&mut Shape,s:&str,t:&str,e:&Entry,kind:u32)->Result<(),DatabaseError>{
+    let jdbc=matches!(kind,15|17);
+    let unique_only=matches!(kind,17|18);
+    for key in &e.keys{
+        let Some(name)=&key.index_name else{continue;};
+        if unique_only&&!key.unique{continue;}
+        // Expression indexes store a list of referenced columns and a
+        // separate expression list. Those are not positional key fields.
+        let width=key.expressions.as_ref().map_or(key.columns.len(),Vec::len);
+        for i in 0..width{
+            let column=if key.expressions.is_some(){Null}else{
+                string(e.names.get(key.columns[i]).ok_or_else(||error("invalid index column"))?)
+            };
+            let non_unique=if jdbc{Value::Boolean(!key.unique)}else{number(i32::from(!key.unique))};
+            out.push(vec![Null,string(s),string(t),non_unique,Null,string(name),number(3),
+                number((i+1) as i32),column,Null,Null,Null,Null])?;
+        }
+    }
+    Ok(())
+}
+
 struct Domain{name:String,code:i32,size:Option<i32>,scale:Option<i32>,radix:Option<i32>,datetime:Option<i32>}
 fn domain(t:LogicalType,odbc:bool)->Domain{
     use LogicalType::*;
@@ -109,6 +167,10 @@ impl SqlConnection{
     /// 3 ODBC tables, 4 ODBC columns, 5 ODBC schema enumeration,
     /// 6 JDBC table types, 7 JDBC catalogs, 8 JDBC primary keys,
     /// 9 ODBC table types, 10 ODBC catalog enumeration, 11 ODBC PK.
+    /// 12 imported FK, 13 exported FK, 14 cross-reference FK;
+    /// 15 JDBC indexes, 16 ODBC indexes, 17/18 unique-only indexes.
+    /// FK filters are parent schema/table, child schema/table; the
+    /// include flag is false for an incompatible catalog name.
     /// No named catalog exists in the current engine; TABLE_CAT is NULL.
     /// Patterns are SQL metadata wildcards (% and _, backslash escape).
     pub fn catalog_report(&self,kind:u32,filters:[Option<&str>;4],include_tables:bool)
@@ -125,12 +187,19 @@ impl SqlConnection{
                 6=>vec![("TABLE_TYPE",S)],
                 7=>vec![("TABLE_CAT",S)],
                 8|11=>vec![("TABLE_CAT",S),("TABLE_SCHEM",S),("TABLE_NAME",S),("COLUMN_NAME",S),("KEY_SEQ",H),("PK_NAME",S)],
+                12..=14=>FOREIGN.to_vec(),
+                15..=18=>INDEX.to_vec(),
                 _=>return Err(error("unknown catalog report")),
             };
             // JDBC specifies INTEGER rather than SMALLINT for these
             // getColumns fields; ODBC specifies SMALLINT.
             if kind==2{for i in [4usize,8,9,10,13,14]{fields[i].1=I;}}
+            if matches!(kind,15|17){fields[3].1=LogicalType::Boolean;fields[10].1=LogicalType::BigInt;fields[11].1=LogicalType::BigInt;}
             let mut out=Shape::new(&fields,db.limits.max_result_rows);
+            if matches!(kind,12..=14){
+                if include_tables{foreign_rows(db,&mut out,kind,&catalog,&schema,&table,&column)?;}
+                return Ok(out.finish());
+            }
             if matches!(kind,7|10){return Ok(out.finish());}
             if kind==6{out.push(vec![string("TABLE")])?;return Ok(out.finish());}
             if kind==9{out.push(vec![Null,Null,Null,string("TABLE"),Null])?;return Ok(out.finish());}
@@ -165,7 +234,8 @@ impl SqlConnection{
                         let mut row=prefix();row.extend([
                             string(name),number(d.code),string(d.name),optional(d.size),Null,
                             optional(d.scale),optional(d.radix),number(nullable),Null,Null,
-                            number(if kind==4&&d.datetime.is_some(){9}else{d.code}),optional(d.datetime),Null,
+                            if kind==4{number(if d.datetime.is_some(){9}else{d.code})}else{Null},
+                            if kind==4{optional(d.datetime)}else{Null},Null,
                             number((i+1) as i32),string(match nullable{0=>"NO",1=>"YES",_=>""}),
                         ]);
                         if kind==2{row.extend([Null,Null,Null,Null,string("NO"),string("NO")]);}
@@ -176,8 +246,14 @@ impl SqlConnection{
                             let mut row=prefix();row.extend([string(&e.names[c]),number((i+1) as i32),Null]);out.push(row)?;
                         }
                     },
+                    15..=18=>index_rows(&mut out,s,t,e,kind)?,
                     _=>unreachable!(),
                 }
+            }
+            if matches!(kind,15..=18){
+                let non_unique=|v:&Value|match v{Value::Boolean(b)=>i128::from(*b),_=>field_number(v)};
+                out.rows.sort_by(|a,b|(non_unique(&a[3]),field_text(&a[1]),field_text(&a[2]),field_text(&a[5]),field_number(&a[7]))
+                    .cmp(&(non_unique(&b[3]),field_text(&b[1]),field_text(&b[2]),field_text(&b[5]),field_number(&b[7]))));
             }
             if matches!(kind,8|11){
                 // JDBC/ODBC primary keys are ordered by column name,
@@ -215,5 +291,40 @@ mod tests{
         assert_eq!(rows(&c,3,[None,None,Some(r"a\_b"),None]).len(),1);
         let (types,ResultSet::Rows{columns,rows})=c.catalog_report(4,[None,None,Some("missing"),None],true).unwrap()else{panic!("rows");};
         assert_eq!(types.len(),18);assert_eq!(columns.len(),18);assert!(rows.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod key_metadata_tests{
+    use super::*;
+    fn report(c:&SqlConnection,k:u32,f:[Option<&str>;4])->Vec<Vec<Value>>{
+        let (_,ResultSet::Rows{rows,..})=c.catalog_report(k,f,true).unwrap()else{panic!("rows");};rows
+    }
+    #[test]fn composite_foreign_keys_and_exact_parent_child_filters(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE p(a BIGINT,b BIGINT,PRIMARY KEY(a,b)); CREATE TABLE child(x BIGINT,y BIGINT,FOREIGN KEY(x,y) REFERENCES p(a,b))").unwrap();
+        let rows=report(&c,12,[None,None,Some("main"),Some("child")]);
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0][3],string("a"));assert_eq!(rows[0][7],string("x"));
+        assert_eq!(rows[1][8],number(2));assert_eq!(rows[1][9],number(3));assert_eq!(rows[1][13],number(7));
+        assert_eq!(rows,report(&c,13,[Some("main"),Some("p"),None,None]));
+        assert!(report(&c,14,[Some("main"),Some("missing"),Some("main"),Some("child")]).is_empty());
+    }
+    #[test]fn index_metadata_uses_real_names_and_key_order(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(a BIGINT,b BIGINT); CREATE UNIQUE INDEX uq ON t(b,a); CREATE INDEX ix ON t(a)").unwrap();
+        let rows=report(&c,15,[None,None,Some("t"),None]);
+        assert_eq!(rows.len(),3);
+        assert_eq!(rows[0][3],Value::Boolean(false));assert_eq!(rows[0][5],string("uq"));
+        assert_eq!(rows[0][8],string("b"));assert_eq!(rows[1][8],string("a"));
+        assert_eq!(rows[2][3],Value::Boolean(true));assert_eq!(rows[2][10],Null);
+        assert_eq!(report(&c,18,[None,None,Some("t"),None]).len(),2);
+    }
+    #[test]fn index_metadata_obeys_snapshot(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(a BIGINT)").unwrap();
+        a.begin().unwrap();b.execute("CREATE INDEX ix ON t(a)").unwrap();
+        assert!(report(&a,16,[None,None,Some("t"),None]).is_empty());
+        assert_eq!(report(&b,16,[None,None,Some("t"),None]).len(),1);a.rollback().unwrap();
     }
 }
