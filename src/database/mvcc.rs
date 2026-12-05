@@ -6,7 +6,7 @@ use super::{cache_limit,error,Database,DatabaseError,DurableDatabase,Entry,Limit
 use crate::sql::{self,Statement,ConflictAction,Condition,Input,InsertCell,ReturnItem};
 use std::collections::{BTreeMap,BTreeSet};
 use std::path::Path;
-use std::sync::{Arc,Mutex,MutexGuard,atomic::{AtomicU64,Ordering}};
+use std::sync::{Arc,Mutex,MutexGuard,atomic::{AtomicU64,AtomicUsize,Ordering}};
 mod row_merge;
 
 fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
@@ -81,15 +81,19 @@ impl Backend{
     }
 }
 struct State{
-    backend:Backend,revision:u64,schema_revision:u64,
-    tables:BTreeMap<String,u64>,indices:Indices,
+    backend:Backend,revision:u64,type_revision:u64,
+    tables:BTreeMap<String,u64>,schemas:BTreeMap<String,u64>,indices:Indices,
 }
 
 /// Clone this handle to share one coordinator. A persistent path must
 /// have exactly one owning handle (the existing DurableDatabase contract).
 /// Each connect() creates a separate transaction and SQL random state.
 #[derive(Clone)]
-pub struct MvccDatabase{state:Arc<Mutex<State>>,ids:Arc<AtomicU64>}
+pub struct MvccDatabase{state:Arc<Mutex<State>>,ids:Arc<AtomicU64>,leases:Arc<AtomicUsize>}
+struct SnapshotLease(Arc<AtomicUsize>);
+impl Drop for SnapshotLease{
+    fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}
+}
 impl MvccDatabase{
     pub fn new(limits:Limits)->Self{
         Self::from_backend(Backend::Memory(Database::new(limits))).expect("empty in-memory database")
@@ -100,8 +104,9 @@ impl MvccDatabase{
     fn from_backend(backend:Backend)->Result<Self,DatabaseError>{
         let ids=Arc::new(AtomicU64::new(1));
         let indices=fresh_indices(backend.committed()?,&ids,0)?;
-        Ok(Self{ids,state:Arc::new(Mutex::new(State{backend,revision:0,schema_revision:0,
-            tables:BTreeMap::new(),indices}))})
+        Ok(Self{ids,leases:Arc::new(AtomicUsize::new(0)),
+            state:Arc::new(Mutex::new(State{backend,revision:0,type_revision:0,
+                tables:BTreeMap::new(),schemas:BTreeMap::new(),indices}))})
     }
     fn lock(&self)->Result<MutexGuard<'_,State>,DatabaseError>{
         self.state.lock().map_err(|_|error("SQL MVCC coordinator poisoned"))
@@ -113,32 +118,67 @@ impl MvccDatabase{
     pub fn revision(&self)->Result<u64,DatabaseError>{
         let state=self.lock()?;state.backend.committed()?;Ok(state.revision)
     }
+    /// Number of pinned transaction snapshots, including failed
+    /// transactions that still require rollback.
+    pub fn active_snapshots(&self)->usize{self.leases.load(Ordering::Acquire)}
+    pub fn checkpoint(&self)->Result<(),DatabaseError>{
+        let mut state=self.lock()?;
+        match &mut state.backend{Backend::Memory(_)=>Err(error("no database file configured")),
+            Backend::Durable(db)=>db.checkpoint()}
+    }
+    /// Reclaim obsolete pages only when no snapshot can reference them.
+    pub fn compact(&self)->Result<(),DatabaseError>{
+        let mut state=self.lock()?;
+        if self.active_snapshots()!=0{return Err(error("compaction requires no active SQL snapshots"));}
+        match &mut state.backend{Backend::Memory(_)=>Err(error("no database file configured")),
+            Backend::Durable(db)=>db.compact()}
+    }
     fn start(&self,random:RandomState)->Result<Transaction,DatabaseError>{
-        let (base,mut view,indices)={
+        let (base,mut view,indices,lease)={
             let state=self.lock()?;
-            (state.revision,snapshot(state.backend.committed()?)?,state.indices.clone())
+            let view=snapshot(state.backend.committed()?)?;
+            self.leases.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
+                .map_err(|_|error("SQL snapshot count overflow"))?;
+            (state.revision,view,state.indices.clone(),SnapshotLease(self.leases.clone()))
         };
         view.random_state=random;
         view.begin()?;
         Ok(Transaction{base,view,indices,ids:self.ids.clone(),writes:BTreeMap::new(),
-            ddl:false,failed:false})
+            schema_writes:BTreeSet::new(),type_ddl:false,failed:false,_lease:lease})
     }
     fn publish(&self,tx:&mut Transaction)->Result<(),DatabaseError>{
         let mut state=self.lock()?;
         state.backend.committed()?;
-        if !tx.ddl&&tx.writes.is_empty(){return Ok(());}
-        if state.schema_revision>tx.base || (tx.ddl&&state.revision!=tx.base){
-            return Err(error("transaction conflict: catalog changed"));
+        if !tx.type_ddl&&tx.schema_writes.is_empty()&&tx.writes.is_empty(){return Ok(());}
+        if state.type_revision>tx.base || (tx.type_ddl&&state.revision!=tx.base){
+            return Err(error("transaction conflict: type catalog changed"));
+        }
+        for name in &tx.schema_writes{
+            if state.tables.get(name).copied().unwrap_or(0)>tx.base{
+                return Err(error(format!("transaction conflict: catalog table {name} changed")));
+            }
+        }
+        for name in tx.writes.keys(){
+            if state.schemas.get(name).copied().unwrap_or(0)>tx.base{
+                return Err(error(format!("transaction conflict: table {name} schema changed")));
+            }
         }
         let next=state.revision.checked_add(1).filter(|n|*n!=PENDING)
             .ok_or_else(||error("SQL MVCC revision overflow"))?;
-        let (candidate,indices)=if tx.ddl{
+        let (candidate,indices)=if tx.type_ddl{
             let db=snapshot(&tx.view)?;
             let indices=fresh_indices(&db,&self.ids,next)?;
             (db,indices)
         }else{
             let mut merged=snapshot(state.backend.committed()?)?;
             let mut indices=state.indices.clone();
+            for name in &tx.schema_writes{
+                if let Some(local)=tx.view.catalog.get(name){
+                    merged.catalog.insert(name.clone(),copy_entry(local)?);
+                    indices.insert(name.clone(),Arc::new(allocate(&self.ids,local.rows,next)?));
+                }else{merged.catalog.remove(name);indices.remove(name);}
+            }
+            if merged.catalog.len()>merged.limits.max_tables{return Err(error("catalog limit"));}
             for (name,change) in &tx.writes{
                 let local=tx.view.catalog.get(name).ok_or_else(||error("missing transaction table"))?;
                 let local_rows=tx.indices.get(name).ok_or_else(||error("missing transaction row index"))?;
@@ -160,8 +200,13 @@ impl MvccDatabase{
         // Durable data and its manifest must be published before the
         // new in-process generation/row identities become observable.
         state.backend.publish(candidate)?;
-        if tx.ddl{state.schema_revision=next;state.tables.clear();}
-        else{for name in tx.writes.keys(){state.tables.insert(name.clone(),next);}}
+        if tx.type_ddl{state.type_revision=next;state.tables.clear();state.schemas.clear();}
+        else{
+            for name in &tx.schema_writes{
+                state.schemas.insert(name.clone(),next);state.tables.insert(name.clone(),next);
+            }
+            for name in tx.writes.keys(){state.tables.insert(name.clone(),next);}
+        }
         state.indices=indices;state.revision=next;
         Ok(())
     }
@@ -172,12 +217,17 @@ impl Default for MvccDatabase{fn default()->Self{Self::new(Limits::default())}}
 struct Changes{touched:BTreeSet<u64>,created:BTreeSet<u64>}
 struct Transaction{
     base:u64,view:Database,indices:Indices,ids:Arc<AtomicU64>,
-    writes:BTreeMap<String,Changes>,ddl:bool,failed:bool,
+    writes:BTreeMap<String,Changes>,schema_writes:BTreeSet<String>,type_ddl:bool,
+    failed:bool,_lease:SnapshotLease,
 }
 impl Transaction{
+    fn schema_dirty(&self,name:&str)->bool{self.type_ddl||self.schema_writes.contains(name)}
+    fn mark_schema(&mut self,name:String){
+        self.writes.remove(&name);self.indices.remove(&name);self.schema_writes.insert(name);
+    }
     fn track_rows(&mut self,name:String,assignments:Option<Vec<(String,Option<Input>)>>,
         condition:Option<Condition>,returning:Option<Vec<ReturnItem>>)->Result<ResultSet,DatabaseError>{
-        if self.ddl{
+        if self.schema_dirty(&name){
             let stmt=match assignments{Some(a)=>Statement::Update(name,a,condition),
                 None=>Statement::Delete(name,condition)};
             return self.view.execute_with_returning(stmt,returning);
@@ -196,7 +246,7 @@ impl Transaction{
         action:ConflictAction,returning:Option<Vec<ReturnItem>>)->Result<ResultSet,DatabaseError>{
         let updating=action.updates();
         let stmt=Statement::Insert(name.clone(),columns,rows,action);
-        if self.ddl{return self.view.execute_with_returning(stmt,returning);}
+        if self.schema_dirty(&name){return self.view.execute_with_returning(stmt,returning);}
         let before=self.view.catalog.get(&name).ok_or_else(||error("unknown table"))?.rows;
         let mut trace=super::mutation::MutationTrace::default();
         let result=if updating{
@@ -238,9 +288,25 @@ impl Transaction{
             Statement::Delete(name,condition)=>self.track_rows(name,None,condition,returning),
             Statement::Insert(name,columns,rows,action)=>self.track_insert(name,columns,rows,action,returning),
             other=>{
-                let read=matches!(&other,Statement::Select(_));
+                // Table DDL participates in the same versioned catalog.
+                // Type aliases have global dependency scope and retain a
+                // conservative exclusive type-catalog barrier.
+                let mut names=Vec::new();
+                let global=match &other{
+                    Statement::Select(_)=>false,
+                    Statement::Create(name,..)|Statement::CreateAs(name,..)|Statement::Drop(name)=>{
+                        names.push(name.clone());false
+                    }
+                    Statement::Alter(name,action)=>{
+                        names.push(name.clone());
+                        if let sql::AlterAction::RenameTable(to)=action{names.push(to.clone());}
+                        false
+                    }
+                    _=>true,
+                };
                 let result=self.view.execute_with_returning(other,returning)?;
-                if !read{self.ddl=true;}
+                if global{self.type_ddl=true;}
+                for name in names{self.mark_schema(name);}
                 Ok(result)
             }
         }
@@ -372,7 +438,7 @@ mod tests{
         a.begin().unwrap();b.execute("ALTER TABLE t ADD COLUMN y BIGINT").unwrap();
         assert_eq!(count(&mut a,"t"),0);a.commit().unwrap();
         a.begin().unwrap();a.execute("INSERT INTO t VALUES (1,2)").unwrap();
-        b.execute("CREATE TABLE u (x BIGINT)").unwrap();
+        b.execute("ALTER TABLE t ADD COLUMN z BIGINT").unwrap();
         assert!(a.commit().is_err());a.rollback().unwrap();assert_eq!(count(&mut b,"t"),0);
     }
     #[test]
@@ -530,5 +596,42 @@ mod tests{
         b.execute("DELETE FROM t WHERE id=1").unwrap();
         a.commit().unwrap();
         assert_eq!(rows(&mut b,"SELECT id FROM t ORDER BY id"),vec![vec![Value::Integer(2)]]);
+    }
+
+    #[test]
+    fn disjoint_catalog_changes_merge_and_same_name_conflicts(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("CREATE TABLE u (x BIGINT)").unwrap();
+        a.execute("INSERT INTO u VALUES (2)").unwrap();
+        b.execute("INSERT INTO t VALUES (1)").unwrap();
+        b.commit().unwrap();a.commit().unwrap();
+        assert_eq!(count(&mut a,"t"),1);assert_eq!(count(&mut a,"u"),1);
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("CREATE TABLE v (x BIGINT)").unwrap();b.execute("CREATE TABLE v (x BIGINT)").unwrap();
+        a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn pinned_reader_checkpoint_and_compaction(){
+        let root=std::env::temp_dir().join(format!("rd-mvcc-pinned-{}-{}",std::process::id(),
+            super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("test.rdb");
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();
+            let mut a=db.connect();let mut b=db.connect();
+            a.execute("CREATE TABLE t (x BIGINT)").unwrap();
+            a.execute("INSERT INTO t VALUES (1)").unwrap();
+            a.begin().unwrap();b.execute("DELETE FROM t").unwrap();
+            assert_eq!(db.active_snapshots(),1);
+            db.checkpoint().unwrap();assert!(db.compact().is_err());
+            assert_eq!(count(&mut a,"t"),1);drop(a);
+            assert_eq!(db.active_snapshots(),0);db.compact().unwrap();
+            assert_eq!(count(&mut b,"t"),0);
+        }
+        let db=MvccDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db.connect(),"t"),0);drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
