@@ -935,6 +935,19 @@ impl Parser<'_> {
             let e=self.scalar(depth+1)?;self.expect(Token::R)?;
             return Ok(Scalar::TemporalPart(part,Box::new(e),false));
         }
+        // Named calendar-part functions use the same expression
+        // representation as DATE_PART and EXTRACT.
+        if self.tokens.get(self.at+1)==Some(&Token::L){
+            let part=match self.peek(){
+                Some(Token::Word(w))=>crate::temporal::Part::named_function(w),
+                _=>None,
+            };
+            if let Some(part)=part{
+                self.next();self.expect(Token::L)?;
+                let input=self.scalar(depth+1)?;self.expect(Token::R)?;
+                return Ok(Scalar::TemporalPart(part.into(),Box::new(input),false));
+            }
+        }
         // Named arithmetic operators are the same typed expression
         // as their infix spelling, including overflow and NULL behavior.
         if self.tokens.get(self.at+1)==Some(&Token::L){
@@ -1722,7 +1735,7 @@ impl Parser<'_> {
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"position"|"add"|"subtract"|"multiply"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"position"|"add"|"subtract"|"multiply"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::Part::named_function(w).is_none() && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             if let Some(stat)=crate::statistics::Statistic::parse(&word){
@@ -4326,5 +4339,19 @@ mod named_arithmetic_compatibility_tests{
         for sql in ["SELECT add(1)","SELECT subtract(1,2,3)","SELECT multiply()"]{
             assert!(db.execute(sql).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod named_calendar_parts_sql_tests{
+    use crate::database::{Database,ResultSet,Value};
+    #[test]
+    fn iso_week_and_clock_aliases(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT year(DATE '2021-01-01'),isoyear(DATE '2021-01-01'),weekofyear(DATE '2021-01-01'),yearweek(DATE '2021-01-01'),dayofweek(DATE '2021-01-01'),weekday(DATE '2021-01-01'),isodow(DATE '2021-01-01'),dayofyear(DATE '2020-12-31'),month(DATE '2021-01-01'),quarter(DATE '2021-01-01'),dayofmonth(DATE '2021-01-01'),hour(TIME '12:34:56.123456'),minute(TIME '12:34:56.123456'),second(TIME '12:34:56.123456'),millisecond(TIME '12:34:56.123456'),microsecond(TIME '12:34:56.123456')").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![2021,2020,53,202053,5,5,5,366,1,1,1,12,34,56,56123,56123456].into_iter().map(Value::Integer).collect::<Vec<_>>()]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT year(NULL::DATE),dayofweek(DATE 'infinity')").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Null;2]]);
+        assert!(db.execute("SELECT year(DATE '2020-01-01',DATE '2021-01-01')").is_err());
     }
 }
