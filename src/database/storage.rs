@@ -698,6 +698,133 @@ fn paired_digest(max:u64,encode:impl FnOnce(&mut PairedDigestSink)->Result<(),Da
 
 }
 
+// V4 evidence fingerprints. The cache is tied to one immutable Database
+// borrow: cached lanes cannot accidentally survive a SQL mutation.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) struct PairedBlockPins{
+    pub(crate) schema:[u8;32],
+    pub(crate) blocks:Vec<[u8;32]>,
+}
+impl PairedBlockPins{
+    pub(crate) fn root(&self)->[u8;32]{
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"RDBLOCKS1");h.update(self.schema);
+        h.update((self.blocks.len() as u64).to_le_bytes());
+        for block in &self.blocks{h.update(block);}
+        h.finalize().into()
+    }
+}
+pub(crate) const MAX_PAIRED_BLOCK_PINS:usize=4096;
+const MAX_PAIRED_CACHE_BYTES:usize=32*1024*1024;
+pub(crate) struct PairedBlockCache<'a>{
+    db:&'a Database,
+    lanes:BTreeMap<(String,String),Vec<[u8;32]>>,
+    schemas:BTreeMap<(String,BTreeSet<String>),[u8;32]>,
+    retained:usize,
+    pub(crate) bytes:u64,
+    pub(crate) lane_blocks:usize,
+    pub(crate) reused_lane_blocks:usize,
+}
+impl<'a> PairedBlockCache<'a>{
+    pub(crate) fn new(db:&'a Database)->Self{
+        Self{db,lanes:BTreeMap::new(),schemas:BTreeMap::new(),retained:0,bytes:0,
+            lane_blocks:0,reused_lane_blocks:0}
+    }
+    fn retain(&mut self,n:usize)->Result<(),DatabaseError>{
+        let next=self.retained.checked_add(n).ok_or_else(||invalid("block fingerprint cache size"))?;
+        if next>MAX_PAIRED_CACHE_BYTES{return Err(invalid("block fingerprint cache limit").into());}
+        self.retained=next;Ok(())
+    }
+    fn spend(&mut self,n:u64,limit:u64)->Result<(),DatabaseError>{
+        let next=self.bytes.checked_add(n).ok_or_else(||invalid("block fingerprint bytes"))?;
+        if next>limit{return Err(invalid("block fingerprint byte limit").into());}
+        self.bytes=next;Ok(())
+    }
+    pub(crate) fn fingerprint(&mut self,name:&str,columns:&BTreeSet<String>,limit:u64)
+        ->Result<Option<PairedBlockPins>,DatabaseError>{
+        use sha2::{Digest,Sha256};
+        let db=self.db;
+        let Some(entry)=db.catalog.get(name)else{return Ok(None);};
+        let blocks=entry.table.block_count();
+        if columns.is_empty()||columns.len()>4096||blocks>MAX_PAIRED_BLOCK_PINS||
+            entry.types.iter().any(|t|*t!=LogicalType::BigInt)||
+            !entry.keys.is_empty()||!entry.checks.is_empty()||!entry.foreign.is_empty(){
+            return Ok(None);
+        }
+        let mut lanes=Vec::with_capacity(columns.len());
+        for column in columns{
+            let mut found=entry.names.iter().enumerate().filter(|(_,n)|*n==column);
+            let Some((i,_))=found.next()else{return Ok(None);};
+            if found.next().is_some(){return Ok(None);}
+            lanes.push((column,i));
+        }
+        let schema_key=(name.to_owned(),columns.clone());
+        let schema=if let Some(digest)=self.schemas.get(&schema_key){*digest}else{
+            let (digest,bytes)=paired_digest(limit.saturating_sub(self.bytes),|sink|{
+                let mut e=Encoder::new(sink);
+                e.put(b"RDBSCM01")?;write_type_aliases(&mut e,&db.type_aliases)?;
+                e.name(name)?;e.count(entry.names.len())?;
+                for (n,t) in entry.names.iter().zip(&entry.types){
+                    e.name(n)?;write_type(&mut e,*t)?;
+                }
+                write_defaults(&mut e,entry)?;write_not_null(&mut e,entry)?;
+                e.count(lanes.len())?;for (_,i) in &lanes{e.count(*i)?;}
+                e.count(entry.rows)?;e.count(blocks)?;e.finish()?;Ok(())
+            })?;
+            self.spend(bytes,limit)?;
+            self.retain(name.len().saturating_add(columns.iter().map(|s|s.len().saturating_add(32)).sum::<usize>()).saturating_add(96))?;
+            self.schemas.insert(schema_key,digest);digest
+        };
+        // One streaming native encoding per distinct (table,column,block).
+        // Cache only digests, not decompressed vectors or query results.
+        for (column,lane) in &lanes{
+            let key=(name.to_owned(),(*column).clone());
+            if self.lanes.contains_key(&key){
+                self.reused_lane_blocks=self.reused_lane_blocks.saturating_add(blocks);continue;
+            }
+            self.retain(blocks.saturating_mul(32).saturating_add(name.len()).saturating_add(column.len()).saturating_add(96))?;
+            let mut pins=Vec::with_capacity(blocks);let mut observed=0usize;
+            for id in 0..blocks{
+                let block=entry.table.block_at(id)?;
+                let n=block.row_count();
+                if n==0||n>BLOCK_ROWS||block.column_count()!=entry.names.len(){
+                    return Err(invalid("invalid fingerprint block shape").into());
+                }
+                observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
+                let (digest,bytes)=paired_digest(limit.saturating_sub(self.bytes),|sink|{
+                    let mut e=Encoder::new(sink);
+                    e.put(b"RDBLAN01")?;e.count(id)?;e.count(n)?;
+                    write_column(&mut e,block.column(*lane).expect("bound column"),false)?;
+                    e.finish()?;Ok(())
+                })?;
+                self.spend(bytes,limit)?;
+                pins.push(digest);self.lane_blocks=self.lane_blocks.saturating_add(1);
+            }
+            if observed!=entry.rows{return Err(invalid("block fingerprint row count mismatch").into());}
+            self.lanes.insert(key,pins);
+        }
+        // Each ordered scope block is composed from the already hashed lanes.
+        // Include position, count, and domain separation; schema pins bind
+        // the lane names, types and ordering separately.
+        let mut pins=Vec::with_capacity(blocks);
+        let work=(blocks as u64).checked_mul(24u64.saturating_add(32u64.saturating_mul(lanes.len() as u64)))
+            .ok_or_else(||invalid("block composition bytes"))?;
+        self.spend(work,limit)?;
+        for id in 0..blocks{
+            let mut h=Sha256::new();
+            h.update(b"RDBSCP01");h.update((id as u64).to_le_bytes());h.update((lanes.len() as u64).to_le_bytes());
+            for (column,_) in &lanes{
+                let key=(name.to_owned(),(*column).clone());
+                let lane=self.lanes.get(&key).expect("cached lane");
+                h.update(lane[id]);
+            }
+            pins.push(h.finalize().into());
+        }
+        Ok(Some(PairedBlockPins{schema,blocks:pins}))
+    }
+}
+
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
