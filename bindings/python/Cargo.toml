@@ -9,5 +9,6 @@ name = "rustedduck"
 crate-type = ["cdylib"]
 
 [dependencies]
-rd = { package = "rustedduck", path = "../.." }
+rd = { package = "rustedduck", path = "../..", features = ["arrow-ffi"] }
+arrow-array = { version = "=60.1.0" }
 pyo3 = { version = "=0.27.2", features = ["auto-initialize"] }
