@@ -123,6 +123,47 @@ JDBC and ODBC remain standard row-based adapters with their existing
 materialized execution path. None of these changes establishes complete
 DuckDB client or binary ABI parity.
 
+## Native snapshot streaming and wide zero-copy
+
+Explicit streaming SELECT now accepts native stored tables (including
+schema-qualified names) and session registrations in addition to
+repeatable external providers. Stored tables retain an immutable MVCC
+snapshot and project requested columns before Arrow conversion. Eager
+registrations reuse their native blocks; one-shot deferred registrations
+still materialize at first use. Native-source filters are evaluated by
+the residual SQL path. The current native snapshot adapter exports
+projected blocks to Arrow and imports each bounded block for residual
+evaluation; it is not a general native streaming query planner.
+
+The streaming result retains compatible column buffers independently
+of conversions required for other columns. Canonical IEEE representations
+can also be retained. Original Arrow NULL buffers, including unaligned
+slices, remain attached to native columns; native word-oriented
+operators may initialize a separate lazy rebased bitmap. Contiguous
+slices preserve the original NULL descriptor.
+
+Arrow-native input also retains Float16, Date64, Time32 and exact
+nanosecond TIME, timezone timestamp units, Decimal128/256 and the
+validated two-lane DECIMAL, HUGEINT, UHUGEINT, UUID, INTERVAL and
+duration domains. Wide lanes share one producer array. Canonical
+Decimal128, Decimal256(39,0), UUID and month/day/nanosecond interval
+arrays can be reused on export if both lanes still refer to the same
+source. Exact temporal conversion and precision validation occur before
+publication. Converted units, noncanonical floats, noncontiguous gathers,
+durable serialization and incompatible output encodings may copy.
+
+Prepared streaming is exposed as
+`SqlConnection::query_prepared_arrow_stream(&template, &values)`,
+`rd_execute_prepared_arrow_stream(statement, out)`,
+Python `query_arrow_stream(sql, parameters=None)` and
+Node `queryArrowStream(sql, parameters)` or
+`PreparedStatement.queryArrowStream(parameters)`. The ordinary native
+binder resolves parameters against the active MVCC snapshot. Only
+admitted SELECT shapes stream; statement mutations are rejected.
+Tests cover independent lifetime after closing a connection,
+NULL bitmap offsets, wide buffer identity, precision loss rejection,
+mixed streaming output and bound values.
+
 ## Type scope
 
 Native signed/unsigned integers, BOOLEAN, FLOAT/DOUBLE, DECIMAL(1–38),
@@ -169,7 +210,7 @@ schema is not retained. Remaining gaps include other physical encodings
 and logical domains, streaming for general SQL plans and one-shot sources,
 full provider pushdown coverage and complete DuckDB registration semantics,
 DuckDB-specific Arrow C ABI and remaining language-binding parity,
-zero-copy support for additional physical types and non-aligned bitmaps,
+zero-copy support for additional physical types and native word-mask normalization,
 further physical export lanes and cross-implementation conformance tests.
 IPC parsing uses arrow-rs; the adapter applies native resource bounds
 after decoding record batches, not as a pre-allocation sandbox.
