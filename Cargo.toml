@@ -13,6 +13,7 @@ default = []
 explicit-simd = []
 gitoxide = ["dep:gix"]
 gitoxide-network = ["gitoxide", "gix/blocking-http-transport-reqwest-rust-tls"]
+gitoxide-isolation = ["gitoxide-network", "dep:libc"]
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-select"]
 arrow-ffi = ["arrow", "arrow-array/ffi"]
 arrow-ipc-lz4 = ["arrow", "arrow-ipc/lz4"]
@@ -25,6 +26,8 @@ unicode-segmentation = "=1.12.0"
 libm = "=0.2.15"
 getrandom = "=0.2.16"
 sha2 = "=0.10.9"
+# Optional Linux worker resource and filesystem isolation.
+libc = { version = "0.2", optional = true }
 # Optional native Git object/ref reader; no network features in the core.
 gix = { version = "=0.91.0", optional = true, default-features = false, features = ["sha1", "sha256"] }
 

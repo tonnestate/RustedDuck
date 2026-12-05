@@ -12,7 +12,7 @@ use std::process::{Command,Stdio};
 pub enum ExternalVerifyError{
     Reference(ExternalReferenceError),
     MissingReference,UnknownProvider,DuplicateProvider,WrongIdentity,
-    MissingObject,WrongKind,HashMismatch,Limit,MalformedGitOutput,GitFailed,RetentionConflict,RemoteRejected,AuthenticationRejected,NetworkTimeout,
+    MissingObject,WrongKind,HashMismatch,Limit,MalformedGitOutput,GitFailed,RetentionConflict,RemoteRejected,AuthenticationRejected,NetworkTimeout,IsolationUnavailable,IsolationFailed,
     Io(io::Error),
 }
 impl From<io::Error> for ExternalVerifyError{
@@ -31,6 +31,7 @@ impl ExternalVerifyError{
             Self::MalformedGitOutput=>"malformed_git_output",Self::GitFailed=>"git_failed",
             Self::RetentionConflict=>"retention_conflict",Self::RemoteRejected=>"remote_rejected",
             Self::AuthenticationRejected=>"authentication_rejected",Self::NetworkTimeout=>"network_timeout",
+            Self::IsolationUnavailable=>"isolation_unavailable",Self::IsolationFailed=>"isolation_failed",
             Self::Io(_)=>"io_error",
         }
     }
