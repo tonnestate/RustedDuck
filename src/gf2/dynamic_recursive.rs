@@ -2577,6 +2577,8 @@ pub struct SymbolicQuadraticStats{
     pub component_memo_hits:usize,
     pub component_memo_entries:usize,
     pub component_memo_terms:usize,
+    /// Exact active counts reused from earlier successful queries.
+    pub historical_memo_hits:usize,
     pub separator_trials:usize,
     pub separator_splits:usize,
     pub separator_states:usize,
@@ -3449,6 +3451,9 @@ struct PhaseCalibrationRun{
     prior:SymbolicPhaseCalibration,
     prior_plans:PhaseStrategyCache,
     learned_plans:Mutex<PhaseStrategyCache>,
+    prior_results:Option<PhaseResultHistory>,
+    touched_results:Mutex<BTreeSet<PhaseResidualKey>>,
+    learned_results:Mutex<Option<PhaseMemoStore>>,
     observations:Mutex<[[PhaseMeasurement;3];4]>,
 }
 
@@ -3459,7 +3464,38 @@ impl PhaseCalibrationRun{
 
     fn with_plans(prior:SymbolicPhaseCalibration,prior_plans:PhaseStrategyCache)->Self{
         Self{prior,prior_plans,learned_plans:Mutex::new(PhaseStrategyCache::default()),
+            prior_results:None,touched_results:Mutex::new(BTreeSet::new()),
+            learned_results:Mutex::new(None),
             observations:Mutex::new([[PhaseMeasurement::default();3];4])}
+    }
+
+    fn with_results(mut self,history:PhaseResultHistory)->Self{
+        self.prior_results=Some(history);
+        self
+    }
+
+    fn historical_value(&self,key:&PhaseResidualKey)->Option<TransferNatural>{
+        let entry=self.prior_results.as_ref()?.entries.get(key)?;
+        // At most the number of retained history entries can be
+        // touched. No counting or arithmetic while holding the lock.
+        if let Ok(mut touched)=self.touched_results.lock(){
+            if !touched.contains(key){touched.insert(key.clone());}
+        }
+        Some(TransferNatural::Exact(entry.value))
+    }
+
+    fn stage_results(&self,store:PhaseMemoStore){
+        if self.prior_results.is_some(){
+            if let Ok(mut learned)=self.learned_results.lock(){*learned=Some(store);}
+        }
+    }
+
+    fn publish_results(&self,destination:&mut PhaseResultHistory){
+        if self.prior_results.is_none(){return;}
+        let (Ok(touched),Ok(mut learned))=(self.touched_results.lock(),self.learned_results.lock())
+            else{return;};
+        let store=learned.take().unwrap_or_default();
+        destination.commit(&touched,store);
     }
 
     fn publish_plans(&self,destination:&mut PhaseStrategyCache){
@@ -3504,17 +3540,42 @@ impl PhaseCalibrationRun{
 pub struct SymbolicPhaseSession{
     calibration:SymbolicPhaseCalibration,
     strategies:PhaseStrategyCache,
+    results:PhaseResultHistory,
 }
 
 impl SymbolicPhaseSession{
     pub fn new(calibration:SymbolicPhaseCalibration)->Self{
-        Self{calibration,strategies:PhaseStrategyCache::default()}
+        Self{calibration,strategies:PhaseStrategyCache::default(),results:PhaseResultHistory::default()}
     }
     pub fn calibration(&self)->&SymbolicPhaseCalibration{&self.calibration}
     pub fn reset_calibration(&mut self){self.calibration=SymbolicPhaseCalibration::default();}
     pub fn cached_strategies(&self)->usize{self.strategies.plans.len()}
     pub fn strategy_words(&self)->usize{self.strategies.words}
     pub fn clear_strategies(&mut self){self.strategies=PhaseStrategyCache::default();}
+    pub fn cached_results(&self)->usize{self.results.entries.len()}
+    pub fn cached_result_terms(&self)->usize{self.results.terms}
+    pub fn clear_results(&mut self){self.results=PhaseResultHistory::default();}
+
+    /// Reuse exact subcounts from prior successful incremental calls.
+    /// Cached work consumes no enumeration states, but current input
+    /// validation, symbolic reduction, key generation and arithmetic
+    /// still use the current budget. The bounded history snapshot
+    /// and publication are session bookkeeping, not enumeration.
+    pub fn evaluate_incremental(&mut self,width:usize,blocks:&[DynamicWeight<'_>],
+        budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
+        ->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
+    {
+        if policy.max_separator_width>PHASE_SEPARATOR_WIDTH{return Err(Gf2Error::InvalidShape);}
+        let run=Arc::new(PhaseCalibrationRun::with_plans(self.calibration.clone(),self.strategies.clone())
+            .with_results(self.results.clone()));
+        let result=contract_symbolic_phase_impl(width,blocks,budget,cubic,policy,Some(run.clone()))?;
+        if result.is_some(){
+            run.finish(&mut self.calibration);
+            run.publish_plans(&mut self.strategies);
+            run.publish_results(&mut self.results);
+        }
+        Ok(result)
+    }
 
     pub fn evaluate(&mut self,width:usize,blocks:&[DynamicWeight<'_>],
         budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
@@ -3567,6 +3628,13 @@ fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
     let Some(count)=count_sparse_residual(rows,&mut active,free,&mut stats,&mut m,cubic,0,&mut memo)?
         else{return Ok(None);};
     let value=scalar.mul(count).value()?;
+    // Stage only after checked root arithmetic succeeds. The
+    // session publishes nothing on error or structural decline.
+    if let Some(run)=memo.calibration.clone(){
+        if run.prior_results.is_some(){
+            if let Some(store)=memo.into_completed_store(){run.stage_results(store);}
+        }
+    }
     stats.work=m.stats.work;
     Ok(Some(SymbolicQuadraticContraction{value,stats}))
 }
@@ -3643,6 +3711,64 @@ struct PhaseResidualMemo{
     parallel_used:bool,
 }
 
+/// Historical entries contain only representable exact counts of
+/// active coordinates. Overflow-class values are useful within one
+/// query but are deliberately excluded from the reusable history.
+/// Coefficients, constants and complete rows are in the key; scalar
+/// factor weights and unused coordinates are outside it.
+#[derive(Clone,Debug,Eq,PartialEq)]
+struct PhaseHistoryEntry{
+    value:u128,
+    terms:usize,
+    generation:u64,
+}
+
+#[derive(Clone,Debug,Default,Eq,PartialEq)]
+struct PhaseResultHistory{
+    entries:BTreeMap<PhaseResidualKey,PhaseHistoryEntry>,
+    terms:usize,
+    generation:u64,
+}
+
+impl PhaseResultHistory{
+    fn payload(key:&PhaseResidualKey)->Option<usize>{
+        key.rows.iter().try_fold(0usize,|n,row|n.checked_add(row.len().max(1)))
+    }
+
+    fn commit(&mut self,touched:&BTreeSet<PhaseResidualKey>,store:PhaseMemoStore){
+        self.generation=self.generation.saturating_add(1);
+        for key in touched{
+            if let Some(entry)=self.entries.get_mut(key){entry.generation=self.generation;}
+        }
+        // Query-local exact completions are published in key order.
+        // Entries touched or computed in this generation are equally
+        // recent. Evict old entries by generation, then by exact key.
+        for (key,value) in store.values{
+            let TransferNatural::Exact(value)=value else{continue;};
+            let Some(terms)=Self::payload(&key)else{continue;};
+            if terms>PHASE_MEMO_LOCAL_TERMS||terms>PHASE_MEMO_TERMS{continue;}
+            if let Some(old)=self.entries.get_mut(&key){
+                // The live memo checks consistency against history.
+                debug_assert_eq!(old.value,value);
+                old.generation=self.generation;
+                continue;
+            }
+            while self.entries.len()>=PHASE_MEMO_ENTRIES
+                ||terms>PHASE_MEMO_TERMS.saturating_sub(self.terms){
+                let Some(victim)=self.entries.iter().min_by(|(ka,a),(kb,b)|
+                    (a.generation,*ka).cmp(&(b.generation,*kb))).map(|(key,_)|key.clone())
+                    else{break;};
+                if let Some(old)=self.entries.remove(&victim){self.terms-=old.terms;}
+            }
+            if self.entries.len()<PHASE_MEMO_ENTRIES
+                &&terms<=PHASE_MEMO_TERMS.saturating_sub(self.terms){
+                self.entries.insert(key,PhaseHistoryEntry{value,terms,generation:self.generation});
+                self.terms+=terms;
+            }
+        }
+    }
+}
+
 /// Canonical under order-preserving renumbering of active coordinates
 /// and reordering of equations. This is intentionally not an
 /// arbitrary graph-isomorphism or polynomial-equivalence oracle.
@@ -3687,15 +3813,32 @@ impl PhaseResidualMemo{
     fn lookup(&self,key:&PhaseResidualKey,stats:&mut SymbolicQuadraticStats)
         ->Result<Option<TransferNatural>,Gf2Error>
     {
-        if let Some(shared)=&self.shared{
+        let local=if let Some(shared)=&self.shared{
             let store=shared.lock().map_err(|_|Gf2Error::NonIntegral)?;
             let value=store.values.get(key).copied();
             if value.is_some(){
                 stats.parallel_shared_memo_hits=stats.parallel_shared_memo_hits.checked_add(1)
                     .ok_or(Gf2Error::StateBudget)?;
             }
-            Ok(value)
-        }else{Ok(self.values.get(key).copied())}
+            value
+        }else{self.values.get(key).copied()};
+        if local.is_some(){return Ok(local);}
+        if let Some(value)=self.calibration.as_ref().and_then(|run|run.historical_value(key)){
+            stats.historical_memo_hits=stats.historical_memo_hits.checked_add(1)
+                .ok_or(Gf2Error::StateBudget)?;
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    fn into_completed_store(self)->Option<PhaseMemoStore>{
+        if let Some(shared)=self.shared{
+            // All scoped workers are joined before root completion.
+            // If another owner remains, decline optional publication.
+            Arc::try_unwrap(shared).ok()?.into_inner().ok()
+        }else{
+            Some(PhaseMemoStore{values:self.values,terms:self.terms})
+        }
     }
 
     fn remember(&mut self,key:PhaseResidualKey,terms:usize,value:TransferNatural,
@@ -3704,7 +3847,12 @@ impl PhaseResidualMemo{
         // Charge before locking. No evaluation or recursive work
         // takes place while the shared store is locked. Concurrent
         // identical completions are idempotent and must agree.
-        if terms>m.budget.work.saturating_sub(m.stats.work){return Ok(());}
+        if let Some(old)=self.calibration.as_ref().and_then(|run|run.prior_results.as_ref())
+            .and_then(|history|history.entries.get(&key)){
+            if value!=TransferNatural::Exact(old.value){return Err(Gf2Error::NonIntegral);}
+            return Ok(());
+        }
+        if terms>m.remaining_phase_work(){return Ok(());}
         if let Some(shared)=&self.shared{
             m.work(terms)?;
             let mut store=shared.lock().map_err(|_|Gf2Error::NonIntegral)?;
@@ -3849,7 +3997,7 @@ fn merge_phase_parallel_stats(stats:&mut SymbolicQuadraticStats,local:&SymbolicQ
         stats.$field=stats.$field.checked_add(local.$field).ok_or(Gf2Error::StateBudget)?;
     )*};}
     add!(gauss_sums,branch_states,feedback_branches,component_splits,
-        component_evaluations,component_memo_hits,parallel_shared_memo_hits,separator_trials,
+        component_evaluations,component_memo_hits,historical_memo_hits,parallel_shared_memo_hits,separator_trials,
         separator_splits,separator_states,separator_local_evaluations,
         separator_local_reuses,separator_work,cost_decisions,calibrated_decisions,
         strategy_hits,strategy_rejections,strategy_candidates,direct_contractions,direct_states,
@@ -7283,5 +7431,95 @@ mod tests{
         assert!(empty.plans.is_empty());
         empty.remember(key,vec![0,1]);
         assert_eq!(empty.plans.len(),1);
+    }
+
+    #[test]
+    fn incremental_phase_session_reuses_counts_with_new_weights_and_free_dimensions(){
+        let mut session=SymbolicPhaseSession::default();
+        let policy=SymbolicPhasePolicy::default();
+        let f=[v(2,&[0]),v(2,&[1])];
+        let first=[DynamicWeight{forms:&f,weights:&[1,1,1,0]}];
+        let got=session.evaluate_incremental(2,&first,transfer_budget(),false,policy)
+            .unwrap().unwrap();
+        assert_eq!(got.value,3);
+        assert_eq!(got.stats.gauss_sums,2);
+        assert_eq!(session.cached_results(),1);
+        let shifted=[v(5,&[2]),v(5,&[4])];
+        let next=[DynamicWeight{forms:&shifted,weights:&[7,7,7,0]}];
+        let got=session.evaluate_incremental(5,&next,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()},false,policy).unwrap().unwrap();
+        assert_eq!(got.value,3*7*8);
+        assert_eq!(got.stats.historical_memo_hits,1);
+        assert_eq!(got.stats.gauss_sums+got.stats.branch_states,0);
+        assert_eq!(got.stats.component_evaluations,0);
+    }
+
+    #[test]
+    fn incremental_phase_session_reuses_only_unchanged_components(){
+        let n=5usize;
+        let a=[v(n,&[0]),v(n,&[1])];
+        let b=[v(n,&[2]),v(n,&[3]),v(n,&[4])];
+        let mut session=SymbolicPhaseSession::default();
+        let policy=SymbolicPhasePolicy::default();
+        let first=[DynamicWeight{forms:&a,weights:&[1,1,1,0]},
+            DynamicWeight{forms:&b,weights:&[1,1,1,1,1,1,1,0]}];
+        let got=session.evaluate_incremental(n,&first,transfer_budget(),true,policy)
+            .unwrap().unwrap();
+        assert_eq!(got.value,21);
+        // Keep xy=0, change the other support to a different
+        // quadratic equation (forbid only a=b=1, independent of c).
+        let next=[DynamicWeight{forms:&a,weights:&[1,1,1,0]},
+            DynamicWeight{forms:&b,weights:&[2,2,2,0,2,2,2,0]}];
+        let got=session.evaluate_incremental(n,&next,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()},true,policy).unwrap().unwrap();
+        assert_eq!(got.value,36);
+        assert!(got.stats.historical_memo_hits>=1);
+        assert_eq!(got.stats.gauss_sums+got.stats.branch_states,0);
+    }
+
+    #[test]
+    fn incremental_history_is_transactional_on_decline_overflow_and_budget_error(){
+        let f=[v(3,&[0]),v(3,&[1])];
+        let a=[DynamicWeight{forms:&f,weights:&[1,1,1,0]}];
+        let policy=SymbolicPhasePolicy::default();
+        let mut session=SymbolicPhaseSession::default();
+        session.evaluate_incremental(3,&a,transfer_budget(),false,policy).unwrap().unwrap();
+        let before=session.results.clone();
+        let unsupported=[DynamicWeight{forms:&f,weights:&[1,2,3,4]}];
+        assert_eq!(session.evaluate_incremental(3,&unsupported,transfer_budget(),false,policy),Ok(None));
+        let overflow=[DynamicWeight{forms:&f,weights:&[u128::MAX,u128::MAX,u128::MAX,0]}];
+        assert_eq!(session.evaluate_incremental(3,&overflow,transfer_budget(),false,policy),
+            Err(Gf2Error::Overflow));
+        let other=[DynamicWeight{forms:&f,weights:&[0,1,1,1]}];
+        assert_eq!(session.evaluate_incremental(3,&other,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()},false,policy),Err(Gf2Error::StateBudget));
+        assert_eq!(session.results,before);
+        session.clear_results();
+        assert_eq!(session.cached_results(),0);
+        assert_eq!(session.cached_result_terms(),0);
+    }
+
+    #[test]
+    fn result_history_evicts_older_generations_and_rejects_overflow_class(){
+        let mut history=PhaseResultHistory::default();
+        let key=|i:usize|PhaseResidualKey{rank:i+2,
+            rows:vec![[PhaseTerm::Pair(0,i+1)].into_iter().collect()]};
+        let mut initial=PhaseMemoStore::default();
+        for i in 0..PHASE_MEMO_ENTRIES{
+            initial.values.insert(key(i),TransferNatural::Exact(3));
+        }
+        history.commit(&BTreeSet::new(),initial);
+        assert_eq!(history.entries.len(),PHASE_MEMO_ENTRIES);
+        let touched=[key(0)].into_iter().collect();
+        let mut next=PhaseMemoStore::default();
+        next.values.insert(key(PHASE_MEMO_ENTRIES),TransferNatural::Exact(5));
+        next.values.insert(key(PHASE_MEMO_ENTRIES+1),TransferNatural::Above);
+        history.commit(&touched,next);
+        assert!(history.entries.contains_key(&key(0)));
+        assert!(!history.entries.contains_key(&key(1)));
+        assert!(!history.entries.contains_key(&key(PHASE_MEMO_ENTRIES+1)));
+        assert_eq!(history.entries.len(),PHASE_MEMO_ENTRIES);
+        assert_eq!(history.terms,PHASE_MEMO_ENTRIES);
+        assert!(history.terms<=PHASE_MEMO_TERMS);
     }
 }
