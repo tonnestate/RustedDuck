@@ -136,6 +136,7 @@ struct OwnedResult{
     rows:Option<Arc<ResultSet>>,types:Arc<Vec<T>>,names:Vec<CString>,error:Option<CString>,
     next_chunk:Mutex<usize>,chunk_error:OnceLock<CString>,
     borrowed_strings:Mutex<BorrowedStrings>,
+    statement_kind:Option<crate::sql::StatementKind>,
 }
 /// The deprecated C accessors expose result-owned, NUL-terminated
 /// strings. Box allocations remain stable across cache insertions.
@@ -175,13 +176,13 @@ fn publish_result(out:*mut DuckResult,owned:OwnedResult)->u32{
     unsafe{out.write(result);}status
 }
 fn query_failure(out:*mut DuckResult,message:CString)->u32{
-    publish_result(out,OwnedResult{rows:None,types:Arc::new(Vec::new()),names:Vec::new(),error:Some(message),next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())})
+    publish_result(out,OwnedResult{rows:None,types:Arc::new(Vec::new()),names:Vec::new(),error:Some(message),next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:None})
 }
-fn query_success(out:*mut DuckResult,id:u64)->u32{
+fn query_success(out:*mut DuckResult,id:u64,statement_kind:Option<crate::sql::StatementKind>)->u32{
     match consume_typed(id){
         Ok((rows,types))=>{
             let names=match rows.as_ref(){ResultSet::Rows{columns,..}=>columns.iter().map(|s|cstring(s)).collect(),_=>Vec::new()};
-            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())})
+            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind})
         }
         Err((_,message))=>query_failure(out,cstring(&message)),
     }
@@ -195,7 +196,8 @@ pub unsafe extern "C" fn duckdb_query(connection:*mut DuckHandle,query:*const c_
     let mut result=0;
     let status=unsafe{rd_execute_typed(id,bytes.as_ptr(),bytes.len(),&mut result)};
     if status!=OK{return query_failure(out,last_error_text());}
-    query_success(out,result)
+    let statement_kind=std::str::from_utf8(bytes).ok().and_then(|sql|crate::sql::last_statement_kind(sql).ok().flatten());
+    query_success(out,result,statement_kind)
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_destroy_result(result:*mut DuckResult){
@@ -213,12 +215,25 @@ pub unsafe extern "C" fn duckdb_result_error_type(result:*mut DuckResult)->u32{
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_result_return_type(result:DuckResult)->u32{
-    match unsafe{result_state(&result)}.and_then(|r|r.rows.as_deref()){
-        Some(ResultSet::Affected(n)) if *n!=0=>1,
+    let Some(r)=(unsafe{result_state(&result)})else{return 0;};
+    if r.error.is_some()||r.chunk_error.get().is_some(){return 0;}
+    match r.rows.as_deref(){
+        Some(ResultSet::Affected(n)) if *n!=0||r.statement_kind.is_some_and(|k|k.is_mutation())=>1,
         Some(ResultSet::Affected(_))=>2,
         Some(ResultSet::Rows{..})=>3,
         None=>0,
     }
+}
+fn c_statement_kind(kind:Option<crate::sql::StatementKind>)->u32{
+    use crate::sql::StatementKind::*;
+    match kind{Some(Select)=>1,Some(Insert)=>2,Some(Update)=>3,Some(Delete)=>5,
+        Some(Create)=>7,Some(Alter)=>9,Some(Transaction)=>10,Some(Drop)=>15,Some(Merge)=>30,None=>0}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_result_statement_type(result:DuckResult)->u32{
+    let Some(r)=(unsafe{result_state(&result)})else{return 0;};
+    if r.error.is_some()||r.chunk_error.get().is_some(){return 0;}
+    c_statement_kind(r.statement_kind)
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_column_count(result:*mut DuckResult)->u64{
@@ -413,6 +428,62 @@ pub unsafe extern "C" fn duckdb_prepare(connection:*mut DuckHandle,sql:*const c_
     let error=if status==OK{None}else{Some(last_error_text())};
     unsafe{*out=make_handle(Handle::Prepared(stmt,error));}
     u32::from(status!=OK)
+}
+/// Extraction owns immutable native templates; destroying the source
+/// batch cannot invalidate a separately prepared registry handle.
+/// Catalog and parameter-dependent binding remains deferred to execution.
+pub struct DuckExtracted{statements:Vec<crate::database::PreparedSql>,error:Option<CString>}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_extract_statements(conn:*mut DuckHandle,query:*const c_char,out:*mut *mut DuckExtracted)->u64{
+    if output(out).is_err(){return 0;}
+    unsafe{*out=ptr::null_mut();}
+    if conn.is_null()||query.is_null(){return 0;}
+    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Outcome<Vec<crate::database::PreparedSql>>{
+        let id=unsafe{handle_id(conn,1)}.ok_or_else(invalid)?;connection(id)?;
+        let bytes=unsafe{c_input(query,MAX_SQL)}?;
+        let text=std::str::from_utf8(bytes).map_err(|_|argument("SQL must be UTF-8"))?;
+        let mut batch=crate::sql::SqlBatch::new(text);let mut statements=Vec::new();
+        while let Some(sql)=batch.next().map_err(|e|fault(ERROR,e))?{
+            if statements.len()>=4096{return Err(argument("extracted statement count limit"));}
+            let template=crate::database::PreparedSql::new(sql).map_err(|e|fault(ERROR,e))?;
+            statements.push(template);
+        }
+        Ok(statements)
+    }));
+    let extracted=match result{
+        Ok(Ok(statements))=>DuckExtracted{statements,error:None},
+        Ok(Err((_,message)))=>DuckExtracted{statements:Vec::new(),error:Some(cstring(&message))},
+        Err(_)=>DuckExtracted{statements:Vec::new(),error:Some(cstring("native extraction panicked"))},
+    };
+    let n=extracted.statements.len() as u64;
+    unsafe{*out=Box::into_raw(Box::new(extracted));}n
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_extract_statements_error(p:*mut DuckExtracted)->*const c_char{
+    unsafe{p.as_ref()}.and_then(|p|p.error.as_ref()).map_or(ptr::null(),|e|e.as_ptr())
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_destroy_extracted(p:*mut *mut DuckExtracted){
+    if output(p).is_err(){return;}
+    let raw=unsafe{ptr::replace(p,ptr::null_mut())};
+    if !raw.is_null(){drop(unsafe{Box::from_raw(raw)});}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_prepare_extracted_statement(conn:*mut DuckHandle,source:*mut DuckExtracted,index:u64,out:*mut *mut DuckHandle)->u32{
+    if output(out).is_err(){return 1;}unsafe{*out=ptr::null_mut();}
+    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Outcome<u64>{
+        let id=unsafe{handle_id(conn,1)}.ok_or_else(invalid)?;
+        let source=unsafe{source.as_ref()}.ok_or_else(invalid)?;
+        let i=usize::try_from(index).map_err(|_|argument("invalid extracted index"))?;
+        let template=source.statements.get(i).ok_or_else(||argument("extracted statement index out of range"))?;
+        prepared::register_template(id,template.clone())
+    }));
+    let (id,error)=match result{Ok(Ok(id))=>(id,None),Ok(Err((_,e)))=>(0,Some(cstring(&e))),Err(_)=>(0,Some(cstring("native prepare panicked")))};
+    let status=u32::from(error.is_some());unsafe{*out=make_handle(Handle::Prepared(id,error));}status
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_prepared_statement_type(p:*mut DuckHandle)->u32{
+    c_statement_kind(unsafe{handle_id(p,2)}.and_then(|id|prepared::statement_kind(id).ok()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_destroy_prepare(p:*mut *mut DuckHandle){unsafe{release_handle(p,2)}}
@@ -677,8 +748,9 @@ pub unsafe extern "C" fn duckdb_execute_prepared(p:*mut DuckHandle,out:*mut Duck
     if !out.is_null(){unsafe{out.write(DuckResult::default());}}
     let Some(id)=(unsafe{handle_id(p,2)})else{return query_failure(out,cstring("invalid prepared statement"));};
     let mut result=0;
+    let statement_kind=prepared::statement_kind(id).ok();
     if unsafe{rd_execute_prepared_typed(id,&mut result)}!=OK{return query_failure(out,last_error_text());}
-    query_success(out,result)
+    query_success(out,result,statement_kind)
 }
 unsafe fn cell_value<'a>(result:*mut DuckResult,col:u64,row:u64)->Option<&'a Value>{
     let (Ok(col),Ok(row))=(usize::try_from(col),usize::try_from(row))else{return None;};
@@ -1752,7 +1824,7 @@ mod c_chunk_tests{
             ];
             let result=ResultSet::Rows{columns:vec!["id".into(),"name".into(),"items".into()],rows};
             publish_result(&mut r,OwnedResult{rows:Some(Arc::new(result)),types,names:vec![cstring("id"),cstring("name"),cstring("items")],
-                error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())});
+                error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:None});
             assert_eq!(duckdb_result_chunk_count(r),1);
             let mut chunk=duckdb_fetch_chunk(r);assert!(!chunk.is_null());
             assert!(duckdb_fetch_chunk(r).is_null());duckdb_destroy_result(&mut r);
@@ -2230,7 +2302,7 @@ enum PendingExecution{
     Failed(CString),
     Taken,
 }
-pub struct DuckPending{state:PendingExecution}
+pub struct DuckPending{state:PendingExecution,statement_kind:Option<crate::sql::StatementKind>}
 impl DuckPending{
     fn status(&self)->u32{
         match &self.state{PendingExecution::Waiting(..)=>1,PendingExecution::Ready(Some(_))=>0,_=>2}
@@ -2256,7 +2328,8 @@ impl DuckPending{
     let result=unsafe{handle_id(p,2)}.ok_or_else(invalid).and_then(prepared::pending_snapshot);
     let state=match result{Ok((id,template,values))=>PendingExecution::Waiting(id,template,values),Err((_,e))=>PendingExecution::Failed(cstring(&e))};
     let status=u32::from(matches!(&state,PendingExecution::Failed(_)));
-    unsafe{*out=Box::into_raw(Box::new(DuckPending{state}));}status
+    let statement_kind=match &state{PendingExecution::Waiting(_,template,_)=>Some(template.statement_kind()),_=>None};
+    unsafe{*out=Box::into_raw(Box::new(DuckPending{state,statement_kind}));}status
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_destroy_pending(p:*mut *mut DuckPending){
     if output(p).is_err(){return;}let raw=unsafe{ptr::replace(p,ptr::null_mut())};if !raw.is_null(){drop(unsafe{Box::from_raw(raw)});}
@@ -2280,7 +2353,7 @@ impl DuckPending{
         PendingExecution::Ready(result)=>{
             let Some((rows,types))=result.take()else{return query_failure(out,cstring("pending result already consumed"));};
             let names=match rows.as_ref(){ResultSet::Rows{columns,..}=>columns.iter().map(|s|cstring(s)).collect(),_=>Vec::new()};
-            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())})
+            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:p.statement_kind})
         }
         PendingExecution::Failed(e)=>query_failure(out,e.clone()),
         _=>query_failure(out,cstring("pending query is not ready")),
@@ -2660,6 +2733,47 @@ mod tests{
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
+    #[test]fn extracted_prepared_and_pending_statements_preserve_native_kind_and_lifetime(){
+        unsafe{
+            let(mut db,mut conn)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut conn),0);
+            let mut extracted=ptr::null_mut();
+            let sql=b"; -- comment ;\n CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (?); /* ; */ SELECT ';' AS s;\0";
+            assert_eq!(duckdb_extract_statements(conn,sql.as_ptr().cast(),&mut extracted),3);
+            assert!(duckdb_extract_statements_error(extracted).is_null());
+            let mut ddl=ptr::null_mut();let mut insert=ptr::null_mut();let mut select=ptr::null_mut();
+            for (i,p,kind) in [(0,&mut ddl,7),(1,&mut insert,2),(2,&mut select,1)]{
+                assert_eq!(duckdb_prepare_extracted_statement(conn,extracted,i,p),0);
+                assert_eq!(duckdb_prepared_statement_type(*p),kind);
+            }
+            let mut bad=ptr::null_mut();
+            assert_ne!(duckdb_prepare_extracted_statement(conn,extracted,3,&mut bad),0);
+            assert_eq!(duckdb_prepared_statement_type(bad),0);
+            assert!(!duckdb_prepare_error(bad).is_null());duckdb_destroy_prepare(&mut bad);
+            duckdb_destroy_extracted(&mut extracted);assert!(extracted.is_null());
+            let mut r=DuckResult::default();
+            assert_eq!(duckdb_execute_prepared(ddl,&mut r),0);
+            assert_eq!(duckdb_result_statement_type(r),7);assert_eq!(duckdb_result_return_type(r),2);
+            duckdb_destroy_result(&mut r);duckdb_destroy_prepare(&mut ddl);
+            assert_eq!(duckdb_bind_int64(insert,1,7),0);
+            let mut pending=ptr::null_mut();assert_eq!(duckdb_pending_prepared(insert,&mut pending),0);
+            duckdb_destroy_prepare(&mut insert);
+            assert_eq!(duckdb_execute_pending(pending,&mut r),0);
+            assert_eq!(duckdb_result_statement_type(r),2);assert_eq!(duckdb_result_return_type(r),1);
+            duckdb_destroy_result(&mut r);duckdb_destroy_pending(&mut pending);
+            assert_eq!(duckdb_execute_prepared(select,&mut r),0);
+            assert_eq!(duckdb_result_statement_type(r),1);assert_eq!(duckdb_result_return_type(r),3);
+            duckdb_destroy_result(&mut r);duckdb_destroy_prepare(&mut select);
+            assert_eq!(duckdb_query(conn,b"SELECT ';'; UPDATE t SET x=8 WHERE x=99\0".as_ptr().cast(),&mut r),0);
+            assert_eq!(duckdb_result_statement_type(r),3);assert_eq!(duckdb_result_return_type(r),1);
+            assert_eq!(duckdb_rows_changed(&mut r),0);duckdb_destroy_result(&mut r);
+            assert_eq!(duckdb_extract_statements(conn,b"SELECT 1; SELECT 'unterminated\0".as_ptr().cast(),&mut extracted),0);
+            assert!(!duckdb_extract_statements_error(extracted).is_null());
+            duckdb_destroy_extracted(&mut extracted);
+            duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
     #[test]fn legacy_internal_string_accessors_keep_result_owned_addresses_stable(){
         unsafe{
             let mut r=DuckResult::default();
@@ -2669,7 +2783,7 @@ mod tests{
                 vec![Value::Null,Value::Integer(3)]];
             publish_result(&mut r,OwnedResult{rows:Some(Arc::new(ResultSet::Rows{columns:vec!["s".into(),"i".into()],rows})),
                 types:Arc::new(vec![T::Varchar,T::Integer]),names:vec![cstring("s"),cstring("i")],error:None,
-                next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default())});
+                next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:None});
             let first=duckdb_value_string_internal(&mut r,0,0);
             assert!(!first.data.is_null());assert_eq!(first.size,5);
             let nul=duckdb_value_string_internal(&mut r,0,1);
