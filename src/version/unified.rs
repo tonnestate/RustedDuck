@@ -1004,4 +1004,43 @@ mod tests{
         assert!(after.observations.iter().any(|o|o.table_scoped&&!o.column_scoped&&o.dependencies_match));
     }
 
+
+    #[test]
+    fn block_freshness_locates_changed_blocks_and_reuses_overlapping_lanes(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let rows=(0..(crate::query::BLOCK_ROWS*2+1)).map(|i|format!("({i},{i},0)"))
+            .collect::<Vec<_>>().join(",");
+        let insert=format!("INSERT INTO t VALUES {rows}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT, y BIGINT, z BIGINT)"),
+            UnifiedCommand::Sql(&insert),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM t ORDER BY x",branch:"main",expected:CommitId(0)},
+            UnifiedCommand::CaptureSql{sql:"SELECT y FROM t ORDER BY x",branch:"main",expected:CommitId(1)}
+        ]).unwrap();
+        let at=CommitId(2);
+        let before=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(before.observations.len(),2);
+        assert!(before.observations.iter().all(|o|o.block_scoped&&o.schema_matches==Some(true)&&
+            o.changed_blocks.as_deref()==Some(&[][..])));
+        assert_eq!(before.hashed_lane_blocks,6);
+        assert_eq!(before.reused_lane_blocks,3);
+        let update=format!("UPDATE t SET y = -1 WHERE x = {}",crate::query::BLOCK_ROWS);
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        let after=db.audit_sql_freshness(at,10).unwrap();
+        let x=after.observations.iter().find(|o|o.column_count==1).unwrap();
+        let y=after.observations.iter().find(|o|o.column_count==2).unwrap();
+        assert!(x.dependencies_match);
+        assert!(!y.dependencies_match);
+        assert_eq!(y.schema_matches,Some(true));
+        assert_eq!(y.changed_blocks.as_deref(),Some(&[1][..]));
+        assert_eq!(after.affected.len(),1);
+        assert!(!db.recheck_sql_observation(at,&y.source,"SELECT y FROM t ORDER BY x").unwrap().result_matches);
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.revision().unwrap(),second.revision);
+        let after=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(after.observations.iter().find(|o|o.column_count==2).unwrap().changed_blocks.as_deref(),Some(&[1][..]));
+    }
+
 }
