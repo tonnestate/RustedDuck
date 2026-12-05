@@ -287,7 +287,7 @@ mod tests{
         assert_eq!(result.stored_cells,128);
         assert_eq!(result.tensor.entry(&[15;8]),Some(6));
         let obs=[1i128;16];
-        assert_eq!(result.tensor.contract(&[&obs;8]),Some(6i128*16i128.pow(8)));
+        assert_eq!(result.tensor.contract(&[obs.as_slice();8]),Some(6i128*16i128.pow(8)));
     }
 
     #[test]
