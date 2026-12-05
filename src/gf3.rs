@@ -121,6 +121,8 @@ pub struct ReachStats{
     pub normal_cache_misses:usize,
     pub normal_cache_entries:usize,
     pub normal_skipped:usize,
+    /// Identical rows omitted from permutation enumeration (not from the matrix).
+    pub normal_twin_rows:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
