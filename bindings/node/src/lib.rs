@@ -1,0 +1,291 @@
+//! Node-API adapter. All SQL execution is owned by the native Rust engine.
+//! No JS SQL parser, embedded DuckDB runtime, or separate storage layer.
+use napi::{Env,JsObject,Result,Task,Error,Status};
+use napi::bindgen_prelude::{AsyncTask,BigInt};
+use napi_derive::napi;
+use rd::database::{DatabaseError,Limits,MvccDatabase,ParameterValue,PreparedSql,ResultSet,SqlConnection};
+use rd::types::LogicalType;
+use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
+
+mod value;
+pub use value::Parameter;
+type Typed=(Vec<LogicalType>,ResultSet);
+
+fn invalid(message:impl Into<String>)->Error{Error::new(Status::InvalidArg,message.into())}
+fn fail(message:impl Into<String>)->Error{Error::new(Status::GenericFailure,message.into())}
+fn engine(e:DatabaseError)->Error{fail(format!("{e:?}"))}
+fn poisoned()->Error{fail("RustedDuck session lock poisoned")}
+
+struct Session{connection:Mutex<Option<SqlConnection>>,busy:AtomicBool}
+type Shared=Arc<Session>;
+impl Session{
+    fn new(connection:SqlConnection)->Shared{
+        Arc::new(Self{connection:Mutex::new(Some(connection)),busy:AtomicBool::new(false)})
+    }
+    fn acquire(self:&Arc<Self>)->Result<Permit>{
+        self.busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire)
+            .map_err(|_|fail("connection is busy; await the previous operation"))?;
+        Ok(Permit(self.clone()))
+    }
+}
+struct Permit(Shared);
+impl Drop for Permit{
+    fn drop(&mut self){self.0.busy.store(false,Ordering::Release);}
+}
+
+// Opening a persistent database may perform recovery. Do not block
+// the Node event loop on native disk I/O.
+#[napi]
+pub struct Database{inner:Mutex<Option<MvccDatabase>>}
+#[napi]
+impl Database{
+    #[napi]
+    pub fn connect(&self)->Result<Connection>{
+        let guard=self.inner.lock().map_err(|_|poisoned())?;
+        let db=guard.as_ref().ok_or_else(||fail("database is closed"))?;
+        Ok(Connection{shared:Session::new(db.connect())})
+    }
+    #[napi]
+    pub fn close(&self)->Result<()>{
+        self.inner.lock().map_err(|_|poisoned())?.take();Ok(())
+    }
+}
+pub struct OpenTask{path:String}
+impl Task for OpenTask{
+    type Output=MvccDatabase;
+    type JsValue=Database;
+    fn compute(&mut self)->Result<Self::Output>{
+        if self.path.is_empty()||self.path==":memory:"{Ok(MvccDatabase::default())}
+        else{
+            if self.path.contains('\0'){return Err(invalid("path contains NUL"));}
+            MvccDatabase::open(&self.path,Limits::default()).map_err(engine)
+        }
+    }
+    fn resolve(&mut self,_env:Env,db:Self::Output)->Result<Self::JsValue>{
+        Ok(Database{inner:Mutex::new(Some(db))})
+    }
+}
+#[napi]
+pub fn open_database(path:Option<String>)->AsyncTask<OpenTask>{
+    AsyncTask::new(OpenTask{path:path.unwrap_or_else(||":memory:".into())})
+}
+
+enum Request{Direct(String),Prepared(PreparedSql,Vec<ParameterValue>)}
+fn request(sql:String,parameters:Option<Vec<Parameter>>)->Result<Request>{
+    if sql.len()>16*1024*1024{return Err(invalid("SQL byte limit"));}
+    match parameters{
+        None=>Ok(Request::Direct(sql)),
+        Some(values)=>{
+            let template=PreparedSql::new(&sql).map_err(invalid)?;
+            let values=value::bind_parameters(&template,values)?;
+            Ok(Request::Prepared(template,values))
+        }
+    }
+}
+fn run(c:&mut SqlConnection,req:Request)->Result<Typed>{
+    match req{
+        Request::Direct(sql)=>c.execute_typed(&sql),
+        Request::Prepared(template,values)=>c.execute_prepared_typed(&template,&values),
+    }.map_err(engine)
+}
+
+#[napi]
+pub struct Connection{shared:Shared}
+#[napi]
+impl Connection{
+    #[napi]
+    pub fn execute(&self,sql:String,parameters:Option<Vec<Parameter>>)->Result<AsyncTask<QueryTask>>{
+        let req=request(sql,parameters)?;
+        QueryTask::schedule(&self.shared,req)
+    }
+    #[napi]
+    pub fn prepare(&self,sql:String)->Result<PreparedStatement>{
+        let _permit=self.shared.acquire()?;
+        let guard=self.shared.connection.lock().map_err(|_|poisoned())?;
+        if guard.is_none(){return Err(fail("connection is closed"));}
+        let template=PreparedSql::new(&sql).map_err(invalid)?;
+        Ok(PreparedStatement{shared:self.shared.clone(),template:Some(template)})
+    }
+    #[napi]
+    pub fn begin(&self)->Result<AsyncTask<ControlTask>>{ControlTask::schedule(&self.shared,Control::Begin)}
+    #[napi]
+    pub fn commit(&self)->Result<AsyncTask<ControlTask>>{ControlTask::schedule(&self.shared,Control::Commit)}
+    #[napi]
+    pub fn rollback(&self)->Result<AsyncTask<ControlTask>>{ControlTask::schedule(&self.shared,Control::Rollback)}
+    #[napi]
+    pub fn close(&self)->Result<AsyncTask<ControlTask>>{ControlTask::schedule(&self.shared,Control::Close)}
+    #[napi]
+    pub fn transaction_state(&self)->Result<String>{
+        let _permit=self.shared.acquire()?;
+        let guard=self.shared.connection.lock().map_err(|_|poisoned())?;
+        let c=guard.as_ref().ok_or_else(||fail("connection is closed"))?;
+        Ok(if c.is_aborted(){"aborted"}else if c.in_transaction(){"active"}else{"idle"}.into())
+    }
+}
+
+#[napi]
+pub struct PreparedStatement{shared:Shared,template:Option<PreparedSql>}
+#[napi]
+impl PreparedStatement{
+    #[napi(getter)]
+    pub fn parameter_count(&self)->Result<u32>{
+        Ok(self.template.as_ref().ok_or_else(||fail("statement is closed"))?.parameter_count() as u32)
+    }
+    #[napi]
+    pub fn parameter_names(&self)->Result<Vec<String>>{
+        let p=self.template.as_ref().ok_or_else(||fail("statement is closed"))?;
+        Ok((0..p.parameter_count()).map(|i|p.parameter_name(i).expect("bound parameter slot").to_owned()).collect())
+    }
+    #[napi]
+    pub fn execute(&self,parameters:Vec<Parameter>)->Result<AsyncTask<QueryTask>>{
+        let p=self.template.as_ref().ok_or_else(||fail("statement is closed"))?;
+        let values=value::bind_parameters(p,parameters)?;
+        QueryTask::schedule(&self.shared,Request::Prepared(p.clone(),values))
+    }
+    #[napi]
+    pub fn close(&mut self){self.template.take();}
+}
+
+pub struct QueryTask{permit:Option<Permit>,request:Option<Request>}
+impl QueryTask{
+    fn schedule(session:&Shared,request:Request)->Result<AsyncTask<Self>>{
+        let permit=session.acquire()?;
+        Ok(AsyncTask::new(Self{permit:Some(permit),request:Some(request)}))
+    }
+}
+impl Task for QueryTask{
+    type Output=Typed;
+    type JsValue=QueryResult;
+    fn compute(&mut self)->Result<Self::Output>{
+        let permit=self.permit.take().ok_or_else(||fail("query already executed"))?;
+        let request=self.request.take().ok_or_else(||fail("query already executed"))?;
+        // Permit and lock drop on all exit paths, including SQL errors.
+        let mut guard=permit.0.connection.lock().map_err(|_|poisoned())?;
+        let c=guard.as_mut().ok_or_else(||fail("connection is closed"))?;
+        run(c,request)
+    }
+    fn resolve(&mut self,_env:Env,output:Self::Output)->Result<Self::JsValue>{
+        Ok(QueryResult{result:Some(output),position:0})
+    }
+}
+
+#[derive(Clone,Copy)]
+enum Control{Begin,Commit,Rollback,Close}
+pub struct ControlTask{permit:Option<Permit>,control:Control}
+impl ControlTask{
+    fn schedule(session:&Shared,control:Control)->Result<AsyncTask<Self>>{
+        let permit=session.acquire()?;
+        Ok(AsyncTask::new(Self{permit:Some(permit),control}))
+    }
+}
+impl Task for ControlTask{
+    type Output=bool;
+    type JsValue=bool;
+    fn compute(&mut self)->Result<bool>{
+        let permit=self.permit.take().ok_or_else(||fail("operation already executed"))?;
+        let mut guard=permit.0.connection.lock().map_err(|_|poisoned())?;
+        if matches!(self.control,Control::Close){guard.take();return Ok(true);}
+        let c=guard.as_mut().ok_or_else(||fail("connection is closed"))?;
+        match self.control{
+            Control::Begin=>c.begin(),
+            Control::Commit=>c.commit(),
+            Control::Rollback=>c.rollback(),
+            Control::Close=>unreachable!(),
+        }.map_err(engine)?;
+        Ok(true)
+    }
+    fn resolve(&mut self,_env:Env,output:bool)->Result<bool>{Ok(output)}
+}
+
+#[napi(object)]
+pub struct ColumnInfo{
+    pub name:String,pub logical_type:String,pub precision:Option<u32>,pub scale:Option<u32>,
+}
+#[napi]
+pub struct QueryResult{result:Option<Typed>,position:usize}
+#[napi]
+impl QueryResult{
+    #[napi(getter)]
+    pub fn kind(&self)->Result<String>{
+        let (_,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
+        Ok(if matches!(r,ResultSet::Rows{..}){"rows"}else{"affected"}.into())
+    }
+    #[napi(getter)]
+    pub fn row_count(&self)->Result<BigInt>{
+        let (_,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
+        let n=match r{ResultSet::Rows{rows,..}=>rows.len(),ResultSet::Affected(_)=>0};
+        Ok(value::unsigned(n as u128))
+    }
+    #[napi(getter)]
+    pub fn affected_rows(&self)->Result<BigInt>{
+        let (_,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
+        let n=match r{ResultSet::Affected(n)=>*n,ResultSet::Rows{..}=>0};
+        Ok(value::unsigned(n as u128))
+    }
+    #[napi]
+    pub fn columns(&self)->Result<Vec<ColumnInfo>>{
+        let (types,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
+        let ResultSet::Rows{columns,..}=r else{return Ok(Vec::new());};
+        Ok(columns.iter().zip(types).map(|(name,ty)|{
+            let (precision,scale)=if let LogicalType::Decimal(d)=ty{
+                (Some(d.width() as u32),Some(d.scale() as u32))
+            }else{(None,None)};
+            ColumnInfo{name:name.clone(),logical_type:value::type_name(*ty),precision,scale}
+        }).collect())
+    }
+    /// Return positional rows, preserving duplicate column headings.
+    /// The underlying native result is materialized; this only bounds
+    /// conversion into JavaScript values, not the SQL executor's memory.
+    #[napi]
+    pub fn fetch_many(&mut self,env:Env,count:Option<u32>)->Result<JsObject>{
+        let (_,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
+        let ResultSet::Rows{rows,..}=r else{return Err(invalid("result has no rows"));};
+        let count=count.unwrap_or(1024);
+        if count>4096{return Err(invalid("fetchMany limit is 4096 rows"));}
+        let end=self.position.saturating_add(count as usize).min(rows.len());
+        let mut out=env.create_array_with_length(end-self.position)?;
+        for (i,row) in rows[self.position..end].iter().enumerate(){
+            let mut cells=env.create_array_with_length(row.len())?;
+            for (j,cell) in row.iter().enumerate(){
+                cells.set_element(j as u32,value::to_js(&env,cell)?)?;
+            }
+            out.set_element(i as u32,cells)?;
+        }
+        // Conversion failure does not consume any rows.
+        self.position=end;Ok(out)
+    }
+    #[napi(getter)]
+    pub fn remaining(&self)->Result<BigInt>{
+        let (_,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
+        let n=match r{ResultSet::Rows{rows,..}=>rows.len().saturating_sub(self.position),_=>0};
+        Ok(value::unsigned(n as u128))
+    }
+    #[napi]
+    pub fn close(&mut self){self.result.take();self.position=0;}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn one_in_flight_per_connection(){
+        let db=MvccDatabase::default();let session=Session::new(db.connect());
+        let permit=session.acquire().unwrap();
+        assert!(session.acquire().is_err());
+        drop(permit);assert!(session.acquire().is_ok());
+    }
+    #[test]
+    fn native_query_and_prepared_share_snapshot(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        run(&mut a,Request::Direct("CREATE TABLE t(x BIGINT)".into())).unwrap();
+        a.begin().unwrap();
+        let p=PreparedSql::new("INSERT INTO t VALUES (?)").unwrap();
+        run(&mut a,Request::Prepared(p,vec![ParameterValue::Signed(7)])).unwrap();
+        let (_,r)=run(&mut b,Request::Direct("SELECT COUNT(*) FROM t".into())).unwrap();
+        assert!(matches!(r,ResultSet::Rows{rows,..} if rows==vec![vec![rd::database::Value::Count(0)]]));
+        a.commit().unwrap();
+        let (types,r)=run(&mut b,Request::Direct("SELECT x FROM t".into())).unwrap();
+        assert_eq!(types,vec![LogicalType::BigInt]);
+        assert!(matches!(r,ResultSet::Rows{rows,..} if rows==vec![vec![rd::database::Value::Integer(7)]]));
+    }
+}

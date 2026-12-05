@@ -1,0 +1,16 @@
+[package]
+name = "rustedduck-node"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rd = { package = "rustedduck", path = "../.." }
+napi = { version = "=2.16.17", default-features = false, features = ["napi6"] }
+napi-derive = "=2.16.13"
+
+[build-dependencies]
+napi-build = "=2.1.3"
