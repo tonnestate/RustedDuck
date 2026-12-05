@@ -12,6 +12,8 @@ mod spill;
 mod partition_window;
 #[path="scan/hash_spill.rs"]
 mod hash_spill;
+#[path="scan/partition_join.rs"]
+mod partition_join;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ArrowScanPredicate{
@@ -581,7 +583,7 @@ impl CompoundPlan{
 /// An owned SQL scan; only one projected source batch and one native
 /// block are live during iteration. Errors end the stream.
 pub struct ArrowSqlScan{
-    compound:Option<Box<CompoundPlan>>,join:Option<Box<JoinPlan>>,partitioned:Option<Box<partition_window::PartitionWindowPlan>>,untyped:Vec<bool>,
+    compound:Option<Box<CompoundPlan>>,join:Option<Box<JoinPlan>>,partitioned:Option<Box<partition_window::PartitionWindowPlan>>,partition_join:Option<Box<partition_join::PartitionJoinPlan>>,untyped:Vec<bool>,
     reader:Option<Box<dyn RecordBatchReader+Send>>,
     input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
     query:Select,table:String,limits:Limits,output_indices:Vec<Option<usize>>,
@@ -591,6 +593,7 @@ pub struct ArrowSqlScan{
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
     batches:usize,failed:bool,
 }
+pub(in crate::database) fn partition_join_candidate(q:&Select)->bool{partition_join::candidate(q)}
 pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,Vec<&str>)>{
     use sql::JoinType;
     let n=q.relations.len();
@@ -692,12 +695,43 @@ impl ArrowSqlScan{
         let ResultSet::Rows{columns,rows}=result else{return Err(error("scalar stream requires rows"));};
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
         let untyped=q.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
-        Ok(Self{compound:None,join:None,partitioned:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
+        Ok(Self{compound:None,join:None,partitioned:None,partition_join:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
             query:q,table:String::new(),limits:view.limits,output_indices:Vec::new(),distinct:false,
             aggregate:None,window:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:Some(rows.into_iter()),sort_cap:0,spill:None,spill_trim:false,
             pending:None,at:0,skip:0,remaining:None,batches:0,failed:false})
     }
-    /// Stream probe blocks through the native two-relation join kernel.
+    pub(in crate::database) fn open_partition_join(left:&dyn ArrowScanSource,right:&dyn ArrowScanSource,q:&Select,limits:Limits)->Result<Option<Self>,DatabaseError>{
+        let ls=left.schema();let rs=right.schema();
+        registration_schema(ls.as_ref())?;registration_schema(rs.as_ref())?;
+        let Some(keys)=partition_join::bind(q,[ls.as_ref(),rs.as_ref()])?else{return Ok(None);};
+        let mut query=q.clone();query.relations[0].table=partition_join::LEFT.into();query.relations[1].table=partition_join::RIGHT.into();
+        query.main_tables.clear();query.order.clear();query.offset=0;query.limit=None;query.distinct=None;
+        let mut db=Database::new(limits);
+        for (name,schema) in [(partition_join::LEFT,ls.clone()),(partition_join::RIGHT,rs.clone())]{
+            import_scan_table(&mut db,name,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),schema),)?;
+        }
+        let (types,result)=db.select_typed(query.clone())?;
+        let ResultSet::Rows{columns,..}=result else{return Err(error("partition JOIN requires rows"));};
+        let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
+        let sort=crate::database::bind_order(&q.order,&columns,|_|Err(error("hidden Arrow JOIN sort key")))?;
+        let sort_cap=if let Some(n)=q.limit{q.offset.checked_add(n).ok_or_else(||error("Arrow sort bound overflow"))?}else{limits.max_factor_rows};
+        if !sort.is_empty()&&sort_cap>limits.max_factor_rows{return Err(error("Arrow sort row limit"));}
+        let empty=q.limit==Some(0);
+        let lq=partition_join::side_query(q,0,empty);let rq=partition_join::side_query(q,1,empty);
+        let Some(left)=Self::open(left,ls.clone(),partition_join::LEFT,&lq,limits)?else{return Ok(None);};
+        let Some(right)=Self::open(right,rs.clone(),partition_join::RIGHT,&rq,limits)?else{return Ok(None);};
+        let visible=ls.fields().len()+if q.joins[0].existence(){0}else{rs.fields().len()};
+        let mut untyped=Vec::new();
+        for item in &q.items{if matches!(item,Item::Star){untyped.extend(std::iter::repeat(false).take(visible));}
+            else{untyped.push(matches!(item,Item::Expression(sql::Scalar::Literal(None))));}}
+        if untyped.len()!=types.len(){return Err(error("partition JOIN output width mismatch"));}
+        let plan=partition_join::PartitionJoinPlan::new(left,right,keys,query.clone(),columns.clone(),types.clone(),limits);
+        Ok(Some(Self{compound:None,join:None,partitioned:None,partition_join:Some(Box::new(plan)),untyped,reader:None,input:output.clone(),output,
+            types:types.clone(),columns:columns.clone(),query,table:String::new(),limits,output_indices:Vec::new(),distinct:q.distinct.is_some(),
+            aggregate:None,window:None,scan_types:types,scan_columns:columns,sort,sorted:None,sort_cap,spill:None,spill_trim:false,
+            pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false}))
+    }
+    /// Stream probe blocks through the native multi-relation join kernel.
     /// The build side is an immutable bounded snapshot, never replayed
     /// from a mutable catalog. Right joins are lowered to left joins
     /// after expanding STAR in original relation order.
@@ -770,7 +804,7 @@ impl ArrowSqlScan{
             Some(reader)
         };
         let untyped=query.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
-        Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,extra,chunk,full})),partitioned:None,untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
+        Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,extra,chunk,full})),partitioned:None,partition_join:None,untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
             query,table:JOIN_PROBE.into(),limits,output_indices:Vec::new(),distinct:q.distinct.is_some(),
             aggregate:None,window:None,scan_types:types,scan_columns:columns,sort,sorted:None,sort_cap,spill:None,spill_trim:false,pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false})
     }
@@ -781,7 +815,7 @@ impl ArrowSqlScan{
         let query=left.query.clone();
         let compound=CompoundPlan{left,right,op,lmap,rmap,left_done:false,
             prepared:false,output:None};
-        Ok(Self{compound:Some(Box::new(compound)),join:None,partitioned:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
+        Ok(Self{compound:Some(Box::new(compound)),join:None,partitioned:None,partition_join:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
             query,table:String::new(),limits,output_indices:Vec::new(),distinct:false,
             aggregate:None,window:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:None,sort_cap:0,spill:None,spill_trim:false,
             pending:None,at:0,skip:0,remaining:None,batches:0,failed:false})
@@ -811,7 +845,7 @@ impl ArrowSqlScan{
         query.filter=None;
         let plan=partition_window::PartitionWindowPlan::new(base,query.clone(),table,keys,columns.clone(),types.clone(),sort,limits)?;
         let untyped=vec![false;types.len()];
-        Ok(Some(Self{compound:None,join:None,partitioned:Some(Box::new(plan)),untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
+        Ok(Some(Self{compound:None,join:None,partitioned:Some(Box::new(plan)),partition_join:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
             query,table:table.into(),limits,output_indices:Vec::new(),distinct:false,aggregate:None,window:None,
             scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:None,sort_cap:0,spill:None,spill_trim:false,
             pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false}))
@@ -879,13 +913,13 @@ impl ArrowSqlScan{
         for item in &q.items{if matches!(item,Item::Star){untyped.extend(std::iter::repeat(false).take(schema.fields().len()));}
             else{untyped.push(matches!(item,Item::Expression(sql::Scalar::Literal(None))));}}
         if untyped.len()!=types.len(){return Ok(None);}
-        Ok(Some(Self{compound:None,join:None,partitioned:None,untyped,reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
+        Ok(Some(Self{compound:None,join:None,partitioned:None,partition_join:None,untyped,reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
             skip:q.offset,remaining:q.limit,batches:0,failed:false,
             distinct:q.distinct.is_some(),aggregate,window,scan_types,scan_columns,sort,sorted:None,sort_cap,spill:None,spill_trim:false}))
     }
     fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.failed{return Ok(None);}
-        if self.remaining==Some(0){self.reader=None;self.pending=None;self.compound=None;self.join=None;self.partitioned=None;self.aggregate=None;self.window=None;self.sorted=None;self.spill=None;return Ok(None);}
+        if self.remaining==Some(0){self.reader=None;self.pending=None;self.compound=None;self.join=None;self.partitioned=None;self.partition_join=None;self.aggregate=None;self.window=None;self.sorted=None;self.spill=None;return Ok(None);}
         if self.spill.is_some(){return self.next_spill();}
         if self.partitioned.is_some(){return self.next_partitioned();}
         if self.aggregate.is_some(){return self.next_aggregate();}
@@ -895,11 +929,12 @@ impl ArrowSqlScan{
         self.next_input(export,true)
     }
     fn next_input(&mut self,export:bool,slice:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
-        if self.compound.is_none(){return self.next_unsorted(export,slice);}
-        if slice&&self.remaining==Some(0){self.compound=None;return Ok(None);}
+        if self.compound.is_none()&&self.partition_join.is_none(){return self.next_unsorted(export,slice);}
+        if slice&&self.remaining==Some(0){self.compound=None;self.partition_join=None;return Ok(None);}
         loop{
-            let Some(plan)=self.compound.as_mut()else{return Ok(None);};
-            let Some(mut rows)=plan.next(&self.columns,&self.types,self.limits)?else{self.compound=None;return Ok(None);};
+            let next=if let Some(plan)=self.compound.as_mut(){plan.next(&self.columns,&self.types,self.limits)?}
+                else if let Some(plan)=self.partition_join.as_mut(){plan.next()?}else{return Ok(None);};
+            let Some(mut rows)=next else{self.compound=None;self.partition_join=None;return Ok(None);};
             if slice{let skip=self.skip.min(rows.len());self.skip-=skip;rows.drain(..skip);if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}}
             if !rows.is_empty(){return Ok(Some((rows,None)));}
         }
@@ -1027,7 +1062,7 @@ impl ArrowSqlScan{
         self.adopt_tagged(plan.execute()?)
     }
     fn adopt_tagged(&mut self,result:spill::SortResult)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
-        self.sort.clear();self.reader=None;self.pending=None;self.join=None;self.compound=None;
+        self.sort.clear();self.reader=None;self.pending=None;self.join=None;self.compound=None;self.partition_join=None;
         match result{
             spill::SortResult::Memory(rows)=>{
                 let mut rows=rows.into_iter().skip(self.skip).take(self.remaining.unwrap_or(usize::MAX)).collect::<Vec<_>>();
@@ -1055,7 +1090,7 @@ impl ArrowSqlScan{
         Ok(rows.map(|r|(r,None)))
     }
     fn next_sorted(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
-        if self.remaining==Some(0){self.reader=None;self.pending=None;self.compound=None;self.join=None;self.spill=None;return Ok(None);}
+        if self.remaining==Some(0){self.reader=None;self.pending=None;self.compound=None;self.join=None;self.partition_join=None;self.spill=None;return Ok(None);}
         if self.sorted.is_none(){
             let keys=self.sort.clone();
             let run_rows=self.limits.max_factor_rows.min(65_536);
@@ -1155,7 +1190,7 @@ impl Iterator for ArrowSqlScan{
             Ok(Some((rows,None)))=>batch_from_rows(self.output.clone(),&self.types,&rows),
             Ok(None)=>return None,Err(e)=>Err(db_error(e)),
         };
-        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;self.compound=None;self.join=None;self.partitioned=None;self.aggregate=None;self.window=None;self.sorted=None;self.spill=None;}
+        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;self.compound=None;self.join=None;self.partitioned=None;self.partition_join=None;self.aggregate=None;self.window=None;self.sorted=None;self.spill=None;}
         Some(result)
     }
 }
