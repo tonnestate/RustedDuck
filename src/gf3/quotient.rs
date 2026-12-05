@@ -341,12 +341,12 @@ impl Quotient{
     pub(super) fn check_many(&mut self,original_len:usize,targets:&[TritVector],
         stats:&mut ReachStats,l:ReachLimits)->Result<Vec<bool>,Gf3Error>{
         let classes=self.target_classes(targets,stats,l)?;
+        let projected:Vec<_>=classes.keys().copied().collect();
+        stats.batch_residual_solves=projected.len();
+        let outcomes=self.residual.solve_family(&projected,original_len,false,stats,l)?;
         let mut results=vec![false;targets.len()];
-        for (projected,positions) in classes{
-            tick(stats,l,original_len)?;
-            let mut selected=vec![false;original_len];
-            stats.batch_residual_solves+=1;
-            let ok=self.residual.solve(projected,&mut selected,stats,l)?;
+        for ((_,positions),outcome) in classes.into_iter().zip(outcomes){
+            let ok=outcome.is_some();
             if !ok{stats.batch_negative_classes+=1;}
             tick(stats,l,positions.len())?;
             for i in positions{results[i]=ok;}
@@ -355,20 +355,21 @@ impl Quotient{
     }
     /// Factor an entire target family through the same linear quotient.
     /// Each distinct projected target is solved exactly once, including
-    /// negative outcomes. Only one residual witness is held at a time.
+    /// negative outcomes. Independent component families share local
+    /// solutions before lifting the admitted residual witnesses.
     /// Caller order is restored through the original target positions.
     pub(super) fn solve_many(&mut self,original:&[Option<TritVector>],targets:&[TritVector],
         stats:&mut ReachStats,l:ReachLimits)->Result<Vec<Option<Vec<bool>>>,Gf3Error>{
         let classes=self.target_classes(targets,stats,l)?;
+        let projected:Vec<_>=classes.keys().copied().collect();
+        stats.batch_residual_solves=projected.len();
+        let outcomes=self.residual.solve_family(&projected,original.len(),true,stats,l)?;
         let mut results=vec![None;targets.len()];
-        for (projected,positions) in classes{
-            tick(stats,l,original.len())?;
-            let mut selected=vec![false;original.len()];
-            stats.batch_residual_solves+=1;
-            if !self.residual.solve(projected,&mut selected,stats,l)?{
+        for ((_,positions),outcome) in classes.into_iter().zip(outcomes){
+            let Some(selected)=outcome else{
                 stats.batch_negative_classes+=1;
                 continue;
-            }
+            };
             // All targets of this class have the same residual
             // witness. Compute its original contribution once.
             let mut sum=TritVector::ZERO;
