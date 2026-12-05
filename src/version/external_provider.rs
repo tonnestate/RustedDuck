@@ -44,6 +44,17 @@ pub trait ExternalProvider{
     fn verify(&self,reference:&ExternalReference,max_bytes:u64)->Result<ExternalVerification>;
 }
 
+/// Git version management operations shared by the external executable
+/// adapter and the optional fully native object/ref provider. Remote fetch
+/// retains the returned commit before metadata publication.
+pub trait GitVersionProvider:ExternalProvider{
+    fn resolve_commit_ref(&self,storage:&str,identity:ExternalIdentity,git_ref:&str,max_bytes:u64)
+        ->Result<ExternalReference>;
+    fn retain(&self,reference:&ExternalReference,max_bytes:u64)->Result<String>;
+    fn fetch_retained(&self,storage:&str,identity:ExternalIdentity,remote:&str,source:&str,max_bytes:u64)
+        ->Result<ExternalReference>;
+}
+
 #[derive(Default)]
 pub struct ExternalProviders{providers:BTreeMap<String,Box<dyn ExternalProvider>>}
 impl ExternalProviders{
@@ -64,16 +75,16 @@ impl VersionStore{
     /// Build a metadata-only publication request for a verified local Git
     /// observation. Caller must publish against the same branch head.
     pub fn prepare_tracked_git_sync(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
-        provider:&LocalGitProvider,max_bytes:u64)->Result<String>{
+        provider:&dyn GitVersionProvider,max_bytes:u64)->Result<String>{
         self.prepare_git_sync_inner(branch,expected,name,provider_id,provider,max_bytes,false)
     }
     /// Explicit opt-in: create a GC root before publishing the metadata.
     pub fn prepare_retained_git_sync(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
-        provider:&LocalGitProvider,max_bytes:u64)->Result<String>{
+        provider:&dyn GitVersionProvider,max_bytes:u64)->Result<String>{
         self.prepare_git_sync_inner(branch,expected,name,provider_id,provider,max_bytes,true)
     }
     fn prepare_git_sync_inner(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
-        provider:&LocalGitProvider,max_bytes:u64,retain:bool)->Result<String>{
+        provider:&dyn GitVersionProvider,max_bytes:u64,retain:bool)->Result<String>{
         // These bounded identifier rules also make JSON interpolation safe.
         external_reference_key(branch)?;external_reference_key(name)?;
         external_provider_key(provider_id)?;
@@ -86,14 +97,14 @@ impl VersionStore{
         let (tracking,identity)=self.tracked_git_identity(at,name)?;
         if tracking.storage()!=provider_id{return Err(ExternalVerifyError::WrongIdentity);}
         let pin=provider.resolve_commit_ref(provider_id,identity,tracking.git_ref(),max_bytes)?;
-        if retain{provider.retain_verified(&pin)?;}
+        if retain{provider.retain(&pin,max_bytes)?;}
         Ok(format!(r#"{{"op":"record_tracked_git","branch":"{branch}","expected":"{expected}","name":"{name}","oid":"{}"}}"#,pin.oid()))
     }
     /// Remote observation is explicitly host-authorized. The configured
     /// remote-tracking name selects the source branch, not the network URL.
     /// Fetch writes only a dedicated local staging ref and Git object store.
     pub fn prepare_remote_git_sync(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
-        provider:&LocalGitProvider,remote:&str,max_bytes:u64)->Result<String>{
+        provider:&dyn GitVersionProvider,remote:&str,max_bytes:u64)->Result<String>{
         external_reference_key(branch)?;external_reference_key(name)?;external_provider_key(provider_id)?;
         if expected.is_empty()||(expected.len()>1&&expected.starts_with('0'))||
             !expected.bytes().all(|b|b.is_ascii_digit()){
@@ -125,7 +136,7 @@ impl VersionStore{
     /// Retain an already recorded historical object using an explicitly
     /// bound local Git repository. This does not publish a new MVC commit.
     pub fn retain_external_git_at_id(&self,id:&str,name:&str,provider_id:&str,
-        provider:&LocalGitProvider,max_bytes:u64)->Result<String>{
+        provider:&dyn GitVersionProvider,max_bytes:u64)->Result<String>{
         if id.is_empty()||(id.len()>1&&id.starts_with('0'))||!id.bytes().all(|b|b.is_ascii_digit()){
             return Err(ExternalReferenceError::Invalid("commit id").into());
         }
@@ -183,12 +194,15 @@ impl LocalBlobProvider{
 impl LocalBlobProvider{
     /// Hard-link immutable content into a protected external root. Existing
     /// valid retained objects are idempotent, even after source removal.
-    /// No replacement, no data duplication, no cross-device copy fallback.
+    /// No replacement. Same-device retention shares the inode; cross-device
+    /// retention uses a bounded verified copy into the external directory.
     pub fn retain_in(&self,reference:&ExternalReference,retained:&LocalBlobProvider,max_bytes:u64)
         ->Result<ExternalVerification>{
         if self.root==retained.root{return Err(ExternalVerifyError::RetentionConflict);}
         match retained.verify(reference,max_bytes){
-            Ok(found)=>return Ok(found),
+            Ok(found)=>{
+                retained.sync_retained(reference)?;return Ok(found);
+            },
             Err(ExternalVerifyError::MissingObject)=>{},
             Err(e)=>return Err(e),
         }
@@ -197,14 +211,62 @@ impl LocalBlobProvider{
         match std::fs::hard_link(self.root.join(reference.oid()),&target){
             Ok(())=>{},
             Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+            Err(e) if e.kind()==io::ErrorKind::CrossesDevices=>{
+                self.copy_retained(reference,retained,max_bytes)?;
+            },
             Err(e)=>return Err(e.into()),
         }
         let result=retained.verify(reference,max_bytes)?;
-        // Persist the link and file before reporting success on Unix.
-        std::fs::File::open(&target)?.sync_all()?;
-        #[cfg(unix)]
-        std::fs::File::open(&retained.root)?.sync_all()?;
+        retained.sync_retained(reference)?;
         Ok(result)
+    }
+    fn sync_retained(&self,reference:&ExternalReference)->Result<()>{
+        std::fs::File::open(self.root.join(reference.oid()))?.sync_all()?;
+        #[cfg(unix)]
+        std::fs::File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+    fn copy_retained(&self,reference:&ExternalReference,retained:&LocalBlobProvider,max_bytes:u64)->Result<()>{
+        if reference.identity()!=ExternalIdentity::BlobSha256{return Err(ExternalVerifyError::WrongIdentity);}
+        let from=self.root.join(reference.oid());
+        let meta=std::fs::symlink_metadata(&from)?;
+        if !meta.file_type().is_file(){return Err(ExternalVerifyError::WrongKind);}
+        let mut input=std::fs::File::open(from)?;
+        let meta=input.metadata()?;
+        if !meta.is_file(){return Err(ExternalVerifyError::WrongKind);}
+        let size=meta.len();
+        if size>max_bytes{return Err(ExternalVerifyError::Limit);}
+        let mut nonce=[0u8;16];getrandom::getrandom(&mut nonce).map_err(|_|ExternalVerifyError::RetentionConflict)?;
+        let suffix=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let path=retained.root.join(format!(".rd-copy-{suffix}"));
+        let mut options=std::fs::OpenOptions::new();options.create_new(true).write(true);
+        #[cfg(unix)]
+        {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+        let mut output=options.open(&path)?;
+        struct Temp(PathBuf);
+        impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+        let temp=Temp(path);
+        let mut hash=Sha256::new();let mut remaining=size;let mut block=[0u8;64*1024];
+        while remaining>0{
+            let count=remaining.min(block.len() as u64) as usize;
+            input.read_exact(&mut block[..count])?;
+            hash.update(&block[..count]);output.write_all(&block[..count])?;
+            remaining-=count as u64;
+        }
+        let mut extra=[0u8;1];
+        if input.read(&mut extra)?!=0||!hex_matches(&hash.finalize(),reference.oid()){
+            return Err(ExternalVerifyError::HashMismatch);
+        }
+        output.sync_all()?;drop(output);
+        // Link within the destination filesystem for atomic no-replace
+        // publication. Never rename over a pre-existing retained object.
+        match std::fs::hard_link(&temp.0,retained.root.join(reference.oid())){
+            Ok(())=>{},
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        drop(temp);
+        Ok(())
     }
 }
 impl ExternalProvider for LocalBlobProvider{
@@ -360,6 +422,17 @@ impl LocalGitProvider{
         Ok(pin)
     }
 
+}
+impl GitVersionProvider for LocalGitProvider{
+    fn resolve_commit_ref(&self,storage:&str,identity:ExternalIdentity,git_ref:&str,max_bytes:u64)->Result<ExternalReference>{
+        LocalGitProvider::resolve_commit_ref(self,storage,identity,git_ref,max_bytes)
+    }
+    fn retain(&self,reference:&ExternalReference,max_bytes:u64)->Result<String>{
+        LocalGitProvider::retain(self,reference,max_bytes)
+    }
+    fn fetch_retained(&self,storage:&str,identity:ExternalIdentity,remote:&str,source:&str,max_bytes:u64)->Result<ExternalReference>{
+        LocalGitProvider::fetch_retained(self,storage,identity,remote,source,max_bytes)
+    }
 }
 fn verify_git_stream(reader:&mut impl BufRead,reference:&ExternalReference,max_bytes:u64)
     ->Result<ExternalVerification>{
@@ -602,5 +675,34 @@ mod external_remote_blob_tests{
         let refs=std::str::from_utf8(&refs.stdout).unwrap();
         assert!(refs.lines().all(|line|line.contains(" refs/rustedduck/retained/")));
         assert!(!b.join("FETCH_HEAD").exists());
+    }
+}
+
+#[cfg(test)]
+mod external_copy_tests{
+    use super::*;
+    #[test]
+    fn bounded_verified_copy_never_publishes_invalid_content(){
+        let path=std::env::temp_dir().join(format!("rd-copy-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&path).unwrap();
+        struct Temp(PathBuf);
+        impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Temp(path.clone());
+        let a=path.join("a");let b=path.join("b");
+        std::fs::create_dir(&a).unwrap();std::fs::create_dir(&b).unwrap();
+        let oid="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let reference=ExternalReference::new("objects",ExternalIdentity::BlobSha256,ExternalObjectKind::Blob,oid).unwrap();
+        let source=LocalBlobProvider::new(&a).unwrap();let target=LocalBlobProvider::new(&b).unwrap();
+        std::fs::write(a.join(oid),b"bad").unwrap();
+        assert!(matches!(source.copy_retained(&reference,&target,3),Err(ExternalVerifyError::HashMismatch)));
+        assert!(!b.join(oid).exists());assert_eq!(std::fs::read_dir(&b).unwrap().count(),0);
+        std::fs::write(a.join(oid),b"abc").unwrap();
+        assert!(matches!(source.copy_retained(&reference,&target,2),Err(ExternalVerifyError::Limit)));
+        source.copy_retained(&reference,&target,3).unwrap();
+        assert_eq!(target.verify(&reference,3).unwrap().bytes,3);
+        std::fs::write(a.join(oid),b"bad").unwrap();
+        assert_eq!(source.retain_in(&reference,&target,3).unwrap().bytes,3);
+        assert_eq!(std::fs::read_dir(&b).unwrap().count(),1);
     }
 }
