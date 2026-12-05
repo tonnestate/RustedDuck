@@ -34,13 +34,13 @@ pub trait ArrowScanSource:Send+Sync{
     fn scan(&self,request:&ArrowScanRequest)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>;
 }
 
-pub(super) fn all_columns(schema:&Schema)->ArrowScanRequest{
+pub(in crate::database) fn all_columns(schema:&Schema)->ArrowScanRequest{
     ArrowScanRequest{projection:(0..schema.fields().len()).collect(),predicate:None}
 }
-pub(super) fn project_schema(schema:&Schema,indices:&[usize])->SchemaRef{
+pub(in crate::database) fn project_schema(schema:&Schema,indices:&[usize])->SchemaRef{
     Arc::new(Schema::new_with_metadata(indices.iter().map(|&i|schema.fields()[i].clone()).collect::<Vec<_>>(),schema.metadata().clone()))
 }
-pub(super) fn relation_name(q:&Select)->Option<&str>{
+pub(in crate::database) fn relation_name(q:&Select)->Option<&str>{
     if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
         q.distinct.is_some()||!q.groups.is_empty()||q.grouping_sets.is_some()||q.having.is_some()||
         q.qualify.is_some()||!q.order.is_empty()||!q.joins.is_empty()||
@@ -117,7 +117,7 @@ pub struct ArrowSqlScan{
     batches:usize,failed:bool,
 }
 impl ArrowSqlScan{
-    pub(super) fn open(source:&dyn ArrowScanSource,schema:SchemaRef,table:&str,q:&Select,limits:Limits)
+    pub(in crate::database) fn open(source:&dyn ArrowScanSource,schema:SchemaRef,table:&str,q:&Select,limits:Limits)
         ->Result<Option<Self>,DatabaseError>{
         if relation_name(q)!=Some(table)||q.filter.as_ref().is_some_and(has_subquery){return Ok(None);}
         let alias=&q.relations[0].alias;
@@ -183,7 +183,7 @@ impl ArrowSqlScan{
             return Ok(Some(rows));
         }
     }
-    pub(super) fn collect_sql(mut self)->Result<(Vec<T>,ResultSet),DatabaseError>{
+    pub(in crate::database) fn collect_sql(mut self)->Result<(Vec<T>,ResultSet),DatabaseError>{
         let mut rows=Vec::new();
         while let Some(batch)=self.next_rows_inner()?{
             if rows.len().saturating_add(batch.len())>self.limits.max_result_rows{return Err(error("result row limit"));}
