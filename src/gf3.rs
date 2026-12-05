@@ -196,6 +196,15 @@ pub struct ReachStats{
     pub symbolic_linear_forms:usize,
     pub symbolic_overlap_pairs:usize,
     pub symbolic_overlap_memo_hits:usize,
+    /// Exact suffix decision pairs visited during Minkowski addition.
+    pub symbolic_sum_pairs:usize,
+    pub symbolic_sum_memo_hits:usize,
+    pub symbolic_sum_free_levels:usize,
+    pub symbolic_sum_steps:usize,
+    pub symbolic_sum_fixed_points:usize,
+    /// Affine span generator insertions and resulting rank.
+    pub symbolic_hull_vectors:usize,
+    pub symbolic_hull_rank:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
