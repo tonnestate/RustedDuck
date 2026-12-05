@@ -496,6 +496,67 @@ pub unsafe extern "C" fn duckdb_bind_varchar_length(p:*mut DuckHandle,i:u64,v:*c
     if len>1024*1024||v.is_null(){return 1;}
     unsafe{bind_bytes(p,i,26,std::slice::from_raw_parts(v.cast(),len))}
 }
+// Public v2.0.1 C structures, not the native storage representation.
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckDate{pub days:i32}
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckTime{pub micros:i64}
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckTimestamp{pub micros:i64}
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckInterval{pub months:i32,pub days:i32,pub micros:i64}
+
+// Upstream reserves -MAX for negative infinity; the native engine
+// uses MIN. Translate explicitly and reject the unrepresentable
+// finite native coordinate rather than reinterpreting it as infinity.
+fn import_date(n:i32)->Option<i32>{match n{i32::MIN=>None,n if n== -i32::MAX=>Some(i32::MIN),_=>Some(n)}}
+fn export_date(n:i32)->Option<i32>{match n{i32::MIN=>Some(-i32::MAX),n if n== -i32::MAX=>None,_=>Some(n)}}
+fn import_timestamp(n:i64)->Option<i64>{match n{i64::MIN=>None,n if n== -i64::MAX=>Some(i64::MIN),_=>Some(n)}}
+fn export_timestamp(n:i64)->Option<i64>{match n{i64::MIN=>Some(-i64::MAX),n if n== -i64::MAX=>None,_=>Some(n)}}
+unsafe fn bind_typed_text(p:*mut DuckHandle,i:u64,t:T,text:String)->u32{
+    let mut packet=Vec::with_capacity(text.len()+1);packet.push(t.tag());packet.extend_from_slice(text.as_bytes());
+    unsafe{bind_bytes(p,i,100,&packet)}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_bind_date(p:*mut DuckHandle,i:u64,v:DuckDate)->u32{
+    let Some(days)=import_date(v.days)else{return 1;};
+    unsafe{bind_typed_text(p,i,T::Date,crate::temporal::format_date(days))}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_bind_time(p:*mut DuckHandle,i:u64,v:DuckTime)->u32{
+    if !(0..=crate::temporal::MICROS_PER_DAY).contains(&v.micros){return 1;}
+    unsafe{bind_typed_text(p,i,T::Time,crate::temporal::format_time(v.micros))}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_bind_timestamp(p:*mut DuckHandle,i:u64,v:DuckTimestamp)->u32{
+    let Some(n)=import_timestamp(v.micros)else{return 1;};
+    unsafe{bind_typed_text(p,i,T::Timestamp,crate::temporal::format_timestamp(n))}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_bind_timestamp_tz(p:*mut DuckHandle,i:u64,v:DuckTimestamp)->u32{
+    let Some(n)=import_timestamp(v.micros)else{return 1;};
+    unsafe{bind_typed_text(p,i,T::TimestampTz,crate::temporal::format_timestamp_tz(n))}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_bind_interval(p:*mut DuckHandle,i:u64,v:DuckInterval)->u32{
+    let n=crate::temporal::Interval{months:v.months,days:v.days,micros:v.micros};
+    unsafe{bind_typed_text(p,i,T::Interval,n.format())}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_bind_blob(p:*mut DuckHandle,i:u64,data:*const c_void,len:u64)->u32{
+    let Ok(len)=usize::try_from(len)else{return 1;};
+    if len>512*1024||(len!=0&&data.is_null()){return 1;}
+    let bytes=if len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(data.cast::<u8>(),len)}};
+    unsafe{bind_bytes(p,i,16,bytes)}
+}
+#[no_mangle]
+pub extern "C" fn duckdb_is_finite_date(v:DuckDate)->bool{v.days!=i32::MAX&&v.days!= -i32::MAX}
+#[no_mangle]
+pub extern "C" fn duckdb_is_finite_timestamp(v:DuckTimestamp)->bool{v.micros!=i64::MAX&&v.micros!= -i64::MAX}
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_execute_prepared(p:*mut DuckHandle,out:*mut DuckResult)->u32{
     if !out.is_null()&&output(out).is_err(){return 1;}
@@ -542,6 +603,55 @@ integer_value!(duckdb_value_uint8,u8,positive);
 integer_value!(duckdb_value_uint16,u16,positive);
 integer_value!(duckdb_value_uint32,u32,positive);
 integer_value!(duckdb_value_uint64,u64,positive);
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_value_date(result:*mut DuckResult,col:u64,row:u64)->DuckDate{
+    let n=match unsafe{cell_value(result,col,row)}{
+        Some(Value::Date(n))=>Some(*n),
+        Some(Value::Text(s))=>crate::temporal::parse_date(s).ok(),
+        Some(Value::Timestamp(n)|Value::TimestampTz(n))=>Some(crate::temporal::timestamp_to_date(*n)),
+        _=>None,
+    };
+    DuckDate{days:n.and_then(export_date).unwrap_or(0)}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_value_time(result:*mut DuckResult,col:u64,row:u64)->DuckTime{
+    let n=match unsafe{cell_value(result,col,row)}{
+        Some(Value::Time(n))=>Some(*n),
+        Some(Value::Text(s))=>crate::temporal::parse_time(s).ok(),
+        Some(Value::Timestamp(n)|Value::TimestampTz(n)) if !matches!(*n,i64::MIN|i64::MAX)=>Some(n.rem_euclid(crate::temporal::MICROS_PER_DAY)),
+        _=>None,
+    };
+    DuckTime{micros:n.unwrap_or(0)}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_value_timestamp(result:*mut DuckResult,col:u64,row:u64)->DuckTimestamp{
+    let n=match unsafe{cell_value(result,col,row)}{
+        Some(Value::Timestamp(n)|Value::TimestampTz(n))=>Some(*n),
+        Some(Value::Date(n))=>crate::temporal::date_to_timestamp(*n).ok(),
+        Some(Value::TimestampS(n))=>crate::temporal::cast_coordinate(T::TimestampS,T::Timestamp,*n).ok(),
+        Some(Value::TimestampMs(n))=>crate::temporal::cast_coordinate(T::TimestampMs,T::Timestamp,*n).ok(),
+        Some(Value::TimestampNs(n))=>crate::temporal::cast_coordinate(T::TimestampNs,T::Timestamp,*n).ok(),
+        Some(Value::Text(s))=>crate::temporal::parse_timestamp(s).ok(),
+        _=>None,
+    };
+    DuckTimestamp{micros:n.and_then(export_timestamp).unwrap_or(0)}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_value_interval(result:*mut DuckResult,col:u64,row:u64)->DuckInterval{
+    let v=match unsafe{cell_value(result,col,row)}{
+        Some(Value::Interval(v))=>Some(*v),
+        Some(Value::Text(s))=>crate::temporal::Interval::parse(s).ok(),
+        _=>None,
+    };
+    v.map_or_else(DuckInterval::default,|v|DuckInterval{months:v.months,days:v.days,micros:v.micros})
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_value_decimal(result:*mut DuckResult,col:u64,row:u64)->DuckDecimal{
+    let Some(Value::Decimal(d))=(unsafe{cell_value(result,col,row)})else{return DuckDecimal::default();};
+    let n=d.coefficient();DuckDecimal{width:d.ty().width(),scale:d.ty().scale(),value:DuckHugeInt{lower:n as u64,upper:(n>>64) as i64}}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_result_is_streaming(_result:DuckResult)->bool{false}
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_value_is_null(result:*mut DuckResult,col:u64,row:u64)->bool{
     unsafe{cell_value(result,col,row)}.map_or(true,|v|matches!(v,Value::Null))
@@ -641,6 +751,44 @@ mod tests{
             assert!(null.data.is_null());assert_eq!(null.size,0);
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
+    }
+    #[test]fn upstream_temporal_blob_and_decimal_roundtrip(){
+        unsafe{
+            let(mut db,mut conn,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut conn),0);
+            assert_eq!(duckdb_prepare(conn,b"SELECT ? AS d, ? AS t, ? AS ts, ? AS tz, ? AS iv, ? AS b, CAST(? AS DECIMAL(18,3)) AS n\0".as_ptr().cast(),&mut stmt),0);
+            let d=DuckDate{days:-i32::MAX};let t=DuckTime{micros:1_234_567};
+            let ts=DuckTimestamp{micros:-1};let tz=DuckTimestamp{micros:-i64::MAX};
+            let iv=DuckInterval{months:-2,days:3,micros:-4};let b=[0u8,255,42];
+            assert_eq!(duckdb_bind_date(stmt,1,d),0);assert_eq!(duckdb_bind_time(stmt,2,t),0);
+            assert_eq!(duckdb_bind_timestamp(stmt,3,ts),0);assert_eq!(duckdb_bind_timestamp_tz(stmt,4,tz),0);
+            assert_eq!(duckdb_bind_interval(stmt,5,iv),0);assert_eq!(duckdb_bind_blob(stmt,6,b.as_ptr().cast(),3),0);
+            assert_eq!(duckdb_bind_decimal(stmt,7,DuckDecimal{width:18,scale:3,value:DuckHugeInt{lower:12345,upper:0}}),0);
+            assert_ne!(duckdb_bind_time(stmt,2,DuckTime{micros:-1}),0);
+            assert_ne!(duckdb_bind_blob(stmt,6,ptr::null(),1),0);
+            let mut r=DuckResult::default();assert_eq!(duckdb_execute_prepared(stmt,&mut r),0);
+            assert_eq!(duckdb_value_date(&mut r,0,0),d);
+            assert_eq!(duckdb_value_time(&mut r,1,0),t);
+            assert_eq!(duckdb_value_timestamp(&mut r,2,0),ts);
+            assert_eq!(duckdb_value_timestamp(&mut r,3,0),tz);
+            assert_eq!(duckdb_value_interval(&mut r,4,0),iv);
+            let blob=duckdb_value_blob(&mut r,5,0);assert_eq!(blob.size,3);
+            assert!(!blob.data.is_null());assert_eq!(std::slice::from_raw_parts(blob.data.cast::<u8>(),3),&b);
+            duckdb_free(blob.data);
+            let n=duckdb_value_decimal(&mut r,6,0);assert_eq!((n.width,n.scale,signed(n.value)),(18,3,12345));
+            assert!(!duckdb_result_is_streaming(r));
+            assert!(!duckdb_is_finite_date(d));assert!(!duckdb_is_finite_timestamp(tz));
+            assert!(duckdb_is_finite_timestamp(ts));
+            duckdb_destroy_result(&mut r);duckdb_destroy_prepare(&mut stmt);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
+    #[test]fn temporal_abi_coordinates_do_not_alias_infinity(){
+        assert_eq!(import_date(-i32::MAX),Some(i32::MIN));
+        assert_eq!(export_date(i32::MIN),Some(-i32::MAX));assert_eq!(export_date(-i32::MAX),None);
+        assert_eq!(import_timestamp(-i64::MAX),Some(i64::MIN));
+        assert_eq!(export_timestamp(i64::MIN),Some(-i64::MAX));assert_eq!(export_timestamp(-i64::MAX),None);
+        assert_eq!(import_timestamp(i64::MIN),None);
     }
     #[test]fn upstream_query_and_prepared_lifecycle(){
         unsafe{
