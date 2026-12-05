@@ -38,6 +38,7 @@ pub enum MemoryJsonError {
     Impact(ImpactError),
     ReviewCertificate(ReviewCertificateError),
     Refresh(RefreshError),
+    FactorGraph(FactorGraphError),
 }
 impl From<VersionError> for MemoryJsonError {
     fn from(e:VersionError)->Self { Self::Version(e) }
@@ -120,6 +121,14 @@ impl MemoryJsonError {
             Self::ReviewCertificate(ReviewCertificateError::SnapshotMismatch)=>"snapshot_mismatch",
             Self::ReviewCertificate(_)=>"review_certificate_error",
             Self::Refresh(_)=>"refresh_error",
+            Self::FactorGraph(FactorGraphError::Version(VersionError::StaleHead{..}))=>"stale_head",
+            Self::FactorGraph(FactorGraphError::StaleRevision(_))=>"stale_revision",
+            Self::FactorGraph(FactorGraphError::ReviewRequired(..))=>"review_required",
+            Self::FactorGraph(FactorGraphError::Conflict(_))=>"factor_graph_conflict",
+            Self::FactorGraph(FactorGraphError::Limit(_))|
+            Self::FactorGraph(FactorGraphError::Math(crate::dependency::DependencyError::WorkLimit|crate::dependency::DependencyError::SizeLimit))=>"limit",
+            Self::FactorGraph(FactorGraphError::Invalid(_))=>"invalid_request",
+            Self::FactorGraph(_)=>"factor_graph_error",
         }
     }
     pub fn error_json(&self)->String {
@@ -456,6 +465,86 @@ fn impact_limits(limits:MemoryJsonLimits)->ImpactLimits{
         max_changes:k.max_objects.min(d.max_changes),max_affected:limits.context.max_objects.min(d.max_affected),
         max_traversed_edges:d.max_traversed_edges.min(k.max_edges.saturating_mul(2))}
 }
+impl From<FactorGraphError> for MemoryJsonError{
+    fn from(e:FactorGraphError)->Self{Self::FactorGraph(e)}
+}
+fn factor_limits(limits:MemoryJsonLimits)->FactorGraphLimits{
+    let l=FactorGraphLimits::default();let bytes=limits.context.max_logical_payload_bytes;
+    FactorGraphLimits{knowledge:limits.context.knowledge,max_nodes:l.max_nodes.min(limits.max_edits),
+        max_recipe_bytes:l.max_recipe_bytes.min(bytes),max_input_bytes:l.max_input_bytes.min(bytes),
+        max_checkpoint_bytes:l.max_checkpoint_bytes.min(bytes),max_result_bytes:l.max_result_bytes.min(bytes),
+        max_write_bytes:l.max_write_bytes.min(bytes),..l}
+}
+fn factor_unsigned<T:std::str::FromStr>(n:&Node)->Result<T>{
+    let s=text(n)?;
+    if s.is_empty()||(s.len()>1&&s.starts_with('0'))||!s.bytes().all(|b|b.is_ascii_digit()){
+        return Err(MemoryJsonError::Invalid("factor unsigned integer"));
+    }
+    s.parse().map_err(|_|MemoryJsonError::Invalid("factor integer range"))
+}
+fn factor_scope(n:&Node)->Result<Vec<crate::Var>>{
+    array(n,32)?.iter().map(factor_unsigned).collect()
+}
+fn factor_value(n:&Node,limits:FactorGraphLimits)->Result<crate::dependency::Value>{
+    let f=Fields::parse(n)?;f.allow(&["scope","rows"])?;
+    let scope=factor_scope(f.required("scope")?)?;
+    let mut rows=BTreeMap::new();let mut bytes=16usize.saturating_add(scope.len()*4);
+    for n in array(f.required("rows")?,32768)?{
+        let row=Fields::parse(n)?;row.allow(&["key","weight"])?;
+        let key=array(row.required("key")?,32)?.iter().map(factor_unsigned::<u64>).collect::<Result<Vec<_>>>()?;
+        let weight=factor_unsigned::<u128>(row.required("weight")?)?;
+        if key.len()!=scope.len()||weight==0||rows.insert(key,weight).is_some(){
+            return Err(MemoryJsonError::Invalid("factor row shape, zero weight or duplicate"));
+        }
+        bytes=bytes.saturating_add(16+scope.len()*8);
+        if bytes>limits.max_result_bytes{return Err(MemoryJsonError::Limit("factor payload bytes"));}
+    }
+    crate::Factor::new(scope,rows).map_err(|e|FactorGraphError::Math(e.into()).into())
+}
+fn factor_recipe(n:&Node,l:FactorGraphLimits)->Result<FactorGraphRecipe>{
+    let f=Fields::parse(n)?;f.allow(&["nodes","output"])?;
+    let mut nodes=Vec::new();
+    for n in array(f.required("nodes")?,l.max_nodes)?{
+        let n=Fields::parse(n)?;
+        nodes.push(match n.text("type")?{
+            "input"=>{n.allow(&["type","revision"])?;FactorGraphNode::Input(revision(n.required("revision")?)?)}
+            "join"=>{n.allow(&["type","left","right"])?;
+                FactorGraphNode::Join(graph_index(n.required("left")?)?,graph_index(n.required("right")?)?)}
+            "project"=>{n.allow(&["type","input","retained"])?;
+                FactorGraphNode::Project{input:graph_index(n.required("input")?)?,retained:factor_scope(n.required("retained")?)?}}
+            "contract"=>{n.allow(&["type","inputs","variable"])?;
+                FactorGraphNode::Contract{inputs:array(n.required("inputs")?,8)?.iter().map(graph_index).collect::<Result<Vec<_>>>()?,
+                    variable:factor_unsigned(n.required("variable")?)?}}
+            _=>return Err(MemoryJsonError::Invalid("factor graph node type")),
+        });
+    }
+    Ok(FactorGraphRecipe{nodes,output:graph_index(f.required("output")?)?})
+}
+fn factor_reply(r:&FactorGraphReceipt,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&r.at.0.to_string())?;
+    w.raw(",\"result_digest\":")?;w.hex(&r.result.digest)?;
+    w.raw(",\"created_commit\":")?;w.raw(if r.created_commit{"true"}else{"false"})?;
+    w.raw(",\"graph_version\":")?;w.string(&r.graph_version.to_string())?;
+    for (name,n) in [("nodes",r.nodes),("result_rows",r.result_rows),("checkpoint_bytes",r.checkpoint_bytes)]{
+        w.raw(",")?;w.string(name)?;w.raw(":")?;w.string(&n.to_string())?;
+    }
+    if let Some(s)=r.update{
+        w.raw(",\"update\":{")?;
+        for (i,(name,n)) in [
+            ("changed_sources",s.changed_sources),("recomputed_nodes",s.recomputed_nodes),
+            ("unchanged_results",s.unchanged_results),("changed_results",s.changed_results),
+            ("shared_values",s.shared_values),("work_units",s.work_units),("delta_nodes",s.delta_nodes),
+            ("projected_rows",s.delta.projected_rows),("joined_keys",s.delta.joined_keys),
+            ("contracted_keys",s.delta.contracted_keys),("old_products_upper",s.delta.old_products_upper),
+            ("new_products_upper",s.delta.new_products_upper)].into_iter().enumerate(){
+            if i>0{w.raw(",")?;}w.string(name)?;w.raw(":")?;w.string(&n.to_string())?;
+        }
+        w.raw("}")?;
+    }
+    w.raw("}")?;Ok(w.out)
+}
+
 fn graph_limits(limits:MemoryJsonLimits)->GraphLimits{
     GraphLimits{max_nodes:limits.max_edits,reason:reason_limits(limits),..GraphLimits::default()}
 }
@@ -1730,6 +1819,71 @@ impl VersionStore{
                 w.raw(&format!(r#"{{"ok":true,"hits":"{}","misses":"{}","evictions":"{}","skipped":"{}","entries":"{}","bytes":"{}"}}"#,
                     stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.bytes))?;
                 Ok(w.out)
+            }
+            "put_factor"=>{
+                f.allow(&["op","branch","expected","key","factor"])?;
+                if limits.max_edits<1||max<256{return Err(MemoryJsonError::Limit("factor write reservation"));}
+                let at=f.id("expected")?;let k=key(f.required("key")?)?;
+                self.check_head(f.text("branch")?,at)?;
+                if k.name.starts_with("mvc:")||!matches!(k.kind,ObjectKind::Source|ObjectKind::State|ObjectKind::Fact){
+                    return Err(MemoryJsonError::Invalid("public factor source key"));
+                }
+                // Refuse to overwrite declared derived factors through
+                // the typed source writer; raw remember remains explicit.
+                for mode in [0,1]{
+                    if self.get(at,&knowledge::metadata_key(mode,&k))?.is_some(){
+                        return Err(MemoryJsonError::FactorGraph(FactorGraphError::Conflict(k)));
+                    }
+                }
+                let l=factor_limits(limits);
+                let value=factor_value(f.required("factor")?,l)?;
+                let payload=crate::dependency::encode_factor_payload(&value).map_err(FactorGraphError::from)?;
+                if payload.len()>l.max_result_bytes{return Err(MemoryJsonError::Limit("factor payload bytes"));}
+                let digest=Self::payload_digest(&payload);
+                let at=if self.get(at,&k)?==Some(payload.as_slice()){at}
+                    else{self.commit(f.text("branch")?,at,vec![Edit::Put(k,payload)],"put native factor")?};
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"digest\":")?;w.hex(&digest)?;w.raw("}")?;Ok(w.out)
+            }
+            "read_factor"=>{
+                f.allow(&["op","at","key"])?;
+                let at=f.id("at")?;let k=key(f.required("key")?)?;let l=factor_limits(limits);
+                let bytes=self.get(at,&k)?.ok_or(MemoryJsonError::Invalid("missing factor"))?;
+                if bytes.len()>l.max_result_bytes{return Err(MemoryJsonError::Limit("factor payload bytes"));}
+                let value=crate::dependency::decode_factor_payload(bytes).map_err(FactorGraphError::from)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"digest\":")?;w.hex(&Self::payload_digest(bytes))?;
+                w.raw(",\"scope\":[")?;
+                for (i,v) in value.scope().iter().enumerate(){if i>0{w.raw(",")?;}w.string(&v.to_string())?;}
+                w.raw("],\"rows\":[")?;
+                for (i,(row,weight)) in value.rows().iter().enumerate(){
+                    if i>0{w.raw(",")?;}w.raw("{\"key\":[")?;
+                    for (j,k) in row.iter().enumerate(){if j>0{w.raw(",")?;}w.string(&k.to_string())?;}
+                    w.raw("],\"weight\":")?;w.string(&weight.to_string())?;w.raw("}")?;
+                }
+                w.raw("]}")?;Ok(w.out)
+            }
+            "materialize_factor_graph"=>{
+                f.allow(&["op","branch","expected","output","graph"])?;
+                if limits.max_edits<5||max<2048{return Err(MemoryJsonError::Limit("factor graph publication reservation"));}
+                let l=factor_limits(limits);
+                let graph=factor_recipe(f.required("graph")?,l)?;
+                let r=self.materialize_factor_graph(f.text("branch")?,f.id("expected")?,&graph,key(f.required("output")?)?,l)?;
+                factor_reply(&r,max)
+            }
+            "refresh_factor_graph"=>{
+                f.allow(&["op","branch","expected","baseline","output"])?;
+                if limits.max_edits<5||max<2048{return Err(MemoryJsonError::Limit("factor graph publication reservation"));}
+                let r=self.refresh_factor_graph(f.text("branch")?,f.id("expected")?,f.id("baseline")?,
+                    &key(f.required("output")?)?,factor_limits(limits))?;
+                factor_reply(&r,max)
+            }
+            "verify_factor_graph"=>{
+                f.allow(&["op","at","output"])?;
+                let r=self.verify_factor_graph(f.id("at")?,&key(f.required("output")?)?,factor_limits(limits))?;
+                factor_reply(&r,max)
             }
             "materialize_graph"=>{
                 f.allow(&["op","branch","expected","graph"])?;
