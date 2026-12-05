@@ -6,6 +6,8 @@ use arrow_schema::{Fields,UnionFields,UnionMode};
 const ENUM_SCHEMA:&str="rustedduck.enum_schema";
 const NULL_ARM:&str="rustedduck.union_null_arm";
 const TUPLE:&str="rustedduck.tuple";
+const WIDE_UNION:&str="rustedduck.wide_union.v1";
+const UNION_GROUP_SIZE:usize=127;
 const HEX:&[u8;16]=b"0123456789abcdef";
 
 fn nested_error(e:nested::NestedError)->ArrowError{invalid(format!("native nested Arrow value: {e:?}"))}
@@ -30,6 +32,11 @@ fn union_fields(fields:&[nested::Field])->Result<UnionFields,ArrowError>{
     members.push(Arc::new(Field::new("$rustedduck_null",DataType::Null,true).with_metadata(HashMap::from([(NULL_ARM.into(),"1".into())]))));
     UnionFields::try_new((0..members.len()).map(|i|i as i8),members)
 }
+fn union_groups(fields:&[nested::Field])->Vec<nested::Field>{
+    fields.chunks(UNION_GROUP_SIZE).enumerate().map(|(i,chunk)|nested::Field{
+        name:format!("$rustedduck_group_{i}"),ty:T::Union(chunk.to_vec())
+    }).collect()
+}
 fn structural_field(name:&str,t:&T,nullable:bool)->Result<Field,ArrowError>{
     let mut metadata=HashMap::new();
     let dtype=match t{
@@ -39,6 +46,10 @@ fn structural_field(name:&str,t:&T,nullable:bool)->Result<Field,ArrowError>{
             if types.is_empty(){return Err(invalid("empty tuple has no Arrow representation in this adapter"));}
             metadata.insert(TUPLE.into(),"1".into());
             DataType::Struct(types.iter().enumerate().map(|(i,t)|Ok(Arc::new(structural_field(&format!("f{i}"),t,true)?))).collect::<Result<Vec<_>,ArrowError>>()?.into())
+        }
+        T::Union(fields) if fields.len()>UNION_GROUP_SIZE=>{
+            metadata.insert(WIDE_UNION.into(),"1".into());
+            DataType::Union(union_fields(&union_groups(fields))?,UnionMode::Dense)
         }
         T::Union(fields)=>DataType::Union(union_fields(fields)?,UnionMode::Dense),
         T::Enum(_)=>{
@@ -65,6 +76,25 @@ pub(super) fn is_structural(f:&Field)->bool{
 }
 fn from_field(f:&Field,depth:usize)->Result<T,ArrowError>{
     if depth>nested::MAX_DEPTH{return Err(invalid("Arrow nested schema depth limit"));}
+    if let DataType::RunEndEncoded(ends,values)=f.data_type(){
+        if !matches!(ends.data_type(),DataType::Int16|DataType::Int32|DataType::Int64){return Err(mismatch());}
+        return from_field(values,depth+1);
+    }
+    if f.metadata().get(WIDE_UNION).is_some_and(|s|s=="1"){
+        let DataType::Union(groups,UnionMode::Dense)=f.data_type()else{return Err(mismatch());};
+        let mut members=Vec::new();
+        for (_,child) in groups.iter(){
+            if is_null_arm(child){continue;}
+            let T::Union(chunk)=from_field(child,depth)?else{return Err(mismatch());};
+            members.extend(chunk);
+            if members.len()>255{return Err(invalid("wide union member limit"));}
+        }
+        if members.len()<=UNION_GROUP_SIZE{return Err(mismatch());}
+        let t=T::Union(members);
+        t.validate().map_err(nested_error)?;
+        if structural_field(f.name(),&t,f.is_nullable())?.data_type()!=f.data_type(){return Err(invalid("noncanonical wide union layout"));}
+        return Ok(t);
+    }
     if let Some(hex)=f.metadata().get(ENUM_SCHEMA){
         if !matches!(f.data_type(),DataType::Dictionary(_,v) if matches!(v.as_ref(),DataType::Utf8|DataType::LargeUtf8|DataType::Utf8View)){
             return Err(invalid("ENUM requires a string dictionary"));
@@ -169,6 +199,19 @@ fn encode(t:&T,values:&[V],left:&mut usize)->Result<ArrayRef,ArrowError>{
             let strings=Arc::new(StringArray::from(labels.iter().map(String::as_str).collect::<Vec<_>>()));
             Arc::new(DictionaryArray::<arrow_array::types::UInt16Type>::try_new(UInt16Array::from(keys),strings)?)
         }
+        T::Union(fields) if fields.len()>UNION_GROUP_SIZE=>{
+            let grouped=T::Union(union_groups(fields));
+            let grouped_values=values.iter().map(|v|match v{
+                V::Null=>Ok(V::Null),
+                V::Union(tag,payload) if (*tag as usize)<fields.len()=>{
+                    let group=(*tag as usize)/UNION_GROUP_SIZE;
+                    let local=(*tag as usize)%UNION_GROUP_SIZE;
+                    Ok(V::Union(group as u8,Box::new(V::Union(local as u8,payload.clone()))))
+                }
+                _=>Err(mismatch()),
+            }).collect::<Result<Vec<_>,ArrowError>>()?;
+            encode(&grouped,&grouped_values,left)?
+        }
         T::Union(fields)=>{
             let layout=union_fields(fields)?;
             let mut buffers=vec![Vec::<V>::new();fields.len()];
@@ -244,6 +287,10 @@ pub(super) fn array(ty:LogicalType,values:&[Value])->Result<ArrayRef,ArrowError>
 fn decode(t:&T,a:&dyn Array,i:usize,left:&mut usize)->Result<V,ArrowError>{
     charge(left,1)?;
     if i>=a.len(){return Err(invalid("Arrow child index out of bounds"));}
+    if matches!(a.data_type(),DataType::RunEndEncoded(..)){
+        let (values,p)=super::run_value(a,i)?;
+        return decode(t,values,p,left);
+    }
     if a.is_null(i){return Ok(V::Null);}
     if let DataType::Dictionary(keys,_)=a.data_type(){
         macro_rules! dict {($t:ty)=>{{
@@ -275,6 +322,19 @@ fn decode(t:&T,a:&dyn Array,i:usize,left:&mut usize)->Result<V,ArrowError>{
             let a=down::<StructArray>(a)?;
             if a.num_columns()!=types.len(){return Err(mismatch());}
             V::Struct(types.iter().enumerate().map(|(j,t)|decode(t,a.column(j).as_ref(),i,left)).collect::<Result<Vec<_>,_>>()?)
+        }
+        T::Union(members) if members.len()>UNION_GROUP_SIZE && structural_field("",t,true)?.data_type()==a.data_type()=>{
+            let grouped=T::Union(union_groups(members));
+            match decode(&grouped,a,i,left)?{
+                V::Null=>V::Null,
+                V::Union(group,inner)=>{
+                    let V::Union(local,payload)=*inner else{return Err(mismatch());};
+                    let tag=usize::from(group)*UNION_GROUP_SIZE+usize::from(local);
+                    if tag>=members.len(){return Err(mismatch());}
+                    V::Union(u8::try_from(tag).map_err(|_|mismatch())?,payload)
+                }
+                _=>return Err(mismatch()),
+            }
         }
         T::Union(members)=>{
             let a=down::<UnionArray>(a)?;
@@ -345,6 +405,18 @@ mod tests{
     fn union_null_is_distinct_from_selected_null_and_enum_domain_is_stable(){
         let t=T::Union(vec![member("code",T::Enum(vec!["z".into(),"a".into(),"unused".into()])),member("json",T::Json)]);
         roundtrip(t,vec![V::Null,V::Union(0,Box::new(V::Null)),V::Union(0,Box::new(V::Enum(1))),V::Union(1,Box::new(V::Json("{\"x\":1}".into())))]);
+    }
+    #[test]
+    fn wide_union_preserves_all_native_tags_and_outer_null(){
+        for n in [128usize,254,255]{
+            let t=T::Union((0..n).map(|i|member(&format!("v{i}"),scalar(LogicalType::BigInt))).collect());
+            let mut values=vec![V::Null];
+            for i in 0..n{
+                values.push(V::Union(i as u8,Box::new(V::Integer(i as i128))));
+                values.push(V::Union(i as u8,Box::new(V::Null)));
+            }
+            roundtrip(t,values);
+        }
     }
     #[test]
     fn native_map_rejects_duplicate_and_null_keys(){
