@@ -185,7 +185,7 @@ impl MvccDatabase{
         self.state.lock().map_err(|_|error("SQL MVCC coordinator poisoned"))
     }
     pub fn connect(&self)->SqlConnection{
-        SqlConnection{shared:self.clone(),active:None,random:RandomState::default(),
+        SqlConnection{client_context_id:NEXT_CLIENT_CONTEXT_ID.fetch_add(1,Ordering::Relaxed),shared:self.clone(),active:None,random:RandomState::default(),
             #[cfg(feature="arrow")] registered_arrow:BTreeMap::new()}
     }
     /// Process-local committed generation; not a persistent WAL sequence.
@@ -624,8 +624,9 @@ impl Transaction{
 /// One session with explicit or automatic transactions. On statement
 /// failure an explicit transaction is aborted until ROLLBACK (DuckDB 2.0
 /// behavior). Dropping a connection discards its uncommitted snapshot.
+static NEXT_CLIENT_CONTEXT_ID:AtomicU64=AtomicU64::new(1);
 pub struct SqlConnection{
-    shared:MvccDatabase,active:Option<Transaction>,random:RandomState,
+    client_context_id:u64,shared:MvccDatabase,active:Option<Transaction>,random:RandomState,
     #[cfg(feature="arrow")]
     registered_arrow:BTreeMap<String,RegisteredArrow>,
 }
@@ -1223,6 +1224,7 @@ impl SqlConnection{
         }
     }
 
+    pub(crate) fn client_context_id(&self)->u64{self.client_context_id}
     pub(crate) fn register_foreign_scalars(&self,specs:Vec<crate::bindings::foreign_scalar::ScalarSpec>)->Result<(),DatabaseError>{
         if self.active.is_some(){return Err(error("foreign scalar registration requires autocommit"));}
         self.shared.foreign_scalars.register(specs).map_err(DatabaseError::Sql)
@@ -1420,7 +1422,7 @@ impl SqlConnection{
         parse:impl Fn(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>,
         validate:impl Fn(&(Vec<super::LogicalType>,ResultSet))->Result<(),DatabaseError>)
         ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
-        let scope=self.shared.foreign_scalars.enter().map_err(DatabaseError::Sql)?;
+        let scope=self.shared.foreign_scalars.enter(self.client_context_id).map_err(DatabaseError::Sql)?;
         let parse=|aliases:&BTreeMap<String,super::LogicalType>|->Result<Statement,String>{
             let statement=parse(aliases)?;
             if !matches!(&statement,Statement::Select(_)){
