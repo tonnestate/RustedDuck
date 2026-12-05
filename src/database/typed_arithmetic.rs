@@ -1551,6 +1551,27 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             use crate::temporal::CalendarCall as C;
             let mut bound=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
             if !f.accepts_arity(bound.len()){return Err(error("invalid temporal function arity"));}
+            if matches!(f,C::ToInterval(_)|C::ToTimestamp|C::NormalizedInterval){
+                use crate::temporal::Part;
+                let target=match f{
+                    C::NormalizedInterval=>LogicalType::Interval,
+                    C::ToTimestamp|C::ToInterval(Part::Second|Part::Millisecond)=>LogicalType::Double,
+                    _=>LogicalType::BigInt,
+                };
+                if matches!(&args[0],Scalar::Literal(None)){
+                    bound[0]=conditional_null(target);
+                }else if target==LogicalType::Interval{
+                    if bound[0].ty!=target{return Err(error("NORMALIZED_INTERVAL requires INTERVAL"));}
+                }else{
+                    if !integer_type(bound[0].ty)&&!numeric_type(bound[0].ty){
+                        return Err(error("temporal constructor requires numeric input"));
+                    }
+                    if bound[0].ty!=target{
+                        bound[0]=bind(&Scalar::Cast(Box::new(args[0].clone()),target,false),types,resolve)?;
+                    }
+                }
+                return Ok(Bound{ty:f.result_type(),kind:Kind::TemporalCall(*f,bound)});
+            }
             if f.is_dynamic(){
                 use LogicalType::*;
                 if matches!(&args[0],Scalar::Literal(None)){bound[0]=conditional_null(Varchar);}
@@ -2464,6 +2485,39 @@ impl Bound{
             Kind::TemporalCall(f,args)=>{
                 use crate::temporal::CalendarCall as C;
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                if matches!(f,C::ToInterval(_)|C::ToTimestamp|C::NormalizedInterval){
+                    use crate::temporal::{self,Interval,Part};
+                    let mut out:Vec<Vec<Option<i64>>>=(0..width).map(|_|Vec::with_capacity(n)).collect();
+                    let data_error=|e:String|QueryError::ScalarData(e);
+                    for i in 0..n{
+                        let value=if let Some(h)=inputs[0][0].get(i){
+                            match f{
+                                C::ToTimestamp=>{
+                                    let micros=temporal::scaled_epoch_micros(numeric::double_from_key(h),1_000_000.0).map_err(data_error)?;
+                                    if micros==i64::MIN||micros==i64::MAX{return Err(QueryError::ScalarData("TIMESTAMP overflow".into()));}
+                                    vec![Some(micros)]
+                                }
+                                C::ToInterval(unit)=>{
+                                    let v=if matches!(unit,Part::Second|Part::Millisecond){
+                                        temporal::interval_from_fraction(*unit,numeric::double_from_key(h))
+                                    }else{
+                                        temporal::interval_from_integer(*unit,h)
+                                    }.map_err(data_error)?;
+                                    let (hi,lo)=v.lanes();vec![Some(hi),Some(lo)]
+                                }
+                                C::NormalizedInterval=>{
+                                    let l=inputs[0].get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?;
+                                    let (hi,lo)=Interval::from_lanes(h,l).normalized().map_err(data_error)?.lanes();
+                                    vec![Some(hi),Some(lo)]
+                                }
+                                _=>return Err(QueryError::InvalidBindings),
+                            }
+                        }else{vec![None;width]};
+                        if value.len()!=width{return Err(QueryError::InvalidBindings);}
+                        for (lane,v) in out.iter_mut().zip(value){lane.push(v);}
+                    }
+                    return Ok(out.into_iter().map(crate::representation::choose).collect());
+                }
                 if f.is_dynamic(){
                     use crate::temporal::{Part,Interval};
                     let source=args[1].ty;
@@ -7516,5 +7570,26 @@ mod dynamic_temporal_unit_sql_tests{
         let mut db=Database::default();
         let ResultSet::Rows{rows,..}=db.execute("SELECT date_part(concat('mo','nth'),DATE '2024-02-29'),date_diff(concat('da','y'),DATE '2024-01-01',DATE '2024-01-03'),day(date_trunc(concat('we','ek'),INTERVAL '9 days 1 hour')),date_part(NULL,DATE '2024-01-01'),date_diff(NULL,DATE '2024-01-01',DATE '2024-02-01')").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(2),Value::Integer(7),Value::Null,Value::Null]]);
+    }
+}
+
+#[cfg(test)]
+mod interval_constructor_sql_tests{
+    use super::*;
+    #[test]
+    fn interval_constructor_families_and_epoch_seconds(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT year(to_millennia(1)),year(to_centuries(1)),year(to_decades(1)),year(to_years(2)),month(to_quarters(2)),month(to_months(5)),day(to_weeks(2)),day(to_days(-3)),hour(to_hours(25)),minute(to_minutes(2)),microsecond(to_seconds(-1.25)),microsecond(to_milliseconds(1.25)),microsecond(to_microseconds(7)),epoch_us(to_timestamp(-1.25))").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![1000,100,10,2,6,5,14,-3,25,2,-1250000,1250,7,-1250000].into_iter().map(Value::Integer).collect::<Vec<_>>()]);
+        assert!(db.execute("SELECT to_years(2147483647)").is_err());
+        assert!(db.execute("SELECT to_hours(9223372036854775807)").is_err());
+    }
+    #[test]
+    fn nullable_columns_normalize_and_keep_calendar_components(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE interval_quantity(id BIGINT, n BIGINT)").unwrap();
+        db.execute("INSERT INTO interval_quantity VALUES (1,31),(2,NULL),(3,-31)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT month(normalized_interval(to_days(n))),day(normalized_interval(to_days(n))),day(to_days(n)),epoch_us(to_timestamp(n)) FROM interval_quantity ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(1),Value::Integer(31),Value::Integer(31000000)],vec![Value::Null;4],vec![Value::Integer(-1),Value::Integer(-1),Value::Integer(-31),Value::Integer(-31000000)]]);
     }
 }
