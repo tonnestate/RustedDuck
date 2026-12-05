@@ -309,6 +309,13 @@ fn recover(db:&mut Database,file:&mut File,meta:SnapshotMeta)->Result<(u64,u64),
 /// The native durable owner holds an OS-exclusive sidecar lock for
 /// recovery, all writes and checkpoint publication. Concurrent SQL
 /// sessions share this owner through MvccDatabase.
+// The first successful query-derived MERGE promotes the entire
+// transaction. Discard its SQL transcript, not its staged changes.
+// The original BEGIN backup remains the physical WAL base.
+enum PendingTransaction{
+    Sql(Vec<u8>),
+    Physical,
+}
 pub struct DurableDatabase {
     db:Database,
     path:PathBuf,
@@ -316,7 +323,7 @@ pub struct DurableDatabase {
     meta:SnapshotMeta,
     bytes:u64,
     poisoned:bool,
-    pending:Option<Vec<u8>>,
+    pending:Option<PendingTransaction>,
     _owner_lock:File,
 }
 impl DurableDatabase {
@@ -464,6 +471,13 @@ impl DurableDatabase {
         self.healthy()?;
         let stmt=sql::parse_with_types(sql_text,&self.db.type_aliases).map_err(DatabaseError::Sql)?;
         let Some(stmt)=self.db.resolve_conditional_ddl(stmt)? else{return Ok(ResultSet::Affected(0));};
+        // Once promoted, all subsequent statements operate on the
+        // private catalog. In particular INSERT SELECT and CTAS need
+        // neither a literal SQL expansion nor a legacy frame budget.
+        if matches!(self.pending.as_ref(),Some(PendingTransaction::Physical))&&
+            !matches!(&stmt,Statement::Begin|Statement::Commit|Statement::Rollback){
+            return self.db.execute_statement(stmt);
+        }
         let stmt=match stmt{
             Statement::CreateAs(name,source)=>return self.execute_ctas(name,source),
             other=>other,
@@ -472,13 +486,20 @@ impl DurableDatabase {
             Statement::Returning(inner,items)=>(*inner,Some(items)),
             stmt=>(stmt,None),
         };
-        // A derived MERGE source may be volatile. Autocommit persists
-        // the final physical edits, never a second evaluation of SELECT.
-        // Explicit legacy SQL batches cannot mix physical frames yet.
+        // A derived MERGE source may be volatile. It must execute once.
+        // A failed statement leaves the SQL batch intact; a successful
+        // statement switches its whole transaction to physical commit.
         let stmt=match stmt{
             Statement::Merge(name,spec) if matches!(&spec.source,sql::MergeSource::Query(_))=>{
-                if self.pending.is_some(){return Err(error("derived MERGE in a transaction requires SqlConnection"));}
+                if self.pending.is_some(){
+                    let (result,trace,inserted)=self.db.execute_merge(name,spec,returning)?;
+                    if !trace.selected.is_empty()||inserted!=0{
+                        self.pending=Some(PendingTransaction::Physical);
+                    }
+                    return Ok(result);
+                }
                 let mut candidate=super::mvcc::snapshot(self.mvcc_committed()?)?;
+                candidate.random_state=self.db.random_state.clone();
                 let (result,trace,inserted)=candidate.execute_merge(name.clone(),spec,returning)?;
                 if !trace.selected.is_empty()||inserted!=0{
                     self.mvcc_publish(candidate,&BTreeSet::from([name]))?;
@@ -513,7 +534,7 @@ impl DurableDatabase {
         match stmt {
             Statement::Begin=>{
                 self.db.begin()?;
-                self.pending=Some(BATCH_MAGIC.to_vec());
+                self.pending=Some(PendingTransaction::Sql(BATCH_MAGIC.to_vec()));
                 return Ok(ResultSet::Affected(0));
             }
             Statement::Rollback=>{
@@ -522,12 +543,15 @@ impl DurableDatabase {
                 return Ok(ResultSet::Affected(0));
             }
             Statement::Commit=>{
-                let len=self.pending.as_ref().ok_or_else(||error("no active transaction"))?.len();
                 self.db.validate_commit()?;
+                let len=match self.pending.as_ref().ok_or_else(||error("no active transaction"))?{
+                    PendingTransaction::Physical=>return self.commit_physical(mvcc_wal::MAX_RECORD),
+                    PendingTransaction::Sql(batch)=>batch.len(),
+                };
                 if len>BATCH_MAGIC.len(){
                     // Admission failure leaves the transaction intact.
                     self.admit(len)?;
-                    let payload=self.pending.take().expect("active transaction");
+                    let Some(PendingTransaction::Sql(payload))=self.pending.take()else{unreachable!()};
                     self.append(&payload)?;
                 }else{self.pending=None;}
                 self.db.transaction.take();
@@ -536,14 +560,14 @@ impl DurableDatabase {
             stmt=>{
                 if !mutation(&stmt){return self.db.execute_statement(stmt);}
                 let payload=sql_text.as_bytes();
-                if let Some(batch)=&self.pending{
+                if let Some(PendingTransaction::Sql(batch))=&self.pending{
                     let len=batch.len().checked_add(4).and_then(|n|n.checked_add(payload.len()))
                         .ok_or_else(||invalid("transaction frame overflow"))?;
                     // Reserve the entire potential commit before any
                     // mutation, including remaining on-disk WAL space.
                     self.admit(len)?;
                     let result=self.db.execute_statement(stmt)?;
-                    let batch=self.pending.as_mut().expect("active transaction");
+                    let Some(PendingTransaction::Sql(batch))=self.pending.as_mut()else{unreachable!()};
                     batch.extend_from_slice(&(payload.len() as u32).to_le_bytes());
                     batch.extend_from_slice(payload);
                     return Ok(result);
@@ -552,6 +576,50 @@ impl DurableDatabase {
                 let result=self.db.execute_statement(stmt)?;
                 self.append(payload)?;
                 Ok(result)
+            }
+        }
+    }
+
+    // Publish the full promoted transaction in one physical record,
+    // reusing the normal block/dictionary delta and large-frame fence
+    // protocol. A failed pre-publication admission restores the open
+    // transaction; uncertain I/O failures poison the durable owner.
+    fn commit_physical(&mut self,limit:usize)->Result<ResultSet,DatabaseError>{
+        if !matches!(self.pending.as_ref(),Some(PendingTransaction::Physical)){
+            return Err(error("no promoted physical transaction"));
+        }
+        self.db.validate_commit()?;
+        super::foreign::validate_catalog(&self.db.catalog)?;
+        let mut candidate=super::mvcc::snapshot(&self.db)?;
+        candidate.random_state=self.db.random_state.clone();
+        let (catalog,aliases,timestamp,schemas)=self.db.transaction.take()
+            .ok_or_else(||error("missing physical transaction backup"))?;
+        // Include all pre/post names, even DDL before the promotion.
+        // Reused immutable blocks are encoded by ordinal, not copied.
+        let names=catalog.keys().chain(candidate.catalog.keys()).cloned().collect::<BTreeSet<_>>();
+        let mut base=Database::new(self.db.limits);
+        base.catalog=catalog;base.type_aliases=aliases;base.schemas=schemas;
+        base.random_state=self.db.random_state.clone();
+        let mut staged=std::mem::replace(&mut self.db,base);
+        self.pending=None;
+        match self.mvcc_publish_limited(candidate,&names,limit){
+            Ok(())=>{
+                // Checkpoint rotation reconstructs the Database wrapper.
+                // Preserve session random state across this publication.
+                self.db.random_state=staged.random_state;
+                Ok(ResultSet::Affected(0))
+            }
+            Err(e)=>{
+                if !self.poisoned{
+                    // The base may have been checkpointed/rotated, but
+                    // its logical state remains exactly the BEGIN backup.
+                    staged.transaction=Some((std::mem::take(&mut self.db.catalog),
+                        std::mem::take(&mut self.db.type_aliases),timestamp,
+                        std::mem::take(&mut self.db.schemas)));
+                    self.db=staged;
+                    self.pending=Some(PendingTransaction::Physical);
+                }
+                Err(e)
             }
         }
     }
@@ -568,12 +636,16 @@ impl DurableDatabase {
         }
         // A CTAS is one atomic WAL frame in autocommit, or two ordinary
         // members of the enclosing transaction. No new WAL format.
-        let base=self.pending.as_ref().map_or(BATCH_MAGIC.len(),Vec::len);
+        let base=match &self.pending{
+            Some(PendingTransaction::Sql(batch))=>batch.len(),
+            None=>BATCH_MAGIC.len(),
+            Some(PendingTransaction::Physical)=>return Err(error("unexpected physical CTAS journal path")),
+        };
         let length=records.iter().try_fold(base,|n,s|n.checked_add(4)?.checked_add(s.len()))
             .ok_or_else(||invalid("CTAS journal length overflow"))?;
         self.admit(length)?;
         let result=self.db.install_ctas(create,insert)?;
-        if let Some(batch)=&mut self.pending{
+        if let Some(PendingTransaction::Sql(batch))=&mut self.pending{
             for record in records{
                 batch.extend_from_slice(&(record.len() as u32).to_le_bytes());
                 batch.extend_from_slice(record.as_bytes());
@@ -707,6 +779,128 @@ mod tests {
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t ORDER BY v").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
+    }
+    #[test]
+    fn promoted_merge_commit_includes_preceding_and_following_sql(){
+        let temp=Temp::new();let path=temp.path();
+        let seq;let expected;
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO t VALUES (1,10),(3,30)").unwrap();
+            db.execute("BEGIN").unwrap();
+            db.execute("INSERT INTO s VALUES (1,11),(2,22)").unwrap();
+            db.execute("CREATE SCHEMA extra").unwrap();
+            db.execute("CREATE TABLE extra.before_merge(x BIGINT)").unwrap();
+            db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT WHEN NOT MATCHED BY SOURCE THEN DELETE").unwrap();
+            assert!(matches!(db.pending.as_ref(),Some(PendingTransaction::Physical)));
+            db.execute("CREATE TABLE extra.after_merge AS SELECT * FROM t").unwrap();
+            db.execute("DELETE FROM s").unwrap();
+            db.execute("UPDATE t SET v=99 WHERE id=2").unwrap();
+            expected=db.execute("SELECT * FROM t ORDER BY id").unwrap();
+            seq=db.meta.sequence;
+            db.execute("COMMIT").unwrap();
+            assert_eq!(db.meta.sequence,seq+1);
+            let bytes=fs::read(journal_path(&path)).unwrap();
+            assert!(bytes.windows(mvcc_wal::MAGIC.len()).any(|w|w==mvcc_wal::MAGIC));
+            assert!(!bytes.windows(b"MERGE INTO".len()).any(|w|w==b"MERGE INTO"));
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.meta.sequence,seq+1);
+        assert_eq!(db.execute("SELECT * FROM t ORDER BY id").unwrap(),expected);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM s").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(0)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT v FROM extra.after_merge ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(11)],vec![Value::Integer(22)]]);
+        db.execute("INSERT INTO extra.before_merge VALUES (1)").unwrap();
+    }
+    #[test]
+    fn promoted_merge_rollback_and_uncommitted_drop_are_not_replayed(){
+        let temp=Temp::new();let path=temp.path();
+        let seq;
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO s VALUES (1,10)").unwrap();
+            seq=db.meta.sequence;
+            for rollback in [true,false]{
+                db.execute("BEGIN").unwrap();
+                db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN NOT MATCHED THEN INSERT").unwrap();
+                db.execute("DROP TABLE s").unwrap();
+                assert!(matches!(db.pending.as_ref(),Some(PendingTransaction::Physical)));
+                if rollback{
+                    db.execute("ROLLBACK").unwrap();
+                    assert_eq!(count(&mut db),0);
+                    assert_eq!(db.meta.sequence,seq);
+                }
+            }
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),0);assert_eq!(db.meta.sequence,seq);
+        assert!(db.execute("SELECT * FROM s").is_ok());
+    }
+    #[test]
+    fn promoted_merge_failed_deferred_commit_remains_repairable(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT,v BIGINT UNIQUE DEFERRED)").unwrap();
+            db.execute("INSERT INTO t VALUES (1,10)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO s VALUES (2,10)").unwrap();
+            db.execute("BEGIN").unwrap();
+            db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN NOT MATCHED THEN INSERT").unwrap();
+            let seq=db.meta.sequence;
+            assert!(db.execute("COMMIT").is_err());
+            assert!(db.in_transaction());assert_eq!(db.meta.sequence,seq);
+            db.execute("UPDATE t SET v=20 WHERE id=2").unwrap();
+            db.execute("COMMIT").unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT v FROM t ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(10)],vec![Value::Integer(20)]]);
+    }
+    #[test]
+    fn promoted_merge_large_frame_fallback_uses_atomic_checkpoint(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO s VALUES (1,10)").unwrap();
+            let seq=db.meta.sequence;
+            db.execute("BEGIN").unwrap();
+            db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN NOT MATCHED THEN INSERT").unwrap();
+            db.commit_physical(8).unwrap();
+            assert_eq!(db.meta.sequence,seq+1);
+            assert_eq!(fs::metadata(journal_path(&path)).unwrap().len(),HEADER);
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),1);
+    }
+    #[test]
+    fn promoted_merge_torn_commit_recovers_no_partial_transaction(){
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let seq;let bytes;
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO s VALUES (1,10)").unwrap();
+            seq=db.meta.sequence;bytes=db.bytes;
+            db.execute("BEGIN").unwrap();
+            db.execute("INSERT INTO s VALUES (2,20)").unwrap();
+            db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN NOT MATCHED THEN INSERT").unwrap();
+            db.execute("COMMIT").unwrap();
+            assert!(db.bytes>bytes+FRAME_OVERHEAD);
+            OpenOptions::new().write(true).open(&wal).unwrap().set_len(db.bytes-1).unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.meta.sequence,seq);assert_eq!(db.bytes,bytes);assert_eq!(count(&mut db),0);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM s").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1)]]);
     }
     #[test]
     fn standalone_derived_merge_uses_physical_recovery(){
