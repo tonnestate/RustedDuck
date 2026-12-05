@@ -442,7 +442,7 @@ impl PreparedSql{
                         // A single, explicit projection has stable target
                         // positions. Star expansion and set-output coercion
                         // are intentionally not inferred here.
-                        if q.ctes.is_empty()&&q.set_ops.is_empty()&&!q.items.iter().any(|i|matches!(i,Item::Star)){
+                        if q.set_ops.is_empty()&&!q.items.iter().any(|i|matches!(i,Item::Star)){
                             if let Some(columns)=table(&name){
                                 let domains=if by_name{
                                     let names=q.aliases.iter().cloned().collect::<Option<Vec<_>>>();
@@ -460,7 +460,14 @@ impl PreparedSql{
                     }
                     Statement::Merge(name,spec)=>{
                         if let Some(target)=table(&name){
-                            let source=match &spec.source{MergeSource::Table(n)=>table(n),MergeSource::Query(_)=>None};
+                            let source=match &spec.source{
+                                MergeSource::Table(n)=>table(n),
+                                MergeSource::Query(sql)=>match super::parse_with_types(sql,aliases){
+                                    Ok(Statement::Select(q))=>select(&q,&table,aliases,&LocalSchemas::new(),0,&mut 4096,&marker,&mut evidence)
+                                        .and_then(|c|named_schema(c,None)),
+                                    _=>None,
+                                },
+                            };
                             if spec.target_alias!=spec.source_alias{
                                 if let Some(source)=source{
                                     let both=vec![(spec.target_alias.clone(),target.clone()),(spec.source_alias.clone(),source)];
@@ -581,6 +588,10 @@ mod tests{
         assert_eq!(infer("WITH q AS (SELECT id FROM t UNION ALL SELECT id FROM u) SELECT id FROM q WHERE id=?"),vec![None]);
         assert_eq!(infer("WITH RECURSIVE t(id) AS (SELECT id FROM u UNION ALL SELECT id FROM t) SELECT id FROM t WHERE id=?"),vec![None]);
         assert_eq!(infer("SELECT d.k FROM (SELECT id FROM t) AS d(k,k) WHERE d.k=?"),vec![None]);
+        assert_eq!(infer("INSERT INTO t(s,id) WITH q AS (SELECT id FROM u WHERE v=?) SELECT ?,id FROM q"),
+            vec![Some(T::Date),Some(T::Varchar)]);
+        assert_eq!(infer("MERGE INTO t USING (SELECT id,v FROM u WHERE v=?) AS src ON t.id=src.id AND src.v=? WHEN MATCHED THEN UPDATE SET s=?"),
+            vec![Some(T::Date),Some(T::Date),Some(T::Varchar)]);
     }
     #[test]
     fn foreign_signature_inference_never_executes_bind_callbacks(){
