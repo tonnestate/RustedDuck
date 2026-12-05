@@ -308,8 +308,10 @@ impl PreparedSql{
                         Item::Column(n)=>(n.column.clone(),resolve(scope,n)?),
                         Item::Expression(Scalar::Cast(e,ty,try_cast))=>
                             (Scalar::Cast(e.clone(),*ty,*try_cast).label(),*ty),
-                        Item::Aggregate(super::Agg::Count,_)|Item::AggregateExpression(super::Agg::Count,_)=>
-                            ("count".to_owned(),LogicalType::BigInt),
+                        Item::Aggregate(super::Agg::Count,n)=>
+                            (format!("count({})",n.as_ref().map_or("*",|n|n.column.as_str())),LogicalType::BigInt),
+                        Item::AggregateExpression(super::Agg::Count,_) if alias.is_some()=>
+                            (alias?.clone(),LogicalType::BigInt),
                         _=>return None,
                     };
                     out.push((alias.cloned().unwrap_or(name),ty));
@@ -356,11 +358,9 @@ impl PreparedSql{
                     }else if r.json_source.is_some()||r.series_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some(){None}
                     else{relation_schema(&r.table,&locals,table)};
                     if !seen.insert(r.alias.clone()){scope=None;}
-                    match (&mut scope,schema){
-                        (Some(s),Some(c))=>s.push((r.alias.clone(),c)),
-                        (_,None)=>scope=None,
-                        _=>{},
-                    }
+                    if let Some(columns)=schema{
+                        if let Some(s)=&mut scope{s.push((r.alias.clone(),columns));}
+                    }else{scope=None;}
                 }
                 if let Some(scope)=&scope{
                     let all=|n:&Name|resolve(scope,n);
@@ -575,6 +575,8 @@ mod tests{
         assert_eq!(infer("WITH t AS (SELECT id FROM t) SELECT id FROM t WHERE id=?"),vec![Some(T::BigInt)]);
         assert_eq!(infer("SELECT d.k FROM (SELECT id FROM u WHERE v=?) AS d(k) WHERE d.k=?"),vec![Some(T::Date),Some(T::Integer)]);
         assert_eq!(infer("WITH q AS (SELECT CAST(1 AS SMALLINT) AS k) SELECT k FROM q WHERE k=?"),vec![Some(T::SmallInt)]);
+        assert_eq!(infer("WITH q AS (SELECT COUNT(*) AS n FROM t) SELECT n FROM q WHERE n=?"),vec![Some(T::BigInt)]);
+        assert_eq!(infer("WITH q AS (SELECT COUNT(*) FROM t) SELECT \"count(*)\" FROM q WHERE \"count(*)\"=?"),vec![Some(T::BigInt)]);
         assert_eq!(infer("WITH q AS (SELECT id FROM t UNION ALL SELECT id FROM t) SELECT id FROM q WHERE id=?"),vec![Some(T::BigInt)]);
         assert_eq!(infer("WITH q AS (SELECT id FROM t UNION ALL SELECT id FROM u) SELECT id FROM q WHERE id=?"),vec![None]);
         assert_eq!(infer("WITH RECURSIVE t(id) AS (SELECT id FROM u UNION ALL SELECT id FROM t) SELECT id FROM t WHERE id=?"),vec![None]);
