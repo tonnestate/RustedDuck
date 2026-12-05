@@ -740,3 +740,180 @@ mod tests{
         assert!(matches!(s.reason_graph(b,&graph,l),Err(ReasonError::ReviewRequired(..))));
     }
 }
+
+
+// Persistent, content-addressed materializations. The existing graph recipe,
+// result and provenance are the storage format; there is no second cache DB.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct MaterializedGraph{
+    pub at:CommitId,
+    pub recipe_digest:VersionDigest,
+    pub result:Revision,
+    pub payload:Arc<[u8]>,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum MaterializationStatus{
+    Computed,
+    ReusedAfterEvaluation,
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct MaterializationReceipt{
+    pub artifact:MaterializedGraph,
+    pub status:MaterializationStatus,
+}
+fn materialized_key(digest:&VersionDigest)->ObjectKey{
+    use std::fmt::Write as _;
+    let mut name=String::from("mvc:materialized:v1:");
+    for byte in digest{write!(&mut name,"{byte:02x}").expect("String write");}
+    ObjectKey::new(ObjectKind::State,name)
+}
+impl VersionStore{
+    /// Resolve an exact stored recipe at a historical snapshot without
+    /// executing its arithmetic. This proves structural consistency and
+    /// dependency freshness only. A trusted storage writer is required;
+    /// arbitrary imports or raw writes can fabricate matching records.
+    /// This is a read operation, not a way to bypass execution-work limits.
+    pub fn lookup_materialized_graph(&self,at:CommitId,graph:&ReasonGraph,limits:GraphLimits)
+        ->Result<Option<MaterializedGraph>,ReasonError>{
+        let encoded=graph.encode_recipe(limits)?;
+        let digest=Self::payload_digest(&encoded);
+        let output=materialized_key(&digest);
+        let recipe=graph_recipe_key(&output);
+        let metadata=knowledge::metadata_key(0,&output);
+        let snapshot=self.get_commit(at)?.snapshot();
+        let data=self.get(at,&output)?;
+        let saved_recipe=self.get(at,&recipe)?;
+        let saved_edge=self.get(at,&metadata)?;
+        if data.is_none()&&saved_recipe.is_none()&&saved_edge.is_none(){return Ok(None);}
+        let payload=data.ok_or(ReasonError::Invalid("incomplete materialized graph"))?;
+        if saved_recipe!=Some(encoded.as_slice()){
+            return Err(ReasonError::Invalid("materialized recipe mismatch"));
+        }
+        if payload.len()>limits.max_result_bytes||payload.len()>limits.reason.max_output_bytes
+            ||payload.len()>limits.max_retained_bytes{
+            return Err(ReasonError::Limit("materialized result bytes"));
+        }
+        let audit=self.audit_knowledge(at,limits.reason.knowledge)?;
+        // Require an actual derivation for the result, not an untracked raw object.
+        let state=audit.states.get(&output).copied().unwrap_or(ReviewState::Missing);
+        if state!=ReviewState::Current{return Err(ReasonError::ReviewRequired(output,state));}
+        let state=audit.states.get(&recipe).copied().unwrap_or(ReviewState::Missing);
+        if !matches!(state,ReviewState::Current|ReviewState::Untracked){
+            return Err(ReasonError::ReviewRequired(recipe,state));
+        }
+        let mut premises=BTreeMap::new();
+        let mut ids=BTreeSet::new();
+        let mut input_bytes=0usize;
+        for node in &graph.nodes{
+            if let GraphNode::Input(r)=node{
+                if r.key==output||r.key==recipe{
+                    return Err(ReasonError::Invalid("materialized self dependency"));
+                }
+                let state=audit.states.get(&r.key).copied().unwrap_or(ReviewState::Missing);
+                if !matches!(state,ReviewState::Current|ReviewState::Untracked){
+                    return Err(ReasonError::ReviewRequired(r.key.clone(),state));
+                }
+                let id=*snapshot.get(&r.key).ok_or_else(||ReasonError::StaleRevision(r.key.clone()))?;
+                if self.content_digest(id)!=Some(r.digest){return Err(ReasonError::StaleRevision(r.key.clone()));}
+                if ids.insert(id){
+                    charge(&mut input_bytes,self.content(id).expect("snapshot content").len(),
+                        limits.reason.max_input_bytes,"graph input bytes")?;
+                }
+                premises.insert(r.key.clone(),r.clone());
+            }
+        }
+        premises.insert(recipe.clone(),Revision::from_payload(recipe.clone(),&encoded)?);
+        let result=Revision::from_payload(output.clone(),payload)?;
+        let expected=Derivation{target:result.clone(),premises:premises.into_values().collect()}.into_edit()?;
+        let Edit::Put(_,expected)=expected else{unreachable!()};
+        if saved_edge!=Some(expected.as_slice()){
+            return Err(ReasonError::Invalid("materialized provenance mismatch"));
+        }
+        let id=*snapshot.get(&output).expect("materialized output");
+        Ok(Some(MaterializedGraph{at,recipe_digest:digest,result,payload:Arc::clone(&self.content[id.0])}))
+    }
+
+    /// Idempotent materialization. A hit is compared to evaluated arithmetic
+    /// using the existing bounded exact execution cache. On archive reopen
+    /// this may execute the graph again; no stored claim is trusted by this
+    /// method. The separate lookup method explicitly exposes read-only reuse.
+    pub fn materialize_graph(&mut self,branch:&str,expected:CommitId,graph:&ReasonGraph,limits:GraphLimits)
+        ->Result<MaterializationReceipt,ReasonError>{
+        self.check_head(branch,expected)?;
+        if let Some(artifact)=self.lookup_materialized_graph(expected,graph,limits)?{
+            let run=self.reason_graph(expected,graph,limits)?;
+            if run.outputs[0].payload!=artifact.payload{
+                return Err(ReasonError::Invalid("materialized result mismatch"));
+            }
+            return Ok(MaterializationReceipt{artifact,status:MaterializationStatus::ReusedAfterEvaluation});
+        }
+        let encoded=graph.encode_recipe(limits)?;
+        let digest=Self::payload_digest(&encoded);
+        let output=materialized_key(&digest);
+        // Preflight on a savepoint: a post-commit validation error must not
+        // expose a changed branch to embedded callers or the WAL adapter.
+        let point=self.savepoint();
+        let outcome=(||{
+            let at=self.reason_graph_commit(branch,expected,graph,output,"materialize exact graph",limits)?;
+            let artifact=self.lookup_materialized_graph(at,graph,limits)?
+                .ok_or(ReasonError::Invalid("missing new materialization"))?;
+            Ok(MaterializationReceipt{artifact,status:MaterializationStatus::Computed})
+        })();
+        if outcome.is_err(){self.rollback_to(point);}
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod materialized_tests{
+    use super::*;
+    fn k(name:&str)->ObjectKey{ObjectKey::new(ObjectKind::State,name)}
+    fn graph(s:&VersionStore,at:CommitId)->ReasonGraph{
+        ReasonGraph{nodes:vec![GraphNode::Input(s.revision(at,&k("x")).unwrap()),GraphNode::Integer(2),
+            GraphNode::Apply{operation:GraphOp::IntegerMultiply,operands:vec![0,1]}],outputs:vec![2]}
+    }
+    #[test]
+    fn persistent_lookup_and_idempotent_evaluation(){
+        let mut s=VersionStore::new();
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(k("x"),ReasonValue::Integer(7).to_payload())],"input").unwrap();
+        let g=graph(&s,at);let l=GraphLimits::default();
+        assert!(s.lookup_materialized_graph(at,&g,l).unwrap().is_none());
+        let first=s.materialize_graph("main",at,&g,l).unwrap();
+        assert_eq!(first.status,MaterializationStatus::Computed);
+        let head=first.artifact.at;
+        let next=s.commit("main",head,vec![Edit::Put(k("unrelated"),vec![1])],"unrelated").unwrap();
+        let mut s=VersionStore::from_archive(&s.to_archive().unwrap(),ArchiveLimits::default()).unwrap();
+        let stats=s.graph_cache_stats().unwrap();
+        let found=s.lookup_materialized_graph(next,&g,l).unwrap().unwrap();
+        assert_eq!(found.payload.as_ref(),ReasonValue::Integer(14).to_payload().as_slice());
+        assert_eq!(found.result,first.artifact.result);
+        assert_eq!(s.graph_cache_stats().unwrap(),stats);
+        let commits=s.commit_count();
+        let hit=s.materialize_graph("main",next,&g,l).unwrap();
+        assert_eq!(hit.status,MaterializationStatus::ReusedAfterEvaluation);
+        assert_eq!(s.commit_count(),commits);
+        let changed=s.commit("main",next,vec![Edit::Put(k("x"),ReasonValue::Integer(8).to_payload())],"change").unwrap();
+        assert!(s.lookup_materialized_graph(changed,&g,l).is_err());
+        let fresh=graph(&s,changed);
+        let result=s.materialize_graph("main",changed,&fresh,l).unwrap();
+        assert_ne!(result.artifact.result.key,found.result.key);
+        assert_eq!(result.artifact.payload.as_ref(),ReasonValue::Integer(16).to_payload().as_slice());
+        assert_eq!(s.lookup_materialized_graph(head,&g,l).unwrap().unwrap().result,found.result);
+    }
+    #[test]
+    fn forged_current_value_is_not_verified_by_materialize(){
+        let mut s=VersionStore::new();
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(k("x"),ReasonValue::Integer(7).to_payload())],"input").unwrap();
+        let g=graph(&s,at);let l=GraphLimits::default();
+        let first=s.materialize_graph("main",at,&g,l).unwrap().artifact;
+        let output=first.result.key;
+        let recipe=graph_recipe_key(&output);
+        let fake=ReasonValue::Integer(999).to_payload();
+        let edge=Derivation{target:Revision::from_payload(output.clone(),&fake).unwrap(),
+            premises:vec![s.revision(first.at,&k("x")).unwrap(),s.revision(first.at,&recipe).unwrap()]}.into_edit().unwrap();
+        let changed=s.commit("main",first.at,vec![Edit::Put(output,fake),edge],"raw write").unwrap();
+        assert!(s.lookup_materialized_graph(changed,&g,l).unwrap().is_some());
+        assert!(matches!(s.materialize_graph("main",changed,&g,l),Err(ReasonError::Invalid("materialized result mismatch"))));
+        assert_eq!(s.head("main").unwrap(),changed);
+    }
+}
