@@ -7,10 +7,9 @@ use std::sync::Mutex;
 use sql::{JoinType,Relation,Scalar};
 
 pub(in crate::database) fn candidate(q:&Select)->bool{
-    if !(3..=16).contains(&q.relations.len())||q.equalities.is_empty()||
-        !q.range_comparisons.is_empty()||!q.join_expressions.is_empty()||!q.join_predicates.is_empty(){return false;}
+    if !(3..=16).contains(&q.relations.len()){return false;}
     let mut shape=q.clone();shape.joins.fill(JoinType::Inner);
-    join_sources(&shape).is_some()
+    join_sources_for(&shape,true).is_some()
 }
 fn relation(table:String,alias:String)->Relation{
     Relation{table,alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}
@@ -49,8 +48,9 @@ impl ArrowScanSource for PrefixSource{
 fn remap_scalar(e:&mut Scalar,bind:&impl Fn(&Name)->Result<Name,DatabaseError>)->Result<(),DatabaseError>{
     match e{
         Scalar::Column(n)=>*n=bind(n)?,
-        Scalar::Cast(a,..)|Scalar::Not(a)=>remap_scalar(a,bind)?,
-        Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>{remap_scalar(a,bind)?;remap_scalar(b,bind)?;}
+        Scalar::Cast(a,..)|Scalar::Not(a)|Scalar::TemporalPart(_,a,_)=>remap_scalar(a,bind)?,
+        Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)|Scalar::TemporalDiff(_,a,b,_)=>{remap_scalar(a,bind)?;remap_scalar(b,bind)?;}
+        Scalar::BinaryCall(_,args)|Scalar::ListCall(_,args)|Scalar::TemporalCall(_,args)=>{for a in args{remap_scalar(a,bind)?;}}
         Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
         _=>return Err(error("unsupported JOIN chain scalar")),
     }
@@ -88,8 +88,9 @@ pub(in crate::database) fn open(sources:Vec<Arc<dyn ArrowScanSource>>,q:&Select,
         }
         found.ok_or_else(||error(format!("unknown JOIN chain column {}",name.column)))
     };
-    let mut conditions=vec![Vec::<(Name,Name)>::new();n];
-    for (a,b) in &q.equalities{
+    let mut conditions=vec![Vec::<(Name,Compare,Name)>::new();n];
+    for (a,op,b) in q.equalities.iter().map(|(a,b)|(a,Compare::Eq,b))
+        .chain(q.range_comparisons.iter().map(|(a,op,b)|(a,*op,b))){
         // Native outer-chain lowering requires extracted ON names to
         // identify their original relations unambiguously.
         if a.qualifier.is_none()||b.qualifier.is_none(){return Ok(None);}
@@ -98,9 +99,11 @@ pub(in crate::database) fn open(sources:Vec<Arc<dyn ArrowScanSource>>,q:&Select,
         let stage=as_.max(bs);
         if as_==bs||stage==0{return Ok(None);}
         locate(a,stage,true)?;locate(b,stage,true)?;
-        conditions[stage].push((a.clone(),b.clone()));
+        conditions[stage].push((a.clone(),op,b.clone()));
     }
-    if conditions.iter().skip(1).any(Vec::is_empty){return Ok(None);}
+    if q.join_expressions.iter().any(|(i,..)|*i==0||*i>=n)||q.join_predicates.iter().any(|(i,_)|*i==0||*i>=n){
+        return Err(error("invalid JOIN chain ON stage"));
+    }
     // Bind the original public projection against empty native
     // relations, preserving labels and exact logical result types.
     let mut original=q.clone();original.order.clear();original.limit=None;original.offset=0;original.main_tables.clear();
@@ -129,7 +132,21 @@ pub(in crate::database) fn open(sources:Vec<Arc<dyn ArrowScanSource>>,q:&Select,
             }
             Ok(Name{qualifier:Some(prefix_alias.clone()),column:private(side,col)})
         };
-        for (a,b) in &conditions[stage]{s.equalities.push((bind_stage(a)?,bind_stage(b)?));}
+        for (a,op,b) in &conditions[stage]{
+            let (a,b)=(bind_stage(a)?,bind_stage(b)?);
+            if *op==Compare::Eq{s.equalities.push((a,b));}else{s.range_comparisons.push((a,*op,b));}
+        }
+        for (_,a,op,b) in q.join_expressions.iter().filter(|(i,..)|*i==stage){
+            let (mut a,mut b)=(a.clone(),b.clone());
+            remap_scalar(&mut a,&bind_stage)?;remap_scalar(&mut b,&bind_stage)?;
+            s.join_expressions.push((1,a,*op,b));
+        }
+        for (_,p) in q.join_predicates.iter().filter(|(i,_)|*i==stage){
+            let mut p=p.clone();remap_scalar(&mut p,&bind_stage)?;s.join_predicates.push((1,p));
+        }
+        if s.equalities.is_empty()&&s.range_comparisons.is_empty()&&s.join_expressions.is_empty()&&s.join_predicates.is_empty()&&s.joins[0]!=JoinType::Inner{
+            s.join_predicates.push((1,Scalar::Boolean(true)));
+        }
         let mut width=0usize;
         for side in 0..=stage{
             if !visible(side){continue;}
