@@ -426,7 +426,7 @@ mod tests{
         // coefficient was one, so z=2-x_0 and all other pivots equal x_0.
         let b=AffineSystem{pivot_columns:std::iter::once((0,rank))
             .chain((1..rank).map(|p|(p,p))).collect(),
-            free_columns:vec![(0,TritVector{ones:0,twos:mask})],
+            free_columns:vec![(0,TritVector{ones:1,twos:mask&!1})],
             target:TritVector{ones:0,twos:1}};
         let mut stats=ReachStats::default();let l=ReachLimits::default();
         let x=dual_form(&a,&mut stats,l).unwrap().unwrap();
