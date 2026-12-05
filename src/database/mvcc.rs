@@ -1033,6 +1033,7 @@ impl SqlConnection{
                 InsertCell::Value(None)=>Ok("NULL".into()),
                 InsertCell::Value(Some(Input::Number(n)))=>Ok(n.to_string()),
                 InsertCell::Value(Some(Input::Real(s)))=>Ok(s),
+                InsertCell::Value(Some(Input::Structured(p)))=>Ok(p.sql_literal()),
                 InsertCell::Value(Some(Input::Text(s)))=>Ok(format!("'{}'",s.replace('\'',"''"))),
                 InsertCell::Default=>Err(error("unexpected default marker in SQL export")),
             }

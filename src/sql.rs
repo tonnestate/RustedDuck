@@ -98,7 +98,7 @@ impl Scalar {
     }
 }
 #[derive(Clone)]
-pub(crate) enum Input{Number(Integer),Text(String),Real(String)}
+pub(crate) enum Input{Number(Integer),Text(String),Real(String),Structured(StructuredParameter)}
 pub(crate) enum InsertCell{Default,Value(Option<Input>)}
 #[derive(Clone)]
 pub(crate) struct RegexSpec{pub column:Name,pub pattern:Option<String>,pub options:String,pub full:bool}
@@ -485,6 +485,8 @@ pub(crate) fn checkpoint_command(sql:&str)->Result<Option<bool>,String>{
 }
 
 mod prepared;
+mod structured_parameter;
+pub use structured_parameter::StructuredParameter;
 pub use prepared::{PreparedSql,ParameterValue,MAX_PREPARED_PARAMETERS};
 fn lex(sql:&str)->Result<Vec<Token>,String>{lex_mode(sql,false)}
 fn lex_mode(sql:&str,parameters:bool)->Result<Vec<Token>,String> {
@@ -749,7 +751,27 @@ impl Parser<'_> {
         self.next();let value=self.text_literal()?;
         Ok(Some(prepared::canonical_typed(ty,&value)?.1))
     }
+    // Constant-only schema/value bridge. Both arguments are data
+    // literals, not executable SQL fragments. It is also the stable
+    // lexical spelling for replay and captured subqueries.
+    fn structured_literal(&mut self)->Result<Option<StructuredParameter>,String>{
+        if self.tokens.get(self.at+1)!=Some(&Token::L){return Ok(None);}
+        let json=if self.eat("rd_structured_json"){true}
+            else if self.eat("rd_structured_literal"){false}else{return Ok(None);};
+        self.expect(Token::L)?;
+        let first=self.text_literal()?;
+        let p=if json{
+            self.expect(Token::Comma)?;let value=self.text_literal()?;
+            StructuredParameter::from_json(&first,&value)?
+        }else{
+            if first.len()>512*1024{return Err("structured parameter packet limit".into());}
+            let bytes=crate::blob::decode(&first).ok_or("invalid structured parameter packet hex")?;
+            StructuredParameter::from_packet(&bytes)?
+        };
+        self.expect(Token::R)?;Ok(Some(p))
+    }
     fn input(&mut self)->Result<Option<Input>,String>{
+        if let Some(p)=self.structured_literal()?{return Ok(Some(Input::Structured(p)));}
         if let Some(text)=self.typed_input()?{return Ok(Some(Input::Text(text)));}
         if self.peek()==Some(&Token::LB){return Ok(Some(Input::Text(self.sequence_literal()?.0)));}
         if let Some(n)=self.real_literal(){return Ok(Some(Input::Real(n)));}
@@ -1104,6 +1126,7 @@ impl Parser<'_> {
     fn primary(&mut self,depth:usize)->Result<Scalar,String>{
         if depth>64{return Err("scalar nesting too deep".into());}
         self.scalar_node()?;
+        if let Some(p)=self.structured_literal()?{return Ok(p.scalar());}
         if self.peek()==Some(&Token::LB){
             // Preserve the existing fast literal codec, including its large
             // flat-list limit. Fall back to the expression grammar for nested
@@ -2029,7 +2052,7 @@ impl Parser<'_> {
             }
         }
         self.at=saved;
-        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"position"|"add"|"subtract"|"multiply"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub") && crate::temporal::Part::named_function(w).is_none() && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
+        if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"cast"|"try_cast"|"not"|"exists"|"extract"|"position"|"add"|"subtract"|"multiply"|"date_part"|"datepart"|"date_trunc"|"datetrunc"|"date_diff"|"datediff"|"date_sub"|"datesub"|"rd_structured_literal"|"rd_structured_json") && crate::temporal::Part::named_function(w).is_none() && crate::temporal::CalendarCall::parse(w).is_none() && crate::blob::Function::parse(w).is_none() && crate::list::Function::parse(w).is_none()) &&
             self.tokens.get(self.at+1)==Some(&Token::L){
             let word=self.ident()?;self.expect(Token::L)?;
             if let Some(stat)=crate::statistics::Statistic::parse(&word){

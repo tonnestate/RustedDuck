@@ -12,18 +12,29 @@ pub enum ParameterValue{
     /// Validated domain plus its canonical logical literal. Use
     /// typed_text or blob to construct; execution validates again.
     TypedText(LogicalType,String),
+    Structured(super::StructuredParameter),
 }
 impl ParameterValue{
     pub fn admission_bytes(&self)->usize{
         match self{
             Self::Text(s)=>s.len().saturating_mul(2).saturating_add(2),
             Self::TypedText(_,s)=>s.len().saturating_mul(2).saturating_add(128),
+            Self::Structured(p)=>p.admission_bytes(),
             _=>128,
         }
     }
     pub fn typed_text(ty:LogicalType,text:&str)->Result<Self,String>{
         let (_,canonical)=canonical_typed(ty,text)?;
         Ok(Self::TypedText(ty,canonical))
+    }
+    pub fn structured(schema:&crate::nested::NestedType,value:&crate::nested::NestedValue)->Result<Self,String>{
+        super::StructuredParameter::new(schema,value).map(Self::Structured)
+    }
+    pub fn structured_packet(bytes:&[u8])->Result<Self,String>{
+        super::StructuredParameter::from_packet(bytes).map(Self::Structured)
+    }
+    pub fn structured_json(ty:&str,json:&str)->Result<Self,String>{
+        super::StructuredParameter::from_json(ty,json).map(Self::Structured)
     }
     pub fn blob(bytes:&[u8])->Result<Self,String>{
         if bytes.len()>MAX_BOUND_BYTES/2{return Err("BLOB parameter byte limit".into());}
@@ -49,6 +60,7 @@ impl ParameterValue{
                 signed(text.starts_with('-'),Token::Real(real))
             }
             Self::Text(s)=>vec![Token::Text(s.clone())],
+            Self::Structured(p)=>p.tokens(),
             Self::TypedText(ty,s)=>{
                 let (name,text)=canonical_typed(*ty,s)?;
                 vec![Token::Word(name.into()),Token::Text(text)]

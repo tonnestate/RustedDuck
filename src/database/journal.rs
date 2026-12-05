@@ -60,6 +60,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
                     sql::InsertCell::Value(None)=>out.write_str("NULL")?,
                     sql::InsertCell::Value(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
                     sql::InsertCell::Value(Some(sql::Input::Real(n)))=>write!(&mut out,"{n}")?,
+                    sql::InsertCell::Value(Some(sql::Input::Structured(p)))=>out.write_str(&p.sql_literal())?,
                     sql::InsertCell::Value(Some(sql::Input::Text(s)))=>{
                         out.write_char('\'')?;
                         for part in s.split_inclusive('\''){
@@ -99,6 +100,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
                             sql::UpsertValue::Literal(None)=>out.write_str("NULL")?,
                             sql::UpsertValue::Literal(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
                             sql::UpsertValue::Literal(Some(sql::Input::Real(n)))=>write!(&mut out,"{n}")?,
+                            sql::UpsertValue::Literal(Some(sql::Input::Structured(p)))=>out.write_str(&p.sql_literal())?,
                             sql::UpsertValue::Literal(Some(sql::Input::Text(s)))=>{
                                 out.write_char('\'')?;
                                 for part in s.split_inclusive('\''){

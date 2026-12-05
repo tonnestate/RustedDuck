@@ -89,6 +89,16 @@ impl Dictionary{
         data.values.push(s.clone());data.ids.insert(s,id);data.bytes=bytes;Ok(id)
     }
     pub(crate) fn encode(&mut self,t:LogicalType,v:Option<crate::sql::Input>)->Result<Vec<Option<i64>>,String>{
+        let v=match v{
+            Some(crate::sql::Input::Structured(p))=>{
+                if p.logical_type()!=t{return Err("structured parameter target schema mismatch".into());}
+                return match p.native(){
+                    None=>Ok(vec![None]),
+                    Some(b)=>self.intern_blob(b).map(|id|vec![Some(id)]),
+                };
+            }
+            other=>other,
+        };
         if t.decimal_element().is_some(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::decimal_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("DECIMAL LIST requires a list literal".into())};}
         if t.float_element().is_some(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::float_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("floating LIST requires a list literal".into())};}
         if t.is_bool_sequence(){return match v{None=>Ok(vec![None]),Some(crate::sql::Input::Text(s))=>{let bytes=crate::list::bool_encode_for(t,&s)?;self.intern_blob(&bytes).map(|id|vec![Some(id)])},_=>Err("BOOLEAN LIST requires a list literal".into())};}
@@ -139,6 +149,7 @@ impl Dictionary{
                 None=>return Ok(vec![None;d.physical_lanes()]),
                 Some(crate::sql::Input::Number(n))=>n.to_string(),
                 Some(crate::sql::Input::Real(s)|crate::sql::Input::Text(s))=>s,
+                Some(crate::sql::Input::Structured(_))=>return Err("structured parameter requires matching compound domain".into()),
             };
             return crate::numeric::encode_decimal(d,&text);
         }
@@ -147,6 +158,7 @@ impl Dictionary{
                 None=>return Ok(vec![None]),
                 Some(crate::sql::Input::Number(n))=>n.to_string(),
                 Some(crate::sql::Input::Real(s)|crate::sql::Input::Text(s))=>s,
+                Some(crate::sql::Input::Structured(_))=>return Err("structured parameter requires matching compound domain".into()),
             };
             return Ok(vec![Some(crate::numeric::literal_key(t,&text)?)]);
         }

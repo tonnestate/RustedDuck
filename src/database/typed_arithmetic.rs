@@ -1444,6 +1444,14 @@ fn bind_binary(f:&crate::blob::Function,args:&Vec<Scalar>,types:&[LogicalType],r
             if let crate::blob::Function::PreparedScalar(ty)=f{
                 let [value]=args.as_slice()else{return Err(error("invalid prepared scalar"));};
                 if matches!(value,Scalar::Literal(None)){return Ok(conditional_null(*ty));}
+                if ty.is_sequence()||ty.is_map()||ty.is_nested(){
+                    if let Scalar::Cast(inner,LogicalType::Blob,false)=value{
+                        let Scalar::TextLiteral(text)=inner.as_ref()else{return Err(error("invalid structured parameter payload"));};
+                        let bytes=crate::blob::parse(text).map_err(DatabaseError::Sql)?;
+                        if !crate::list::valid_binary_for(*ty,&bytes){return Err(error("invalid structured parameter domain"));}
+                        return Ok(Bound{ty:*ty,kind:Kind::BlobLiteral(Some(bytes))});
+                    }
+                }
                 if *ty==LogicalType::Boolean{
                     let Scalar::Boolean(v)=value else{return Err(error("invalid prepared boolean"));};
                     return Ok(Bound{ty:*ty,kind:Kind::Constant(vec![Some(i64::from(*v))])});

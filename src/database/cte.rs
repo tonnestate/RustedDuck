@@ -2714,6 +2714,7 @@ fn prepared_subquery_value(ty:LogicalType,value:Value)->Result<sql::Scalar,Datab
                 Some(Input::Number(n))=>S::WideLiteral(n),
                 Some(Input::Real(s))=>S::RealLiteral(s),
                 Some(Input::Text(s))=>S::TextLiteral(s),
+                Some(Input::Structured(p))=>return Ok(p.scalar()),
             }
         }
     };
@@ -2842,6 +2843,7 @@ fn subquery_filter_literal(n:&sql::Name,op:crate::predicate::Compare,v:Value)->R
         Some(Input::Number(v))=>C::Compare(n.clone(),op,Some(v)),
         Some(Input::Real(v))=>C::RealCompare(n.clone(),op,v),
         Some(Input::Text(v))=>C::TextCompare(n.clone(),op,v),
+        Some(Input::Structured(_))=>return Err(error("structured subquery comparison is not supported")),
     })
 }
 impl Database{
