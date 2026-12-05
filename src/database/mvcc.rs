@@ -89,10 +89,56 @@ struct State{
 /// have exactly one owning handle (the existing DurableDatabase contract).
 /// Each connect() creates a separate transaction and SQL random state.
 #[derive(Clone)]
-pub struct MvccDatabase{state:Arc<Mutex<State>>,ids:Arc<AtomicU64>,leases:Arc<AtomicUsize>}
-struct SnapshotLease(Arc<AtomicUsize>);
+pub struct MvccDatabase{
+    state:Arc<Mutex<State>>,ids:Arc<AtomicU64>,leases:Arc<AtomicUsize>,
+    next_tx:Arc<AtomicU64>,reservations:Arc<Mutex<BTreeMap<u64,WriteReservation>>>,
+}
+// Row ownership is independent of the physical block permutation.
+// Appenders reserve the table against DDL, not existing rows.
+#[derive(Default)]
+struct WriteReservation{
+    tables:BTreeSet<String>,schemas:BTreeSet<String>,
+    rows:BTreeMap<String,BTreeSet<u64>>,type_ddl:bool,
+}
+impl WriteReservation{
+    fn from_transaction(tx:&Transaction)->Self{
+        Self{
+            tables:tx.schema_writes.iter().chain(tx.writes.keys()).cloned().collect(),
+            schemas:tx.schema_writes.clone(),
+            rows:tx.writes.iter().filter_map(|(name,change)|{
+                let ids=change.touched.difference(&change.created).copied().collect::<BTreeSet<_>>();
+                (!ids.is_empty()).then(||(name.clone(),ids))
+            }).collect(),
+            type_ddl:tx.type_ddl,
+        }
+    }
+    fn empty(&self)->bool{!self.type_ddl&&self.tables.is_empty()}
+    fn check(&self,other:&Self)->Result<(),DatabaseError>{
+        if self.type_ddl||other.type_ddl{
+            return Err(error("transaction conflict: concurrent type catalog write"));
+        }
+        if let Some(name)=self.schemas.intersection(&other.tables).next()
+            .or_else(||other.schemas.intersection(&self.tables).next()){
+            return Err(error(format!("transaction conflict: concurrent schema write to {name}")));
+        }
+        for (name,ids) in &self.rows{
+            if other.rows.get(name).is_some_and(|r|!ids.is_disjoint(r)){
+                return Err(error(format!("transaction conflict: row in {name} is already being modified")));
+            }
+        }
+        Ok(())
+    }
+}
+struct SnapshotLease{
+    count:Arc<AtomicUsize>,id:u64,registry:Arc<Mutex<BTreeMap<u64,WriteReservation>>>,
+}
 impl Drop for SnapshotLease{
-    fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}
+    fn drop(&mut self){
+        // Publication takes coordinator then registry; drop takes
+        // only the registry. Never invert that lock order.
+        self.registry.lock().unwrap_or_else(|e|e.into_inner()).remove(&self.id);
+        self.count.fetch_sub(1,Ordering::AcqRel);
+    }
 }
 impl MvccDatabase{
     pub fn new(limits:Limits)->Self{
@@ -105,6 +151,7 @@ impl MvccDatabase{
         let ids=Arc::new(AtomicU64::new(1));
         let indices=fresh_indices(backend.committed()?,&ids,0)?;
         Ok(Self{ids,leases:Arc::new(AtomicUsize::new(0)),
+            next_tx:Arc::new(AtomicU64::new(1)),reservations:Arc::new(Mutex::new(BTreeMap::new())),
             state:Arc::new(Mutex::new(State{backend,revision:0,type_revision:0,
                 tables:BTreeMap::new(),schemas:BTreeMap::new(),indices}))})
     }
@@ -134,17 +181,63 @@ impl MvccDatabase{
             Backend::Durable(db)=>db.compact()}
     }
     fn start(&self,random:RandomState)->Result<Transaction,DatabaseError>{
+        let id=self.next_tx.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))
+            .map_err(|_|error("SQL transaction identity overflow"))?;
         let (base,mut view,indices,lease)={
             let state=self.lock()?;
             let view=snapshot(state.backend.committed()?)?;
             self.leases.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
                 .map_err(|_|error("SQL snapshot count overflow"))?;
-            (state.revision,view,state.indices.clone(),SnapshotLease(self.leases.clone()))
+            (state.revision,view,state.indices.clone(),SnapshotLease{
+                count:self.leases.clone(),id,registry:self.reservations.clone(),
+            })
         };
         view.random_state=random;
         view.begin()?;
         Ok(Transaction{base,view,indices,ids:self.ids.clone(),writes:BTreeMap::new(),
             schema_writes:BTreeSet::new(),type_ddl:false,failed:false,_lease:lease})
+    }
+    // Validate the completed private statement before exposing its
+    // result (including RETURNING). No SQL is replayed to reserve rows.
+    // Publication retains all existing final constraint checks.
+    fn reserve(&self,tx:&Transaction)->Result<(),DatabaseError>{
+        let next=WriteReservation::from_transaction(tx);
+        if next.empty(){return Ok(());}
+        let state=self.lock()?;
+        state.backend.committed()?;
+        if state.type_revision>tx.base||(tx.type_ddl&&state.revision!=tx.base){
+            return Err(error("transaction conflict: type catalog changed"));
+        }
+        for name in &next.schemas{
+            if state.tables.get(name).copied().unwrap_or(0)>tx.base{
+                return Err(error(format!("transaction conflict: catalog table {name} changed")));
+            }
+        }
+        for name in tx.writes.keys(){
+            if state.schemas.get(name).copied().unwrap_or(0)>tx.base{
+                return Err(error(format!("transaction conflict: table {name} schema changed")));
+            }
+            if state.tables.get(name).copied().unwrap_or(0)<=tx.base{continue;}
+            if let Some(wanted)=next.rows.get(name){
+                let current=state.indices.get(name).ok_or_else(||error("missing committed row index"))?;
+                let mut found=0usize;
+                for row in current.iter().filter(|r|wanted.contains(&r.id)){
+                    if row.version>tx.base{
+                        return Err(error(format!("transaction conflict: row in {name} changed")));
+                    }
+                    found+=1;
+                }
+                if found!=wanted.len(){
+                    return Err(error(format!("transaction conflict: row in {name} deleted or replaced")));
+                }
+            }
+        }
+        let mut registry=self.reservations.lock().map_err(|_|error("SQL MVCC write registry poisoned"))?;
+        for (&owner,other) in registry.iter(){
+            if owner!=tx._lease.id{next.check(other)?;}
+        }
+        registry.insert(tx._lease.id,next);
+        Ok(())
     }
     fn publish(&self,tx:&mut Transaction)->Result<(),DatabaseError>{
         let mut state=self.lock()?;
@@ -352,7 +445,13 @@ impl SqlConnection{
                     if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
                     let result=if matches!(&other,Statement::Begin){
                         Err(error("transaction already active"))
-                    }else{tx.apply(other,text)};
+                    }else{
+                        let write=!matches!(&other,Statement::Select(_));
+                        tx.apply(other,text).and_then(|result|{
+                            if write{self.shared.reserve(tx)?;}
+                            Ok(result)
+                        })
+                    };
                     if result.is_err(){tx.failed=true;}
                     result
                 }
@@ -363,7 +462,12 @@ impl SqlConnection{
             match stmt{
                 Statement::Begin=>{self.active=Some(tx);Ok(ResultSet::Affected(0))},
                 Statement::Commit|Statement::Rollback=>Err(error("no active transaction")),
-                other=>{let result=tx.apply(other,text)?;self.shared.publish(&mut tx)?;Ok(result)}
+                other=>{
+                    let write=!matches!(&other,Statement::Select(_));
+                    let result=tx.apply(other,text)?;
+                    if write{self.shared.reserve(&tx)?;}
+                    self.shared.publish(&mut tx)?;Ok(result)
+                }
             }
         }
     }
@@ -394,8 +498,9 @@ mod tests{
         let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
         a.execute("CREATE TABLE t (x BIGINT)").unwrap();a.execute("INSERT INTO t VALUES (1)").unwrap();
         a.begin().unwrap();b.begin().unwrap();
-        a.execute("UPDATE t SET x=2").unwrap();b.execute("UPDATE t SET x=3").unwrap();
-        a.commit().unwrap();assert!(b.commit().is_err());assert!(b.is_aborted());
+        a.execute("UPDATE t SET x=2").unwrap();
+        assert!(b.execute("UPDATE t SET x=3").is_err());assert!(b.is_aborted());
+        a.commit().unwrap();assert!(b.commit().is_err());
         assert!(b.execute("SELECT x FROM t").is_err());b.rollback().unwrap();
         assert_eq!(rows(&mut b,"SELECT x FROM t"),vec![vec![Value::Integer(2)]]);
     }
@@ -438,8 +543,11 @@ mod tests{
         a.begin().unwrap();b.execute("ALTER TABLE t ADD COLUMN y BIGINT").unwrap();
         assert_eq!(count(&mut a,"t"),0);a.commit().unwrap();
         a.begin().unwrap();a.execute("INSERT INTO t VALUES (1,2)").unwrap();
-        b.execute("ALTER TABLE t ADD COLUMN z BIGINT").unwrap();
-        assert!(a.commit().is_err());a.rollback().unwrap();assert_eq!(count(&mut b,"t"),0);
+        assert!(b.execute("ALTER TABLE t ADD COLUMN z BIGINT").is_err());
+        a.commit().unwrap();assert_eq!(count(&mut b,"t"),1);
+        a.begin().unwrap();b.execute("ALTER TABLE t ADD COLUMN z BIGINT").unwrap();
+        assert!(a.execute("INSERT INTO t VALUES (3,4)").is_err());
+        assert!(a.is_aborted());a.rollback().unwrap();
     }
     #[test]
     fn foreign_key_race_is_rejected(){
@@ -522,7 +630,7 @@ mod tests{
             vec![vec![Value::Integer(3)],vec![Value::Integer(5)]]);
         a.begin().unwrap();b.begin().unwrap();
         a.execute("DELETE FROM t WHERE x=3").unwrap();
-        b.execute("UPDATE t SET x=7 WHERE x=3").unwrap();
+        assert!(b.execute("UPDATE t SET x=7 WHERE x=3").is_err());
         a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
     }
     #[test]
@@ -583,7 +691,7 @@ mod tests{
                  vec![Value::Integer(3),Value::Text(Arc::from("gamma"))]]);
         a.begin().unwrap();b.begin().unwrap();
         a.execute("INSERT INTO t VALUES (1,'x') ON CONFLICT (id) DO UPDATE SET s=EXCLUDED.s").unwrap();
-        b.execute("UPDATE t SET s='y' WHERE id=1").unwrap();
+        assert!(b.execute("UPDATE t SET s='y' WHERE id=1").is_err());
         a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
     }
     #[test]
@@ -609,7 +717,8 @@ mod tests{
         b.commit().unwrap();a.commit().unwrap();
         assert_eq!(count(&mut a,"t"),1);assert_eq!(count(&mut a,"u"),1);
         a.begin().unwrap();b.begin().unwrap();
-        a.execute("CREATE TABLE v (x BIGINT)").unwrap();b.execute("CREATE TABLE v (x BIGINT)").unwrap();
+        a.execute("CREATE TABLE v (x BIGINT)").unwrap();
+        assert!(b.execute("CREATE TABLE v (x BIGINT)").is_err());
         a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
     }
     #[cfg(unix)]
@@ -633,5 +742,88 @@ mod tests{
         let db=MvccDatabase::open(&path,Limits::default()).unwrap();
         assert_eq!(count(&mut db.connect(),"t"),0);drop(db);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod statement_conflict_tests{
+    use super::*;
+    use crate::database::Value;
+
+    fn setup()->MvccDatabase{
+        let db=MvccDatabase::default();
+        let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,0),(2,0)").unwrap();
+        db
+    }
+    fn value(c:&mut SqlConnection,id:u64)->Value{
+        let ResultSet::Rows{rows,..}=c.execute(&format!("SELECT v FROM t WHERE id={id}")).unwrap()else{panic!("rows")};
+        rows[0][0].clone()
+    }
+    #[test]
+    fn conflicting_returning_never_exposes_uncommitted_result(){
+        let db=setup();let mut a=db.connect();let mut b=db.connect();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("UPDATE t SET v=10 WHERE id=1 RETURNING v").unwrap();
+        assert!(b.execute("DELETE FROM t WHERE id=1 RETURNING id").is_err());
+        assert!(b.is_aborted());assert!(b.commit().is_err());
+        assert_eq!(value(&mut db.connect(),1),Value::Integer(0));
+        a.commit().unwrap();b.execute("ABORT").unwrap();
+        assert_eq!(value(&mut b,1),Value::Integer(10));
+    }
+    #[test]
+    fn stale_snapshot_conflicts_at_statement_but_disjoint_write_succeeds(){
+        let db=setup();let mut a=db.connect();let mut b=db.connect();
+        a.begin().unwrap();
+        b.execute("UPDATE t SET v=3 WHERE id=1").unwrap();
+        a.execute("UPDATE t SET v=4 WHERE id=2").unwrap();
+        a.commit().unwrap();
+        assert_eq!(value(&mut b,2),Value::Integer(4));
+        a.begin().unwrap();b.execute("DELETE FROM t WHERE id=1").unwrap();
+        assert!(a.execute("UPDATE t SET v=7 WHERE id=1").is_err());
+        assert!(a.is_aborted());a.rollback().unwrap();
+    }
+    #[test]
+    fn rollback_and_connection_drop_release_write_ownership(){
+        let db=setup();let mut a=db.connect();let mut b=db.connect();
+        a.begin().unwrap();a.execute("UPDATE t SET v=1 WHERE id=1").unwrap();
+        a.rollback().unwrap();
+        b.begin().unwrap();b.execute("UPDATE t SET v=2 WHERE id=1").unwrap();
+        drop(b);
+        assert_eq!(db.active_snapshots(),0);
+        a.execute("UPDATE t SET v=3 WHERE id=1").unwrap();
+        assert_eq!(value(&mut a,1),Value::Integer(3));
+        assert!(db.reservations.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn type_catalog_reservation_blocks_writes_but_not_readers(){
+        let db=setup();let mut a=db.connect();let mut b=db.connect();
+        a.begin().unwrap();a.execute("CREATE TYPE custom_id AS BIGINT").unwrap();
+        assert_eq!(value(&mut b,1),Value::Integer(0));
+        assert!(b.execute("INSERT INTO t VALUES (3,0)").is_err());
+        a.rollback().unwrap();
+        b.execute("INSERT INTO t VALUES (3,0)").unwrap();
+        assert_eq!(value(&mut b,3),Value::Integer(0));
+    }
+    #[test]
+    fn competing_same_row_writers_only_one_statement_succeeds(){
+        let db=setup();
+        let start=Arc::new(std::sync::Barrier::new(2));
+        let done=Arc::new(std::sync::Barrier::new(2));
+        let handles=(1..=2).map(|v|{
+            let db=db.clone();let start=start.clone();let done=done.clone();
+            std::thread::spawn(move||{
+                let mut c=db.connect();c.begin().unwrap();start.wait();
+                let ok=c.execute(&format!("UPDATE t SET v={v} WHERE id=1")).is_ok();
+                done.wait();
+                if ok{c.commit().unwrap();}else{c.rollback().unwrap();}
+                ok
+            })
+        }).collect::<Vec<_>>();
+        assert_eq!(handles.into_iter().map(|h|h.join().unwrap()).filter(|v|*v).count(),1);
+        assert_eq!(db.active_snapshots(),0);
+        assert!(db.reservations.lock().unwrap().is_empty());
     }
 }

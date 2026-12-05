@@ -2536,9 +2536,9 @@ impl Parser<'_> {
         }else if self.eat("start"){
             self.word("transaction")?;Ok(Statement::Begin)
         }else if self.eat("commit"){
-            self.eat("work");Ok(Statement::Commit)
-        }else if self.eat("rollback"){
-            self.eat("work");Ok(Statement::Rollback)
+            if !self.eat("transaction"){self.eat("work");}Ok(Statement::Commit)
+        }else if self.eat("rollback")||self.eat("abort"){
+            if !self.eat("transaction"){self.eat("work");}Ok(Statement::Rollback)
         }else if self.eat("create"){
             if self.eat("type"){
                 let name=self.base_object_name()?;
