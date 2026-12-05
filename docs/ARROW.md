@@ -35,8 +35,19 @@ let batch = db.query_arrow("SELECT x FROM copy")?;
   No SQL text generation or external database is used.
 - DurableDatabase publishes imports through the physical WAL in autocommit;
   use SqlConnection for explicit MVCC transactions, concurrent appends and rollback.
-- C Stream import/export transfers an owned descriptor; a full DuckDB C ABI
-  and Python/R driver integration are separate obligations.
+- C Stream import/export transfers an owned descriptor. The native
+  `arrow-ffi` ABI exposes `rd_arrow_query`, `rd_arrow_table`,
+  `rd_arrow_import`, `rd_arrow_register` and `rd_arrow_unregister`.
+  These are RustedDuck symbols, not a DuckDB binary ABI.
+- `SqlConnection::register_arrow(name, reader)` consumes the reader into
+  a session-local read-only native relation. SELECT and typed/Arrow reads
+  resolve the registered name; unregister removes it. Registrations are
+  independent of transaction rollback and never enter the WAL. Persistent
+  name collisions fail; write statements do not resolve registrations.
+- On little-endian hosts, a base-table batch consisting entirely of
+  native flat BIGINT lanes shares the existing signed values and validity
+  allocations with Arrow. The exported batch retains the immutable owner.
+  Compressed lanes, other types and mixed blocks use the conversion path.
 
 ## Type scope
 
@@ -53,7 +64,11 @@ logical types. Unsupported types and nonrepresentable values fail explicitly.
 Recursive STRUCT, MAP, LIST, fixed-size ARRAY and nonempty TUPLE use
 native Arrow child arrays. Dense UNION exports reserve a separate outer
 NULL arm; sparse and dense external UNION imports retain selected members
-with supported schemas. Up to 127 native union members can be exported.
+with supported schemas. Native UNIONs with 128–255 members use a
+two-level dense UNION with groups of at most 127 members and
+`rustedduck.wide_union.v1` metadata. This preserves the complete native
+tag and outer NULL, but external consumers see nested union groups
+unless they understand that metadata; it is not a flat Arrow UNION.
 ENUM exports include a string dictionary and bounded metadata for the full
 ordered native domain (including unused labels); unannotated dictionaries
 remain ordinary scalar imports. JSON uses the canonical arrow.json UTF-8
@@ -64,7 +79,9 @@ map keys remain non-null and unique.
 Import accepts exact Date64, all Arrow time units, timezone-bearing timestamps
 (normalized to UTC microseconds), duration and interval units, Float16,
 Decimal32/64/128/256 up to native precision 38, fixed-size binary and list
-views. Overflow, non-midnight Date64 and sub-microsecond precision loss
+views. Run-end encoded arrays with signed 16-, 32- and 64-bit run ends
+are decoded by physical index, including slices and null run values.
+Overflow, non-midnight Date64 and sub-microsecond precision loss
 are rejected. TIMETZ uses rustedduck.timetz UTF-8 extension storage;
 BITSTRING uses rustedduck.bitstring.v1 binary storage with validated native
 bit length/padding. These two extensions are RustedDuck-specific, not
@@ -73,9 +90,11 @@ not retained by the native UTC domain.
 
 ## Remaining obligations
 
-Remaining Arrow encodings, SQL Arrow registration/scan interfaces,
-DuckDB-specific Arrow C API and language bindings, zero-copy-compatible
-physical lanes and cross-implementation conformance tests.
+Remaining Arrow encodings and logical-domain gaps (including untyped
+Arrow Null), full DuckDB-compatible registration semantics (including
+query-derived writes and lazy scanning), DuckDB-specific Arrow C ABI and
+language bindings, zero-copy import and additional physical export lanes,
+and cross-implementation conformance tests.
 IPC parsing uses arrow-rs; the adapter applies native resource bounds
 after decoding record batches, not as a pre-allocation sandbox.
 The code is source-level implementation only until local build and tests
