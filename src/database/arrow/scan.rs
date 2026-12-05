@@ -703,7 +703,9 @@ impl ArrowSqlScan{
     pub(in crate::database) fn open_partition_join(left:&dyn ArrowScanSource,right:&dyn ArrowScanSource,q:&Select,limits:Limits)->Result<Option<Self>,DatabaseError>{
         let ls=left.schema();let rs=right.schema();
         registration_schema(ls.as_ref())?;registration_schema(rs.as_ref())?;
-        let Some(keys)=partition_join::bind(q,[ls.as_ref(),rs.as_ref()])?else{return Ok(None);};
+        let schemas=[ls.as_ref(),rs.as_ref()];
+        let Some(mut keys)=partition_join::bind(q,schemas)?else{return Ok(None);};
+        let projection=partition_join::projection(q,schemas)?;keys.remap(&projection)?;
         let mut query=q.clone();query.relations[0].table=partition_join::LEFT.into();query.relations[1].table=partition_join::RIGHT.into();
         query.main_tables.clear();query.order.clear();query.offset=0;query.limit=None;query.distinct=None;
         let mut db=Database::new(limits);
@@ -717,7 +719,8 @@ impl ArrowSqlScan{
         let sort_cap=if let Some(n)=q.limit{q.offset.checked_add(n).ok_or_else(||error("Arrow sort bound overflow"))?}else{limits.max_factor_rows};
         if !sort.is_empty()&&sort_cap>limits.max_factor_rows{return Err(error("Arrow sort row limit"));}
         let empty=q.limit==Some(0);
-        let lq=partition_join::side_query(q,0,empty);let rq=partition_join::side_query(q,1,empty);
+        let lq=partition_join::side_query(q,0,empty,ls.as_ref(),&projection[0],partition_join::side_filter(q,schemas,0)?);
+        let rq=partition_join::side_query(q,1,empty,rs.as_ref(),&projection[1],partition_join::side_filter(q,schemas,1)?);
         let Some(left)=Self::open(left,ls.clone(),partition_join::LEFT,&lq,limits)?else{return Ok(None);};
         let Some(right)=Self::open(right,rs.clone(),partition_join::RIGHT,&rq,limits)?else{return Ok(None);};
         let visible=ls.fields().len()+if q.joins[0].existence(){0}else{rs.fields().len()};
