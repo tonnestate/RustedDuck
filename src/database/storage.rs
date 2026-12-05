@@ -629,20 +629,73 @@ impl Database{
         self.paired_catalog_digest(Some(name),max).map(Some)
     }
     fn paired_catalog_digest(&self,table:Option<&str>,max:u64)->Result<([u8;32],u64),DatabaseError>{
-        use sha2::{Digest,Sha256};
-        struct Sink{hash:Sha256,bytes:u64,max:u64}
-        impl Write for Sink{
-            fn write(&mut self,bytes:&[u8])->io::Result<usize>{
-                let n=self.bytes.checked_add(bytes.len() as u64).ok_or_else(||invalid("paired snapshot bytes"))?;
-                if n>self.max{return Err(invalid("paired snapshot byte limit"));}
-                self.hash.update(bytes);self.bytes=n;Ok(bytes.len())
-            }
-            fn flush(&mut self)->io::Result<()>{Ok(())}
-        }
-        let mut sink=Sink{hash:Sha256::new(),bytes:0,max};
-        encode_selected(self,&mut sink,None,table)?;
-        Ok((sink.hash.finalize().into(),sink.bytes))
+        paired_digest(max,|sink|encode_selected(self,sink,None,table))
     }
+    /// Fingerprint one ordered set of logical BIGINT lanes and the entire
+    /// table schema. Row count, block boundaries and validity bits are
+    /// included. Other column values are deliberately excluded.
+    pub(crate) fn paired_column_digest(&self,name:&str,columns:&BTreeSet<String>,max:u64)
+        ->Result<Option<([u8;32],u64)>,DatabaseError>{
+        let Some(entry)=self.catalog.get(name)else{return Ok(None);};
+        if columns.is_empty()||entry.types.iter().any(|t|*t!=LogicalType::BigInt)||
+            !entry.keys.is_empty()||!entry.checks.is_empty()||!entry.foreign.is_empty(){
+            return Ok(None);
+        }
+        let mut lanes=Vec::with_capacity(columns.len());
+        for column in columns{
+            let mut found=entry.names.iter().enumerate().filter(|(_,n)|*n==column);
+            let Some((i,_))=found.next()else{return Ok(None);};
+            if found.next().is_some(){return Ok(None);}
+            lanes.push(i);
+        }
+        paired_digest(max,|sink|{
+            let mut e=Encoder::new(sink);
+            e.put(b"RDCOLP01")?;
+            write_type_aliases(&mut e,&self.type_aliases)?;
+            e.name(name)?;
+            e.count(entry.names.len())?;
+            for (n,t) in entry.names.iter().zip(&entry.types){
+                e.name(n)?;write_type(&mut e,*t)?;
+            }
+            write_defaults(&mut e,entry)?;
+            write_not_null(&mut e,entry)?;
+            e.count(lanes.len())?;
+            for &lane in &lanes{e.count(lane)?;}
+            e.count(entry.rows)?;e.count(entry.table.block_count())?;
+            let mut observed=0usize;
+            for id in 0..entry.table.block_count(){
+                let block=entry.table.block_at(id)?;
+                let n=block.row_count();
+                if n==0||n>BLOCK_ROWS||block.column_count()!=entry.names.len(){
+                    return Err(invalid("invalid column scope block").into());
+                }
+                observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
+                e.count(n)?;
+                for &lane in &lanes{write_column(&mut e,block.column(lane).expect("bound column"),false)?;}
+            }
+            if observed!=entry.rows{return Err(invalid("column scope row count mismatch").into());}
+            e.finish()?;Ok(())
+        }).map(Some)
+    }
+}
+
+struct PairedDigestSink{hash:sha2::Sha256,bytes:u64,max:u64}
+impl Write for PairedDigestSink{
+    fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+        use sha2::Digest;
+        let n=self.bytes.checked_add(bytes.len() as u64).ok_or_else(||invalid("paired snapshot bytes"))?;
+        if n>self.max{return Err(invalid("paired snapshot byte limit"));}
+        self.hash.update(bytes);self.bytes=n;Ok(bytes.len())
+    }
+    fn flush(&mut self)->io::Result<()>{Ok(())}
+}
+fn paired_digest(max:u64,encode:impl FnOnce(&mut PairedDigestSink)->Result<(),DatabaseError>)
+    ->Result<([u8;32],u64),DatabaseError>{
+    use sha2::Digest;
+    let mut sink=PairedDigestSink{hash:sha2::Sha256::new(),bytes:0,max};
+    encode(&mut sink)?;
+    Ok((sink.hash.finalize().into(),sink.bytes))
+
 }
 
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
