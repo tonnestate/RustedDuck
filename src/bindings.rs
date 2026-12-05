@@ -212,6 +212,71 @@ pub unsafe extern "C" fn rd_execute(id:u64,sql:*const u8,len:usize,out:*mut u64)
         unsafe{put(out,result_id)?;}Ok(OK)
     })
 }
+// Standard Arrow C Stream transport over the native connection handle.
+// This is an additive RustedDuck ABI, not a DuckDB binary ABI alias.
+#[cfg(feature="arrow-ffi")]
+use crate::database::arrow::{ffi,ImportMode};
+#[cfg(feature="arrow-ffi")]
+type ArrowStream=ffi::FFI_ArrowArrayStream;
+
+/// out must point to writable, uninitialized or released ArrowArrayStream
+/// storage. On success ownership passes to the caller.
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_arrow_query(id:u64,sql:*const u8,len:usize,out:*mut ArrowStream)->i32{
+    boundary(||{
+        output(out)?;
+        let sql=unsafe{input(sql,len,MAX_SQL)?};
+        let c=connection(id)?;
+        let batch=c.lock().map_err(|_|poisoned())?.query_arrow(sql).map_err(db_fault)?;
+        let schema=batch.schema();
+        let reader=arrow_array::RecordBatchIterator::new(vec![Ok(batch)],schema);
+        let stream=ffi::export_stream(reader);
+        unsafe{out.write(stream);}
+        Ok(OK)
+    })
+}
+
+/// Export the immutable native table snapshot; the stream may outlive
+/// the database and connection handles. Same output contract as rd_arrow_query.
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_arrow_table(id:u64,schema:*const u8,schema_len:usize,table:*const u8,table_len:usize,out:*mut ArrowStream)->i32{
+    boundary(||{
+        output(out)?;
+        let schema=unsafe{input(schema,schema_len,MAX_PATH)?};
+        let table=unsafe{input(table,table_len,MAX_PATH)?};
+        let c=connection(id)?;
+        let reader=c.lock().map_err(|_|poisoned())?.arrow_table(schema,table).map_err(db_fault)?;
+        let stream=ffi::export_stream(reader);
+        unsafe{out.write(stream);}
+        Ok(OK)
+    })
+}
+
+/// Import a producer-owned Arrow C Stream into native SQL storage.
+/// mode=0 creates a table, mode=1 appends. Once ownership is moved from
+/// stream it is released even on an import error. Producer callbacks must
+/// satisfy the Arrow C Stream contract and must not re-enter this connection.
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_arrow_import(id:u64,schema:*const u8,schema_len:usize,table:*const u8,table_len:usize,mode:u32,stream:*mut ArrowStream,rows:*mut u64)->i32{
+    boundary(||{
+        output(stream)?;output(rows)?;
+        let mode=match mode{0=>ImportMode::Create,1=>ImportMode::Append,_=>return Err(argument("invalid Arrow import mode"))};
+        let schema=unsafe{input(schema,schema_len,MAX_PATH)?};
+        let table=unsafe{input(table,table_len,MAX_PATH)?};
+        let c=connection(id)?;
+        let mut c=c.lock().map_err(|_|poisoned())?;
+        unsafe{put(rows,0)?;}
+        let owned=unsafe{ArrowStream::from_raw(stream)};
+        let reader=ffi::import_stream(owned).map_err(|e|fault(ERROR,e.to_string()))?;
+        let n=c.import_arrow(schema,table,reader,mode).map_err(db_fault)?;
+        unsafe{put(rows,n as u64)?;}
+        Ok(OK)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rd_result_close(id:u64)->i32{
     boundary(||close(id,|v|matches!(v,Slot::Result(_)|Slot::TypedResult(..))))
@@ -338,6 +403,26 @@ mod tests{
         assert_eq!(unsafe{rd_cell(r,row,col,&mut tag,data.as_mut_ptr(),n,&mut n)},OK);
         (tag,data)
     }
+    #[cfg(feature="arrow-ffi")]
+    #[test]
+    fn native_arrow_stream_query_and_import_transfer_ownership(){unsafe{
+        use arrow_array::{Array,Int64Array};
+        let db=open();let c=connect(db);
+        assert_eq!(rd_result_close(execute(c,"CREATE TABLE t(x BIGINT)")),OK);
+        assert_eq!(rd_result_close(execute(c,"INSERT INTO t VALUES (7),(NULL)")),OK);
+        let query="SELECT x FROM t";
+        let mut stream=ArrowStream::empty();
+        assert_eq!(rd_arrow_query(c,query.as_ptr(),query.len(),&mut stream),OK);
+        let mut count=0;
+        assert_eq!(rd_arrow_import(c,b"main".as_ptr(),4,b"copy".as_ptr(),4,0,&mut stream,&mut count),OK);
+        assert_eq!(count,2);
+        let mut output=ArrowStream::empty();
+        assert_eq!(rd_arrow_table(c,b"main".as_ptr(),4,b"copy".as_ptr(),4,&mut output),OK);
+        assert_eq!(rd_connection_close(c),OK);assert_eq!(rd_database_close(db),OK);
+        let batches=ffi::import_stream(output).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        let a=batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(a.value(0),7);assert!(a.is_null(1));
+    }}
     #[test]
     fn native_connections_share_mvcc_and_results_survive_connection_close(){unsafe{
         let db=open();let a=connect(db);let b=connect(db);
