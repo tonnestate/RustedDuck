@@ -44,6 +44,8 @@ pub struct SqlFreshnessReport{
     pub hashed_lane_blocks:usize,
     pub reused_lane_blocks:usize,
     pub warm_lane_blocks:usize,
+    /// Best-effort durable memo for the current SQL identity.
+    pub lane_memo_persisted:bool,
 }
 #[derive(Clone,Debug)]
 pub struct SqlObservationCheck{
@@ -233,7 +235,7 @@ pub(super) fn audit(db:&Database,store:&VersionStore,revision:UnifiedRevision,at
         hashed_table_bytes:table_cache.used+table_cache.block_cache.bytes,
         checked_column_scopes:table_cache.values.keys().filter(|(_,columns)|columns.is_some()).count()+table_cache.block_values.len(),
         hashed_lane_blocks:table_cache.block_cache.lane_blocks,reused_lane_blocks:table_cache.block_cache.reused_lane_blocks,
-        warm_lane_blocks:table_cache.block_cache.warm_lane_blocks};
+        warm_lane_blocks:table_cache.block_cache.warm_lane_blocks,lane_memo_persisted:false};
     Ok((report,table_cache.block_cache.into_memo()))
 }
 
@@ -352,8 +354,9 @@ impl UnifiedDatabase{
         ->Result<SqlFreshnessReport>{
         let revision=self.revision()?;
         let mut warm=self.lane_memo.lock().unwrap_or_else(|e|e.into_inner());
-        let (report,next)=audit(db,store,revision,at,max_entries,self.limits,&warm)?;
-        *warm=next;
+        let (mut report,next)=audit(db,store,revision,at,max_entries,self.limits,&warm.memo)?;
+        warm.replace(&self.root,self.head,next);
+        report.lane_memo_persisted=warm.persisted;
         Ok(report)
     }
     /// Recheck a particular observation only with caller-supplied SQL
