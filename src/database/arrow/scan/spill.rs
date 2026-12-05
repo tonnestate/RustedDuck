@@ -173,7 +173,7 @@ impl SpillMerge{
         if buffers.saturating_add(self.head_bytes)>MAX_BATCH_BYTES{return Err(error("Arrow spill merge memory limit"));}
         Ok(())
     }
-    fn pop(&mut self)->Result<Option<Vec<Value>>,DatabaseError>{
+    pub(super) fn pop(&mut self)->Result<Option<Vec<Value>>,DatabaseError>{
         let Some(head)=self.heap.pop()else{return Ok(None);};
         self.head_bytes=self.head_bytes.saturating_sub(charge(&head.row));
         self.advance(head.run)?;Ok(Some(head.row))
