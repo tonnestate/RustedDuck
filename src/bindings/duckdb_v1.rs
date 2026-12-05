@@ -558,6 +558,67 @@ pub unsafe extern "C" fn duckdb_bind_blob(p:*mut DuckHandle,i:u64,data:*const c_
 pub extern "C" fn duckdb_is_finite_date(v:DuckDate)->bool{v.days!=i32::MAX&&v.days!= -i32::MAX}
 #[no_mangle]
 pub extern "C" fn duckdb_is_finite_timestamp(v:DuckTimestamp)->bool{v.micros!=i64::MAX&&v.micros!= -i64::MAX}
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckDateParts{pub year:i32,pub month:i8,pub day:i8}
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckTimeParts{pub hour:i8,pub min:i8,pub sec:i8,pub micros:i32}
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckTimestampParts{pub date:DuckDateParts,pub time:DuckTimeParts}
+
+fn date_parts(days:i32)->Option<DuckDateParts>{
+    if matches!(days,i32::MIN|i32::MAX){return None;}
+    let text=crate::temporal::format_date(days);
+    let (text,bc)=text.strip_suffix(" (BC)").map_or((text.as_str(),false),|t|(t,true));
+    let mut fields=text.split('-');
+    let year=fields.next()?.parse::<i32>().ok()?;
+    Some(DuckDateParts{year:if bc{1-year}else{year},month:fields.next()?.parse().ok()?,day:fields.next()?.parse().ok()?})
+}
+fn date_from_parts(d:DuckDateParts)->Option<i32>{
+    if !(1..=12).contains(&d.month)||!(1..=31).contains(&d.day){return None;}
+    let text=if d.year<=0{format!("{:04}-{:02}-{:02} (BC)",1i64-i64::from(d.year),d.month,d.day)}
+        else{format!("{:04}-{:02}-{:02}",d.year,d.month,d.day)};
+    crate::temporal::parse_date(&text).ok()
+}
+fn time_parts(n:i64)->Option<DuckTimeParts>{
+    checked_time(n)?;
+    let seconds=n/1_000_000;
+    Some(DuckTimeParts{hour:(seconds/3600) as i8,min:(seconds/60%60) as i8,sec:(seconds%60) as i8,micros:(n%1_000_000) as i32})
+}
+fn time_from_parts(t:DuckTimeParts)->Option<i64>{
+    if !(0..=24).contains(&t.hour)||!(0..60).contains(&t.min)||!(0..60).contains(&t.sec)||!(0..1_000_000).contains(&t.micros){return None;}
+    checked_time(((i64::from(t.hour)*60+i64::from(t.min))*60+i64::from(t.sec))*1_000_000+i64::from(t.micros))
+}
+#[no_mangle]pub extern "C" fn duckdb_from_date(v:DuckDate)->DuckDateParts{
+    import_date(v.days).and_then(date_parts).unwrap_or_default()
+}
+#[no_mangle]pub extern "C" fn duckdb_to_date(v:DuckDateParts)->DuckDate{
+    DuckDate{days:date_from_parts(v).and_then(export_date).unwrap_or_default()}
+}
+#[no_mangle]pub extern "C" fn duckdb_from_time(v:DuckTime)->DuckTimeParts{
+    time_parts(v.micros).unwrap_or_default()
+}
+#[no_mangle]pub extern "C" fn duckdb_to_time(v:DuckTimeParts)->DuckTime{
+    DuckTime{micros:time_from_parts(v).unwrap_or_default()}
+}
+#[no_mangle]pub extern "C" fn duckdb_from_timestamp(v:DuckTimestamp)->DuckTimestampParts{
+    let Some(n)=import_timestamp(v.micros).filter(|n|!matches!(*n,i64::MIN|i64::MAX))else{return DuckTimestampParts::default();};
+    let Some(date)=i32::try_from(n.div_euclid(crate::temporal::MICROS_PER_DAY)).ok().and_then(date_parts)else{return DuckTimestampParts::default();};
+    let Some(time)=time_parts(n.rem_euclid(crate::temporal::MICROS_PER_DAY))else{return DuckTimestampParts::default();};
+    DuckTimestampParts{date,time}
+}
+#[no_mangle]pub extern "C" fn duckdb_to_timestamp(v:DuckTimestampParts)->DuckTimestamp{
+    let n=date_from_parts(v.date).zip(time_from_parts(v.time))
+        .and_then(|(d,t)|i64::try_from(i128::from(d)*i128::from(crate::temporal::MICROS_PER_DAY)+i128::from(t)).ok())
+        .filter(|n|!matches!(*n,i64::MIN|i64::MAX)).and_then(export_timestamp);
+    DuckTimestamp{micros:n.unwrap_or_default()}
+}
+#[no_mangle]pub extern "C" fn duckdb_is_finite_timestamp_s(v:DuckTimestampS)->bool{duckdb_is_finite_timestamp(DuckTimestamp{micros:v.seconds})}
+#[no_mangle]pub extern "C" fn duckdb_is_finite_timestamp_ms(v:DuckTimestampMs)->bool{duckdb_is_finite_timestamp(DuckTimestamp{micros:v.millis})}
+#[no_mangle]pub extern "C" fn duckdb_is_finite_timestamp_ns(v:DuckTimestampNs)->bool{duckdb_is_finite_timestamp(DuckTimestamp{micros:v.nanos})}
+
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_execute_prepared(p:*mut DuckHandle,out:*mut DuckResult)->u32{
     if !out.is_null()&&output(out).is_err(){return 1;}
@@ -2126,6 +2187,26 @@ mod tests{
         assert_eq!(t.read::<i64>(0).unwrap(),-i64::MAX);
         assert_eq!(t.read_value(0).unwrap(),Value::TimestampNs(i64::MIN));
         t.write(0,i64::MIN).unwrap();assert!(t.read_value(0).is_err());
+    }
+    #[test]fn civil_temporal_abi_roundtrips_and_invalid_parts(){
+        assert_eq!(std::mem::size_of::<DuckDateParts>(),8);
+        assert_eq!(std::mem::size_of::<DuckTimeParts>(),8);
+        assert_eq!(std::mem::size_of::<DuckTimestampParts>(),16);
+        for d in [-719528,-1,0,11016,20000]{
+            let parts=duckdb_from_date(DuckDate{days:d});
+            assert_eq!(duckdb_to_date(parts).days,d);
+        }
+        assert_eq!(duckdb_to_date(DuckDateParts{year:2025,month:2,day:29}).days,0);
+        let t=DuckTime{micros:crate::temporal::MICROS_PER_DAY};
+        assert_eq!(duckdb_to_time(duckdb_from_time(t)),t);
+        assert_eq!(duckdb_to_time(DuckTimeParts{hour:24,min:1,sec:0,micros:0}).micros,0);
+        for n in [-86_400_000_001,-1,0,1,1_234_567,i64::MIN+2,i64::MAX-1]{
+            let ts=DuckTimestamp{micros:n};
+            assert_eq!(duckdb_to_timestamp(duckdb_from_timestamp(ts)),ts);
+        }
+        assert!(!duckdb_is_finite_timestamp_s(DuckTimestampS{seconds:-i64::MAX}));
+        assert!(!duckdb_is_finite_timestamp_ms(DuckTimestampMs{millis:i64::MAX}));
+        assert!(duckdb_is_finite_timestamp_ns(DuckTimestampNs{nanos:0}));
     }
     #[test]fn temporal_abi_coordinates_do_not_alias_infinity(){
         assert_eq!(import_date(-i32::MAX),Some(i32::MIN));
