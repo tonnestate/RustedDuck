@@ -62,7 +62,7 @@ impl Arbiter{
 pub(super) fn targets(entry:&Entry,action:&ConflictAction)->Result<Vec<Arbiter>,DatabaseError>{
     let target=match action{
         ConflictAction::Error=>return Ok(Vec::new()),
-        ConflictAction::Ignore(target)|ConflictAction::Update(target,_)=>target.as_ref(),
+        ConflictAction::Ignore(target)|ConflictAction::Update(target,..)=>target.as_ref(),
         ConflictAction::Replace=>None,
     };
     let immediate=entry.keys.iter().filter(|key|key.unique&&!key.deferred).collect::<Vec<_>>();
@@ -262,7 +262,7 @@ fn bind_assignments(entry:&Entry,table:&str,dictionary:&mut Dictionary,action:&C
             }
             return Ok(plan);
         }
-        ConflictAction::Update(_,assignments)=>assignments,
+        ConflictAction::Update(_,assignments,_)=>assignments,
         _=>return Err(error("invalid UPSERT action")),
     };
     for (name,value) in assignments{
@@ -286,10 +286,55 @@ fn bind_assignments(entry:&Entry,table:&str,dictionary:&mut Dictionary,action:&C
     if plan.is_empty(){return Err(error("empty UPSERT assignment"));}
     Ok(plan)
 }
+// WHERE is evaluated on actual conflicts only, before recording the
+// mutation trace. A false/UNKNOWN predicate never inserts the rejected
+// candidate and never creates an MVCC write reservation.
+fn bind_guard(entry:&Entry,table:&str,action:&ConflictAction)
+    ->Result<Option<super::typed_arithmetic::JoinExpression>,DatabaseError>{
+    let ConflictAction::Update(_,_,Some(source))=action else{return Ok(None);};
+    let expression=crate::sql::parse_index_expression(source).map_err(DatabaseError::Sql)?;
+    let types=entry.types.iter().chain(&entry.types).copied().collect::<Vec<_>>();
+    let resolve=|name:&crate::sql::Name|->Result<crate::optimizer::ColumnRef,DatabaseError>{
+        let offset=match name.qualifier.as_deref(){
+            Some("excluded")=>entry.types.len(),
+            None=>0,
+            Some(q) if q==crate::sql::object_leaf(table)=>0,
+            _=>return Err(error("unknown UPSERT predicate qualifier")),
+        };
+        let col=entry.names.iter().position(|n|n==&name.column).ok_or_else(||error("unknown UPSERT predicate column"))?;
+        Ok(crate::optimizer::ColumnRef{relation:0,column:offset+col})
+    };
+    Ok(Some(super::typed_arithmetic::JoinExpression::bind_mutation_guard(&expression,&types,&resolve)?))
+}
+fn apply_guard(entry:&Entry,guard:&super::typed_arithmetic::JoinExpression,
+    patches:&mut BTreeMap<usize,BTreeMap<usize,Row>>,dictionary:&mut Dictionary,work:&mut usize)
+    ->Result<(),DatabaseError>{
+    let width=entry.table.column_count();
+    for (&id,patch) in patches.iter_mut(){
+        let old=entry.table.block_at(id)?;
+        let n=patch.len();
+        charge(work,n.saturating_mul(width).saturating_mul(2))?;
+        let rows=patch.keys().copied().collect::<Vec<_>>();
+        let mut columns=(0..width).map(|lane|old.column(lane).expect("bound UPSERT column").take(&rows))
+            .collect::<Result<Vec<_>,_>>().map_err(QueryError::from)?;
+        for lane in 0..width{
+            columns.push(crate::representation::choose(patch.values().map(|row|row[lane]).collect()));
+        }
+        let block=PredicateBlock::from_columns(n,columns,cache_limit()).map_err(QueryError::from)?;
+        let mut evaluated=0;
+        let result=guard.eval(&block,None,n,&mut evaluated,dictionary)?;
+        charge(work,evaluated)?;
+        let [column]=result.as_slice()else{return Err(error("UPSERT predicate result width"));};
+        let mut pos=0;
+        patch.retain(|_,_|{let accept=column.get(pos)==Some(1);pos+=1;accept});
+    }
+    patches.retain(|_,patch|!patch.is_empty());Ok(())
+}
 // SELECT with an empty result still binds every assignment. Durable
 // execution can then elide the empty materialized statement safely.
 pub(super) fn validate_assignments(entry:&Entry,table:&str,action:&ConflictAction)->Result<(),DatabaseError>{
-    bind_assignments(entry,table,&mut entry.dictionary.clone(),action).map(|_|())
+    bind_assignments(entry,table,&mut entry.dictionary.clone(),action)?;
+    bind_guard(entry,table,action)?;Ok(())
 }
 fn extend_ranges(ranges:&mut [Option<(i64,i64)>],block:&PredicateBlock){
     for (i,r) in ranges.iter_mut().enumerate(){
@@ -319,6 +364,7 @@ pub(super) fn upsert(entry:&mut Entry,table:&str,arbiters:&[Arbiter],rows:Vec<Ro
         return Err(error("UPSERT candidate cell limit"));
     }
     let plan=bind_assignments(entry,table,&mut dictionary,&action)?;
+    let guard=bind_guard(entry,table,&action)?;
     if rows.is_empty(){
         if let Some(t)=trace{t.order.extend(0..entry.rows);}
         return Ok(output.finish(0));
@@ -341,6 +387,9 @@ pub(super) fn upsert(entry:&mut Entry,table:&str,arbiters:&[Arbiter],rows:Vec<Ro
             }
         }
         inserts.push(row);
+    }
+    if let Some(guard)=&guard{
+        apply_guard(entry,guard,&mut patches,&mut dictionary,&mut work)?;
     }
     if let Some(t)=trace.as_deref_mut(){
         let disk_count=entry.table.disk_count();

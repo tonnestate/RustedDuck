@@ -1676,3 +1676,40 @@ mod upsert_assignment_tests{
         assert_eq!(rows(&mut c,"SELECT v,s,old FROM t"),vec![vec![Value::Null,Value::Text("new".into()),Value::Text("old".into())]]);
     }
 }
+
+#[cfg(test)]
+mod conditional_upsert_tests{
+    use super::*;
+    use crate::database::Value;
+    #[test]
+    fn conditional_update_uses_original_rows_and_sql_unknown(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT,stamp BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,10,5),(2,20,5),(3,30,5)").unwrap();
+        let ResultSet::Rows{rows,..}=c.execute("INSERT INTO t VALUES (1,99,4),(2,88,NULL),(3,77,6),(4,40,1) ON CONFLICT(id) DO UPDATE SET v=EXCLUDED.v,stamp=EXCLUDED.stamp WHERE EXCLUDED.stamp>t.stamp RETURNING id,v").unwrap()else{panic!("rows");};
+        let mut rows=rows;rows.sort_by_key(|r|if let Value::Integer(n)=r[0]{n}else{0});
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(77)],vec![Value::Integer(4),Value::Integer(40)]]);
+        let ResultSet::Rows{rows,..}=c.execute("SELECT id,v FROM t ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(20)],vec![Value::Integer(3),Value::Integer(77)],vec![Value::Integer(4),Value::Integer(40)]]);
+    }
+    #[test]
+    fn false_guard_does_not_evaluate_overflowing_assignment_or_touch_row(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT)").unwrap();
+        a.execute("INSERT INTO t VALUES (1,9223372036854775807)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        assert_eq!(a.execute("INSERT INTO t VALUES (1,1) ON CONFLICT DO UPDATE SET v=v+EXCLUDED.v WHERE FALSE").unwrap(),ResultSet::Affected(0));
+        b.execute("UPDATE t SET v=42 WHERE id=1").unwrap();
+        b.commit().unwrap();a.commit().unwrap();
+        let ResultSet::Rows{rows,..}=a.execute("SELECT v FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(42)]]);
+    }
+    #[test]
+    fn conditional_text_updates_use_shared_dictionary_coordinates(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,s VARCHAR)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,'z')").unwrap();
+        assert_eq!(c.execute("INSERT INTO t VALUES (1,'a') ON CONFLICT DO UPDATE SET s=EXCLUDED.s WHERE excluded.s>t.s").unwrap(),ResultSet::Affected(0));
+        assert_eq!(c.execute("INSERT INTO t VALUES (1,'zz') ON CONFLICT DO UPDATE SET s=EXCLUDED.s WHERE excluded.s>t.s").unwrap(),ResultSet::Affected(1));
+    }
+}

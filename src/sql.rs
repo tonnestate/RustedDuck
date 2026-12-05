@@ -345,7 +345,7 @@ pub(crate) enum AlterAction{
 pub(crate) enum UpsertValue{Excluded(String),Literal(Option<Input>),Default,Expression(String)}
 pub(crate) enum ConflictAction{
     Error,Ignore(Option<Vec<String>>),
-    Update(Option<Vec<String>>,Vec<(String,UpsertValue)>),Replace,
+    Update(Option<Vec<String>>,Vec<(String,UpsertValue)>,Option<String>),Replace,
 }
 impl ConflictAction{
     pub(crate) fn handles_conflict(&self)->bool{!matches!(self,Self::Error)}
@@ -765,7 +765,7 @@ impl Parser<'_> {
                 else{UpsertValue::Literal(self.input()?)})
             })();
             let boundary=|p:&Self|matches!(p.peek(),None|Some(Token::Comma|Token::Semi))||
-                matches!(p.peek(),Some(Token::Word(w)) if w=="returning");
+                matches!(p.peek(),Some(Token::Word(w)) if w=="returning"||w=="where");
             let value=match direct{
                 Ok(value) if boundary(self)=>value,
                 _=>{
@@ -779,7 +779,14 @@ impl Parser<'_> {
             assignments.push((column,value));
             if !self.take(Token::Comma){break;}
         }
-        Ok(ConflictAction::Update(columns,assignments))
+        let guard=if self.eat("where"){
+            let start=self.at;
+            self.scalar(0)?;
+            let source=render_tokens(&self.tokens[start..self.at]);
+            if source.len()>MAX_CHECK_BYTES{return Err("UPSERT predicate length limit".into());}
+            Some(source)
+        }else{None};
+        Ok(ConflictAction::Update(columns,assignments,guard))
     }
     fn foreign_reference(&mut self,columns:Vec<String>)->Result<ForeignSpec,String>{
         let parent=self.base_object_name()?;

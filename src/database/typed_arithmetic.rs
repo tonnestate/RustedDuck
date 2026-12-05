@@ -2113,6 +2113,27 @@ impl JoinExpression{
         if !allowed(b.ty){return Err(error("unsupported computed JOIN output type"));}
         Ok(Self(b))
     }
+    /// A mutation owns one staged dictionary for both input rows.
+    /// Admit deterministic comparison/Boolean trees and checked
+    /// arithmetic; reject subqueries, clock/random and other calls.
+    pub(super) fn bind_mutation_guard(e:&Scalar,types:&[LogicalType],
+        resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Self,DatabaseError>{
+        fn check(e:&Scalar)->Result<(),DatabaseError>{
+            match e{
+                Scalar::Column(_)|Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
+                Scalar::Cast(a,..)|Scalar::Not(a)=>check(a)?,
+                Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>{check(a)?;check(b)?;}
+                Scalar::ListCall(crate::list::Function::Comparison(_)|crate::list::Function::IsNull(_),args)|
+                Scalar::BinaryCall(crate::blob::Function::DistinctFrom(_)|crate::blob::Function::Between(_)|crate::blob::Function::TupleIn(_),args)=>{
+                    for arg in args{check(arg)?;}
+                }
+                _=>return Err(error("unsupported or nondeterministic UPSERT predicate")),
+            }
+            Ok(())
+        }
+        check(e)?;
+        Ok(Self(bind_boolean(e,types,resolve)?))
+    }
     pub(super) fn ty(&self)->LogicalType{self.0.ty}
     pub(super) fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,
         work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{

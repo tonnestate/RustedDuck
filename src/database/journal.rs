@@ -73,7 +73,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
             out.write_char(')')?;
         }
         let target=match conflict{
-            sql::ConflictAction::Ignore(target)|sql::ConflictAction::Update(target,_)=>Some(target),
+            sql::ConflictAction::Ignore(target)|sql::ConflictAction::Update(target,..)=>Some(target),
             _=>None,
         };
         if let Some(target)=target{
@@ -87,7 +87,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
             }
             match conflict{
                 sql::ConflictAction::Ignore(_)=>out.write_str(" DO NOTHING")?,
-                sql::ConflictAction::Update(_,assignments)=>{
+                sql::ConflictAction::Update(_,assignments,guard)=>{
                     out.write_str(" DO UPDATE SET ")?;
                     for (i,(name,value)) in assignments.iter().enumerate(){
                         if i>0{out.write_char(',')?;}
@@ -109,6 +109,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
                             }
                         }
                     }
+                    if let Some(source)=guard{out.write_str(" WHERE ")?;out.write_str(source)?;}
                 }
                 _=>return Err(std::fmt::Error),
             }
@@ -701,7 +702,7 @@ mod tests {
             db.execute("INSERT INTO t VALUES (1,2,0)").unwrap();
             db.execute("CREATE TABLE source(a BIGINT,b BIGINT,v BIGINT)").unwrap();
             db.execute("INSERT INTO source VALUES (2,1,42)").unwrap();
-            db.execute("INSERT INTO t SELECT * FROM source ON CONFLICT ((a+b)) DO UPDATE SET v=v+EXCLUDED.v").unwrap();
+            db.execute("INSERT INTO t SELECT * FROM source ON CONFLICT ((a+b)) DO UPDATE SET v=v+EXCLUDED.v WHERE EXCLUDED.v>t.v").unwrap();
         }
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT a,b,v FROM t").unwrap()else{panic!("rows");};
