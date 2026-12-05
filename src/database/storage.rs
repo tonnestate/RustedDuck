@@ -715,13 +715,76 @@ impl PairedBlockPins{
 }
 pub(crate) const MAX_PAIRED_BLOCK_PINS:usize=4096;
 const MAX_PAIRED_CACHE_BYTES:usize=32*1024*1024;
-/// Session-local warm cache; only the unified coordinator may transfer
-/// these pins between verified generations. No on-disk cache is trusted.
-#[derive(Default)]
+/// Derived lane cache. The unified coordinator alone binds it to a
+/// verified SQL generation. The codec is bounded and deterministic.
+#[derive(Default,PartialEq,Eq)]
 pub(crate) struct PairedLaneMemo{
     lanes:BTreeMap<(String,String),Arc<Vec<[u8;32]>>>,
 }
 impl PairedLaneMemo{
+
+    pub(crate) fn is_empty(&self)->bool{self.lanes.is_empty()}
+    /// Persist only the ordered keys and native lane digests. The caller
+    /// provides the independently checked generation envelope.
+    pub(crate) fn encode_memo(&self)->io::Result<Vec<u8>>{
+        let mut bytes=Vec::new();
+        let count=u32::try_from(self.lanes.len()).map_err(|_|invalid("lane memo count"))?;
+        bytes.extend_from_slice(&count.to_le_bytes());
+        let mut retained=0usize;
+        for ((table,column),pins) in &self.lanes{
+            if !identifier(table)||!identifier(column)||pins.len()>MAX_PAIRED_BLOCK_PINS{
+                return Err(invalid("lane memo key or pins"));
+            }
+            let charge=table.len().checked_add(column.len()).and_then(|n|n.checked_add(96))
+                .and_then(|n|n.checked_add(pins.len().checked_mul(32)?))
+                .ok_or_else(||invalid("lane memo bytes"))?;
+            retained=retained.checked_add(charge).ok_or_else(||invalid("lane memo bytes"))?;
+            if retained>MAX_PAIRED_CACHE_BYTES{return Err(invalid("lane memo limit"));}
+            for name in [table,column]{
+                bytes.extend_from_slice(&u32::try_from(name.len()).map_err(|_|invalid("lane memo name"))?.to_le_bytes());
+                bytes.extend_from_slice(name.as_bytes());
+            }
+            bytes.extend_from_slice(&(pins.len() as u32).to_le_bytes());
+            for pin in pins.iter(){bytes.extend_from_slice(pin);}
+        }
+        Ok(bytes)
+    }
+    pub(crate) fn decode_memo(mut bytes:&[u8])->io::Result<Self>{
+        if bytes.len()>MAX_PAIRED_CACHE_BYTES{return Err(invalid("lane memo file limit"));}
+        fn take<'a>(input:&mut &'a [u8],n:usize)->io::Result<&'a [u8]>{
+            if n>input.len(){return Err(invalid("truncated lane memo"));}
+            let (head,rest)=input.split_at(n);*input=rest;Ok(head)
+        }
+        fn number(input:&mut &[u8])->io::Result<usize>{
+            Ok(u32::from_le_bytes(take(input,4)?.try_into().unwrap()) as usize)
+        }
+        fn name<'a>(input:&mut &'a [u8])->io::Result<&'a str>{
+            let n=number(input)?;
+            let s=std::str::from_utf8(take(input,n)?).map_err(|_|invalid("lane memo UTF-8"))?;
+            if !identifier(s){return Err(invalid("lane memo name"));}
+            Ok(s)
+        }
+        let count=number(&mut bytes)?;
+        if count>MAX_PAIRED_CACHE_BYTES/96{return Err(invalid("lane memo entry limit"));}
+        let mut lanes=BTreeMap::new();let mut retained=0usize;
+        for _ in 0..count{
+            let table=name(&mut bytes)?;let column=name(&mut bytes)?;
+            let n=number(&mut bytes)?;
+            if n>MAX_PAIRED_BLOCK_PINS{return Err(invalid("lane memo block limit"));}
+            let raw=take(&mut bytes,n*32)?;
+            retained=retained.checked_add(table.len()+column.len()+96+n*32)
+                .ok_or_else(||invalid("lane memo size"))?;
+            if retained>MAX_PAIRED_CACHE_BYTES{return Err(invalid("lane memo limit"));}
+            let key=(table.to_owned(),column.to_owned());
+            if lanes.last_key_value().is_some_and(|(previous,_)|previous>=&key){
+                return Err(invalid("noncanonical or duplicate lane memo key"));
+            }
+            let pins=raw.chunks_exact(32).map(|p|<[u8;32]>::try_from(p).unwrap()).collect::<Vec<_>>();
+            lanes.insert(key,Arc::new(pins));
+        }
+        if !bytes.is_empty(){return Err(invalid("trailing lane memo bytes"));}
+        Ok(Self{lanes})
+    }
     pub(crate) fn invalidate(&mut self,tables:Option<&BTreeSet<String>>){
         match tables{
             Some(tables)=>self.lanes.retain(|(table,_),_|!tables.contains(table)),
