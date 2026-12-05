@@ -751,21 +751,30 @@ pub struct ProductSymmetryStats{
     /// Sum of LOCAL rank gains; not the global nullity.
     pub local_rank_gain:usize,
     pub planning_work:usize,
+    /// Largest union examined, including rejected groups.
+    pub maximum_group_width:usize,
+    pub wide_groups:usize,
+    pub split_products:usize,
 }
 
 struct ProductSymmetrySearch{
     options:ProductSymmetryOptions,
     stats:ProductSymmetryStats,
+    max_group_width:usize,
 }
 
 struct ProductRewrite{
     old:Vec<TransferScope>,
-    new:TransferFactor,
+    new:Vec<TransferFactor>,
     gain:usize,
+    width:usize,
 }
 
+const MAX_PRODUCT_GROUP_WIDTH:usize=6;
+
 /// Compute a basis of the annihilator of the translation stabilizer
-/// of one table. Its arity is at most three. For every admitted
+/// of one table. Live factors have arity at most three; temporary
+/// product groups may have up to six. For every admitted
 /// character mask c and every stabilizer t, c dot t = 0.
 /// The span is built exactly by enumeration in the small local space.
 /// Finally verify that the table is constant on every resulting fibre.
@@ -773,7 +782,10 @@ struct ProductRewrite{
 fn transfer_characters(table:&[TransferNatural],m:&mut TransferMeter)
     ->Result<(Vec<usize>,Vec<TransferNatural>),Gf2Error>
 {
-    if !matches!(table.len(),1|2|4|8){return Err(Gf2Error::NonIntegral);}
+    if table.is_empty()||!table.len().is_power_of_two()
+        ||table.len()>1usize<<MAX_PRODUCT_GROUP_WIDTH{
+        return Err(Gf2Error::NonIntegral);
+    }
     let mut stabilizer=Vec::new();
     for t in 0..table.len(){
         m.work(table.len())?;
@@ -841,6 +853,80 @@ fn quotient_transfer_table(local:&[usize],table:&[TransferNatural],expressions:&
         table[index]
     }).collect();
     Ok(Some((scope,weights)))
+}
+
+/// Split a wide product into ordinary live factors only if an exact
+/// integer outer-product certificate exists. For a partition A|B,
+/// every row has its gcd as scalar and a common primitive direction.
+/// This avoids overflow-prone cross-products and handles zero rows.
+/// Above entries are not used in integer division certificates.
+fn split_product_partition(scope:&TransferScope,table:&[TransferNatural],mask:usize,
+    m:&mut TransferMeter)->Result<Option<(TransferFactor,TransferFactor)>,Gf2Error>
+{
+    let left:Vec<_>=(0..scope.len()).filter(|&i|mask>>i&1!=0).collect();
+    let right:Vec<_>=(0..scope.len()).filter(|&i|mask>>i&1==0).collect();
+    if left.is_empty()||right.is_empty(){return Err(Gf2Error::NonIntegral);}
+    let mut rows=Vec::<Vec<u128>>::with_capacity(1usize<<left.len());
+    let mut gcds=Vec::with_capacity(rows.capacity());
+    let expand=|bits:usize,positions:&[usize]|positions.iter().enumerate()
+        .fold(0usize,|x,(i,&p)|x|(((bits>>i)&1)<<p));
+    for a in 0..1usize<<left.len(){
+        let mut row=Vec::with_capacity(1usize<<right.len());
+        let mut gcd=0u128;
+        for b in 0..1usize<<right.len(){
+            m.work(1+scope.len())?;
+            let value=table[expand(a,&left)|expand(b,&right)];
+            let TransferNatural::Exact(value)=value else{return Ok(None);};
+            gcd=transfer_gcd(gcd,value,m)?;
+            row.push(value);
+        }
+        gcds.push(gcd);
+        rows.push(row);
+    }
+    let Some(reference)=gcds.iter().position(|&g|g!=0)else{
+        // A zero table would already have lost every axis.
+        return Err(Gf2Error::NonIntegral);
+    };
+    m.work(rows[reference].len())?;
+    let primitive:Vec<_>=rows[reference].iter().map(|&v|v/gcds[reference]).collect();
+    for (row,&gcd) in rows.iter().zip(&gcds){
+        if gcd==0{continue;}
+        for (&value,&expected) in row.iter().zip(&primitive){
+            m.work(1)?;
+            if value/gcd!=expected{return Ok(None);}
+        }
+    }
+    let a=(left.iter().map(|&i|scope[i]).collect(),
+        gcds.into_iter().map(TransferNatural::Exact).collect());
+    let b=(right.iter().map(|&i|scope[i]).collect(),
+        primitive.into_iter().map(TransferNatural::Exact).collect());
+    Ok(Some((a,b)))
+}
+
+/// Factorize a temporary table recursively, with strictly shrinking
+/// scopes. Keep only a complete certificate whose every output scope
+/// fits the original three-coordinate storage contract. The first
+/// exact partition with a complete admissible decomposition wins.
+fn fit_product_factors(scope:TransferScope,table:Vec<TransferNatural>,m:&mut TransferMeter)
+    ->Result<Option<Vec<TransferFactor>>,Gf2Error>
+{
+    let (scope,table)=strip_shear_axes(scope,table,m)?;
+    if scope.len()<=3{return Ok(Some(vec![(scope,table)]));}
+    if scope.len()>MAX_PRODUCT_GROUP_WIDTH{return Err(Gf2Error::NonIntegral);}
+    let full=(1usize<<scope.len())-1;
+    // Include bit zero in the first part to avoid testing both
+    // orientations. Neither part can equal the complete scope.
+    for mask in 1..full{
+        m.work(1)?;
+        if mask&1==0{continue;}
+        let Some((a,b))=split_product_partition(&scope,&table,mask,m)?
+            else{continue;};
+        let Some(mut left)=fit_product_factors(a.0,a.1,m)?else{continue;};
+        let Some(right)=fit_product_factors(b.0,b.1,m)?else{continue;};
+        left.extend(right);
+        return Ok(Some(left));
+    }
+    Ok(None)
 }
 
 fn transfer_free_multiplier(dimensions:usize)->TransferNatural{
@@ -1077,13 +1163,19 @@ impl TransferGraph{
     fn product_group(&self,scope:&TransferScope,m:&mut TransferMeter)
         ->Result<Option<ProductRewrite>,Gf2Error>
     {
-        if scope.is_empty()||scope.len()>3{return Err(Gf2Error::NonIntegral);}
+        if scope.is_empty()||scope.len()>MAX_PRODUCT_GROUP_WIDTH{
+            return Err(Gf2Error::NonIntegral);
+        }
         let states=1usize<<scope.len();
+        m.work(states)?;
         let mut keys=Vec::new();
         let mut product=vec![TransferNatural::ONE;states];
         let mut span=vec![0usize];
         for subset in 1..states{
-            m.work(1+scope.len())?;
+            m.work(1)?;
+            // No live factor can have more than three coordinates.
+            if subset.count_ones()>3{continue;}
+            m.work(scope.len())?;
             let key:Vec<_>=scope.iter().enumerate().filter_map(|(i,&v)|
                 (subset>>i&1!=0).then_some(v)).collect();
             let Some(table)=self.factors.get(&key)else{continue;};
@@ -1112,26 +1204,63 @@ impl TransferGraph{
         let after=characters.len();
         if after>before{return Err(Gf2Error::NonIntegral);}
         if after==before{return Ok(None);}
-        let (reduced,table)=strip_shear_axes(scope.clone(),product,m)?;
-        // A product symmetry may also involve non-axis translations.
-        // Leave those to the global character quotient. Do not add
-        // new primal edges just to expose a potential symmetry.
-        for (i,&a) in reduced.iter().enumerate(){
-            for &b in &reduced[i+1..]{
-                m.work(1)?;
-                if !self.neighbors[a].contains_key(&b){return Ok(None);}
+        let Some(new)=fit_product_factors(scope.clone(),product,m)?else{return Ok(None);};
+        // Non-axis translations in admitted small factors can be
+        // removed by the global character quotient. Do not create
+        // primal edges that were absent before the rewrite.
+        for (reduced,_) in &new{
+            for (i,&a) in reduced.iter().enumerate(){
+                for &b in &reduced[i+1..]{
+                    m.work(1)?;
+                    if !self.neighbors[a].contains_key(&b){return Ok(None);}
+                }
             }
         }
-        Ok(Some(ProductRewrite{old:keys,new:(reduced,table),gain:before-after}))
+        Ok(Some(ProductRewrite{old:keys,new,gain:before-after,width:scope.len()}))
+    }
+
+    /// Explore connected unions. Strictly increasing union size
+    /// bounds recursion depth by six. Seen unions and the trial
+    /// allowance are shared by all seeds in this search. An extension
+    /// can introduce a third or later factor, allowing cycles longer
+    /// than a triangle to be examined as one exact local product.
+    fn visit_product_union(&self,union:TransferScope,search:&mut ProductSymmetrySearch,
+        seen:&mut BTreeSet<TransferScope>,m:&mut TransferMeter)
+        ->Result<Option<ProductRewrite>,Gf2Error>
+    {
+        if union.len()>search.max_group_width||seen.contains(&union)
+            ||search.stats.attempted_groups>=search.options.trials{
+            return Ok(None);
+        }
+        m.work(1+union.len())?;
+        seen.insert(union.clone());
+        search.stats.attempted_groups+=1;
+        search.stats.maximum_group_width=search.stats.maximum_group_width.max(union.len());
+        if let Some(rewrite)=self.product_group(&union,m)?{return Ok(Some(rewrite));}
+        if union.len()>=search.max_group_width{return Ok(None);}
+        for &v in &union{
+            for incident in &self.incident[v]{
+                if search.stats.attempted_groups>=search.options.trials{return Ok(None);}
+                m.work(1+union.len()+incident.len())?;
+                let mut next=union.clone();
+                for &x in incident{
+                    if let Err(p)=next.binary_search(&x){next.insert(p,x);}
+                }
+                if next.len()>union.len()&&next.len()<=search.max_group_width{
+                    if let Some(r)=self.visit_product_union(next,search,seen,m)?{
+                        return Ok(Some(r));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn find_product_rewrite(&self,search:&mut ProductSymmetrySearch,m:&mut TransferMeter)
         ->Result<Option<ProductRewrite>,Gf2Error>
     {
-        // Only overlapping scopes can have a new joint symmetry
-        // (apart from an annihilating zero, already reduced to a
-        // scalar). No global all-pairs list is allocated. Charge
-        // each incident candidate before even checking its union.
+        // Keep the original cheap small-union pass first. Wider
+        // searches run only if no smaller group was accepted.
         let mut seen=BTreeSet::<TransferScope>::new();
         for left in self.factors.keys(){
             m.work(1)?;
@@ -1148,7 +1277,57 @@ impl TransferGraph{
                     m.work(union.len())?;
                     seen.insert(union.clone());
                     search.stats.attempted_groups+=1;
+                    search.stats.maximum_group_width=search.stats.maximum_group_width.max(union.len());
                     if let Some(rewrite)=self.product_group(&union,m)?{return Ok(Some(rewrite));}
+                }
+            }
+        }
+        if search.max_group_width<=3{return Ok(None);}
+        // Small unions have already been evaluated. Walk from each
+        // connected seed, including previously seen small unions,
+        // but never repeat their product evaluations. The expanded
+        // set tracks discovery separately from the first-pass set.
+        let mut expanded=BTreeSet::<TransferScope>::new();
+        for left in self.factors.keys(){
+            m.work(1)?;
+            for &v in left{
+                for right in &self.incident[v]{
+                    if search.stats.attempted_groups>=search.options.trials{return Ok(None);}
+                    m.work(1+left.len()+right.len())?;
+                    if right<=left{continue;}
+                    let mut union=left.clone();
+                    for &x in right{
+                        if let Err(p)=union.binary_search(&x){union.insert(p,x);}
+                    }
+                    if union.len()>search.max_group_width||!expanded.insert(union.clone()){
+                        continue;
+                    }
+                    if union.len()>3{
+                        if let Some(r)=self.visit_product_union(union,search,&mut seen,m)?{
+                            return Ok(Some(r));
+                        }
+                    }else{
+                        // Extend a small seed by at least one new
+                        // coordinate. Any extension from a union of
+                        // size two that still has size three is an
+                        // already-tested small seed; its own turn
+                        // will extend it in this pass.
+                        for &u in &union{
+                            for incident in &self.incident[u]{
+                                if search.stats.attempted_groups>=search.options.trials{return Ok(None);}
+                                m.work(1+union.len()+incident.len())?;
+                                let mut next=union.clone();
+                                for &x in incident{
+                                    if let Err(p)=next.binary_search(&x){next.insert(p,x);}
+                                }
+                                if next.len()>3&&next.len()<=search.max_group_width{
+                                    if let Some(r)=self.visit_product_union(next,search,&mut seen,m)?{
+                                        return Ok(Some(r));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1182,7 +1361,9 @@ impl TransferGraph{
         let accepted=match candidate{
             Ok(Some(rewrite))=>{
                 for scope in &rewrite.old{self.remove(scope,m)?;}
-                self.insert(rewrite.new.0,rewrite.new.1,m)?;
+                if rewrite.width>3{search.stats.wide_groups+=1;}
+                if rewrite.new.len()>1{search.stats.split_products+=1;}
+                for (scope,table) in rewrite.new{self.insert(scope,table,m)?;}
                 search.stats.accepted_groups+=1;
                 search.stats.consumed_factors=search.stats.consumed_factors
                     .checked_add(rewrite.old.len()).ok_or(Gf2Error::StateBudget)?;
@@ -2022,11 +2203,28 @@ pub fn contract_product_symmetry_transfer(width:usize,blocks:&[DynamicWeight<'_>
     max_interface_rank:usize,budget:PairwiseTransferBudget,global:GlobalTransferOptions,
     product:ProductSymmetryOptions)->Result<Option<ProductSymmetryTransferContraction>,Gf2Error>
 {
-    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    contract_wide_product_symmetry_transfer(width,blocks,max_interface_rank,budget,global,product,3)
+}
+
+/// Bounded connected products on up to six independent coordinates.
+/// All temporary products have at most 64 entries. A product can
+/// enter the live graph only after exact axis reduction or integer
+/// outer-product factorization into scopes of at most three.
+/// The same global quotient accounts for free dimensions once.
+/// The search is incomplete; None is not a lower bound.
+pub fn contract_wide_product_symmetry_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget,global:GlobalTransferOptions,
+    product:ProductSymmetryOptions,max_group_width:usize)
+    ->Result<Option<ProductSymmetryTransferContraction>,Gf2Error>
+{
+    if max_interface_rank>3||!(3..=MAX_PRODUCT_GROUP_WIDTH).contains(&max_group_width){
+        return Err(Gf2Error::InvalidShape);
+    }
     let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
         reduction:Some(TransferReductionStats::default()),symmetry:None,
         global:Some(GlobalTransferSearch{options:global,stats:GlobalTransferStats::default(),
-            product:Some(ProductSymmetrySearch{options:product,stats:ProductSymmetryStats::default()})})};
+            product:Some(ProductSymmetrySearch{options:product,stats:ProductSymmetryStats::default(),
+                max_group_width})})};
     let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
     let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
@@ -2092,7 +2290,7 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
                             };
                             let quotient=if quotient.is_some(){quotient}else{
                                 let product=ProductSymmetryOptions{trials:128,rewrites:32,work:transfer.work/3};
-                                match contract_product_symmetry_transfer(width,blocks,3,transfer,global,product){
+                                match contract_wide_product_symmetry_transfer(width,blocks,3,transfer,global,product,6){
                                     Ok(r)=>r.map(|r|r.result.result.contraction),
                                     Err(Gf2Error::StateBudget)=>None,
                                     Err(e)=>return Err(e),
@@ -3070,6 +3268,103 @@ mod tests{
             assert_eq!(got.product.accepted_groups,0);
             assert_eq!(got.result.result.contraction.value,original.result.contraction.value);
             assert!(got.product.planning_work<=options.work);
+        }
+    }
+
+    #[test]
+    fn wide_product_detects_inconsistent_cycles_beyond_triangles(){
+        for n in 4..=6usize{
+            let forms:Vec<_>=(0..n).map(|i|[v(n,&[i]),v(n,&[(i+1)%n])]).collect();
+            let weights:Vec<_>=(0..n).map(|i|if i==n-1{[0,1,1,0]}else{[1,0,0,1]}).collect();
+            let blocks:Vec<_>=forms.iter().zip(&weights).map(|(f,w)|
+                DynamicWeight{forms:f,weights:w}).collect();
+            assert_eq!(contract_product_symmetry_transfer(n,&blocks,0,transfer_budget(),
+                global_transfer_options(),product_symmetry_options()),Ok(None));
+            let got=contract_wide_product_symmetry_transfer(n,&blocks,0,transfer_budget(),
+                global_transfer_options(),product_symmetry_options(),n).unwrap().unwrap();
+            assert_eq!(got.result.result.contraction.value,0);
+            assert_eq!(got.product.wide_groups,1);
+            assert_eq!(got.product.maximum_group_width,n);
+            assert_eq!(got.product.local_rank_gain,n-1);
+            assert_eq!(got.result.global.removed_dimensions,n);
+            assert_eq!(got.result.result.contraction.stats.interface_states,0);
+        }
+    }
+
+    #[test]
+    fn wide_partition_certificate_preserves_noncontiguous_factor_axes(){
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let a=[0u128,6,9,15];
+        let b=[2u128,3,5,7];
+        let table:Vec<_>=(0..16usize).map(|x|{
+            let i=(x&1)|(((x>>2)&1)<<1);
+            let j=((x>>1)&1)|(((x>>3)&1)<<1);
+            TransferNatural::Exact(a[i]*b[j])
+        }).collect();
+        let (left,right)=split_product_partition(&vec![0,1,2,3],&table,5,&mut m)
+            .unwrap().unwrap();
+        assert_eq!(left.0,vec![0,2]);assert_eq!(right.0,vec![1,3]);
+        for x in 0..16usize{
+            let i=(x&1)|(((x>>2)&1)<<1);
+            let j=((x>>1)&1)|(((x>>3)&1)<<1);
+            assert_eq!(left.1[i].mul(right.1[j]),table[x]);
+        }
+        let split=fit_product_factors(vec![0,1,2,3],table,&mut m).unwrap().unwrap();
+        assert_eq!(split.len(),2);
+        assert!(split.iter().all(|(scope,_)|scope.len()<=3));
+    }
+
+    #[test]
+    fn irreducible_wide_products_never_enter_live_storage(){
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        // Full-support four-bit parity has no nontrivial multiplicative
+        // partition and no individually invariant coordinate.
+        let table:Vec<_>=(0..16usize).map(|x|
+            TransferNatural::Exact(if x.count_ones()&1==0{2}else{1})).collect();
+        assert_eq!(fit_product_factors(vec![0,1,2,3],table,&mut m).unwrap(),None);
+        let mut table=vec![TransferNatural::ONE;16];
+        table[15]=TransferNatural::Above;
+        assert_eq!(fit_product_factors(vec![0,1,2,3],table,&mut m).unwrap(),None);
+    }
+
+    #[test]
+    fn wide_product_search_has_strict_group_and_work_limits(){
+        let n=5usize;
+        let forms:Vec<_>=(0..n).map(|i|[v(n,&[i]),v(n,&[(i+1)%n])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[2,1,1,2]}).collect();
+        let expected=dynamic::contract(n,&blocks,32).unwrap().value;
+        for options in [ProductSymmetryOptions{trials:1,..product_symmetry_options()},
+            ProductSymmetryOptions{work:1,..product_symmetry_options()},
+            product_symmetry_options()]{
+            let got=contract_wide_product_symmetry_transfer(n,&blocks,3,transfer_budget(),
+                global_transfer_options(),options,6).unwrap().unwrap();
+            assert_eq!(got.result.result.contraction.value,expected);
+            assert!(got.product.attempted_groups<=options.trials);
+            assert!(got.product.planning_work<=options.work);
+            assert!(got.product.maximum_group_width<=6);
+        }
+        assert_eq!(contract_wide_product_symmetry_transfer(n,&blocks,3,transfer_budget(),
+            global_transfer_options(),product_symmetry_options(),7),Err(Gf2Error::InvalidShape));
+    }
+
+    #[test]
+    fn six_bit_character_certificate_preserves_every_local_assignment(){
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let table:Vec<_>=(0..64usize).map(|x|{
+            let a=(x&0b101001).count_ones()&1;
+            let b=(x&0b010110).count_ones()&1;
+            TransferNatural::Exact(1+(2*a+b) as u128)
+        }).collect();
+        let (masks,values)=transfer_characters(&table,&mut m).unwrap();
+        assert_eq!(masks.len(),2);
+        for (x,&expected) in table.iter().enumerate(){
+            let index=masks.iter().enumerate().fold(0usize,|a,(i,&mask)|
+                a|((((x&mask).count_ones()&1) as usize)<<i));
+            assert_eq!(values[index],expected);
         }
     }
 }
