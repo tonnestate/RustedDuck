@@ -217,36 +217,39 @@ build occurrence and emits unmatched build rows only after all probe
 blocks are consumed; WHERE does not determine ON match membership.
 Self-joins use distinct internal relation keys. Join fanout controls
 the probe block size and remains subject to native resource limits.
-The native probe path also supports INNER/LEFT chains of up to sixteen
-relations with independent immutable build snapshots and admitted
-deterministic computed ON expressions. RIGHT/FULL stages inside a
-multiway chain are not yet partitioned.
+The native probe path supports INNER/LEFT chains of up to sixteen
+relations. The composed external planner additionally supports
+left-associated chains of INNER, LEFT, RIGHT, FULL, SEMI and ANTI
+JOIN stages with admitted equality, range, computed and Boolean ON
+conditions. Each stage retains the original relation coordinates in
+a private projected prefix stream; WHERE and final projection are
+applied after all stages. USING/NATURAL, ASOF, positional joins,
+subqueries and unsupported expressions still require other execution paths.
 
-For two-relation equijoins with identical admitted logical key domains,
-large native build sides or repeatable external build providers use
-an external hash-partitioned path. Both inputs are streamed into
-independent bounded runs with a shared key hash; complete matching
-hash buckets are coalesced and evaluated by the native JOIN kernel.
-Exact key equality, residual ON/WHERE evaluation, duplicates and
-outer/semi/anti membership remain native. NULL equality keys are spread
-across buckets because they cannot match. This path requests only
-bound source columns, and pushes safe INNER WHERE conjuncts without
-removing the native residual. Unsupported key domains and comparison
-joins retain the bounded native snapshot path. A single heavy key
-still has explicit row/byte/fanout limits; multiway build spill is open.
+Two-input external JOINs select safe necessary equality keys and
+partition both inputs using a shared randomized hash. Identical
+supported logical domains and losslessly widened narrow integers
+are eligible. Remaining ON conditions are evaluated by the native
+kernel; with no safe equality key all occurrences enter one replay
+bucket. NULL keys are spread only when a necessary ordinary equality
+makes them incapable of matching. Large buckets use private IPC
+replay tiles instead of materializing their full Cartesian fanout.
+Native ON match queries, without WHERE, preserve outer and existence
+membership across every tile pair. Each tile has a native row/byte
+limit; total replay storage, match metadata and output batches are
+also bounded. A complex non-equality join may still require
+quadratic work. Safe INNER WHERE conjuncts and required columns
+are pushed to external input sources.
 
-Unordered windows support ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK,
-CUME_DIST and admitted constant-offset LAG, including PARTITION BY.
-Partition counters and LAG buffers survive across source batches.
-Window calls with a common PARTITION BY domain can additionally use
-external repartitioning followed by the native complete-partition
-window kernel. This admits native ordered windows, LEAD, frames,
-supported FILTER/IGNORE NULLS and deterministic auxiliary arguments.
-QUALIFY runs after window evaluation on each complete partition.
-Projection pushdown retains window dependencies and a private
-source ordinal restores output order without exposing that ordinal.
-Different partition domains in the same query and very large
-individual partitions are not covered by this path.
+Unordered prefix windows support ROW_NUMBER, RANK, DENSE_RANK,
+PERCENT_RANK, CUME_DIST and admitted LAG. Ordered/framed windows
+can additionally use external repartitioning followed by the native
+complete-partition kernel. Calls with distinct PARTITION BY domains
+are evaluated in successive spill-backed stages. A private source
+ordinal carries prior window results across stages, and QUALIFY
+is evaluated only after all window calls have completed.
+Projection pushdown retains required dependencies. An individual
+complete partition remains bounded by native row/work/byte limits.
 
 Global ORDER BY over admitted projected outputs uses bounded top-K
 for small limits, and switches to external sorted runs under memory
@@ -267,17 +270,19 @@ the same temporary sorter to partition exact logical keys. A hash
 only chooses a bucket; native equality distinguishes collisions.
 Source ordinals preserve first occurrences and per-group accumulator
 order, and the final output is sorted/sliced globally. Resource
-limits apply per sorter and per resident collision bucket; a single
-group's DISTINCT-aggregate support remains bounded in memory.
+limits apply per sorter and per resident collision bucket. DISTINCT
+aggregate arguments are themselves externally deduplicated and marked
+in input order, before native accumulation. Multiple argument domains
+use successive spill stages, including global empty aggregates.
 Temporary input and output sorters can coexist, each with its own
 128-run and 1 GiB limit. JOIN buckets and complete window partitions
 have additional native row/work limits.
 
-General RIGHT/FULL multiway chains, heavy-key external JOINs,
-multiple distinct window partition domains, grouping sets, HAVING,
-DISTINCT ON, hidden sort keys, CTEs and subqueries remain outside
-the admitted streaming subset. Complete DuckDB ABI and language
-API compatibility is not established.
+Grouping sets, HAVING, DISTINCT ON, hidden sort keys, USING/NATURAL,
+ASOF, positional joins, CTEs and subqueries remain outside the admitted
+external streaming subset. Very large complete window partitions and
+operator-specific work/storage limits remain. Complete DuckDB ABI
+and language API compatibility is not established.
 
 Native differential regression fixtures cover duplicate and NULL bag
 multiplicities, BY NAME alignment, all six two-way join kinds,
@@ -287,6 +292,44 @@ joins, external equijoin projection/filter requests, ordered/framed
 windows, QUALIFY, grouped and set hash states, collision buckets,
 exact COUNT value variants and temporary-file cleanup. Build and
 execution are not yet verified.
+
+## DuckDB C Arrow compatibility
+
+The DuckDB v2.0.1 C symbol inventory now includes the legacy prepared
+and pending streaming entry points, the streaming result flag and
+chunk fetch. With the arrow feature, admitted prepared SELECTs
+return independent native logical cursors and at most 2048 rows per
+DuckDB chunk. Non-SELECT statements retain materialized execution;
+unsupported SELECT stream shapes return an explicit error. Without
+arrow, the prepared streaming calls use ordinary materialized results.
+
+With arrow-ffi, the adapter exports the legacy query/prepared Arrow
+result, parameter and result schema, Arrow array, count/error and
+destroy functions; the modern options, schema conversion and data
+chunk conversion entry points; and the legacy scan/array-scan and
+stream destroy functions. These signatures follow the upstream
+v2.0.1 header and arrow-rs 60.1.0 C descriptors.
+
+The adapter uses RustedDuck's canonical Arrow physical mappings and
+metadata, not all DuckDB client-specific Arrow options. Native
+data-chunk conversion copies values and is limited to 2048 rows.
+Legacy materialized Arrow result descriptors must be fresh or
+previously released before reuse. Converted schemas own their
+logical metadata; modern chunk import takes ownership of an array
+after preliminary validation and copies its contents. Legacy scans
+eagerly copy their foreign data into session-local registrations,
+up to 1 million rows, 256 MiB and 65536 source batches. The foreign
+stream remains caller-owned; the array-scan input descriptors
+remain live and caller-owned. Destroy releases callbacks and frees
+only descriptor allocations made by this adapter.
+
+At this revision the feature-enabled source inventory covers 379
+of 548 upstream ABI slots, with all Arrow/streaming-named slots
+represented. This is a source inventory, not a validated binary
+compatibility result. The remaining 169 slots, feature behavior,
+DuckDB-specific encodings/options, native compilation, execution,
+foreign-client conformance and a complete negotiated extension
+table remain unverified or incomplete.
 
 ## Type scope
 
@@ -331,12 +374,11 @@ not retained by the native UTC domain.
 
 Untyped Arrow Null imports as nullable INTEGER; its original Null
 schema is not retained. Remaining gaps include other physical encodings
-and logical domains, streaming for remaining complex joins, compound
-scopes and multiple window partition domains, external spill for
-individual heavy-key/group states and multiway build sides, and
-repeatable one-shot sources,
+and logical domains, streaming for remaining complex join forms and
+compound scopes, additional large-partition execution and resource
+limits, and repeatable one-shot sources,
 full provider pushdown coverage and complete DuckDB registration semantics,
-DuckDB-specific Arrow C ABI and remaining language-binding parity,
+DuckDB-specific Arrow behavior and remaining C/language-binding parity,
 zero-copy support for additional physical types and native word-mask normalization,
 further physical export lanes and cross-implementation conformance tests.
 IPC parsing uses arrow-rs; the adapter applies native resource bounds
