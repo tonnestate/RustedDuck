@@ -180,15 +180,43 @@ pub(in crate::database) fn project_schema(schema:&Schema,indices:&[usize])->Sche
 }
 pub(in crate::database) fn relation_name(q:&Select)->Option<&str>{
     if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
-        q.distinct.is_some()||!q.groups.is_empty()||q.grouping_sets.is_some()||q.having.is_some()||
-        q.qualify.is_some()||!q.order.is_empty()||!q.joins.is_empty()||
+        q.distinct.as_ref().is_some_and(|on|!on.is_empty())||!q.groups.is_empty()||q.grouping_sets.is_some()||q.having.is_some()||
+        q.qualify.is_some()||!q.joins.is_empty()||
         !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.join_expressions.is_empty()||
         !q.join_predicates.is_empty()||q.asof||q.positional||q.using_join.is_some()||
-        q.items.iter().any(|i|!matches!(i,Item::Star|Item::Column(_))){return None;}
+        q.items.iter().any(|i|!stream_item(i)){return None;}
     let r=&q.relations[0];
     if r.derived.is_some()||r.json_source.is_some()||r.series_source.is_some()||
         r.unnest_source.is_some()||r.ppr_source.is_some(){return None;}
     Some(sql::base_relation_name(&r.table))
+}
+// Admit row-local deterministic expressions. Session effects, windows,
+// lambdas and scalar subqueries stay on the general native planner.
+fn stream_scalar(e:&sql::Scalar)->bool{
+    use sql::Scalar::*;
+    match e{
+        Column(_)|Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>true,
+        Cast(a,..)|Not(a)=>stream_scalar(a),
+        Binary(_,a,b)|Logic(_,a,b)=>stream_scalar(a)&&stream_scalar(b),
+        _=>false,
+    }
+}
+fn stream_item(i:&Item)->bool{
+    match i{
+        Item::Star|Item::Column(_)|Item::Regex(_)|Item::TextTransform(_)|Item::Pattern(_)=>true,
+        Item::Expression(e)=>stream_scalar(e),
+        _=>false,
+    }
+}
+fn scalar_columns(e:&sql::Scalar,schema:&Schema,alias:&str,needed:&mut BTreeSet<usize>)->Result<(),DatabaseError>{
+    use sql::Scalar::*;
+    match e{
+        Column(n)=>{needed.insert(bind_name(n,schema,alias)?);}
+        Cast(a,..)|Not(a)=>scalar_columns(a,schema,alias,needed)?,
+        Binary(_,a,b)|Logic(_,a,b)=>{scalar_columns(a,schema,alias,needed)?;scalar_columns(b,schema,alias,needed)?;}
+        _=>{}
+    }
+    Ok(())
 }
 fn bind_name(n:&Name,schema:&Schema,alias:&str)->Result<usize,DatabaseError>{
     if n.qualifier.as_deref().is_some_and(|q|q!=alias){return Err(error("unknown Arrow scan qualifier"));}
@@ -255,7 +283,9 @@ fn import_scan_table<R:RecordBatchReader>(db:&mut Database,key:&str,reader:R)->R
 pub struct ArrowSqlScan{
     reader:Option<Box<dyn RecordBatchReader+Send>>,
     input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
-    query:Select,table:String,limits:Limits,output_indices:Vec<usize>,
+    query:Select,table:String,limits:Limits,output_indices:Vec<Option<usize>>,
+    distinct:Option<std::collections::HashSet<crate::database::set_ops::SetRowKey>>,distinct_bytes:usize,
+    sort:Vec<crate::database::SortKey>,sorted:Option<std::vec::IntoIter<Vec<Value>>>,sort_cap:usize,
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
     batches:usize,failed:bool,
 }
@@ -267,17 +297,21 @@ impl ArrowSqlScan{
         let mut needed=BTreeSet::new();let mut outputs=Vec::new();
         for item in &q.items{
             match item{
-                Item::Star=>{needed.extend(0..schema.fields().len());outputs.extend(0..schema.fields().len());}
-                Item::Column(n)=>{let i=bind_name(n,schema.as_ref(),alias)?;needed.insert(i);outputs.push(i);}
+                Item::Star=>{needed.extend(0..schema.fields().len());outputs.extend((0..schema.fields().len()).map(Some));}
+                Item::Column(n)=>{let i=bind_name(n,schema.as_ref(),alias)?;needed.insert(i);outputs.push(Some(i));}
+                Item::Expression(e)=>{scalar_columns(e,schema.as_ref(),alias,&mut needed)?;outputs.push(None);}
+                Item::Regex(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
+                Item::TextTransform(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
+                Item::Pattern(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
                 _=>return Ok(None),
             }
         }
         let predicate=if let Some(c)=&q.filter{dependencies(c,schema.as_ref(),alias,&mut needed)?}else{None};
-        if needed.is_empty(){return Ok(None);}
+        if needed.is_empty(){if schema.fields().is_empty(){return Ok(None);}needed.insert(0);}
         let request=ArrowScanRequest{projection:needed.into_iter().collect(),predicate};
         let input=project_schema(schema.as_ref(),&request.projection);
-        let output_indices=outputs.into_iter().map(|i|request.projection.binary_search(&i).expect("projected output")).collect::<Vec<_>>();
-        let mut query=q.clone();query.limit=None;query.offset=0;
+        let output_indices=outputs.into_iter().map(|i|i.map(|i|request.projection.binary_search(&i).expect("projected output"))).collect::<Vec<_>>();
+        let mut query=q.clone();query.limit=None;query.offset=0;query.distinct=None;query.order.clear();
         // Bind before opening the source, including empty and LIMIT 0
         // queries. The native binder controls all result names and types.
         let mut db=Database::new(limits);
@@ -286,6 +320,14 @@ impl ArrowSqlScan{
         let ResultSet::Rows{columns,..}=result else{return Err(error("Arrow scan requires rows"));};
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
         if output_indices.len()!=types.len(){return Ok(None);}
+        // ORDER BY on output positions/names only. Hidden source keys
+        // still use the general planner. Retain the global top K, never
+        // apply LIMIT/OFFSET independently to input batches.
+        let sort=match crate::database::bind_order(&q.order,&columns,|_|Err(error("hidden Arrow sort key"))){Ok(keys)=>keys,Err(_)=>return Ok(None)};
+        let sort_cap=if sort.is_empty(){0}else if let Some(n)=q.limit{
+            let Some(k)=q.offset.checked_add(n)else{return Err(error("Arrow sort bound overflow"));};
+            if k>limits.max_factor_rows{return Ok(None);}k
+        }else{limits.max_factor_rows};
         let reader=if q.limit==Some(0){None}else{
             if source.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow scan source schema changed"));}
             let reader=source.scan(&request).map_err(arrow_error)?;
@@ -293,11 +335,16 @@ impl ArrowSqlScan{
             Some(reader)
         };
         Ok(Some(Self{reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
-            skip:q.offset,remaining:q.limit,batches:0,failed:false}))
+            skip:q.offset,remaining:q.limit,batches:0,failed:false,
+            distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,sort,sorted:None,sort_cap}))
     }
     fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        if !self.sort.is_empty(){return self.next_sorted();}
+        self.next_unsorted(export,true)
+    }
+    fn next_unsorted(&mut self,export:bool,slice:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         loop{
-            if self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
+            if slice&&self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
             if self.pending.as_ref().map_or(true,|b|self.at==b.num_rows()){
                 self.pending=None;self.at=0;
                 let Some(reader)=self.reader.as_mut()else{return Ok(None);};
@@ -321,10 +368,22 @@ impl ArrowSqlScan{
             let (types,result)=db.select_typed(self.query.clone())?;
             let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
             if types!=self.types||columns!=self.columns{return Err(error("Arrow scan result schema changed"));}
-            let all=rows.len()==block.num_rows();
-            let skip=self.skip.min(rows.len());self.skip-=skip;
-            if skip!=0{rows.drain(..skip);}
-            if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}
+            let original_len=rows.len();
+            if let Some(seen)=self.distinct.as_mut(){
+                let mut unique=Vec::new();
+                for row in rows{
+                    let key=crate::database::set_ops::SetRowKey(row.clone());
+                    if seen.contains(&key){continue;}
+                    let charge=row.iter().map(payload_bytes).fold(row.len().saturating_mul(std::mem::size_of::<Value>())+64,usize::saturating_add);
+                    self.distinct_bytes=self.distinct_bytes.saturating_add(charge);
+                    if seen.len()>=self.limits.max_groups||self.distinct_bytes>MAX_BATCH_BYTES{return Err(error("Arrow DISTINCT state limit"));}
+                    seen.insert(key);unique.push(row);
+                }
+                rows=unique;
+            }
+            let all=original_len==block.num_rows()&&rows.len()==original_len;
+            let skip=if slice{self.skip.min(rows.len())}else{0};
+            if slice{self.skip-=skip;if skip!=0{rows.drain(..skip);}if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}}
             if rows.is_empty(){continue;}
             // The residual proved that every row survives. Reuse
             // original Arrow buffers for a contiguous output slice when
@@ -333,11 +392,51 @@ impl ArrowSqlScan{
             return Ok(Some((rows,shared)));
         }
     }
+    fn next_sorted(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        if self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
+        if self.sorted.is_none(){
+            let keys=self.sort.clone();
+            // The core comparator supplies native NULL, decimal,
+            // interval and nested ordering. A bounded heap retains
+            // only the best offset+limit rows (or all rows for an
+            // unbounded sort, subject to the explicit factor limit).
+            let mut heap=std::collections::BinaryHeap::<crate::database::RankedRow<'_>>::new();
+            let mut bytes=0usize;
+            let charge=|row:&[Value]|row.iter().map(payload_bytes).fold(row.len().saturating_mul(std::mem::size_of::<Value>())+64,usize::saturating_add);
+            while let Some((rows,_))=self.next_unsorted(false,false)?{
+                for row in rows{
+                    if heap.len()==self.sort_cap{
+                        if self.remaining.is_none(){return Err(error("Arrow sort row limit"));}
+                        if heap.peek().is_some_and(|top|crate::database::compare_rows(&row,&top.values,&keys)!=std::cmp::Ordering::Less){continue;}
+                        if let Some(old)=heap.pop(){bytes=bytes.saturating_sub(charge(&old.values));}
+                    }
+                    bytes=bytes.saturating_add(charge(&row));
+                    if bytes>MAX_BATCH_BYTES{return Err(error("Arrow sort state byte limit"));}
+                    heap.push(crate::database::RankedRow{values:row,keys:&keys});
+                }
+            }
+            let rows=heap.into_sorted_vec().into_iter().map(|r|r.values).skip(self.skip)
+                .take(self.remaining.unwrap_or(usize::MAX)).collect::<Vec<_>>();
+            self.skip=0;self.sorted=Some(rows.into_iter());
+        }
+        let rows=self.sorted.as_mut().expect("sorted result").by_ref().take(crate::query::BLOCK_ROWS).collect::<Vec<_>>();
+        if rows.is_empty(){return Ok(None);}
+        Ok(Some((rows,None)))
+    }
     fn shared_output(&self,block:&RecordBatch,start:usize,rows:&[Vec<Value>])->Result<RecordBatch,DatabaseError>{
         let len=rows.len();
         if len.saturating_mul(self.types.len())>MAX_CELLS{return Err(error("Arrow result cell limit"));}
         let mut arrays=Vec::with_capacity(self.types.len());let mut bytes=0usize;let mut payload=0usize;
         for (i,&j) in self.output_indices.iter().enumerate(){
+            let Some(j)=j else{
+                let values=rows.iter().map(|r|r[i].clone()).collect::<Vec<_>>();
+                payload=values.iter().map(payload_bytes).fold(payload,usize::saturating_add);
+                if payload>MAX_BATCH_BYTES{return Err(error("Arrow batch payload limit"));}
+                let output=array(self.types[i],&values).map_err(arrow_error)?;
+                bytes=bytes.saturating_add(output.get_array_memory_size());
+                if bytes>MAX_BATCH_BYTES{return Err(error("Arrow batch byte limit"));}
+                arrays.push(output);continue;
+            };
             let a=block.column(j);
             // Share only exact public scalar representations after
             // validation and proof that all block rows survived.
