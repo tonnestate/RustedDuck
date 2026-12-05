@@ -2484,7 +2484,7 @@ pub fn contract_symbolic_affine_transfer(width:usize,blocks:&[DynamicWeight<'_>]
 /// places quadratic terms before linear terms in descending pivot
 /// elimination, exposing affine consequences of nonlinear equations.
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
-enum PhaseTerm{Constant,Linear(usize),Pair(usize,usize)}
+enum PhaseTerm{Constant,Linear(usize),Pair(usize,usize),Triple(usize,usize,usize)}
 type SparsePhase=BTreeSet<PhaseTerm>;
 
 fn phase_toggle(poly:&mut SparsePhase,term:PhaseTerm,m:&mut TransferMeter)
@@ -2499,16 +2499,26 @@ fn phase_product_term(a:usize,b:usize)->PhaseTerm{
     if a==b{PhaseTerm::Linear(a)}else{PhaseTerm::Pair(a.min(b),a.max(b))}
 }
 
+fn phase_triple_term(a:usize,b:usize,c:usize)->PhaseTerm{
+    let mut x=[a,b,c];
+    x.sort_unstable();
+    if x[0]==x[1]||x[1]==x[2]{phase_product_term(x[0],x[2])}
+    else{PhaseTerm::Triple(x[0],x[1],x[2])}
+}
+
 #[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
 pub struct SymbolicQuadraticStats{
     pub coordinate_rank:usize,
     pub quadratic_equations:usize,
+    pub cubic_equations:usize,
+    pub private_eliminations:usize,
     pub unsupported_factors:usize,
     pub affine_eliminations:usize,
     pub polynomial_xors:usize,
     pub residual_phase_rank:usize,
     pub residual_coordinates:usize,
     pub gauss_sums:usize,
+    pub branch_states:usize,
     pub work:usize,
     pub contradiction:bool,
 }
@@ -2522,11 +2532,11 @@ pub struct SymbolicQuadraticContraction{
 /// A factor's actual reachable local table is reconstructed on at
 /// most three independent forms. Dependent original ports and zero
 /// forms are accounted for before computing the Boolean ANF. A
-/// genuine cubic forbidden indicator is not approximated by a
-/// quadratic. Varying positive weights can supply necessary support
+/// genuine cubic forbidden indicator is accepted only in cubic mode.
+/// Varying positive weights can supply necessary support
 /// equations, but prevent counting by these equations alone.
 fn sparse_support_phase(block:&DynamicWeight<'_>,local:&[Option<usize>],
-    expressions:&[Vec<usize>],m:&mut TransferMeter)
+    expressions:&[Vec<usize>],max_degree:usize,m:&mut TransferMeter)
     ->Result<Option<(SparsePhase,Option<u128>)>,Gf2Error>
 {
     let mut span=vec![Vec::<usize>::new()];
@@ -2569,7 +2579,7 @@ fn sparse_support_phase(block:&DynamicWeight<'_>,local:&[Option<usize>],
             }
         }
     }
-    if anf.iter().enumerate().any(|(i,&active)|active&&i.count_ones()>2){
+    if anf.iter().enumerate().any(|(i,&active)|active&&i.count_ones() as usize>max_degree){
         return Ok(None);
     }
     let mut phase=SparsePhase::new();
@@ -2582,6 +2592,11 @@ fn sparse_support_phase(block:&DynamicWeight<'_>,local:&[Option<usize>],
             &[a,b]=>for &x in &independent[a]{
                 for &y in &independent[b]{phase_toggle(&mut phase,phase_product_term(x,y),m)?;}
             }
+            &[a,b,c]=>for &x in &independent[a]{
+                for &y in &independent[b]{
+                    for &z in &independent[c]{phase_toggle(&mut phase,phase_triple_term(x,y,z),m)?;}
+                }
+            }
             _=>return Err(Gf2Error::NonIntegral),
         }
     }
@@ -2589,7 +2604,7 @@ fn sparse_support_phase(block:&DynamicWeight<'_>,local:&[Option<usize>],
 }
 
 /// Exact row elimination in the vector space of squarefree degree
-/// at most two Boolean polynomials. A constant row 1 is a certificate
+/// at most three Boolean polynomials. A constant row 1 is a certificate
 /// of inconsistency, even if other factors have unsupported degree
 /// or varying weights.
 fn sparse_phase_echelon(rows:Vec<SparsePhase>,stats:&mut SymbolicQuadraticStats,
@@ -2637,23 +2652,81 @@ fn substitute_phase_pivot(row:SparsePhase,pivot:usize,rhs:&[PhaseTerm],
                     phase_toggle(&mut out,t,m)?;
                 }
             }
+            PhaseTerm::Triple(a,b,c) if a==pivot||b==pivot||c==pivot=>{
+                let others:Vec<_>=[a,b,c].into_iter().filter(|&v|v!=pivot).collect();
+                for &t in rhs{
+                    let t=match t{
+                        PhaseTerm::Constant=>phase_product_term(others[0],others[1]),
+                        PhaseTerm::Linear(x)=>phase_triple_term(x,others[0],others[1]),
+                        _=>return Err(Gf2Error::NonIntegral),
+                    };
+                    phase_toggle(&mut out,t,m)?;
+                }
+            }
             t=>phase_toggle(&mut out,t,m)?,
         }
     }
     Ok(out)
 }
 
+/// A private linear port x in a single equation x+P(other)=0
+/// has one extension for every assignment of the other variables.
+/// Count occurrences in the actual polynomials, including all
+/// nonlinear monomials. Only one linear occurrence is admissible.
+/// This is used only when every factor is completely represented
+/// by support equations and a positive scalar.
+fn private_phase_row(basis:&BTreeMap<PhaseTerm,SparsePhase>,m:&mut TransferMeter)
+    ->Result<Option<PhaseTerm>,Gf2Error>
+{
+    let mut occurrences=BTreeMap::<usize,(usize,Option<PhaseTerm>)>::new();
+    for (&key,row) in basis{
+        for &term in row{
+            m.work(1)?;
+            let (vars,linear):(&[usize],bool)=match &term{
+                PhaseTerm::Constant=>(&[],false),
+                PhaseTerm::Linear(x)=>(std::slice::from_ref(x),true),
+                _=>(&[],false),
+            };
+            let mut add=|v:usize,linear:bool|->Result<(),Gf2Error>{
+                m.work(1)?;
+                let entry=occurrences.entry(v).or_insert((0,None));
+                entry.0=entry.0.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                if linear{entry.1=Some(key);}
+                Ok(())
+            };
+            for &v in vars{add(v,linear)?;}
+            match term{
+                PhaseTerm::Pair(a,b)=>{add(a,false)?;add(b,false)?;}
+                PhaseTerm::Triple(a,b,c)=>{add(a,false)?;add(b,false)?;add(c,false)?;}
+                _=>{}
+            }
+        }
+    }
+    Ok(occurrences.into_values().find_map(|(n,key)|if n==1{key}else{None}))
+}
+
 fn sparse_phase_fixed_point(mut rows:Vec<SparsePhase>,stats:&mut SymbolicQuadraticStats,
-    m:&mut TransferMeter)->Result<Option<Vec<SparsePhase>>,Gf2Error>
+    private:bool,m:&mut TransferMeter)->Result<Option<Vec<SparsePhase>>,Gf2Error>
 {
     loop{
         let Some(mut basis)=sparse_phase_echelon(rows,stats,m)?else{return Ok(None);};
         // Every affine consequence is represented by a linear pivot
-        // because degree-two pivots are ordered above degree one.
+        // because higher-degree pivots are ordered above degree one.
         let pivot=basis.keys().find_map(|p|match p{
             PhaseTerm::Linear(x)=>Some(*x),_=>None,
         });
-        let Some(pivot)=pivot else{return Ok(Some(basis.into_values().collect()));};
+        let Some(pivot)=pivot else{
+            if private{
+                if let Some(key)=private_phase_row(&basis,m)?{
+                    basis.remove(&key).ok_or(Gf2Error::NonIntegral)?;
+                    stats.private_eliminations=stats.private_eliminations.checked_add(1)
+                        .ok_or(Gf2Error::StateBudget)?;
+                    rows=basis.into_values().collect();
+                    continue;
+                }
+            }
+            return Ok(Some(basis.into_values().collect()));
+        };
         let mut equation=basis.remove(&PhaseTerm::Linear(pivot)).ok_or(Gf2Error::NonIntegral)?;
         if !equation.remove(&PhaseTerm::Linear(pivot)){return Err(Gf2Error::NonIntegral);}
         let rhs:Vec<_>=equation.into_iter().collect();
@@ -2689,6 +2762,23 @@ fn quadratic_zero(mut stats:SymbolicQuadraticStats,m:&TransferMeter)->SymbolicQu
 pub fn contract_symbolic_quadratic_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     budget:PairwiseTransferBudget)->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
 {
+    contract_symbolic_phase_impl(width,blocks,budget,false)
+}
+
+/// Exact cubic support reduction, with bounded residual branching.
+/// The original quadratic-only entrypoint retains its admission
+/// rules. Cubic mode uses the same sparse representation, affine
+/// substitution and existing Gauss sums; it does not approximate
+/// cubic equations by a quadratic relaxation.
+pub fn contract_symbolic_cubic_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    budget:PairwiseTransferBudget)->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
+{
+    contract_symbolic_phase_impl(width,blocks,budget,true)
+}
+
+fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
+    budget:PairwiseTransferBudget,cubic:bool)->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
+{
     let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
         reduction:None,symmetry:None,global:None};
     let basis=prepare_transfer_basis(width,blocks,&mut m)?;
@@ -2696,76 +2786,137 @@ pub fn contract_symbolic_quadratic_transfer(width:usize,blocks:&[DynamicWeight<'
     let mut rows=Vec::new();
     let mut scalar=TransferNatural::ONE;
     for (block,local) in blocks.iter().zip(&basis.locals){
-        let Some((phase,weight))=sparse_support_phase(block,local,&basis.expressions,&mut m)?
+        let Some((phase,weight))=sparse_support_phase(block,local,&basis.expressions,if cubic{3}else{2},&mut m)?
             else{stats.unsupported_factors+=1;continue;};
         if let Some(w)=weight{scalar=scalar.mul(TransferNatural::Exact(w));}
         else{stats.unsupported_factors+=1;}
         if !phase.is_empty(){
             stats.quadratic_equations+=usize::from(matches!(phase.last(),Some(PhaseTerm::Pair(..))));
+            stats.cubic_equations+=usize::from(matches!(phase.last(),Some(PhaseTerm::Triple(..))));
             rows.push(phase);
         }
     }
-    let Some(rows)=sparse_phase_fixed_point(rows,&mut stats,&mut m)?
+    let complete=stats.unsupported_factors==0;
+    let Some(rows)=sparse_phase_fixed_point(rows,&mut stats,cubic&&complete,&mut m)?
         else{return Ok(Some(quadratic_zero(stats,&m)));};
-    if stats.unsupported_factors!=0{return Ok(None);}
-    // Preserve the inexpensive affine route when no quadratic
-    // equation was encountered; this explicit API can still count
-    // affine-only input exactly.
-    let free=width.checked_sub(stats.affine_eliminations).ok_or(Gf2Error::NonIntegral)?;
+    if !complete{return Ok(None);}
+    let removed=stats.affine_eliminations.checked_add(stats.private_eliminations)
+        .ok_or(Gf2Error::StateBudget)?;
+    let free=width.checked_sub(removed).ok_or(Gf2Error::NonIntegral)?;
     stats.residual_phase_rank=rows.len();
+    let mut active=phase_coordinates(&rows,&mut m)?;
+    stats.residual_coordinates=active.len();
+    if active.len()>free{return Err(Gf2Error::NonIntegral);}
+    let Some(count)=count_sparse_residual(rows,&mut active,free,&mut stats,&mut m,cubic,0)?
+        else{return Ok(None);};
+    let value=scalar.mul(count).value()?;
+    stats.work=m.stats.work;
+    Ok(Some(SymbolicQuadraticContraction{value,stats}))
+}
+
+fn phase_coordinates(rows:&[SparsePhase],m:&mut TransferMeter)->Result<BTreeSet<usize>,Gf2Error>{
     let mut used=BTreeSet::<usize>::new();
-    for row in &rows{
+    for row in rows{
         for &t in row{
             m.work(1)?;
             match t{
                 PhaseTerm::Constant=>{},
                 PhaseTerm::Linear(x)=>{used.insert(x);},
                 PhaseTerm::Pair(a,b)=>{used.insert(a);used.insert(b);},
+                PhaseTerm::Triple(a,b,c)=>{used.insert(a);used.insert(b);used.insert(c);},
             }
         }
     }
+    Ok(used)
+}
+
+/// Count the residual on its free domain. Branches are disjoint,
+/// and each fixed bit removes exactly one free dimension. Count
+/// branch assignments and Gauss sums against one shared allowance.
+/// Branch-local affine/private eliminations are not added to the
+/// top-level eliminated-dimension count. Depth is explicitly capped.
+fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:usize,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,cubic:bool,depth:usize)
+    ->Result<Option<TransferNatural>,Gf2Error>
+{
     let rank=used.len();
-    stats.residual_coordinates=rank;
     if rank>free{return Err(Gf2Error::NonIntegral);}
-    let value=if rows.is_empty(){
-        scalar.mul(transfer_free_multiplier(free)).value()?
-    }else{
-        if rank>128{return Ok(None);}
-        let h=rows.len();
-        let sums=state_count(h,budget.interface_states)?;
-        // gauss_sum uses dense symplectic elimination with packed
-        // phase evaluations. Charge a conservative logical bound
-        // per sum plus the repeated coefficient elimination in the
-        // existing phase-count entrypoint. This is not a time bound.
-        let d=rank.checked_add(1).ok_or(Gf2Error::StateBudget)?;
-        let per_sum=d.checked_mul(d).and_then(|n|n.checked_mul(d))
-            .and_then(|n|n.checked_mul(8)).ok_or(Gf2Error::StateBudget)?;
-        let prep=h.checked_mul(h).and_then(|n|n.checked_mul(d))
-            .and_then(|n|n.checked_mul(4)).ok_or(Gf2Error::StateBudget)?;
-        m.work(prep.checked_add(sums.checked_mul(per_sum).ok_or(Gf2Error::StateBudget)?)
-            .ok_or(Gf2Error::StateBudget)?)?;
-        let ids:BTreeMap<_,_>=used.into_iter().enumerate().map(|(i,x)|(x,i)).collect();
-        let mut phases=Vec::with_capacity(h);
-        for row in rows{
-            let mut phase=super::phase::QuadraticPhase::new(rank)?;
-            for term in row{
-                match term{
-                    PhaseTerm::Constant=>phase.toggle_constant(),
-                    PhaseTerm::Linear(x)=>phase.add_linear(1u128<<ids[&x],false)?,
-                    PhaseTerm::Pair(a,b)=>phase.add_product(1u128<<ids[&a],false,
-                        1u128<<ids[&b],false)?,
+    if rows.is_empty(){return Ok(Some(transfer_free_multiplier(free)));}
+    let mut frequency=BTreeMap::<usize,usize>::new();
+    for row in &rows{
+        for &term in row{
+            m.work(1)?;
+            if let PhaseTerm::Triple(a,b,c)=term{
+                for x in [a,b,c]{
+                    let n=frequency.entry(x).or_default();
+                    *n=n.checked_add(1).ok_or(Gf2Error::StateBudget)?;
                 }
             }
-            phases.push(phase);
         }
-        let count=super::phase::count_phases(&super::mobius::AffineSpace::full(rank)?,&phases,sums)?;
-        if count.phase_rank!=h||count.gauss_sums!=sums{return Err(Gf2Error::NonIntegral);}
-        stats.gauss_sums=count.gauss_sums;
-        scalar.mul(TransferNatural::Exact(count.value))
-            .mul(transfer_free_multiplier(free-rank)).value()?
-    };
-    stats.work=m.stats.work;
-    Ok(Some(SymbolicQuadraticContraction{value,stats}))
+    }
+    if let Some((&pivot,_))=frequency.iter().max_by_key(|(x,n)|(**n,std::cmp::Reverse(**x))){
+        if !cubic{return Ok(None);}
+        if depth>=64{return Err(Gf2Error::StateBudget);}
+        let total=stats.branch_states.checked_add(stats.gauss_sums)
+            .and_then(|n|n.checked_add(2)).ok_or(Gf2Error::StateBudget)?;
+        if total>m.budget.interface_states{return Err(Gf2Error::StateBudget);}
+        stats.branch_states+=2;
+        let free=free.checked_sub(1).ok_or(Gf2Error::NonIntegral)?;
+        let mut sum=TransferNatural::ZERO;
+        for value in [false,true]{
+            let rhs=if value{vec![PhaseTerm::Constant]}else{Vec::new()};
+            let mut next=Vec::with_capacity(rows.len());
+            for row in &rows{
+                m.work(row.len())?;
+                next.push(substitute_phase_pivot(row.clone(),pivot,&rhs,m)?);
+            }
+            let mut local=SymbolicQuadraticStats{coordinate_rank:rank,..Default::default()};
+            let Some(next)=sparse_phase_fixed_point(next,&mut local,true,m)?else{continue;};
+            stats.polynomial_xors=stats.polynomial_xors.checked_add(local.polynomial_xors)
+                .ok_or(Gf2Error::StateBudget)?;
+            let remaining=free.checked_sub(local.affine_eliminations)
+                .and_then(|n|n.checked_sub(local.private_eliminations))
+                .ok_or(Gf2Error::NonIntegral)?;
+            let mut active=phase_coordinates(&next,m)?;
+            let Some(count)=count_sparse_residual(next,&mut active,remaining,stats,m,cubic,depth+1)?
+                else{return Ok(None);};
+            sum=sum.add(count);
+        }
+        return Ok(Some(sum));
+    }
+    if rank>128{return Ok(None);}
+    let h=rows.len();
+    let remaining=m.budget.interface_states.checked_sub(stats.branch_states)
+        .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
+    let sums=state_count(h,remaining)?;
+    // Charge a polynomial operation proxy for the existing dense
+    // phase engine; this is not a measured runtime or memory bound.
+    let d=rank.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+    let per_sum=d.checked_mul(d).and_then(|n|n.checked_mul(d))
+        .and_then(|n|n.checked_mul(8)).ok_or(Gf2Error::StateBudget)?;
+    let prep=h.checked_mul(h).and_then(|n|n.checked_mul(d))
+        .and_then(|n|n.checked_mul(4)).ok_or(Gf2Error::StateBudget)?;
+    m.work(prep.checked_add(sums.checked_mul(per_sum).ok_or(Gf2Error::StateBudget)?)
+        .ok_or(Gf2Error::StateBudget)?)?;
+    let ids:BTreeMap<_,_>=used.iter().enumerate().map(|(i,&x)|(x,i)).collect();
+    let mut phases=Vec::with_capacity(h);
+    for row in rows{
+        let mut phase=super::phase::QuadraticPhase::new(rank)?;
+        for term in row{
+            match term{
+                PhaseTerm::Constant=>phase.toggle_constant(),
+                PhaseTerm::Linear(x)=>phase.add_linear(1u128<<ids[&x],false)?,
+                PhaseTerm::Pair(a,b)=>phase.add_product(1u128<<ids[&a],false,
+                    1u128<<ids[&b],false)?,
+                PhaseTerm::Triple(..)=>return Err(Gf2Error::NonIntegral),
+            }
+        }
+        phases.push(phase);
+    }
+    let count=super::phase::count_phases(&super::mobius::AffineSpace::full(rank)?,&phases,sums)?;
+    if count.phase_rank!=h||count.gauss_sums!=sums{return Err(Gf2Error::NonIntegral);}
+    stats.gauss_sums=stats.gauss_sums.checked_add(count.gauss_sums).ok_or(Gf2Error::StateBudget)?;
+    Ok(Some(TransferNatural::Exact(count.value).mul(transfer_free_multiplier(free-rank))))
 }
 
 fn try_symbolic_transfer(width:usize,blocks:&[DynamicWeight<'_>],transfer:PairwiseTransferBudget)
@@ -2787,7 +2938,17 @@ fn try_symbolic_transfer(width:usize,blocks:&[DynamicWeight<'_>],transfer:Pairwi
                     // The expansion is over polynomial equations,
                     // not a variable separator.
                     maximum_interface_rank:0})),
-                Ok(None)|Err(Gf2Error::StateBudget)=>Ok(None),
+                Ok(None)|Err(Gf2Error::StateBudget)=>{
+                    match contract_symbolic_cubic_transfer(width,blocks,transfer){
+                        Ok(Some(r))=>Ok(Some(RecursiveContraction{value:r.value,
+                            nodes:r.stats.coordinate_rank.checked_add(1).ok_or(Gf2Error::StateBudget)?,
+                            interface_states:r.stats.gauss_sums.checked_add(r.stats.branch_states)
+                                .ok_or(Gf2Error::StateBudget)?,
+                            maximum_interface_rank:0})),
+                        Ok(None)|Err(Gf2Error::StateBudget)=>Ok(None),
+                        Err(e)=>Err(e),
+                    }
+                }
                 Err(e)=>Err(e),
             }
         }
@@ -4139,5 +4300,87 @@ mod tests{
             let got=contract_symbolic_quadratic_transfer(3,&blocks,transfer_budget()).unwrap().unwrap();
             assert_eq!(got.value,dynamic::contract(3,&blocks,32).unwrap().value);
         }}
+    }
+
+    #[test]
+    fn cubic_cancellation_exposes_affine_consequence_without_branches(){
+        let f=[v(5,&[0]),v(5,&[1]),v(5,&[2])];
+        // xyz=0 and xyz+x=0 imply x=0, satisfying both.
+        let blocks=[DynamicWeight{forms:&f,weights:&[3,3,3,3,3,3,3,0]},
+            DynamicWeight{forms:&f,weights:&[5,0,5,0,5,0,5,5]}];
+        let got=contract_symbolic_cubic_transfer(5,&blocks,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,240);
+        assert_eq!(got.stats.cubic_equations,2);
+        assert_eq!(got.stats.affine_eliminations,1);
+        assert_eq!(got.stats.branch_states,0);
+        assert_eq!(got.stats.gauss_sums,0);
+    }
+
+    #[test]
+    fn private_linear_port_of_nonlinear_equation_has_one_extension(){
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        // z + xy = 0. No other occurrence of z.
+        let blocks=[DynamicWeight{forms:&f,weights:&[2,2,2,0,0,0,0,2]}];
+        let got=contract_symbolic_cubic_transfer(3,&blocks,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,8);
+        assert_eq!(got.stats.private_eliminations,1);
+        assert_eq!(got.stats.gauss_sums,0);
+        assert_eq!(got.stats.branch_states,0);
+    }
+
+    #[test]
+    fn cubic_residual_branches_into_exact_quadratic_gauss_sums(){
+        let f=[v(4,&[0]),v(4,&[1]),v(4,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[3,3,3,3,3,3,3,0]}];
+        let got=contract_symbolic_cubic_transfer(4,&blocks,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.value,42);
+        assert_eq!(got.stats.branch_states,2);
+        assert_eq!(got.stats.gauss_sums,2);
+        assert_eq!(contract_symbolic_cubic_transfer(4,&blocks,PairwiseTransferBudget{
+            interface_states:3,..transfer_budget()}),Err(Gf2Error::StateBudget));
+        assert_eq!(contract_symbolic_quadratic_transfer(4,&blocks,transfer_budget()),Ok(None));
+    }
+
+    #[test]
+    fn triple_substitution_preserves_boolean_squarefree_identities(){
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let row=[PhaseTerm::Triple(0,1,2)].into_iter().collect();
+        let out=substitute_phase_pivot(row,2,&[PhaseTerm::Linear(0),PhaseTerm::Linear(1)],&mut m)
+            .unwrap();
+        assert!(out.is_empty()); // xy(x+y)=xy+xy=0.
+        assert_eq!(phase_triple_term(2,2,2),PhaseTerm::Linear(2));
+        assert_eq!(phase_triple_term(2,1,2),PhaseTerm::Pair(1,2));
+    }
+
+    #[test]
+    fn cubic_support_counts_match_all_three_bit_truth_tables(){
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let g=[v(3,&[0,1]),v(3,&[1,2]),v(3,&[0,2])];
+        for pattern in 0..256usize{
+            let w:Vec<_>=(0..8).map(|i|3*((pattern>>i)&1) as u128).collect();
+            let blocks=[DynamicWeight{forms:&f,weights:&w},
+                DynamicWeight{forms:&g,weights:&[1,0,1,1,1,1,0,1]}];
+            let got=contract_symbolic_cubic_transfer(3,&blocks,transfer_budget()).unwrap().unwrap();
+            assert_eq!(got.value,dynamic::contract(3,&blocks,32).unwrap().value);
+            assert!(got.stats.gauss_sums+got.stats.branch_states<=transfer_budget().interface_states);
+        }
+    }
+
+    #[test]
+    fn cubic_mode_keeps_unsupported_weights_out_of_private_elimination(){
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let g=[v(3,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[2,2,2,0,0,0,0,2]},
+            DynamicWeight{forms:&g,weights:&[1,7]}];
+        assert_eq!(contract_symbolic_cubic_transfer(3,&blocks,transfer_budget()),Ok(None));
+        let opposite=[DynamicWeight{forms:&f,weights:&[1,1,1,1,1,1,1,0]},
+            DynamicWeight{forms:&f,weights:&[0,0,0,0,0,0,0,1]},
+            DynamicWeight{forms:&g,weights:&[1,7]}];
+        let got=contract_symbolic_cubic_transfer(3,&opposite,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.value,0);
+        assert!(got.stats.contradiction);
     }
 }
