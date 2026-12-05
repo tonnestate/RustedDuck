@@ -103,6 +103,28 @@ pub unsafe extern "C" fn rd_execute_prepared(id:u64,out:*mut u64)->i32{
 pub unsafe extern "C" fn rd_execute_prepared_typed(id:u64,out:*mut u64)->i32{
     unsafe{execute_prepared_mode(id,out,true)}
 }
+/// Open an independent Arrow C Stream using the prepared handle's
+/// current bound values. The native SQL binder admits only SELECT.
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_execute_prepared_arrow_stream(id:u64,out:*mut ArrowStream)->i32{
+    boundary(||{
+        output(out)?;
+        let s=statement(id)?;
+        let (connection_id,template,values)={
+            let s=s.lock().map_err(|_|poisoned())?;
+            let values=s.values.iter().cloned().collect::<Option<Vec<_>>>()
+                .ok_or_else(||argument("not all parameters are bound"))?;
+            (s.connection,s.template.clone(),values)
+        };
+        let c=connection(connection_id)?;
+        let reader=c.lock().map_err(|_|poisoned())?
+            .query_prepared_arrow_stream(&template,&values).map_err(db_fault)?;
+        let stream=ffi::export_stream(reader);
+        unsafe{out.write(stream);}
+        Ok(OK)
+    })
+}
 /// Affected-row-only prepared execution. No result-handle allocation;
 /// row-producing statements are rejected by the native AST guard.
 #[no_mangle]
@@ -176,6 +198,26 @@ unsafe fn execute_prepared_mode(id:u64,out:*mut u64,typed:bool)->i32{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(feature="arrow-ffi")]
+    #[test]
+    fn prepared_arrow_stream_owns_bound_values_and_snapshot(){unsafe{
+        use arrow_array::Int64Array;
+        let (mut db,mut c,mut s,mut result)=(0,0,0,0);
+        assert_eq!(rd_open(std::ptr::null(),0,&mut db),OK);
+        assert_eq!(rd_connect(db,&mut c),OK);
+        let sql="CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (1),(2),(3)";
+        assert_eq!(rd_execute(c,sql.as_ptr(),sql.len(),&mut result),OK);rd_result_close(result);
+        let sql="SELECT x FROM t WHERE x>=?";
+        assert_eq!(rd_prepare(c,sql.as_ptr(),sql.len(),&mut s),OK);
+        let mut stream=ArrowStream::empty();
+        assert_eq!(rd_execute_prepared_arrow_stream(s,&mut stream),INVALID_ARGUMENT);
+        let v=2i128.to_le_bytes();
+        assert_eq!(rd_bind(s,1,1,v.as_ptr(),v.len()),OK);
+        assert_eq!(rd_execute_prepared_arrow_stream(s,&mut stream),OK);
+        rd_statement_close(s);rd_connection_close(c);rd_database_close(db);
+        let batches=ffi::import_stream(stream).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(),&[2,3]);
+    }}
     #[test]
     fn prepared_handles_bind_reset_and_close(){unsafe{
         let(mut db,mut a,mut b,mut s,mut r)=(0,0,0,0,0);
