@@ -215,7 +215,7 @@ fn read_physical_indexes<R:Read>(d:&mut Decoder<R>,catalog:&BTreeMap<String,Entr
             let width=d.count(4)?;
             if width==0{return Err(invalid("empty physical index key").into());}
             let lanes=(0..width).map(|_|d.count(entry.table.column_count().saturating_sub(1))).collect::<io::Result<Vec<_>>>()?;
-            if !entry.keys.iter().any(|key|super::super::key_lanes(&entry.types,key).starts_with(&lanes)){
+            if !entry.keys.iter().any(|key|key.expressions.is_none()&&super::super::key_lanes(&entry.types,key).starts_with(&lanes)){
                 return Err(invalid("physical index key not declared").into());
             }
             let blocks=d.count(entry.table.block_count())?;
@@ -250,7 +250,7 @@ fn write_physical_indexes<W:Write>(e:&mut Encoder<W>,tables:&[TableMeta<'_>])->R
     for table in tables{
         let overhead=16usize.saturating_add(table.name.len());
         if overhead>budget{continue;}
-        let keys=table.entry.keys.iter().filter(|key|key.index_name.is_some())
+        let keys=table.entry.keys.iter().filter(|key|key.index_name.is_some()&&key.expressions.is_none())
             .map(|key|super::super::key_lanes(&table.entry.types,key)).collect::<Vec<_>>();
         if keys.is_empty(){continue;}
         let mut remaining=budget-overhead;

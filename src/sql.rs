@@ -355,7 +355,7 @@ pub(crate) enum ReturnItem{Star,Column(Name,Option<String>)}
 pub(crate) enum Statement {
     ConditionalDdl(Box<Statement>),
     CreateSchema(String),DropSchema(String,bool),
-    CreateIndex(String,String,Vec<String>,bool),DropIndex(String),
+    CreateIndex(String,String,Vec<Scalar>,bool),DropIndex(String),
     CreateType(String,LogicalType),DropType(String),
     Returning(Box<Statement>,Vec<ReturnItem>),
     Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>,ConflictAction),
@@ -606,6 +606,14 @@ fn render_tokens(tokens:&[Token])->String{
         Token::Op(op)=>match op{Compare::Eq=>"=",Compare::Ne=>"<>",Compare::Lt=>"<",
             Compare::Le=>"<=",Compare::Gt=>">",Compare::Ge=>">="}.into(),
     }).collect::<Vec<_>>().join(" ")
+}
+pub(crate) fn parse_index_expression(source:&str)->Result<Scalar,String>{
+    if source.len()>MAX_CHECK_BYTES{return Err("index expression length limit".into());}
+    let aliases=std::collections::BTreeMap::new();
+    let mut p=Parser{tokens:lex(source)?,at:0,boolean_nodes:0,scalar_nodes:0,values_nodes:0,with_depth:0,aliases:&aliases,having_aggregates:None};
+    let expression=p.scalar(0)?;
+    if p.peek().is_some(){return Err("unexpected index expression token".into());}
+    Ok(expression)
 }
 pub(crate) fn parse_check(source:&str)->Result<Condition,String>{
     if source.len()>MAX_CHECK_BYTES{return Err("CHECK expression length limit".into());}
@@ -2649,7 +2657,14 @@ impl Parser<'_> {
                 let index=self.base_object_name()?;
                 self.word("on")?;
                 let table=self.base_object_name()?;
-                let columns=self.key_columns(false)?.columns;
+                if self.eat("using"){self.word("art")?;}
+                self.expect(Token::L)?;
+                let mut columns=vec![self.scalar(0)?];
+                while self.take(Token::Comma){
+                    if columns.len()>=MAX_KEY_COLUMNS{return Err("index expression count limit".into());}
+                    columns.push(self.scalar(0)?);
+                }
+                self.expect(Token::R)?;
                 // Unqualified index names belong to the owning table's
                 // schema. Qualified names must name that same schema.
                 let (schema,_)=object_parts(&table).ok_or("invalid index table")?;

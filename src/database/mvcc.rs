@@ -1431,3 +1431,79 @@ mod arrow_mvcc_tests{
         assert_eq!(a.query_arrow("SELECT x FROM t").unwrap().num_rows(),4);
     }
 }
+
+#[cfg(test)]
+mod expression_index_tests{
+    use super::*;
+    use crate::database::Value;
+    #[test]
+    fn expression_uniqueness_uses_values_not_dependency_tuples(){
+        let db=MvccDatabase::default();let mut a=db.connect();
+        a.execute("CREATE TABLE t(a BIGINT,b BIGINT)").unwrap();
+        a.execute("INSERT INTO t VALUES (1,2),(2,2)").unwrap();
+        a.execute("CREATE UNIQUE INDEX ix ON t USING ART ((a+b))").unwrap();
+        assert!(a.execute("INSERT INTO t VALUES (0,3)").is_err());
+        assert!(a.execute("UPDATE t SET b=1 WHERE a=2").is_err());
+        a.execute("INSERT INTO t VALUES (NULL,2),(NULL,2)").unwrap();
+        a.execute("DROP INDEX ix").unwrap();a.execute("INSERT INTO t VALUES (0,3)").unwrap();
+    }
+    #[test]
+    fn expression_index_create_validation_and_atomic_rollback(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(a BIGINT,b BIGINT)").unwrap();
+        a.execute("INSERT INTO t VALUES (1,2),(2,1)").unwrap();
+        assert!(a.execute("CREATE UNIQUE INDEX ix ON t ((a+b))").is_err());
+        a.begin().unwrap();a.execute("CREATE INDEX ix ON t ((a+b))").unwrap();
+        assert!(a.execute("INSERT INTO t VALUES (9223372036854775807,1)").is_err());
+        a.rollback().unwrap();
+        b.execute("INSERT INTO t VALUES (9223372036854775807,1)").unwrap();
+        assert!(b.execute("CREATE INDEX ix ON t ((a+b))").is_err());
+        assert!(b.execute("CREATE INDEX ix ON t (random())").is_err());
+    }
+    #[test]
+    fn concurrent_expression_key_collision_is_rejected(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(a BIGINT,b BIGINT)").unwrap();
+        a.execute("CREATE UNIQUE INDEX ix ON t ((a+b))").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("INSERT INTO t VALUES (1,2)").unwrap();b.execute("INSERT INTO t VALUES (2,1)").unwrap();
+        a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
+        let ResultSet::Rows{rows,..}=b.execute("SELECT a,b FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)]]);
+    }
+    #[test]
+    fn expression_dependencies_survive_rename_and_unrelated_column_drop(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(x BIGINT,a BIGINT,b BIGINT)").unwrap();
+        c.execute("CREATE UNIQUE INDEX ix ON t ((a+b),a)").unwrap();
+        c.execute("INSERT INTO t VALUES (9,1,2)").unwrap();
+        c.execute("ALTER TABLE t RENAME COLUMN a TO aa").unwrap();
+        c.execute("ALTER TABLE t DROP COLUMN x").unwrap();
+        assert!(c.execute("INSERT INTO t VALUES (1,2)").is_err());
+        c.execute("INSERT INTO t VALUES (2,1)").unwrap();
+        assert!(c.execute("ALTER TABLE t DROP COLUMN b").is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn expression_index_survives_wal_checkpoint_and_compaction(){
+        let root=std::env::temp_dir().join(format!("rd-expr-index-{}-{}",std::process::id(),super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("db");
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            c.execute("CREATE TABLE t(a BIGINT,b BIGINT)").unwrap();
+            c.execute("CREATE UNIQUE INDEX ix ON t ((a+b))").unwrap();
+            c.execute("INSERT INTO t VALUES (1,2)").unwrap();
+        }
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            assert!(c.execute("INSERT INTO t VALUES (2,1)").is_err());
+            db.checkpoint().unwrap();db.compact().unwrap();
+        }
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            assert!(c.execute("INSERT INTO t VALUES (2,1)").is_err());
+            c.execute("DROP INDEX ix").unwrap();c.execute("INSERT INTO t VALUES (2,1)").unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

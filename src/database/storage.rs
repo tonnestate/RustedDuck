@@ -574,10 +574,14 @@ fn write_keys<W:Write>(e:&mut Encoder<W>,entry:&Entry)->Result<(),DatabaseError>
     e.count(entry.keys.len())?;
     for key in &entry.keys{
         let tag=u8::from(key.primary)|(u8::from(key.deferred)<<1)|
-            (u8::from(key.index_name.is_some())<<2)|(u8::from(!key.unique)<<3);
+            (u8::from(key.index_name.is_some())<<2)|(u8::from(!key.unique)<<3)|(u8::from(key.expressions.is_some())<<4);
         e.u8(tag)?;e.count(key.columns.len())?;
         for &i in &key.columns{e.count(i)?;}
         if let Some(name)=&key.index_name{e.name(name)?;}
+        if let Some(expressions)=&key.expressions{
+            e.count(expressions.len())?;
+            for source in expressions{e.count(source.len())?;e.put(source.as_bytes())?;}
+        }
     }
     Ok(())
 }
@@ -589,12 +593,23 @@ fn read_keys<R:Read>(d:&mut Decoder<R>,flags:&[bool],enabled:bool)->Result<Vec<s
         // Tags 0 and 1 retain the exact legacy encoding; tags 2 and
         // 3 add deferred UNIQUE/PRIMARY KEY without layout changes.
         let tag=d.u8()?;
-        if !matches!(tag,0..=4|12){return Err(invalid("invalid key tag").into());}
+        if !matches!(tag,0..=4|12|20|28){return Err(invalid("invalid key tag").into());}
         let primary=tag&1!=0;let deferred=tag&2!=0;let unique=tag&8==0;
-        let n=d.count(crate::sql::MAX_KEY_COLUMNS)?;
+        let n=d.count(if tag&16!=0{256}else{crate::sql::MAX_KEY_COLUMNS})?;
         let columns=(0..n).map(|_|d.count(flags.len().saturating_sub(1))).collect::<io::Result<Vec<_>>>()?;
         let index_name=if tag&4!=0{Some(d.name()?)}else{None};
-        keys.push(super::KeyConstraint{columns,primary,deferred,index_name,unique});
+        let expressions=if tag&16!=0{
+            let n=d.count(crate::sql::MAX_KEY_COLUMNS)?;
+            let mut expressions=Vec::with_capacity(n);
+            for _ in 0..n{
+                let len=d.count(crate::sql::MAX_CHECK_BYTES)?;
+                if len as u64>d.remaining{return Err(invalid("truncated index expression").into());}
+                let mut bytes=vec![0;len];d.get(&mut bytes)?;
+                expressions.push(String::from_utf8(bytes).map_err(|_|invalid("invalid index expression UTF-8"))?);
+            }
+            Some(expressions)
+        }else{None};
+        keys.push(super::KeyConstraint{columns,primary,deferred,index_name,unique,expressions});
     }
     super::validate_key_schema(&keys,flags.len(),flags)?;
     Ok(keys)

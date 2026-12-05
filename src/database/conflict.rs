@@ -20,7 +20,10 @@ pub(super) fn targets(entry:&Entry,action:&ConflictAction)->Result<Vec<Vec<usize
         ConflictAction::Ignore(names)|ConflictAction::Update(names,_)=>names.as_ref(),
         ConflictAction::Replace=>None,
     };
-    let immediate=entry.keys.iter().filter(|key|key.unique&&!key.deferred).collect::<Vec<_>>();
+    if names.is_none()&&entry.keys.iter().any(|key|key.unique&&key.expressions.is_some()){
+        return Err(error("untargeted ON CONFLICT on UNIQUE expression indexes is not yet supported"));
+    }
+    let immediate=entry.keys.iter().filter(|key|key.unique&&!key.deferred&&key.expressions.is_none()).collect::<Vec<_>>();
     if immediate.is_empty(){return Err(error("ON CONFLICT requires an immediate UNIQUE or PRIMARY KEY"));}
     if action.updates()&&names.is_none()&&immediate.len()!=1{
         return Err(error("UPSERT requires an explicit conflict target for multiple keys"));

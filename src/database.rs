@@ -22,6 +22,7 @@ mod distinct_aggregate;
 mod set_ops;
 mod cte;
 mod scalar;
+mod expression_index;
 mod typed_arithmetic;
 mod wide_select;
 mod relational;
@@ -347,18 +348,26 @@ fn validate_check_block(programs:&[crate::predicate::FilterProgram],block:&mut P
     Ok(())
 }
 #[derive(Clone,Debug)]
-struct KeyConstraint{columns:Vec<usize>,primary:bool,deferred:bool,index_name:Option<String>,unique:bool}
+struct KeyConstraint{columns:Vec<usize>,primary:bool,deferred:bool,index_name:Option<String>,unique:bool,expressions:Option<Vec<String>>}
 fn bind_key(spec:sql::KeySpec,names:&[String])->Result<KeyConstraint,DatabaseError>{
     let columns=spec.columns.iter().map(|name|names.iter().position(|n|n==name)
         .ok_or_else(||error(format!("unknown key column {name}")))).collect::<Result<Vec<_>,_>>()?;
-    Ok(KeyConstraint{columns,primary:spec.primary,deferred:spec.deferred,index_name:None,unique:true})
+    Ok(KeyConstraint{columns,primary:spec.primary,deferred:spec.deferred,index_name:None,unique:true,expressions:None})
 }
 fn validate_key_schema(keys:&[KeyConstraint],width:usize,flags:&[bool])->Result<(),DatabaseError>{
     if keys.len()>sql::MAX_KEYS||flags.len()!=width{return Err(error("key schema limit"));}
     let mut primary=false;let mut seen=BTreeSet::new();let mut indexes=BTreeSet::new();
     for key in keys{
-        if key.columns.is_empty()||key.columns.len()>sql::MAX_KEY_COLUMNS||
+        let max_columns=if key.expressions.is_some(){256}else{sql::MAX_KEY_COLUMNS};
+        if key.columns.is_empty()||key.columns.len()>max_columns||
             key.columns.iter().any(|&i|i>=width){return Err(error("invalid key columns"));}
+        if let Some(expressions)=&key.expressions{
+            if key.index_name.is_none()||key.primary||key.deferred||expressions.is_empty()||
+                expressions.len()>sql::MAX_KEY_COLUMNS||
+                expressions.iter().any(|source|source.is_empty()||source.len()>sql::MAX_CHECK_BYTES){
+                return Err(error("invalid expression index schema"));
+            }
+        }
         let mut sorted=key.columns.clone();sorted.sort_unstable();sorted.dedup();
         if sorted.len()!=key.columns.len(){return Err(error("duplicate key column"));}
         if let Some(name)=&key.index_name{
@@ -448,7 +457,12 @@ fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys
     const MAX_EXACT_KEYS:usize=1_048_576;
     const MAX_EXACT_CELLS:usize=8_388_608;
     let count=table.block_count().checked_add(append.len()).ok_or(QueryError::Overflow)?;
-    for key in keys.iter().filter(|key|key.unique){
+    for key in keys{
+        if key.expressions.is_some(){
+            expression_index::validate(table,append,types,key,dirty)?;
+            continue;
+        }
+        if !key.unique{continue;}
         let lanes=key_lanes(types,key);
         let mut axes=vec![lanes[0],*lanes.last().expect("nonempty key")];
         if lanes.len()>2{axes.push(lanes[1]);axes.push(lanes[lanes.len()-2]);}
@@ -645,13 +659,22 @@ impl Database{
             entry.keys.iter().filter_map(move |key|key.index_name.as_ref().map(|name|sql::object_key(schema,name)))
         }).collect()
     }
-    fn create_index(&mut self,index:String,table:String,columns:Vec<String>,unique:bool)->Result<ResultSet,DatabaseError>{
+    fn create_index(&mut self,index:String,table:String,columns:Vec<sql::Scalar>,unique:bool)->Result<ResultSet,DatabaseError>{
         self.require_object_schema(&index)?;
         if self.index_exists(&index){return Err(error("index already exists"));}
         let (schema,name)=sql::object_parts(&index).ok_or_else(||error("invalid index name"))?;
         if sql::object_parts(&table).map(|p|p.0)!=Some(schema){return Err(error("index schema mismatch"));}
         let entry=self.catalog.get_mut(&table).ok_or_else(||error("unknown index table"))?;
-        let mut key=bind_key(sql::KeySpec{columns,primary:false,deferred:false},&entry.names)?;
+        let direct=columns.iter().map(|expression|match expression{
+            sql::Scalar::Column(column) if column.qualifier.is_none()=>Some(column.column.clone()),
+            _=>None,
+        }).collect::<Option<Vec<_>>>();
+        let mut key=if let Some(columns)=direct{
+            bind_key(sql::KeySpec{columns,primary:false,deferred:false},&entry.names)?
+        }else{
+            let (columns,expressions)=expression_index::normalize(&columns,&entry.names)?;
+            KeyConstraint{columns,primary:false,deferred:false,index_name:None,unique,expressions:Some(expressions)}
+        };
         key.index_name=Some(name.to_owned());key.unique=unique;
         if unique&&key.columns.iter().any(|&i|entry.types[i]==LogicalType::Interval){
             return Err(error("INTERVAL key normalization not yet supported"));
@@ -1562,7 +1585,7 @@ impl Database{
         // another session cannot change this table wrapper's lanes.
         for relation in &s.relations{
             let entry=self.catalog.get_mut(&relation.table).expect("bound relation");
-            let keys=entry.keys.iter().map(|key|key_lanes(&entry.types,key)).collect();
+            let keys=entry.keys.iter().filter(|key|key.expressions.is_none()).map(|key|key_lanes(&entry.types,key)).collect();
             entry.table.configure_index_keys(keys);
         }
         let mut mixed_temporal=false;
@@ -1879,7 +1902,7 @@ mod algebraic_key_tests{
         let block=|base|PredicateBlock::from_columns(16,vec![
             Column::constant(Some(0),16),Column::affine(base,1,16).unwrap()],cache_limit()).unwrap();
         let table=Table::new(2,vec![block(0)]).unwrap();
-        let keys=vec![KeyConstraint{columns:vec![0,1],primary:true,deferred:false,index_name:None,unique:true}];
+        let keys=vec![KeyConstraint{columns:vec![0,1],primary:true,deferred:false,index_name:None,unique:true,expressions:None}];
         let types=[LogicalType::BigInt;2];let dirty=BTreeSet::from([1usize]);
         validate_keys(&table,&[block(16)],&types,&keys,Some(&dirty)).unwrap();
         assert!(validate_keys(&table,&[block(8)],&types,&keys,Some(&dirty)).is_err());
@@ -1890,7 +1913,7 @@ mod algebraic_key_tests{
             Column::affine(30,-2,16).unwrap(),Column::constant(Some(7),16)],cache_limit()).unwrap();
         let table=Table::new(2,vec![old]).unwrap();
         let types=[LogicalType::BigInt;2];
-        let keys=[KeyConstraint{columns:vec![0,1],primary:false,deferred:false,index_name:None,unique:true}];
+        let keys=[KeyConstraint{columns:vec![0,1],primary:false,deferred:false,index_name:None,unique:true,expressions:None}];
         let dirty=BTreeSet::from([1usize]);
         let block=|a,b|PredicateBlock::from_columns(1,vec![
             Column::constant(Some(a),1),Column::constant(Some(b),1)],cache_limit()).unwrap();
@@ -1908,7 +1931,7 @@ mod algebraic_key_tests{
         assert!(block_key_injective(&first,&[0]));
         assert!(block_key_injective(&second,&[0]));
         let table=Table::new(1,vec![first,second]).unwrap();
-        let keys=vec![KeyConstraint{columns:vec![0],primary:true,deferred:false,index_name:None,unique:true}];
+        let keys=vec![KeyConstraint{columns:vec![0],primary:true,deferred:false,index_name:None,unique:true,expressions:None}];
         validate_keys(&table,&[],&[LogicalType::BigInt],&keys,None).unwrap();
         let duplicate=block(Column::affine(8,1,16).unwrap());
         assert!(validate_keys(&table,&[duplicate],&[LogicalType::BigInt],&keys,
