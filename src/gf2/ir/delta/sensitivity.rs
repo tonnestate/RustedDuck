@@ -1543,6 +1543,273 @@ impl FactoredPlan{
     }
 }
 
+
+/// Nested structural decomposition, using the same cumulative
+/// preparation budgets as the original factor extraction. These
+/// counters describe certified boundaries encountered during the
+/// rewrite, not necessarily distinct retained operations.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct HybridDecompositionStats{
+    pub factorization:FactorizationStats,
+    pub additive_splits:usize,
+    pub multiplicative_splits:usize,
+    pub local_factorizations:usize,
+    pub rewritten_operations:usize,
+    pub retained_operations:usize,
+}
+
+/// Collapse a product-only closure using reverse topological
+/// propagation of powers. Shared products are visited once instead
+/// of expanding repeated paths. Sum nodes are indivisible atoms.
+fn product_signature(arena:&mut FactorArena,root:usize,m:&mut Meter)
+    ->Result<FactorMap,Gf2Error>
+{
+    let mut pending=BTreeMap::from([(root,1usize)]);
+    let mut atoms=FactorMap::new();
+    while let Some((i,power))=pending.pop_last(){
+        m.words(1)?;
+        match arena.nodes.get(i).ok_or(Gf2Error::NonIntegral)?{
+            FactorShape::Product(c)=>{
+                m.edges(c.len())?;
+                for &(j,n) in c{
+                    if j>=i{return Err(Gf2Error::NonIntegral);}
+                    let n=n.checked_mul(power).ok_or(Gf2Error::StateBudget)?;
+                    if !pending.contains_key(&j)&&pending.len()>=arena.budget.signature_entries{
+                        return Err(Gf2Error::StateBudget);
+                    }
+                    let e=pending.entry(j).or_default();
+                    *e=e.checked_add(n).ok_or(Gf2Error::StateBudget)?;
+                }
+            }
+            FactorShape::Fixed(1)=>{},
+            _=>{
+                if atoms.len()>=arena.budget.signature_entries{return Err(Gf2Error::StateBudget);}
+                // Topological propagation guarantees all incoming
+                // multiplicities have already been merged.
+                if atoms.insert(i,power).is_some(){return Err(Gf2Error::NonIntegral);}
+            }
+        }
+    }
+    arena.account(atoms.len())?;
+    Ok(atoms)
+}
+
+/// Partition additive terms by exact overlap of their mutable input
+/// supports. A term with empty support stays at the outer sum.
+/// This is a safe structural partition; the complete mixed-partial
+/// analysis may expose additional separations within a term.
+fn sum_components(arena:&mut FactorArena,terms:&FactorMap,m:&mut Meter)
+    ->Result<(FactorMap,Vec<FactorMap>),Gf2Error>
+{
+    let entries:Vec<_>=terms.iter().map(|(&i,&n)|(i,n)).collect();
+    let mut components=Components::new(entries.len());
+    let mut first=BTreeMap::<NodeId,usize>::new();
+    let mut dependent=Vec::with_capacity(entries.len());
+    for (j,&(i,_)) in entries.iter().enumerate(){
+        let ids=factor_inputs(arena,i,m)?;
+        arena.account(ids.len())?;
+        dependent.push(!ids.is_empty());
+        for id in ids{
+            m.words(1)?;
+            if let Some(&k)=first.get(&id){components.merge(j,k,m)?;}
+            else{first.insert(id,j);}
+        }
+    }
+    let mut constant=FactorMap::new();
+    let mut groups=BTreeMap::<usize,FactorMap>::new();
+    for (j,(i,n)) in entries.into_iter().enumerate(){
+        m.words(1)?;
+        if dependent[j]{groups.entry(components.root(j,m)?).or_default().insert(i,n);}
+        else{constant.insert(i,n);}
+    }
+    Ok((constant,groups.into_values().collect()))
+}
+
+/// Apply the distributive identity inside ONE additive component.
+/// Repeated terms remain weighted terms. If there is no nontrivial
+/// common structural factor, the original grouped sum is retained.
+/// A newly exposed product is partitioned again by input support.
+fn factor_sum_component(arena:&mut FactorArena,terms:FactorMap,m:&mut Meter,
+    stats:&mut HybridDecompositionStats)->Result<usize,Gf2Error>
+{
+    if terms.len()<2{return arena.sum(terms,m);}
+    let mut signatures=Vec::with_capacity(terms.len());
+    let mut common:Option<FactorMap>=None;
+    for (&i,&n) in &terms{
+        let factors=product_signature(arena,i,m)?;
+        if let Some(c)=&mut common{
+            m.words(c.len())?;
+            c.retain(|j,p|{*p=(*p).min(factors.get(j).copied().unwrap_or(0));*p!=0});
+        }else{
+            arena.account(factors.len())?;
+            common=Some(factors.clone());
+        }
+        signatures.push((factors,n));
+        // No subsequent term can restore a removed common factor.
+        if common.as_ref().is_some_and(BTreeMap::is_empty){return arena.sum(terms,m);}
+    }
+    let mut common=common.ok_or(Gf2Error::NonIntegral)?;
+    if common.is_empty(){return arena.sum(terms,m);}
+    let mut residual_terms=FactorMap::new();
+    for (f,n) in signatures{
+        m.words(f.len())?;
+        let mut residual=FactorMap::new();
+        for (i,p) in f{
+            let p=p.checked_sub(common.get(&i).copied().unwrap_or(0))
+                .ok_or(Gf2Error::NonIntegral)?;
+            if p!=0{residual.insert(i,p);}
+        }
+        let atom=arena.product(&residual,m)?;
+        let count=residual_terms.entry(atom).or_default();
+        *count=count.checked_add(n).ok_or(Gf2Error::StateBudget)?;
+    }
+    let residual=arena.sum(residual_terms,m)?;
+    let count=common.entry(residual).or_default();
+    *count=count.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+    arena.account(common.len())?;
+    stats.local_factorizations=stats.local_factorizations.checked_add(1)
+        .ok_or(Gf2Error::StateBudget)?;
+    let (root,groups)=product_groups(arena,&common,m)?;
+    if groups.len()>1{
+        stats.multiplicative_splits=stats.multiplicative_splits.checked_add(1)
+            .ok_or(Gf2Error::StateBudget)?;
+    }
+    Ok(root)
+}
+
+/// Rewrite every reachable original arena operation once, in
+/// topological order. Nested sum and product boundaries may alternate
+/// arbitrarily. New group operations use already rewritten children;
+/// no recursive call stack or repeated fixed-point expansion is needed.
+/// The arena interner preserves exact shared subgraphs.
+fn hybrid_rewrite(arena:&mut FactorArena,root:usize,m:&mut Meter,
+    stats:&mut HybridDecompositionStats)->Result<usize,Gf2Error>
+{
+    let original=arena.nodes.len();
+    let mut live=vec![false;original];
+    let mut pending=vec![root];
+    while let Some(i)=pending.pop(){
+        m.words(1)?;
+        if i>=original{return Err(Gf2Error::NonIntegral);}
+        if live[i]{continue;}
+        live[i]=true;
+        let c=arena.nodes[i].operands();
+        m.edges(c.len())?;
+        pending.extend(c.iter().map(|&(j,_)|j));
+    }
+    let mut remap:Vec<Option<usize>>=vec![None;original];
+    for i in 0..original{
+        if !live[i]{continue;}
+        let shape=arena.nodes[i].clone();
+        let is_sum=matches!(&shape,FactorShape::Sum(_));
+        let next=match shape{
+            FactorShape::Input(_)|FactorShape::Fixed(_)=>i,
+            FactorShape::Sum(c)|FactorShape::Product(c)=>{
+                m.edges(c.len())?;
+                let mut operands=FactorMap::new();
+                for (j,n) in c{
+                    let j=remap.get(j).copied().flatten().ok_or(Gf2Error::NonIntegral)?;
+                    let v=operands.entry(j).or_default();
+                    *v=v.checked_add(n).ok_or(Gf2Error::StateBudget)?;
+                }
+                arena.account(operands.len())?;
+                if is_sum{
+                    let (mut outer,groups)=sum_components(arena,&operands,m)?;
+                    if groups.len()>1{
+                        stats.additive_splits=stats.additive_splits.checked_add(1)
+                            .ok_or(Gf2Error::StateBudget)?;
+                    }
+                    for group in groups{
+                        let term=factor_sum_component(arena,group,m,stats)?;
+                        let count=outer.entry(term).or_default();
+                        *count=count.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                    }
+                    arena.sum(outer,m)?
+                }else{
+                    // Recover factors through nested products even when
+                    // a previously grouped node hides the boundary.
+                    let node=arena.product(&operands,m)?;
+                    let factors=product_signature(arena,node,m)?;
+                    let (root,groups)=product_groups(arena,&factors,m)?;
+                    if groups.len()>1{
+                        stats.multiplicative_splits=stats.multiplicative_splits.checked_add(1)
+                            .ok_or(Gf2Error::StateBudget)?;
+                    }
+                    root
+                }
+            }
+        };
+        if next!=i{
+            stats.rewritten_operations=stats.rewritten_operations.checked_add(1)
+                .ok_or(Gf2Error::StateBudget)?;
+        }
+        remap[i]=Some(next);
+    }
+    remap[root].ok_or(Gf2Error::NonIntegral)
+}
+
+/// One compact, detached DAG containing nested additive and
+/// multiplicative regions. This deliberately reuses DeltaPlan's
+/// transaction journal, product-zero metadata and exact cutoffs.
+/// Source input IDs remain stable; internal rewritten IDs are private.
+pub struct HybridDecomposition{
+    root:NodeId,
+    result:NodeId,
+    plan:DeltaPlan,
+}
+
+impl DeltaPlan{
+    /// Combine common-factor extraction with recursive structural
+    /// independence at each sum and product. For example, ab+ac+de
+    /// becomes a(b+c)+de. No complete polynomial factorization is
+    /// attempted. The same cumulative limits cover both passes.
+    ///
+    /// The output is a root-only polynomial view. Changed evaluation
+    /// order may change which intermediate values fit in u128. A
+    /// declined preparation or update never modifies the source.
+    pub fn decompose_hybrid(&self,root:NodeId,budget:FactorizationBudget)
+        ->Result<(HybridDecomposition,HybridDecompositionStats),Gf2Error>
+    {
+        let root_slot=*self.index.get(&root).ok_or(Gf2Error::InvalidShape)?;
+        if !self.roots.contains(&root_slot){return Err(Gf2Error::InvalidShape);}
+        let mut m=Meter{budget:budget.decomposition.analysis,stats:SensitivityStats::default()};
+        let mut arena=FactorArena::new(budget);
+        let (factors,inputs)=extract_factors(self,root_slot,&mut arena,&mut m)?;
+        let original=arena.product(&factors,&mut m)?;
+        let mut stats=HybridDecompositionStats::default();
+        let rewritten=hybrid_rewrite(&mut arena,original,&mut m,&mut stats)?;
+        let (plan,result,_)=compile_factors(self,&mut arena,rewritten,&inputs,&[],&mut m)?;
+        if plan.value(result)!=self.value(root){return Err(Gf2Error::NonIntegral);}
+        stats.retained_operations=plan.slots.iter().filter(|s|
+            matches!(&s.op,Op::Sum(_)|Op::Product(_))).count();
+        arena.stats.analysis=m.stats;
+        stats.factorization=arena.stats;
+        Ok((HybridDecomposition{root,result,plan},stats))
+    }
+}
+impl HybridDecomposition{
+    pub fn root(&self)->NodeId{self.root}
+    pub fn value(&self)->u128{self.plan.value(self.result).expect("validated hybrid root")}
+    pub fn node_count(&self)->usize{self.plan.node_count()}
+    pub fn edge_count(&self)->usize{self.plan.edge_count()}
+    pub fn input_value(&self,id:NodeId)->Option<u128>{
+        let i=*self.plan.index.get(&id)?;
+        matches!(&self.plan.slots[i].op,Op::Input).then_some(self.plan.slots[i].state.value)
+    }
+    /// Validate public source IDs before passing the complete batch to
+    /// the existing atomic delta executor. Unchanged independent
+    /// regions are not traversed; shared descendants are visited once.
+    pub fn apply(&mut self,edits:&[(NodeId,u128)],budget:super::UpdateBudget)
+        ->Result<super::UpdateStats,Gf2Error>
+    {
+        if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
+        for &(id,_) in edits{
+            if self.input_value(id).is_none(){return Err(Gf2Error::InvalidShape);}
+        }
+        self.plan.apply(edits,budget)
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -2078,5 +2345,117 @@ mod tests{
         p.apply(&[(x,0),(y,u128::MAX),(z,1)],update()).unwrap();
         assert_eq!(p.value(root),Some(0));
         assert!(matches!(p.decompose_multiplicative(root,factor_budget()),Err(Gf2Error::Overflow)));
+    }
+
+    #[test]
+    fn hybrid_extracts_factors_inside_independent_additive_components(){
+        let mut s=session();
+        let a=leaf(&mut s,2);let b=leaf(&mut s,3);let c=leaf(&mut s,4);
+        let d=leaf(&mut s,5);let e=leaf(&mut s,6);
+        let ab=s.product(&[a,b]).unwrap();
+        let ac=s.product(&[a,c]).unwrap();
+        let de=s.product(&[d,e]).unwrap();
+        let root=s.sum(&[ab,ac,de]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b,c,d,e],plan()).unwrap();
+        let (mut h,stats)=p.decompose_hybrid(root,factor_budget()).unwrap();
+        assert_eq!(h.value(),44);
+        assert!(stats.additive_splits>0);
+        assert!(stats.multiplicative_splits>0);
+        assert_eq!(stats.local_factorizations,1);
+        // Changing a updates its factor, not both old ab and ac.
+        let edit=[(a,7)];
+        let fresh=h.apply(&edit,update()).unwrap();
+        let original=p.apply(&edit,update()).unwrap();
+        assert_eq!(h.value(),79);
+        assert_eq!(h.value(),p.value(root).unwrap());
+        assert!(fresh.visited_nodes<original.visited_nodes);
+        for i in 0..64u128{
+            let (x,y,z,u,v)=(i%5,i%7,i%3,i%11,i%13);
+            let edits=[(a,x),(b,y),(c,z),(d,u),(e,v)];
+            h.apply(&edits,update()).unwrap();p.apply(&edits,update()).unwrap();
+            assert_eq!(h.value(),x*(y+z)+u*v);
+            assert_eq!(h.value(),p.value(root).unwrap());
+        }
+    }
+
+    #[test]
+    fn alternating_nested_boundaries_and_shared_powers_remain_exact(){
+        let mut s=session();
+        let a=leaf(&mut s,2);let b=leaf(&mut s,3);let c=leaf(&mut s,4);
+        let d=leaf(&mut s,5);let e=leaf(&mut s,6);let f=leaf(&mut s,7);
+        let ab=s.product(&[a,b]).unwrap();
+        let ac=s.product(&[a,c]).unwrap();
+        let de=s.product(&[d,e]).unwrap();
+        let inner=s.sum(&[ab,ac,de]).unwrap();
+        let square=s.product(&[inner,inner,f]).unwrap();
+        let one=s.constant(1);
+        let root=s.sum(&[square,one]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b,c,d,e,f],plan()).unwrap();
+        let (mut h,stats)=p.decompose_hybrid(root,factor_budget()).unwrap();
+        assert!(stats.additive_splits>0&&stats.multiplicative_splits>0);
+        assert_eq!(h.value(),44u128.pow(2)*7+1);
+        for i in 0..32u128{
+            let edits=[(a,i%3),(c,i%5),(f,i%7)];
+            p.apply(&edits,update()).unwrap();h.apply(&edits,update()).unwrap();
+            assert_eq!(h.value(),p.value(root).unwrap());
+            assert_eq!(h.value(),((i%3)*(3+i%5)+30).pow(2)*(i%7)+1);
+        }
+    }
+
+    #[test]
+    fn overlapping_additive_regions_do_not_lose_shared_input_updates(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let c=leaf(&mut s,4);let d=leaf(&mut s,5);
+        let ab=s.product(&[a,b]).unwrap();let bc=s.product(&[b,c]).unwrap();
+        let cd=s.product(&[c,d]).unwrap();
+        let root=s.sum(&[ab,bc,cd]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b,c,d],plan()).unwrap();
+        let (mut h,_)=p.decompose_hybrid(root,factor_budget()).unwrap();
+        for i in 0..32u128{
+            let edits=[(b,i%4),(c,i%7)];
+            h.apply(&edits,update()).unwrap();p.apply(&edits,update()).unwrap();
+            assert_eq!(h.value(),p.value(root).unwrap());
+        }
+    }
+
+    #[test]
+    fn hybrid_budget_declines_and_atomic_updates_preserve_previous_results(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let c=leaf(&mut s,4);let ab=s.product(&[a,b]).unwrap();
+        let root=s.sum(&[ab,c]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b,c],plan()).unwrap();
+        for budget in [FactorizationBudget{temporary_nodes:1,..factor_budget()},
+            FactorizationBudget{temporary_edges:0,..factor_budget()},
+            FactorizationBudget{signature_entries:1,..factor_budget()},
+            FactorizationBudget{decomposition:DecompositionBudget{
+                retained_nodes:1,..decomposition_budget()},..factor_budget()}]{
+            assert!(matches!(p.decompose_hybrid(root,budget),Err(Gf2Error::StateBudget)));
+        }
+        let (mut h,_)=p.decompose_hybrid(root,factor_budget()).unwrap();
+        assert_eq!(h.apply(&[(a,u128::MAX)],update()),Err(Gf2Error::Overflow));
+        assert_eq!(h.value(),10);assert_eq!(h.input_value(a),Some(2));
+        assert_eq!(h.apply(&[(a,8)],super::super::UpdateBudget{nodes:1,..update()}),
+            Err(Gf2Error::StateBudget));
+        assert_eq!(h.value(),10);
+        assert_eq!(p.value(root),Some(10));
+    }
+
+    #[test]
+    fn hybrid_keeps_inactive_input_ids_and_constant_roots(){
+        let mut s=session();let a=leaf(&mut s,2);
+        use crate::gf2::mobius::AffineSpace;
+        let base=AffineSpace::full(1).unwrap();
+        let x=AffineSpace::from_equations(1,&[(1,false)]).unwrap().unwrap();
+        let y=AffineSpace::from_equations(1,&[(1,true)]).unwrap().unwrap();
+        let zero=s.affine_count(base,vec![x,y]).unwrap();
+        let root=s.product(&[a,zero]).unwrap();
+        let p=s.prepare_delta(&[root],&[a],plan()).unwrap();
+        let (mut h,stats)=p.decompose_hybrid(root,factor_budget()).unwrap();
+        assert_eq!(h.value(),0);assert_eq!(stats.retained_operations,0);
+        let u=h.apply(&[(a,u128::MAX)],super::super::UpdateBudget{
+            nodes:1,edges:0,arithmetic:0}).unwrap();
+        assert_eq!(u.visited_nodes,1);assert_eq!(h.value(),0);
+        assert_eq!(h.input_value(a),Some(u128::MAX));
+        assert_eq!(h.input_value(root),None);
     }
 }
