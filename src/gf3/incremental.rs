@@ -815,6 +815,93 @@ mod tests{
         assert_eq!(i.solve(unit(0)).unwrap().witness,Some(vec![1]));
     }
     #[test]
+    fn symbolic_full_width_saturation_requires_no_decision_nodes(){
+        let l=ReachLimits{max_states:0,..ReachLimits::default()};
+        let mut i=IncrementalReach::new(128,l).unwrap();
+        for p in 0..128{
+            i.insert((2*p) as u64,unit(p)).unwrap();
+            i.insert((2*p+1) as u64,unit(p)).unwrap();
+        }
+        let (space,stats)=i.compile_target_space().unwrap();
+        assert_eq!(space.saturated_dimensions(),128);
+        assert_eq!(stats.symbolic_nodes_built,0);
+        assert_eq!(space.cardinality().to_string(),
+            "11790184577738583171520872861412518665678211592275841109096961");
+        assert!(space.contains(TritVector{ones:0,twos:u128::MAX}).unwrap());
+    }
+    #[test]
+    fn symbolic_independent_full_width_cube_is_implicit(){
+        let l=ReachLimits{max_states:0,..ReachLimits::default()};
+        let mut i=IncrementalReach::new(128,l).unwrap();
+        for p in 0..128{i.insert(p as u64,unit(p)).unwrap();}
+        let (space,stats)=i.compile_target_space().unwrap();
+        assert_eq!(stats.symbolic_boolean_dimensions,128);
+        assert_eq!(stats.symbolic_nodes_built,0);
+        assert_eq!(space.cardinality().to_string(),"340282366920938463463374607431768211456");
+        assert!(space.contains(TritVector{ones:u128::MAX,twos:0}).unwrap());
+        assert!(!space.contains(unit(127).neg()).unwrap());
+    }
+    #[test]
+    fn symbolic_mixed_factors_count_without_enumerating_global_targets(){
+        let l=ReachLimits::default();let mut i=IncrementalReach::new(128,l).unwrap();
+        let mut id=0u64;
+        for p in 0..32{
+            for _ in 0..2{i.insert(id,unit(p)).unwrap();id+=1;}
+        }
+        for p in 32..64{i.insert(id,unit(p)).unwrap();id+=1;}
+        for p in (64..128).step_by(2){
+            for value in [unit(p),unit(p+1),unit(p).add(unit(p+1))]{
+                i.insert(id,value).unwrap();id+=1;
+            }
+        }
+        let (space,stats)=i.compile_target_space().unwrap();
+        assert_eq!(space.saturated_dimensions(),32);
+        assert_eq!(stats.symbolic_boolean_dimensions,32);
+        assert_eq!(stats.symbolic_factors,64);
+        assert_eq!(space.cardinality().to_string(),"8789765579753643555083504787829125689141207431643136");
+        assert!(stats.symbolic_nodes_retained<=128);
+        let target=unit(0).neg().add(unit(32)).add(unit(127).neg()).add(unit(126).neg());
+        assert!(space.contains(target).unwrap());
+        assert!(!space.contains(target.add(unit(33).neg())).unwrap());
+        assert!(!space.contains(unit(126).neg()).unwrap());
+    }
+    #[test]
+    fn compiled_target_snapshot_is_independent_of_future_edits_and_respects_caps(){
+        let mut i=IncrementalReach::new(2,ReachLimits::default()).unwrap();
+        i.insert(1,unit(0)).unwrap();i.insert(2,unit(1)).unwrap();
+        let (before,_)=i.compile_target_space().unwrap();
+        assert_eq!(before.cardinality().as_u128(),Some(4));
+        i.insert(3,unit(0).add(unit(1))).unwrap();
+        let (after,_)=i.compile_target_space().unwrap();
+        assert_eq!(after.cardinality().as_u128(),Some(7));
+        let target=unit(0).neg().add(unit(1).neg());
+        assert!(!before.contains(target).unwrap());
+        assert!(after.contains(target).unwrap());
+        let mut limited=IncrementalReach::new(2,ReachLimits{max_states:1,..ReachLimits::default()}).unwrap();
+        for (id,value) in [(1,unit(0)),(2,unit(1)),(3,unit(0).add(unit(1)))]{limited.insert(id,value).unwrap();}
+        assert!(matches!(limited.compile_target_space(),Err(Gf3Error::StateBudget)));
+        assert!(limited.solve_adaptive(unit(0)).unwrap().witness.is_some());
+    }
+    #[test]
+    fn all_small_symbolic_target_spaces_match_exact_boolean_reachability(){
+        let l=ReachLimits::default();
+        for a in 0..9{for b in 0..9{for c in 0..9{
+            let columns=[v(a%3,a/3),v(b%3,b/3),v(c%3,c/3)];
+            let mut i=IncrementalReach::new(2,l).unwrap();
+            for (id,&column) in columns.iter().enumerate(){i.insert(id as u64,column).unwrap();}
+            let (space,_)=i.compile_target_space().unwrap();
+            let mut count=0u128;
+            for x in 0..3{for y in 0..3{
+                let target=v(x,y);
+                let actual=space.contains(target).unwrap();
+                assert_eq!(actual,reach_boolean(2,&columns,target,l).unwrap().witness.is_some());
+                count+=u128::from(actual);
+            }}
+            assert_eq!(space.cardinality().as_u128(),Some(count));
+        }}}
+    }
+
+    #[test]
     fn independent_append_never_recoordinates_existing_columns(){
         let mut i=IncrementalReach::new(128,ReachLimits::default()).unwrap();
         for p in 0..128{
