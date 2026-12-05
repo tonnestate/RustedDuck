@@ -17,22 +17,6 @@ impl Database{
         self.install_ctas(create,insert)?;
         Ok(())
     }
-    /// A mixed-store coordinator owns the transaction boundary. Explicit
-    /// SQL transactions and row-producing statements cannot nest inside it.
-    pub(crate) fn execute_coordinated_mutation(&mut self,statement:&str)->Result<usize,DatabaseError>{
-        let stmt=sql::parse_with_types(statement,&self.type_aliases).map_err(DatabaseError::Sql)?;
-        match &stmt{
-            Statement::Begin|Statement::Commit|Statement::Rollback|Statement::Select(_)|Statement::Returning(..)=>
-                return Err(error("mixed transaction requires SQL mutation without RETURNING")),
-            _=>{}
-        }
-        let result=self.execute_statement(stmt)?;
-        match result{
-            ResultSet::Affected(n) if !self.in_transaction()=>Ok(n),
-            _=>Err(error("mixed transaction requires affected row count")),
-        }
-    }
-
     pub(crate) fn execute_snapshot_select(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
         let stmt=sql::parse_with_types(statement,&self.type_aliases).map_err(DatabaseError::Sql)?;
         match stmt{
