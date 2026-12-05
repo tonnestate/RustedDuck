@@ -204,6 +204,41 @@ fn replay(db:&mut Database,bytes:&[u8])->Result<(),DatabaseError>{
 /// An incomplete final frame is an interrupted append; truncate only
 /// after all prior records have been validated/replayed successfully.
 /// A complete invalid frame, identity mismatch or sequence gap is fatal.
+// Capture the existing WAL replay body while applying a SQL mutation
+// exactly once. Query-derived mutations use the full-checkpoint fallback
+// rather than re-running a potentially volatile SELECT during recovery.
+// The coordinator owns all staging and publication; this does not append
+// to the standalone SQL WAL.
+impl Database{
+    pub(crate) fn execute_paired_mutation(&mut self,sql_text:&str)->Result<(usize,Option<Vec<u8>>),DatabaseError>{
+        let stmt=sql::parse_with_types(sql_text,&self.type_aliases).map_err(DatabaseError::Sql)?;
+        match &stmt{
+            Statement::Begin|Statement::Commit|Statement::Rollback|Statement::Select(_)|Statement::Returning(..)=>
+                return Err(error("mixed transaction requires SQL mutation without RETURNING")),
+            _=>{}
+        }
+        let Some(stmt)=self.resolve_conditional_ddl(stmt)? else{return Ok((0,Some(Vec::new())));};
+        // Only statements accepted by the standalone journal replay
+        // decoder may become incremental segments. CTAS/INSERT SELECT
+        // and oversized records are executed once and checkpointed.
+        let record=if mutation(&stmt)&&sql_text.len()<=MAX_RECORD{
+            Some(sql_text.as_bytes().to_vec())
+        }else{None};
+        let result=self.execute_statement(stmt)?;
+        match result{
+            ResultSet::Affected(n) if !self.in_transaction()=>Ok((n,record)),
+            _=>Err(error("mixed transaction requires affected row count")),
+        }
+    }
+
+    pub(crate) fn replay_paired_sql(&mut self,body:&[u8])->Result<(),DatabaseError>{
+        if body.len()>MAX_RECORD||body.is_empty(){return Err(invalid("paired SQL record limit").into());}
+        // No nested batch envelopes from untrusted or corrupted files.
+        if body.starts_with(BATCH_MAGIC){return Err(invalid("unexpected paired SQL batch").into());}
+        replay(self,body)
+    }
+}
+
 fn recover(db:&mut Database,file:&mut File,meta:SnapshotMeta)->Result<(u64,u64),DatabaseError> {
     let size=file.metadata()?.len();
     if size<HEADER || size>MAX_JOURNAL{return Err(invalid("journal size").into());}
