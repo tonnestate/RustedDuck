@@ -693,7 +693,7 @@ pub(crate) enum MathFunction{
     Pow,Sqrt,Cbrt,Exp,Ln,Log2,Log10,Sin,Cos,Tan,Asin,Acos,Atan,Atan2,
     Sinh,Cosh,Tanh,Asinh,Acosh,Atanh,Cot,Degrees,Radians,Even,
     IsFinite,IsInf,IsNan,Signbit,
-    Divide,IntDivide,Fdiv,Fmod,NextAfter,Pi,Gamma,Lgamma,Greatest,Least,BitCount,
+    Divide,IntDivide,Fdiv,Fmod,NextAfter,Pi,Gamma,Lgamma,Greatest,Least,BitCount,IntBit(crate::list::Function),
 }
 impl MathFunction{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -725,13 +725,14 @@ impl MathFunction{
             Cot=>"cot",Degrees=>"degrees",Radians=>"radians",Even=>"even",
             IsFinite=>"isfinite",IsInf=>"isinf",IsNan=>"isnan",Signbit=>"signbit",
             Divide=>"/",IntDivide=>"divide",Fdiv=>"fdiv",Fmod=>"fmod",NextAfter=>"nextafter",
-            Pi=>"pi",Gamma=>"gamma",Lgamma=>"lgamma",Greatest=>"greatest",Least=>"least",BitCount=>"bit_count",
+            Pi=>"pi",Gamma=>"gamma",Lgamma=>"lgamma",Greatest=>"greatest",Least=>"least",BitCount=>"bit_count",IntBit(op)=>op.name(),
         }
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use MathFunction::*;
         match self{
             Gcd|Lcm|Mod|Pow|Atan2|RoundEven|Divide|IntDivide|Fdiv|Fmod|NextAfter=>n==2,
+            IntBit(op)=>op.accepts_arity(n),
             Pi=>n==0,Greatest|Least=>(1..=32).contains(&n),
             Round=>(1..=2).contains(&n),_=>n==1,
         }
@@ -892,6 +893,7 @@ pub(crate) fn signed_bit_count(value:i128,width:u32)->Option<u32>{
         16=>(i16::try_from(value).ok()? as u16).count_ones(),
         32=>(i32::try_from(value).ok()? as u32).count_ones(),
         64=>(i64::try_from(value).ok()? as u64).count_ones(),
+        128=>(value as u128).count_ones(),
         _=>return None,
     })
 }
@@ -901,12 +903,84 @@ mod integer_bit_count_tests{
     use super::*;
     #[test]
     fn signed_width_is_not_magnitude(){
-        for width in [8,16,32,64]{
+        for width in [8,16,32,64,128]{
             assert_eq!(signed_bit_count(-1,width),Some(width));
             assert_eq!(signed_bit_count(0,width),Some(0));
             assert_eq!(signed_bit_count(31,width),Some(5));
-            assert_eq!(signed_bit_count(-(1i128<<(width-1)),width),Some(1));
+            assert_eq!(signed_bit_count(i128::MIN >> (128-width),width),Some(1));
         }
         assert_eq!(signed_bit_count(128,8),None);
+    }
+}
+
+/// Fixed-width integer bit operations. All inputs have already been
+/// converted to one logical integral type by the SQL binder.
+pub(crate) fn integer_bit_op(
+    op:crate::list::Function, ty:crate::types::LogicalType,
+    left:crate::wide::Integer, right:Option<crate::wide::Integer>,
+)->Option<crate::wide::Integer>{
+    use crate::list::Function as F;
+    use crate::types::LogicalType as T;
+    use crate::wide::Integer as I;
+    let (width,signed):(u32,bool)=match ty{
+        T::TinyInt=>(8,true),T::SmallInt=>(16,true),T::Integer=>(32,true),T::BigInt=>(64,true),T::HugeInt=>(128,true),
+        T::UTinyInt=>(8,false),T::USmallInt=>(16,false),T::UInteger=>(32,false),T::UBigInt=>(64,false),T::UHugeInt=>(128,false),
+        _=>return None,
+    };
+    let mask=u128::MAX>>(128-width);
+    let bits=|v:I|match v{I::Signed(n)=>n as u128,I::Unsigned(n)=>n};
+    let a=bits(left)&mask;
+    let b=right.map(|v|bits(v)&mask);
+    let negative=|v:I|matches!(v,I::Signed(n) if n<0);
+    let value=match op{
+        F::BitwiseAnd=>a&b?,
+        F::BitwiseOr=>a|b?,
+        F::BitwiseXor=>a^b?,
+        F::BitwiseNot=>!a&mask,
+        F::BitShiftLeft=>{
+            let shift=right?;
+            if negative(left)||negative(shift){return None;}
+            let n=shift.as_u128()?;
+            if a==0{0}else{
+                let max=if signed{mask>>1}else{mask};
+                if n>=u128::from(width)||a>(max>>(n as u32)){return None;}
+                a<<(n as u32)
+            }
+        }
+        F::BitShiftRight=>{
+            let shift=right?;
+            if negative(shift)||shift.as_u128()?>=u128::from(width){0}
+            else{
+                let n=shift.as_u128()? as u32;
+                if signed{(left.as_i128()?>>n) as u128 & mask}else{a>>n}
+            }
+        }
+        _=>return None,
+    };
+    if signed{
+        let shift=128-width;
+        Some(I::Signed(((value<<shift) as i128)>>shift))
+    }else{Some(I::Unsigned(value))}
+}
+
+#[cfg(test)]
+mod integer_bit_operator_tests{
+    use super::*;
+    use crate::{list::Function as F,types::LogicalType as T,wide::Integer as I};
+    #[test]
+    fn exact_width_masks_and_checked_shifts(){
+        let s=|v|I::Signed(v);
+        let u=|v|I::Unsigned(v);
+        assert_eq!(integer_bit_op(F::BitwiseNot,T::UTinyInt,u(0),None),Some(u(255)));
+        assert_eq!(integer_bit_op(F::BitwiseNot,T::UHugeInt,u(0),None),Some(u(u128::MAX)));
+        assert_eq!(integer_bit_op(F::BitwiseXor,T::HugeInt,s(i128::MIN),Some(s(-1))),Some(s(i128::MAX)));
+        assert_eq!(integer_bit_op(F::BitShiftRight,T::TinyInt,s(-8),Some(s(2))),Some(s(-2)));
+        assert_eq!(integer_bit_op(F::BitShiftRight,T::TinyInt,s(-8),Some(s(8))),Some(s(0)));
+        assert_eq!(integer_bit_op(F::BitShiftRight,T::Integer,s(8),Some(s(-1))),Some(s(0)));
+        assert_eq!(integer_bit_op(F::BitShiftLeft,T::HugeInt,s(1),Some(s(126))),Some(s(1i128<<126)));
+        assert_eq!(integer_bit_op(F::BitShiftLeft,T::HugeInt,s(1),Some(s(127))),None);
+        assert_eq!(integer_bit_op(F::BitShiftLeft,T::UHugeInt,u(1),Some(u(127))),Some(u(1u128<<127)));
+        assert_eq!(integer_bit_op(F::BitShiftLeft,T::UHugeInt,u(2),Some(u(127))),None);
+        assert_eq!(integer_bit_op(F::BitShiftLeft,T::BigInt,s(-1),Some(s(0))),None);
     }
 }
