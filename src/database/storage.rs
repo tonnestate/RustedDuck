@@ -42,6 +42,7 @@ const TYPE_SNAPSHOT:&[u8;8]=b"RDUCK028";
 const TYPE_JOURNALED:&[u8;8]=b"RDUCK029";
 mod residual;
 mod incremental;
+pub(super) mod mvcc_wal;
 pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct SnapshotMeta {pub id:[u8;16],pub sequence:u64}

@@ -8,6 +8,8 @@ use crate::sql::{self,Statement};
 use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Write,Seek,SeekFrom};
 use std::path::{Path,PathBuf};
+use std::collections::BTreeSet;
+use super::storage::mvcc_wal;
 
 const MAGIC:&[u8;8]=b"RDWAL001";
 const HEADER:u64=40;
@@ -17,6 +19,9 @@ const MAX_RECORD:usize=1_048_576;
 // NUL cannot begin any valid legacy SQL journal record.
 const BATCH_MAGIC:&[u8;7]=b"\0RDTX01";
 const MAX_JOURNAL:u64=256*1024*1024;
+// A large transaction uses a durable no-op watermark before atomic
+// checkpoint publication. An interrupted, unacknowledged fence is safe.
+const MVCC_FENCE:&[u8;8]=b"\0RDMVCF1";
 
 fn journal_path(path:&Path)->PathBuf {
     let mut name=path.as_os_str().to_os_string();name.push(".wal");PathBuf::from(name)
@@ -256,7 +261,7 @@ fn recover(db:&mut Database,file:&mut File,meta:SnapshotMeta)->Result<(u64,u64),
         if remaining<FRAME_HEADER {break;}
         let mut h=[0;16];file.read_exact(&mut h)?;
         let length=u32_at(&h[..4]);
-        if u32_at(&h[4..8])!=!length || length==0 || length as usize>MAX_RECORD {
+        if u32_at(&h[4..8])!=!length || length==0 || length as usize>mvcc_wal::MAX_RECORD {
             return Err(invalid("invalid journal frame header").into());
         }
         let sequence=u64_at(&h[8..16]);
@@ -271,8 +276,11 @@ fn recover(db:&mut Database,file:&mut File,meta:SnapshotMeta)->Result<(u64,u64),
         if u64::from_le_bytes(digest)!=checksum(&h,&bytes) {
             return Err(invalid("journal checksum mismatch").into());
         }
-        if sequence>meta.sequence {
-            replay(db,&bytes)?;
+        let physical=bytes.starts_with(mvcc_wal::MAGIC);
+        if !physical&&bytes.len()>MAX_RECORD{return Err(invalid("legacy journal record limit").into());}
+        if sequence>meta.sequence{
+            if physical{mvcc_wal::apply(db,&bytes)?;}
+            else if bytes.as_slice()!=MVCC_FENCE{replay(db,&bytes)?;}
         }
         last=sequence;offset+=frame;
     }
@@ -309,13 +317,30 @@ impl DurableDatabase {
         if self.in_transaction(){return Err(error("durable transaction already active"));}
         Ok(&self.db)
     }
-    pub(super) fn mvcc_publish(&mut self,candidate:Database)->Result<(),DatabaseError>{
+    pub(super) fn mvcc_publish(&mut self,candidate:Database,names:&BTreeSet<String>)->Result<(),DatabaseError>{
         self.mvcc_committed()?;
         if candidate.in_transaction(){return Err(error("active candidate transaction"));}
-        self.db=candidate;
-        // publish() poisons on any uncertain I/O outcome. Old snapshots
-        // retain immutable page references; no compaction here.
-        self.publish(false)
+        let mut record=mvcc_wal::encode(&self.db,&candidate,names,mvcc_wal::MAX_RECORD)?;
+        let len=record.as_ref().map_or(MVCC_FENCE.len(),Vec::len);
+        if self.bytes.saturating_add(FRAME_OVERHEAD+len as u64)>MAX_JOURNAL{
+            // Rotate only the already committed state. Its reloaded
+            // encoding is the new base for the next physical record.
+            self.publish(false)?;
+            record=mvcc_wal::encode(&self.db,&candidate,names,mvcc_wal::MAX_RECORD)?;
+        }
+        if let Some(record)=record{
+            self.append_limited(&record,mvcc_wal::MAX_RECORD)?;
+            // Acknowledgement follows the WAL fsync. No SQL reexecution
+            // and no per-transaction snapshot/manifest rewrite.
+            self.db=candidate;Ok(())
+        }else{
+            self.append(MVCC_FENCE)?;
+            self.db=candidate;
+            // Large bounded fallback: the watermark and atomic manifest
+            // publication remain crash safe. A failed publication poisons
+            // the owner; recovery decides the uncertain outcome.
+            self.publish(false)
+        }
     }
 
     /// Open/recover a native snapshot, or create a new empty database.
@@ -511,16 +536,18 @@ impl DurableDatabase {
         Ok(result)
     }
 
-    fn admit(&self,len:usize)->Result<(u64,u64),DatabaseError>{
-        if len==0 || len>MAX_RECORD{return Err(invalid("journal record or transaction byte limit").into());}
+    fn admit(&self,len:usize)->Result<(u64,u64),DatabaseError>{self.admit_limited(len,MAX_RECORD)}
+    fn admit_limited(&self,len:usize,limit:usize)->Result<(u64,u64),DatabaseError>{
+        if len==0 || len>limit{return Err(invalid("journal record or transaction byte limit").into());}
         let sequence=self.meta.sequence.checked_add(1).ok_or_else(||invalid("journal sequence overflow"))?;
         let next=self.bytes.checked_add(FRAME_OVERHEAD+len as u64)
             .ok_or_else(||invalid("journal size overflow"))?;
         if next>MAX_JOURNAL{return Err(io::Error::other("journal full; rollback active transaction and checkpoint").into());}
         Ok((sequence,next))
     }
-    fn append(&mut self,payload:&[u8])->Result<(),DatabaseError>{
-        let (sequence,next)=self.admit(payload.len())?;
+    fn append(&mut self,payload:&[u8])->Result<(),DatabaseError>{self.append_limited(payload,MAX_RECORD)}
+    fn append_limited(&mut self,payload:&[u8],limit:usize)->Result<(),DatabaseError>{
+        let (sequence,next)=self.admit_limited(payload.len(),limit)?;
         let len=payload.len() as u32;
         let mut h=[0;16];h[..4].copy_from_slice(&len.to_le_bytes());
         h[4..8].copy_from_slice(&(!len).to_le_bytes());
@@ -600,6 +627,74 @@ mod tests {
             ResultSet::Rows{rows,..}=>match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count type")},
             _=>panic!("count result"),
         }
+    }
+
+    #[test]
+    fn mvcc_physical_wal_recovery_and_legacy_coexistence(){
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, s VARCHAR)").unwrap();
+            db.execute("INSERT INTO t VALUES (1,'old')").unwrap();
+        }
+        let before=fs::read(&path).unwrap();
+        {
+            let db=super::super::MvccDatabase::open(&path,Limits::default()).unwrap();
+            let mut a=db.connect();let mut b=db.connect();
+            a.begin().unwrap();b.begin().unwrap();
+            a.execute("UPDATE t SET s='new' WHERE id=1").unwrap();
+            b.execute("INSERT INTO t VALUES (2,'second')").unwrap();
+            a.commit().unwrap();b.commit().unwrap();
+            assert_eq!(fs::read(&path).unwrap(),before);
+            let bytes=fs::read(&wal).unwrap();
+            assert!(bytes.windows(mvcc_wal::MAGIC.len()).any(|w|w==mvcc_wal::MAGIC));
+        }
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            let ResultSet::Rows{rows,..}=db.execute("SELECT id,s FROM t ORDER BY id").unwrap()else{panic!("rows")};
+            assert_eq!(rows,vec![vec![Value::Integer(1),Value::Text("new".into())],
+                                 vec![Value::Integer(2),Value::Text("second".into())]]);
+            db.execute("INSERT INTO t VALUES (3,'legacy')").unwrap();
+            db.checkpoint().unwrap();
+        }
+        assert_eq!(fs::metadata(&wal).unwrap().len(),HEADER);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),3);
+    }
+    #[test]
+    fn mvcc_truncated_physical_commit_is_not_partially_replayed(){
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let committed_len;
+        {
+            let db=super::super::MvccDatabase::open(&path,Limits::default()).unwrap();
+            let mut c=db.connect();
+            c.execute("CREATE TABLE t(x BIGINT)").unwrap();
+            committed_len=fs::metadata(&wal).unwrap().len();
+            c.begin().unwrap();
+            c.execute("INSERT INTO t VALUES (1),(2)").unwrap();
+            c.execute("CREATE TABLE u(x BIGINT)").unwrap();
+            c.commit().unwrap();
+        }
+        let len=fs::metadata(&wal).unwrap().len();assert!(len>committed_len+8);
+        OpenOptions::new().write(true).open(&wal).unwrap().set_len(len-3).unwrap();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),0);
+        assert!(db.execute("SELECT x FROM u").is_err());
+        assert_eq!(fs::metadata(&wal).unwrap().len(),committed_len);
+    }
+    #[test]
+    fn mvcc_checkpoint_skips_already_incorporated_physical_records(){
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        let old;
+        {
+            let db=super::super::MvccDatabase::open(&path,Limits::default()).unwrap();
+            let mut c=db.connect();c.execute("CREATE TABLE t(x BIGINT)").unwrap();
+            c.execute("INSERT INTO t VALUES (1)").unwrap();
+            old=fs::read(&wal).unwrap();db.checkpoint().unwrap();
+        }
+        fs::write(&wal,old).unwrap();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),1);
     }
     #[test]
     fn named_types_survive_wal_checkpoint_and_compaction(){

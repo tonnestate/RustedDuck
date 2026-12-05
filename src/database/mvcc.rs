@@ -15,7 +15,7 @@ fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
         checks:e.checks.clone(),keys:e.keys.clone(),foreign:e.foreign.clone(),
         table:e.table.query_view(cache_limit())?})
 }
-fn snapshot(db:&Database)->Result<Database,DatabaseError>{
+pub(super) fn snapshot(db:&Database)->Result<Database,DatabaseError>{
     let mut catalog=BTreeMap::new();
     for (name,e) in &db.catalog{catalog.insert(name.clone(),copy_entry(e)?);}
     Ok(Database{catalog,type_aliases:db.type_aliases.clone(),limits:db.limits,
@@ -75,9 +75,9 @@ impl Backend{
     fn committed(&self)->Result<&Database,DatabaseError>{
         match self{Self::Memory(db)=>Ok(db),Self::Durable(db)=>db.mvcc_committed()}
     }
-    fn publish(&mut self,db:Database)->Result<(),DatabaseError>{
+    fn publish(&mut self,db:Database,names:&BTreeSet<String>)->Result<(),DatabaseError>{
         match self{Self::Memory(current)=>{*current=db;Ok(())},
-            Self::Durable(current)=>current.mvcc_publish(db)}
+            Self::Durable(current)=>current.mvcc_publish(db,names)}
     }
 }
 struct State{
@@ -292,7 +292,10 @@ impl MvccDatabase{
         verify_indices(&candidate,&indices)?;
         // Durable data and its manifest must be published before the
         // new in-process generation/row identities become observable.
-        state.backend.publish(candidate)?;
+        let names=if tx.type_ddl{
+            state.backend.committed()?.catalog.keys().chain(candidate.catalog.keys()).cloned().collect()
+        }else{tx.schema_writes.iter().chain(tx.writes.keys()).cloned().collect()};
+        state.backend.publish(candidate,&names)?;
         if tx.type_ddl{state.type_revision=next;state.tables.clear();state.schemas.clear();}
         else{
             for name in &tx.schema_writes{
