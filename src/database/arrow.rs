@@ -142,6 +142,18 @@ fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
         t=>return Err(invalid(format!("unsupported Arrow type {t:?}"))),
     })
 }
+/// Validate the declared source without advancing its iterator.
+pub(super) fn registration_schema(schema:&Schema)->Result<(),DatabaseError>{
+    if schema.fields().is_empty()||schema.fields().len()>256{return Err(error("Arrow import width limit"));}
+    let mut names=BTreeSet::new();let mut types=Vec::new();
+    for field in schema.fields(){
+        let name=field.name().to_ascii_lowercase();
+        if !sql::catalog_identifier(&name)||!names.insert(name){return Err(error("invalid or duplicate Arrow field name"));}
+        types.push(logical_type(field).map_err(arrow_error)?);
+    }
+    if wide::width(&types)>256{return Err(error("Arrow native lane limit"));}
+    Ok(())
+}
 fn arrow_schema(names:&[String],types:&[LogicalType],nullable:&[bool])->Result<SchemaRef,ArrowError>{
     if names.len()!=types.len()||names.len()!=nullable.len()||names.is_empty(){return Err(invalid("Arrow schema width mismatch"));}
     Ok(Arc::new(Schema::new(names.iter().zip(types).zip(nullable).map(|((n,t),v)|field(n,*t,*v)).collect::<Result<Vec<_>,_>>()?)))
