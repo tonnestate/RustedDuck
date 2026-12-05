@@ -318,6 +318,64 @@ impl Quotient{
         self.last_lift=Some(LiftState{missing,choices});
         Ok(())
     }
+    /// Factor an entire target family through the same linear quotient.
+    /// Each distinct projected target is solved exactly once, including
+    /// negative outcomes. Only one residual witness is held at a time.
+    /// Caller order is restored through the original target positions.
+    pub(super) fn solve_many(&mut self,original:&[Option<TritVector>],targets:&[TritVector],
+        stats:&mut ReachStats,l:ReachLimits)->Result<Vec<Option<Vec<bool>>>,Gf3Error>{
+        stats.saturated_dimensions=self.depth();
+        stats.residual_columns=self.residual_len();
+        stats.zero_columns=self.zero_len();
+        let mut classes=BTreeMap::<TritVector,Vec<usize>>::new();
+        tick(stats,l,targets.len())?;
+        for (i,&target) in targets.iter().enumerate(){
+            tick(stats,l,1)?;
+            let projected=self.project_target(target,stats,l)?;
+            classes.entry(projected).or_default().push(i);
+        }
+        stats.batch_targets=targets.len();
+        stats.batch_projection_classes=classes.len();
+        stats.batch_projection_reuses=targets.len()-classes.len();
+        let mut results=vec![None;targets.len()];
+        for (projected,positions) in classes{
+            tick(stats,l,original.len())?;
+            let mut selected=vec![false;original.len()];
+            stats.batch_residual_solves+=1;
+            if !self.residual.solve(projected,&mut selected,stats,l)?{
+                stats.batch_negative_classes+=1;
+                continue;
+            }
+            // All targets of this class have the same residual
+            // witness. Compute its original contribution once.
+            let mut sum=TritVector::ZERO;
+            for c in &self.active{
+                tick(stats,l,1)?;
+                if selected[c.index]{
+                    sum=sum.add(original.get(c.index).copied().flatten().ok_or(Gf3Error::Invariant)?);
+                }
+            }
+            // Avoid repeated pair repair for exact duplicate targets.
+            // One completed result suffices for all their positions.
+            let mut distinct=BTreeMap::<TritVector,Vec<usize>>::new();
+            for i in positions{
+                tick(stats,l,1)?;
+                distinct.entry(targets[i]).or_default().push(i);
+            }
+            for (target,indices) in distinct{
+                tick(stats,l,original.len())?;
+                let mut bits=selected.clone();
+                self.lift_delta(original,target.sub(sum),&mut bits,stats,l)?;
+                stats.batch_lift_solves+=1;
+                stats.batch_duplicate_targets+=indices.len()-1;
+                for i in indices{
+                    tick(stats,l,original.len())?;
+                    results[i]=Some(bits.clone());
+                }
+            }
+        }
+        Ok(results)
+    }
     pub(super) fn inherit_cache(&mut self,old:&mut Self){self.residual.inherit_cache(&mut old.residual);}
     pub(super) fn solve(&mut self,original:&[Option<TritVector>],target:TritVector,
         stats:&mut ReachStats,l:ReachLimits)->Result<Option<Vec<bool>>,Gf3Error>{
@@ -471,6 +529,28 @@ mod tests{
             let bits=q.solve(&original,v(b),&mut ReachStats::default(),l).unwrap().unwrap();
             assert!(verify_boolean(2,&values,v(b),&bits));
         }}
+    }
+
+    #[test]
+    fn target_families_share_positive_and_negative_projection_classes(){
+        let l=ReachLimits::default();
+        let original=[Some(v(1)),Some(v(1)),Some(v(3))];
+        let values:Vec<_>=original.iter().flatten().copied().collect();
+        let targets=[v(7),v(4),v(2),v(8),v(3),v(4),v(0),v(6),v(5),v(1)];
+        let mut plan=make(&original);let mut stats=ReachStats::default();
+        let results=plan.solve_many(&original,&targets,&mut stats,l).unwrap();
+        assert_eq!(stats.batch_targets,10);
+        assert_eq!(stats.batch_projection_classes,3);
+        assert_eq!(stats.batch_projection_reuses,7);
+        assert_eq!(stats.batch_residual_solves,3);
+        assert_eq!(stats.batch_negative_classes,1);
+        assert_eq!(stats.batch_lift_solves,6);
+        assert_eq!(stats.batch_duplicate_targets,1);
+        assert_eq!(results[1],results[5]);
+        for (&target,actual) in targets.iter().zip(results){
+            assert_eq!(actual.is_some(),reach_boolean(2,&values,target,l).unwrap().witness.is_some());
+            if let Some(bits)=actual{assert!(verify_boolean(2,&values,target,&bits));}
+        }
     }
 
     #[test]
