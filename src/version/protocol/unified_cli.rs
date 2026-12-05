@@ -237,6 +237,14 @@ impl UnifiedDatabase{
                 w.raw(",\"result_memo_persisted\":")?;
                 w.raw(if self.result_memo_persisted()?{"true"}else{"false"})?;
             }
+            "clear_result_memo"=>{
+                f.allow(&["op","expected"])?;
+                let expected=parse_revision(f.required("expected")?)?;
+                if max<256{return Err(limit("cache clear reply envelope"));}
+                self.clear_result_memo(expected)?;
+                begin(&mut w,expected)?;
+                w.raw(",\"result_memo_persisted\":false")?;
+            }
             "prune"=>{
                 f.allow(&["op","expected"])?;
                 let expected=parse_revision(f.required("expected")?)?;
