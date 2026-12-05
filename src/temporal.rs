@@ -302,6 +302,22 @@ impl Interval{
     pub fn format(self)->String{
         format!("{} months {} days {} microseconds",self.months,self.days,self.micros)
     }
+    /// Normalize using DuckDB's 30-day comparison month, without
+    /// changing the semantics of ordinary calendar arithmetic.
+    pub(crate) fn normalized(self)->Result<Self,String>{
+        let day=i128::from(MICROS_PER_DAY);
+        let mut micros=i128::from(self.micros);
+        let mut days=i128::from(self.days)+micros/day;
+        micros%=day;
+        let months=i128::from(self.months)+days/30;
+        days%=30;
+        let bounded_months=months.clamp(i128::from(i32::MIN),i128::from(i32::MAX));
+        days+=(months-bounded_months)*30;
+        let bounded_days=days.clamp(i128::from(i32::MIN),i128::from(i32::MAX));
+        micros+=(days-bounded_days)*day;
+        Ok(Self{months:bounded_months as i32,days:bounded_days as i32,
+            micros:i64::try_from(micros).map_err(|_|"normalized INTERVAL overflow")?})
+    }
     pub fn arithmetic(self,rhs:Self,subtract:bool)->Option<Self>{
         Some(if subtract{Self{months:self.months.checked_sub(rhs.months)?,days:self.days.checked_sub(rhs.days)?,micros:self.micros.checked_sub(rhs.micros)?}}
             else{Self{months:self.months.checked_add(rhs.months)?,days:self.days.checked_add(rhs.days)?,micros:self.micros.checked_add(rhs.micros)?}})
@@ -677,7 +693,7 @@ mod difference_tests{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub}
+pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval}
 impl CalendarCall{
     pub(crate) fn parse(s:&str)->Option<Self>{
         use CalendarCall::*;
@@ -685,6 +701,14 @@ impl CalendarCall{
             "make_date"=>MakeDate,"make_time"=>MakeTime,"make_timestamp"=>MakeTimestamp,
             "make_timestamp_ms"=>MakeTimestampMs,"make_timestamp_ns"=>MakeTimestampNs,
             "julian"=>Julian,"dayname"=>DayName,"monthname"=>MonthName,
+            "to_millennia"=>ToInterval(Part::Millennium),"to_centuries"=>ToInterval(Part::Century),
+            "to_decades"=>ToInterval(Part::Decade),"to_years"=>ToInterval(Part::Year),
+            "to_quarters"=>ToInterval(Part::Quarter),"to_months"=>ToInterval(Part::Month),
+            "to_weeks"=>ToInterval(Part::Week),"to_days"=>ToInterval(Part::Day),
+            "to_hours"=>ToInterval(Part::Hour),"to_minutes"=>ToInterval(Part::Minute),
+            "to_seconds"=>ToInterval(Part::Second),"to_milliseconds"=>ToInterval(Part::Millisecond),
+            "to_microseconds"=>ToInterval(Part::Microsecond),
+            "to_timestamp"=>ToTimestamp,"normalized_interval"=>NormalizedInterval,
             "last_day"=>LastDay,"epoch"=>Epoch,"epoch_ms"=>EpochMs,"epoch_us"=>EpochUs,"epoch_ns"=>EpochNs,
             _=>return None,
         })
@@ -695,7 +719,14 @@ impl CalendarCall{
             MakeTimestampMs=>"make_timestamp_ms",MakeTimestampNs=>"make_timestamp_ns",
             LastDay=>"last_day",Epoch=>"epoch",EpochMs=>"epoch_ms",EpochUs=>"epoch_us",EpochNs=>"epoch_ns",
             Julian=>"julian",DayName=>"dayname",MonthName=>"monthname",
-            DynamicPart=>"date_part",DynamicTrunc=>"date_trunc",DynamicDiff=>"date_diff",DynamicSub=>"date_sub"}
+            DynamicPart=>"date_part",DynamicTrunc=>"date_trunc",DynamicDiff=>"date_diff",DynamicSub=>"date_sub",
+            ToInterval(p)=>match p{
+                Part::Millennium=>"to_millennia",Part::Century=>"to_centuries",Part::Decade=>"to_decades",
+                Part::Year=>"to_years",Part::Quarter=>"to_quarters",Part::Month=>"to_months",
+                Part::Week=>"to_weeks",Part::Day=>"to_days",Part::Hour=>"to_hours",Part::Minute=>"to_minutes",
+                Part::Second=>"to_seconds",Part::Millisecond=>"to_milliseconds",Part::Microsecond=>"to_microseconds",
+                _=>"unsupported_interval_unit",
+            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval"}
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use CalendarCall::*;
@@ -708,6 +739,7 @@ impl CalendarCall{
         use CalendarCall::*;
         match self{MakeDate|LastDay=>LogicalType::Date,MakeTime=>LogicalType::Time,MakeTimestamp|MakeTimestampMs=>LogicalType::Timestamp,
             MakeTimestampNs=>LogicalType::TimestampNs,DynamicTrunc=>LogicalType::Timestamp,Epoch|Julian=>LogicalType::Double,
+            ToTimestamp=>LogicalType::TimestampTz,ToInterval(_)|NormalizedInterval=>LogicalType::Interval,
             DayName|MonthName=>LogicalType::Varchar,_=>LogicalType::BigInt}
     }
     pub(crate) fn construct(self,ints:&[i64],seconds:Option<f64>)->Result<i64,String>{
@@ -1105,5 +1137,67 @@ mod extended_temporal_difference_tests{
         assert_eq!(Hour.truncate_interval(v),Ok(Interval{months:-14,days:-9,micros:-3_600_000_000}));
         assert_eq!(Millisecond.truncate_interval(v),Ok(Interval{months:-14,days:-9,micros:-3_661_234_000}));
         assert_eq!(Microsecond.truncate_interval(v),Ok(v));
+    }
+}
+
+/// Construct an INTERVAL in exactly one physical component.
+pub(crate) fn interval_from_integer(unit:Part,value:i64)->Result<Interval,String>{
+    use Part::*;
+    let (months,days,micros)=match unit{
+        Millennium|Century|Decade|Year|Quarter|Month=>{
+            let factor=match unit{Millennium=>12000,Century=>1200,Decade=>120,Year=>12,Quarter=>3,_=>1};
+            let v=i32::try_from(value).ok().and_then(|v|v.checked_mul(factor)).ok_or("INTERVAL month overflow")?;
+            (v,0,0)
+        }
+        Week|Day=>{
+            let factor=if unit==Week{7}else{1};
+            let v=i32::try_from(value).ok().and_then(|v|v.checked_mul(factor)).ok_or("INTERVAL day overflow")?;
+            (0,v,0)
+        }
+        Hour|Minute|Microsecond=>{
+            let factor=match unit{Hour=>3_600_000_000,Minute=>60_000_000,_=>1};
+            (0,0,value.checked_mul(factor).ok_or("INTERVAL microsecond overflow")?)
+        }
+        _=>return Err("unsupported integer INTERVAL unit".into()),
+    };
+    Ok(Interval{months,days,micros})
+}
+pub(crate) fn scaled_epoch_micros(value:f64,factor:f64)->Result<i64,String>{
+    let rounded=(value*factor).round_ties_even();
+    if !rounded.is_finite()||rounded < -9223372036854775808.0||rounded >= 9223372036854775808.0{
+        return Err("temporal microsecond overflow".into());
+    }
+    Ok(rounded as i64)
+}
+pub(crate) fn interval_from_fraction(unit:Part,value:f64)->Result<Interval,String>{
+    let factor=match unit{Part::Second=>1_000_000.0,Part::Millisecond=>1000.0,_=>return Err("unsupported fractional INTERVAL unit".into())};
+    Ok(Interval{months:0,days:0,micros:scaled_epoch_micros(value,factor)?})
+}
+
+#[cfg(test)]
+mod interval_constructor_compatibility_tests{
+    use super::*;
+    #[test]
+    fn exact_components_and_checked_limits(){
+        use Part::*;
+        for (unit,n) in [(Millennium,12000),(Century,1200),(Decade,120),(Year,12),(Quarter,3),(Month,1)]{
+            assert_eq!(interval_from_integer(unit,-1).unwrap().months,-n);
+        }
+        assert_eq!(interval_from_integer(Week,2).unwrap().days,14);
+        assert_eq!(interval_from_integer(Hour,25).unwrap().micros,90_000_000_000);
+        assert_eq!(interval_from_integer(Microsecond,i64::MIN).unwrap().micros,i64::MIN);
+        assert!(interval_from_integer(Year,i64::MAX).is_err());
+        assert!(interval_from_integer(Hour,i64::MAX).is_err());
+    }
+    #[test]
+    fn fractional_scales_and_normalization(){
+        assert_eq!(interval_from_fraction(Part::Second,-1.25).unwrap().micros,-1_250_000);
+        assert_eq!(interval_from_fraction(Part::Millisecond,1.25).unwrap().micros,1250);
+        assert!(scaled_epoch_micros(f64::INFINITY,1_000_000.0).is_err());
+        assert!(scaled_epoch_micros(f64::NAN,1_000_000.0).is_err());
+        let v=Interval{months:1,days:31,micros:MICROS_PER_DAY+7};
+        assert_eq!(v.normalized().unwrap(),Interval{months:2,days:2,micros:7});
+        let v=Interval{months:i32::MAX,days:30,micros:0};
+        assert_eq!(v.normalized().unwrap(),v);
     }
 }
