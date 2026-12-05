@@ -20,8 +20,9 @@ pub(super) fn targets(entry:&Entry,action:&ConflictAction)->Result<Vec<Vec<usize
         ConflictAction::Ignore(names)|ConflictAction::Update(names,_)=>names.as_ref(),
         ConflictAction::Replace=>None,
     };
-    if entry.keys.is_empty(){return Err(error("ON CONFLICT requires a UNIQUE or PRIMARY KEY"));}
-    if action.updates()&&names.is_none()&&entry.keys.len()!=1{
+    let immediate=entry.keys.iter().filter(|key|!key.deferred).collect::<Vec<_>>();
+    if immediate.is_empty(){return Err(error("ON CONFLICT requires an immediate UNIQUE or PRIMARY KEY"));}
+    if action.updates()&&names.is_none()&&immediate.len()!=1{
         return Err(error("UPSERT requires an explicit conflict target for multiple keys"));
     }
     if let Some(names)=names{
@@ -29,12 +30,12 @@ pub(super) fn targets(entry:&Entry,action:&ConflictAction)->Result<Vec<Vec<usize
             .ok_or_else(||error("unknown conflict target column"))).collect::<Result<Vec<_>,_>>()?;
         cols.sort_unstable();
         if cols.windows(2).any(|p|p[0]==p[1]){return Err(error("duplicate conflict target column"));}
-        let key=entry.keys.iter().find(|k|{
+        let key=immediate.iter().copied().find(|k|{
             let mut ks=k.columns.clone();ks.sort_unstable();ks==cols
         }).ok_or_else(||error("conflict target is not a unique key"))?;
         Ok(vec![key_lanes(&entry.types,key)])
     }else{
-        Ok(entry.keys.iter().map(|k|key_lanes(&entry.types,k)).collect())
+        Ok(immediate.into_iter().map(|k|key_lanes(&entry.types,k)).collect())
     }
 }
 pub(super) fn block(rows:&[Row],width:usize)->Result<PredicateBlock,DatabaseError>{
@@ -195,7 +196,7 @@ fn validate_block(block:&mut PredicateBlock,required:&[usize],checks:&[crate::pr
 /// input wins). No source row can update the same old row twice.
 pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut dictionary:Dictionary,
     action:ConflictAction,max_rows:usize,mut output:super::returning::Output,
-    mut trace:Option<&mut super::mutation::MutationTrace>)->Result<ResultSet,DatabaseError>
+    mut trace:Option<&mut super::mutation::MutationTrace>,defer:bool)->Result<ResultSet,DatabaseError>
 {
     let [lanes]=arbiters else{return Err(error("UPSERT requires one conflict target"));};
     let width=entry.table.column_count();
@@ -262,7 +263,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
     if patches.is_empty(){
         let start=entry.table.block_count();
         let dirty=(start..start+appended.len()).collect::<BTreeSet<_>>();
-        super::validate_keys(&entry.table,&appended,&entry.types,&entry.keys,Some(&dirty))?;
+        super::validate_statement_keys(&entry.table,&appended,&entry.types,&entry.keys,Some(&dirty),defer)?;
         entry.table.blocks.extend(appended);entry.rows=count;entry.dictionary=dictionary;
         return Ok(output.finish(affected));
     }
@@ -332,7 +333,7 @@ pub(super) fn upsert(entry:&mut Entry,arbiters:&[Vec<usize>],rows:Vec<Row>,mut d
     }
     let table=Table::with_base(width,disk,resident)?;
     if table.logical_rows()!=count{return Err(error("UPSERT row count mismatch"));}
-    super::validate_keys(&table,&[],&entry.types,&entry.keys,Some(&dirty))?;
+    super::validate_statement_keys(&table,&[],&entry.types,&entry.keys,Some(&dirty),defer)?;
     entry.table=table;entry.rows=count;entry.dictionary=dictionary;
     Ok(output.finish(affected))
 }

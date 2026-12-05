@@ -335,7 +335,7 @@ pub(crate) const GROUP_ALL_EXPANSION:&str="\0.group_all_expansion";
 pub(crate) const MAX_GROUPING_SETS:usize=64;
 pub(crate) const MAX_KEYS:usize=32;
 pub(crate) const MAX_KEY_COLUMNS:usize=16;
-pub(crate) struct KeySpec{pub columns:Vec<String>,pub primary:bool}
+pub(crate) struct KeySpec{pub columns:Vec<String>,pub primary:bool,pub deferred:bool}
 #[derive(Clone,Debug)]
 pub(crate) struct ForeignSpec{pub columns:Vec<String>,pub parent:String,pub referenced:Vec<String>}
 pub(crate) enum AlterAction{
@@ -754,7 +754,12 @@ impl Parser<'_> {
             if columns.len()>=MAX_KEY_COLUMNS{return Err("key column limit".into());}
             columns.push(self.ident()?);
         }
-        self.expect(Token::R)?;Ok(KeySpec{columns,primary})
+        self.expect(Token::R)?;Ok(KeySpec{columns,primary,deferred:false})
+    }
+    fn key_constraint(&mut self,primary:bool)->Result<KeySpec,String>{
+        let mut key=self.key_columns(primary)?;
+        key.deferred=self.eat("deferred");
+        Ok(key)
     }
     fn check_expression(&mut self,checks:&mut Vec<String>)->Result<(),String>{
         if checks.len()>=MAX_CHECKS{return Err("CHECK count limit".into());}
@@ -2666,7 +2671,7 @@ impl Parser<'_> {
                 }
                 if let Some(primary)=self.key_kind()?{
                     if keys.len()>=MAX_KEYS{return Err("key constraint limit".into());}
-                    keys.push(self.key_columns(primary)?);
+                    keys.push(self.key_constraint(primary)?);
                     if !self.take(Token::Comma){break;}
                     continue;
                 }
@@ -2684,7 +2689,7 @@ impl Parser<'_> {
                         self.check_expression(&mut checks)?;
                     }else if let Some(primary)=self.key_kind()?{
                         if keys.len()>=MAX_KEYS{return Err("key constraint limit".into());}
-                        keys.push(KeySpec{columns:vec![column.clone()],primary});
+                        keys.push(KeySpec{columns:vec![column.clone()],primary,deferred:self.eat("deferred")});
                     }else if self.eat("not"){
                         if seen_nullability{return Err("duplicate nullability".into());}
                         self.word("null")?;seen_nullability=true;not_null=true;
@@ -2768,7 +2773,7 @@ impl Parser<'_> {
         }else if self.eat("alter"){
             self.word("table")?;let table=self.base_object_name()?;
             let action=if self.eat("add"){
-                if let Some(primary)=self.key_kind()?{AlterAction::AddKey(self.key_columns(primary)?)}
+                if let Some(primary)=self.key_kind()?{AlterAction::AddKey(self.key_constraint(primary)?)}
                 else{
                     self.eat("column");let name=self.ident()?;let ty=self.logical_type()?;
                     let default=if self.eat("default"){self.input()?}else{None};

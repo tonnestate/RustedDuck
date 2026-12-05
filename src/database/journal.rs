@@ -202,7 +202,13 @@ fn replay(db:&mut Database,bytes:&[u8])->Result<(),DatabaseError>{
         if statements.is_empty(){return Err(invalid("empty transaction frame").into());}
         // Recovery is private until the entire log has validated. If
         // a member fails, open fails and the partial catalog is dropped.
-        for member in statements{let stmt=decode_mutation(db,member)?;db.execute_statement(stmt)?;}
+        db.begin()?;
+        let applied=(||->Result<(),DatabaseError>{
+            for member in statements{let stmt=decode_mutation(db,member)?;db.execute_statement(stmt)?;}
+            db.commit()
+        })();
+        if applied.is_err()&&db.in_transaction(){db.rollback()?;}
+        applied?;
     }else{let stmt=decode_mutation(db,bytes)?;db.execute_statement(stmt)?;}
     Ok(())
 }
@@ -477,13 +483,14 @@ impl DurableDatabase {
             }
             Statement::Commit=>{
                 let len=self.pending.as_ref().ok_or_else(||error("no active transaction"))?.len();
+                self.db.validate_commit()?;
                 if len>BATCH_MAGIC.len(){
                     // Admission failure leaves the transaction intact.
                     self.admit(len)?;
                     let payload=self.pending.take().expect("active transaction");
                     self.append(&payload)?;
                 }else{self.pending=None;}
-                self.db.commit()?;
+                self.db.transaction.take();
                 return Ok(ResultSet::Affected(0));
             }
             stmt=>{
@@ -645,6 +652,22 @@ mod tests {
     }
 
 
+    #[test]
+    fn legacy_deferred_batch_validates_before_wal_and_replays_atomically(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT UNIQUE DEFERRED,v BIGINT)").unwrap();
+            db.execute("INSERT INTO t VALUES (1,10),(2,20)").unwrap();
+            db.execute("BEGIN").unwrap();db.execute("UPDATE t SET id=2 WHERE v=10").unwrap();
+            let sequence=db.meta.sequence;
+            assert!(db.execute("COMMIT").is_err());assert_eq!(db.meta.sequence,sequence);
+            db.execute("UPDATE t SET id=1 WHERE v=20").unwrap();db.execute("COMMIT").unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t ORDER BY v").unwrap()else{panic!("rows")};
+        assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
+    }
     #[test]
     fn mvcc_checkpoint_fallback_is_atomic_and_advances_sequence(){
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);

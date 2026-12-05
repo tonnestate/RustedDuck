@@ -563,7 +563,7 @@ fn write_keys<W:Write>(e:&mut Encoder<W>,entry:&Entry)->Result<(),DatabaseError>
     super::validate_key_schema(&entry.keys,entry.types.len(),&entry.not_null)?;
     e.count(entry.keys.len())?;
     for key in &entry.keys{
-        e.u8(u8::from(key.primary))?;e.count(key.columns.len())?;
+        e.u8(u8::from(key.primary)|(u8::from(key.deferred)<<1))?;e.count(key.columns.len())?;
         for &i in &key.columns{e.count(i)?;}
     }
     Ok(())
@@ -573,10 +573,14 @@ fn read_keys<R:Read>(d:&mut Decoder<R>,flags:&[bool],enabled:bool)->Result<Vec<s
     let count=d.count(crate::sql::MAX_KEYS)?;
     let mut keys=Vec::with_capacity(count);
     for _ in 0..count{
-        let primary=match d.u8()?{0=>false,1=>true,_=>return Err(invalid("invalid key tag").into())};
+        // Tags 0 and 1 retain the exact legacy encoding; tags 2 and
+        // 3 add deferred UNIQUE/PRIMARY KEY without layout changes.
+        let tag=d.u8()?;
+        if tag>3{return Err(invalid("invalid key tag").into());}
+        let primary=tag&1!=0;let deferred=tag&2!=0;
         let n=d.count(crate::sql::MAX_KEY_COLUMNS)?;
         let columns=(0..n).map(|_|d.count(flags.len().saturating_sub(1))).collect::<io::Result<Vec<_>>>()?;
-        keys.push(super::KeyConstraint{columns,primary});
+        keys.push(super::KeyConstraint{columns,primary,deferred});
     }
     super::validate_key_schema(&keys,flags.len(),flags)?;
     Ok(keys)

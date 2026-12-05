@@ -386,6 +386,7 @@ impl MvccDatabase{
             (merged,indices)
         };
         verify_indices(&candidate,&indices)?;
+        for entry in candidate.catalog.values(){super::validate_deferred_keys(entry)?;}
         // Durable data and its manifest must be published before the
         // new in-process generation/row identities become observable.
         let names=if tx.type_ddl{
@@ -1118,5 +1119,87 @@ mod sql_transaction_control_tests{
         let db=MvccDatabase::open(&path,Limits::default()).unwrap();
         assert_eq!(count(&mut db.connect(),"t"),2);
         drop(db);std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod deferred_key_tests{
+    use super::*;
+    use crate::database::Value;
+    fn data(c:&mut SqlConnection,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=c.execute(q).unwrap()else{panic!("rows");};
+        rows
+    }
+    #[test]
+    fn deferred_primary_key_allows_transient_duplicate_and_repair(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(id BIGINT PRIMARY KEY DEFERRED, v BIGINT)").unwrap();
+        a.execute("INSERT INTO t VALUES (1,10),(2,20)").unwrap();
+        a.begin().unwrap();a.execute("UPDATE t SET id=2 WHERE v=10").unwrap();
+        assert_eq!(data(&mut a,"SELECT id FROM t ORDER BY v"),vec![vec![Value::Integer(2)];2]);
+        assert_eq!(data(&mut b,"SELECT id FROM t ORDER BY v"),vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
+        a.execute("UPDATE t SET id=1 WHERE v=20").unwrap();a.commit().unwrap();
+        assert_eq!(data(&mut b,"SELECT id FROM t ORDER BY v"),vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
+    }
+    #[test]
+    fn deferred_constraint_rejects_bad_commit_and_autocommit(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(id BIGINT, UNIQUE(id) DEFERRED)").unwrap();
+        a.execute("INSERT INTO t VALUES (1)").unwrap();
+        a.begin().unwrap();a.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert!(a.commit().is_err());a.rollback().unwrap();
+        assert!(a.execute("INSERT INTO t VALUES (1)").is_err());
+        assert_eq!(data(&mut b,"SELECT id FROM t"),vec![vec![Value::Integer(1)]]);
+    }
+    #[test]
+    fn concurrent_deferred_key_collision_is_rejected_at_commit(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(id BIGINT UNIQUE DEFERRED)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("INSERT INTO t VALUES (1)").unwrap();b.execute("INSERT INTO t VALUES (1)").unwrap();
+        a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
+        assert_eq!(data(&mut a,"SELECT id FROM t"),vec![vec![Value::Integer(1)]]);
+    }
+    #[test]
+    fn immediate_keys_and_not_null_remain_immediate(){
+        let db=MvccDatabase::default();let mut a=db.connect();
+        a.execute("CREATE TABLE t(id BIGINT PRIMARY KEY DEFERRED, u BIGINT UNIQUE)").unwrap();
+        a.execute("INSERT INTO t VALUES (1,1)").unwrap();
+        a.begin().unwrap();assert!(a.execute("INSERT INTO t VALUES (2,1)").is_err());a.rollback().unwrap();
+        a.begin().unwrap();assert!(a.execute("INSERT INTO t VALUES (NULL,2)").is_err());a.rollback().unwrap();
+    }
+    #[test]
+    fn deferred_keys_cannot_arbitrate_conflicts_or_foreign_keys(){
+        let db=MvccDatabase::default();let mut a=db.connect();
+        a.execute("CREATE TABLE p(id BIGINT PRIMARY KEY DEFERRED, u BIGINT UNIQUE)").unwrap();
+        assert!(a.execute("CREATE TABLE c(id BIGINT REFERENCES p(id))").is_err());
+        assert!(a.execute("INSERT INTO p VALUES (1,1) ON CONFLICT(id) DO NOTHING").is_err());
+        a.execute("INSERT INTO p VALUES (1,1)").unwrap();
+        a.execute("INSERT INTO p VALUES (2,1) ON CONFLICT(u) DO NOTHING").unwrap();
+        assert_eq!(data(&mut a,"SELECT id FROM p"),vec![vec![Value::Integer(1)]]);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn deferred_metadata_survives_wal_checkpoint_compaction(){
+        let root=std::env::temp_dir().join(format!("rd-deferred-{}-{}",std::process::id(),super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("db");
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY DEFERRED,v BIGINT)").unwrap();
+            c.execute("INSERT INTO t VALUES (1,10),(2,20)").unwrap();
+            c.begin().unwrap();c.execute("UPDATE t SET id=2 WHERE v=10").unwrap();
+            c.execute("UPDATE t SET id=1 WHERE v=20").unwrap();c.commit().unwrap();
+        }
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            c.begin().unwrap();c.execute("INSERT INTO t VALUES (2,30)").unwrap();c.rollback().unwrap();
+            db.checkpoint().unwrap();db.compact().unwrap();
+        }
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            c.begin().unwrap();c.execute("INSERT INTO t VALUES (2,30)").unwrap();
+            assert!(c.commit().is_err());c.rollback().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -99,6 +99,7 @@ impl Database {
         condition:Option<&Condition>,returning:Option<Vec<crate::sql::ReturnItem>>,
         positions:Option<&[usize]>,mut trace:Option<&mut MutationTrace>)->Result<ResultSet,DatabaseError>
     {
+        let defer=self.in_transaction();
         let entry=self.catalog.get_mut(table).ok_or_else(||error("unknown table"))?;
         let mut output=super::returning::Output::bind(entry,table,returning,self.limits.max_result_rows)?;
         let width=entry.table.column_count();
@@ -244,7 +245,7 @@ impl Database {
                 if !keys.is_empty(){
                     let base=next.disk_count();
                     let dirty=dirty_resident.into_iter().map(|i|base+i).collect();
-                    super::validate_keys(&next,&[],&entry.types,&keys,Some(&dirty))?;
+                    super::validate_statement_keys(&next,&[],&entry.types,&keys,Some(&dirty),defer)?;
                 }
             }
             entry.table=next;entry.rows=rows;entry.dictionary=dictionary;

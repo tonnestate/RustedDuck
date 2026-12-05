@@ -344,11 +344,11 @@ fn validate_check_block(programs:&[crate::predicate::FilterProgram],block:&mut P
     Ok(())
 }
 #[derive(Clone,Debug)]
-struct KeyConstraint{columns:Vec<usize>,primary:bool}
+struct KeyConstraint{columns:Vec<usize>,primary:bool,deferred:bool}
 fn bind_key(spec:sql::KeySpec,names:&[String])->Result<KeyConstraint,DatabaseError>{
     let columns=spec.columns.iter().map(|name|names.iter().position(|n|n==name)
         .ok_or_else(||error(format!("unknown key column {name}")))).collect::<Result<Vec<_>,_>>()?;
-    Ok(KeyConstraint{columns,primary:spec.primary})
+    Ok(KeyConstraint{columns,primary:spec.primary,deferred:spec.deferred})
 }
 fn validate_key_schema(keys:&[KeyConstraint],width:usize,flags:&[bool])->Result<(),DatabaseError>{
     if keys.len()>sql::MAX_KEYS||flags.len()!=width{return Err(error("key schema limit"));}
@@ -419,6 +419,23 @@ fn key_groups(intervals:&[KeyInterval])->(usize,Vec<std::ops::Range<usize>>){
 // the last coordinate of a composite key), using one synopsis pass.
 // Choose the partition with least estimated exact work. NULL tuples
 // do not participate. No extra permanent row-wise index is needed.
+// Immediate keys keep the ordinary statement guarantee. Deferred
+// uniqueness is checked on the complete candidate at COMMIT, never
+// on a dirty-block subset (older private blocks can contain duplicates).
+fn validate_statement_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],
+    keys:&[KeyConstraint],dirty:Option<&BTreeSet<usize>>,defer:bool)->Result<(),DatabaseError>{
+    if !defer{return validate_keys(table,append,types,keys,dirty);}
+    for key in keys.iter().filter(|key|!key.deferred){
+        validate_keys(table,append,types,std::slice::from_ref(key),dirty)?;
+    }
+    Ok(())
+}
+fn validate_deferred_keys(entry:&Entry)->Result<(),DatabaseError>{
+    for key in entry.keys.iter().filter(|key|key.deferred){
+        validate_keys(&entry.table,&[],&entry.types,std::slice::from_ref(key),None)?;
+    }
+    Ok(())
+}
 fn validate_keys(table:&Table,append:&[PredicateBlock],types:&[LogicalType],keys:&[KeyConstraint],
     dirty:Option<&BTreeSet<usize>>)->Result<(),DatabaseError>
 {
@@ -659,7 +676,13 @@ impl Database{
         self.transaction=Some((backup,self.type_aliases.clone(),timestamp,self.schemas.clone()));
         Ok(())
     }
+    fn validate_commit(&self)->Result<(),DatabaseError>{
+        if !self.in_transaction(){return Err(error("no active transaction"));}
+        for entry in self.catalog.values(){validate_deferred_keys(entry)?;}
+        Ok(())
+    }
     fn commit(&mut self)->Result<(),DatabaseError>{
+        self.validate_commit()?;
         self.transaction.take().ok_or_else(||error("no active transaction"))?;
         Ok(())
     }
@@ -1123,6 +1146,7 @@ impl Database{
     }
     fn execute_statement_inner_traced(&mut self,statement:Statement,returning:Option<Vec<sql::ReturnItem>>,
         insert_trace:Option<&mut mutation::MutationTrace>)->Result<ResultSet,DatabaseError>{
+        let defer=self.in_transaction();
         match statement {
             Statement::Returning(..)=>Err(error("nested RETURNING")),
             Statement::ConditionalDdl(..)=>Err(error("unresolved conditional DDL")),
@@ -1228,7 +1252,7 @@ impl Database{
                     Ok::<_,DatabaseError>(lanes)
                 }).collect::<Result<Vec<_>,DatabaseError>>()?;
                 if conflict.updates(){
-                    return conflict::upsert(entry,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows,output,insert_trace);
+                    return conflict::upsert(entry,&arbiters,rows,dictionary,conflict,self.limits.max_table_rows,output,insert_trace,defer);
                 }
                 // Bind text predicates after staging dictionary additions.
                 let checks=compile_checks(&entry.checks,&entry.names,&entry.types,&dictionary,None)?;
@@ -1266,7 +1290,7 @@ impl Database{
                 if !entry.keys.is_empty(){
                     let start=entry.table.block_count();
                     let dirty=(start..start+blocks.len()).collect::<BTreeSet<_>>();
-                    validate_keys(&entry.table,&blocks,&entry.types,&entry.keys,Some(&dirty))?;
+                    validate_statement_keys(&entry.table,&blocks,&entry.types,&entry.keys,Some(&dirty),defer)?;
                 }
                 entry.table.blocks.extend(blocks);entry.rows=count;entry.dictionary=dictionary;
                 Ok(output.finish(rows.len()))
@@ -1790,7 +1814,7 @@ mod algebraic_key_tests{
         let block=|base|PredicateBlock::from_columns(16,vec![
             Column::constant(Some(0),16),Column::affine(base,1,16).unwrap()],cache_limit()).unwrap();
         let table=Table::new(2,vec![block(0)]).unwrap();
-        let keys=vec![KeyConstraint{columns:vec![0,1],primary:true}];
+        let keys=vec![KeyConstraint{columns:vec![0,1],primary:true,deferred:false}];
         let types=[LogicalType::BigInt;2];let dirty=BTreeSet::from([1usize]);
         validate_keys(&table,&[block(16)],&types,&keys,Some(&dirty)).unwrap();
         assert!(validate_keys(&table,&[block(8)],&types,&keys,Some(&dirty)).is_err());
@@ -1801,7 +1825,7 @@ mod algebraic_key_tests{
             Column::affine(30,-2,16).unwrap(),Column::constant(Some(7),16)],cache_limit()).unwrap();
         let table=Table::new(2,vec![old]).unwrap();
         let types=[LogicalType::BigInt;2];
-        let keys=[KeyConstraint{columns:vec![0,1],primary:false}];
+        let keys=[KeyConstraint{columns:vec![0,1],primary:false,deferred:false}];
         let dirty=BTreeSet::from([1usize]);
         let block=|a,b|PredicateBlock::from_columns(1,vec![
             Column::constant(Some(a),1),Column::constant(Some(b),1)],cache_limit()).unwrap();
@@ -1819,7 +1843,7 @@ mod algebraic_key_tests{
         assert!(block_key_injective(&first,&[0]));
         assert!(block_key_injective(&second,&[0]));
         let table=Table::new(1,vec![first,second]).unwrap();
-        let keys=vec![KeyConstraint{columns:vec![0],primary:true}];
+        let keys=vec![KeyConstraint{columns:vec![0],primary:true,deferred:false}];
         validate_keys(&table,&[],&[LogicalType::BigInt],&keys,None).unwrap();
         let duplicate=block(Column::affine(8,1,16).unwrap());
         assert!(validate_keys(&table,&[duplicate],&[LogicalType::BigInt],&keys,

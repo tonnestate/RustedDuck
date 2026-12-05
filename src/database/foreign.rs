@@ -28,7 +28,7 @@ fn binding(child:&Entry,parent:&Entry,fk:&ForeignSpec)->Result<(Vec<usize>,Vec<u
         return Err(error("foreign key requires matching logical types"));
     }
     let mut canonical=right.clone();canonical.sort_unstable();
-    if !parent.keys.iter().any(|k|{let mut c=k.columns.clone();c.sort_unstable();c==canonical}){
+    if !parent.keys.iter().any(|k|{let mut c=k.columns.clone();c.sort_unstable();!k.deferred&&c==canonical}){
         return Err(error("foreign key target is not a primary or unique key"));
     }
     Ok((left,right))
