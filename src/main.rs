@@ -6,9 +6,16 @@ use std::io::{self,BufRead,Write};
 fn main()->io::Result<()>{
     let mut args=std::env::args_os().skip(1);
     let first=args.next();
-    if first.as_deref()==Some(std::ffi::OsStr::new("--sync-git")){
+    if first.as_deref()==Some(std::ffi::OsStr::new("--retain-git")){
         #[cfg(unix)]
-        return sync_git_cli(args);
+        return retain_git_cli(args);
+        #[cfg(not(unix))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"durable memory requires Unix"));
+    }
+    if first.as_deref()==Some(std::ffi::OsStr::new("--sync-git")) ||
+        first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-retained")){
+        #[cfg(unix)]
+        return sync_git_cli(args,first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-retained")));
         #[cfg(not(unix))]
         return Err(io::Error::new(io::ErrorKind::Unsupported,"durable memory requires Unix"));
     }
@@ -40,7 +47,7 @@ fn main()->io::Result<()>{
 }
 
 #[cfg(unix)]
-fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<()>{
+fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>,retain:bool)->io::Result<()>{
     use rustedduck::version::{DurableVersionStore,DurableVersionLimits,UnifiedDatabase,UnifiedLimits,UnifiedCommand,UnifiedReply,LocalGitProvider};
     const USAGE:&str="usage: rustedduck --sync-git memory|unified DIRECTORY BRANCH EXPECTED NAME PROVIDER GIT_DIR MAX_BYTES";
     fn next_text(args:&mut impl Iterator<Item=std::ffi::OsString>)->io::Result<String>{
@@ -62,8 +69,9 @@ fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<()>
     match mode.as_str(){
         "memory"=>{
             let mut db=DurableVersionStore::open(dir,DurableVersionLimits::default()).map_err(|_|io::Error::other("memory store open failed"))?;
-            let request=db.store().map_err(|_|io::Error::other("memory store read failed"))?
-                .prepare_tracked_git_sync(&branch,&expected,&name,&id,&provider,max).map_err(fail)?;
+            let store=db.store().map_err(|_|io::Error::other("memory store read failed"))?;
+            let request=if retain{store.prepare_retained_git_sync(&branch,&expected,&name,&id,&provider,max)}
+                else{store.prepare_tracked_git_sync(&branch,&expected,&name,&id,&provider,max)}.map_err(fail)?;
             match db.execute_json(&request){
                 Ok(reply)=>{println!("{reply}");Ok(())}
                 Err(rustedduck::version::DurableVersionError::Json(e))=>{println!("{}",e.error_json());Err(io::Error::other("Git publication rejected"))}
@@ -73,8 +81,9 @@ fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<()>
         "unified"=>{
             let mut db=UnifiedDatabase::open(dir,UnifiedLimits::default()).map_err(|_|io::Error::other("unified store open failed"))?;
             let revision=db.revision().map_err(|_|io::Error::other("unified revision failed"))?;
-            let request=db.read_knowledge().map_err(|_|io::Error::other("knowledge read failed"))?
-                .prepare_tracked_git_sync(&branch,&expected,&name,&id,&provider,max).map_err(fail)?;
+            let store=db.read_knowledge().map_err(|_|io::Error::other("knowledge read failed"))?;
+            let request=if retain{store.prepare_retained_git_sync(&branch,&expected,&name,&id,&provider,max)}
+                else{store.prepare_tracked_git_sync(&branch,&expected,&name,&id,&provider,max)}.map_err(fail)?;
             match db.execute(revision,&[UnifiedCommand::Knowledge(&request)]){
                 Ok(receipt)=>{
                     if let [UnifiedReply::Knowledge(reply)]=receipt.replies.as_slice(){println!("{reply}");Ok(())}
@@ -85,6 +94,40 @@ fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<()>
         }
         _=>Err(invalid_cli(USAGE)),
     }
+}
+
+#[cfg(unix)]
+fn retain_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<()>{
+    use rustedduck::version::{DurableVersionStore,DurableVersionLimits,UnifiedDatabase,UnifiedLimits,LocalGitProvider};
+    const USAGE:&str="usage: rustedduck --retain-git memory|unified DIRECTORY COMMIT NAME PROVIDER GIT_DIR MAX_BYTES";
+    fn next_text(args:&mut impl Iterator<Item=std::ffi::OsString>)->io::Result<String>{
+        args.next().and_then(|v|v.into_string().ok()).ok_or_else(||invalid_cli(USAGE))
+    }
+    let mode=next_text(&mut args)?;
+    let dir=args.next().map(PathBuf::from).ok_or_else(||invalid_cli(USAGE))?;
+    let at=next_text(&mut args)?;let name=next_text(&mut args)?;let id=next_text(&mut args)?;
+    let path=args.next().map(PathBuf::from).ok_or_else(||invalid_cli(USAGE))?;
+    let max=next_text(&mut args)?.parse::<u64>().map_err(|_|invalid_cli("invalid byte limit"))?;
+    if args.next().is_some(){return Err(invalid_cli(USAGE));}
+    let fail=|e:rustedduck::version::ExternalVerifyError|{
+        println!("{{\"ok\":false,\"error\":\"{}\"}}",e.code());io::Error::other("Git retention failed")
+    };
+    let provider=LocalGitProvider::new(path).map_err(fail)?;
+    let result=match mode.as_str(){
+        "memory"=>{
+            let db=DurableVersionStore::open(dir,DurableVersionLimits::default()).map_err(|_|io::Error::other("memory store open failed"))?;
+            db.store().map_err(|_|io::Error::other("memory store read failed"))?
+                .retain_external_git_at_id(&at,&name,&id,&provider,max)
+        }
+        "unified"=>{
+            let db=UnifiedDatabase::open(dir,UnifiedLimits::default()).map_err(|_|io::Error::other("unified store open failed"))?;
+            db.read_knowledge().map_err(|_|io::Error::other("knowledge read failed"))?
+                .retain_external_git_at_id(&at,&name,&id,&provider,max)
+        }
+        _=>return Err(invalid_cli(USAGE)),
+    };
+    let name=result.map_err(fail)?;
+    println!("{{\"ok\":true,\"status\":\"retained\",\"git_ref\":\"{name}\"}}");Ok(())
 }
 
 #[cfg(unix)]
@@ -258,7 +301,9 @@ const SQL_USAGE: &str = "usage: rustedduck [database-file|:memory:] [options]\n\
     -version, -help\n\
     --memory DIRECTORY | --unified DIRECTORY\n\
     --verify-external memory|unified DIRECTORY COMMIT NAME PROVIDER git|blob PATH MAX_BYTES\n\
-    --sync-git memory|unified DIRECTORY BRANCH EXPECTED NAME PROVIDER GIT_DIR MAX_BYTES";
+    --sync-git memory|unified DIRECTORY BRANCH EXPECTED NAME PROVIDER GIT_DIR MAX_BYTES\n\
+    --sync-git-retained memory|unified DIRECTORY BRANCH EXPECTED NAME PROVIDER GIT_DIR MAX_BYTES\n\
+    --retain-git memory|unified DIRECTORY COMMIT NAME PROVIDER GIT_DIR MAX_BYTES";
 
 enum ShellAction {
     Command(String),
