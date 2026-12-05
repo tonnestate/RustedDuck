@@ -2,10 +2,18 @@
 use rustedduck::database::{MvccDatabase,Limits,ResultSet,Value};
 use std::path::PathBuf;
 use std::io::{self,BufRead,Write};
+#[cfg(all(target_os="linux",feature="gitoxide-isolation"))]
+mod git_isolation;
 
 fn main()->io::Result<()>{
     let mut args=std::env::args_os().skip(1);
     let first=args.next();
+    if first.as_deref()==Some(std::ffi::OsStr::new("--internal-git-fetch-worker")){
+        #[cfg(all(target_os="linux",feature="gitoxide-isolation"))]
+        return git_isolation::worker_cli(args);
+        #[cfg(not(all(target_os="linux",feature="gitoxide-isolation")))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"Linux Git isolation feature required"));
+    }
     if first.as_deref()==Some(std::ffi::OsStr::new("--retain-blob")){
         #[cfg(unix)]
         return retain_blob_cli(args);
@@ -24,11 +32,13 @@ fn main()->io::Result<()>{
         first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-remote")) ||
         first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-native")) ||
         first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-native-retained")) ||
-        first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-native-remote")){
+        first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-native-remote")) ||
+        first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-native-isolated-remote")){
         #[cfg(unix)]
         return sync_git_cli(args,matches!(first.as_deref().and_then(|v|v.to_str()),Some("--sync-git-retained"|"--sync-git-native-retained")),
-            matches!(first.as_deref().and_then(|v|v.to_str()),Some("--sync-git-remote"|"--sync-git-native-remote")),
-            matches!(first.as_deref().and_then(|v|v.to_str()),Some("--sync-git-native"|"--sync-git-native-retained"|"--sync-git-native-remote")));
+            matches!(first.as_deref().and_then(|v|v.to_str()),Some("--sync-git-remote"|"--sync-git-native-remote"|"--sync-git-native-isolated-remote")),
+            matches!(first.as_deref().and_then(|v|v.to_str()),Some("--sync-git-native"|"--sync-git-native-retained"|"--sync-git-native-remote"|"--sync-git-native-isolated-remote")),
+            first.as_deref()==Some(std::ffi::OsStr::new("--sync-git-native-isolated-remote")));
         #[cfg(not(unix))]
         return Err(io::Error::new(io::ErrorKind::Unsupported,"durable memory requires Unix"));
     }
@@ -107,7 +117,7 @@ fn git_sync_provider(path:PathBuf,native:bool,remote:Option<&str>)
 }
 
 #[cfg(unix)]
-fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>,retain:bool,remote:bool,native:bool)->io::Result<()>{
+fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>,retain:bool,remote:bool,native:bool,isolated:bool)->io::Result<()>{
     use rustedduck::version::{DurableVersionStore,DurableVersionLimits,UnifiedDatabase,UnifiedLimits,UnifiedCommand,UnifiedReply,LocalGitProvider};
     const USAGE:&str="usage: rustedduck --sync-git[-retained|-remote] memory|unified DIRECTORY BRANCH EXPECTED NAME PROVIDER GIT_DIR MAX_BYTES [REMOTE for -remote]";
     fn next_text(args:&mut impl Iterator<Item=std::ffi::OsString>)->io::Result<String>{
@@ -126,7 +136,13 @@ fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>,retain:bool,remo
     let fail=|e:rustedduck::version::ExternalVerifyError|{
         println!("{{\"ok\":false,\"error\":\"{}\"}}",e.code());io::Error::other("Git synchronization failed")
     };
-    let provider=git_sync_provider(path,native,url.as_deref()).map_err(fail)?;
+    let provider:Box<dyn rustedduck::version::GitVersionProvider>=if isolated{
+        #[cfg(all(target_os="linux",feature="gitoxide-isolation"))]
+        {Box::new(git_isolation::IsolatedGitProvider::new(path).map_err(fail)?)}
+        #[cfg(not(all(target_os="linux",feature="gitoxide-isolation")))]
+        {return Err(fail(rustedduck::version::ExternalVerifyError::IsolationUnavailable));}
+    }else{git_sync_provider(path,native,url.as_deref()).map_err(fail)?};
+
     match mode.as_str(){
         "memory"=>{
             let mut db=DurableVersionStore::open(dir,DurableVersionLimits::default()).map_err(|_|io::Error::other("memory store open failed"))?;
@@ -417,6 +433,7 @@ const SQL_USAGE: &str = "usage: rustedduck [database-file|:memory:] [options]\n\
     --sync-git-remote memory|unified DIRECTORY BRANCH EXPECTED NAME PROVIDER GIT_DIR MAX_BYTES REMOTE\n\
     --retain-blob memory|unified DIRECTORY COMMIT NAME PROVIDER SOURCE_ROOT RETAINED_ROOT MAX_BYTES\n\
     --sync-git-native[-retained|-remote] (same arguments as corresponding Git CLI)\n\
+    --sync-git-native-isolated-remote (Linux, same arguments as --sync-git-native-remote)\n\
     --retain-git-native (same arguments as --retain-git)";
 
 enum ShellAction {
