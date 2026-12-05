@@ -107,7 +107,7 @@ impl PreparedSql{
         }
         let stmt=parse_tokens(tokens,aliases)?;
         if !matches!(&stmt,Statement::Select(_)|Statement::Insert(..)|Statement::InsertSelect(..)|
-            Statement::Update(..)|Statement::Delete(..)|Statement::Returning(..)){
+            Statement::Update(..)|Statement::Delete(..)|Statement::Merge(..)|Statement::Returning(..)){
             return Err("prepared statement is not a query or data mutation".into());
         }
         Ok(stmt)
@@ -118,6 +118,18 @@ impl PreparedSql{
 mod tests{
     use super::*;
     use crate::database::{MvccDatabase,ResultSet,Value};
+    #[test]
+    fn prepared_merge_binds_values_once_and_preserves_returning(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+        c.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,10)").unwrap();
+        c.execute("INSERT INTO s VALUES (1,2),(2,3)").unwrap();
+        let p=PreparedSql::new("MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v+$1 WHEN NOT MATCHED THEN INSERT RETURNING merge_action,id,v").unwrap();
+        let ResultSet::Rows{rows,..}=c.execute_prepared(&p,&[ParameterValue::Signed(5)]).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("UPDATE".into()),Value::Integer(1),Value::Integer(7)],
+            vec![Value::Text("INSERT".into()),Value::Integer(2),Value::Integer(3)]]);
+    }
     #[test]
     fn text_binding_is_literal_and_named_slots_repeat(){
         let db=MvccDatabase::default();let mut c=db.connect();

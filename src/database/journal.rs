@@ -472,12 +472,21 @@ impl DurableDatabase {
             Statement::Returning(inner,items)=>(*inner,Some(items)),
             stmt=>(stmt,None),
         };
-        // A table-source MERGE is deterministic under the admitted
-        // scalar grammar. Derived sources may be volatile: route them
-        // through the physical MVCC WAL, never the legacy SQL replay.
-        if matches!(&stmt,Statement::Merge(_,spec) if matches!(&spec.source,sql::MergeSource::Query(_))){
-            return Err(error("derived MERGE requires a shared MVCC SQL connection"));
-        }
+        // A derived MERGE source may be volatile. Autocommit persists
+        // the final physical edits, never a second evaluation of SELECT.
+        // Explicit legacy SQL batches cannot mix physical frames yet.
+        let stmt=match stmt{
+            Statement::Merge(name,spec) if matches!(&spec.source,sql::MergeSource::Query(_))=>{
+                if self.pending.is_some(){return Err(error("derived MERGE in a transaction requires SqlConnection"));}
+                let mut candidate=super::mvcc::snapshot(self.mvcc_committed()?)?;
+                let (result,trace,inserted)=candidate.execute_merge(name.clone(),spec,returning)?;
+                if !trace.selected.is_empty()||inserted!=0{
+                    self.mvcc_publish(candidate,&BTreeSet::from([name]))?;
+                }
+                return Ok(result);
+            }
+            other=>other,
+        };
         // Persist the selected values, not the query: recovery never
         // re-runs a SELECT with potentially different row ordering.
         let materialized;
@@ -698,6 +707,21 @@ mod tests {
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM t ORDER BY v").unwrap()else{panic!("rows")};
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
+    }
+    #[test]
+    fn standalone_derived_merge_uses_physical_recovery(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO s VALUES (1,10),(2,20)").unwrap();
+            db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN NOT MATCHED THEN INSERT").unwrap();
+            db.execute("DELETE FROM s").unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT * FROM t ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(10)],vec![Value::Integer(2),Value::Integer(20)]]);
     }
     #[test]
     fn merge_base_table_replays_atomic_legacy_transaction(){

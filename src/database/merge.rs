@@ -210,8 +210,9 @@ fn select_source(db:&mut Database,source:MergeSource)->Result<Entry,DatabaseErro
                 if chunk.len()==BLOCK_ROWS{blocks.push(make_block(&chunk,width)?);chunk.clear();}
             }
             if !chunk.is_empty(){blocks.push(make_block(&chunk,width)?);}
+            let logical_width=types.len();
             Ok(Entry{names:columns,types,table:Table::new(width,blocks)?,rows:n,dictionary,
-                defaults:vec![None;width],not_null:vec![false;width.min(256)],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()})
+                defaults:vec![None;width],not_null:vec![false;logical_width],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()})
         }
     }
 }
