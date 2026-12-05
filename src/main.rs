@@ -378,6 +378,9 @@ fn parse_delimited(text:&str,separator:&str,csv:bool)->io::Result<Vec<Vec<Option
     if sep.len()!=1{return Err(invalid_cli("import requires a single-character separator"));}
     let sep=sep[0];
     if csv&&sep=='"'{return Err(invalid_cli("CSV separator cannot be a quote"));}
+    // ASCII mode pairs the unit separator with the record separator.
+    // CR and LF are ordinary field data in this mode.
+    let ascii=!csv&&sep=='\x1f';
     let mut rows=Vec::new();let mut row=Vec::new();let mut field=String::new();
     let (mut quoted,mut inside,mut closed,mut touched)=(false,false,false,false);
     let finish=|row:&mut Vec<Option<String>>,field:&mut String,quoted:bool|{
@@ -395,8 +398,8 @@ fn parse_delimited(text:&str,separator:&str,csv:bool)->io::Result<Vec<Vec<Option
         }
         if c==sep{
             finish(&mut row,&mut field,quoted);quoted=false;closed=false;
-        }else if matches!(c,'\r'|'\n'){
-            if c=='\r'&&chars.peek()==Some(&'\n'){chars.next();}
+        }else if (ascii&&c=='\x1e')||(!ascii&&matches!(c,'\r'|'\n')){
+            if !ascii&&c=='\r'&&chars.peek()==Some(&'\n'){chars.next();}
             finish(&mut row,&mut field,quoted);rows.push(std::mem::take(&mut row));
             quoted=false;closed=false;touched=false;
         }else if closed{return Err(invalid_cli("unexpected character after closing CSV quote"));}
@@ -1011,6 +1014,23 @@ mod sql_cli_tests {
         out.clear();f.set_mode("box").unwrap();
         render_shell_rows(&f,&mut out,&cols,values()).unwrap();
         assert!(String::from_utf8_lossy(&out).starts_with("┌"));
+    }
+    #[test]
+    fn ascii_export_import_uses_record_separator_and_preserves_line_breaks(){
+        let database=MvccDatabase::default();
+        let mut db=database.connect();
+        db.execute("CREATE TABLE src(id INTEGER,s VARCHAR)").unwrap();
+        db.execute("CREATE TABLE dst(id INTEGER,s VARCHAR)").unwrap();
+        db.execute("INSERT INTO src VALUES (1,'a\nb'),(2,'c\rd')").unwrap();
+        let mut format=ShellOutput::default();
+        format.set_mode("ascii").unwrap();
+        let (mut out,mut err)=(Vec::new(),Vec::new());
+        assert!(!run_sql_script(&mut db,"SELECT * FROM src ORDER BY id;",&format,&mut out,&mut err,true).unwrap());
+        assert!(err.is_empty());
+        assert_eq!(out,b"id\x1fs\x1e1\x1fa\nb\x1e2\x1fc\rd\x1e");
+        assert_eq!(import_delimited(&mut db,std::str::from_utf8(&out).unwrap(),"dst","\x1f",false,1).unwrap(),2);
+        assert_eq!(db.execute("SELECT * FROM dst ORDER BY id").unwrap(),db.execute("SELECT * FROM src ORDER BY id").unwrap());
+        assert_eq!(parse_delimited("a\x1fb\x1ec\x1fd","\x1f",false).unwrap().len(),2);
     }
     #[test]
     fn csv_import_is_atomic_and_preserves_quoted_fields(){
