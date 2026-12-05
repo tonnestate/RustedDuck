@@ -164,7 +164,7 @@ impl VersionStore{
 
     /// Build a value and its provenance hyperedge in the same commit.
     /// No implicit promotion of a judgment to verification.
-    fn prepare_work_state(&self,at:CommitId,w:WorkStateWrite<'_>,limits:KnowledgeLimits)
+    pub(super) fn prepare_work_state(&self,at:CommitId,w:WorkStateWrite<'_>,limits:KnowledgeLimits)
         ->Result<Vec<Edit>,WorkStateError>{
         if w.actor.trim().is_empty()||w.actor.len()>MAX_ID||w.actor.chars().any(char::is_control){
             return Err(WorkStateError::Invalid("actor"));
