@@ -518,7 +518,7 @@ fn shared_bigint(column:&crate::predicate::Column)->Option<Int64Array>{
     // SAFETY: the Flat clone retains the exact Arc<[i64]> allocation;
     // values is an immutable aligned in-bounds slice of that allocation.
     let buffer=unsafe{Buffer::from_custom_allocation(ptr,len,owner.clone())};
-    let validity=if let Some(words)=column.validity_words(){
+    let validity=if let Some(nulls)=column.original_arrow_nulls(){Some(nulls)}else if let Some(words)=column.validity_words(){
         let ptr=NonNull::new(words.as_ptr() as *mut u8)?;
         let bytes=words.len().checked_mul(std::mem::size_of::<u64>())?;
         if bytes.checked_mul(8)?<values.len(){return None;}
@@ -662,7 +662,7 @@ fn shared_import_blocks(batch:&RecordBatch,entry:&Entry,dictionary:&mut crate::t
             }else{
                 let a=batch.column(i);
                 if let Some(c)=Column::from_arrow_native(a.slice(start,len),ty).map_err(crate::query::QueryError::from)?{
-                    if required&&c.validity_words().is_some(){return Err(error("NOT NULL constraint violation"));}
+                    if required&&c.has_nulls(){return Err(error("NOT NULL constraint violation"));}
                     columns.push(c);continue;
                 }
                 let width=if ty.is_wide(){2}else{1};
@@ -938,6 +938,26 @@ mod tests{
         assert!(rows(&mut db,"SELECT x FROM child").is_empty());
         db.import_arrow("main","child",RecordBatchIterator::new(vec![Ok(good)],schema),ImportMode::Append).unwrap();
         assert_eq!(rows(&mut db,"SELECT x FROM child"),vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
+    }
+    #[cfg(target_endian="little")]
+    #[test]
+    fn unaligned_nullable_bigint_roundtrip_retains_original_arrow_bitmap(){
+        let mut db=Database::default();
+        let base=Int64Array::from(vec![Some(-5),Some(7),None,Some(91),None,Some(23),Some(10)]);
+        let a=base.slice(1,5);
+        let ptr=a.values().as_ptr();
+        let bits=a.nulls().unwrap().inner().inner().as_ptr();
+        let offset=a.nulls().unwrap().inner().offset();
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true)]));
+        let batch=RecordBatch::try_new(schema.clone(),vec![Arc::new(a)]).unwrap();
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(batch)],schema),ImportMode::Create).unwrap();
+        drop(base);
+        let out=db.arrow_table("main","t").unwrap().next().unwrap().unwrap();
+        let a=down::<Int64Array>(out.column(0).as_ref()).unwrap();
+        assert_eq!(a.values().as_ptr(),ptr);
+        assert_eq!(a.nulls().unwrap().inner().inner().as_ptr(),bits);
+        assert_eq!(a.nulls().unwrap().inner().offset(),offset);
+        assert_eq!(rows(&mut db,"SELECT x FROM t WHERE x IS NOT NULL"),vec![vec![Value::Integer(7)],vec![Value::Integer(91)],vec![Value::Integer(23)]]);
     }
     #[test]
     fn narrow_arrow_arrays_keep_values_and_ordered_native_coordinates(){
