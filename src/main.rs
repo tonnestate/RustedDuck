@@ -1,5 +1,5 @@
 //! Minimal line-oriented SQL shell; one complete statement per line.
-use rustedduck::database::{Database,DurableDatabase,Limits,ResultSet,Value};
+use rustedduck::database::{MvccDatabase,Limits,ResultSet,Value};
 use std::path::PathBuf;
 use std::io::{self,BufRead,Write};
 
@@ -26,33 +26,27 @@ fn main()->io::Result<()>{
     }
     let path=first.map(PathBuf::from);
     if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck [database-file] | --memory <directory> | --unified <directory>"));}
-    let mut durable=match &path{
-        Some(p)=>Some(DurableDatabase::open(p,Limits::default())
-            .map_err(|e|io::Error::other(format!("{e:?}")))?),
-        None=>None,
+    let database=match &path{
+        Some(p)=>MvccDatabase::open(p,Limits::default())
+            .map_err(|e|io::Error::other(format!("{e:?}")))?,
+        None=>MvccDatabase::default(),
     };
-    let mut db=Database::default();
-    let mut dirty=false;
+    let mut db=database.connect();
     let stdin=io::stdin();let mut stdout=io::stdout().lock();
     for line in stdin.lock().lines(){
         let line=line?;let text=line.trim();
         if text.is_empty(){continue;}
         if text==".quit"||text==".exit"{break;}
         if text==".checkpoint"||text==".compact"{
-            match durable.as_mut(){
-                Some(db)=>match if text==".compact"{db.compact()}else{db.checkpoint()}{
-                    Ok(())=>{dirty=false;writeln!(stdout,"OK {}",&text[1..])?;}
-                    Err(e)=>writeln!(stdout,"ERROR {e:?}")?,
-                },
-                None=>writeln!(stdout,"ERROR no database file configured")?,
+            match if text==".compact"{database.compact()}else{database.checkpoint()}{
+                Ok(())=>writeln!(stdout,"OK {}",&text[1..])?,
+                Err(e)=>writeln!(stdout,"ERROR {e:?}")?,
             }
             stdout.flush()?;continue;
         }
-        let result=match durable.as_mut(){
-            Some(db)=>db.execute(text),None=>db.execute(text),
-        };
+        let result=db.execute(text);
         match result{
-            Ok(ResultSet::Affected(n))=>{dirty=true;writeln!(stdout,"OK {n}")?;}
+            Ok(ResultSet::Affected(n))=>writeln!(stdout,"OK {n}")?,
             Ok(ResultSet::Rows{columns,rows})=>{
                 writeln!(stdout,"{}",columns.join("\t"))?;
                 for row in rows{
@@ -88,14 +82,8 @@ fn main()->io::Result<()>{
         }
         stdout.flush()?;
     }
-    if dirty{
-        if let Some(db)=durable.as_mut(){
-            if db.in_transaction(){
-                db.execute("ROLLBACK").map_err(|e|io::Error::other(format!("rollback failed: {e:?}")))?;
-            }
-            db.checkpoint().map_err(|e|io::Error::other(format!("checkpoint failed: {e:?}")))?;
-        }
-    }
+    // Dropping the connection discards any uncommitted transaction.
+    // Every successful durable MVCC commit was already published.
     Ok(())
 }
 
