@@ -595,7 +595,7 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::DecimalList(v)=>Some(Input::Text(crate::list::decimal_format(&v))),
     }))
 }
-pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>)>,random_state:RandomState}
+pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>,i64)>,random_state:RandomState}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
 impl Database{
@@ -607,6 +607,7 @@ impl Database{
     // immutable column buffers. Predicate caches are not copied.
     fn begin(&mut self)->Result<(),DatabaseError>{
         if self.in_transaction(){return Err(error("transaction already active"));}
+        let timestamp=wall_clock_micros().map_err(DatabaseError::Sql)?;
         let mut backup=BTreeMap::new();
         for (name,entry) in &self.catalog {
             backup.insert(name.clone(),Entry{
@@ -615,7 +616,7 @@ impl Database{
                 table:entry.table.query_view(cache_limit())?,
             });
         }
-        self.transaction=Some((backup,self.type_aliases.clone()));
+        self.transaction=Some((backup,self.type_aliases.clone(),timestamp));
         Ok(())
     }
     fn commit(&mut self)->Result<(),DatabaseError>{
@@ -623,7 +624,7 @@ impl Database{
         Ok(())
     }
     fn rollback(&mut self)->Result<(),DatabaseError>{
-        let (catalog,aliases)=self.transaction.take().ok_or_else(||error("no active transaction"))?;
+        let (catalog,aliases,_)=self.transaction.take().ok_or_else(||error("no active transaction"))?;
         self.catalog=catalog;self.type_aliases=aliases;
         Ok(())
     }
@@ -1226,6 +1227,7 @@ impl Database{
         }
     }
     fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+        let _clock_scope=ClockScope::enter(self.transaction.as_ref().map(|(_,_,t)|*t)).map_err(DatabaseError::Sql)?;
         let _random_scope=RandomScope::enter(self.random_state.clone());
         if !window::has_window(&s)&&s.grouping_sets.is_none()&&s.having.is_none(){
             if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
@@ -2366,6 +2368,40 @@ mod conditional_expression_sql_tests{
     }
 }
 
+
+// Statement/transaction clock is not durable catalog state. SELECT
+// materialization freezes its output before CTAS/INSERT SELECT WAL
+// admission. Nested SELECT inherits the same captured instant.
+fn wall_clock_micros()->Result<i64,String>{
+    use std::time::{SystemTime,UNIX_EPOCH};
+    let micros=match SystemTime::now().duration_since(UNIX_EPOCH){
+        Ok(d)=>i128::try_from(d.as_micros()).map_err(|_|"system clock overflow")?,
+        Err(e)=>-i128::try_from(e.duration().as_micros()).map_err(|_|"system clock overflow")?,
+    };
+    let value=i64::try_from(micros).map_err(|_|"system clock overflow")?;
+    if value==i64::MIN||value==i64::MAX{return Err("system clock overflow".into());}
+    Ok(value)
+}
+thread_local!{
+    static ACTIVE_CLOCK:std::cell::Cell<Option<i64>>=const{std::cell::Cell::new(None)};
+}
+struct ClockScope(Option<i64>);
+impl ClockScope{
+    fn enter(transaction:Option<i64>)->Result<Self,String>{
+        ACTIVE_CLOCK.with(|slot|{
+            let previous=slot.get();
+            let timestamp=match previous.or(transaction){Some(t)=>t,None=>wall_clock_micros()?};
+            slot.set(Some(timestamp));
+            Ok(Self(previous))
+        })
+    }
+}
+impl Drop for ClockScope{
+    fn drop(&mut self){ACTIVE_CLOCK.with(|slot|slot.set(self.0));}
+}
+fn session_timestamp()->Result<i64,QueryError>{
+    ACTIVE_CLOCK.with(|slot|slot.get()).ok_or(QueryError::InvalidBindings)
+}
 
 // Session-local state, deliberately absent from snapshots and WAL.
 // Scope only SELECT, including source materialization for CTAS/INSERT
@@ -3819,5 +3855,34 @@ mod join_chain_consumer_tests{
         assert_eq!(rows(&mut db,"SELECT a.k AS ak,ROW_NUMBER() OVER (ORDER BY c.k DESC) AS rn FROM a POSITIONAL JOIN c QUALIFY rn=1"),
             vec![vec![Value::Integer(2),Value::Integer(1)]]);
         assert_eq!(db.catalog.len(),3);
+    }
+}
+
+#[cfg(test)]
+mod transaction_clock_tests{
+    use super::*;
+    #[test]
+    fn nested_scope_retains_snapshot_and_restores_parent(){
+        assert!(session_timestamp().is_err());
+        {
+            let _scope=ClockScope::enter(Some(123)).unwrap();
+            assert_eq!(session_timestamp().unwrap(),123);
+            {
+                let _nested=ClockScope::enter(Some(456)).unwrap();
+                assert_eq!(session_timestamp().unwrap(),123);
+            }
+            assert_eq!(session_timestamp().unwrap(),123);
+        }
+        assert!(session_timestamp().is_err());
+    }
+    #[test]
+    fn transaction_clock_is_stable_and_not_catalog_state(){
+        let mut db=Database::default();
+        db.begin().unwrap();
+        let t=db.transaction.as_ref().unwrap().2;
+        let _scope=ClockScope::enter(Some(t)).unwrap();
+        assert_eq!(session_timestamp().unwrap(),t);
+        db.rollback().unwrap();
+        assert!(db.transaction.is_none());
     }
 }
