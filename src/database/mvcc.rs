@@ -902,8 +902,24 @@ impl SqlConnection{
     #[cfg(feature="arrow")]
     fn query_arrow_stream_parsed(&mut self,parse:impl FnOnce(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
         fn open(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,stmt:Statement)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
-            use super::arrow::{ArrowScanSource,ArrowSqlScan,scan::NativeScanSource};
             let Statement::Select(source)=stmt else{return Err(error("Arrow stream requires SELECT"));};
+            open_select(view,registered,source,0)
+        }
+        fn open_select(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,mut source:sql::Select,depth:usize)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
+            use super::arrow::{ArrowScanSource,ArrowSqlScan,scan::NativeScanSource};
+            if depth>64{return Err(error("Arrow compound query nesting limit"));}
+            if !source.set_ops.is_empty(){
+                if !source.ctes.is_empty(){return Err(error("streaming set CTE scope is not supported"));}
+                let tail=source.clone();
+                let ops=std::mem::take(&mut source.set_ops);
+                source.order.clear();source.limit=None;source.offset=0;
+                let mut scan=open_select(view,registered,source,depth+1)?;
+                for (op,rhs) in ops{
+                    let right=open_select(view,registered,rhs,depth+1)?;
+                    scan=ArrowSqlScan::combine(scan,right,op,view.limits)?;
+                }
+                return scan.compound_tail(&tail);
+            }
             if let Some(scan)=try_arrow_scan(view,registered,&source,true)?{return Ok(scan);}
             let unsupported=||error("query requires general materialized SQL execution");
             let name=super::arrow::scan::relation_name(&source).ok_or_else(unsupported)?;
