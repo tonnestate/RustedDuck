@@ -1,5 +1,6 @@
 //! ODBC application buffer conversion and native scalar wire decoding.
 use super::*;
+mod structures;
 
 fn invalid()->Fault{fault("22018","invalid character or numeric conversion")}
 fn overflow()->Fault{fault("22003","numeric conversion out of range")}
@@ -99,10 +100,26 @@ fn signed_text(s:&str)->R<i128>{s.parse::<i128>().map_err(|_|overflow())}
 fn unsigned_text(s:&str)->R<u128>{s.parse::<u128>().map_err(|_|overflow())}
 pub(super) fn default_c(d:&[u8])->R<i16>{Ok(match d.first().copied().ok_or_else(invalid)?{
     0=>-25,1=>-26,2=>-15,3=>-16,4=>-28,5=>-17,6=>-18,8=>-27,
-    7=>-7,12=>7,13=>8,26=>-2,_=>1,
+    7=>-7,12=>7,13=>8,15=>91,16=>92,17|19|20|21=>93,26=>-2,_=>1,
 })}
 fn numeric<T:Copy>(v:T)->Vec<u8>{unsafe{std::slice::from_raw_parts((&v as *const T).cast::<u8>(),std::mem::size_of::<T>()).to_vec()}}
+pub(super) fn param_c(b:Binding)->i16{
+    if b.ty!=99{return b.ty;}
+    match b.sql{
+        -5=>-25,4=>-16,5=>-15,-6=>-26,-7=>-7,7=>7,8=>8,-2|-3|-4=>-2,
+        9|91=>91,10|92=>92,11|93=>93,-11=>-11,_=>1,
+    }
+}
+pub(super) fn c_width(ty:i16,cap:isize)->R<usize>{
+    Ok(match ty{
+        1|-8|-2=>usize::try_from(cap).map_err(|_|fault("HY090","negative buffer length"))?,
+        -7|-26|-6|-28=>1,-15|5|-17=>2,-16|4|-18|7=>4,-25|-27|8=>8,
+        9|91|10|92=>6,11|93|-11=>16,2=>19,
+        _=>return Err(unsupported("ODBC C buffer type")),
+    })
+}
 fn fixed_output(kind:u32,b:&[u8],ty:i16)->R<Vec<u8>>{
+    if matches!(ty,2|9|10|11|91|92|93|-11){return structures::output(kind,b,ty);}
     let s=scalar(kind,b)?;
     Ok(match ty{
         -7=>{let v=match s.as_str(){"0"=>0u8,"1"=>1u8,_=>return Err(overflow())};vec![v]},
@@ -177,6 +194,7 @@ fn from_text(s:String,b:Binding)->R<(u32,Vec<u8>)>{
         9|91=>typed_packet(15,s),
         10|92=>typed_packet(16,s),
         11|93=>typed_packet(if b.scale>6{21}else{17},s),
+        -11=>typed_packet(24,s),
         2|3=>return decimal_param(&s,b.precision,b.scale),
         -6|5|4|-5=>(1,signed_text(&s)?.to_le_bytes().to_vec()),
         6|7|8=>{let n=s.parse::<f64>().map_err(|_|invalid())?;if !n.is_finite(){return Err(unsupported("nonfinite DOUBLE parameter"));}(5,n.to_le_bytes().to_vec())},
@@ -188,7 +206,8 @@ pub(super) unsafe fn parameter(b:Binding)->R<(u32,Vec<u8>)>{
     let n=if b.indicator==0{b.cap}else{unsafe{read::<isize>(b.indicator)}?};
     if b.indicator!=0&&n== -1{return Ok((0,Vec::new()));}
     if b.indicator!=0&&n<0&&n!= -3{return Err(unsupported("data-at-execution parameters"));}
-    let ty=if b.ty==99{match b.sql{-5=>-25,4=>-16,5=>-15,-6=>-26,-7=>-7,7=>7,8=>8,-2|-3|-4=>-2,_=>1}}else{b.ty};
+    let ty=param_c(b);
+    if matches!(ty,2|9|10|11|91|92|93|-11){return unsafe{structures::parameter(b,ty)};}
     let result=match ty{
         -2=>{
             let len=usize::try_from(n).map_err(|_|fault("HY090","invalid binary parameter length"))?;

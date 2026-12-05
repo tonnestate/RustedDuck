@@ -23,17 +23,8 @@ pub(super) fn advance(base:usize,offset:usize,stride:usize,row:usize,width:usize
     if n.checked_add(width).is_none_or(|n|n>isize::MAX as usize){return Err(offset_error());}
     Ok(address)
 }
-fn width(b:Binding)->R<usize>{
-    let ty=if b.ty==99{match b.sql{-5=>-25,4=>-16,5=>-15,-6=>-26,-7=>-7,7=>7,8=>8,-2|-3|-4=>-2,_=>1}}else{b.ty};
-    Ok(match ty{
-        1|-8|-2=>usize::try_from(b.cap).map_err(|_|fault("HY090","invalid character buffer extent"))?,
-        -7|-26|-6|-28=>1,
-        -15|5|-17=>2,
-        -16|4|-18|7=>4,
-        -25|-27|8=>8,
-        _=>return Err(unsupported("ODBC C parameter type")),
-    })
-}
+fn width(b:Binding)->R<usize>{wire::c_width(wire::param_c(b),b.cap)}
+
 impl ParamArray{
     pub(super) unsafe fn initialize(&self)->R<()>{
         if self.size==0||self.size>MAX_SETS||self.stride>MAX_STRIDE{return Err(fault("HY024","invalid parameter array attribute"));}

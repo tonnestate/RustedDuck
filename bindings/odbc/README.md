@@ -188,3 +188,22 @@ an affected-row count and an explicit retained byte charge.
 The added tests cover ordering, empty results, partial failure,
 resource release and prepublication budget rejection. Build and
 runtime verification remain outstanding.
+
+
+## Native fixed-width C structures
+
+DATE/TIME/TIMESTAMP, SQL_C_NUMERIC and SQL_C_GUID structures now
+support matching native domains on input and output, including
+parameter arrays and rowsets (6/6/16/19/16-byte fixed widths).
+Exact numeric rescaling rejects overflow; numeric output uses
+the source precision and scale, not application descriptor
+overrides. Values beyond DECIMAL(38) remain available as text.
+Fractional TIME cannot fit the whole-second C structure and is
+rejected rather than silently truncated. Date infinity, unsupported
+calendar years, out-of-range fields and timestamp precision loss are
+rejected by these conversions. Timestamp input selects the native NS
+domain when the declared scale exceeds six; target-column coercion
+still uses the existing SQL rules. Offset timestamps and interval C
+structures remain unsupported. Three regression fixtures cover
+negative timestamp coordinates, numeric and GUID roundtrips.
+Build and driver-manager verification remain outstanding.

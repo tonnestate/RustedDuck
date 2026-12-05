@@ -28,14 +28,7 @@ impl Rowset{
         if self.offset_ptr==0{Ok(0)}else{unsafe{read(self.offset_ptr)}}
     }
     fn at(&self,b:Binding,ty:i16,row:usize,offset:usize)->R<Binding>{
-        let width=match ty{
-            1|-8|-2=>usize::try_from(b.cap).map_err(|_|fault("HY090","negative result buffer length"))?,
-            -7|-26|-6|-28=>1,
-            -15|5|-17=>2,
-            -16|4|-18|7=>4,
-            -25|-27|8=>8,
-            _=>return Err(unsupported("ODBC C rowset target type")),
-        };
+        let width=wire::c_width(ty,b.cap)?;
         let iw=std::mem::size_of::<isize>();
         if self.size>1{
             if b.data!=0&&width==0{return Err(fault("HY090","zero-width rowset value buffer"));}
