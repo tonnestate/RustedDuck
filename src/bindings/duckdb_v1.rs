@@ -2459,6 +2459,183 @@ mod c_bit_tests{
     }
 }
 
+// Trusted C scalar functions. Builder handles and registered overloads
+// share callback metadata by Arc; destroying the builder never invalidates
+// the registered function. The final owner releases extra_info exactly once.
+type ScalarCallback=unsafe extern "C" fn(*mut DuckScalarInfo,*mut DuckDataChunk,*mut DuckVector);
+type DeleteCallback=unsafe extern "C" fn(*mut c_void);
+struct ScalarExtra{data:usize,destroy:Option<DeleteCallback>}
+impl Drop for ScalarExtra{
+    fn drop(&mut self){if let Some(f)=self.destroy{unsafe{f(self.data as *mut c_void);}}}
+}
+#[derive(Clone,Default)]
+pub struct DuckScalarFunction{
+    name:String,parameters:Vec<T>,varargs:Option<T>,result:Option<T>,
+    callback:Option<ScalarCallback>,extra:Option<Arc<ScalarExtra>>,special:bool,
+    volatile:bool,invalid:bool,
+}
+pub struct DuckScalarSet{name:String,functions:Vec<DuckScalarFunction>}
+pub struct DuckScalarInfo{extra:usize,error:Option<String>}
+impl DuckScalarFunction{
+    fn spec(&self,name:&str)->Result<crate::bindings::foreign_scalar::ScalarSpec,String>{
+        if self.invalid||name.is_empty(){return Err("invalid C scalar function descriptor".into());}
+        let result=self.result.ok_or("missing C scalar return type")?;
+        let callback=self.callback.ok_or("missing C scalar callback")?;
+        // Validate physical layouts before publishing a registration.
+        for t in self.parameters.iter().copied().chain(self.varargs).chain(std::iter::once(result)){
+            VectorShape::new(t)?.cost(C_VECTOR_SIZE)?;
+        }
+        let extra=self.extra.clone();let special=self.special;
+        // Treat every callback as volatile in the native execution path:
+        // no result memoization even when the descriptor omits volatile.
+        let call=Arc::new(move |types:&[T],rows:&[Vec<Value>]|->Result<Vec<Value>,String>{
+            let mut values=vec![Value::Null;rows.len()];
+            let selected=(0..rows.len()).filter(|&i|special||rows[i].iter().all(|v|!matches!(v,Value::Null))).collect::<Vec<_>>();
+            for indices in selected.chunks(C_VECTOR_SIZE){
+                let input_rows=indices.iter().map(|&i|rows[i].clone()).collect::<Vec<_>>();
+                let mut input=DuckDataChunk::from_rows(types,&input_rows)?;
+                let mut output=DuckVector::new(VectorShape::new(result)?,C_VECTOR_SIZE,false)?;
+                let mut info=DuckScalarInfo{extra:extra.as_ref().map_or(0,|v|v.data),error:None};
+                // Clear any stale diagnostic, then honor errors reported
+                // either by the function itself or by vector accessors.
+                LAST_ERROR.with(|e|e.borrow_mut().clear());
+                unsafe{callback(&mut info,&mut input,&mut output);}
+                if let Some(error)=info.error{return Err(error);}
+                let diagnostic=LAST_ERROR.with(|e|e.borrow().clone());
+                if !diagnostic.is_empty(){return Err(diagnostic);}
+                for (i,&row) in indices.iter().enumerate(){values[row]=output.read_value(i)?;}
+            }
+            Ok(values)
+        });
+        Ok(crate::bindings::foreign_scalar::ScalarSpec{name:name.into(),parameters:self.parameters.clone(),varargs:self.varargs,result,call})
+    }
+}
+unsafe fn scalar_mut<'a>(p:*mut DuckScalarFunction)->Option<&'a mut DuckScalarFunction>{
+    if p.is_null()||!p.is_aligned(){None}else{unsafe{p.as_mut()}}
+}
+#[no_mangle]pub extern "C" fn duckdb_create_scalar_function()->*mut DuckScalarFunction{
+    Box::into_raw(Box::new(DuckScalarFunction::default()))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_scalar_function(p:*mut *mut DuckScalarFunction){
+    if output(p).is_err(){return;}let v=unsafe{ptr::replace(p,ptr::null_mut())};if !v.is_null(){drop(unsafe{Box::from_raw(v)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_name(p:*mut DuckScalarFunction,name:*const c_char){
+    if let Some(f)=unsafe{scalar_mut(p)}{
+        match unsafe{catalog_name(name,None)}{Ok(n)=>f.name=n,Err(_)=>f.invalid=true}
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_add_parameter(p:*mut DuckScalarFunction,t:*mut DuckHandle){
+    if let Some(f)=unsafe{scalar_mut(p)}{
+        match unsafe{logical(t)}{Some(t) if f.parameters.len()<32=>f.parameters.push(t),_=>f.invalid=true}
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_varargs(p:*mut DuckScalarFunction,t:*mut DuckHandle){
+    if let Some(f)=unsafe{scalar_mut(p)}{match unsafe{logical(t)}{Some(t)=>f.varargs=Some(t),None=>f.invalid=true}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_return_type(p:*mut DuckScalarFunction,t:*mut DuckHandle){
+    if let Some(f)=unsafe{scalar_mut(p)}{match unsafe{logical(t)}{Some(t)=>f.result=Some(t),None=>f.invalid=true}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_special_handling(p:*mut DuckScalarFunction){
+    if let Some(f)=unsafe{scalar_mut(p)}{f.special=true;}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_volatile(p:*mut DuckScalarFunction){
+    if let Some(f)=unsafe{scalar_mut(p)}{f.volatile=true;}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_extra_info(p:*mut DuckScalarFunction,data:*mut c_void,destroy:Option<DeleteCallback>){
+    if let Some(f)=unsafe{scalar_mut(p)}{f.extra=Some(Arc::new(ScalarExtra{data:data as usize,destroy}));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_function(p:*mut DuckScalarFunction,callback:Option<ScalarCallback>){
+    if let Some(f)=unsafe{scalar_mut(p)}{f.callback=callback;}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_get_extra_info(info:*mut DuckScalarInfo)->*mut c_void{
+    unsafe{info.as_ref()}.map_or(ptr::null_mut(),|i|i.extra as *mut c_void)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_error(info:*mut DuckScalarInfo,error:*const c_char){
+    if let Some(i)=unsafe{info.as_mut()}{
+        let error=match unsafe{c_input(error,MAX_SQL)}{Ok(b)=>String::from_utf8_lossy(b).into_owned(),Err((_,s))=>s};
+        i.error=Some(error);
+    }
+}
+fn register_scalar_specs(id:u64,specs:Vec<crate::bindings::foreign_scalar::ScalarSpec>)->Outcome<i32>{
+    let conn=connection(id)?;let c=conn.lock().map_err(|_|poisoned())?;
+    c.register_foreign_scalars(specs).map_err(db_fault)?;Ok(OK)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_register_scalar_function(conn:*mut DuckHandle,p:*mut DuckScalarFunction)->u32{
+    u32::from(boundary(||{
+        let id=unsafe{handle_id(conn,1)}.ok_or_else(invalid)?;
+        let f=unsafe{p.as_ref()}.ok_or_else(invalid)?;
+        let spec=f.spec(&f.name).map_err(|e|fault(ERROR,e))?;
+        register_scalar_specs(id,vec![spec])
+    })!=OK)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_scalar_function_set(name:*const c_char)->*mut DuckScalarSet{
+    let Ok(name)=(unsafe{catalog_name(name,None)})else{return ptr::null_mut();};
+    Box::into_raw(Box::new(DuckScalarSet{name,functions:Vec::new()}))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_scalar_function_set(p:*mut *mut DuckScalarSet){
+    if output(p).is_err(){return;}let v=unsafe{ptr::replace(p,ptr::null_mut())};if !v.is_null(){drop(unsafe{Box::from_raw(v)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_add_scalar_function_to_set(p:*mut DuckScalarSet,f:*mut DuckScalarFunction)->u32{
+    let (Some(set),Some(f))=(unsafe{p.as_mut()},unsafe{f.as_ref()})else{return 1;};
+    if set.functions.len()>=128||set.functions.iter().any(|a|a.parameters==f.parameters&&a.varargs==f.varargs){return 1;}
+    if f.spec(&set.name).is_err(){return 1;}
+    set.functions.push(f.clone());0
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_register_scalar_function_set(conn:*mut DuckHandle,p:*mut DuckScalarSet)->u32{
+    u32::from(boundary(||{
+        let id=unsafe{handle_id(conn,1)}.ok_or_else(invalid)?;
+        let set=unsafe{p.as_ref()}.ok_or_else(invalid)?;
+        let specs=set.functions.iter().map(|f|f.spec(&set.name)).collect::<Result<Vec<_>,_>>().map_err(|e|fault(ERROR,e))?;
+        register_scalar_specs(id,specs)
+    })!=OK)
+}
+
+#[cfg(test)]
+mod c_scalar_function_tests{
+    use super::*;
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    static DESTROYED:AtomicUsize=AtomicUsize::new(0);
+    unsafe extern "C" fn free_extra(p:*mut c_void){
+        if !p.is_null(){drop(unsafe{Box::from_raw(p.cast::<i64>())});}
+        DESTROYED.fetch_add(1,Ordering::SeqCst);
+    }
+    unsafe extern "C" fn plus_extra(info:*mut DuckScalarInfo,input:*mut DuckDataChunk,out:*mut DuckVector){
+        unsafe{
+            let amount=*duckdb_scalar_function_get_extra_info(info).cast::<i64>();
+            let n=duckdb_data_chunk_get_size(input) as usize;
+            let col=duckdb_data_chunk_get_vector(input,0);
+            let data=duckdb_vector_get_data(col).cast::<i64>();
+            let output=duckdb_vector_get_data(out).cast::<i64>();
+            for i in 0..n{*output.add(i)=*data.add(i)+amount;}
+        }
+    }
+    #[test]fn registration_survives_builder_and_is_database_local(){
+        unsafe{
+            let before=DESTROYED.load(Ordering::SeqCst);
+            let(mut db,mut a,mut b,mut other,mut isolated)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut a),0);assert_eq!(duckdb_connect(db,&mut b),0);
+            assert_eq!(duckdb_open(ptr::null(),&mut other),0);assert_eq!(duckdb_connect(other,&mut isolated),0);
+            let mut f=duckdb_create_scalar_function();let mut ty=duckdb_create_logical_type(5);
+            duckdb_scalar_function_set_name(f,b"rd_plus_extra\0".as_ptr().cast());
+            duckdb_scalar_function_add_parameter(f,ty);duckdb_scalar_function_set_return_type(f,ty);
+            duckdb_scalar_function_set_extra_info(f,Box::into_raw(Box::new(11i64)).cast(),Some(free_extra));
+            duckdb_scalar_function_set_function(f,Some(plus_extra));duckdb_destroy_logical_type(&mut ty);
+            assert_eq!(duckdb_register_scalar_function(a,f),0);
+            duckdb_destroy_scalar_function(&mut f);assert_eq!(DESTROYED.load(Ordering::SeqCst),before);
+            let mut r=DuckResult::default();
+            let sql=b"SELECT rd_plus_extra(CAST(7 AS BIGINT)), rd_plus_extra(CAST(NULL AS BIGINT))\0";
+            assert_eq!(duckdb_query(b,sql.as_ptr().cast(),&mut r),0);
+            assert_eq!(duckdb_value_int64(&mut r,0,0),18);assert!(duckdb_value_is_null(&mut r,1,0));
+            duckdb_destroy_result(&mut r);
+            assert_ne!(duckdb_query(isolated,sql.as_ptr().cast(),&mut r),0);duckdb_destroy_result(&mut r);
+            duckdb_disconnect(&mut isolated);duckdb_close(&mut other);
+            duckdb_disconnect(&mut a);duckdb_disconnect(&mut b);duckdb_close(&mut db);
+            assert_eq!(DESTROYED.load(Ordering::SeqCst),before+1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
