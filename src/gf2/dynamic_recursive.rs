@@ -487,9 +487,20 @@ impl TransferNatural{
     }
 }
 
+/// Statistics of exact local numeric reductions, including reductions
+/// after message creation and pointwise fusion.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct TransferReductionStats{
+    pub removed_coordinates:usize,
+    pub separable_splits:usize,
+    pub collapsed_constants:usize,
+    pub inspected_tables:usize,
+}
+
 struct TransferMeter{
     budget:PairwiseTransferBudget,
     stats:PairwiseTransferStats,
+    reduction:Option<TransferReductionStats>,
 }
 impl TransferMeter{
     fn work(&mut self,n:usize)->Result<(),Gf2Error>{
@@ -540,6 +551,81 @@ fn independent_transfer_forms(width:usize,forms:&[&BitVector],m:&mut TransferMet
 // order of that scope, including for newly generated messages.
 type TransferScope=Vec<usize>;
 
+/// Exact gcd normalization of two rows. All nonzero rows of a
+/// nonnegative integer rank-one matrix have the same primitive
+/// integer direction. The row gcds are therefore the unary weights,
+/// with no fractional coefficients or unchecked cross-products.
+fn transfer_gcd(mut a:u128,mut b:u128,m:&mut TransferMeter)->Result<u128,Gf2Error>{
+    while b!=0{
+        m.work(1)?;
+        (a,b)=(b,a%b);
+    }
+    Ok(a)
+}
+
+type TransferFactor=(TransferScope,Vec<TransferNatural>);
+
+/// Return only strictly smaller scopes. Equality of Above entries
+/// certifies equality in the exact overflow-class semiring, not
+/// equality of their unknown integer magnitudes. That semiring
+/// preserves all representable final answers and overflow status.
+/// Multiplicative splitting requires exact integer entries.
+fn reduce_transfer_factor(scope:&TransferScope,table:&[TransferNatural],m:&mut TransferMeter)
+    ->Result<Option<Vec<TransferFactor>>,Gf2Error>
+{
+    if scope.is_empty(){return Ok(None);}
+    if let Some(stats)=&mut m.reduction{stats.inspected_tables+=1;}
+    for bit in 0..scope.len(){
+        m.work(table.len())?;
+        let half=1usize<<bit;
+        let mut rest=scope.clone();
+        let variable=rest.remove(bit);
+        let row:Vec<_>=(0..table.len()).filter(|&i|i&half==0)
+            .map(|i|(table[i],table[i|half])).collect();
+        if row.iter().all(|(a,b)|a==b){
+            if let Some(stats)=&mut m.reduction{
+                stats.removed_coordinates+=1;
+                if rest.is_empty(){stats.collapsed_constants+=1;}
+            }
+            return Ok(Some(vec![(rest,row.iter().map(|(a,_)|*a).collect())]));
+        }
+        if rest.is_empty()||row.iter().any(|(a,b)|
+            matches!(a,TransferNatural::Above)||matches!(b,TransferNatural::Above)){
+            continue;
+        }
+        let mut gcd=[0u128;2];
+        for &(a,b) in &row{
+            gcd[0]=transfer_gcd(gcd[0],a.value()?,m)?;
+            gcd[1]=transfer_gcd(gcd[1],b.value()?,m)?;
+        }
+        // The zero-zero case was handled by the invariance check.
+        let reference=usize::from(gcd[0]==0);
+        if gcd[reference]==0{return Err(Gf2Error::NonIntegral);}
+        let mut primitive=Vec::with_capacity(row.len());
+        let mut separable=true;
+        for &(a,b) in &row{
+            let values=[a.value()?,b.value()?];
+            m.work(3)?;
+            let normalized=values[reference]/gcd[reference];
+            for i in 0..2{
+                if gcd[i]!=0&&values[i]/gcd[i]!=normalized{
+                    separable=false;break;
+                }
+            }
+            if !separable{break;}
+            primitive.push(TransferNatural::Exact(normalized));
+        }
+        if separable{
+            if let Some(stats)=&mut m.reduction{stats.separable_splits+=1;}
+            return Ok(Some(vec![
+                (vec![variable],gcd.into_iter().map(TransferNatural::Exact).collect()),
+                (rest,primitive),
+            ]));
+        }
+    }
+    Ok(None)
+}
+
 struct TransferGraph{
     incident:Vec<BTreeSet<TransferScope>>,
     // Counts of live factors containing each pair of coordinates.
@@ -555,6 +641,38 @@ impl TransferGraph{
             factors:BTreeMap::new(),scalar:TransferNatural::ONE}
     }
     fn insert(&mut self,scope:TransferScope,table:Vec<TransferNatural>,
+        m:&mut TransferMeter)->Result<bool,Gf2Error>
+    {
+        if m.reduction.is_none(){return self.insert_raw(scope,table,m);}
+        // Process a bounded local rewrite stack. Fusions retain the
+        // current scope; every split strictly decreases child arity.
+        // No reduction introduces a coordinate outside the original
+        // scope, so the existing local ready-queue repair is valid.
+        let mut pending=vec![(scope,table)];
+        let mut inserted=false;
+        while let Some((scope,mut table))=pending.pop(){
+            if scope.len()>3||scope.windows(2).any(|p|p[0]>=p[1])
+                ||table.len()!=1usize<<scope.len()
+                ||scope.iter().any(|&i|i>=self.incident.len()){
+                return Err(Gf2Error::NonIntegral);
+            }
+            if self.factors.contains_key(&scope){
+                let previous=self.remove(&scope,m)?;
+                m.work(table.len())?;
+                for (a,b) in table.iter_mut().zip(previous){*a=a.mul(b);}
+                if scope.len()>=2{m.stats.fused_edges+=1;}
+            }
+            if let Some(parts)=reduce_transfer_factor(&scope,&table,m)?{
+                pending.extend(parts);
+            }else{
+                let multi=scope.len()>=2;
+                if self.insert_raw(scope,table,m)?&&multi{inserted=true;}
+            }
+        }
+        Ok(inserted)
+    }
+
+    fn insert_raw(&mut self,scope:TransferScope,table:Vec<TransferNatural>,
         m:&mut TransferMeter)->Result<bool,Gf2Error>
     {
         if scope.len()>3||scope.windows(2).any(|p|p[0]>=p[1])
@@ -712,7 +830,7 @@ fn contract_transfer_impl(width:usize,blocks:&[DynamicWeight<'_>],max_arity:usiz
             return Err(Gf2Error::InvalidShape);
         }
     }
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default()};
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None};
     let words=(width/64+usize::from(width%64!=0)).max(1);
     let mut ids=BTreeMap::<&BitVector,usize>::new();
     let mut forms=Vec::<&BitVector>::new();
@@ -907,7 +1025,7 @@ pub fn contract_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     ->Result<Option<BasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default()};
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None};
     let basis=prepare_transfer_basis(width,blocks,&mut m)?;
     execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut m)
 }
@@ -1146,7 +1264,7 @@ fn search_transfer_basis(basis:&mut TransferBasis,max_width:usize,options:BasisS
     // Keep the search transactional. Each candidate is detached,
     // and a budget failure cannot modify the last accepted basis.
     let mut trial_meter=TransferMeter{budget:PairwiseTransferBudget{work:allowance,..m.budget},
-        stats:PairwiseTransferStats::default()};
+        stats:PairwiseTransferStats::default(),reduction:None};
     let mut score=match basis_structure(basis.rank,&basis.locals,&basis.expressions,max_width,&mut trial_meter){
         Ok(score)=>score,
         Err(Gf2Error::StateBudget)=>{
@@ -1207,11 +1325,39 @@ pub fn contract_optimized_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>]
     ->Result<Option<OptimizedBasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default()};
+    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None};
     let mut basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let search=search_transfer_basis(&mut basis,max_interface_rank,options,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
     Ok(result.map(|result|OptimizedBasisTransferContraction{result,search}))
+}
+
+/// Value-dependent local transfer reductions. The structural basis
+/// is still certified exactly, but the live graph can become narrower
+/// than its initial incidence pattern. The original structural APIs
+/// and their operation-count telemetry remain unchanged.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ReducedBasisTransferContraction{
+    pub result:BasisTransferContraction,
+    pub reduction:TransferReductionStats,
+}
+
+/// Normalize every input factor, every fused factor and every newly
+/// contracted message before inserting it into the live hypergraph.
+/// A removed coordinate remains an independent summation variable:
+/// if it has no other factors, its later empty bucket contributes 2.
+/// Thus support reduction never loses free-variable multiplicity.
+pub fn contract_reduced_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget)
+    ->Result<Option<ReducedBasisTransferContraction>,Gf2Error>
+{
+    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+        reduction:Some(TransferReductionStats::default())};
+    let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
+    let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
+    let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
+    Ok(result.map(|result|ReducedBasisTransferContraction{result,reduction}))
 }
 
 /// Exact dynamic separator contraction. Limits bound recursive visits,
@@ -1256,10 +1402,18 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
                     // admit a low-width representation after exchange.
                     // Give this rare fallback its own bounded allowance;
                     // successful ordinary transfers pay no search cost.
-                    let options=BasisSearchOptions{rounds:4,trials:64,work:transfer.work/3};
-                    match contract_optimized_basis_transfer(width,blocks,3,transfer,options){
-                        Ok(r)=>r.map(|r|r.result.contraction),
-                        Err(Gf2Error::StateBudget)=>None,
+                    // Values can disconnect the apparent high-width
+                    // core even before an expensive basis exchange.
+                    match contract_reduced_basis_transfer(width,blocks,3,transfer){
+                        Ok(Some(r))=>Some(r.result.contraction),
+                        Ok(None)|Err(Gf2Error::StateBudget)=>{
+                            let options=BasisSearchOptions{rounds:4,trials:64,work:transfer.work/3};
+                            match contract_optimized_basis_transfer(width,blocks,3,transfer,options){
+                                Ok(r)=>r.map(|r|r.result.contraction),
+                                Err(Gf2Error::StateBudget)=>None,
+                                Err(e)=>return Err(e),
+                            }
+                        }
                         Err(e)=>return Err(e),
                     }
                 }
@@ -1646,7 +1800,7 @@ mod tests{
         }).collect();
         let refs:Vec<_>=forms.iter().collect();
         let frequency:Vec<_>=(0..forms.len()).map(|i|(7*i)%11+1).collect();
-        let mut meter=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default()};
+        let mut meter=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None};
         let (rank,expressions)=sparse_transfer_basis(130,&refs,&frequency,&mut meter).unwrap();
         assert_eq!(rank,4);
         let mut selected=vec![None;rank];
@@ -1723,7 +1877,7 @@ mod tests{
             v(4,&indices)
         }).collect();
         let refs:Vec<_>=forms.iter().collect();
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default()};
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None};
         let (rank,expressions)=sparse_transfer_basis(4,&refs,&vec![1;forms.len()],&mut m).unwrap();
         assert_eq!(rank,4);
         for (id,row) in expressions.iter().enumerate(){
@@ -1837,5 +1991,93 @@ mod tests{
             BasisSearchOptions{rounds:8,trials:1,work:10000}).unwrap().unwrap();
         assert!(bounded.search.attempted_trials<=1);
         assert_eq!(bounded.result.contraction.value,ordinary.contraction.value);
+    }
+
+    #[test]
+    fn local_rank_one_factors_disconnect_a_dense_clique(){
+        let n=6usize;
+        let forms:Vec<_>=(0..n).flat_map(|i|(i+1..n).map(move|j|
+            [v(n,&[i]),v(n,&[j])])).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[2,3,4,6]}).collect();
+        assert_eq!(contract_basis_transfer(n,&blocks,3,transfer_budget()),Ok(None));
+        let got=contract_reduced_basis_transfer(n,&blocks,0,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,dynamic::contract(n,&blocks,64).unwrap().value);
+        assert_eq!(got.result.contraction.stats.rank,n);
+        assert_eq!(got.result.contraction.stats.maximum_interface_rank,0);
+        assert_eq!(got.result.contraction.stats.interface_states,n);
+        assert_eq!(got.reduction.separable_splits,forms.len());
+        let integrated=contract(n,&blocks,RecursiveBudget{nodes:128,interfaces:64}).unwrap();
+        assert_eq!(integrated.value,got.result.contraction.value);
+        assert_eq!(integrated.maximum_interface_rank,0);
+    }
+
+    #[test]
+    fn generated_parity_message_drops_its_entire_boundary(){
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,0,0,1,0,1,1,0]}];
+        let ordinary=contract_basis_transfer(3,&blocks,2,transfer_budget()).unwrap().unwrap();
+        let got=contract_reduced_basis_transfer(3,&blocks,2,transfer_budget()).unwrap().unwrap();
+        assert_eq!(ordinary.contraction.stats.interface_states,7);
+        assert_eq!(got.result.contraction.stats.interface_states,6);
+        assert_eq!(got.result.contraction.value,4);
+        assert_eq!(got.reduction.removed_coordinates,2);
+    }
+
+    #[test]
+    fn nonseparable_factors_can_become_constant_after_fusion(){
+        let f=[v(2,&[0]),v(2,&[1])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,2,2,1]},
+            DynamicWeight{forms:&f,weights:&[2,1,1,2]}];
+        let got=contract_reduced_basis_transfer(2,&blocks,0,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,8);
+        assert_eq!(got.result.contraction.stats.interface_states,2);
+        assert_eq!(got.reduction.removed_coordinates,2);
+        assert_eq!(got.result.contraction.stats.fused_edges,1);
+    }
+
+    #[test]
+    fn reduced_tables_preserve_zero_rows_and_overflow_classes(){
+        let f=[v(2,&[0]),v(2,&[1])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[0,6,0,9]}];
+        let got=contract_reduced_basis_transfer(2,&blocks,0,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,15);
+        assert_eq!(got.reduction.separable_splits,1);
+        let a=[v(2,&[0])];let b=[v(2,&[1])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[u128::MAX,1]},
+            DynamicWeight{forms:&a,weights:&[2,1]},
+            DynamicWeight{forms:&b,weights:&[0,0]}];
+        assert_eq!(contract_reduced_basis_transfer(2,&blocks,0,transfer_budget())
+            .unwrap().unwrap().result.contraction.value,0);
+        assert_eq!(contract_reduced_basis_transfer(2,&blocks[..2],0,transfer_budget()),
+            Err(Gf2Error::Overflow));
+    }
+
+    #[test]
+    fn reduced_transfer_matches_weighted_small_maps_with_dependent_forms(){
+        for a in 0..8u64{for b in 0..8u64{for c in 0..8u64{
+            let f=[BitVector::from_words(3,vec![a]).unwrap(),
+                BitVector::from_words(3,vec![b]).unwrap(),
+                BitVector::from_words(3,vec![a^b]).unwrap()];
+            let g=[BitVector::from_words(3,vec![c]).unwrap(),
+                BitVector::from_words(3,vec![b]).unwrap()];
+            let blocks=[DynamicWeight{forms:&f,weights:&[0,2,3,4,1,2,5,0]},
+                DynamicWeight{forms:&g,weights:&[2,4,3,6]}];
+            let got=contract_reduced_basis_transfer(3,&blocks,3,transfer_budget()).unwrap().unwrap();
+            assert_eq!(got.result.contraction.value,dynamic::contract(3,&blocks,32).unwrap().value);
+        }}}
+    }
+
+    #[test]
+    fn numeric_reduction_charges_its_work_and_keeps_free_bits(){
+        let f=[v(5,&[0]),v(5,&[1])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[2,2,3,3]}];
+        let got=contract_reduced_basis_transfer(5,&blocks,0,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,80);
+        assert_eq!(got.result.contraction.stats.rank,2);
+        assert_eq!(got.result.contraction.stats.interface_states,2);
+        let used=got.result.contraction.stats.work;
+        assert_eq!(contract_reduced_basis_transfer(5,&blocks,0,PairwiseTransferBudget{
+            work:used-1,..transfer_budget()}),Err(Gf2Error::StateBudget));
     }
 }
