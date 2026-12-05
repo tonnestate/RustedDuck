@@ -233,9 +233,21 @@ fn bind_list_stage_0(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalT
                 }
             }
             if *f==Function::BitCount&&!matches!(&args[0],Scalar::Literal(None)){
-                let integral=matches!(&args[0],Scalar::Literal(Some(_)))||
-                    bind(&args[0],types,resolve)?.ty.signed();
-                if integral{return bind_math(numeric::MathFunction::BitCount,args,types,resolve);}
+                let t=conditional_value(&args[0],types,resolve)?.ty;
+                if t.signed()||t.unsigned()||t==LogicalType::HugeInt{
+                    return bind_math(numeric::MathFunction::BitCount,args,types,resolve);
+                }
+            }
+            if matches!(f,Function::BitwiseAnd|Function::BitwiseOr|Function::BitwiseXor|Function::BitwiseNot|Function::BitShiftLeft|Function::BitShiftRight){
+                // Keep BITSTRING dispatch unchanged. Integer overloads
+                // share the existing exact numeric expression path.
+                let mut integral=false;
+                for e in args{
+                    if !matches!(e,Scalar::Literal(None)){
+                        integral|=integer_type(conditional_value(e,types,resolve)?.ty);
+                    }
+                }
+                if integral{return bind_math(numeric::MathFunction::IntBit(*f),args,types,resolve);}
             }
             if crate::bitstring::scalar_function(*f){
                 let mut bound=Vec::new();
@@ -6333,8 +6345,40 @@ fn bind_math(f:numeric::MathFunction,args:&[Scalar],types:&[LogicalType],
         bound.push(b);
     }
     if f==BitCount{
-        if !bound[0].ty.signed(){return Err(error("BIT_COUNT supports signed integer widths through BIGINT")); }
+        if !bound[0].ty.signed()&&!bound[0].ty.unsigned()&&bound[0].ty!=HugeInt{
+            return Err(error("BIT_COUNT requires an admitted integer type"));
+        }
         return Ok(Bound{ty:TinyInt,kind:Kind::BinaryCall(crate::blob::Function::Math(f),bound)});
+    }
+    if let IntBit(_)=f{
+        let non_null=args.iter().zip(&bound).filter(|(e,_)|!matches!(e,Scalar::Literal(None))).collect::<Vec<_>>();
+        if non_null.iter().any(|(_,b)|!integer_type(b.ty)){
+            return Err(error("integer bitwise operations require integral arguments"));
+        }
+        let literal=|e:&Scalar|match e{
+            Scalar::Literal(Some(v))=>Some(wide::Integer::Signed(i128::from(*v))),
+            Scalar::WideLiteral(v)=>Some(*v),
+            _=>None,
+        };
+        let explicit=non_null.iter().filter(|(e,_)|literal(e).is_none()).map(|(_,b)|b.ty).collect::<Vec<_>>();
+        let all=non_null.iter().map(|(_,b)|b.ty).collect::<Vec<_>>();
+        let target=if explicit.is_empty(){math_common_domain(&all)?}else{
+            let candidate=math_common_domain(&explicit)?;
+            if non_null.iter().all(|(e,_)|literal(e).map_or(true,|v|wide::encode_value(candidate,Some(v)).is_some())){
+                candidate
+            }else{math_common_domain(&all)?}
+        };
+        if !integer_type(target){return Err(error("integer bitwise operation requires integral common type"));}
+        for (i,b) in bound.iter_mut().enumerate(){
+            if matches!(&args[i],Scalar::Literal(None)){
+                *b=conditional_null(target);
+            }else if let Some(v)=literal(&args[i]){
+                *b=Bound{ty:target,kind:Kind::Constant(wide::encode_value(target,Some(v)).ok_or_else(||error("bitwise integer literal overflow"))?)};
+            }else if b.ty!=target{
+                *b=bind(&Scalar::Cast(Box::new(args[i].clone()),target,false),types,resolve)?;
+            }
+        }
+        return Ok(Bound{ty:target,kind:Kind::BinaryCall(crate::blob::Function::Math(f),bound)});
     }
     let is_null=|i:usize|matches!(args.get(i),Some(Scalar::Literal(None)));
     if matches!(f,Divide|IntDivide|Mod|Fdiv|Fmod|NextAfter|Greatest|Least){
@@ -6481,9 +6525,19 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
     if integer_type(source){
         let value=math_integer(source,&inputs[0],i)?;
         if f==BitCount{
-            let width=match source{TinyInt=>8,SmallInt=>16,Integer=>32,BigInt=>64,_=>return Err(QueryError::InvalidBindings)};
-            let n=numeric::signed_bit_count(value.as_i128().ok_or(QueryError::Overflow)?,width).ok_or(QueryError::InvalidBindings)?;
-            return signed(i128::from(n));
+            let n=if source.unsigned(){
+                value.as_u128().ok_or(QueryError::Overflow)?.count_ones()
+            }else{
+                let width=match source{TinyInt=>8,SmallInt=>16,Integer=>32,BigInt=>64,HugeInt=>128,_=>return Err(QueryError::InvalidBindings)};
+                numeric::signed_bit_count(value.as_i128().ok_or(QueryError::Overflow)?,width).ok_or(QueryError::InvalidBindings)?
+            };
+            // DuckDB 1.5 exposes TINYINT, even for the 128-bit input.
+            return signed(i128::from(n as i8));
+        }
+        if let IntBit(op)=f{
+            let rhs=if args.len()==2{Some(math_integer(args[1].ty,&inputs[1],i)?)}else{None};
+            let v=numeric::integer_bit_op(op,source,value,rhs).ok_or_else(||QueryError::ScalarData(format!("invalid {} operand or overflow",f.name())))?;
+            return encode(v);
         }
         if f.classification(){return signed(if f==IsFinite||(f==Signbit&&matches!(value,wide::Integer::Signed(v) if v<0)){1}else{0});}
         if f==Sign{return signed(match value{wide::Integer::Signed(v)=>v.signum(),wide::Integer::Unsigned(v)=>i128::from(v!=0)});}
@@ -7164,5 +7218,33 @@ mod fixed_width_bit_count_sql_tests{
         let mut db=Database::default();
         let ResultSet::Rows{rows,..}=db.execute("SELECT bit_count(31),bit_count((-1)::TINYINT),bit_count((-1)::SMALLINT),bit_count((-1)::INTEGER),bit_count((-1)::BIGINT),bit_count('10101'::BIT),bit_count(NULL::BIGINT)").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(5),Value::Integer(8),Value::Integer(16),Value::Integer(32),Value::Integer(64),Value::Integer(3),Value::Null]]);
+    }
+}
+
+#[cfg(test)]
+mod integer_bit_operator_sql_tests{
+    use super::*;
+    #[test]
+    fn integer_and_bitstring_dispatch_and_wide_values(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT 6 & 3, 6 | 3, xor(6,3), ~6, 1 << 10, (-8) >> 2, 1 >> 32, bit_count(255::UTINYINT),bit_count((-1)::HUGEINT)").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(7),Value::Integer(5),Value::Integer(-7),Value::Integer(1024),Value::Integer(-2),Value::Integer(0),Value::Integer(8),Value::Integer(-128)]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT ~(0::UHUGEINT),1::UHUGEINT << 127,1::HUGEINT << 126,bit_count(1::HUGEINT << 126),6 & NULL").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Unsigned(u128::MAX),Value::Unsigned(1u128<<127),Value::Integer(1i128<<126),Value::Integer(1),Value::Null]]);
+        assert!(db.execute("SELECT 1::HUGEINT << 127").is_err());
+        assert!(db.execute("SELECT (-1) << 1").is_err());
+        assert!(db.execute("SELECT 1 << (-1)").is_err());
+    }
+    #[test]
+    fn integer_bitwise_column_domain_and_nulls(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE bit_ops(id BIGINT, x UTINYINT, y UTINYINT)").unwrap();
+        db.execute("INSERT INTO bit_ops VALUES (1,240,15),(2,NULL,3),(3,7,5)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT x & y,x | y,xor(x,y),~x,x & 15 FROM bit_ops ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![
+            vec![Value::Unsigned(0),Value::Unsigned(255),Value::Unsigned(255),Value::Unsigned(15),Value::Unsigned(0)],
+            vec![Value::Null;5],
+            vec![Value::Unsigned(5),Value::Unsigned(7),Value::Unsigned(2),Value::Unsigned(248),Value::Unsigned(7)],
+        ]);
     }
 }
