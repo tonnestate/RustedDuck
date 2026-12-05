@@ -615,6 +615,51 @@ fn time_from_parts(t:DuckTimeParts)->Option<i64>{
         .filter(|n|!matches!(*n,i64::MIN|i64::MAX)).and_then(export_timestamp);
     DuckTimestamp{micros:n.unwrap_or_default()}
 }
+// The upstream TIME_TZ physical word is local micros in the high
+// 40 bits and reverse-biased offset seconds in the low 24 bits.
+// The native ordered coordinate is mixed-radix and is never exposed.
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckTimeTz{pub bits:u64}
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct DuckTimeTzParts{pub time:DuckTimeParts,pub offset:i32}
+const C_TZ_MAX_OFFSET:i64=16*60*60-1;
+fn pack_time_tz(local:i64,offset:i64)->Option<DuckTimeTz>{
+    checked_time(local)?;
+    if !(-C_TZ_MAX_OFFSET..=C_TZ_MAX_OFFSET).contains(&offset){return None;}
+    Some(DuckTimeTz{bits:((local as u64)<<24)|((C_TZ_MAX_OFFSET-offset) as u64)})
+}
+fn unpack_time_tz(v:DuckTimeTz)->Option<(i64,i64)>{
+    let local=(v.bits>>24) as i64;
+    let offset=C_TZ_MAX_OFFSET-(v.bits&0xff_ffff) as i64;
+    checked_time(local)?;
+    if !(-C_TZ_MAX_OFFSET..=C_TZ_MAX_OFFSET).contains(&offset){return None;}
+    Some((local,offset))
+}
+fn import_time_tz(v:DuckTimeTz)->Option<i64>{
+    let (local,offset)=unpack_time_tz(v)?;
+    crate::temporal::encode_time_tz(local,offset).ok()
+}
+fn export_time_tz(n:i64)->Option<DuckTimeTz>{
+    let (local,offset)=crate::temporal::decode_time_tz(n)?;
+    pack_time_tz(local,offset)
+}
+#[no_mangle]pub extern "C" fn duckdb_create_time_tz(micros:i64,offset:i32)->DuckTimeTz{
+    pack_time_tz(micros,i64::from(offset)).unwrap_or_default()
+}
+#[no_mangle]pub extern "C" fn duckdb_from_time_tz(v:DuckTimeTz)->DuckTimeTzParts{
+    unpack_time_tz(v).and_then(|(local,offset)|Some(DuckTimeTzParts{time:time_parts(local)?,offset:offset as i32})).unwrap_or_default()
+}
+#[no_mangle]pub extern "C" fn duckdb_create_time_tz_value(v:DuckTimeTz)->*mut DuckValue{
+    let Some(n)=import_time_tz(v)else{return ptr::null_mut();};
+    make_value(Some(T::TimeTz),Value::TimeTz(n))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_time_tz(v:*mut DuckValue)->DuckTimeTz{
+    match unsafe{owned_value(v)}.map(|v|&v.value){
+        Some(Value::TimeTz(n))=>export_time_tz(*n).unwrap_or_default(),_=>DuckTimeTz::default(),
+    }
+}
 #[no_mangle]pub extern "C" fn duckdb_is_finite_timestamp_s(v:DuckTimestampS)->bool{duckdb_is_finite_timestamp(DuckTimestamp{micros:v.seconds})}
 #[no_mangle]pub extern "C" fn duckdb_is_finite_timestamp_ms(v:DuckTimestampMs)->bool{duckdb_is_finite_timestamp(DuckTimestamp{micros:v.millis})}
 #[no_mangle]pub extern "C" fn duckdb_is_finite_timestamp_ns(v:DuckTimestampNs)->bool{duckdb_is_finite_timestamp(DuckTimestamp{micros:v.nanos})}
@@ -1170,12 +1215,12 @@ impl VectorShape{
         use T::*;
         let stride=match t{
             Boolean|TinyInt|UTinyInt=>1,SmallInt|USmallInt=>2,Integer|UInteger|Float|Date=>4,
-            BigInt|UBigInt|Double|Time|Timestamp|TimestampS|TimestampMs|TimestampNs|TimestampTz=>8,
+            BigInt|UBigInt|Double|Time|TimeTz|Timestamp|TimestampS|TimestampMs|TimestampNs|TimestampTz=>8,
             HugeInt|UHugeInt|Uuid=>std::mem::size_of::<DuckHugeInt>(),
             Interval=>std::mem::size_of::<DuckInterval>(),
             Varchar|Blob=>std::mem::size_of::<DuckStringT>(),
             Decimal(d)=>match d.width(){1..=4=>2,5..=9=>4,10..=18=>8,_=>16},
-            TimeTz|BitString=>return Err("TIMETZ/BIT physical layout is not supported"),
+            BitString=>return Err("BIT physical layout is not supported"),
             _=>{
                 let schema=nested::catalog_schema(t).map_err(|_|"invalid vector schema")?;
                 return Self::from_schema(t,&schema);
@@ -1331,6 +1376,7 @@ impl DuckVector{
             }
             Date=>if let Value::Date(n)=v{self.write(row,export_date(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid DATE vector cell")},
             Time=>if let Value::Time(n)=v{self.write(row,checked_time(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid TIME vector cell")},
+            TimeTz=>if let Value::TimeTz(n)=v{self.write(row,export_time_tz(*n).ok_or("invalid native TIMETZ coordinate")?.bits)}else{Err("invalid TIMETZ vector cell")},
             Timestamp=>if let Value::Timestamp(n)=v{self.write(row,export_timestamp(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid timestamp vector cell")},
             TimestampS=>if let Value::TimestampS(n)=v{self.write(row,export_timestamp(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid timestamp_s vector cell")},
             TimestampMs=>if let Value::TimestampMs(n)=v{self.write(row,export_timestamp(*n).ok_or("temporal value outside C ABI domain")?)}else{Err("invalid timestamp_ms vector cell")},
@@ -1708,6 +1754,7 @@ impl DuckVector{
                 Value::Decimal(crate::numeric::Decimal::from_scaled(d,coefficient).map_err(|_|"invalid decimal coefficient")?)
             }
             Date=>Value::Date(import_date(self.read::<i32>(row)?).ok_or("invalid C ABI temporal coordinate")?),Time=>Value::Time(checked_time(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),
+            TimeTz=>Value::TimeTz(import_time_tz(DuckTimeTz{bits:self.read::<u64>(row)?}).ok_or("invalid C ABI TIMETZ coordinate")?),
             Timestamp=>Value::Timestamp(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),TimestampS=>Value::TimestampS(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),
             TimestampMs=>Value::TimestampMs(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),TimestampNs=>Value::TimestampNs(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),
             TimestampTz=>Value::TimestampTz(import_timestamp(self.read::<i64>(row)?).ok_or("invalid C ABI temporal coordinate")?),
@@ -2207,6 +2254,30 @@ mod tests{
         assert!(!duckdb_is_finite_timestamp_s(DuckTimestampS{seconds:-i64::MAX}));
         assert!(!duckdb_is_finite_timestamp_ms(DuckTimestampMs{millis:i64::MAX}));
         assert!(duckdb_is_finite_timestamp_ns(DuckTimestampNs{nanos:0}));
+    }
+    #[test]fn time_tz_c_word_roundtrips_with_native_ordered_coordinate(){
+        let mut vector=DuckVector::new(VectorShape::new(T::TimeTz).unwrap(),1,true).unwrap();
+        for local in [0,1,43_200_123_456,crate::temporal::MICROS_PER_DAY]{
+            for offset in [-57_599,-3600,0,19800,57_599]{
+                let bits=duckdb_create_time_tz(local,offset);
+                assert_eq!(bits.bits,((local as u64)<<24)|((57_599-offset) as u64));
+                let parts=duckdb_from_time_tz(bits);
+                assert_eq!(parts.offset,offset);assert_eq!(duckdb_to_time(parts.time).micros,local);
+                let native=crate::temporal::encode_time_tz(local,i64::from(offset)).unwrap();
+                unsafe{
+                    let mut value=duckdb_create_time_tz_value(bits);
+                    assert!(!value.is_null());assert_eq!(duckdb_get_time_tz(value),bits);
+                    assert_eq!(owned_value(value).unwrap().value,Value::TimeTz(native));
+                    duckdb_destroy_value(&mut value);
+                }
+                vector.write_value(0,&Value::TimeTz(native)).unwrap();
+                assert_eq!(vector.read::<u64>(0).unwrap(),bits.bits);
+                assert_eq!(vector.read_value(0).unwrap(),Value::TimeTz(native));
+            }
+        }
+        let invalid=DuckTimeTz{bits:0xff_ffff};
+        assert!(duckdb_create_time_tz_value(invalid).is_null());
+        vector.write(0,invalid.bits).unwrap();assert!(vector.read_value(0).is_err());
     }
     #[test]fn temporal_abi_coordinates_do_not_alias_infinity(){
         assert_eq!(import_date(-i32::MAX),Some(i32::MIN));
