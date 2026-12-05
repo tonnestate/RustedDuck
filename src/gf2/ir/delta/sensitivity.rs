@@ -2059,6 +2059,331 @@ impl DeltaPlan{
     }
 }
 
+
+/// Online optimization uses a bounded window of SUCCESSFUL real
+/// transactions, not hypothetical independent scenarios. The window
+/// is replayed sequentially from its reconstructed starting assignment.
+/// Scores are operation counts, not measured elapsed time.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct AdaptiveRepresentationPolicy{
+    pub costs:RepresentationCosts,
+    pub selection:SelectionBudget,
+    pub history_batches:usize,
+    pub history_edits:usize,
+    pub tune_every:usize,
+    pub minimum_samples:usize,
+    pub maximum_attempts:usize,
+    /// Expected repetitions of the entire observed workload window.
+    pub forecast_windows:u64,
+    /// Require at least this much absolute improvement before switching.
+    pub minimum_saving:u128,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct ObservedEdit{input:NodeId,old:u128,new:u128}
+struct ObservedBatch{
+    edits:Vec<ObservedEdit>,
+    result:u128,
+    work:super::UpdateStats,
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct AdaptiveDecision{
+    pub previous:Representation,
+    pub selected:Representation,
+    pub samples:usize,
+    pub incumbent_score:u128,
+    pub selected_score:u128,
+    pub candidates:Vec<RepresentationReport>,
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct AdaptiveUpdate{
+    pub work:super::UpdateStats,
+    /// A tuning failure does not roll back an already successful
+    /// mathematical update. It is reported separately.
+    pub tuning:Option<Result<AdaptiveDecision,Gf2Error>>,
+}
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct AdaptiveRepresentationStats{
+    pub successful_updates:usize,
+    pub attempts:usize,
+    pub switches:usize,
+    pub discarded_batches:usize,
+    pub retained_batches:usize,
+    pub retained_edits:usize,
+}
+
+/// The original closure is retained as a reconstruction template.
+/// The active plan is independent of it. One immutable template,
+/// one active plan, a reconstructed reference and up to two candidates may
+/// coexist during tuning; graph caps apply per compiled graph.
+pub struct AdaptiveRepresentation{
+    template:HybridDecomposition,
+    active:SelectedRepresentation,
+    policy:AdaptiveRepresentationPolicy,
+    history:std::collections::VecDeque<ObservedBatch>,
+    stats:AdaptiveRepresentationStats,
+    since_attempt:usize,
+}
+
+fn observed_cost(score:&mut u128,work:super::UpdateStats,costs:RepresentationCosts,
+    repeat:u64)->Result<(),Gf2Error>
+{
+    for (n,w) in [(work.visited_nodes,costs.node),(work.edges,costs.edge),
+        (work.arithmetic,costs.arithmetic)]{
+        cost_add(score,n,w,repeat)?;
+    }
+    Ok(())
+}
+fn storage_cost(plan:&HybridDecomposition,costs:RepresentationCosts)->Result<u128,Gf2Error>{
+    let mut score=0;
+    cost_add(&mut score,plan.node_count(),costs.retained_node,1)?;
+    cost_add(&mut score,plan.edge_count(),costs.retained_edge,1)?;
+    Ok(score)
+}
+fn preparation_cost(score:&mut u128,stats:SensitivityStats,costs:RepresentationCosts)
+    ->Result<(),Gf2Error>
+{
+    for n in [stats.nodes,stats.edges,stats.word_ops,stats.arithmetic]{
+        cost_add(score,n,costs.preparation,1)?;
+    }
+    Ok(())
+}
+
+/// Rebuild the ORIGINAL topology at the beginning of the history
+/// window. Roll back only input assignments, then recompute all states
+/// exactly. Rewritten intermediates are never transplanted into it.
+fn historical_reference(adaptive:&AdaptiveRepresentation)
+    ->Result<(HybridDecomposition,SensitivityStats),Gf2Error>
+{
+    let b=adaptive.policy.selection.preparation.decomposition;
+    let root=*adaptive.template.plan.index.get(&adaptive.template.result)
+        .ok_or(Gf2Error::NonIntegral)?;
+    let (mut reference,stats)=original_view(&adaptive.template.plan,root,b)?;
+    let mut m=Meter{budget:b.analysis,stats};
+    let mut values=BTreeMap::new();
+    for &slot in &reference.plan.inputs{
+        m.words(1)?;
+        let id=reference.plan.slots[slot].id;
+        values.insert(id,adaptive.active.input_value(id).ok_or(Gf2Error::NonIntegral)?);
+    }
+    for batch in adaptive.history.iter().rev(){
+        m.words(batch.edits.len())?;
+        for e in &batch.edits{
+            let v=values.get_mut(&e.input).ok_or(Gf2Error::NonIntegral)?;
+            if *v!=e.new{return Err(Gf2Error::NonIntegral);}
+            *v=e.old;
+        }
+    }
+    for i in 0..reference.plan.slots.len(){
+        m.words(1)?;
+        let slot=&reference.plan.slots[i];
+        let state=match &slot.op{
+            Op::Input=>State::scalar(*values.get(&slot.id).ok_or(Gf2Error::NonIntegral)?),
+            Op::Fixed=>slot.state,
+            Op::Sum(c)|Op::Product(c)=>{
+                m.edges(c.len())?;
+                factor_state(&slot.op,&reference.plan.slots[..i],&mut m)?
+            }
+        };
+        reference.plan.slots[i].state=state;
+    }
+    Ok((reference,m.stats))
+}
+
+/// Replay historical edits on a detached candidate. Each journal is
+/// committed only to this private candidate, so repeated updates use
+/// their true preceding states. The observed root is checked after
+/// EVERY batch. The update allowance is cumulative, not per batch.
+fn replay_candidate(candidate:&mut HybridDecomposition,
+    history:&std::collections::VecDeque<ObservedBatch>,budget:super::UpdateBudget)
+    ->Result<super::UpdateStats,Gf2Error>
+{
+    let mut m=super::Meter{budget,stats:super::UpdateStats::default()};
+    let root=*candidate.plan.index.get(&candidate.result).ok_or(Gf2Error::NonIntegral)?;
+    for batch in history{
+        let mut edits=Vec::with_capacity(batch.edits.len());
+        for e in &batch.edits{
+            if candidate.input_value(e.input)!=Some(e.old){return Err(Gf2Error::NonIntegral);}
+            edits.push((e.input,e.new));
+        }
+        let journal=preview_plan(&candidate.plan,&edits,&mut m)?;
+        if candidate.plan.current(root,&journal)!=batch.result{return Err(Gf2Error::NonIntegral);}
+        for (i,state) in journal{candidate.plan.slots[i].state=state;}
+    }
+    Ok(m.stats)
+}
+
+impl DeltaPlan{
+    /// Start with the unmodified root closure. Future successful
+    /// updates may trigger bounded, workload-driven optimization.
+    /// No background threads, external files or timing assumptions.
+    pub fn adaptive_representation(&self,root:NodeId,policy:AdaptiveRepresentationPolicy)
+        ->Result<AdaptiveRepresentation,Gf2Error>
+    {
+        if policy.history_batches==0||policy.history_edits==0||policy.tune_every==0
+            ||policy.minimum_samples==0||policy.minimum_samples>policy.history_batches
+            ||policy.forecast_windows==0||policy.history_batches>policy.selection.scenarios
+            ||policy.history_edits>policy.selection.scenario_edits{
+            return Err(Gf2Error::InvalidShape);
+        }
+        let i=*self.index.get(&root).ok_or(Gf2Error::InvalidShape)?;
+        if !self.roots.contains(&i){return Err(Gf2Error::InvalidShape);}
+        let b=policy.selection.preparation.decomposition;
+        let (template,_)=original_view(self,i,b)?;
+        let (execution,_)=original_view(self,i,b)?;
+        Ok(AdaptiveRepresentation{template,active:SelectedRepresentation{
+            route:Representation::Original,execution},policy,history:Default::default(),
+            stats:AdaptiveRepresentationStats::default(),since_attempt:0})
+    }
+}
+impl AdaptiveRepresentation{
+    pub fn value(&self)->u128{self.active.value()}
+    pub fn route(&self)->Representation{self.active.route()}
+    pub fn input_value(&self,id:NodeId)->Option<u128>{self.active.input_value(id)}
+    pub fn stats(&self)->AdaptiveRepresentationStats{self.stats}
+
+    fn clear_history(&mut self){
+        self.history.clear();
+        self.stats.retained_batches=0;
+        self.stats.retained_edits=0;
+    }
+    fn observe(&mut self,batch:ObservedBatch){
+        let n=batch.edits.len();
+        if n>self.policy.history_edits{
+            self.stats.discarded_batches=self.stats.discarded_batches
+                .saturating_add(self.history.len()).saturating_add(1);
+            self.clear_history();
+            return;
+        }
+        while self.history.len()>=self.policy.history_batches
+            ||n>self.policy.history_edits-self.stats.retained_edits{
+            if let Some(old)=self.history.pop_front(){
+                self.stats.retained_edits-=old.edits.len();
+                self.stats.discarded_batches=self.stats.discarded_batches.saturating_add(1);
+            }else{break;}
+        }
+        self.stats.retained_edits+=n;
+        self.history.push_back(batch);
+        self.stats.retained_batches=self.history.len();
+    }
+
+    /// The caller's update budget covers only the real transaction.
+    /// Optional optimization has its own capped preparation/replay
+    /// allowances and lifetime attempt limit. Failed real updates
+    /// are never recorded. Oversized batches clear the replay window
+    /// instead of retaining a discontinuous history.
+    pub fn apply(&mut self,edits:&[(NodeId,u128)],budget:super::UpdateBudget)
+        ->Result<AdaptiveUpdate,Gf2Error>
+    {
+        if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
+        let capture=edits.len()<=self.policy.history_edits;
+        let mut observed=Vec::new();
+        if capture{
+            observed.reserve(edits.len());
+            for &(id,new) in edits{
+                let old=self.active.input_value(id).ok_or(Gf2Error::InvalidShape)?;
+                observed.push(ObservedEdit{input:id,old,new});
+            }
+        }
+        let work=self.active.apply(edits,budget)?;
+        self.stats.successful_updates=self.stats.successful_updates.saturating_add(1);
+        self.since_attempt=self.since_attempt.saturating_add(1);
+        if capture{
+            self.observe(ObservedBatch{edits:observed,result:self.active.value(),work});
+        }else{
+            self.stats.discarded_batches=self.stats.discarded_batches
+                .saturating_add(self.history.len()).saturating_add(1);
+            self.clear_history();
+        }
+        let tuning=if self.since_attempt>=self.policy.tune_every
+            &&self.history.len()>=self.policy.minimum_samples
+            &&self.stats.attempts<self.policy.maximum_attempts{
+            Some(self.tune())
+        }else{None};
+        Ok(AdaptiveUpdate{work,tuning})
+    }
+
+    /// Compare real incumbent work to sequential candidate replays.
+    /// The incumbent is charged no new preparation cost. Candidate
+    /// preparation and reference reconstruction are charged once,
+    /// predicted update cost over the caller's forecast horizon.
+    /// A switch requires strict improvement plus the saving threshold.
+    /// Only a fully replayed, current-state candidate can replace
+    /// the active plan. The old history is reset on a switch because
+    /// its measured costs describe the previous representation.
+    pub fn tune(&mut self)->Result<AdaptiveDecision,Gf2Error>{
+        if self.history.len()<self.policy.minimum_samples
+            ||self.stats.attempts>=self.policy.maximum_attempts{return Err(Gf2Error::StateBudget);}
+        self.stats.attempts+=1;
+        self.since_attempt=0;
+        let previous=self.active.route;
+        let samples=self.history.len();
+        let costs=self.policy.costs;
+        let budget=self.policy.selection;
+        let horizon=self.policy.forecast_windows;
+        let mut incumbent_score=storage_cost(&self.active.execution,costs)?;
+        for batch in &self.history{observed_cost(&mut incumbent_score,batch.work,costs,horizon)?;}
+        let (reference,reference_work)=historical_reference(self)?;
+        let root=reference.result;
+        let mut best:Option<SelectedRepresentation>=None;
+        let mut best_score=incumbent_score;
+        let mut reports=Vec::new();
+        for route in [Representation::Original,Representation::Factored,Representation::Hybrid]{
+            if route==previous{continue;}
+            let mut report=RepresentationReport{route,nodes:0,edges:0,
+                preparation:SensitivityStats::default(),preview:super::UpdateStats::default(),
+                score:None,declined:None};
+            let built=match route{
+                Representation::Original=>{
+                    let i=*reference.plan.index.get(&root).ok_or(Gf2Error::NonIntegral)?;
+                    original_view(&reference.plan,i,budget.preparation.decomposition)
+                }
+                Representation::Factored=>reference.plan.decompose_multiplicative(root,budget.preparation)
+                    .map(|(f,s)|(HybridDecomposition{root:f.root,result:f.result,plan:f.plan},s.analysis)),
+                Representation::Hybrid=>reference.plan.decompose_hybrid(root,budget.preparation)
+                    .map(|(h,s)|(h,s.factorization.analysis)),
+            };
+            let (mut candidate,preparation)=match built{
+                Ok(v)=>v,
+                Err(e @ (Gf2Error::StateBudget|Gf2Error::Overflow))=>{
+                    report.declined=Some(e);reports.push(report);continue;
+                }
+                Err(e)=>return Err(e),
+            };
+            report.nodes=candidate.node_count();report.edges=candidate.edge_count();
+            report.preparation=preparation;
+            let scored=(||{
+                let work=replay_candidate(&mut candidate,&self.history,budget.preview)?;
+                if candidate.value()!=self.active.value(){return Err(Gf2Error::NonIntegral);}
+                let mut score=storage_cost(&candidate,costs)?;
+                preparation_cost(&mut score,reference_work,costs)?;
+                preparation_cost(&mut score,preparation,costs)?;
+                observed_cost(&mut score,work,costs,horizon)?;
+                Ok::<_,Gf2Error>((score,work))
+            })();
+            match scored{
+                Ok((score,work))=>{
+                    report.score=Some(score);report.preview=work;
+                    if score<best_score&&incumbent_score-score>=self.policy.minimum_saving{
+                        best_score=score;
+                        best=Some(SelectedRepresentation{route,execution:candidate});
+                    }
+                }
+                Err(e @ (Gf2Error::StateBudget|Gf2Error::Overflow))=>report.declined=Some(e),
+                Err(e)=>return Err(e),
+            }
+            reports.push(report);
+        }
+        if let Some(next)=best{
+            self.active=next;
+            self.stats.switches=self.stats.switches.saturating_add(1);
+            self.clear_history();
+        }
+        Ok(AdaptiveDecision{previous,selected:self.active.route,samples,
+            incumbent_score,selected_score:best_score,candidates:reports})
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -2791,5 +3116,104 @@ mod tests{
             assert!(matches!(p.select_representation(root,&good,node_cost(),budget),Err(Gf2Error::StateBudget)));
         }
         assert_eq!(p.value(root),Some(5));
+    }
+
+    fn adaptive_policy()->AdaptiveRepresentationPolicy{
+        AdaptiveRepresentationPolicy{costs:node_cost(),selection:selection_budget(),
+            history_batches:4,history_edits:16,tune_every:2,minimum_samples:2,
+            maximum_attempts:4,forecast_windows:10,minimum_saving:1}
+    }
+
+    #[test]
+    fn online_replay_switches_to_hybrid_at_the_current_assignment(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);let c=leaf(&mut s,4);
+        let d=leaf(&mut s,5);let e=leaf(&mut s,6);
+        let ab=s.product(&[a,b]).unwrap();let ac=s.product(&[a,c]).unwrap();
+        let de=s.product(&[d,e]).unwrap();let root=s.sum(&[ab,ac,de]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b,c,d,e],plan()).unwrap();
+        let mut adaptive=p.adaptive_representation(root,adaptive_policy()).unwrap();
+        assert!(adaptive.apply(&[(a,7)],update()).unwrap().tuning.is_none());
+        let next=adaptive.apply(&[(a,8)],update()).unwrap().tuning.unwrap().unwrap();
+        assert_eq!(next.selected,Representation::Hybrid);
+        assert!(next.selected_score<next.incumbent_score);
+        assert_eq!(adaptive.input_value(a),Some(8));
+        assert_eq!(adaptive.value(),86);
+        assert_eq!(adaptive.stats().retained_batches,0);
+        p.apply(&[(a,8)],update()).unwrap();
+        for i in 0..12u128{
+            let edits=[(a,i%5),(d,i%7)];
+            adaptive.apply(&edits,update()).unwrap();p.apply(&edits,update()).unwrap();
+            assert_eq!(adaptive.value(),p.value(root).unwrap());
+        }
+        assert!(adaptive.stats().attempts<=adaptive_policy().maximum_attempts);
+    }
+
+    #[test]
+    fn history_replays_real_sequential_assignments_and_evicted_prefixes(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.product(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let policy=AdaptiveRepresentationPolicy{history_batches:2,tune_every:100,..adaptive_policy()};
+        let mut q=p.adaptive_representation(root,policy).unwrap();
+        for edits in [vec![(a,0)],vec![(b,7)],vec![(a,5)],vec![(b,8)]]{
+            q.apply(&edits,update()).unwrap();
+        }
+        assert_eq!(q.stats().retained_batches,2);
+        let (mut reference,_)=historical_reference(&q).unwrap();
+        assert_eq!(reference.value(),0);assert_eq!(reference.input_value(b),Some(7));
+        replay_candidate(&mut reference,&q.history,update()).unwrap();
+        assert_eq!(reference.value(),40);
+        let report=q.tune().unwrap();
+        assert_eq!(report.selected,Representation::Original);
+        assert_eq!(q.value(),40);
+    }
+
+    #[test]
+    fn tuning_failure_is_separate_from_successful_real_updates(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.sum(&[a,b]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let mut policy=adaptive_policy();
+        policy.selection.preview.nodes=0;
+        let mut q=p.adaptive_representation(root,policy).unwrap();
+        q.apply(&[(a,4)],update()).unwrap();
+        let result=q.apply(&[(b,5)],update()).unwrap();
+        let decision=result.tuning.unwrap().unwrap();
+        assert_eq!(decision.selected,Representation::Original);
+        assert!(decision.candidates.iter().all(|c|c.declined==Some(Gf2Error::StateBudget)));
+        assert_eq!(q.value(),9);
+        let before=q.stats();
+        assert_eq!(q.apply(&[(a,u128::MAX)],update()),Err(Gf2Error::Overflow));
+        assert_eq!(q.stats(),before);assert_eq!(q.value(),9);
+    }
+
+    #[test]
+    fn oversized_batches_reset_history_and_hysteresis_prevents_switching(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);let c=leaf(&mut s,4);
+        let ab=s.product(&[a,b]).unwrap();let ac=s.product(&[a,c]).unwrap();
+        let root=s.sum(&[ab,ac]).unwrap();
+        let p=s.prepare_delta(&[root],&[a,b,c],plan()).unwrap();
+        let policy=AdaptiveRepresentationPolicy{history_edits:2,minimum_saving:u128::MAX,
+            ..adaptive_policy()};
+        let mut q=p.adaptive_representation(root,policy).unwrap();
+        q.apply(&[(a,7)],update()).unwrap();
+        q.apply(&[(a,8),(b,1),(c,2)],update()).unwrap();
+        assert_eq!(q.stats().retained_batches,0);
+        q.apply(&[(a,3)],update()).unwrap();
+        let decision=q.apply(&[(a,4)],update()).unwrap().tuning.unwrap().unwrap();
+        assert_eq!(decision.selected,Representation::Original);
+        assert_eq!(q.stats().switches,0);assert_eq!(q.value(),12);
+    }
+
+    #[test]
+    fn adaptive_rejects_discontinuous_or_unbounded_configuration(){
+        let mut s=session();let a=leaf(&mut s,2);
+        let p=s.prepare_delta(&[a],&[a],plan()).unwrap();
+        for policy in [AdaptiveRepresentationPolicy{history_batches:0,..adaptive_policy()},
+            AdaptiveRepresentationPolicy{history_edits:1001,..adaptive_policy()},
+            AdaptiveRepresentationPolicy{forecast_windows:0,..adaptive_policy()}]{
+            assert!(matches!(p.adaptive_representation(a,policy),Err(Gf2Error::InvalidShape)));
+        }
+        assert_eq!(p.value(a),Some(2));
     }
 }
