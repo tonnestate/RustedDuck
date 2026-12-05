@@ -845,6 +845,12 @@ pub const DUCKDB_V1_IMPLEMENTED_SYMBOLS:&[&str]=&[
     "duckdb_double_to_decimal",
     "duckdb_value_string_internal",
     "duckdb_value_varchar_internal",
+    "duckdb_extract_statements",
+    "duckdb_prepare_extracted_statement",
+    "duckdb_extract_statements_error",
+    "duckdb_destroy_extracted",
+    "duckdb_prepared_statement_type",
+    "duckdb_result_statement_type",
 ];
 pub fn duckdb_v1_missing_slots()->Vec<&'static str>{
     DUCKDB_V1_SLOTS.iter().copied().filter(|s|!DUCKDB_V1_IMPLEMENTED_SYMBOLS.contains(s)).collect()
