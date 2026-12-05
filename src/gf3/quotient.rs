@@ -318,12 +318,8 @@ impl Quotient{
         self.last_lift=Some(LiftState{missing,choices});
         Ok(())
     }
-    /// Factor an entire target family through the same linear quotient.
-    /// Each distinct projected target is solved exactly once, including
-    /// negative outcomes. Only one residual witness is held at a time.
-    /// Caller order is restored through the original target positions.
-    pub(super) fn solve_many(&mut self,original:&[Option<TritVector>],targets:&[TritVector],
-        stats:&mut ReachStats,l:ReachLimits)->Result<Vec<Option<Vec<bool>>>,Gf3Error>{
+    fn target_classes(&mut self,targets:&[TritVector],stats:&mut ReachStats,l:ReachLimits)
+        ->Result<BTreeMap<TritVector,Vec<usize>>,Gf3Error>{
         stats.saturated_dimensions=self.depth();
         stats.residual_columns=self.residual_len();
         stats.zero_columns=self.zero_len();
@@ -337,6 +333,33 @@ impl Quotient{
         stats.batch_targets=targets.len();
         stats.batch_projection_classes=classes.len();
         stats.batch_projection_reuses=targets.len()-classes.len();
+        Ok(classes)
+    }
+    /// Existence is constant on every coset of the saturated subspace.
+    /// No original-coordinate witness needs lifting when the caller
+    /// requests only the Boolean feasibility flags.
+    pub(super) fn check_many(&mut self,original_len:usize,targets:&[TritVector],
+        stats:&mut ReachStats,l:ReachLimits)->Result<Vec<bool>,Gf3Error>{
+        let classes=self.target_classes(targets,stats,l)?;
+        let mut results=vec![false;targets.len()];
+        for (projected,positions) in classes{
+            tick(stats,l,original_len)?;
+            let mut selected=vec![false;original_len];
+            stats.batch_residual_solves+=1;
+            let ok=self.residual.solve(projected,&mut selected,stats,l)?;
+            if !ok{stats.batch_negative_classes+=1;}
+            tick(stats,l,positions.len())?;
+            for i in positions{results[i]=ok;}
+        }
+        Ok(results)
+    }
+    /// Factor an entire target family through the same linear quotient.
+    /// Each distinct projected target is solved exactly once, including
+    /// negative outcomes. Only one residual witness is held at a time.
+    /// Caller order is restored through the original target positions.
+    pub(super) fn solve_many(&mut self,original:&[Option<TritVector>],targets:&[TritVector],
+        stats:&mut ReachStats,l:ReachLimits)->Result<Vec<Option<Vec<bool>>>,Gf3Error>{
+        let classes=self.target_classes(targets,stats,l)?;
         let mut results=vec![None;targets.len()];
         for (projected,positions) in classes{
             tick(stats,l,original.len())?;
@@ -553,6 +576,20 @@ mod tests{
         }
     }
 
+    #[test]
+    fn feasibility_only_batches_never_lift_pair_witnesses(){
+        let l=ReachLimits::default();
+        let original=[Some(v(1)),Some(v(1)),Some(v(3))];
+        let mut plan=make(&original);
+        let targets:Vec<_>=(0..9).map(v).collect();
+        let mut stats=ReachStats::default();
+        let actual=plan.check_many(original.len(),&targets,&mut stats,l).unwrap();
+        assert_eq!(actual,vec![true,true,true,true,true,true,false,false,false]);
+        assert_eq!(stats.batch_residual_solves,3);
+        assert_eq!(stats.batch_lift_solves,0);
+        assert_eq!(stats.quotient_lift_pairs_changed,0);
+        assert!(plan.last_lift.is_none());
+    }
     #[test]
     fn exhaustive_small_prefix_refresh_matches_cold_reachability(){
         let l=ReachLimits::default();
