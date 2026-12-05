@@ -22,6 +22,9 @@ pub use semantic_merge::{Gf2MergeLimits, Gf2Resolution, Gf2MergeReceipt, Gf2Merg
 pub use replica::{PortableEdit, PortableCommit, ReplicaInventory, ReplicaBundle, ReplicaLimits, ReplicaError, ReplicaIndexStats};
 mod knowledge;
 mod association;
+mod search;
+pub use search::{KnowledgeSearchLimits, KnowledgeSearchError, KnowledgeSearchIndex, KnowledgeSearchIndexStats,
+    SearchMatch, KnowledgeSearchQuery, SearchPath, KnowledgeSearchHit, KnowledgeSearchStats, KnowledgeSearchResult};
 pub use association::{Association, AssociationDirection, AssociationLimits, AssociationError, AssociationWriteReceipt,
     AssociationIndex, AssociationIndexStats, AssociationHit, AssociationRecall};
 mod work_state;
