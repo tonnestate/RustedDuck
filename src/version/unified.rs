@@ -1542,4 +1542,30 @@ mod tests{
         assert_eq!(stats.reused_blocks,0);
     }
 
+
+    #[test]
+    fn result_memo_clear_is_revision_guarded_and_leaves_authoritative_pair_unchanged(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();let zero=db.revision().unwrap();
+        let first=db.execute(zero,&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (1),(2)")
+        ]).unwrap();
+        let sql="SELECT SUM(x) FROM t";
+        let expected=db.query_sql(sql).unwrap();
+        assert!(db.result_memo_persisted().unwrap());
+        assert!(db.clear_result_memo(zero).is_err());
+        assert!(t.0.join("result.memo").exists());
+        db.clear_result_memo(first.revision).unwrap();
+        assert!(!db.result_memo_persisted().unwrap());
+        assert!(!t.0.join("result.memo").exists());
+        assert_eq!(db.revision().unwrap(),first.revision);
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert!(!db.result_memo_persisted().unwrap());
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);
+        assert!(stats.incremental);assert_eq!(stats.reused_blocks,0);
+    }
+
 }
