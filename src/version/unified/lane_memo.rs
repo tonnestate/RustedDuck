@@ -97,8 +97,8 @@ impl PersistentMemo{
         self.memo=next;
         self.persist(root,head);
     }
-    pub(super) fn advance(&mut self,root:&Path,head:Head,tables:Option<&BTreeSet<String>>){
-        self.memo.invalidate(tables);
+    pub(super) fn advance(&mut self,root:&Path,head:Head,next:PairedLaneMemo){
+        self.memo=next;
         // Called only after durable HEAD publication. A crash before
         // rebinding leaves the old sidecar unusable for the new SQL state.
         self.persist(root,head);
