@@ -2537,6 +2537,9 @@ mod c_bit_tests{
 // the registered function. The final owner releases extra_info exactly once.
 type ScalarCallback=unsafe extern "C" fn(*mut DuckScalarInfo,*mut DuckDataChunk,*mut DuckVector);
 type DeleteCallback=unsafe extern "C" fn(*mut c_void);
+type ScalarBindCallback=unsafe extern "C" fn(*mut DuckScalarBindInfo);
+type ScalarInitCallback=unsafe extern "C" fn(*mut DuckScalarInitInfo);
+type CopyCallback=unsafe extern "C" fn(*mut c_void)->*mut c_void;
 struct ScalarExtra{data:usize,destroy:Option<DeleteCallback>}
 impl Drop for ScalarExtra{
     fn drop(&mut self){if let Some(f)=self.destroy{unsafe{f(self.data as *mut c_void);}}}
@@ -2544,11 +2547,13 @@ impl Drop for ScalarExtra{
 #[derive(Clone,Default)]
 pub struct DuckScalarFunction{
     name:String,parameters:Vec<T>,varargs:Option<T>,result:Option<T>,
-    callback:Option<ScalarCallback>,extra:Option<Arc<ScalarExtra>>,special:bool,
+    callback:Option<ScalarCallback>,bind:Option<ScalarBindCallback>,init:Option<ScalarInitCallback>,extra:Option<Arc<ScalarExtra>>,special:bool,
     volatile:bool,invalid:bool,
 }
 pub struct DuckScalarSet{name:String,functions:Vec<DuckScalarFunction>}
-pub struct DuckScalarInfo{extra:usize,error:Option<String>}
+pub struct DuckScalarInfo{extra:usize,bind_data:usize,state:usize,error:Option<String>}
+pub struct DuckScalarBindInfo{context:u64,extra:usize,arguments:Vec<crate::bindings::foreign_scalar::ScalarArgument>,data:Option<Arc<ScalarExtra>>,copy:Option<CopyCallback>,error:Option<String>}
+pub struct DuckScalarInitInfo{context:u64,extra:usize,bind_data:usize,state:Option<Arc<ScalarExtra>>,error:Option<String>}
 impl DuckScalarFunction{
     fn spec(&self,name:&str)->Result<crate::bindings::foreign_scalar::ScalarSpec,String>{
         if self.invalid||name.is_empty(){return Err("invalid C scalar function descriptor".into());}
@@ -2558,29 +2563,57 @@ impl DuckScalarFunction{
         for t in self.parameters.iter().copied().chain(self.varargs).chain(std::iter::once(result)){
             VectorShape::new(t)?.cost(C_VECTOR_SIZE)?;
         }
-        let extra=self.extra.clone();let special=self.special;
-        // Treat every callback as volatile in the native execution path:
-        // no result memoization even when the descriptor omits volatile.
-        let call=Arc::new(move |types:&[T],rows:&[Vec<Value>]|->Result<Vec<Value>,String>{
-            let mut values=vec![Value::Null;rows.len()];
-            let selected=(0..rows.len()).filter(|&i|special||rows[i].iter().all(|v|!matches!(v,Value::Null))).collect::<Vec<_>>();
-            for indices in selected.chunks(C_VECTOR_SIZE){
-                let input_rows=indices.iter().map(|&i|rows[i].clone()).collect::<Vec<_>>();
-                let mut input=DuckDataChunk::from_rows(types,&input_rows)?;
-                let mut output=DuckVector::new(VectorShape::new(result)?,C_VECTOR_SIZE,false)?;
-                let mut info=DuckScalarInfo{extra:extra.as_ref().map_or(0,|v|v.data),error:None};
-                // Clear any stale diagnostic, then honor errors reported
-                // either by the function itself or by vector accessors.
+        let extra=self.extra.clone();let special=self.special;let bind=self.bind;let init=self.init;
+        let prepare=Arc::new(move |context:u64,arguments:&[crate::bindings::foreign_scalar::ScalarArgument]|
+            ->Result<Arc<crate::bindings::foreign_scalar::ScalarCallback>,String>{
+            let extra=extra.clone();
+            let extra_ptr=extra.as_ref().map_or(0,|v|v.data);
+            let mut bind_info=DuckScalarBindInfo{context,extra:extra_ptr,arguments:arguments.to_vec(),data:None,copy:None,error:None};
+            if let Some(bind)=bind{
                 LAST_ERROR.with(|e|e.borrow_mut().clear());
-                unsafe{callback(&mut info,&mut input,&mut output);}
-                if let Some(error)=info.error{return Err(error);}
-                let diagnostic=LAST_ERROR.with(|e|e.borrow().clone());
-                if !diagnostic.is_empty(){return Err(diagnostic);}
-                for (i,&row) in indices.iter().enumerate(){values[row]=output.read_value(i)?;}
+                unsafe{bind(&mut bind_info);}
+                if let Some(e)=bind_info.error.take(){return Err(e);}
+                let diagnostic=LAST_ERROR.with(|e|e.borrow().clone());if !diagnostic.is_empty(){return Err(diagnostic);}
             }
-            Ok(values)
+            // Native plans do not clone opaque foreign bind data: the
+            // bound expression owns it and shares it with its one worker.
+            let bind_data=bind_info.data.take();
+            let bind_ptr=bind_data.as_ref().map_or(0,|v|v.data);
+            let worker=Mutex::new(None::<Option<Arc<ScalarExtra>>>);
+            let callback=Arc::new(move |types:&[T],rows:&[Vec<Value>]|->Result<Vec<Value>,String>{
+                // Keep registration and bind data alive until after worker state.
+                let _keep_alive=(&extra,&bind_data);
+                let mut worker=worker.lock().map_err(|_|"foreign scalar worker state poisoned")?;
+                if worker.is_none(){
+                    let mut info=DuckScalarInitInfo{context,extra:extra_ptr,bind_data:bind_ptr,state:None,error:None};
+                    if let Some(init)=init{
+                        LAST_ERROR.with(|e|e.borrow_mut().clear());
+                        unsafe{init(&mut info);}
+                        if let Some(e)=info.error.take(){return Err(e);}
+                        let diagnostic=LAST_ERROR.with(|e|e.borrow().clone());if !diagnostic.is_empty(){return Err(diagnostic);}
+                    }
+                    *worker=Some(info.state);
+                }
+                let state=worker.as_ref().and_then(|v|v.as_ref()).map_or(0,|v|v.data);
+                let mut values=vec![Value::Null;rows.len()];
+                let selected=(0..rows.len()).filter(|&i|special||rows[i].iter().all(|v|!matches!(v,Value::Null))).collect::<Vec<_>>();
+                for indices in selected.chunks(C_VECTOR_SIZE){
+                    let input_rows=indices.iter().map(|&i|rows[i].clone()).collect::<Vec<_>>();
+                    let mut input=DuckDataChunk::from_rows(types,&input_rows)?;
+                    let mut output=DuckVector::new(VectorShape::new(result)?,C_VECTOR_SIZE,false)?;
+                    let mut info=DuckScalarInfo{extra:extra_ptr,bind_data:bind_ptr,state,error:None};
+                    LAST_ERROR.with(|e|e.borrow_mut().clear());
+                    unsafe{callback(&mut info,&mut input,&mut output);}
+                    if let Some(error)=info.error{return Err(error);}
+                    let diagnostic=LAST_ERROR.with(|e|e.borrow().clone());
+                    if !diagnostic.is_empty(){return Err(diagnostic);}
+                    for (i,&row) in indices.iter().enumerate(){values[row]=output.read_value(i)?;}
+                }
+                Ok(values)
+            });
+            Ok(callback)
         });
-        Ok(crate::bindings::foreign_scalar::ScalarSpec{name:name.into(),parameters:self.parameters.clone(),varargs:self.varargs,result,call})
+        Ok(crate::bindings::foreign_scalar::ScalarSpec{name:name.into(),parameters:self.parameters.clone(),varargs:self.varargs,result,prepare})
     }
 }
 unsafe fn scalar_mut<'a>(p:*mut DuckScalarFunction)->Option<&'a mut DuckScalarFunction>{
@@ -2628,6 +2661,99 @@ unsafe fn scalar_mut<'a>(p:*mut DuckScalarFunction)->Option<&'a mut DuckScalarFu
         let error=match unsafe{c_input(error,MAX_SQL)}{Ok(b)=>String::from_utf8_lossy(b).into_owned(),Err((_,s))=>s};
         i.error=Some(error);
     }
+}
+// Client context handles are owned identities. Literal folding is
+// independent of execution and requires the originating context.
+pub struct DuckClientContext{id:u64}
+fn context_handle(id:u64)->*mut DuckClientContext{Box::into_raw(Box::new(DuckClientContext{id}))}
+#[no_mangle]pub unsafe extern "C" fn duckdb_connection_get_client_context(p:*mut DuckHandle,out:*mut *mut DuckClientContext){
+    if output(out).is_err(){return;}unsafe{*out=ptr::null_mut();}
+    if let Some(id)=unsafe{handle_id(p,1)}{
+        if let Ok(c)=connection(id){
+            if let Ok(c)=c.lock(){unsafe{*out=context_handle(c.client_context_id());}}
+        }
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_client_context_get_connection_id(p:*mut DuckClientContext)->u64{
+    unsafe{p.as_ref()}.map_or(0,|c|c.id)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_client_context(p:*mut *mut DuckClientContext){
+    if output(p).is_err(){return;}let v=unsafe{ptr::replace(p,ptr::null_mut())};if !v.is_null(){drop(unsafe{Box::from_raw(v)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_bind(p:*mut DuckScalarFunction,bind:Option<ScalarBindCallback>){
+    if let Some(f)=unsafe{scalar_mut(p)}{f.bind=bind;}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_init(p:*mut DuckScalarFunction,init:Option<ScalarInitCallback>){
+    if let Some(f)=unsafe{scalar_mut(p)}{f.init=init;}
+}
+fn callback_error(message:*const c_char)->String{
+    match unsafe{c_input(message,MAX_SQL)}{Ok(b)=>String::from_utf8_lossy(b).into_owned(),Err((_,s))=>s}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_bind_set_error(p:*mut DuckScalarBindInfo,message:*const c_char){
+    if let Some(info)=unsafe{p.as_mut()}{info.error=Some(callback_error(message));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_init_set_error(p:*mut DuckScalarInitInfo,message:*const c_char){
+    if let Some(info)=unsafe{p.as_mut()}{info.error=Some(callback_error(message));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_bind_data(p:*mut DuckScalarBindInfo,data:*mut c_void,destroy:Option<DeleteCallback>){
+    if let Some(info)=unsafe{p.as_mut()}{info.data=Some(Arc::new(ScalarExtra{data:data as usize,destroy}));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_set_bind_data_copy(p:*mut DuckScalarBindInfo,copy:Option<CopyCallback>){
+    if let Some(info)=unsafe{p.as_mut()}{info.copy=copy;}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_init_set_state(p:*mut DuckScalarInitInfo,data:*mut c_void,destroy:Option<DeleteCallback>){
+    if let Some(info)=unsafe{p.as_mut()}{info.state=Some(Arc::new(ScalarExtra{data:data as usize,destroy}));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_bind_get_extra_info(p:*mut DuckScalarBindInfo)->*mut c_void{
+    unsafe{p.as_ref()}.map_or(ptr::null_mut(),|p|p.extra as *mut c_void)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_init_get_extra_info(p:*mut DuckScalarInitInfo)->*mut c_void{
+    unsafe{p.as_ref()}.map_or(ptr::null_mut(),|p|p.extra as *mut c_void)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_init_get_bind_data(p:*mut DuckScalarInitInfo)->*mut c_void{
+    unsafe{p.as_ref()}.map_or(ptr::null_mut(),|p|p.bind_data as *mut c_void)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_get_bind_data(p:*mut DuckScalarInfo)->*mut c_void{
+    unsafe{p.as_ref()}.map_or(ptr::null_mut(),|p|p.bind_data as *mut c_void)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_get_state(p:*mut DuckScalarInfo)->*mut c_void{
+    unsafe{p.as_ref()}.map_or(ptr::null_mut(),|p|p.state as *mut c_void)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_get_client_context(p:*mut DuckScalarBindInfo,out:*mut *mut DuckClientContext){
+    if output(out).is_err(){return;}unsafe{*out=p.as_ref().map_or(ptr::null_mut(),|p|context_handle(p.context));}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_init_get_client_context(p:*mut DuckScalarInitInfo,out:*mut *mut DuckClientContext){
+    if output(out).is_err(){return;}unsafe{*out=p.as_ref().map_or(ptr::null_mut(),|p|context_handle(p.context));}
+}
+pub struct DuckExpression{context:u64,argument:crate::bindings::foreign_scalar::ScalarArgument}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_bind_get_argument_count(p:*mut DuckScalarBindInfo)->u64{
+    unsafe{p.as_ref()}.map_or(0,|p|p.arguments.len() as u64)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_scalar_function_bind_get_argument(p:*mut DuckScalarBindInfo,index:u64)->*mut DuckExpression{
+    let Some(p)=(unsafe{p.as_ref()})else{return ptr::null_mut();};
+    let Ok(i)=usize::try_from(index)else{return ptr::null_mut();};
+    p.arguments.get(i).map_or(ptr::null_mut(),|a|Box::into_raw(Box::new(DuckExpression{context:p.context,argument:a.clone()})))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_expression(p:*mut *mut DuckExpression){
+    if output(p).is_err(){return;}let v=unsafe{ptr::replace(p,ptr::null_mut())};if !v.is_null(){drop(unsafe{Box::from_raw(v)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_expression_return_type(p:*mut DuckExpression)->*mut DuckHandle{
+    logical_handle(unsafe{p.as_ref()}.map(|p|p.argument.ty))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_expression_is_foldable(p:*mut DuckExpression)->bool{
+    unsafe{p.as_ref()}.is_some_and(|p|p.argument.folded.is_some())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_expression_fold(context:*mut DuckClientContext,p:*mut DuckExpression,out:*mut *mut DuckValue)->*mut DuckErrorData{
+    let result=(||->Result<(),String>{
+        output(out).map_err(|(_,s)|s)?;unsafe{*out=ptr::null_mut();}
+        let context=unsafe{context.as_ref()}.ok_or("invalid client context")?;
+        let expr=unsafe{p.as_ref()}.ok_or("invalid expression")?;
+        if context.id!=expr.context{return Err("expression belongs to another client context".into());}
+        let value=expr.argument.folded.as_ref().ok_or("expression is not foldable")?.as_ref().map_err(Clone::clone)?;
+        unsafe{*out=make_value(Some(expr.argument.ty),value.clone());}Ok(())
+    })();
+    let message=result.err().map(|e|cstring(&e));
+    Box::into_raw(Box::new(DuckErrorData{kind:if message.is_some(){17}else{0},message}))
 }
 fn register_scalar_specs(id:u64,specs:Vec<crate::bindings::foreign_scalar::ScalarSpec>)->Outcome<i32>{
     let conn=connection(id)?;let c=conn.lock().map_err(|_|poisoned())?;
