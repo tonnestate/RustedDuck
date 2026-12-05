@@ -865,6 +865,8 @@ pub const DUCKDB_V1_IMPLEMENTED_SYMBOLS:&[&str]=&[
     "duckdb_value_string_internal",
     "duckdb_value_blob",
     "duckdb_value_is_null",
+    "duckdb_column_data",
+    "duckdb_nullmask_data",
     "duckdb_appender_error_data",
     "duckdb_appender_clear",
     "duckdb_create_error_data",
