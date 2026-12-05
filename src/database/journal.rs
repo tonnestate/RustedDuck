@@ -693,6 +693,26 @@ mod tests {
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
     }
     #[test]
+    fn typed_upsert_recovers_decimal_and_dictionary_results(){
+        let temp=Temp::new();let path=temp.path();
+        let expected;
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,d DECIMAL(22,4),s VARCHAR)").unwrap();
+            db.execute("INSERT INTO t VALUES (1,123456789012345.1250,'a')").unwrap();
+            db.execute("CREATE TABLE source(id BIGINT,d DECIMAL(22,4),s VARCHAR)").unwrap();
+            db.execute("INSERT INTO source VALUES (1,0.1250,'b')").unwrap();
+            db.execute("INSERT INTO t SELECT * FROM source ON CONFLICT(id) DO UPDATE SET d=d+EXCLUDED.d,s=s||EXCLUDED.s").unwrap();
+            expected=db.execute("SELECT * FROM t").unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.execute("SELECT * FROM t").unwrap(),expected);
+        db.checkpoint().unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.execute("SELECT * FROM t").unwrap(),expected);
+    }
+    #[test]
     fn expression_conflict_targets_survive_materialized_insert_replay(){
         let temp=Temp::new();let path=temp.path();
         {

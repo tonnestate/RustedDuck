@@ -989,7 +989,9 @@ fn bind_list_stage_10(f:&crate::list::Function,args:&Vec<Scalar>,types:&[Logical
                     if let Some(text)=literal_text(&args[0]){a=constant(b.ty,text.as_deref(),false)?;}
                 }
                 if !((exact(a.ty)&&exact(b.ty))||(a.ty.is_float()&&b.ty.is_float())||
-                    (a.ty==b.ty&&matches!(a.ty,LogicalType::Varchar|LogicalType::Boolean|LogicalType::BitString))){
+                    (a.ty==b.ty&&matches!(a.ty,LogicalType::Varchar|LogicalType::Boolean|LogicalType::BitString|
+                        LogicalType::Date|LogicalType::Time|LogicalType::Timestamp|LogicalType::TimestampS|
+                        LogicalType::TimestampMs|LogicalType::TimestampNs|LogicalType::TimestampTz))){
                     return Err(error("unsupported scalar comparison; use explicit CAST"));
                 }
                 return Ok(Bound{ty:LogicalType::Boolean,kind:Kind::Comparison(*op,Box::new(a),Box::new(b))});
@@ -2114,25 +2116,43 @@ impl JoinExpression{
         Ok(Self(b))
     }
     /// A mutation owns one staged dictionary for both input rows.
-    /// Admit deterministic comparison/Boolean trees and checked
-    /// arithmetic; reject subqueries, clock/random and other calls.
+    /// Admit deterministic scalar expressions only. In particular
+    /// legacy SQL WAL replay must not re-evaluate clock or randomness.
+    fn check_mutation_expression(e:&Scalar)->Result<(),DatabaseError>{
+        use crate::blob::Function as F;
+        use crate::list::Function as L;
+        match e{
+            Scalar::Column(_)|Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
+            Scalar::Cast(a,..)|Scalar::Not(a)|Scalar::TemporalPart(_,a,_)=>Self::check_mutation_expression(a)?,
+            Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)|Scalar::TemporalDiff(_,a,b,_)=>{
+                Self::check_mutation_expression(a)?;Self::check_mutation_expression(b)?;
+            }
+            Scalar::TemporalCall(f,args) if !f.is_clock()&&*f!=crate::temporal::CalendarCall::Age=>{
+                for arg in args{Self::check_mutation_expression(arg)?;}
+            }
+            Scalar::ListCall(L::Comparison(_)|L::IsNull(_),args)|
+            Scalar::BinaryCall(F::DistinctFrom(_)|F::Between(_)|F::TupleIn(_)|F::LikeMatch(..)|
+                F::Math(_)|F::CaseWhen|F::CaseValue|F::If|F::Coalesce|F::IfNull|F::NullIf|
+                F::Concat|F::TextConcat|F::ConcatMany|F::ConcatWs|F::Upper|F::Lower|F::Trim|
+                F::LTrim|F::RTrim|F::Replace|F::Substring|F::Left|F::Right|F::Strlen|F::CharLength,args)=>{
+                for arg in args{Self::check_mutation_expression(arg)?;}
+            }
+            _=>return Err(error("unsupported or nondeterministic mutation expression")),
+        }
+        Ok(())
+    }
     pub(super) fn bind_mutation_guard(e:&Scalar,types:&[LogicalType],
         resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Self,DatabaseError>{
-        fn check(e:&Scalar)->Result<(),DatabaseError>{
-            match e{
-                Scalar::Column(_)|Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>{},
-                Scalar::Cast(a,..)|Scalar::Not(a)=>check(a)?,
-                Scalar::Binary(_,a,b)|Scalar::Logic(_,a,b)=>{check(a)?;check(b)?;}
-                Scalar::ListCall(crate::list::Function::Comparison(_)|crate::list::Function::IsNull(_),args)|
-                Scalar::BinaryCall(crate::blob::Function::DistinctFrom(_)|crate::blob::Function::Between(_)|crate::blob::Function::TupleIn(_),args)=>{
-                    for arg in args{check(arg)?;}
-                }
-                _=>return Err(error("unsupported or nondeterministic UPSERT predicate")),
-            }
-            Ok(())
-        }
-        check(e)?;
+        Self::check_mutation_expression(e)?;
         Ok(Self(bind_boolean(e,types,resolve)?))
+    }
+    pub(super) fn bind_mutation_assignment(e:&Scalar,types:&[LogicalType],
+        resolve:&impl Fn(&Name)->Result<ColumnRef,DatabaseError>,target:LogicalType)->Result<Self,DatabaseError>{
+        Self::check_mutation_expression(e)?;
+        let b=aggregate_input(e,types,resolve)?;
+        let bound=conditional_cast(b,e,target,types,resolve)?;
+        if bound.ty!=target{return Err(error("mutation assignment type mismatch"));}
+        Ok(Self(bound))
     }
     pub(super) fn ty(&self)->LogicalType{self.0.ty}
     pub(super) fn eval(&self,block:&PredicateBlock,selected:Option<&[usize]>,n:usize,
@@ -2268,7 +2288,9 @@ fn compare_coordinates(at:LogicalType,a:&[Column],bt:LogicalType,b:&[Column],i:u
         crate::bitstring::compare_encoded(dictionary.get_blob(x).ok_or(QueryError::InvalidBindings)?,dictionary.get_blob(y).ok_or(QueryError::InvalidBindings)?).ok_or(QueryError::InvalidBindings)?
     }else if at==LogicalType::Varchar&&bt==LogicalType::Varchar{
         dictionary.get(x).ok_or(QueryError::InvalidBindings)?.cmp(dictionary.get(y).ok_or(QueryError::InvalidBindings)?)
-    }else if at==LogicalType::Boolean&&bt==LogicalType::Boolean{x.cmp(&y)}
+    }else if at==bt&&matches!(at,LogicalType::Boolean|LogicalType::Date|LogicalType::Time|
+        LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs|
+        LogicalType::TimestampTz){x.cmp(&y)}
     else{numeric::compare_decimal(exact(at,a,x)?,exact(bt,b,y)?)}))
 }
 fn charge(work:&mut usize,n:usize,width:usize)->Result<(),QueryError>{

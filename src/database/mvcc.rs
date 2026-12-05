@@ -1756,3 +1756,50 @@ mod conditional_upsert_tests{
         assert_eq!(c.execute("INSERT INTO t VALUES (1,'zz') ON CONFLICT DO UPDATE SET s=EXCLUDED.s WHERE excluded.s>t.s").unwrap(),ResultSet::Affected(1));
     }
 }
+
+#[cfg(test)]
+mod typed_upsert_tests{
+    use super::*;
+    use crate::database::Value;
+    fn rows(c:&mut SqlConnection,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=c.execute(q).unwrap()else{panic!("rows");};
+        rows
+    }
+    #[test]
+    fn decimal_float_and_wide_assignments_match_native_select(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,d DECIMAL(22,4),f DOUBLE,h HUGEINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,123456789012345.1250,1.5,18446744073709551616)").unwrap();
+        let expected=rows(&mut c,"SELECT CAST(d+CAST(0.1250 AS DECIMAL(22,4)) AS DECIMAL(22,4)),f+CAST(2.5 AS DOUBLE),h+CAST(1 AS HUGEINT) FROM t");
+        assert_eq!(rows(&mut c,"INSERT INTO t VALUES (1,0.1250,2.5,1) ON CONFLICT DO UPDATE SET d=d+EXCLUDED.d,f=f+EXCLUDED.f,h=h+EXCLUDED.h RETURNING d,f,h"),expected);
+    }
+    #[test]
+    fn temporal_and_text_upsert_guard_and_assignment(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,d DATE,s VARCHAR)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,'2026-01-01','old')").unwrap();
+        assert_eq!(c.execute("INSERT INTO t VALUES (1,'2025-12-31','stale') ON CONFLICT DO UPDATE SET d=EXCLUDED.d,s=EXCLUDED.s WHERE excluded.d>t.d").unwrap(),ResultSet::Affected(0));
+        c.execute("INSERT INTO t VALUES (1,'2026-01-02','new') ON CONFLICT DO UPDATE SET d=EXCLUDED.d+1,s=s||EXCLUDED.s WHERE excluded.d>t.d").unwrap();
+        assert_eq!(rows(&mut c,"SELECT CAST(d AS VARCHAR),s FROM t"),vec![vec![Value::Text("2026-01-03".into()),Value::Text("oldnew".into())]]);
+    }
+    #[test]
+    fn decimal_overflow_and_failed_cast_leave_all_rows_unchanged(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,d DECIMAL(5,2),s VARCHAR)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,10.00,'old'),(2,999.99,'old')").unwrap();
+        let before=rows(&mut c,"SELECT * FROM t ORDER BY id");
+        assert!(c.execute("INSERT INTO t VALUES (1,1.00,'new'),(2,0.01,'new'),(3,1.00,'new') ON CONFLICT DO UPDATE SET d=d+EXCLUDED.d,s=s||EXCLUDED.s").is_err());
+        assert_eq!(rows(&mut c,"SELECT * FROM t ORDER BY id"),before);
+        assert!(c.execute("INSERT INTO t VALUES (1,1.00,'bad') ON CONFLICT DO UPDATE SET d=CAST(EXCLUDED.s AS DECIMAL(5,2))").is_err());
+        assert_eq!(rows(&mut c,"SELECT * FROM t ORDER BY id"),before);
+    }
+    #[test]
+    fn conditional_and_cross_domain_excluded_assignments(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,a INTEGER,b BIGINT)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,1,2)").unwrap();
+        c.execute("INSERT INTO t VALUES (1,3,7) ON CONFLICT DO UPDATE SET a=EXCLUDED.b,b=CASE WHEN EXCLUDED.a>0 THEN b+EXCLUDED.b ELSE b END").unwrap();
+        assert_eq!(rows(&mut c,"SELECT a,b FROM t"),vec![vec![Value::Integer(7),Value::Integer(9)]]);
+        assert!(c.execute("INSERT INTO t VALUES (1,1,1) ON CONFLICT DO UPDATE SET b=random()").is_err());
+    }
+}
