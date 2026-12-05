@@ -15,8 +15,17 @@ fn main()->io::Result<()>{
         #[cfg(not(unix))]
         return Err(io::Error::new(io::ErrorKind::Unsupported,"durable memory requires Unix"));
     }
+    if first.as_deref()==Some(std::ffi::OsStr::new("--unified")){
+        let directory=args.next().map(PathBuf::from)
+            .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck --unified <directory>"))?;
+        if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck --unified <directory>"));}
+        #[cfg(unix)]
+        return unified_cli(directory);
+        #[cfg(not(unix))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"unified storage requires Unix"));
+    }
     let path=first.map(PathBuf::from);
-    if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck [database-file] | --memory <directory>"));}
+    if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck [database-file] | --memory <directory> | --unified <directory>"));}
     let mut durable=match &path{
         Some(p)=>Some(DurableDatabase::open(p,Limits::default())
             .map_err(|e|io::Error::other(format!("{e:?}")))?),
@@ -172,5 +181,86 @@ mod memory_cli_tests{
         let mut too_long=&b"123456789\n"[..];
         assert_eq!(memory_line(&mut too_long,&mut buf,4).unwrap(),Some(false));
         assert_eq!(buf.len(),6);
+    }
+}
+
+#[cfg(unix)]
+fn unified_cli(directory:PathBuf)->io::Result<()>{
+    use rustedduck::version::{UnifiedDatabase,UnifiedLimits};
+    let limits=UnifiedLimits::default();
+    let stdin=io::stdin();let stdout=io::stdout();
+    let mut store=match UnifiedDatabase::open(directory,limits){
+        Ok(store)=>store,
+        Err(e)=>{
+            let mut out=stdout.lock();
+            writeln!(out,"{}",e.error_json())?;out.flush()?;
+            return Err(io::Error::other("unified store open failed"));
+        }
+    };
+    unified_session(&mut store,&mut stdin.lock(),&mut stdout.lock(),limits.batch.max_request_bytes)
+}
+#[cfg(unix)]
+fn unified_session(store:&mut rustedduck::version::UnifiedDatabase,input:&mut impl BufRead,
+    out:&mut impl Write,max:usize)->io::Result<()>{
+    let mut bytes=Vec::new();
+    while let Some(valid)=memory_line(input,&mut bytes,max)?{
+        if !valid{
+            writeln!(out,r#"{{"ok":false,"error":"limit"}}"#)?;out.flush()?;
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"unified request too large"));
+        }
+        let request=match std::str::from_utf8(&bytes){
+            Ok(s)=>s,
+            Err(_)=>{
+                writeln!(out,r#"{{"ok":false,"error":"invalid_request"}}"#)?;out.flush()?;
+                continue;
+            }
+        };
+        match store.execute_unified_json(request){
+            Ok(response)=>writeln!(out,"{response}")?,
+            Err(e)=>{
+                writeln!(out,"{}",e.error_json())?;
+                if e.requires_reopen(){
+                    out.flush()?;
+                    return Err(io::Error::other("unified storage failure; reopen before retry"));
+                }
+            }
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test,unix))]
+mod unified_cli_tests{
+    use super::*;
+    use rustedduck::version::{UnifiedDatabase,UnifiedLimits};
+    struct Temp(PathBuf);
+    impl Temp{
+        fn new()->Self{
+            let mut id=[0;16];getrandom::getrandom(&mut id).unwrap();
+            let name=id.iter().map(|b|format!("{b:02x}")).collect::<String>();
+            let path=std::env::temp_dir().join(format!("rd-unified-cli-{name}"));
+            std::fs::create_dir(&path).unwrap();Self(path)
+        }
+    }
+    impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    #[test]
+    fn unified_session_continues_after_request_error_and_bounds_framing(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let zero=db.revision().unwrap();
+        let mut input=&b"{\"op\":\"unknown\"}\r\n{\"op\":\"head\"}\n"[..];
+        let mut out=Vec::new();
+        unified_session(&mut db,&mut input,&mut out,1024).unwrap();
+        let response=String::from_utf8(out).unwrap();
+        let lines=response.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(),2);
+        assert!(lines[0].contains(r#""error":"invalid_request""#));
+        assert!(lines[1].contains(r#""ok":true"#));
+        let mut input=&b"12345678901234567890\n{\"op\":\"head\"}\n"[..];
+        let mut out=Vec::new();
+        assert!(unified_session(&mut db,&mut input,&mut out,8).is_err());
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(),1);
+        assert_eq!(db.revision().unwrap(),zero);
     }
 }
