@@ -2,6 +2,8 @@
 //! Pull back factor predicates along linear maps, rather than
 //! enumerating all reachable targets or requiring identical bases.
 use super::*;
+mod additive;
+pub use additive::AffineHull;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum SetOp{Union,Intersection,Difference,SymmetricDifference}
