@@ -319,7 +319,7 @@ fn import_scan_table<R:RecordBatchReader>(db:&mut Database,key:&str,reader:R)->R
 use crate::database::{set_ops::SetRowKey,typed_arithmetic::{AggregateBound,AggregateState,AggregateDistinctKey}};
 use std::collections::{HashMap,HashSet};
 enum GroupOutput{Key(usize),Aggregate(usize)}
-struct GroupOp{bound:AggregateBound,kind:sql::Agg,input:usize,distinct:bool}
+struct GroupOp{bound:AggregateBound,kind:sql::Agg,input:Option<usize>,distinct:bool}
 struct GroupState{keys:Vec<Value>,values:Vec<AggregateState>,supports:Vec<Option<HashSet<AggregateDistinctKey>>>,charges:Vec<usize>}
 struct GroupPlan{
     key_count:usize,ops:Vec<GroupOp>,outputs:Vec<GroupOutput>,
@@ -338,24 +338,28 @@ impl GroupPlan{
                     let key=keys.iter().position(|&k|k==index).ok_or_else(||error("column must appear in GROUP BY"))?;
                     outputs.push(GroupOutput::Key(key));continue;
                 }
-                Item::Aggregate(kind,Some(n))=>(*kind,Item::Column(n.clone())),
-                Item::Aggregate(sql::Agg::Count,None)=>(sql::Agg::Count,Item::Expression(sql::Scalar::Literal(Some(1)))),
-                Item::AggregateExpression(kind,e)=>(*kind,Item::Expression(e.clone())),
+                Item::Aggregate(kind,Some(n))=>(*kind,Some(Item::Column(n.clone()))),
+                Item::Aggregate(sql::Agg::Count,None)=>(sql::Agg::Count,None),
+                Item::AggregateExpression(kind,e)=>(*kind,Some(Item::Expression(e.clone()))),
                 _=>return Err(error("unsupported streaming aggregate")),
             };
             let distinct=q.distinct_args.get(i).copied().unwrap_or(false);
             if distinct&&matches!(item,Item::Aggregate(_,None)){return Err(error("DISTINCT requires an aggregate argument"));}
-            let slot=query.items.len();query.items.push(input);
+            let slot=input.map(|input|{let i=query.items.len();query.items.push(input);i});
             outputs.push(GroupOutput::Aggregate(ops.len()));
             ops.push(GroupOp{bound:AggregateBound::value_only(kind),kind,input:slot,distinct:distinct&&!matches!(kind,sql::Agg::Min|sql::Agg::Max)});
         }
+        // COUNT(*) has no value argument. A count-only scan still
+        // needs a row carrier; its value (including NULL) is ignored.
+        if query.items.is_empty(){let f=schema.fields().first().ok_or_else(||error("empty scan schema"))?;
+            query.items.push(Item::Column(Name{qualifier:Some(alias.to_owned()),column:f.name().to_ascii_lowercase()}));}
         query.groups.clear();query.aliases=vec![None;query.items.len()];query.distinct_args=vec![false;query.items.len()];
         Ok(Self{key_count:keys.len(),ops,outputs,index:HashMap::new(),groups:Vec::new(),bytes:0})
     }
     fn bind(&mut self,types:&[T],limits:Limits)->Result<(),DatabaseError>{
         for op in &self.ops{
-            let ty=*types.get(op.input).ok_or_else(||error("missing streaming aggregate input"))?;
-            crate::database::typed_arithmetic::aggregate_type(op.kind,ty)?;
+            if let Some(i)=op.input{let ty=*types.get(i).ok_or_else(||error("missing streaming aggregate input"))?;
+                crate::database::typed_arithmetic::aggregate_type(op.kind,ty)?;}
         }
         if self.key_count==0{self.group(Vec::new(),limits)?;}
         Ok(())
@@ -381,7 +385,7 @@ impl GroupPlan{
         {
             let g=&mut self.groups[i];
             for (j,op) in self.ops.iter().enumerate(){
-                let mut v=row[op.input].clone();
+                let mut v=op.input.map_or(Value::Integer(1),|i|row[i].clone());
                 if v==Value::Null{continue;}
                 if let Some(s)=g.supports[j].as_mut(){
                     let key=AggregateDistinctKey::from_value(&v);
@@ -721,6 +725,23 @@ mod tests{
         // Complex aggregates still use the full independent snapshot.
         let ResultSet::Rows{rows,..}=c.execute("SELECT COUNT(*) FROM input").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(6)]]);
+    }
+    #[test]
+    fn native_and_streamed_stateful_queries_agree_on_typed_rows(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(g BIGINT,x DECIMAL(20,2)); INSERT INTO t VALUES (1,1.25),(1,2.50),(NULL,NULL); INSERT INTO t VALUES (1,1.25),(2,-3.00),(NULL,4.00)").unwrap();
+        for q in [
+            "SELECT COUNT(*),COUNT(x),SUM(x),AVG(x),MIN(x),MAX(x) FROM t",
+            "SELECT g,COUNT(*),COUNT(DISTINCT x),SUM(x),AVG(x) FROM t GROUP BY g ORDER BY g NULLS LAST",
+            "SELECT DISTINCT g FROM t ORDER BY g DESC NULLS LAST LIMIT 2 OFFSET 1",
+            "SELECT g,x FROM t ORDER BY x ASC NULLS FIRST LIMIT 3 OFFSET 1",
+            "SELECT COUNT(*),SUM(x) FROM t WHERE g=99",
+            "SELECT COUNT(*) FROM t WHERE x IS NULL",
+        ]{
+            let expected=c.execute_typed(q).unwrap();
+            let got=c.query_arrow_stream(q).unwrap().collect_sql().unwrap();
+            assert_eq!(got,expected,"{q}");
+        }
     }
     #[test]
     fn grouped_stream_reduces_distinct_and_avg_across_batches(){
