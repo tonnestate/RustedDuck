@@ -585,22 +585,33 @@ pub struct ArrowSqlScan{
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
     batches:usize,failed:bool,
 }
-pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,&str)>{
+pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,Vec<&str>)>{
     use sql::JoinType;
-    if q.relations.len()!=2||q.joins.len()!=1||!matches!(q.joins[0],JoinType::Inner|JoinType::Left|JoinType::Right|JoinType::Full|JoinType::Semi|JoinType::Anti)||
+    let n=q.relations.len();
+    if !(2..=16).contains(&n)||q.joins.len()!=n-1||
+        (n>2&&q.joins.iter().any(|j|!matches!(j,JoinType::Inner|JoinType::Left)))||
         !q.ctes.is_empty()||!q.set_ops.is_empty()||q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
         grouped(q)||q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||q.asof||q.positional||q.using_join.is_some()||
-        !q.join_expressions.is_empty()||!q.join_predicates.is_empty()||q.filter.as_ref().is_some_and(has_subquery)||
+        q.join_expressions.iter().any(|(_,a,_,b)|!stream_scalar(a)||!stream_scalar(b))||
+        !q.join_predicates.is_empty()||q.filter.as_ref().is_some_and(has_subquery)||
+        (q.joins[0]==JoinType::Right&&!q.join_expressions.is_empty())||
         q.items.iter().any(|i|!stream_item(i)){return None;}
     if q.relations.iter().any(|r|r.derived.is_some()||r.json_source.is_some()||r.series_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some()){return None;}
     let swap=q.joins[0]==JoinType::Right;
-    Some((sql::base_relation_name(&q.relations[usize::from(swap)].table),sql::base_relation_name(&q.relations[usize::from(!swap)].table)))
+    let probe=usize::from(swap);
+    Some((sql::base_relation_name(&q.relations[probe].table),q.relations.iter().enumerate().filter(|(i,_)|*i!=probe).map(|(_,r)|sql::base_relation_name(&r.table)).collect()))
 }
 const JOIN_PROBE:&str="rd_arrow_probe";
 const JOIN_BUILD:&str="\0.arrow.build";
 const JOIN_ORDINAL:&str="\0.arrow.ordinal";
 struct FullJoin{matched:Vec<bool>,matches:Select,tail:Select,block:usize,at:usize}
-struct JoinPlan{build:Entry,chunk:usize,full:Option<FullJoin>}
+struct JoinPlan{build:Entry,extra:Vec<Entry>,chunk:usize,full:Option<FullJoin>}
+fn join_build_key(i:usize)->String{if i==0{JOIN_BUILD.into()}else{format!("\0.arrow.build.{i}")}}
+fn install_builds(db:&mut Database,build:&Entry,extra:&[Entry])->Result<(),DatabaseError>{
+    db.catalog.insert(JOIN_BUILD.into(),crate::database::mvcc::copy_entry(build)?);
+    for (i,e) in extra.iter().enumerate(){db.catalog.insert(join_build_key(i+1),crate::database::mvcc::copy_entry(e)?);}
+    Ok(())
+}
 fn build_ordinals(mut entry:Entry)->Result<Entry,DatabaseError>{
     use crate::predicate::{Column,PredicateBlock};
     if entry.table.column_count()>=256{return Err(error("FULL JOIN build ordinal width limit"));}
@@ -684,19 +695,23 @@ impl ArrowSqlScan{
     /// The build side is an immutable bounded snapshot, never replayed
     /// from a mutable catalog. Right joins are lowered to left joins
     /// after expanding STAR in original relation order.
-    pub(in crate::database) fn open_join(source:&dyn ArrowScanSource,mut build:Entry,q:&Select,limits:Limits)->Result<Self,DatabaseError>{
+    pub(in crate::database) fn open_join(source:&dyn ArrowScanSource,builds:Vec<Entry>,q:&Select,limits:Limits)->Result<Self,DatabaseError>{
         use sql::JoinType;
-        if join_sources(q).is_none(){return Err(error("unsupported streaming JOIN shape"));}
+        if join_sources(q).is_none()||builds.len()+1!=q.relations.len(){return Err(error("unsupported streaming JOIN shape"));}
+        let mut builds=builds.into_iter();
+        let mut build=builds.next().ok_or_else(||error("missing streaming JOIN build"))?;
+        let extra=builds.collect::<Vec<_>>();
         let schema=source.schema();
         registration_schema(schema.as_ref())?;
         let swap=q.joins[0]==JoinType::Right;
         let mut query=q.clone();
         let mut items=Vec::new();let mut aliases=Vec::new();
-        let visible=if q.joins[0].existence(){1}else{2};
+        let visible=if q.joins[0].existence(){1}else{q.relations.len()};
         for (item,alias) in q.items.iter().zip(&q.aliases){
             if matches!(item,Item::Star){
                 for i in 0..visible{
-                    let names=if i==usize::from(swap){schema.fields().iter().map(|f|f.name().to_ascii_lowercase()).collect::<Vec<_>>()}else{build.names.clone()};
+                    let names=if i==usize::from(swap){schema.fields().iter().map(|f|f.name().to_ascii_lowercase()).collect::<Vec<_>>()}
+                        else if swap||i==1{build.names.clone()}else{extra[i-2].names.clone()};
                     for column in names{
                         items.push(Item::Column(Name{qualifier:Some(q.relations[i].alias.clone()),column}));
                         aliases.push(None);
@@ -713,7 +728,8 @@ impl ArrowSqlScan{
                 *op=match *op{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,v=>v};
             }
         }
-        query.relations[0].table=JOIN_PROBE.into();query.relations[1].table=JOIN_BUILD.into();
+        query.relations[0].table=JOIN_PROBE.into();
+        for (i,r) in query.relations.iter_mut().skip(1).enumerate(){r.table=join_build_key(i);}
         query.main_tables.clear();query.order.clear();query.limit=None;query.offset=0;query.distinct=None;
         let full=if q.joins[0]==JoinType::Full{
             // Match membership depends on ON, never on a later WHERE.
@@ -730,7 +746,7 @@ impl ArrowSqlScan{
         }else{None};
         let mut db=Database::new(limits);
         import_scan_table(&mut db,JOIN_PROBE,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),schema.clone()))?;
-        db.catalog.insert(JOIN_BUILD.into(),crate::database::mvcc::copy_entry(&build)?);
+        install_builds(&mut db,&build,&extra)?;
         let (types,result)=db.select_typed(query.clone())?;
         let ResultSet::Rows{columns,..}=result else{return Err(error("Arrow JOIN requires rows"));};
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
@@ -740,7 +756,7 @@ impl ArrowSqlScan{
         // Worst-case Cartesian fanout controls the probe block size.
         // A single probe row exceeding native result limits fails
         // explicitly rather than truncating matching rows.
-        let fanout=if query.joins[0].existence(){1}else{build.rows.max(1)};
+        let fanout=if query.joins[0].existence(){1}else{extra.iter().fold(build.rows.max(1),|n,e|n.saturating_mul(e.rows.max(1)))};
         let chunk=crate::query::BLOCK_ROWS.min(limits.max_table_rows.max(1)).min((limits.max_result_rows/fanout).max(1));
         let reader=if q.limit==Some(0){None}else{
             let reader=source.scan(&all_columns(schema.as_ref())).map_err(arrow_error)?;
@@ -748,7 +764,7 @@ impl ArrowSqlScan{
             Some(reader)
         };
         let untyped=query.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
-        Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,chunk,full})),untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
+        Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,extra,chunk,full})),untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
             query,table:JOIN_PROBE.into(),limits,output_indices:Vec::new(),distinct:q.distinct.as_ref().map(|_|HashSet::new()),distinct_bytes:0,
             aggregate:None,window:None,scan_types:types,scan_columns:columns,sort,sorted:None,sort_cap,spill:None,pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false})
     }
@@ -915,7 +931,7 @@ impl ArrowSqlScan{
             let mut db=Database::new(self.limits);
             import_scan_table(&mut db,&self.table,RecordBatchIterator::new(vec![Ok(block.clone())],self.input.clone()))?;
             if let Some(join)=self.join.as_mut(){
-                db.catalog.insert(JOIN_BUILD.into(),crate::database::mvcc::copy_entry(&join.build)?);
+                install_builds(&mut db,&join.build,&join.extra)?;
                 join.mark(&mut db)?;
             }
             let (types,result)=db.select_typed(self.query.clone())?;
