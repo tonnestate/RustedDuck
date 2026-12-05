@@ -811,13 +811,24 @@ fn write_knowledge_sql_value(w:&mut Writer,v:&crate::database::Value)->Result<()
 }
 
 #[cfg(unix)]
-pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,result:&crate::database::ResultSet,max:usize)->Result<Vec<u8>>{
+pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,tables:Option<&BTreeMap<String,VersionDigest>>,result:&crate::database::ResultSet,max:usize)->Result<Vec<u8>>{
     let crate::database::ResultSet::Rows{columns,rows}=result else{
         return Err(MemoryJsonError::Invalid("SQL observation requires rows"));
     };
     let mut w=Writer::new(max);
-    w.raw("{\"format\":\"rustedduck/sql-observation/v1\",\"sql_snapshot_digest\":")?;
-    w.hex(snapshot)?;w.raw(",\"sql\":")?;w.string(sql)?;
+    w.raw("{\"format\":")?;
+    w.string(if tables.is_some(){"rustedduck/sql-observation/v2"}else{"rustedduck/sql-observation/v1"})?;
+    w.raw(",\"sql_snapshot_digest\":")?;w.hex(snapshot)?;w.raw(",\"sql\":")?;w.string(sql)?;
+    if let Some(tables)=tables{
+        if tables.is_empty(){return Err(MemoryJsonError::Invalid("empty SQL dependency scope"));}
+        w.raw(",\"table_dependencies\":[")?;
+        for (i,(table,digest)) in tables.iter().enumerate(){
+            if i>0{w.raw(",")?;}
+            w.raw("{\"table\":")?;w.string(table)?;
+            w.raw(",\"digest\":")?;w.hex(digest)?;w.raw("}")?;
+        }
+        w.raw("]")?;
+    }
     w.raw(",\"columns\":[")?;
     for (i,column) in columns.iter().enumerate(){if i>0{w.raw(",")?;}w.string(column)?;}
     w.raw("],\"rows\":[")?;
@@ -833,21 +844,36 @@ pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,result:&cr
 /// Validate the observation envelope and bound the parser. The content
 /// address is verified by the caller before trusting the metadata.
 #[cfg(unix)]
-pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String)>{
+pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String,Option<BTreeMap<String,VersionDigest>>)>{
     let input=std::str::from_utf8(bytes).map_err(|_|MemoryJsonError::Invalid("observation UTF-8"))?;
     let node=json::parse(input).map_err(|e|match e{
         json::Error::Limit=>MemoryJsonError::Limit("observation parser"),
         _=>MemoryJsonError::Invalid("observation JSON"),
     })?;
     let f=Fields::parse(&node)?;
-    f.allow(&["format","sql_snapshot_digest","sql","columns","rows"])?;
-    if f.text("format")?!="rustedduck/sql-observation/v1"{return Err(MemoryJsonError::Invalid("observation format"));}
+    f.allow(&["format","sql_snapshot_digest","sql","columns","rows","table_dependencies"])?;
+    let tables=match (f.text("format")?,f.optional("table_dependencies")){
+        ("rustedduck/sql-observation/v1",None)=>None,
+        ("rustedduck/sql-observation/v2",Some(n))=>{
+            let mut tables=BTreeMap::new();
+            for entry in array(n,4096)?{
+                let entry=Fields::parse(entry)?;entry.allow(&["table","digest"])?;
+                let name=entry.text("table")?;
+                if name.is_empty()||name.len()>65536||tables.insert(name.to_owned(),digest(entry.text("digest")?)?).is_some(){
+                    return Err(MemoryJsonError::Invalid("SQL dependency table identity"));
+                }
+            }
+            if tables.is_empty(){return Err(MemoryJsonError::Invalid("empty SQL dependency scope"));}
+            Some(tables)
+        }
+        _=>return Err(MemoryJsonError::Invalid("observation format")),
+    };
     let columns=array(f.required("columns")?,usize::MAX)?;
     for column in columns{text(column)?;}
     for row in array(f.required("rows")?,usize::MAX)?{
         if array(row,columns.len())?.len()!=columns.len(){return Err(MemoryJsonError::Invalid("observation row shape"));}
     }
-    Ok((digest(f.text("sql_snapshot_digest")?)?,f.text("sql")?.to_owned()))
+    Ok((digest(f.text("sql_snapshot_digest")?)?,f.text("sql")?.to_owned(),tables))
 }
 
 #[cfg(unix)]
