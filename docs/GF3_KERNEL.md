@@ -76,23 +76,39 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   infeasible. Projecting duplicate restrictions preserves the full set
   of feasible free assignments. Reconstruct and check all original
   pivot values after search.
-* For connected residual systems, condition on a single Boolean free
-  variable whose removal disconnects at least two nonempty free-variable
-  components. Candidate completeness follows from a coordinate spanning
-  forest: if a column did not contribute a forest edge, removing it
-  preserves that entire forest. Hence every connectivity-changing column
-  is among at most r-1 forest contributors, at most 127 at width 128.
-  Probes are deterministic and work-budget limited, so the planner may
-  skip a candidate; this is never treated as infeasibility.
-  For each separator assignment z_s in {0,1}, substitute y'=y-c_s*z_s,
-  solve each remaining component independently, and combine the local
-  witnesses with z_s. Both choices must fail exactly to reject. Resource
-  errors propagate; a failed tentative branch is cleared before trying
-  the other choice. Reapply algebraic propagation, projection and
-  decomposition in each conditioned child. Separator nesting is capped
-  at eight, with ordinary exact bounded search beyond that cap.
-  Planning is enabled for components with at least 16 free variables;
-  optional forest/probe work is bounded relative to remaining work.
+* For connected residual systems, condition on one or two Boolean free
+  variables whose removal disconnects at least two nonempty free-variable
+  components. Candidate completeness for connectivity-changing single
+  columns follows from a coordinate spanning forest: deleting a column
+  that contributed no forest edge preserves the forest. Thus at most
+  r-1 original forest contributors need testing. For an inclusion-minimal
+  pair cut, at least one member contributes to the original forest;
+  the other contributes to a forest built with that first member
+  excluded. At most (r-1)^2 ordered candidate pairs are sufficient for
+  inclusion-minimal pair cuts, rather than all O(n^2) column pairs.
+  Actual probes are deterministic and work-budget limited. Pair planning
+  is attempted after the single-column probes finish without a useful
+  split. Isolated constant rows are not counted as useful free-variable
+  components. This is a bounded planner, not exhaustive cut enumeration.
+* For every Boolean assignment z_S of the chosen separator, substitute
+  y'=y-sum(c_i*z_i) and solve the remaining components independently.
+  Identical full ternary residual targets need not be examined twice.
+  Within a separator invocation, a bounded cache uses the exact child
+  index and ternary target, with immutable child structure implicit in
+  the index. It stores exact negative results or complete local Boolean
+  witnesses; cache hits replay every local variable. No hash-only
+  equivalence, cross-snapshot cache or unverified result is used.
+  The cache admits at most min(max_states,256) entries and 65,536
+  logical witness bits per invocation; max_states=0 disables it.
+  Recursive invocations have separate caches, with nesting capped at
+  eight. A table-cap error on a tentative branch permits trying another
+  separator assignment, but if none succeeds and a branch remains
+  unresolved, the result is StateBudget, never exact infeasibility.
+  WorkBudget and other errors propagate immediately. Failed tentative
+  choices are cleared before each branch. Reapply algebraic propagation,
+  projection and decomposition within conditioned children. The planner
+  is enabled for components with at least 16 free variables; optional
+  forest/probe work is bounded relative to remaining work.
 * For each reduced affine component, compare the remaining free assignment bound 2^d
   with the reachable-state upper bound 3^r. When the conservative
   enumeration work bound fits the remaining work budget and the free
@@ -128,6 +144,22 @@ bounds, not precise allocator or runtime measurements.
 
 ## Structural consequences and validation scope
 
+A two-bridge affine fixture with 62 free variables has 20 independent
+triples after both separator variables are removed. Removing either
+bridge alone leaves the system connected. The decomposition bounds
+flat local enumeration by 4*20*2^3=640 rather than 2^62 assignments,
+before further reductions and cache reuse. It is an analytical
+fixture, not a measured benchmark. A differential regression fixture
+checks the successive-forest property on all 4,096 quadruples of
+three-coordinate support masks. Additional cases check positive and
+negative memo reuse, duplicate residual targets, and recovery of a
+later feasible separator branch after an earlier table-cap error.
+Diagnostics include separator_pair_splits, separator_pair_probes,
+separator_cache_hits, separator_cache_misses, separator_cache_entries,
+separator_duplicate_targets and separator_deferred_branches.
+No native execution of these fixtures is claimed.
+
+
 A direct affine fixture with 61 free variables consists of 20 triples
 joined by one unforced separator. Conditioning on the separator leaves
 20 independent three-variable problems. The exhaustive free-assignment
@@ -143,7 +175,7 @@ witness isolation and reactivated child propagation.
 
 ReachStats includes separator_candidates, separator_probes,
 separator_splits, separator_assignments, separator_children and
-separator_max_depth. The planner finds single-variable separators only;
+separator_max_depth. The planner finds separators of size at most two;
 it does not compute general treewidth or claim polynomial complexity
 for arbitrary connected systems.
 
