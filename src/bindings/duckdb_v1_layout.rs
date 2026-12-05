@@ -643,6 +643,20 @@ pub const DUCKDB_V1_IMPLEMENTED_SYMBOLS:&[&str]=&[
     "duckdb_value_string",
     "duckdb_value_blob",
     "duckdb_value_is_null",
+    "duckdb_bind_date",
+    "duckdb_bind_time",
+    "duckdb_bind_timestamp",
+    "duckdb_bind_timestamp_tz",
+    "duckdb_bind_interval",
+    "duckdb_bind_blob",
+    "duckdb_is_finite_date",
+    "duckdb_is_finite_timestamp",
+    "duckdb_value_date",
+    "duckdb_value_time",
+    "duckdb_value_timestamp",
+    "duckdb_value_interval",
+    "duckdb_value_decimal",
+    "duckdb_result_is_streaming",
 ];
 pub fn duckdb_v1_missing_slots()->Vec<&'static str>{
     DUCKDB_V1_SLOTS.iter().copied().filter(|s|!DUCKDB_V1_IMPLEMENTED_SYMBOLS.contains(s)).collect()
