@@ -8,7 +8,7 @@
 //! verified Newton-polynomial differences or sparse replacements.
 //! V3 adds exact structural record deltas and a cost-selected key dictionary.
 //! Snapshots share immutable payloads and compressed Merkle trie subtrees.
-//! No SQL integration, semantic equivalence or concurrent writer protocol.
+//! Detached read-only SQL snapshot projections; no shared SQL/write transaction.
 
 mod codec;
 mod structural_codec;
@@ -23,6 +23,8 @@ pub use replica::{PortableEdit, PortableCommit, ReplicaInventory, ReplicaBundle,
 mod knowledge;
 mod association;
 mod search;
+mod sql_view;
+pub use sql_view::{KnowledgeSqlLimits, KnowledgeSqlError, KnowledgeSqlStats, KnowledgeSqlView};
 pub use search::{KnowledgeSearchLimits, KnowledgeSearchError, KnowledgeSearchIndex, KnowledgeSearchIndexStats,
     SearchMatch, KnowledgeSearchQuery, SearchPath, KnowledgeSearchHit, KnowledgeSearchStats, KnowledgeSearchResult,
     SearchCompileLimits, SearchCompileError, SearchCompileResult};
