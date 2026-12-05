@@ -303,6 +303,8 @@ pub struct Column {
 #[derive(Clone)]
 enum ColumnStorage {
     Flat { values: Arc<[i64]>, offset: usize },
+    #[cfg(feature="arrow")]
+    ArrowFlat(arrow_buffer::ScalarBuffer<i64>),
     Constant(i64),
     Affine { base: i64, step: i64 },
     Quadratic { base:i64, first:i64, second:i64 },
@@ -373,6 +375,29 @@ impl Column {
         Self { storage, len, validity: if has_null { Some(Arc::from(valid)) } else { None }, range }
     }
 
+    /// Retain the producer's immutable signed 64-bit values. The native
+    /// validity bitmap is normalized only when the producer contains NULLs.
+    /// No Arrow handle or allocator is required by the default feature set.
+    #[cfg(feature="arrow")]
+    pub(crate) fn from_arrow_i64(values:arrow_buffer::ScalarBuffer<i64>,nulls:Option<&arrow_buffer::NullBuffer>)->Result<Self,PredicateError>{
+        let len=values.len();
+        if nulls.is_some_and(|n|n.len()!=len){return Err(PredicateError::ColumnLength);}
+        let nulls=nulls.filter(|n|n.null_count()!=0);
+        let mut valid=nulls.map(|_|vec![0u64;word_count(len)]);
+        let mut range=None;
+        for (i,&v) in values.iter().enumerate(){
+            if nulls.map_or(true,|n|n.is_valid(i)){
+                range=extend_range(range,v);
+                if let Some(words)=valid.as_mut(){words[i/64]|=1u64<<(i%64);}
+            }
+        }
+        let storage=match range{
+            None=>ColumnStorage::Constant(0),
+            Some((lo,hi)) if lo==hi=>ColumnStorage::Constant(lo),
+            _=>ColumnStorage::ArrowFlat(values),
+        };
+        Ok(Self{storage,len,validity:valid.map(Arc::from),range})
+    }
     /// Construct a constant vector without allocating its logical values.
     pub fn constant(value: Option<i64>, len: usize) -> Self {
         Self {
@@ -509,6 +534,8 @@ impl Column {
         let vk=self.validity.as_ref().map_or(0,|v|v.as_ptr() as u64);
         match &self.storage{
             ColumnStorage::Flat{values,offset}=>[1,values.as_ptr() as u64+8*(*offset as u64),self.len as u64,vk,0,0],
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowFlat(values)=>[1,values.as_ptr() as u64,self.len as u64,vk,0,0],
             ColumnStorage::Dictionary{values,codes}=>[2,values.as_ptr() as u64,codes.as_ptr() as u64,vk,self.len as u64,0],
             ColumnStorage::Constant(v)=>[3,*v as u64,self.len as u64,vk,0,0],
             ColumnStorage::Affine{base,step}=>[4,*base as u64,*step as u64,self.len as u64,vk,0],
@@ -533,6 +560,8 @@ impl Column {
     pub fn encoding(&self) -> Encoding {
         match &self.storage {
             ColumnStorage::Flat { .. } => Encoding::Flat,
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowFlat(_) => Encoding::Flat,
             ColumnStorage::Constant(_) => Encoding::Constant,
             ColumnStorage::Affine { .. } => Encoding::Affine,
             ColumnStorage::Quadratic { .. } => Encoding::Quadratic,
@@ -548,6 +577,8 @@ impl Column {
     pub fn flat_values(&self) -> Option<&[i64]> {
         match &self.storage {
             ColumnStorage::Flat { values, offset } => Some(&values[*offset..*offset + self.len]),
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowFlat(values)=>Some(values.as_ref()),
             _ => None,
         }
     }
@@ -591,6 +622,8 @@ impl Column {
         use ColumnStorage::*;
         match (&self.storage,&other.storage){
             (Flat{values:a,offset:x},Flat{values:b,offset:y})=>x==y&&Arc::ptr_eq(a,b),
+            #[cfg(feature="arrow")]
+            (ArrowFlat(a),ArrowFlat(b))=>a.as_ptr()==b.as_ptr(),
             (Constant(a),Constant(b))=>a==b,
             (Affine{base:a,step:x},Affine{base:b,step:y})=>a==b&&x==y,
             (Quadratic{base:a,first:x,second:y},Quadratic{base:b,first:u,second:v})=>a==b&&x==u&&y==v,
@@ -605,6 +638,8 @@ impl Column {
     fn raw_value(&self, row: usize) -> i64 {
         match &self.storage {
             ColumnStorage::Flat { values, offset } => values[*offset + row],
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowFlat(values)=>values[row],
             ColumnStorage::Constant(value) => *value,
             ColumnStorage::Affine { base, step } => {
                 // Constructor proves endpoint and intermediate bounds.
@@ -798,6 +833,14 @@ impl Column {
                             values: Arc::from(rows.iter().map(|&row| self.get(row).unwrap_or(0)).collect::<Vec<_>>()),
                             offset: 0,
                         }
+                    }
+                }
+                #[cfg(feature="arrow")]
+                ColumnStorage::ArrowFlat(values)=>{
+                    if rows.windows(2).all(|w|w[0].checked_add(1)==Some(w[1])){
+                        ColumnStorage::ArrowFlat(values.slice(rows[0],len))
+                    }else{
+                        ColumnStorage::Flat{values:Arc::from(rows.iter().map(|&row|self.get(row).unwrap_or(0)).collect::<Vec<_>>()),offset:0}
                     }
                 }
                 ColumnStorage::Dictionary { values, codes } => ColumnStorage::Dictionary {
