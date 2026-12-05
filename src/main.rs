@@ -5,8 +5,18 @@ use std::io::{self,BufRead,Write};
 
 fn main()->io::Result<()>{
     let mut args=std::env::args_os().skip(1);
-    let path=args.next().map(PathBuf::from);
-    if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck [database-file]"));}
+    let first=args.next();
+    if first.as_deref()==Some(std::ffi::OsStr::new("--memory")){
+        let directory=args.next().map(PathBuf::from)
+            .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck --memory <directory>"))?;
+        if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck --memory <directory>"));}
+        #[cfg(unix)]
+        return memory_cli(directory);
+        #[cfg(not(unix))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"durable memory requires Unix"));
+    }
+    let path=first.map(PathBuf::from);
+    if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck [database-file] | --memory <directory>"));}
     let mut durable=match &path{
         Some(p)=>Some(DurableDatabase::open(p,Limits::default())
             .map_err(|e|io::Error::other(format!("{e:?}")))?),
@@ -78,4 +88,89 @@ fn main()->io::Result<()>{
         }
     }
     Ok(())
+}
+
+
+// Machine-facing interface: one bounded UTF-8 JSON command and one JSON
+// response per line. The existing SQL CLI is unchanged. No tool execution.
+#[cfg(unix)]
+fn memory_line(input:&mut impl BufRead,buf:&mut Vec<u8>,max:usize)->io::Result<Option<bool>>{
+    buf.clear();
+    let mut bounded=std::io::Read::take(input,max.saturating_add(2) as u64);
+    if bounded.read_until(b'\n',buf)?==0{return Ok(None);}
+    if buf.last()==Some(&b'\n'){
+        buf.pop();
+        if buf.last()==Some(&b'\r'){buf.pop();}
+    }
+    Ok(Some(buf.len()<=max))
+}
+
+#[cfg(unix)]
+fn memory_cli(directory:PathBuf)->io::Result<()>{
+    use rustedduck::version::{DurableVersionLimits,DurableVersionStore,DurableVersionError};
+    let limits=DurableVersionLimits::default();
+    let max=limits.json.max_request_bytes;
+    let stdout=io::stdout();
+    let mut out=stdout.lock();
+    let mut store=match DurableVersionStore::open(directory,limits){
+        Ok(s)=>s,
+        Err(e)=>{
+            let code=if matches!(e,DurableVersionError::Locked){"locked"}else{"storage_error"};
+            writeln!(out,"{{\"ok\":false,\"error\":\"{code}\"}}")?;out.flush()?;
+            return Err(io::Error::other("memory store open failed"));
+        }
+    };
+    let stdin=io::stdin();
+    let mut input=stdin.lock();
+    let mut bytes=Vec::new();
+    while let Some(valid)=memory_line(&mut input,&mut bytes,max)?{
+        if !valid{
+            writeln!(out,r#"{{"ok":false,"error":"limit"}}"#)?;out.flush()?;
+            // A truncated request must not be interpreted as another command.
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"memory request too large"));
+        }
+        let request=match std::str::from_utf8(&bytes){
+            Ok(s)=>s,
+            Err(_)=>{
+                writeln!(out,r#"{{"ok":false,"error":"invalid_request"}}"#)?;out.flush()?;
+                continue;
+            }
+        };
+        match store.execute_json(request){
+            Ok(response)=>writeln!(out,"{response}")?,
+            Err(DurableVersionError::Json(e))=>writeln!(out,"{}",e.error_json())?,
+            Err(e)=>{
+                // Never retry an uncertain durable publication automatically.
+                let code=match e{
+                    DurableVersionError::PublicationUncertain=>"publication_uncertain",
+                    DurableVersionError::Poisoned=>"poisoned",
+                    _=>"storage_error",
+                };
+                writeln!(out,"{{\"ok\":false,\"error\":\"{code}\"}}")?;out.flush()?;
+                return Err(io::Error::other("memory storage failure; reopen before retry"));
+            }
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test,unix))]
+mod memory_cli_tests{
+    use super::*;
+    #[test]
+    fn bounded_json_line_framing(){
+        let mut input=&b"1234\r\nx\nend"[..];
+        let mut buf=Vec::new();
+        assert_eq!(memory_line(&mut input,&mut buf,4).unwrap(),Some(true));
+        assert_eq!(buf,b"1234");
+        assert_eq!(memory_line(&mut input,&mut buf,4).unwrap(),Some(true));
+        assert_eq!(buf,b"x");
+        assert_eq!(memory_line(&mut input,&mut buf,4).unwrap(),Some(true));
+        assert_eq!(buf,b"end");
+        assert_eq!(memory_line(&mut input,&mut buf,4).unwrap(),None);
+        let mut too_long=&b"123456789\n"[..];
+        assert_eq!(memory_line(&mut too_long,&mut buf,4).unwrap(),Some(false));
+        assert_eq!(buf.len(),6);
+    }
 }
