@@ -723,4 +723,60 @@ mod tests{
         assert_eq!(db.revision().unwrap(),next.revision);
     }
 
+
+    #[test]
+    fn sql_freshness_propagates_only_declared_dependencies_and_rechecks_results(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let one=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t (x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (7)"),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM t",branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let store=db.read_knowledge().unwrap();
+        let at=store.head("main").unwrap();
+        let source_key=store.get_commit(at).unwrap().snapshot().keys()
+            .find(|key|key.kind==ObjectKind::Source).unwrap().clone();
+        let source=store.revision(at,&source_key).unwrap();
+        let claim=ObjectKey::new(ObjectKind::Fact,"claim");
+        let target=Revision::from_payload(claim.clone(),b"observed value").unwrap();
+        let derived=format!(r#"{{"op":"remember","branch":"main","expected":"1","message":"derived","edits":[{{"action":"put","key":{{"kind":"fact","name":"claim"}},"encoding":"utf8","payload":"observed value"}},{{"action":"put","key":{{"kind":"fact","name":"independent"}},"encoding":"utf8","payload":"other"}},{{"action":"derive","target":{{"key":{{"kind":"fact","name":"claim"}},"digest":"{}"}},"premises":[{{"key":{{"kind":"source","name":"{}"}},"digest":"{}"}}]}}]}}"#,
+            hex(&target.digest),source.key.name,hex(&source.digest));
+        let two=db.execute(one.revision,&[UnifiedCommand::Knowledge(&derived)]).unwrap();
+        let at=CommitId(2);
+        let before=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(before.observations.len(),1);
+        assert!(before.observations[0].snapshot_matches);
+        assert!(before.affected.is_empty());
+        let three=db.execute(two.revision,&[UnifiedCommand::Sql("CREATE TABLE unrelated (x BIGINT)")]).unwrap();
+        let after=db.audit_sql_freshness(at,10).unwrap();
+        assert!(!after.observations[0].snapshot_matches);
+        assert_eq!(after.affected.len(),2);
+        assert!(after.affected.iter().any(|o|o.key==claim&&o.review_state==ReviewState::Current));
+        assert!(db.audit_sql_freshness(at,1).is_err());
+        let same=db.recheck_sql_observation(at,&source,"SELECT x FROM t").unwrap();
+        assert!(same.result_matches);
+        assert_ne!(same.current_snapshot,same.captured_snapshot);
+        assert!(db.recheck_sql_observation(at,&source,"SELECT x FROM unrelated").is_err());
+        let (rows,_)=db.query_federated_sql(at,false,
+            "SELECT object_name FROM knowledge_sql_freshness WHERE needs_sql_review = TRUE AND object_kind = 'fact'").unwrap();
+        assert_eq!(rows,ResultSet::Rows{columns:vec!["object_name".into()],
+            rows:vec![vec![crate::database::Value::Text("claim".into())]]});
+        let four=db.execute(three.revision,&[UnifiedCommand::Sql("UPDATE t SET x = 8")]).unwrap();
+        assert!(!db.recheck_sql_observation(at,&source,"SELECT x FROM t").unwrap().result_matches);
+        assert_eq!(db.revision().unwrap(),four.revision);
+        assert_eq!(db.read_knowledge().unwrap().head("main").unwrap(),at);
+    }
+
+    #[test]
+    fn forged_observation_key_fails_closed_without_executing_stored_sql(){
+        let t=Temp::new();let mut db=UnifiedDatabase::open(&t.0,UnifiedLimits::default()).unwrap();
+        let forged=r#"{"op":"remember","branch":"main","expected":"0","message":"fake","edits":[{"action":"put","key":{"kind":"source","name":"sql-observation:fake"},"encoding":"utf8","payload":"DROP TABLE t"}]}"#;
+        let receipt=db.execute(db.revision().unwrap(),&[UnifiedCommand::Sql("CREATE TABLE t(x BIGINT)"),UnifiedCommand::Knowledge(forged)]).unwrap();
+        assert!(db.audit_sql_freshness(CommitId(1),10).is_err());
+        assert!(db.query_federated_sql(CommitId(1),false,"SELECT object_name FROM knowledge_objects").is_err());
+        assert_eq!(db.revision().unwrap(),receipt.revision);
+        assert!(db.query_sql("SELECT x FROM t").is_ok());
+    }
+
 }
