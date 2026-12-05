@@ -7,6 +7,30 @@ const STORE_MAGIC:&[u8;8]=b"RDPAGE01";
 const HEADER:u64=32;
 const MAX_STORE:u64=256*1024*1024;
 
+// Slot numbers alternate and may be reused while a transaction still
+// pins an older inode. Reusing an extent requires exact file identity.
+#[cfg(unix)]
+fn same_inode(pinned:&Arc<Mutex<File>>,current:&File)->io::Result<bool>{
+    use std::os::unix::fs::MetadataExt;
+    let a=pinned.lock().map_err(|_|invalid("snapshot file lock poisoned"))?.metadata()?;
+    let b=current.metadata()?;
+    Ok(a.dev()==b.dev()&&a.ino()==b.ino())
+}
+#[cfg(not(unix))]
+fn same_inode(_pinned:&Arc<Mutex<File>>,_current:&File)->io::Result<bool>{Ok(false)}
+
+#[derive(Debug)]
+struct PageStoreLimit;
+impl std::fmt::Display for PageStoreLimit{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("page store full; compaction required")
+    }
+}
+impl std::error::Error for PageStoreLimit{}
+pub(in crate::database) fn page_store_full(err:&DatabaseError)->bool{
+    matches!(err,DatabaseError::Io(e) if e.get_ref().is_some_and(|inner|inner.is::<PageStoreLimit>()))
+}
+
 fn page_path(path:&Path,slot:u8)->PathBuf {
     let mut name=path.as_os_str().to_os_string();
     name.push(if slot==0 {".pages"}else{".pages.alt"});
@@ -223,7 +247,7 @@ fn append_page(file:&mut impl Write,end:&mut u64,block:&PredicateBlock,width:usi
     }
     let length=bytes.len() as u64;
     let next=end.checked_add(length).ok_or_else(||invalid("page extent overflow"))?;
-    if next>MAX_STORE{return Err(invalid("page store full; compaction required").into());}
+    if next>MAX_STORE{return Err(io::Error::other(PageStoreLimit).into());}
     file.write_all(&bytes)?;
     let page=Page{offset:*end,length,hash_before:OFFSET,hash_after:digest,rows:n,summary:summarize(&block)};
     *end=next;Ok(page)
@@ -280,7 +304,7 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
         charge_cells(&mut remaining,entry.rows,width)?;
         let mut pages=Vec::new();
         if let Some(base)=entry.table.disk_blocks() {
-            if base.0.store==Some((meta.id,slot)) {
+            if base.0.store==Some((meta.id,slot)) && same_inode(&base.0.file,&store)? {
                 for page in &base.0.pages {
                     if page.hash_before!=OFFSET || page.offset<HEADER ||
                         page.offset.checked_add(page.length).map_or(true,|n|n>committed)
@@ -392,6 +416,7 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED || &magic==CHECK_JOURNALED || &magic==KEY_JOURNALED || &magic==FK_JOURNALED || &magic==TYPE_JOURNALED{
         (None,HEADER)
     }else{return Err(invalid("unsupported durable compaction base").into());};
+    let active_file=active.map(|slot|File::open(page_path(path,slot))).transpose()?;
     let target=active.map_or(0,|slot|1-slot);
     let target_path=page_path(path,target);
     // Do not overwrite an unrelated file. A matching inactive store
@@ -410,7 +435,8 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
             charge_cells(&mut remaining,entry.rows,width)?;
             let mut pages=Vec::new();
             if let Some(source)=entry.table.disk_blocks(){
-                if active.is_some_and(|slot|source.0.store==Some((meta.id,slot))) {
+                if active.is_some_and(|slot|source.0.store==Some((meta.id,slot))) &&
+                    match &active_file{Some(file)=>same_inode(&source.0.file,file)?,None=>false} {
                     for (i,page) in source.0.pages.iter().enumerate() {
                         if page.offset<HEADER ||
                             page.offset.checked_add(page.length).map_or(true,|n|n>committed)

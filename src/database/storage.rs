@@ -43,7 +43,7 @@ const TYPE_JOURNALED:&[u8;8]=b"RDUCK029";
 mod residual;
 mod incremental;
 pub(super) mod mvcc_wal;
-pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages};
+pub(super) use incremental::{checkpoint as incremental_checkpoint,compact as compact_pages,page_store_full};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct SnapshotMeta {pub id:[u8;16],pub sequence:u64}
 const MAX_BYTES:u64=256*1024*1024;

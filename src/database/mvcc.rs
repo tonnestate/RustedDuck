@@ -176,12 +176,20 @@ impl MvccDatabase{
         match &mut state.backend{Backend::Memory(_)=>Err(error("no database file configured")),
             Backend::Durable(db)=>db.checkpoint()}
     }
-    /// Reclaim obsolete pages only when no snapshot can reference them.
+    /// Publish a fresh page inode and unlink the retired store.
+    /// Existing snapshots own file handles and keep that inode alive.
+    /// Checkpoint reuse checks inode identity, not only alternating slots.
     pub fn compact(&self)->Result<(),DatabaseError>{
         let mut state=self.lock()?;
-        if self.active_snapshots()!=0{return Err(error("compaction requires no active SQL snapshots"));}
         match &mut state.backend{Backend::Memory(_)=>Err(error("no database file configured")),
             Backend::Durable(db)=>db.compact()}
+    }
+    /// Durable WAL watermark, including commits published by checkpoint
+    /// fences. It survives restart; the in-memory MVCC revision does not.
+    pub fn durable_sequence(&self)->Result<Option<u64>,DatabaseError>{
+        let state=self.lock()?;
+        match &state.backend{Backend::Memory(_)=>Ok(None),
+            Backend::Durable(db)=>db.mvcc_sequence().map(Some)}
     }
     // Only revisions strictly newer than the oldest live snapshot can
     // cause a conflict. In particular, dropped-table tombstones must
@@ -768,9 +776,10 @@ mod tests{
             let mut a=db.connect();let mut b=db.connect();
             a.execute("CREATE TABLE t (x BIGINT)").unwrap();
             a.execute("INSERT INTO t VALUES (1)").unwrap();
+            db.checkpoint().unwrap();
             a.begin().unwrap();b.execute("DELETE FROM t").unwrap();
             assert_eq!(db.active_snapshots(),1);
-            db.checkpoint().unwrap();assert!(db.compact().is_err());
+            db.checkpoint().unwrap();db.compact().unwrap();db.compact().unwrap();
             assert_eq!(count(&mut a,"t"),1);drop(a);
             assert_eq!(db.active_snapshots(),0);db.compact().unwrap();
             assert_eq!(count(&mut b,"t"),0);
@@ -870,7 +879,8 @@ mod statement_conflict_tests{
         a.begin().unwrap();b.execute("DROP TABLE t").unwrap();
         b.execute("CREATE TABLE t(x BIGINT)").unwrap();
         db.reclaim_history().unwrap();
-        assert_eq!(count(&mut a,"t"),0);
+        let ResultSet::Rows{rows,..}=a.execute("SELECT COUNT(*) FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(0)]]);
         assert!(a.execute("INSERT INTO t VALUES (1)").is_err());
         a.rollback().unwrap();
         db.reclaim_history().unwrap();
@@ -888,5 +898,35 @@ mod statement_conflict_tests{
         db.reclaim_history().unwrap();
         let state=db.lock().unwrap();
         assert!(state.tables.is_empty());assert!(state.schemas.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_writer_survives_two_page_slot_rotations_and_reopen(){
+        let root=std::env::temp_dir().join(format!("rd-mvcc-inode-{}-{}",std::process::id(),
+            super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("test.rdb");
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();
+            let mut a=db.connect();let mut b=db.connect();
+            a.execute("CREATE TABLE t(x BIGINT)").unwrap();
+            a.execute("CREATE TABLE u(x BIGINT)").unwrap();
+            a.execute("INSERT INTO t VALUES (11),(22)").unwrap();
+            a.execute("INSERT INTO u VALUES (99)").unwrap();
+            db.checkpoint().unwrap();
+            a.begin().unwrap();
+            b.execute("UPDATE u SET x=100").unwrap();
+            db.compact().unwrap();db.compact().unwrap();
+            a.execute("INSERT INTO t VALUES (33)").unwrap();
+            a.commit().unwrap();db.checkpoint().unwrap();
+            assert_eq!(db.durable_sequence().unwrap(),Some(6));
+        }
+        let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+        let ResultSet::Rows{rows,..}=c.execute("SELECT x FROM t ORDER BY x").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(11)],vec![Value::Integer(22)],vec![Value::Integer(33)]]);
+        let ResultSet::Rows{rows,..}=c.execute("SELECT x FROM u").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(100)]]);
+        assert_eq!(db.durable_sequence().unwrap(),Some(6));
+        drop(c);drop(db);std::fs::remove_dir_all(root).unwrap();
     }
 }

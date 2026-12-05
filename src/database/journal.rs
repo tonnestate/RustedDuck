@@ -317,16 +317,22 @@ impl DurableDatabase {
         if self.in_transaction(){return Err(error("durable transaction already active"));}
         Ok(&self.db)
     }
+    pub(super) fn mvcc_sequence(&self)->Result<u64,DatabaseError>{
+        self.mvcc_committed()?;Ok(self.meta.sequence)
+    }
     pub(super) fn mvcc_publish(&mut self,candidate:Database,names:&BTreeSet<String>)->Result<(),DatabaseError>{
+        self.mvcc_publish_limited(candidate,names,mvcc_wal::MAX_RECORD)
+    }
+    fn mvcc_publish_limited(&mut self,candidate:Database,names:&BTreeSet<String>,limit:usize)->Result<(),DatabaseError>{
         self.mvcc_committed()?;
         if candidate.in_transaction(){return Err(error("active candidate transaction"));}
-        let mut record=mvcc_wal::encode(&self.db,&candidate,names,mvcc_wal::MAX_RECORD)?;
+        let mut record=mvcc_wal::encode(&self.db,&candidate,names,limit)?;
         let len=record.as_ref().map_or(MVCC_FENCE.len(),Vec::len);
         if self.bytes.saturating_add(FRAME_OVERHEAD+len as u64)>MAX_JOURNAL{
             // Rotate only the already committed state. Its reloaded
             // encoding is the new base for the next physical record.
             self.publish(false)?;
-            record=mvcc_wal::encode(&self.db,&candidate,names,mvcc_wal::MAX_RECORD)?;
+            record=mvcc_wal::encode(&self.db,&candidate,names,limit)?;
         }
         if let Some(record)=record{
             self.append_limited(&record,mvcc_wal::MAX_RECORD)?;
@@ -588,7 +594,16 @@ impl DurableDatabase {
             if compact {
                 storage::compact_pages(&self.db,&self.path,self.meta)?;
             }else{
-                storage::incremental_checkpoint(&self.db,&self.path,self.meta)?;
+                match storage::incremental_checkpoint(&self.db,&self.path,self.meta){
+                    Ok(())=>{},
+                    // Only the explicit capacity rejection permits a
+                    // retry. Real I/O or publication failures poison the
+                    // owner rather than risking a second publication.
+                    Err(e) if storage::page_store_full(&e)=>{
+                        storage::compact_pages(&self.db,&self.path,self.meta)?;
+                    }
+                    Err(e)=>return Err(e),
+                }
             }
             let (paged,meta)=storage::read_snapshot(&self.path,self.db.limits)?;
             if meta!=Some(self.meta){return Err(invalid("checkpoint identity changed").into());}
@@ -629,6 +644,35 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn mvcc_checkpoint_fallback_is_atomic_and_advances_sequence(){
+        let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(x BIGINT)").unwrap();
+            let mut candidate=super::super::mvcc::snapshot(&db.db).unwrap();
+            candidate.execute("INSERT INTO t VALUES (7)").unwrap();
+            db.mvcc_publish_limited(candidate,&BTreeSet::from(["t".to_owned()]),8).unwrap();
+            assert_eq!(db.meta.sequence,2);
+            assert_eq!(fs::metadata(&wal).unwrap().len(),HEADER);
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),1);assert_eq!(db.meta.sequence,2);
+    }
+    #[test]
+    fn mvcc_unpublished_checkpoint_fence_recovers_as_no_op(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(x BIGINT)").unwrap();
+            db.append(MVCC_FENCE).unwrap();
+            // The process stops before the candidate manifest is published.
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),0);assert_eq!(db.meta.sequence,2);
+        db.execute("INSERT INTO t VALUES (9)").unwrap();assert_eq!(db.meta.sequence,3);
+    }
     #[test]
     fn mvcc_physical_wal_recovery_and_legacy_coexistence(){
         let temp=Temp::new();let path=temp.path();let wal=journal_path(&path);
