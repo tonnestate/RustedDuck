@@ -241,12 +241,15 @@ fn bind_list_stage_0(f:&crate::list::Function,args:&Vec<Scalar>,types:&[LogicalT
             if matches!(f,Function::BitwiseAnd|Function::BitwiseOr|Function::BitwiseXor|Function::BitwiseNot|Function::BitShiftLeft|Function::BitShiftRight){
                 // Keep BITSTRING dispatch unchanged. Integer overloads
                 // share the existing exact numeric expression path.
-                let mut integral=false;
-                for e in args{
-                    if !matches!(e,Scalar::Literal(None)){
-                        integral|=integer_type(conditional_value(e,types,resolve)?.ty);
-                    }
-                }
+                // A BITSTRING shift always has an integer RHS; that
+                // operand must not select the integer overload.
+                let first=args.first().ok_or_else(||error("missing bitwise operand"))?;
+                let first_ty=if matches!(first,Scalar::Literal(None)){None}
+                    else{Some(conditional_value(first,types,resolve)?.ty)};
+                let integral=if let Some(t)=first_ty{integer_type(t)}
+                    else if let Some(e)=args.get(1){
+                        !matches!(e,Scalar::Literal(None))&&integer_type(conditional_value(e,types,resolve)?.ty)
+                    }else{false};
                 if integral{return bind_math(numeric::MathFunction::IntBit(*f),args,types,resolve);}
             }
             if crate::bitstring::scalar_function(*f){
@@ -7231,6 +7234,8 @@ mod integer_bit_operator_sql_tests{
         assert_eq!(rows,vec![vec![Value::Integer(2),Value::Integer(7),Value::Integer(5),Value::Integer(-7),Value::Integer(1024),Value::Integer(-2),Value::Integer(0),Value::Integer(8),Value::Integer(-128)]]);
         let ResultSet::Rows{rows,..}=db.execute("SELECT ~(0::UHUGEINT),1::UHUGEINT << 127,1::HUGEINT << 126,bit_count(1::HUGEINT << 126),6 & NULL").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Unsigned(u128::MAX),Value::Unsigned(1u128<<127),Value::Integer(1i128<<126),Value::Integer(1),Value::Null]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT bit_count('1010'::BIT << 1),bit_count('1010'::BIT >> 1)").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2)]]);
         assert!(db.execute("SELECT 1::HUGEINT << 127").is_err());
         assert!(db.execute("SELECT (-1) << 1").is_err());
         assert!(db.execute("SELECT 1 << (-1)").is_err());
@@ -7242,9 +7247,9 @@ mod integer_bit_operator_sql_tests{
         db.execute("INSERT INTO bit_ops VALUES (1,240,15),(2,NULL,3),(3,7,5)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT x & y,x | y,xor(x,y),~x,x & 15 FROM bit_ops ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![
-            vec![Value::Unsigned(0),Value::Unsigned(255),Value::Unsigned(255),Value::Unsigned(15),Value::Unsigned(0)],
+            vec![Value::Integer(0),Value::Integer(255),Value::Integer(255),Value::Integer(15),Value::Integer(0)],
             vec![Value::Null;5],
-            vec![Value::Unsigned(5),Value::Unsigned(7),Value::Unsigned(2),Value::Unsigned(248),Value::Unsigned(7)],
+            vec![Value::Integer(5),Value::Integer(7),Value::Integer(2),Value::Integer(248),Value::Integer(7)],
         ]);
     }
 }
