@@ -23,7 +23,7 @@ const MAX_RECURRING_RECODE_CELLS:usize=64*1024*1024;
 // Inspect nested derived SELECTs in the same lexical scope. A local
 // CTE can shadow a recursive name; do not mistake its consumer for
 // a frontier reference. Bound traversal independently of row limits.
-fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,DatabaseError>{
+pub(super) fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,DatabaseError>{
     if depth>16{return Err(error("recursive reference nesting limit"));}
     fn query(db:&Database,source:&str,name:&str,depth:usize)->Result<usize,DatabaseError>{
         references(db,&parse_subquery(db,source)?,name,depth+1)
@@ -78,6 +78,7 @@ fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,Databa
     for r in &s.relations{
         count=count.saturating_add(usize::from(r.table==name));
         count=count.saturating_add(r.ppr_source.as_ref().map_or(0,|p|[&p.nodes,&p.edges,&p.seeds].iter().filter(|n|n.as_str()==name).count()));
+        if let Some(unnest)=&r.unnest_source{count=count.saturating_add(scalar(db,&unnest.input,name,depth)?);}
         if let Some(derived)=&r.derived{
             let q=parse_subquery(db,&derived.query)?;
             count=count.saturating_add(references(db,&q,name,depth+1)?);
