@@ -78,6 +78,118 @@ struct Slot{
     parents:Vec<Edge>,
 }
 
+/// Journals contain replacement states only. The original plan is
+/// immutable throughout a transaction. Both layouts implement exactly
+/// the same lookup/insert semantics.
+trait StateJournal{
+    fn replacement(&self,slot:usize)->Option<State>;
+    fn put(&mut self,slot:usize,state:State)->Result<(),Gf2Error>;
+}
+impl StateJournal for BTreeMap<usize,State>{
+    fn replacement(&self,slot:usize)->Option<State>{self.get(&slot).copied()}
+    fn put(&mut self,slot:usize,state:State)->Result<(),Gf2Error>{
+        self.insert(slot,state);Ok(())
+    }
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum JournalLayout{Sparse,Dense}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct WorkspaceStats{
+    pub layout:JournalLayout,
+    pub journal_entries:usize,
+    /// Retained capacity of the two reusable vectors, in bytes.
+    /// Does not include graph storage, dirty notifications, allocator
+    /// overhead or the ordinary sparse journal on fallback.
+    pub retained_bytes:usize,
+    pub reused_allocation:bool,
+    pub inline_steps:usize,
+}
+
+/// Optional reusable numeric journal. A dense slot-to-entry directory
+/// provides constant-time replacement lookup, while the actual states
+/// remain in a packed touched-entry vector. Clearing visits only the
+/// touched slots, not the whole graph. No unsafe code or persistent
+/// graph identity is required: completed and failed transactions both
+/// leave the directory empty.
+pub struct DeltaWorkspace{
+    max_bytes:usize,
+    positions:Vec<usize>,
+    entries:Vec<(usize,State)>,
+    entry_limit:usize,
+}
+impl DeltaWorkspace{
+    const EMPTY:usize=usize::MAX;
+
+    pub fn new(max_bytes:usize)->Self{
+        Self{max_bytes,positions:Vec::new(),entries:Vec::new(),entry_limit:0}
+    }
+    pub fn max_bytes(&self)->usize{self.max_bytes}
+    pub fn retained_bytes(&self)->usize{
+        self.positions.capacity().saturating_mul(std::mem::size_of::<usize>())
+            .saturating_add(self.entries.capacity().saturating_mul(std::mem::size_of::<(usize,State)>()))
+    }
+    pub fn release(&mut self){
+        self.positions=Vec::new();self.entries=Vec::new();self.entry_limit=0;
+    }
+    fn clear(&mut self){
+        for &(slot,_) in &self.entries{self.positions[slot]=Self::EMPTY;}
+        self.entries.clear();
+    }
+    /// Dense allocation is considered only when the caller's node
+    /// allowance could touch at least a quarter of the graph. This is
+    /// a bounded layout heuristic, not a prediction of actual density.
+    /// Existing buffers can be reused even for a sparse transaction.
+    fn prepare(&mut self,slots:usize,limit:usize)->Option<bool>{
+        debug_assert!(self.entries.is_empty());
+        let limit=limit.min(slots);
+        if slots==0||limit==0{return None;}
+        if self.positions.len()>=slots&&self.entries.capacity()>=limit{
+            self.entry_limit=limit;return Some(true);
+        }
+        let threshold=slots/4+usize::from(slots%4!=0);
+        if limit<threshold{return None;}
+        let needed=slots.checked_mul(std::mem::size_of::<usize>())?
+            .checked_add(limit.checked_mul(std::mem::size_of::<(usize,State)>())?)?;
+        if needed>self.max_bytes{return None;}
+        // Release old storage before growth so the old buffers and the
+        // new ones do not coexist during a reallocation.
+        self.release();
+        if self.positions.try_reserve_exact(slots).is_err(){
+            self.release();return None;
+        }
+        if self.retained_bytes()>self.max_bytes{
+            self.release();return None;
+        }
+        if self.entries.try_reserve_exact(limit).is_err()
+            ||self.retained_bytes()>self.max_bytes{
+            self.release();return None;
+        }
+        self.positions.resize(slots,Self::EMPTY);
+        self.entry_limit=limit;
+        Some(false)
+    }
+}
+impl StateJournal for DeltaWorkspace{
+    fn replacement(&self,slot:usize)->Option<State>{
+        let i=*self.positions.get(slot)?;
+        if i==Self::EMPTY{None}else{self.entries.get(i).map(|&(_,v)|v)}
+    }
+    fn put(&mut self,slot:usize,state:State)->Result<(),Gf2Error>{
+        let i=*self.positions.get(slot).ok_or(Gf2Error::NonIntegral)?;
+        if i!=Self::EMPTY{
+            let entry=self.entries.get_mut(i).ok_or(Gf2Error::NonIntegral)?;
+            if entry.0!=slot{return Err(Gf2Error::NonIntegral);}
+            entry.1=state;return Ok(());
+        }
+        if self.entries.len()>=self.entry_limit{return Err(Gf2Error::StateBudget);}
+        self.positions[slot]=self.entries.len();
+        self.entries.push((slot,state));
+        Ok(())
+    }
+}
+
 struct Meter{budget:UpdateBudget,stats:UpdateStats}
 impl Meter{
     fn node(&mut self)->Result<(),Gf2Error>{
@@ -268,8 +380,8 @@ impl DeltaPlan{
         self.index.get(&id).map(|&i|self.slots[i].state.value)
     }
 
-    fn current(&self,slot:usize,journal:&BTreeMap<usize,State>)->u128{
-        journal.get(&slot).copied().unwrap_or(self.slots[slot].state).value
+    fn current(&self,slot:usize,journal:&impl StateJournal)->u128{
+        journal.replacement(slot).unwrap_or(self.slots[slot].state).value
     }
 
     fn notify(&self,slot:usize,dirty:&mut BTreeMap<usize,Vec<Edge>>,m:&mut Meter)
@@ -282,7 +394,7 @@ impl DeltaPlan{
         Ok(())
     }
 
-    fn sum_delta(&self,old:u128,changes:&[Edge],journal:&BTreeMap<usize,State>,m:&mut Meter)
+    fn sum_delta(&self,old:u128,changes:&[Edge],journal:&impl StateJournal,m:&mut Meter)
         ->Result<State,Gf2Error>
     {
         let mut value=old;
@@ -316,7 +428,7 @@ impl DeltaPlan{
     /// and includes an upper bound for multiplying the rebuilt powers.
     /// No trial mutates cached product metadata.
     fn prefer_rebuild(&self,old:ProductMeta,edges:&[Edge],changes:&[Edge],
-        journal:&BTreeMap<usize,State>,m:&mut Meter)->Result<bool,Gf2Error>
+        journal:&impl StateJournal,m:&mut Meter)->Result<bool,Gf2Error>
     {
         if changes.len()==edges.len(){
             return Ok(edges.len()<=m.budget.edges.saturating_sub(m.stats.edges));
@@ -363,7 +475,7 @@ impl DeltaPlan{
     }
 
     fn product_delta(&self,old:ProductMeta,edges:&[Edge],changes:&[Edge],
-        journal:&BTreeMap<usize,State>,m:&mut Meter)->Result<State,Gf2Error>
+        journal:&impl StateJournal,m:&mut Meter)->Result<State,Gf2Error>
     {
         if self.prefer_rebuild(old,edges,changes,journal,m)?{
             m.stats.rebuilt_products+=1;
@@ -460,7 +572,7 @@ impl DeltaPlan{
         self.apply_mode(edits,budget,true)
     }
 
-    fn evaluate_dirty(&self,i:usize,changes:&[Edge],journal:&mut BTreeMap<usize,State>,
+    fn evaluate_dirty(&self,i:usize,changes:&[Edge],journal:&mut impl StateJournal,
         m:&mut Meter)->Result<bool,Gf2Error>
     {
         m.node()?;
@@ -473,7 +585,7 @@ impl DeltaPlan{
             _=>return Err(Gf2Error::NonIntegral),
         };
         // Preserve hidden product metadata even at a visible cutoff.
-        if next!=old{journal.insert(i,next);}
+        if next!=old{journal.put(i,next)?;}
         if next.value!=old.value{
             m.stats.changed_nodes+=1;Ok(true)
         }else{
@@ -484,10 +596,51 @@ impl DeltaPlan{
     fn apply_mode(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,inline:bool)
         ->Result<(UpdateStats,usize),Gf2Error>
     {
+        let mut journal=BTreeMap::<usize,State>::new();
+        let (stats,steps)=self.run_transaction(edits,budget,inline,&mut journal)?;
+        for (i,state) in journal{self.slots[i].state=state;}
+        Ok((stats,steps))
+    }
+
+    /// Reuse a caller-owned numeric journal when its dense layout fits
+    /// the specified capacity and current update allowance. Otherwise
+    /// use the original sparse map. The workspace cap covers reusable
+    /// journal storage only; it is not a cap on total transaction RAM.
+    /// Allocation failure in preparation is a sparse fallback, not a
+    /// partially committed transaction.
+    pub fn apply_with_workspace(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,
+        workspace:&mut DeltaWorkspace)->Result<(UpdateStats,WorkspaceStats),Gf2Error>
+    {
+        if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
+        if let Some(reused)=workspace.prepare(self.slots.len(),budget.nodes){
+            let result=self.run_transaction(edits,budget,true,workspace);
+            let count=workspace.entries.len();
+            if result.is_ok(){
+                for &(i,state) in &workspace.entries{self.slots[i].state=state;}
+            }
+            // Clear on both normal error and success. No stale states
+            // can be observed if the workspace is used on another DAG.
+            workspace.clear();
+            let (stats,steps)=result?;
+            return Ok((stats,WorkspaceStats{layout:JournalLayout::Dense,
+                journal_entries:count,retained_bytes:workspace.retained_bytes(),
+                reused_allocation:reused,inline_steps:steps}));
+        }
+        let mut journal=BTreeMap::<usize,State>::new();
+        let (stats,steps)=self.run_transaction(edits,budget,true,&mut journal)?;
+        let count=journal.len();
+        for (i,state) in journal{self.slots[i].state=state;}
+        Ok((stats,WorkspaceStats{layout:JournalLayout::Sparse,
+            journal_entries:count,retained_bytes:workspace.retained_bytes(),
+            reused_allocation:false,inline_steps:steps}))
+    }
+
+    fn run_transaction(&self,edits:&[(NodeId,u128)],budget:UpdateBudget,inline:bool,
+        journal:&mut impl StateJournal)->Result<(UpdateStats,usize),Gf2Error>
+    {
         if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
         let mut m=Meter{budget,stats:UpdateStats::default()};
         let mut seen=BTreeSet::new();
-        let mut journal=BTreeMap::<usize,State>::new();
         let mut dirty=BTreeMap::<usize,Vec<Edge>>::new();
         for &(id,value) in edits{
             let i=*self.index.get(&id).ok_or(Gf2Error::InvalidShape)?;
@@ -496,14 +649,14 @@ impl DeltaPlan{
             }
             m.node()?;
             if self.slots[i].state.value==value{continue;}
-            journal.insert(i,State::scalar(value));
+            journal.put(i,State::scalar(value))?;
             m.stats.changed_inputs+=1;
             m.stats.changed_nodes+=1;
             self.notify(i,&mut dirty,&mut m)?;
         }
         let mut inline_steps=0usize;
         while let Some((mut i,changes))=dirty.pop_first(){
-            if !self.evaluate_dirty(i,&changes,&mut journal,&mut m)?{continue;}
+            if !self.evaluate_dirty(i,&changes,journal,&mut m)?{continue;}
             loop{
                 // Inline only when there is exactly one outgoing edge
                 // and its destination strictly precedes every pending
@@ -519,7 +672,7 @@ impl DeltaPlan{
                             let change=[Edge{slot:i,multiplicity:parent.multiplicity}];
                             i=parent.slot;
                             inline_steps=inline_steps.checked_add(1).ok_or(Gf2Error::StateBudget)?;
-                            if !self.evaluate_dirty(i,&change,&mut journal,&mut m)?{break;}
+                            if !self.evaluate_dirty(i,&change,journal,&mut m)?{break;}
                             continue;
                         }
                     }
@@ -528,7 +681,6 @@ impl DeltaPlan{
                 break;
             }
         }
-        for (i,state) in journal{self.slots[i].state=state;}
         Ok((m.stats,inline_steps))
     }
 }
@@ -895,5 +1047,91 @@ mod tests{
         assert_eq!(stats,expected);assert_eq!(inline,255);
         assert_eq!(p.value(NodeId(257)),Some(265));
         for (a,b) in p.slots.iter().zip(&queued.slots){assert_eq!(a.state,b.state);}
+    }
+
+    #[test]
+    fn reusable_dense_journal_matches_sparse_on_multiple_batches(){
+        let spec=vec![
+            (Op::Input,2),(Op::Input,3),(Op::Fixed,7),
+            (Op::Sum(vec![edge(0,2),edge(1,1)]),0),
+            (Op::Product(vec![edge(0,1),edge(3,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(4,1)]),0),
+        ];
+        let mut sparse=explicit_graph(spec.clone(),vec![5]);
+        let mut dense=explicit_graph(spec,vec![5]);
+        let mut w=DeltaWorkspace::new(65536);
+        for i in 0..64u128{
+            let edits=[(NodeId(0),i%7),(NodeId(1),i%11)];
+            let (expected,inline)=sparse.apply_with_chain_stats(&edits,update()).unwrap();
+            let (actual,stats)=dense.apply_with_workspace(&edits,update(),&mut w).unwrap();
+            assert_eq!(actual,expected);assert_eq!(stats.inline_steps,inline);
+            assert_eq!(stats.layout,JournalLayout::Dense);
+            assert_eq!(stats.reused_allocation,i!=0);
+            assert!(stats.retained_bytes<=w.max_bytes());
+            assert!(w.entries.is_empty());
+            for (a,b) in dense.slots.iter().zip(&sparse.slots){assert_eq!(a.state,b.state);}
+        }
+    }
+
+    #[test]
+    fn insufficient_workspace_capacity_falls_back_to_sparse(){
+        let mut p=explicit_graph(vec![(Op::Input,2),(Op::Input,3),
+            (Op::Product(vec![edge(0,1),edge(1,1)]),0)],vec![2]);
+        let mut w=DeltaWorkspace::new(0);
+        let (_,stats)=p.apply_with_workspace(&[(NodeId(0),4)],update(),&mut w).unwrap();
+        assert_eq!(stats.layout,JournalLayout::Sparse);assert_eq!(stats.retained_bytes,0);
+        assert_eq!(p.value(NodeId(2)),Some(12));
+        let mut w=DeltaWorkspace::new(65536);
+        let mut spec=vec![(Op::Input,1),(Op::Fixed,1)];
+        for _ in 2..128{spec.push((Op::Fixed,0));}
+        let mut p=explicit_graph(spec,vec![0]);
+        let (_,stats)=p.apply_with_workspace(&[(NodeId(0),2)],UpdateBudget{nodes:1,..update()},&mut w).unwrap();
+        assert_eq!(stats.layout,JournalLayout::Sparse);
+        assert_eq!(w.retained_bytes(),0);assert_eq!(p.value(NodeId(0)),Some(2));
+    }
+
+    #[test]
+    fn dense_journal_clears_after_errors_and_preserves_hidden_metadata(){
+        let mut p=explicit_graph(vec![(Op::Input,0),(Op::Input,3),(Op::Input,2),
+            (Op::Product(vec![edge(0,1),edge(1,1),edge(2,1)]),0)],vec![3]);
+        let mut w=DeltaWorkspace::new(65536);
+        p.apply_with_workspace(&[(NodeId(1),u128::MAX)],update(),&mut w).unwrap();
+        assert_eq!(p.value(NodeId(3)),Some(0));
+        assert_eq!(p.slots[3].state.product.unwrap().nonzero,None);
+        assert_eq!(p.apply_with_workspace(&[(NodeId(0),1)],update(),&mut w),Err(Gf2Error::Overflow));
+        assert!(w.entries.is_empty());
+        assert_eq!(p.value(NodeId(0)),Some(0));
+        assert_eq!(p.apply_with_workspace(&[(NodeId(1),5),(NodeId(1),6)],update(),&mut w),
+            Err(Gf2Error::InvalidShape));
+        assert!(w.entries.is_empty());
+        let (_,stats)=p.apply_with_workspace(&[(NodeId(0),1),(NodeId(1),5)],update(),&mut w).unwrap();
+        assert!(stats.reused_allocation);assert_eq!(p.value(NodeId(3)),Some(10));
+    }
+
+    #[test]
+    fn workspace_can_be_reused_across_unrelated_graphs_and_released(){
+        let mut p=explicit_graph(vec![(Op::Input,2),(Op::Fixed,7),
+            (Op::Sum(vec![edge(0,1),edge(1,1)]),0)],vec![2]);
+        let mut w=DeltaWorkspace::new(65536);
+        p.apply_with_workspace(&[(NodeId(0),8)],update(),&mut w).unwrap();
+        let mut q=explicit_graph(vec![(Op::Input,5),(Op::Input,6),
+            (Op::Product(vec![edge(0,1),edge(1,1)]),0)],vec![2]);
+        let (_,stats)=q.apply_with_workspace(&[(NodeId(1),4)],update(),&mut w).unwrap();
+        assert!(stats.reused_allocation);assert_eq!(q.value(NodeId(2)),Some(20));
+        assert_eq!(p.value(NodeId(2)),Some(15));
+        w.release();assert_eq!(w.retained_bytes(),0);
+    }
+
+    #[test]
+    fn workspace_budget_exhaustion_does_not_publish_partial_journal(){
+        let mut p=explicit_graph(vec![(Op::Input,2),(Op::Fixed,3),
+            (Op::Sum(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Product(vec![edge(2,2)]),0)],vec![3]);
+        let mut w=DeltaWorkspace::new(65536);
+        assert_eq!(p.apply_with_workspace(&[(NodeId(0),8)],UpdateBudget{nodes:2,..update()},&mut w),
+            Err(Gf2Error::StateBudget));
+        assert!(w.entries.is_empty());assert_eq!(p.value(NodeId(3)),Some(25));
+        p.apply_with_workspace(&[(NodeId(0),8)],update(),&mut w).unwrap();
+        assert_eq!(p.value(NodeId(3)),Some(121));
     }
 }
