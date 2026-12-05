@@ -269,13 +269,45 @@ impl SqlConnection{
                 return Ok(out.finish());
             }
             if !include_tables{return Ok(out.finish());}
-            let mut entries=db.catalog.iter().filter_map(|(k,e)|sql::object_parts(k).map(|(s,t)|(s,t,e,false))).collect::<Vec<_>>();
+            // Registered sources may hold only a declared schema rather
+            // than a materialized Entry. Catalog reports must not open them.
+            enum Relation<'a>{
+                Stored(&'a Entry),
+                #[cfg(feature="arrow")]
+                Registered(&'a RegisteredArrow),
+            }
+            impl<'a> Relation<'a>{
+                fn stored(&self)->Option<&'a Entry>{
+                    match self{
+                        Self::Stored(e)=>Some(*e),
+                        #[cfg(feature="arrow")]
+                        Self::Registered(_)=>None,
+                    }
+                }
+                fn columns(&self)->Result<Vec<(String,LogicalType,i32)>,DatabaseError>{
+                    match self{
+                        Self::Stored(e)=>Ok(e.names.iter().zip(&e.types).enumerate()
+                            .map(|(i,(n,&t))|(n.clone(),t,i32::from(!e.not_null[i]))).collect()),
+                        #[cfg(feature="arrow")]
+                        Self::Registered(RegisteredArrow::Ready(e))=>Ok(e.names.iter().zip(&e.types)
+                            .map(|(n,&t)|(n.clone(),t,2)).collect()),
+                        #[cfg(feature="arrow")]
+                        Self::Registered(RegisteredArrow::Deferred(_,schema)|RegisteredArrow::Source{schema,..})=>
+                            Ok(super::super::arrow::registration_columns(schema.as_ref())?.into_iter()
+                                .map(|(n,t)|(n,t,2)).collect()),
+                        #[cfg(feature="arrow")]
+                        Self::Registered(RegisteredArrow::Failed(message))=>
+                            Err(error(format!("deferred Arrow registration failed: {message}"))),
+                    }
+                }
+            }
+            let mut entries=db.catalog.iter().filter_map(|(k,e)|sql::object_parts(k).map(|(s,t)|(s,t,Relation::Stored(e)))).collect::<Vec<_>>();
             #[cfg(feature="arrow")]
             for (k,e) in &self.registered_arrow{
-                if !db.catalog.contains_key(k){if let Some((s,t))=sql::object_parts(k){entries.push((s,t,e,true));}}
+                if !db.catalog.contains_key(k){if let Some((s,t))=sql::object_parts(k){entries.push((s,t,Relation::Registered(e)));}}
             }
             entries.sort_by(|a,b|(a.0,a.1).cmp(&(b.0,b.1)));
-            for (s,t,e,registered) in entries{
+            for (s,t,e) in entries{
                 if !matches(&schema,s)||!matches(&table,t){continue;}
                 let prefix=||vec![Null,string(s),string(t)];
                 match kind{
@@ -283,10 +315,9 @@ impl SqlConnection{
                         let mut row=prefix();row.extend([string("TABLE"),Null]);
                         if kind==1{row.extend(vec![Null;5]);}out.push(row)?;
                     }
-                    2|4=>for (i,(name,&ty)) in e.names.iter().zip(&e.types).enumerate(){
-                        if !matches(&column,name){continue;}
+                    2|4=>for (i,(name,ty,nullable)) in e.columns()?.into_iter().enumerate(){
+                        if !matches(&column,&name){continue;}
                         let d=domain(ty,kind==4);
-                        let nullable=if registered{2}else{i32::from(!e.not_null[i])};
                         let mut row=prefix();row.extend([
                             string(name),number(d.code),string(d.name),optional(d.size),Null,
                             optional(d.scale),optional(d.radix),number(nullable),Null,Null,
@@ -297,12 +328,12 @@ impl SqlConnection{
                         if kind==2{row.extend([Null,Null,Null,Null,string("NO"),string("NO")]);}
                         out.push(row)?;
                     },
-                    8|11=>for key in e.keys.iter().filter(|k|k.primary){
+                    8|11=>if let Some(e)=e.stored(){for key in e.keys.iter().filter(|k|k.primary){
                         for (i,&c) in key.columns.iter().enumerate(){
                             let mut row=prefix();row.extend([string(&e.names[c]),number((i+1) as i32),Null]);out.push(row)?;
                         }
-                    },
-                    15..=18=>index_rows(&mut out,s,t,e,kind)?,
+                    }},
+                    15..=18=>if let Some(e)=e.stored(){index_rows(&mut out,s,t,e,kind)?;},
                     _=>unreachable!(),
                 }
             }
@@ -330,6 +361,23 @@ mod tests{
     use super::*;
     fn rows(c:&SqlConnection,kind:u32,f:[Option<&str>;4])->Vec<Vec<Value>>{
         let (_,ResultSet::Rows{rows,..})=c.catalog_report(kind,f,true).unwrap()else{panic!("rows");};rows
+    }
+    #[cfg(feature="arrow")]
+    #[test]fn deferred_arrow_metadata_does_not_consume_reader(){
+        use arrow_array::{RecordBatch,RecordBatchIterator};
+        use arrow_schema::{DataType,Field,Schema,ArrowError};
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let db=MvccDatabase::default();let mut c=db.connect();
+        let calls=Arc::new(AtomicUsize::new(0));let observed=calls.clone();
+        let schema=Arc::new(Schema::new(vec![Field::new("ID",DataType::Int64,false),Field::new("name",DataType::Utf8,true)]));
+        let iter=std::iter::from_fn(move||{observed.fetch_add(1,Ordering::SeqCst);None::<Result<RecordBatch,ArrowError>>});
+        c.register_arrow_lazy("source",RecordBatchIterator::new(iter,schema)).unwrap();
+        assert_eq!(rows(&c,1,[None,None,Some("source"),None]).len(),1);
+        let columns=rows(&c,2,[None,None,Some("source"),None]);
+        assert_eq!(columns.len(),2);assert_eq!(columns[0][3],string("id"));assert_eq!(columns[1][3],string("name"));
+        assert_eq!(columns[0][10],number(2));
+        assert!(rows(&c,8,[None,None,Some("source"),None]).is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst),0);
     }
     #[test]fn snapshot_metadata_and_nullability(){
         let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
