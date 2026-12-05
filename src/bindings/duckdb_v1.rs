@@ -811,9 +811,7 @@ fn c_decimal(d:crate::numeric::Decimal)->DuckDecimal{
 #[no_mangle]pub unsafe extern "C" fn duckdb_get_decimal(v:*mut DuckValue)->DuckDecimal{
     match unsafe{owned_value(v)}.map(|v|&v.value){Some(Value::Decimal(d))=>c_decimal(*d),_=>DuckDecimal::default()}
 }
-#[no_mangle]pub unsafe extern "C" fn duckdb_value_decimal(r:*mut DuckResult,c:u64,row:u64)->DuckDecimal{
-    match unsafe{cell_value(r,c,row)}{Some(Value::Decimal(d))=>c_decimal(*d),_=>DuckDecimal::default()}
-}
+
 #[no_mangle]pub extern "C" fn duckdb_decimal_to_double(v:DuckDecimal)->f64{
     signed(v.value) as f64/10f64.powi(i32::from(v.scale))
 }
@@ -842,19 +840,11 @@ fn c_decimal(d:crate::numeric::Decimal)->DuckDecimal{
     unsafe{owned_value(v)}.and_then(|v|value_text(&v.value)).map_or(ptr::null_mut(),|s|allocated(s.as_bytes(),true).cast())
 }
 #[repr(C)]#[derive(Clone,Copy,Default)]
-pub struct DuckDate{pub days:i32}
-#[repr(C)]#[derive(Clone,Copy,Default)]
-pub struct DuckTime{pub micros:i64}
-#[repr(C)]#[derive(Clone,Copy,Default)]
-pub struct DuckTimestamp{pub micros:i64}
-#[repr(C)]#[derive(Clone,Copy,Default)]
 pub struct DuckTimestampS{pub seconds:i64}
 #[repr(C)]#[derive(Clone,Copy,Default)]
 pub struct DuckTimestampMs{pub millis:i64}
 #[repr(C)]#[derive(Clone,Copy,Default)]
 pub struct DuckTimestampNs{pub nanos:i64}
-#[repr(C)]#[derive(Clone,Copy,Default)]
-pub struct DuckInterval{pub months:i32,pub days:i32,pub micros:i64}
 macro_rules! temporal_value{
     ($make:ident,$get:ident,$ty:ident,$field:ident,$logical:ident,$variant:ident)=>{
         #[no_mangle]pub extern "C" fn $make(v:$ty)->*mut DuckValue{make_value(Some(T::$logical),Value::$variant(v.$field))}
@@ -878,47 +868,14 @@ temporal_value!(duckdb_create_timestamp_ns,duckdb_get_timestamp_ns,DuckTimestamp
         Some(Value::Interval(i))=>DuckInterval{months:i.months,days:i.days,micros:i.micros},_=>DuckInterval::default(),
     }
 }
-macro_rules! temporal_result{
-    ($name:ident,$ty:ident,$field:ident,$variant:ident)=>{
-        #[no_mangle]pub unsafe extern "C" fn $name(r:*mut DuckResult,c:u64,row:u64)->$ty{
-            match unsafe{cell_value(r,c,row)}{Some(Value::$variant(n))=>$ty{$field:*n},_=>$ty::default()}
-        }
-    };
-}
-temporal_result!(duckdb_value_date,DuckDate,days,Date);
-temporal_result!(duckdb_value_time,DuckTime,micros,Time);
-temporal_result!(duckdb_value_timestamp,DuckTimestamp,micros,Timestamp);
-#[no_mangle]pub unsafe extern "C" fn duckdb_value_interval(r:*mut DuckResult,c:u64,row:u64)->DuckInterval{
-    match unsafe{cell_value(r,c,row)}{
-        Some(Value::Interval(i))=>DuckInterval{months:i.months,days:i.days,micros:i.micros},_=>DuckInterval::default(),
-    }
-}
-unsafe fn bind_typed_text(p:*mut DuckHandle,i:u64,t:T,text:&str)->u32{
-    let mut bytes=Vec::with_capacity(text.len()+1);bytes.push(t.tag());bytes.extend_from_slice(text.as_bytes());
-    unsafe{bind_bytes(p,i,100,&bytes)}
-}
-#[no_mangle]pub unsafe extern "C" fn duckdb_bind_blob(p:*mut DuckHandle,i:u64,v:*const c_void,n:u64)->u32{
-    let Ok(n)=usize::try_from(n)else{return 1;};
-    if n>crate::text::MAX_BYTES||v.is_null()&&n!=0{return 1;}
-    let bytes=if n==0{&[][..]}else{unsafe{std::slice::from_raw_parts(v.cast::<u8>(),n)}};
-    unsafe{bind_bytes(p,i,16,bytes)}
-}
-#[no_mangle]pub unsafe extern "C" fn duckdb_bind_date(p:*mut DuckHandle,i:u64,v:DuckDate)->u32{
-    unsafe{bind_typed_text(p,i,T::Date,&crate::temporal::format_date(v.days))}
-}
-#[no_mangle]pub unsafe extern "C" fn duckdb_bind_time(p:*mut DuckHandle,i:u64,v:DuckTime)->u32{
-    unsafe{bind_typed_text(p,i,T::Time,&crate::temporal::format_time(v.micros))}
-}
-#[no_mangle]pub unsafe extern "C" fn duckdb_bind_timestamp(p:*mut DuckHandle,i:u64,v:DuckTimestamp)->u32{
-    unsafe{bind_typed_text(p,i,T::Timestamp,&crate::temporal::format_timestamp(v.micros))}
-}
-#[no_mangle]pub unsafe extern "C" fn duckdb_bind_timestamp_tz(p:*mut DuckHandle,i:u64,v:DuckTimestamp)->u32{
-    unsafe{bind_typed_text(p,i,T::TimestampTz,&crate::temporal::format_timestamp_tz(v.micros))}
-}
-#[no_mangle]pub unsafe extern "C" fn duckdb_bind_interval(p:*mut DuckHandle,i:u64,v:DuckInterval)->u32{
-    let interval=crate::temporal::Interval{months:v.months,days:v.days,micros:v.micros};
-    unsafe{bind_typed_text(p,i,T::Interval,&interval.format())}
-}
+
+
+
+
+
+
+
+
 #[no_mangle]pub unsafe extern "C" fn duckdb_bind_value(p:*mut DuckHandle,i:u64,v:*mut DuckValue)->u32{
     let Some(v)=(unsafe{owned_value(v)})else{return 1;};
     match &v.value{
@@ -942,7 +899,7 @@ unsafe fn bind_typed_text(p:*mut DuckHandle,i:u64,t:T,text:&str)->u32{
             let Some(t)=v.ty else{return 1;};
             if matches!(t,T::Nested(_)|T::Map(..))||crate::list::sequence_element(t).is_some(){return 1;}
             let Some(text)=value_text(&v.value)else{return 1;};
-            unsafe{bind_typed_text(p,i,t,&text)}
+            unsafe{bind_typed_text(p,i,t,text)}
         }
     }
 }
@@ -1599,7 +1556,7 @@ fn result_chunk(r:&OwnedResult,i:usize)->*mut DuckDataChunk{
     let c=result_chunk(r,*next);
     if !c.is_null(){*next+=1;}c
 }
-#[no_mangle]pub extern "C" fn duckdb_result_is_streaming(_:DuckResult)->bool{false}
+
 
 #[cfg(test)]
 mod c_chunk_tests{
