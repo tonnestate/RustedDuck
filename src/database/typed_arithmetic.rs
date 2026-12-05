@@ -1589,7 +1589,7 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty:LogicalType::BigInt,kind:Kind::TemporalDiff(part,Box::new(a),Box::new(b),*complete)}
         }
         Scalar::TemporalPart(part,input,truncate)=>{
-            let b=bind(input,types,resolve)?;
+            let b=if matches!(input.as_ref(),Scalar::Literal(None)){conditional_null(LogicalType::Timestamp)}else{bind(input,types,resolve)?};
             let part=crate::temporal::Part::parse(part).ok_or_else(||error("unsupported temporal part"))?;
             let ty=part.output_type(b.ty,*truncate).ok_or_else(||error("unsupported temporal part for input type"))?;
             Bound{ty,kind:Kind::TemporalPart(part,Box::new(b),*truncate)}
@@ -2501,6 +2501,29 @@ impl Bound{
             Kind::TemporalPart(part,b,truncate)=>{
                 let input=b.eval(block,selected,n,work,dictionary)?;
                 let c=input.first().ok_or(QueryError::InvalidBindings)?;
+                if b.ty==LogicalType::Interval{
+                    if *truncate{return Err(QueryError::InvalidBindings);}
+                    let low=input.get(1).ok_or(QueryError::InvalidBindings)?;
+                    let mut cache=BTreeMap::new();
+                    let mut values=Vec::with_capacity(n);
+                    for i in 0..n{
+                        let value=match(c.get(i),low.get(i)){
+                            (None,None)=>None,
+                            (Some(h),Some(l))=>{
+                                let key=(h,l);
+                                let v=if let Some(v)=cache.get(&key){*v}else{
+                                    let v=part.interval_part(crate::temporal::Interval::from_lanes(h,l)).map_err(|_|QueryError::InvalidBindings)?;
+                                    if cache.len()<1024{cache.insert(key,v);}
+                                    v
+                                };
+                                Some(v)
+                            }
+                            _=>return Err(QueryError::InvalidBindings),
+                        };
+                        values.push(value);
+                    }
+                    return Ok(vec![crate::representation::choose(values)]);
+                }
                 let transform=|v:i64|part.evaluate(b.ty,v,*truncate).map_err(|_|QueryError::Overflow);
                 if n>0&&c.validity_words().is_none()&&c.range().is_some_and(|(lo,hi)|lo==hi){
                     vec![Column::constant(transform(c.get(0).ok_or(QueryError::InvalidBindings)?)?,n)]
@@ -7313,5 +7336,28 @@ mod extended_calendar_sql_tests{
         db.execute("INSERT INTO cal VALUES (1,'2024-02-29'),(2,NULL),(3,'2024-03-01')").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT dayname(d),monthname(d),dayofmonth(d) FROM cal ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Text("Thursday".into()),Value::Text("February".into()),Value::Integer(29)],vec![Value::Null;3],vec![Value::Text("Friday".into()),Value::Text("March".into()),Value::Integer(1)]]);
+    }
+}
+
+#[cfg(test)]
+mod extended_temporal_part_sql_tests{
+    use super::*;
+    #[test]
+    fn exact_precision_and_calendar_parts(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT nanosecond(make_timestamp_ns(-1)),microsecond(make_timestamp_ns(-1)),year(make_timestamp_ns(-1)),century(DATE '2000-01-01'),century(DATE '2001-01-01'),millennium(DATE '2001-01-01'),decade(DATE '2024-01-01'),era(DATE '2024-01-01'),hour(DATE '2024-01-01'),year(NULL)").unwrap()else{panic!("rows");};
+        let mut expected=vec![59_999_999_999,59_999_999,1969,20,21,3,202,1,0].into_iter().map(Value::Integer).collect::<Vec<_>>();
+        expected.push(Value::Null);
+        assert_eq!(rows,vec![expected]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT CAST(date_trunc('century',DATE '2024-06-02') AS VARCHAR),CAST(date_trunc('decade',DATE '2024-06-02') AS VARCHAR)").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("2000-01-01 00:00:00".into()),Value::Text("2020-01-01 00:00:00".into())]]);
+    }
+    #[test]
+    fn interval_components_over_nullable_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE intervals_parts(id BIGINT, v INTERVAL)").unwrap();
+        db.execute("INSERT INTO intervals_parts VALUES (1,INTERVAL '14 months 3 days 3661234567 microseconds'),(2,NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT year(v),month(v),day(v),hour(v),minute(v),microsecond(v),nanosecond(v) FROM intervals_parts ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![1,2,3,1,1,1234567,1234567000].into_iter().map(Value::Integer).collect::<Vec<_>>(),vec![Value::Null;7]]);
     }
 }
