@@ -35,6 +35,57 @@ fn remap(v:TritVector,slots:&[usize])->TritVector{
     }
     out
 }
+/// Within a row-signature class, exactly identical coefficient rows
+/// are interchangeable. Enumerate permutations of the multiset of
+/// twin classes, not permutations of each individual twin.
+struct RowGroup{
+    twins:Vec<Vec<(usize,usize)>>,
+    order:Vec<usize>,
+}
+fn row_group(rows:Vec<(usize,usize)>,columns:&[(usize,TritVector)])->RowGroup{
+    let mask=rows.iter().fold(0u128,|m,&(p,_)|m|(1u128<<p));
+    let mut parts=vec![mask];
+    for &(_,v) in columns{
+        let mut next=Vec::new();
+        for part in parts{
+            for sub in [part&!(v.ones|v.twos),part&v.ones,part&v.twos]{
+                if sub!=0{next.push(sub);}
+            }
+        }
+        parts=next;
+        if parts.len()==rows.len(){break;}
+    }
+    let mut twins=Vec::new();let mut order=Vec::new();
+    for part in parts{
+        let mut members:Vec<_>=rows.iter().copied().filter(|&(p,_)|part&(1u128<<p)!=0).collect();
+        members.sort_unstable();
+        order.extend(std::iter::repeat(twins.len()).take(members.len()));
+        twins.push(members);
+    }
+    RowGroup{twins,order}
+}
+impl RowGroup{
+    fn append_rows(&self,rows:&mut Vec<(usize,usize)>){
+        let mut next=[0usize;128];
+        for &class in &self.order{
+            rows.push(self.twins[class][next[class]]);
+            next[class]+=1;
+        }
+    }
+    fn count(&self,mut total:usize)->Option<usize>{
+        // Product of binomial insertion counts gives the multinomial
+        // coefficient, without ever constructing a factorial.
+        let mut previous=0usize;
+        for twins in &self.twins{
+            for j in 1..=twins.len(){
+                total=total.checked_mul(previous+j)?/j;
+                if total>MAX_PERMUTATIONS{return None;}
+            }
+            previous+=twins.len();
+        }
+        Some(total)
+    }
+}
 fn normal_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
     ->Result<Option<NormalForm>,Gf3Error>{
     let r=system.pivot_columns.len();let n=system.free_columns.len();
@@ -43,7 +94,7 @@ fn normal_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
     // highly symmetric systems instead of claiming full canonization.
     let allowance=MAX_NORMAL_WORK.min(l.max_work.saturating_sub(stats.work)/8);
     let lg=usize::BITS as usize-n.max(1).leading_zeros() as usize;
-    let initial=r.saturating_mul(n.saturating_add(16)).saturating_add(n);
+    let initial=r.saturating_mul(n.saturating_mul(2).saturating_add(r).saturating_add(16)).saturating_add(n);
     let per=r.saturating_mul(n.saturating_add(2))
         .saturating_add(n.saturating_mul(lg.saturating_add(4))).saturating_add(r*4+1);
     if initial.saturating_add(per)>allowance{return Ok(None);}
@@ -56,21 +107,21 @@ fn normal_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
         }
         signatures.entry((system.target.coordinate(slot),one,two)).or_default().push((slot,index));
     }
-    let mut groups:Vec<_>=signatures.into_values().collect();
+    let mut groups:Vec<_>=signatures.into_values()
+        .map(|rows|row_group(rows,&system.free_columns)).collect();
     let mut permutations=1usize;
-    for group in &mut groups{
-        group.sort_unstable();
-        for k in 2..=group.len(){
-            permutations=permutations.saturating_mul(k);
-            if permutations>MAX_PERMUTATIONS{return Ok(None);}
-        }
+    for group in &groups{
+        let Some(count)=group.count(permutations)else{return Ok(None);};
+        permutations=count;
     }
+    stats.normal_twin_rows+=groups.iter().map(|g|g.order.len()-g.twins.len()).sum::<usize>();
     let cost=per.saturating_mul(permutations);
     if cost>allowance.saturating_sub(initial){return Ok(None);}
     tick(stats,l,cost)?;
     let mut best:Option<NormalForm>=None;
     loop{
-        let rows:Vec<_>=groups.iter().flatten().copied().collect();
+        let mut rows=Vec::with_capacity(r);
+        for group in &groups{group.append_rows(&mut rows);}
         let slots:Vec<_>=rows.iter().map(|&(slot,_)|slot).collect();
         let mut free:Vec<_>=system.free_columns.iter().map(|&(i,v)|(remap(v,&slots),i)).collect();
         free.sort_unstable();
@@ -83,7 +134,7 @@ fn normal_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
         // classes. Exhaustion restores each class to its original order.
         let mut advance=false;
         for group in groups.iter_mut().rev(){
-            if next_permutation(group){advance=true;break;}
+            if next_permutation(&mut group.order){advance=true;break;}
         }
         if !advance{break;}
     }
@@ -191,12 +242,31 @@ mod tests{
         assert!(verify_local(&c,&selected));
     }
     #[test]
+    fn identical_rows_remove_factorial_permutations_without_losing_witnesses(){
+        let mask=(1u128<<32)-1;
+        let a=form(&(0..32).map(|i|(i,i)).collect::<Vec<_>>(),&[(32,tr(mask,0))],tr(0,mask));
+        let b=form(&(0..32).rev().map(|i|(i+64,i+33)).collect::<Vec<_>>(),
+            &[(65,tr(mask<<64,0))],tr(0,mask<<64));
+        let mut stats=ReachStats::default();let l=ReachLimits::default();
+        assert_eq!(normal_form(&a,&mut stats,l).unwrap().unwrap().key,
+            normal_form(&b,&mut stats,l).unwrap().unwrap().key);
+        let mut cache=NormalCache::default();let mut selected=vec![false;66];
+        assert!(cache.solve(&a,&mut selected,&mut stats,l,0).unwrap());
+        assert!(cache.solve(&b,&mut selected,&mut stats,l,0).unwrap());
+        assert_eq!(stats.normal_cache_hits,1);
+        assert!(stats.normal_twin_rows>=62);
+        assert!(selected.iter().all(|&x|x));
+        assert!(verify_local(&a,&selected));assert!(verify_local(&b,&selected));
+    }
+
+    #[test]
     fn symmetric_classes_over_cap_decline_without_false_equivalence(){
         let mask=(1u128<<8)-1;
-        let a=form(&(0..8).map(|i|(i,i)).collect::<Vec<_>>(),&[(8,tr(mask,0))],tr(0,mask));
+        let a=form(&(0..8).map(|i|(i,i)).collect::<Vec<_>>(),
+            &(0..8).map(|i|(8+i,tr((1u128<<i)|(1u128<<((i+1)%8)),0))).collect::<Vec<_>>(),tr(0,mask));
         let mut stats=ReachStats::default();
         assert!(normal_form(&a,&mut stats,ReachLimits::default()).unwrap().is_none());
-        let mut selected=vec![false;9];let mut cache=NormalCache::default();
+        let mut selected=vec![false;16];let mut cache=NormalCache::default();
         assert!(cache.solve(&a,&mut selected,&mut stats,ReachLimits::default(),0).unwrap());
         assert_eq!(stats.normal_skipped,1);assert!(verify_local(&a,&selected));
     }
