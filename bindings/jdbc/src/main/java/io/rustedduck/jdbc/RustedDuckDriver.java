@@ -517,8 +517,31 @@ public final class RustedDuckDriver implements Driver {
             };
         }
     }
-    // Report implemented capabilities only. Do not fabricate catalog
-    // listings: JDBC table/schema discovery needs native catalog APIs.
+    // Metadata requests are passed as bounded pattern data, not SQL.
+    static byte[] catalogFilter(boolean include,String... patterns)throws SQLException{
+        if(patterns.length!=4)throw invalid("wrong catalog filter count");
+        java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();out.write(include?1:0);
+        for(String p:patterns){
+            byte[] b=p==null?null:Native.utf8(p);
+            if(b!=null&&b.length>4096)throw invalid("catalog pattern byte limit");
+            out.writeBytes(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(b==null?-1:b.length).array());
+            if(b!=null)out.writeBytes(b);
+        }
+        return out.toByteArray();
+    }
+    // getPrimaryKeys takes identifiers, not LIKE patterns.
+    static String exact(String s){return s==null?null:s.replace("\\","\\\\").replace("%","\\%").replace("_","\\_");}
+    static ResultSet metadata(Conn conn,int kind,boolean include,String... patterns)throws SQLException{
+        long handle=Native.read(Native.call(20,conn.id,kind,0,catalogFilter(include,patterns))).getLong();
+        Stmt owner=new Stmt(conn,0,0);owner.closeOnCompletion=true;
+        try{
+            ByteBuffer info=Native.read(Native.call(12,handle));if(info.getInt()!=1)throw invalid("invalid metadata result");
+            long count=info.getLong();int columns=Math.toIntExact(info.getLong());
+            Result r=new Result(owner,handle,count,columns,0);
+            r.proxy=proxy(ResultSet.class,r);owner.current=r;conn.statements.add(owner);return r.proxy;
+        }catch(SQLException|RuntimeException e){try{Native.call(11,handle);}catch(SQLException x){e.addSuppressed(x);}throw e;}
+    }
+    // Report implemented capabilities and real snapshot catalog data.
     static final class DbMeta extends Handler {
         final Conn conn;DbMeta(Conn c){conn=c;}
         @Override Object dispatch(String n,Object[] a)throws SQLException{
@@ -526,6 +549,17 @@ public final class RustedDuckDriver implements Driver {
                 conn.check();
                 return switch(n){
                     case "getConnection"->conn.proxy;case "getURL"->conn.url;
+                    case "getCatalogs"->metadata(conn,7,true,null,null,null,null);
+                    case "getTableTypes"->metadata(conn,6,true,null,null,null,null);
+                    case "getSchemas"->a.length==0?metadata(conn,0,true,null,null,null,null):
+                        metadata(conn,0,true,exact((String)a[0]),(String)a[1],null,null);
+                    case "getTables"->{
+                        String[] types=(String[])a[3];
+                        boolean include=types==null||Arrays.asList(types).contains("TABLE");
+                        yield metadata(conn,1,include,exact((String)a[0]),(String)a[1],(String)a[2],null);
+                    }
+                    case "getColumns"->metadata(conn,2,true,exact((String)a[0]),(String)a[1],(String)a[2],(String)a[3]);
+                    case "getPrimaryKeys"->metadata(conn,8,true,exact((String)a[0]),exact((String)a[1]),exact((String)a[2]),null);
                     case "getDriverName"->"RustedDuck JDBC";case "getDriverVersion"->"0.1.0";
                     case "getDriverMajorVersion"->0;case "getDriverMinorVersion"->1;
                     case "getDatabaseProductName"->"RustedDuck";case "getDatabaseProductVersion"->"0.1.0";

@@ -72,3 +72,7 @@ two connections' snapshot visibility. The fixture leaves that file in
 place. The fixture covers parameter binding, batch execution, empty
 result metadata, NULL, exact decimals, rollback and unsupported methods.
 This command has not been executed in the development session.
+
+## Catalog discovery
+
+DatabaseMetaData.getSchemas, getTables, getColumns, getPrimaryKeys, getCatalogs and getTableTypes now use native snapshot reports. Schema/table/column patterns support SQL metadata wildcards and backslash escaping. Primary-key names and unavailable default/size/origin fields are NULL; actual column types, precision, nullability and ordinal positions are returned. The engine has no named catalogs, so getCatalogs is empty. Foreign keys, indexes and full JDBC metadata parity remain open. No build or test run is claimed.

@@ -91,3 +91,7 @@ typed execution, fetch, diagnostics, and handle closure. Supply an
 optional connection string as the first argument. It assumes an empty
 database, uses no external network, and is not executed automatically.
 Development verification of this fixture is still pending.
+
+## Catalog discovery
+
+SQLTables, SQLColumns and SQLPrimaryKeys (ANSI/A/W) return standard-shaped typed native metadata cursors, including schema/type enumeration and empty results. Patterns use percent, underscore and backslash escaping. Named catalogs are not available. Unknown default, size and constraint-name fields are NULL. SQLGetTypeInfo, foreign-key and index metadata, metadata-ID mode and full ODBC compatibility remain open. No build or test run is claimed.

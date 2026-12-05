@@ -361,7 +361,7 @@ pub unsafe extern "system" fn SQLGetDiagFieldW(kind:i16,h:H,record:i16,field:i16
     let b=(if field==4{d.state}else{d.message.as_str()}).encode_utf16().collect::<Vec<_>>();
     unsafe{put(len,len16(b.len()*2));out_text(&b,out as *mut u16,(cap as isize)/2).unwrap_or(ERROR)}
 }
-const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,41,43,44,45,61,63,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
+const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,40,41,43,44,45,54,61,63,65,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
 #[no_mangle]
 pub unsafe extern "system" fn SQLGetFunctions(h:H,id:u16,out:*mut u16)->Ret{
     call(h,DBC,|_|{
@@ -563,4 +563,94 @@ pub extern "system" fn SQLFreeConnect(h:H)->Ret{SQLFreeHandle(DBC,h)}
 #[no_mangle]
 pub extern "system" fn SQLTransact(env:H,dbc:H,completion:u16)->Ret{
     if !dbc.is_null(){SQLEndTran(DBC,dbc,completion as i16)}else{SQLEndTran(ENV,env,completion as i16)}
+}
+
+
+// Optional ODBC pattern arguments distinguish a null pointer from "".
+unsafe fn opt_a(p:*const u8,n:i16)->R<Option<String>>{
+    if p.is_null(){Ok(None)}else{unsafe{ansi(p,n as isize)}.map(Some)}
+}
+unsafe fn opt_w(p:*const u16,n:i16)->R<Option<String>>{
+    if p.is_null(){Ok(None)}else{unsafe{wide(p,n as isize)}.map(Some)}
+}
+fn exact_pattern(p:Option<String>)->Option<String>{
+    p.map(|s|s.replace('\\',"\\\\").replace('%',"\\%").replace('_',"\\_"))
+}
+fn catalog(st:&mut Statement,kind:u32,filters:[Option<String>;4],include:bool)->R<Ret>{
+    let mut packet=vec![u8::from(include)];
+    for p in filters{
+        if let Some(p)=p{
+            if p.len()>4096{return Err(fault("HY090","catalog pattern byte limit"));}
+            packet.extend_from_slice(&(p.len() as u32).to_le_bytes());packet.extend_from_slice(p.as_bytes());
+        }else{packet.extend_from_slice(&u32::MAX.to_le_bytes());}
+    }
+    st.result=None;
+    let id=st.with_conn(|c|{
+        let id=c.id()?;handle(|out|unsafe{rd_catalog(id,kind,packet.as_ptr(),packet.len(),out)})
+    })?;
+    st.result=Some(Rows::new(id)?);Ok(SUCCESS)
+}
+fn tables(st:&mut Statement,cat:Option<String>,schema:Option<String>,table:Option<String>,types:Option<String>)->R<Ret>{
+    let (c,s,t,k)=(cat.as_deref(),schema.as_deref(),table.as_deref(),types.as_deref());
+    if c==Some("%")&&s==Some("")&&t==Some(""){return catalog(st,10,[None,None,None,None],true);}
+    if c==Some("")&&s==Some("%")&&t==Some(""){return catalog(st,5,[None,None,None,None],true);}
+    if c==Some("")&&s==Some("")&&t==Some("")&&k==Some("%"){return catalog(st,9,[None,None,None,None],true);}
+    let include=k.map_or(true,|k|k.is_empty()||k.split(',').any(|v|v.trim().trim_matches('\'').eq_ignore_ascii_case("TABLE")));
+    catalog(st,3,[cat,schema,table,None],include)
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLTables(h:H,c:*const u8,cn:i16,s:*const u8,sn:i16,t:*const u8,tn:i16,k:*const u8,kn:i16)->Ret{
+    call(h,STMT,|st|unsafe{tables(stmt(st)?,opt_a(c,cn)?,opt_a(s,sn)?,opt_a(t,tn)?,opt_a(k,kn)?)})
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLTablesA(h:H,c:*const u8,cn:i16,s:*const u8,sn:i16,t:*const u8,tn:i16,k:*const u8,kn:i16)->Ret{
+    unsafe{SQLTables(h,c,cn,s,sn,t,tn,k,kn)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLTablesW(h:H,c:*const u16,cn:i16,s:*const u16,sn:i16,t:*const u16,tn:i16,k:*const u16,kn:i16)->Ret{
+    call(h,STMT,|st|unsafe{tables(stmt(st)?,opt_w(c,cn)?,opt_w(s,sn)?,opt_w(t,tn)?,opt_w(k,kn)?)})
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColumns(h:H,c:*const u8,cn:i16,s:*const u8,sn:i16,t:*const u8,tn:i16,k:*const u8,kn:i16)->Ret{
+    call(h,STMT,|st|unsafe{catalog(stmt(st)?,4,[opt_a(c,cn)?,opt_a(s,sn)?,opt_a(t,tn)?,opt_a(k,kn)?],true)})
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColumnsA(h:H,c:*const u8,cn:i16,s:*const u8,sn:i16,t:*const u8,tn:i16,k:*const u8,kn:i16)->Ret{
+    unsafe{SQLColumns(h,c,cn,s,sn,t,tn,k,kn)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColumnsW(h:H,c:*const u16,cn:i16,s:*const u16,sn:i16,t:*const u16,tn:i16,k:*const u16,kn:i16)->Ret{
+    call(h,STMT,|st|unsafe{catalog(stmt(st)?,4,[opt_w(c,cn)?,opt_w(s,sn)?,opt_w(t,tn)?,opt_w(k,kn)?],true)})
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLPrimaryKeys(h:H,c:*const u8,cn:i16,s:*const u8,sn:i16,t:*const u8,tn:i16)->Ret{
+    call(h,STMT,|st|unsafe{catalog(stmt(st)?,11,[exact_pattern(opt_a(c,cn)?),exact_pattern(opt_a(s,sn)?),exact_pattern(opt_a(t,tn)?),None],true)})
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLPrimaryKeysA(h:H,c:*const u8,cn:i16,s:*const u8,sn:i16,t:*const u8,tn:i16)->Ret{
+    unsafe{SQLPrimaryKeys(h,c,cn,s,sn,t,tn)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLPrimaryKeysW(h:H,c:*const u16,cn:i16,s:*const u16,sn:i16,t:*const u16,tn:i16)->Ret{
+    call(h,STMT,|st|unsafe{catalog(stmt(st)?,11,[exact_pattern(opt_w(c,cn)?),exact_pattern(opt_w(s,sn)?),exact_pattern(opt_w(t,tn)?),None],true)})
+}
+#[cfg(test)]
+mod catalog_tests{
+    use super::*;
+    #[test]fn metadata_shapes_and_fetch(){unsafe{
+        let(mut e,mut c,mut s)=(std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
+        assert_eq!(SQLAllocHandle(ENV,std::ptr::null_mut(),&mut e),SUCCESS);
+        assert_eq!(SQLAllocHandle(DBC,e,&mut c),SUCCESS);
+        let cs=b"Database=:memory:";assert_eq!(SQLDriverConnect(c,std::ptr::null_mut(),cs.as_ptr(),cs.len() as i16,std::ptr::null_mut(),0,std::ptr::null_mut(),0),SUCCESS);
+        assert_eq!(SQLAllocHandle(STMT,c,&mut s),SUCCESS);
+        let q=b"CREATE TABLE t(id BIGINT PRIMARY KEY,d DECIMAL(20,4))";assert_eq!(SQLExecDirect(s,q.as_ptr(),q.len() as i32),SUCCESS);
+        let n=std::ptr::null();let t=b"t";
+        assert_eq!(SQLColumns(s,n,0,n,0,t.as_ptr(),1,n,0),SUCCESS);
+        let mut cols=0;assert_eq!(SQLNumResultCols(s,&mut cols),SUCCESS);assert_eq!(cols,18);
+        assert_eq!(SQLFetch(s),SUCCESS);
+        assert_eq!(SQLPrimaryKeys(s,n,0,n,0,t.as_ptr(),1),SUCCESS);
+        assert_eq!(SQLFetch(s),SUCCESS);
+        assert_eq!(SQLFreeHandle(STMT,s),SUCCESS);assert_eq!(SQLDisconnect(c),SUCCESS);
+        assert_eq!(SQLFreeHandle(DBC,c),SUCCESS);assert_eq!(SQLFreeHandle(ENV,e),SUCCESS);
+    }}
 }

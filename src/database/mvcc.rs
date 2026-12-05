@@ -8,6 +8,7 @@ use std::collections::{BTreeMap,BTreeSet};
 use std::path::Path;
 use std::sync::{Arc,Condvar,Mutex,MutexGuard,atomic::{AtomicU64,AtomicUsize,Ordering}};
 pub(super) mod row_merge;
+mod catalog;
 
 pub(super) fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
     Ok(Entry{names:e.names.clone(),types:e.types.clone(),rows:e.rows,
