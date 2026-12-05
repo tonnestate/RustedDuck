@@ -468,14 +468,15 @@ impl Part{
     pub(crate) fn parse(text:&str)->Option<Self>{
         use Part::*;
         Some(match text.to_ascii_lowercase().as_str(){
-            "year"|"years"|"y"=>Year,"quarter"|"quarters"=>Quarter,"month"|"months"=>Month,
-            "week"|"weeks"=>Week,"isoyear"=>IsoYear,"yearweek"=>YearWeek,
-            "day"|"days"|"dayofmonth"=>Day,"doy"|"dayofyear"=>DayOfYear,
-            "dow"|"dayofweek"=>DayOfWeek,"isodow"=>IsoDayOfWeek,
-            "hour"|"hours"=>Hour,"minute"|"minutes"=>Minute,"second"|"seconds"=>Second,
-            "millisecond"|"milliseconds"=>Millisecond,"microsecond"|"microseconds"=>Microsecond,
-            "nanosecond"|"nanoseconds"=>Nanosecond,"decade"|"decades"=>Decade,"century"|"centuries"=>Century,
-            "millennium"|"millennia"=>Millennium,"era"=>Era,"timezone"=>Timezone,
+            "year"|"years"|"y"|"yr"|"yrs"=>Year,"quarter"|"quarters"=>Quarter,"month"|"months"|"mon"|"mons"=>Month,
+            "week"|"weeks"|"w"=>Week,"isoyear"=>IsoYear,"yearweek"=>YearWeek,
+            "day"|"days"|"d"|"dayofmonth"=>Day,"doy"|"dayofyear"=>DayOfYear,
+            "dow"|"dayofweek"|"weekday"=>DayOfWeek,"isodow"=>IsoDayOfWeek,
+            "hour"|"hours"|"h"|"hr"|"hrs"=>Hour,"minute"|"minutes"|"m"|"min"|"mins"=>Minute,"second"|"seconds"|"s"|"sec"|"secs"=>Second,
+            "millisecond"|"milliseconds"|"ms"|"msec"|"msecs"|"msecond"|"mseconds"=>Millisecond,
+            "microsecond"|"microseconds"|"us"|"usec"|"usecs"|"usecond"|"useconds"=>Microsecond,
+            "nanosecond"|"nanoseconds"=>Nanosecond,"decade"|"decades"|"dec"|"decs"=>Decade,"century"|"centuries"|"cent"|"c"=>Century,
+            "millennium"|"millennia"|"millenniums"|"millenia"|"millenium"|"mil"|"mils"=>Millennium,"era"=>Era,"timezone"=>Timezone,
             "timezone_hour"=>TimezoneHour,"timezone_minute"=>TimezoneMinute,
             _=>return None,
         })
@@ -1478,5 +1479,53 @@ mod interval_scale_tests{
         assert_eq!(Interval{months:0,days:0,micros:5}.scale_float(0.5),Ok(Interval{months:0,days:0,micros:2}));
         assert!(v.scale_float(f64::NAN).is_err());
         assert!(v.scale_float(f64::INFINITY).is_err());
+    }
+}
+
+
+/// Temporal infinity uses reserved physical endpoints rather than a
+/// floating-point conversion. DATE has a distinct 32-bit domain.
+pub(crate) fn infinity_coordinate(ty:LogicalType,value:i64)->Option<bool>{
+    match ty{
+        LogicalType::Date=>Some(value==i64::from(i32::MIN)||value==i64::from(i32::MAX)),
+        LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|
+        LogicalType::TimestampNs|LogicalType::TimestampTz=>Some(value==i64::MIN||value==i64::MAX),
+        _=>None,
+    }
+}
+
+#[cfg(test)]
+mod date_part_alias_and_infinity_tests{
+    use super::*;
+    #[test]
+    fn documented_unit_synonyms(){
+        use Part::*;
+        let families:&[(Part,&[&str])]=&[
+            (Year,&["year","years","y","yr","yrs"]),(Month,&["month","months","mon","mons"]),
+            (Day,&["day","days","d","dayofmonth"]),(Week,&["week","weeks","w"]),
+            (DayOfWeek,&["dow","dayofweek","weekday"]),(Hour,&["hour","hours","hr","hrs","h"]),
+            (Minute,&["minute","minutes","min","mins","m"]),(Second,&["second","seconds","sec","secs","s"]),
+            (Millisecond,&["millisecond","milliseconds","ms","msec","msecs","msecond","mseconds"]),
+            (Microsecond,&["microsecond","microseconds","us","usec","usecs","usecond","useconds"]),
+            (Decade,&["decade","decades","dec","decs"]),(Century,&["century","centuries","cent","c"]),
+            (Millennium,&["millennium","millennia","millenniums","millenia","millenium","mil","mils"]),
+        ];
+        for (part,aliases) in families{for alias in *aliases{
+            assert_eq!(Part::parse(alias),Some(*part));
+            assert_eq!(Part::parse(&alias.to_ascii_uppercase()),Some(*part));
+        }}
+        assert_eq!(Part::parse("invalid unit"),None);
+    }
+    #[test]
+    fn date_and_timestamp_endpoints_have_distinct_widths(){
+        assert_eq!(infinity_coordinate(LogicalType::Date,i64::from(i32::MAX)),Some(true));
+        assert_eq!(infinity_coordinate(LogicalType::Date,i64::from(i32::MIN)),Some(true));
+        for ty in [LogicalType::Timestamp,LogicalType::TimestampS,LogicalType::TimestampMs,LogicalType::TimestampNs,LogicalType::TimestampTz]{
+            assert_eq!(infinity_coordinate(ty,i64::MAX),Some(true));
+            assert_eq!(infinity_coordinate(ty,i64::MIN),Some(true));
+            assert_eq!(infinity_coordinate(ty,i64::from(i32::MAX)),Some(false));
+            assert_eq!(infinity_coordinate(ty,0),Some(false));
+        }
+        assert_eq!(infinity_coordinate(LogicalType::Interval,i64::MAX),None);
     }
 }
