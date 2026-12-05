@@ -1,7 +1,9 @@
 //! Node-API adapter. All SQL execution is owned by the native Rust engine.
 //! No JS SQL parser, embedded DuckDB runtime, or separate storage layer.
 use napi::{Env,JsObject,Result,Task,Error,Status};
-use napi::bindgen_prelude::{AsyncTask,BigInt};
+use napi::bindgen_prelude::{AsyncTask,BigInt,Buffer};
+use rd::database::arrow::{self,ArrowSqlScan,IpcScanSource,RecordBatch,RecordBatchReader};
+use arrow_array::RecordBatchIterator;
 use napi_derive::napi;
 use rd::database::{DatabaseError,Limits,MvccDatabase,ParameterValue,PreparedSql,ResultSet,SqlConnection};
 use rd::types::LogicalType;
@@ -115,6 +117,23 @@ impl Connection{
     #[napi]
     pub fn close(&self)->Result<AsyncTask<ControlTask>>{ControlTask::schedule(&self.shared,Control::Close)}
     #[napi]
+    pub fn register_arrow_ipc(&self,name:String,bytes:Buffer)->Result<AsyncTask<ArrowRegistrationTask>>{
+        if bytes.len()>256*1024*1024{return Err(invalid("Arrow IPC byte limit"));}
+        let permit=self.shared.acquire()?;
+        Ok(AsyncTask::new(ArrowRegistrationTask{permit:Some(permit),name,bytes:Some(bytes.to_vec())}))
+    }
+    #[napi]
+    pub fn unregister_arrow(&self,name:String)->Result<AsyncTask<ArrowRegistrationTask>>{
+        let permit=self.shared.acquire()?;
+        Ok(AsyncTask::new(ArrowRegistrationTask{permit:Some(permit),name,bytes:None}))
+    }
+    #[napi]
+    pub fn query_arrow_stream(&self,sql:String)->Result<AsyncTask<ArrowOpenTask>>{
+        if sql.len()>16*1024*1024{return Err(invalid("SQL byte limit"));}
+        let permit=self.shared.acquire()?;
+        Ok(AsyncTask::new(ArrowOpenTask{permit:Some(permit),sql}))
+    }
+    #[napi]
     pub fn transaction_state(&self)->Result<String>{
         let _permit=self.shared.acquire()?;
         let guard=self.shared.connection.lock().map_err(|_|poisoned())?;
@@ -197,6 +216,101 @@ impl Task for ControlTask{
     fn resolve(&mut self,_env:Env,output:bool)->Result<bool>{Ok(output)}
 }
 
+// IPC avoids holding JavaScript-owned buffers or callbacks inside the
+// native session. Each emitted Buffer is a standalone standard IPC stream.
+struct BoundedIpc(Vec<u8>);
+impl std::io::Write for BoundedIpc{
+    fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
+        if self.0.len().saturating_add(bytes.len())>256*1024*1024{
+            return Err(std::io::Error::other("Arrow IPC output byte limit"));
+        }
+        self.0.extend_from_slice(bytes);Ok(bytes.len())
+    }
+    fn flush(&mut self)->std::io::Result<()>{Ok(())}
+}
+fn ipc<R:RecordBatchReader>(reader:R)->Result<Vec<u8>>{
+    let mut out=BoundedIpc(Vec::new());
+    arrow::write_arrow_stream(&mut out,reader).map_err(|e|fail(e.to_string()))?;
+    Ok(out.0)
+}
+pub struct ArrowRegistrationTask{permit:Option<Permit>,name:String,bytes:Option<Vec<u8>>}
+impl Task for ArrowRegistrationTask{
+    type Output=bool;
+    type JsValue=bool;
+    fn compute(&mut self)->Result<bool>{
+        let permit=self.permit.take().ok_or_else(||fail("operation already executed"))?;
+        let source=self.bytes.take().map(IpcScanSource::try_new).transpose().map_err(|e|fail(e.to_string()))?;
+        let mut guard=permit.0.connection.lock().map_err(|_|poisoned())?;
+        let c=guard.as_mut().ok_or_else(||fail("connection is closed"))?;
+        if let Some(source)=source{c.register_arrow_source(&self.name,Arc::new(source))}
+        else{c.unregister_arrow(&self.name)}.map_err(engine)?;
+        Ok(true)
+    }
+    fn resolve(&mut self,_env:Env,output:bool)->Result<bool>{Ok(output)}
+}
+pub struct ArrowOpenTask{permit:Option<Permit>,sql:String}
+impl Task for ArrowOpenTask{
+    type Output=(ArrowSqlScan,Vec<u8>);
+    type JsValue=ArrowStreamResult;
+    fn compute(&mut self)->Result<Self::Output>{
+        let permit=self.permit.take().ok_or_else(||fail("operation already executed"))?;
+        let mut guard=permit.0.connection.lock().map_err(|_|poisoned())?;
+        let c=guard.as_mut().ok_or_else(||fail("connection is closed"))?;
+        let reader=c.query_arrow_stream(&self.sql).map_err(engine)?;
+        let schema=ipc(RecordBatchIterator::new(Vec::<std::result::Result<RecordBatch,_>>::new(),reader.schema()))?;
+        Ok((reader,schema))
+    }
+    fn resolve(&mut self,_env:Env,(reader,schema):Self::Output)->Result<Self::JsValue>{
+        Ok(ArrowStreamResult{state:Arc::new(ArrowStreamState{reader:Mutex::new(Some(reader)),busy:AtomicBool::new(false)}),schema})
+    }
+}
+struct ArrowStreamState{reader:Mutex<Option<ArrowSqlScan>>,busy:AtomicBool}
+struct ArrowPermit(Arc<ArrowStreamState>);
+impl Drop for ArrowPermit{fn drop(&mut self){self.0.busy.store(false,Ordering::Release);}}
+impl ArrowStreamState{
+    fn acquire(self:&Arc<Self>)->Result<ArrowPermit>{
+        self.busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).map_err(|_|fail("Arrow stream busy"))?;
+        Ok(ArrowPermit(self.clone()))
+    }
+}
+#[napi]
+pub struct ArrowStreamResult{state:Arc<ArrowStreamState>,schema:Vec<u8>}
+#[napi]
+impl ArrowStreamResult{
+    #[napi]
+    pub fn schema_ipc(&self)->Buffer{self.schema.clone().into()}
+    #[napi]
+    pub fn fetch_next_ipc(&self)->Result<AsyncTask<ArrowNextTask>>{
+        Ok(AsyncTask::new(ArrowNextTask{permit:Some(self.state.acquire()?)}))
+    }
+    #[napi]
+    pub fn close(&self)->Result<()>{
+        let _permit=self.state.acquire()?;
+        self.state.reader.lock().map_err(|_|poisoned())?.take();
+        Ok(())
+    }
+}
+pub struct ArrowNextTask{permit:Option<ArrowPermit>}
+impl Task for ArrowNextTask{
+    type Output=Option<Vec<u8>>;
+    type JsValue=Option<Buffer>;
+    fn compute(&mut self)->Result<Self::Output>{
+        let permit=self.permit.take().ok_or_else(||fail("operation already executed"))?;
+        let mut reader=permit.0.reader.lock().map_err(|_|poisoned())?;
+        let Some(stream)=reader.as_mut()else{return Ok(None);};
+        let batch=match stream.next(){
+            Some(Ok(batch))=>batch,
+            Some(Err(e))=>{reader.take();return Err(fail(e.to_string()));}
+            None=>{reader.take();return Ok(None);}
+        };
+        let schema=batch.schema();
+        match ipc(RecordBatchIterator::new(vec![Ok(batch)],schema)){
+            Ok(bytes)=>Ok(Some(bytes)),Err(e)=>{reader.take();Err(e)}
+        }
+    }
+    fn resolve(&mut self,_env:Env,output:Self::Output)->Result<Self::JsValue>{Ok(output.map(Into::into))}
+}
+
 #[napi(object)]
 pub struct ColumnInfo{
     pub name:String,pub logical_type:String,pub precision:Option<u32>,pub scale:Option<u32>,
@@ -253,6 +367,19 @@ impl QueryResult{
         }
         // Conversion failure does not consume any rows.
         self.position=end;Ok(out)
+    }
+    #[napi]
+    pub fn fetch_arrow_ipc(&mut self,count:Option<u32>)->Result<Buffer>{
+        let (types,r)=self.result.as_ref().ok_or_else(||fail("result is closed"))?;
+        let ResultSet::Rows{columns,rows}=r else{return Err(invalid("result has no rows"));};
+        let count=count.unwrap_or(4096);
+        if count>4096{return Err(invalid("Arrow fetch limit is 4096 rows"));}
+        let end=self.position.saturating_add(count as usize).min(rows.len());
+        let subset=ResultSet::Rows{columns:columns.clone(),rows:rows[self.position..end].to_vec()};
+        let batch=arrow::result_to_arrow(types,&subset,0).map_err(engine)?;
+        let schema=batch.schema();
+        let bytes=ipc(RecordBatchIterator::new(vec![Ok(batch)],schema))?;
+        self.position=end;Ok(bytes.into())
     }
     #[napi(getter)]
     pub fn remaining(&self)->Result<BigInt>{
