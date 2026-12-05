@@ -85,6 +85,7 @@ fn from_field(f:&Field,depth:usize)->Result<T,ArrowError>{
         let mut members=Vec::new();
         for (_,child) in groups.iter(){
             if is_null_arm(child){continue;}
+            if child.metadata().contains_key(WIDE_UNION)||!matches!(child.data_type(),DataType::Union(_,UnionMode::Dense)){return Err(mismatch());}
             let T::Union(chunk)=from_field(child,depth)?else{return Err(mismatch());};
             members.extend(chunk);
             if members.len()>255{return Err(invalid("wide union member limit"));}
