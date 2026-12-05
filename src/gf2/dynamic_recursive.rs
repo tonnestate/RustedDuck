@@ -2512,6 +2512,11 @@ pub struct SymbolicQuadraticStats{
     pub quadratic_equations:usize,
     pub cubic_equations:usize,
     pub private_eliminations:usize,
+    /// Shared nonlinear definitions solved by a bijective substitution.
+    pub nonlinear_eliminations:usize,
+    pub nonlinear_trials:usize,
+    pub nonlinear_work:usize,
+    pub branch_nonlinear_eliminations:usize,
     pub unsupported_factors:usize,
     pub affine_eliminations:usize,
     pub polynomial_xors:usize,
@@ -2705,6 +2710,175 @@ fn private_phase_row(basis:&BTreeMap<PhaseTerm,SparsePhase>,m:&mut TransferMeter
     Ok(occurrences.into_values().find_map(|(n,key)|if n==1{key}else{None}))
 }
 
+
+/// Exact nonlinear substitutions over the Boolean polynomial ring.
+/// Temporary monomials can have degree up to five. They are retained
+/// until all XOR cancellation is complete; only the final nonzero
+/// monomials are subject to the live degree-three limit.
+fn phase_variables(t:PhaseTerm)->Vec<usize>{
+    match t{
+        PhaseTerm::Constant=>Vec::new(),
+        PhaseTerm::Linear(a)=>vec![a],
+        PhaseTerm::Pair(a,b)=>vec![a,b],
+        PhaseTerm::Triple(a,b,c)=>vec![a,b,c],
+    }
+}
+
+fn phase_has_variable(t:PhaseTerm,v:usize)->bool{
+    match t{
+        PhaseTerm::Constant=>false,
+        PhaseTerm::Linear(a)=>a==v,
+        PhaseTerm::Pair(a,b)=>a==v||b==v,
+        PhaseTerm::Triple(a,b,c)=>a==v||b==v||c==v,
+    }
+}
+
+fn phase_term_cost(t:PhaseTerm)->usize{
+    match t{
+        PhaseTerm::Constant=>1,
+        PhaseTerm::Linear(_)=>2,
+        PhaseTerm::Pair(..)=>3,
+        PhaseTerm::Triple(..)=>4,
+    }
+}
+
+/// Weighted monomial count: a structural size proxy, not a time
+/// estimate. Higher-degree terms cost more than linear terms.
+fn phase_row_cost(row:&SparsePhase,m:&mut TransferMeter)->Result<usize,Gf2Error>{
+    m.work(row.len())?;
+    row.iter().try_fold(0usize,|n,&t|n.checked_add(phase_term_cost(t))
+        .ok_or(Gf2Error::StateBudget))
+}
+
+fn toggle_expanded_phase(out:&mut BTreeSet<Vec<usize>>,term:Vec<usize>,
+    m:&mut TransferMeter)->Result<(),Gf2Error>
+{
+    m.work(1+term.len())?;
+    if !out.remove(&term){out.insert(term);}
+    Ok(())
+}
+
+fn substitute_shared_phase(row:&SparsePhase,pivot:usize,rhs:&SparsePhase,
+    m:&mut TransferMeter)->Result<Option<SparsePhase>,Gf2Error>
+{
+    // Reject a cyclic definition before forming any product.
+    for &term in rhs{
+        m.work(1)?;
+        if phase_has_variable(term,pivot){return Err(Gf2Error::NonIntegral);}
+    }
+    let mut expanded=BTreeSet::<Vec<usize>>::new();
+    for &term in row{
+        m.work(1)?;
+        let mut vars=phase_variables(term);
+        if let Ok(p)=vars.binary_search(&pivot){
+            vars.remove(p);
+            for &r in rhs{
+                m.work(1+vars.len())?;
+                let mut product=vars.clone();
+                product.extend(phase_variables(r));
+                // Boolean squarefree normalization x_i^2=x_i.
+                product.sort_unstable();
+                product.dedup();
+                toggle_expanded_phase(&mut expanded,product,m)?;
+            }
+        }else{toggle_expanded_phase(&mut expanded,vars,m)?;}
+    }
+    let mut result=SparsePhase::new();
+    for vars in expanded{
+        m.work(1+vars.len())?;
+        let t=match vars.as_slice(){
+            []=>PhaseTerm::Constant,
+            &[a]=>PhaseTerm::Linear(a),
+            &[a,b]=>PhaseTerm::Pair(a,b),
+            &[a,b,c]=>PhaseTerm::Triple(a,b,c),
+            _=>return Ok(None),
+        };
+        result.insert(t);
+    }
+    Ok(Some(result))
+}
+
+const MAX_SHARED_PHASE_TRIALS:usize=64;
+
+struct SharedPhaseRewrite{
+    rows:Vec<SparsePhase>,
+}
+
+/// Try a linear occurrence in a nonlinear equation as a definition.
+/// It is essential that the pivot occur nowhere else in that same
+/// equation. Substitution then gives a one-to-one extension of the
+/// remaining solutions. Other equations may contain the pivot in
+/// arbitrary supported monomials, and each is rewritten exactly.
+fn find_shared_phase_rewrite(basis:&BTreeMap<PhaseTerm,SparsePhase>,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)
+    ->Result<Option<SharedPhaseRewrite>,Gf2Error>
+{
+    let mut before=0usize;
+    for row in basis.values(){
+        before=before.checked_add(phase_row_cost(row,m)?).ok_or(Gf2Error::StateBudget)?;
+    }
+    for (&key,row) in basis{
+        for &term in row{
+            m.work(1)?;
+            let PhaseTerm::Linear(pivot)=term else{continue;};
+            m.work(row.len())?;
+            if row.iter().any(|&t|t!=term&&phase_has_variable(t,pivot)){continue;}
+            if stats.nonlinear_trials>=MAX_SHARED_PHASE_TRIALS{return Ok(None);}
+            stats.nonlinear_trials+=1;
+            m.work(row.len())?;
+            let mut rhs=row.clone();
+            if !rhs.remove(&term){return Err(Gf2Error::NonIntegral);}
+            let mut next=Vec::with_capacity(basis.len().saturating_sub(1));
+            let mut after=0usize;
+            let mut admissible=true;
+            for (&other,source) in basis{
+                m.work(1)?;
+                if other==key{continue;}
+                let Some(rewritten)=substitute_shared_phase(source,pivot,&rhs,m)?
+                    else{admissible=false;break;};
+                after=after.checked_add(phase_row_cost(&rewritten,m)?)
+                    .ok_or(Gf2Error::StateBudget)?;
+                if after>=before{admissible=false;break;}
+                if !rewritten.is_empty(){next.push(rewritten);}
+            }
+            if admissible&&after<before{return Ok(Some(SharedPhaseRewrite{rows:next}));}
+        }
+    }
+    Ok(None)
+}
+
+/// Optional search cannot consume more than one quarter of the
+/// remaining logical work allowance per fixed-point iteration.
+/// Candidates are detached, and a declined or interrupted search
+/// leaves the echelon system unchanged.
+fn try_shared_phase_rewrite(basis:&BTreeMap<PhaseTerm,SparsePhase>,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)
+    ->Result<Option<SharedPhaseRewrite>,Gf2Error>
+{
+    if stats.nonlinear_trials>=MAX_SHARED_PHASE_TRIALS{return Ok(None);}
+    let allowance=m.budget.work.saturating_sub(m.stats.work)/4;
+    if allowance==0{return Ok(None);}
+    let mut trial=TransferMeter{
+        budget:PairwiseTransferBudget{work:allowance,..m.budget},
+        stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
+    };
+    let candidate=find_shared_phase_rewrite(basis,stats,&mut trial);
+    let charged=trial.stats.work.min(allowance);
+    stats.nonlinear_work=stats.nonlinear_work.checked_add(charged).ok_or(Gf2Error::StateBudget)?;
+    m.work(charged)?;
+    match candidate{
+        Ok(result)=>Ok(result),
+        Err(Gf2Error::StateBudget)=>Ok(None),
+        Err(e)=>Err(e),
+    }
+}
+
+fn phase_removed_dimensions(stats:&SymbolicQuadraticStats)->Result<usize,Gf2Error>{
+    stats.affine_eliminations.checked_add(stats.private_eliminations)
+        .and_then(|n|n.checked_add(stats.nonlinear_eliminations))
+        .ok_or(Gf2Error::StateBudget)
+}
+
 fn sparse_phase_fixed_point(mut rows:Vec<SparsePhase>,stats:&mut SymbolicQuadraticStats,
     private:bool,m:&mut TransferMeter)->Result<Option<Vec<SparsePhase>>,Gf2Error>
 {
@@ -2721,7 +2895,19 @@ fn sparse_phase_fixed_point(mut rows:Vec<SparsePhase>,stats:&mut SymbolicQuadrat
                     basis.remove(&key).ok_or(Gf2Error::NonIntegral)?;
                     stats.private_eliminations=stats.private_eliminations.checked_add(1)
                         .ok_or(Gf2Error::StateBudget)?;
+                    if phase_removed_dimensions(stats)?>stats.coordinate_rank{
+                        return Err(Gf2Error::NonIntegral);
+                    }
                     rows=basis.into_values().collect();
+                    continue;
+                }
+                if let Some(rewrite)=try_shared_phase_rewrite(&basis,stats,m)?{
+                    stats.nonlinear_eliminations=stats.nonlinear_eliminations.checked_add(1)
+                        .ok_or(Gf2Error::StateBudget)?;
+                    if phase_removed_dimensions(stats)?>stats.coordinate_rank{
+                        return Err(Gf2Error::NonIntegral);
+                    }
+                    rows=rewrite.rows;
                     continue;
                 }
             }
@@ -2735,7 +2921,7 @@ fn sparse_phase_fixed_point(mut rows:Vec<SparsePhase>,stats:&mut SymbolicQuadrat
         for row in basis.into_values(){rows.push(substitute_phase_pivot(row,pivot,&rhs,m)?);}
         stats.affine_eliminations=stats.affine_eliminations.checked_add(1)
             .ok_or(Gf2Error::StateBudget)?;
-        if stats.affine_eliminations>stats.coordinate_rank{return Err(Gf2Error::NonIntegral);}
+        if phase_removed_dimensions(stats)?>stats.coordinate_rank{return Err(Gf2Error::NonIntegral);}
     }
 }
 
@@ -2800,8 +2986,7 @@ fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
     let Some(rows)=sparse_phase_fixed_point(rows,&mut stats,cubic&&complete,&mut m)?
         else{return Ok(Some(quadratic_zero(stats,&m)));};
     if !complete{return Ok(None);}
-    let removed=stats.affine_eliminations.checked_add(stats.private_eliminations)
-        .ok_or(Gf2Error::StateBudget)?;
+    let removed=phase_removed_dimensions(&stats)?;
     let free=width.checked_sub(removed).ok_or(Gf2Error::NonIntegral)?;
     stats.residual_phase_rank=rows.len();
     let mut active=phase_coordinates(&rows,&mut m)?;
@@ -2874,8 +3059,13 @@ fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:us
             let Some(next)=sparse_phase_fixed_point(next,&mut local,true,m)?else{continue;};
             stats.polynomial_xors=stats.polynomial_xors.checked_add(local.polynomial_xors)
                 .ok_or(Gf2Error::StateBudget)?;
-            let remaining=free.checked_sub(local.affine_eliminations)
-                .and_then(|n|n.checked_sub(local.private_eliminations))
+            stats.nonlinear_trials=stats.nonlinear_trials.checked_add(local.nonlinear_trials)
+                .ok_or(Gf2Error::StateBudget)?;
+            stats.nonlinear_work=stats.nonlinear_work.checked_add(local.nonlinear_work)
+                .ok_or(Gf2Error::StateBudget)?;
+            stats.branch_nonlinear_eliminations=stats.branch_nonlinear_eliminations
+                .checked_add(local.nonlinear_eliminations).ok_or(Gf2Error::StateBudget)?;
+            let remaining=free.checked_sub(phase_removed_dimensions(&local)?)
                 .ok_or(Gf2Error::NonIntegral)?;
             let mut active=phase_coordinates(&next,m)?;
             let Some(count)=count_sparse_residual(next,&mut active,remaining,stats,m,cubic,depth+1)?
@@ -4382,5 +4572,86 @@ mod tests{
         let got=contract_symbolic_cubic_transfer(3,&opposite,transfer_budget()).unwrap().unwrap();
         assert_eq!(got.value,0);
         assert!(got.stats.contradiction);
+    }
+
+    #[test]
+    fn shared_nonlinear_definition_removes_redundant_equation_without_branching(){
+        // x=ab and ax+b*x=0: after substitution both terms
+        // become ab, so the second equation vanishes.
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let g=[v(3,&[0]),v(3,&[1,2])];
+        // Coordinate order x,a,b. First table is x=ab.
+        let h=[v(3,&[1]),v(3,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,0,1,0,1,0,0,1]},
+            DynamicWeight{forms:&g,weights:&[1,1,1,0]},
+            DynamicWeight{forms:&h,weights:&[1,1,1,1]}];
+        let got=contract_symbolic_cubic_transfer(3,&blocks,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,4);
+        assert_eq!(got.stats.nonlinear_eliminations,1);
+        assert_eq!(got.stats.gauss_sums,0);
+        assert_eq!(got.stats.branch_states,0);
+    }
+
+    #[test]
+    fn shared_definition_substitution_preserves_nontrivial_residual(){
+        // x=ab, ax=0 -> ab=0. Exactly three extensions.
+        let f=[v(4,&[0]),v(4,&[1]),v(4,&[2])];
+        let g=[v(4,&[0]),v(4,&[1])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[3,0,3,0,3,0,0,3]},
+            DynamicWeight{forms:&g,weights:&[5,5,5,0]}];
+        let got=contract_symbolic_cubic_transfer(4,&blocks,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.value,90);
+        assert_eq!(got.stats.nonlinear_eliminations,1);
+        assert_eq!(got.stats.residual_phase_rank,1);
+        assert_eq!(got.stats.gauss_sums,2);
+        assert_eq!(got.value,dynamic::contract(4,&blocks,16).unwrap().value);
+    }
+
+    #[test]
+    fn shared_nonlinear_substitution_checks_degree_after_exact_cancellation(){
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let rhs=[PhaseTerm::Pair(1,2),PhaseTerm::Pair(1,3)].into_iter().collect();
+        let row=[PhaseTerm::Triple(0,2,3)].into_iter().collect();
+        // x*b*c with x=ab+ac gives abc+abc=0.
+        assert_eq!(substitute_shared_phase(&row,0,&rhs,&mut m).unwrap(),
+            Some(SparsePhase::new()));
+        let rhs=[PhaseTerm::Pair(1,2)].into_iter().collect();
+        let row=[PhaseTerm::Triple(0,3,4)].into_iter().collect();
+        assert_eq!(substitute_shared_phase(&row,0,&rhs,&mut m).unwrap(),None);
+        // Two separate terms have identical degree-four expansion.
+        let rhs=[PhaseTerm::Pair(1,2),PhaseTerm::Pair(2,3)].into_iter().collect();
+        let row=[PhaseTerm::Triple(0,1,4),PhaseTerm::Triple(0,3,4)].into_iter().collect();
+        let expected=[PhaseTerm::Triple(1,2,4),PhaseTerm::Triple(2,3,4)].into_iter().collect();
+        assert_eq!(substitute_shared_phase(&row,0,&rhs,&mut m).unwrap(),Some(expected));
+    }
+
+    #[test]
+    fn shared_phase_rewrite_does_not_accept_self_referential_definition(){
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let rhs=[PhaseTerm::Pair(0,1)].into_iter().collect();
+        let row=[PhaseTerm::Linear(0)].into_iter().collect();
+        assert_eq!(substitute_shared_phase(&row,0,&rhs,&mut m),Err(Gf2Error::NonIntegral));
+        let equation=[PhaseTerm::Linear(0),PhaseTerm::Pair(0,1)].into_iter().collect();
+        let basis=[(PhaseTerm::Pair(0,1),equation)].into_iter().collect();
+        let mut stats=SymbolicQuadraticStats{coordinate_rank:2,..Default::default()};
+        assert!(try_shared_phase_rewrite(&basis,&mut stats,&mut m).unwrap().is_none());
+        assert_eq!(stats.nonlinear_trials,0);
+    }
+
+    #[test]
+    fn shared_phase_substitutions_match_all_small_reachable_support_pairs(){
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        let g=[v(3,&[0]),v(3,&[1,2])];
+        for pattern in 0..16usize{
+            let weights:Vec<_>=(0..4).map(|i|((pattern>>i)&1) as u128).collect();
+            let blocks=[DynamicWeight{forms:&f,weights:&[1,0,1,0,1,0,0,1]},
+                DynamicWeight{forms:&g,weights:&weights}];
+            let got=contract_symbolic_cubic_transfer(3,&blocks,transfer_budget()).unwrap().unwrap();
+            assert_eq!(got.value,dynamic::contract(3,&blocks,32).unwrap().value);
+            assert!(got.stats.work<=transfer_budget().work);
+        }
     }
 }
