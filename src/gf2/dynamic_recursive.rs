@@ -2523,6 +2523,13 @@ pub struct SymbolicQuadraticStats{
     pub feedback_checks:usize,
     pub feedback_branches:usize,
     pub feedback_work:usize,
+    /// Exact decomposition of the residual equation hypergraph.
+    pub component_splits:usize,
+    pub component_evaluations:usize,
+    pub maximum_component_rank:usize,
+    pub component_memo_hits:usize,
+    pub component_memo_entries:usize,
+    pub component_memo_terms:usize,
     pub monomial_pin_rows:usize,
     pub unsupported_factors:usize,
     pub affine_eliminations:usize,
@@ -3236,7 +3243,8 @@ fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
     let mut active=phase_coordinates(&rows,&mut m)?;
     stats.residual_coordinates=active.len();
     if active.len()>free{return Err(Gf2Error::NonIntegral);}
-    let Some(count)=count_sparse_residual(rows,&mut active,free,&mut stats,&mut m,cubic,0)?
+    let mut memo=PhaseResidualMemo::default();
+    let Some(count)=count_sparse_residual(rows,&mut active,free,&mut stats,&mut m,cubic,0,&mut memo)?
         else{return Ok(None);};
     let value=scalar.mul(count).value()?;
     stats.work=m.stats.work;
@@ -3259,14 +3267,195 @@ fn phase_coordinates(rows:&[SparsePhase],m:&mut TransferMeter)->Result<BTreeSet<
     Ok(used)
 }
 
+
+/// Partition whole equations, not individual monomials. Terms on
+/// different variable sets inside one equation can still couple
+/// those sets by XOR. Joining all rows sharing any variable gives
+/// disjoint Cartesian solution spaces. A constant-only nonzero row
+/// is handled before this partition (it has no solutions).
+fn residual_component_labels(rows:&[SparsePhase],m:&mut TransferMeter)
+    ->Result<Option<Vec<usize>>,Gf2Error>
+{
+    if rows.len()<2{return Ok(None);}
+    m.work(rows.len())?;
+    let mut union=super::Components::new(rows.len());
+    let mut owners=BTreeMap::<usize,usize>::new();
+    for (i,row) in rows.iter().enumerate(){
+        m.work(1)?;
+        for &term in row{
+            m.work(1)?;
+            visit_phase_variables(term,|v,_|{
+                m.work(1)?;
+                if let Some(&j)=owners.get(&v){union.join(i,j);}
+                else{owners.insert(v,i);}
+                Ok(())
+            })?;
+        }
+    }
+    m.work(rows.len())?;
+    let labels:Vec<_>=(0..rows.len()).map(|i|union.root(i)).collect();
+    if labels.iter().all(|&x|x==labels[0]){Ok(None)}
+    else{Ok(Some(labels))}
+}
+
+const PHASE_MEMO_ENTRIES:usize=256;
+const PHASE_MEMO_TERMS:usize=16_384;
+const PHASE_MEMO_LOCAL_TERMS:usize=256;
+
+#[derive(Clone,Debug,Eq,PartialEq,Ord,PartialOrd)]
+struct PhaseResidualKey{
+    rank:usize,
+    rows:Vec<SparsePhase>,
+}
+
+#[derive(Default)]
+struct PhaseResidualMemo{
+    values:BTreeMap<PhaseResidualKey,TransferNatural>,
+    terms:usize,
+}
+
+/// Canonical under order-preserving renumbering of active coordinates
+/// and reordering of equations. This is intentionally not an
+/// arbitrary graph-isomorphism or polynomial-equivalence oracle.
+/// Equal keys prove identical Boolean systems. No probabilistic
+/// hashes, scalar weights or unused coordinates enter the key.
+fn residual_memo_key(rows:&[SparsePhase],used:&BTreeSet<usize>,m:&mut TransferMeter)
+    ->Result<Option<(PhaseResidualKey,usize)>,Gf2Error>
+{
+    let mut terms=0usize;
+    for row in rows{
+        m.work(1)?;
+        terms=terms.checked_add(row.len().max(1)).ok_or(Gf2Error::StateBudget)?;
+        if terms>PHASE_MEMO_LOCAL_TERMS{return Ok(None);}
+    }
+    let estimate=terms.checked_mul(8).and_then(|n|n.checked_add(used.len()))
+        .ok_or(Gf2Error::StateBudget)?;
+    // Cache discovery is optional. Leave room for actual evaluation.
+    if estimate>m.budget.work.saturating_sub(m.stats.work)/8{return Ok(None);}
+    m.work(estimate)?;
+    let ids:BTreeMap<_,_>=used.iter().enumerate().map(|(i,&v)|(v,i)).collect();
+    let mut normalized=Vec::with_capacity(rows.len());
+    for row in rows{
+        let mut next=SparsePhase::new();
+        for &term in row{
+            let get=|v:&usize|ids.get(v).copied().ok_or(Gf2Error::NonIntegral);
+            let renamed=match term{
+                PhaseTerm::Constant=>PhaseTerm::Constant,
+                PhaseTerm::Linear(a)=>PhaseTerm::Linear(get(&a)?),
+                PhaseTerm::Pair(a,b)=>PhaseTerm::Pair(get(&a)?,get(&b)?),
+                PhaseTerm::Triple(a,b,c)=>PhaseTerm::Triple(get(&a)?,get(&b)?,get(&c)?),
+            };
+            next.insert(renamed);
+        }
+        normalized.push(next);
+    }
+    normalized.sort_unstable();
+    normalized.dedup();
+    Ok(Some((PhaseResidualKey{rank:used.len(),rows:normalized},terms)))
+}
+
+impl PhaseResidualMemo{
+    fn remember(&mut self,key:PhaseResidualKey,terms:usize,value:TransferNatural,
+        stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)->Result<(),Gf2Error>
+    {
+        if self.values.len()>=PHASE_MEMO_ENTRIES
+            ||terms>PHASE_MEMO_TERMS.saturating_sub(self.terms)
+            ||terms>m.budget.work.saturating_sub(m.stats.work){
+            return Ok(());
+        }
+        m.work(terms)?;
+        if self.values.insert(key,value).is_some(){return Err(Gf2Error::NonIntegral);}
+        self.terms=self.terms.checked_add(terms).ok_or(Gf2Error::StateBudget)?;
+        stats.component_memo_entries=self.values.len();
+        stats.component_memo_terms=self.terms;
+        Ok(())
+    }
+}
+
+/// Separate free directions from the actual active residual before
+/// component discovery or memo lookup. The multiplicity of unused
+/// coordinates is applied once at this level, never in the cached
+/// active count. Independent component counts multiply in the
+/// overflow-class semiring, including exact annihilation by zero.
+fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:usize,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,cubic:bool,depth:usize,
+    memo:&mut PhaseResidualMemo)->Result<Option<TransferNatural>,Gf2Error>
+{
+    let rank=used.len();
+    let unused=free.checked_sub(rank).ok_or(Gf2Error::NonIntegral)?;
+    if rows.is_empty(){
+        if rank!=0{return Err(Gf2Error::NonIntegral);}
+        return Ok(Some(transfer_free_multiplier(free)));
+    }
+    for row in &rows{
+        m.work(1)?;
+        if row.len()==1&&row.contains(&PhaseTerm::Constant){
+            return Ok(Some(TransferNatural::ZERO));
+        }
+    }
+    if let Some(labels)=residual_component_labels(&rows,m)?{
+        stats.component_splits=stats.component_splits.checked_add(1)
+            .ok_or(Gf2Error::StateBudget)?;
+        let mut groups=BTreeMap::<usize,Vec<SparsePhase>>::new();
+        for (row,label) in rows.into_iter().zip(labels){
+            m.work(1)?;
+            groups.entry(label).or_default().push(row);
+        }
+        // Verify the exact rank partition before multiplying any
+        // partial result. Empty equations are harmless rank-zero
+        // components. Every nonconstant variable belongs to one.
+        let mut parts=Vec::with_capacity(groups.len());
+        let mut total_rank=0usize;
+        for (_,mut rows) in groups{
+            rows.retain(|row|!row.is_empty());
+            let active=phase_coordinates(&rows,m)?;
+            total_rank=total_rank.checked_add(active.len()).ok_or(Gf2Error::StateBudget)?;
+            parts.push((rows,active));
+        }
+        if total_rank!=rank{return Err(Gf2Error::NonIntegral);}
+        let mut product=transfer_free_multiplier(unused);
+        // Prefer smaller components first to expose cheap zero
+        // certificates, and keep deterministic order for ties.
+        m.work(parts.len())?;
+        parts.sort_by_key(|(_,active)|active.len());
+        for (rows,mut active) in parts{
+            let local_rank=active.len();
+            let Some(value)=count_sparse_residual(rows,&mut active,local_rank,
+                stats,m,cubic,depth,memo)?else{return Ok(None);};
+            product=product.mul(value);
+            if product==TransferNatural::ZERO{break;}
+        }
+        return Ok(Some(product));
+    }
+    stats.maximum_component_rank=stats.maximum_component_rank.max(rank);
+    let key=residual_memo_key(&rows,used,m)?;
+    if let Some((key,_))=&key{
+        if let Some(&value)=memo.values.get(key){
+            stats.component_memo_hits=stats.component_memo_hits.checked_add(1)
+                .ok_or(Gf2Error::StateBudget)?;
+            return Ok(Some(value.mul(transfer_free_multiplier(unused))));
+        }
+    }
+    stats.component_evaluations=stats.component_evaluations.checked_add(1)
+        .ok_or(Gf2Error::StateBudget)?;
+    let Some(value)=count_sparse_connected(rows,used,rank,stats,m,cubic,depth,memo)?
+        else{return Ok(None);};
+    if let Some((key,terms))=key{
+        // A recursive branch may already have populated an
+        // equivalent entry. Only new retained keys are charged.
+        if !memo.values.contains_key(&key){memo.remember(key,terms,value,stats,m)?;}
+    }
+    Ok(Some(value.mul(transfer_free_multiplier(unused))))
+}
+
 /// Count the residual on its free domain. Branches are disjoint,
 /// and each fixed bit removes exactly one free dimension. Count
 /// branch assignments and Gauss sums against one shared allowance.
 /// Branch-local affine/private eliminations are not added to the
 /// top-level eliminated-dimension count. Depth is explicitly capped.
-fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:usize,
-    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,cubic:bool,depth:usize)
-    ->Result<Option<TransferNatural>,Gf2Error>
+fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:usize,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,cubic:bool,depth:usize,
+    memo:&mut PhaseResidualMemo)->Result<Option<TransferNatural>,Gf2Error>
 {
     let rank=used.len();
     if rank>free{return Err(Gf2Error::NonIntegral);}
@@ -3330,7 +3519,7 @@ fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:us
             let remaining=free.checked_sub(phase_removed_dimensions(&local)?)
                 .ok_or(Gf2Error::NonIntegral)?;
             let mut active=phase_coordinates(&next,m)?;
-            let Some(count)=count_sparse_residual(next,&mut active,remaining,stats,m,cubic,depth+1)?
+            let Some(count)=count_sparse_residual(next,&mut active,remaining,stats,m,cubic,depth+1,memo)?
                 else{return Ok(None);};
             sum=sum.add(count);
         }
@@ -5089,5 +5278,126 @@ mod tests{
         assert_eq!(try_feedback_phase_pivot(rows.iter(),&mut stats,&mut m).unwrap(),None);
         assert_eq!(stats.feedback_checks,1);
         assert_eq!(stats.feedback_work,1);
+    }
+
+    #[test]
+    fn residual_components_exceed_global_gauss_width_without_global_expansion(){
+        let n=80usize;
+        let forms:Vec<_>=(0..n).map(|i|[v(2*n,&[2*i]),v(2*n,&[2*i+1])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
+        let got=contract_symbolic_quadratic_transfer(2*n,&blocks,PairwiseTransferBudget{
+            interface_states:2,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,3u128.pow(n as u32));
+        assert_eq!(got.stats.residual_coordinates,160);
+        assert_eq!(got.stats.component_splits,1);
+        assert_eq!(got.stats.component_evaluations,1);
+        assert_eq!(got.stats.maximum_component_rank,2);
+        assert_eq!(got.stats.component_memo_hits,n-1);
+        assert_eq!(got.stats.gauss_sums,2);
+    }
+
+    #[test]
+    fn residual_components_keep_free_multiplicity_outside_the_memo(){
+        let rows:Vec<SparsePhase>=vec![
+            [PhaseTerm::Pair(0,4)].into_iter().collect(),
+            [PhaseTerm::Pair(2,7)].into_iter().collect(),
+        ];
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        let mut used=phase_coordinates(&rows,&mut m).unwrap();
+        let got=count_sparse_residual(rows,&mut used,6,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        assert_eq!(got,36);
+        assert_eq!(stats.component_memo_hits,1);
+        let rows:Vec<SparsePhase>=vec![[PhaseTerm::Pair(8,9)].into_iter().collect()];
+        let mut used=phase_coordinates(&rows,&mut m).unwrap();
+        let got=count_sparse_residual(rows,&mut used,5,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        assert_eq!(got,24);
+        assert_eq!(stats.component_memo_hits,2);
+        assert_eq!(stats.gauss_sums,2);
+    }
+
+    #[test]
+    fn residual_components_never_split_monomials_within_one_equation(){
+        let rows:Vec<SparsePhase>=vec![
+            [PhaseTerm::Pair(0,1),PhaseTerm::Pair(2,3)].into_iter().collect(),
+            [PhaseTerm::Pair(0,1)].into_iter().collect(),
+        ];
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        assert_eq!(residual_component_labels(&rows,&mut m).unwrap(),None);
+        // Different constants are different cache keys.
+        let mut used=phase_coordinates(&rows,&mut m).unwrap();
+        let mut opposite=rows.clone();
+        opposite[0].insert(PhaseTerm::Constant);
+        assert_ne!(residual_memo_key(&rows,&used,&mut m).unwrap(),
+            residual_memo_key(&opposite,&used,&mut m).unwrap());
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        // Direct internal entry receives independent coefficient rows.
+        let got=count_sparse_residual(rows,&mut used,4,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        assert_eq!(got,9);
+    }
+
+    #[test]
+    fn independent_feedback_cycles_reuse_one_local_contraction(){
+        // Each component: x_i=a_i*x_(i+1), four outputs
+        // and four independent control bits. Local count is 17.
+        let groups=10usize;
+        let n=8*groups;
+        let forms:Vec<_>=(0..groups).flat_map(|g|(0..4).map(move|i|{
+            let o=8*g;
+            [v(n,&[o+i]),v(n,&[o+4+i]),v(n,&[o+(i+1)%4])]
+        })).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,1,0,1,0,0,1]}).collect();
+        let got=contract_symbolic_cubic_transfer(n,&blocks,PairwiseTransferBudget{
+            interface_states:2,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,17u128.pow(groups as u32));
+        assert_eq!(got.stats.component_splits,1);
+        assert_eq!(got.stats.maximum_component_rank,8);
+        assert_eq!(got.stats.component_memo_hits,groups-1);
+        assert_eq!(got.stats.feedback_branches,1);
+        assert_eq!(got.stats.branch_states,2);
+        assert_eq!(got.stats.gauss_sums,0);
+    }
+
+    #[test]
+    fn component_memo_preserves_zero_after_unrepresentable_free_multiplier(){
+        let rows:Vec<SparsePhase>=vec![
+            [PhaseTerm::Pair(0,1)].into_iter().collect(),
+            [PhaseTerm::Constant].into_iter().collect(),
+        ];
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        let mut used=phase_coordinates(&rows,&mut m).unwrap();
+        assert_eq!(count_sparse_residual(rows,&mut used,200,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap(),Some(TransferNatural::ZERO));
+        assert_eq!(stats.gauss_sums,0);
+    }
+
+    #[test]
+    fn distinct_component_counts_share_one_state_allowance(){
+        let rows:Vec<SparsePhase>=vec![
+            [PhaseTerm::Pair(0,1)].into_iter().collect(),
+            [PhaseTerm::Pair(2,3),PhaseTerm::Constant].into_iter().collect(),
+        ];
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+            interface_states:3,..transfer_budget()},stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        let mut used=phase_coordinates(&rows,&mut m).unwrap();
+        assert_eq!(count_sparse_residual(rows,&mut used,4,&mut stats,&mut m,false,0,&mut memo),
+            Err(Gf2Error::StateBudget));
+        assert_eq!(stats.gauss_sums,2);
+        assert_eq!(stats.component_memo_hits,0);
     }
 }
