@@ -43,6 +43,8 @@ impl KnowledgeSqlView{
     pub fn at(&self)->CommitId{self.at}
     pub fn digest(&self)->VersionDigest{self.digest}
     pub fn stats(&self)->KnowledgeSqlStats{self.stats}
+    #[cfg(unix)]
+    pub(super) fn into_projection(self)->Database{self.db}
     /// SELECT and SELECT-based CTEs use the native SQL parser/executor.
     /// No statement may mutate this catalog or the originating store.
     pub fn query(&mut self,statement:&str)->Result<ResultSet>{
