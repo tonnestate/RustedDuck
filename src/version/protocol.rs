@@ -810,6 +810,35 @@ fn write_knowledge_sql_value(w:&mut Writer,v:&crate::database::Value)->Result<()
     }
 }
 
+#[cfg(unix)]
+pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,result:&crate::database::ResultSet,max:usize)->Result<Vec<u8>>{
+    let crate::database::ResultSet::Rows{columns,rows}=result else{
+        return Err(MemoryJsonError::Invalid("SQL observation requires rows"));
+    };
+    let mut w=Writer::new(max);
+    w.raw("{\"format\":\"rustedduck/sql-observation/v1\",\"sql_snapshot_digest\":")?;
+    w.hex(snapshot)?;w.raw(",\"sql\":")?;w.string(sql)?;
+    w.raw(",\"columns\":[")?;
+    for (i,column) in columns.iter().enumerate(){if i>0{w.raw(",")?;}w.string(column)?;}
+    w.raw("],\"rows\":[")?;
+    for (i,row) in rows.iter().enumerate(){
+        if i>0{w.raw(",")?;}w.raw("[")?;
+        for (j,value) in row.iter().enumerate(){
+            if j>0{w.raw(",")?;}write_knowledge_sql_value(&mut w,value)?;
+        }
+        w.raw("]")?;
+    }
+    w.raw("]}")?;Ok(w.out.into_bytes())
+}
+#[cfg(unix)]
+pub(super) fn sql_observation_reply(at:CommitId,revision:&Revision,created:bool,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+    w.raw(",\"source\":")?;w.revision(revision)?;
+    w.raw(",\"created\":")?;w.raw(if created{"true"}else{"false"})?;
+    w.raw(",\"assurance\":\"captured_sql_result\"}")?;Ok(w.out)
+}
+
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
