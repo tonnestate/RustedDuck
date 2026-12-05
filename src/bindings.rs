@@ -298,6 +298,24 @@ pub unsafe extern "C" fn rd_arrow_register(id:u64,name:*const u8,len:usize,strea
         Ok(OK)
     })
 }
+/// Transfer an owned CPU stream into a deferred session registration.
+/// Schema is read immediately; batches are consumed only on first access.
+/// The producer must support callbacks from the connection's executing
+/// thread and must not re-enter that connection.
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_arrow_register_lazy(id:u64,name:*const u8,len:usize,stream:*mut ArrowStream)->i32{
+    boundary(||{
+        output(stream)?;
+        let name=unsafe{input(name,len,MAX_PATH)?};
+        let c=connection(id)?;
+        let mut c=c.lock().map_err(|_|poisoned())?;
+        let owned=unsafe{ArrowStream::from_raw(stream)};
+        let reader=ffi::import_stream(owned).map_err(|e|fault(ERROR,e.to_string()))?;
+        c.register_arrow_lazy(name,reader).map_err(db_fault)?;
+        Ok(OK)
+    })
+}
 #[cfg(feature="arrow-ffi")]
 #[no_mangle]
 pub unsafe extern "C" fn rd_arrow_unregister(id:u64,name:*const u8,len:usize)->i32{
@@ -452,6 +470,11 @@ mod tests{
         assert_eq!(rd_arrow_query(c,query.as_ptr(),query.len(),&mut registered),OK);
         assert_eq!(rd_arrow_register(c,b"local".as_ptr(),5,&mut registered,&mut count),OK);
         assert_eq!(count,2);
+        assert_eq!(rd_result_close(execute(c,"SELECT x FROM local")),OK);
+        assert_eq!(rd_arrow_unregister(c,b"local".as_ptr(),5),OK);
+        let mut deferred=ArrowStream::empty();
+        assert_eq!(rd_arrow_query(c,query.as_ptr(),query.len(),&mut deferred),OK);
+        assert_eq!(rd_arrow_register_lazy(c,b"local".as_ptr(),5,&mut deferred),OK);
         assert_eq!(rd_result_close(execute(c,"SELECT x FROM local")),OK);
         assert_eq!(rd_arrow_unregister(c,b"local".as_ptr(),5),OK);
         let mut output=ArrowStream::empty();
