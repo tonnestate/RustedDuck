@@ -183,8 +183,13 @@ impl Connection{
     /// Return a genuinely streamed PyArrow reader for supported SELECTs.
     /// Subsequent iteration owns an independent Rust reader and does not
     /// execute callbacks under the Python connection's mutex.
-    fn query_arrow_stream(&self,py:Python<'_>,sql:String)->PyResult<Py<PyAny>>{
-        let reader=with_connection(py,self.shared.clone(),move|c|c.query_arrow_stream(&sql).map_err(engine_error))?;
+    #[pyo3(signature=(sql,parameters=None))]
+    fn query_arrow_stream(&self,py:Python<'_>,sql:&str,parameters:Option<&Bound<'_,PyAny>>)->PyResult<Py<PyAny>>{
+        let req=request(sql,parameters)?;
+        let reader=with_connection(py,self.shared.clone(),move|c|match req{
+            Request::Direct(sql)=>c.query_arrow_stream(&sql).map_err(engine_error),
+            Request::Prepared(template,values)=>c.query_prepared_arrow_stream(&template,&values).map_err(engine_error),
+        })?;
         Ok(python_stream_reader(py,reader)?.unbind())
     }
     /// Retain the selected MVCC snapshot's immutable table blocks and
@@ -388,6 +393,22 @@ mod arrow_tests{
             let table=reader.call_method0("read_all").unwrap();
             let values=table.call_method1("column",(0,)).unwrap().call_method0("to_pylist").unwrap();
             assert_eq!(values.extract::<Vec<i64>>().unwrap(),vec![3]);
+        });
+    }
+    #[test]
+    #[ignore = "requires installed PyArrow"]
+    fn pyarrow_prepared_native_stream_retains_mvcc_snapshot(){
+        Python::attach(|py|{
+            PyModule::import(py,"pyarrow").unwrap();
+            let c=Py::new(py,connect(py,":memory:".into()).unwrap()).unwrap();
+            let c=c.bind(py);
+            c.call_method1("execute",("CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (1),(2),(3)",)).unwrap();
+            let stream=c.call_method1("query_arrow_stream",("SELECT x FROM t WHERE x >= ? LIMIT 2",vec![2])).unwrap();
+            c.call_method1("execute",("UPDATE t SET x=100 WHERE x=2",)).unwrap();
+            c.call_method0("close").unwrap();
+            let table=stream.call_method0("read_all").unwrap();
+            let values=table.call_method1("column",(0,)).unwrap().call_method0("to_pylist").unwrap();
+            assert_eq!(values.extract::<Vec<i64>>().unwrap(),vec![2,3]);
         });
     }
     #[test]
