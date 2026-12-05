@@ -391,7 +391,7 @@ impl Database{
             // fresh name, so no user table or nested scope is shadowed.
             let mut i=backups.len();
             let name=loop{
-                let name=format!(".json_source_{i}");
+                let name=format!("\0.json_source_{i}");
                 if !self.catalog.contains_key(&name){break name;}
                 i=i.checked_add(1).ok_or_else(||error("JSON relation name overflow"))?;
             };
@@ -481,13 +481,13 @@ impl Database{
             blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
         }
         let visible_left=left.names.clone();
-        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut names=visible_left.clone();names.push("\0.json_correlation".into());
         let mut types=left.types.clone();types.push(LogicalType::BigInt);
         let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
             defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
         let mut names=right_names.clone();names.push("_rd_json_correlation".into());
         let mut right_entry=self.build_cte(names,right_types,right_rows)?;
-        *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?=".json_correlation".into();
+        *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?="\0.json_correlation".into();
         self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
     }
     fn install_correlated_sources(&mut self,s:&mut Select,left_entry:Entry,right_entry:Entry,visible_left:Vec<String>,right_names:Vec<String>,_cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
@@ -505,10 +505,10 @@ impl Database{
         s.items=items;s.aliases=aliases;s.distinct_args=distinct;
         for (i,entry) in [left_entry,right_entry].into_iter().enumerate(){
             let mut ordinal=backups.len();
-            let name=loop{let name=format!(".correlated_source_{ordinal}");if !self.catalog.contains_key(&name){break name;}ordinal=ordinal.checked_add(1).ok_or_else(||error("lateral scope overflow"))?;};
+            let name=loop{let name=format!("\0.correlated_source_{ordinal}");if !self.catalog.contains_key(&name){break name;}ordinal=ordinal.checked_add(1).ok_or_else(||error("lateral scope overflow"))?;};
             self.catalog.insert(name.clone(),entry);s.relations[i].table=name.clone();backups.push((name,None));
         }
-        s.equalities.push((sql::Name{qualifier:Some(left_alias),column:".json_correlation".into()},sql::Name{qualifier:Some(right_alias),column:".json_correlation".into()}));
+        s.equalities.push((sql::Name{qualifier:Some(left_alias),column:"\0.json_correlation".into()},sql::Name{qualifier:Some(right_alias),column:"\0.json_correlation".into()}));
         Ok(())
     }
     fn json_relation(&self,source:sql::JsonSource,cells:&mut usize)->Result<Entry,DatabaseError>{
@@ -527,7 +527,7 @@ impl Database{
         self.build_cte(names,types,rows)
     }
     fn cte_entry(&mut self,cte:Cte,cells:&mut usize)->Result<Entry,DatabaseError>{
-        if cte.recursive&&(cte.key.is_some()||references(self,&cte.source,&cte.name,0)?!=0||references(self,&cte.source,&format!("recurring.{}",cte.name),0)?!=0){return self.recursive_entry(cte,cells);}
+        if cte.recursive&&(cte.key.is_some()||references(self,&cte.source,&cte.name,0)?!=0||references(self,&cte.source,&sql::recurring_name(&cte.name),0)?!=0){return self.recursive_entry(cte,cells);}
         let Cte{name:_,columns,source,recursive:_,key:_,payload:_}=cte;
         if identity(&source){
             let table=&source.relations[0].table;
@@ -574,7 +574,7 @@ impl Database{
     }
     fn recursive_entry_scoped(&mut self,cte:Cte,cells:&mut usize,capture:Option<DependentBinding<'_>>)->Result<Entry,DatabaseError>{
         let Cte{name,columns,mut source,key,payload,..}=cte;
-        let recurring=format!("recurring.{name}");
+        let recurring=sql::recurring_name(&name);
         if source.set_ops.is_empty()||!source.order.is_empty()||source.limit.is_some()||source.offset!=0{
             return Err(error("recursive CTE requires anchor UNION [ALL] recursive term"));
         }
@@ -930,7 +930,7 @@ impl Database{
             s.distinct.as_ref().is_some_and(|v|!v.is_empty()){
             return Err(error("UNNEST currently requires a single input and nonaggregate projection"));
         }
-        if s.relations[0].table==".unnest_unit"{
+        if s.relations[0].table=="\0.unnest_unit"{
             let entry=self.build_cte(vec!["_unit".into()],vec![LogicalType::BigInt],vec![vec![Value::Integer(1)]])?;
             let name=temporary_relation_name(&self.catalog,backups.len(),"unnest_unit")?;
             self.catalog.insert(name.clone(),entry);s.relations[0].table=name.clone();backups.push((name,None));
@@ -1033,7 +1033,7 @@ impl Database{
         let entry=self.build_cte(names.clone(),output_types,output)?;
         let name=temporary_relation_name(&self.catalog,backups.len(),"unnest")?;
         self.catalog.insert(name.clone(),entry);backups.push((name.clone(),None));
-        s.relations=vec![sql::Relation{table:name,alias:".unnest".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}];
+        s.relations=vec![sql::Relation{table:name,alias:"\0.unnest".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}];
         s.items=names.into_iter().map(|column|Item::Column(Name{qualifier:None,column})).collect();
         s.aliases=output_names.into_iter().map(Some).collect();s.distinct_args=vec![false;s.items.len()];s.filter=None;
         Ok(())
@@ -1068,7 +1068,7 @@ pub(super) fn has_outer_chains(s:&Select)->bool{
 }
 fn temporary_relation_name(catalog:&BTreeMap<String,Entry>,mut i:usize,kind:&str)->Result<String,DatabaseError>{
     loop{
-        let name=format!(".{kind}_{i}");
+        let name=format!("\0.{kind}_{i}");
         if !catalog.contains_key(&name){return Ok(name);}
         i=i.checked_add(1).ok_or_else(||error("temporary relation name overflow"))?;
     }
@@ -1153,7 +1153,7 @@ impl Database{
             // Only the parser's private zero-column SELECT/VALUES
             // singleton is shared. User-created range sources retain
             // independent bindings and their declared names.
-            let scalar_unit=relation.alias==".scalar_unit"&&source.args.as_slice()==[Some(1)]&&
+            let scalar_unit=relation.alias=="\0.scalar_unit"&&source.args.as_slice()==[Some(1)]&&
                 source.input_columns.as_slice()==[None]&&source.temporal.is_none()&&!source.inclusive&&
                 !source.ordinality&&source.columns.as_deref().is_some_and(|c|c.len()==1&&c[0]=="_scalar_unit");
             if scalar_unit{
@@ -1436,7 +1436,7 @@ impl Database{
         let unit=self.build_cte(vec!["_unit".into()],vec![LogicalType::BigInt],vec![vec![Value::Integer(1)]])?;
         let name=temporary_relation_name(&self.catalog,backups.len(),"from_unnest_unit")?;
         self.catalog.insert(name.clone(),unit);backups.push((name.clone(),None));
-        let relation=sql::Relation{table:name,alias:".from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None};
+        let relation=sql::Relation{table:name,alias:"\0.from_unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None};
         self.unnest_input_relation(source,relation,false,cells)
     }
     // A dependent schema-only invocation has no row, but still exposes
@@ -1503,7 +1503,7 @@ impl Database{
             blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
         }
         let visible_left=left.names.clone();
-        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut names=visible_left.clone();names.push("\0.json_correlation".into());
         let mut types=left.types.clone();types.push(LogicalType::BigInt);
         let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
             defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
@@ -1512,7 +1512,7 @@ impl Database{
         let hidden=loop{let name=format!("_rd_correlation_{suffix}");if !names.contains(&name){break name;}suffix+=1;};
         names.push(hidden);
         let mut right_entry=self.build_cte(names,right_types,right_rows)?;
-        *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?=".json_correlation".into();
+        *right_entry.names.last_mut().ok_or_else(||error("missing correlation lane"))?="\0.json_correlation".into();
         self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
     }
 }
@@ -1616,11 +1616,11 @@ impl Database{
             left_blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
         }
         let visible_left=left.names.clone();
-        let mut names=visible_left.clone();names.push(".json_correlation".into());
+        let mut names=visible_left.clone();names.push("\0.json_correlation".into());
         let mut types=left.types.clone();types.push(LogicalType::BigInt);
         let left_entry=Entry{names,types,table:crate::query::Table::new(left_width+1,left_blocks)?,rows:left.rows,dictionary:left.dictionary.clone(),
             defaults:vec![None;left_width+1],not_null:vec![false;left.types.len()+1],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
-        let mut names=right_names.clone();names.push(".json_correlation".into());
+        let mut names=right_names.clone();names.push("\0.json_correlation".into());
         let right_entry=Entry{names,types:vec![LogicalType::BigInt;right_width],table:crate::query::Table::new(right_width,right_blocks)?,rows:right_rows,
             dictionary:super::Dictionary::default(),defaults:vec![None;right_width],not_null:vec![true;right_width],checks:Vec::new(),keys:Vec::new(),foreign:Vec::new()};
         self.install_correlated_sources(s,left_entry,right_entry,visible_left,right_names,cells,backups)
@@ -2645,7 +2645,7 @@ impl Database{
                 columns.extend(lanes.into_iter().map(crate::representation::choose));
                 blocks.push(PredicateBlock::from_columns(block.row_count(),columns,cache_limit()).map_err(QueryError::from)?);
             }
-            let mut hidden=format!(".scalar_value_{i}");
+            let mut hidden=format!("\0.scalar_value_{i}");
             while outer.names.contains(&hidden){hidden.push('_');}
             let mut names=outer.names.clone();names.push(hidden.clone());
             let mut types=outer.types.clone();types.push(ty);
@@ -3585,7 +3585,7 @@ impl Database{
             let mut bind_key=|expr:sql::Scalar,side:usize|->Result<sql::Name,DatabaseError>{
                 if let sql::Scalar::Column(n)=&expr{return Ok(n.clone());}
                 let alias=aliases[side].clone();
-                let mut name=format!(".join_key_{}",keys[side].len());
+                let mut name=format!("\0.join_key_{}",keys[side].len());
                 while schemas[side].contains(&name)||keys[side].iter().any(|(n,_)|n==&name){name.push('_');}
                 keys[side].push((name.clone(),expr));
                 Ok(sql::Name{qualifier:Some(alias),column:name})
@@ -3997,7 +3997,7 @@ impl Database{
     }
     fn dependent_dynamic_layout(q:&Select)->bool{
         !q.ctes.is_empty()||q.relations.iter().any(|r|r.derived.is_some()||
-            (r.alias!=".scalar_unit"&&r.series_source.is_some())||r.unnest_source.is_some()||r.json_source.is_some())||
+            (r.alias!="\0.scalar_unit"&&r.series_source.is_some())||r.unnest_source.is_some()||r.json_source.is_some())||
             q.set_ops.iter().any(|(_,rhs)|Self::dependent_dynamic_layout(rhs))
     }
     // Arguments are bound before a table function creates its output.
@@ -4011,7 +4011,7 @@ impl Database{
     fn dependent_series_support(q:&Select,outer:&str,names:&[String])->Option<Vec<usize>>{
         if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty(){return None;}
         let relation=&q.relations[0];
-        if relation.alias==outer||relation.alias==".scalar_unit"{return None;}
+        if relation.alias==outer||relation.alias=="\0.scalar_unit"{return None;}
         let source=relation.series_source.as_ref()?;
         let mut columns=vec![if source.inclusive{"generate_series".to_owned()}else{"range".to_owned()}];
         if source.ordinality{columns.push("ordinality".into());}
@@ -4037,7 +4037,7 @@ impl Database{
         let shadowed=q.relations.iter().any(|r|r.alias==parameter.alias);
         let sole=q.relations.len()==1;
         for relation in &mut q.relations{
-            if relation.alias==".scalar_unit"{continue;}
+            if relation.alias=="\0.scalar_unit"{continue;}
             let Some(mut source)=relation.series_source.take()else{continue;};
             if source.args.len()!=source.input_columns.len(){return Err(error("dependent series argument width mismatch"));}
             for (arg,binding) in source.args.iter_mut().zip(&mut source.input_columns){
@@ -4224,7 +4224,7 @@ impl Database{
                 r.json_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some(){
                 return Err(error("unsupported dependent compound input"));
             }
-            if r.alias==".scalar_unit"&&q.relations.len()==1{
+            if r.alias=="\0.scalar_unit"&&q.relations.len()==1{
                 schemas.push(Vec::new());rows=1;continue;
             }
             if r.series_source.is_some(){return Err(error("dependent compound series not yet supported"));}
@@ -4263,7 +4263,7 @@ impl Database{
         // A noncapturing operand keeps its original FROM and alias
         // scope. A local alias can shadow the outer parameter in one
         // branch without changing the captures of sibling branches.
-        let positional_group=q.relations.len()==1&&q.relations[0].alias==".set_operand"&&
+        let positional_group=q.relations.len()==1&&q.relations[0].alias=="\0.set_operand"&&
             q.relations[0].derived.is_none()&&matches!(q.items.as_slice(),[Item::Star]);
         if positional_group||(explicit&&!Self::qualified_parameter_capture(q,&parameter.alias)){
             if let Some(order)=order{q.order=order;}
@@ -4274,7 +4274,7 @@ impl Database{
             return Ok(());
         }
         Self::bind_dependent_on(q,&parameter.alias,names,types,row)?;
-        if q.relations.len()==1&&q.relations[0].alias==".scalar_unit"{
+        if q.relations.len()==1&&q.relations[0].alias=="\0.scalar_unit"{
             q.relations=vec![parameter.clone()];
         }else{
             let schemas=q.relations.iter().map(|r|self.catalog.get(&r.table).map(|e|e.names.clone())
@@ -4353,7 +4353,7 @@ impl Database{
         let _depth=SubqueryDepth::enter()?;
         let capture=Some((parameter,names,types,row));
         if cte.recursive&&(cte.key.is_some()||references(self,&cte.source,&cte.name,0)?!=0||
-            references(self,&cte.source,&format!("recurring.{}",cte.name),0)?!=0){
+            references(self,&cte.source,&sql::recurring_name(&cte.name),0)?!=0){
             return self.recursive_entry_scoped(cte,cells,capture);
         }
         let Cte{name,columns,source,recursive,key,payload}=cte;
@@ -4386,8 +4386,8 @@ impl Database{
         // definitions: they may have effects or hidden dependencies.
         let dynamic_local=Self::dependent_dynamic_layout(&inner);
         let compound=!inner.set_ops.is_empty()||
-            (inner.relations.len()==1&&inner.relations[0].alias==".set_operand");
-        let scalar=inner.relations.len()==1&&inner.relations[0].alias==".scalar_unit";
+            (inner.relations.len()==1&&inner.relations[0].alias=="\0.set_operand");
+        let scalar=inner.relations.len()==1&&inner.relations[0].alias=="\0.scalar_unit";
         let mut local_schemas=Vec::new();let mut local_rows=0usize;let mut local_width=0usize;
         if scalar{local_schemas.push(Vec::new());local_rows=1;}
         else{
@@ -4469,7 +4469,7 @@ impl Database{
         // produce no rows. The final join still meters bag expansion.
         charge(cells,parameters.len().max(1).checked_mul(local_rows.max(1)).ok_or_else(||error("LATERAL work overflow"))?,
             parameter_width.saturating_add(local_width).max(1))?;
-        let mut ln=left_names.clone();ln.push(".json_correlation".into());
+        let mut ln=left_names.clone();ln.push("\0.json_correlation".into());
         let mut lt=left_types.clone();lt.push(LogicalType::BigInt);
         let left_entry=Entry{names:ln,types:lt,table:crate::query::Table::new(width+1,blocks)?,rows:left.rows,
             dictionary:left.dictionary.clone(),defaults:vec![None;width+1],not_null:vec![false;left_types.len()+1],
@@ -4637,7 +4637,7 @@ impl Database{
             .ok_or_else(||error("LATERAL hidden column collision"))?;
         physical.push(hidden);types.push(LogicalType::BigInt);
         let mut right=self.build_cte(physical,types,result_rows)?;
-        *right.names.last_mut().ok_or_else(||error("missing LATERAL correlation column"))?=".json_correlation".into();
+        *right.names.last_mut().ok_or_else(||error("missing LATERAL correlation column"))?="\0.json_correlation".into();
         self.install_correlated_sources(s,left_entry,right,left_names,right_names,cells,backups)
     }
     // Map original lexical names to the flattened, null-extended
@@ -4663,10 +4663,10 @@ impl Database{
         // never guess whether an unqualified name belongs to an
         // unknown local schema or an outer lexical coordinate.
         let deferred=q.relations.iter().map(|r|r.derived.is_some()||
-            (r.alias!=".scalar_unit"&&r.series_source.is_some())||r.unnest_source.is_some()||r.json_source.is_some()||
+            (r.alias!="\0.scalar_unit"&&r.series_source.is_some())||r.unnest_source.is_some()||r.json_source.is_some()||
             inherited_ctes.contains(&r.table)||q.ctes.iter().any(|c|c.name==r.table)).collect::<Vec<_>>();
         let local_schemas=q.relations.iter().zip(&deferred).map(|(r,&defer)|{
-            if r.alias==".scalar_unit"||defer{Ok(Vec::new())}else{
+            if r.alias=="\0.scalar_unit"||defer{Ok(Vec::new())}else{
                 self.catalog.get(&r.table).map(|e|e.names.clone()).ok_or_else(||error("unknown chained LATERAL inner input"))
             }
         }).collect::<Result<Vec<_>,DatabaseError>>()?;
@@ -4849,7 +4849,7 @@ impl Database{
                 let mut definition_scope=cte_scope.clone();
                 if cte.recursive{
                     definition_scope.push(cte.name.clone());
-                    definition_scope.push(format!("recurring.{}",cte.name));
+                    definition_scope.push(sql::recurring_name(&cte.name));
                 }
                 self.remap_lateral_inner_lexical(&mut cte.source,prefix,aliases,schemas,visible,ancestor,&definition_scope)?;
             }
@@ -4920,7 +4920,7 @@ impl Database{
                 if let Some(source)=source{self.derived_lateral(&mut s,source,inner.take(),cells,&mut stage_scope)?;}
                 let entry=self.catalog.get(&s.relations[1].table).ok_or_else(||error("unknown LATERAL chain right input"))?;
                 let hidden=if stage_scope.is_empty(){0}else{
-                    if entry.names.last().map(String::as_str)!=Some(".json_correlation")||
+                    if entry.names.last().map(String::as_str)!=Some("\0.json_correlation")||
                         entry.types.last()!=Some(&LogicalType::BigInt){
                         return Err(error("missing LATERAL chain correlation coordinate"));
                     }
@@ -5038,7 +5038,7 @@ impl Database{
             let captured=if let Some(binding)=capture{
                 if self.deep_parameter_capture(&query,&binding.0.alias,0)?{Some(binding)}else{None}
             }else{None};
-            let entry=if relation.alias==".set_operand"{
+            let entry=if relation.alias=="\0.set_operand"{
                 // This is a private positional bag, not a user-named
                 // derived table. Preserve arbitrary output headings
                 // (including repeated names or expression labels)
@@ -6209,7 +6209,7 @@ mod recursive_subquery_reference_port_tests{
         let db=Database::default();
         let q=parse_subquery(&db,"SELECT (SELECT MAX(x) FROM recurring.t) AS v FROM t WHERE x IN (SELECT x FROM recurring.t)").unwrap();
         assert_eq!(references(&db,&q,"t",0).unwrap(),1);
-        assert_eq!(references(&db,&q,"recurring.t",0).unwrap(),2);
+        assert_eq!(references(&db,&q,&sql::recurring_name("t"),0).unwrap(),2);
         let q=parse_subquery(&db,"SELECT x FROM seed WHERE NOT EXISTS (SELECT x FROM t)").unwrap();
         assert_eq!(references(&db,&q,"t",0).unwrap(),1);
     }
@@ -6428,7 +6428,7 @@ mod using_chain_scope_tests{
             "INSERT INTO a VALUES (1)","INSERT INTO b VALUES (1)","INSERT INTO c VALUES (1)"]{db.execute(sql).unwrap();}
         assert!(db.execute("SELECT * FROM a JOIN b USING(k) NATURAL JOIN c").is_err());
         assert_eq!(db.catalog.len(),3);
-        assert!(db.catalog.keys().all(|n|!n.starts_with('.')));
+        assert!(db.catalog.keys().all(|n|!n.starts_with('\0')));
         let ResultSet::Rows{rows,..}=db.execute("SELECT COUNT(*) FROM a JOIN b USING(k) JOIN c ON k=z").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(1)]]);
         assert_eq!(db.catalog.len(),3);
@@ -6992,11 +6992,11 @@ mod chained_dependent_on_tests{
     fn chained_on_remap_respects_local_semi_scope(){
         let mut db=Database::default();
         for q in ["CREATE TABLE b(k BIGINT)","CREATE TABLE c(k BIGINT)","CREATE TABLE d(k BIGINT)"]{db.execute(q).unwrap();}
-        let prefix=sql::Relation{table:".prefix".into(),alias:".prefix".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None};
+        let prefix=sql::Relation{table:"\0.prefix".into(),alias:"\0.prefix".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None};
         let aliases=vec!["a".into()];let schemas=vec![vec!["k".into()]];
         let mut q=parse_subquery(&db,"SELECT b.k FROM b SEMI JOIN c ON b.k=c.k OR c.k=a.k LEFT JOIN d ON b.k=d.k").unwrap();
         db.remap_lateral_inner(&mut q,&prefix,&aliases,&schemas,&[true]).unwrap();
-        assert_eq!(Database::lateral_support(&q,".prefix",&["_using_0_0".into()],&[vec!["k".into()],vec!["k".into()],vec!["k".into()]]),Some(vec![0]));
+        assert_eq!(Database::lateral_support(&q,"\0.prefix",&["_using_0_0".into()],&[vec!["k".into()],vec!["k".into()],vec!["k".into()]]),Some(vec![0]));
         let mut q=parse_subquery(&db,"SELECT b.k FROM b SEMI JOIN c ON b.k=c.k LEFT JOIN d ON c.k=d.k OR d.k=a.k").unwrap();
         assert!(db.remap_lateral_inner(&mut q,&prefix,&aliases,&schemas,&[true]).is_err());
     }

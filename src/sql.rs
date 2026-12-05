@@ -1,6 +1,6 @@
 //! Restricted native SQL syntax. Every statement is fully parsed before
 //! execution. Identifiers use ASCII case folding; quoted identifiers admit UTF-8.
-//! Dots and control characters are reserved by the current internal namespace.
+//! Internal scope identities use a NUL prefix inaccessible to SQL identifiers.
 use crate::predicate::Compare;
 use crate::expression::Arithmetic;
 use crate::types::LogicalType;
@@ -357,12 +357,15 @@ pub(crate) enum Statement {
     Delete(String,Option<Condition>),Alter(String,AlterAction),
     Begin,Commit,Rollback,
 }
-// A dot is currently an internal namespace separator (including
-// recurring.<cte> and synthetic aliases). Keep it out of user names
-// until catalog names and internal scope identities are separate types.
+// Quoted dots are ordinary name data; internal scope keys cannot be
+// constructed by the SQL lexer, which rejects NUL.
+pub(crate) fn recurring_name(name:&str)->String{format!("\0recurring.{name}")}
 pub(crate) fn catalog_identifier(s:&str)->bool{
     !s.is_empty()&&s.len()<=1_048_576&&
-        !s.chars().any(|c|c=='.'||c.is_control()||c.is_ascii_uppercase())
+        !s.chars().any(|c|c.is_control()||c.is_ascii_uppercase())
+}
+pub(crate) fn delimited_identifier(s:&str)->String{
+    format!("\"{}\"",s.replace('"',"\"\""))
 }
 pub(crate) fn quote_identifier(s:&str)->String{
     if s.bytes().enumerate().all(|(i,b)|b==b'_'||b.is_ascii_lowercase()||(i>0&&b.is_ascii_digit()))&&!s.is_empty(){
@@ -399,9 +402,11 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
         }
         let start=i;i+=1;
         let t=match c {
-            b'a'..=b'z'|b'A'..=b'Z'|b'_'=>{
-                while i<b.len() && (b[i].is_ascii_alphanumeric()||b[i]==b'_'){i+=1;}
-                Token::Word(sql[start..i].to_ascii_lowercase())
+            b'a'..=b'z'|b'A'..=b'Z'|b'_'|0x80..=0xff=>{
+                while i<b.len() && (b[i].is_ascii_alphanumeric()||b[i]==b'_'||b[i]==b'$'||b[i]>=0x80){i+=1;}
+                let name=sql[start..i].to_ascii_lowercase();
+                if !catalog_identifier(&name){return Err("invalid unquoted identifier".into());}
+                Token::Word(name)
             }
             b'0'..=b'9'=>{
                 while i<b.len() && b[i].is_ascii_digit(){i+=1;}
@@ -1439,13 +1444,13 @@ impl Parser<'_> {
             // Explicit aliases are supported with or without AS.
             let alias=if self.eat("as"){self.ident()?}
                 else if matches!(self.peek(),Some(Token::QuotedIdent(_))) || matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"asof"|"positional"|"natural"|"using"|"group"|"window"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
-                else{".derived".into()};
+                else{"\0.derived".into()};
             let columns=if self.take(Token::L){
                 let mut names=vec![self.ident()?];
                 while self.take(Token::Comma){if names.len()>=256{return Err("derived alias width limit".into());}names.push(self.ident()?);}
                 self.expect(Token::R)?;Some(names)
             }else{None};
-            return Ok(Relation{table:".derived".into(),alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,
+            return Ok(Relation{table:"\0.derived".into(),alias,json_source:None,series_source:None,unnest_source:None,ppr_source:None,
                 derived:Some(DerivedSource{query,columns,lateral:false})});
         }
         let first=self.ident()?;
@@ -1537,7 +1542,7 @@ impl Parser<'_> {
         }
         let (table,default_alias)=if self.take(Token::Dot){
             if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
-            let name=self.ident()?;(format!("recurring.{name}"),name)
+            let name=self.ident()?;(recurring_name(&name),name)
         }else{(first.clone(),first)};
         let alias=if self.eat("as"){self.ident()?}
             else if matches!(self.peek(),Some(Token::QuotedIdent(_))) || matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),
@@ -1878,7 +1883,7 @@ impl Parser<'_> {
             if !matches!(&item,Item::Aggregate(..)|Item::AggregateExpression(..)){return Err("HAVING requires aggregate reference".into());}
             let aggregates=self.having_aggregates.as_mut().expect("HAVING scope");
             if aggregates.len()>=32{return Err("HAVING aggregate limit".into());}
-            let name=format!(".having_{}",aggregates.len());
+            let name=format!("\0.having_{}",aggregates.len());
             aggregates.push((name.clone(),item,distinct));
             Name{qualifier:None,column:name}
         }else{self.name()?};
@@ -2097,7 +2102,7 @@ impl Parser<'_> {
                         return Err("expected query inside set operand parentheses".into());
                     }
                     let Scalar::TextLiteral(query)=self.capture_query_tokens()?else{return Err("invalid grouped query".into());};
-                    Relation{table:".derived".into(),alias:".set_operand".into(),json_source:None,
+                    Relation{table:"\0.derived".into(),alias:"\0.set_operand".into(),json_source:None,
                         series_source:None,unnest_source:None,ppr_source:None,
                         derived:Some(DerivedSource{query,columns:None,lateral:false})}
                 }else{self.relation()?};
@@ -2117,7 +2122,7 @@ impl Parser<'_> {
         fn unit(items:Vec<Item>)->Select{
             let width=items.len();
             Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false;width],
-                items,relations:vec![Relation{table:"range".into(),alias:".scalar_unit".into(),json_source:None,
+                items,relations:vec![Relation{table:"range".into(),alias:"\0.scalar_unit".into(),json_source:None,
                     series_source:Some(SeriesSource{args:vec![Some(1)],input_columns:vec![None],
                         temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
                     unnest_source:None,ppr_source:None,derived:None}],
@@ -2186,7 +2191,7 @@ impl Parser<'_> {
         }
         let first=if self.eat("from"){self.relation()?}
         else if items.iter().any(|i|matches!(i,Item::Expression(Scalar::ListCall(crate::list::Function::Unnest,_)))){
-            Relation{table:".unnest_unit".into(),alias:".unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}
+            Relation{table:"\0.unnest_unit".into(),alias:"\0.unnest_unit".into(),json_source:None,series_source:None,unnest_source:None,ppr_source:None,derived:None}
         }else{
             // A SELECT of scalar expressions has one implicit row.
             // Reuse the native series source, with an internal alias
@@ -2195,7 +2200,7 @@ impl Parser<'_> {
                 matches!(i,Item::Column(n) if n.qualifier.is_none())){
                 return Err("FROM required for column or aggregate projection".into());
             }
-            Relation{table:"range".into(),alias:".scalar_unit".into(),json_source:None,
+            Relation{table:"range".into(),alias:"\0.scalar_unit".into(),json_source:None,
                 series_source:Some(SeriesSource{args:vec![Some(1)],input_columns:vec![None],
                     temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
                 unnest_source:None,ppr_source:None,derived:None}
@@ -4496,7 +4501,7 @@ mod quoted_identifier_compatibility_tests{
         assert_eq!(tokens[3],Token::QuotedIdent("select".into()));
         assert_eq!(tokens[5],Token::Text("select".into()));
         assert_eq!(lex(&render_tokens(&tokens)).unwrap(),tokens);
-        for bad in [r#""""#,r#"".derived""#,r#""recurring.t""#,"\"unclosed","\"a\0b\""]{
+        for bad in [r#""""#,"\"unclosed","\"a\0b\""]{
             assert!(lex(bad).is_err());
         }
     }
@@ -4546,6 +4551,41 @@ mod extended_identifier_compatibility_tests{
         db.execute(r#"CREATE TABLE "copy table" AS SELECT "source value" AS "new value" FROM "source table""#).unwrap();
         let ResultSet::Rows{rows,..}=db.execute(r#"WITH "cte name" ("cte column") AS (SELECT "new value" FROM "copy table") SELECT "cte column" FROM "cte name""#).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(9)]]);
-        assert!(db.execute(r#"CREATE TABLE "recurring.hidden" (x BIGINT)"#).is_err());
+        db.execute(r#"CREATE TABLE "recurring.hidden" (x BIGINT)"#).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod identifier_namespace_tests{
+    use super::{lex,render_tokens,Token,recurring_name};
+    use crate::database::{Database,ResultSet,Value};
+
+    #[test]
+    fn unicode_unquoted_names_use_ascii_only_case_folding(){
+        let tokens=lex("SELECT Größe, grÖße, 名称, x$1 FROM Daten").unwrap();
+        assert_eq!(tokens[1],Token::Word("größe".into()));
+        assert_eq!(tokens[3],Token::Word("grÖße".into()));
+        assert_eq!(lex(&render_tokens(&tokens)).unwrap(),tokens);
+        let mut db=Database::default();
+        db.execute("CREATE TABLE Daten (Größe BIGINT, grÖße BIGINT, 名称 BIGINT, x$1 BIGINT)").unwrap();
+        db.execute("INSERT INTO daten VALUES (1,2,3,4)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT größe,grÖße,名称,x$1 FROM DATEN").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2),Value::Integer(3),Value::Integer(4)]]);
+    }
+
+    #[test]
+    fn quoted_dot_names_do_not_collide_with_derived_scopes_or_recurring_names(){
+        let mut db=Database::default();
+        db.execute(r#"CREATE TABLE ".derived" (".scalar_unit" BIGINT, "a.b" BIGINT)"#).unwrap();
+        db.execute(r#"INSERT INTO ".derived" VALUES (5,8)"#).unwrap();
+        db.execute(r#"CREATE TABLE "recurring.q" (x BIGINT)"#).unwrap();
+        db.execute(r#"INSERT INTO "recurring.q" VALUES (13)"#).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(r#"SELECT d.".scalar_unit",d."a.b" FROM (SELECT * FROM ".derived") AS d"#).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(5),Value::Integer(8)]]);
+        let ResultSet::Rows{rows,..}=db.execute(r#"SELECT x FROM "recurring.q""#).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(13)]]);
+        assert!(db.execute("SELECT x FROM recurring.q").is_err());
+        assert!(lex(&format!("\"{}\"",recurring_name("q"))).is_err());
     }
 }

@@ -626,7 +626,7 @@ impl Database{
             return Ok(None);
         }
         let rel=&s.relations[0];
-        if rel.alias!=".scalar_unit"||!self.catalog.get(&rel.table).is_some_and(|e|
+        if rel.alias!="\0.scalar_unit"||!self.catalog.get(&rel.table).is_some_and(|e|
             e.rows==1&&e.names.len()==1&&e.names[0]=="_scalar_unit"&&e.types.as_slice()==[LogicalType::BigInt]){
             return Ok(None);
         }
