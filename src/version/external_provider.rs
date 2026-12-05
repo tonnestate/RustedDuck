@@ -12,7 +12,7 @@ use std::process::{Command,Stdio};
 pub enum ExternalVerifyError{
     Reference(ExternalReferenceError),
     MissingReference,UnknownProvider,DuplicateProvider,WrongIdentity,
-    MissingObject,WrongKind,HashMismatch,Limit,MalformedGitOutput,GitFailed,
+    MissingObject,WrongKind,HashMismatch,Limit,MalformedGitOutput,GitFailed,RetentionConflict,
     Io(io::Error),
 }
 impl From<io::Error> for ExternalVerifyError{
@@ -29,6 +29,7 @@ impl ExternalVerifyError{
             Self::WrongIdentity=>"wrong_identity",Self::MissingObject=>"missing_object",
             Self::WrongKind=>"wrong_kind",Self::HashMismatch=>"hash_mismatch",Self::Limit=>"limit",
             Self::MalformedGitOutput=>"malformed_git_output",Self::GitFailed=>"git_failed",
+            Self::RetentionConflict=>"retention_conflict",
             Self::Io(_)=>"io_error",
         }
     }
@@ -64,6 +65,15 @@ impl VersionStore{
     /// observation. Caller must publish against the same branch head.
     pub fn prepare_tracked_git_sync(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
         provider:&LocalGitProvider,max_bytes:u64)->Result<String>{
+        self.prepare_git_sync_inner(branch,expected,name,provider_id,provider,max_bytes,false)
+    }
+    /// Explicit opt-in: create a GC root before publishing the metadata.
+    pub fn prepare_retained_git_sync(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
+        provider:&LocalGitProvider,max_bytes:u64)->Result<String>{
+        self.prepare_git_sync_inner(branch,expected,name,provider_id,provider,max_bytes,true)
+    }
+    fn prepare_git_sync_inner(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
+        provider:&LocalGitProvider,max_bytes:u64,retain:bool)->Result<String>{
         // These bounded identifier rules also make JSON interpolation safe.
         external_reference_key(branch)?;external_reference_key(name)?;
         external_provider_key(provider_id)?;
@@ -76,7 +86,20 @@ impl VersionStore{
         let (tracking,identity)=self.tracked_git_identity(at,name)?;
         if tracking.storage()!=provider_id{return Err(ExternalVerifyError::WrongIdentity);}
         let pin=provider.resolve_commit_ref(provider_id,identity,tracking.git_ref(),max_bytes)?;
+        if retain{provider.retain_verified(&pin)?;}
         Ok(format!(r#"{{"op":"record_tracked_git","branch":"{branch}","expected":"{expected}","name":"{name}","oid":"{}"}}"#,pin.oid()))
+    }
+    /// Retain an already recorded historical object using an explicitly
+    /// bound local Git repository. This does not publish a new MVC commit.
+    pub fn retain_external_git_at_id(&self,id:&str,name:&str,provider_id:&str,
+        provider:&LocalGitProvider,max_bytes:u64)->Result<String>{
+        if id.is_empty()||(id.len()>1&&id.starts_with('0'))||!id.bytes().all(|b|b.is_ascii_digit()){
+            return Err(ExternalReferenceError::Invalid("commit id").into());
+        }
+        let at=CommitId(id.parse().map_err(|_|ExternalReferenceError::Invalid("commit id"))?);
+        let reference=self.external_ref(at,name)?.ok_or(ExternalVerifyError::MissingReference)?;
+        if reference.storage()!=provider_id{return Err(ExternalVerifyError::WrongIdentity);}
+        provider.retain(&reference,max_bytes)
     }
     /// Decimal local commit ID for CLI callers. Not a Git object ID.
     pub fn verify_external_ref_at_id(&self,id:&str,name:&str,providers:&ExternalProviders,max_bytes:u64)
@@ -169,6 +192,41 @@ impl LocalGitProvider{
             .arg("--no-replace-objects").arg("--git-dir").arg(&self.git_dir)
             .args(["-c","protocol.allow=never"]);
         cmd
+    }
+    /// Create an immutable local GC root for an independently checked
+    /// Git object. Never replace or delete an existing reference.
+    pub fn retain(&self,reference:&ExternalReference,max_bytes:u64)->Result<String>{
+        self.verify(reference,max_bytes)?;
+        self.retain_verified(reference)
+    }
+    fn retain_verified(&self,reference:&ExternalReference)->Result<String>{
+        if reference.identity()==ExternalIdentity::BlobSha256{return Err(ExternalVerifyError::WrongIdentity);}
+        let name=format!("refs/rustedduck/retained/{}",reference.oid());
+        let absent="0".repeat(reference.oid().len());
+        // CAS against an absent ref; --no-deref avoids writing through
+        // a symbolic reference. No user-supplied revision expressions.
+        let created=self.base_command().args(["-c",if cfg!(windows){"core.hooksPath=NUL"}else{"core.hooksPath=/dev/null"},
+            "update-ref","--no-deref",&name,reference.oid(),&absent])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+        // Both a fresh creation and an existing identical direct ref
+        // must pass the postcondition. Never overwrite a conflict.
+        let sym=self.base_command().args(["symbolic-ref","--no-recurse","-q",&name])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+        if sym.code()!=Some(1){return Err(ExternalVerifyError::RetentionConflict);}
+        let mut child=self.base_command().args(["show-ref","--verify","--hash","--",&name])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut bytes=Vec::new();
+        let read=child.stdout.take().ok_or(ExternalVerifyError::GitFailed)
+            .and_then(|stdout|stdout.take(129).read_to_end(&mut bytes).map_err(ExternalVerifyError::Io));
+        if read.is_err()||bytes.len()>=129{
+            let _=child.kill();let _=child.wait();read?;
+            return Err(ExternalVerifyError::MalformedGitOutput);
+        }
+        if !child.wait()?.success(){
+            return Err(if created.success(){ExternalVerifyError::RetentionConflict}else{ExternalVerifyError::GitFailed});
+        }
+        if bytes!=format!("{}\n",reference.oid()).as_bytes(){return Err(ExternalVerifyError::RetentionConflict);}
+        Ok(name)
     }
     fn command(&self)->Command{
         let mut cmd=self.base_command();
@@ -350,5 +408,37 @@ mod tests{
         assert!(pack.wait_with_output().unwrap().status.success());
         std::fs::remove_file(temp.0.join("objects").join(&oid[..2]).join(&oid[2..])).unwrap();
         assert_eq!(provider.verify(&value,3).unwrap().bytes,3);
+    }
+}
+
+#[cfg(test)]
+mod retention_tests{
+    use super::*;
+    #[test]
+    fn retained_git_blob_survives_gc_and_is_idempotent(){
+        if Command::new("git").arg("--version").output().is_err(){return;}
+        let path=std::env::temp_dir().join(format!("rd-retain-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&path).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(path.clone());
+        assert!(Command::new("git").args(["init","--bare","--object-format=sha1"])
+            .arg(&path).output().unwrap().status.success());
+        let git=LocalGitProvider::new(&path).unwrap();
+        let make=|body:&[u8]|{
+            let mut child=git.base_command().args(["hash-object","-w","--stdin"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(body).unwrap();
+            let out=child.wait_with_output().unwrap();assert!(out.status.success());
+            ExternalReference::new("repo",ExternalIdentity::GitSha1,ExternalObjectKind::Blob,
+                std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap()
+        };
+        let pin=make(b"abc");let other=make(b"def");
+        let refname=git.retain(&pin,3).unwrap();
+        assert_eq!(git.retain(&pin,3).unwrap(),refname);
+        assert!(git.base_command().args(["gc","--prune=now"]).output().unwrap().status.success());
+        assert_eq!(git.verify(&pin,3).unwrap().bytes,3);
+        assert!(git.verify(&other,3).is_err());
     }
 }
