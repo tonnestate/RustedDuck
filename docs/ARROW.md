@@ -43,11 +43,22 @@ let batch = db.query_arrow("SELECT x FROM copy")?;
   a session-local read-only native relation. SELECT and typed/Arrow reads
   resolve the registered name; unregister removes it. Registrations are
   independent of transaction rollback and never enter the WAL. Persistent
-  name collisions fail; write statements do not resolve registrations.
-- On little-endian hosts, a base-table batch consisting entirely of
-  native flat BIGINT lanes shares the existing signed values and validity
-  allocations with Arrow. The exported batch retains the immutable owner.
-  Compressed lanes, other types and mixed blocks use the conversion path.
+  name collisions fail. CTAS and INSERT SELECT resolve registered inputs
+  before publishing ordinary tracked SQL writes; registered targets are
+  read-only.
+- On little-endian hosts, flat BIGINT, microsecond TIME and compatible
+  timestamp lanes share existing signed values and validity allocations
+  with Arrow, even in mixed base-table blocks. Other columns are converted
+  independently. The exported batch retains the immutable owner.
+- CREATE imports whose complete batch consists of these matching signed
+  physical types retain Arrow's value allocations in native flat storage.
+  NULL validity is normalized, and constant lanes can be compressed.
+  Native range checks, row limits and NOT NULL checks still apply.
+  APPEND retains the ordinary constraint-aware conversion path.
+- Python exposes register/unregister, arrow, fetch_record_batch and
+  fetch_arrow_table via the CPU C Stream capsule protocol; the cursor
+  exports its already-executed unread rows. PyArrow is required only for
+  Python Arrow interoperation.
 
 ## Type scope
 
@@ -90,11 +101,12 @@ not retained by the native UTC domain.
 
 ## Remaining obligations
 
-Remaining Arrow encodings and logical-domain gaps (including untyped
-Arrow Null), full DuckDB-compatible registration semantics (including
-query-derived writes and lazy scanning), DuckDB-specific Arrow C ABI and
-language bindings, zero-copy import and additional physical export lanes,
-and cross-implementation conformance tests.
+Untyped Arrow Null imports as nullable INTEGER; its original Null
+schema is not retained. Remaining gaps include other physical encodings
+and logical domains, lazy scans and complete DuckDB registration semantics,
+DuckDB-specific Arrow C ABI and remaining language-binding parity,
+zero-copy mixed-type/APPEND import, further physical export lanes and
+cross-implementation conformance tests.
 IPC parsing uses arrow-rs; the adapter applies native resource bounds
 after decoding record batches, not as a pre-allocation sandbox.
 The code is source-level implementation only until local build and tests
