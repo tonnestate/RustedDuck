@@ -53,6 +53,8 @@ mod reason;
 mod reason_cache;
 mod normal;
 mod reason_graph;
+mod factor_graph;
+pub use factor_graph::{FactorGraphNode,FactorGraphRecipe,FactorGraphLimits,FactorGraphError,FactorGraphReceipt};
 mod graph_cache;
 pub use graph_cache::{GraphCacheLimits, GraphCacheStats};
 pub use reason_graph::{GraphOp, GraphNode, ReasonGraph, GraphLimits, GraphStats, GraphOutput, GraphReceipt, GraphRebinding,
