@@ -160,7 +160,7 @@ pub(in crate::database) fn encode(old:&Database,new:&Database,names:&BTreeSet<St
     result?;Ok(Some(sink.bytes))
 }
 
-fn read_table<R:Read>(d:&mut Decoder<R>,old:Option<&Entry>,limits:Limits)
+fn read_table<R:Read>(d:&mut Decoder<R>,old:Option<&Entry>,limits:Limits,remaining:&mut usize)
     ->Result<Entry,DatabaseError>{
     let logical=d.count(256)?;
     if logical==0{return Err(invalid("empty MVCC table schema").into());}
@@ -188,7 +188,9 @@ fn read_table<R:Read>(d:&mut Decoder<R>,old:Option<&Entry>,limits:Limits)
     if width>256{return Err(invalid("MVCC physical schema width limit").into());}
     let rows=d.count(limits.max_table_rows)?;
     let count=d.count(rows)?;
-    let mut remaining=MAX_CELLS;charge_cells(&mut remaining,rows,width)?;
+    // Charge the shared record budget before allocating or decoding any
+    // block payload. Per-table limits alone permit aggregate amplification.
+    charge_cells(remaining,rows,width)?;
     let mut resident=Vec::new();let mut kept=Vec::new();
     let mut ranges=vec![None::<(i64,i64)>;width];let mut used=BTreeSet::new();
     let mut observed=0usize;let mut resident_started=false;
@@ -252,6 +254,9 @@ fn read_table<R:Read>(d:&mut Decoder<R>,old:Option<&Entry>,limits:Limits)
 /// Decode and validate the entire record before publication. In
 /// particular, combined foreign keys are checked after all table edits.
 pub(in crate::database) fn apply(db:&mut Database,bytes:&[u8])->Result<(),DatabaseError>{
+    apply_with_budget(db,bytes,MAX_CELLS)
+}
+fn apply_with_budget(db:&mut Database,bytes:&[u8],budget:usize)->Result<(),DatabaseError>{
     if bytes.len()>MAX_RECORD{return Err(invalid("MVCC record limit").into());}
     let mut d=Decoder::new(bytes,bytes.len() as u64)?;
     let mut magic=[0;8];d.get(&mut magic)?;
@@ -260,7 +265,7 @@ pub(in crate::database) fn apply(db:&mut Database,bytes:&[u8])->Result<(),Databa
     let schemas=if &magic==MAGIC{read_schemas(&mut d)?}else{db.schemas.clone()};
     // A commit can replace all max_tables old names with new names.
     let n=d.count(db.limits.max_tables.saturating_mul(2))?;
-    let mut edits=BTreeMap::new();let mut remaining=MAX_CELLS;
+    let mut edits=BTreeMap::new();let mut remaining=budget;
     for _ in 0..n{
         let name=d.object_name()?;
         if edits.contains_key(&name){return Err(invalid("duplicate MVCC table edit").into());}
@@ -270,8 +275,7 @@ pub(in crate::database) fn apply(db:&mut Database,bytes:&[u8])->Result<(),Databa
                 None
             }
             1=>{
-                let entry=read_table(&mut d,db.catalog.get(&name),db.limits)?;
-                charge_cells(&mut remaining,entry.rows,entry.table.column_count())?;
+                let entry=read_table(&mut d,db.catalog.get(&name),db.limits,&mut remaining)?;
                 Some(entry)
             }
             _=>return Err(invalid("invalid MVCC table edit tag").into()),
@@ -326,6 +330,34 @@ mod tests{
         apply(&mut base,&bytes).unwrap();
         assert_eq!(base.execute("SELECT x,s FROM t ORDER BY x").unwrap(),
             new.execute("SELECT x,s FROM t ORDER BY x").unwrap());
+    }
+    #[test]
+    fn aggregate_record_budget_is_charged_before_decoding_each_table(){
+        let mut base=Database::default();
+        base.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        base.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        let mut new=super::super::super::mvcc::snapshot(&base).unwrap();
+        new.execute("INSERT INTO a VALUES (1),(2)").unwrap();
+        new.execute("INSERT INTO b VALUES (3),(4)").unwrap();
+        let bytes=encode(&base,&new,&BTreeSet::from(["a".to_owned(),"b".to_owned()]),MAX_RECORD).unwrap().unwrap();
+        assert!(apply_with_budget(&mut base,&bytes,3).is_err());
+        assert_eq!(base.catalog["a"].rows,0);assert_eq!(base.catalog["b"].rows,0);
+        apply_with_budget(&mut base,&bytes,4).unwrap();
+        assert_eq!(base.catalog["a"].rows,2);assert_eq!(base.catalog["b"].rows,2);
+    }
+    #[test]
+    fn unchanged_tables_share_the_same_recovery_budget(){
+        let mut base=Database::default();
+        base.execute("CREATE TABLE a(x BIGINT)").unwrap();
+        base.execute("CREATE TABLE b(x BIGINT)").unwrap();
+        base.execute("INSERT INTO b VALUES (1),(2)").unwrap();
+        let mut new=super::super::super::mvcc::snapshot(&base).unwrap();
+        new.execute("INSERT INTO a VALUES (3),(4)").unwrap();
+        let bytes=encode(&base,&new,&BTreeSet::from(["a".to_owned()]),MAX_RECORD).unwrap().unwrap();
+        assert!(apply_with_budget(&mut base,&bytes,3).is_err());
+        assert_eq!(base.catalog["a"].rows,0);assert_eq!(base.catalog["b"].rows,2);
+        apply_with_budget(&mut base,&bytes,4).unwrap();
+        assert_eq!(base.catalog["a"].rows,2);
     }
     #[test]
     fn physical_record_rejects_bad_checksum_without_publication(){
