@@ -713,8 +713,9 @@ fn with_registered_arrow<T>(view:&mut Database,registered:&mut BTreeMap<String,R
     result
 }
 #[cfg(feature="arrow")]
-fn try_arrow_scan(view:&Database,registered:&BTreeMap<String,RegisteredArrow>,select:&sql::Select)
+fn try_arrow_scan(view:&Database,registered:&BTreeMap<String,RegisteredArrow>,select:&sql::Select,explicit:bool)
     ->Result<Option<super::arrow::ArrowSqlScan>,DatabaseError>{
+    if !explicit&&!super::arrow::scan::auto_scan(select){return Ok(None);}
     let Some(name)=super::arrow::scan::relation_name(select)else{return Ok(None);};
     let Some(RegisteredArrow::Source{source,schema,..})=registered.get(name)else{return Ok(None);};
     if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
@@ -725,7 +726,7 @@ fn query_registered_arrow(view:&mut Database,registered:&mut BTreeMap<String,Reg
     ->Result<super::arrow::RecordBatch,DatabaseError>{
     let stmt=sql::parse_with_types(query,&view.type_aliases).map_err(DatabaseError::Sql)?;
     let Statement::Select(source)=stmt else{return Err(error("Arrow query requires SELECT"));};
-    let (types,result)=if let Some(scan)=try_arrow_scan(view,registered,&source)?{
+    let (types,result)=if let Some(scan)=try_arrow_scan(view,registered,&source,false)?{
         scan.collect_sql()?
     }else{
         let needed=needed_registered(view,registered,&source);
@@ -766,7 +767,7 @@ fn apply_with_registered(tx:&mut Transaction,registered:&mut BTreeMap<String,Reg
     }
     let stmt=match stmt{
         Statement::Select(source)=>{
-            if let Some(scan)=try_arrow_scan(&tx.view,registered,&source)?{
+            if let Some(scan)=try_arrow_scan(&tx.view,registered,&source,false)?{
                 let (types,result)=scan.collect_sql()?;
                 return Ok((if typed{types}else{Vec::new()},result));
             }
@@ -903,7 +904,7 @@ impl SqlConnection{
         fn open(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,stmt:Statement)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
             use super::arrow::{ArrowScanSource,ArrowSqlScan,scan::NativeScanSource};
             let Statement::Select(source)=stmt else{return Err(error("Arrow stream requires SELECT"));};
-            if let Some(scan)=try_arrow_scan(view,registered,&source)?{return Ok(scan);}
+            if let Some(scan)=try_arrow_scan(view,registered,&source,true)?{return Ok(scan);}
             let unsupported=||error("query requires general materialized SQL execution");
             let name=super::arrow::scan::relation_name(&source).ok_or_else(unsupported)?;
             // Never reopen a repeatable external provider through a
