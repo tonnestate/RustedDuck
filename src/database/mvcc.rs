@@ -623,7 +623,7 @@ pub struct SqlConnection{
 #[cfg(feature="arrow")]
 enum RegisteredArrow{
     Ready(Entry),
-    Deferred(Box<dyn super::arrow::RecordBatchReader+Send>),
+    Deferred(Box<dyn super::arrow::RecordBatchReader+Send>,arrow_schema::SchemaRef),
     Failed(String),
 }
 #[cfg(feature="arrow")]
@@ -640,8 +640,12 @@ impl super::arrow::RecordBatchReader for DeferredReader{
 #[cfg(feature="arrow")]
 impl RegisteredArrow{
     fn entry(&mut self,name:&str,limits:Limits)->Result<&Entry,DatabaseError>{
-        if matches!(self,Self::Deferred(_)){
-            let Self::Deferred(reader)=std::mem::replace(self,Self::Failed("Arrow source interrupted".into())) else{unreachable!()};
+        if matches!(self,Self::Deferred(..)){
+            let Self::Deferred(reader,schema)=std::mem::replace(self,Self::Failed("Arrow source interrupted".into())) else{unreachable!()};
+            if reader.schema().as_ref()!=schema.as_ref(){
+                *self=Self::Failed("Arrow source schema changed before first read".into());
+                return Err(error("Arrow source schema changed before first read"));
+            }
             let mut local=Database::new(limits);
             let result=local.import_arrow("main",name,DeferredReader(reader),super::arrow::ImportMode::Create)
                 .and_then(|_|local.catalog.remove(name).ok_or_else(||error("missing Arrow registration")));
@@ -653,7 +657,7 @@ impl RegisteredArrow{
         match self{
             Self::Ready(entry)=>Ok(entry),
             Self::Failed(message)=>Err(error(format!("deferred Arrow registration failed: {message}"))),
-            Self::Deferred(_)=>unreachable!(),
+            Self::Deferred(..)=>unreachable!(),
         }
     }
 }
@@ -791,8 +795,9 @@ impl SqlConnection{
             let tx=self.shared.start(self.random.clone())?;
             if tx.view.catalog.contains_key(&name){return Err(error("Arrow registration conflicts with catalog"));}
         }
-        super::arrow::registration_schema(reader.schema().as_ref())?;
-        self.registered_arrow.insert(name,RegisteredArrow::Deferred(Box::new(reader)));
+        let schema=reader.schema();
+        super::arrow::registration_schema(schema.as_ref())?;
+        self.registered_arrow.insert(name,RegisteredArrow::Deferred(Box::new(reader),schema));
         Ok(())
     }
     #[cfg(feature="arrow")]
@@ -1823,6 +1828,48 @@ mod arrow_mvcc_tests{
     fn reader(v:i64)->impl RecordBatchReader{
         let b=batch(v);let schema=b.schema();RecordBatchIterator::new(vec![Ok(b)],schema)
     }
+    #[test]
+    fn lazy_arrow_only_consumes_referenced_sources_and_reuses_snapshot(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        let calls=Arc::new(AtomicUsize::new(0));
+        let unused=Arc::new(AtomicUsize::new(0));
+        let counted=|n:i64,calls:Arc<AtomicUsize>|{
+            let batch=batch(n);let schema=batch.schema();
+            let iter=std::iter::once_with(move||{calls.fetch_add(1,Ordering::SeqCst);Ok(batch)});
+            RecordBatchIterator::new(iter,schema)
+        };
+        a.register_arrow_lazy("input",counted(7,calls.clone())).unwrap();
+        a.register_arrow_lazy("unused",counted(11,unused.clone())).unwrap();
+        a.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        a.execute("SELECT x FROM t").unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst),0);
+        assert!(b.execute("SELECT x FROM input").is_err());
+        assert_eq!(a.query_arrow("SELECT x FROM main.input").unwrap().num_rows(),1);
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        a.execute("INSERT INTO t SELECT x FROM input").unwrap();
+        a.execute("CREATE TABLE copy AS SELECT x FROM input").unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        assert_eq!(unused.load(Ordering::SeqCst),0);
+        assert_eq!(b.query_arrow("SELECT x FROM copy").unwrap().num_rows(),1);
+        a.unregister_arrow("unused").unwrap();
+        assert_eq!(unused.load(Ordering::SeqCst),0);
+    }
+    #[test]
+    fn lazy_arrow_failure_is_sticky_and_never_partially_published(){
+        let db=MvccDatabase::default();let mut a=db.connect();
+        let b=batch(7);let schema=b.schema();
+        let reader=RecordBatchIterator::new(vec![Ok(b),Err(arrow_schema::ArrowError::InvalidArgumentError("late failure".into()))],schema);
+        a.register_arrow_lazy("input",reader).unwrap();
+        a.begin().unwrap();
+        assert!(a.execute("SELECT x FROM input").is_err());
+        a.rollback().unwrap();
+        assert!(a.execute("SELECT x FROM input").is_err());
+        assert!(a.execute("SELECT 1").is_ok());
+        a.unregister_arrow("input").unwrap();
+        a.register_arrow("input",reader_for_test(9)).unwrap();
+        assert_eq!(a.query_arrow("SELECT x FROM input").unwrap().num_rows(),1);
+    }
+    fn reader_for_test(v:i64)->impl RecordBatchReader{reader(v)}
     #[test]
     fn arrow_registration_is_session_local_read_only_and_survives_rollback(){
         let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
