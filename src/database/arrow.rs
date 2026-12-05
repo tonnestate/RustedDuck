@@ -112,6 +112,7 @@ fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
         };
     }
     Ok(match f.data_type(){
+        DataType::Null=>Integer, // untyped NULL is normalized to nullable INTEGER
         DataType::Int8=>TinyInt,DataType::Int16=>SmallInt,DataType::Int32=>Integer,DataType::Int64=>BigInt,
         DataType::UInt8=>UTinyInt,DataType::UInt16=>USmallInt,DataType::UInt32=>UInteger,DataType::UInt64=>UBigInt,
         DataType::Boolean=>Boolean,DataType::Float16|DataType::Float32=>Float,DataType::Float64=>Double,
@@ -266,6 +267,7 @@ fn run_value(a:&dyn Array,i:usize)->Result<(&dyn Array,usize),ArrowError>{
 fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
     use LogicalType::*;
     if i>=a.len(){return Err(invalid("Arrow value index out of bounds"));}
+    if matches!(a.data_type(),DataType::Null){return Ok(Value::Null);}
     if matches!(a.data_type(),DataType::RunEndEncoded(..)){
         let (values,p)=run_value(a,i)?;
         return value(values,t,p);
@@ -496,21 +498,49 @@ fn shared_bigint(column:&crate::predicate::Column)->Option<Int64Array>{
     Some(Int64Array::new(ScalarBuffer::new(buffer,0,values.len()),validity))
 }
 #[cfg(target_endian="little")]
-fn shared_bigint_batch(schema:SchemaRef,types:&[LogicalType],block:&crate::predicate::PredicateBlock)
-    ->Result<Option<RecordBatch>,ArrowError>{
-    if types.is_empty()||types.iter().any(|t|*t!=LogicalType::BigInt)||types.len()!=block.column_count(){
-        return Ok(None);
-    }
-    if block.row_count().saturating_mul(types.len())>MAX_CELLS{return Err(invalid("Arrow batch cell limit"));}
-    let mut arrays:Vec<ArrayRef>=Vec::with_capacity(types.len());
-    let mut bytes=0usize;
-    for i in 0..types.len(){
-        let Some(a)=block.column(i).and_then(shared_bigint)else{return Ok(None);};
+fn shared_physical(column:&crate::predicate::Column,ty:LogicalType)->Option<ArrayRef>{
+    use arrow_array::types::*;
+    let a=shared_bigint(column)?;
+    macro_rules! typed{($ty:ty)=>{Arc::new(PrimitiveArray::<$ty>::new(a.values().clone(),a.nulls().cloned()))};}
+    Some(match ty{
+        LogicalType::BigInt=>Arc::new(a),
+        LogicalType::Time=>typed!(Time64MicrosecondType),
+        LogicalType::TimestampS=>typed!(TimestampSecondType),
+        LogicalType::TimestampMs=>typed!(TimestampMillisecondType),
+        LogicalType::Timestamp=>typed!(TimestampMicrosecondType),
+        LogicalType::TimestampNs=>typed!(TimestampNanosecondType),
+        LogicalType::TimestampTz=>Arc::new(TimestampMicrosecondArray::new(a.values().clone(),a.nulls().cloned()).with_timezone("UTC")),
+        _=>return None,
+    })
+}
+// Build each column independently. In a mixed block, only columns
+// that actually require conversion are decoded to logical values.
+fn export_block(schema:SchemaRef,entry:&Entry,block:&crate::predicate::PredicateBlock)->Result<RecordBatch,ArrowError>{
+    if block.row_count().saturating_mul(entry.types.len())>MAX_CELLS{return Err(invalid("Arrow batch cell limit"));}
+    let mut arrays:Vec<ArrayRef>=Vec::with_capacity(entry.types.len());
+    let mut bytes=0usize;let mut payload=0usize;
+    for (i,&ty) in entry.types.iter().enumerate(){
+        #[cfg(target_endian="little")]
+        let shared=block.column(wide::start(&entry.types,i)).and_then(|c|shared_physical(c,ty));
+        #[cfg(not(target_endian="little"))]
+        let shared:Option<ArrayRef>=None;
+        let a=if let Some(a)=shared{a}else{
+            let item=sql::ReturnItem::Column(sql::Name{qualifier:None,column:entry.names[i].clone()},None);
+            let mut out=super::returning::Output::bind(entry,"",Some(vec![item]),block.row_count()).map_err(db_error)?;
+            for row in 0..block.row_count(){
+                out.push(&entry.dictionary,|lane|block.column(lane).and_then(|c|c.get(row))).map_err(db_error)?;
+            }
+            let ResultSet::Rows{rows,..}=out.finish(0)else{return Err(invalid("invalid native block output"));};
+            let values=rows.into_iter().map(|mut r|r.pop().ok_or_else(mismatch)).collect::<Result<Vec<_>,_>>()?;
+            payload=values.iter().map(payload_bytes).fold(payload,usize::saturating_add);
+            if payload>MAX_BATCH_BYTES{return Err(invalid("Arrow batch payload limit"));}
+            array(ty,&values)?
+        };
         bytes=bytes.saturating_add(a.get_array_memory_size());
         if bytes>MAX_BATCH_BYTES{return Err(invalid("Arrow batch byte limit"));}
-        arrays.push(Arc::new(a));
+        arrays.push(a);
     }
-    Ok(Some(RecordBatch::try_new(schema,arrays)?))
+    RecordBatch::try_new(schema,arrays)
 }
 
 pub struct ArrowTableReader<'a>{entry:&'a Entry,schema:SchemaRef,block:usize,failed:bool}
@@ -520,16 +550,7 @@ impl Iterator for ArrowTableReader<'_>{
         if self.failed||self.block>=self.entry.table.block_count(){return None;}
         let result=(||{
             let block=self.entry.table.block_at(self.block).map_err(|e|db_error(e.into()))?;
-            #[cfg(target_endian="little")]
-            if let Some(batch)=shared_bigint_batch(self.schema.clone(),&self.entry.types,&*block)?{
-                return Ok(batch);
-            }
-            let mut output=super::returning::Output::bind(self.entry,"",Some(vec![sql::ReturnItem::Star]),block.row_count()).map_err(db_error)?;
-            for row in 0..block.row_count(){
-                output.push(&self.entry.dictionary,|lane|block.column(lane).and_then(|c|c.get(row))).map_err(db_error)?;
-            }
-            let ResultSet::Rows{rows,..}=output.finish(0)else{return Err(invalid("invalid native block output"));};
-            batch_from_rows(self.schema.clone(),&self.entry.types,&rows)
+            export_block(self.schema.clone(),self.entry,&*block)
         })();
         self.block+=1;if result.is_err(){self.failed=true;}
         Some(result)
@@ -586,7 +607,9 @@ fn shared_import_blocks(batch:&RecordBatch,types:&[LogicalType])->Result<Option<
             let nulls=nulls.map(|n|n.slice(start,len));
             let c=Column::from_arrow_i64(values.slice(start,len),nulls.as_ref())
                 .map_err(|e|error(format!("Arrow physical column: {e:?}")))?;
-            if !ty.accepts(c.range()){return Err(error("Arrow physical domain overflow"));}
+            if !ty.accepts(c.range())||ty==LogicalType::Time&&c.range().is_some_and(|(_,hi)|hi>=crate::temporal::MICROS_PER_DAY){
+                return Err(error("Arrow physical domain overflow"));
+            }
             columns.push(c);
         }
         blocks.push(PredicateBlock::from_columns(len,columns,super::cache_limit())
@@ -771,6 +794,30 @@ mod tests{
         let mut db=Database::default();
         db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
         assert_eq!(rows(&mut db,"SELECT x FROM t"),vec![vec![Value::Integer(7)],vec![Value::Null],vec![Value::Null],vec![Value::Null],vec![Value::Integer(9)]]);
+    }
+    #[test]
+    fn untyped_null_import_normalizes_to_nullable_integer(){
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Null,true)]));
+        let b=RecordBatch::try_new(schema.clone(),vec![Arc::new(NullArray::new(3))]).unwrap();
+        let mut db=Database::default();
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
+        assert_eq!(db.column_types("t"),Some(&[LogicalType::Integer][..]));
+        assert_eq!(rows(&mut db,"SELECT x FROM t"),vec![vec![Value::Null];3]);
+    }
+    #[cfg(target_endian="little")]
+    #[test]
+    fn mixed_export_shares_flat_bigint_and_converts_other_lanes(){
+        use crate::predicate::{Column,PredicateBlock};
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT,y INTEGER)").unwrap();
+        let entry=db.catalog.get_mut("t").unwrap();
+        let col=Column::from_values(vec![4,7,9]);let ptr=col.flat_values().unwrap().as_ptr();
+        let block=PredicateBlock::from_columns(3,vec![col,Column::constant(Some(2),3)],super::super::cache_limit()).unwrap();
+        entry.table.blocks.push(block);entry.rows=3;
+        let batch=db.arrow_table("main","t").unwrap().next().unwrap().unwrap();
+        let a=down::<Int64Array>(batch.column(0).as_ref()).unwrap();
+        assert_eq!(a.values().as_ptr(),ptr);
+        assert_eq!(down::<Int32Array>(batch.column(1).as_ref()).unwrap().value(1),2);
     }
     #[test]
     fn arrow_create_retains_producer_value_buffer(){
