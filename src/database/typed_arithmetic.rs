@@ -1548,15 +1548,34 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
             Bound{ty:types[c],kind:Kind::Input(wide::start(types,c))}
         }
         Scalar::TemporalCall(f,args)=>{
-            let args=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
-            if !f.accepts_arity(args.len()){return Err(error("invalid temporal function arity"));}
-            let ty=f.result_type();
-            if f.is_constructor(){
-                if args.iter().any(|b|!integer_type(b.ty)&&!numeric_type(b.ty)){return Err(error("temporal constructor requires numeric arguments"));}
-            }else if !matches!(args[0].ty,LogicalType::Date|LogicalType::Timestamp){
-                return Err(error("temporal function requires DATE or TIMESTAMP"));
+            use crate::temporal::CalendarCall as C;
+            let mut bound=args.iter().map(|e|bind(e,types,resolve)).collect::<Result<Vec<_>,_>>()?;
+            if !f.accepts_arity(bound.len()){return Err(error("invalid temporal function arity"));}
+            // Legacy EPOCH_MS(BIGINT) is the inverse timestamp constructor.
+            let mut call=*f;
+            if call==C::EpochMs&&(integer_type(bound[0].ty)||matches!(&args[0],Scalar::Literal(Some(_)))){
+                call=C::MakeTimestampMs;
             }
-            Bound{ty,kind:Kind::TemporalCall(*f,args)}
+            let ty=call.result_type();
+            if call.is_constructor(){
+                if bound.iter().any(|b|!integer_type(b.ty)&&!numeric_type(b.ty)){return Err(error("temporal constructor requires numeric arguments"));}
+            }else{
+                let epoch=matches!(call,C::Epoch|C::EpochMs|C::EpochUs|C::EpochNs);
+                if matches!(&args[0],Scalar::Literal(None)){
+                    bound[0]=conditional_null(LogicalType::Timestamp);
+                }
+                let input=bound[0].ty;
+                if !matches!(input,LogicalType::Date|LogicalType::Timestamp){
+                    if epoch&&matches!(input,LogicalType::Time|LogicalType::TimestampTz|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs){
+                        // Preserve the physical epoch scale rather than
+                        // narrowing nanosecond coordinates prematurely.
+                    }else if matches!(input,LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs){
+                        let b=bound.remove(0);
+                        bound.push(Bound{ty:LogicalType::Timestamp,kind:Kind::TemporalCast(Box::new(b),false)});
+                    }else{return Err(error("unsupported temporal function operand"));}
+                }
+            }
+            Bound{ty,kind:Kind::TemporalCall(call,bound)}
         }
         Scalar::TemporalDiff(part,a,b,complete)=>{
             let mut a=bind(a,types,resolve)?;let mut b=bind(b,types,resolve)?;
@@ -2398,7 +2417,28 @@ impl Bound{
                 out.into_iter().map(crate::representation::choose).collect()
             }
             Kind::TemporalCall(f,args)=>{
+                use crate::temporal::CalendarCall as C;
                 let inputs=args.iter().map(|a|a.eval(block,selected,n,work,dictionary)).collect::<Result<Vec<_>,_>>()?;
+                if matches!(f,C::DayName|C::MonthName){
+                    let names:&[&str]=if *f==C::DayName{
+                        &["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+                    }else{
+                        &["January","February","March","April","May","June","July","August","September","October","November","December"]
+                    };
+                    let mut keys=vec![None;names.len()];
+                    let mut values=Vec::with_capacity(n);
+                    for i in 0..n{
+                        let idx=if let Some(v)=inputs[0][0].get(i){f.unary(args[0].ty,v).map_err(|_|QueryError::Overflow)?}else{None};
+                        let key=if let Some(idx)=idx{
+                            let j=usize::try_from(idx).map_err(|_|QueryError::InvalidBindings)?;
+                            let name=names.get(j).ok_or(QueryError::InvalidBindings)?;
+                            if keys[j].is_none(){keys[j]=Some(dictionary.intern(name).map_err(|_|QueryError::JoinOutputLimit)?);}
+                            keys[j]
+                        }else{None};
+                        values.push(key);
+                    }
+                    return Ok(vec![crate::representation::choose(values)]);
+                }
                 let calculate=|i:usize|->Result<Option<i64>,QueryError>{
                     if inputs.iter().any(|lanes|lanes.first().and_then(|c|c.get(i)).is_none()){return Ok(None);}
                     if !f.is_constructor(){
@@ -7251,5 +7291,27 @@ mod integer_bit_operator_sql_tests{
             vec![Value::Null;5],
             vec![Value::Integer(5),Value::Integer(7),Value::Integer(2),Value::Integer(248),Value::Integer(7)],
         ]);
+    }
+}
+
+#[cfg(test)]
+mod extended_calendar_sql_tests{
+    use super::*;
+    #[test]
+    fn epoch_constructor_roundtrips_and_calendar_names(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT epoch_ms(make_timestamp_ms(-123)),epoch_ms(epoch_ms(123::BIGINT)),epoch_ns(make_timestamp_ns(-123456789)),epoch_us(TIME '00:00:01.234567'),dayname(DATE '1970-01-01'),monthname(DATE '2024-02-29'),dayname(NULL::DATE),monthname(DATE 'infinity')").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(-123),Value::Integer(123),Value::Integer(-123456789),Value::Integer(1234567),Value::Text("Thursday".into()),Value::Text("February".into()),Value::Null,Value::Null]]);
+        let ResultSet::Rows{rows,..}=db.execute("SELECT julian(DATE '1970-01-01') = 2440588.0,julian(TIMESTAMP '1970-01-01 12:00:00') = 2440588.5").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Boolean(true),Value::Boolean(true)]]);
+        assert!(db.execute("SELECT make_timestamp_ms(9223372036854775807)").is_err());
+    }
+    #[test]
+    fn calendar_names_on_nullable_columns(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE cal(id BIGINT, d DATE)").unwrap();
+        db.execute("INSERT INTO cal VALUES (1,'2024-02-29'),(2,NULL),(3,'2024-03-01')").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT dayname(d),monthname(d),dayofmonth(d) FROM cal ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("Thursday".into()),Value::Text("February".into()),Value::Integer(29)],vec![Value::Null;3],vec![Value::Text("Friday".into()),Value::Text("March".into()),Value::Integer(1)]]);
     }
 }
