@@ -211,6 +211,7 @@ pub enum UnifiedReply{SqlAffected(usize),Knowledge(String)}
 pub struct UnifiedReceipt{pub revision:UnifiedRevision,pub replies:Vec<UnifiedReply>,pub writes:UnifiedWriteStats}
 pub struct UnifiedDatabase{
     root:PathBuf,_owner:File,head:Head,limits:UnifiedLimits,poisoned:bool,
+    lane_memo:std::sync::Mutex<crate::database::storage::PairedLaneMemo>,
 }
 fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
     let next=total.checked_add(n).ok_or(UnifiedError::Limit(label))?;
@@ -292,7 +293,7 @@ impl UnifiedDatabase{
             }
             publish(&root,0,None,Some(&Database::new(limits.sql)),Some(&VersionStore::new()),None,None,limits)?.0
         };
-        Ok(Self{root,_owner:owner,head,limits,poisoned:false})
+        Ok(Self{root,_owner:owner,head,limits,poisoned:false,lane_memo:std::sync::Mutex::default()})
     }
     pub fn revision(&self)->Result<UnifiedRevision>{
         if self.poisoned{return Err(UnifiedError::Poisoned);}
@@ -356,11 +357,21 @@ impl UnifiedDatabase{
         let mut payload_bytes=0usize;let mut response_bytes=0usize;
         let mut replies=Vec::with_capacity(commands.len());
         let mut sql_changed=false;
+        let mut affected_tables=Some(BTreeSet::new());
         let mut sql_body=Some(Vec::new());
         for cmd in commands{
             let reply=match cmd{
                 UnifiedCommand::Sql(sql)=>{
-                    let (n,record)=db.as_mut().expect("SQL staging").execute_paired_mutation(sql)?;
+                    let staged=db.as_mut().expect("SQL staging");
+                    let footprint=staged.paired_mutation_table(sql);
+                    let (n,record)=staged.execute_paired_mutation(sql)?;
+                    if record.as_ref().map_or(true,|r|!r.is_empty()){
+                        match (&mut affected_tables,footprint){
+                            (Some(tables),Some(table))=>{tables.insert(table);}
+                            (_,None)=>affected_tables=None,
+                            _=>{},
+                        }
+                    }
                     sql_changed|=record.as_ref().map_or(true,|r|!r.is_empty());
                     sql_delta::capture(&mut sql_body,record,l.max_sql_delta_segment_bytes);
                     charge(&mut response_bytes,64,b.max_response_bytes,"unified response bytes")?;
@@ -407,7 +418,14 @@ impl UnifiedDatabase{
         let sql=if sql_changed{db.as_ref()}else{None};
         let knowledge=if knowledge_changed{store.as_ref()}else{None};
         match publish(&self.root,sequence,Some(self.head),sql,knowledge,point.as_ref(),sql_body.as_deref(),l){
-            Ok((head,writes))=>{self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies,writes})}
+            Ok((head,writes))=>{
+                // Only a published, verified mutation may advance the
+                // warm-cache provenance. Unknown footprints clear all pins.
+                if sql_changed{
+                    self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).invalidate(affected_tables.as_ref());
+                }
+                self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies,writes})
+            }
             Err(UnifiedError::PublicationUncertain)=>{self.poisoned=true;Err(UnifiedError::PublicationUncertain)}
             Err(e)=>Err(e),
         }
