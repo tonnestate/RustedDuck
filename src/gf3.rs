@@ -87,6 +87,12 @@ pub struct ReachStats{
     pub dynamic_components:usize,
     /// Largest remaining free dimension sent to a residual search.
     pub peak_search_nullity:usize,
+    /// Pivot coordinates with no remaining Boolean restriction.
+    pub projected_pivot_rows:usize,
+    /// Free columns that become zero after projecting tautological rows.
+    pub projected_free_columns:usize,
+    /// Largest number of constrained basis coordinates sent to search.
+    pub peak_search_rank:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -365,9 +371,66 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
         return Ok(true);
     }
     if system.free_columns.is_empty(){return Ok(false);}
+    // A coordinate with no active column is constant. A coordinate
+    // incident to exactly one column is unrestricted iff both values
+    // of that Boolean variable yield a Boolean pivot. Such rows can
+    // be projected away without changing the feasible free choices.
+    let mut seen=0u128;let mut multiple=0u128;
+    let mut ones=0u128;let mut twos=0u128;
+    for &(_,v) in &system.free_columns{
+        tick(stats,l,1)?;
+        let bits=support(v);multiple|=seen&bits;seen|=bits;
+        ones|=v.ones;twos|=v.twos;
+    }
+    let mut pivot_mask=0u128;
+    for &(slot,_) in &system.pivot_columns{
+        tick(stats,l,1)?;pivot_mask|=1u128<<slot;
+    }
+    if (seen|support(system.target))&!pivot_mask!=0{return Err(Gf3Error::Invariant);}
+    if system.target.twos&!seen!=0{return Ok(false);}
+    let singleton=seen&!multiple;
+    let zero_target=!(system.target.ones|system.target.twos);
+    let taut_singleton=singleton&((system.target.ones&ones)|(zero_target&twos));
+    let removed=pivot_mask&(!seen|taut_singleton);
+    if removed==0{return search_reduced(system,selected,stats,l);}
+    let keep=pivot_mask&!removed;
+    stats.projected_pivot_rows+=removed.count_ones() as usize;
+    let mut projected=AffineSystem{
+        pivot_columns:system.pivot_columns.iter().copied().filter(|(p,_)|keep&(1u128<<p)!=0).collect(),
+        free_columns:Vec::new(),
+        target:TritVector{ones:system.target.ones&keep,twos:system.target.twos&keep},
+    };
+    for &(index,value) in &system.free_columns{
+        tick(stats,l,1)?;
+        let v=TritVector{ones:value.ones&keep,twos:value.twos&keep};
+        if v==TritVector::ZERO{
+            stats.projected_free_columns+=1;selected[index]=false;
+        }else{projected.free_columns.push((index,v));}
+    }
+    if !search_reduced(&projected,selected,stats,l)?{return Ok(false);}
+    // Restore every original pivot, including the omitted coordinates,
+    // from the chosen free assignment. This also verifies the invariant
+    // that no projected row could impose a hidden restriction.
+    let mut residual=system.target;
+    for &(index,value) in &system.free_columns{
+        tick(stats,l,1)?;
+        if selected[index]{residual=residual.sub(value);}
+    }
+    if residual.twos!=0{return Err(Gf3Error::Invariant);}
+    install_pivots(system,residual,selected);
+    Ok(true)
+}
+fn search_reduced(system:&AffineSystem,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    if system.target.twos==0{
+        install_pivots(system,system.target,selected);
+        return Ok(true);
+    }
+    if system.free_columns.is_empty(){return Ok(false);}
     let nullity=system.free_columns.len();
     stats.peak_search_nullity=stats.peak_search_nullity.max(nullity);
     let rank=system.pivot_columns.len();
+    stats.peak_search_rank=stats.peak_search_rank.max(rank);
     let assignments=u32::try_from(nullity).ok().and_then(|d|1usize.checked_shl(d));
     let state_bound=3usize.saturating_pow(rank as u32);
     // Fewer than three charged steps per complete free assignment on
@@ -912,6 +975,49 @@ mod tests{
         assert_eq!(selected[3],selected[4]);
         assert!(verify_boolean(3,&original,target,&selected));
     }
+    #[test]
+    fn tautological_rows_reduce_search_rank_and_restore_omitted_pivots(){
+        let width=96;let mask=(1u128<<width)-1;
+        let mut original:Vec<_>=(0..width).map(|p|TritVector{ones:1u128<<p,twos:0}).collect();
+        let private0=((1u128<<32)-1)&!1;
+        let private1=((1u128<<64)-1)&!((1u128<<32)-1);
+        let private2=mask&!((1u128<<64)-1);
+        original.extend([
+            TritVector{ones:1,twos:private0},
+            TritVector{ones:1|private1,twos:0},
+            TritVector{ones:1|private2,twos:0},
+        ]);
+        // All 95 private rows admit either value of their only incident
+        // free variable: t=0,c=2 or t=1,c=1. Only row zero constrains.
+        let target=TritVector{ones:private1|private2,twos:1};
+        let system=AffineSystem{pivot_columns:(0..width).map(|p|(p,p)).collect(),
+            free_columns:original.iter().copied().enumerate().skip(width).collect(),target};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        let l=ReachLimits{max_states:3,..ReachLimits::default()};
+        assert!(solve_affine_component(&system,&mut selected,&mut stats,l).unwrap());
+        assert_eq!(stats.projected_pivot_rows,95);
+        assert_eq!(stats.peak_search_rank,1);
+        assert_eq!(stats.peak_search_nullity,3);
+        assert_eq!(stats.retained_states,3);
+        assert_eq!(stats.free_assignments,0);
+        assert!(selected[width]);
+        assert!(selected[1..32].iter().all(|&x|x));
+        assert!(verify_boolean(width,&original,target,&selected));
+    }
+    #[test]
+    fn projected_zero_columns_are_lifted_without_search(){
+        let original=[v(1,2),v(3,2),v(1,2),v(1,2),v(1,2),v(6,2)];
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1)],
+            free_columns:original.iter().copied().enumerate().skip(2).collect(),target:v(2,2)};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        assert!(solve_reduced_component(&system,&mut selected,&mut stats,
+            ReachLimits{max_states:3,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.projected_pivot_rows,1);
+        assert_eq!(stats.projected_free_columns,1);
+        assert!(!selected[5]);
+        assert!(verify_boolean(2,&original,system.target,&selected));
+    }
+
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
         let mut columns=Vec::new();let mut target=TritVector::ZERO;
