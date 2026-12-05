@@ -359,19 +359,20 @@ impl UnifiedDatabase{
         let mut payload_bytes=0usize;let mut response_bytes=0usize;
         let mut replies=Vec::with_capacity(commands.len());
         let mut sql_changed=false;
-        let mut affected_tables=Some(BTreeSet::new());
+        let mut staged_memo=if has_sql{Some(self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).memo.clone())}else{None};
         let mut sql_body=Some(Vec::new());
         for cmd in commands{
             let reply=match cmd{
                 UnifiedCommand::Sql(sql)=>{
                     let staged=db.as_mut().expect("SQL staging");
                     let footprint=staged.paired_mutation_table(sql);
+                    let memo=staged_memo.as_mut().expect("SQL memo staging");
+                    let before=footprint.as_ref().and_then(|table|memo.prepare_table(staged,table));
                     let (n,record)=staged.execute_paired_mutation(sql)?;
                     if record.as_ref().map_or(true,|r|!r.is_empty()){
-                        match (&mut affected_tables,footprint){
-                            (Some(tables),Some(table))=>{tables.insert(table);}
-                            (_,None)=>affected_tables=None,
-                            _=>{},
+                        match footprint{
+                            Some(table)=>memo.advance_table(staged,&table,before),
+                            None=>memo.invalidate(None),
                         }
                     }
                     sql_changed|=record.as_ref().map_or(true,|r|!r.is_empty());
@@ -424,7 +425,7 @@ impl UnifiedDatabase{
                 // Only a published, verified mutation may advance the
                 // warm-cache provenance. Unknown footprints clear all pins.
                 if sql_changed{
-                    self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).advance(&self.root,head,affected_tables.as_ref());
+                    self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).advance(&self.root,head,staged_memo.take().expect("SQL memo staging"));
                 }
                 self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies,writes})
             }
